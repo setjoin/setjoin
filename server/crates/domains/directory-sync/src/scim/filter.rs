@@ -1,4 +1,4 @@
-//! Go `scim.parseFilter` / `nodeToSQL` / `attributeToColumn`, byte for byte.
+//! Parse a single SCIM filter and bind its comparison value.
 
 pub struct Node {
     pub attribute: String,
@@ -26,21 +26,23 @@ pub fn parse(filter: &str) -> Result<Node, ()> {
     match op {
         "eq" | "co" | "sw" => {
             let value = trim_space(rest.ok_or(())?);
-            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-                &value[1..value.len() - 1]
+            let value = if value.starts_with('"') {
+                serde_json::from_str::<String>(value).map_err(|_| ())?
+            } else if value.contains('"') || value.contains(char::is_whitespace) {
+                return Err(());
             } else {
-                value
+                value.to_owned()
             };
-            if value.is_empty() {
+            if value.is_empty() || value.contains('\0') {
                 return Err(());
             }
             Ok(Node {
                 attribute: attr.into(),
                 operator: op.into(),
-                value: value.into(),
+                value,
             })
         }
-        "pr" => Ok(Node {
+        "pr" if rest.is_none() => Ok(Node {
             attribute: attr.into(),
             operator: op.into(),
             value: String::new(),
@@ -80,7 +82,24 @@ pub enum Where {
     Rejected,
 }
 
-/// `Err` is the unsupported-attribute case.
+// PostgreSQL ILIKE uses backslash as its default escape. Only the SCIM
+// operator contributes wildcards to the pattern.
+pub(super) fn pattern(value: &str, contains: bool) -> String {
+    let mut result = String::new();
+    if contains {
+        result.push('%');
+    }
+    for c in value.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            result.push('\\');
+        }
+        result.push(c);
+    }
+    result.push('%');
+    result
+}
+
+/// Reject unsupported attributes and operators.
 pub fn to_sql(node: &Node) -> Result<Where, ()> {
     let (col, kind) = column(&node.attribute).ok_or(())?;
     // The value arrives as an unknown-typed parameter in Go, so PostgreSQL parses
@@ -93,9 +112,11 @@ pub fn to_sql(node: &Node) -> Result<Where, ()> {
     Ok(match node.operator.as_str() {
         "eq" => Where::Clause(format!("{col} = {cast}"), Some(node.value.clone())),
         "co" | "sw" if kind != Kind::Text => Where::Rejected,
-        "co" => Where::Clause(format!("{col} ILIKE $1"), Some(format!("%{}%", node.value))),
-        "sw" => Where::Clause(format!("{col} ILIKE $1"), Some(format!("{}%", node.value))),
+        "co" | "sw" => Where::Clause(
+            format!("{col} ILIKE $1"),
+            Some(pattern(&node.value, node.operator == "co")),
+        ),
         "pr" => Where::Clause(format!("{col} IS NOT NULL"), None),
-        _ => Where::Clause("1=1".into(), None),
+        _ => return Err(()),
     })
 }

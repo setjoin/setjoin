@@ -261,10 +261,15 @@ pub fn resolve_filter(node: &filter::Node) -> Result<FilterParams, ListError> {
                 "invalidFilter",
             )))
         }
-        "co" => format!("%{}%", node.value),
-        "sw" => format!("{}%", node.value),
+        "co" | "sw" => filter::pattern(&node.value, node.operator == "co"),
         "pr" => String::new(),
-        _ => String::new(),
+        _ => {
+            return Err(ListError::Http(patch::http(
+                400,
+                "Unsupported filter operator",
+                "invalidFilter",
+            )))
+        }
     };
     Ok(FilterParams {
         attribute: node.attribute.clone(),
@@ -321,11 +326,7 @@ fn rfc3339nano(text: &str) -> Result<String, ()> {
     let zone = match &text[at..] {
         "Z" => "Z".to_owned(),
         z if z.len() == 6 && matches!(z.as_bytes()[0], b'+' | b'-') && z.as_bytes()[3] == b':' => {
-            let (zh, zm) = (
-                z[1..3].parse::<u32>().map_err(|_| ())?,
-                z[4..6].parse::<u32>().map_err(|_| ())?,
-            );
-            if zh > 24 || zm > 59 || !z[1..3].bytes().all(|d| d.is_ascii_digit()) {
+            if digits(at + 1, 2)? > 23 || digits(at + 4, 2)? > 59 {
                 return Err(());
             }
             z.to_owned()
@@ -355,29 +356,20 @@ pub fn sync_token(source: i64, updated: &str) -> String {
 pub fn decode_sync_token(token: &str, source: i64) -> Result<String, ()> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let data = URL_SAFE_NO_PAD.decode(token).map_err(|_| ())?;
-    let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| ())?;
-    let mut source_id = String::new();
-    let mut updated = String::new();
-    if let Some(map) = value.as_object() {
-        for (k, v) in map {
-            let target = match k.to_ascii_lowercase().as_str() {
-                "sourceid" => &mut source_id,
-                "updatedat" => &mut updated,
-                _ => continue,
-            };
-            match v {
-                serde_json::Value::Null => {}
-                serde_json::Value::String(s) => *target = s.clone(),
-                _ => return Err(()),
-            }
-        }
-    } else if !value.is_null() {
+    let value: serde_json::Value = setjoin_contracts::json::parse_json(&data).map_err(|_| ())?;
+    let map = value.as_object().ok_or(())?;
+    let source_id = map
+        .get("sourceId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(())?;
+    let updated = map
+        .get("updatedAt")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(())?;
+    if map.len() != 2 || source <= 0 || source_id != source.to_string() {
         return Err(());
     }
-    if source_id != source.to_string() {
-        return Err(());
-    }
-    rfc3339nano(&updated)
+    rfc3339nano(updated)
 }
 
 // ---- user writes ------------------------------------------------------------------
@@ -669,6 +661,29 @@ mod tests {
     }
 
     #[test]
+    fn sync_tokens_reject_ambiguous_fields_and_invalid_offsets() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        for raw in [
+            r#"{"sourceId":"8","sourceId":"7","updatedAt":"2026-10-01T12:00:00Z"}"#,
+            r#"{"SOURCEID":"8","sourceId":"7","updatedAt":"2026-10-01T12:00:00Z"}"#,
+            r#"{"sourceId":"7","updatedAt":null,"updatedAt":"2026-10-01T12:00:00Z"}"#,
+            r#"{"sourceId":"7","updatedAt":"2026-10-01T12:00:00Z","extra":true}"#,
+        ] {
+            assert_eq!(decode_sync_token(&URL_SAFE_NO_PAD.encode(raw), 7), Err(()));
+        }
+        let stamp = "2026-10-01T12:00:00-03:30";
+        assert_eq!(
+            decode_sync_token(&sync_token(7, stamp), 7),
+            Ok(stamp.into())
+        );
+        assert_eq!(decode_sync_token(&sync_token(0, stamp), 0), Err(()));
+        for zone in ["+24:00", "-00:60", "+00:+1"] {
+            let token = sync_token(7, &format!("2026-10-01T12:00:00{zone}"));
+            assert_eq!(decode_sync_token(&token, 7), Err(()), "{zone}");
+        }
+    }
+
+    #[test]
     fn go_integers() {
         assert_eq!(go_parse_int("+7"), Some(7));
         assert_eq!(go_parse_int("-7"), Some(-7));
@@ -676,6 +691,34 @@ mod tests {
         assert_eq!(go_parse_int("7a"), None);
         assert_eq!(go_parse_int(""), None);
         assert_eq!(go_parse_int("9223372036854775808"), None);
+    }
+
+    #[test]
+    fn filters_consume_the_whole_expression_and_match_literal_text() {
+        assert!(filter::parse("userName pr").is_ok());
+        for invalid in [
+            "userName pr and active eq false",
+            r#"userName eq "a" or userName eq "b""#,
+            r#"userName eq "unfinished"#,
+            r#"userName co "\u0000""#,
+        ] {
+            assert!(filter::parse(invalid).is_err(), "{invalid}");
+        }
+        for (op, expected) in [("co", r"%a\_\%\\b%"), ("sw", r"a\_\%\\b%")] {
+            let node = filter::parse(&format!(r#"userName {op} "a_%\\b""#)).unwrap();
+            assert_eq!(resolve_filter(&node).unwrap().value, expected);
+            assert!(matches!(
+                filter::to_sql(&node),
+                Ok(filter::Where::Clause(_, Some(value))) if value == expected
+            ));
+        }
+        let mut node = filter::parse("userName pr").unwrap();
+        node.operator = "unknown".into();
+        assert!(filter::to_sql(&node).is_err());
+        assert!(matches!(
+            resolve_filter(&node),
+            Err(ListError::Http(e)) if e.status == 400 && e.scim_type == "invalidFilter"
+        ));
     }
 
     #[test]

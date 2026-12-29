@@ -3,6 +3,7 @@
 //! No address grants identity. Only an immutable objectGUID can select a user.
 #![forbid(unsafe_code)]
 
+use crate::proxy_addresses::ProxyAddress;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// AD binary byte order, as returned by `ad::guid_from_string`.
@@ -239,7 +240,7 @@ impl Claims {
         }
         self.remaining -= count;
 
-        let primary_smtp = address(&identity.primary_smtp)?;
+        let primary_smtp = smtp(bounded(&identity.primary_smtp)?, true)?;
         let upn = identity.upn.as_deref().map(address).transpose()?;
         let mut aliases = BTreeSet::new();
         for raw in &identity.proxy_addresses {
@@ -300,13 +301,30 @@ fn address(raw: &str) -> Result<String, PlanError> {
     Ok(value.to_ascii_lowercase())
 }
 
+// Reserve an encapsulated reply address under its X500 name, independent
+// of the routing domain. Preserve the planner's bare-alias convention.
+fn smtp(value: &str, primary: bool) -> Result<String, PlanError> {
+    let scheme = if primary { "SMTP" } else { "smtp" };
+    let raw = format!("{scheme}:{value}");
+    match ProxyAddress::parse(&raw).map_err(|_| PlanError::InvalidAddress)? {
+        ProxyAddress::PrimarySmtp(mail) | ProxyAddress::SecondarySmtp(mail) => {
+            Ok(mail.to_ascii_lowercase())
+        }
+        ProxyAddress::X500(dn) => Ok(format!("x500:{}", dn.trim().to_ascii_lowercase())),
+        _ => Err(PlanError::InvalidAddress),
+    }
+}
+
 fn proxy(raw: &str) -> Result<String, PlanError> {
     let value = bounded(raw)?;
     let Some((kind, payload)) = value.split_once(':') else {
-        return address(value);
+        return smtp(value, false);
     };
     if kind.eq_ignore_ascii_case("smtp") {
-        return address(payload);
+        return smtp(payload.trim(), kind == "SMTP");
+    }
+    if kind.eq_ignore_ascii_case("x500") {
+        ProxyAddress::parse(value).map_err(|_| PlanError::InvalidAddress)?;
     }
     // Preserve non-SMTP proxies in their own namespace (e.g. X500 DNs).
     let payload = payload.trim();
@@ -425,6 +443,55 @@ mod tests {
             .push("x500:/o=example/cn=one".into());
         old.local_aliases.push("local@example.org".into());
         assert_eq!(plan_ad_diff(&[old], FullSnapshot(&[row]), 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn historical_dn_and_encapsulated_alias_share_one_reservation() {
+        let mut old = account(1);
+        old.disabled = true;
+        old.local_aliases.push("X500:/O=Org/CN=Old Name".into());
+        let mut row = entry(2);
+        row.identity.proxy_addresses = vec![
+            "smtp:IMCEAEX-_o=Org_cn=Old+20Name@relay.example.org".into(),
+            "imceaex-_O=ORG_CN=OLD+20NAME@other.example.org".into(),
+        ];
+        let batch = Incremental {
+            upserts: std::slice::from_ref(&row),
+            deleted: &[],
+        };
+        assert_eq!(
+            plan_ad_diff(&[old], batch, 0),
+            Err(PlanError::AddressCollision {
+                owner: Owner::Managed([1; 16]),
+                claimant: Owner::Managed([2; 16]),
+            })
+        );
+        let mut applied = account(2);
+        applied.identity.proxy_addresses = vec!["x500:/o=org/cn=old name".into()];
+        assert_eq!(plan_ad_diff(&[applied], batch, 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn encapsulated_primary_and_invalid_exchange_aliases_abort_the_plan() {
+        let mut row = entry(2);
+        row.identity.primary_smtp = "IMCEAEX-_CN=A@example.org".into();
+        assert_eq!(
+            plan_ad_diff(&[], FullSnapshot(&[entry(1), row]), 0),
+            Err(PlanError::InvalidAddress)
+        );
+        for alias in [
+            "SMTP:IMCEAEX-_CN=A@example.org",
+            "smtp:IMCEAEX-_CN=A+0@example.org",
+            "X500:/cn=",
+            "X500:bad",
+        ] {
+            let mut row = entry(2);
+            row.identity.proxy_addresses.push(alias.into());
+            assert_eq!(
+                plan_ad_diff(&[], FullSnapshot(&[entry(1), row]), 0),
+                Err(PlanError::InvalidAddress)
+            );
+        }
     }
 
     #[test]
