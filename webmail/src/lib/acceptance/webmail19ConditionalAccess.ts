@@ -102,7 +102,7 @@ export function queueCount(matches: number, limit: number, filtered: boolean, to
 		return Object.freeze({ matches: validMatches ? matches : null, possiblyTruncated: true, queueTotal: null });
 	}
 	const known = total !== undefined;
-	const truncated = matches >= limit && (!known || total > matches);
+	const truncated = known ? total > matches && (!filtered || matches >= limit) : matches >= limit;
 	return Object.freeze({
 		matches, possiblyTruncated: truncated,
 		queueTotal: known ? total : !filtered && !truncated ? matches : null

@@ -26,6 +26,7 @@ const rule: Rule = {
 	stopProcessing: true, conditions: [{ field: 'subject', op: 'contains', value: 'Invoice' }],
 	actions: [{ type: 'flag' }], flatEditorLossless: true, restoreVerified: true
 };
+const textFalse = 'false' as unknown as boolean;
 type Row = Editor['rows'][number];
 function editor(row: Row, draft: Row | null = null): Editor {
 	return { kind: row.kind, writable: true, rows: [row], phase: 'ready', draft, undo: null };
@@ -70,7 +71,7 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 			expect(simulateChange(current, request, receipt)).toMatchObject({ result: 'confirm', editor: current });
 			expect(simulateChange(current, { ...request, decision: 'cancel' }, receipt).editor).toEqual(current);
 			const confirmed = { ...request, decision: 'confirm' } as const;
-			for (const rejected of [{ ...receipt, ok: false }, { ...receipt, id: 'wrong' }]) {
+			for (const rejected of [{ ...receipt, ok: false }, { ...receipt, ok: textFalse }, { ...receipt, id: 'wrong' }]) {
 				expect(simulateChange(current, confirmed, rejected)).toMatchObject({
 					name, operation: 'delete', result: 'failed', retry: true, editor: current
 				});
@@ -93,6 +94,7 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 			});
 			expect(simulateChange(current, request, { ...receipt, operation: 'delete' }).editor).toEqual(current);
 			expect(simulateChange({ ...current, writable: false }, request, receipt).result).toBe('blocked');
+			expect(simulateChange({ ...current, writable: textFalse }, request, receipt).result).toBe('blocked');
 			expect(simulateChange(readList(current, 'failed').editor, request, receipt).result).toBe('blocked');
 			expect(simulateChange(current, request, receipt)).toMatchObject({
 				name: 'Revised', operation: 'save', result: 'success', editor: { rows: [draft], draft: null }
@@ -174,6 +176,8 @@ describe('T35 • rule and signature fidelity', () => {
 		});
 		expect(controls.toggleLabel).toContain(advanced.name);
 		expect(ruleControls(rule, false)).toMatchObject({ canToggle: false, reason: 'permission' });
+		expect(ruleControls(rule, textFalse)).toMatchObject({ canToggle: false, canRestore: false, reason: 'permission' });
+		expect(ruleControls({ ...rule, flatEditorLossless: textFalse }, true).reason).toBe('cannot-round-trip');
 		expect(ruleControls(rule, true).toggleLabel).toContain(rule.name);
 		expect(simulateChange(editor(advanced, { ...rule, id: 2 }), { operation: 'save', id: 2 }).result).toBe('blocked');
 		const remove = { operation: 'delete', id: advanced.id } as const;
@@ -192,7 +196,7 @@ describe('T35 • rule and signature fidelity', () => {
 		expect(ruleControls({ ...forwarding, enabled: false }, true)).toMatchObject({
 			canToggle: false, checked: false, reason: 'delivery-action'
 		});
-		for (const item of [forwarding, { ...rule, restoreVerified: false }]) {
+		for (const item of [forwarding, { ...rule, restoreVerified: false }, { ...rule, restoreVerified: textFalse }]) {
 			const review = deletionReview(item);
 			expect(review.label).toContain(item.name);
 			expect(review.impact).toContain('Stops future processing');
@@ -319,9 +323,11 @@ describe('T65 • inert welcome mail', () => {
 		});
 		expect(insertVariable(welcome, { ...selection, locale: 'zh' }, 'Email').reason).toBe('inactive-locale');
 		expect(insertVariable(welcome, { ...selection, start: -1 }, 'Email').reason).toBe('invalid-selection');
-		const restricted = { ...welcome, writable: false };
-		expect(insertVariable(restricted, selection, 'Email').reason).toBe('permission');
-		expect(beginWelcome(restricted, 'test')).toEqual(restricted);
+		for (const writable of [false, textFalse]) {
+			const restricted = { ...welcome, writable };
+			expect(insertVariable(restricted, selection, 'Email').reason).toBe('permission');
+			expect(beginWelcome(restricted, 'test')).toEqual(restricted);
+		}
 		expect(beginWelcome(welcome, 'save')).toEqual(welcome);
 	});
 
@@ -355,6 +361,9 @@ describe('T65 • inert welcome mail', () => {
 			const edited = insertVariable(welcome, selection, 'Email').editor;
 			const first = beginWelcome(edited, operation);
 			const failed = finishWelcome(first, { sequence: 1, operation, ok: false });
+			expect(finishWelcome(first, { sequence: 1, operation, ok: textFalse })).toEqual(failed);
+			expect(finishWelcome({ ...first, writable: textFalse }, { sequence: 1, operation, ok: true }))
+				.toMatchObject({ status: 'ignored', editor: { dirty: true } });
 			expect(failed).toMatchObject({
 				operation, status: 'failed', retry: true, mailSent: false, editor: { dirty: true, locales: edited.locales }
 			});

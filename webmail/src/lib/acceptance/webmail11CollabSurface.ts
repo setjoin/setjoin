@@ -110,7 +110,7 @@ export function activateTask(
 export function confirmTaskDelete(
 	current: CollabScope, review: NonNullable<ReturnType<typeof activateTask>>, confirm: boolean,
 ) {
-	return confirm && review.list !== 'assigned'
+	return confirm === true && review.list !== 'assigned'
 		&& review.action === 'review-delete' && review.owner === owner(current)
 		? Object.freeze({ owner: review.owner, id: review.id, list: review.list, action: 'delete' }) : null;
 }
@@ -126,7 +126,7 @@ export function taskReceipt(
 	if (owner(current) !== removal.owner || owner(receipt.scope) !== removal.owner
 		|| receipt.list !== removal.list || receipt.deletedId !== removal.id) return null;
 	if (receipt.kind === 'delete') return text('deleted');
-	return validId(receipt.copyId) && receipt.copyId !== removal.id ? text('restored-copy') : null;
+	return receipt.kind === 'restore' && validId(receipt.copyId) && receipt.copyId !== removal.id ? text('restored-copy') : null;
 }
 
 export function taskSuggestion(
@@ -243,7 +243,7 @@ export function approvalStep(
 
 	let rows: readonly ApprovalRow[];
 	if (event.type === 'loaded') {
-		if (event.token !== state.poll) return state;
+		if (state.poll === null || event.token !== state.poll) return state;
 		const loaded = reconcile(state.rows, event.requests);
 		if (!loaded) return Object.freeze({ ...state, poll: null });
 		rows = loaded;
@@ -345,14 +345,18 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 	const { action } = draft;
 	const issues: Issue[] = [];
 	const targets: Participant[] = [];
-	const inputs = 'entries' in draft ? [...draft.entries] : [draft.value];
+	let inputs: string[];
 	let destination = '';
-	if ('value' in draft) {
+	if (action === 'external' || action === 'create') {
+		if ('entries' in draft || typeof draft.value !== 'string') return null;
 		if (action === 'external' && current.external !== true) return null;
+		inputs = [draft.value];
 		destination = action === 'external' ? address(draft.value) : draft.value.trim();
 		if (!destination) issues.push('invalid');
 	} else {
-		if (current.directory !== true || hasMissingEntry(draft.entries)) return null;
+		if ('value' in draft || current.directory !== true || !Array.isArray(draft.entries) ||
+			hasMissingEntry(draft.entries)) return null;
+		inputs = [...draft.entries];
 		const people = candidates(current, directory);
 		const existing: readonly number[] = draft.action === 'add' ? draft.existing : [];
 		if (action === 'add' && !existing.length) issues.push('unavailable');
@@ -442,7 +446,7 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 				|| state.alert === 'check-result') return state;
 			return Object.freeze({ ...state, version, sending: version, alert: null });
 		case 'sent': {
-			if (state.sending !== event.token || !state.review) return state;
+			if (state.sending === null || state.sending !== event.token || !state.review) return state;
 			const success = event.status === (state.review.action === 'create' ? 201 : 200)
 				&& event.channelId !== undefined && positive(event.channelId);
 			if (success) return Object.freeze({
@@ -456,7 +460,8 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 			return Object.freeze({ ...state, sending: null, alert });
 		}
 		case 'reconciled':
-			return state.check === event.token ? Object.freeze({ ...state, check: null, alert: null }) : state;
+			if (state.check === null || state.check !== event.token) return state;
+			return Object.freeze({ ...state, check: null, alert: null });
 		case 'close':
 		case 'browse':
 			return Object.freeze({
@@ -464,7 +469,7 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 				browse: event.type === 'close' ? 'closed' : 'loading', channels: Object.freeze([]),
 			});
 		case 'loaded': {
-			if (state.query !== event.token) return state;
+			if (state.query === null || state.query !== event.token) return state;
 			const channels = event.channels;
 			if (!channels || hasMissingEntry(channels) || channels.some((c, i) => !positive(c.id) || !c.name.trim()
 				|| channels.findIndex(other => other.id === c.id) !== i)) {
