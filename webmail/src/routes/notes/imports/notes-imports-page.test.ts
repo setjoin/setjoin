@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest } from '$lib/http';
 import { setLocale } from '$lib/i18n';
+import { plainDocument } from '$lib/notes/types';
 import type { AuthUser } from '$lib/stores/auth';
 import Page from './+page.svelte';
 
@@ -36,7 +37,7 @@ const http = vi.mocked(httpRequest);
 const button = (name: string) => screen.getByRole('button', { name });
 const reply = (data: unknown, status = 200) => http.mockResolvedValueOnce(Response.json(data, { status }));
 const list = (items = [batch], nextCursor: string | null = null) => reply({ items, nextCursor });
-const writes = () => http.mock.calls.filter(([, options]) => options?.method === 'POST');
+const writes = () => http.mock.calls.filter(([, options]) => options?.method === 'POST' || options?.method === 'PATCH');
 
 async function open() {
 	render(Page);
@@ -158,11 +159,122 @@ describe('Notes import access', () => {
 	});
 });
 
+describe('Paused Outlook imports with only invalid notes', () => {
+	const paused = { ...batch, status: 'paused', totalItems: 1, pendingCount: 0, invalidCount: 1 };
+	const item = {
+		itemId: 'bad', state: 'invalid_record', reason: 'mail_ref_forbidden', ordinal: 1, revision: 2,
+		rawPayload: { sourceAccountKey: 'account', sourceItemId: 'source', title: 'Meeting',
+			content: plainDocument('Draft'), mailRefs: ['excluded'], ownerUserId: 1 }
+	};
+	const corrected = { ...paused, status: 'running', revision: 5, pendingCount: 1, invalidCount: 0 };
+	const receipt = { batchId: batch.batchId, revision: 5, status: 'running', outcome: 'staged',
+		itemId: item.itemId, itemRevision: 3 };
+
+	function reviewInvalid() {
+		list([paused]);
+		reply(paused);
+		reply({ items: [], nextCursor: null });
+		reply({ items: [item], nextCursor: null });
+	}
+
+	it('resets the cursor between failure states and orders the complete list by note number', async () => {
+		const detail = { ...paused, totalItems: 3, invalidCount: 3 };
+		const missing = { ...item, state: 'missing_identity', reason: 'missing_identity', rawPayload: {} };
+		list([detail]);
+		reply(detail);
+		reply({ items: [{ ...missing, itemId: 'second', ordinal: 2 }], nextCursor: 2 });
+		reply({ items: [{ ...missing, itemId: 'third', ordinal: 3 }], nextCursor: null });
+		reply({ items: [item], nextCursor: null });
+		await open();
+		expect(http.mock.calls[3][0]).toContain('state=missing_identity&limit=100&cursor=2');
+		expect(http.mock.calls[4][0]).toBe(base + '/batch-a/items?state=invalid_record&limit=100');
+		const select = screen.getByRole('combobox', { name: 'Review invalid note' });
+		expect(within(select).getAllByRole('option').map(option => option.textContent))
+			.toEqual(['Note 1 · Meeting', 'Note 2', 'Note 3']);
+		await fireEvent.change(select, { target: { value: 'third' } });
+		expect(screen.getByRole('textbox', { name: 'Source account key' })).toHaveValue('');
+		expect(button('Save correction')).toBeDisabled();
+		expect(writes()).toHaveLength(0);
+	});
+
+	it('retrieves both states at zero pending, corrects one item and reruns the refreshed batch once', async () => {
+		reviewInvalid();
+		reply(receipt);
+		reply(corrected);
+		reply({ batchId: batch.batchId, revision: 6, status: 'completed', outcome: 'completed' });
+		reply({ ...corrected, revision: 6, status: 'completed', pendingCount: 0, importedCount: 1 });
+		const dialog = await open();
+		expect(dialog).toHaveTextContent('unsupported email reference');
+		expect(dialog).not.toHaveTextContent('excluded');
+		expect(screen.queryByRole('button', { name: /Start import|Continue import/ })).toBeNull();
+		await fireEvent.input(screen.getByRole('textbox', { name: 'Page text' }), { target: { value: 'New\ntext' } });
+		await fireEvent.click(button('Save correction'));
+		const run = await screen.findByRole('button', { name: 'Continue import' });
+		expect(screen.queryByRole('button', { name: 'Save correction' })).toBeNull();
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0][1]).toMatchObject({
+			method: 'PATCH', headers: { 'Idempotency-Key': key }, cache: 'no-store',
+			body: JSON.stringify({ expectedRevision: 2, record: {
+				sourceAccountKey: 'account', sourceItemId: 'source', title: 'Meeting', content: plainDocument('New\ntext')
+			} })
+		});
+		await fireEvent.click(run);
+		await within(dialog).findByText('Completed');
+		expect(screen.getByText('Imported 1 / 1')).toBeInTheDocument();
+		expect(within(dialog).getByText('Imported').nextElementSibling).toHaveTextContent(/^1$/);
+		expect(screen.queryByRole('button', { name: /Start import|Continue import/ })).toBeNull();
+		expect(writes()[1][1]).toMatchObject({ method: 'POST', body: JSON.stringify({ expectedRevision: 5 }) });
+		expect(crypto.randomUUID).toHaveBeenCalledTimes(2);
+		expect(http.mock.calls.map(([url]) => url)).toEqual([
+			base, base + '/batch-a', base + '/batch-a/items?state=missing_identity&limit=100',
+			base + '/batch-a/items?state=invalid_record&limit=100', base + '/batch-a/items/bad',
+			base + '/batch-a', base + '/batch-a/run', base + '/batch-a'
+		]);
+	});
+
+	it('allows edits after validation failure and rejects a receipt for another item', async () => {
+		reviewInvalid();
+		reply({ detail: 'private failure' }, 400);
+		reply({ ...receipt, itemId: 'other' });
+		const dialog = await open();
+		await fireEvent.click(button('Save correction'));
+		await within(dialog).findByText(/Correction rejected/);
+		expect(dialog).not.toHaveTextContent('private failure');
+		expect(button('Save correction')).toBeEnabled();
+		await fireEvent.input(screen.getByRole('textbox', { name: 'Title' }), { target: { value: 'Updated' } });
+		await fireEvent.click(button('Save correction'));
+		await screen.findByRole('button', { name: 'Retry' });
+		expect(writes()[1][1]?.body).toContain('"title":"Updated"');
+		expect(http).toHaveBeenCalledTimes(6);
+		expect(screen.queryByRole('button', { name: 'Continue import' })).toBeNull();
+	});
+
+	it.each([
+		['incomplete', []],
+		['wrong state', [{ ...item, state: 'pending' }]],
+		['bad revision', [{ ...item, revision: 0 }]],
+		['missing payload', [{ ...item, ordinal: 2, itemId: 'other', rawPayload: undefined }]],
+		['duplicate ID', [{ ...item, ordinal: 2 }]],
+		['duplicate ordinal', [{ ...item, itemId: 'other' }]]
+	] as const)('withholds an invalid list with %s', async (_, items) => {
+		const detail = { ...paused, totalItems: 2, invalidCount: 2 };
+		list([detail]);
+		reply(detail);
+		reply({ items: [{ ...item, state: 'missing_identity' }], nextCursor: null });
+		reply({ items, nextCursor: null });
+		render(Page);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Review import 1' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load imports');
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(writes()).toHaveLength(0);
+	});
+});
+
 describe('Outlook import review', () => {
 	it.each([
 		['wrong batch', { ...batch, batchId: 'other' }],
 		['outdated revision', { ...batch, revision: 3 }],
-		['incomplete conflict list', { ...batch, conflictCount: 1 }]
+		['incomplete conflict list', { ...batch, pendingCount: 1, conflictCount: 1 }]
 	] as const)('does not expose actions for a %s', async (_, detail) => {
 		list();
 		reply(detail);

@@ -12,7 +12,7 @@ const batch = {
 	importedCount: 4, duplicateCount: 2, conflictCount: 2, invalidCount: 1, resolvedCount: 1, skippedCount: 0
 };
 const conflict = {
-	itemId: 'first', ordinal: 3, state: 'conflict_diff', revision: 4, pageRevision: 7,
+	itemId: 'first', ordinal: 3, state: 'conflict_diff', revision: 4, pageRevision: 7, reason: null,
 	diffSummary: { temporalDirection: 'older', locallyModified: true, title: true, content: true,
 		categories: false, color: false },
 	rawPayload: { title: 'Budget', content: plainDocument('<strong>Draft</strong>'), sourceAccountKey: 'private-account' }
@@ -111,6 +111,69 @@ describe('Outlook import batches', () => {
 		await rerender({ batch: { ...batch, revision: 12 } });
 		expect(screen.queryByRole('button', { name: 'Discard remaining notes' })).toBeNull();
 		expect(onSubmit).not.toHaveBeenCalled();
+	});
+});
+
+describe('Outlook invalid note correction', () => {
+	const paused = { ...batch, totalItems: 2, invalidCount: 2, conflictCount: 0,
+		importedCount: 0, duplicateCount: 0, resolvedCount: 0 };
+	const missing = {
+		itemId: 'missing', ordinal: 1, revision: 2, state: 'missing_identity', reason: 'missing_identity',
+		pageRevision: null, diffSummary: null, rawPayload: { title: 'Draft' }
+	};
+	const content = { type: 'doc', content: [{ type: 'paragraph', content: [
+		{ type: 'text', text: 'Agenda', marks: [{ type: 'bold' }] }
+	] }] };
+	const invalid = {
+		...missing, itemId: 'invalid', ordinal: 2, revision: 6, state: 'invalid_record', reason: 'invalid_timestamp',
+		rawPayload: { sourceAccountKey: 'account', sourceItemId: 'meeting', title: 'Meeting', content,
+			sourceModifiedAt: 'bad date', categories: ['Work'], color: 'blue' }
+	};
+	const field = (name: string) => screen.getByRole('textbox', { name });
+
+	it('isolates drafts by item and retries only the selected correction with its original rich text', async () => {
+		const { onSubmit } = setup({ batch: paused, items: [invalid, missing] });
+		onSubmit.mockRejectedValueOnce(new Error('private failure'));
+		const select = screen.getByRole('combobox', { name: 'Review invalid note' });
+		expect(within(select).getAllByRole('option').map(option => option.textContent))
+			.toEqual(['Note 1 · Draft', 'Note 2 · Meeting']);
+		expect(screen.getByRole('dialog')).toHaveTextContent('source account or note ID is missing');
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.input(field('Source account key'), { target: { value: 'other' } });
+		await fireEvent.change(select, { target: { value: 'invalid' } });
+		expect(field('Source account key')).toHaveValue('account');
+		expect(field('Page text')).toHaveValue('Agenda');
+		expect(screen.getByRole('dialog')).toHaveTextContent('date or time is invalid');
+		await fireEvent.input(field('Modified (RFC 3339)'), { target: { value: '' } });
+		await fireEvent.click(button('Save correction'));
+		await screen.findByRole('alert');
+		expect(onSubmit.mock.calls[0][0]).toStrictEqual({
+			kind: 'correct', batchId: 'batch-a', itemId: 'invalid', idempotencyKey,
+			body: { expectedRevision: 6, record: { sourceAccountKey: 'account', sourceItemId: 'meeting',
+				title: 'Meeting', content, categories: ['Work'], color: 'blue' } }
+		});
+		expect(select).toBeDisabled();
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1]).toStrictEqual(onSubmit.mock.calls[0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('drops the draft and ignores a late failure when the item revision changes', async () => {
+		const { onSubmit, rerender } = setup({ batch: paused, items: [missing, invalid] });
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
+		await fireEvent.input(field('Source note ID'), { target: { value: 'note' } });
+		await fireEvent.click(button('Save correction'));
+		await fireEvent.click(button('Save correction'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+		await rerender({ items: [{ ...missing, revision: 3 }, invalid] });
+		pending.reject(new Error('stale'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(field('Source note ID')).toHaveValue('');
+		expect(button('Save correction')).toBeDisabled();
 	});
 });
 
