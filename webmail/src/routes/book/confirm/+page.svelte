@@ -4,7 +4,7 @@
      opens review only. Neither landing has a booking-details read API. -->
 
 <script lang="ts">
-	import { onDestroy, onMount, tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { Card, Button, Dialog } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
@@ -31,7 +31,7 @@
 	let reviewing = $state(false);
 	const cancelButtonId = $props.id();
 	const title = $derived(t(reviewing ? 'booking.public.reviewTitle' : phases[status][0]));
-	let active = true;
+	let request = 0;
 
 	function failure(error: unknown): Status {
 		if (error instanceof BookingTokenInvalidError) return 'invalid';
@@ -41,35 +41,45 @@
 		return code && code >= 400 && code < 500 && code !== 408 ? 'unavailable' : 'unknown';
 	}
 
-	onMount(() => {
-		const verify = page.url.searchParams.getAll('token');
-		const cancel = page.url.searchParams.getAll('cancel');
-		// Capture once before any action. A reload must not replay a write.
+	const verify = $derived(page.url.searchParams.getAll('token'));
+	const cancel = $derived(page.url.searchParams.getAll('cancel'));
+	const single = $derived(verify.length + cancel.length === 1);
+	const verification = $derived(single ? verify[0] : undefined);
+	const cancellation = $derived(single ? cancel[0] : undefined);
+
+	$effect(() => {
 		if (verify.length || cancel.length) history.replaceState(history.state, '', location.pathname);
-		if (verify.length + cancel.length !== 1 || !(verify[0] ?? cancel[0])?.trim()) {
-			status = 'invalid';
-		} else if (cancel.length) {
-			cancelToken = cancel[0];
+	});
+
+	// SvelteKit reuses the page between links. Only a changed operation or
+	// token starts a new flow, so unrelated URL updates cannot replay a POST.
+	$effect(() => {
+		const token = verification;
+		const target = cancellation;
+		const id = ++request;
+		reviewing = false;
+		cancelToken = '';
+		if (target?.trim()) {
+			cancelToken = target;
 			status = 'cancelReady';
 			reviewing = true;
+		} else if (token?.trim()) {
+			status = 'confirming';
+			untrack(() => void verifyBooking(token, id));
 		} else {
-			void verifyBooking(verify[0]);
+			status = 'invalid';
 		}
+		return () => { request++; };
 	});
 
-	onDestroy(() => {
-		active = false;
-		cancelToken = '';
-	});
-
-	async function verifyBooking(token: string) {
+	async function verifyBooking(token: string, id: number) {
 		try {
 			const result = await confirmBooking(token);
-			if (!active) return;
+			if (id !== request) return;
 			cancelToken = result.cancelToken ?? '';
 			status = 'confirmed';
 		} catch (error) {
-			if (active) status = failure(error);
+			if (id === request) status = failure(error);
 		}
 	}
 
@@ -83,14 +93,15 @@
 	async function cancelNow() {
 		if (!reviewing || !cancelToken) return;
 		const target = cancelToken;
+		const id = request;
 		reviewing = false;
 		cancelToken = '';
 		status = 'cancelling';
 		try {
 			await cancelBooking(target);
-			if (active) status = 'cancelled';
+			if (id === request) status = 'cancelled';
 		} catch (error) {
-			if (active) status = failure(error);
+			if (id === request) status = failure(error);
 		}
 	}
 </script>

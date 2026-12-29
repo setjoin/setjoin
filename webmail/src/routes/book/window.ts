@@ -1,12 +1,14 @@
+import { untrack } from 'svelte';
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { BookingSlot } from '$lib/api/publicBooking';
 
 /** Seven calendar days in the visitor's zone, even over a 23- or 25-hour day. */
 export function localWeek(anchor: number, offset: number) {
-	const day = new Date(anchor);
-	day.setHours(0, 0, 0, 0);
-	const start = day.setDate(day.getDate() + offset * 7);
-	const end = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 7).getTime();
-	return { start, end };
+	const day = new SvelteDate(anchor);
+	// A skipped midnight can normalize to 01:00. Don't carry it into later weeks.
+	const boundary = (week: number) =>
+		new SvelteDate(day.getFullYear(), day.getMonth(), day.getDate() + week * 7).getTime();
+	return { start: boundary(offset), end: boundary(offset + 1) };
 }
 
 /** The server wants inclusive dates in the page's zone. The first and last
@@ -31,24 +33,27 @@ export function bookingTimes(locale: string) {
 	const withOffset = new Intl.DateTimeFormat(locale, { ...options, timeZoneName: 'shortOffset' });
 
 	function interval(slot: BookingSlot) {
-		const start = new Date(slot.start);
-		const end = new Date(slot.end);
+		const start = new SvelteDate(slot.start);
+		const end = new SvelteDate(slot.end);
 		const first = start.getTimezoneOffset() === end.getTimezoneOffset() ? time : withOffset;
 		const lastDay = day.format(start) === day.format(end) ? '' : day.format(end) + ' ';
 		return `${day.format(start)} · ${first.format(start)} – ${lastDay}${withOffset.format(end)}`;
 	}
 
 	function group(slots: BookingSlot[]) {
-		const days = new Map<string, BookingSlot[]>();
+		const days = new SvelteMap<string, BookingSlot[]>();
 		for (const slot of slots) {
 			const key = day.format(Date.parse(slot.start));
-			const entries = days.get(key) ?? [];
-			entries.push(slot);
-			days.set(key, entries);
+			// Track the slot inputs, not writes to this temporary grouping map.
+			untrack(() => {
+				const entries = days.get(key);
+				if (entries) entries.push(slot);
+				else days.set(key, [slot]);
+			});
 		}
 		return Array.from(days, ([label, entries]) => {
 			// During the autumn clock change, keep both choices distinguishable.
-			const clocks = new Set(entries.map((slot) => time.format(Date.parse(slot.start))));
+			const clocks = new SvelteSet(entries.map((slot) => time.format(Date.parse(slot.start))));
 			const clock = clocks.size === entries.length ? time : withOffset;
 			return {
 				label,

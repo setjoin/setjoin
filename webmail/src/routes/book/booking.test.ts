@@ -7,6 +7,9 @@ import {
   within,
 } from "@testing-library/svelte/svelte5";
 import { page } from "$app/state";
+import { tick } from "svelte";
+import { SvelteDate, SvelteURLSearchParams } from "svelte/reactivity";
+import { localWeek } from "./window";
 import PublicBookingPage from "./[slug]/+page.svelte";
 import ConfirmPage from "./confirm/+page.svelte";
 
@@ -57,8 +60,8 @@ const META = {
 };
 
 function futureSlot(hoursFromNow: number): { start: string; end: string } {
-  const start = new Date(Date.now() + hoursFromNow * 3600_000);
-  const end = new Date(start.getTime() + 30 * 60_000);
+  const start = new SvelteDate(Date.now() + hoursFromNow * 3600_000);
+  const end = new SvelteDate(start.getTime() + 30 * 60_000);
   return { start: start.toISOString(), end: end.toISOString() };
 }
 
@@ -177,18 +180,18 @@ describe("/book/[slug] (public booking page)", () => {
 describe("booking dates and in-flight selection (#897)", () => {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const localSlot = (day: number, hour: number) => ({
-    start: new Date(2026, 2, day, hour).toISOString(),
-    end: new Date(2026, 2, day, hour, 30).toISOString(),
+    start: new SvelteDate(2026, 2, day, hour).toISOString(),
+    end: new SvelteDate(2026, 2, day, hour, 30).toISOString(),
   });
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(2026, 2, 8, 0, 5));
+    vi.setSystemTime(new SvelteDate(2026, 2, 8, 0, 5).getTime());
     (page as { params: Record<string, string> }).params = { slug: META.slug };
     getBookingPage.mockResolvedValue({
       ...META,
-      timezone: new Date().getTimezoneOffset() < 0 ? "America/Los_Angeles" : "Asia/Shanghai",
+      timezone: new SvelteDate(Date.now()).getTimezoneOffset() < 0 ? "America/Los_Angeles" : "Asia/Shanghai",
       questions: [{ id: "purpose", label: "Purpose", required: true }],
     });
     getBookingSlots.mockResolvedValue([localSlot(9, 14), localSlot(10, 10)]);
@@ -200,10 +203,20 @@ describe("booking dates and in-flight selection (#897)", () => {
     (page as { params: Record<string, string> }).params = {};
   });
 
+  it("leaves no gap between weeks when the anchor date skips midnight", () => {
+    // In America/Santiago, September 6 starts at 01:00 and September 13 at 00:00.
+    const anchor = new SvelteDate(2026, 8, 6, 12).getTime();
+    const midnight = new SvelteDate(2026, 8, 13).getTime();
+    expect(localWeek(anchor, 0).end).toBe(midnight);
+    expect(localWeek(anchor, 1)).toEqual({
+      start: midnight, end: new SvelteDate(2026, 8, 20).getTime(),
+    });
+  });
+
   it("requests inclusive page dates but shows only starts in the local seven-day range", async () => {
     // The LA browser crosses the March DST boundary in 167 elapsed hours.
     // In Shanghai, the first local midnight still falls on March 7 in LA.
-    const east = new Date().getTimezoneOffset() < 0;
+    const east = new SvelteDate(Date.now()).getTimezoneOffset() < 0;
     getBookingSlots.mockResolvedValue([
       localSlot(7, 23), localSlot(8, 1), localSlot(14, 23), localSlot(15, 0),
     ]);
@@ -223,7 +236,7 @@ describe("booking dates and in-flight selection (#897)", () => {
   });
 
   it("announces both years and the local zone on an empty week, then moves forward and back", async () => {
-    vi.setSystemTime(new Date(2026, 11, 29, 12));
+    vi.setSystemTime(new SvelteDate(2026, 11, 29, 12).getTime());
     getBookingSlots.mockResolvedValue([]);
     render(PublicBookingPage);
     await screen.findByText(META.title);
@@ -240,7 +253,7 @@ describe("booking dates and in-flight selection (#897)", () => {
   });
 
   it("distinguishes the two autumn instants even when both clocks read 01:30", async () => {
-    vi.setSystemTime(new Date(2026, 9, 30, 12));
+    vi.setSystemTime(new SvelteDate(2026, 9, 30, 12).getTime());
     const first = { start: "2026-11-01T08:30:00Z", end: "2026-11-01T08:45:00Z" };
     const second = { start: "2026-11-01T09:30:00Z", end: "2026-11-01T09:45:00Z" };
     getBookingSlots.mockResolvedValue([first, second]);
@@ -350,6 +363,41 @@ describe("booking dates and in-flight selection (#897)", () => {
     expect(screen.getByLabelText("Email")).toHaveValue("booker@example.test");
     expect(screen.getByLabelText("Purpose")).toHaveValue("Planning");
     expect(submitBooking).toHaveBeenCalledOnce();
+  });
+
+  it("drops removed and relabelled answers when a conflict retry refreshes the form", async () => {
+    const purpose = { id: "purpose", label: "Purpose", required: true };
+    getBookingPage
+      .mockResolvedValueOnce({ ...META, questions: [
+        purpose,
+        { id: "notes", label: "Notes", required: false },
+        { id: "contact", label: "Phone", required: false },
+      ] })
+      .mockResolvedValueOnce({ ...META, questions: [
+        purpose, { id: "contact", label: "Company", required: false },
+      ] });
+    getBookingSlots
+      .mockResolvedValueOnce([localSlot(9, 14)])
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce([localSlot(10, 10)]);
+    submitBooking.mockRejectedValueOnce(new BookingSlotGoneError());
+    await startBooking();
+    await fireEvent.input(screen.getByLabelText("Notes"), { target: { value: "Draft" } });
+    await fireEvent.input(screen.getByLabelText("Phone"), { target: { value: "123" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(submitBooking).toHaveBeenCalledWith(META.slug, expect.objectContaining({
+      answers: { purpose: "Planning", notes: "Draft", contact: "123" },
+    }));
+    await fireEvent.click(await screen.findByRole("button", { name: /Mar(?:ch)? 10/ }));
+    expect(screen.queryByLabelText("Notes")).toBeNull();
+    expect(screen.getByLabelText("Company")).toHaveValue("");
+    expect(screen.getByLabelText("Purpose")).toHaveValue("Planning");
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    expect(submitBooking).toHaveBeenCalledTimes(2);
+    expect(submitBooking).toHaveBeenLastCalledWith(META.slug, expect.objectContaining({
+      start: localSlot(10, 10).start, answers: { purpose: "Planning" },
+    }));
   });
 
   it("does not carry a late submission into another booking page", async () => {
@@ -492,6 +540,62 @@ describe("/book/confirm (email-verification + cancel landing)", () => {
       pending.resolve({ ok: true });
       page.url.pathname = previousPath;
       history.replaceState(history.state, "", previous);
+    }
+  });
+
+  it("binds cancellation review to the latest link and ignores a late verification on the same page", async () => {
+    const params = new SvelteURLSearchParams("token=first");
+    (page as { url: { searchParams: URLSearchParams } }).url.searchParams = params;
+    const pending = Promise.withResolvers<{ ok: true; cancelToken: string }>();
+    confirmBooking.mockReturnValueOnce(pending.promise);
+    try {
+      render(ConfirmPage);
+      expect(confirmBooking).toHaveBeenCalledWith("first");
+      params.set("source", "email");
+      await tick();
+      expect(confirmBooking).toHaveBeenCalledOnce();
+
+      params.delete("token");
+      params.set("cancel", "second");
+      await tick();
+      expect(screen.getByRole("dialog")).toBeVisible();
+      pending.resolve({ ok: true, cancelToken: "previous" });
+      await pending.promise;
+      await tick();
+      expect(screen.queryByText(/booking is confirmed/i)).toBeNull();
+      expect(cancelBooking).not.toHaveBeenCalled();
+      await fireEvent.click(screen.getByRole("button", { name: "Confirm cancellation" }));
+      expect(cancelBooking).toHaveBeenCalledOnce();
+      expect(cancelBooking).toHaveBeenCalledWith("second");
+    } finally {
+      pending.resolve({ ok: true, cancelToken: "previous" });
+    }
+  });
+
+  it("uses the new cancellation link and ignores its late receipt after an ambiguous link", async () => {
+    const params = new SvelteURLSearchParams("cancel=first");
+    (page as { url: { searchParams: URLSearchParams } }).url.searchParams = params;
+    const pending = Promise.withResolvers<void>();
+    cancelBooking.mockReturnValueOnce(pending.promise);
+    try {
+      render(ConfirmPage);
+      params.set("cancel", "second");
+      await tick();
+      await fireEvent.click(screen.getByRole("button", { name: "Confirm cancellation" }));
+      expect(cancelBooking).toHaveBeenCalledWith("second");
+      params.append("cancel", "third");
+      await tick();
+      expect(screen.getByRole("status")).toHaveTextContent(/invalid or has expired/i);
+      pending.resolve();
+      await pending.promise;
+      await tick();
+      expect(screen.getByRole("status")).toHaveTextContent(/invalid or has expired/i);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Cancel this booking" })).toBeNull();
+      expect(cancelBooking).toHaveBeenCalledOnce();
+      expect(confirmBooking).not.toHaveBeenCalled();
+    } finally {
+      pending.resolve();
     }
   });
 
