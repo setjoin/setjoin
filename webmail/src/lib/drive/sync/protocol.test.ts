@@ -123,6 +123,11 @@ describe('DriveHttp ACL synchronization', () => {
 });
 
 describe('DriveHttp.nodesMeta', () => {
+	it('rejects partial metadata instead of reporting absent nodes', async () => {
+		const http = new DriveHttp(async () => jsonRes(206, []), '');
+		await expect(http.nodesMeta([7])).rejects.toMatchObject({ status: 206 });
+	});
+
 	it('chunks ids into <=500-id batches', async () => {
 		const calls: string[] = [];
 		const fetchFn: FetchLike = async (url) => {
@@ -339,6 +344,16 @@ describe('DriveHttp.contentRange', () => {
 });
 
 describe('DriveHttp.putVersion / listVersions', () => {
+	it.each([202, 206])('rejects HTTP %i for queued writes even with a plausible receipt', async (status) => {
+		const http = new DriveHttp(async () => jsonRes(status, {
+			versionId: 9, conflict: false, branchId: null, headVersionId: 9, wormPending: false,
+		}), '');
+		await expect(http.putVersion(3, {
+			contentSha256: 'sha', size: 5, baseVersionId: null, manifest: [{ sha256: 'sha', size: 5 }],
+		})).rejects.toThrow('Unconfirmed Drive version write');
+		await expect(http.trashNode(3)).rejects.toThrow('Unconfirmed Drive write');
+	});
+
 	it('putVersion sends the full body and parses the result', async () => {
 		let seenBody: string | undefined;
 		const fetchFn: FetchLike = async (_url, init) => {
@@ -460,6 +475,19 @@ describe('DriveHttp.spaceLocks / lockFile', () => {
 });
 
 describe('withBackoff', () => {
+	it('honors 503 Retry-After and returns waits above the inline cap to the caller', async () => {
+		const sleep = vi.fn(async (_ms: number) => {});
+		const unavailable = new DriveApiError(503, 'about:blank', undefined, '7');
+		const request = vi.fn<() => Promise<string>>().mockRejectedValueOnce(unavailable).mockResolvedValue('ok');
+		await expect(withBackoff(request, { sleep, capDelayMs: 7_000 })).resolves.toBe('ok');
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(sleep).toHaveBeenCalledExactlyOnceWith(7_000);
+		request.mockRejectedValueOnce(unavailable);
+		await expect(withBackoff(request, { sleep, capDelayMs: 6_999 })).rejects.toBe(unavailable);
+		expect(request).toHaveBeenCalledTimes(3);
+		expect(sleep).toHaveBeenCalledTimes(1);
+	});
+
 	it('retries a 5xx DriveApiError up to maxRetries then succeeds', async () => {
 		let attempts = 0;
 		const result = await withBackoff(
