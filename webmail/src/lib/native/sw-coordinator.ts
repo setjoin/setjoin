@@ -56,6 +56,7 @@ export function installServiceWorkerGenerationCoordinator(
 	let painted = false;
 	const acknowledgedControllers = new WeakSet<ServiceWorker>();
 	let activating: { worker: ServiceWorker; buildId: string } | null = null;
+	let discoverySequence = 0;
 	let registration: ServiceWorkerRegistration | null = null;
 
 	const acknowledgeMounted = () => {
@@ -100,8 +101,9 @@ export function installServiceWorkerGenerationCoordinator(
 		}
 		const waiting = registration?.waiting;
 		if (!waiting) return;
+		const sequence = ++discoverySequence;
 		const buildId = await candidateBuildId();
-		if (!buildId || !canActivate() || registration?.waiting !== waiting) return;
+		if (sequence !== discoverySequence || !buildId || !canActivate() || registration?.waiting !== waiting) return;
 		if (activating?.worker === waiting && activating.buildId === buildId) return;
 		waiting.postMessage({
 			type: 'SETJOIN_ACTIVATE_CANDIDATE',

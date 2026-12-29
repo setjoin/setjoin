@@ -1,9 +1,37 @@
 import { describe, expect, it } from 'vitest';
 import { MAIL_SCHEMA_VERSION } from '$lib/offline/migrations';
 import {
-	auditE5CrossedNetworkAttachment, auditE5GroupAnnouncer, auditE5NeverUnknown,
+	auditConsumerParity, auditE5CrossedNetworkAttachment, auditE5GroupAnnouncer, auditE5NeverUnknown, auditE5SaveAllPartial,
 	auditE5TransferTerminals, auditTransferLifecycle, createContractBridge,
 } from './backgroundWorkHarness';
+
+it('requires a result for a committed read even when the projection is idle', () => {
+	const projected = { kind: 'idle' } as const;
+	expect(auditConsumerParity([
+		{ readKind: 'unknown', projected },
+		{ readKind: 'committed', resultState: 'complete', projected },
+	]).ok).toBe(true);
+	expect(auditConsumerParity([{ readKind: 'committed', projected }])).toMatchObject({
+		ok: false, cause: expect.stringContaining('projection-disagreement-0'),
+	});
+});
+
+it('rejects a Save All summary reporting partial progress as complete despite a passing flag', () => {
+	const summary = { total: 2, completed: 1, failed: 1, cancelled: 0, expired: 0, allComplete: false, indeterminate: true };
+	const valid = { summary, partialNotSuccess: true, unknownSizesIndeterminate: true };
+	expect(auditE5SaveAllPartial(valid).ok).toBe(true);
+	for (const change of [
+		{},
+		{ failed: 0 },
+		{ completed: 2 },
+		{ completed: 2, failed: 0, cancelled: 1 },
+		{ completed: 2, failed: 0, expired: 1 },
+	]) {
+		expect(auditE5SaveAllPartial({ ...valid, summary: { ...summary, ...change, allComplete: true } })).toMatchObject({
+			ok: false, cause: expect.stringContaining('partial-reported-success'),
+		});
+	}
+});
 
 it('requires distinct nonblank freshness labels after trimming', () => {
 	const valid = { neverSyncedKey: 'never', unknownKey: 'unknown', unknownProjectedIdle: true, committedPairsAgree: true };

@@ -597,8 +597,9 @@ export interface ConsumerParityPair {
 	projected: SchedulerState;
 }
 
-function expectedProjection(pair: ConsumerParityPair): SchedulerState {
-	if (pair.readKind === 'unknown' || !pair.resultState) return { kind: 'idle' };
+function expectedProjection(pair: ConsumerParityPair): SchedulerState | null {
+	if (pair.readKind === 'unknown') return { kind: 'idle' };
+	if (!pair.resultState) return null;
 	switch (pair.resultState) {
 		case 'complete':
 			return { kind: 'idle' };
@@ -628,7 +629,8 @@ export function auditConsumerParity(pairs: readonly ConsumerParityPair[]): CaseV
 		if (pair.readKind === 'unknown' && pair.projected.kind !== 'idle') {
 			return violated(caseId, `unknown-invented-state-${index}`, observations);
 		}
-		if (!projectionEquals(pair.projected, expectedProjection(pair))) {
+		const expected = expectedProjection(pair);
+		if (!expected || !projectionEquals(pair.projected, expected)) {
 			observations.disagreeAtIndex = index;
 			return violated(caseId, `projection-disagreement-${index}`, observations);
 		}
@@ -716,8 +718,11 @@ export interface E5SaveAllPartialAudit {
 /** CAS-E5-SAVE-ALL-PARTIAL oracle. */
 export function auditE5SaveAllPartial(audit: E5SaveAllPartialAudit): CaseVerdict {
 	const caseId: E5CaseId = 'CAS-E5-SAVE-ALL-PARTIAL';
-	const observations: Record<string, unknown> = { summary: { ...audit.summary } };
-	if (!audit.partialNotSuccess) return violated(caseId, 'partial-reported-success', observations);
+	const observations = { summary: { ...audit.summary } };
+	const { allComplete, total, completed, failed, cancelled, expired } = observations.summary;
+	if (!audit.partialNotSuccess || (allComplete && (completed !== total || failed !== 0 || cancelled !== 0 || expired !== 0))) {
+		return violated(caseId, 'partial-reported-success', observations);
+	}
 	if (!audit.unknownSizesIndeterminate) return violated(caseId, 'unknown-size-determinate', observations);
 	return ok(caseId, observations);
 }
