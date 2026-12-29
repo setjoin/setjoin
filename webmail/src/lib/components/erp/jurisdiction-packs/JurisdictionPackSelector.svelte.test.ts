@@ -54,7 +54,7 @@ describe('JurisdictionPackSelector', () => {
 		expect(region).toHaveTextContent('PRC VAT Law, Article 10');
 		expect(screen.getByText('January 1, 2026')).toHaveAttribute('datetime', '2026-01-01');
 		expect(region).toHaveTextContent('Clean-room implementation');
-		expect(region).toHaveTextContent('No LGPL code or assets from Odoo');
+		expect(region).toHaveTextContent('No code or assets from other ERP systems are included.');
 	});
 
 	it('updates the same live region, details and references for each selection', async () => {

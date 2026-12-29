@@ -68,8 +68,7 @@ describe('US and EU clean-room jurisdiction packs (#1961, #1962)', () => {
 		},
 	] as const)('cites public tax and invoicing standards in $locale', (expected) => {
 		const { locale, salesTax, reverseCharge, notice } = expected;
-		const { provenance, ...selector } = packCopy[locale];
-		const { details, references } = selector;
+		const { details, references, provenance } = packCopy[locale];
 		const { topics } = viewerCopy[locale];
 
 		expect(details.salesTax[1]).toContain(salesTax);
@@ -84,9 +83,8 @@ describe('US and EU clean-room jurisdiction packs (#1961, #1962)', () => {
 		expect(topics.vat.reference).toMatch(/2006\/112\/E[CG].*226/);
 		expect(topics.peppol.reference).toMatch(/Peppol BIS Billing 3\.0.*EN 16931/);
 
-		// Only the disclosure names excluded sources, never the pack data or citations.
 		expect(provenance).toContain(notice);
-		expect(JSON.stringify([selector, viewerCopy[locale], jurisdictionPacks, baselinePacks]))
+		expect(JSON.stringify([packCopy[locale], viewerCopy[locale], jurisdictionPacks, baselinePacks]))
 			.not.toMatch(excludedMarkers);
 	});
 });
