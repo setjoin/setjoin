@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { access, discounted, draft, fulfillment, order } from './fixtures';
-import { validateSalesOrder } from './salesOrder';
+import { reviewSalesOrder, validateSalesOrder } from './salesOrder';
 
 describe('sales order confirmation', () => {
 	it('requires explicit enablement even when the entire order is present', () => {
@@ -40,6 +40,28 @@ describe('sales order confirmation', () => {
 			.toStrictEqual({ orderId: 'SO-42', deliveryId: 'DL-12' });
 	});
 
+	it.each(['tenantId', 'companyId'] as const)('checks both records against the same %s', field => {
+		let reads = 0;
+		const grant = { ...access, get [field]() { return ++reads <= 2 ? access[field] : 'other'; } };
+		const link = { ...fulfillment, [field]: 'other' };
+		expect(validateSalesOrder({ ...draft, access: grant, fulfillment: link })).toEqual({
+			state: 'unlinked', review: null, request: null
+		});
+	});
+
+	it('uses only the fulfillment references checked during validation', () => {
+		let orderReads = 0;
+		let invoiceReads = 0;
+		const link = {
+			...fulfillment,
+			get orderId() { return ++orderReads === 1 ? order.orderId : 'SO-99'; },
+			get invoiceId() { return ++invoiceReads === 1 ? undefined : ' '; }
+		};
+		const result = validateSalesOrder({ ...draft, fulfillment: link });
+		expect(result.review).toMatchObject({ orderId: 'SO-42', invoiceId: undefined });
+		expect(result.request).toStrictEqual({ orderId: 'SO-42', deliveryId: 'DL-12' });
+	});
+
 	it('preserves a valid surrogate pair in a delivery reference', () => {
 		const deliveryId = 'DL-\u{20000}';
 		const result = validateSalesOrder({ ...draft, fulfillment: { ...fulfillment, deliveryId } });
@@ -53,6 +75,24 @@ describe('sales order confirmation', () => {
 			state: 'belowCost', request: null,
 			review: { belowCostLines: ['L-2'], marginMinor: 1198n }
 		});
+	});
+
+	it('checks the cost floor against the same price it validated', () => {
+		let reads = 0;
+		const line = {
+			...order.lines[0],
+			get unitPriceMinor() { return ++reads === 1 ? 799 : 1200; }
+		};
+		expect(validateSalesOrder({ ...draft, order: { ...order, lines: [line] } })).toMatchObject({
+			state: 'belowCost', request: null, review: { marginMinor: -3n, belowCostLines: ['L-1'] }
+		});
+		reads = 0;
+		const granted = { ...draft, access: { ...access, canConfirmBelowCost: true } };
+		const reviewed = reviewSalesOrder({ ...granted, order: { ...order, lines: [line] } });
+		const expected = reviewSalesOrder({
+			...granted, order: { ...order, lines: [{ ...order.lines[0], unitPriceMinor: 799 }] }
+		});
+		expect(reviewed).toStrictEqual(expected);
 	});
 
 	it('requires both confirmation and below-cost authority for a loss', () => {
