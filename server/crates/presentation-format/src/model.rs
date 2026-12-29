@@ -15,6 +15,7 @@ use crate::ooxml::{
 use crate::slide::{self, ParsedShape};
 use crate::transition::SlideTransition;
 
+pub(crate) const SLIDE_SIZE_RANGE: std::ops::RangeInclusive<i64> = 914_400..=51_206_400;
 pub(crate) const PPTX_MAIN_CT: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
 const SLIDE_CT: &str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
@@ -530,7 +531,7 @@ struct ContentTypes {
 
 impl ContentTypes {
     fn resolve(&self, part: &str) -> Option<&str> {
-        if let Some(exact) = self.overrides.get(part) {
+        if let Some(exact) = self.overrides.get(&part.to_ascii_lowercase()) {
             return Some(exact);
         }
         let extension = part
@@ -760,7 +761,7 @@ fn parse_content_types(entries: &Entries) -> Result<ContentTypes, ReadOnlyReason
             })?;
             if key.is_empty()
                 || overrides
-                    .insert(key.to_owned(), content_type.to_owned())
+                    .insert(key.to_ascii_lowercase(), content_type.to_owned())
                     .is_some()
             {
                 return Err(ro(
@@ -1455,11 +1456,11 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             let width = candidate
                 .attribute("cx")
                 .and_then(|raw| raw.parse::<i64>().ok())
-                .filter(|value| (914_400..=51_206_400).contains(value));
+                .filter(|value| SLIDE_SIZE_RANGE.contains(value));
             let height = candidate
                 .attribute("cy")
                 .and_then(|raw| raw.parse::<i64>().ok())
-                .filter(|value| (914_400..=51_206_400).contains(value));
+                .filter(|value| SLIDE_SIZE_RANGE.contains(value));
             match (width, height) {
                 (Some(width), Some(height)) => {
                     if slide_size.replace((width, height)).is_some() {
@@ -2236,6 +2237,8 @@ mod tests {
 
     #[test]
     fn slide_layout_relationship_requires_a_nonblank_id() {
+        use crate::ltsc_2024_transitions::{preflight_pptx, PreflightError};
+
         for id in ["", "  "] {
             let mut fixture = Fixture::standard();
             fixture.replace(
@@ -2244,10 +2247,47 @@ mod tests {
                 &format!(r#"Id="{id}""#),
             );
             let bytes = fixture.bytes();
+            assert_eq!(preflight_pptx(&bytes), Err(PreflightError::Relationship));
+            assert_eq!(
+                crate::a11y_deck_audit::audit_deck(&bytes),
+                Err(ReadOnlyCode::InconsistentPresentation)
+            );
+            assert_eq!(
+                crate::slide_diff::Deck::from_pptx(&bytes).unwrap_err().code,
+                ReadOnlyCode::InconsistentPresentation
+            );
             let refused = crate::open(bytes.clone()).into_read_only().unwrap();
             assert!(refused.has_code(ReadOnlyCode::InconsistentPresentation));
             assert_eq!(refused.original_bytes(), bytes);
         }
+    }
+
+    #[test]
+    fn case_equivalent_layout_overrides_are_ambiguous() {
+        let mut fixture = Fixture::standard();
+        fixture.replace(
+            "[Content_Types].xml",
+            "</Types>",
+            r#"<Override PartName="/ppt/slideLayouts/SLIDELAYOUT1.xml" ContentType="application/xml"/></Types>"#,
+        );
+        let bytes = fixture.bytes();
+        let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+        assert!(refused.has_code(ReadOnlyCode::InconsistentPresentation));
+        assert_eq!(refused.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn new_slide_skips_case_equivalent_reserved_override() {
+        let mut fixture = Fixture::standard();
+        fixture.replace(
+            "[Content_Types].xml",
+            "</Types>",
+            r#"<Override PartName="/ppt/slides/SLIDE5.xml" ContentType="application/xml"/></Types>"#,
+        );
+        let mut doc = editable(fixture.bytes());
+        doc.add_slide().unwrap();
+        let reopened = editable(doc.to_bytes().unwrap());
+        assert_eq!(reopened.snapshot().slides[4].part, "ppt/slides/slide6.xml");
     }
 
     #[test]

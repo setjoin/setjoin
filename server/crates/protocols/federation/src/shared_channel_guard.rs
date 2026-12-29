@@ -230,28 +230,37 @@ impl Room {
         Ok(())
     }
 
-    fn check_policy(&self, policy: Policy<'_>) -> Result<(), Denial> {
-        self.check_scope(policy.scope)?;
-        if !policy.enabled {
-            return Err(Denial::Disabled);
+    fn observe_member(&mut self, policy: Policy<'_>, org_id: i64) -> Option<(State, &Entry)> {
+        let entry = self.members.get_mut(&org_id)?;
+        let prior = entry.state;
+        if !policy.allows(Member {
+            org_id,
+            generation: entry.generation,
+        }) {
+            entry.state = State::Revoked;
         }
-        Ok(())
+        Some((prior, entry))
     }
 
     /// Only a trusted owner action can admit a member or close a coverage gap.
     pub fn invite(&mut self, policy: Policy<'_>, member: Member) -> Result<(), Denial> {
-        self.check_policy(policy)?;
-        if member.org_id <= 0 || member.org_id == self.scope.hub_org || member.generation.0 == 0 {
+        self.check_scope(policy.scope)?;
+        let hub = self.scope.hub_org;
+        let existing = self.observe_member(policy, member.org_id);
+        if !policy.enabled {
+            return Err(Denial::Disabled);
+        }
+        if member.org_id <= 0 || member.org_id == hub || member.generation.0 == 0 {
             return Err(Denial::InvalidBinding);
         }
         if !policy.allows(member) {
             return Err(Denial::NotAllowed);
         }
-        if let Some(old) = self.members.get(&member.org_id) {
+        if let Some((prior, old)) = existing {
             if member.generation <= old.generation {
                 return Err(Denial::StaleMembership);
             }
-            if old.state == State::Active {
+            if prior == State::Active {
                 return Err(Denial::InvalidTransition);
             }
         }
@@ -313,16 +322,9 @@ impl Room {
             }
             return Ok(State::Active);
         }
-        let entry = self
-            .members
-            .get_mut(&member.org_id)
+        let (_, entry) = self
+            .observe_member(policy, member.org_id)
             .ok_or(Denial::UnknownMember)?;
-        if !policy.allows(Member {
-            generation: entry.generation,
-            ..member
-        }) {
-            entry.state = State::Revoked;
-        }
         if entry.generation != member.generation {
             return Err(Denial::StaleMembership);
         }
@@ -355,6 +357,25 @@ impl Room {
         if peer.tenant_id != scope.tenant_id || peer.local_org != scope.local_org {
             return Err(Denial::WrongPeer);
         }
+        // Use the authenticated endpoints even when the envelope misroutes the relay.
+        let origin_state = self.require_member(
+            policy,
+            Member {
+                org_id: if scope.local_org == scope.hub_org {
+                    peer.peer_org
+                } else {
+                    origin.org_id
+                },
+                ..origin
+            },
+        );
+        let recipient_state = self.require_recipient(
+            policy,
+            Member {
+                org_id: scope.local_org,
+                ..envelope.recipient
+            },
+        );
         if envelope.recipient.org_id != scope.local_org {
             return Err(Denial::WrongRecipient);
         }
@@ -370,9 +391,6 @@ impl Room {
         if peer.peer_org != expected_peer {
             return Err(Denial::WrongPeer);
         }
-        // Record both withdrawals before any admission denial can short-circuit them.
-        let origin_state = self.require_member(policy, origin);
-        let recipient_state = self.require_recipient(policy, envelope.recipient);
         if !policy.enabled {
             return Err(Denial::Disabled);
         }
@@ -790,6 +808,72 @@ mod tests {
                 Err(Denial::InvalidTransition)
             );
         }
+    }
+
+    #[test]
+    fn denied_invitation_records_withdrawal_for_the_stored_generation() {
+        for enabled in [true, false] {
+            let mut c = Case::new(HUB, EAST);
+            if !enabled {
+                c.room.park(c.scope, EAST).unwrap();
+            }
+            let stale = Member {
+                generation: Generation(1),
+                ..EAST
+            };
+            let withdrawn = Policy {
+                enabled,
+                ..policy(c.scope, &c.grants[1..])
+            };
+            let denial = if enabled {
+                Denial::NotAllowed
+            } else {
+                Denial::Disabled
+            };
+            assert_eq!(c.room.invite(withdrawn, stale), Err(denial));
+            assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
+            c.denied(Denial::Revoked);
+        }
+    }
+
+    #[test]
+    fn replacement_cannot_revoke_and_reinvite_an_active_member_in_one_step() {
+        let mut c = Case::new(HUB, EAST);
+        let next = Member {
+            generation: Generation(9),
+            ..EAST
+        };
+        let approvals = grants(c.scope, next);
+        let live = policy(c.scope, &approvals);
+        assert_eq!(c.room.invite(live, next), Err(Denial::InvalidTransition));
+        assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
+        c.denied(Denial::Revoked);
+        c.room.invite(live, next).unwrap();
+    }
+
+    #[test]
+    fn wrong_origin_cannot_mask_the_authenticated_spokes_withdrawal() {
+        let mut c = Case::new(HUB, EAST);
+        let removed = c.grants.remove(0);
+        let original = c.message;
+        c.message = Case::new(HUB, WEST).message;
+        c.denied(Denial::WrongPeer);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Active));
+        c.grants.push(removed);
+        c.message = original;
+        c.denied(Denial::Revoked);
+    }
+
+    #[test]
+    fn wrong_recipient_cannot_mask_local_withdrawal() {
+        let mut c = Case::new(WEST, EAST);
+        let removed = c.grants.remove(2);
+        c.message.recipient = HUB;
+        c.denied(Denial::WrongRecipient);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Revoked));
+        c.grants.push(removed);
+        c.message.recipient = WEST;
+        c.denied(Denial::Revoked);
     }
 
     #[test]

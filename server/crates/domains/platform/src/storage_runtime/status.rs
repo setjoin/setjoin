@@ -98,6 +98,13 @@ impl Inventory {
     }
 }
 
+fn decode_master<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    use setjoin_contracts::json::{parse_json, Object};
+    parse_json::<Object<T>>(bytes)
+        .map(|Object(document)| document)
+        .map_err(|_| "invalid storage master document".into())
+}
+
 impl StorageRuntime {
     async fn seaweed<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let response = self
@@ -112,10 +119,11 @@ impl StorageRuntime {
                 response.status()
             ));
         }
-        response
-            .json()
+        let bytes = response
+            .bytes()
             .await
-            .map_err(|_| "invalid storage master document".into())
+            .map_err(|_| "invalid storage master document")?;
+        decode_master(&bytes)
     }
 
     pub async fn status(&self) -> Result<String, String> {
@@ -142,5 +150,26 @@ impl StorageRuntime {
             "volumes":(!inventory.volumes.is_empty()).then_some(inventory.volumes),
         });
         Ok(format!("{response}\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_master, Cluster, Directory};
+
+    #[test]
+    fn master_requires_objects_and_rejects_duplicate_topology_keys() {
+        assert!(decode_master::<Cluster>(br#"[true,"leader"]"#).is_err());
+        assert!(decode_master::<Cluster>(br#"{"IsLeader":true,"Leader":"leader"}"#).is_ok());
+        let duplicate = br#"{"Version":"1","Topology":{
+            "east":{"rack":{"DataNodes":[]}},"east":{}
+        }}"#;
+        assert!(decode_master::<Directory>(duplicate).is_err());
+        for valid in [
+            br#"{"Version":"1","Topology":{"east":{"rack":{"DataNodes":[]}}}}"#.as_slice(),
+            br#"{"Version":"1","Topology":{"DataCenters":[]}}"#,
+        ] {
+            assert!(decode_master::<Directory>(valid).is_ok());
+        }
     }
 }

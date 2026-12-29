@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy)]
 enum Scenario {
     Malformed,
+    PositionalRow,
     InvalidField(&'static str, &'static str),
     OverCapacity,
     Pending,
@@ -80,6 +81,20 @@ impl WebhookStore for ClaimStore {
                 return Box::pin(std::future::pending());
             }
             Scenario::Malformed => "{".into(),
+            Scenario::PositionalRow => serde_json::json!([
+                claim,
+                [
+                    2,
+                    "5e51ec42-9584-4241-a0d9-61c3b7b9e09d",
+                    3,
+                    "event-4",
+                    "system.health_alert",
+                    {},
+                    1,
+                    "https://unused.invalid"
+                ]
+            ])
+            .to_string(),
             Scenario::InvalidField(field, raw) => {
                 let mut late = claim.clone();
                 late["id"] = serde_json::json!(2);
@@ -191,6 +206,7 @@ async fn uncertain_webhook_commit_never_dispatches_or_loads_secrets() {
 #[tokio::test]
 async fn malformed_or_over_capacity_webhook_claims_roll_back() {
     assert_no_dispatch(Scenario::Malformed, "rollback", None).await;
+    assert_no_dispatch(Scenario::PositionalRow, "rollback", None).await;
     for (field, raw) in [
         ("id", "1"),
         ("operation", r#""invalid""#),

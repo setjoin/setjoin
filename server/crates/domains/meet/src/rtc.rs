@@ -66,6 +66,7 @@ pub fn signal_upstream_from_url(livekit_url: &str) -> String {
     let port = match parsed.port_u16() {
         Some(0) => return SFU_SIGNAL.to_owned(),
         Some(p) => p,
+        None if authority != host => return SFU_SIGNAL.to_owned(),
         None => match default_port {
             Some(p) => p,
             None => return SFU_SIGNAL.to_owned(),
@@ -290,17 +291,13 @@ pub async fn serve(
         out.append(k.clone(), v.clone());
     }
     let body: Body = if gunzip {
-        match body.collect().await {
-            Ok(all) => {
-                use std::io::Read;
-                let mut decoded = Vec::new();
-                let _ = flate2::read::GzDecoder::new(&all.to_bytes()[..]).read_to_end(&mut decoded);
-                Full::new(Bytes::from(decoded))
-                    .map_err(|n| match n {})
-                    .boxed()
-            }
-            Err(_) => return empty(StatusCode::BAD_GATEWAY, out),
-        }
+        let Ok(all) = body.collect().await else {
+            return empty(StatusCode::BAD_GATEWAY, out);
+        };
+        let Ok(decoded) = decode_gzip(&all.to_bytes()) else {
+            return empty(StatusCode::BAD_GATEWAY, out);
+        };
+        Full::new(decoded).map_err(|n| match n {}).boxed()
     } else {
         body.map_err(Into::into).boxed()
     };
@@ -308,6 +305,13 @@ pub async fn serve(
     *resp.status_mut() = parts.status;
     *resp.headers_mut() = out;
     resp
+}
+
+fn decode_gzip(encoded: &[u8]) -> std::io::Result<Bytes> {
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    flate2::read::MultiGzDecoder::new(encoded).read_to_end(&mut decoded)?;
+    Ok(Bytes::from(decoded))
 }
 
 /// Copies both ways; the first side to finish closes both, as Go's
@@ -660,6 +664,25 @@ mod tests {
     }
 
     #[test]
+    fn signal_gzip_requires_every_member_to_decode_completely() -> std::io::Result<()> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let mut encoded = Vec::new();
+        for part in ["first", "second"] {
+            let mut member = GzEncoder::new(&mut encoded, Compression::fast());
+            member.write_all(part.as_bytes())?;
+            member.finish()?;
+        }
+        assert_eq!(decode_gzip(&encoded)?.as_ref(), b"firstsecond");
+        assert!(decode_gzip(&encoded[..encoded.len() - 1]).is_err());
+        let crc = encoded.len() - 8;
+        encoded[crc] ^= 1;
+        assert!(decode_gzip(&encoded).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn signal_upstream_parses_livekit_url_with_fallback() {
         assert_eq!(signal_upstream_from_url(""), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("   "), SFU_SIGNAL);
@@ -703,5 +726,13 @@ mod tests {
         assert_eq!(signal_upstream_from_url("ftp://bad:1234"), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("ws://"), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("ws://bad host:7880"), SFU_SIGNAL);
+        assert_eq!(
+            signal_upstream_from_url("ws://sfu.example:65536"),
+            SFU_SIGNAL
+        );
+        assert_eq!(
+            signal_upstream_from_url("wss://sfu.example:bad"),
+            SFU_SIGNAL
+        );
     }
 }

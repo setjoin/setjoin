@@ -506,6 +506,38 @@ fn malformed_envelopes_fail_closed_and_bad_records_stay_isolated() -> Result<(),
 }
 
 #[test]
+fn correction_counts_the_staged_envelope_and_separators() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    let replacement = |text: &str| {
+        let mut row = record("A", "1");
+        row["content"]["content"][0]["content"][0]["text"] = json!(text);
+        row
+    };
+    let mut items = vec![json!("x".repeat(MAX_RECORD_BYTES - 2)); 7];
+    items.push(json!(""));
+    items.push(replacement("    "));
+    let padding = IMPORT_BODY_LIMIT - package(&items).len();
+    items[7] = json!("x".repeat(padding));
+    assert_eq!(package(&items).len(), IMPORT_BODY_LIMIT);
+
+    items[8] = json!({});
+    let mut batch = ledger.stage(&access, PrivateOriginal, &package(&items))?;
+    assert_eq!(
+        batch.correct(&access, 9, replacement("\t!").to_string().as_bytes()),
+        Err(Error::InvalidPackage)
+    );
+    assert_eq!(
+        batch.plan(&access)?.last(),
+        Some(&Correct(Failure::MissingIdentity))
+    );
+    batch.correct(&access, 9, replacement("\t").to_string().as_bytes())?;
+    assert_eq!(batch.bytes, IMPORT_BODY_LIMIT);
+    assert!(matches!(batch.plan(&access)?.last(), Some(Pending(_))));
+    Ok(())
+}
+
+#[test]
 fn rejected_correction_does_not_consume_the_remaining_budget() -> Result<(), Error> {
     let access = access();
     let mut ledger = Ledger::new(access.scope)?;

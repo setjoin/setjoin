@@ -394,7 +394,7 @@ fn relations(entries: &Entries, source: &str) -> Result<Relations> {
         }
         let attr = |name| {
             node.attribute(name)
-                .filter(|s| !s.is_empty() && s.len() <= 1024)
+                .filter(|s| s.len() <= 1024 && !s.trim().is_empty())
                 .ok_or_else(invalid)
         };
         let part = resolve(source, attr("Target")?)?;
@@ -722,7 +722,8 @@ impl Deck {
                     return Err(invalid());
                 }
                 if kind == RT_SLIDE {
-                    reader.slide_ids.insert(rel.part.clone(), SlideId(id));
+                    let slide = SlideId::from_ooxml(id).ok_or_else(invalid)?;
+                    reader.slide_ids.insert(rel.part.clone(), slide);
                 }
                 listed.push((id, rel));
             }
@@ -1190,6 +1191,25 @@ mod tests {
         let mut edited = ordered(&[256, 257, 258, 259]);
         edited.replace(SLIDE, "Quarterly Plan", "Edited");
         assert!(detect_conflicts(&base, &left, &deck(&edited)).is_empty());
+    }
+
+    #[test]
+    fn reserved_slide_ids_cannot_enter_diff_or_playback() {
+        for id in [255u32, 2_147_483_648] {
+            let mut fixture = ordered(&[256]);
+            fixture.replace(PRESENTATION, r#"id="256""#, &format!(r#"id="{id}""#));
+            let bytes = fixture.bytes();
+            assert_eq!(
+                Deck::from_pptx(&bytes).unwrap_err().code,
+                ReadOnlyCode::InconsistentPresentation
+            );
+            assert!(matches!(
+                crate::deck_playback_facade::DeckPlayback::from_pptx(&bytes),
+                Err(crate::deck_playback_facade::DeckError::Package(
+                    ReadOnlyCode::InconsistentPresentation
+                ))
+            ));
+        }
     }
 
     #[test]

@@ -136,7 +136,7 @@ impl<'a> Package<'a> {
         for rel in doc.root_element().children().filter(Node::is_element) {
             let attr = |key| {
                 rel.attribute(key)
-                    .filter(|s| !s.is_empty() && s.len() <= 1024)
+                    .filter(|s| s.len() <= 1024 && !s.trim().is_empty())
                     .ok_or(INVALID)
             };
             let key = attr("Id")?;

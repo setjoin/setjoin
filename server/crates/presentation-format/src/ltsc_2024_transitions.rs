@@ -333,7 +333,10 @@ impl Links {
         let mut ids = BTreeSet::new();
         for rel in doc.root_element().children().filter(Node::is_element) {
             let id = rel.attribute("Id").ok_or(Relationship)?;
-            if !rel.has_tag_name((PKG_REL_NS, "Relationship")) || id.is_empty() || !ids.insert(id) {
+            if !rel.has_tag_name((PKG_REL_NS, "Relationship"))
+                || id.trim().is_empty()
+                || !ids.insert(id)
+            {
                 return Err(Relationship);
             }
             let kind = rel.attribute("Type").ok_or(Relationship)?;
@@ -372,6 +375,7 @@ impl Links {
         kind: &str,
     ) -> Result<BTreeSet<&str>, PreflightError> {
         let mut result = BTreeSet::new();
+        let mut slide_ids = BTreeSet::new();
         for node in one(root, list, Relationship)?
             .children()
             .filter(Node::is_element)
@@ -380,6 +384,16 @@ impl Links {
             let (k, part) = self.0.get(id).ok_or(Relationship)?;
             if !node.has_tag_name((PM_NS, item)) || k != kind || !result.insert(part.as_str()) {
                 return Err(Relationship);
+            }
+            if kind == RT_SLIDE {
+                let slide = node
+                    .attribute("id")
+                    .and_then(|raw| raw.parse().ok())
+                    .and_then(crate::SlideId::from_ooxml)
+                    .ok_or(Relationship)?;
+                if !slide_ids.insert(slide) {
+                    return Err(Relationship);
+                }
             }
         }
         if result.is_empty() || result.len() != self.0.values().filter(|(k, _)| k == kind).count() {
@@ -402,12 +416,12 @@ pub fn preflight_pptx(bytes: &[u8]) -> Result<(), PreflightError> {
             .and_then(|s| s.strip_prefix('/'))
             .ok_or(ContentType)?;
         let mime = entry.attribute("ContentType").ok_or(ContentType)?;
-        if overrides.insert(name, mime).is_some() {
+        if overrides.insert(name.to_ascii_lowercase(), mime).is_some() {
             return Err(ContentType);
         }
     }
     let require_type = |part: &str, mime: &str| {
-        if overrides.get(part).copied() == Some(mime) {
+        if overrides.get(&part.to_ascii_lowercase()).copied() == Some(mime) {
             Ok(())
         } else {
             Err(ContentType)
@@ -424,13 +438,16 @@ pub fn preflight_pptx(bytes: &[u8]) -> Result<(), PreflightError> {
     }
     let doc = xml(&parts, MAIN, PM_NS, "presentation")?;
     let root = doc.root_element();
-    for tag in ["sldSz", "notesSz"] {
+    for (tag, range) in [
+        ("sldSz", crate::model::SLIDE_SIZE_RANGE),
+        ("notesSz", 1..=27_273_042_316_900),
+    ] {
         let size = one(root, tag, Size)?;
         for attr in ["cx", "cy"] {
             if size
                 .attribute(attr)
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_none_or(|v| v == 0)
+                .and_then(|s| s.parse::<i64>().ok())
+                .is_none_or(|v| !range.contains(&v))
             {
                 return Err(Size);
             }
@@ -669,6 +686,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_case_equivalent_slide_overrides() {
+        let mut deck = Fixture::standard();
+        deck.replace(
+            "[Content_Types].xml",
+            "</Types>",
+            r#"<Override PartName="/ppt/slides/SLIDE1.xml" ContentType="application/xml"/></Types>"#,
+        );
+        assert_eq!(preflight_pptx(&deck.bytes()), Err(ContentType));
+    }
+
+    #[test]
     fn rejects_missing_parts_including_theme() {
         for part in [
             "[Content_Types].xml",
@@ -714,6 +742,33 @@ mod tests {
             let mut deck = Fixture::standard();
             deck.replace(part, from, to);
             assert_eq!(preflight_pptx(&deck.bytes()), Err(Relationship));
+        }
+    }
+
+    #[test]
+    fn slide_ids_must_be_present_in_range_and_unique_by_value() {
+        for replacement in ["", r#"id="255""#, r#"id="2147483648""#, r#"id="0257""#] {
+            let mut deck = Fixture::standard();
+            deck.replace(MAIN, r#"id="256""#, replacement);
+            assert_eq!(preflight_pptx(&deck.bytes()), Err(Relationship));
+        }
+        let mut deck = Fixture::standard();
+        deck.replace(MAIN, r#"id="256""#, r#"id="2147483647""#);
+        assert_eq!(preflight_pptx(&deck.bytes()), Ok(()));
+    }
+
+    #[test]
+    fn slide_and_notes_dimensions_obey_their_coordinate_ranges() {
+        for (original, limit, outside) in [
+            ("12192000", "914400", "914399"),
+            ("6858000", "51206400", "51206401"),
+            ("9144000", "27273042316900", "27273042316901"),
+        ] {
+            let mut deck = Fixture::standard();
+            deck.replace(MAIN, original, limit);
+            assert_eq!(preflight_pptx(&deck.bytes()), Ok(()));
+            deck.replace(MAIN, limit, outside);
+            assert_eq!(preflight_pptx(&deck.bytes()), Err(Size));
         }
     }
 
