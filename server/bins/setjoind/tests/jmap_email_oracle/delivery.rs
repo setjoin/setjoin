@@ -145,7 +145,7 @@ impl Delivery<'_> {
         e.insert(table,json!({"id":generated_id(&item)?}),json!({"mailbox_id":m,"message_pk":id,
             "message_id":MESSAGE,"from_addr":FROM,"rcpt_addrs":[self.recipient],"raw_ref":"raw-inbox-only",
             "status":status,"dkim_signed":false,"attempt_count":0,"next_attempt_at":self.when,
-            "queued_at":self.stamp,"forward_unwrap_links":false}))?;
+            "queued_at":self.stamp,"forward_unwrap_links":false,"requires_binarymime":false}))?;
         Ok(())
     }
 

@@ -384,7 +384,13 @@ async fn printable_binary_handoff(db: &Db, owner: &tokio_postgres::Client) -> (S
                 AND q.attempt_count=0 AND q.requires_binarymime
                 AND m.raw_ref=q.raw_ref AND m.message_id=q.message_id
                 AND (SELECT count(*) FROM rust_operation_receipts r
-                     WHERE r.family='smtp' AND r.command='submission' AND r.xmin=q.xmin)=1
+                     WHERE r.family='smtp' AND r.command='submission' AND r.xmin=q.xmin)=1,
+                (SELECT count(*) FROM messages s
+                 WHERE s.mailbox_id=q.mailbox_id AND s.message_id=q.message_id) AS sender_copies,
+                EXISTS (SELECT FROM message_tags mt
+                        JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
+                        WHERE mt.message_id=m.id AND mt.received_at=m.received_at
+                          AND t.name='Sent' AND t.exclusive_group='location') AS in_sent
              FROM outbound_queue_hot q JOIN messages m
                ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
              WHERE q.mailbox_id=9501021 AND q.message_id='<printable-bdat@smtp5.test>'",
@@ -395,6 +401,8 @@ async fn printable_binary_handoff(db: &Db, owner: &tokio_postgres::Client) -> (S
     let id: i64 = queued.get(0);
     let key: &str = queued.get(1);
     assert!(queued.get::<_, bool>(2));
+    assert_eq!(queued.get::<_, i64>("sender_copies"), 1);
+    assert!(queued.get::<_, bool>("in_sent"));
     assert_eq!(blobs.get(key).await.unwrap(), raw.as_bytes());
     owner
         .batch_execute("SELECT drain_outbound_hot()")

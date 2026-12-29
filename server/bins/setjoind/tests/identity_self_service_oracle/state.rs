@@ -294,7 +294,7 @@ impl Case<'_> {
             .window
             .timestamp(&self.after["outbound_queue"][0]["queued_at"])
             .await?;
-        rows(self.before,"outbound_queue")?.push(json!({"message_id":mdn,"raw_ref":mime,"status":"pending","queued_at":when,"next_attempt_at":when,"attempt_count":0,"dkim_signed":false,"forward_unwrap_links":false,"from_addr":"x@test","rcpt_addrs":["sender@source.test"],"dedup_key":null,"delivered_at":null,"last_error":null,"mailbox_id":null,"message_pk":null}));
+        rows(self.before,"outbound_queue")?.push(json!({"message_id":mdn,"raw_ref":mime,"status":"pending","queued_at":when,"next_attempt_at":when,"attempt_count":0,"dkim_signed":false,"forward_unwrap_links":false,"requires_binarymime":false,"from_addr":"x@test","rcpt_addrs":["sender@source.test"],"dedup_key":null,"delivered_at":null,"last_error":null,"mailbox_id":null,"message_pk":null}));
         rows(self.before,"read_receipts")?.push(json!({"message_id":message,"recipient_email":"x@test","read_at":when,"received_at":"2026-10-01T10:00:00+00:00","ip_address":null,"user_agent":null}));
         Ok(json!({"status":"sent","mdnMessageId":mdn}))
     }

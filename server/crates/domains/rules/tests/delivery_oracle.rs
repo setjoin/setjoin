@@ -790,7 +790,7 @@ fn rule_actions_and_sql_validator_match_rust_whitelists() {
         "SELECT id INTO v_folder_id FROM tags WHERE mailbox_id = p_mailbox_id",
         "UPDATE messages SET is_flagged = TRUE WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;",
         "UPDATE messages SET is_read = TRUE WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;",
-        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links)",
+        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links, requires_binarymime)",
         "FROM messages WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id",
         "UPDATE messages SET to_addrs = jsonb_build_array(jsonb_build_object('email', lower(v_params->>'address'))), cc_addrs = '[]'::JSONB, bcc_addrs = '[]'::JSONB WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;",
         "PERFORM delete_draft_message(p_message_id, p_received_at, p_mailbox_id);",
@@ -1326,7 +1326,7 @@ fn a07_delivery_vacation_and_apply_sql_contracts() {
     );
     assert_sql_contract(
         &apply,
-        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links) SELECT message_id,",
+        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links, requires_binarymime) SELECT message_id,",
     );
     assert_sql_contract(
         &apply,

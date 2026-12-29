@@ -300,7 +300,7 @@ pub(super) async fn verify(
             "id":id,"message_id":message,"from_addr":w.email_a,"rcpt_addrs":[to],"raw_ref":key,
             "dkim_signed":false,"status":"pending","attempt_count":0,"next_attempt_at":stamp,
             "last_error":null,"queued_at":stamp,"delivered_at":null,"mailbox_id":null,"dedup_key":null,
-            "forward_unwrap_links":false,"message_pk":null
+            "forward_unwrap_links":false,"requires_binarymime":false,"message_pk":null
         });
         check::same("outbound queue", &expected, &got)?;
     }
