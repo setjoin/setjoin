@@ -45,13 +45,15 @@ type Decision =
 	| { tx: CompanyTx; denial: null }
 	| { tx: null; denial: 'disabled' | 'unavailable' | 'groupRequired' | 'readOnly' };
 
+const hiddenCharacters = /[\u2800\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+
 function validId(id: unknown): id is string {
 	return typeof id === 'string' && id.length > 0 && id.trim() === id &&
-		!/\p{Default_Ignorable_Code_Point}/u.test(id);
+		id.search(hiddenCharacters) === -1;
 }
 
 export function companyNameKey(name: string): string {
-	return name.replace(/\p{Default_Ignorable_Code_Point}/gu, '').trim().replace(/\s+/g, ' ').normalize();
+	return name.replace(hiddenCharacters, '').trim().replace(/\s+/g, ' ').normalize();
 }
 
 function validRoles(roles: unknown): roles is readonly CompanyRole[] {
