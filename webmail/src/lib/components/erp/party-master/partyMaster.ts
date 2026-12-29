@@ -82,6 +82,7 @@ export function previewDocument(
 		return { ok: false, error: 'stale' };
 	}
 	if (previous && (
+		previous.ok !== true ||
 		previous.series !== series ||
 		!Number.isSafeInteger(previous.issuedThrough) ||
 		previous.issuedThrough < 0 ||
