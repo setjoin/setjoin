@@ -40,6 +40,14 @@ fixtures! {
     ADMIN_SCOPE(INT8) -> [TEXT] "SELECT set_config('app.current_user_id',$1::bigint::text,true)";
     QUOTA(INT8,INT8,INT8) -> [VOID] "SELECT drive_space_set_quota($1,$2,$3)";
     ACL(INT8,INT8) -> [] "UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2";
+    NODE_EDITOR(INT8,INT8,INT8,INT8) -> [TEXT]
+        "SELECT drive_acl_grant($1,$2,'user',$3,'editor',NULL,'self',NULL,NULL,NULL,
+          'P10',drive_acl_epoch($4),'p10-node-grant')::text";
+    UPLOADS(INT8,INT8,INT8) -> [INT8,INT8]
+        "SELECT (SELECT count(*) FROM drive_upload_claims WHERE user_id=$3),
+                (SELECT count(*) FROM drive_upload_authorizations WHERE target_node_id=n.id)
+         FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id
+         WHERE s.owner_user_id=$1 AND n.id=$2";
     FENCE(INT8,TEXT) -> [] "UPDATE office_editor_launches SET fence_generation=fence_generation+1
         WHERE actor_user_id=$1 AND session_id=$2::text::uuid";
     REVOKE(INT8,INT8,INT8) -> [VOID] "SELECT drive_member_revoke($1,$2,$3)";

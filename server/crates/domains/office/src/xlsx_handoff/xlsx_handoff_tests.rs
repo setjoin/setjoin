@@ -526,6 +526,16 @@ fn only_complete_consistent_reducer_receipts_are_admitted() {
     assert_eq!(receipt.branch_id, Some(7));
     assert_eq!(receipt.content_sha256, token_hash_bytes(saved.bytes()));
     assert_eq!(receipt.size, saved.bytes().len());
+    let mut inconsistent = reply.clone();
+    inconsistent["conflict"] = json!(false);
+    inconsistent["responseClass"] = json!("accepted");
+    assert!(saved.receipt(inconsistent.clone()).is_err());
+    inconsistent["replayed"] = json!(true);
+    inconsistent
+        .as_object_mut()
+        .unwrap()
+        .remove("responseClass");
+    assert!(saved.receipt(inconsistent).is_err());
     let replay = saved
         .receipt(json!({"versionId":43,"conflict":false,"branchId":null,"replayed":true}))
         .unwrap();

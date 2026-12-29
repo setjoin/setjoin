@@ -303,8 +303,8 @@ impl PreparedSave<'_> {
         let conflict = result["conflict"].as_bool().ok_or_else(invalid)?;
         let branch_id = match result.get("branchId") {
             Some(Value::Null) if !conflict => None,
-            Some(id) => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
-            None => return Err(invalid()),
+            Some(id) if conflict => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
+            _ => return Err(invalid()),
         };
         let class = if conflict { "branched" } else { "accepted" };
         let check_class = !replayed || result.get("responseClass").is_some();
@@ -388,8 +388,9 @@ impl PreparedSave<'_> {
             return CommandOutcome::RolledBack(Rejection::Body(invalid()));
         };
         let env = user_envelope(user.user(), user.generation(), request.operation_id);
-        factory
-            .run_user_effect_write(user, &env, deadline(), async move |tx| {
+        let mut replay = None;
+        let outcome = factory
+            .run_user_effect_write(user, &env, deadline(), async |tx| {
                 let launch = self.launch["launchId"].as_str().ok_or_else(invalid)?;
                 let hash = token_hash(request.token);
                 let lock = request.lock.map(token_hash);
@@ -408,8 +409,10 @@ impl PreparedSave<'_> {
                     .ok_or_else(invalid)?
                     .try_get(0)
                     .map_err(|_| invalid())?;
-                let scope = if needed {
-                    Some(self.register(tx).await?)
+                let staged = if needed {
+                    let scope = self.register(tx).await?;
+                    let before = crate::change_seq(tx, self.actor, launch).await?;
+                    Some((scope, before))
                 } else {
                     None
                 };
@@ -438,15 +441,24 @@ impl PreparedSave<'_> {
                     return Err(invalid());
                 }
                 let receipt = self.receipt(serde_json::from_str(&raw).map_err(|_| invalid())?)?;
-                if !receipt.replayed {
-                    let scope = scope.ok_or_else(invalid)?;
-                    for (sha, &offset) in &self.chunks.offsets {
-                        put(format!("drive/{scope}/{sha}"), self.chunk(offset)).await?;
+                if receipt.replayed {
+                    if staged.is_some() {
+                        replay = Some(receipt);
+                        return Err(invalid());
                     }
+                    return Ok(receipt);
+                }
+                let (scope, before) = staged.ok_or_else(invalid)?;
+                if crate::change_seq(tx, self.actor, launch).await? <= before {
+                    return Err(invalid());
+                }
+                for (sha, &offset) in &self.chunks.offsets {
+                    put(format!("drive/{scope}/{sha}"), self.chunk(offset)).await?;
                 }
                 Ok(receipt)
             })
-            .await
+            .await;
+        crate::finish_save(outcome, replay)
     }
 }
 
