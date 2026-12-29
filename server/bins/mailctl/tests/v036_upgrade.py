@@ -60,6 +60,10 @@ ALLOCATION_INDEX = "erp_bank_statement_full_invoice_uidx"
 ERP_FAILURE = "V036 requires the ERP allocation indexes, isolation and migration guards"
 DRIVE_FAILURE = "V036 requires isolated Drive data and exact retention triggers"
 ACL_FAILURE = "V036 unexpected owner, settings or privileges"
+BATCH_PREFLIGHT_FAILURE = (
+    "schema owner preflight failed: non-extension SECURITY DEFINER function(s) have "
+    "PUBLIC EXECUTE or unpinned search_path: " + BATCH.removeprefix("public.")
+)
 QUEUE_FAILURE = (
     "V036 requires persistent queues, matching defaults and an available outbound ID"
 )
@@ -1661,12 +1665,28 @@ def exercise_replay_drift(dsn, owner, run):
             )
 
 
+def exercise_batch_preflight(dsn, owner, run):
+    # A pending apply checks every definer before entering the migration.
+    # Exercise both SQL guards independently against the same damaged ACL.
+    sql(owner, f"GRANT EXECUTE ON FUNCTION {BATCH} TO PUBLIC")
+    try:
+        before = refusal_state(dsn, False)
+        run(failure=BATCH_PREFLIGHT_FAILURE, preflight=True)
+        require(refusal_state(dsn, False) == before, "AD preflight changed V035")
+        migration = ROOT / "sql/dbschema" / CATALOG[35][1]
+        for source in (migration.read_text("utf-8"), GRANTS):
+            standalone(owner, f"{ACL_FAILURE} for {BATCH}", source=source)
+            require(refusal_state(dsn, False) == before, "AD ACL refusal changed V035")
+    finally:
+        sql(dsn, f"REVOKE EXECUTE ON FUNCTION {BATCH} FROM PUBLIC")
+
+
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
-        (BATCH, "PUBLIC", False),
+        (BATCH, "pg_monitor", False),
         (MAILBOX_QUERY, "pg_monitor", False),
         (MAILBOX_DELTA, "setjoin_worker", True),
         (RECOVER, "pg_monitor", False),
@@ -1682,9 +1702,12 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (REFCOUNT, "setjoin_app", True),
         (EAS_APPLY, "pg_monitor", False),
     ]
-    if upgraded:
+    if not upgraded:
+        exercise_batch_preflight(dsn, owner, run)
+    else:
         cases.extend(
             [
+                (BATCH, "PUBLIC", False),
                 (LIVE, "PUBLIC", False),
                 (POLICY, "PUBLIC", False),
                 (POLICY, "pg_monitor", False),
@@ -2394,6 +2417,11 @@ def rehearse(binary, dsn, owner, app, worker):
                 proc.returncode == 1 and failure in proc.stderr,
                 f"expected {action} refusal {failure} ({proc.returncode}) {proc.stderr}",
             )
+            if failure == BATCH_PREFLIGHT_FAILURE:
+                require(
+                    proc.stderr.strip() == f"Error: {failure}",
+                    f"unexpected AD preflight diagnostic: {proc.stderr}",
+                )
             if failure == "(SQLSTATE 23505)":
                 require(ALLOCATION_INDEX in proc.stderr, "unexpected unique index")
             if action == "apply" and not (current or preflight):
