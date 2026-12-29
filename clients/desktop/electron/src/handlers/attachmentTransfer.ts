@@ -13,6 +13,7 @@ export function makeAttachmentTransferHandlers(
 	const active = new Map<string, AbortController>();
 	// SyncCoordinator serializes native work. Keep at most one bounded range
 	// while the renderer rechecks its revocation fence and device policy.
+	let staging: AbortSignal | undefined;
 	let staged: { id: string; range: AttachmentRange; bytes: Uint8Array; origin: string; ath: string; signal: AbortSignal } | undefined;
 
 	async function context() {
@@ -70,14 +71,20 @@ export function makeAttachmentTransferHandlers(
 			return native.attachmentCacheOffset(sha, size);
 		},
 		attachment_cache_stage: (id, origin, range, proof) => run(id, origin, async (approved, signal) => {
-			const before = await context();
-			const bytes = await download(approved, signal, range, proof);
-			const after = await context();
-			if (after.ath !== before.ath || before.origin !== approved()) throw new Error('attachment session changed');
-			staged = { id: id as string, range: range as AttachmentRange, bytes, signal, ...before };
-			signal.addEventListener('abort', () => {
-				if (staged?.signal === signal) staged = undefined;
-			}, { once: true });
+			if (staged || (staging && !staging.aborted)) throw new Error('attachment cache busy');
+			staging = signal;
+			try {
+				const before = await context();
+				const bytes = await download(approved, signal, range, proof);
+				const after = await context();
+				if (after.ath !== before.ath || before.origin !== approved()) throw new Error('attachment session changed');
+				staged = { id: id as string, range: range as AttachmentRange, bytes, signal, ...before };
+				signal.addEventListener('abort', () => {
+					if (staged?.signal === signal) staged = undefined;
+				}, { once: true });
+			} finally {
+				if (staging === signal) staging = undefined;
+			}
 		}),
 		attachment_cache_commit: async id => {
 			const item = staged;

@@ -437,7 +437,14 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     await expect(cache.commit(id)).rejects.toThrow(/session changed/);
     await expect(cache.commit(id)).rejects.toThrow(/staged/);
     expect(nativeBindingMock.attachmentCacheAppend).not.toHaveBeenCalled();
-    await stage();
+    const competingId = crypto.randomUUID();
+    wire.mockClear();
+    const pendingStage = stage();
+    await expect(cache.stage(competingId, origin, range, "proof")).rejects.toThrow("attachment cache busy");
+    await pendingStage;
+    await expect(cache.stage(competingId, origin, range, "proof")).rejects.toThrow("attachment cache busy");
+    expect(wire).toHaveBeenCalledTimes(2);
+    await expect(cache.commit(competingId)).rejects.toThrow(/staged/);
     await expect(cache.commit(id)).resolves.toBe(3);
     expect(nativeBindingMock.attachmentCacheAppend).toHaveBeenCalledExactlyOnceWith(sha, 4, 1, Buffer.from([1, 2]));
     await expect(cache.commit(id)).rejects.toThrow(/staged/);
