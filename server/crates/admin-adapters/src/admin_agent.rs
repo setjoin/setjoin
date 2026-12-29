@@ -96,7 +96,7 @@ fn is_global_only_action(what: &Action) -> bool {
 fn header_reason(req: &Request<Body>) -> Option<String> {
     req.headers()
         .get("x-audit-reason")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
@@ -213,7 +213,7 @@ fn download_response(
     res
 }
 
-fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Body> {
+fn map_agent_error(err: AgentError, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
     match err {
         AgentError::InvalidArgument(msg) if msg == "reason_required" => {
             crate::compliance::problem(400, "reason_required", c, id)
@@ -222,9 +222,7 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
         AgentError::FeatureDisabled => {
             crate::compliance::problem(403, "agent_access_disabled", c, id)
         }
-        AgentError::StepUpRequired { reason, .. } => {
-            crate::compliance::problem(403, &reason, c, id)
-        }
+        AgentError::StepUpRequired { .. } => crate::agent::rest_error(err, path, c, id),
         AgentError::Forbidden(msg) => crate::compliance::problem(403, &msg, c, id),
         AgentError::NotFound(msg) => crate::compliance::problem(404, &msg, c, id),
         AgentError::Conflict(msg) => crate::compliance::problem(409, &msg, c, id),
@@ -302,6 +300,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
             };
 
             let go_path = strip_api(r.uri().path()).to_owned();
+            let failure = |err| map_agent_error(err, &go_path, &c, &id);
             let wanted = required_perms(&what);
             let Some(admin_principal) = admin_principal else {
                 let _ = setjoin_admin_identity::console_denied(
@@ -360,7 +359,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
             match what {
                 Action::Overview => match admin::overview(&factory, &admin_proof).await {
                     Ok(ov) => json_ok(&ov, &c, &id),
-                    Err(e) => map_agent_error(e, &c, &id),
+                    Err(e) => failure(e),
                 },
                 Action::SetFeature => {
                     let Ok(req) =
@@ -383,7 +382,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::SetPolicy => {
@@ -406,7 +405,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::UpsertClient => {
@@ -428,7 +427,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::RevokeClient => {
@@ -450,7 +449,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::ListGrants => {
@@ -468,7 +467,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::RevokeGrant(grant_id) => {
@@ -488,7 +487,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::QueryAudit => {
@@ -504,7 +503,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::ExportAudit => {
@@ -560,7 +559,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                                 }
                             }
                         }
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
             }
@@ -573,6 +572,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audit_reason_preserves_utf8_and_rejects_invalid_input() -> Result<(), crate::BoxError> {
+        for (bytes, expected) in [
+            (" révision ".as_bytes(), Some("révision")),
+            ("\u{2003}".as_bytes(), None),
+            (b"\xff".as_slice(), None),
+        ] {
+            let request = Request::builder()
+                .header(
+                    "x-audit-reason",
+                    hyper::header::HeaderValue::from_bytes(bytes)?,
+                )
+                .body(Default::default())?;
+            assert_eq!(header_reason(&request).as_deref(), expected);
+            assert_eq!(
+                crate::admin_identity::missing_audit_reason(request.headers()),
+                expected.is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_step_up_preserves_required_factors() -> Result<(), crate::BoxError> {
+        use crate::problems::response_projection::{context, REQUEST_ID};
+        use http_body_util::BodyExt;
+        use serde_json::{json, Value};
+
+        let path = "/admin/agent/policy";
+        let response = map_agent_error(
+            AgentError::StepUpRequired {
+                reason: "step_up_required".into(),
+                required_factors: json!(["password", "totp"]),
+            },
+            path,
+            &context(),
+            REQUEST_ID,
+        );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+        assert_eq!(response.headers()["x-request-id"], REQUEST_ID);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        let problem: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(problem["type"], "reauth_required");
+        assert_eq!(problem["detail"], "step_up_required");
+        assert_eq!(problem["instance"], path);
+        assert_eq!(problem["required_factors"], json!(["password", "totp"]));
+        Ok(())
+    }
+
+    #[test]
     fn unknown_admin_commit_omits_the_lookup_header() {
         let ctx = RequestContext {
             identity: setjoin_http_adapters::ClientIdentity {
@@ -581,7 +630,12 @@ mod tests {
             },
         };
         let operation = setjoin_contracts::ids::OperationId([0x9d; 16]);
-        let response = map_agent_error(AgentError::UnknownOutcome(operation), &ctx, "admin-policy");
+        let response = map_agent_error(
+            AgentError::UnknownOutcome(operation),
+            "/admin/agent/policy",
+            &ctx,
+            "admin-policy",
+        );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!response.headers().contains_key("x-operation-id"));
         assert_eq!(response.headers()["x-request-id"], "admin-policy");

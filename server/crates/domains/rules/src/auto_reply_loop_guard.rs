@@ -223,8 +223,8 @@ impl Guard {
         }
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         let floor = budget.validate(policy, now)?;
-        let sender = message.sender_key(self.binding.tenant_id, live.self_addresses)?;
         budget.observe(floor, now);
+        let sender = message.sender_key(self.binding.tenant_id, live.self_addresses)?;
         budget.charge(self.binding.mailbox_id, sender, floor, now)
     }
 }
@@ -922,6 +922,34 @@ mod tests {
             attempt(&live, &mut budget, SENDER, WINDOW_SECONDS + 1),
             Ok(())
         );
+    }
+
+    #[test]
+    fn suppressed_message_retains_tighter_limits_without_charging_a_reply() -> Result<(), Denial> {
+        let live = snapshot();
+        let strict = Snapshot {
+            policy: Some(Policy {
+                per_mailbox_hour: 1,
+                cooldown_seconds: MAX_COOLDOWN_SECONDS,
+                ..POLICY
+            }),
+            ..live
+        };
+        let mut budget = TenantBudget::new(7)?;
+        attempt(&live, &mut budget, SENDER, 0)?;
+        assert_eq!(
+            attempt(&strict, &mut budget, "<>", 1),
+            Err(Suppressed(Reason::NullReversePath))
+        );
+        assert_eq!(budget.replies.len(), 1);
+        assert_eq!(budget.active.len(), 1);
+        assert_eq!(attempt(&live, &mut budget, OTHER, 2), Err(MailboxLimit));
+        attempt(&live, &mut budget, OTHER, WINDOW_SECONDS)?;
+        assert_eq!(
+            attempt(&live, &mut budget, SENDER, POLICY.cooldown_seconds),
+            Err(Cooldown)
+        );
+        Ok(())
     }
 
     #[test]

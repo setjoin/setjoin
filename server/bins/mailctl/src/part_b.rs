@@ -1279,14 +1279,29 @@ fn eap(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fail
     }
     if action == "apply" {
         let f = crate::flags::parse("eap apply", args, &["id"], &[], false);
-        let id = f.get("id").parse::<i64>().unwrap_or(0);
+        if !f.positional.is_empty() {
+            return Err("usage: mailctl eap apply [--id <id>]".into());
+        }
+        let id = if f.set("id") {
+            let id = decimal(f.get("id"), "policy ID")?;
+            if id <= 0 {
+                return Err("--id must be positive".into());
+            }
+            Some(id)
+        } else {
+            None
+        };
         let v = api.request(
             "POST",
             &format!("{path}/apply"),
-            Some(serde_json::json!({"policyId":if id==0{None}else{Some(id)}})),
+            Some(serde_json::json!({"policyId":id})),
             true,
         )?;
-        println!("Apply job enqueued: jobId={}", number(&v, "jobId"));
+        let job_id = v["jobId"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or("invalid job ID in policy apply response")?;
+        println!("Apply job enqueued: jobId={job_id}");
         return Ok(());
     }
     if action == "reorder" {
@@ -1558,10 +1573,12 @@ fn ca(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failu
         let impact = api
             .request("GET", &format!("{path}/{id}/impact"), None, true)
             .map_err(ca_exit)?;
-        if number(&impact, "would_block") > 0 && !f.boolean("yes") {
+        let would_block = impact["would_block"]
+            .as_u64()
+            .ok_or("invalid would_block count in policy impact response")?;
+        if would_block > 0 && !f.boolean("yes") {
             return Err(format!(
-                "promote would block {} user(s) — add --yes to confirm",
-                number(&impact, "would_block")
+                "promote would block {would_block} user(s) — add --yes to confirm"
             )
             .into());
         }
@@ -1831,10 +1848,9 @@ pub(super) fn json_arg(raw: &str, prefix: &str) -> Result<Value, Failure> {
 }
 
 fn ca_exit(e: Failure) -> Failure {
-    let s = &e.message;
-    let code = if s.contains("HTTP 403") || s.contains("HTTP 401") {
+    let code = if matches!(e.status, 401 | 403) {
         3
-    } else if s.contains("HTTP 409") || s.contains("BZ087") {
+    } else if e.status == 409 || e.problem_code == "BZ087" {
         4
     } else {
         e.code
@@ -1882,7 +1898,9 @@ fn ca_diff(api: &Api, args: &[String]) -> Result<(), Failure> {
         changes: Value,
     }
     let result = Diff {
-        drift: boolean(&v, "drift"),
+        drift: v["drift"]
+            .as_bool()
+            .ok_or("invalid drift flag in policy diff response")?,
         changes: v["changes"].clone(),
     };
     Options {
@@ -2120,15 +2138,14 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
     if action == "diff" {
         let f = crate::flags::parse("", args, &["f"], &[], false);
         let desired = json_arg(&read_document(&f, true)?, "invalid JSON: ")?;
+        let desired = approval_entries(&desired)?;
         let live = api.request("GET", path, None, true).map_err(ca_exit)?;
+        let live = approval_entries(&live)?;
         let mut added = Vec::new();
         let mut changed = Vec::new();
         let mut removed = Vec::new();
-        for want in array(&desired) {
-            if let Some(have) = array(&live)
-                .iter()
-                .find(|h| approval_key(h) == approval_key(want))
-            {
+        for want in desired {
+            if let Some(have) = live.iter().find(|h| approval_key(h) == approval_key(want)) {
                 if approval_changed(have, want) {
                     changed.push(text(want, "name").to_owned());
                 }
@@ -2136,8 +2153,8 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
                 added.push(text(want, "name").to_owned());
             }
         }
-        for have in array(&live) {
-            if !array(&desired)
+        for have in live {
+            if !desired
                 .iter()
                 .any(|w| approval_key(w) == approval_key(have))
             {
@@ -2171,16 +2188,17 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
         let f = crate::flags::parse("approval apply", args, &["f"], &[], false);
         let raw = read_document(&f, false)?;
         let desired = json_arg(&raw, "invalid JSON: ")?;
-        let live = api.request("GET", path, None, true).map_err(ca_exit)?;
-        let raw_entries: Option<Vec<Box<serde_json::value::RawValue>>> =
+        let desired = approval_entries(&desired)?;
+        type Fields = std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>;
+        let raw_entries: Vec<Fields> =
             serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+        let live = api.request("GET", path, None, true).map_err(ca_exit)?;
+        let live = approval_entries(&live)?;
         let mut created = 0;
         let mut updated = 0;
         let mut unchanged = 0;
-        for (i, want) in array(&desired).iter().enumerate() {
-            let have = array(&live)
-                .iter()
-                .find(|h| approval_key(h) == approval_key(want));
+        for (want, fields) in desired.iter().zip(raw_entries) {
+            let have = live.iter().find(|h| approval_key(h) == approval_key(want));
             if have.is_some_and(|h| !approval_changed(h, want)) {
                 unchanged += 1;
                 continue;
@@ -2194,9 +2212,6 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
                 body["consumerType"] = text(want, "consumerType").into();
                 ("POST", path.to_owned(), "create")
             };
-            let entry = raw_entries.as_ref().unwrap()[i].get();
-            let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
-                serde_json::from_str(entry).unwrap();
             let entries = fields
                 .iter()
                 .filter(|(k, _)| ["conditions", "approverSpec"].contains(&k.as_str()))
@@ -2271,6 +2286,20 @@ pub(super) fn wire_output(o: &Options, ordered: &str) {
         println!("{ordered}");
     }
 }
+fn approval_entries(doc: &Value) -> Result<&[Value], Failure> {
+    let entries = doc.as_array().ok_or("expected an approval policy array")?;
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in entries {
+        if text(entry, "consumerType").trim().is_empty() || text(entry, "name").trim().is_empty() {
+            return Err("approval policy requires consumerType and name".into());
+        }
+        if !keys.insert(approval_key(entry)) {
+            return Err("duplicate approval policy".into());
+        }
+    }
+    Ok(entries)
+}
+
 fn approval_key(v: &Value) -> String {
     format!("{}\0{}", text(v, "consumerType"), text(v, "name"))
 }
@@ -2758,6 +2787,16 @@ fn resolve_user(api: &Api, email: &str) -> Result<i64, Failure> {
         .ok_or_else(|| format!("no user found with email {email:?}").into())
 }
 
+fn role_scope(role: &Value) -> Result<i64, Failure> {
+    match &role["domainScope"] {
+        Value::Null => Ok(0),
+        scope => scope
+            .as_i64()
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| "invalid role domainScope".into()),
+    }
+}
+
 fn reconcile_roles(
     api: &Api,
     doc: &Value,
@@ -2765,12 +2804,55 @@ fn reconcile_roles(
     prune: bool,
     reason: &str,
 ) -> Result<bool, Failure> {
+    let roles = doc["roles"]
+        .as_array()
+        .ok_or("role document must contain a roles array")?;
+    let mut desired = std::collections::BTreeMap::new();
+    for role in roles {
+        let name = text(role, "name");
+        if name.trim().is_empty() || desired.insert(name, role).is_some() {
+            return Err("role names must be nonempty and unique".into());
+        }
+        role_scope(role)?;
+        if prune || role.get("members").is_some() {
+            let members = role["members"]
+                .as_array()
+                .ok_or("role members must be an array")?;
+            let mut emails = std::collections::BTreeSet::new();
+            for member in members {
+                let email = member.as_str().unwrap_or("");
+                if email.trim().is_empty() || !emails.insert(email) {
+                    return Err("role member emails must be nonempty and unique".into());
+                }
+            }
+        }
+    }
     let live = role_request(api, "GET", "/admin/roles", None, true, reason)?;
+    let live = live.as_array().ok_or("invalid role list response")?;
+    let mut current = std::collections::BTreeMap::new();
+    for role in live {
+        let name = text(role, "name");
+        if name.trim().is_empty() || number(role, "id") <= 0 || current.insert(name, role).is_some()
+        {
+            return Err("invalid or ambiguous role in list response".into());
+        }
+        if apply
+            && !boolean(role, "isBuiltin")
+            && role_scope(role)? > 0
+            && desired
+                .get(name)
+                .is_some_and(|r| r["domainScope"].is_null())
+        {
+            return Err(
+                format!("role {name:?}: set domainScope to 0 to clear domain scope").into(),
+            );
+        }
+    }
     let users = role_request(api, "GET", "/admin/users", None, true, reason)?;
     let mut changed = false;
-    for want in array(&doc["roles"]) {
+    for want in roles {
         let name = text(want, "name");
-        let have = array(&live).iter().find(|r| text(r, "name") == name);
+        let have = current.get(name).copied();
         let mut id = have.map(|r| number(r, "id")).unwrap_or(0);
         if have.is_none() {
             changed = true;
@@ -2784,7 +2866,10 @@ fn reconcile_roles(
                     body["domainScope"] = want["domainScope"].clone();
                 }
                 let v = role_request(api, "POST", "/admin/roles", Some(body), true, reason)?;
-                id = number(&v, "id");
+                id = v["id"]
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or("invalid role ID in creation response")?;
                 println!("+ created role {name:?} (id={id})");
             } else {
                 println!("+ create role {name:?}");
@@ -2800,20 +2885,24 @@ fn reconcile_roles(
                 .collect::<Vec<_>>();
             wp.sort();
             hp.sort();
+            let scope = role_scope(want)?;
+            let scope_changed = scope != role_scope(have)?;
             if !boolean(have, "isBuiltin")
                 && (text(want, "description") != text(have, "description")
                     || wp != hp
-                    || want["domainScope"] != have["domainScope"])
+                    || scope_changed)
             {
                 changed = true;
                 if apply {
+                    let mut body = serde_json::json!({"name":name,"description":text(want,"description"),"permissions":want["permissions"]});
+                    if scope_changed {
+                        body["domainScope"] = scope.into();
+                    }
                     role_request(
                         api,
                         "PUT",
                         &format!("/admin/roles/{id}"),
-                        Some(
-                            serde_json::json!({"name":name,"description":text(want,"description"),"permissions":want["permissions"]}),
-                        ),
+                        Some(body),
                         false,
                         reason,
                     )?;
@@ -2896,11 +2985,9 @@ fn reconcile_roles(
         }
     }
     if prune {
-        for r in array(&live) {
+        for r in live {
             let name = text(r, "name");
-            if boolean(r, "isBuiltin")
-                || array(&doc["roles"]).iter().any(|w| text(w, "name") == name)
-            {
+            if boolean(r, "isBuiltin") || desired.contains_key(name) {
                 continue;
             }
             changed = true;

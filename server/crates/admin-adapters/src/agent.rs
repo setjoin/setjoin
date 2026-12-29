@@ -1725,6 +1725,20 @@ struct StepUpProblem {
     required_factors: Value,
 }
 
+pub(crate) fn rest_error(
+    err: AgentError,
+    instance: &str,
+    c: &RequestContext,
+    id: &str,
+) -> Response<Body> {
+    AgentProblems {
+        instance,
+        scheme: c.identity.proto,
+        request_id: id,
+    }
+    .agent_error(err)
+}
+
 impl AgentProblems<'_> {
     fn invalid_query(self) -> Response<Body> {
         self.error(400, "invalid_arguments", "Invalid query parameters")
