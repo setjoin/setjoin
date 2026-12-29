@@ -294,6 +294,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	};
 
 	let sourceReadSeq = 0;
+	let m365ReadSeq = 0;
 	let sourceReadController: AbortController | null = null;
 	const readStates = $state<Record<SourceKey, SourceReadState>>({
 		imap: { phase: 'idle', errorKey: null },
@@ -429,6 +430,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		if (disposed) return;
 		const epoch = sourceEpoch;
 		const seq = ++sourceReadSeq;
+		if (key === 'm365') m365ReadSeq = seq;
 		sourceReadController?.abort();
 		const own = new AbortController();
 		sourceReadController = own;
@@ -660,18 +662,33 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 
 	async function recheckM365() {
 		if (disposed || disconnectBusy()) return;
+		if (saveReceipts.m365.phase === 'saving') {
+			disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
+			return;
+		}
 		const seq = ++disconnectSeq;
+		if (sourceKey === 'm365' && readStates.m365.phase === 'loading') {
+			sourceReadSeq += 1;
+			sourceReadController?.abort();
+			readStates.m365 = { phase: 'idle', errorKey: null };
+		}
+		const read = m365ReadSeq;
+		const save = saveSeq.m365;
+		const draft = digest(draftFor('m365'));
+		const stillCurrent = () => !disposed && seq === disconnectSeq && read === m365ReadSeq
+			&& save === saveSeq.m365 && draft === digest(draftFor('m365'));
 		disconnect = { phase: 'rechecking', errorKey: null, status: null };
 		try {
-			const cfg = await deps.getSourceConfig('m365', {});
+			const cfg = await deps.getSourceConfig('m365', { stillCurrent });
 			if (disposed || seq !== disconnectSeq) return;
-			if (cfg === null || cfg === undefined) {
-				clearM365Connection();
-				disconnect = { phase: 'disconnected', errorKey: null, status: 404 };
+			const missing = cfg === null || cfg === undefined;
+			if (!stillCurrent() || (!missing && (typeof cfg !== 'object' || Array.isArray(cfg)))) {
+				disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
 				return;
 			}
-			if (typeof cfg !== 'object' || Array.isArray(cfg)) {
-				disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
+			if (missing) {
+				clearM365Connection();
+				disconnect = { phase: 'disconnected', errorKey: null, status: 404 };
 				return;
 			}
 			adoptM365Connection(cfg as Record<string, unknown>);
