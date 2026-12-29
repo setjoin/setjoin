@@ -128,6 +128,23 @@ describe('WMS barcode and wave preview', () => {
 		expect(status).toHaveTextContent('Please scan');
 	});
 
+	it('consumes each input once and accepts a fresh scan of the same product', async () => {
+		const onPickPreview = vi.fn();
+		render(WmsBarcodeWave, { enabled: true, onPickPreview });
+		await scan('0214321700017');
+		await fireEvent.click(submit());
+		expect(onPickPreview).toHaveBeenCalledTimes(1);
+		expect(queue().getByRole('status')).toHaveTextContent('TAP-40 accepted. 1 of 2 picked.');
+		expect(barcode()).not.toHaveAttribute('aria-invalid', 'true');
+		expect(barcode()).toHaveFocus();
+
+		await scan('0214321700017');
+		await fireEvent.click(submit());
+		expect(onPickPreview).toHaveBeenCalledTimes(2);
+		expect(queue().getByRole('status')).toHaveTextContent('TAP-40 accepted. 2 of 2 picked.');
+		expect(queue().getByRole('listitem', { current: 'step' })).toHaveTextContent('BOX-12');
+	});
+
 	it('clears stale input on selection changes and isolates progress even for shared items', async () => {
 		const onPickPreview = vi.fn();
 		render(WmsBarcodeWave, { enabled: true, onPickPreview });
