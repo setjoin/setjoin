@@ -243,12 +243,15 @@ fn copying_a_pivot_report_with_its_chart_elsewhere_is_atomic() {
     book.recalculate().unwrap();
     let bytes = book.to_bytes().unwrap();
     let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
-    // Compare without prepare(), whose recalculation advances pivot revisions.
     let good = edit.workbook().to_bytes().unwrap();
     assert!(edit.workbook().pivot("Totals").is_some());
     assert_eq!(edit.copy_sheet(1, None), Err(Refusal::Unfaithful));
     assert_eq!(edit.workbook().to_bytes().unwrap(), good);
-    assert_eq!(edit.prepare().unwrap().sheets, edit.pin().sheets);
+    let revision = edit.workbook().pivot("Totals").unwrap().version();
+    let first = edit.prepare().unwrap();
+    assert_eq!(first.sheets, edit.pin().sheets);
+    assert_eq!(edit.workbook().pivot("Totals").unwrap().version(), revision);
+    assert_eq!(edit.prepare().unwrap().bytes(), first.bytes());
 }
 
 #[test]
@@ -470,6 +473,30 @@ fn shared_strings_reduce_the_cell_budget_before_expansion() {
         read(&bytes),
         Err(Refusal::Engine(Error::LimitExceeded(_)))
     ));
+}
+
+#[test]
+fn formula_crossing_the_shared_string_cell_budget_preserves_the_last_save() {
+    let mut book = Workbook::new();
+    let text = CellValue::Text("界".repeat(setjoin_spreadsheet::MAX_TEXT_UNITS));
+    book.set_cell_value(0, a1(), text).unwrap();
+    // 682 cells fit the 64 MiB budget at 98,301 bytes per shared string.
+    for row in 2..=682 {
+        book.set_cell_value(0, CellAddr::new(row, 1).unwrap(), CellValue::Number(1.0))
+            .unwrap();
+    }
+    let bytes = book.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    edit.set_formula(0, CellAddr::new(682, 1).unwrap(), "1+1")
+        .unwrap();
+    let good = edit.prepare().unwrap();
+    let extra = CellAddr::new(683, 1).unwrap();
+    assert!(matches!(
+        edit.set_formula(0, extra, "1+1"),
+        Err(Refusal::Engine(Error::LimitExceeded(_)))
+    ));
+    assert!(edit.workbook().cell(0, extra).is_none());
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
 }
 
 #[test]
