@@ -82,6 +82,15 @@ describe('UID and RECURRENCE-ID matching', () => {
 		]);
 	});
 
+	it('keeps valid exceptions visible beside a missing row and a malformed cancellation', () => {
+		const rows = [
+			null, { ...exception(series.start), status: ['CANCELLED'] }, exception('20260119T090000Z')
+		] as unknown as RecurrenceOverride[];
+		expect(previewRecurrence(series, rows).exceptions).toMatchObject([
+			{ match: 'orphan' }, { match: 'unchecked', cancelled: false }, { match: 'matched' }
+		]);
+	});
+
 	it('does not treat absent identifiers as a duplicate series key', () => {
 		const missing = { uid: series.uid };
 		const result = previewRecurrence(series, [missing, missing]);
@@ -147,6 +156,12 @@ describe('bounded RRULE expansion', () => {
 			state: 'unsupported', occurrenceCount: 0,
 			exceptions: [{ match: 'unchecked', duplicate: true }, { match: 'unchecked', duplicate: true }]
 		});
+	});
+
+	it('leaves exception membership unchecked for a non-string rule', () => {
+		const malformed = { ...series, recurrenceRule: [series.recurrenceRule] } as unknown as Series;
+		expect(previewRecurrence(malformed, [exception(series.start)]))
+			.toMatchObject({ state: 'unsupported', occurrenceCount: 0, exceptions: [{ match: 'unchecked' }] });
 	});
 
 	it('defers named-zone rules instead of simulating DST with fixed UTC offsets', () => {

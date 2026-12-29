@@ -511,10 +511,33 @@ fn capture<'a>(re: &Regex, body: &'a str) -> Option<&'a str> {
     Some(token.as_str())
 }
 
+fn split_received_date(line: &str) -> (&str, &str) {
+    let mut comments = 0;
+    let mut closing = None;
+    let mut chars = line.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' if comments > 0 || closing.is_some() => {
+                chars.next();
+            }
+            _ if closing == Some(ch) => closing = None,
+            _ if closing.is_some() => {}
+            '(' => comments += 1,
+            ')' if comments > 0 => comments -= 1,
+            _ if comments > 0 => {}
+            '"' => closing = Some('"'),
+            '[' => closing = Some(']'),
+            ';' => return (&line[..index], &line[index + 1..]),
+            _ => {}
+        }
+    }
+    (line, "")
+}
+
 fn parse_line(index: usize, line: &str) -> Hop {
     let line = &line[..line.floor_char_boundary(MAX_LINE_LEN)];
     let p = patterns();
-    let (body, ts) = line.split_once(';').unwrap_or((line, ""));
+    let (body, ts) = split_received_date(line);
     let from_host = capture(&p.from, body)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();

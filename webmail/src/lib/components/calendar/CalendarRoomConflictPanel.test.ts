@@ -153,6 +153,7 @@ describe('CalendarRoomConflictPanel', () => {
 
 	it.each([
 		{ roomName: '\u202e\n' }, { capacity: NaN }, { attendeeCount: -1 }, { nowMs: Infinity },
+		{ capacity: 2_147_483_648 }, { attendeeCount: 2_147_483_648 },
 		{ setupMinutes: 0.5 }, { teardownMinutes: -1 }, { setupMinutes: 1441 },
 		{ requested: interval('10:30', '10:30') }, { busy: [interval('10:30', '10:10')] },
 		{ busy: [{ ...later, start: '2026-02-30T10:00:00Z' }] },

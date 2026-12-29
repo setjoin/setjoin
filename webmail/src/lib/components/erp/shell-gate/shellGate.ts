@@ -33,11 +33,19 @@ export type ErpShellView =
 	| { state: 'off' | 'unavailable' | 'denied' }
 	| { state: 'ready'; companyName: string; asOf: string; modules: readonly ErpModule[] };
 
-function ownField(value: unknown, field: string): unknown {
-	if (typeof value !== 'object' || value === null || Array.isArray(value) || !Object.hasOwn(value, field)) {
-		return undefined;
+type FieldCheck = (field?: string, descriptor?: PropertyDescriptor) => boolean;
+
+function ownField(value: unknown, field: string, observe?: FieldCheck): unknown {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+	const descriptor = Object.getOwnPropertyDescriptor(value, field);
+	// A later getter can restore a temporary scope change before the final check.
+	observe?.(field, descriptor);
+	if (!descriptor) return undefined;
+	const result: unknown = Reflect.get(value, field);
+	if (descriptor.get && Object.getOwnPropertyDescriptor(value, field)?.get !== descriptor.get) {
+		throw new TypeError('ERP snapshot changed during read');
 	}
-	return Reflect.get(value, field);
+	return result;
 }
 
 function hasDataSlot(bindings: readonly unknown[], index: number): boolean {
@@ -46,17 +54,24 @@ function hasDataSlot(bindings: readonly unknown[], index: number): boolean {
 	return descriptor !== undefined && Object.hasOwn(descriptor, 'value');
 }
 
-function watchFields(value: unknown, fields: readonly string[]): () => boolean {
+function watchFields(value: unknown, fields: readonly string[]): FieldCheck {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) return () => true;
 	// Capture in-place edits without invoking accessors a second time.
 	const initial = fields.map(field => Object.getOwnPropertyDescriptor(value, field));
-	return () => fields.every((field, index) => {
+	let stable = true;
+	function matches(index: number, after: PropertyDescriptor | undefined) {
 		const before = initial[index];
-		const after = Object.getOwnPropertyDescriptor(value, field);
 		if (!before || !after) return before === after;
 		return Object.hasOwn(before, 'value') === Object.hasOwn(after, 'value') &&
 			Object.is(before.value, after.value) && before.get === after.get;
-	});
+	}
+	return (reading, descriptor) => {
+		if (reading !== undefined) {
+			stable &&= matches(fields.indexOf(reading), descriptor);
+			return stable;
+		}
+		return stable && fields.every((field, i) => matches(i, Object.getOwnPropertyDescriptor(value, field)));
+	};
 }
 
 function identifier(value: unknown): value is string {
@@ -87,13 +102,14 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	const session = ownField(snapshot, 'session');
 	const scopeFields = ['tenantId', 'companyId', 'subjectId'];
 	checks.push(watchFields(snapshot, ['session']));
-	checks.push(watchFields(session, [...scopeFields, 'guest', 'companyName']));
-	if (ownField(session, 'guest') !== false) return { state: 'unavailable' };
+	const sessionUnchanged = watchFields(session, [...scopeFields, 'guest', 'companyName']);
+	checks.push(sessionUnchanged);
+	if (ownField(session, 'guest', sessionUnchanged) !== false) return { state: 'unavailable' };
 
-	const tenantId = ownField(session, 'tenantId');
-	const companyId = ownField(session, 'companyId');
-	const subjectId = ownField(session, 'subjectId');
-	const companyName = ownField(session, 'companyName');
+	const tenantId = ownField(session, 'tenantId', sessionUnchanged);
+	const companyId = ownField(session, 'companyId', sessionUnchanged);
+	const subjectId = ownField(session, 'subjectId', sessionUnchanged);
+	const companyName = ownField(session, 'companyName', sessionUnchanged);
 	const asOf = ownField(snapshot, 'asOf');
 	const bindings = ownField(snapshot, 'bindings');
 	if (
@@ -110,7 +126,7 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	// A getter can remove a later revocation or add a grant, even in a sparse array.
 	const length = bindings.length;
 	const keys = Object.getOwnPropertyNames(bindings);
-	const entries: [number, unknown, () => boolean][] = [];
+	const entries: [number, unknown, FieldCheck][] = [];
 	for (const key of keys) {
 		const index = Number(key);
 		if (!Number.isInteger(index) || index < 0 || String(index) !== key) continue;
@@ -123,14 +139,14 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 		if (!unchanged()) return { state: 'unavailable' };
 		checks.push(unchanged);
 		if (
-			ownField(binding, 'tenantId') === tenantId &&
-			ownField(binding, 'companyId') === companyId &&
-			ownField(binding, 'subjectId') === subjectId
+			ownField(binding, 'tenantId', unchanged) === tenantId &&
+			ownField(binding, 'companyId', unchanged) === companyId &&
+			ownField(binding, 'subjectId', unchanged) === subjectId
 		) {
-			const role = ownField(binding, 'role');
+			const role = ownField(binding, 'role', unchanged);
 			if (typeof role !== 'string') continue;
 			// A conflicting grant cannot override revocation in the same snapshot.
-			const active = ownField(binding, 'active') === true;
+			const active = ownField(binding, 'active', unchanged) === true;
 			roles.set(role, active && roles.get(role) !== false);
 		}
 	}

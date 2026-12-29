@@ -75,6 +75,11 @@ pub fn is_valid_email(email: &str) -> bool {
     local.len() <= 64 && local.split('.').all(is_safe_header_token) && is_valid_domain(host)
 }
 
+fn submitter_address(hostname: &str) -> Option<String> {
+    let from = format!("tls-rpt@{hostname}");
+    is_valid_email(&from).then_some(from)
+}
+
 pub fn parse_size_limit(spec: &str) -> Result<usize, String> {
     let Some(&last) = spec.as_bytes().last() else {
         return Err("empty mailto size limit".into());
@@ -127,9 +132,8 @@ pub fn build_mailto_mime(
     max_bytes: Option<usize>,
 ) -> Result<(String, String, String), String> {
     use std::io::Write;
-    if !is_valid_domain(hostname) {
-        return Err(format!("invalid submitter hostname '{hostname}'"));
-    }
+    let from = submitter_address(hostname)
+        .ok_or_else(|| format!("invalid submitter hostname '{hostname}'"))?;
     if !is_valid_domain(domain) {
         return Err(format!("invalid policy domain '{domain}'"));
     }
@@ -141,7 +145,6 @@ pub fn build_mailto_mime(
     }
     let report_id = format!("{}.{domain}", date.replace('-', ""));
     let message_id = format!("<tls-rpt-{domain}-{date}-{}@{hostname}>", now.as_second());
-    let from = format!("tls-rpt@{hostname}");
     let boundary = format!("tlsrpt-{}", now.as_nanosecond());
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
@@ -236,7 +239,7 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
 
     pub async fn tick(&self) {
         let _guard = self.running.lock().await;
-        if !is_valid_domain(&self.hostname) {
+        if submitter_address(&self.hostname).is_none() {
             eprintln!("tls-rpt: warning: HOSTNAME must be an FQDN, skipping report delivery");
             return;
         }

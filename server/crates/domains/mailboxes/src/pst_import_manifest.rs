@@ -320,10 +320,10 @@ impl Manifest {
     ) -> Result<HashMap<i64, [u8; 32]>, Error> {
         let mut imported = HashSet::new();
         for entry in self.items().values() {
-            let ItemState::Imported { dest_message_id } = entry.state else {
+            let ItemState::Imported { .. } = entry.state else {
                 continue;
             };
-            if !imported.insert(dest_message_id) {
+            if !imported.insert(entry.source.content_sha256) {
                 return Err(Error::InvalidDestination);
             }
         }
@@ -655,6 +655,24 @@ mod tests {
                     dest_message_id: 23,
                 },
             )?;
+        }
+        assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[]),
+            Err(Error::InvalidDestination)
+        );
+        assert_eq!(
+            Manifest::restore(&HEADER, &manifest.canonical_bytes()?, manifest.digest()?).err(),
+            Some(Error::InvalidDestination)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_destinations_cannot_both_import_the_same_content() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 1)])?;
+        for (key, dest_message_id) in [("a", 23), ("b", 24)] {
+            manifest.record_outcome(key, ItemState::Imported { dest_message_id })?;
         }
         assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
         assert_eq!(

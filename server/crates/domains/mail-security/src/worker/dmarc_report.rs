@@ -5,6 +5,7 @@
 //! email, and deletes that domain's rows via an injected [`DmarcReportStore`].
 
 use crate::dmarc_report_quota::{parse_destination, Destination};
+use crate::dmarc_rua_parser;
 use flate2::{Compression, GzBuilder};
 use setjoin_http_wire::xml_escape as escape;
 use std::{future::Future, io::Write, net::IpAddr, pin::Pin, time::Duration};
@@ -408,6 +409,11 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
     }
 
     pub async fn tick(&self) {
+        let from = format!("dmarc-reports@{}", self.hostname);
+        if !dmarc_rua_parser::mailbox(&from) {
+            eprintln!("dmarc report worker: invalid report sender");
+            return;
+        }
         let rows = match self.store.pending_domain_uris().await {
             Ok(rows) => rows,
             Err(e) => return warn("query failed", e),
@@ -444,7 +450,6 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
                 eprintln!("dmarc report worker: encoded report exceeds RUA size limit");
                 continue;
             }
-            let from = format!("dmarc-reports@{}", self.hostname);
             let rcpts = vec![target.mailbox];
             if let Err(e) = self
                 .store
@@ -457,6 +462,9 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
     }
 
     async fn build(&self, domain: &str) -> Option<String> {
+        if !dmarc_rua_parser::domain(domain) {
+            return None;
+        }
         let mut data = self.store.load_domain_report(domain).await.ok().flatten()?;
         data.policy_p.make_ascii_lowercase();
         data.policy_sp.make_ascii_lowercase();
@@ -464,6 +472,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
         data.policy_aspf.make_ascii_lowercase();
         let disposition = |v: &str| matches!(v, "none" | "quarantine" | "reject");
         if data.rows.is_empty()
+            || (!data.policy_domain.is_empty() && !dmarc_rua_parser::domain(&data.policy_domain))
             || !(0..=100).contains(&data.policy_pct)
             || !disposition(&data.policy_p)
             || (!data.policy_sp.is_empty() && !disposition(&data.policy_sp))

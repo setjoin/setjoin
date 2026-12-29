@@ -211,9 +211,13 @@ fn address_domain(address: &str) -> Option<&str> {
 // reject IDNA A-labels at every depth, even under the unrestricted tier.
 fn valid_domain(domain: &str) -> bool {
     domain.len() <= 253
-        && domain
-            .rsplit_once('.')
-            .is_some_and(|(_, last)| last.bytes().any(|b| b.is_ascii_alphabetic()))
+        && domain.rsplit_once('.').is_some_and(|(_, last)| {
+            last.bytes().any(|b| b.is_ascii_alphabetic())
+                && !last
+                    .strip_prefix("0x")
+                    .or_else(|| last.strip_prefix("0X"))
+                    .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
         && domain.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -353,6 +357,8 @@ mod tests {
             "x.Xn--pple-43d.test",
             "xn--bcher-kva.test",
             "192.0.2.1",
+            "0xc0.0X00.0x02.0X01",
+            "8.0x",
             "x.test\r\n",
             &long,
         ] {

@@ -68,6 +68,8 @@
 		return { en, zh, de }[$locale];
 	}
 
+	const resourceLabel = $derived(resource.resourceType === 'room' ? label('Room', '会议室', 'Raum')
+		: resource.resourceType === 'equipment' ? label('Equipment', '设备', 'Gerät') : null);
 	const policies = $derived({
 		'auto-accept': label('Auto-accept', '自动接受', 'Automatische Zusage'),
 		manual: label('Delegate approval', '代理人审批', 'Freigabe durch Vertretung'),
@@ -146,12 +148,12 @@
 			const time = timeRange(start, parseInstant(slot.end));
 			const amount = slot.conflictPercentage;
 			const validAmount = Number.isFinite(amount) && amount >= 0 && amount <= 100;
-			const status = unique && policyLabel && time && validLead && validAmount ? statusFor(slot, bookingPolicy) : null;
+			const status = unique && resourceLabel && policyLabel && time && validLead && validAmount ? statusFor(slot, bookingPolicy) : null;
 			const disabled = !status || status === 'conflict' || status === 'declined';
 			return {
 				slot, status, disabled,
 				// Retire the native checked state if a refresh replaces or blocks this interval.
-				key: JSON.stringify([resource.id, slot.id, slot.start, slot.end, disabled, unique ? null : index]),
+				key: JSON.stringify([resource.id, resource.resourceType, slot.id, slot.start, slot.end, status, unique ? null : index]),
 				time: time ?? label('Invalid time', '时间无效', 'Ungültige Zeit'),
 				percentage: validAmount ? percent.format(amount / 100) : null,
 				shortNotice: time !== null && validLead && start - nowMs < minimumLeadMinutes * 60_000
@@ -172,7 +174,7 @@
 <section aria-label={resource.name} lang={$locale} bind:this={card} tabindex="-1">
 	<Card title={resource.name}>
 		<div class="details">
-			<span>{resource.resourceType === 'room' ? label('Room', '会议室', 'Raum') : label('Equipment', '设备', 'Gerät')}</span>
+			<span>{resourceLabel ?? t('calendar.roster.status_unknown')}</span>
 			<Badge variant="accent" label={policyLabel ?? t('calendar.roster.status_unknown')} />
 			<span>{t('calendar.rooms.capacity_label')} {resource.capacity ?? t('calendar.roster.status_unknown')}</span>
 			<span>{t('calendar.scheduling.working_hours')} {resource.workingHours} ({resource.timeZone})</span>

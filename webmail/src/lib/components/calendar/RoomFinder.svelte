@@ -7,7 +7,7 @@
 	import { locale, t } from '$lib/i18n';
 	import { listResources } from '$lib/stores/calendar';
 	import type { CalendarResource, EventAttendee } from '$lib/types/jmap';
-	import { validId } from './room-booking/roomBooking';
+	import { MAX_QUANTITY, validId } from './room-booking/roomBooking';
 
 	let {
 		open = false,
@@ -51,7 +51,7 @@
 	});
 
 	function address(room: CalendarResource) {
-		return room.email || `calendar-${room.id}@resources`;
+		return room.email == null || room.email === '' ? `calendar-${room.id}@resources` : room.email;
 	}
 
 	const uniqueRooms = $derived.by(() => {
@@ -64,12 +64,13 @@
 			if (validId(email)) addresses.set(email.toLowerCase(), (addresses.get(email.toLowerCase()) ?? 0) + 1);
 		}
 		return rooms.filter(room => room?.resourceType === 'room' && ids.get(room.id) === 1 &&
-			validId(address(room)) && addresses.get(address(room).toLowerCase()) === 1);
+			validId(address(room)) && /^[^\s@,;<>]+@[^\s@,;<>]+$/.test(address(room)) &&
+			addresses.get(address(room).toLowerCase()) === 1);
 	});
 	const visibleRooms = $derived(
 		Number.isSafeInteger(capacityFilter) && capacityFilter >= 0
-			? uniqueRooms.filter((r) => !capacityFilter ||
-				(Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter))
+			? uniqueRooms.filter((r) => r.capacity == null ? !capacityFilter :
+				Number.isSafeInteger(r.capacity) && r.capacity >= capacityFilter && r.capacity <= MAX_QUANTITY)
 			: []
 	);
 

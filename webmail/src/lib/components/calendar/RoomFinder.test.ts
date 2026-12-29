@@ -124,6 +124,20 @@ describe('RoomFinder', () => {
 		expect(onPick).toHaveBeenCalledExactlyOnceWith({ email: 'elm@example.test', name: 'Elm', role: 'resource' });
 	});
 
+	it('requires one attendee address and a representable seat count even without a minimum', async () => {
+		const room = { id: 'oak', name: 'Oak', email: 'oak@example.test', resourceType: 'room', capacity: 8, bookingPolicy: 'manual' } as const;
+		vi.mocked(listResources).mockResolvedValueOnce([
+			{ ...room, id: 'list', email: 'elm@example.test,ash@example.test' },
+			{ ...room, id: 'elm@example.test', email: '' },
+			{ ...room, id: 'ash', email: 'ash@example.test', capacity: 2_147_483_648 },
+			room
+		]);
+		const onPick = vi.fn();
+		render(RoomFinder, { open: true, onPick, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Select' }));
+		expect(onPick).toHaveBeenCalledExactlyOnceWith({ email: room.email, name: room.name, role: 'resource' });
+	});
+
 	it('uses the full numeric minimum and withholds choices for fractional seats', async () => {
 		render(RoomFinder, { open: true, onPick: vi.fn(), onClose: vi.fn() });
 		await screen.findByText('Small Room');

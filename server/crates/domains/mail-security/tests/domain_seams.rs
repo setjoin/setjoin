@@ -438,6 +438,25 @@ async fn dmarc_report_worker_keeps_rows_on_invalid_header_input() {
 }
 
 #[tokio::test]
+async fn dmarc_report_worker_keeps_rows_for_invalid_report_domains() {
+    for (hostname, domain, policy) in [
+        ("mx..test", "news.example.com", "example.com"),
+        ("mx.example.test", "news..example.com", "example.com"),
+        ("mx.example.test", "news.example.com", "-bad.example"),
+    ] {
+        let mut store = dmarc_report_store();
+        let mut data = store.report_data.remove("news.example.com").unwrap();
+        data.policy_domain = policy.into();
+        store.pairs[0].1 = domain.into();
+        store.report_data.insert(domain.into(), data);
+        let runner = DmarcReportRunner::new(store, hostname.into());
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn dmarc_report_worker_keeps_rows_for_invalid_policy_or_unusable_size_limit() {
     for (policy, limit) in [
         ("invalid", "10m"),
@@ -535,6 +554,43 @@ fn tls_rpt_store(domain: &str) -> MockTlsRptStore {
         session_reads: Mutex::new(Vec::new()),
         enqueued: Mutex::new(Vec::new()),
         deleted: Mutex::new(Vec::new()),
+    }
+}
+
+#[tokio::test]
+async fn report_workers_enforce_the_complete_sender_mailbox_limit() {
+    use setjoin_mail_security::worker::tls_rpt::build_mailto_mime;
+
+    setjoin_tls::install_default_provider();
+    let client = reqwest::Client::new();
+    let label = "a".repeat(63);
+    let prefix = format!("{label}.{label}.{label}.");
+    for (bytes, queued) in [(254, 1), (255, 0)] {
+        let hostname = |sender: &str| {
+            let remaining = bytes - sender.len() - prefix.len() - ".test".len();
+            format!("{prefix}{}.test", "b".repeat(remaining))
+        };
+        let dmarc = DmarcReportRunner::new(dmarc_report_store(), hostname("dmarc-reports@"));
+        dmarc.tick().await;
+        assert_eq!(dmarc.store().enqueued.lock().unwrap().len(), queued);
+        assert_eq!(dmarc.store().deleted.lock().unwrap().len(), queued);
+
+        let host = hostname("tls-rpt@");
+        let mime = build_mailto_mime(
+            &host,
+            "partner.example",
+            "ops@partner.example",
+            "{}",
+            "2026-11-28",
+            jiff::Timestamp::now(),
+            None,
+        );
+        assert_eq!(mime.is_ok(), queued == 1);
+        let store = tls_rpt_store("partner.example");
+        let tls = TlsRptRunner::with_client(store, host, client.clone(), true);
+        tls.tick().await;
+        assert_eq!(tls.store().enqueued.lock().unwrap().len(), queued);
+        assert_eq!(tls.store().deleted.lock().unwrap().len(), queued);
     }
 }
 

@@ -597,6 +597,26 @@ fn relay_identity_protocol_hints_and_raw_lines() {
 }
 
 #[test]
+fn received_date_separator_ignores_embedded_semicolons() {
+    let mut cases = Examples::new();
+    for body in [
+        r"from a (relay(nested) \); details) by b",
+        r#"from a by b for <"team\";ops"@example.test>"#,
+        "from a by b for <ops@[tag:part;two]>",
+    ] {
+        let line = format!("{body}; {BASE} (UTC; local clock)");
+        let mut expected = hop(0, &line, "a", "b");
+        expected["timestamp"] = json!(UTC);
+        cases.check(format!("Received: {line}\r\n\r\n"), single(expected));
+    }
+    let line = format!("from a by b (unfinished; {BASE}");
+    cases.check(
+        format!("Received: {line}\r\n\r\n"),
+        single(hop(0, &line, "a", "b")),
+    );
+}
+
+#[test]
 fn line_limit_keeps_whole_utf8_scalars() {
     let prefix = "x".repeat(4095);
     let message = format!("Received: {prefix}é\r\n\r\n");

@@ -198,7 +198,7 @@ fn forbidden_character(c: char) -> bool {
         )
 }
 
-fn domain(value: &str) -> bool {
+pub(crate) fn domain(value: &str) -> bool {
     value.len() <= 253
         && value
             .rsplit_once('.')
@@ -214,7 +214,7 @@ fn domain(value: &str) -> bool {
         && matches!(url::Host::parse(value), Ok(url::Host::Domain(_)))
 }
 
-fn mailbox(value: &str) -> bool {
+pub(crate) fn mailbox(value: &str) -> bool {
     let Some((local, host)) = value.split_once('@') else {
         return false;
     };

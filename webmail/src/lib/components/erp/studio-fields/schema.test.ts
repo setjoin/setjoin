@@ -86,6 +86,39 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(input)).toStrictEqual({ ok: true, fields: [field] });
 	});
 
+	it('rejects a different field key substituted while wrapping an indexed row', () => {
+		const input = new Proxy([field], {
+			get(target, key) {
+				if (key === '0') target[0] = { ...field, key: 'reference' };
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('rejects a nested accessor hidden by a row replacement without invoking it', () => {
+		const get = vi.fn(() => 'requestApproval');
+		const workflow = Object.defineProperty({ ...field.workflow }, 'action', { get });
+		const input = new Proxy([{ ...field, workflow }], {
+			get(target, key) {
+				if (key === '0') target[0] = field;
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('rejects an approval changed to a notification while wrapping the workflow', () => {
+		const row = new Proxy({ ...field }, {
+			get(target, key) {
+				if (key === 'workflow') Reflect.set(target, key, { ...field.workflow, action: 'notifyOwner' });
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it.each(['label', 'workflow'] as const)(
 		'rejects a primitive or null %s replaced during the first read',
 		(property) => {

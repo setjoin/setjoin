@@ -39,13 +39,28 @@ function hasDataValue(value: object, key: PropertyKey, expected: unknown): boole
 	return descriptor !== undefined && Object.hasOwn(descriptor, 'value') && descriptor.value === expected;
 }
 
+const fieldKeys = ['key', 'label', 'type', 'required', 'workflow'] as const;
+const workflowKeys = ['trigger', 'action'] as const;
+
+function sameRecordData(before: unknown, after: unknown, keys: readonly string[]): boolean {
+	if (!hasRecordShape(before, keys) || !hasRecordShape(after, keys)) return false;
+	return keys.every((key) => {
+		const left = Object.getOwnPropertyDescriptor(before, key);
+		const right = Object.getOwnPropertyDescriptor(after, key);
+		if (!left || !right || !Object.hasOwn(left, 'value') || !Object.hasOwn(right, 'value')) return false;
+		return left.value === right.value
+			|| (key === 'workflow' && sameRecordData(left.value, right.value, workflowKeys));
+	});
+}
+
 function readDataProperty(value: object, key: PropertyKey): PropertyDescriptor | undefined {
 	const descriptor = Object.getOwnPropertyDescriptor(value, key);
 	if (!descriptor || !Object.hasOwn(descriptor, 'value')) return undefined;
 	const item: unknown = Reflect.get(value, key);
 	if (item === descriptor.value) return descriptor;
-	// Svelte can wrap a nested object on first read. Its data descriptor must now agree.
-	if (item !== null && typeof item === 'object' && descriptor.value !== null && typeof descriptor.value === 'object') {
+	// Svelte can wrap rows and workflows on first read without changing their data.
+	const keys = typeof key === 'number' ? fieldKeys : key === 'workflow' ? workflowKeys : undefined;
+	if (keys && sameRecordData(descriptor.value, item, keys)) {
 		const wrapped = Object.getOwnPropertyDescriptor(value, key);
 		if (wrapped && Object.hasOwn(wrapped, 'value') && wrapped.value === item) return wrapped;
 	}
@@ -82,7 +97,7 @@ function member<T extends string>(values: readonly T[], value: unknown): value i
 function readWorkflow(value: unknown): Workflow | undefined {
 	let record: Record<string, unknown> | undefined;
 	try {
-		record = readRecord(value, ['trigger', 'action']);
+		record = readRecord(value, workflowKeys);
 	} catch {
 		return undefined;
 	}
@@ -140,7 +155,7 @@ function validateFields(input: unknown): SchemaResult {
 	for (let index = 0; index < count; index++) {
 		const descriptor = readDataProperty(input, index);
 		if (!descriptor) return { ok: false, error: 'invalidField' };
-		const row = readRecord(descriptor.value, ['key', 'label', 'type', 'required', 'workflow']);
+		const row = readRecord(descriptor.value, fieldKeys);
 		if (!row) return { ok: false, error: 'invalidField' };
 		const { key, label, type, required, workflow: rawWorkflow } = row;
 		if (typeof key !== 'string' || !/^[a-z][a-z0-9_]{0,31}$/.test(key) || reserved.has(key)) {
