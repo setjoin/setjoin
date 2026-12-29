@@ -231,6 +231,28 @@ describe('MirrorService', () => {
 		}
 	});
 
+	it('rejects an expired Windows menu selection without retiring the current bearer or adding a space', async () => {
+		const origin = 'https://drive.example.test';
+		const onTokenChange = vi.fn();
+		const windowsRoots = new WindowsRoots(userDataDir, {
+			choose: async () => undefined, review: async () => true, failed: async () => {},
+		});
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, windowsRoots, onTokenChange,
+			serverOrigin: origin, fetchFn: fakeFetch([]), deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.setPaused(true);
+			const token = fakeJwt(11);
+			await svc.refreshToken(token, new Date(Date.now() + 3_600_000).toISOString());
+			await expect(svc.addWindowsRoot(origin, token, new Date(0).toISOString(), 2)).rejects.toThrow('Invalid Drive bearer');
+			expect(onTokenChange).toHaveBeenCalledExactlyOnceWith(origin, token);
+			expect((await svc.status()).perSpace).toEqual([]);
+		} finally {
+			await svc.stop();
+		}
+	});
+
 	it('status() never throws when unconfigured and reports empty (list fields never null)', async () => {
 		const svc = new MirrorService({
 			native: fakeNative(),
@@ -2206,6 +2228,14 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', retireDuringLookup: true,
 		},
 		{
+			name: 'cancels Office launch at Drive token expiry during editor lookup', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', expireDuringLookup: true,
+		},
+		{
+			name: 'cancels Office launch when membership drops during editor lookup', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', loseMembershipDuringLookup: true,
+		},
+		{
 			name: 'cancels Office launch when the file changes during editor lookup', file: 'report.docx',
 			localBytes: 'x', baseVersionId: 1, error: 'file changed during open', editDuringLookup: 'edited',
 		},
@@ -2221,7 +2251,9 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		const launch = vi.fn(async () => undefined);
 		let authorizationSignal: AbortSignal | null | undefined;
 		let authorizations = 0;
-		const baseFetch = fakeFetch([{ id: 1, name: 'Team Space' }]);
+		const expiresAt = Date.now() + 3_600_000;
+		const cfg = { serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] };
+		let baseFetch = fakeFetch([{ id: 1, name: 'Team Space' }]);
 		const fetchFn: FetchLike = async (input, init) => {
 			const url = new URL(input);
 			if (url.pathname.endsWith('/files/23/office/local-open')) {
@@ -2247,6 +2279,15 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			officeSenderSignal: () => sender.signal,
 			localOffice: createLocalOfficeLauncher('linux', async () => {
 				if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) sender.abort();
+				if ('expireDuringLookup' in scenario && scenario.expireDuringLookup) {
+					vi.useFakeTimers({ toFake: ['Date'] });
+					vi.setSystemTime(expiresAt);
+				}
+				if ('loseMembershipDuringLookup' in scenario && scenario.loseMembershipDuringLookup) {
+					baseFetch = fakeFetch([]);
+					await svc.configure(cfg);
+					expect((await svc.status()).perSpace[0].state).toBe('policy-blocked');
+				}
 				if (typeof edit === 'string') await writeFile(path.join(rootOf(svc), file), edit);
 				if ('syncDuringLookup' in scenario && scenario.syncDuringLookup) {
 					const index = testMirrorIndex(native);
@@ -2259,8 +2300,8 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			pollMs: 10_000_000,
 		});
 		try {
-			await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
-			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			await svc.configure(cfg);
+			await svc.refreshToken(fakeJwt(1), new Date(expiresAt).toISOString());
 			await flush();
 			const syncedSha = createHash('sha256').update('x').digest('hex');
 			native.db.prepare(
@@ -2284,6 +2325,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 				expect(authorizationSignal?.aborted).toBe(true);
 			}
 		} finally {
+			if ('expireDuringLookup' in scenario && scenario.expireDuringLookup) vi.useRealTimers();
 			await svc.stop();
 			native.db.close();
 		}

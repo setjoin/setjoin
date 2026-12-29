@@ -324,6 +324,20 @@ describe('computeMutualFree', () => {
 		expect(after15!.durationMinutes).toBe(180);
 	});
 
+	it('keeps a final 15-minute opening and ignores conflicts starting at the range end', () => {
+		const end = `${date}T08:45:00Z`;
+		const schedule = state({
+			timeRange: { start: rangeStart, end },
+			attendees: new SvelteMap([['a@example.test', [busy(date, '08:00', '08:30')]]]),
+			selectedRoom: { id: '1', name: 'Room', busyIntervals: [busy(date, '08:45', '09:00')] }
+		});
+		expect(computeMutualFree(schedule).filter(slot => slot.attendeeFree)).toEqual([{
+			start: `${date}T08:30:00Z`, end, durationMinutes: 15, attendeeFree: true, roomFree: true
+		}]);
+		schedule.timeRange.end = `${date}T08:44:59Z`;
+		expect(computeMutualFree(schedule).filter(slot => slot.attendeeFree)).toEqual([]);
+	});
+
 	it('handles half-hour gap correctly', () => {
 		// Busy 09:00-10:00 and 10:30-11:00 — 30-min gap at 10:00-10:30
 		const s = state({

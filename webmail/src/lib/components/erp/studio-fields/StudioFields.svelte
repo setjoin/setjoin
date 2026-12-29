@@ -57,12 +57,11 @@
 	}
 
 	// Track only access and scope so locale changes and ordinary edits preserve the draft.
+	let prevKey: readonly (boolean | string | null | undefined)[] | undefined;
 	$effect.pre(() => {
-		void enabled;
-		void companyId;
-		void identityKey;
-		void capabilityKey;
-		void scopeKey;
+		const key = [enabled, companyId, identityKey, capabilityKey, scopeKey];
+		if (prevKey?.every((value, index) => value === key[index])) return;
+		prevKey = key;
 		fields = [];
 		change = null;
 		creating = blank();
@@ -74,7 +73,12 @@
 		document.getElementById(uid + '-label')?.focus();
 	}
 
+	function canChange(field: StudioField) {
+		return enabled === true && editing === null && fields.includes(field);
+	}
+
 	function edit(field: StudioField) {
+		if (!canChange(field)) return;
 		attempted = false;
 		editing = {
 			key: field.key,
@@ -105,9 +109,10 @@
 		finishEdit();
 	}
 
-	function remove(key: string) {
-		fields = fields.filter((row) => row.key !== key);
-		change = { kind: 'removed', key, at: Date.now() };
+	function remove(field: StudioField) {
+		if (!canChange(field)) return;
+		fields = fields.filter((row) => row !== field);
+		change = { kind: 'removed', key: field.key, at: Date.now() };
 		attempted = false;
 		focusLabel();
 	}
@@ -183,7 +188,7 @@
 										>{labels.edit}</Button>
 										<Button
 											variant="ghost" disabled={editing !== null}
-											aria-label={labels.remove + ' ' + field.key} onclick={() => remove(field.key)}
+											aria-label={labels.remove + ' ' + field.key} onclick={() => remove(field)}
 										>{labels.remove}</Button>
 									</div>
 								</li>

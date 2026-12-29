@@ -147,7 +147,7 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 	const bucketMs = bucketMinutes * 60 * 1000;
 	const startTime = Date.parse(timeRange.start);
 	const endTime = Date.parse(timeRange.end);
-	const totalBuckets = Math.floor((endTime - startTime) / bucketMs);
+	const totalBuckets = Math.ceil((endTime - startTime) / bucketMs);
 
 	if (totalBuckets <= 0) return [];
 
@@ -156,7 +156,7 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 
 	for (let i = 0; i < totalBuckets; i++) {
 		const t = startTime + i * bucketMs;
-		const bt = t + bucketMs;
+		const bt = Math.min(t + bucketMs, endTime);
 
 		let attendeeFree = true;
 		for (const iv of mergedAttendeeBusy) {
@@ -213,13 +213,14 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 		}
 
 		// End the run: [runStart, i)
-		const runEnd = i;
-		const durMinutes = (runEnd - runStart) * bucketMinutes;
+		const runStartMs = startTime + runStart * bucketMs;
+		const runEndMs = Math.min(startTime + i * bucketMs, endTime);
+		const durMinutes = (runEndMs - runStartMs) / 60_000;
 
 		// Only emit if duration >= MIN_SLOT_MINUTES (15 min)
 		if (durMinutes >= MIN_SLOT_MINUTES) {
-			const slotStart = isoBoundary(startTime + runStart * bucketMs);
-			const slotEnd = isoBoundary(startTime + runEnd * bucketMs);
+			const slotStart = isoBoundary(runStartMs);
+			const slotEnd = isoBoundary(runEndMs);
 			slots.push({
 				start: slotStart,
 				end: slotEnd,
@@ -260,7 +261,7 @@ export {
 
 export class SchedulingStore {
 	// ── $state fields ──
-	attendees: Map<string, BusyInterval[]> = $state(new SvelteMap<string, BusyInterval[]>());
+	attendees: Map<string, BusyInterval[]> = $state.raw(new SvelteMap<string, BusyInterval[]>());
 	timeRange: TimeRange = $state(defaultTimeRange());
 	selectedRoom: SelectedRoom | null = $state(null);
 	durationMinutes: number = $state(DEFAULT_DURATION_MINUTES);

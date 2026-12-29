@@ -53,10 +53,12 @@ export interface ActionHost {
 	/** #13 shared-mailbox use-surface: non-null while browsing a delegated
 	 *  mailbox's workspace — threaded into every JMAP call this store makes. */
 	accountOverride: string | null;
+	readonly workspaceSignal?: AbortSignal;
 	/** #13: set by `dispatch()` when a shared-context call is denied
 	 *  (accountNotFound/forbidden) — the page renders the "access removed"
 	 *  full-pane state instead of a toast. */
 	accessRevoked: boolean;
+	revokeSharedMailbox?(mailboxId: string): void;
 	loadEmails(reset?: boolean): Promise<void>;
 	refreshMailboxes(): Promise<void>;
 }
@@ -144,6 +146,7 @@ export function sharedWriteDenied(error: unknown) {
 
 interface Scope {
 	account: string | null;
+	signal?: AbortSignal;
 	current: Current;
 }
 
@@ -178,7 +181,8 @@ export class EmailActionStore {
 		this.#host = host;
 		const login = captureMailLogin();
 		const account = host.accountOverride;
-		this.#initialMailbox = () => login() && host.accountOverride === account;
+		const signal = host.workspaceSignal;
+		this.#initialMailbox = () => !signal?.aborted && login() && host.accountOverride === account;
 	}
 
 	private get host(): ActionHost {
@@ -195,9 +199,10 @@ export class EmailActionStore {
 	private capture(allowed: Current): Scope {
 		const login = captureMailLogin();
 		const account = this.host.accountOverride;
-		const current = () => login() && allowed() && account === this.host.accountOverride && !this.host.accessRevoked;
+		const signal = this.host.workspaceSignal;
+		const current = () => !signal?.aborted && login() && allowed() && account === this.host.accountOverride && !this.host.accessRevoked;
 		requireCurrent(current);
-		return { account, current };
+		return { account, signal, current };
 	}
 
 	async dispatch(action: EmailAction, allowed: Current = () => true): Promise<DispatchResult> {
@@ -220,7 +225,8 @@ export class EmailActionStore {
 			return result;
 		} catch (e) {
 			if (scope.account && scope.current() && sharedWriteDenied(e)) {
-				this.host.accessRevoked = true;
+				if (this.host.revokeSharedMailbox) this.host.revokeSharedMailbox(scope.account);
+				else this.host.accessRevoked = true;
 			}
 			throw e;
 		} finally {
@@ -723,6 +729,8 @@ export class EmailActionStore {
 		const res = await httpRequest(`/api/messages/${email.id}/recall`, {
 			method: 'POST',
 			loginRedirect: null,
+			signal: scope.signal,
+			stillCurrent: scope.current,
 			onError: (r) => {
 				nonOk = r;
 				return '';

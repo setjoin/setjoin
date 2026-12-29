@@ -233,15 +233,23 @@ export class MirrorService {
 	// ── bridge-facing API ──────────────────────────────────────────────────
 
 	async configure(cfg: { serverOrigin: string; spaces: MirrorSpaceConfig[] }): Promise<void> {
+		await this.applyConfiguration(cfg);
+	}
+
+	private async applyConfiguration(
+		cfg: { serverOrigin: string; spaces: MirrorSpaceConfig[] },
+		paired?: { token: string; expiresAt: string },
+	): Promise<void> {
 		this.shutdown.signal.throwIfAborted();
 		if (this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
 			throw new Error('Drive origin changed');
 		}
+		const expiry = paired ? this.checkBearer(paired.token, paired.expiresAt) : null;
 		this.serverOrigin = cfg.serverOrigin;
 		this.pendingSpaces = cfg.spaces;
 		// The SPA hands off a freshly minted Drive bearer immediately after
 		// configure. Never open a new Windows root using a previous login.
-		if (this.deps.windowsRoots) this.replaceToken(null, null);
+		if (this.deps.windowsRoots) this.replaceToken(paired?.token ?? null, expiry);
 		// Deselecting a space ends its display state even if the store is locked.
 		if (this.detachedSelections.size && Array.isArray(this.pendingSpaces)) {
 			const selected = new Set(this.pendingSpaces.map((space) => space?.spaceId));
@@ -254,17 +262,16 @@ export class MirrorService {
 
 	async addWindowsRoot(serverOrigin: string, token: string, expiresAt: string, spaceId: number): Promise<void> {
 		if (!this.deps.windowsRoots || !Number.isSafeInteger(spaceId) || spaceId < 1) throw new Error('Invalid Drive space');
-		this.checkAccount(token);
+		if (!serverOrigin) throw new Error('Invalid Drive origin');
 		if (this.spaces.has(spaceId) && this.serverOrigin === serverOrigin) {
 			await this.refreshToken(token, expiresAt);
 			return this.openRoot(spaceId);
 		}
-		await this.configure({
+		await this.applyConfiguration({
 			serverOrigin,
 			spaces: [...this.pendingSpaces.filter((s) => s.spaceId !== spaceId),
 				{ spaceId, excludes: [], acceptUnmanagedAclRisk: true }],
-		});
-		await this.refreshToken(token, expiresAt);
+		}, { token, expiresAt });
 		if (!this.spaces.has(spaceId) && !this.blockedSpaces.has(spaceId)) throw new Error('Drive root unavailable');
 	}
 
@@ -300,14 +307,19 @@ export class MirrorService {
 		this.accountId = id;
 	}
 
+	private checkBearer(token: string, expiresAt: string): number {
+		const expiry = Date.parse(expiresAt);
+		if (!token || !(expiry > Date.now())) throw new Error('Invalid Drive bearer');
+		this.checkAccount(token);
+		return expiry;
+	}
+
 	async refreshToken(token: string, expiresAt: string): Promise<void> {
 		this.shutdown.signal.throwIfAborted();
 		// Startup polling may precede configuration. The renderer sends a
 		// fresh bearer after configure. Never attach an unbound one later.
 		if (!this.serverOrigin) return;
-		const expiry = Date.parse(expiresAt);
-		if (!token || !(expiry > Date.now())) throw new Error('Invalid Drive bearer');
-		this.checkAccount(token);
+		const expiry = this.checkBearer(token, expiresAt);
 		this.replaceToken(token, expiry);
 		await this.refreshConfiguredSpaces();
 	}
@@ -361,6 +373,7 @@ export class MirrorService {
 		const sender = this.deps.officeSenderSignal?.();
 		const assertActive = () => {
 			if (sender?.aborted || this.shutdown.signal.aborted || this.vaultLocked ||
+				rt.mirror.aclMode !== 'acl' || this.tokenExpiresAt === null || Date.now() >= this.tokenExpiresAt ||
 				this.token !== token || this.tokenGeneration !== tokenGeneration ||
 				this.serverOrigin !== serverOrigin || this.spaces.get(spaceId) !== rt) {
 				throw new Error('office-local: mirror or session changed during open');

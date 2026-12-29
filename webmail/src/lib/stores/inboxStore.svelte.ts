@@ -72,6 +72,10 @@ const INBOX_PUSH_TYPES = ['Email', 'Mailbox'] as const;
 /** One bounded Email/changes page is enough to answer "did anything change". */
 const RESYNC_MAX_CHANGES = 64;
 
+function sharedReadDenied(error: unknown): boolean {
+	return isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden');
+}
+
 /** Email/query sort whitelist — must match jmap_email.sql's ORDER BY CASE
  *  (receivedAt/sentAt/size/subject/from; asc/desc + pinned-first applied server-side). */
 const SORT_PROPERTIES = ['receivedAt', 'sentAt', 'size', 'subject', 'from'] as const;
@@ -125,6 +129,7 @@ export class InboxStore {
 	set selectedEmail(email: Email | null) {
 		// Replacing a list row with full detail for the same ID keeps the current thread read.
 		if (this.#selectedEmail?.id !== email?.id) {
+			this.#detailGen++;
 			this.#threadGen++;
 			this.#replyProjection = undefined;
 		}
@@ -158,10 +163,13 @@ export class InboxStore {
 	}
 
 	async loadSelectedEmail(email: Email, current: () => boolean, primaryId?: string) {
-		const flags = this.beginFlagRead();
 		const signal = this.workspaceSignal;
 		const accountId = this.accountOverride ?? primaryId;
-		const stillCurrent = () => !signal.aborted && !this.accessRevoked && current() && this.selectedEmail?.id === email.id;
+		const selected = () => !signal.aborted && !this.accessRevoked && current() && this.selectedEmail?.id === email.id;
+		if (!selected()) return;
+		const ticket = ++this.#detailGen;
+		const stillCurrent = () => ticket === this.#detailGen && selected();
+		const flags = this.beginFlagRead();
 		this.#replyProjection = undefined;
 		try {
 			const rows = await emailGet([email.id], FULL_EMAIL_PROPS, signal,
@@ -170,8 +178,14 @@ export class InboxStore {
 			if (!stillCurrent() || rows.length !== 1 || full?.id !== email.id ||
 				(email.threadId && email.threadId !== full.threadId)) return;
 			flags.apply(full);
-			this.selectedEmail = withKnownSensitivity(full, this.selectedEmail ?? email);
-			if (accountId) this.#replyProjection = full;
+			// Only a newer thread read can have published since this detail read began.
+			const latest = this.replyProjection ?? full;
+			this.selectedEmail = withKnownSensitivity(latest, this.selectedEmail ?? email);
+			if (accountId) this.#replyProjection = latest;
+		} catch (error) {
+			if (!stillCurrent()) return;
+			if (this.accountOverride && sharedReadDenied(error)) this.revokeSharedMailbox(this.accountOverride);
+			throw error;
 		} finally {
 			flags.close();
 		}
@@ -199,7 +213,7 @@ export class InboxStore {
 	mutedTagId = $state<string | null>(null);
 	/** Focused/Other inbox-split tab (V078). Only meaningful on the plain Inbox view. */
 	focusTab = $state<'focused' | 'other'>('focused');
-	mutating = $state<Set<string>>(new SvelteSet<string>());
+	mutating = $state.raw<Set<string>>(new SvelteSet<string>());
 	/** Maps emailId → sendAt (ISO) for the Scheduled view. Populated by loadEmails. */
 	scheduledMap = $state<Record<string, string>>({});
 	/** Newsletter bundles from Email/bundles (B5). */
@@ -324,6 +338,7 @@ export class InboxStore {
 	};
 
 	#loadGen = 0;
+	#detailGen = 0;
 	#threadGen = 0;
 	#foldersGen = 0;
 	#bundlesGen = 0;
@@ -600,7 +615,8 @@ export class InboxStore {
 					fetched = inQueryOrder(ids, got.list);
 					if (searchFilter.text && fetched.length) {
 						try {
-							const snippets = await searchSnippetGet(filter, ids, options, signal);
+							const snippets = await searchSnippetGet(filter, ids, account
+								? { accountId: account, errorPolicy: 'throw', stillCurrent: current } : options, signal);
 							if (!current()) return;
 							const byId = new SvelteMap(snippets.map(s => [s.emailId, s] as const));
 							fetched = fetched.map(email => {
@@ -609,9 +625,10 @@ export class InboxStore {
 									? { ...email, searchSubject: snippet.subject, searchPreview: snippet.preview }
 									: email;
 							});
-						} catch {
+						} catch (error) {
 							// Highlights are optional. A superseded page is not.
 							if (!current()) return;
+							if (account && sharedReadDenied(error)) throw error;
 						}
 					}
 				}
@@ -691,6 +708,7 @@ export class InboxStore {
 	 */
 	async loadThread(email: Email, primaryId?: string): Promise<void> {
 		const ticket = ++this.#threadGen;
+		const detail = this.#detailGen;
 		const threadId = email.threadId || email.id;
 		const account = this.accountOverride;
 		const login = captureMailLogin();
@@ -721,13 +739,14 @@ export class InboxStore {
 				return;
 			}
 			msgs.forEach(flags.apply);
-			if (accountId) this.#replyProjection = msgs.find(msg => msg.id === email.id);
+			if (accountId && detail === this.#detailGen) this.#replyProjection = msgs.find(msg => msg.id === email.id);
+			const newerDetail = detail !== this.#detailGen ? this.replyProjection : undefined;
 			this.threadEmails = msgs
-				.slice()
+				.map(msg => newerDetail && msg.id === email.id ? newerDetail : msg)
 				.sort((a, b) => new Date(a.receivedAt ?? 0).getTime() - new Date(b.receivedAt ?? 0).getTime());
 		} catch (error) {
 			if (!stillCurrent()) return;
-			if (account && (isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden'))) {
+			if (account && sharedReadDenied(error)) {
 				this.revokeSharedMailbox(account);
 				return;
 			}

@@ -156,11 +156,9 @@
 		};
 	});
 
-	// Replacing the snapshot or either callback isolates feedback from earlier requests.
+	// Replacing the snapshot or its active callback isolates feedback from earlier requests.
 	const feedback = $derived.by(() => {
-		void view;
-		void onSelect;
-		void onRetry;
+		void (view ? onSelect : onRetry);
 		const state = $state({ pending: false, failed: false });
 		return state;
 	});

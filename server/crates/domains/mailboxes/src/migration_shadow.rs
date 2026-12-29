@@ -467,6 +467,8 @@ impl MigrationShadow {
     ) -> Result<(), MigrationError> {
         let folder = self.syncing_folder(folder)?;
         folder.check_cursor(from)?;
+        // A rejected response at the current cursor needs a valid retry before cutover.
+        folder.caught_up = false;
         if page.through <= from.sequence
             || page.sync_state.trim().is_empty()
             || page.tombstones.iter().any(|t| {
@@ -494,7 +496,6 @@ impl MigrationShadow {
         {
             return Err(MigrationError::InvalidPage);
         }
-        folder.caught_up = false;
         folder.pending = Some(page);
         folder.publish_if_ready();
         Ok(())
@@ -1003,6 +1004,31 @@ mod tests {
             Err(StaleWatermark)
         );
         assert_eq!(cursor(&run).sync_state.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn rejected_final_page_blocks_cutover_until_retry_and_delete_ack() {
+        let mut run = at(Phase::Shadow, 7);
+        let from = cursor(&run);
+        let deletion = delete(2, "a");
+        let mut bad = page(2, " ");
+        bad.tombstones.push(deletion.clone());
+        assert_eq!(run.stage_page("inbox", &from, bad), Err(InvalidPage));
+        assert!(cursor(&run) == from);
+        assert_eq!(run.next_tombstone("inbox"), Ok(None));
+        assert_eq!(run.transition(7, Transition::Cutover), Err(SyncIncomplete));
+
+        let mut retry = page(2, "next");
+        retry.tombstones.push(deletion.clone());
+        run.stage_page("inbox", &from, retry).unwrap();
+        assert_eq!(run.transition(7, Transition::Cutover), Err(SyncIncomplete));
+        run.acknowledge("inbox", &deletion).unwrap();
+        assert_eq!(cursor(&run).sequence, 2);
+        assert_eq!(
+            run.stage_page("inbox", &from, page(2, "next")),
+            Err(StaleWatermark)
+        );
+        assert_eq!(run.transition(7, Transition::Cutover), Ok(()));
     }
 
     #[test]

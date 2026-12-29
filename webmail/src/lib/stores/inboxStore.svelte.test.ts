@@ -29,7 +29,8 @@ vi.mock('$lib/jmap/client', () => ({
 	emailGetWithState: async (...a: unknown[]) => ({ list: await emailGet(...a), state: '1' }),
 	emailChanges: vi.fn(),
 	mailboxState: vi.fn().mockResolvedValue('1'),
-	isJmapMethodError: () => false,
+	isJmapMethodError: (error: { jmapType?: string } | null, type?: string) =>
+		!!error?.jmapType && (!type || error.jmapType === type),
 	emailSubmissionQuery: (...a: unknown[]) => emailSubmissionQuery(...a),
 	emailSubmissionGet: (...a: unknown[]) => emailSubmissionGet(...a),
 	emailBundles: (...a: unknown[]) => emailBundles(...a),
@@ -1308,6 +1309,92 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 });
 
 describe('InboxStore follow-up reads', () => {
+	it.each(['snippet', 'detail', 'write'])('withdraws shared mail on a current %s denial', async source => {
+		const s = new InboxStore();
+		s.accountOverride = 'team';
+		s.mailboxes = MAILBOXES;
+		const row = em('a', { bodyText: 'shared' });
+		s.emails = [row];
+		s.selectedEmail = row;
+		s.threadEmails = [row];
+		const workspace = s.workspaceSignal;
+		const denial = Object.assign(new Error('denied'), { jmapType: 'forbidden' });
+		if (source === 'snippet') {
+			s.rawSearch = 'report';
+			emailQuery.mockResolvedValueOnce({ ids: ['a'], total: 1, position: 0 });
+			emailGet.mockResolvedValueOnce([row]);
+			searchSnippetGet.mockRejectedValueOnce(denial);
+			await s.loadEmails();
+			expect(searchSnippetGet).toHaveBeenCalledOnce();
+		} else if (source === 'detail') {
+			emailGet.mockRejectedValueOnce(denial);
+			await expect(s.loadSelectedEmail(row, () => true)).rejects.toBe(denial);
+		} else {
+			emailSet.mockRejectedValueOnce(denial);
+			await expect(new EmailActionStore(s).dispatch({ type: 'star', email: row })).rejects.toBe(denial);
+		}
+		expect(workspace.aborted).toBe(true);
+		expect(s.accessRevoked).toBe(true);
+		expect(s.mailboxes).toEqual([]);
+		expect(s.emails).toEqual([]);
+		expect(s.selectedEmail).toBeNull();
+		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('retires a pending write across a mailbox round trip without blocking the new row', async () => {
+		const s = new InboxStore();
+		s.accountOverride = 'team';
+		const actions = new EmailActionStore(s);
+		const discovery = Promise.withResolvers<void>();
+		loadSession.mockReturnValueOnce(discovery.promise);
+		emailSet.mockReset().mockResolvedValue({ kind: 'online', response: { updated: { a: null } } });
+		const pending = actions.dispatch({ type: 'star', email: em('a') });
+		s.accountOverride = null;
+		s.accountOverride = 'team';
+		s.emails = [em('a')];
+		await actions.dispatch({ type: 'star', email: s.emails[0] });
+		discovery.resolve();
+		await expect(pending).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).toHaveBeenCalledOnce();
+		expect(s.emails[0].keywords?.$flagged).toBe(true);
+	});
+
+	it('retires a superseded detail failure but still reports a current failure', async () => {
+		const s = new InboxStore();
+		const row = em('a');
+		s.selectedEmail = row;
+		const older = Promise.withResolvers<Email[]>();
+		emailGet.mockReturnValueOnce(older.promise).mockRejectedValueOnce(new Error('current'));
+		const pending = s.loadSelectedEmail(row, () => true, '41');
+		await expect(s.loadSelectedEmail(row, () => true, '41')).rejects.toThrow('current');
+		older.reject(new Error('superseded'));
+		await expect(pending).resolves.toBeUndefined();
+	});
+
+	it.each(['thread', 'detail'])('keeps a newer reply address when an earlier %s read finishes last', async first => {
+		const s = new InboxStore();
+		const row = em('a');
+		s.selectedEmail = row;
+		const older = Promise.withResolvers<Email[]>();
+		threadGet.mockResolvedValueOnce([{ id: 'a', emailIds: ['a', 'b'] }]);
+		const other = em('b', { threadId: 'a' });
+		const current = em('a', { replyTo: [{ email: 'current@example.test' }] });
+		const old = em('a', { replyTo: [{ email: 'old@example.test' }] });
+		emailGet.mockReturnValueOnce(older.promise)
+			.mockResolvedValueOnce(first === 'thread' ? [current] : [current, other]);
+		const detail = () => s.loadSelectedEmail(row, () => true, '41');
+		const thread = () => s.loadThread(row, '41');
+		const pending = first === 'thread' ? thread() : detail();
+		await vi.waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+		await (first === 'thread' ? detail() : thread());
+		older.resolve(first === 'thread' ? [old, other] : [old]);
+		await pending;
+		expect(s.threadEmails.map(card => card.id)).toEqual(['a', 'b']);
+		for (const copy of [s.selectedEmail, s.threadEmails[0], s.replyProjection]) {
+			expect(copy?.replyTo).toEqual([{ email: 'current@example.test' }]);
+		}
+	});
+
 	it.each(['reopen', 'refresh'])('discards older detail and reply data after a same-ID %s', async action => {
 		const s = new InboxStore();
 		const row = em('a');

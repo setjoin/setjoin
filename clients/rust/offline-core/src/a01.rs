@@ -670,7 +670,8 @@ impl OfflineCore {
     pub fn a01_register_owner(&self, owner: &A01OwnerRecord) -> Result<String, OfflineError> {
         let owner_id = make_owner_id(&owner.origin, owner.user_id, &owner.account_id)?;
         self.a01_with_conn(|conn| {
-            conn.execute(
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT INTO mail_owners
                    (owner_id, origin, user_id, account_id, email, paired_at, last_active_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -688,6 +689,7 @@ impl OfflineCore {
                     owner.last_active_at
                 ],
             )?;
+            tx.commit()?;
             Ok(owner_id.clone())
         })
     }
@@ -903,7 +905,7 @@ impl OfflineCore {
                    flags = excluded.flags,
                    has_attachment = excluded.has_attachment,
                    cache_state = excluded.cache_state,
-                   synced_at = excluded.synced_at,
+                   synced_at = MAX(a01_messages.synced_at, excluded.synced_at),
                    from_ = excluded.from_,
                    to_ = excluded.to_,
                    cc = excluded.cc,

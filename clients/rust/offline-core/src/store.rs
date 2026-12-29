@@ -195,7 +195,12 @@ pub fn exec(conn: &Connection, sql: &str, params_json: &str) -> Result<u64, Offl
                 .into(),
         ));
     }
-    let n = conn.execute(sql, params_from_iter(params.iter().map(value_to_sql)))?;
+    let mut stmt = conn.prepare(sql)?;
+    // SQLite applies RETURNING writes before yielding the first result row.
+    if stmt.column_count() != 0 && !stmt.readonly() {
+        return Err(rusqlite::Error::ExecuteReturnedResults.into());
+    }
+    let n = stmt.execute(params_from_iter(params.iter().map(value_to_sql)))?;
     Ok(n as u64)
 }
 
@@ -859,6 +864,19 @@ mod sql_guard_tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn exec_rejects_returning_before_applying_the_write() {
+        let c = conn();
+        let sql = "INSERT INTO t0 VALUES (?1) RETURNING x";
+        assert!(matches!(
+            exec(&c, sql, "[1]"),
+            Err(OfflineError::Database(_))
+        ));
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+        assert_eq!(query(&c, sql, "[1]").unwrap(), r#"[{"x":1}]"#);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), r#"[{"x":1}]"#);
     }
 
     #[test]

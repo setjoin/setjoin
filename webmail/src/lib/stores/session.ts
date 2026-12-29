@@ -231,9 +231,11 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			}
 			return;
 		}
-		const res = await httpRequest(path, { loginRedirect: null, signal: mailLoginSignal(), stillCurrent: current, cache: 'no-store' });
+		const browserCurrent = () => current() && expectedSession === sessionRevision;
+		const res = await httpRequest(path, { loginRedirect: null, signal: mailLoginSignal(), stillCurrent: browserCurrent, cache: 'no-store' });
+		if (!browserCurrent()) return;
 		const session = await res.json() as JmapSession;
-		if (current() && session) jmapSession.set(session);
+		if (browserCurrent() && session) jmapSession.set(session);
 	} catch {
 		// non-ok / network error — strict fail-closed defaults remain active
 	} finally {

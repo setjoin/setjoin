@@ -94,6 +94,22 @@ describe('effectiveCaps', () => {
 		expect(get(sessionResolved)).toBe(true);
 	});
 
+	it('keeps an explicit capability withdrawal during browser discovery body decoding', async () => {
+		const body = Promise.withResolvers<unknown>();
+		const response = Response.json({});
+		const decode = vi.spyOn(response, 'json').mockReturnValueOnce(body.promise);
+		vi.mocked(httpRequest).mockResolvedValueOnce(response);
+		const loading = loadSessionStore();
+		await vi.waitFor(() => expect(decode).toHaveBeenCalledOnce());
+		jmapSession.set(null);
+		expect(vi.mocked(httpRequest).mock.calls[0][1]?.stillCurrent?.()).toBe(false);
+		body.resolve({ state: 'obsolete', effectiveCapabilities: { apps: { mail: true } } });
+		await loading;
+		expect(get(jmapSession)).toBeNull();
+		expect(get(effectiveCaps).enabledApps).toEqual([]);
+		expect(get(sessionResolved)).toBe(true);
+	});
+
 	it('fails closed (enabledApps=[], all flags false) when jmapSession is null', () => {
 		jmapSession.set(null);
 		const caps = get(effectiveCaps);
