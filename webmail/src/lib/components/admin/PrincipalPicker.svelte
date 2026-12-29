@@ -68,6 +68,9 @@
 	let listboxEl: HTMLElement | undefined = $state(undefined);
 	const listboxId = `pp-listbox-${Math.random().toString(36).slice(2, 9)}`;
 
+	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+	let searchGeneration = 0;
+
 	// ── Resolve on mount (and when value changes externally) ──
 	const selection = $derived({ kind, ids: [...value] });
 	let prevKey: typeof selection | undefined;
@@ -119,9 +122,6 @@
 	}
 
 	// ── Search (debounced) ──
-	let searchTimer: ReturnType<typeof setTimeout> | undefined;
-	let searchGeneration = 0;
-
 	function resetSearch() {
 		clearTimeout(searchTimer);
 		searchGeneration++;

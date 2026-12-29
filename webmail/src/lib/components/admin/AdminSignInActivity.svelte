@@ -146,7 +146,7 @@
 </script>
 
 <!-- D-F: aria-live region for async outcomes -->
-<div data-testid="admin-secure-live" class="visually-hidden" aria-live="polite" aria-atomic="true">{liveMessage}</div>
+<div data-testid="admin-secure-live" class="visually-hidden" aria-live="polite" aria-atomic="true">{#if liveMessage}{liveMessage}{/if}</div>
 
 <section data-testid="admin-signin-activity" class="asa-section" aria-labelledby="asa-heading">
 	<h2 id="asa-heading" class="asa-heading">{t('security.admin.heading')}</h2>
