@@ -213,6 +213,47 @@ describe('ThreeWayMatch', () => {
 		expect(onRequestRelease.mock.calls).toEqual([['B-37'], ['B-37']]);
 	});
 
+	it.each([
+		['company switch', 'capture'],
+		['disable', 'capture'],
+		['revocation', 'capture'],
+		['company switch', 'handoff'],
+		['disable', 'handoff'],
+		['company switch', 'throw']
+	])('detects a host %s during %s without a render', async (change, timing) => {
+		const match = documents();
+		let changed = false;
+		const onRequestRelease = vi.fn();
+		const component = mount(ThreeWayMatch, {
+			target: document.body,
+			props: {
+				get enabled() { return !(changed && change === 'disable'); },
+				get activeCompanyId() { return changed && change === 'company switch' ? 'C-18' : companyId; },
+				get match() { return changed && change === 'revocation' ? { revoked: true } as const : match; },
+				onRequestRelease
+			}
+		});
+		try {
+			flushSync();
+			const request = screen.getByRole('button');
+			expect(request).toBeEnabled();
+			if (timing === 'capture') {
+				request.addEventListener('click', () => { changed = true; }, { capture: true, once: true });
+			} else {
+				onRequestRelease.mockImplementationOnce(() => {
+					changed = true;
+					if (timing === 'throw') throw new Error('Host handoff failed');
+				});
+			}
+			await fireEvent.click(request);
+			expect(onRequestRelease.mock.calls).toEqual(timing === 'capture' ? [] : [['B-37']]);
+			if (change === 'disable') expect(screen.queryByRole('region')).not.toBeInTheDocument();
+			else expectTombstone();
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it.each(['deferred', 'synchronous', 'blocked then matched'])('does not redirect a click during a %s bill replacement', async timing => {
 		const onRequestRelease = vi.fn();
 		const snapshots = new SvelteMap([['current', documents()]]);
