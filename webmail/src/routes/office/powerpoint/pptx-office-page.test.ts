@@ -254,6 +254,36 @@ describe('/office/powerpoint', () => {
 		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
 	});
 
+	it.each(['nested', 'duplicate'])('withholds the deck for a %s slide shape tree', async kind => {
+		const tree = '<p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Unlisted text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>';
+		const body = kind === 'nested' ? `<p:extLst>${tree}</p:extLst>` : tree + '<p:spTree/>';
+		const slide = slideXml('').replace('<p:spTree></p:spTree>', body);
+		const contentBase64 = deckZip(slide, slideXml(''), slideXml(''));
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		const { container } = render(PowerPoint);
+		expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
+		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
+		expect(container).not.toHaveTextContent('Unlisted text');
+	});
+
+	it('keeps extension paragraphs and run metadata out of slideshow text', async () => {
+		const slide = slideXml(`<p:sp><p:txBody><a:p>
+			<a:r><a:rPr><a:extLst><a:ext uri="urn:example"><a:t>Run metadata</a:t></a:ext></a:extLst></a:rPr><a:t>Results </a:t></a:r>
+			<a:fld id="{00000000-0000-0000-0000-000000000001}" type="slidenum"><a:t>1</a:t></a:fld>
+		</a:p></p:txBody></p:sp><p:extLst><p:ext uri="urn:example">
+			<a:p><a:r><a:t>Extra paragraph</a:t></a:r></a:p>
+		</p:ext></p:extLst>`);
+		const contentBase64 = deckZip(slide, slideXml(''), slideXml(''));
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		const { container } = render(PowerPoint);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Start slideshow' }));
+		const dialog = screen.getByRole('dialog', { name: 'Slideshow' });
+		const preview = within(dialog).getByRole('article', { name: 'Slide preview' });
+		expect(within(preview).getByRole('heading').textContent).toBe('Results 1');
+		expect(dialog).not.toHaveTextContent(/Run metadata|Extra paragraph/);
+		expect(container).not.toHaveTextContent(/Run metadata|Extra paragraph/);
+	});
+
 	it('previews visible slide text in deck order and exports the pinned PDF', async () => {
 		const { container } = render(PowerPoint);
 		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');

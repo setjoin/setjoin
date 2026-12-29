@@ -417,6 +417,25 @@ describe('/office/excel', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		['nested data', '<sheetData/><sheetPr><sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData></sheetPr>'],
+		['mismatched row', '<sheetData><row r="2"><c r="A1"><v>2</v></c></row></sheetData>'],
+		['duplicate value', '<sheetData><row r="1"><c r="A1"><v>2</v><v>3</v></c></row></sheetData>'],
+		['duplicate formula', '<sheetData><row r="1"><c r="A1"><f>1+1</f><f>1+2</f><v>2</v></c></row></sheetData>'],
+		['nested value', '<sheetData><row r="1"><c r="A1"><f><v>2</v></f></c></row></sheetData>'],
+		['mixed inline value', '<sheetData><row r="1"><c r="A1" t="inlineStr"><v>2</v><is><t>3</t></is></c></row></sheetData>']
+	])('rejects ambiguous worksheet cells after recalculation (%s)', async (_, xml) => {
+		const contentBase64 = printWorkbook('', {
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${xml}</worksheet>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it.each(['0x10', '0b11', '   '])('rejects non-decimal numeric cells %j after recalculation', async value => {
 		const contentBase64 = printWorkbook('', {
 			'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
