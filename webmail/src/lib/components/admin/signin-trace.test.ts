@@ -1,5 +1,37 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { t } from '$lib/i18n';
+import SignInTrace from './SignInTrace.svelte';
 import { outcomeChip, OUTCOME_LEGEND, decisionVariant } from './signin-trace';
+
+const adminFetch = vi.hoisted(() => vi.fn());
+vi.mock('$lib/admin/client', () => ({ adminFetch }));
+
+describe('sign-in trace results', () => {
+	async function trace(body: unknown, ok = true) {
+		adminFetch.mockResolvedValueOnce({ ok, json: async () => body });
+		render(SignInTrace);
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '42' } });
+		await fireEvent.click(screen.getByRole('button', { name: t('admin.ca.trace.trace_btn') }));
+	}
+
+	it.each([
+		{ ok: false, body: { rows: [] } },
+		{ ok: true, body: {} },
+		{ ok: true, body: { rows: [{ id: 1, user_id: 42, decision: 'allow' }] } }
+	])('reports a failed or incomplete trace as an error ($body)', async ({ ok, body }) => {
+		await trace(body, ok);
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('admin.ca.trace.load_error'));
+	});
+
+	it('requires an explicit allow decision before describing an empty evaluation as default allow', async () => {
+		await trace({ rows: ['block', 'future_decision', 'allow'].map((decision, i) => ({
+			id: i + 1, user_id: 42, decision, report_only: false, evaluated: []
+		})) });
+		await screen.findByText('future_decision');
+		expect(screen.getAllByText(t('ca.trace.default_allow'))).toHaveLength(1);
+	});
+});
 
 describe('signin-trace helpers', () => {
 	it('maps every outcome to a chip matching shared-doc §1 (no local drift)', () => {
@@ -41,5 +73,6 @@ describe('signin-trace helpers', () => {
 		expect(decisionVariant('block')).toBe('danger');
 		expect(decisionVariant('allow')).toBe('success');
 		expect(decisionVariant('step_up')).toBe('warning');
+		expect(decisionVariant('future_decision')).toBe('neutral');
 	});
 });
