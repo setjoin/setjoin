@@ -130,9 +130,12 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 	// Start teardown before returning a confirmed revocation. Awaiting it inside the
 	// adapter would deadlock the coordinator, which drains this very call before purge.
 	function observe<T extends Awaited<ReturnType<Flush>>>(result: T): T {
-		if (!lifetime.signal.aborted) {
-			if (result === "revoked") revoke();
-			if (result === "retry") events.emit({ app: "mail", status: "retrying" });
+		if (result === "revoked") {
+			// After abort, upgrade only this epoch's shutdown. Its successor may reuse id.
+			if (lifetime.signal.aborted) requirePurge();
+			else revoke();
+		} else if (result === "retry" && !lifetime.signal.aborted) {
+			events.emit({ app: "mail", status: "retrying" });
 		}
 		return result;
 	}
@@ -293,7 +296,7 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 			...[...handoffs].map((handoff) => () => retire(handoff, initial)),
 		];
 		const results = await Promise.allSettled(actions.map(async (action) => action()));
-		// A positive revoke can arrive while ordinary shutdown drains the editor.
+		// A positive revoke can arrive while ordinary shutdown drains sync or an editor.
 		if (initial === "dispose" && closeMode === "purge") {
 			const purge = [
 				() => deps.purgeAccount(id),
@@ -321,16 +324,48 @@ export type OfflineIpcSession = Epoch["session"];
 export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 	let active: Epoch | null = null;
 	let retiring: Epoch | null = null;
-	let target: { id: string | null } = { id: null };
+	let target: { id: string | null; purge?: Promise<boolean> } = { id: null };
 	let transition: Promise<Epoch | null> | null = null;
 	let disposed = false;
+
+	// A revoked incoming or inactive owner can still have edits from a previous start.
+	// Keep its exact store on failure and publish the join handle before opening it.
+	type InactivePurge = { store?: OfficeRecovery; running?: Promise<boolean> };
+	const inactive = new Map<string, InactivePurge>();
+	function purgeInactive(id: string): Promise<boolean> {
+		const pending: InactivePurge = inactive.get(id) ?? {};
+		inactive.set(id, pending);
+		pending.running ??= Promise.resolve().then(async () => {
+			try {
+				pending.store ??= openRecovery(id, deps);
+				if (pending.store?.owner.accountId !== id) throw failure("Invalid Office owner");
+				await pending.store.purge();
+				inactive.delete(id);
+				return true;
+			} catch {
+				pending.running = undefined;
+				return false;
+			}
+		});
+		return pending.running;
+	}
+
+	async function drain(closing: Promise<unknown> | undefined, ids: string[]) {
+		const results = await Promise.allSettled([closing, ...ids.map(purgeInactive)]);
+		if (results.some((r) => r.status === "rejected" || r.value === false)) {
+			throw failure("Offline account transition failed");
+		}
+	}
 
 	/** Only the latest target can be admitted. Superseded requests receive no session. */
 	async function switchAccount(next: string | null): Promise<OfflineIpcSession | null> {
 		if (next !== null) checkAccount(next);
 		if (disposed && next !== null) return null;
 		if (active && active.id === next) return active.session;
-		if (!transition || target.id !== next) target = { id: next };
+		if (!transition || target.id !== next) {
+			const purge = next !== null && inactive.has(next) ? purgeInactive(next) : undefined;
+			target = { id: next, purge };
+		}
 		const request = target;
 		if (!transition) {
 			retiring ??= active;
@@ -341,6 +376,14 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 				try {
 					await sweep;
 					retiring = null;
+					// A switch may be superseded, including by revocation, during either sweep.
+					while (target.purge) {
+						const incoming = target;
+						const cleared = await incoming.purge;
+						if (target !== incoming) continue;
+						if (!cleared) throw failure("Offline account transition failed");
+						break;
+					}
 					const { id } = target;
 					if (id === null) return null;
 					const epoch = openEpoch(id, deps, () => {
@@ -370,22 +413,21 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 
 	async function revokeAccount(id: string): Promise<void> {
 		checkAccount(id);
-		if (retiring?.id === id) retiring.requirePurge();
-		if (active?.id === id || (transition && target.id === id)) await switchAccount(null);
-		else if (retiring?.id === id) await (transition ?? switchAccount(null));
-		else if (deps.officeRecovery) {
-			try {
-				await openRecovery(id, deps)?.purge();
-			} catch {
-				throw failure("Offline account transition failed");
-			}
+		const incoming = transition !== null && target.id === id;
+		if (retiring?.id === id) {
+			retiring.requirePurge();
+			await (transition && !incoming ? transition : switchAccount(null));
+		} else if (active?.id === id) {
+			await switchAccount(null);
+		} else {
+			await drain(incoming ? switchAccount(null) : undefined, deps.officeRecovery ? [id] : []);
 		}
 	}
 
 	/** Before quit, drain work and preserve the active cache. Prior revocations still apply. */
 	async function dispose(): Promise<void> {
 		disposed = true;
-		await switchAccount(null);
+		await drain(switchAccount(null), [...inactive.keys()]);
 	}
 
 	return { switchAccount, revokeAccount, dispose };

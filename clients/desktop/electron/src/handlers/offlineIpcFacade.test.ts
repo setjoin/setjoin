@@ -27,6 +27,17 @@ function gate() {
 	return { promise, release };
 }
 
+function recoveryStore(accountId: string) {
+	return {
+		owner: { accountId, serverOrigin },
+		save: vi.fn<OfficeRecovery["save"]>().mockResolvedValue(undefined),
+		purge: vi.fn<OfficeRecovery["purge"]>().mockResolvedValue(undefined),
+		settle: vi.fn<OfficeRecovery["settle"]>().mockResolvedValue(undefined),
+		pending: vi.fn<OfficeRecovery["pending"]>(),
+		read: vi.fn<OfficeRecovery["read"]>(),
+	};
+}
+
 function editor() {
 	const editing = gate();
 	const wipeTemp = vi.fn<OfficeEditor["wipeTemp"]>().mockResolvedValue(undefined);
@@ -93,13 +104,7 @@ describe("offline IPC account lifetime", () => {
 			.fn<OfflineIpcDependencies["purgeAccount"]>()
 			.mockResolvedValue(undefined);
 		const office = vi.fn<NonNullable<OfflineIpcDependencies["office"]>>();
-		const recovery = {
-			save: vi.fn<OfficeRecovery["save"]>().mockResolvedValue(undefined),
-			purge: vi.fn<OfficeRecovery["purge"]>().mockResolvedValue(undefined),
-			settle: vi.fn<OfficeRecovery["settle"]>().mockResolvedValue(undefined),
-			pending: vi.fn<OfficeRecovery["pending"]>(),
-			read: vi.fn<OfficeRecovery["read"]>(),
-		};
+		const recovery = recoveryStore("7");
 		const facade = createOfflineIpcFacade({
 			notes,
 			readMail,
@@ -303,13 +308,140 @@ describe("offline IPC account lifetime", () => {
 	});
 
 	it("coalesces revocations and cancels an incoming account before opening Notes", async () => {
-		const { facade, notes, purgeAccount } = await fixture();
+		const old = recoveryStore("7");
+		const incoming = recoveryStore("8");
+		const officeRecovery = vi
+			.fn(recoveryStore)
+			.mockReturnValueOnce(old)
+			.mockReturnValueOnce(incoming);
+		const { facade, notes, purgeAccount, wipe } = await fixture({ officeRecovery });
 		const open = vi.spyOn(notes, "openAccount");
+		const slow = gate();
+		incoming.purge.mockReturnValueOnce(slow.promise);
 		const switched = facade.switchAccount("8");
-		await Promise.all([facade.revokeAccount("8"), facade.revokeAccount("7")]);
+		const settled = vi.fn();
+		const revoked = facade.revokeAccount("8").then(settled);
+		const duplicate = facade.revokeAccount("8").then(settled);
+		const retiring = facade.revokeAccount("7");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(settled).not.toHaveBeenCalled();
+		expect(officeRecovery.mock.calls).toEqual([["7"], ["8"]]);
+		expect(old.purge.mock.calls).toEqual([[]]);
+		expect(incoming.purge.mock.calls).toEqual([[]]);
+		slow.release();
+		await Promise.all([revoked, duplicate, retiring]);
 		expect(await switched).toBeNull();
 		expect(open).not.toHaveBeenCalled();
 		expect(purgeAccount).toHaveBeenCalledOnce();
+		expect(purgeAccount.mock.calls).toEqual([["7"]]);
+		expect(wipe.mock.calls).toEqual([[7]]);
+	});
+
+	it("drains both owners on a partial failure and retries only the failed sweep", async () => {
+		const old = recoveryStore("7");
+		const incoming = recoveryStore("8");
+		const officeRecovery = vi
+			.fn(recoveryStore)
+			.mockReturnValueOnce(old)
+			.mockReturnValueOnce(incoming);
+		const { facade, notes } = await fixture({ officeRecovery });
+		const open = vi.spyOn(notes, "openAccount");
+		const slow = gate();
+		old.purge.mockRejectedValueOnce(new Error(privateText));
+		incoming.purge.mockReturnValueOnce(slow.promise);
+		const settled = vi.fn();
+		const error = /^Offline account transition failed$/;
+		const switched = expect(facade.switchAccount("8")).rejects.toThrow(error);
+		const revoked = expect(facade.revokeAccount("8").finally(settled)).rejects.toThrow(error);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(old.purge).toHaveBeenCalledOnce();
+		expect(settled).not.toHaveBeenCalled();
+		slow.release();
+		await Promise.all([switched, revoked]);
+		expect(open).not.toHaveBeenCalled();
+		expect(await facade.switchAccount("8")).not.toBeNull();
+		expect(old.purge.mock.calls).toEqual([[], []]);
+		expect(incoming.purge.mock.calls).toEqual([[]]);
+		expect(open.mock.calls).toEqual([[8]]);
+	});
+
+	// clients/DOX.md, Offline Office recovery. A previous start may have left edits
+	// even for an owner that has never had a live epoch in this process.
+	it("holds a fresh grant until an inactive owner's failed sweep succeeds", async () => {
+		const inactive = recoveryStore("8");
+		const officeRecovery = vi
+			.fn(recoveryStore)
+			.mockReturnValueOnce(recoveryStore("7"))
+			.mockReturnValueOnce(inactive);
+		const { facade, session, notes } = await fixture({ officeRecovery });
+		const open = vi.spyOn(notes, "openAccount");
+		const first = gate();
+		const retry = gate();
+		inactive.purge
+			.mockImplementationOnce(async () => {
+				await first.promise;
+				throw new Error(privateText);
+			})
+			.mockRejectedValueOnce(new Error(privateText))
+			.mockReturnValueOnce(retry.promise);
+		const failure = { message: "Offline account transition failed", stack: undefined };
+		const revoked = expect(facade.revokeAccount("8")).rejects.toMatchObject(failure);
+		expect(await facade.switchAccount("7")).toBe(session);
+		const denied = expect(facade.switchAccount("8")).rejects.toMatchObject(failure);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(open).not.toHaveBeenCalled();
+		expect(inactive.purge).toHaveBeenCalledOnce();
+		first.release();
+		await Promise.all([revoked, denied]);
+		await expect(facade.switchAccount("8")).rejects.toMatchObject(failure);
+		expect(open).not.toHaveBeenCalled();
+		const granted = facade.switchAccount("8");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(inactive.purge.mock.calls).toEqual([[], [], []]);
+		expect(officeRecovery.mock.calls).toEqual([["7"], ["8"]]);
+		expect(open).not.toHaveBeenCalled();
+		retry.release();
+		expect(await granted).not.toBeNull();
+		expect(open.mock.calls).toEqual([[8]]);
+		expect(officeRecovery.mock.calls).toEqual([["7"], ["8"], ["8"]]);
+	});
+
+	it("rechecks the latest target after joining an inactive owner's purge", async () => {
+		const { facade, recovery, notes } = await fixture();
+		const open = vi.spyOn(notes, "openAccount");
+		const slow = gate();
+		recovery.purge.mockReturnValueOnce(slow.promise);
+		const revoked = facade.revokeAccount("8");
+		await vi.advanceTimersByTimeAsync(0);
+		const superseded = facade.switchAccount("8");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(open).not.toHaveBeenCalled();
+		const latest = facade.switchAccount("9");
+		slow.release();
+		await revoked;
+		expect(await superseded).toBeNull();
+		expect(await latest).not.toBeNull();
+		expect(open.mock.calls).toEqual([[9]]);
+	});
+
+	it("refuses a foreign inactive store and retries the right owner on quit", async () => {
+		const foreign = recoveryStore("9");
+		const inactive = recoveryStore("8");
+		const officeRecovery = vi
+			.fn(recoveryStore)
+			.mockReturnValueOnce(recoveryStore("7"))
+			.mockReturnValueOnce(foreign)
+			.mockReturnValueOnce(inactive);
+		const { facade, session, notes, purgeAccount, wipe } = await fixture({ officeRecovery });
+		expect(session.putNote(note)).toBe(true);
+		await expect(facade.revokeAccount("8")).rejects.toThrow(/^Offline account transition failed$/);
+		expect(foreign.purge).not.toHaveBeenCalled();
+		await facade.dispose();
+		expect(officeRecovery.mock.calls).toEqual([["7"], ["8"], ["8"]]);
+		expect(inactive.purge.mock.calls).toEqual([[]]);
+		expect(notes.openAccount(7).get(note.id)).toEqual(note);
+		expect(wipe).not.toHaveBeenCalled();
+		expect(purgeAccount).not.toHaveBeenCalled();
 	});
 
 	it("ignores an old link observation even after the same identity signs back in", async () => {
@@ -344,6 +476,82 @@ describe("offline IPC account lifetime", () => {
 		expect(f.purgeAccount.mock.calls).toEqual([["7"]]);
 		expect(() => f.session.handlers.offline_mail_peek()).toThrow(/revoked/);
 		if (work === "flushOutbox") expect(f.readMail).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["readMail", "revoked"],
+		["flushOutbox", "revoked"],
+		["readMail", "retry"],
+		["flushOutbox", "retry"],
+	] as const)("drains a late %s %s on quit and purges only on denial", async (work, result) => {
+		const f = await fixture();
+		const { deps } = editor();
+		deps.edit = async () => editedHash;
+		const upload = vi.fn<OfficeEditor["upload"]>().mockResolvedValue("Unconfirmed");
+		f.office.mockReturnValueOnce({ ...deps, upload });
+		await expect(f.session.handlers.offline_office_open(11, 12, "libreoffice")).rejects.toThrow(
+			/^Offline Office operation failed$/,
+		);
+		expect(f.recovery.save).toHaveBeenCalledOnce();
+		expect(f.session.putNote(note)).toBe(true);
+		const reply = gate();
+		f[work].mockReturnValueOnce(reply.promise.then(() => result));
+		await f.session.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const [, ctx] = f[work].mock.calls[0];
+		const stopped = vi.fn();
+		const shutdown = f.facade.dispose().then(stopped);
+		expect(ctx.signal.aborted).toBe(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(stopped).not.toHaveBeenCalled();
+		expect(f.recovery.purge).not.toHaveBeenCalled();
+		reply.release();
+		await shutdown;
+		const denied = result === "revoked";
+		expect(f.purgeAccount.mock.calls).toEqual(denied ? [["7"]] : []);
+		expect(f.wipe.mock.calls).toEqual(denied ? [[7]] : []);
+		expect(f.recovery.purge.mock.calls).toEqual(denied ? [[]] : []);
+		expect(f.notes.openAccount(7).get(note.id)).toEqual(denied ? null : note);
+		expect(f.recovery.settle).not.toHaveBeenCalled();
+		expect(upload).toHaveBeenCalledOnce();
+		expect(f[work]).toHaveBeenCalledOnce();
+		if (work === "flushOutbox") expect(f.readMail).not.toHaveBeenCalled();
+	});
+
+	it("keeps a late adapter denial mandatory across a failed shutdown sweep", async () => {
+		const { facade, session, readMail, recovery } = await fixture();
+		const reply = gate();
+		readMail.mockReturnValueOnce(reply.promise.then(() => "revoked" as const));
+		recovery.purge.mockRejectedValueOnce(new Error(privateText));
+		await session.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const shutdown = facade.dispose();
+		reply.release();
+		await expect(shutdown).rejects.toMatchObject({
+			message: "Offline account transition failed",
+			stack: undefined,
+		});
+		await facade.dispose();
+		expect(recovery.purge.mock.calls).toEqual([[], []]);
+		expect(await facade.switchAccount("7")).toBeNull();
+	});
+
+	it("does not apply the old adapter's denial to a pending new grant for the same ID", async () => {
+		const { facade, session, flushOutbox, purgeAccount, recovery } = await fixture();
+		const reply = gate();
+		flushOutbox.mockReturnValueOnce(reply.promise.then(() => "revoked" as const));
+		await session.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const superseded = facade.switchAccount("8");
+		const fresh = facade.switchAccount("7");
+		reply.release();
+		expect(await superseded).toBeNull();
+		const current = await fresh;
+		expect(current).not.toBe(session);
+		expect(current?.putNote(note)).toBe(true);
+		expect(() => session.putNote(note)).toThrow(/revoked/);
+		expect(purgeAccount.mock.calls).toEqual([["7"]]);
+		expect(recovery.purge.mock.calls).toEqual([[]]);
 	});
 
 	it.each(["purgeAccount", "wipeAccount", "handoff.revoke"])(
