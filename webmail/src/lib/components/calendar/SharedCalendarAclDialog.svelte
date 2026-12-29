@@ -91,7 +91,9 @@
 			|| session.calendarName !== calendarName || session.canManage !== canManage;
 		const incoming = open ? entries.map(entry => ({ ...entry })) : [];
 		// Refresh clean rows without replaying parent data when a save finishes.
-		if (!starting && untrack(() => dirty || saving || removal || discarding)) return;
+		if (!starting && untrack(() => dirty || saving || discarding)) return;
+		const target = untrack(() => removal);
+		if (target && !incoming.some(entry => entry.email === target)) removal = null;
 		baseline = incoming;
 		draft = incoming;
 		if (!starting) return;

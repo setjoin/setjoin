@@ -129,6 +129,30 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).toHaveBeenCalledExactlyOnceWith([]);
 	});
 
+	it('keeps refreshed grants when cancelling or confirming a pending removal', async () => {
+		const { entries, onSave, rerender } = setup();
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await rerender({ entries: [...entries, { email: sam, role: 'read' }] });
+		await escape();
+		expect(roleFor(sam)).toHaveValue('read');
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await rerender({ entries: [...entries, { email: sam, role: 'write' }] });
+		await fireEvent.click(button('Remove access'));
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: sam, role: 'write' }]);
+	});
+
+	it('dismisses a removal when the grant disappears during confirmation', async () => {
+		const { rerender, onSave } = setup();
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await rerender({ entries: [] });
+		expect(screen.queryByRole('dialog', { name: 'Remove access' })).toBeNull();
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('protects unsaved changes and resets the draft after closing', async () => {
 		const { onClose, onSave, rerender } = setup();
 		await addPerson(sam);

@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	import { SvelteDate } from 'svelte/reactivity';
+	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import type { AvailabilityInterval, CalendarResource } from '$lib/types/jmap';
 
 	export interface BookingResource extends Omit<CalendarResource, 'email'> {
@@ -68,6 +68,7 @@
 		manual: label('Delegate approval', '代理人审批', 'Freigabe durch Vertretung'),
 		'decline-conflict': label('Decline on conflict', '冲突时拒绝', 'Bei Konflikt ablehnen')
 	});
+	const policyLabel = $derived(Object.hasOwn(policies, resource.bookingPolicy) ? policies[resource.bookingPolicy] : null);
 	const statuses = $derived({
 		available: label('Available', '可用', 'Verfügbar'),
 		tentative: t('calendar.roster.tentative'),
@@ -95,10 +96,13 @@
 		if (typeof timeZone !== 'string' || !/^(?:UTC|GMT|[A-Za-z_]+\/\S+)$/i.test(timeZone)) return null;
 		try {
 			const day = new Intl.DateTimeFormat(localeCode(), { timeZone, dateStyle: 'medium' });
-			const clock = new Intl.DateTimeFormat(localeCode(), {
+			const options = {
 				timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
-			});
-			return { day, clock };
+			} as const;
+			const minutes = new Intl.DateTimeFormat(localeCode(), options);
+			const seconds = new Intl.DateTimeFormat(localeCode(), { ...options, second: '2-digit' });
+			const milliseconds = new Intl.DateTimeFormat(localeCode(), { ...options, second: '2-digit', fractionalSecondDigits: 3 });
+			return { day, minutes, seconds, milliseconds };
 		} catch {
 			return null;
 		}
@@ -113,7 +117,8 @@
 
 		function timeRange(start: number, end: number) {
 			if (!formatters || !Number.isFinite(start) || !Number.isFinite(end) || start >= end) return null;
-			const { day, clock } = formatters;
+			const { day, minutes, seconds, milliseconds } = formatters;
+			const clock = start % 1000 || end % 1000 ? milliseconds : start % 60_000 || end % 60_000 ? seconds : minutes;
 			const startDay = day.format(start);
 			const endDay = day.format(end);
 			const from = clock.formatToParts(start);
@@ -126,17 +131,20 @@
 			return `${startDay} · ${startTime} – ${startDay === endDay ? '' : endDay + ' '}${clock.format(end)}`;
 		}
 
-		return slots.map((slot) => {
+		const counts = new SvelteMap<string, number>();
+		for (const slot of slots) counts.set(slot.id, (counts.get(slot.id) ?? 0) + 1);
+		return slots.map((slot, index) => {
+			const unique = counts.get(slot.id) === 1;
 			const start = parseInstant(slot.start);
 			const time = timeRange(start, parseInstant(slot.end));
 			const amount = slot.conflictPercentage;
 			const validAmount = Number.isFinite(amount) && amount >= 0 && amount <= 100;
-			const status = time && validLead && validAmount ? statusFor(slot, bookingPolicy) : null;
+			const status = unique && policyLabel && time && validLead && validAmount ? statusFor(slot, bookingPolicy) : null;
 			const disabled = !status || status === 'conflict' || status === 'declined';
 			return {
 				slot, status, disabled,
 				// Retire the native checked state if a refresh replaces or blocks this interval.
-				key: JSON.stringify([resource.id, slot.id, slot.start, slot.end, disabled]),
+				key: JSON.stringify([resource.id, slot.id, slot.start, slot.end, disabled, unique ? null : index]),
 				time: time ?? label('Invalid time', '时间无效', 'Ungültige Zeit'),
 				percentage: validAmount ? percent.format(amount / 100) : null,
 				shortNotice: time !== null && validLead && start - nowMs < minimumLeadMinutes * 60_000
@@ -158,7 +166,7 @@
 	<Card title={resource.name}>
 		<div class="details">
 			<span>{resource.resourceType === 'room' ? label('Room', '会议室', 'Raum') : label('Equipment', '设备', 'Gerät')}</span>
-			<Badge variant="accent" label={policies[resource.bookingPolicy]} />
+			<Badge variant="accent" label={policyLabel ?? t('calendar.roster.status_unknown')} />
 			<span>{t('calendar.rooms.capacity_label')} {resource.capacity ?? t('calendar.roster.status_unknown')}</span>
 			<span>{t('calendar.scheduling.working_hours')} {resource.workingHours} ({resource.timeZone})</span>
 		</div>

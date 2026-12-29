@@ -146,7 +146,9 @@
 	async function saveDefault() {
 		const current = session;
 		if (!current || !defaultsEnabled || defSaving) return;
-		if (defAudience === 'ou' && !defDeptId) {
+		const departmentId = Number(defDeptId);
+		if (defAudience === 'ou' && (!Number.isSafeInteger(departmentId) || departmentId <= 0 ||
+			String(departmentId) !== defDeptId || !departments?.some(node => node.id === defDeptId))) {
 			defError = t('sharing.pick_department');
 			return;
 		}
@@ -154,7 +156,7 @@
 		defError = '';
 		const audience = defAudience;
 		const level = defLevel;
-		const audienceRef = audience === 'ou' ? Number(defDeptId) : audience === 'group' ? (myDefault?.audienceRef ?? 0) : 0;
+		const audienceRef = audience === 'ou' ? departmentId : audience === 'group' ? (myDefault?.audienceRef ?? 0) : 0;
 		try {
 			const id = await setMyDefault(audience, audienceRef, level);
 			if (session !== current) return;

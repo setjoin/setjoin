@@ -11,9 +11,9 @@ const EDT_END = '2026-11-01T05:45:00Z';
 const EST_START = '2026-11-01T06:15:00Z';
 const EST_END = '2026-11-01T06:45:00Z';
 
-function offsetLabel(iso: string): string {
+function offsetLabel(iso: string, zone = ZONE): string {
 	const parts = new Intl.DateTimeFormat('en-US', {
-		timeZone: ZONE,
+		timeZone: zone,
 		timeZoneName: 'shortOffset'
 	}).formatToParts(new SvelteDate(iso));
 	return parts.find((part) => part.type === 'timeZoneName')?.value ?? '';
@@ -83,6 +83,26 @@ describe('AvailabilityResults', () => {
 		await fireEvent.click(buttons[0]);
 		expect(onPick).toHaveBeenCalledTimes(1);
 		expect(onPick).toHaveBeenCalledWith(edtSlot);
+	});
+
+	it('distinguishes both 01:15 slots across a two-hour rollback', async () => {
+		const zone = 'Antarctica/Troll';
+		const early = { ...edtSlot, start: '2026-10-24T23:15:00Z', end: '2026-10-24T23:45:00Z' };
+		const late = { ...estSlot, start: '2026-10-25T01:15:00Z', end: '2026-10-25T01:45:00Z' };
+		const onPick = vi.fn();
+		render(AvailabilityResults, {
+			result: {
+				...result, slots: [early, late],
+				windows: [{ ...result.windows[0], start: '2026-10-24T22:00:00Z', end: '2026-10-25T03:00:00Z' }]
+			},
+			labels: [], checkedAt: null, zone, onPick
+		});
+		const buttons = screen.getAllByRole('button');
+		expect(offsetLabel(early.start, zone)).not.toBe(offsetLabel(late.start, zone));
+		expect(buttons[0]).toHaveTextContent(`01:15 (${offsetLabel(early.start, zone)})`);
+		expect(buttons[1]).toHaveTextContent(`01:15 (${offsetLabel(late.start, zone)})`);
+		await fireEvent.click(buttons[1]);
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(late);
 	});
 
 	it('disables slot buttons while rechecking and marks the picking slot', () => {
@@ -197,6 +217,22 @@ describe('AvailabilityResults', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
 		expect(screen.queryByText(/^Free:/)).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('preserves sub-millisecond conflicts at the window boundary and between free gaps', () => {
+		const busy = [
+			{ start: '2026-11-01T04:00:00.000000003Z', end: '2026-11-01T04:00:00.000000004Z' },
+			{ start: '2026-11-01T03:00:00Z', end: '2026-11-01T04:00:00.000000001Z' }
+		];
+		render(AvailabilityResults, {
+			result: { ...result, slots: [], windows: [
+				{ ...result.windows[0], people: [{ index: 0, state: 'known', busy }] }
+			] },
+			labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		expect(screen.getByText('Busy')).toBeVisible();
+		expect(screen.getByText(/^Busy:/)).toHaveTextContent('Busy: 04:00 – 04:00:00.000000001, 04:00:00.000000003 – 04:00:00.000000004');
+		expect(screen.getByText(/^Free:/)).toHaveTextContent('Free: 04:00:00.000000001 – 04:00:00.000000003, 04:00:00.000000004 – 08:00');
 	});
 
 	it('identifies a fully busy window without inventing a free gap', () => {

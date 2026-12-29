@@ -129,6 +129,30 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).toHaveBeenCalledTimes(2);
 	});
 
+	it('retires a selection when its ID becomes ambiguous and leaves unrelated slots usable', async () => {
+		const { rerender, onSelect } = setup();
+		await fireEvent.click(screen.getByRole('radio'));
+		await rerender({ slots: [first, first, { ...first, declined: true }, second] });
+		expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+		const ambiguous = screen.getAllByRole('radio', { name: /09:00.*Unknown/ });
+		expect(ambiguous).toHaveLength(3);
+		for (const radio of ambiguous) {
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		expect(onSelect).toHaveBeenCalledOnce();
+		await fireEvent.click(screen.getByRole('radio', { name: /10:00.*Available/ }));
+		expect(onSelect).toHaveBeenLastCalledWith(second);
+	});
+
+	it('withholds selection when the booking policy is unrecognized', async () => {
+		const { onSelect } = setup([first], { bookingPolicy: 'other' as BookingResource['bookingPolicy'] });
+		const radio = screen.getByRole('radio', { name: /Unknown/ });
+		expect(radio).toBeDisabled();
+		await fireEvent.click(radio);
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
 	it('updates copy and percentage formatting without remounting the selected slot', async () => {
 		setup([first, { ...second, conflictPercentage: 12.5 }], { bookingPolicy: 'manual' });
 		expect(screen.getByText('Delegate approval')).toBeVisible();
@@ -146,6 +170,15 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(screen.getByRole('meter', { name: /Konflikte 12,5\s*%/ })).toBeVisible();
 		expect(radio).toHaveAccessibleName(/Freigabe erforderlich/);
 		expect(radio).toBeChecked();
+	});
+
+	it('preserves sub-minute endpoints in the room clock', () => {
+		setup([
+			{ ...first, start: '2026-12-03T09:00:01Z', end: '2026-12-03T09:00:59Z' },
+			{ ...second, start: '2026-12-03T10:00:00.250Z', end: '2026-12-03T10:00:00.750Z' }
+		]);
+		expect(screen.getByRole('radio', { name: /09:00:01.*09:00:59/ })).toBeEnabled();
+		expect(screen.getByRole('radio', { name: /10:00:00\.250.*10:00:00\.750/ })).toBeEnabled();
 	});
 
 	it('distinguishes the two local times during a daylight saving fallback', () => {

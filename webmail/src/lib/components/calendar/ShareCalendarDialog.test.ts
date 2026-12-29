@@ -232,6 +232,30 @@ describe('ShareCalendarDialog', () => {
 		await screen.findByRole('radiogroup');
 		await tick();
 		expect(directoryTree).toHaveBeenCalledOnce();
+		await fireEvent.click(screen.getByText('Save'));
+		expect(setMyDefault).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toBeVisible();
+	});
+
+	it('saves only a listed department whose numeric ID preserves the selection', async () => {
+		const department = { name: 'Engineering', parentId: null, path: '/eng', depth: 0, memberCount: 3, hasManagers: false };
+		directoryTree.mockResolvedValueOnce([
+			{ ...department, id: '5' },
+			{ ...department, name: 'Research', id: '9007199254740993' }
+		]);
+		getSharingOverview.mockResolvedValue({
+			...OVERVIEW_OFF, defaultsEnabled: true,
+			myDefaults: [{ id: 3, ownerScope: 'user', audience: 'ou', audienceRef: 5, level: 'read' }]
+		});
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		const select = (await screen.findByRole('option', { name: 'Research' })).closest('select')!;
+		await fireEvent.change(select, { target: { value: '9007199254740993' } });
+		await fireEvent.click(screen.getByText('Save'));
+		expect(setMyDefault).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toBeVisible();
+		await fireEvent.change(select, { target: { value: '5' } });
+		await fireEvent.click(screen.getByText('Save'));
+		expect(setMyDefault).toHaveBeenCalledExactlyOnceWith('ou', 5, 'read');
 	});
 
 	it('rolls back to the submitted level even if the selection changed during the first save', async () => {
