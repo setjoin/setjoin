@@ -151,9 +151,9 @@ fn valid_id(id: &str) -> bool {
             .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
-/// Check the RFC 8601 payload after the ARC instance tag. ARC can carry
-/// a pass, but only the independent chain verifier can attest to it.
-pub(super) fn validate_arc_payload(body: &str) -> Result<(), Denial> {
+/// Report a top-level SPF pass in the RFC 8601 payload after the ARC
+/// instance tag. Only the independent verifier can attest to alignment.
+pub(super) fn validate_arc_payload(body: &str) -> Result<bool, Denial> {
     let mut parser = Parser::new(body, MAX_COMMENT_DEPTH)?;
     parser.service()?;
     let mut methods_left = MAX_METHODS;
@@ -266,14 +266,15 @@ impl<'a> Parser<'a> {
         Ok(id)
     }
 
-    fn results(&mut self, methods_left: &mut usize, allow_pass: bool) -> Result<(), Denial> {
+    fn results(&mut self, methods_left: &mut usize, allow_pass: bool) -> Result<bool, Denial> {
         let mut first = true;
+        let mut spf_pass = false;
         loop {
             let method = self.keyword()?;
             self.cfws()?;
             if method.eq_ignore_ascii_case("none") {
                 return if first && self.rest.is_empty() {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(Denial::InvalidHeader)
                 };
@@ -290,8 +291,10 @@ impl<'a> Parser<'a> {
             }
             self.required('=')?;
             let result = self.keyword()?;
+            let pass = result.eq_ignore_ascii_case("pass");
+            spf_pass |= pass && method.eq_ignore_ascii_case("spf");
             if !allow_pass
-                && result.eq_ignore_ascii_case("pass")
+                && pass
                 && ["dmarc", "spf", "dkim", "arc"]
                     .iter()
                     .any(|m| method.eq_ignore_ascii_case(m))
@@ -300,7 +303,7 @@ impl<'a> Parser<'a> {
             }
             self.properties()?;
             if self.rest.is_empty() {
-                return Ok(());
+                return Ok(spf_pass);
             }
             self.required(';')?;
         }
