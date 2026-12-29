@@ -534,11 +534,30 @@ impl TextLevels {
     }
 }
 
-fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, EditError> {
-    let Some(sp_pr) = child(shape, PM_NS, "spPr") else {
+fn shape_transform<'a, 'input>(
+    shape: Node<'a, 'input>,
+) -> Result<Option<Node<'a, 'input>>, EditError> {
+    let unique = |parent: Node<'a, 'input>, ns: &str, name: &str| {
+        let mut nodes = parent.children().filter(|n| is_el(*n, ns, name));
+        let first = nodes.next();
+        if nodes.next().is_some() {
+            return Err(invalid_edit(format!("duplicate geometry element {name}")));
+        }
+        Ok(first)
+    };
+    let Some(props) = unique(shape, PM_NS, "spPr")? else {
         return Ok(None);
     };
-    let Some(xfrm) = child(sp_pr, A_NS, "xfrm") else {
+    let transform = unique(props, A_NS, "xfrm")?;
+    if let Some(xfrm) = transform {
+        unique(xfrm, A_NS, "off")?;
+        unique(xfrm, A_NS, "ext")?;
+    }
+    Ok(transform)
+}
+
+fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, EditError> {
+    let Some(xfrm) = shape_transform(shape)? else {
         return Ok(None);
     };
     let off = child(xfrm, A_NS, "off");
@@ -1856,9 +1875,7 @@ pub(crate) fn set_placeholder_geometry(
         )));
     }
     let shape = unique_placeholder(root, part, selector)?;
-    let updated = if let Some(xfrm) =
-        child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm"))
-    {
+    let updated = if let Some(xfrm) = shape_transform(shape)? {
         let (off, ext) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry)?;
         replace_element_inner(&xml, xfrm.range(), &format!("{off}{ext}"))
             .ok_or_else(|| invalid_edit(format!("{part}: could not rewrite a:xfrm")))?
@@ -1941,8 +1958,7 @@ fn ensure_slide_shape_geometry(
         .ok_or_else(|| invalid_edit(format!("{slide_part}: missing p:spTree")))?;
     let shape = find_slide_shape_node(sp_tree, shape_id)
         .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
-    let Some(xfrm) = child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm"))
-    else {
+    let Some(xfrm) = shape_transform(shape)? else {
         return insert_shape_transform(slide_part, slide_xml, shape, geometry);
     };
     let off = child(xfrm, A_NS, "off");
@@ -2696,6 +2712,44 @@ mod tests {
                     .expect("unique index")
             );
             assert!(deck.text(part).contains(&first));
+        }
+    }
+
+    #[test]
+    fn ambiguous_placeholder_geometry_blocks_extraction_and_edits_without_losing_redo() {
+        let off = r#"<a:off x="1" y="2"/>"#;
+        let ext = r#"<a:ext cx="3" cy="4"/>"#;
+        let transform = format!("<a:xfrm>{off}{ext}</a:xfrm>");
+        for props in [
+            format!("<p:spPr>{transform}</p:spPr><p:spPr/>"),
+            format!("<p:spPr>{transform}<a:xfrm/></p:spPr>"),
+            format!(r#"<p:spPr><a:xfrm>{off}<a:off x="9" y="9"/>{ext}</a:xfrm></p:spPr>"#),
+            format!(r#"<p:spPr><a:xfrm>{off}{ext}<a:ext cx="9" cy="9"/></a:xfrm></p:spPr>"#),
+        ] {
+            let mut deck = Fixture::standard();
+            let shape = slide_shape(2, BODY).replace("<p:spPr/>", &props);
+            add_shape(&mut deck, LAYOUT_PART, &shape);
+            let mut doc = editable(deck.bytes());
+            let before = doc.to_bytes().unwrap();
+            doc.set_slide_hidden(FIRST, true).unwrap();
+            assert!(doc.undo());
+            assert!(matches!(
+                doc.inheritance_engine(),
+                Err(EditError::InvalidEdit(detail)) if detail.contains("duplicate geometry element")
+            ));
+            let selector = PlaceholderRef::by_idx(7);
+            let geometry = Geometry::new(10, 20, 30, 40);
+            assert!(matches!(
+                doc.set_placeholder_geometry(LAYOUT_PART, selector, geometry),
+                Err(EditError::InvalidEdit(_))
+            ));
+            assert!(matches!(
+                doc.reapply_layout(FIRST, LAYOUT_PART),
+                Err(EditError::InvalidEdit(_))
+            ));
+            assert_eq!(doc.to_bytes().unwrap(), before);
+            assert!(doc.redo());
+            assert!(doc.snapshot().slides[0].hidden);
         }
     }
 

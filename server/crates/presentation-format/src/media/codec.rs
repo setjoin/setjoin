@@ -339,6 +339,9 @@ fn rows<const N: usize>(data: &[u8], limit: usize) -> Result<&[[u8; N]]> {
 // Cross-check the time, size and chunk maps. Each chunk must fit completely
 // in the local mdat, including its last sample.
 fn check_samples(table: &[Atom<'_>], offset: usize, len: usize, ticks: u64) -> Result<()> {
+    if table.iter().any(|a| matches!(&a.tag, b"stz2" | b"co64")) {
+        return Err(Unplayable);
+    }
     let sizes = one(table, b"stsz")?;
     let fixed = be32(sizes, 4)? as usize;
     let count = be32(sizes, 8)? as usize;
@@ -714,6 +717,15 @@ mod tests {
             replace_word(&mut invalid, tag, offset, value.to_be_bytes());
             let result = probe("video/mp4", &invalid);
             assert_eq!(result, Err(Unplayable), "{tag:?} at {offset}");
+        }
+    }
+
+    #[test]
+    fn mp4_rejects_competing_sample_size_and_chunk_offset_tables() {
+        for tag in [b"stz2", b"co64"] {
+            let mut file = timed_mp4();
+            replace_word(&mut file, b"skip", 0, *tag);
+            assert_eq!(probe("video/mp4", &file), Err(Unplayable));
         }
     }
 
