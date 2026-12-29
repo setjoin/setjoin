@@ -190,6 +190,8 @@ function ofxBody(source: string): string {
 		});
 }
 
+const ofxZone = /^[+-]?(?:(?:0?\d|1[0-3])(?:\.\d+)?|14(?:\.0+)?)(?::[\w.+-]+)?$/;
+
 function ofx(source: string) {
 	// Pasted text is already decoded. Reject damaged input before using bank identifiers.
 	if (source.includes('\0') || /[\p{Cs}\uFFFD]/u.test(source)) throw new InvalidStatement('structure');
@@ -217,8 +219,8 @@ function ofx(source: string) {
 			throw new InvalidStatement('structure', index + 1);
 		}
 		const posted = value(transaction, 'DTPOSTED');
-		const date = /^(\d{4})(\d{2})(\d{2})(?:(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?:\.\d+)?(?:\[[^\]]+\])?)?$/.exec(posted);
-		if (!date) throw new InvalidStatement('date', index + 1);
+		const date = /^(\d{4})(\d{2})(\d{2})(?:(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?:\.\d+)?(?:\[([^\]]+)\])?)?$/.exec(posted);
+		if (!date || (date[4] && !ofxZone.test(date[4]))) throw new InvalidStatement('date', index + 1);
 		if (child(transaction, 'CURRENCY')) throw new InvalidStatement('currency', index + 1);
 		return {
 			id: value(transaction, 'FITID'), date: date.slice(1, 4).join('-'),
@@ -281,17 +283,17 @@ function camt(source: string) {
 		const batchSize = groups.length === 1 ? optionalValue(child(groups[0], 'Btch'), 'NbOfTxs') : undefined;
 		const tx = groups.length === 1 && details.length === 1
 			&& (batchSize === undefined || /^0*1$/.test(batchSize)) ? details[0] : undefined;
-		const refs = tx && child(tx, 'Refs');
-		const reference = value(refs, 'EndToEndId');
+		const refs = details.map(detail => child(detail, 'Refs'));
+		const reference = tx ? value(refs[0], 'EndToEndId') : '';
 		const servicerRef = value(entry, 'AcctSvcrRef');
-		const transactionRef = value(refs, 'AcctSvcrRef');
-		for (const ref of new SvelteSet([servicerRef, transactionRef])) {
+		const transactionRefs = refs.map(ref => value(ref, 'AcctSvcrRef'));
+		for (const ref of new SvelteSet([servicerRef, ...transactionRefs])) {
 			if (!ref) continue;
 			if (servicerRefs.has(ref)) throw new InvalidStatement('duplicate', index + 1);
 			servicerRefs.add(ref);
 		}
 		return {
-			id: value(entry, 'NtryRef') || servicerRef || transactionRef,
+			id: value(entry, 'NtryRef') || servicerRef || (tx ? transactionRefs[0] : ''),
 			date: date ?? dateTime?.slice(0, 10) ?? '',
 			currency, amount: (direction === 'DBIT' ? '-' : '') + text,
 			reference: reference === 'NOTPROVIDED' ? '' : reference,

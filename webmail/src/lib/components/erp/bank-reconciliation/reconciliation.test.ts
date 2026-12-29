@@ -32,6 +32,17 @@ describe('reconciliation preview', () => {
 			.toEqual({ ok: false, error: 'scope' });
 	});
 
+	it.each([null, 0, ''])('refuses malformed revocation flags on the scope and ledger at runtime %#', revoked => {
+		const malformed = { ...scope, revoked } as unknown as typeof scope;
+		expect(reconcile(malformed, statement(), [ledger])).toStrictEqual({ ok: false, error: 'scope' });
+		expect(rank([{ ...ledger, ...malformed }])[0]).toMatchObject({ kind: 'unmatched', candidates: [] });
+	});
+
+	it('accepts explicit false revocation flags on the scope and ledger', () => {
+		expect(reconcile({ ...scope, revoked: false }, statement(), [{ ...ledger, revoked: false }]))
+			.toMatchObject({ ok: true, rows: [{ kind: 'suggested' }] });
+	});
+
 	it.each([null, undefined, false, 0])('refuses malformed account IDs at runtime %#', accountId => {
 		const malformed = { ...statement(), accountId } as unknown as ReturnType<typeof statement>;
 		expect(reconcile(scope, malformed, [ledger])).toStrictEqual({ ok: false, error: 'scope' });

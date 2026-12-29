@@ -50,7 +50,9 @@ function blocked(result: Exclude<MatchResult, LineResult>): ThreeWayMatchResult 
 }
 
 function identifier(value: string): boolean {
-	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+	return typeof value === 'string' &&
+		!/^[\s\p{Cc}\p{Cf}]|[\s\p{Cc}\p{Cf}]$/u.test(value) &&
+		/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 function calendarDate(value: string): boolean {

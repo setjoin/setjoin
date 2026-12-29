@@ -89,7 +89,8 @@ function fields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pi
 }
 
 function utcMillis(value: string): number {
-	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) {
+	if (typeof value !== 'string' || value.startsWith('0000-') ||
+		!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) {
 		return NaN;
 	}
 	const time = Date.parse(value);

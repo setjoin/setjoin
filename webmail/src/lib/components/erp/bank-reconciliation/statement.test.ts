@@ -123,6 +123,17 @@ describe('statement parser', () => {
 		});
 	});
 
+	it.each(['0', '+5.5:IST', '+14'])('preserves the OFX posted day with offset %s', zone => {
+		expect(parseStatement('OFX', ofx.replace('-5:EST', zone)))
+			.toMatchObject({ ok: true, lines: [{ date: '2024-02-29' }] });
+	});
+
+	it.each(['EST', '14.1', '-99:GMT', '-5:'])('rejects an invalid OFX posted offset %s on the second movement', zone => {
+		const second = transaction.replace('T1', 'T2').replace('-5:EST', zone);
+		expect(parseStatement('OFX', ofx.replace(transaction, transaction + second)))
+			.toStrictEqual({ ok: false, error: 'date', row: 2 });
+	});
+
 	it.each([transaction, transaction.replace('T1', ' T1 ').replace('-12.30', '+1.00')])(
 		'rejects a repeated OFX FITID on the second movement %#', second => {
 			expect(parseStatement('OFX', ofx.replace(transaction, transaction + second)))
@@ -242,6 +253,18 @@ describe('statement parser', () => {
 		const mirrored = first.replace('</BookgDt>', '</BookgDt><AcctSvcrRef>B1</AcctSvcrRef>');
 		expect(parseStatement('CAMT', camt.replace(entry, mirrored + second)))
 			.toMatchObject({ ok: true, lines: [{ id: 'T1' }, { id: 'T2' }] });
+	});
+
+	it('checks all CAMT batch servicer references across entries without attributing a single transaction', () => {
+		const batch = entry.replace('<Refs>', '<Refs><AcctSvcrRef>B1</AcctSvcrRef>')
+			.replace('</NtryDtls>', '<TxDtls><Refs><AcctSvcrRef>B2</AcctSvcrRef></Refs></TxDtls></NtryDtls>');
+		const other = entry.replace('T1', 'T2').replace('</BookgDt>', '</BookgDt><AcctSvcrRef>B2</AcctSvcrRef>');
+		for (const movements of [batch + other, other + batch]) {
+			expect(parseStatement('CAMT', camt.replace(entry, movements)))
+				.toStrictEqual({ ok: false, error: 'duplicate', row: 2 });
+		}
+		expect(parseStatement('CAMT', camt.replace(entry, batch + other.replace('B2', 'B3'))))
+			.toMatchObject({ ok: true, lines: [{ id: 'T1', reference: '', description: '' }, { id: 'T2' }] });
 	});
 
 	it.each([

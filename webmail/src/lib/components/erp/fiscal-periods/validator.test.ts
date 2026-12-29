@@ -52,6 +52,18 @@ describe('company access', () => {
 		}
 	});
 
+	it.each(['\u200b', '\u0000'])('rejects matching but blank actor and company IDs %j', (id) => {
+		const actor = { ...scope, actorId: id, membership: { ...membership, actorId: id } };
+		expect(canPost(period, euro.quotedAt, true, actor)).toBe(false);
+		expect(transitionPeriod({ ...change, ...actor })).toEqual({ ok: false, issue: { code: 'unavailable' } });
+
+		const company = { ...scope, activeCompanyId: id, membership: { ...membership, companyId: id } };
+		const scopedPeriod = { ...period, companyId: id };
+		expect(canPost(scopedPeriod, euro.quotedAt, true, company)).toBe(false);
+		expect(transitionPeriod({ ...change, ...company, period: scopedPeriod, fx: { ...fx, companyId: id } }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
 	it.each(['', ' ', 'company-b'])('rejects a period or snapshot scoped to "%s"', (other) => {
 		const foreign = { ...period, companyId: other };
 		expect(canPost(foreign, euro.quotedAt, true, scope)).toBe(false);
@@ -94,6 +106,14 @@ describe('UTC posting boundaries', () => {
 });
 
 describe('period transitions and audit', () => {
+	it('blocks posting and audit entries for a visually blank period ID', () => {
+		const blank = { ...period, id: ' \u200b\u2060 ' };
+		expect(canPost(blank, euro.quotedAt, true, scope)).toBe(false);
+		expect(transitionPeriod({ ...change, period: blank })).toEqual({
+			ok: false, issue: { code: 'invalidPeriod' }
+		});
+	});
+
 	it('fails closed without enablement and rejects a reversed range', () => {
 		expect(transitionPeriod({ ...change, enabled: undefined })).toEqual({
 			ok: false, issue: { code: 'disabled' }

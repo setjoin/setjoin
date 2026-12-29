@@ -64,7 +64,7 @@
 			scopeKey, format, source,
 			rows.map((row, index) => {
 				const match = row.candidates.find(({ entry }) => entry.id === selected[index]);
-				return match && [row.kind, match === row.candidates[0],
+				return match && [row.kind, match.confidence === row.candidates[0].confidence,
 					match.entry.id, match.entry.date, match.entry.reference, match.confidence];
 			})
 		]) : null;
