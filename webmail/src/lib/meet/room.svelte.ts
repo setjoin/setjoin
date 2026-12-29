@@ -101,6 +101,8 @@ const FINALS_LOG_CAP = 50;
  *  ceiling (not at it) so per-part JSON envelope overhead (t/part/of/seq
  *  keys) never pushes an individual wire frame over the real limit. */
 export const WB_CHUNK_BYTES = 14000;
+// At most one part per element in whiteboard.ts's capped scene.
+const WB_MAX_PARTS = 1000;
 
 interface ReactionEnvelope {
 	t: 'reaction';
@@ -139,7 +141,7 @@ interface WhiteboardSyncEnvelope {
 	part: number;
 	of: number;
 	seq: number;
-	elements: unknown;
+	elements: unknown[];
 }
 
 type DataEnvelope =
@@ -205,16 +207,16 @@ function isStageEvent(x: unknown): x is StageEvent {
 	if (!x || typeof x !== 'object') return false;
 	const e = x as Record<string, unknown>;
 	if (e.t !== 'stage' || e.v !== STAGE_EVENT_VERSION) return false;
-	if (!Number.isInteger(e.seq) || (e.seq as number) < 0) return false;
+	if (!Number.isSafeInteger(e.seq) || (e.seq as number) < 0) return false;
 	switch (e.kind) {
 		case 'pointer':
 			return isFiniteUnit(e.x) && isFiniteUnit(e.y);
 		case 'ink':
 			return (
 				Array.isArray(e.points) &&
-				e.points.length > 0 &&
+				e.points.length >= 2 && e.points.length % 2 === 0 &&
 				e.points.length <= MAX_INK_POINTS * 2 &&
-				e.points.every((p) => typeof p === 'number' && Number.isFinite(p))
+				e.points.every(isFiniteUnit)
 			);
 		case 'ink_clear':
 			return true;
@@ -310,12 +312,10 @@ export class MeetRoom {
 	/** design #4: dominant/active speaker (gallery never reshuffles on this;
 	 *  only speaker/screenshare layout reads it — MeetingRoom's own concern). */
 	dominantSpeakerId = $state<string | null>(null);
-	raisedHands = $state<Set<string>>(new Set());
+	raisedHands = $state<Set<string>>(new SvelteSet());
 	reactions = $state<FloatingReaction[]>([]);
-	/** Task 16b: whether the local camera track currently has the
-	 *  background-blur processor attached. Only ever flips on a SUCCESSFUL
-	 *  attach/detach (toggleBlur) — never claims a state the processor
-	 *  didn't actually reach. */
+	/** While the camera is off, remember the user's preference. A fresh
+	 *  camera track must confirm attachment before showing blur as active. */
 	blurEnabled = $state(false);
 	/** Set once, from the very first Disconnected event — MeetApp/MeetingRoom
 	 *  read this to decide whether to show a "you were removed" vs "left"
@@ -336,7 +336,7 @@ export class MeetRoom {
 	 *  creating a transcript entry. */
 	lastAttestedCcAt = $state(0);
 
-	#reactionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	#reactionTimers = new SvelteMap<string, ReturnType<typeof setTimeout>>();
 	#wbListener: ((elements: unknown) => void) | null = null;
 	#wbRequestListener: (() => void) | null = null;
 	/** MEET plan M0: presentation-family seam. `#presentationContext` is the
@@ -352,7 +352,7 @@ export class MeetRoom {
 	 *  fresh sequence space — carrying old watermarks would drop every fresh
 	 *  frame in the new room). */
 	#stageListener: ((event: StageEvent, from: string) => void) | null = null;
-	#stageSeqBySender = new Map<string, number>();
+	#stageSeqBySender = new SvelteMap<string, number>();
 	/** In-flight wb_sync reassembly, at most one outstanding at a time — a
 	 *  higher seq always supersedes and drops whatever was in progress. */
 	#wbReassembly: { seq: number; of: number; parts: Map<number, unknown[]> } | null = null;
@@ -429,7 +429,7 @@ export class MeetRoom {
 				if (current()) this.dominantSpeakerId = speakers[0]?.identity ?? null;
 			})
 			.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant) => {
-				this.#handleData(payload, participant);
+				if (current()) this.#handleData(payload, participant);
 			});
 	}
 
@@ -486,7 +486,7 @@ export class MeetRoom {
 				break;
 			case 'hand': {
 				if (typeof msg.v !== 'boolean') break;
-				const next = new Set(this.raisedHands);
+				const next = new SvelteSet(this.raisedHands);
 				if (msg.v) next.add(participant.identity);
 				else next.delete(participant.identity);
 				this.raisedHands = next;
@@ -525,7 +525,10 @@ export class MeetRoom {
 				this.#wbRequestListener?.();
 				break;
 			case 'wb_sync':
-				if (typeof msg.part === 'number' && typeof msg.of === 'number' && typeof msg.seq === 'number') {
+				if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 &&
+					Number.isSafeInteger(msg.of) && msg.of >= 1 && msg.of <= WB_MAX_PARTS &&
+					Number.isSafeInteger(msg.part) && msg.part >= 1 && msg.part <= msg.of &&
+					Array.isArray(msg.elements)) {
 					this.#handleWbSync(msg);
 				}
 				break;
@@ -552,7 +555,7 @@ export class MeetRoom {
 				// the liveness/presenter gates on top. Never touches
 				// presentation durable state (the families are disjoint by
 				// construction).
-				if (!participant || !isStageEvent(msg)) break;
+				if (payload.byteLength > MAX_STAGE_FRAME_BYTES || !isStageEvent(msg)) break;
 				const last = this.#stageSeqBySender.get(participant.identity);
 				if (last !== undefined && msg.seq <= last) break;
 				this.#stageSeqBySender.set(participant.identity, msg.seq);
@@ -610,9 +613,10 @@ export class MeetRoom {
 			return; // a newer sync already superseded this one — drop the straggler
 		}
 		if (!this.#wbReassembly) {
-			this.#wbReassembly = { seq: msg.seq, of: msg.of, parts: new Map() };
+			this.#wbReassembly = { seq: msg.seq, of: msg.of, parts: new SvelteMap() };
 		}
-		this.#wbReassembly.parts.set(msg.part, (msg.elements as unknown[]) ?? []);
+		if (this.#wbReassembly.of !== msg.of) return;
+		this.#wbReassembly.parts.set(msg.part, msg.elements);
 		if (this.#wbReassembly.parts.size >= this.#wbReassembly.of) {
 			const merged: unknown[] = [];
 			for (let i = 1; i <= this.#wbReassembly.of; i++) {
@@ -628,6 +632,11 @@ export class MeetRoom {
 		requireMicrophone?: boolean;
 		requireCamera?: boolean;
 	}): Promise<void> {
+		// Only a path may follow location.host. A suffix could change the
+		// authority receiving the room grant.
+		if (typeof wsPath !== 'string' || !wsPath.startsWith('/') || wsPath.startsWith('//')) {
+			throw new Error('Invalid meeting media path');
+		}
 		this.connectionState = 'connecting';
 		// Scheme follows the page: a hard-coded wss:// on an http-served page
 		// (dev stack, non-TLS install) hits ERR_SSL_PROTOCOL_ERROR and the
@@ -650,8 +659,9 @@ export class MeetRoom {
 		// Carry PreJoin's blur preference into the real published track (a
 		// fresh MediaStreamTrack — the preview's processor, if any, doesn't
 		// travel with it).
-		if (opts?.blurEnabled && this.blurSupported && !this.localCameraOff) {
-			await this.toggleBlur(true);
+		if (opts?.blurEnabled && this.blurSupported) {
+			this.blurEnabled = this.localCameraOff;
+			if (!this.localCameraOff) await this.toggleBlur(true);
 		}
 	}
 
@@ -662,13 +672,14 @@ export class MeetRoom {
 	 *  turns on — it never claims success it didn't reach. */
 	async toggleBlur(enabled: boolean): Promise<void> {
 		if (!this.blurSupported) return;
-		const track = this.room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
+		const room = this.room;
+		const track = room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
 		if (!track) {
 			this.blurEnabled = enabled;
 			return;
 		}
 		const ok = await setBlur(track, enabled);
-		if (ok) this.blurEnabled = enabled;
+		if (ok && this.room === room && this.mediaRevision !== null) this.blurEnabled = enabled;
 	}
 
 	/** Clears reaction timers and disconnects the CURRENT `this.room`.
@@ -695,6 +706,7 @@ export class MeetRoom {
 	async moveTo(token: string, wsPath = '/rtc'): Promise<void> {
 		this.captionSegments = [];
 		this.finalsLog = [];
+		this.lastAttestedCcAt = 0;
 		this.#wbReassembly = null;
 
 		const preservedMuted = this.localMuted;
@@ -712,7 +724,6 @@ export class MeetRoom {
 
 		this.room = this.#buildRoom();
 		this.#wireEvents();
-		this.blurEnabled = false; // re-carried by connect()'s opts.blurEnabled below, only on real success
 		this.localMuted = preservedMuted;
 		this.localCameraOff = preservedCameraOff;
 		// B3 retro fix (eng #9, the D4 room-scoped-state genre): every other
@@ -721,7 +732,8 @@ export class MeetRoom {
 		// connection quality, the last disconnect reason, an active
 		// screenshare flag — must never render as if it belonged to the new
 		// room.
-		this.raisedHands = new Set();
+		this.raisedHands = new SvelteSet();
+		this.raisedHandSelf = false;
 		this.reactions = [];
 		this.dominantSpeakerId = null;
 		this.connectionQuality = {};
@@ -744,30 +756,37 @@ export class MeetRoom {
 	}
 
 	async toggleMic(): Promise<void> {
+		const room = this.room;
 		this.localMuted = !this.localMuted;
-		await this.room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => {
+		await room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => {
 			// revert optimistic flip on a real device failure so the UI never
 			// claims "unmuted" when the browser refused the request
-			this.localMuted = !this.localMuted;
+			if (this.room === room && this.mediaRevision !== null) this.localMuted = !this.localMuted;
 		});
 	}
 
 	async toggleCamera(): Promise<void> {
+		const room = this.room;
 		this.localCameraOff = !this.localCameraOff;
-		await this.room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => {
-			this.localCameraOff = !this.localCameraOff;
+		await room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => {
+			if (this.room === room && this.mediaRevision !== null) this.localCameraOff = !this.localCameraOff;
 		});
+		if (this.room !== room || this.mediaRevision === null) return;
 		// A fresh camera track needs blur re-applied — it doesn't inherit the
 		// prior track's processor. The preference itself (blurEnabled) is a
 		// session-level sticky setting that survives a mute/unmute cycle.
-		if (!this.localCameraOff && this.blurEnabled) await this.toggleBlur(true);
+		if (!this.localCameraOff && this.blurEnabled) {
+			this.blurEnabled = false;
+			await this.toggleBlur(true);
+		}
 	}
 
 	async toggleScreenShare(): Promise<void> {
+		const room = this.room;
 		const next = !this.screenSharing;
 		try {
-			await this.room.localParticipant.setScreenShareEnabled(next);
-			this.screenSharing = next;
+			await room.localParticipant.setScreenShareEnabled(next);
+			if (this.room === room && this.mediaRevision !== null) this.screenSharing = next;
 		} catch {
 			// user cancelled the OS picker, or permission denied — stay as-is
 		}
