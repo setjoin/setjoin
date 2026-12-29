@@ -105,11 +105,12 @@ describe('organization address map review', () => {
 		'https://maps.example.test/?q=prefix{address}',
 		'https://maps.example.test/?q={address}&name={displayName}',
 		'https://maps.example.test/?q={address}&q=override',
+		'https://maps.example.test/?point={lat}&point={lon}',
 		'https://maps.example.test/?q={address}&second={address}',
 		'https://maps.example.test/?q={address}&p={lat},{lon}',
 		'https://maps.example.test/?lat={lat}',
 		'https://maps.example.test/?q=static'
-	])('refuses an unsafe or ambiguous template %s', (template) => {
+	])('refuses a disallowed or ambiguous template %s', (template) => {
 		expect(reviewOrgAddressMap(location, withTemplate(template))).toEqual({
 			kind: 'copy-only',
 			copyText: location.address

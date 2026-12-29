@@ -69,6 +69,27 @@ describe('single-card preview and exchange', () => {
 		});
 	});
 
+	it('distinguishes quoted parameter text from encoding and charset declarations', () => {
+		const preview = parseVCard(card([
+			'FN;X-LABEL="desk;ENCODING=b";CHARSET="UTF-8":Lee',
+			'EMAIL;X-LABEL="office;CHARSET=other":lee@example.test',
+			'EMAIL;X-LABEL="office";CHARSET="other":other@example.test',
+			'TEL;X-LABEL="desk";encoding=b:1234'
+		].join('\r\n'), '3.0'));
+		expect(preview.fields).toMatchObject({ displayName: 'Lee', emails: ['lee@example.test'], phones: [] });
+		expect(preview.omitted).toBe(2);
+	});
+
+	it('keeps escaped name commas literal and refuses to flatten a list of names', () => {
+		const fields = parseVCard(card('FN:Lee\r\nN:Lee;Ann\\,May;;;')).fields;
+		expect(fields.firstName).toBe('Ann,May');
+		expect(serializeVCard(fields)).toBe(card('FN:Lee\r\nN:Lee;Ann\\,May;;;'));
+		for (const part of ['Ann,May', 'Ann\\\\,May']) {
+			expect(() => parseVCard(card('FN:Lee\r\nN:Lee;' + part + ';;;')))
+				.toThrow('Unsupported vCard name list');
+		}
+	});
+
 	it('leaves empty fields blank and supplies alt text only for an accepted photo', () => {
 		const empty = parseVCard(card('FN:\r\nN:;;;;\r\nORG:;\r\nTEL:\r\nEMAIL:'));
 		expect(empty.fields).toMatchObject({ displayName: '', company: '', phones: [], emails: [] });
@@ -103,7 +124,7 @@ describe('single-card preview and exchange', () => {
 		'file:///tmp/photo', '//example.test/photo', '/blobs/example', 'https:///example.test',
 		'https://user:pass@example.test/photo', 'https://localhost/photo', 'https://127.1/photo',
 		'https://[::1]/photo', 'https://169.254.169.254/', 'https://example.test\\@internal/'
-	])('omits unsafe references from preview and rejects direct export of %s', (ref) => {
+	])('omits disallowed references from preview and rejects direct export of %s', (ref) => {
 		const preview = parseVCard(card('FN:A\r\nPHOTO;VALUE=uri:' + ref + '\r\nURL:' + ref));
 		expect(preview.fields.photoUrl).toBe('');
 		expect(preview.fields.urls).toEqual([]);
@@ -152,6 +173,38 @@ describe('duplicate and merge review', () => {
 		expect(preview.duplicates).toEqual(['FN', 'EMAIL', 'TEL']);
 		expect(preview.fields).toMatchObject({ phones: ['1234'], emails: ['a@example.test'] });
 		expect(() => parseVCard(card('FN:Li\r\nFN:Lee'))).toThrow('Ambiguous vCard property: FN');
+	});
+
+	it('normalizes local numbers without collapsing distinct phone-context domains', () => {
+		const first = '1234;phone-context=one-two.example.test';
+		const second = '1234;phone-context=onetwo.example.test';
+		const tel = '\r\nTEL;VALUE=uri:tel:';
+		const both = parseVCard(card('FN:Li' + tel + first + tel + second));
+		expect(both.fields.phones).toEqual([first, second]);
+		expect(both.duplicates).toEqual([]);
+		const left = parseVCard(card('FN:Li' + tel + first)).fields;
+		const right = parseVCard(card('FN:Li' + tel + second)).fields;
+		expect(reviewVCardMerge(left, [right])).toEqual({ status: 'new', matches: [] });
+		const formatted = parseVCard(card('FN:Li' + tel + '12-34;phone-context=one-two.example.test')).fields;
+		expect(reviewVCardMerge(left, [formatted])).toEqual({
+			status: 'duplicate', matches: [{ index: 0, matched: ['phones'], conflicts: [] }]
+		});
+	});
+
+	it('ignores formatting in numeric phone contexts and extensions', () => {
+		const preview = parseVCard(card([
+			'FN:Li', 'TEL;VALUE=uri:tel:1234;ext=12;phone-context=+1202',
+			'TEL;VALUE=uri:tel:12-34;ext=1-2;phone-context=+1-202'
+		].join('\r\n')));
+		expect(preview.fields.phones).toEqual(['1234;ext=12;phone-context=+1202']);
+		expect(preview.duplicates).toEqual(['TEL']);
+	});
+
+	it('does not count digits in parameters as a subscriber number', () => {
+		const preview = parseVCard(card('FN:Li\r\nTEL;VALUE=uri:tel:;phone-context=+1202'));
+		expect(preview.fields.phones).toEqual([]);
+		expect(preview.omitted).toBe(1);
+		expect(() => serializeVCard({ phones: [';ext=123'] })).toThrow('Invalid vCard contact value');
 	});
 
 	it('requires a nonempty match and keeps competing matches separate', () => {

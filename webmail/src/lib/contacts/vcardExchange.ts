@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** Single-card, plain-text exchange. No address-book writes or resource loading. */
 export type VCardVersion = '3.0' | '4.0';
 
@@ -60,7 +62,8 @@ function unfold(input: string): string[] {
 }
 
 // Split structured TEXT before losing the distinction between ";" and "\;".
-function decode(value: string, components = 1): string[] {
+function decode(value: string, structure?: 'N' | 'ORG'): string[] {
+	const components = structure === 'N' ? nameParts.length : structure === 'ORG' ? orgParts.length : 1;
 	const parts = [''];
 	let escaped = false;
 	for (const char of value) {
@@ -70,6 +73,9 @@ function decode(value: string, components = 1): string[] {
 			escaped = false;
 		} else if (char === '\\') {
 			escaped = true;
+		} else if (char === ',' && structure === 'N') {
+			// A scalar name part cannot round-trip a list as distinct values.
+			throw new Error('Unsupported vCard name list');
 		} else if (char === ';' && components > 1) {
 			if (parts.length === components) throw new Error('Unsupported vCard structure');
 			parts.push('');
@@ -110,7 +116,11 @@ function versionOf(value: string): VCardVersion {
 
 function valueKey(field: List, value: string): string {
 	if (field === 'emails') return value.trim().toLowerCase();
-	if (field === 'phones') return value.replace(/[\s().-]/g, '');
+	if (field === 'phones') {
+		// Strip visual separators only from numbers, never from a phone-context domain.
+		return value.replace(/(^|;ext=|;phone-context=\+)([^;]+)/gi,
+			(_, prefix: string, part: string) => prefix + part.replace(/[\s().-]/g, ''));
+	}
 	return value;
 }
 
@@ -118,7 +128,7 @@ function contactValue(field: 'emails' | 'phones', text: string): string {
 	checkText(text);
 	const value = field === 'phones' ? text.trim().replace(/^tel:/i, '').trim() : text.trim();
 	if (text.includes('\n') || /^[a-z][a-z0-9+.-]*:/i.test(value)) return '';
-	if (field === 'phones' && !/\d/.test(value)) return '';
+	if (field === 'phones' && !/^[^;]*\d/.test(value)) return '';
 	return value;
 }
 
@@ -132,7 +142,10 @@ function readProperty(line: string) {
 	const name = rawName.toUpperCase();
 	if (['BEGIN', 'END', 'VERSION'].includes(name)) throw new Error('Unexpected vCard boundary');
 	if (!['FN', 'N', 'ORG', 'TITLE', 'PHOTO', 'EMAIL', 'TEL', 'URL'].includes(name)) return null;
-	if (/;ENCODING=|;CHARSET=(?!"?UTF-8"?(?:;|$))/i.test(params)) return null;
+	for (const [, key, value] of params.matchAll(/;([a-z0-9-]+)=("[^"]*"|[^":;]+)/gi)) {
+		if (key.toUpperCase() === 'ENCODING') return null;
+		if (key.toUpperCase() === 'CHARSET' && !/^(?:UTF-8|"UTF-8")$/i.test(value)) return null;
+	}
 	if ((name === 'PHOTO' || name === 'URL') && !safeReference(raw)) return null;
 	return { name, raw };
 }
@@ -149,8 +162,8 @@ export function parseVCard(input: string, unnamedPhotoAlt = 'Contact photo'): VC
 		company: '', department: '', jobTitle: '', photoUrl: ''
 	};
 	const values: Record<List, string[]> = { emails: [], phones: [], urls: [] };
-	const seen = new Map<string, string>();
-	const duplicates = new Set<string>();
+	const seen = new SvelteMap<string, string>();
+	const duplicates = new SvelteSet<string>();
 	let omitted = 0;
 
 	for (const line of lines) {
@@ -187,7 +200,7 @@ export function parseVCard(input: string, unnamedPhotoAlt = 'Contact photo'): VC
 		else if (name === 'TITLE') fields.jobTitle = decode(raw)[0];
 		else {
 			const keys: readonly Single[] = name === 'N' ? nameParts : orgParts;
-			const parts = decode(raw, keys.length);
+			const parts = decode(raw, name === 'N' ? 'N' : 'ORG');
 			keys.forEach((key, index) => {
 				fields[key] = parts[index] ?? '';
 			});
@@ -236,7 +249,7 @@ export function serializeVCard(fields: Partial<VCardFields>, version: VCardVersi
 	else if (fields.company) lines.push('ORG:' + encode(fields.company));
 	if (fields.jobTitle) lines.push('TITLE:' + encode(fields.jobTitle));
 	if (fields.photoUrl) {
-		if (!safeReference(fields.photoUrl)) throw new Error('Unsafe vCard photo');
+		if (!safeReference(fields.photoUrl)) throw new Error('Invalid vCard photo');
 		lines.push((version === '3.0' ? 'PHOTO;VALUE=URI:' : 'PHOTO:') + fields.photoUrl);
 	}
 	for (const key of lists) {
@@ -245,7 +258,7 @@ export function serializeVCard(fields: Partial<VCardFields>, version: VCardVersi
 		for (const item of items) {
 			if (!item) continue;
 			if (key === 'urls') {
-				if (!safeReference(item)) throw new Error('Unsafe vCard URL');
+				if (!safeReference(item)) throw new Error('Invalid vCard URL');
 				lines.push('URL:' + item);
 			} else {
 				const value = contactValue(key, item);
@@ -294,8 +307,8 @@ export function reviewVCardMerge(incoming: VCardFields, existing: readonly VCard
 		);
 		for (const key of lists) {
 			if (!current[key].length || !incoming[key].length) continue;
-			const before = new Set(current[key].map((value) => valueKey(key, value)));
-			const after = new Set(incoming[key].map((value) => valueKey(key, value)));
+			const before = new SvelteSet(current[key].map((value) => valueKey(key, value)));
+			const after = new SvelteSet(incoming[key].map((value) => valueKey(key, value)));
 			if (before.size !== after.size || [...after].some((id) => !before.has(id))) conflicts.push(key);
 		}
 		return [Object.freeze({ index, matched: Object.freeze(matched), conflicts: Object.freeze(conflicts) })];
