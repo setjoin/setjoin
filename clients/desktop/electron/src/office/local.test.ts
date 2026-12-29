@@ -17,6 +17,24 @@ describe('local Office application routing', () => {
 		expect(launches).toEqual([['/usr/bin/open', ['-a', app, `/mirror/${file}`]]]);
 	});
 
+	it.each([
+		['report.docx', '/usr/bin/wps'],
+		['budget.xlsx', '/usr/bin/et'],
+		['briefing.pptx', '/usr/bin/wpp'],
+	] as const)('routes %s to its matching Linux WPS editor', async (file, command) => {
+		const run = vi.fn(async () => undefined);
+		const launcher = createLocalOfficeLauncher('linux', async () => true, run);
+		await launcher.open('wps-office', `/mirror/${file}`);
+		expect(run).toHaveBeenCalledExactlyOnceWith(command, [`/mirror/${file}`]);
+	});
+
+	it('refuses a spreadsheet when only WPS Writer is installed on Linux', async () => {
+		const run = vi.fn(async () => undefined);
+		const launcher = createLocalOfficeLauncher('linux', async pathname => pathname === '/usr/bin/wps', run);
+		await expect(launcher.open('wps-office', '/mirror/budget.xlsx')).rejects.toThrow('application is not installed');
+		expect(run).not.toHaveBeenCalled();
+	});
+
 	it('routes Windows presentations to POWERPNT rather than Word', async () => {
 		const run = vi.fn(async () => undefined);
 		const launcher = createLocalOfficeLauncher(

@@ -36,11 +36,15 @@ const CANDIDATES: Candidate[] = [
 	},
 	{
 		id: 'wps-office', label: 'WPS Office', macApps: { all: 'wpsoffice' },
-		executables: { all: [
-			'C:\\Program Files\\Kingsoft\\WPS Office\\ksolaunch.exe',
-			'C:\\Program Files (x86)\\Kingsoft\\WPS Office\\ksolaunch.exe',
-			'/usr/bin/wps', '/usr/bin/et', '/usr/bin/wpp',
-		] },
+		executables: {
+			word: ['/usr/bin/wps'],
+			sheet: ['/usr/bin/et'],
+			presentation: ['/usr/bin/wpp'],
+			all: [
+				'C:\\Program Files\\Kingsoft\\WPS Office\\ksolaunch.exe',
+				'C:\\Program Files (x86)\\Kingsoft\\WPS Office\\ksolaunch.exe',
+			],
+		},
 	},
 	{
 		id: 'libreoffice', label: 'LibreOffice', macApps: { all: 'LibreOffice' },
