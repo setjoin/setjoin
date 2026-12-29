@@ -28,7 +28,14 @@
 		return localeCode();
 	});
 	const windows = $derived(result.windows.map((window) => ({ ...window, people: orderedPeople(window) })));
-	const hasUnknown = $derived(windows.some((window) => window.people.some((person) => person.state === 'unknown')));
+	const hasUnknown = $derived(!windows.length || windows.some((window) =>
+		!window.people.length || window.people.length !== windows[0].people.length ||
+		window.people.some((person) => person.state === 'unknown')
+	) || result.slots.some((slot) => {
+		const window = windows[slot.windowIndex];
+		return !window || !(compareInstants(window.start, slot.start) <= 0 &&
+			compareInstants(slot.start, slot.end) < 0 && compareInstants(slot.end, window.end) <= 0);
+	}));
 	const knownWithoutSlots = $derived(result.slots.length === 0 && !hasUnknown);
 
 	function zonedParts(date: Date): { year: string; month: string; day: string; hour: string; minute: string } {
@@ -45,18 +52,19 @@
 		return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute') };
 	}
 
-	function localKey(date: Date): string {
-		const parts = zonedParts(date);
-		return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+	function wallTime(time: number): number {
+		const parts = zonedParts(new SvelteDate(time));
+		return Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute);
 	}
 
 	function isAmbiguous(iso: string): boolean {
 		const time = Date.parse(iso);
 		if (!Number.isFinite(time)) return false;
-		const key = localKey(new SvelteDate(time));
-		return [30, 60, 90, 120].some((minutes) => {
-			const delta = minutes * 60000;
-			return localKey(new SvelteDate(time - delta)) === key || localKey(new SvelteDate(time + delta)) === key;
+		const local = wallTime(time);
+		// Try the offsets on both sides of a transition, including non-hour rollbacks.
+		return [-86_400_000, 86_400_000].some(delta => {
+			const other = time + delta + (local - wallTime(time + delta));
+			return other !== time && wallTime(other) === local;
 		});
 	}
 
@@ -143,7 +151,7 @@
 
 	// Status, conflicts and gaps must all describe the same checked window.
 	function orderedPeople(window: AvailabilityWindow): AvailabilityWindow['people'] {
-		return window.people.map((person) => {
+		const people = window.people.map((person) => {
 			if (person.state !== 'known') return person;
 			const busy: AvailabilityInterval[] = [];
 			for (const span of person.busy) {
@@ -157,6 +165,7 @@
 			busy.sort((a, b) => compareInstants(a.start, b.start));
 			return { ...person, busy };
 		}).sort((a, b) => a.index - b.index);
+		return people.some((person, index) => person.index !== index) ? [] : people;
 	}
 
 	function busyRows(window: AvailabilityWindow): { index: number; span: AvailabilityInterval }[] {
@@ -218,7 +227,7 @@
 								</li>
 							{/each}
 						</ul>
-					{:else if !window.people.some((person) => person.state === 'unknown')}
+					{:else if window.people.length && !window.people.some((person) => person.state === 'unknown')}
 						<p class="roster-hint">{t('calendar.roster.no_conflicts')}</p>
 					{/if}
 				</div>

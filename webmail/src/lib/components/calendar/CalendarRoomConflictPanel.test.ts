@@ -208,6 +208,26 @@ describe('CalendarRoomConflictPanel', () => {
 		expect(screen.getByRole('status')).not.toHaveTextContent(/failed|private detail|wait/);
 	});
 
+	it('keeps a pending selection locked when only the retry callback changes', async () => {
+		const request = Promise.withResolvers<void>();
+		const onSelect = vi.fn(() => request.promise);
+		const retry = fromStore(writable<() => void>(() => {}));
+		render(CalendarRoomConflictPanel, { props: {
+			conflicts, onSelect, get onRetry() { return retry.current; }
+		} });
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		retry.current = vi.fn();
+		await tick();
+		expect(button).toBeDisabled();
+		await fireEvent.click(button);
+		expect(onSelect).toHaveBeenCalledOnce();
+		request.resolve();
+		await request.promise;
+		await tick();
+		expect(button).toBeEnabled();
+	});
+
 	it('clears pending selection feedback when the callback is revoked without a new snapshot', async () => {
 		const request = Promise.withResolvers<void>();
 		// A full rerender also invalidates the snapshot. Change only the callback.

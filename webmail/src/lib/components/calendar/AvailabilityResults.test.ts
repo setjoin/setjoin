@@ -105,6 +105,22 @@ describe('AvailabilityResults', () => {
 		expect(onPick).toHaveBeenCalledExactlyOnceWith(late);
 	});
 
+	it('labels both 01:15 slots across the three-hour Casey rollback', () => {
+		const zone = 'Antarctica/Casey';
+		const early = { ...edtSlot, start: '2020-03-07T14:15:00Z', end: '2020-03-07T14:45:00Z' };
+		const late = { ...estSlot, start: '2020-03-07T17:15:00Z', end: '2020-03-07T17:45:00Z' };
+		render(AvailabilityResults, {
+			result: {
+				...result, slots: [early, late],
+				windows: [{ ...result.windows[0], start: '2020-03-07T13:00:00Z', end: '2020-03-07T19:00:00Z' }]
+			},
+			labels: [], checkedAt: null, zone, onPick: vi.fn()
+		});
+		const buttons = screen.getAllByRole('button');
+		expect(buttons[0]).toHaveTextContent('01:15 (GMT+11)');
+		expect(buttons[1]).toHaveTextContent('01:15 (GMT+8)');
+	});
+
 	it('dates overnight slots, conflicts and gaps in the selected zone and updates them in place', async () => {
 		const busy = [{ start: '2026-06-16T04:15:00Z', end: '2026-06-16T04:30:00Z' }];
 		const slot = { ...edtSlot, start: '2026-06-16T03:45:00Z', end: busy[0].start, contiguousFreeMinutes: 45 };
@@ -206,6 +222,29 @@ describe('AvailabilityResults', () => {
 		} });
 		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('withholds stale options for missing windows or incomplete and ambiguous rosters', async () => {
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		const window = result.windows[0];
+		const organizer = window.people[0];
+		const peer = { ...organizer, index: 1 };
+		for (const windows of [
+			[], [{ ...window, people: [] }], [{ ...window, people: [peer] }],
+			[{ ...window, start: EST_START }], [{ ...window, end: EDT_END }],
+			[{ ...window, people: [organizer, organizer] }],
+			[window, { ...window, people: [organizer, peer] }]
+		]) {
+			await rerender({ result: { ...result, windows } });
+			expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		await rerender({ result: { ...result, slots: [{ ...edtSlot, windowIndex: 1 }] } });
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ result: { ...result, windows: [{ ...window, people: [peer, organizer] }] } });
+		expect(screen.getAllByRole('button')).toHaveLength(2);
 	});
 
 	it('bounds gaps to the window and excludes unsorted, overlapping and duplicate busy intervals', () => {

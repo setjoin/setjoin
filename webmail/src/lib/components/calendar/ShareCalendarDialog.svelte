@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Dialog, Button, Input, Select, Spinner, showToast } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { isEmail } from '$lib/validation';
@@ -52,8 +53,12 @@
 
 	// Each opening owns its requests, even when reopening the same calendar.
 	let session: { id: string } | undefined;
+	onDestroy(() => { session = undefined; });
 	$effect.pre(() => {
 		const id = open ? calendarId : '';
+		const prevKey = session?.id ?? '';
+		if (id === prevKey) return;
+		session = undefined;
 		shares = [];
 		newEmail = '';
 		newLevel = 'read';
@@ -71,7 +76,6 @@
 		session = current;
 		void refresh(current);
 		void loadDefaults(current);
-		return () => { session = undefined; };
 	});
 
 	async function refresh(current: { id: string }) {
@@ -152,11 +156,17 @@
 			defError = t('sharing.pick_department');
 			return;
 		}
-		defSaving = true;
-		defError = '';
 		const audience = defAudience;
 		const level = defLevel;
 		const audienceRef = audience === 'ou' ? departmentId : audience === 'group' ? (myDefault?.audienceRef ?? 0) : 0;
+		if (audience === 'group' && (myDefault?.audience !== 'group' ||
+			!Number.isSafeInteger(audienceRef) || audienceRef <= 0)) {
+			defError = t('mail.write_failed');
+			restoreDefault();
+			return;
+		}
+		defSaving = true;
+		defError = '';
 		try {
 			const id = await setMyDefault(audience, audienceRef, level);
 			if (session !== current) return;

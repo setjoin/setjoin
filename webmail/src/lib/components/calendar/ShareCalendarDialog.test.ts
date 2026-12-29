@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import ShareCalendarDialog from './ShareCalendarDialog.svelte';
 
 const loadShares = vi.fn(async () => [{ userEmail: 'bob@x.test', name: 'Bob', level: 'read' }]);
@@ -82,6 +83,28 @@ describe('ShareCalendarDialog', () => {
 		expect(screen.getByLabelText('Add person (email)')).toHaveValue('');
 		expect(screen.getByLabelText('access level')).toHaveValue('read');
 		expect(screen.getByText('Add').closest('button')).toBeDisabled();
+	});
+
+	it('keeps the draft and pending grant when the same calendar is republished', async () => {
+		const calendar = fromStore(writable({ id: 'a' }));
+		const pending = Promise.withResolvers<void>();
+		shareCalendar.mockReturnValueOnce(pending.promise);
+		render(ShareCalendarDialog, { props: {
+			open: true, get calendarId() { return calendar.current.id; }, onClose: vi.fn()
+		} });
+		await screen.findByText('bob@x.test');
+		const input = screen.getByLabelText('Add person (email)');
+		await fireEvent.input(input, { target: { value: 'new@x.test' } });
+		await fireEvent.click(screen.getByText('Add'));
+		calendar.current = { id: 'a' };
+		await tick();
+		expect(input).toHaveValue('new@x.test');
+		expect(input).toBeDisabled();
+		expect(loadShares).toHaveBeenCalledOnce();
+		pending.resolve();
+		await waitFor(() => expect(input).toBeEnabled());
+		expect(input).toHaveValue('');
+		expect(loadShares).toHaveBeenCalledTimes(2);
 	});
 
 	it('does not refresh or erase a new draft when an earlier add finishes after reopening', async () => {
@@ -256,6 +279,42 @@ describe('ShareCalendarDialog', () => {
 		await fireEvent.change(select, { target: { value: '5' } });
 		await fireEvent.click(screen.getByText('Save'));
 		expect(setMyDefault).toHaveBeenCalledExactlyOnceWith('ou', 5, 'read');
+	});
+
+	it('never reuses a saved department ID for a group selected during the save', async () => {
+		const pending = Promise.withResolvers<number>();
+		setMyDefault.mockReturnValueOnce(pending.promise);
+		getSharingOverview.mockResolvedValue({
+			...OVERVIEW_OFF, defaultsEnabled: true,
+			myDefaults: [{ id: 3, ownerScope: 'user', audience: 'group', audienceRef: 9, level: 'read' }]
+		});
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await screen.findByRole('radiogroup');
+		const audience = screen.getAllByRole('combobox')[0];
+		expect(audience).toHaveValue('group');
+		await fireEvent.change(audience, { target: { value: 'ou' } });
+		const department = (await screen.findByRole('option', { name: 'Engineering' })).closest('select')!;
+		await fireEvent.change(department, { target: { value: '5' } });
+		const save = screen.getByRole('button', { name: 'Save' });
+		await fireEvent.click(save);
+		await fireEvent.change(audience, { target: { value: 'group' } });
+		pending.resolve(7);
+		await waitFor(() => expect(save).toBeEnabled());
+		await fireEvent.click(save);
+		expect(setMyDefault).toHaveBeenCalledExactlyOnceWith('ou', 5, 'read');
+		expect(screen.getByRole('alert')).toBeVisible();
+		expect(audience).toHaveValue('ou');
+	});
+
+	it.each([0, 1.5, 9_007_199_254_740_992, 9])('only keeps an exact positive group ID (%s)', async audienceRef => {
+		getSharingOverview.mockResolvedValue({
+			...OVERVIEW_OFF, defaultsEnabled: true,
+			myDefaults: [{ id: 3, ownerScope: 'user', audience: 'group', audienceRef, level: 'read' }]
+		});
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+		if (audienceRef === 9) expect(setMyDefault).toHaveBeenCalledExactlyOnceWith('group', 9, 'read');
+		else expect(setMyDefault).not.toHaveBeenCalled();
 	});
 
 	it('rolls back to the submitted level even if the selection changed during the first save', async () => {
