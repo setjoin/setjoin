@@ -1,6 +1,6 @@
 -- EX13-20/21. Run after role replay and the shared test fixtures.
 BEGIN;
-SELECT plan(74);
+SELECT plan(82);
 SELECT mk_account('ex29-owner') AS a, mk_account('ex29-admin') AS b \gset
 SELECT user_id AS ua,domain_id AS tenant FROM account_scope(:a) \gset
 SELECT user_id AS ub FROM account_scope(:b) \gset
@@ -120,7 +120,7 @@ SELECT is((SELECT count(*) FROM recoverable_item_versions WHERE mailbox_id=:a AN
 SELECT throws_ok(format('DELETE FROM recoverable_item_versions WHERE mailbox_id=%s',:a),
   'BZ017',NULL,'history cannot be purged directly');
 
-SELECT gen_random_uuid() AS transport \gset
+SELECT '00000000-0000-4000-8000-000000154818'::uuid AS transport \gset
 SET LOCAL ROLE setjoin_worker;
 -- Leave only the worker-created retention tag protecting this message.
 UPDATE messages SET held=false WHERE mailbox_id=:a AND id=:mid RETURNING received_at AS held_at \gset
@@ -131,18 +131,40 @@ INSERT INTO message_retention_tags(message_id,received_at,policy_id,expires_at)
 
 SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',1,'receive')$$,:b,:'transport'),
   '42501',NULL,'worker cannot substitute an unselected mailbox');
+
+-- #1548 US18. Interleave two group members with a direct recipient on one transport.
 SELECT message_tracking_append(:a,:'transport','a@example.test',1,'receive');
-SELECT message_tracking_append(:a,:'transport','a@example.test',2,'expand');
-SELECT message_tracking_append(:a,:'transport','a@example.test',3,'redirect','next@example.test');
-SELECT message_tracking_append(:a,:'transport','a@example.test',4,'retry','temporary');
-SELECT message_tracking_append(:a,:'transport','a@example.test',5,'deliver');
 SELECT message_tracking_append(:a,:'transport','b@example.test',1,'submit');
+SELECT message_tracking_append(:a,:'transport','c@example.test',1,'receive');
+SELECT message_tracking_append(:a,:'transport','a@example.test',2,'expand','group@example.test');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'c@example.test',3,'deliver')$$,:a,:'transport'),
+  '22023','Missing or terminal recipient event','another member cannot supply the missing expansion step');
+SELECT message_tracking_append(:a,:'transport','c@example.test',2,'expand','group@example.test');
+SELECT message_tracking_append(:a,:'transport','a@example.test',3,'redirect','next@example.test');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',3,'redirect','other@example.test')$$,:a,:'transport'),
+  '23505','Tracking event conflict','replay cannot change the redirect target');
 SELECT message_tracking_append(:a,:'transport','b@example.test',2,'fail','permanent');
+SELECT message_tracking_append(:a,:'transport','a@example.test',4,'retry','temporary');
+SELECT message_tracking_append(:a,:'transport','c@example.test',3,'deliver');
+SELECT message_tracking_append(:a,:'transport','a@example.test',5,'deliver');
+
+-- An identical terminal replay is idempotent. A new step cannot reopen the recipient.
+SELECT message_tracking_append(:a,:'transport','a@example.test',5,'deliver');
 SELECT message_tracking_append(:a,:'transport','b@example.test',2,'fail','permanent');
 SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'b@example.test',2,'deliver')$$,:a,:'transport'),
-  '23505',NULL,'conflicting retry rejected');
+  '23505','Tracking event conflict','conflicting retry rejected');
 SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',6,'retry')$$,:a,:'transport'),
-  '22023',NULL,'no retry follows terminal delivery');
+  '22023','Missing or terminal recipient event','no retry follows terminal delivery');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'b@example.test',3,'retry')$$,:a,:'transport'),
+  '22023','Missing or terminal recipient event','no retry follows terminal failure');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',6,'deliver')$$,:a,:'transport'),
+  '22023','Missing or terminal recipient event','no second delivery at a new step');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',6,'fail')$$,:a,:'transport'),
+  '22023','Missing or terminal recipient event','no failure after delivery');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'b@example.test',3,'fail')$$,:a,:'transport'),
+  '22023','Missing or terminal recipient event','no second failure at a new step');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'b@example.test',3,'deliver')$$,:a,:'transport'),
+  '22023','Missing or terminal recipient event','no delivery after failure');
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;
 SELECT ok(NOT has_table_privilege('setjoin_app','public.retention_policies','INSERT,UPDATE,DELETE,TRUNCATE')
@@ -162,9 +184,22 @@ SELECT throws_ok(format('DELETE FROM message_retention_tags WHERE message_id=%s 
   '42501',NULL,'application cannot delete retention tags');
 SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s',:a,:mid),
   'BZ015',NULL,'worker hold policy prevents hard purge even after tag expiry');
-SELECT is((SELECT array_agg(outcome ORDER BY recipient,event_no) FROM message_tracking_events
-  WHERE mailbox_id=:a AND transport_id=:'transport'),
-  ARRAY['receive','expand','redirect','retry','deliver','submit','fail'],'owner sees each recipient history exactly once');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(recipient,event_no,outcome,detail) ORDER BY recipient,event_no)
+  FROM message_tracking_events WHERE mailbox_id=:a AND tenant_id=:tenant AND user_id=:ua AND transport_id=:'transport'),
+  '[["a@example.test",1,"receive",""],
+    ["a@example.test",2,"expand","group@example.test"],
+    ["a@example.test",3,"redirect","next@example.test"],
+    ["a@example.test",4,"retry","temporary"],
+    ["a@example.test",5,"deliver",""],
+    ["b@example.test",1,"submit",""],
+    ["b@example.test",2,"fail","permanent"],
+    ["c@example.test",1,"receive",""],
+    ["c@example.test",2,"expand","group@example.test"],
+    ["c@example.test",3,"deliver",""]]'::jsonb,'owner sees each recipient history exactly once');
+SELECT is((SELECT array_agg(recipient ORDER BY recipient) FROM message_tracking_events
+  WHERE mailbox_id=:a AND tenant_id=:tenant AND user_id=:ua AND transport_id=:'transport'
+    AND outcome IN ('deliver','fail')),
+  ARRAY['a@example.test','b@example.test','c@example.test'],'exactly one terminal outcome per recipient after replay');
 RESET ROLE;
 
 -- Use the provisioned current month and hash the exact MIME bytes independently
