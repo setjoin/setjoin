@@ -785,7 +785,7 @@ export class SyncEngine {
 	): Promise<{ uploaded: number; issues: number; hasMore: boolean }> {
 		const now = this.d.now();
 		const limit = exec?.budget ? Math.max(1, Math.min(50, exec.budget.maxRecords)) : 50;
-		const rows = await this.d.index.due(now, limit + 1);
+		const rows = await this.d.index.due(now, limit + 1, this.d.spaceId);
 		const hasMoreFromLimit = rows.length > limit;
 		const batch = hasMoreFromLimit ? rows.slice(0, limit) : rows;
 		let uploaded = 0;
