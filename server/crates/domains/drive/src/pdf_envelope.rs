@@ -159,15 +159,17 @@ impl AuthorizedVersion {
         }
         // The second snapshot in rust_drive_content_meta can lose manifest
         // visibility after admission. Never use cached bytes in that case.
-        let manifest_size = content
+        const CHUNK_BYTES: u64 = 4 << 20;
+        let manifest = content
             .get("manifest")
             .and_then(Value::as_array)
-            .ok_or(AccessDenied)?
-            .iter()
-            .try_fold(0u64, |total, chunk| {
-                total.checked_add(chunk.get("size")?.as_u64()?)
-            });
-        if manifest_size != Some(size) {
+            .ok_or(AccessDenied)?;
+        if manifest.len() as u64 != size.div_ceil(CHUNK_BYTES)
+            || manifest.iter().enumerate().any(|(i, chunk)| {
+                let expected = CHUNK_BYTES.min(size - i as u64 * CHUNK_BYTES);
+                chunk.get("size").and_then(Value::as_u64) != Some(expected)
+            })
+        {
             return Err(AccessDenied);
         }
         let is_pdf = |metadata: &Value| {
@@ -506,12 +508,39 @@ mod tests {
     }
 
     #[test]
+    fn manifest_requires_full_chunks_before_the_final_remainder() {
+        let mut evidence = projection(0);
+        let chunk = 4 * 1024 * 1024;
+        evidence["versions"][0]["size"] = json!(chunk + 1);
+        evidence["content"]["size"] = json!(chunk + 1);
+        let mut admit = |sizes: &[usize]| {
+            evidence["content"]["manifest"] = Value::Array(
+                sizes
+                    .iter()
+                    .map(|size| json!({"key": "chunk", "size": size}))
+                    .collect(),
+            );
+            AuthorizedVersion::from_drive(scope(), false, &evidence)
+        };
+        assert!(admit(&[chunk, 1]).is_ok());
+        assert_eq!(admit(&[1, chunk]).err(), Some(AccessDenied));
+        assert_eq!(admit(&[chunk + 1]).err(), Some(AccessDenied));
+        assert_eq!(admit(&[chunk, 1, 0]).err(), Some(AccessDenied));
+    }
+
+    #[test]
     fn drive_size_limit_is_checked_before_sealing() {
         let admit = |size: usize| {
             let mut evidence = projection(0);
             evidence["versions"][0]["size"] = json!(size);
             evidence["content"]["size"] = json!(size);
-            evidence["content"]["manifest"][0]["size"] = json!(size);
+            let chunk = 4 * 1024 * 1024;
+            evidence["content"]["manifest"] = Value::Array(
+                (0..size)
+                    .step_by(chunk)
+                    .map(|offset| json!({"key": "chunk", "size": chunk.min(size - offset)}))
+                    .collect(),
+            );
             AuthorizedVersion::from_drive(scope(), false, &evidence)
         };
         assert!(admit(MAX_ENVELOPE_PAYLOAD_BYTES).is_ok());

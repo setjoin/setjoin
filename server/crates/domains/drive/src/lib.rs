@@ -80,6 +80,18 @@ use setjoin_pg::{CommandOutcome, Row, SqlContract, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
+fn has_file_directory_collision(paths: &std::collections::BTreeSet<&str>) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+
+    paths.iter().any(|path| {
+        let prefix = format!("{path}/");
+        paths
+            .range::<str, _>((Included(prefix.as_str()), Unbounded))
+            .next()
+            .is_some_and(|candidate| candidate.starts_with(prefix.as_str()))
+    })
+}
+
 pub(crate) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }

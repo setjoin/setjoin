@@ -79,6 +79,7 @@ pub async fn list_spaces(
 
 fn validate_space_policy(body: &Value) -> Result<(), StatementFailure> {
     if !body.is_object()
+        || (!body["isPersonal"].is_null() && !body["isPersonal"].is_boolean())
         || ["classification", "wormMode"]
             .iter()
             .any(|&key| !body[key].is_null() && !body[key].is_string())
@@ -884,11 +885,13 @@ mod tests {
     fn malformed_space_policy_values_cannot_fall_back_to_defaults() {
         assert!(validate_space_policy(&json!({})).is_ok());
         assert!(validate_space_policy(&json!({
-            "classification": "gxp", "wormMode": "compliance",
+            "isPersonal": false, "classification": "gxp", "wormMode": "compliance",
             "retentionDays": 30, "vaultQuotaMb": null
         }))
         .is_ok());
         for bad in [
+            json!({"isPersonal": "true"}),
+            json!({"isPersonal": 1}),
             json!({"classification": ["gxp"]}),
             json!({"wormMode": true}),
             json!({"retentionDays": 1.5}),
