@@ -176,6 +176,9 @@ pub fn validated_mail_status(
     status: String,
     decision: &str,
 ) -> Result<String, StatementFailure> {
+    if !matches!(consumer, "mail.external_send" | "mail.group_moderation") {
+        return Err(invalid());
+    }
     if (consumer, decision, status.as_str()) == ("mail.external_send", "approve", "apply_failed") {
         return Ok(status);
     }
@@ -600,6 +603,26 @@ mod tests {
 
 #[cfg(test)]
 mod delegated_mail_outcomes {
+    #[test]
+    fn ordinary_mail_results_require_a_held_mail_consumer() {
+        for (decision, status) in [("approve", "applied"), ("deny", "denied")] {
+            for (consumer, accepted) in [
+                ("mail.external_send", true),
+                ("mail.group_moderation", true),
+                ("mail.external_send ", false),
+                ("mail.unknown", false),
+                ("drive.share", false),
+                ("", false),
+            ] {
+                assert_eq!(
+                    super::validated_mail_status(consumer, status.into(), decision).is_ok(),
+                    accepted,
+                    "{consumer:?} / {decision}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_external_approval_can_commit_apply_failed() {
         for (consumer, decision, accepted) in [
