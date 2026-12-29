@@ -455,6 +455,39 @@ fn malformed_der_after_a_valid_chain_never_replaces_the_served_chain() {
 }
 
 #[test]
+fn oversized_encoded_chain_preserves_the_served_leaf_until_repaired() {
+    let dir = TempDir::new("chain-size");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let (cert, key, leaf, signing_key) = gen_cert("original", None);
+    let (next, _, next_leaf, _) = gen_cert("replacement", Some(&signing_key));
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, &key).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+
+    // The DER alone fits. Only the per-entry TLS framing takes the list over budget.
+    let copies = 65_536 / (next_leaf.len() + 5) + 1;
+    let oversized = format!("{next}\n").repeat(copies);
+    assert!(copies * next_leaf.len() <= 65_536);
+    assert!(oversized.len() < (1 << 20));
+    let rejected = setjoin_tls::validate_pem_pair(oversized.as_bytes(), key.as_bytes());
+    assert_eq!(
+        rejected.err().as_deref(),
+        Some("TLS certificate list exceeds 64 KiB")
+    );
+    atomic_write(&cert_path, oversized.as_bytes());
+    assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
+    assert_eq!(resolver.served_chain(), vec![leaf]);
+    assert_eq!(resolver.reload_attempts(), 1);
+
+    atomic_write(&cert_path, next.as_bytes());
+    assert_eq!(resolver.served_chain(), vec![next_leaf]);
+    assert_eq!(resolver.reload_attempts(), 2);
+}
+
+#[test]
 fn rejects_malformed_or_multiple_keys_after_a_matching_key() {
     let dir = TempDir::new("key-tail");
     let cert_path = dir.0.join("cert.pem");

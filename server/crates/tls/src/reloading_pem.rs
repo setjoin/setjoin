@@ -132,10 +132,19 @@ fn read_bounded_pem(path: &Path, label: &str, expected: FileSig) -> Result<Vec<u
 
 // PEM decoding only checks the envelope. CertifiedKey checks the leaf against
 // the key, so parse the rest before publishing the chain. This does not verify trust.
-fn validate_chain_tail(chain: &[CertificateDer<'_>]) -> Result<(), String> {
-    for cert in chain.iter().skip(1) {
-        rustls::server::ParsedCertificate::try_from(cert)
-            .map_err(|_| "invalid certificate DER in chain".to_owned())?;
+fn validate_chain_encoding(chain: &[CertificateDer<'_>]) -> Result<(), String> {
+    // rustls limits the encoded certificate_list to 64 KiB. TLS 1.3 adds
+    // a three-byte DER length and a two-byte extensions length per entry.
+    let mut remaining: usize = 64 * 1024;
+    for (index, cert) in chain.iter().enumerate() {
+        remaining = remaining
+            .checked_sub(3 + 2)
+            .and_then(|bytes| bytes.checked_sub(cert.len()))
+            .ok_or_else(|| "TLS certificate list exceeds 64 KiB".to_owned())?;
+        if index != 0 {
+            rustls::server::ParsedCertificate::try_from(cert)
+                .map_err(|_| "invalid certificate DER in chain".to_owned())?;
+        }
     }
     Ok(())
 }
@@ -161,7 +170,7 @@ pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Certifie
     if chain.is_empty() {
         return Err("certificate PEM contains no certificate".into());
     }
-    validate_chain_tail(&chain)?;
+    validate_chain_encoding(&chain)?;
     let key = parse_private_key(key_pem).map_err(|e| format!("invalid private key PEM: {e}"))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
         .map_err(|e| format!("invalid certificate/key pair: {e}"))?;
@@ -187,7 +196,7 @@ fn load_pair(
             cert_path.display()
         ));
     }
-    validate_chain_tail(&chain)?;
+    validate_chain_encoding(&chain)?;
     let key_bytes = read_bounded_pem(key_path, "TLS key", key_sig)?;
     let key = parse_private_key(&key_bytes)
         .map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
