@@ -6,9 +6,18 @@ import { jmapSession } from '$lib/stores/session';
 import { SyncCoordinator } from '$lib/sync/core/coordinator';
 import type { Email, JmapSession } from '$lib/types/jmap';
 import { refreshOfflineMail, registerOfflineMail } from './boot';
-import { e5ui } from './e5ui.svelte';
+import { cacheActivity } from './cacheActivity.svelte';
 import { MAIL_MIGRATION_MANIFEST } from './migrations';
 import { offline } from './state.svelte';
+
+// Observe the real module's first evaluation, including an accidental eager
+// import from boot. Keep every controller and its shared state intact.
+const uiLoaded = vi.hoisted(() => vi.fn());
+vi.mock('./e5ui.svelte', async (importOriginal) => {
+	const ui = await importOriginal<typeof import('./e5ui.svelte')>();
+	uiLoaded(ui.e5ui.active);
+	return ui;
+});
 
 afterEach(() => {
 	jmapSession.set(null);
@@ -63,9 +72,15 @@ it('registers the native primary account, applies only admitted work, and releas
 	}));
 	const query = vi.spyOn(jmap, 'emailQuery').mockResolvedValue({ ids: ['e1'] });
 	const coordinator = new SyncCoordinator();
+	expect(cacheActivity.active).toBe(false);
 	const dispose = registerOfflineMail(coordinator, session);
+	let e5ui: typeof import('./e5ui.svelte').e5ui;
 	try {
 		expect(dispose).toBeTypeOf('function');
+		expect(cacheActivity.active).toBe(true);
+		expect(uiLoaded).not.toHaveBeenCalled();
+		e5ui = (await import('./e5ui.svelte')).e5ui;
+		expect(uiLoaded).toHaveBeenCalledExactlyOnceWith(true);
 		expect(e5ui.active).toBe(true);
 		await coordinator.flush();
 		expect(query).not.toHaveBeenCalled();
@@ -106,6 +121,9 @@ it('registers the native primary account, applies only admitted work, and releas
 		changes.mockRejectedValueOnce(new jmap.JmapMethodError('cannotCalculateChanges'));
 		const unregister = registerOfflineMail(coordinator, updated);
 		try {
+			expect(e5ui.active).toBe(true);
+			dispose?.(); // A stale cleanup cannot clear the new registration.
+			expect(e5ui.active).toBe(true);
 			await coordinator.flush();
 			expect(query).toHaveBeenCalledTimes(2);
 			expect(get).toHaveBeenCalledWith(['e1'], ['id', 'attachments'], expect.any(AbortSignal), {accountId: '42', errorPolicy: 'throw'});
@@ -117,6 +135,7 @@ it('registers the native primary account, applies only admitted work, and releas
 			expect(await refreshOfflineMail()).toBe(false);
 			expect(offline.syncError).toBe('temporarily unavailable');
 		} finally { unregister?.(); }
+		expect(e5ui.active).toBe(false);
 
 		// A current shell without the optional cache must still unregister
 		// metadata sync on logout and release all attached scopes.

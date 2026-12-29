@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { permitsCacheWork, registerOfflineMail } from './boot';
+import { cacheActivity } from './cacheActivity.svelte';
 import { parsePreviewProjection } from './e5AdminPreview';
 import { SyncCoordinator } from '$lib/sync/core/coordinator';
 
@@ -29,6 +30,7 @@ describe('native policy admission', () => {
 	it('does not register native storage in a browser or accept a missing policy', () => {
 		const coord = new SyncCoordinator();
 		expect(registerOfflineMail(coord, null)).toBeUndefined();
+		expect(cacheActivity.active).toBe(false);
 		expect(coord.getAttachedScopes()).toEqual([]);
 		expect(permitsCacheWork(null, 'unmetered', 'metadata')).toBe(false);
 	});

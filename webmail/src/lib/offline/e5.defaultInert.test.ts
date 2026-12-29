@@ -33,6 +33,7 @@ import SettingsPage from '../../routes/settings/+page.svelte';
 import OfflinePolicyEditor from '$lib/admin/offline/OfflinePolicyEditor.svelte';
 import { createPolicyInstance } from '$lib/admin/offline/policyOperations';
 import { offline } from '$lib/offline/state.svelte';
+import { cacheActivity } from '$lib/offline/cacheActivity.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
 import type { Email } from '$lib/types/jmap';
 import type { OfflineCaps } from '$lib/offline/caps';
@@ -112,6 +113,20 @@ describe('Offline cache availability', () => {
 		activateE5();
 		await tick();
 		expect(getByTestId('e5-status')).toBeTruthy();
+
+		// Cache teardown and re-registration must reach an already mounted view.
+		cacheActivity.active = false;
+		await tick();
+		expect(queryByTestId('e5-status')).toBeNull();
+		expect(getByTestId('work-offline-toggle')).toBeTruthy();
+		cacheActivity.active = true;
+		await tick();
+		expect(getByTestId('e5-status')).toBeTruthy();
+		e5ui.__resetForTests();
+		await tick();
+		expect(cacheActivity.active).toBe(false);
+		expect(queryByTestId('e5-status')).toBeNull();
+		expect(getByTestId('work-offline-toggle')).toBeTruthy();
 	});
 
 	it('MessageCard: default state keeps the plain anchors and the ZIP save-all; no transfer rows', () => {

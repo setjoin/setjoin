@@ -3,7 +3,7 @@
 import { get } from 'svelte/store';
 import { jmapSession } from '$lib/stores/session';
 import { untrack } from 'svelte';
-import { e5ui } from './e5ui.svelte';
+import { cacheActivity } from './cacheActivity.svelte';
 import { getNative, isNative } from '$lib/native';
 import { emailChanges, emailGetWithState, emailQuery, JmapMethodError } from '$lib/jmap/client';
 import type { JmapSession } from '$lib/types/jmap';
@@ -123,7 +123,7 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		if (prefetch) coordinator.trigger(prefetch.scope, { consumerId: prefetch.consumerId });
 	};
 	offline.featureEnabled = policy.allowed;
-	e5ui.setCacheActive(policy.allowed);
+	cacheActivity.active = policy.allowed;
 	const unregisterPersonal = untrack(() => registerPersonalMailbox(session, store, () =>
 		active() && getStore() === store && offline.controlsActive && offline.lockState === 'unlocked'));
 	const refresh = async () => {
@@ -143,7 +143,7 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		if (manualRefresh === refresh) {
 			manualRefresh = undefined;
 			offline.featureEnabled = false;
-			e5ui.setCacheActive(false);
+			cacheActivity.active = false;
 		}
 		window.removeEventListener('focus', trigger);
 	};

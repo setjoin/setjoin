@@ -7,6 +7,7 @@
 // Scheduler activity NEVER enters this state except through
 // `schedulerStateFromJobResult` applied to a `Coordinator.readJobResult`
 // outcome: an unknown read maps to idle, never to an invented completion.
+import { cacheActivity } from './cacheActivity.svelte';
 import {
 	projectStatus,
 	schedulerStateFromJobResult,
@@ -41,7 +42,9 @@ export interface E5TransferRowObservation {
 }
 
 class E5UiState {
-	active = $state(false);
+	get active() { return cacheActivity.active; }
+	set active(value: boolean) { cacheActivity.active = value; }
+
 	durableTransferAvailable = $state(false);
 
 	setCacheActive(active: boolean): void {
