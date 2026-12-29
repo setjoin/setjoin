@@ -153,8 +153,38 @@ def upload(case, got, raw, doc):
     check(got, calls=upload_calls(case, raw, doc, run), out=pretty(output))
 
 
+def check_a0_objects(binary, observe, fixtures):
+    for action, name, context in (
+        ("validate", "input.json", "A0 input"),
+        ("report", "input.json", "A0 input"),
+        ("attest", "report.json", "A0 report"),
+        ("verify-receipt", "report.json", "bound A0 report"),
+        ("verify-receipt", "receipt.json", "A0 receipt"),
+    ):
+        case = fixtures[f"c-exchange-a0-{action}"]
+        document = json.loads(case["files"][name])
+        positional = [list(document.values())]
+        if "source" in document:
+            positional.append(dict(document, source=list(document["source"].values())))
+            key = "probes" if "probes" in document else "rows"
+            first, *rest = document[key]
+            row = [first["capabilityId"]]
+            if key == "rows":
+                row.extend([first["title"], first["outcome"]])
+            row.extend([first["status"], "", "", first["facts"]])
+            positional.append({**document, key: [row, *rest]})
+        for malformed in positional:
+            files = {**case["files"], name: compact(malformed)}
+            got = observe(binary, dict(case, files=files))
+            assert got["exit"] == 1
+            assert got["stderr"].startswith(f"Error: decode {context}:")
+            assert not got["requests"] and not got["stdout"]
+            assert got.get("files", {}) == dict.fromkeys(case.get("capture_files", []))
+
+
 def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
+    check_a0_objects(binary, observe, fixtures)
     attest = fixtures["c-exchange-a0-attest"]
     args = attest["args"]
     retention = args.index("--retention-days")
@@ -164,6 +194,23 @@ def check_assessment_boundaries(binary, observe, cases):
         "--retention-days is required",
         files={"receipt.json": None},
     )
+    reason = "--retention-days must be an integer in 0..3650"
+    flags = json.loads((DOCS / "flags_c.json").read_text())
+    usage = reason + "\n" + flags["exchange-a0 attest"]["help"]
+    for value, prefix in (
+        ("abc", usage),
+        ("9223372036854775808", usage),
+        ("-1", ""),
+        ("3651", ""),
+    ):
+        invalid = args.copy()
+        invalid[retention + 1] = value
+        failed(
+            observe(binary, dict(attest, args=invalid)),
+            reason,
+            prefix=prefix,
+            files={"receipt.json": None},
+        )
     zero_args = args.copy()
     zero_args[retention + 1] = "0"
     zero = dict(attest, args=zero_args)
@@ -218,6 +265,23 @@ def check_assessment_boundaries(binary, observe, cases):
     for facts in ('{"z":null,"a":2}', "[" * 61 + "0" + "]" * 61):
         case = with_facts(report, facts)
         a0(case, observe(binary, case))
+
+    def repeated_fields(facts):
+        case = with_facts(report, facts)
+        raw = case["files"]["input.json"]
+        raw = raw.replace(
+            '"status":"observed"', '"status":"blocked","status":"observed"'
+        )
+        case["files"]["input.json"] = '{"artifactKind":"old",' + raw[1:]
+        return case
+
+    case = repeated_fields('{"z":null,"a":2}')
+    a0(case, observe(binary, case))
+    failed(
+        observe(binary, repeated_fields('{"servers":2,"servers":3}')),
+        "probe EX-A0-TOPOLOGY facts must be valid JSON",
+        files=dict.fromkeys(report["capture_files"]),
+    )
 
     for action, usage in (
         ("preflight", "[--offline] [--doctor] [--json] [--write-config <new-file>]"),

@@ -1006,6 +1006,9 @@ fn extension_and_declared_format_mismatches_are_blocked() {
 fn declared_mime_requires_an_exact_package_type_before_parameters() {
     let docx = docx_with(&[]);
     for mime in [
+        "",
+        " \t ",
+        "; charset=utf-8",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document.extra; x=y",
         "application/x-ms-word",
@@ -1545,6 +1548,33 @@ fn active_content_dominates_read_only_and_keeps_protection_evidence() {
         report.fallbacks,
         vec![FallbackPath::DownloadOriginal, FallbackPath::OpenExternally]
     );
+}
+
+#[test]
+fn internal_relationships_cannot_target_external_locations() {
+    let assess = |target: &str, mode: &str| {
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}">
+                <Relationship Id="rId1" Type="{REL_NS}/hyperlink" Target="{target}" {mode}/>
+            </Relationships>"#
+        );
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", rels.as_bytes())]);
+        run("links.docx", &bytes)
+    };
+    for mode in ["", r#"TargetMode="Internal""#] {
+        for target in [
+            "https://example.invalid/reference",
+            "mailto&#58;user@example.invalid",
+            "//example.invalid/reference",
+            r"\\example.invalid\reference",
+        ] {
+            assert_blocked(&assess(target, mode), AdmissionReason::InvalidXml);
+        }
+        assert_eq!(
+            assess("document.xml#section:1", mode).outcome,
+            AdmissionOutcome::Editable
+        );
+    }
 }
 
 #[test]
@@ -2456,6 +2486,8 @@ fn opc_content_types_require_bound_names_and_direct_entries() {
     );
     assert_eq!(assess(&valid).outcome, AdmissionOutcome::Editable);
     for types in [
+        format!(r#"<Types xmlns="{CT_NS}">unexpected<Override {mapping}/></Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><Override {mapping}>&#65;</Override></Types>"#),
         format!(r#"<Types><Override {mapping}/></Types>"#),
         format!(r#"<x:Types xmlns:x="urn:other" xmlns="{CT_NS}"><Override {mapping}/></x:Types>"#),
         format!(r#"<Types xmlns="{CT_NS}"><Override xmlns="" {mapping}/></Types>"#),
@@ -2491,6 +2523,9 @@ fn opc_relationships_require_bound_names_and_direct_entries_in_every_part() {
     );
     assert_eq!(assess(&valid).outcome, AdmissionOutcome::Editable);
     for rels in [
+        format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship {link}><![CDATA[text]]></Relationship></Relationships>"#
+        ),
         "<Relationships/>".to_owned(),
         format!(r#"<Relationships xmlns="{REL_NS}"><Relationship {link}/></Relationships>"#),
         format!(

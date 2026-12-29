@@ -114,6 +114,13 @@ pub fn parse(
         let value = match kind {
             Some("Int" | "Int64") => parse_integer(value)
                 .unwrap_or_else(|reason| {
+                    if command == "exchange-a0 attest" && name == "retention-days" {
+                        usage(
+                            command,
+                            &format!("{}\n", crate::exchange_a0::INVALID_RETENTION),
+                            2,
+                        );
+                    }
                     usage(
                         command,
                         &format!("invalid value {value:?} for flag -{name}: {reason}\n"),

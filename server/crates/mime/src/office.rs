@@ -775,9 +775,6 @@ fn media_type_base(raw: &str) -> &str {
 
 fn mime_hint(declared: Option<&str>) -> Option<MimeHint> {
     let base = media_type_base(declared?).to_ascii_lowercase();
-    if base.is_empty() {
-        return None;
-    }
     if matches!(
         base.as_str(),
         "application/octet-stream"
@@ -1798,7 +1795,15 @@ fn walk_opc_entries(
     let mut root_bindings = HashSet::new();
     walk_xml(xml, |event, depth| {
         let (Event::Start(element) | Event::Empty(element)) = event else {
-            return Ok(());
+            // OPC metadata has element-only content, apart from XML whitespace.
+            let whitespace = |bytes: &[u8]| bytes.iter().all(|b| b" \t\r\n".contains(b));
+            let valid = match event {
+                Event::Text(text) => whitespace(text.as_ref()),
+                Event::CData(data) => whitespace(data.as_ref()),
+                Event::GeneralRef(reference) => whitespace(reference_value(reference)?.as_bytes()),
+                _ => true,
+            };
+            return valid.then_some(()).ok_or(());
         };
         let name = element.name();
         let local = local_name(name.as_ref());
@@ -2489,14 +2494,22 @@ fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>)
         let attrs = relationship_attributes(element)?;
         let id = attr(&attrs, "id").ok_or(())?.trim();
         let relationship_type = attr(&attrs, "type").ok_or(())?.trim();
+        let target = attr(&attrs, "target").ok_or(())?.trim();
         let mode = attr(&attrs, "targetmode").unwrap_or("Internal");
         if id.is_empty()
             || !ids.insert(id.to_owned())
             || relationship_type.is_empty()
-            || attr(&attrs, "target").ok_or(())?.trim().is_empty()
+            || target.is_empty()
             || !matches!(mode, "Internal" | "External")
         {
             return Err(());
+        }
+        if mode == "Internal" {
+            // OPC internal references cannot supply a URI scheme or authority.
+            let first = target.split(['/', '?', '#']).next().unwrap_or_default();
+            if first.contains(':') || target.starts_with("//") || target.contains('\\') {
+                return Err(());
+            }
         }
         let suffix = relationship_type
             .rsplit('/')

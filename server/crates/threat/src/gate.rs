@@ -114,7 +114,7 @@ pub struct ConnectionMeta {
 impl ConnectionMeta {
     fn counter_ip(&self) -> std::borrow::Cow<'_, str> {
         match self.source_ip.parse::<std::net::Ipv6Addr>() {
-            Ok(ip) => ip.to_string().into(),
+            Ok(ip) => ip.to_canonical().to_string().into(),
             Err(_) => self.source_ip.as_str().into(),
         }
     }
@@ -1165,6 +1165,27 @@ mod tests {
         peer.source_ip = "2001:db8::8".into();
         assert_ne!(gate.rate_key(&peer), rate);
         assert_ne!(gate.check_keys(&peer)[0], keys[0]);
+    }
+
+    #[test]
+    fn mapped_ipv4_shares_rate_and_lockout_keys_with_ipv4() {
+        let gate = gate();
+        let mut peer = meta("alice@example.test");
+        peer.source_ip = "192.0.2.1".into();
+        let keys = gate.keys(&peer);
+        for protocol in ["imap", "smtp", "ldap"] {
+            peer.protocol = protocol.into();
+            let rate = gate.rate_key(&peer);
+            assert_eq!(rate, format!("auth:{protocol}:192.0.2.1"));
+            for ip in ["::ffff:192.0.2.1", "::ffff:c000:201"] {
+                let mut mapped = peer.clone();
+                mapped.source_ip = ip.into();
+                assert_eq!(gate.rate_key(&mapped), rate);
+                assert_eq!(gate.check_keys(&mapped), keys);
+                mapped.username.clear();
+                assert_eq!(gate.check_keys(&mapped), keys[..1]);
+            }
+        }
     }
 
     #[test]
