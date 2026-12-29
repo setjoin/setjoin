@@ -436,6 +436,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unloaded_writer_cannot_skip_deletes_or_replace_a_published_epoch() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let stale = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(1, 1, "original", None, vec![], vec![], false);
+        let published = TantivySearchEngine::open_or_degraded(cfg.clone())
+            .rebuild_epoch(std::slice::from_ref(&doc), 1, None)
+            .expect("publish");
+        assert!(matches!(
+            stale.delete_batch(std::slice::from_ref(&doc.key)).await,
+            Err(SearchError::Unavailable(_))
+        ));
+        let other = mail_doc(1, 2, "other", None, vec![], vec![], false);
+        assert!(matches!(
+            stale.upsert_batch(&[other]).await,
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(published));
+        assert!(reopened.contains_doc_key(&doc.key).expect("original key"));
+    }
+
+    #[test]
+    fn epoch_cleanup_preserves_disk_index_when_current_is_unreadable() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let stale = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let published = TantivySearchEngine::open_or_degraded(cfg)
+            .rebuild_epoch(&[], 1, None)
+            .expect("publish");
+        std::fs::write(stale.current_manifest_path(), b"{").expect("truncate manifest");
+        assert_eq!(stale.garbage_collect_stale_epochs(), 0);
+        assert!(stale.epoch_dir_path(published.epoch).is_dir());
+    }
+
+    #[tokio::test]
     async fn monotonic_generation_crash_recovery_stale_epoch_and_scope_dedup() {
         let dir = TempDir::new().expect("tempdir");
         let cfg = SearchConfig {

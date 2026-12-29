@@ -1,6 +1,6 @@
 //! Admin identity (F01) slice `roles`: role groups, memberships, the permission
 //! catalog and a user's effective permissions.
-use super::{count as count_one, deadline, decode_rows, done, envelope, invalid, s, sql};
+use super::{deadline, decode_rows, done, envelope, invalid, s, sql};
 use serde_json::json;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
@@ -420,7 +420,7 @@ pub async fn effective_permissions(
     domain_scope: i64,
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
-    if domain_scope > 0 {
+    if domain_scope != 0 {
         let rows = factory
             .run_admin_read_contract(admin, &sql::USER_IN_DOMAIN, &[&id, &domain_scope])
             .await?;
@@ -527,9 +527,16 @@ pub async fn protection_denied(
             deadline(),
             &sql::PROTECTION_DENIED_AUDIT,
             &[&actor, &target, &after, &ip],
-            |rows| count_one(&rows).map(|_| ()),
+            |rows| protection_audit_result(&rows),
         )
         .await;
+}
+
+fn protection_audit_result<T>(rows: &[T]) -> Result<(), StatementFailure> {
+    match rows {
+        [_] => Ok(()),
+        _ => Err(invalid()),
+    }
 }
 
 pub struct NewRole<'a> {
@@ -816,6 +823,13 @@ pub async fn enqueue_bulk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_audit_requires_one_void_row() {
+        assert!(protection_audit_result(&[()]).is_ok());
+        assert!(protection_audit_result::<()>(&[]).is_err());
+        assert!(protection_audit_result(&[(), ()]).is_err());
+    }
 
     #[test]
     fn resource_names_follow_go_validation_order() {

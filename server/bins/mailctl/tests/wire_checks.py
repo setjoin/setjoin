@@ -3,7 +3,7 @@
 import base64
 import json
 
-from cli_contract import admin, api, check, pretty, prompt
+from cli_contract import admin, api, check, flag, pretty, prompt
 
 
 def check_migration_jobs(binary, observe):
@@ -29,15 +29,162 @@ def check_migration_jobs(binary, observe):
         run("cancel", "--json", job_id, replies=[{"status": 204, "body": ""}]),
         calls=[admin("POST", f"migration/jobs/{job_id}/cancel")],
     )
+    for headers in ({}, {"Location": "/redirected"}):
+        redirect = {
+            "status": 307,
+            "headers": headers,
+            "body": '{"code":"MOVED","detail":"wrong endpoint"}',
+        }
+        check(
+            run("cancel", "7", replies=[redirect, {"status": 204, "body": ""}]),
+            calls=[admin("POST", "migration/jobs/7/cancel")],
+            code=1,
+            err="Error: HTTP 307 MOVED: wrong endpoint\n",
+        )
+
+
+def check_identity_transitions(binary, observe, cases):
+    fixtures = {case["name"]: case for case in cases}
+    other = "00000000-0000-4000-8000-000000000099"
+    start = fixtures["b-identity-transition-start"]["args"]
+    preview = fixtures["b-identity-transition-preview"]["args"]
+    for args in (start, preview):
+        for key in ("", "00000000-0000-0000-0000-000000000000"):
+            invalid = args.copy()
+            invalid[invalid.index("--idempotency-key") + 1] = key
+            check(
+                observe(binary, {"args": invalid}),
+                code=1,
+                err="Error: --idempotency-key must be a UUID\n",
+            )
+    reason = flag(preview, "reason")
+    check(
+        observe(
+            binary,
+            {
+                "args": preview[: preview.index("--idempotency-key")],
+                "generated_key": True,
+                "responses": [{"status": 409, "body": '{"detail":"stale preview"}'}],
+            },
+        ),
+        calls=[
+            admin(
+                "POST",
+                "identity/v2/transitions/preview",
+                {
+                    "idempotencyKey": "$UUID",
+                    "reason": reason,
+                    "userId": flag(preview, "person"),
+                },
+                headers={"idempotency-key": "$UUID", "x-audit-reason": reason},
+            )
+        ],
+        code=4,
+        err="Idempotency key: $UUID\nError: HTTP 409: stale preview\n",
+    )
+    check(
+        observe(binary, {"args": [*start, "--id", other]}),
+        code=1,
+        err="Error: identity transition request accepts one transition UUID and flags only\n",
+    )
+    zero = start.copy()
+    zero[zero.index("--approval-request") + 1] = "0"
+    check(
+        observe(binary, {"args": zero}),
+        code=1,
+        err="Error: --approval-request must be a positive decimal id\n",
+    )
+
+    watch = fixtures["b-identity-transition-watch"]
+    detail = json.loads(watch["responses"][-1]["body"])
+    target = detail["transitionId"]
+    request = admin("GET", f"identity/v2/transitions/{target}")
+    for state in ("failed_precommit", "failed_recoverable"):
+        failed = dict(detail, state=state)
+        for mode in ("--json", "--quiet"):
+            case = {
+                "args": [*watch["args"], mode],
+                "responses": [{"body": json.dumps(failed)}],
+            }
+            check(
+                observe(binary, case),
+                calls=[request],
+                code=1,
+                out=pretty(failed) if mode == "--json" else "",
+                err="Error: identity transition requires recovery\n",
+            )
+
+    job = fixtures["b-identity-job-show"]
+    for group, field, response in (
+        ("transition", "transitionId", detail),
+        ("job", "jobId", json.loads(job["responses"][0]["body"])),
+    ):
+        case = {
+            "args": ["identity", group, "watch", target],
+            "responses": [{"body": json.dumps({**response, field: other})}],
+        }
+        check(
+            observe(binary, case),
+            calls=[admin("GET", f"identity/v2/{group}s/{target}")],
+            code=1,
+            err=f"Error: identity response {field} does not match the request\n",
+        )
+
+    authorize = fixtures["b-identity-transition-authorize"]
+    challenge = json.loads(authorize["responses"][0]["body"])
+    args = authorize["args"]
+    key = flag(args, "idempotency-key")
+    digest = flag(args, "preview-digest")
+    challenge["previewDigest"] = "b" * 64
+    check(
+        observe(binary, {"args": args, "responses": [{"body": json.dumps(challenge)}]}),
+        calls=[
+            admin(
+                "POST",
+                f"identity/v2/transitions/{args[3]}/step-up/challenge",
+                {"idempotencyKey": key, "previewDigest": digest},
+                headers={
+                    "idempotency-key": key,
+                    "x-audit-reason": "",
+                    "if-match": f'"{digest}"',
+                },
+            )
+        ],
+        code=1,
+        err="Error: identity challenge does not match the requested preview\n",
+    )
 
 
 def check_confirmation(binary, observe):
-    for flags in (["---yes"], ["-y", "--yes=false"], ["--yes", "-y=false"]):
+    for flags in (["---yes"], ["--yes", "--dry-run"]):
+        check(
+            observe(binary, {"args": ["system", "stop", *flags]}),
+            code=1,
+            err="Error: system stop accepts no arguments\n",
+        )
+    for flags in (["-y", "--yes=false"], ["--yes", "-y=false"]):
         check(
             observe(binary, {"args": ["system", "stop", *flags]}),
             code=1,
             err=prompt("Stop system") + "Error: cancelled\n",
         )
+    for flags in (["--ful"], ["--full", "extra"]):
+        check(
+            observe(binary, {"args": ["system", "restart", "--yes", *flags]}),
+            code=1,
+            err="Error: usage: mailctl system restart [--full]\n",
+        )
+    check(
+        observe(
+            binary,
+            {
+                "args": ["system", "restart", "--yes", "--json", "--full"],
+                "responses": [{"body": '{"status":"queued"}'}],
+            },
+        ),
+        calls=[admin("POST", "system/restart", {"mode": "full_restart"})],
+        out=pretty({"status": "queued"}),
+    )
     check(
         observe(
             binary,
@@ -298,9 +445,20 @@ def check_user_lookup(binary, observe):
         )
 
 
-def check_wire(binary, observe):
+def check_wire(binary, observe, cases):
     check_migration_jobs(binary, observe)
+    check_identity_transitions(binary, observe, cases)
     check_confirmation(binary, observe)
+    for body in ("{}", '{"chain":null}', '{"chain":{}}'):
+        check(
+            observe(
+                binary,
+                {"args": ["audit", "verify-chain"], "responses": [{"body": body}]},
+            ),
+            calls=[admin("GET", "audit/verify")],
+            code=1,
+            err="Error: invalid response: expected an audit chain array\n",
+        )
     check(
         observe(
             binary,

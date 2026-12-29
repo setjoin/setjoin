@@ -830,7 +830,15 @@ impl SharedState {
             .lock()
             .map_err(|_| SearchError::Internal("write mutex poisoned".to_owned()))?;
         let _lock_file = self.acquire_rebuild_lock()?;
+        self.rebuild_epoch_locked(docs, generation, watermark_ts)
+    }
 
+    fn rebuild_epoch_locked(
+        &self,
+        docs: &[IndexDocument],
+        generation: u64,
+        watermark_ts: Option<Timestamp>,
+    ) -> Result<EpochManifest, SearchError> {
         // Always read the latest CURRENT manifest from disk under rebuild.lock so
         // both epoch and generation advance strictly monotonically.
         let disk_manifest = self.read_disk_manifest();
@@ -1049,17 +1057,12 @@ impl SharedState {
     }
 
     fn garbage_collect_stale_epochs_sync(&self) -> usize {
-        let current_epoch = self
-            .read_disk_manifest()
-            .map(|m| m.epoch)
-            .or_else(|| {
-                self.loaded
-                    .load()
-                    .as_ref()
-                    .as_ref()
-                    .map(|e| e.manifest.epoch)
-            })
-            .unwrap_or(0);
+        let Ok(_lock) = self.acquire_rebuild_lock() else {
+            return 0;
+        };
+        let Some(current) = self.read_disk_manifest() else {
+            return 0;
+        };
         let epochs_dir = self.config.index_dir.join("epochs");
         let Ok(entries) = fs::read_dir(&epochs_dir) else {
             return 0;
@@ -1076,7 +1079,7 @@ impl SharedState {
             let Ok(num) = num_str.parse::<u64>() else {
                 continue;
             };
-            if num == current_epoch {
+            if num == current.epoch {
                 continue;
             }
             let in_use = self
@@ -1144,11 +1147,16 @@ impl SharedState {
         Ok(!top.is_empty())
     }
 
-    fn ensure_active_epoch_for_write(&self) -> Result<(), SearchError> {
-        if self.loaded.load().as_ref().is_some() {
-            return Ok(());
+    fn require_missing_manifest(&self) -> Result<(), SearchError> {
+        if self
+            .current_manifest_path()
+            .try_exists()
+            .map_err(|e| SearchError::Io(format!("check CURRENT: {e}")))?
+        {
+            return Err(SearchError::Unavailable(
+                "search epoch exists but is not loaded".to_owned(),
+            ));
         }
-        let _ = self.rebuild_epoch_sync(&[], 0, None)?;
         Ok(())
     }
 
@@ -1189,7 +1197,6 @@ impl SharedState {
     ) -> Result<usize, SearchError> {
         validate_batch_bounds(docs)?;
         Self::check_lease(lease_lost)?;
-        self.ensure_active_epoch_for_write()?;
         let _guard = self
             .write_mutex
             .lock()
@@ -1197,6 +1204,10 @@ impl SharedState {
         let _lock = self.acquire_rebuild_lock()?;
         Self::check_lease(lease_lost)?;
 
+        if self.loaded.load().as_ref().is_none() {
+            self.require_missing_manifest()?;
+            self.rebuild_epoch_locked(&[], 0, None)?;
+        }
         let snapshot = self.loaded.load_full();
         let Some(epoch) = snapshot.as_ref().as_ref() else {
             return Err(SearchError::Unavailable("no active epoch".to_owned()));
@@ -1237,6 +1248,7 @@ impl SharedState {
         Self::check_lease(lease_lost)?;
         let snapshot = self.loaded.load_full();
         let Some(epoch) = snapshot.as_ref().as_ref() else {
+            self.require_missing_manifest()?;
             return Ok(0);
         };
         let (mut dirty_manifest, next_gen) = self.prepare_generation(&epoch.manifest)?;

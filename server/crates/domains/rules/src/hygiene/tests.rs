@@ -493,6 +493,40 @@ fn no_hits_incomplete_samples_or_duplicate_reports_cannot_suggest_a_rule() {
 }
 
 #[test]
+fn protected_samples_must_fit_the_match_count_even_after_the_sample_cap() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let safe = result(false);
+    let first = report(&inputs[0], &safe);
+    let mut later = result(true);
+    later.match_count = 26;
+    later.sample_matches = (3..=27)
+        .rev()
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..safe.sample_matches[0].clone()
+        })
+        .collect();
+    later.hurt_count = 2;
+    later.hurt_matches = [3, 2]
+        .map(|message_id| ProtectedRuleMatch {
+            message_id,
+            ..later.hurt_matches[0].clone()
+        })
+        .into();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        Some(&inputs[0])
+    );
+    later.hurt_matches[0].message_id = 2;
+    later.hurt_matches[1].message_id = 1;
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+}
+
+#[test]
 fn opted_out_senders_do_not_supply_evidence_under_a_shared_list() {
     let mut history = [event(1), event(2), event(4)];
     history[2].message.from_addr = "other@example.org";

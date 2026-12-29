@@ -163,18 +163,21 @@ impl GuestSessionScopeGuard {
         // Lifecycle evidence belongs to the whole session, even on a bad
         // clock, malformed target or forbidden operation. Once the binding
         // matches, the committed status is independent of caller eligibility.
+        let valid_deadline = (0..=MAX_UTC_SECS).contains(&current.expires_at_secs);
+        if valid_deadline {
+            self.expires_at_secs = self.expires_at_secs.min(current.expires_at_secs);
+        }
         if matches!(
             current.status,
             GuestStatus::Revoked | GuestStatus::Disabled | GuestStatus::Expired
         ) || now_secs >= self.expires_at_secs
-            || (current.expires_at_secs >= 0 && now_secs >= current.expires_at_secs)
         {
             self.terminal = true;
             return Err(Denied);
         }
         current.require_direct_user()?;
         if now_secs < self.issued_at_secs
-            || !(0..=MAX_UTC_SECS).contains(&current.expires_at_secs)
+            || !valid_deadline
             || current.status != GuestStatus::Active
             || request.binding != self.binding
             || !matches!(request.action, Action::Read | Action::Comment)
@@ -183,8 +186,6 @@ impl GuestSessionScopeGuard {
         {
             return Err(Denied);
         }
-        // Monotonically latch shortened deadlines so stale reads cannot widen them.
-        self.expires_at_secs = self.expires_at_secs.min(current.expires_at_secs);
         let grant = resolve_grant().ok_or(Denied)?;
         if !grant.granted || grant.scope != request {
             return Err(Denied);
@@ -367,6 +368,29 @@ mod tests {
                 Err(Denied)
             );
         }
+    }
+
+    #[test]
+    fn denied_action_cannot_hide_a_shorter_session_deadline() {
+        let mut guard = guard();
+        let shortened = GuestSession {
+            expires_at_secs: 80,
+            ..SESSION
+        };
+        let forbidden = ResourceScope {
+            action: Action::Admin,
+            ..READ
+        };
+        assert_eq!(
+            guard.authorize(shortened, forbidden, 78, no_lookup),
+            Err(Denied)
+        );
+        assert_eq!(guard.authorize(SESSION, READ, 79, || allow(READ)), Ok(()));
+        assert_eq!(
+            guard.authorize(SESSION, COMMENT, 80, no_lookup),
+            Err(Denied)
+        );
+        assert_eq!(guard.authorize(SESSION, READ, 79, no_lookup), Err(Denied));
     }
 
     #[test]

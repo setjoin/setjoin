@@ -301,18 +301,20 @@ pub async fn reauthorize_drive_candidates(
 ) -> Result<Vec<AuthorizedDriveHit>, SearchError> {
     let mut ids: Vec<i64> = Vec::with_capacity(candidates.len());
     let mut space_ids: Vec<i64> = Vec::with_capacity(candidates.len());
-    let mut seen_keys: HashSet<(i64, i64)> = HashSet::with_capacity(candidates.len());
+    let mut sub_ids: Vec<i64> = Vec::with_capacity(candidates.len());
     for key in candidates {
-        match key {
-            DocumentKey::DriveFile { sub_id, .. } if *sub_id <= 0 => continue,
-            DocumentKey::Drive { space_id, id } | DocumentKey::DriveFile { space_id, id, .. }
-                if seen_keys.insert((*space_id, *id)) =>
-            {
-                ids.push(*id);
-                space_ids.push(*space_id);
-            }
-            _ => {}
-        }
+        let (space_id, id, sub_id) = match *key {
+            DocumentKey::Drive { space_id, id } => (space_id, id, 0),
+            DocumentKey::DriveFile {
+                space_id,
+                id,
+                sub_id,
+            } if sub_id > 0 => (space_id, id, sub_id),
+            _ => continue,
+        };
+        ids.push(id);
+        space_ids.push(space_id);
+        sub_ids.push(sub_id);
     }
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -321,11 +323,12 @@ pub async fn reauthorize_drive_candidates(
     let user_id = tx.actor().get();
     let sql = "SELECT n.space_id, n.id, n.parent_id, n.kind, n.name, \
                       f.size_bytes, f.content_type, n.created_at \
-                 FROM unnest($2::bigint[], $3::bigint[]) WITH ORDINALITY AS cand(id, space_id, ord) \
+                 FROM unnest($2::bigint[], $3::bigint[], $5::bigint[]) \
+                      WITH ORDINALITY AS cand(id, space_id, sub_id, ord) \
                  JOIN ( \
                    SELECT DISTINCT l.space_id, x.node_id \
                      FROM ( \
-                       SELECT n2.space_id, array_agg(n2.id ORDER BY n2.id) AS node_ids \
+                       SELECT n2.space_id, array_agg(DISTINCT n2.id ORDER BY n2.id) AS node_ids \
                          FROM unnest($2::bigint[], $3::bigint[]) AS c2(id, space_id) \
                          JOIN public.drive_nodes n2 \
                            ON n2.id = c2.id AND n2.space_id = c2.space_id \
@@ -338,13 +341,19 @@ pub async fn reauthorize_drive_candidates(
                  ) r ON r.space_id = cand.space_id AND r.node_id = cand.id \
                  JOIN public.drive_nodes n ON n.space_id = r.space_id AND n.id = r.node_id \
                  LEFT JOIN public.drive_files f ON f.node_id = n.id \
+                WHERE cand.sub_id = 0 OR EXISTS ( \
+                      SELECT 1 FROM public.drive_file_versions dfv \
+                       WHERE dfv.id = cand.sub_id \
+                         AND dfv.file_node_id = n.id \
+                         AND dfv.space_id = n.space_id) \
                 ORDER BY cand.ord";
 
-    let params: [Param<'_>; 4] = [
+    let params: [Param<'_>; 5] = [
         (&user_id, Type::INT8),
         (&ids, Type::INT8_ARRAY),
         (&space_ids, Type::INT8_ARRAY),
         (&space_filter, Type::INT8),
+        (&sub_ids, Type::INT8_ARRAY),
     ];
 
     let rows = tx

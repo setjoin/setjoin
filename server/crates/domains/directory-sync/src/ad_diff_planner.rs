@@ -160,6 +160,7 @@ pub fn plan_ad_diff(
 
     let mut changes = Vec::new();
     let mut deleting = 0;
+    let mut inventory_size = current.len();
     for (object_guid, identity) in desired {
         let previous = existing.get(&object_guid);
         let Some(identity) = identity else {
@@ -180,9 +181,17 @@ pub fn plan_ad_diff(
             disabled: false,
         };
         let Some((account, old)) = previous else {
+            if inventory_size == MAX_ROWS {
+                return Err(PlanError::LimitExceeded);
+            }
+            inventory_size += 1;
             changes.push(Change::Create(entry));
             continue;
         };
+        let proxy_count = entry.identity.proxy_addresses.len() + account.local_aliases.len();
+        if proxy_count > MAX_PROXIES_PER_USER {
+            return Err(PlanError::LimitExceeded);
+        }
         let user_id = account.user_id;
         if old.upn != entry.identity.upn || old.primary_smtp != entry.identity.primary_smtp {
             changes.push(Change::Rename { user_id, entry });
@@ -710,6 +719,59 @@ mod tests {
                 Err(PlanError::InvalidAddress)
             );
         }
+    }
+
+    #[test]
+    fn upsert_must_fit_alongside_retained_local_aliases() {
+        let mut old = account(1);
+        old.local_aliases.push("local@example.org".into());
+        let mut row = entry(1);
+        row.identity.proxy_addresses = (0..MAX_PROXIES_PER_USER)
+            .map(|i| format!("proxy{i:03}@example.org"))
+            .collect();
+        assert_eq!(
+            plan_ad_diff(
+                std::slice::from_ref(&old),
+                FullSnapshot(std::slice::from_ref(&row)),
+                0
+            ),
+            Err(PlanError::LimitExceeded)
+        );
+        row.identity.proxy_addresses.pop();
+        let batch = FullSnapshot(std::slice::from_ref(&row));
+        assert_eq!(
+            plan_ad_diff(std::slice::from_ref(&old), batch, 0),
+            Ok(vec![Change::Update {
+                user_id: old.user_id,
+                entry: row.clone(),
+            }])
+        );
+        old.identity = row.identity.clone();
+        assert_eq!(plan_ad_diff(&[old], batch, 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn tombstones_do_not_free_inventory_slots_for_creates() {
+        let mut current = vec![account(1)];
+        current.extend((2..=MAX_ROWS).map(|id| SetjoinAccount {
+            user_id: 100 + id as i64,
+            object_guid: None,
+            identity: Identity {
+                upn: None,
+                primary_smtp: format!("local{id}@example.org"),
+                proxy_addresses: vec![],
+            },
+            disabled: false,
+            local_aliases: vec![],
+        }));
+        let delta = Incremental {
+            upserts: &[entry(2)],
+            deleted: &[[1; 16]],
+        };
+        assert_eq!(
+            plan_ad_diff(&current, delta, 100),
+            Err(PlanError::LimitExceeded)
+        );
     }
 
     #[test]

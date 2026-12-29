@@ -406,16 +406,23 @@ async fn publish_staged(
         .await
     {
         CommandOutcome::Committed(raw) => {
-            let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
-            let promote_id = parsed
-                .as_ref()
-                .and_then(|v| v.get("promoteWorkItemId"))
-                .and_then(serde_json::Value::as_i64);
-            let verify_id = parsed
-                .as_ref()
-                .and_then(|v| v.get("verifyWorkItemId"))
-                .and_then(serde_json::Value::as_i64);
-            (promote_id, verify_id)
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PromotionJobs {
+                promote_work_item_id: Option<i64>,
+                verify_work_item_id: Option<i64>,
+            }
+            if !raw.trim_start().starts_with('{') {
+                return Err(PublicationError::Unavailable);
+            }
+            let jobs: PromotionJobs =
+                serde_json::from_str(&raw).map_err(|_| PublicationError::Unavailable)?;
+            if jobs.promote_work_item_id.is_some_and(|id| id <= 0)
+                || jobs.verify_work_item_id.is_some_and(|id| id <= 0)
+            {
+                return Err(PublicationError::Unavailable);
+            }
+            (jobs.promote_work_item_id, jobs.verify_work_item_id)
         }
         CommandOutcome::RolledBack(error) => {
             if let Some((work_item_id, _, _)) = worm_armed {

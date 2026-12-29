@@ -529,7 +529,7 @@ pub async fn alias_domain_allowed(
     mailbox: i64,
     email: &str,
 ) -> bool {
-    if domain_scope <= 0 {
+    if domain_scope == 0 {
         return true;
     }
     factory

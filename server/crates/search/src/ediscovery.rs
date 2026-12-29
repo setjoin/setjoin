@@ -84,8 +84,8 @@ pub enum SearchPurgeEvictPayload {
 impl SearchPurgeEvictPayload {
     /// Convert payload into concrete [`DocumentKey`]s for physical eviction & compaction.
     pub fn into_document_keys(self) -> Result<Vec<DocumentKey>, SearchError> {
-        match self {
-            Self::Batch { keys } => Ok(keys),
+        let keys = match self {
+            Self::Batch { keys } => keys,
             Self::Single {
                 corpus,
                 scope_id,
@@ -136,9 +136,21 @@ impl SearchPurgeEvictPayload {
                         sub_id,
                     },
                 };
-                Ok(vec![key])
+                vec![key]
             }
+        };
+        if keys.iter().any(|key| {
+            matches!(
+                key,
+                DocumentKey::MailAttachment { sub_id, .. } | DocumentKey::DriveFile { sub_id, .. }
+                    if *sub_id <= 0
+            )
+        }) {
+            return Err(SearchError::Internal(
+                "purge requires a positive attachment or version ID".to_owned(),
+            ));
         }
+        Ok(keys)
     }
 }
 
@@ -1032,6 +1044,33 @@ fn col<T: for<'a> tokio_postgres::types::FromSql<'a>>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn purge_rejects_missing_or_nonpositive_child_ids_before_eviction() {
+        for corpus in ["mail_attachment", "drive_file"] {
+            let mut raw = json!({
+                "corpus": corpus, "scope_id": 7, "entity_id": 8,
+                "received_at": "2025-01-01T00:00:00Z"
+            });
+            let decode = |value| {
+                serde_json::from_value::<SearchPurgeEvictPayload>(value)
+                    .expect("purge payload")
+                    .into_document_keys()
+            };
+            assert!(decode(raw.clone()).is_err());
+            raw["sub_id"] = json!(9);
+            let keys = decode(raw).expect("valid child");
+            let mut batch = json!({"keys": keys});
+            assert_eq!(decode(batch.clone()), Ok(keys));
+            let child = if corpus == "mail_attachment" {
+                "MailAttachment"
+            } else {
+                "DriveFile"
+            };
+            batch["keys"][0][child]["sub_id"] = json!(-1);
+            assert!(decode(batch).is_err());
+        }
+    }
 
     #[test]
     fn saved_search_requires_exact_positive_mailbox_ids() -> Result<(), SearchError> {

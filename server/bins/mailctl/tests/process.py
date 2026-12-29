@@ -535,7 +535,7 @@ def main():
         from exchange import check_inventory
         from wire_checks import check_wire
 
-        check_wire(args.binary, observe)
+        check_wire(args.binary, observe, cases)
         check_inventory(args.binary, observe)
         office_inspection(args.binary)
         return

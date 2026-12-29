@@ -4,6 +4,7 @@
 //! aborts the plan. It grants neither delivery nor permission to send a bounce.
 #![forbid(unsafe_code)]
 
+use crate::auto_reply_suppression_guard::manual_submission;
 use crate::header_stamp_guard::{MAX_HEADERS, MAX_HEADER_BYTES, MAX_LINE_BYTES};
 pub use crate::rule_action_throttle::{Trigger, MAX_HOPS};
 pub use crate::rule_eval_budget::MAX_RULES as MAX_EVALUATIONS;
@@ -276,12 +277,7 @@ fn check_headers(headers: &[(&str, &str)], prior_hops: usize) -> Result<(), Deni
             return Err(Denial::BounceBack);
         }
         if name.eq_ignore_ascii_case("Auto-Submitted") {
-            let keyword = value.split_once(';').map_or(value, |(word, _)| word);
-            if seen_auto_submitted
-                || !keyword
-                    .trim_end_matches([' ', '\t'])
-                    .eq_ignore_ascii_case("no")
-            {
+            if seen_auto_submitted || !manual_submission(value) {
                 return Err(Denial::BounceBack);
             }
             seen_auto_submitted = true;
@@ -575,6 +571,21 @@ mod tests {
             check_headers(&[("Auto-Submitted", "no"); 2], 0),
             Err(BounceBack)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_submission_blocks_the_pass_and_retries() -> Result<(), Denial> {
+        for value in ["no; auto-replied", "NO; x=y; auto-generated", "no; x="] {
+            let mut guard = Guard::new(SCOPE, Limits::default())?;
+            let headers = [("Auto-Submitted", value)];
+            assert_eq!(
+                guard.enter(SCOPE, Regular, &headers).err(),
+                Some(BounceBack)
+            );
+            assert_eq!(guard.enter(SCOPE, Regular, &[]).err(), Some(BounceBack));
+            assert_eq!((guard.hops(), guard.evaluations()), (0, 0));
+        }
         Ok(())
     }
 

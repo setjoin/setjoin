@@ -56,12 +56,7 @@ impl ProvenContract {
     ) -> Result<ProvenStatement, StatementFailure> {
         let allowed = match parent_scope {
             SqlScope::UserScoped => self.contract.scope == SqlScope::UserScoped,
-            SqlScope::WorkerBypass => {
-                matches!(
-                    self.contract.scope,
-                    SqlScope::WorkerBypass | SqlScope::UserScoped
-                )
-            }
+            SqlScope::WorkerBypass => self.contract.scope == SqlScope::WorkerBypass,
             _ => false,
         };
         if !allowed {

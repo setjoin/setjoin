@@ -417,13 +417,15 @@ fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
         {
             return false;
         }
-        match samples.get(&key) {
-            Some(header) if *header != (&row.from_addr, &row.subject) => return false,
-            None if result.match_count <= 25 => return false,
-            _ => {}
+        let header = (&row.from_addr, &row.subject);
+        if samples
+            .insert(key, header)
+            .is_some_and(|prior| prior != header)
+        {
+            return false;
         }
     }
-    true
+    usize::try_from(result.match_count).is_ok_and(|count| samples.len() <= count)
 }
 
 /// Include all recent deliveries, even ordinary mail from a bulk sender.

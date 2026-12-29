@@ -448,7 +448,9 @@ impl RoleAssignQuorumGuard {
             self.latch(Denial::Expired);
             return Err(Denial::Expired);
         }
-        if request.ttl_secs <= policy.cooling_off_secs || request.ttl_secs > policy.max_ttl_secs {
+        let permits_ttl =
+            |p: Policy| request.ttl_secs > p.cooling_off_secs && request.ttl_secs <= p.max_ttl_secs;
+        if !permits_ttl(self.proposal.as_ref().map_or(policy, |p| p.policy)) {
             return Err(Denial::InvalidTtl);
         }
         let issued_at = self.proposal.as_ref().map_or(now, |p| p.issued_at);
@@ -481,8 +483,11 @@ impl RoleAssignQuorumGuard {
                     return Err(Denial::RequestMismatch);
                 }
                 self.last_now = now;
+                p.policy = policy;
+                if !permits_ttl(policy) {
+                    return Err(Denial::InvalidTtl);
+                }
                 if now < ready_at {
-                    p.policy = policy;
                     return Err(Denial::CoolingOff);
                 }
                 self.latch(Denial::Applied);
@@ -1013,6 +1018,39 @@ mod tests {
         );
         assert_eq!(
             g.submit(stricter, request(), 40, votes),
+            Ok(AuditDescriptor::Applied { expires_at: 120 })
+        );
+    }
+
+    #[test]
+    fn rejected_approval_keeps_the_tighter_ttl_for_the_pending_proposal() {
+        let mut stricter = live();
+        stricter.policy.max_ttl_secs = 90;
+        let mut g = pending();
+        assert_eq!(
+            g.submit(stricter, request(), 30, votes),
+            Err(Denial::InvalidTtl)
+        );
+        assert_eq!(
+            g.submit(live(), request(), 31, votes),
+            Err(Denial::InvalidPolicy)
+        );
+        assert_eq!(
+            g.submit(stricter, request(), 31, votes),
+            Err(Denial::InvalidTtl)
+        );
+
+        let mut g = pending();
+        let other = Request {
+            role_id: 21,
+            ..request()
+        };
+        assert_eq!(
+            g.submit(stricter, other, 30, votes),
+            Err(Denial::RequestMismatch)
+        );
+        assert_eq!(
+            g.submit(live(), request(), 31, votes),
             Ok(AuditDescriptor::Applied { expires_at: 120 })
         );
     }

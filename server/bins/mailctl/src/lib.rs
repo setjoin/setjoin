@@ -274,7 +274,7 @@ fn execute(
         }
         let secret = flags::secret(&fs, "password", "initial password")?;
         let (id, v) = users::create(api, email, &secret, Some(fs.get("display")), None)?;
-        if options.json {
+        if options.json || options.quiet {
             options.output(&v);
         } else {
             println!("User {email} created (id {id}).");
@@ -382,7 +382,7 @@ fn execute(
             return Err("--url and --events are required".into());
         }
         let v = api.call("POST", "/admin/webhooks", Some(serde_json::json!({"url":fs.get("url"),"eventTypes":fs.get("events").split(',').collect::<Vec<_>>()})), true)?;
-        if options.json {
+        if options.json || options.quiet {
             options.output(&v);
         } else {
             println!("Webhook created (id {}).\n\n  Signing secret (save now — cannot be recovered):\n  {}", display_value(&v["id"]), v["secret"].as_str().unwrap_or(""));
@@ -435,10 +435,10 @@ fn execute(
         return Ok(());
     }
     if cmd == "system" && action == "restart" {
-        let mode = if args.first().map(String::as_str) == Some("--full") {
-            "full_restart"
-        } else {
-            "hot_reload"
+        let mode = match args {
+            [] => "hot_reload",
+            [flag] if flag == "--full" => "full_restart",
+            _ => return Err("usage: mailctl system restart [--full]".into()),
         };
         options.confirm(&format!("Restart system (mode: {mode})"))?;
         let v = api.call(
@@ -447,7 +447,7 @@ fn execute(
             Some(serde_json::json!({"mode":mode})),
             true,
         )?;
-        if options.json {
+        if options.json || options.quiet {
             options.output(&v);
         } else {
             println!(
@@ -459,6 +459,9 @@ fn execute(
         return Ok(());
     }
     if cmd == "system" && action == "stop" {
+        if !args.is_empty() {
+            return Err("system stop accepts no arguments".into());
+        }
         options.confirm("Stop system")?;
         let v = api.call(
             "POST",
@@ -493,7 +496,9 @@ fn execute(
             }
         }
         api.call("PUT", "/admin/tls/config", Some(Value::Object(body)), false)?;
-        println!("TLS config saved. Restart gateway to apply.");
+        if !options.quiet {
+            println!("TLS config saved. Restart gateway to apply.");
+        }
         return Ok(());
     }
     if cmd == "tls" && action == "status" {
@@ -725,7 +730,7 @@ impl Options {
                 "json" => &mut options.json,
                 "quiet" => &mut options.quiet,
                 "yes" | "y" => &mut options.yes,
-                _ => return (options, args),
+                _ => break,
             };
             *flag = match value {
                 "true" | "1" | "t" | "TRUE" | "T" | "True" => true,

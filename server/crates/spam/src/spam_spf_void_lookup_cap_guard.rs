@@ -400,8 +400,8 @@ pub enum Lookup<'a> {
 enum Phase {
     Ready,
     Pending(Action),
-    Addresses(u8),
-    PendingAddress(u8),
+    Addresses(Action, u8),
+    PendingAddress(Action, u8),
     Failed(Denial),
 }
 
@@ -426,7 +426,7 @@ impl Evaluation<'_> {
     /// Supply the expanded lowercase absolute name without its root dot.
     /// For PTR supply the comparison domain.
     pub fn begin_lookup(&mut self, action: Action, target: &str) -> Result<(), Denial> {
-        if !matches!(self.phase, Phase::Ready | Phase::Addresses(_))
+        if !matches!(self.phase, Phase::Ready | Phase::Addresses(..))
             || self.policy.allowed_actions & action as u8 == 0
         {
             return self.fail(Denial::PermError);
@@ -449,7 +449,7 @@ impl Evaluation<'_> {
 
     /// MX/PTR follow-ups cost no additional term. Every void still counts.
     pub fn begin_address(&mut self, host: &str) -> Result<(), Denial> {
-        let Phase::Addresses(left) = self.phase else {
+        let Phase::Addresses(action, left) = self.phase else {
             return self.fail(Denial::PermError);
         };
         let Some(next) = left.checked_sub(1) else {
@@ -458,22 +458,25 @@ impl Evaluation<'_> {
         if !valid_name(host, false, self.is_domain) {
             return self.fail(Denial::PermError);
         }
-        self.phase = Phase::PendingAddress(next);
+        self.phase = Phase::PendingAddress(action, next);
         Ok(())
     }
 
     /// An include or redirect requires exactly one usable child policy.
     pub fn record_result(&mut self, outcome: DnsOutcome) -> Result<(), Denial> {
-        let next = match self.phase {
-            Phase::Pending(Action::Mx | Action::Ptr) if outcome == DnsOutcome::Answer => {
-                Phase::Addresses(MAX_ADDRESSES)
+        let (action, next) = match (self.phase, outcome) {
+            (Phase::Pending(action @ (Action::Mx | Action::Ptr)), DnsOutcome::Answer) => {
+                (action, Phase::Addresses(action, MAX_ADDRESSES))
             }
-            Phase::PendingAddress(left) => Phase::Addresses(left),
-            Phase::Pending(_) => Phase::Ready,
+            (Phase::PendingAddress(action, left), _) => (action, Phase::Addresses(action, left)),
+            (Phase::Pending(action), _) => (action, Phase::Ready),
             _ => return self.fail(Denial::PermError),
         };
         match outcome {
             DnsOutcome::Answer => {}
+            // RFC 7208 §5.5: a failed PTR lookup cannot match. A failed
+            // forward lookup skips just that name and still uses its slot.
+            DnsOutcome::TemporaryFailure if action == Action::Ptr => {}
             DnsOutcome::TemporaryFailure => return self.fail(Denial::TempError),
             DnsOutcome::InvalidPolicy => return self.fail(Denial::PermError),
             DnsOutcome::NxDomain | DnsOutcome::NoData => {
@@ -486,10 +489,7 @@ impl Evaluation<'_> {
                     return self.fail(Denial::PermError);
                 };
                 self.usage.void_lookups = voids;
-                if matches!(
-                    self.phase,
-                    Phase::Pending(Action::Include | Action::Redirect)
-                ) {
+                if matches!(action, Action::Include | Action::Redirect) {
                     return self.fail(Denial::PermError);
                 }
             }
@@ -500,7 +500,7 @@ impl Evaluation<'_> {
 
     pub fn finish(self) -> Result<Usage, Denial> {
         match self.phase {
-            Phase::Ready | Phase::Addresses(_) => Ok(self.usage),
+            Phase::Ready | Phase::Addresses(..) => Ok(self.usage),
             Phase::Failed(reason) => Err(reason),
             _ => Err(Denial::PermError),
         }
@@ -691,6 +691,33 @@ mod tests {
         assert_eq!(e.record_result(NxDomain), Err(PermError));
         assert_eq!(e.begin_lookup(A, NAME), Err(PermError));
         assert_eq!(e.finish(), Err(PermError));
+    }
+
+    #[test]
+    fn ptr_timeouts_skip_only_the_failed_lookup_and_keep_its_charge() {
+        let timeout = Term(Ptr, NAME, TemporaryFailure);
+        assert_eq!(
+            run(&[timeout, HIT]),
+            Ok(Usage {
+                dns_terms: 2,
+                void_lookups: 0
+            })
+        );
+        assert_eq!(run(&[timeout, Address(NAME, Answer)]), Err(PermError));
+
+        let failed = Address(NAME, TemporaryFailure);
+        let mut trace = vec![Term(Ptr, NAME, Answer), failed];
+        trace.extend([Address(NAME, Answer); 9]);
+        assert_eq!(
+            run(&trace),
+            Ok(Usage {
+                dns_terms: 1,
+                void_lookups: 0
+            })
+        );
+        trace.push(Address(NAME, Answer));
+        assert_eq!(run(&trace), Err(PermError));
+        assert_eq!(run(&[Term(Mx, NAME, Answer), failed]), Err(TempError));
     }
 
     #[test]

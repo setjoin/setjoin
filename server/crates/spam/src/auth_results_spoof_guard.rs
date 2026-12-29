@@ -320,7 +320,8 @@ impl<'a> Parser<'a> {
             }
             let name = self.keyword()?;
             self.cfws()?;
-            if !first || !name.eq_ignore_ascii_case("reason") {
+            let reason = first && name.eq_ignore_ascii_case("reason");
+            if !reason {
                 self.required('.')?;
                 self.keyword()?;
                 self.cfws()?;
@@ -329,6 +330,9 @@ impl<'a> Parser<'a> {
             self.required('=')?;
             if self.consume('"') {
                 self.delimited('"')?;
+            } else if reason {
+                // RFC 8601 reasonspec uses an RFC 2045 token or quoted-string.
+                self.token(|c| c.is_ascii_graphic() && !"()<>@,;:\\\"/[]?=".contains(c))?;
             } else {
                 self.token(|c| {
                     c.is_ascii_graphic() && !matches!(c, '(' | ')' | '"' | '\\' | ';' | '=' | ',')

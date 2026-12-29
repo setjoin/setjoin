@@ -5,6 +5,7 @@
 //! enqueue. A denial aborts the whole batch.
 #![forbid(unsafe_code)]
 
+use crate::auto_reply_suppression_guard::manual_submission;
 use crate::header_stamp_guard::{MAX_HEADERS, MAX_HEADER_BYTES, MAX_LINE_BYTES};
 pub use crate::recipient_expand_cap::MAX_ROOTS as MAX_RAW_RECIPIENTS;
 pub use crate::rule_action_throttle::{Trigger, MAX_DELIVERIES_PER_TRIGGER as MAX_EXTERNAL};
@@ -378,16 +379,10 @@ fn loop_headers(headers: &[(String, String)]) -> bool {
             return true;
         }
         if name.eq_ignore_ascii_case("Auto-Submitted") {
-            if seen_auto || value.len() > MAX_LINE_BYTES {
+            if seen_auto || value.len() > MAX_LINE_BYTES || !manual_submission(value) {
                 return true;
             }
             seen_auto = true;
-            let kind = value
-                .split_once(';')
-                .map_or(value.as_str(), |(kind, _)| kind);
-            if !kind.trim_matches([' ', '\t']).eq_ignore_ascii_case("no") {
-                return true;
-            }
         }
         if name.eq_ignore_ascii_case("Return-Path")
             && value.len() <= MAX_LINE_BYTES
@@ -946,6 +941,28 @@ mod tests {
                 Err(LoopHeader)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_submission_blocks_fanout_before_header_edits() -> Result<(), Denial> {
+        let mut guard = Guard::new(BINDING)?;
+        let mut headers = vec![
+            ("Bcc".into(), "a@office.test".into()),
+            ("Auto-Submitted".into(), "no; auto-replied".into()),
+        ];
+        let targets = ["a@office.test"];
+        let original = headers.clone();
+        assert_eq!(
+            guard.admit(batch(&mut headers, &targets), Some(&POLICY), 0, |_| Ok(())),
+            Err(LoopHeader)
+        );
+        assert_eq!(headers, original);
+        headers.pop();
+        assert_eq!(
+            guard.observe(&batch(&mut headers, &targets)),
+            Err(LoopHeader)
+        );
         Ok(())
     }
 

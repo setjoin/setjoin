@@ -248,6 +248,11 @@ DECLARE
     effective text[];
     summary record;
     activation record;
+    scope_case record;
+    user_visible boolean;
+    role_visible boolean;
+    member_visible boolean;
+    review_visible boolean;
     has_source boolean;
     user_manageable boolean;
     member_manageable boolean;
@@ -332,6 +337,31 @@ BEGIN
         VALUES (member_id,manager_role,reviewer) RETURNING id INTO mapped_grant;
 
     EXECUTE $sql$ {start} $sql$ INTO STRICT campaign USING reviewer,'Recertify roles',tenant;
+    FOR scope_case IN
+        SELECT * FROM (VALUES (-1::bigint,false), (0::bigint,true), (tenant,true)) AS cases(domain_id,visible)
+    LOOP
+        EXECUTE $sql$
+            SELECT EXISTS (SELECT FROM ({roles}) r WHERE r.id=$2) AS role_visible,
+                   EXISTS (SELECT FROM ({list}) c WHERE c.id=$3) AS campaign_visible
+        $sql$ INTO STRICT summary USING scope_case.domain_id,manager_role,campaign;
+        IF summary.role_visible IS DISTINCT FROM scope_case.visible
+           OR summary.campaign_visible IS DISTINCT FROM scope_case.visible THEN
+            RAISE EXCEPTION 'review check: incorrect list visibility for scope %', scope_case.domain_id;
+        END IF;
+        EXECUTE $sql$ {in_scope} $sql$ INTO STRICT user_visible USING reviewer,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({role}) r) $sql$
+            INTO STRICT role_visible USING manager_role,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({members}) m WHERE m.user_id=$2) $sql$
+            INTO STRICT member_visible USING manager_role,reviewer,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({review}) c) $sql$
+            INTO STRICT review_visible USING campaign,scope_case.domain_id;
+        IF user_visible IS DISTINCT FROM scope_case.visible
+           OR role_visible IS DISTINCT FROM scope_case.visible
+           OR member_visible IS DISTINCT FROM scope_case.visible
+           OR review_visible IS DISTINCT FROM scope_case.visible THEN
+            RAISE EXCEPTION 'review check: incorrect detail visibility for scope %', scope_case.domain_id;
+        END IF;
+    END LOOP;
     SELECT id INTO STRICT own_item FROM access_review_items
         WHERE campaign_id=campaign AND user_id=reviewer;
     SELECT id INTO STRICT expired_item FROM access_review_items
@@ -406,6 +436,10 @@ ROLLBACK;
         authority = sql::EFFECTIVE_AUTHORITY_ROWS.sql,
         sources = sql::EFFECTIVE_SOURCES.sql,
         flags = sql::USERS_FLAGS.sql,
+        in_scope = sql::USER_IN_SCOPE.sql,
+        roles = sql::ROLES_LIST.sql,
+        role = sql::ROLE_GET.sql,
+        review = sql::ACCESS_REVIEW_GET.sql,
         members = sql::ROLE_MEMBERS.sql,
         start = sql::ACCESS_REVIEW_START.sql,
         list = sql::ACCESS_REVIEWS_LIST.sql,

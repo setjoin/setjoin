@@ -822,15 +822,6 @@ where
                     accepted_corpora.insert(corpus);
                 }
                 summary.watermarks.insert(corpus, committed_seq);
-                let (remaining_outbox, remaining_dirty_keys) =
-                    count_remaining_unindexed(self.db.as_ref(), corpus).await?;
-                if remaining_outbox > 0 {
-                    summary.has_more = true;
-                }
-                summary.remaining_dirty.insert(
-                    corpus,
-                    remaining_outbox.saturating_add(remaining_dirty_keys),
-                );
             }
         } else {
             // Unfenced single-node/direct pipeline settlement.
@@ -852,15 +843,6 @@ where
                     accepted_corpora.insert(corpus);
                 }
                 summary.watermarks.insert(corpus, committed_seq);
-                let (remaining_outbox, remaining_dirty_keys) =
-                    count_remaining_unindexed(self.db.as_ref(), corpus).await?;
-                if remaining_outbox > 0 {
-                    summary.has_more = true;
-                }
-                summary.remaining_dirty.insert(
-                    corpus,
-                    remaining_outbox.saturating_add(remaining_dirty_keys),
-                );
             }
         }
 
@@ -871,6 +853,15 @@ where
             .filter(|k| accepted_corpora.contains(&k.corpus))
             .collect();
         delete_processed_dirty_keys(self.db.as_ref(), &eligible_dirty, batch_started_at).await?;
+        for &corpus in summary.watermarks.keys() {
+            let (remaining_outbox, remaining_dirty_keys) =
+                count_remaining_unindexed(self.db.as_ref(), corpus).await?;
+            summary.has_more |= remaining_outbox > 0;
+            summary.remaining_dirty.insert(
+                corpus,
+                remaining_outbox.saturating_add(remaining_dirty_keys),
+            );
+        }
 
         Ok(summary)
     }
@@ -1221,7 +1212,12 @@ where
         entry: &OutboxEntry,
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
-        let params: [Param<'_>; 1] = [(&entry.sub_id, Type::INT8)];
+        let params: [Param<'_>; 4] = [
+            (&entry.sub_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+            (&entry.entity_id, Type::INT8),
+            (&entry.received_at, Type::TIMESTAMPTZ),
+        ];
         let rows = self
             .db
             .query_typed(
@@ -1235,7 +1231,8 @@ where
                      ON m.id = ma.message_id AND m.received_at = ma.received_at \
                    LEFT JOIN public.search_extracted_text et \
                      ON et.content_sha256 = ma.blob_sha256 \
-                  WHERE ma.id = $1",
+                  WHERE ma.id = $1 AND m.mailbox_id = $2 AND m.id = $3 \
+                    AND ($4::timestamptz IS NULL OR m.received_at = $4)",
                 &params,
             )
             .await?;
@@ -1359,13 +1356,16 @@ where
         entry: &OutboxEntry,
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
-        let params: [Param<'_>; 1] = [(&entry.entity_id, Type::INT8)];
+        let params: [Param<'_>; 2] = [
+            (&entry.entity_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+        ];
         let rows = self
             .db
             .query_typed(
                 "SELECT cm.id, cm.channel_id, cm.body, cm.deleted_at, cm.created_at \
                    FROM public.chat_messages cm \
-                  WHERE cm.id = $1",
+                  WHERE cm.id = $1 AND cm.channel_id = $2",
                 &params,
             )
             .await?;
@@ -1407,7 +1407,7 @@ where
             .db
             .query_typed(
                 "SELECT r.prior_body FROM public.chat_message_revisions r \
-                  WHERE r.message_id = $1 ORDER BY r.id ASC",
+                  WHERE r.message_id = $1 AND r.channel_id = $2 ORDER BY r.id ASC",
                 &params,
             )
             .await?;
@@ -1449,7 +1449,8 @@ where
                         dfv.content_sha256 \
                    FROM public.chat_message_attachments cma \
                    JOIN public.drive_file_versions dfv ON dfv.id = cma.version_id \
-                  WHERE cma.message_id = $1 ORDER BY cma.ordinal ASC, cma.id ASC",
+                  WHERE cma.message_id = $1 AND cma.channel_id = $2 \
+                  ORDER BY cma.ordinal ASC, cma.id ASC",
                 &params,
             )
             .await?;
@@ -1521,16 +1522,20 @@ where
         entry: &OutboxEntry,
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
-        let params: [Param<'_>; 1] = [(&entry.entity_id, Type::INT8)];
+        let params: [Param<'_>; 2] = [
+            (&entry.entity_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+        ];
         let rows = self
             .db
             .query_typed(
                 "SELECT dn.id, dn.space_id, dn.name, dn.deleted_at, dn.purged_at, dn.created_at, \
-                        df.head_version_id, dfv.content_sha256, dfv.content_type \
+                        dfv.id, dfv.content_sha256, dfv.content_type \
                    FROM public.drive_nodes dn \
-                   LEFT JOIN public.drive_files df ON df.node_id = dn.id \
-                   LEFT JOIN public.drive_file_versions dfv ON dfv.id = df.head_version_id \
-                  WHERE dn.id = $1",
+                   LEFT JOIN public.drive_files df ON df.node_id = dn.id AND df.space_id = dn.space_id \
+                   LEFT JOIN public.drive_file_versions dfv \
+                     ON dfv.id = df.head_version_id AND dfv.file_node_id = dn.id AND dfv.space_id = dn.space_id \
+                  WHERE dn.id = $1 AND dn.space_id = $2",
                 &params,
             )
             .await?;
@@ -1636,7 +1641,11 @@ where
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
         let version_id = entry.sub_id;
-        let params: [Param<'_>; 1] = [(&version_id, Type::INT8)];
+        let params: [Param<'_>; 3] = [
+            (&version_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+            (&entry.entity_id, Type::INT8),
+        ];
         let rows = self
             .db
             .query_typed(
@@ -1644,7 +1653,7 @@ where
                         dfv.id, dfv.content_sha256, dfv.content_type, dfv.created_at \
                    FROM public.drive_file_versions dfv \
                    JOIN public.drive_nodes dn ON dn.id = dfv.file_node_id \
-                  WHERE dfv.id = $1",
+                  WHERE dfv.id = $1 AND dn.space_id = $2 AND dfv.space_id = $2 AND dn.id = $3",
                 &params,
             )
             .await?;

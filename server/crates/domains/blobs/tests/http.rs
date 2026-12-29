@@ -381,6 +381,47 @@ async fn a_missing_digest_is_rejected_without_staging_or_accounting() {
 }
 
 #[tokio::test]
+async fn malformed_committed_job_ids_cannot_release_staging() {
+    let bytes = b"committed upload";
+    let digest = sha256_hex(bytes);
+    for receipt in [
+        "{",
+        "[9,null]",
+        r#"{"promoteWorkItemId":"9"}"#,
+        r#"{"promoteWorkItemId":9,"verifyWorkItemId":false}"#,
+        r#"{"promoteWorkItemId":0}"#,
+        r#"{"verifyWorkItemId":8,"verifyWorkItemId":null}"#,
+    ] {
+        let db = MockBlobDb {
+            account_outcome: Mutex::new(Some(CommandOutcome::Committed(receipt.into()))),
+            ..Default::default()
+        };
+        let store = MockObjects::default();
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/blobs/{digest}"))
+            .body(
+                Full::new(Bytes::from_static(bytes))
+                    .map_err(|n| match n {})
+                    .boxed(),
+            )
+            .unwrap();
+        let response = upload_blob_with_config(req, "https", &db, &store, WormConfig::Off).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{receipt}"
+        );
+        assert!(store.removed.lock().unwrap().is_empty());
+        let objects = store.objects.lock().unwrap();
+        assert_eq!(objects.len(), 1);
+        let (key, data) = objects.iter().next().unwrap();
+        assert!(key.starts_with("tmp/blob-upload/"));
+        assert_eq!(data, bytes);
+    }
+}
+
+#[tokio::test]
 async fn uncertain_upload_commit_retains_staging_for_reconciliation() -> Result<(), BoxError> {
     let bytes = b"unconfirmed commit";
     let digest = sha256_hex(bytes);

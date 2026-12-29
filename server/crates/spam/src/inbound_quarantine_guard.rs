@@ -404,6 +404,22 @@ mod tests {
     }
 
     #[test]
+    fn authentication_reasons_require_quoting_for_mime_specials() {
+        for (reason, expected) in [
+            ("<bad>", Quarantine(InvalidAuthResults)),
+            ("bad@relay.test", Quarantine(InvalidAuthResults)),
+            ("\"<bad>\"", Clear),
+            ("bad-signature", Clear),
+        ] {
+            let raw = format!(
+                "From: sender@example.test\r\nAuthentication-Results: relay.test; \
+                 spf=fail reason={reason} smtp.mailfrom=sender@example.test\r\n\r\n"
+            );
+            assert_verdict(raw.as_bytes(), Verified, Clean, expected);
+        }
+    }
+
+    #[test]
     fn malformed_or_ambiguous_headers_are_held_verbatim() {
         for raw in [
             b"".as_slice(),
