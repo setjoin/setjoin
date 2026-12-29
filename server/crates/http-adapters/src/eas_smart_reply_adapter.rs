@@ -808,6 +808,8 @@ mod tests {
         DevicePolicy, PinEvidence, ProvisionDoc, Software, Version, VersionRule,
     };
 
+    mod search_pages;
+
     const ON: EasSmartReplyAdapter = EasSmartReplyAdapter { enabled: true };
     const RULE: VersionRule<'static> = VersionRule {
         id: "test",

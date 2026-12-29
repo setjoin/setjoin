@@ -173,6 +173,10 @@ impl VerifiedManifest {
                 .ok_or(FallbackToFullOab)?;
             patches.push(diff.file());
         }
+        let diffs = self.diffs.iter().map(Download::file);
+        if !cache.revision.valid_source_size(diffs) {
+            return Err(FallbackToFullOab);
+        }
         Ok(Plan::Incremental(patches))
     }
 

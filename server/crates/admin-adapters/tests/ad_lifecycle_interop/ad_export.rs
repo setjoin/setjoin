@@ -15,29 +15,49 @@ struct Snapshot {
     usn: i64,
     uac: u32,
     display: &'static str,
+    mail: &'static str,
+    title: &'static str,
+    phone: &'static str,
 }
 
 // BEGIN SYNTHETIC AD EXPORT. One object, in observation order.
 const GUID: &str = "df156d0e-bce1-43a3-8d72-e759ef92bd8b";
 const MAIL: &str = "member@ad-export.test";
 const UPN: &str = "member@ad-export.test";
-const SNAPSHOTS: [Snapshot; 3] = [
+const EDIT: Snapshot = Snapshot {
+    usn: 103,
+    uac: 512,
+    display: "Renée 李",
+    mail: "Member@AD-EXPORT.TEST",
+    title: "Research Lead",
+    phone: "",
+};
+const DISABLE_STEP: usize = 2;
+const SNAPSHOTS: [Snapshot; 4] = [
     Snapshot {
         usn: 101,
         uac: 512,
         display: "Export Member",
+        mail: MAIL,
+        title: "Analyst",
+        phone: "+1 202 555 0100",
     },
+    EDIT,
     Snapshot {
         usn: 105,
         uac: 514,
-        display: "Export Member",
+        ..EDIT
     },
     Snapshot {
         usn: 109,
         uac: 512,
         display: "Renamed Member",
+        mail: MAIL,
+        title: "Director",
+        phone: "+1 202 555 0109",
     },
 ];
+const FINAL_STEP: usize = SNAPSHOTS.len() - 1;
 // END SYNTHETIC AD EXPORT
 
 pub(super) fn validate_snapshots() -> &'static str {
@@ -53,7 +73,8 @@ pub(super) fn validate_snapshots() -> &'static str {
     let mut previous = 0;
     for (index, snapshot) in SNAPSHOTS.iter().enumerate() {
         assert!(snapshot.usn > previous);
-        assert_eq!(snapshot.uac & 2 != 0, index == 1);
+        assert_eq!(snapshot.uac & 2 != 0, index == DISABLE_STEP);
+        assert_eq!(canonical_address(snapshot.mail), MAIL);
         assert!((1..=128).contains(&snapshot.display.len()));
         assert!(
             snapshot.display.trim() == snapshot.display
@@ -66,7 +87,8 @@ pub(super) fn validate_snapshots() -> &'static str {
 
 struct ExportPage<'a> {
     ad: AdConnector<'a>,
-    snapshots: &'a [Snapshot],
+    // None forbids a fetch. Some(&[]) is a successful empty delta.
+    snapshots: Option<&'a [Snapshot]>,
     previous: i64,
 }
 
@@ -87,20 +109,17 @@ impl Connector for ExportPage<'_> {
     async fn fetch(&self, before: &str) -> Result<(Vec<Object>, String), FetchError> {
         // No page is available when another worker owns the lease or a
         // restarted worker must drain its durable blocked batch first.
-        assert!(
-            (1..=2).contains(&self.snapshots.len()),
-            "unexpected export read"
-        );
+        let snapshots = self.snapshots.expect("unexpected export read");
+        assert!(snapshots.len() <= 2);
         assert_eq!(before, self.previous.to_string());
         let mut after = self.previous;
-        let objects = self
-            .snapshots
+        let objects = snapshots
             .iter()
             .map(|row| {
                 after = after.max(row.usn);
                 Object {
                     subject: GUID.into(),
-                    email: MAIL.into(),
+                    email: row.mail.into(),
                     upn: UPN.into(),
                     display_name: row.display.into(),
                     disabled: entry_disabled("", "", &row.uac.to_string()),
@@ -111,8 +130,8 @@ impl Connector for ExportPage<'_> {
                     manager_subject: String::new(),
                     first_name: String::new(),
                     last_name: String::new(),
-                    job_title: String::new(),
-                    phone: String::new(),
+                    job_title: row.title.into(),
+                    phone: row.phone.into(),
                     department: String::new(),
                 }
             })
@@ -162,7 +181,11 @@ impl Source {
         }
     }
 
-    async fn cycle(&self, previous: i64, snapshots: &[Snapshot]) -> Result<SyncResult, String> {
+    async fn cycle(
+        &self,
+        previous: i64,
+        snapshots: Option<&[Snapshot]>,
+    ) -> Result<SyncResult, String> {
         let worker = &self.worker;
         let page = ExportPage {
             ad: AdConnector(worker),
@@ -182,16 +205,22 @@ struct Receipt {
     revocation: Option<i64>,
 }
 
-async fn observe(reader: &WorkerPool, source: &Source, domain: i64, step: usize) -> Receipt {
+async fn observe(
+    reader: &WorkerPool,
+    source: &Source,
+    domain: i64,
+    step: usize,
+    empty_polls: i64,
+) -> Receipt {
     let mut tx = reader.begin_repeatable_read_only().await.unwrap();
     let snapshot = SNAPSHOTS[step];
-    let enabled = step != 1;
+    let enabled = step != DISABLE_STEP;
     // The source cursor advances on disable. The user projection retains
     // the USN from the last applied upsert until reactivation.
     let user_usn = if enabled {
         snapshot.usn
     } else {
-        SNAPSHOTS[0].usn
+        SNAPSHOTS[DISABLE_STEP - 1].usn
     };
     let row = one(
         &mut tx,
@@ -199,7 +228,16 @@ async fn observe(reader: &WorkerPool, source: &Source, domain: i64, step: usize)
                 (SELECT count(*) FROM identity_source_batches WHERE source_id=s.id),
                 (SELECT count(*) FROM identity_source_inbox WHERE source_id=s.id),
                 (SELECT count(*) FROM identity_link_events WHERE source_id=s.id
-                   AND action IN ('source_entry_applied','source_cursor_committed'))
+                   AND action IN ('source_entry_applied','source_cursor_committed')),
+                u.job_title,u.phone,
+                (SELECT count(*) FROM identity_source_batches z
+                 WHERE z.source_id=s.id AND z.source_generation=s.generation
+                   AND z.remote_cursor=s.committed_cursor AND z.state='completed'
+                   AND z.entry_count=0 AND z.applied_count=0 AND z.quarantined_count=0
+                   AND EXISTS (SELECT FROM identity_link_events ev WHERE ev.source_id=s.id
+                       AND ev.action='source_cursor_committed'
+                       AND ev.metadata->>'batchId'=z.batch_id::text
+                       AND ev.after_digest=z.remote_cursor_digest)) AS empty_batches
          FROM identity_sources s
          JOIN user_identity_links l ON l.source_id=s.id AND l.state='active'
             AND l.external_subject=$4 AND 'provision'=ANY(l.purposes)
@@ -214,6 +252,7 @@ async fn observe(reader: &WorkerPool, source: &Source, domain: i64, step: usize)
          JOIN identity_source_inbox i ON i.source_id=s.id AND i.batch_id=b.batch_id
             AND i.object_key=l.external_subject AND i.immutable_subject=l.external_subject
             AND i.state='applied' AND i.attempt_count=1 AND i.sanitized_payload->>'cursorValue'=$7
+            AND i.sanitized_payload->>'email'=$5
          JOIN identity_link_events e ON e.id=i.applied_event_id AND e.source_id=s.id
             AND e.user_id=u.id AND e.link_id=l.id AND e.action='source_entry_applied'
             AND e.metadata->>'batchId'=b.batch_id::text
@@ -247,11 +286,19 @@ async fn observe(reader: &WorkerPool, source: &Source, domain: i64, step: usize)
     .await;
     tx.commit().await.unwrap();
     let count = step as i64 + 1;
-    assert_eq!(row.get::<_, i64>(7), count);
+    // An empty poll completes its own batch and commits the existing cursor
+    // without applying an object or replacing its last nonempty receipt.
+    assert_eq!(row.get::<_, i64>(7), count + empty_polls);
     assert_eq!(row.get::<_, i64>(8), count);
-    assert_eq!(row.get::<_, i64>(9), 2 * count);
+    assert_eq!(row.get::<_, i64>(9), 2 * count + empty_polls);
+    assert_eq!(row.get::<_, i64>("empty_batches"), empty_polls);
+    assert_eq!(row.get::<_, &str>("job_title"), snapshot.title);
+    assert_eq!(
+        row.get::<_, Option<&str>>("phone"),
+        (!snapshot.phone.is_empty()).then_some(snapshot.phone)
+    );
     let revocation: Option<i64> = row.get(6);
-    assert_eq!(revocation.is_some(), step > 0);
+    assert_eq!(revocation.is_some(), step >= DISABLE_STEP);
     let user_id: i64 = row.get(0);
     let mailbox_id: i64 = row.get(1);
     assert_ne!(
@@ -282,7 +329,7 @@ async fn check_discovery(reader: &WorkerPool, source: &Source) {
     .await
     .get::<_, bool>(0));
     tx.commit().await.unwrap();
-    let skip = source.cycle(0, &[]).await.unwrap();
+    let skip = source.cycle(0, None).await.unwrap();
     assert_eq!(
         (skip.skipped, skip.checked, skip.updated, skip.errors),
         (1, 0, 0, 0)
@@ -297,7 +344,8 @@ async fn check_discovery(reader: &WorkerPool, source: &Source) {
     .get::<_, bool>(0));
     tx.commit().await.unwrap();
 
-    let error = source.cycle(0, &[SNAPSHOTS[0]; 2]).await.unwrap_err();
+    let duplicate = [SNAPSHOTS[0]; 2];
+    let error = source.cycle(0, Some(&duplicate)).await.unwrap_err();
     assert!(error == "AD immutable subject is not unique in page");
     let mut tx = reader.begin_repeatable_read_only().await.unwrap();
     assert!(one(
@@ -355,7 +403,7 @@ async fn check_source_conflict(
     // here. The second instance gets no export: it must resume the first batch.
     let mut blocked = None;
     for attempt in 1..=2 {
-        let page = if attempt == 1 { &SNAPSHOTS[..1] } else { &[] };
+        let page = (attempt == 1).then_some(&SNAPSHOTS[..1]);
         let error = other.cycle(0, page).await.unwrap_err();
         assert!(error.contains("blocked (BZ231)"));
         assert_eq!(
@@ -386,7 +434,10 @@ async fn check_source_conflict(
         if let Some(first) = blocked.replace(ids.clone()) {
             assert_eq!(ids, first);
         }
-        assert_eq!(observe(reader, source, domain, 2).await, *active);
+        assert_eq!(
+            observe(reader, source, domain, FINAL_STEP, 0).await,
+            *active
+        );
         other.worker.instance = new_uuid();
     }
 }
@@ -425,7 +476,7 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
     if aligned {
         one(&mut tx, "SELECT nextval('public.mailboxes_id_seq')", &[]).await;
     }
-    let source = Source::seed(&mut tx, &writer).await;
+    let mut source = Source::seed(&mut tx, &writer).await;
     let other = Source::seed(&mut tx, &writer).await;
     tx.commit().await.unwrap();
     check_discovery(&reader, &source).await;
@@ -434,7 +485,7 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
     let mut receipts = Vec::<Receipt>::new();
     for (step, snapshot) in SNAPSHOTS.iter().enumerate() {
         let report = source
-            .cycle(previous, std::slice::from_ref(snapshot))
+            .cycle(previous, Some(std::slice::from_ref(snapshot)))
             .await
             .unwrap();
         assert_eq!(
@@ -446,9 +497,12 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
             ),
             (1, 1, 0, 0)
         );
-        assert_eq!(report.disabled, i64::from(step == 1));
-        let receipt = observe(&reader, &source, domain, step).await;
-        if step == 0 {
+        assert_eq!(report.disabled, i64::from(step == DISABLE_STEP));
+        let receipt = observe(&reader, &source, domain, step, 0).await;
+        if let Some(created) = receipts.first() {
+            assert_eq!(receipt.identity, created.identity);
+        }
+        if step + 1 == DISABLE_STEP {
             // A live synthetic session makes deletion observable independently
             // of the account flag and the durable revocation watermark.
             let mut tx = writer.begin_read_write().await.unwrap();
@@ -468,17 +522,44 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
             )
             .await;
             read.commit().await.unwrap();
-        } else {
-            assert_eq!(receipt.identity, receipts[0].identity);
-            if step == 1 {
-                replay_disable(&source, &receipt).await;
-                assert_eq!(observe(&reader, &source, domain, step).await, receipt);
-            } else {
-                assert_eq!(receipt.revocation, receipts[1].revocation);
-            }
+        } else if step == DISABLE_STEP {
+            replay_disable(&source, &receipt).await;
+            assert_eq!(observe(&reader, &source, domain, step, 0).await, receipt);
+        } else if step > DISABLE_STEP {
+            assert_eq!(receipt.revocation, receipts[DISABLE_STEP].revocation);
         }
         previous = snapshot.usn;
         receipts.push(receipt);
     }
-    check_source_conflict(&reader, other, &source, domain, &receipts[2]).await;
+    let active = &receipts[FINAL_STEP];
+    check_source_conflict(&reader, other, &source, domain, active).await;
+
+    // A late retry of the completed disable must not rewind reactivation.
+    replay_disable(&source, &receipts[DISABLE_STEP]).await;
+    assert_eq!(
+        observe(&reader, &source, domain, FINAL_STEP, 0).await,
+        *active
+    );
+
+    // A replacement worker starts from the committed USN even when there
+    // are no further objects. The account and profile must remain intact.
+    source.worker.instance = new_uuid();
+    for empty_polls in 1..=2 {
+        let report = source.cycle(previous, Some(&[])).await.unwrap();
+        assert_eq!(
+            (
+                report.checked,
+                report.created,
+                report.updated,
+                report.disabled,
+                report.skipped,
+                report.errors,
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            observe(&reader, &source, domain, FINAL_STEP, empty_polls).await,
+            *active
+        );
+    }
 }

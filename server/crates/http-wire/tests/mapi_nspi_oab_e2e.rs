@@ -623,6 +623,47 @@ fn mailbox_floor_and_directory_authority_have_distinct_scopes() {
 }
 
 #[test]
+fn resumed_refresh_checks_the_size_of_the_cached_revision() {
+    let manifest = book();
+    // Revision 1 is a 12-byte parent preceding the retained history.
+    let (_, files) = plans(&manifest);
+    let middle = CachedBook {
+        bytes: MIDDLE,
+        revision: MIDDLE_REVISION,
+        ..BASE
+    };
+    assert_eq!(
+        manifest.plan(ACTIVE, Some(middle)),
+        Ok(Plan::Incremental(vec![files[1]]))
+    );
+
+    // Diff 2 produced 16 bytes. Even without a retained Diff for revision 1,
+    // its source must fit the 12-byte OAB_HDR required by Manifest::next_patch.
+    for (seq, bytes) in [
+        (2, BASE.bytes),
+        (2, FINAL),
+        (1, &BASE.bytes[..11]),
+        (1, &BASE.bytes[..0]),
+    ] {
+        let cache = CachedBook {
+            revision: Revision {
+                seq,
+                size: u32::try_from(bytes.len()).unwrap(),
+                ..BASE.revision
+            },
+            bytes,
+            ..BASE
+        };
+        assert_eq!(
+            manifest.plan(ACTIVE, Some(cache)),
+            Err(BookError::FallbackToFullOab),
+            "revision {seq}, {} bytes",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
 fn manifest_plans_match_for_uppercase_and_lowercase_sha256() {
     let doc = xml().replace(FIRST_SHA, &FIRST_SHA.to_ascii_uppercase());
     let uppercase = verify_manifest(doc.as_bytes(), DIRECTORY, ACTIVE).unwrap();

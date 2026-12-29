@@ -77,17 +77,19 @@ function scopeFinding(
 	return null;
 }
 
-function checkLegacyOutcome(scenario: Scenario, trial: LegacyProfileTrial, findings: Finding[]) {
-	const { unsyncedItems, reconciledItems, reconciliationRef, redownload, reusedCache } = trial;
+function checkLegacyOutcome(
+	scenario: Scenario, trial: LegacyProfileTrial, findings: Finding[]
+): DownloadScope | null {
+	const { unsyncedItems, reconciledItems, reconciliationRef, reusedCache } = trial;
+	const value = trial.redownload;
+	const redownload = value === 'none' || value === 'partial' || value === 'full' ? value : null;
 	if (unsyncedItems === undefined || !Number.isSafeInteger(unsyncedItems)
 		|| unsyncedItems < 0 || reconciledItems !== unsyncedItems
 		|| (unsyncedItems > 0 && !validRef(reconciliationRef))) {
 		findings.push('unreconciled-items');
 	}
-	if (redownload !== 'none' && redownload !== 'partial' && redownload !== 'full') {
-		findings.push('missing-download-scope');
-	}
-	if (scenario !== 'cacheReuse' && scenario !== 'fullRedownload') return;
+	if (redownload === null) findings.push('missing-download-scope');
+	if (scenario !== 'cacheReuse' && scenario !== 'fullRedownload') return redownload;
 	if (typeof reusedCache !== 'boolean') findings.push('missing-cache-result');
 	if (scenario === 'cacheReuse' && (reusedCache === false || redownload === 'full')) {
 		findings.push('download-mismatch');
@@ -95,6 +97,7 @@ function checkLegacyOutcome(scenario: Scenario, trial: LegacyProfileTrial, findi
 	if (scenario === 'fullRedownload' && (reusedCache === true || redownload === 'none' || redownload === 'partial')) {
 		findings.push('download-mismatch');
 	}
+	return redownload;
 }
 
 function assessTrial(
@@ -102,6 +105,7 @@ function assessTrial(
 	copies: readonly string[]
 ): LegacyProfileResult {
 	const findings: Finding[] = [];
+	let redownload: DownloadScope | null = null;
 	if (scope) findings.push(scope);
 	if (!trial) findings.push('missing-trial');
 	if (trial && !scope) {
@@ -113,7 +117,7 @@ function assessTrial(
 		if ([trial.referenceCopy, trial.candidateCopy].some(id => copies.indexOf(id) !== copies.lastIndexOf(id))) {
 			findings.push('shared-copy');
 		}
-		if (scenario !== 'freshDirect') checkLegacyOutcome(scenario, trial, findings);
+		if (scenario !== 'freshDirect') redownload = checkLegacyOutcome(scenario, trial, findings);
 		if (trial.difference === 'intentional') {
 			if (!validRef(trial.approvedDecisionRef)) findings.push('missing-decision');
 		} else if (comparable && (trial.difference !== 'none' || trial.referenceValue !== trial.observedValue)) {
@@ -128,7 +132,7 @@ function assessTrial(
 		status: failed ? 'failed' : findings.length ? 'pending' : 'consistent',
 		findings: Object.freeze(findings),
 		receipt: !scope && trial && validRef(trial.receipt) ? trial.receipt : null,
-		redownload: !scope && scenario !== 'freshDirect' ? trial?.redownload ?? null : null
+		redownload
 	});
 }
 

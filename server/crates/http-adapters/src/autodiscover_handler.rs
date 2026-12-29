@@ -639,12 +639,12 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
-    struct Directory {
+    struct Directory<const N: usize> {
         reads: Mutex<Vec<Vec<String>>>,
-        snapshots: [Option<Vec<String>>; 2],
+        snapshots: [Option<Vec<String>>; N],
     }
 
-    impl AliasDirectory for Directory {
+    impl<const N: usize> AliasDirectory for Directory<N> {
         fn lookup<'a>(&'a self, targets: &'a [String]) -> AuthFuture<'a, Option<Vec<String>>> {
             let mut reads = self.reads.lock().unwrap();
             let result = self.snapshots[reads.len()].clone();
@@ -653,7 +653,7 @@ mod tests {
         }
     }
 
-    fn policy(aliases: Arc<Directory>, ews: bool) -> DiscoveryPolicy {
+    fn policy<const N: usize>(aliases: Arc<Directory<N>>, ews: bool) -> DiscoveryPolicy {
         DiscoveryPolicy {
             authority: AuthorityKey {
                 actor: ActorId::new(5).unwrap(),
@@ -868,6 +868,75 @@ mod tests {
                     vec![vec!["sales+uk@EXAMPLE.ORG"]; 2]
                 );
             }
+        }
+    }
+
+    // #1558 distinguishes a failed lookup from a complete directory result.
+    // Retry the same request as the configured alias becomes available.
+    #[tokio::test]
+    async fn alias_retries_distinguish_incomplete_missing_ambiguous_and_ready() {
+        let mut settings = settings();
+        settings.external.ews_url = "https://mail.example.org/EWS/Exchange.asmx?a=1&b=2";
+        let pox = POX.replace("Sam&amp;Co", "R&amp;D&#43;uk");
+        let soap = autodiscover::build_get_user_settings_request(
+            "R&D+uk@EXAMPLE.ORG",
+            "https://mail.example.org/autodiscover/autodiscover.svc",
+        )
+        .unwrap();
+        for (mut request, xml_error) in [
+            (
+                get("/autodiscover/autodiscover.json?Email=R%26D%2Buk%40EXAMPLE.ORG&Protocol=EWS"),
+                None,
+            ),
+            (post(pox), Some("500")),
+            (post(soap), Some("InvalidUser")),
+        ] {
+            let alias = "R&D+uk@example.org".to_owned();
+            let directory = Arc::new(Directory {
+                reads: Mutex::default(),
+                snapshots: [
+                    None,
+                    Some(Vec::new()),
+                    Some(vec![alias.clone(), alias.clone()]),
+                    Some(vec![alias.clone()]),
+                    Some(vec![alias]),
+                ],
+            });
+            request
+                .extensions_mut()
+                .insert(policy(directory.clone(), true));
+            refused(
+                authorized(request.clone(), &settings).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+            for reads in 2..=3 {
+                let reply = authorized(request.clone(), &settings).await;
+                if let Some(code) = xml_error {
+                    let xml = success(reply).await;
+                    assert!(xml.contains(&format!("<ErrorCode>{code}</ErrorCode>")));
+                    assert!(!xml.contains('@') && !xml.contains("https://"));
+                } else {
+                    refused(reply, StatusCode::NOT_FOUND).await;
+                }
+                assert_eq!(directory.reads.lock().unwrap().len(), reads);
+            }
+
+            let body = success(authorized(request, &settings).await).await;
+            if xml_error.is_some() {
+                assert!(body.contains("Sam&amp;Co@example.org"));
+                assert!(body.contains("https://mail.example.org/EWS/Exchange.asmx?a=1&amp;b=2"));
+                assert!(!body.contains("/OAB/") && !body.contains("/mapi/"));
+            } else {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"Protocol": "EWS", "Url": settings.external.ews_url})
+                );
+            }
+            assert_eq!(
+                *directory.reads.lock().unwrap(),
+                vec![vec!["R&D+uk@EXAMPLE.ORG"]; 5]
+            );
         }
     }
 

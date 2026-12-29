@@ -32,6 +32,9 @@ use setjoin_http_wire::{
 };
 use tokio::sync::watch;
 
+#[path = "eas_secondary_commands_bounds_e2e/meeting_receipts.rs"]
+mod meeting_receipts;
+
 const OWNER: Owner = Owner {
     tenant_id: 4,
     user_id: 7,

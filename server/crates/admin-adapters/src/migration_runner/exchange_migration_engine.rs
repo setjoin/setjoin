@@ -880,6 +880,73 @@ mod tests {
     }
 
     #[test]
+    fn long_sync_counts_interleaved_folders_once_across_a_lost_commit_reply() {
+        let (mut engine, mut budget, mut peer) = fixture(&["A", "a"]);
+        let initial = advance(&mut engine, InitialSync);
+        for sequence in 1..=256 {
+            let id = format!("item-{sequence}");
+            drain(
+                &mut engine,
+                &mut budget,
+                &mut peer,
+                "A",
+                page(sequence, false, &[(&id, 2), (&id, 3)]),
+            );
+        }
+        let key = engine.current();
+        peer.page = Some(page(257, true, &[("shared", 1)]));
+        for _ in 0..2 {
+            assert_eq!(
+                engine.sync_next(key, "A", &mut budget, &mut peer),
+                Ok(SyncStatus::Pending)
+            );
+        }
+        peer.lose_commit_ack = true;
+        assert_eq!(
+            engine.sync_next(key, "A", &mut budget, &mut peer),
+            Err(EngineError::CommitUnconfirmed)
+        );
+
+        // The other folder has the same opaque item ID and a separate cursor.
+        drain(
+            &mut engine,
+            &mut budget,
+            &mut peer,
+            "a",
+            page(1, true, &[("shared", 1)]),
+        );
+        assert_eq!(engine.checkpoint("A").unwrap().progress().sequence, 256);
+        assert_eq!(engine.checkpoint("a").unwrap().progress().sequence, 1);
+        assert_eq!(
+            engine.apply(key, AdvanceTo(IncrementalDelta)),
+            Err(EngineError::SyncIncomplete)
+        );
+        let retry = engine.apply(key, Step::Retry).unwrap();
+        assert_eq!(
+            retry.sync,
+            SyncTotals {
+                pages: 257,
+                applied: 257,
+                quarantined: 0,
+            }
+        );
+        assert!(matches!(
+            engine.sync_next(engine.current(), "A", &mut budget, &mut peer),
+            Ok(SyncStatus::Committed { last: true, .. })
+        ));
+        let completed = advance(&mut engine, IncrementalDelta);
+        assert_eq!(completed.sync.pages, 258);
+        assert_eq!(completed.sync.applied, 258);
+        assert_eq!(completed.sync.quarantined, 0);
+        assert_eq!(engine.checkpoint("A").unwrap().progress().sequence, 257);
+        assert_eq!(engine.checkpoint("a").unwrap().progress().sequence, 1);
+        assert_eq!(peer.calls.len(), 258);
+        assert_eq!(peer.calls[256..], [vec!["shared"], vec!["shared"]]);
+        assert_eq!(completed.pst, initial.pst);
+        assert_eq!(engine.apply(key, Step::Retry), Ok(retry));
+    }
+
+    #[test]
     fn busy_and_transport_failures_preserve_attempts_and_commit_retries_do_not_refetch() {
         let (mut engine, mut budget, mut peer) = fixture(&[FOLDER]);
         advance(&mut engine, InitialSync);

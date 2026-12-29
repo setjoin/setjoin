@@ -176,14 +176,10 @@ pub fn parse_header(prefix: &[u8], file_len: u64) -> Result<PstHeader, Error> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LARGE_EOF: u64 = 0x1_0001_0000;
-
+pub(crate) mod fixtures {
     // CRC values computed independently with zlib.crc32(range, 0xffffffff)
     // followed by a bitwise complement. Keep fixture offsets literal.
-    fn ansi() -> [u8; 512] {
+    pub(crate) fn ansi() -> [u8; 512] {
         let mut h = [0; 512];
         h[..14].copy_from_slice(b"!BDN\xa6\x6e\x44\xe1SM\x0e\0\x13\0");
         h[168..172].copy_from_slice(&0x10000u32.to_le_bytes());
@@ -194,6 +190,14 @@ mod tests {
         h[460] = 0x80;
         h
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::ansi;
+    use super::*;
+
+    const LARGE_EOF: u64 = 0x1_0001_0000;
 
     fn unicode() -> [u8; 564] {
         let mut h = [0; 564];

@@ -1,6 +1,6 @@
 //! Exchange T06 (#16). Synthetic bind and timing observations exercise preflight
-//! only. The database case checks the durable boundary inside a rolled-back
-//! transaction. Neither measures a live directory or client deployment.
+//! only. The database cases check the durable boundary in rolled-back
+//! transactions. These fixtures do not measure a live directory or client deployment.
 
 use serde_json::json;
 use setjoin_authz::{
@@ -260,6 +260,9 @@ fn propagation_budget_includes_both_stages_and_excludes_expiry() {
     assert_eq!(check_propagation(170, 180, 199), Ok(()));
     assert_eq!(check_propagation(170, 180, 200), Err(Denied));
 }
+
+#[path = "exchange_t06_ad_staging.rs"]
+mod staging;
 
 const BEGIN: &str = "SELECT (identity_source_batch_begin(
     $1,$2,$3::text::uuid,jsonb_build_object('usn',$4::text),$5::text::jsonb,$6::text::uuid

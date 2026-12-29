@@ -290,6 +290,48 @@ fn missing_cache_evidence_and_review_decisions_stay_local_to_each_trial() {
 }
 
 #[test]
+fn reopened_windows_profile_reports_only_observed_download_scopes() {
+    let mut windows = ticket("windows");
+    let trials = &mut windows["trials"];
+    trials["zeroReconfiguration"]["redownload"] = json!("");
+    trials["cacheReuse"]["redownload"] = json!("unknown");
+    let mut completed = windows.clone();
+    completed["trials"]["zeroReconfiguration"]["redownload"] = json!("full");
+    completed["trials"]["cacheReuse"]["redownload"] = json!("partial");
+    let cases = [json!({"windows": windows}), json!({"windows": completed})];
+    let reports = assess(&cases);
+
+    for (path, receipt, download) in [
+        (
+            "/profile/zeroReconfiguration",
+            "review-windows-preserved",
+            "full",
+        ),
+        ("/cache/cacheReuse", "review-windows-reuse", "partial"),
+    ] {
+        assert_eq!(
+            reports[0]["windows"].pointer(path).unwrap(),
+            &json!({
+                "status": "pending", "findings": ["missing-download-scope"],
+                "receipt": receipt, "redownload": null
+            })
+        );
+        assert_eq!(
+            reports[1]["windows"].pointer(path).unwrap(),
+            &json!({
+                "status": "consistent", "findings": [],
+                "receipt": receipt, "redownload": download
+            })
+        );
+    }
+    for report in reports {
+        let other = &report["windows"]["cache"]["fullRedownload"];
+        assert_eq!(other["status"], "consistent");
+        assert_eq!(other["redownload"], "full");
+    }
+}
+
+#[test]
 fn even_a_full_download_requires_exact_reconciliation_of_unsynced_items() {
     let probes = [
         (2, 1, "ledger", "pending"),

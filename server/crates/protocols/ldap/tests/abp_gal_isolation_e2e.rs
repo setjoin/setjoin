@@ -5,10 +5,10 @@ use ldap3_proto::proto::{
     LdapSearchRequest, LdapSearchResultEntry, LdapSearchResultReference, LdapSearchScope,
 };
 use setjoin_ldap::{
-    abp_filter::{AddressBookPolicy, Entry, Membership, Recipient},
+    abp_filter::{AbpFilter, AddressBookPolicy, Entry, Membership, Recipient, View},
     abp_gal_filter::{AbpGalFilter, GalError, GalSnapshot},
     address_list_eval::{RecipientType, MAX_PAGE_SIZE},
-    attr_redaction_acl::{ReadGrants, MAX_GROUPS},
+    attr_redaction_acl::{AclError, ReadGrants, MAX_GROUPS},
     search_timeout_guard::{SearchPrincipal, MAX_SIZE_LIMIT, MAX_TIME_LIMIT_SECONDS},
     vlv_sort_plan::MAX_CANDIDATES,
 };
@@ -110,6 +110,81 @@ fn search(
 ) -> Result<Vec<LdapSearchResultEntry>, GalError> {
     let done = completion(LdapResultCode::Success);
     bind(DOMAIN)?.search(query, snapshot(rows, &done), limit)
+}
+
+#[test]
+fn oab_keeps_contacts_with_the_same_display_name_distinct() -> Result<(), AclError> {
+    let open = || AbpFilter::new(Some(READER), Some(POLICY.id), POLICY, DOMAIN);
+    let book = View::OfflineAddressBook {
+        tenant_id: POLICY.tenant_id,
+        abp_id: POLICY.id,
+        book_id: POLICY.offline_address_book_id,
+    };
+    let west = Recipient {
+        id: 9,
+        dn: "uid=west,ou=Contacts,dc=example,dc=test",
+        kind: RecipientType::MailContact,
+        membership: Membership {
+            oab: Some(POLICY.offline_address_book_id),
+            ..MAYA.membership
+        },
+        ..MAYA
+    };
+    let east = Recipient {
+        id: 3,
+        dn: "uid=east,ou=Contacts,dc=example,dc=test",
+        ..west
+    };
+    let name = "Éloïse 陈 & 李";
+    let west_mail = "Eloise.West@example.test";
+    let east_mail = "Eloise.East@example.test";
+    let west_attrs = [attr("displayName", name), attr("mail", west_mail)];
+    let east_attrs = [attr("displayName", name), attr("mail", east_mail)];
+    let mut rows = [entry(west, &west_attrs), entry(east, &east_attrs)];
+    for row in &mut rows {
+        row.grants.mail = true;
+        row.grants.display_name = true;
+    }
+
+    let query = LdapSearchRequest {
+        base: "ou=Contacts,dc=example,dc=test".into(),
+        filter: LdapFilter::Equality("displayName".into(), "éloïse 陈 & 李".into()),
+        attrs: vec!["DISPLAYNAME".into(), "mail".into()],
+        ..request()
+    };
+    let expected = [
+        LdapSearchResultEntry {
+            dn: west.dn.into(),
+            attributes: vec![attr("mail", west_mail), attr("displayName", name)],
+        },
+        LdapSearchResultEntry {
+            dn: east.dn.into(),
+            attributes: vec![attr("mail", east_mail), attr("displayName", name)],
+        },
+    ];
+    assert!(open()?.search(book, &query, &[], 2)?.is_empty());
+    assert_eq!(open()?.search(book, &query, &rows, 1)?, &expected[..1]);
+    assert_eq!(open()?.search(book, &query, &rows, 2)?, expected);
+
+    // Updating one contact leaves the other discoverable under the original name.
+    let renamed = "Éloïse 陈 & 李 (西)";
+    let changed = [attr("displayName", renamed), attr("mail", west_mail)];
+    rows[0].attributes = &changed;
+    assert_eq!(open()?.search(book, &query, &rows, 2)?, &expected[1..]);
+    let direct = LdapSearchRequest {
+        base: west.dn.into(),
+        scope: LdapSearchScope::Base,
+        filter: LdapFilter::Present("mail".into()),
+        ..query
+    };
+    assert_eq!(
+        open()?.lookup_dn(book, &direct, &rows)?,
+        Some(LdapSearchResultEntry {
+            dn: west.dn.into(),
+            attributes: vec![attr("mail", west_mail), attr("displayName", renamed)],
+        })
+    );
+    Ok(())
 }
 
 #[test]

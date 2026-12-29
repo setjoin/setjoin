@@ -1310,6 +1310,8 @@ fn encode_page(id: &str, snapshot: &Snapshot<'_>, page: &air::Page<'_>) -> Resul
 
 #[cfg(test)]
 mod tests {
+    mod offline_replay;
+
     use super::*;
     use crate::eas_command_adapter::{self as command, SyncState};
     use setjoin_http_wire::eas_folder_sync as folder;

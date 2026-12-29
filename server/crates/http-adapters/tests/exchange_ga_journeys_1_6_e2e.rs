@@ -1121,6 +1121,84 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     replay_denied(&delegated, StatusCode::FORBIDDEN).await;
 }
 
+#[test]
+fn shared_calendar_occurrence_names_survive_ews_request_and_cancel() {
+    use setjoin_calendar::imip::Imip;
+
+    // A writer moved a shared all-day occurrence from April 11 to April 12.
+    // Render the cancellation with the names read back from the invitation.
+    let mut payload = json!({
+        "uid": "review@example.test", "title": "Review & QA", "allDay": true,
+        "recurrenceId": "2026-04-11T00:00:00+09:00",
+        "start": "2026-04-12T00:00:00+09:00", "end": "2026-04-13T00:00:00+09:00",
+        "organizerEmail": "team@example.test", "organizerName": "Team: 東京; QA",
+        "sentBy": "writer@example.test",
+        "attendees": [{"email": "guest@example.test", "name": "Lee, Alex", "role": "optional"}]
+    });
+    for (method, sequence, status) in [("REQUEST", 3, "confirmed"), ("CANCEL", 4, "cancelled")] {
+        payload["method"] = json!(method);
+        payload["sequence"] = json!(sequence);
+        payload["status"] = json!(status);
+        let mail = Imip::invite(&payload.to_string()).unwrap();
+        assert_eq!(mail.from, "writer@example.test");
+        assert_eq!(mail.recipients, ["guest@example.test"]);
+        let mime = mailparse::parse_mail(mail.mime.as_bytes()).unwrap();
+        let calendar = mime
+            .subparts
+            .iter()
+            .find(|part| part.ctype.mimetype == "text/calendar")
+            .unwrap();
+        let bytes = calendar.get_body_raw().unwrap();
+        let xml = send(
+            &mail.from,
+            &mail.recipients[0],
+            "Review & QA",
+            Some(("meeting.ics", "text/calendar", &bytes)),
+        );
+        let item::Request::CreateItem {
+            disposition: item::MessageDisposition::SendOnly,
+            messages,
+            ..
+        } = item::decode_request(xml.as_bytes()).unwrap()
+        else {
+            panic!("expected a SendOnly message")
+        };
+        let [message] = messages.as_slice() else {
+            panic!("expected one message")
+        };
+        assert_eq!(message.from.as_ref().unwrap().email_address, mail.from);
+        assert_eq!(message.to.len(), 1);
+        assert_eq!(message.to[0].email_address, mail.recipients[0]);
+        let [file] = message.attachments.as_slice() else {
+            panic!("expected one calendar attachment")
+        };
+        assert_eq!(file.content_type.as_deref(), Some("text/calendar"));
+        assert_eq!(file.content, bytes);
+        let ics = std::str::from_utf8(&file.content).unwrap();
+        assert!(ics.contains("ORGANIZER;CN=\"Team: 東京; QA\";"));
+        assert!(ics.contains("ATTENDEE;CN=\"Lee, Alex\";"));
+        assert!(ics.contains("RECURRENCE-ID;VALUE=DATE:20260411\r\n"));
+        assert!(ics.contains("DTSTART;VALUE=DATE:20260412\r\n"));
+        let (action, event) = setjoin_calendar_format::parse_itip(ics).unwrap();
+        assert_eq!(action, method);
+        assert_eq!(event.uid, "review@example.test");
+        assert!(event.all_day);
+        let original = jiff::Timestamp::from_second(event.recurrence_id.unwrap()).unwrap();
+        assert_eq!(original.to_string(), "2026-04-11T00:00:00Z");
+        assert_eq!(event.sequence, sequence);
+        assert_eq!(event.status, status);
+        assert_eq!(event.migration["organizer_email"], "team@example.test");
+        assert_eq!(event.migration["sent_by"], "writer@example.test");
+        assert_eq!(event.migration["organizer_name"], "Team: 東京; QA");
+        assert_eq!(event.attendees.len(), 1);
+        assert_eq!(event.attendees[0]["email"], "guest@example.test");
+        assert_eq!(event.attendees[0]["name"], "Lee, Alex");
+        assert_eq!(event.attendees[0]["role"], "optional");
+        payload["organizerName"] = event.migration["organizer_name"].clone();
+        payload["attendees"] = json!(event.attendees);
+    }
+}
+
 // EWS supports structured messages, not native CalendarItem writes here.
 // Pass the sent iTIP bytes to the attendee's local calendar, with the sender
 // checked separately. This simulates the delivery worker and skips SMTP.

@@ -44,6 +44,10 @@ fn session(core: &Arc<OfflineCore>, account: &str) -> Test<A01Session> {
 }
 
 fn inbox() -> Scope {
+    eas_scope(Collection::Items("inbox".into()))
+}
+
+fn eas_scope(collection: Collection) -> Scope {
     Scope {
         tenant_id: 1,
         mailbox_id: 2,
@@ -51,7 +55,7 @@ fn inbox() -> Scope {
         stream: Stream::Eas {
             device_id: "device-1".into(),
             enrollment: 1,
-            collection: Collection::Items("inbox".into()),
+            collection,
         },
     }
 }
@@ -103,6 +107,67 @@ fn eas_rejects_replay_clock_rollback_and_key_overflow_across_reopen() -> Test {
     let saved = Store::new(&account, inbox())?.load(NOW + 3)?;
     assert_eq!(saved.watermark(), &EasSyncKey(u64::MAX));
     assert_eq!(saved.updated_at_ms(), NOW + 2);
+    Ok(())
+}
+
+#[test]
+fn eas_reopens_each_collection_at_its_last_delivered_page() -> Test {
+    use Watermark::EasSyncKey;
+
+    // Match the enrollment-one WBXML trace in http-adapters' offline_replay.
+    // The server issued the contact Add before the archive conflict page,
+    // but the client received those replies in reverse order after restart.
+    let dir = tempfile::tempdir()?;
+    let key = rand::random();
+    let base = 1_u64 << 32;
+    let folders = eas_scope(Collection::Hierarchy);
+    let people = eas_scope(Collection::Items("people".into()));
+    let archive = eas_scope(Collection::Items("archive".into()));
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        for (stream, step) in [(&folders, 1), (&people, 2), (&archive, 3)] {
+            Store::new(&account, stream.clone())?.initialize(EasSyncKey(base + step), NOW)?;
+        }
+    }
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        for (stream, previous, delivered) in [(&archive, 3, 5), (&people, 2, 4)] {
+            let store = Store::new(&account, stream.clone())?;
+            let saved = store.load(NOW + 1)?;
+            assert_eq!(saved.watermark(), &EasSyncKey(base + previous));
+            let page = || Change::Advance(EasSyncKey(base + delivered));
+            let current = store.apply(&saved, page(), NOW + 1)?;
+            assert!(matches!(
+                store.apply(&current, page(), NOW + 2),
+                Err(Error::NonMonotonic)
+            ));
+        }
+    }
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        for (stream, previous, next) in [(&people, 4, 6), (&archive, 5, 7)] {
+            let store = Store::new(&account, stream.clone())?;
+            let saved = store.load(NOW + 3)?;
+            assert_eq!(saved.watermark(), &EasSyncKey(base + previous));
+            assert_eq!(saved.updated_at_ms(), NOW + 1);
+            store.apply(&saved, Change::Advance(EasSyncKey(base + next)), NOW + 3)?;
+        }
+    }
+    let core = open(&dir, key)?;
+    let account = session(&core, "11")?;
+    let expected = [
+        (folders, 1, NOW),
+        (people, 6, NOW + 3),
+        (archive, 7, NOW + 3),
+    ];
+    for (stream, step, time) in expected {
+        let final_page = Store::new(&account, stream)?.load(NOW + 4)?;
+        assert_eq!(final_page.watermark(), &EasSyncKey(base + step));
+        assert_eq!(final_page.updated_at_ms(), time);
+    }
     Ok(())
 }
 

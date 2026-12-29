@@ -4,7 +4,7 @@
 //! or prove where a run occurred.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer};
 use setjoin_contracts::rfc3339::parse_strict;
@@ -94,6 +94,7 @@ pub enum EvidenceError {
     TopologyMismatch,
     CandidateMismatch,
     ServerBuildMismatch,
+    ClientBuildMismatch,
     FixtureMismatch,
     InvalidArtifactJson,
     OutcomeNotPass,
@@ -533,6 +534,8 @@ fn verify_artifact(
 }
 
 /// Verify a single run's declarations, including provenance for every probe.
+/// Each client must use one exact build across all its journeys. Different
+/// clients can have different builds, and iOS Mail outcomes remain informational.
 /// Trimmed revocation probe references must be unique across all clients,
 /// including failed or partial iOS Mail observations.
 /// Matrix completeness and readiness remain the responsibility of
@@ -547,6 +550,7 @@ pub fn verify_bundle(
     let mut cells = Vec::with_capacity(records.len());
     let mut seen_digests = BTreeSet::new();
     let mut seen_probe_refs = BTreeSet::new();
+    let mut client_builds = BTreeMap::new();
     let mut errors = Vec::new();
     for (index, &(record, bytes)) in records.iter().enumerate() {
         let provenance = &record.provenance;
@@ -574,7 +578,15 @@ pub fn verify_bundle(
             }
             Ok((cell, refs)) => {
                 seen_probe_refs.extend(refs);
-                cells.push(cell);
+                let build = provenance.client_build.as_str();
+                let first_build = client_builds
+                    .entry(client_name(record.client))
+                    .or_insert(build);
+                if *first_build != build {
+                    issues.push(EvidenceError::ClientBuildMismatch);
+                } else {
+                    cells.push(cell);
+                }
             }
             Err(invalid) => issues.extend(invalid),
         }
@@ -776,6 +788,94 @@ mod tests {
         assert!(verdict.probe_cells.iter().all(|cell| {
             matches!(cell.outcome, CellOutcome::ProbeRecorded { .. }) && cell.client == IosMailProbe
         }));
+    }
+
+    // One build per client, as in scripts/qualify/exchange_4client_evidence.py:320
+    // and server/tests/conformance/src/exchange_4client_conformance.rs:443.
+    #[test]
+    fn cutover_from_another_client_build_cannot_complete_the_matrix() {
+        let fixtures: Vec<_> = matrix(ExSeCu1)
+            .into_iter()
+            .map(|(mut record, _)| {
+                record.provenance.client_build = format!("build-{:?}", record.client);
+                fixture(record)
+            })
+            .collect();
+        for client in ExchangeClient::ALL {
+            let index = fixtures
+                .iter()
+                .position(|(record, _)| {
+                    record.client == client && record.journey == MigrationCutoverZeroLossZeroDup
+                })
+                .unwrap();
+            let mut updated = fixtures[index].0.clone();
+            updated.provenance.client_build.push_str("-2");
+            let updated = fixture(updated);
+            assert!(verify_artifact_and_build_cell(&updated.0, &updated.1).is_ok());
+
+            let mut records: Vec<_> = fixtures.iter().map(pair).collect();
+            records[index] = pair(&updated);
+            assert_eq!(
+                evaluate_verified_release_readiness(&records, &RELEASE),
+                Err(ReleaseGateError::Evidence(vec![AtRecord {
+                    index,
+                    errors: vec![ClientBuildMismatch],
+                }]))
+            );
+
+            records[index] = pair(&fixtures[index]);
+            records.reverse();
+            assert!(evaluate_verified_release_readiness(&records, &RELEASE).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejected_records_neither_set_nor_replace_the_client_build() {
+        let mut stale = required(AutodiscoverSignIn);
+        stale.provenance.server_build.push_str("-old");
+        stale.provenance.client_build.push_str("-old");
+        let mut blank = required(Journey::AttachmentsAndSearch);
+        blank.provenance.client_build.clear();
+        let mut changed = required(Journey::OfflineRestartAndSync);
+        changed.provenance.client_build.push_str("-2");
+        let fixtures = [
+            fixture(stale),
+            fixture(blank),
+            fixture(required(MigrationCutoverZeroLossZeroDup)),
+            fixture(changed),
+            fixture(required(Journey::CalendarScheduleAndCancel)),
+        ];
+        assert_eq!(
+            verify_bundle(&fixtures.each_ref().map(pair), &RELEASE),
+            Err(vec![
+                AtRecord {
+                    index: 0,
+                    errors: vec![ServerBuildMismatch],
+                },
+                AtRecord {
+                    index: 1,
+                    errors: vec![BlankField("client_build")],
+                },
+                AtRecord {
+                    index: 3,
+                    errors: vec![ClientBuildMismatch],
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn cutover_traces_are_bound_to_their_own_client_even_with_a_shared_receipt() {
+        let outlook = fixture(required(MigrationCutoverZeroLossZeroDup));
+        let android = fixture(record(AndroidOutlook, MigrationCutoverZeroLossZeroDup));
+        assert_eq!(outlook.0.migration, android.0.migration);
+        assert!(verify_bundle(&[pair(&outlook), pair(&android)], &RELEASE).is_ok());
+
+        let (record, bytes) = with_bytes(android.0, outlook.1);
+        assert_eq!(
+            verify_artifact_and_build_cell(&record, &bytes),
+            Err(vec![WrongCellArtifact])
+        );
     }
 
     #[test]

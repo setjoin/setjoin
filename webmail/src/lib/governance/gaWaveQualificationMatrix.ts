@@ -75,6 +75,8 @@ export interface ExchangeScope {
 	readonly deployment: string;
 	readonly windowsBuild: string;
 	readonly macBuild: string;
+	// Older receipts can omit the channel but cannot complete the Mac or customer review.
+	readonly macChannel?: string;
 	readonly adSetup: string;
 	readonly migrationPlan: string;
 	readonly recoveryPlan: string;
@@ -93,13 +95,13 @@ export const exchangeGates = Object.freeze([
 	labGate('read-only-assets', 5, [], [], 'closed'),
 	labGate('supported-lab', 8, [5], [], 'needs-info'),
 	labGate('windows-outlook', 11, [2], ['windowsBuild']),
-	labGate('mac-outlook', 14, [2], ['macBuild']),
+	labGate('mac-outlook', 14, [2], ['macBuild', 'macChannel']),
 	labGate('ad-login', 16, [], ['adSetup']),
 	labGate('ad-provisioning', 17, [16], ['adSetup']),
 	labGate('sample-migration', 19, [], ['migrationPlan']),
 	labGate('failure-recovery', 20, [19], ['migrationPlan', 'recoveryPlan']),
 	labGate('customer-decision', 1, [2, 5, 8, 11, 14, 16, 17, 19, 20],
-		['windowsBuild', 'macBuild', 'adSetup', 'migrationPlan', 'recoveryPlan'])
+		['windowsBuild', 'macBuild', 'macChannel', 'adSetup', 'migrationPlan', 'recoveryPlan'])
 ]);
 
 type ExchangeGate = (typeof exchangeGates)[number]['id'];

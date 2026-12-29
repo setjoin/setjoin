@@ -151,7 +151,8 @@ impl PendingVolume {
 }
 
 /// Pack whole items in ascending (received time, ID) order. No matches
-/// produce an empty plan. A selected item must fit in a fresh volume.
+/// produce an empty plan. A selected item must fit in a fresh volume and
+/// its mailbox-local ID must be unique across the entire snapshot.
 pub fn plan_export(request: &ExportRequest, items: &[ExportItem]) -> Result<ExportPlan, PlanError> {
     let cap = request.volume_cap_bytes;
     if !(1..=MAX_VOLUME_BYTES).contains(&cap) {
@@ -170,15 +171,23 @@ pub fn plan_export(request: &ExportRequest, items: &[ExportItem]) -> Result<Expo
         }
         selected.push(item);
     }
+    // A volume references each item by ID alone. Count only selected IDs,
+    // but require them to resolve to one row in the complete snapshot.
+    let ids: HashSet<_> = selected.iter().map(|item| item.id).collect();
+    if ids.len() != selected.len() {
+        return Err(PlanError::DuplicateItemId);
+    }
+    if !ids.is_empty() && selected.len() < items.len() {
+        let occurrences = items.iter().filter(|item| ids.contains(&item.id)).count();
+        if occurrences > selected.len() {
+            return Err(PlanError::DuplicateItemId);
+        }
+    }
     selected.sort_unstable_by_key(|item| (item.received_at, item.id));
-    let mut seen = HashSet::new();
     let mut volumes = Vec::new();
     let mut current = PendingVolume::new(1);
     let mut planned_bytes = 0_u64;
     for item in &selected {
-        if !seen.insert(item.id) {
-            return Err(PlanError::DuplicateItemId);
-        }
         planned_bytes = planned_bytes
             .checked_add(item.planned_bytes)
             .ok_or(PlanError::Overflow)?;
@@ -349,6 +358,96 @@ mod tests {
             plan_export(&ExportRequest::default(), &items),
             Err(PlanError::DuplicateItemId)
         );
+    }
+
+    #[test]
+    fn a_filtered_copy_still_makes_a_manifest_id_ambiguous() {
+        let request = ExportRequest {
+            received_from: Some(Timestamp::UNIX_EPOCH),
+            received_before: Some(Timestamp::constant(2, 0)),
+            include_folders: BTreeSet::from([7, 8]),
+            exclude_folders: BTreeSet::from([8]),
+            exclude_dumpster: true,
+            ..ExportRequest::default()
+        };
+        for excluded in [
+            ExportItem {
+                folder_id: 8,
+                ..item(42, 1, u64::MAX)
+            },
+            ExportItem {
+                folder_id: 9,
+                ..item(42, 1, 4)
+            },
+            ExportItem {
+                in_dumpster: true,
+                ..item(42, 1, 4)
+            },
+            item(42, -1, 4),
+            item(42, 2, 4),
+        ] {
+            let mut items = [item(42, 1, 4), excluded];
+            let expected = Err(PlanError::DuplicateItemId);
+            assert_eq!(plan_export(&request, &items), expected);
+            items.reverse();
+            assert_eq!(plan_export(&request, &items), expected);
+        }
+    }
+
+    #[test]
+    fn selected_size_errors_take_precedence_over_duplicate_ids() {
+        let request = ExportRequest::default();
+        let mut items = [item(1, 0, 4), item(1, 1, 4), item(2, 2, u64::MAX)];
+        assert_eq!(plan_export(&request, &items), Err(PlanError::ItemTooLarge));
+        items.reverse();
+        assert_eq!(plan_export(&request, &items), Err(PlanError::ItemTooLarge));
+    }
+
+    #[test]
+    fn only_selected_ids_need_unique_snapshot_rows() -> Result<(), PlanError> {
+        let request = ExportRequest {
+            include_folders: BTreeSet::from([7]),
+            volume_cap_bytes: 10,
+            ..ExportRequest::default()
+        };
+        let mut items = [
+            ExportItem {
+                folder_id: 8,
+                ..item(99, 0, u64::MAX)
+            },
+            ExportItem {
+                folder_id: 9,
+                ..item(99, 0, 4)
+            },
+            item(42, 1, 10),
+            item(43, 2, 2),
+        ];
+        let empty = plan_export(&request, &items[..2])?;
+        assert!(empty.volumes.is_empty());
+        assert_eq!(empty.receipt.scanned_items, 2);
+        items[0].id = 42;
+        let conflict = plan_export(&request, &items);
+        assert_eq!(conflict, Err(PlanError::DuplicateItemId));
+        items[0].id = 99;
+        let plan = plan_export(&request, &items)?;
+        assert_eq!(
+            plan.receipt,
+            ProgressReceipt {
+                scanned_items: 4,
+                planned_items: 2,
+                planned_bytes: 12,
+                volume_count: 2,
+            }
+        );
+        let volumes: Vec<_> = plan
+            .volumes
+            .iter()
+            .map(|v| (v.number, v.planned_bytes, v.item_ids.as_slice()))
+            .collect();
+        assert_eq!(volumes, [(1, 10, &[42][..]), (2, 2, &[43][..])]);
+        items.reverse();
+        assert_eq!(plan_export(&request, &items)?, plan);
+        Ok(())
     }
 
     #[test]

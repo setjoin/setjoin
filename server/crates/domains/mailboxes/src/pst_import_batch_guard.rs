@@ -845,6 +845,113 @@ mod tests {
     }
 
     #[test]
+    fn rewound_archive_resumes_a_folder_hierarchy_across_partial_checkpoints() {
+        use crate::pst_header::{fixtures::ansi, parse_header, MAX_HEADER_BYTES};
+        use std::io::{Cursor, Seek};
+
+        // Only the header is parsed. The caller supplies the decoded rows separately.
+        let mut archive = vec![0; 65_536];
+        archive[..512].copy_from_slice(&ansi());
+        let mut stream = Cursor::new(archive.as_slice());
+        let mut prefix = [0; MAX_HEADER_BYTES];
+        stream.read_exact(&mut prefix).unwrap();
+        let file_len = archive.len() as u64;
+        let parsed = parse_header(&prefix, file_len).unwrap();
+        let header = Header {
+            source_size_bytes: file_len,
+            source_archive_sha256: Sha256::digest(&archive).into(),
+            format_version: parsed.version,
+            ..HEADER
+        };
+        let decoded = |total: u8| {
+            let rows = (1..=total).rev().map(|n| {
+                let id = if n == 2 { 1 } else { n };
+                let month = u16::from(n) - 1;
+                let year = 2010 + month / 12;
+                let folder_path = format!(r"归档\{year}/{:02}/Reports", month % 12 + 1);
+                (
+                    format!("nid:{n:03}"),
+                    SourceItem {
+                        content_sha256: [id; 32],
+                        size_bytes: 42,
+                        folder_path,
+                    },
+                )
+            });
+            Manifest::new(header, u64::from(total), rows).unwrap()
+        };
+        let source = decoded(201);
+        let mut saved = bytes(&source);
+        let mut h = head(&source);
+        assert_eq!(
+            validate(h, &source, &mut stream, &saved, None),
+            Err(Error::SourceMismatch)
+        );
+
+        // Key 002 must wait for 001 to commit. The first 49 settlements therefore
+        // leave a hole before key 050, and the second batch has 49 new messages.
+        for (first, last, pending) in [
+            (1, 50, 152),
+            (51, 99, 102),
+            (100, 149, 52),
+            (150, 199, 2),
+            (200, 201, 0),
+        ] {
+            let mut next = Manifest::restore(&header, &saved, h.checkpoint_sha256).unwrap();
+            let mut receipts = Vec::new();
+            if first == 51 {
+                let deferred = &next.items()["nid:002"];
+                assert_eq!(deferred.state, ItemState::Pending);
+                assert_eq!(deferred.source.folder_path, r"归档\2010/02/Reports");
+                stream.rewind().unwrap();
+                assert_eq!(
+                    validate(h, &decoded(200), &mut stream, &saved, None),
+                    Err(Error::SourceMismatch)
+                );
+                stream.rewind().unwrap();
+                let partial = &saved[..saved.len() - 1];
+                assert_eq!(
+                    validate(h, &source, &mut stream, partial, None),
+                    Err(Error::InvalidCheckpoint)
+                );
+                next.record_outcome(
+                    "nid:002",
+                    ItemState::SkippedDuplicate {
+                        existing_dest_message_id: 1,
+                    },
+                )
+                .unwrap();
+                receipts.push(receipt(1));
+            }
+            for id in (first..=last).filter(|&id| id != 2) {
+                let state = ItemState::Imported {
+                    dest_message_id: i64::from(id),
+                };
+                next.record_outcome(&format!("nid:{id:03}"), state).unwrap();
+                receipts.push(receipt(id));
+            }
+            stream.rewind().unwrap();
+            let batch = proposal(h, &next, &receipts);
+            let result = validate(h, &source, &mut stream, &saved, Some(batch)).unwrap();
+            assert_eq!(result.counts.imported, u64::from(last) - 1);
+            assert_eq!(result.counts.skipped_duplicate, u64::from(last > 50));
+            assert_eq!(result.counts.pending, pending);
+            assert_eq!(result.head.settled, 201 - pending);
+            let status = if pending == 0 {
+                Status::Complete
+            } else {
+                Status::Pending
+            };
+            assert_eq!(result.status, status);
+            saved = bytes(&next);
+            h = result.head;
+            stream.rewind().unwrap();
+            assert_eq!(validate(h, &source, &mut stream, &saved, None), Ok(result));
+            assert_eq!(stream.position(), file_len);
+        }
+    }
+
+    #[test]
     fn restart_counts_import_duplicate_and_corruption_once_even_with_deferred_peers() {
         let original = inventory(HEADER, &[1, 1, 3], MAX_ITEM_BYTES);
         let h = head(&original);

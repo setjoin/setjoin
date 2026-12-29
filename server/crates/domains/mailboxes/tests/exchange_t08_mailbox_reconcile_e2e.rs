@@ -460,6 +460,76 @@ fn every_delivery_reports_time_and_secondary_category_differences_until_repaired
 }
 
 #[test]
+fn replayed_copy_distinguishes_swapped_categories_and_repeated_wall_times() {
+    use FieldComparison::{Different, Equal};
+
+    let lost_ack = Attempt {
+        acknowledged: false,
+        ..COPY
+    };
+    let retry = Attempt {
+        inserted: 0,
+        ..COPY
+    };
+    let trace = [lost_ack, retry, retry];
+    let epoch = COPY.page.fence_epoch;
+    let sample = FrozenSample {
+        scope: SCOPE,
+        frozen_epoch: epoch,
+        source_checkpoint: source_checkpoint(SCOPE, epoch, SOURCE, &trace).unwrap(),
+    };
+    // The two 01:30 sends are an hour apart. Both arrivals land in the same
+    // second, one nanosecond apart. Swapping the rows preserves every total.
+    let early = DeliveryFields {
+        sample,
+        delivery_id: FIRST.delivery_id,
+        sent_at: Some("2024-11-03T01:30:00-04:00"),
+        received_at: Some("2024-11-03T01:45:00-05:00"),
+        categories: Some(&[]),
+    };
+    let late = DeliveryFields {
+        sample,
+        delivery_id: SECOND.delivery_id,
+        sent_at: Some("2024-11-03T01:30:00-05:00"),
+        received_at: Some("2024-11-03T06:45:00.000000001Z"),
+        categories: Some(&["Work", "Café"]),
+    };
+    let check = |rows: &[DeliveryFields<'_>]| {
+        compare_delivery_fields(sample, SOURCE, &trace, &[early, late], rows)
+    };
+    let expected = |state| {
+        [FIRST, SECOND].map(|message| DeliveryComparison {
+            delivery_id: message.delivery_id,
+            sent_at: state,
+            received_at: state,
+            categories: state,
+        })
+    };
+    let first = DeliveryFields {
+        delivery_id: early.delivery_id,
+        ..late
+    };
+    let second = DeliveryFields {
+        delivery_id: late.delivery_id,
+        ..early
+    };
+    assert_eq!(check(&[second, first]).unwrap(), expected(Different));
+
+    // A valid page replay permits no extra observation. A correction must
+    // replace the conflicting capture regardless of which arrived first.
+    for rows in [[first, second, early], [early, second, first]] {
+        assert_eq!(check(&rows), Err(Error::DuplicateDelivery));
+    }
+    let repaired = DeliveryFields {
+        sent_at: Some("2024-11-03T06:30:00Z"),
+        received_at: Some("2024-11-03T01:45:00.000000001-05:00"),
+        categories: Some(&["Café", "Work"]),
+        ..late
+    };
+    assert_eq!(check(&[repaired, early]).unwrap(), expected(Equal));
+}
+
+#[test]
 fn missing_rows_and_unmeasured_fields_are_distinct_from_empty_categories() {
     use FieldComparison::{
         Different, Equal, UnverifiedBoth, UnverifiedDestination, UnverifiedSource,

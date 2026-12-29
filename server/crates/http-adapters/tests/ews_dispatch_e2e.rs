@@ -43,6 +43,14 @@ fn envelope(operation: &str) -> String {
     )
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct SavedDraft {
+    actor: ActorId,
+    mailbox: MailboxId,
+    item: item::ItemId,
+    subject: Option<String>,
+}
+
 struct Host {
     tx: TxFactory,
     principal: MailboxPrincipal,
@@ -55,7 +63,7 @@ struct Host {
     account: fixture::Account,
     reads: Mutex<Vec<(Operation, Vec<u8>)>>,
     push_urls: Mutex<Vec<String>>,
-    drafts: Mutex<Vec<(ActorId, MailboxId, String)>>,
+    drafts: Mutex<Vec<SavedDraft>>,
 }
 
 async fn with_host(label: &str, check: impl AsyncFnOnce(&Host)) {
@@ -284,7 +292,28 @@ impl EwsHost for Host {
                 total: 1,
             }),
             Operation::GetItem => {
-                call.encode_response(wire::Response::GetItem(&[wire::GetItemResult::Found(&id)]))
+                let wire::Request::GetItem { item_ids } = call.request() else {
+                    panic!("expected GetItem")
+                };
+                let [requested] = item_ids.as_slice() else {
+                    panic!("legacy host expects one item per read")
+                };
+                let drafts = self.drafts.lock().unwrap();
+                let stored = std::iter::once(&id)
+                    .chain(drafts.iter().map(|draft| &draft.item))
+                    .find(|item| item.id == requested.id);
+                let result = match stored {
+                    None => wire::GetItemResult::NotFound,
+                    Some(item)
+                        if requested.change_key.is_some()
+                            && requested.change_key != item.change_key =>
+                    {
+                        wire::GetItemResult::InvalidChangeKey
+                    }
+                    Some(item) if item == &id => wire::GetItemResult::Found(item),
+                    Some(item) => wire::GetItemResult::Message(item),
+                };
+                call.encode_response(wire::Response::GetItem(&[result]))
             }
             Operation::SyncFolderItems => call.encode_response(wire::Response::SyncFolderItems {
                 changes: &[wire::ItemChange::Create(&id)],
@@ -356,17 +385,20 @@ impl EwsHost for Host {
             {
                 return Err(DispatchError::Forbidden);
             }
-            self.drafts.lock().unwrap().push((
-                p.actor(),
-                p.mailbox(),
-                message.subject.clone().expect("draft subject"),
-            ));
+            let mut drafts = self.drafts.lock().unwrap();
             let saved = item::ItemId {
-                id: "draft-1".into(),
+                id: format!("draft-{}", drafts.len() + 1),
                 change_key: Some("v1".into()),
             };
-            return item::encode_response(op, &[item::ItemResult::Saved(&saved)])
-                .map_err(|_| DispatchError::Internal);
+            let xml = item::encode_response(op, &[item::ItemResult::Saved(&saved)])
+                .map_err(|_| DispatchError::Internal)?;
+            drafts.push(SavedDraft {
+                actor: p.actor(),
+                mailbox: p.mailbox(),
+                item: saved,
+                subject: message.subject.clone(),
+            });
+            return Ok(xml);
         }
         let EwsRequest::Oof(oof::Request::GetUserOofSettings { mailbox }) = request else {
             panic!("unexpected OOF operation")
@@ -545,12 +577,104 @@ async fn mailbox_lifecycle_replays_each_read_once_and_attributes_the_draft() {
         assert!(xml.contains(r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#));
         assert_eq!(
             *host.drafts.lock().unwrap(),
-            [(
-                host.principal.actor(),
-                host.principal.mailbox(),
-                "Trip & notes".to_owned()
-            )]
+            [SavedDraft {
+                actor: host.principal.actor(),
+                mailbox: host.principal.mailbox(),
+                item: item::ItemId {
+                    id: "draft-1".into(),
+                    change_key: Some("v1".into()),
+                },
+                subject: Some("Trip & notes".into()),
+            }]
         );
+    })
+    .await;
+}
+
+// The legacy host receives one IdOnly envelope per position. Reuse the
+// CreateItem receipts verbatim, including the versions issued by this host.
+#[tokio::test]
+async fn saved_drafts_round_trip_through_legacy_get_item() {
+    fn receipt(xml: &str) -> &str {
+        let (_, message) = xml
+            .split_once("<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>")
+            .unwrap();
+        message.split_once("</t:Message>").unwrap().0
+    }
+
+    with_host("ewsdraftread", async |host| {
+        let principal = &host.principal;
+        // An older draft has an opaque ID and key with XML metacharacters.
+        host.drafts.lock().unwrap().push(SavedDraft {
+            actor: principal.actor(),
+            mailbox: principal.mailbox(),
+            item: item::ItemId {
+                id: "旧稿&1".into(),
+                change_key: Some("版<2>".into()),
+            },
+            subject: Some("旧稿".into()),
+        });
+        let draft = create_draft(host.account.label, &host.email);
+        let titled = draft.replace("Trip &amp; notes", "行程 &amp; Cafe&#x301; &#x1F4DD;");
+        let blank = draft.replace("<t:Subject>Trip &amp; notes</t:Subject>", "");
+        let first = host.post(principal, &titled, StatusCode::OK).await;
+        let second = host.post(principal, &blank, StatusCode::OK).await;
+        assert_eq!(
+            receipt(&first),
+            r#"<t:ItemId Id="draft-2" ChangeKey="v1"/>"#
+        );
+        assert_eq!(
+            receipt(&second),
+            r#"<t:ItemId Id="draft-3" ChangeKey="v1"/>"#
+        );
+
+        let ids = [
+            receipt(&second),
+            "<t:ItemId Id='旧稿&#38;1' ChangeKey='版&lt;2&gt;'/>",
+            "<t:ItemId Id='draft-2' ChangeKey='v0'/>",
+            "<t:ItemId Id='aXRlbTE='/>",
+            "<t:ItemId Id='missing'/>",
+            receipt(&first),
+            "<t:ItemId Id='draft-3'/>",
+        ];
+        let get = |items: &str| GET.replace("<t:ItemId Id='aXRlbTE='/>", items);
+        let request = get(&ids.concat());
+        let xml = host.post(principal, &request, StatusCode::OK).await;
+        assert!(!xml.contains("<t:Subject>"));
+        let message = |id: &str| format!("<m:Items><t:Message>{id}</t:Message></m:Items>");
+        let first_item = message(receipt(&first));
+        let second_item = message(receipt(&second));
+        let legacy = message(r#"<t:ItemId Id="旧稿&amp;1" ChangeKey="版&lt;2&gt;"/>"#);
+        let inbox =
+            r#"<m:Items><t:Item><t:ItemId Id="aXRlbTE=" ChangeKey="v1"/></t:Item></m:Items>"#;
+        let mut messages = xml.split("<m:GetItemResponseMessage ").skip(1);
+        for (class, code, payload) in [
+            ("Success", "NoError", second_item.as_str()),
+            ("Success", "NoError", legacy.as_str()),
+            ("Error", "ErrorInvalidChangeKey", ""),
+            ("Success", "NoError", inbox),
+            ("Error", "ErrorItemNotFound", ""),
+            ("Success", "NoError", first_item.as_str()),
+            ("Success", "NoError", second_item.as_str()),
+        ] {
+            let expected = format!(
+                "ResponseClass=\"{class}\"><m:ResponseCode>{code}</m:ResponseCode>\
+                 {payload}</m:GetItemResponseMessage>"
+            );
+            assert!(messages.next().unwrap().starts_with(&expected));
+        }
+        assert!(messages.next().is_none());
+        assert_eq!(host.post(principal, &request, StatusCode::OK).await, xml);
+        let expected: Vec<_> = ids
+            .iter()
+            .chain(&ids)
+            .map(|id| (Operation::GetItem, envelope(&get(id)).into_bytes()))
+            .collect();
+        assert_eq!(*host.reads.lock().unwrap(), expected);
+        let drafts = host.drafts.lock().unwrap();
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[1].subject.as_deref(), Some("行程 & Cafe\u{301} 📝"));
+        assert_eq!(drafts[2].subject, None);
     })
     .await;
 }

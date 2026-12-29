@@ -325,7 +325,7 @@ fn component_line(ev: &mut Event, line: &str) -> Result<(), &'static str> {
         for param in name.split(unquoted(';')).skip(1) {
             let (key, value) = param.split_once('=').ok_or("invalid ATTENDEE parameter")?;
             match key.trim().to_ascii_uppercase().as_str() {
-                "CN" => cn = value,
+                "CN" => cn = unquote(value),
                 "ROLE" => {
                     if role.is_some() {
                         return Err("duplicate ATTENDEE role");
@@ -359,7 +359,7 @@ fn component_line(ev: &mut Event, line: &str) -> Result<(), &'static str> {
                 };
                 if key.eq_ignore_ascii_case("CN") {
                     ev.migration
-                        .insert("organizer_name".into(), serde_json::json!(val));
+                        .insert("organizer_name".into(), serde_json::json!(unquote(val)));
                 } else if key.eq_ignore_ascii_case("SENT-BY") {
                     ev.migration.insert(
                         "sent_by".into(),
@@ -1499,6 +1499,30 @@ mod tests {
             ("20261101T013000", "2026-11-01T05:30:00Z"),
         ] {
             assert_eq!(rfc3339(layout_bare(wall).and_then(&to_utc).unwrap()), utc);
+        }
+    }
+
+    #[test]
+    fn quoted_calendar_names_keep_the_display_text_only() {
+        // RFC 5545 sections 3.1.1 and 3.2.2. The quotes delimit the parameter.
+        for (wire, display) in [
+            ("Alex", "Alex"),
+            ("\"Alex\"", "Alex"),
+            ("\"\"", ""),
+            ("\" Lee, A: QA; 東京 \"", " Lee, A: QA; 東京 "),
+        ] {
+            let component = format!(
+                "BEGIN:VEVENT\r\nUID:meeting\r\nORGANIZER;CN={wire}:mailto:owner@example.test\r\n\
+                 ATTENDEE;cn={wire};ROLE=OPT-PARTICIPANT:mailto:guest@example.test\r\n\
+                 END:VEVENT\r\n"
+            );
+            let imported = parse_component(&component).unwrap();
+            let (_, invitation) = parse_itip(&format!("METHOD:REQUEST\r\n{component}")).unwrap();
+            for event in [imported, invitation] {
+                assert_eq!(event.migration["organizer_name"], display, "{wire}");
+                assert_eq!(event.attendees[0]["name"], display, "{wire}");
+                assert_eq!(event.attendees[0]["role"], "optional");
+            }
         }
     }
 

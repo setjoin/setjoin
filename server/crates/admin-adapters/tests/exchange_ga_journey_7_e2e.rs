@@ -1056,6 +1056,43 @@ fn repeated_crashes_before_publication_refetch_only_the_uncommitted_tail() {
 }
 
 #[test]
+fn repeated_conflicting_reports_preserve_the_replayed_freeze_receipt() {
+    let (peer, frozen) = crash_after_publication();
+    let mut engine = restart(&peer, &frozen).unwrap();
+    let freeze = frozen.step.cutover.key;
+    let final_sync = peer.published[2].key;
+
+    // A delayed retry disagrees with the recorded advance. Neither report
+    // may consume the next attempt or replace the earlier page totals.
+    for _ in 0..2 {
+        assert_eq!(
+            engine.apply(freeze, Step::Retry),
+            Err(EngineError::Cutover(CutoverError::ReceiptConflict))
+        );
+        assert_eq!(engine.receipt(freeze), Some(frozen.step));
+        assert_eq!(engine.current(), final_sync);
+        assert_eq!(engine.receipt(final_sync), None);
+    }
+    assert_eq!(
+        engine.apply(freeze, Step::AdvanceTo(Phase::FinalSync)),
+        Ok(frozen.step)
+    );
+    assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), peer.checkpoint);
+    let next = engine
+        .apply(final_sync, Step::AdvanceTo(Phase::Cutover))
+        .unwrap();
+    assert_eq!(next.cutover.sequence, frozen.step.cutover.sequence + 1);
+    assert_eq!(
+        next.sync,
+        SyncTotals {
+            pages: 3,
+            applied: 4,
+            quarantined: 0
+        }
+    );
+}
+
+#[test]
 fn restart_after_lost_ack_replays_only_local_receipts_and_recovers_post_mx_mail() {
     let (mut peer, frozen) = crash_after_publication();
     let head = peer.checkpoint.clone();
