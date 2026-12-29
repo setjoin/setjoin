@@ -6,7 +6,9 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use setjoin_contracts::ids::ActorId;
 use setjoin_mailboxes::{
     cutover_reconcile::{
-        source_checkpoint, verify, Attempt, Error, Evidence, Message, Page, Report, MAX_ATTACHMENTS,
+        compare_delivery_fields, source_checkpoint, verify, Attempt, DeliveryComparison,
+        DeliveryFields, Error, Evidence, FieldComparison, FrozenSample, Message, Page, Report,
+        MAX_ATTACHMENTS, MAX_CATEGORIES, MAX_ID_BYTES, MAX_MESSAGES, MAX_PAGE_ITEMS,
     },
     three_way_reconcile::{
         reconcile, Discrepancy, EntityKey, Entry, ItemKind,
@@ -375,4 +377,375 @@ fn three_views_report_one_row_per_affected_identity_and_clear_only_after_repair(
     assert!(clean.cutover_allowed());
     assert_eq!(clean.unexplained_loss(), 0);
     assert!(clean.discrepancies().is_empty());
+}
+
+fn observations() -> [DeliveryFields<'static>; 2] {
+    let sample = FrozenSample {
+        scope: SCOPE,
+        frozen_epoch: COPY.page.fence_epoch,
+        source_checkpoint: source_checkpoint(SCOPE, COPY.page.fence_epoch, SOURCE, &[COPY])
+            .unwrap(),
+    };
+    [
+        DeliveryFields {
+            sample,
+            delivery_id: FIRST.delivery_id,
+            sent_at: Some("1969-12-31T23:59:59.999999999Z"),
+            received_at: Some("1970-01-01T00:00:00.100Z"),
+            categories: Some(&["Work", "North East"]),
+        },
+        DeliveryFields {
+            sample,
+            delivery_id: SECOND.delivery_id,
+            sent_at: Some("2024-02-29T21:00:00Z"),
+            received_at: Some("2024-02-29T21:00:01Z"),
+            categories: Some(&["Work", "Café"]),
+        },
+    ]
+}
+
+#[test]
+fn every_delivery_reports_time_and_secondary_category_differences_until_repaired() {
+    use FieldComparison::{Different, Equal};
+    let [a, b] = observations();
+    let source = [b, a];
+    let check = |destination: &[DeliveryFields<'_>]| {
+        compare_delivery_fields(a.sample, &[SECOND, FIRST], &[COPY], &source, destination).unwrap()
+    };
+    let clean = [FIRST, SECOND].map(|message| DeliveryComparison {
+        delivery_id: message.delivery_id,
+        sent_at: Equal,
+        received_at: Equal,
+        categories: Equal,
+    });
+    let exact = DeliveryFields {
+        sent_at: Some("1970-01-01T00:59:59.999999999+01:00"),
+        received_at: Some("1969-12-31T19:00:00.1-05:00"),
+        categories: Some(&["North East", "Work"]),
+        ..a
+    };
+    assert_eq!(check(&[exact, b]), clean);
+
+    let time_only = DeliveryFields {
+        sent_at: Some("1969-12-31T23:59:59.999999998Z"),
+        ..exact
+    };
+    let changed = DeliveryFields {
+        received_at: Some("2024-02-29T21:00:01.000000001Z"),
+        categories: Some(&["Work"]),
+        ..b
+    };
+    let mut expected = clean;
+    expected[0].sent_at = Different;
+    expected[1].received_at = Different;
+    expected[1].categories = Different;
+    assert_eq!(check(&[time_only, changed]), expected);
+    assert_eq!(check(&[changed, time_only]), expected);
+    expected[0].sent_at = Equal;
+    expected[1].received_at = Equal;
+    for labels in [
+        &["Work"][..],
+        &["Work", "café"],
+        &["Work", "Café "],
+        &["Work", "Cafe\u{301}"],
+        &["Work", "Café", "Extra"],
+    ] {
+        let partial = DeliveryFields {
+            categories: Some(labels),
+            ..b
+        };
+        assert_eq!(check(&[partial, a]), expected);
+    }
+    assert_eq!(check(&[b, a]), clean);
+}
+
+#[test]
+fn missing_rows_and_unmeasured_fields_are_distinct_from_empty_categories() {
+    use FieldComparison::{
+        Different, Equal, UnverifiedBoth, UnverifiedDestination, UnverifiedSource,
+    };
+    let [a, b] = observations();
+    let check = |left: &[DeliveryFields<'_>], right: &[DeliveryFields<'_>]| {
+        compare_delivery_fields(a.sample, SOURCE, &[COPY], left, right).unwrap()
+    };
+    let missing = |message: Message<'_>, state| DeliveryComparison {
+        delivery_id: message.delivery_id,
+        sent_at: state,
+        received_at: state,
+        categories: state,
+    };
+    assert_eq!(
+        check(&[], &[]),
+        [
+            missing(FIRST, UnverifiedBoth),
+            missing(SECOND, UnverifiedBoth)
+        ]
+    );
+    assert_eq!(
+        check(&[a], &[b]),
+        [
+            missing(FIRST, UnverifiedDestination),
+            missing(SECOND, UnverifiedSource)
+        ]
+    );
+    let empty = DeliveryFields {
+        categories: Some(&[]),
+        ..a
+    };
+    let partial = DeliveryFields {
+        sent_at: None,
+        categories: None,
+        ..a
+    };
+    assert_eq!(
+        check(&[partial], &[empty])[0],
+        DeliveryComparison {
+            delivery_id: FIRST.delivery_id,
+            sent_at: UnverifiedSource,
+            received_at: Equal,
+            categories: UnverifiedSource,
+        }
+    );
+    assert_eq!(
+        check(&[empty], &[partial])[0].categories,
+        UnverifiedDestination
+    );
+    assert_eq!(check(&[partial], &[partial])[0].categories, UnverifiedBoth);
+    assert_eq!(check(&[empty], &[empty])[0].categories, Equal);
+    assert_eq!(check(&[a], &[empty])[0].categories, Different);
+}
+
+#[test]
+fn observations_must_belong_to_one_frozen_sample_and_unique_deliveries() {
+    let [a, b] = observations();
+    let check = |bad, error| {
+        let rows = [a, bad];
+        for (left, right) in [(&rows, &[a, b]), (&[a, b], &rows)] {
+            assert_eq!(
+                compare_delivery_fields(a.sample, SOURCE, &[COPY], left, right),
+                Err(error)
+            );
+        }
+    };
+    check(a, Error::DuplicateDelivery);
+    check(
+        DeliveryFields {
+            delivery_id: [3; 16],
+            ..b
+        },
+        Error::Unexpected,
+    );
+    for scope in [
+        FenceScope {
+            tenant_id: 9,
+            ..SCOPE
+        },
+        FenceScope {
+            mailbox_id: 9,
+            ..SCOPE
+        },
+        FenceScope { run_id: 9, ..SCOPE },
+        FenceScope {
+            holder_id: 9,
+            ..SCOPE
+        },
+    ] {
+        let mut foreign = b;
+        foreign.sample.scope = scope;
+        check(foreign, Error::Scope);
+    }
+    let mut stale = b;
+    stale.sample.frozen_epoch -= 1;
+    check(stale, Error::Epoch);
+    stale = b;
+    stale.sample.source_checkpoint[0] ^= 1;
+    check(stale, Error::CheckpointMismatch);
+
+    // Even agreement between both views cannot replace the independent pin.
+    let rewritten = [FIRST, Message { flags: 3, ..SECOND }];
+    let both = [a, b];
+    assert_eq!(
+        compare_delivery_fields(a.sample, &rewritten, &[COPY], &both, &both),
+        Err(Error::CheckpointMismatch)
+    );
+    let replay = Attempt {
+        inserted: 0,
+        ..COPY
+    };
+    assert_eq!(
+        compare_delivery_fields(a.sample, SOURCE, &[COPY, replay], &both, &both),
+        Err(Error::CheckpointMismatch)
+    );
+    assert_eq!(
+        compare_delivery_fields(a.sample, SOURCE, &[], &both, &both),
+        Err(Error::IncompleteTrace)
+    );
+    let ambiguous = Message {
+        message_id: FIRST.message_id,
+        ..SECOND
+    };
+    assert_eq!(
+        compare_delivery_fields(a.sample, &[FIRST, ambiguous], &[COPY], &both, &both),
+        Err(Error::DuplicateMessageId)
+    );
+}
+
+#[test]
+fn malformed_or_oversized_observations_reject_the_whole_diagnostic() {
+    let [a, b] = observations();
+    let check = |rows: &[DeliveryFields<'_>], error| {
+        // Missing peer evidence cannot mask an invalid final observation.
+        for (left, right) in [(rows, &[a][..]), (&[a][..], rows)] {
+            assert_eq!(
+                compare_delivery_fields(a.sample, SOURCE, &[COPY], left, right),
+                Err(error)
+            );
+        }
+    };
+    for time in [
+        "2024-02-29T21:00:01",
+        "2024-02-29T21:00:01-00:00",
+        "2023-02-29T21:00:01Z",
+        "2024-02-29T21:00:01.1234567890Z",
+    ] {
+        check(
+            &[
+                a,
+                DeliveryFields {
+                    received_at: Some(time),
+                    ..b
+                },
+            ],
+            Error::InvalidMessage,
+        );
+    }
+    check(
+        &[
+            a,
+            DeliveryFields {
+                sent_at: Some("2024-02-29T21:00:01.1234567890+00:00"),
+                ..b
+            },
+        ],
+        Error::Limit,
+    );
+    for labels in [&["Work", "Work"][..], &[""], &["  "], &["x\ny"]] {
+        check(
+            &[
+                a,
+                DeliveryFields {
+                    categories: Some(labels),
+                    ..b
+                },
+            ],
+            Error::InvalidMessage,
+        );
+    }
+    let longest = "é".repeat(MAX_ID_BYTES / 2);
+    let names: Vec<_> = (1..=MAX_CATEGORIES).map(|n| n.to_string()).collect();
+    let mut labels: Vec<_> = names.iter().map(String::as_str).collect();
+    labels[0] = &longest;
+    let full = [
+        a,
+        DeliveryFields {
+            categories: Some(&labels),
+            ..b
+        },
+    ];
+    let compared = compare_delivery_fields(a.sample, SOURCE, &[COPY], &full, &full).unwrap();
+    assert_eq!(compared[1].categories, FieldComparison::Equal);
+    labels.push("extra");
+    check(
+        &[
+            a,
+            DeliveryFields {
+                categories: Some(&labels),
+                ..b
+            },
+        ],
+        Error::Limit,
+    );
+    let too_long = format!("{longest}x");
+    check(
+        &[
+            a,
+            DeliveryFields {
+                categories: Some(&[&too_long]),
+                ..b
+            },
+        ],
+        Error::Limit,
+    );
+    check(&vec![b; MAX_MESSAGES + 1], Error::Limit);
+}
+
+#[test]
+fn maximum_sample_keeps_distinct_deliveries_with_identical_content() {
+    let ids: Vec<_> = (1..=MAX_MESSAGES)
+        .map(|n| (n as u128).to_be_bytes())
+        .collect();
+    let names: Vec<_> = (1..=MAX_MESSAGES).map(|n| format!("mail-{n}")).collect();
+    let messages: Vec<_> = ids
+        .iter()
+        .zip(&names)
+        .map(|(&delivery_id, name)| Message {
+            delivery_id,
+            message_id: name,
+            attachments: &[],
+            ..FIRST
+        })
+        .collect();
+    let attempts: Vec<_> = ids
+        .chunks(MAX_PAGE_ITEMS)
+        .enumerate()
+        .map(|(index, deliveries)| {
+            let sequence = (index + 1) as u64;
+            Attempt {
+                page: Page {
+                    sequence,
+                    cursor_sha256: [u8::try_from(sequence).unwrap(); 32],
+                    deliveries,
+                    last: index + 1 == MAX_MESSAGES.div_ceil(MAX_PAGE_ITEMS),
+                    ..COPY.page
+                },
+                checkpoint: sequence,
+                inserted: deliveries.len(),
+                acknowledged: true,
+            }
+        })
+        .collect();
+    let sample = FrozenSample {
+        scope: SCOPE,
+        frozen_epoch: COPY.page.fence_epoch,
+        source_checkpoint: source_checkpoint(SCOPE, COPY.page.fence_epoch, &messages, &attempts)
+            .unwrap(),
+    };
+    let [a, b] = observations();
+    let source: Vec<_> = ids
+        .iter()
+        .map(|&delivery_id| DeliveryFields {
+            sample,
+            delivery_id,
+            ..a
+        })
+        .collect();
+    let mut destination = source.clone();
+    destination.reverse();
+    destination[0].categories = b.categories;
+    let rows =
+        compare_delivery_fields(sample, &messages, &attempts, &source, &destination).unwrap();
+    assert_eq!(rows.len(), MAX_MESSAGES);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.delivery_id, ids[index]);
+        assert_eq!(row.sent_at, FieldComparison::Equal);
+        assert_eq!(row.received_at, FieldComparison::Equal);
+        assert_eq!(
+            row.categories,
+            if index + 1 == MAX_MESSAGES {
+                FieldComparison::Different
+            } else {
+                FieldComparison::Equal
+            }
+        );
+    }
 }

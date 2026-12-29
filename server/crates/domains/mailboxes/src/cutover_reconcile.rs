@@ -8,6 +8,7 @@ use crate::write_fence::{
     Sha256Digest, SignedCutover,
 };
 use serde::Serialize;
+use setjoin_contracts::go_time::parse_rfc3339_jiff;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +17,7 @@ pub const MAX_ATTACHMENTS: usize = 128;
 pub const MAX_ATTEMPTS: usize = 4096;
 pub const MAX_PAGE_ITEMS: usize = 256;
 pub const MAX_ID_BYTES: usize = 512;
+pub const MAX_CATEGORIES: usize = 128;
 
 pub type DeliveryId = [u8; 16];
 
@@ -361,6 +363,159 @@ pub fn verify(
         post_cutover: evidence.delta.len(),
         rollback_permitted,
     })
+}
+
+/// Pin this sample independently of either set of T08 observations. The
+/// checkpoint identifies the frozen v1 inventory and copy trace only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrozenSample {
+    pub scope: FenceScope,
+    pub frozen_epoch: u64,
+    pub source_checkpoint: Sha256Digest,
+}
+
+/// Unsigned supplemental observations for one pre-cutover delivery.
+/// A missing field means unmeasured, including on older inventories.
+/// Only `Some(&[])` records a measured empty category set.
+#[derive(Clone, Copy)]
+pub struct DeliveryFields<'a> {
+    pub sample: FrozenSample,
+    pub delivery_id: DeliveryId,
+    pub sent_at: Option<&'a str>,
+    pub received_at: Option<&'a str>,
+    pub categories: Option<&'a [&'a str]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldComparison {
+    Equal,
+    Different,
+    UnverifiedSource,
+    UnverifiedDestination,
+    UnverifiedBoth,
+}
+
+impl FieldComparison {
+    fn between<T, U: Eq>(
+        source: Option<T>,
+        destination: Option<T>,
+        normalize: impl Fn(T) -> Result<U, Error>,
+    ) -> Result<Self, Error> {
+        // Validate each observation even if the opposite field is absent.
+        let source = source.map(&normalize).transpose()?;
+        let destination = destination.map(normalize).transpose()?;
+        Ok(match (source, destination) {
+            (None, None) => Self::UnverifiedBoth,
+            (None, Some(_)) => Self::UnverifiedSource,
+            (Some(_), None) => Self::UnverifiedDestination,
+            (Some(a), Some(b)) if a == b => Self::Equal,
+            (Some(_), Some(_)) => Self::Different,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeliveryComparison {
+    pub delivery_id: DeliveryId,
+    pub sent_at: FieldComparison,
+    pub received_at: FieldComparison,
+    pub categories: FieldComparison,
+}
+
+fn instant(raw: &str) -> Result<i128, Error> {
+    // YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM is the longest admitted form.
+    if raw.len() > 35 {
+        return Err(Error::Limit);
+    }
+    let (civil, _, timestamp) = parse_rfc3339_jiff(raw).ok_or(Error::InvalidMessage)?;
+    if civil.year() == 0 || raw.ends_with("-00:00") {
+        return Err(Error::InvalidMessage);
+    }
+    Ok(timestamp.as_nanosecond())
+}
+
+fn category_set<'a>(values: &[&'a str]) -> Result<BTreeSet<&'a str>, Error> {
+    if values.len() > MAX_CATEGORIES {
+        return Err(Error::Limit);
+    }
+    let mut set = BTreeSet::new();
+    for &value in values {
+        if value.len() > MAX_ID_BYTES {
+            return Err(Error::Limit);
+        }
+        if value.trim().is_empty() || value.chars().any(char::is_control) || !set.insert(value) {
+            return Err(Error::InvalidMessage);
+        }
+    }
+    Ok(set)
+}
+
+/// Offline T08 diagnostic in delivery-ID order, including deliveries absent
+/// from both observation sets. Compare strict RFC 3339 instants at nanosecond
+/// precision with a known offset. Categories are unordered, unique, nonblank
+/// UTF-8 labels compared byte-for-byte, preserving case and whitespace.
+/// These fields are outside the v1 signatures. This grants no approval and
+/// does not replace `verify` or its independent destination and recovery checks.
+pub fn compare_delivery_fields(
+    sample: FrozenSample,
+    source: &[Message<'_>],
+    attempts: &[Attempt<'_>],
+    source_fields: &[DeliveryFields<'_>],
+    destination_fields: &[DeliveryFields<'_>],
+) -> Result<Vec<DeliveryComparison>, Error> {
+    if source_fields.len() > MAX_MESSAGES || destination_fields.len() > MAX_MESSAGES {
+        return Err(Error::Limit);
+    }
+    let checkpoint = source_checkpoint(sample.scope, sample.frozen_epoch, source, attempts)?;
+    if checkpoint != sample.source_checkpoint {
+        return Err(Error::CheckpointMismatch);
+    }
+    let mut by_delivery: BTreeMap<_, _> = source
+        .iter()
+        .map(|message| (message.delivery_id, [None; 2]))
+        .collect();
+    for (side, rows) in [source_fields, destination_fields].into_iter().enumerate() {
+        for row in rows {
+            if row.sample.scope != sample.scope {
+                return Err(Error::Scope);
+            }
+            if row.sample.frozen_epoch != sample.frozen_epoch {
+                return Err(Error::Epoch);
+            }
+            if row.sample.source_checkpoint != checkpoint {
+                return Err(Error::CheckpointMismatch);
+            }
+            let pair = by_delivery
+                .get_mut(&row.delivery_id)
+                .ok_or(Error::Unexpected)?;
+            if pair[side].replace(row).is_some() {
+                return Err(Error::DuplicateDelivery);
+            }
+        }
+    }
+
+    let mut comparisons = Vec::with_capacity(by_delivery.len());
+    for (delivery_id, [source, destination]) in by_delivery {
+        comparisons.push(DeliveryComparison {
+            delivery_id,
+            sent_at: FieldComparison::between(
+                source.and_then(|row| row.sent_at),
+                destination.and_then(|row| row.sent_at),
+                instant,
+            )?,
+            received_at: FieldComparison::between(
+                source.and_then(|row| row.received_at),
+                destination.and_then(|row| row.received_at),
+                instant,
+            )?,
+            categories: FieldComparison::between(
+                source.and_then(|row| row.categories),
+                destination.and_then(|row| row.categories),
+                category_set,
+            )?,
+        });
+    }
+    Ok(comparisons)
 }
 
 #[cfg(test)]
