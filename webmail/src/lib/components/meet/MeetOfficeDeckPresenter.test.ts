@@ -82,6 +82,12 @@ describe('Meet Office deck controls', () => {
 		expect(badge).toHaveTextContent('Recording cues synced');
 	});
 
+	it.each(['synced', null])('rejects a cue without a checkpoint acknowledgment: %s', (recordingCue) => {
+		setup({}, { recordingCue: recordingCue as unknown as Props['recordingCue'] });
+		expect(screen.getByText('Recording sync unavailable')).toBeVisible();
+		expect(screen.queryByText('Recording cues synced')).toBeNull();
+	});
+
 	it.each([NaN, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1])('reports malformed cue sequence %s as unavailable', (checkpointSeq) => {
 		setup({}, { recordingCue: { presentationId: 42, checkpointSeq } });
 		expect(screen.getByText('Recording sync unavailable')).toBeVisible();

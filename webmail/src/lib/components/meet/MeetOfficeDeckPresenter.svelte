@@ -66,8 +66,8 @@
 		presentation.pageState === 'current' && !presentation.resyncing &&
 		Number.isSafeInteger(cp.checkpointSeq) && cp.checkpointSeq >= 0);
 	const cue = $derived.by(() => {
-		if (typeof recordingCue === 'string') return recordingCue;
-		if (!current || !cp || recordingCue.presentationId !== cp.presentationId) return 'unavailable';
+		if (recordingCue === 'off' || recordingCue === 'pending' || recordingCue === 'unavailable') return recordingCue;
+		if (!current || !cp || !recordingCue || recordingCue.presentationId !== cp.presentationId) return 'unavailable';
 		if (!Number.isSafeInteger(recordingCue.checkpointSeq) || recordingCue.checkpointSeq < 0) return 'unavailable';
 		return recordingCue.checkpointSeq === cp.checkpointSeq ? 'synced' : 'pending';
 	});

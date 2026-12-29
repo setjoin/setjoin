@@ -296,6 +296,30 @@ describe('MeetChatPanel — Q&A tab (Meet B3 Task 8)', () => {
 		expect(screen.queryByText(/Host answer|Answered/)).toBeNull();
 	});
 
+	it.each(['resolve', 'reject'])('ignores a late thread %s after collapse and re-expansion', async (outcome) => {
+		listMembers.mockResolvedValue([HOST, MEMBER]);
+		listMessages.mockResolvedValue([fixtureMessage({ messageId: 10, seq: 1, msgType: 'question', authorId: 2 })]);
+		const first = Promise.withResolvers<ChatMessage[]>();
+		threadMessages.mockReturnValueOnce(first.promise).mockResolvedValueOnce([
+			fixtureMessage({ messageId: 12, seq: 3, parentMessageId: 10, authorId: 2, body: 'Current reply' }),
+		]);
+		render(MeetChatPanel, { channelId: 501 });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Q&A' }));
+		const toggle = await screen.findByTestId('qa-item-10-toggle');
+		await fireEvent.click(toggle);
+		await fireEvent.click(toggle);
+		await fireEvent.click(toggle);
+		expect(threadMessages.mock.calls).toEqual([[10], [10]]);
+		await screen.findByText('Current reply');
+
+		if (outcome === 'reject') first.reject(new Error('offline'));
+		else first.resolve([fixtureMessage({ messageId: 11, seq: 2, parentMessageId: 10, body: 'Old host reply' })]);
+		await tick();
+		expect(toggle).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.getByText('Current reply')).toBeVisible();
+		expect(screen.queryByText(/Old host reply|Answered/)).toBeNull();
+	});
+
 	it('updates the Answered badge when the roster arrives after the thread', async () => {
 		const roster = Promise.withResolvers<RosterMember[]>();
 		listMembers.mockReturnValueOnce(roster.promise);
