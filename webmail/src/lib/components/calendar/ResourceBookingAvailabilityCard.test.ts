@@ -153,6 +153,21 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).not.toHaveBeenCalled();
 	});
 
+	it('rejects a policy that only matches by coercion and non-boolean booking flags', async () => {
+		const { onSelect, rerender } = setup([first], {
+			bookingPolicy: ['manual'] as unknown as BookingResource['bookingPolicy']
+		});
+		expect(screen.getByRole('radio', { name: /Unknown/ })).toBeDisabled();
+		expect(screen.queryByText('Delegate approval')).toBeNull();
+		for (const flags of [{ declined: 0 }, { approvalRequired: null }, { tentative: 'false' }]) {
+			await rerender({ resource, slots: [{ ...first, ...flags } as unknown as BookingSlot] });
+			const radio = screen.getByRole('radio', { name: /Unknown/ });
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
 	it('updates copy and percentage formatting without remounting the selected slot', async () => {
 		setup([first, { ...second, conflictPercentage: 12.5 }], { bookingPolicy: 'manual' });
 		expect(screen.getByText('Delegate approval')).toBeVisible();

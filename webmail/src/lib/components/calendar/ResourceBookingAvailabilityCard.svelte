@@ -33,7 +33,10 @@
 	}
 
 	// Preview only. Selecting a time never authorizes or submits a booking.
-	function statusFor(slot: BookingSlot, policy: CalendarResource['bookingPolicy']): BookingStatus {
+	function statusFor(slot: BookingSlot, policy: CalendarResource['bookingPolicy']): BookingStatus | null {
+		if ([slot.declined, slot.approvalRequired, slot.tentative].some(
+			flag => flag !== undefined && typeof flag !== 'boolean'
+		)) return null;
 		if (slot.declined) return 'declined';
 		if (slot.conflictPercentage > 0) {
 			return policy === 'decline-conflict' ? 'declined' : 'conflict';
@@ -68,7 +71,8 @@
 		manual: label('Delegate approval', '代理人审批', 'Freigabe durch Vertretung'),
 		'decline-conflict': label('Decline on conflict', '冲突时拒绝', 'Bei Konflikt ablehnen')
 	});
-	const policyLabel = $derived(Object.hasOwn(policies, resource.bookingPolicy) ? policies[resource.bookingPolicy] : null);
+	const policyLabel = $derived(typeof resource.bookingPolicy === 'string' && Object.hasOwn(policies, resource.bookingPolicy)
+		? policies[resource.bookingPolicy] : null);
 	const statuses = $derived({
 		available: label('Available', '可用', 'Verfügbar'),
 		tentative: t('calendar.roster.tentative'),

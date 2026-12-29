@@ -82,6 +82,19 @@ describe('RoomFinder', () => {
 		expect(onPick).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Oak', role: 'resource' }));
 	});
 
+	it('withholds duplicate resource IDs even when only one copy meets the minimum', async () => {
+		const room = { id: 'oak', name: 'Oak', email: 'oak@example.test', resourceType: 'room', capacity: 8, bookingPolicy: 'manual' } as const;
+		vi.mocked(listResources).mockResolvedValueOnce([
+			room, { ...room, capacity: 4 }, { ...room, id: 'elm', name: 'Elm', email: 'elm@example.test' }
+		]);
+		const onPick = vi.fn();
+		render(RoomFinder, { open: true, requiredCapacity: 8, onPick, onClose: vi.fn() });
+		await screen.findByText('Elm');
+		expect(screen.queryByText('Oak')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Elm' }));
+	});
+
 	it('uses the full numeric minimum and withholds choices for fractional seats', async () => {
 		render(RoomFinder, { open: true, onPick: vi.fn(), onClose: vi.fn() });
 		await screen.findByText('Small Room');

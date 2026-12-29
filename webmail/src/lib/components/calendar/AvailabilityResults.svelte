@@ -159,8 +159,11 @@
 
 	// Status, conflicts and gaps must all describe the same checked window.
 	function orderedPeople(window: AvailabilityWindow): AvailabilityWindow['people'] {
+		if (!Array.isArray(window.people) || window.people.some(person => !person)) return [];
 		const people = window.people.map((person) => {
-			if (person.state !== 'known') return person;
+			if (person.state !== 'known' || !Array.isArray(person.busy)) {
+				return { index: person.index, state: 'unknown' as const };
+			}
 			const busy: AvailabilityInterval[] = [];
 			for (const span of person.busy) {
 				if (!availabilitySpan(span)) return { index: person.index, state: 'unknown' as const };

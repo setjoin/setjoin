@@ -144,6 +144,11 @@ describe('calendar delegate scope', () => {
 		canViewPrivate: false, canRespondOnBehalf: true
 	};
 
+	it('withholds permissions for missing delegate identity or a non-role label key', () => {
+		expect(previewDelegate('work', { ...grant, email: null } as unknown as DelegateScope)).toBeUndefined();
+		expect(previewDelegate('work', { ...grant, role: 'allowed' as DelegateScope['role'] })).toBeUndefined();
+	});
+
 	it('preserves each explicit permission and distinguishes missing evidence from no grant', () => {
 		expect(previewDelegate('work', grant)).toEqual(grant);
 		expect(previewDelegate('work', null)).toBeNull();

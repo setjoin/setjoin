@@ -103,10 +103,16 @@
 	async function loadDefaults(current: { id: string }) {
 		try {
 			const ov = await getSharingOverview();
-			if (session !== current) return;
-			defaultsEnabled = ov.defaultsEnabled === true;
+			if (session !== current || ov.defaultsEnabled !== true ||
+				!Array.isArray(ov.myDefaults) || !Array.isArray(ov.inheritedDefaults) ||
+				ov.inheritedDefaults.some(row => !row)) return;
+			const saved = ov.myDefaults[0];
+			if (ov.myDefaults.length && (saved?.ownerScope !== 'user' ||
+				!['everyone', 'ou', 'group'].includes(saved.audience) ||
+				!['none', 'freebusy', 'read'].includes(saved.level))) return;
+			defaultsEnabled = true;
 			inherited = ov.inheritedDefaults;
-			myDefault = ov.myDefaults[0] ?? null;
+			myDefault = saved ?? null;
 			restoreDefault();
 		} catch {
 			if (session === current) defaultsEnabled = false;
