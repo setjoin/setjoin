@@ -226,6 +226,23 @@ mod tests {
         assert_eq!(empty_window.window, Some(RetroWindowInput::Empty));
         let omitted_window: ApplyRetroRequest = serde_json::from_str(r#"{}"#)?;
         assert_eq!(omitted_window.window, None);
+        assert!(serde_json::from_str::<ApplyRetroRequest>(r#"{"window":null}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn template_parameter_required_rejects_null() -> Result<(), serde_json::Error> {
+        use serde_json::json;
+        let mut wire = json!({"parameters":[{"key":"tag","label":"Tag","type":"text"}]});
+        let patch: RuleTemplateUpdateInput = serde_json::from_value(wire.clone())?;
+        assert_eq!(serde_json::to_value(patch)?, wire);
+        for required in [false, true] {
+            wire["parameters"][0]["required"] = json!(required);
+            let patch: RuleTemplateUpdateInput = serde_json::from_value(wire.clone())?;
+            assert_eq!(serde_json::to_value(patch)?, wire);
+        }
+        wire["parameters"][0]["required"] = json!(null);
+        assert!(serde_json::from_value::<RuleTemplateUpdateInput>(wire).is_err());
         Ok(())
     }
 
