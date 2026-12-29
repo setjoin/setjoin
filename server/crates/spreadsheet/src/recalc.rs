@@ -412,6 +412,7 @@ pub enum RecalcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Region {
     sheet: usize,
+    formula_text_only: bool,
     row_start: u32,
     row_end: u32,
     column_start: u32,
@@ -503,6 +504,7 @@ struct NameExpansion {
 struct Collected {
     caller: Option<(usize, CellAddr)>,
     in_if_result: bool,
+    in_formula_text: bool,
     requires_self: bool,
     reference_only: bool,
     runtime: RuntimeDependency,
@@ -561,7 +563,8 @@ impl NameInterner {
 impl Collected {
     fn record_region(&mut self, region: Region) {
         if let Some((sheet, address)) = self.caller {
-            self.requires_self |= region.sheet == sheet && region.contains(address);
+            self.requires_self |=
+                !region.formula_text_only && region.sheet == sheet && region.contains(address);
         }
         self.regions.insert(region);
     }
@@ -790,6 +793,7 @@ fn resolve_reference_region(
     }
     Some(Region {
         sheet: target_sheet,
+        formula_text_only: false,
         row_start,
         row_end,
         column_start,
@@ -823,8 +827,15 @@ impl ExpansionContext<'_> {
                     output.runtime = output.runtime.max(RuntimeDependency::Recheck);
                 }
                 let workbook = self.workbook;
-                if let Some(region) = resolve_reference_region(reference, context_sheet, workbook) {
+                if let Some(mut region) =
+                    resolve_reference_region(reference, context_sheet, workbook)
+                {
                     self.collector.charge(1)?;
+                    if output.in_formula_text {
+                        region.formula_text_only = true;
+                        region.row_end = region.row_start;
+                        region.column_end = region.column_start;
+                    }
                     // Ordinary references use the evaluator's pending-target
                     // hook. Keep every region for invalidation and accounting.
                     if output.in_if_result {
@@ -845,6 +856,7 @@ impl ExpansionContext<'_> {
                     self.collector.charge(1)?;
                     output.record_region(Region {
                         sheet: target_sheet,
+                        formula_text_only: false,
                         row_start: addr.row(),
                         row_end: addr.row(),
                         column_start: addr.column(),
@@ -888,6 +900,7 @@ impl ExpansionContext<'_> {
                 ) {
                     output.record_region(Region {
                         sheet: target_sheet,
+                        formula_text_only: false,
                         row_start: start.row(),
                         row_end: end.row(),
                         column_start: start.column(),
@@ -975,6 +988,12 @@ impl ExpansionContext<'_> {
         match name {
             "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
             "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Recheck),
+            "FORMULATEXT" if matches!(args, [Expr::Reference(_)]) => {
+                output.in_formula_text = true;
+                self.collect_expression(&args[0], context_sheet, depth + 1, output)?;
+                output.in_formula_text = false;
+                return Ok(());
+            }
             "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" if args.len() == 1 => {
                 // Direct areas contribute coordinates only. Leave the
                 // expressions intact so evaluation checks sheet names.
@@ -1023,6 +1042,7 @@ impl ExpansionContext<'_> {
                     output.requires_self |= output.caller == Some((region.sheet, addr));
                     regions.insert(Region {
                         sheet: region.sheet,
+                        formula_text_only: false,
                         row_start: addr.row(),
                         row_end: addr.row(),
                         column_start: addr.column(),
@@ -1391,6 +1411,10 @@ impl DependencyGraph {
                         let key = (region.sheet, address);
                         charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
                         cell_rev.entry(key).or_default().push(node_id);
+                        // A formula edit invalidates FORMULATEXT without a value dependency.
+                        if region.formula_text_only {
+                            continue;
+                        }
                         if let Some(dep_id) = node_by_cell.get(&key) {
                             context.collector.charge(1)?;
                             insert_graph_edge(
@@ -3206,6 +3230,32 @@ mod tests {
     }
 
     #[test]
+    fn formulatext_tracks_edits_without_creating_value_cycles() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "FORMULATEXT(A1)")?;
+        book.set_formula(0, addr("B1"), "_xlfn.FORMULATEXT(C1:C2)")?;
+        book.set_formula(0, addr("C1"), "B1")?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Text("=FORMULATEXT(A1)".into()))
+        );
+        assert_eq!(
+            book.effective_value(0, addr("B1")),
+            Some(&CellValue::Text("=B1".into()))
+        );
+        book.set_formula(0, addr("C1"), "1+2")?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("B1")),
+            Some(&CellValue::Text("=1+2".into()))
+        );
+        book.set_formula(0, addr("A1"), "FORMULATEXT(A1)&A1")?;
+        assert!(book.recalculate_incremental()?.has_cycles());
+        Ok(())
+    }
+
+    #[test]
     fn inactive_if_self_references_do_not_block_recalculation() -> Result<()> {
         let mut book = Workbook::new();
         book.set_formula(0, addr("A1"), "=IF(FALSE,A1,42)")?;
@@ -3791,6 +3841,7 @@ mod tests {
         // Region intersection returns false for edits targeting a different sheet.
         let region = Region {
             sheet: 0,
+            formula_text_only: false,
             row_start: 1,
             row_end: 5,
             column_start: 1,

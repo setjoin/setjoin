@@ -41,6 +41,18 @@
 	let featureChange = $state<{ key: string; enabled: boolean; label: string } | null>(null);
 	let canManage = $derived(hasPermission($adminPermissions, 'office.manage'));
 	let canConfigureFeatures = $derived(hasPermission($adminPermissions, 'system.config'));
+	let prevKey = '';
+	$effect(() => {
+		const key = `${canManage}:${canConfigureFeatures}`;
+		if (key === prevKey) return;
+		prevKey = key;
+		if (!canManage) {
+			wizard = false;
+			activating = null;
+			removing = null;
+		}
+		if (!canConfigureFeatures) featureChange = null;
+	});
 	let wizardSteps = $derived([
 		{ number: 1, label: t('admin.office.step_name_endpoints') },
 		{ number: 2, label: t('admin.office.step_name_trust') },
@@ -145,7 +157,7 @@
 	}
 
 	async function configure(): Promise<void> {
-		if (saving) return;
+		if (!canManage || saving) return;
 		if (!reason.trim()) {
 			mutationError = t('admin.office.reason_required');
 			return;
@@ -175,7 +187,7 @@
 	}
 
 	async function qualify(): Promise<void> {
-		if (saving || !qualificationTarget) return;
+		if (!canManage || saving || !qualificationTarget) return;
 		const target = qualificationTarget;
 		const syntheticReceiptId = parseAdminId(receiptId);
 		if (syntheticReceiptId === null || !reason.trim()) {
@@ -194,11 +206,12 @@
 			// Only present the "qualification complete" state once a fresh read
 			// confirms the returned qualification is the passed one. A failed
 			// reload or an unrelated record must not advance to the finish step.
-			const confirmed = loaded && (officeState?.qualifications ?? []).some((candidate) =>
-				candidate.qualificationId === qualified.qualificationId &&
+			const confirmed = loaded && (officeState?.providers ?? []).some((candidate) =>
 				candidate.providerId === target.providerId &&
-				candidate.providerGeneration === target.generation &&
-				candidate.status === 'passed'
+				candidate.generation === target.generation &&
+				candidate.routeState === 'connected_inactive' &&
+				candidate.activeQualificationId === qualified.qualificationId &&
+				assessQualification(candidate).state === 'passed'
 			);
 			if (!confirmed) {
 				// Keep the failure visible inside the open wizard dialog instead of
@@ -222,7 +235,7 @@
 	}
 
 	async function activate(): Promise<void> {
-		if (saving || !activating) return;
+		if (!canManage || saving || !activating) return;
 		const target = activating;
 		if (!reason.trim()) {
 			mutationError = t('admin.office.reason_required');
@@ -289,7 +302,7 @@
 	}
 
 	async function removeProvider(): Promise<void> {
-		if (saving || !removing || !reason.trim()) return;
+		if (!canManage || saving || !removing || !reason.trim()) return;
 		saving = true;
 		try {
 			await adminOfficeRemoveProvider(removing.providerId, reason.trim());
@@ -309,7 +322,7 @@
 	}
 
 	async function saveFeature(): Promise<void> {
-		if (saving || !featureChange) return;
+		if (!canConfigureFeatures || saving || !featureChange) return;
 		if (!reason.trim()) {
 			mutationError = t('admin.office.reason_required');
 			return;
@@ -354,7 +367,15 @@
 			// still passed and unexpired for the current generation/config digest, is usable.
 			return { state: 'passed', qualification: active };
 		}
-		const latest = [...candidates].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+		let latest: OfficeQualification | undefined;
+		let latestTime = Number.NEGATIVE_INFINITY;
+		for (const qualification of candidates) {
+			const createdAt = parseAdminTimestamp(qualification.createdAt);
+			if (createdAt > latestTime) {
+				latest = qualification;
+				latestTime = createdAt;
+			}
+		}
 		if (!latest) return { state: 'none' };
 		if (latest.status === 'failed') return { state: 'failed' };
 		if (latest.status === 'expired') return { state: 'expired' };

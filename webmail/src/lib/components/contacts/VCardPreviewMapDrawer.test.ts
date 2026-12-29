@@ -188,6 +188,8 @@ describe('VCardPreviewMapDrawer', () => {
 		undefined, null, '', '  ', 'http://maps.example.org', '//maps.example.org',
 		'javascript:void(0)', 'data:text/plain,map', 'https:maps.example.org', 'https:///maps.example.org',
 		'https://', 'https://bad host', 'https://user@maps.example.org', 'https://maps.example.org:bad',
+		'https://maps..example.org', 'https://maps%2E.example.org',
+		'https://' + 'a'.repeat(64) + '.example.org', 'https://' + ('a'.repeat(63) + '.').repeat(4) + 'org',
 		'https://@maps.example.org', 'https://maps.example.org/find\u0000', 'https://maps.example.org/\uD800',
 		'https://maps.example.org/find%ZZ?lang=en', 'https://maps.example.org/find#view%',
 		'https://maps.example.org/find?region=%ZZ', 'https://maps.example.org/find?region=%C3',
@@ -212,7 +214,7 @@ describe('VCardPreviewMapDrawer', () => {
 
 	it('excludes malformed postal entries and preserves a valid multiline selection', async () => {
 		const address = '1 Oak Road\nZürich';
-		const postalAddresses = ['A\u0000B', '\uD800', '\u202Eroad', '\uFFFD', 'a'.repeat(1025), address];
+		const postalAddresses = ['A\u0000B', '\uD800', '\u202Eroad', '\uFFFD', '\u200B', 'a'.repeat(1025), address];
 		show({ contact: { ...contact, postalAddresses }, mapProviderUrl });
 		expect(screen.getAllByRole('button', { name: /View map/ })).toHaveLength(1);
 		await fireEvent.click(button(/View map — 1 Oak Road/));

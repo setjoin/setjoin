@@ -65,7 +65,7 @@
 		const num = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 		if (!num(b.would_block_users) || !num(b.would_block_admins)) return null;
 		if (!num(b.shown) || !num(b.total)) return null;
-		if (typeof b.self_locked_out !== 'boolean') return null;
+		if (typeof b.self_locked_out !== 'boolean' || (b.self_locked_out && b.total === 0)) return null;
 		if (!Array.isArray(b.blocked_users) || !b.blocked_users.every(isBlockedUser)) return null;
 		if (!Array.isArray(b.admin_users) || !b.admin_users.every(isBlockedUser)) return null;
 		if (b.window !== '7d') return null;

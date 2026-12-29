@@ -62,6 +62,14 @@ describe('S/MIME trust anchors', () => {
 		expect(await screen.findByText(/No trust anchors/)).toBeInTheDocument();
 	});
 
+	it.each(['2099-02-29', '2099-02-29T00:00:00Z', 2099])('rejects an invalid trust anchor expiry %s', async (notAfter) => {
+		api.fetch.mockResolvedValueOnce(response({ anchors: [{ ...anchors[0], notAfter }] }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		expect(await screen.findByRole('alert')).toHaveTextContent('Invalid trust anchor list');
+		expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+	});
+
 	it('rejects duplicate anchor IDs before rendering and accepts a valid retry', async () => {
 		api.fetch.mockResolvedValueOnce(response({ anchors: [anchors[0], { ...anchors[1], id: anchors[0].id }] }));
 		await renderAsUser(Page, {}, { isAdmin: true });

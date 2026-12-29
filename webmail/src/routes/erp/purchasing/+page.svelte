@@ -178,8 +178,11 @@
 		if (hasOwn(data, 'activeCompanyId')) companyRequired = true;
 		if (hasOwn(data, 'tenantId')) tenantRequired = true;
 		if (!tenantId) return;
+		const match = matchRecords[0];
+		const matchKey = match && documentIdentity(match);
+		const currentMatch = matchKey && (!documentTenants.has(matchKey) || documentTenants.get(matchKey) === tenantId);
 		for (const record of [
-			own(purchaseOrder, 'policy'), ...matchRecords,
+			own(purchaseOrder, 'policy'), ...(currentMatch ? matchRecords : []),
 			own(vendorBills, 'context'), own(vendorPayments, 'run')
 		]) {
 			const identity = record && documentIdentity(record);

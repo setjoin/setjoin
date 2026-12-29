@@ -2,6 +2,7 @@
 
 <script lang="ts">
     import { onDestroy, onMount } from 'svelte';
+    import { parseAdminTimestamp } from '../../adminTimestamp';
     import { adminFetch } from '$lib/admin/client';
     import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
     import { Card, Badge, Button, Input, Dialog, Tabs, EmptyState, showToast } from '$lib/components/ui';
@@ -162,7 +163,7 @@
         if (typeof value !== 'object' || value === null) return false;
         const row = value as Record<string, unknown>;
         return typeof row.eventType === 'string' && typeof row.status === 'string' &&
-            typeof row.createdAt === 'string' && Number.isFinite(Date.parse(row.createdAt)) &&
+            Number.isFinite(parseAdminTimestamp(row.createdAt)) &&
             (row.responseCode == null || Number.isInteger(row.responseCode)) &&
             (row.latencyMs == null || Number.isInteger(row.latencyMs));
     }

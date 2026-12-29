@@ -71,7 +71,7 @@ const unavailable: MapContext = { online: false, serviceAvailable: false };
 
 export function isValidPostalAddress(address: unknown): address is string {
 	// Check for lone surrogates before stripping line breaks can join two invalid halves.
-	return typeof address === 'string' && address.length <= 1024 && !!address.trim() &&
+	return typeof address === 'string' && address.length <= 1024 && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(address) &&
 		!disallowedText.test(address) && !/\p{Cc}/u.test(address.replace(/\r?\n/g, ''));
 }
 

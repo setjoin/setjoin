@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use setjoin_http_wire::json_string;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -355,9 +355,18 @@ struct Claim {
 }
 
 impl Claim {
-    fn decode_batch(raw: &str, limit: usize) -> Result<Vec<Self>, serde_json::Error> {
+    fn decode_batch(
+        raw: &str,
+        limit: usize,
+        event_id: Option<&str>,
+    ) -> Result<Vec<Self>, serde_json::Error> {
         let claims = decode_claims::<Self>(raw, limit)?;
-        if !claims.iter().all(Self::is_valid) {
+        let mut ids = HashSet::new();
+        if !claims.iter().all(|claim| {
+            ids.insert(claim.id)
+                && event_id.is_none_or(|id| id == claim.event_id)
+                && claim.is_valid()
+        }) {
             return Err(serde::de::Error::custom("invalid durable delivery claim"));
         }
         Ok(claims)
@@ -448,14 +457,14 @@ impl DispatcherRunner {
     }
 
     fn ensure_started(&self) -> Option<mpsc::Sender<Task>> {
-        if self.inner.stopping.load(Ordering::SeqCst) {
-            return None;
-        }
         let mut slot = self
             .inner
             .executor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
         if slot.is_none() {
             let (tx, rx) = mpsc::channel::<Task>(QUEUE);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -601,10 +610,10 @@ impl DispatcherRunner {
     }
 
     pub async fn claim_durable(&self, event_id: Option<&str>) -> usize {
+        let _turn = self.inner.claim_turn.lock().await;
         let Some(tx) = self.ensure_started() else {
             return 0;
         };
-        let _turn = self.inner.claim_turn.lock().await;
         let mut permits = Vec::new();
         while permits.len() < BATCH {
             match self.inner.admission.clone().try_acquire_owned() {
@@ -633,7 +642,7 @@ impl DispatcherRunner {
                 return 0;
             }
         };
-        let claims = match Claim::decode_batch(&raw, permits.len()) {
+        let claims = match Claim::decode_batch(&raw, permits.len(), event_id) {
             Ok(c) => c,
             Err(e) => {
                 drop(_turn);
@@ -1059,8 +1068,9 @@ mod tests {
             "subscription_id":2,"event_id":"event-3","event_type":"changed",
             "request_body":{"id":"other","id":"event-3"},
             "attempt":1,"url":"https://example.test"}]"#;
-        assert!(Claim::decode_batch(raw, 1).is_err());
-        assert!(Claim::decode_batch(&raw.replace(r#""id":"other","#, ""), 1).is_ok());
+        assert!(Claim::decode_batch(raw, 1, None).is_err());
+        let valid = raw.replace(r#""id":"other","#, "");
+        assert!(Claim::decode_batch(&valid, 1, Some("event-3")).is_ok());
     }
 
     #[test]

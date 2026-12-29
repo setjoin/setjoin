@@ -4654,6 +4654,9 @@ mod tests {
         for formula in [
             "IFERROR(UNKNOWN(Loop),10)",
             "IFERROR(ABS(Loop,1),10)",
+            "IFERROR(ROWS(INDEX(Loop)),10)",
+            "IFERROR(COLUMNS(OFFSET(Loop,0)),10)",
+            "IFERROR(ROW(INDIRECT(Loop,1,1)),10)",
             "IFERROR(SUM(1/0,Loop),10)",
             "IFERROR(CONCAT(Loop,\"x\"),10)",
             "IFERROR(ISERROR(Loop,1),10)",
