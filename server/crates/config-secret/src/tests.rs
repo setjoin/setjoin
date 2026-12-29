@@ -315,6 +315,8 @@ fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
         r#""version":true"#,
         r#""version":-1"#,
         r#""version":1.0"#,
+        r#""version":1e400"#,
+        r#""format":1e400"#,
         &format!(r#""format":{nested}"#),
         &format!(r#""version":{{"ignored":{nested}}}"#),
     ] {
@@ -335,10 +337,28 @@ fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
         r#"{"format":["setjoin-config-secret"],"version":1}"#,
         r#"{"format":"setjoin-config-secret","version":{"version":1}}"#,
         r#"{"format":"setjoin-config-secret","version":1.0}"#,
+        r#"{"format":"setjoin-config-secret","version":1e400}"#,
+        r#"{"format":1e400,"version":1}"#,
         r#"{"format":"setjoin-config-secret","nested":{"version":1}}"#,
         r#"{"format":"setjoin-config-secret","version":1} {}"#,
     ] {
         assert!(!is_config_secret_envelope(other.as_bytes()));
+    }
+}
+
+#[test]
+fn discriminator_scan_requires_one_complete_object() {
+    let fields = r#""\u0066ormat" : "setjoin-config-\u0073ecret" , "\u0076ersion" : 1"#;
+    let record = format!(" \n{{\t{fields}\r}}\n");
+    assert!(is_config_secret_envelope(record.as_bytes()));
+    for invalid in [
+        format!("{{{fields}"),
+        format!("{{{fields},}}"),
+        format!("{{{fields} \"extra\":0}}"),
+        format!("{{{fields},\"extra\" 0}}"),
+        format!("{{{fields}}}\x0c"),
+    ] {
+        assert!(!is_config_secret_envelope(invalid.as_bytes()));
     }
 }
 

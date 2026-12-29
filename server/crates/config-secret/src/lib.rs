@@ -281,92 +281,49 @@ pub fn open_column(envelope: &[u8], master: &[u8]) -> Result<Vec<u8>, EnvelopeEr
 /// Identify the record before decoding it. A malformed payload with the correct
 /// discriminator must still go through decryption, never the plain-value path.
 pub fn is_config_secret_envelope(value: &[u8]) -> bool {
-    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use serde::de::IgnoredAny;
 
-    // Skip wrong-shaped candidates without building a recursive JSON value.
-    // A later occurrence of the same field may still match.
-    enum Field {
-        Format,
-        Version,
+    fn skip_space(mut input: &[u8]) -> &[u8] {
+        while let [b' ' | b'\t' | b'\n' | b'\r', rest @ ..] = input {
+            input = rest;
+        }
+        input
     }
 
-    impl<'de> DeserializeSeed<'de> for Field {
-        type Value = bool;
-
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-            deserializer.deserialize_any(self)
-        }
+    // Delimit each value before decoding it. A number outside the range of
+    // f64 must not abort the scan before a later matching discriminator.
+    fn field(input: &[u8]) -> Option<(String, &[u8], &[u8])> {
+        let mut names = serde_json::Deserializer::from_slice(input).into_iter::<String>();
+        let name = names.next()?.ok()?;
+        let input = skip_space(&input[names.byte_offset()..]).strip_prefix(b":")?;
+        let mut values = serde_json::Deserializer::from_slice(input).into_iter::<IgnoredAny>();
+        values.next()?.ok()?;
+        let (raw, rest) = input.split_at(values.byte_offset());
+        Some((name, raw, skip_space(rest)))
     }
 
-    impl<'de> Visitor<'de> for Field {
-        type Value = bool;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a configuration discriminator")
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<bool, E> {
-            Ok(matches!(self, Self::Format) && value == ENVELOPE_FORMAT)
-        }
-
-        fn visit_u64<E>(self, value: u64) -> Result<bool, E> {
-            Ok(matches!(self, Self::Version) && value == ENVELOPE_VERSION as u64)
-        }
-
-        fn visit_i64<E>(self, value: i64) -> Result<bool, E> {
-            Ok(matches!(self, Self::Version) && value == ENVELOPE_VERSION)
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-            Ok(false)
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-            Ok(false)
-        }
-
-        fn visit_unit<E>(self) -> Result<bool, E> {
-            Ok(false)
-        }
-
-        fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<bool, S::Error> {
-            IgnoredAny.visit_seq(seq).map(|_| false)
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<bool, M::Error> {
-            IgnoredAny.visit_map(map).map(|_| false)
-        }
-    }
-
-    struct Discriminator;
-
-    impl<'de> Visitor<'de> for Discriminator {
-        type Value = bool;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a configuration object")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
-            // A later duplicate must not mask a match before strict decoding.
-            let mut format = false;
-            let mut version = false;
-            while let Some(name) = map.next_key::<String>()? {
-                match name.as_str() {
-                    "format" if !format => format = map.next_value_seed(Field::Format)?,
-                    "version" if !version => version = map.next_value_seed(Field::Version)?,
-                    _ => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
+    let Some(mut input) = skip_space(value).strip_prefix(b"{") else {
+        return false;
+    };
+    let mut format = false;
+    let mut version = false;
+    while let Some((name, raw, rest)) = field(input) {
+        match name.as_str() {
+            "format" if !format => {
+                format = serde_json::from_slice::<String>(raw).is_ok_and(|s| s == ENVELOPE_FORMAT);
             }
-            Ok(format && version)
+            "version" if !version => {
+                version = serde_json::from_slice::<i64>(raw).is_ok_and(|n| n == ENVELOPE_VERSION);
+            }
+            _ => {}
+        }
+        match rest {
+            [b',', next @ ..] => input = next,
+            [b'}', tail @ ..] => return format && version && skip_space(tail).is_empty(),
+            _ => return false,
         }
     }
-
-    let mut json = serde_json::Deserializer::from_slice(value);
-    json.deserialize_map(Discriminator)
-        .is_ok_and(|matched| matched && json.end().is_ok())
+    false
 }
 
 #[derive(serde::Deserialize)]

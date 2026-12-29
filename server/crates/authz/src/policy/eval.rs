@@ -169,6 +169,13 @@ fn time_matches(v: &Value, c: &Context) -> bool {
         minute >= s || minute < e
     }
 }
+fn condition_id(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        // Kind::Int also accepts 2.0. Only convert floats where adjacent IDs remain distinct.
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0).then_some(n as i64)
+    })
+}
 fn first_failed(p: &Value, c: &Context, s: &Snapshot) -> Option<&'static str> {
     let cond = &p["conditions"];
     let absent = |key: &str| cond.get(key).is_none_or(|v| v.is_null() || v == "");
@@ -203,9 +210,7 @@ fn first_failed(p: &Value, c: &Context, s: &Snapshot) -> Option<&'static str> {
         }
     }
     if !cond["user_group"].is_null()
-        && !cond["user_group"]
-            .as_i64()
-            .is_some_and(|id| c.group_ids.contains(&id))
+        && !condition_id(&cond["user_group"]).is_some_and(|id| c.group_ids.contains(&id))
     {
         return Some("user_group");
     }
@@ -220,13 +225,16 @@ fn first_failed(p: &Value, c: &Context, s: &Snapshot) -> Option<&'static str> {
     if !absent("client_type") && cond["client_type"].as_str() != Some(&c.client_type) {
         return Some("client_type");
     }
-    if !cond["location_in"].is_null()
-        && !s.locations.as_ref().is_some_and(|ls| {
+    if !cond["location_in"].is_null() {
+        let Some(id) = condition_id(&cond["location_in"]) else {
+            return Some("location_in");
+        };
+        if !s.locations.as_ref().is_some_and(|ls| {
             ls.iter()
-                .any(|l| l["id"] == cond["location_in"] && in_location(l, c))
-        })
-    {
-        return Some("location_in");
+                .any(|l| condition_id(&l["id"]) == Some(id) && in_location(l, c))
+        }) {
+            return Some("location_in");
+        }
     }
     if !cond["location_trusted"].is_null() {
         let Some(locs) = s.locations.as_ref() else {
@@ -373,6 +381,45 @@ pub use super::runtime::{risk_score, Engine};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integral_decimal_conditions_match_integer_group_and_location_ids() {
+        for conditions in [
+            json!({"user_group": 2.0, "location_in": 7}),
+            json!({"user_group": 2, "location_in": 7.0}),
+        ] {
+            assert!(crate::policy::validate_document(conditions.as_object(), None).is_ok());
+            let snapshot = Snapshot {
+                policies: vec![Policy::from_document(json!({
+                    "id": 1, "scope_type": "global", "state": "on",
+                    "conditions": conditions, "actions": {"action": "block"}
+                }))],
+                locations: Some(vec![
+                    json!({"id": 7, "countries": ["CA"]}),
+                    json!({"id": 8, "countries": ["FR"]}),
+                ]),
+                ..Default::default()
+            };
+            let cases = [(2, "CA", "block"), (3, "CA", "allow"), (2, "FR", "allow")];
+            for (group, country, expected) in cases {
+                let ctx = Context {
+                    group_ids: vec![group],
+                    country: country.into(),
+                    ..Default::default()
+                };
+                assert_eq!(evaluate(&snapshot, &ctx).decision, expected, "{conditions}");
+            }
+        }
+    }
+
+    #[test]
+    fn condition_ids_do_not_truncate_or_round() {
+        let large = 9_007_199_254_740_993_i64;
+        assert_eq!(condition_id(&json!(large)), Some(large));
+        for invalid in [json!(2.5), json!("2"), json!(9_007_199_254_740_992.0)] {
+            assert_eq!(condition_id(&invalid), None);
+        }
+    }
 
     #[test]
     fn report_only_sets_would_decision_only_when_no_policy_enforced() {

@@ -260,6 +260,27 @@ fn refuses_sequence_mutations_on_read_only_pools() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_backend_cancellation_and_termination_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT pg_cancel_backend($1)",
+            "SELECT pg_terminate_backend($1)",
+            "SELECT pg_catalog.PG_TERMINATE_BACKEND($1, $2)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_backend_pid()")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_session_advisory_lock_changes_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {

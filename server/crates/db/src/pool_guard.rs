@@ -190,6 +190,8 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "merge",
         "share",
         "pg_notify",
+        "pg_cancel_backend",
+        "pg_terminate_backend",
         "pg_advisory_lock",
         "pg_advisory_lock_shared",
         "pg_try_advisory_lock",
