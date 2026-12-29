@@ -257,21 +257,17 @@ impl LiveKit {
         if spec.identity.starts_with("u:") {
             ttl = ttl.min(AUTHENTICATED_TTL);
         }
-        if ttl < 1 {
+        if ttl < 1 || spec.room.trim().is_empty() || spec.identity.trim().is_empty() {
             return Err(());
         }
         let mut claims = self.registered(&spec.identity, ttl);
-        if !spec.identity.is_empty() {
-            claims.insert("identity".into(), json!(spec.identity));
-        }
+        claims.insert("identity".into(), json!(spec.identity));
         if !spec.name.is_empty() {
             claims.insert("name".into(), json!(spec.name));
         }
         let mut video = serde_json::Map::new();
         video.insert("roomJoin".into(), json!(true));
-        if !spec.room.is_empty() {
-            video.insert("room".into(), json!(spec.room));
-        }
+        video.insert("room".into(), json!(spec.room));
         video.insert("canPublish".into(), json!(spec.can_publish));
         video.insert("canSubscribe".into(), json!(spec.can_subscribe));
         video.insert("canPublishData".into(), json!(spec.can_publish_data));
@@ -985,6 +981,42 @@ fn caption_rooms(bytes: &[u8]) -> Result<Vec<String>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breakout_token_is_bound_to_the_child_and_authenticated_participant() {
+        let key = format!(
+            "{:x}",
+            u128::from_be_bytes(crate::http::random_16().unwrap())
+        );
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mut spec = GrantSpec {
+            room: "00000000-0000-4000-8000-000000000002".into(),
+            identity: "u:42".into(),
+            ..GrantSpec::default()
+        };
+        for (requested, expected) in [(900, 60), (12, 12)] {
+            spec.ttl_seconds = requested;
+            let (token, _) = livekit.mint(&spec).unwrap();
+            let payload = URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap();
+            let claims: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(claims["sub"], "u:42");
+            assert_eq!(claims["identity"], "u:42");
+            assert_eq!(claims["video"]["room"], spec.room);
+            assert_eq!(claims["video"]["roomJoin"], true);
+            assert!(claims["video"].get("roomAdmin").is_none());
+            assert_eq!(
+                claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+                expected
+            );
+        }
+        spec.identity.clear();
+        assert!(livekit.mint(&spec).is_err());
+        spec.identity = "u:42".into();
+        spec.room.clear();
+        assert!(livekit.mint(&spec).is_err());
+    }
 
     async fn twirp_responses(
         path: &'static str,

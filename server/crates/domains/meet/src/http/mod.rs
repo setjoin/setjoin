@@ -64,13 +64,20 @@ pub struct MintFence(Mutex<HashMap<i64, Instant>>);
 
 impl MintFence {
     pub fn allow(&self, request: i64) -> bool {
-        let at = Instant::now();
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::allow_at(&mut open, request, Instant::now())
+    }
+
+    fn allow_at(open: &mut HashMap<i64, Instant>, request: i64, at: Instant) -> bool {
+        let within_window = |first| {
+            at.checked_duration_since(first)
+                .is_some_and(|age| age < ADMITTED_WINDOW)
+        };
         if let Some(first) = open.get(&request) {
-            return at.duration_since(*first) <= ADMITTED_WINDOW;
+            return within_window(*first);
         }
         if open.len() >= MAX_WINDOWS {
-            open.retain(|_, first| at.duration_since(*first) <= ADMITTED_WINDOW);
+            open.retain(|_, first| within_window(*first));
             if open.len() >= MAX_WINDOWS {
                 return false;
             }
@@ -1386,17 +1393,32 @@ pub(crate) fn strip_and_mint(
     out: &str,
 ) -> Result<String, ()> {
     use serde_json::value::RawValue;
-    let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str::<Option<_>>(out)
-        .map_err(|_| ())?
-        .unwrap_or_default();
+    use setjoin_http_wire::input::{parse_json, Object};
+    let mut fields: BTreeMap<String, Box<RawValue>> = parse_json(out.as_bytes()).map_err(|_| ())?;
+    let state: String =
+        serde_json::from_str(fields.get("state").ok_or(())?.get()).map_err(|_| ())?;
+    // Only this handler may supply media credentials, and only for an admitted poll.
+    if fields.contains_key("token") || (state == "admitted") != fields.contains_key("grant") {
+        return Err(());
+    }
     let mut extra: BTreeMap<&str, String> = BTreeMap::new();
     if let Some(grant) = fields.remove("grant") {
+        let Object(spec): Object<GrantSpec> = serde_json::from_str(grant.get()).map_err(|_| ())?;
+        let member = spec
+            .identity
+            .strip_prefix("u:")
+            .and_then(|id| id.parse::<i64>().ok())
+            .is_some_and(|id| id > 0 && spec.identity == format!("u:{id}"));
+        if request <= 0
+            || (!member && spec.identity != format!("g:{request}"))
+            || spec.room_admin
+            || spec.hidden
+        {
+            return Err(());
+        }
         if !mints.allow(request) {
             return Ok("{\"state\":\"expired\"}\n".into());
         }
-        let spec: GrantSpec = serde_json::from_str::<Option<GrantSpec>>(grant.get())
-            .map_err(|_| ())?
-            .unwrap_or_default();
         let (token, expires) = livekit.mint(&spec)?;
         extra.insert("token", serde_json::Value::String(token).to_string());
         extra.insert("wsPath", "\"/rtc\"".into());
@@ -1472,9 +1494,71 @@ pub async fn handle_authorized(
 
 #[cfg(test)]
 mod tests {
-    use super::{api_mount_rejected, evict_ended_rooms, failure, StatementFailure};
+    use super::{
+        api_mount_rejected, evict_ended_rooms, failure, strip_and_mint, LiveKit, MintFence,
+        StatementFailure, ADMITTED_WINDOW,
+    };
     use http_body_util::BodyExt;
-    use serde_json::Value;
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn lobby_repoll_never_extends_the_first_mint_or_includes_the_deadline() {
+        let mut open = Default::default();
+        let first = Instant::now();
+        let deadline = first + ADMITTED_WINDOW;
+        assert!(MintFence::allow_at(&mut open, 7, first));
+        assert!(MintFence::allow_at(
+            &mut open,
+            7,
+            deadline - Duration::from_nanos(1)
+        ));
+        assert!(!MintFence::allow_at(&mut open, 7, deadline));
+        assert!(MintFence::allow_at(&mut open, 8, deadline));
+        assert_eq!(open[&7], first);
+    }
+
+    #[test]
+    fn lobby_only_mints_for_an_admitted_poll_with_a_bound_identity() {
+        let key = format!("{:x}", u128::from_be_bytes(super::random_16().unwrap()));
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mints = MintFence::default();
+        let poll = |body: Value| strip_and_mint(&livekit, &mints, 7, &body.to_string());
+        let mut grant = json!({
+            "room": "00000000-0000-4000-8000-000000000001",
+            "identity": "g:7",
+            "ttlSeconds": 900
+        });
+        for state in ["pending", "denied", "expired"] {
+            let bare = json!({"state": state});
+            assert_eq!(poll(bare.clone()).unwrap(), format!("{bare}\n"));
+            assert!(poll(json!({"state": state, "grant": grant})).is_err());
+            assert!(poll(json!({"state": state, "token": "stale"})).is_err());
+        }
+        assert!(poll(json!({"state": "admitted"})).is_err());
+        let ambiguous = format!(r#"{{"state":"denied","state":"admitted","grant":{grant}}}"#);
+        assert!(strip_and_mint(&livekit, &mints, 7, &ambiguous).is_err());
+        for flag in ["roomAdmin", "hidden"] {
+            let mut privileged = grant.clone();
+            privileged[flag] = json!(true);
+            assert!(poll(json!({"state": "admitted", "grant": privileged})).is_err());
+        }
+        for identity in ["g:8", "u:0", "cc:7", ""] {
+            grant["identity"] = json!(identity);
+            assert!(poll(json!({"state": "admitted", "grant": grant})).is_err());
+        }
+        assert!(mints.0.lock().unwrap().is_empty());
+        for (request, identity) in [(7, "g:7"), (8, "u:42")] {
+            grant["identity"] = json!(identity);
+            let admitted = json!({"state": "admitted", "grant": grant});
+            let body = strip_and_mint(&livekit, &mints, request, &admitted.to_string()).unwrap();
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["state"], "admitted");
+            assert!(reply.get("grant").is_none());
+            assert!(!reply["token"].as_str().unwrap().is_empty());
+            assert_eq!(reply["wsPath"], "/rtc");
+        }
+    }
 
     #[tokio::test]
     async fn meeting_end_attempts_every_room_and_retains_any_failure() {

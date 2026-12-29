@@ -105,6 +105,8 @@ struct MockDb {
     events: Mutex<Vec<String>>,
     enabled: AtomicBool,
     lobby_expired: AtomicBool,
+    lease_batches: Mutex<Vec<i32>>,
+    fail_lease_expiry: AtomicBool,
     ingested: Mutex<Vec<(i64, i64, String, i64)>>,
     finalized: Mutex<Vec<(i64, i64)>>,
     failed_unbound_called: AtomicBool,
@@ -126,6 +128,8 @@ impl MockDb {
             events: Mutex::new(Vec::new()),
             enabled: AtomicBool::new(enabled),
             lobby_expired: AtomicBool::new(false),
+            lease_batches: Mutex::new(Vec::new()),
+            fail_lease_expiry: AtomicBool::new(false),
             ingested: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
             failed_unbound_called: AtomicBool::new(false),
@@ -147,8 +151,14 @@ impl MeetWorkerStore for MockDb {
     fn meet_enabled(&self) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async { Ok(self.enabled.load(Ordering::Relaxed)) })
     }
-    fn expire_local_capture_leases(&self, _batch: i32) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn expire_local_capture_leases(&self, batch: i32) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.lease_batches.lock().unwrap().push(batch);
+            if self.fail_lease_expiry.swap(false, Ordering::Relaxed) {
+                return Err("lease sweep unavailable".into());
+            }
+            Ok(())
+        })
     }
     fn expire_lobby_requests(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async {
@@ -431,6 +441,18 @@ impl MeetWorkerStore for MockDb {
 }
 
 #[tokio::test]
+async fn local_capture_lease_expiry_retries_without_meet_livekit_or_storage() {
+    let db = MockDb::new(false);
+    db.fail_lease_expiry.store(true, Ordering::Relaxed);
+    let runner = MeetReconcileRunner::<_, MockStore>::new(db, LiveKit::unconfigured(), None);
+    runner.tick().await;
+    assert_eq!(*runner.db.lease_batches.lock().unwrap(), [50]);
+    runner.tick().await;
+    assert_eq!(*runner.db.lease_batches.lock().unwrap(), [50, 50]);
+    assert!(!runner.db.lobby_expired.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn tick_runs_unconditional_ingest_and_semantic_sweep_when_meet_disabled() {
     let store = MockStore::new();
     store
@@ -644,6 +666,15 @@ impl RoomSweep {
 
     // One real tick, with exact room reads checked outside the peer task.
     async fn tick(&self, rooms: Reply, participants: &[(&str, Reply)]) -> Vec<String> {
+        self.tick_with_removals(rooms, participants, &[]).await
+    }
+
+    async fn tick_with_removals(
+        &self,
+        rooms: Reply,
+        participants: &[(&str, Reply)],
+        removals: &[(&str, &str)],
+    ) -> Vec<String> {
         let mut expected = vec![(
             "/twirp/livekit.RoomService/ListRooms".into(),
             serde_json::json!({}),
@@ -658,6 +689,13 @@ impl RoomSweep {
                     serde_json::json!({"room": room}),
                 ));
             }
+            for (room, identity) in removals {
+                wire.replies.push_back((200, "{}"));
+                expected.push((
+                    "/twirp/livekit.RoomService/RemoveParticipant".into(),
+                    serde_json::json!({"room": room, "identity": identity}),
+                ));
+            }
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), self.runner.tick())
             .await
@@ -670,6 +708,90 @@ impl RoomSweep {
 }
 
 const BOTH_EMPTY: &[(&str, Reply)] = &[("main", EMPTY), ("child", EMPTY)];
+
+#[tokio::test]
+async fn breakout_move_evicts_only_the_stale_room_on_each_side_of_reassignment() {
+    let mut sweep = RoomSweep::breakout().await;
+    let both = [("main", PRESENT), ("child", PRESENT)];
+    assert!(sweep
+        .tick_with_removals(OPEN, &both, &[("main", "alex")])
+        .await
+        .is_empty());
+
+    let seat = &mut sweep.runner.db.assignments.as_mut().unwrap()[0];
+    seat.breakout_id = None;
+    seat.version = "2".into();
+    assert!(sweep
+        .tick_with_removals(OPEN, &both, &[("child", "alex")])
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn revocation_fences_a_racing_admit_and_evicts_only_the_admitted_meeting() {
+    use setjoin_contracts::ids::{ActorId, MeetingId};
+    use setjoin_meet::lobby_guest_policy::{
+        Admission, Applicant, Decision, Error, Identity, Lobby, MeetingPolicy,
+    };
+
+    let sweep = RoomSweep::new().await;
+    let parent = "00000000-0000-4000-8000-000000000001";
+    let child = "00000000-0000-4000-8000-000000000002";
+    let other = "00000000-0000-4000-8000-000000000003";
+    let first = MeetingId::new(1).unwrap();
+    let second = MeetingId::new(2).unwrap();
+    let host = ActorId::new(1).unwrap();
+    let user = ActorId::new(42).unwrap();
+    let applicant = || Applicant::Authenticated {
+        user,
+        verified_tenant_domain: None,
+    };
+    let now = std::time::Instant::now();
+    let mut lobby = Lobby::default();
+    for (meeting, room, children) in [(first, parent, &[child][..]), (second, other, &[])] {
+        let policy = MeetingPolicy::new(host, &[], &[], false, room, children).unwrap();
+        lobby.apply_policy(meeting, policy).unwrap();
+    }
+    let mut knock = |meeting| {
+        let Admission::Waiting(k) = lobby.request(meeting, applicant(), now).unwrap() else {
+            panic!("expected moderation");
+        };
+        k.id
+    };
+    let admitted = knock(first);
+    let pending = knock(second);
+    lobby
+        .decide(first, host, admitted, Decision::Admit, now)
+        .unwrap();
+    assert!(lobby.is_admitted(first, Identity::User(user)));
+
+    let livekit = &sweep.runner.livekit;
+    let removal = lobby.revoke(Identity::User(user), async |room, identity| {
+        livekit.remove_participant(room, identity).await
+    });
+    // The competing decision loses even before the first network call.
+    assert!(!lobby.is_admitted(first, Identity::User(user)));
+    assert_eq!(
+        lobby.decide(second, host, pending, Decision::Admit, now),
+        Err(Error::StaleKnock)
+    );
+    assert_eq!(lobby.request(first, applicant(), now), Err(Error::Revoked));
+    sweep
+        .wire
+        .lock()
+        .unwrap()
+        .replies
+        .extend([OFFLINE, (200, "{}")]);
+    assert_eq!(removal.await, Err(Error::EvictionFailed));
+    assert_eq!(lobby.request(second, applicant(), now), Err(Error::Revoked));
+    assert_eq!(
+        sweep.wire.lock().unwrap().requests,
+        [parent, child].map(|room| (
+            "/twirp/livekit.RoomService/RemoveParticipant".to_owned(),
+            serde_json::json!({"room": room, "identity": "u:42"})
+        ))
+    );
+}
 
 #[tokio::test]
 async fn rejoining_resets_absence_and_a_failed_stamp_retries_on_the_next_tick() {
