@@ -341,7 +341,7 @@ impl CaNamedLocationCidrGuard {
         live: Live,
         now: i64,
         authorize: impl FnOnce(i64) -> Result<(), Denial>,
-    ) -> Result<Policy, Denial> {
+    ) -> Result<(), Denial> {
         self.observe(live.binding, live.state)?;
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidClock);
@@ -355,12 +355,21 @@ impl CaNamedLocationCidrGuard {
         {
             return Err(Denial::InvalidPolicy);
         }
-        Ok(Policy {
+        let floor = Policy {
             binding: self.ceiling.binding,
             min_ipv4_prefix: self.held_floor.min_ipv4_prefix.max(policy.min_ipv4_prefix),
             min_ipv6_prefix: self.held_floor.min_ipv6_prefix.max(policy.min_ipv6_prefix),
             max_cidrs: self.held_floor.max_cidrs.min(policy.max_cidrs),
-        })
+        };
+        // Live limits apply to the installed list even if a replacement fails.
+        if floor != self.held_floor
+            && (self.ranges.len() > floor.max_cidrs
+                || self.ranges.iter().any(|&(_, net)| !floor.allows(net)))
+        {
+            self.ranges.clear();
+        }
+        self.held_floor = floor;
+        Ok(())
     }
 
     /// Replace the complete tenant list atomically. An empty list clears
@@ -393,9 +402,8 @@ impl CaNamedLocationCidrGuard {
         now: i64,
         authorize: impl FnOnce(i64) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
-        let floor = self.check(live, now, authorize)?;
-        self.ranges = floor.compile(locations)?;
-        self.held_floor = floor;
+        self.check(live, now, authorize)?;
+        self.ranges = self.held_floor.compile(locations)?;
         self.last_now = now;
         Ok(())
     }
@@ -422,16 +430,7 @@ impl CaNamedLocationCidrGuard {
         now: i64,
         authorize: impl FnOnce(i64) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
-        let floor = self.check(live, now, authorize)?;
-        // Revalidate only when the floor tightens. An invalidated list
-        // cannot become valid again without an authorized replacement.
-        if floor != self.held_floor
-            && (self.ranges.len() > floor.max_cidrs
-                || self.ranges.iter().any(|&(_, net)| !floor.allows(net)))
-        {
-            self.ranges.clear();
-        }
-        self.held_floor = floor;
+        self.check(live, now, authorize)?;
         self.last_now = now;
 
         // The selector does not determine whether the server limits apply.
@@ -823,6 +822,34 @@ mod tests {
             assert_eq!(g.install(LIVE, &[broad], 3, authorized), Err(InvalidCidr));
         }
         assert_eq!(g.match_peer(LIVE, 1, PEER, 2, authorized), Ok(()));
+    }
+
+    #[test]
+    fn rejected_replacement_retains_live_limits_and_only_compliant_ranges() {
+        let host = TrustedLocation {
+            cidrs: &["8.8.8.8/32"],
+            ..SITE
+        };
+        let strict = Live {
+            policy: Some(Policy {
+                min_ipv4_prefix: 32,
+                max_cidrs: 1,
+                ..POLICY
+            }),
+            ..LIVE
+        };
+        let broad = TrustedLocation {
+            cidrs: &["8.8.8.0/24"],
+            ..SITE
+        };
+        for (original, expected) in [(broad, Err(NotTrusted)), (host, Ok(()))] {
+            let mut g = guard();
+            assert_eq!(g.install(LIVE, &[original], 0, authorized), Ok(()));
+            assert_eq!(g.install(strict, &[SITE], 1, authorized), Err(Capacity));
+            assert_eq!(g.match_peer(LIVE, 1, PEER, 2, authorized), expected);
+            assert_eq!(g.install(LIVE, &[SITE], 2, authorized), Err(Capacity));
+            assert_eq!(g.install(LIVE, &[broad], 2, authorized), Err(InvalidCidr));
+        }
     }
 
     #[test]

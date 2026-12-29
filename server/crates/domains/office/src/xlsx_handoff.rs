@@ -316,7 +316,7 @@ impl Edit {
         formula: &str,
     ) -> Result<(), Refusal> {
         check_usage(&self.workbook, Some((sheet, addr)), formula.len())?;
-        self.apply(|book| book.set_formula(sheet, addr, formula))
+        self.apply_style_edit(|book| book.set_formula(sheet, addr, formula))
     }
 
     pub fn set_format(
@@ -404,7 +404,7 @@ impl Edit {
     /// Freeze a deterministic retry payload before starting any I/O.
     pub fn prepare(&mut self) -> Result<Prepared, Refusal> {
         let sheets = self.edited_sheets.as_ref().unwrap_or(&self.pin.sheets);
-        let bytes = checked_bytes(&mut self.workbook, sheets)?;
+        let bytes = checked_bytes(&mut self.workbook.clone(), sheets)?;
         let sha = token_hash_bytes(&bytes);
         let manifest = json!([{"sha256":sha, "size":bytes.len(), "xlsx":sheets}]).to_string();
         if manifest.len() > MAX_MANIFEST {

@@ -6,9 +6,9 @@ pub mod smart_rules;
 use crate::{
     actions, deadline,
     framing::{
-        clamp_list_limit, frame_smime_encrypted_placeholder, frame_untrusted_content,
-        is_executable_attachment, sanitize_plain_text, truncate_utf8, ResponseBudget,
-        MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
+        clamp_list_limit, collect_metadata, frame_smime_encrypted_placeholder,
+        frame_untrusted_content, is_executable_attachment, sanitize_plain_text, truncate_utf8,
+        ResponseBudget, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
     mailbox_envelope, map_principal_error, parse_positive_id_str, parse_reducer_json_owned,
     record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
@@ -175,7 +175,7 @@ fn non_empty_opt(v: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_address_list(raw: Option<&str>) -> Vec<AgentMailAddress> {
+fn parse_address_list(raw: Option<&str>, truncated: &mut bool) -> Vec<AgentMailAddress> {
     let Some(raw) = raw else {
         return Vec::new();
     };
@@ -185,38 +185,37 @@ fn parse_address_list(raw: Option<&str>) -> Vec<AgentMailAddress> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
-    arr.iter()
-        .filter_map(|item| {
-            if let Some(email) = item.as_str() {
-                let clean_email = sanitize_plain_text(email);
-                if clean_email.is_empty() {
-                    None
-                } else {
-                    Some(AgentMailAddress {
-                        name: None,
-                        email: clean_email,
-                    })
-                }
-            } else if let Some(obj) = item.as_object() {
-                let email = obj
-                    .get("email")
-                    .and_then(Value::as_str)
-                    .map(sanitize_plain_text)
-                    .unwrap_or_default();
-                if email.is_empty() {
-                    return None;
-                }
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(sanitize_plain_text)
-                    .filter(|s| !s.is_empty());
-                Some(AgentMailAddress { name, email })
-            } else {
+    let addresses = arr.iter().filter_map(|item| {
+        if let Some(email) = item.as_str() {
+            let clean_email = sanitize_plain_text(email);
+            if clean_email.is_empty() {
                 None
+            } else {
+                Some(AgentMailAddress {
+                    name: None,
+                    email: clean_email,
+                })
             }
-        })
-        .collect()
+        } else if let Some(obj) = item.as_object() {
+            let email = obj
+                .get("email")
+                .and_then(Value::as_str)
+                .map(sanitize_plain_text)
+                .unwrap_or_default();
+            if email.is_empty() {
+                return None;
+            }
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(sanitize_plain_text)
+                .filter(|s| !s.is_empty());
+            Some(AgentMailAddress { name, email })
+        } else {
+            None
+        }
+    });
+    collect_metadata(addresses, truncated)
 }
 
 pub async fn mail_search(
@@ -274,6 +273,7 @@ pub async fn mail_search(
     let col_err = || AgentError::Unavailable("malformed mail_search row".into());
     let mut items = Vec::with_capacity(rows.len().min(MAX_LIST_ITEMS));
     let mut has_more = false;
+    let mut truncated = false;
     for (idx, r) in rows.iter().enumerate() {
         if idx >= limit as usize {
             has_more = true;
@@ -307,7 +307,7 @@ pub async fn mail_search(
                     .filter(|s| !s.is_empty()),
                 email: sanitize_plain_text(&from_addr),
             },
-            to: parse_address_list(to_addrs_raw.as_deref()),
+            to: parse_address_list(to_addrs_raw.as_deref(), &mut truncated),
             received_at,
             is_read,
             is_flagged,
@@ -315,7 +315,10 @@ pub async fn mail_search(
             has_attachment,
             smime_encrypted: crypto_type.as_deref() == Some("smime-encrypted"),
             size_bytes,
-            tags: tags.into_iter().map(|t| sanitize_plain_text(&t)).collect(),
+            tags: collect_metadata(
+                tags.into_iter().map(|t| sanitize_plain_text(&t)),
+                &mut truncated,
+            ),
         });
     }
 
@@ -323,7 +326,7 @@ pub async fn mail_search(
         mailbox_id: mb_id,
         items,
         has_more,
-        truncated: false,
+        truncated,
     };
 
     while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
@@ -427,6 +430,7 @@ pub async fn mail_get_thread(
         .map_err(AgentError::from_failure)?;
 
     let mut attachments_by_msg: BTreeMap<i64, Vec<AgentMailAttachmentMeta>> = BTreeMap::new();
+    let mut any_truncated = has_more;
     for ar in &att_rows {
         let mid: i64 = ar.try_get(0).map_err(|_| col_err())?;
         let filename: Option<String> = ar.try_get(1).map_err(|_| col_err())?;
@@ -437,22 +441,23 @@ pub async fn mail_get_thread(
         if is_executable_attachment(filename.as_deref(), &content_type) {
             continue;
         }
-        attachments_by_msg
-            .entry(mid)
-            .or_default()
-            .push(AgentMailAttachmentMeta {
-                filename: filename
-                    .as_deref()
-                    .map(sanitize_plain_text)
-                    .filter(|s| !s.is_empty()),
-                content_type,
-                disposition,
-                size_bytes,
-            });
+        let attachments = attachments_by_msg.entry(mid).or_default();
+        if attachments.len() >= MAX_LIST_ITEMS {
+            any_truncated = true;
+            continue;
+        }
+        attachments.push(AgentMailAttachmentMeta {
+            filename: filename
+                .as_deref()
+                .map(sanitize_plain_text)
+                .filter(|s| !s.is_empty()),
+            content_type,
+            disposition,
+            size_bytes,
+        });
     }
 
     let mut budget = ResponseBudget::new(16 * 1024);
-    let mut any_truncated = has_more;
     let mut messages = Vec::with_capacity(slice_len);
 
     for r in &rows[..slice_len] {
@@ -498,8 +503,8 @@ pub async fn mail_get_thread(
                     .filter(|s| !s.is_empty()),
                 email: sanitize_plain_text(&from_addr),
             },
-            to: parse_address_list(to_addrs_raw.as_deref()),
-            cc: parse_address_list(cc_addrs_raw.as_deref()),
+            to: parse_address_list(to_addrs_raw.as_deref(), &mut any_truncated),
+            cc: parse_address_list(cc_addrs_raw.as_deref(), &mut any_truncated),
             received_at,
             is_read,
             is_flagged,
@@ -645,6 +650,20 @@ fn validate_organize_targets(
     Ok(())
 }
 
+fn validate_reply_headers(
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+) -> Result<(), AgentError> {
+    for (field, value) in [("inReplyTo", in_reply_to), ("references", references)] {
+        if value.is_some_and(|s| s.contains(['\r', '\n'])) {
+            return Err(AgentError::InvalidArgument(format!(
+                "{field} must not contain line breaks"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn mail_upsert_draft(
     tx: &TxFactory,
     admission: &GateAdmission,
@@ -665,6 +684,7 @@ pub async fn mail_upsert_draft(
     .await?;
 
     let draft_id_opt = crate::parse_optional_positive_id(req.draft_id.as_deref(), "draftId")?;
+    validate_reply_headers(req.in_reply_to.as_deref(), req.references.as_deref())?;
 
     let mut draft_obj = Map::new();
     if let Some(to) = &req.to {
@@ -1273,20 +1293,11 @@ pub async fn mail_send(
         obj.insert("cc".into(), cc_val);
         obj.insert("bcc".into(), bcc_val);
         obj.insert("bodyText".into(), Value::String(body_text));
+        validate_reply_headers(req.in_reply_to.as_deref(), req.references.as_deref())?;
         if let Some(in_reply_to) = non_empty_opt(req.in_reply_to.as_deref()) {
-            if in_reply_to.contains('\r') || in_reply_to.contains('\n') {
-                return Err(AgentError::InvalidArgument(
-                    "inReplyTo must not contain line breaks".into(),
-                ));
-            }
             obj.insert("inReplyTo".into(), Value::String(in_reply_to));
         }
         if let Some(references) = non_empty_opt(req.references.as_deref()) {
-            if references.contains('\r') || references.contains('\n') {
-                return Err(AgentError::InvalidArgument(
-                    "references must not contain line breaks".into(),
-                ));
-            }
             obj.insert("references".into(), Value::String(references));
         }
         (Value::Object(obj), summary)
@@ -1450,6 +1461,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_recipients_count_only_visible_addresses_toward_the_cap() {
+        let mut recipients = vec![Value::Null];
+        recipients.extend((1..=25).map(|id| json!(format!("user{id}@example.test"))));
+        let mut truncated = false;
+        let raw = Value::Array(recipients.clone()).to_string();
+        assert_eq!(parse_address_list(Some(&raw), &mut truncated).len(), 25);
+        assert!(!truncated);
+        recipients.push(json!({"email": "extra@example.test"}));
+        let raw = Value::Array(recipients).to_string();
+        let addresses = parse_address_list(Some(&raw), &mut truncated);
+        assert_eq!(addresses.len(), 25);
+        assert_eq!(addresses[24].email, "user25@example.test");
+        assert!(truncated);
+    }
+
+    #[test]
     fn send_confirmation_counts_all_recipient_lists() {
         let to = [json!({"email":"to@example.test"})];
         let cc = [json!({"email":"cc@example.test"})];
@@ -1478,6 +1505,20 @@ mod tests {
                 Err(AgentError::InvalidArgument(_))
             ));
             assert_eq!(payload["subject"], raw);
+        }
+    }
+
+    #[test]
+    fn reply_headers_reject_line_breaks_before_trimming() {
+        assert!(validate_reply_headers(None, None).is_ok());
+        assert!(validate_reply_headers(Some(""), Some("<parent@example.test>")).is_ok());
+        for bad in ["\r\n", "\n42", "42\r", "<a@example.test>\n<b@example.test>"] {
+            for (reply, references) in [(Some(bad), None), (None, Some(bad))] {
+                assert!(matches!(
+                    validate_reply_headers(reply, references),
+                    Err(AgentError::InvalidArgument(_))
+                ));
+            }
         }
     }
 

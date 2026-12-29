@@ -363,14 +363,13 @@ impl GuestInviteExpiryGuard {
         policy.validate()?;
         let mailbox = policy.allowed_mailbox(live.email);
         let token = token_hash(token);
-        if mailbox.is_ok() && token.is_ok() {
-            self.advance(now);
-        }
+        let mut known_binding = false;
         let mut redeemed = false;
         // Compare both hashes for every slot, even for an unknown binding.
         // A shorter live ceiling retires only the affected invitation.
         self.pending.retain(|entry| {
             let bound = entry.binding == live.binding;
+            known_binding |= bound;
             let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
             let mailbox_matches = mailbox.as_ref().is_ok_and(|hash| entry.mailbox == *hash);
             let credentials = token_matches & mailbox_matches;
@@ -382,6 +381,9 @@ impl GuestInviteExpiryGuard {
             redeemed |= bound & credentials & within_limits;
             !(bound && (credentials || !within_limits))
         });
+        if known_binding && mailbox.is_ok() && token.is_ok() {
+            self.advance(now);
+        }
         redeemed.then_some(()).ok_or(Denied)
     }
 }
@@ -887,6 +889,9 @@ mod tests {
                 ..BINDING
             },
         ] {
+            let other = LiveInvite { binding, ..LIVE };
+            assert_eq!(guard.redeem(other, &POLICY, &token(), 70), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
             let revoked = LiveInvite {
                 binding,
                 revoked: true,

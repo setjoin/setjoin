@@ -312,6 +312,18 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_query_treats_nonpositive_limits_as_unbounded() {
+        for (limit, expected) in [(-99, None), (0, None), (1, Some(1))] {
+            let args = json!({"accountId":"12","limit":limit});
+            let request = classify_call("Mailbox/query", &args.to_string(), "c").unwrap();
+            assert!(matches!(
+                request.args,
+                OtherArgs::Valid { read: Read::Query { limit, .. }, .. } if limit == expected
+            ));
+        }
+    }
+
+    #[test]
     fn mailbox_query_changes_requires_a_supplied_state_even_at_zero() {
         for args in [
             json!({}),

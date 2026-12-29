@@ -16,6 +16,7 @@ use std::ops::Range;
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::flow::local_bindings;
 pub use crate::flow::{VerticalMerge, MAX_COLUMNS, MAX_ROWS};
 use crate::package::WML_NS as W;
 
@@ -85,6 +86,7 @@ struct Slot {
     physical: usize,
     vertical: bool,
     simple: bool,
+    row_bindings: bool,
 }
 
 /// Each slot refers to exactly one rectangle, including continuation slots.
@@ -188,6 +190,7 @@ impl TableGrid {
             return Err(Limit("cells"));
         }
         let mut slots = Vec::with_capacity(width);
+        let row_bindings = local_bindings(tr);
         for (physical, tc) in after_properties(tr, "trPr")?.enumerate() {
             let column = slots.len();
             let (layout, simple) = parse_cell(tc)?;
@@ -229,6 +232,7 @@ impl TableGrid {
                     physical,
                     vertical: layout.v_merge.is_some(),
                     simple,
+                    row_bindings,
                 },
             );
         }
@@ -285,7 +289,7 @@ impl TableGrid {
                 {
                     return Err(Error::PartialMerge);
                 }
-                if !slot.simple {
+                if !slot.simple || (!split && area.rows.len() > 1 && slot.row_bindings) {
                     return Err(Error::UnsafeCell { row, column });
                 }
                 if rect.rows.start == row {
@@ -440,7 +444,7 @@ fn parse_cell(tc: Node<'_, '_>) -> Result<(CellLayout, bool), Error> {
         return Err(Invalid("row child"));
     }
     let mut children = elements(tc)?.peekable();
-    let mut simple = tc.attributes().len() == 0;
+    let mut simple = tc.attributes().len() == 0 && !local_bindings(tc);
     let mut span = None;
     let mut v_merge = None;
     if let Some(props) = children.next_if(|n| n.has_tag_name((W, "tcPr"))) {
@@ -749,6 +753,35 @@ mod tests {
             grid.plan_split(0, 0),
             Err(Error::UnsafeCell { row: 1, column: 0 })
         );
+    }
+
+    #[test]
+    fn plans_preserve_cell_and_row_xml_scope() -> Result<(), Error> {
+        let label = "<w:p><w:r><w:rPr><x:vanish/></w:rPr><w:t>label</w:t></w:r></w:p>";
+        let scoped = format!("<w:tc xmlns:x='{W}'>{label}</w:tc>");
+        let grid = TableGrid::parse(&table(2, &row(&format!("{UNIT}{scoped}"))))?;
+        assert_eq!(
+            grid.plan_merge(0..1, 0..2),
+            Err(Error::UnsafeCell { row: 0, column: 1 })
+        );
+
+        let lower = format!("<w:tr xmlns:x='{W}'><w:tc>{label}</w:tc>{UNIT}</w:tr>");
+        let grid = TableGrid::parse(&table(2, &(row(&UNIT.repeat(2)) + &lower)))?;
+        assert_eq!(
+            grid.plan_merge(0..2, 0..1),
+            Err(Error::UnsafeCell { row: 1, column: 0 })
+        );
+        let horizontal = grid.plan_merge(1..2, 0..2)?;
+        assert_eq!(horizontal.content_sources, [(1, 0), (1, 1)]);
+
+        let lower = row("<w:tc><w:p><w:r><w:t> label </w:t></w:r></w:p></w:tc>")
+            .replace("<w:tr>", "<w:tr xml:space='preserve'>");
+        let grid = TableGrid::parse(&table(1, &(row(UNIT) + &lower)))?;
+        assert_eq!(
+            grid.plan_merge(0..2, 0..1),
+            Err(Error::UnsafeCell { row: 1, column: 0 })
+        );
+        Ok(())
     }
 
     #[test]

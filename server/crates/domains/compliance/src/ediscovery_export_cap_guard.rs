@@ -71,25 +71,34 @@ impl Policy {
         let primaries = inventory.primary_count as u64;
         let duplicates = inventory.duplicate_count as u64;
         let exported = inventory.exported_bytes;
-        // All empty objects share one digest, so at most one primary is empty.
-        if !(primaries - 1..=primaries * MAX_ITEM_BYTES).contains(&exported) {
+        // Distinct primaries include at most one empty and 256 one-byte objects.
+        let minimum_bytes = |count: u64| count.saturating_sub(1) + count.saturating_sub(257);
+        if !(minimum_bytes(primaries)..=primaries * MAX_ITEM_BYTES).contains(&exported)
+            || !(chunks..=chunks * MAX_CHUNK_BYTES).contains(&summary.bundle_bytes)
+        {
             return Err(Error::InvalidBundle);
         }
         // Bound a repeated primary by the bytes the other primaries can occupy.
         let smallest = exported.saturating_sub((primaries - 1) * MAX_ITEM_BYTES);
-        let other_nonempty = primaries.saturating_sub(2);
-        let mut largest = MAX_ITEM_BYTES.min(exported - other_nonempty);
+        let mut largest = MAX_ITEM_BYTES.min(exported - minimum_bytes(primaries - 1));
+        let duplicate_bytes = inventory.logical_bytes - exported;
         if format == Format::Eml {
             // Each other nonempty primary needs at least one whole chunk.
             if primaries > chunks + 1 {
                 return Err(Error::InvalidBundle);
             }
+            // A duplicate repeats whole chunks. Their unused capacity cannot
+            // exceed the unused capacity of the entire bundle per duplicate.
+            let capacity = MAX_CHUNK_BYTES.min(exported);
+            let unused = chunks * capacity - exported;
+            let required = duplicate_bytes.div_ceil(capacity) * capacity - duplicate_bytes;
+            if required > duplicates * unused {
+                return Err(Error::InvalidBundle);
+            }
+            let other_nonempty = primaries.saturating_sub(2);
             largest = largest.min((chunks - other_nonempty) * MAX_CHUNK_BYTES);
         }
-        let duplicate_bytes = inventory.logical_bytes - exported;
-        if !(chunks..=chunks * MAX_CHUNK_BYTES).contains(&summary.bundle_bytes)
-            || !(duplicates * smallest..=duplicates * largest).contains(&duplicate_bytes)
-        {
+        if !(duplicates * smallest..=duplicates * largest).contains(&duplicate_bytes) {
             return Err(Error::InvalidBundle);
         }
         Ok(())
@@ -853,6 +862,60 @@ mod tests {
         assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
         summary.inventory.logical_bytes += 1;
         assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+    }
+
+    #[test]
+    fn distinct_primaries_exhaust_one_byte_values() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 258;
+        summary.inventory.primary_count = 258;
+        summary.chunk_count = 257;
+        for (bytes, expected) in [(257, Err(Error::InvalidBundle)), (258, Ok(()))] {
+            summary.inventory.logical_bytes = bytes;
+            summary.inventory.exported_bytes = bytes;
+            summary.bundle_bytes = bytes;
+            for format in [Format::Pst, Format::Eml] {
+                assert_eq!(POLICY.check_summary(format, summary), expected);
+            }
+        }
+
+        summary.inventory.item_count = 260;
+        summary.inventory.primary_count = 259;
+        summary.inventory.duplicate_count = 1;
+        summary.inventory.exported_bytes = 260;
+        summary.bundle_bytes = 260;
+        summary.chunk_count = 258;
+        for (logical, expected) in [(262, Ok(())), (263, Err(Error::InvalidBundle))] {
+            summary.inventory.logical_bytes = logical;
+            assert_eq!(POLICY.check_summary(Format::Eml, summary), expected);
+        }
+    }
+
+    #[test]
+    fn eml_duplicates_must_fit_whole_chunks() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 3;
+        summary.inventory.primary_count = 2;
+        summary.inventory.duplicate_count = 1;
+        let max = MAX_CHUNK_BYTES;
+        for (chunks, exported, repeated) in [(1, 3, 3), (2, 2 * max - 1, max - 1)] {
+            summary.inventory.exported_bytes = exported;
+            summary.bundle_bytes = exported;
+            summary.chunk_count = chunks;
+            summary.inventory.logical_bytes = exported;
+            assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+            summary.inventory.logical_bytes += repeated;
+            assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+
+            summary.inventory.logical_bytes -= 1;
+            assert_eq!(
+                POLICY.check_summary(Format::Eml, summary),
+                Err(Error::InvalidBundle)
+            );
+            assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+            summary.chunk_count += 1;
+            assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+        }
     }
 
     #[test]

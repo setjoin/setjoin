@@ -301,6 +301,16 @@ pub async fn signature_others(
 
 pub const MAX_SIGNATURES: i64 = 100;
 
+fn signature_payload(
+    alias: &str,
+    html: &str,
+    text: &str,
+    is_default: bool,
+    default_for: &str,
+) -> String {
+    serde_json::json!(["signature.put", alias, html, text, is_default, default_for]).to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn signature_put(
     factory: &TxFactory,
@@ -316,7 +326,7 @@ pub async fn signature_put(
     let env = user_envelope(
         user,
         operation,
-        &format!("signature.put:{alias}:{is_default}:{default_for}"),
+        &signature_payload(alias, html, text, is_default, default_for),
     );
     factory
         .run_user_write_contract_pipelined(
@@ -352,7 +362,18 @@ pub async fn signature_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::undo_delay_int;
+    use super::{signature_payload, undo_delay_int};
+
+    #[test]
+    fn signature_payload_distinguishes_html_and_text_edits() {
+        let payload = |html: &str, text: &str| {
+            signature_payload("team@example.invalid", html, text, false, "none")
+        };
+        let original = payload("a:b", "c");
+        assert_ne!(original, payload("a", "c"));
+        assert_ne!(original, payload("a:b", "b:c"));
+        assert_ne!(original, payload("a", "b:c"));
+    }
 
     #[test]
     fn undo_delay_int_defaults_non_finite_and_out_of_range() {

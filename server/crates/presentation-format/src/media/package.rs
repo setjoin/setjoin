@@ -9,7 +9,7 @@ use super::{
 use crate::archive::{read_archive, Entries};
 use crate::model::{numbered_part, PPTX_MAIN_CT, RT_OFFICE_DOCUMENT, RT_SLIDE};
 use crate::ooxml::{
-    child, is_el, parse_xml, part_text, A_NS, CT_NS, P14_NS, PKG_REL_NS, PM_NS, R_NS,
+    child, is_el, parse_xml, part_text, A_NS, CT_NS, MC_NS, P14_NS, PKG_REL_NS, PM_NS, R_NS,
 };
 use crate::{ObjectId, SlideId};
 
@@ -243,6 +243,9 @@ impl Reader<'_> {
                 return Err(MediaError::InvalidRelationship);
             }
         }
+        if timing_node.is_some_and(in_alternate_content) {
+            return Err(MediaError::InvalidTiming);
+        }
         let timing = timing::parse(timing_node, id.object)?;
         if timing.video.is_some_and(|v| v != video) {
             return Err(MediaError::InvalidTiming);
@@ -274,6 +277,11 @@ fn is_media(n: Node<'_, '_>) -> bool {
         || is_el(n, A_NS, "quickTimeFile")
 }
 
+fn in_alternate_content(node: Node<'_, '_>) -> bool {
+    node.ancestors()
+        .any(|n| is_el(n, MC_NS, "AlternateContent"))
+}
+
 fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
     let mut sources = properties
         .descendants()
@@ -281,6 +289,9 @@ fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
     let media = sources.next().ok_or(MediaError::ExternalOrLinked)?;
     if sources.next().is_some() || media.has_attribute((R_NS, "link")) {
         return Err(MediaError::ExternalOrLinked);
+    }
+    if in_alternate_content(media) {
+        return Err(MediaError::InvalidRelationship);
     }
     Ok(media)
 }
@@ -294,7 +305,17 @@ fn bindings<'a, 'i>(root: Node<'a, 'i>) -> impl Iterator<Item = Result<(ObjectId
                 .ok_or(MediaError::InvalidPresentation)?;
             let mut identities = parent.children().filter(|n| is_el(*n, PM_NS, "cNvPr"));
             let identity = identities.next().ok_or(MediaError::InvalidPresentation)?;
-            if identities.next().is_some() {
+            let shape = parent
+                .parent_element()
+                .ok_or(MediaError::InvalidPresentation)?;
+            if identities.next().is_some()
+                || parent
+                    .children()
+                    .any(|n| n != properties && is_el(n, PM_NS, "nvPr"))
+                || shape
+                    .children()
+                    .any(|n| n != parent && n.tag_name() == parent.tag_name())
+            {
                 return Err(MediaError::InvalidPresentation);
             }
             let object = identity
@@ -723,6 +744,58 @@ mod tests {
         assert!(deck.clips().is_empty());
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
         assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn media_requires_unambiguous_nonvisual_properties() {
+        for extra in [
+            r#"<p:nvPicPr><p:cNvPr id="6" name="Other"/><p:nvPr/></p:nvPicPr><p:nvPicPr>"#,
+            "<p:nvPicPr><p:nvPr/>",
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, "<p:nvPicPr>", extra);
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert!(deck.slides().is_empty());
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
+            assert_eq!(deck.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn fallback_branches_cannot_supply_unconditional_media_or_timing() {
+        for (tag, error) in [
+            ("pic", MediaError::InvalidRelationship),
+            ("audio", MediaError::InvalidTiming),
+        ] {
+            let mut package = mp3_package();
+            package.replace(
+                SLIDE,
+                &format!("<p:{tag}>"),
+                &format!(
+                    r#"<mc:AlternateContent xmlns:mc="{MC_NS}"><mc:Choice Requires="a"/>
+                    <mc:Fallback><p:{tag}>"#
+                ),
+            );
+            package.replace(
+                SLIDE,
+                &format!("</p:{tag}>"),
+                &format!("</p:{tag}></mc:Fallback></mc:AlternateContent>"),
+            );
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(deck.to_bytes(), Err(error.clone()));
+            assert_eq!(
+                deck.diagnostics(),
+                &[MediaDiagnostic {
+                    id: Some(CUE),
+                    error,
+                }]
+            );
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.original_bytes(), bytes);
+        }
     }
 
     #[test]

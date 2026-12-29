@@ -158,6 +158,33 @@ fn node(filter: &str, pos: usize, depth: usize) -> Option<(Node, usize)> {
     }
 }
 
+fn key_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+// RFC 4512 allows a descriptor or a dotted numeric OID in both positions.
+fn valid_oid(value: &str) -> bool {
+    if value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return value.bytes().all(key_char);
+    }
+    value.contains('.')
+        && value.split('.').all(|part| {
+            !part.is_empty()
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn valid_attribute(value: &str) -> bool {
+    let mut parts = value.split(';');
+    parts.next().is_some_and(valid_oid)
+        && parts.all(|option| !option.is_empty() && option.bytes().all(key_char))
+}
+
 fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
     #[derive(PartialEq)]
     enum State {
@@ -228,7 +255,11 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
             }
         }
     }
-    if pos == filter.len() || state != State::Condition || (attribute.is_empty() && rule.is_empty())
+    if pos == filter.len()
+        || state != State::Condition
+        || (attribute.is_empty() && rule.is_empty())
+        || (!attribute.is_empty() && !valid_attribute(&attribute))
+        || (!rule.is_empty() && !valid_oid(&rule))
     {
         return None;
     }
@@ -358,6 +389,32 @@ mod tests {
             "(userAccountControl:1.2.840.113556.1.4.803:=2)",
             r"(cn>=\2a)",
             r"(cn=a\28\00b)",
+        ] {
+            assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
+            assert!(compile(valid).is_some(), "{valid}");
+        }
+    }
+
+    #[test]
+    fn filter_descriptions_and_matching_rules_follow_ldap_syntax() {
+        for invalid in [
+            "(cn =Alice)",
+            "(cn!=Alice)",
+            "(cn;=*)",
+            "(cn;lang_en=Alice)",
+            "(1..2=*)",
+            "(cn:1.02.3:=Alice)",
+            "(:case ExactMatch:=Alice)",
+            "(cn:dn:rule;option:=Alice)",
+        ] {
+            assert!(crate::ldap::admit_filter(invalid).is_err(), "{invalid}");
+            assert_eq!(compile(invalid), None, "{invalid}");
+        }
+        for valid in [
+            "(cn;lang-en=Alice)",
+            "(2.5.4.3;binary=*)",
+            "(:dn:caseExactMatch:=Alice)",
+            "(memberOf:1.2.840.113556.1.4.1941:=cn=team,dc=example)",
         ] {
             assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
             assert!(compile(valid).is_some(), "{valid}");

@@ -620,14 +620,21 @@ pub async fn webhook_delete(
             default_deadline(),
             &sql::SELF_WEBHOOK_DELETE,
             &[&user, &id],
-            |rows| {
-                Ok(rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, bool>(0).ok())
-                    .unwrap_or(false))
-            },
+            webhook_delete_result,
         )
         .await
+}
+
+fn webhook_delete_result(rows: &[setjoin_pg::Row]) -> Result<bool, StatementFailure> {
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid webhook delete result".into(),
+    };
+    let [row] = rows else {
+        return Err(invalid());
+    };
+    row.try_get(0).map_err(|_| invalid())
 }
 
 /// The authenticated user's active app passwords; no raw token or stored hash.
@@ -1095,6 +1102,9 @@ mod tests {
             .unwrap();
         assert_eq!(external_warning(&preferences), Ok(false));
         assert_eq!(external_warning(&preferences[1..]), Ok(true));
+        assert_eq!(webhook_delete_result(&preferences[..1]), Ok(false));
+        assert_eq!(webhook_delete_result(&preferences[1..]), Ok(true));
+        let invalid_delete = invalid_row("invalid webhook delete result");
         let invalid = invalid_row("invalid mailtip row");
         for rows in [
             &[][..],
@@ -1102,7 +1112,9 @@ mod tests {
             &c.query("SELECT NULL::boolean", &[]).await.unwrap(),
         ] {
             assert_eq!(external_warning(rows), Err(invalid.clone()));
+            assert_eq!(webhook_delete_result(rows), Err(invalid_delete.clone()));
         }
+        assert_eq!(webhook_delete_result(&preferences), Err(invalid_delete));
         let names = c
             .query(
                 "VALUES ('first.test'::text), ('second.test'), ('first.test')",
