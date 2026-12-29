@@ -46,6 +46,7 @@
 	let lastPreviewKey = '';
 	$effect.pre(() => {
 		if (!authorized || !validPeriod(period)) {
+			if (!lastPreviewKey) return;
 			lastPreviewKey = '';
 			preview = null;
 			return;
@@ -69,10 +70,12 @@
 	});
 	let reason = $state('');
 	let advancing = false;
+	let prevKey: { period: FiscalPeriod | undefined; canReopen: boolean } | undefined;
 	$effect.pre(() => {
 		// Reset before rendering a new company, actor, period state or permission.
-		void preview;
-		void canReopen;
+		const current = preview?.period;
+		if (prevKey && prevKey.period === current && prevKey.canReopen === canReopen) return;
+		prevKey = { period: current, canReopen };
 		reason = '';
 		advancing = false;
 	});

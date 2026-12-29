@@ -186,7 +186,9 @@ export function validateTransition(change: Omit<Transition, 'at'>): Issue | null
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
 	if (to === 'open') {
 		if (change.canReopen !== true) return { code: 'reopenDenied' };
-		if (typeof change.reason !== 'string' || !change.reason.trim()) return { code: 'reasonRequired' };
+		if (typeof change.reason !== 'string' || !/[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(change.reason)) {
+			return { code: 'reasonRequired' };
+		}
 	}
 	return to === 'closed' ? validateFxRates(change.fx) : null;
 }

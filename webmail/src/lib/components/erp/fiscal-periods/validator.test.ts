@@ -149,11 +149,18 @@ describe('period transitions and audit', () => {
 		{ patch: { canReopen: false }, code: 'reopenDenied' },
 		{ patch: { reason: undefined }, code: 'reasonRequired' },
 		{ patch: { reason: '   ' }, code: 'reasonRequired' },
+		{ patch: { reason: ' \u200b\u200d\u2060 ' }, code: 'reasonRequired' },
+		{ patch: { reason: '\u0000' }, code: 'reasonRequired' },
 		{ patch: { actorId: ' ' }, code: 'unavailable' },
 		{ patch: { at: '2024-02-30T12:00:00Z' }, code: 'invalidAuditTime' }
 	])('leaves the closed period untouched on $code', ({ patch, code }) => {
 		expect(transitionPeriod({ ...reopen, ...patch })).toEqual({ ok: false, issue: { code } });
 		expect(reopen.period.state).toBe('closed');
+	});
+
+	it('preserves joiners within a nonblank reopening reason', () => {
+		const reason = 'اصلاح هزینه\u200cها';
+		expect(transitionPeriod({ ...reopen, reason })).toMatchObject({ ok: true, audit: { reason } });
 	});
 
 	it('returns reopening and the immutable audit entry together', () => {
