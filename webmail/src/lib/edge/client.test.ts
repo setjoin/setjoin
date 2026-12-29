@@ -14,6 +14,7 @@ import {
 	createEdgeClient,
 	createDpopEdgeFetch,
 	EdgeProblemError,
+	isProblemDetails,
 	toEdgeProblemError
 } from './client';
 import {
@@ -86,6 +87,32 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 		);
 		const [, init] = fetchMock.mock.calls[0];
 		expect(new Headers(init.headers).get('DPoP')).toBe('proof-jwt-1');
+	});
+
+	it('rejects foreign and ambiguous Edge targets before signing or sending', async () => {
+		const sign = vi.fn().mockResolvedValue('proof');
+		dpopMock.peekDpopKeySync.mockReturnValue({ sign });
+		const send = createDpopEdgeFetch();
+		for (const target of [
+			'//other.invalid/api/user/quota',
+			'/\\other.invalid/api/user/quota',
+			'/api/..//other.invalid/path',
+			new URL('https://other.invalid/api/user/quota'),
+			new Request('https://other.invalid/api/user/quota')
+		]) {
+			await expect(send(target)).rejects.toThrow('same-origin');
+		}
+		const client = createEdgeClient({ baseUrl: 'https://other.invalid' });
+		await expect(client.GET('/api/user/quota')).rejects.toThrow('same-origin');
+		expect(sign).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it('keeps the local path and query and drops the fragment for absolute Edge URLs', async () => {
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+		const url = new URL('/api/settings/rules/apply/a%2Fb?x=1&x=2#section', location.origin);
+		await createDpopEdgeFetch()(url);
+		expect(fetch).toHaveBeenCalledWith('/api/settings/rules/apply/a%2Fb?x=1&x=2', expect.anything());
 	});
 
 	it('preserves the native problem and wire metadata after a DPoP replay', async () => {
@@ -258,6 +285,40 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 		expect(problemErr.instance).toBe('/settings/rules/7/apply');
 	});
 
+	it('only narrows complete, correctly typed Edge problem details', () => {
+		expect(isProblemDetails({ status: 423, holderId: 7, retryable: false })).toBe(true);
+		for (const invalid of [
+			{ detail: 'partial' },
+			{ status: 99 },
+			{ status: 600 },
+			{ status: 423.5 },
+			{ status: 423, detail: [] },
+			{ status: 423, retryable: 'false' },
+			{ status: 423, holderId: Number.MAX_SAFE_INTEGER + 1 },
+			{ status: 403, remediation_tou_id: 1.5 }
+		]) {
+			expect(isProblemDetails(invalid)).toBe(false);
+		}
+	});
+
+	it('uses the HTTP status while retaining valid fields from partial or inconsistent problems', () => {
+		const response = new Response(null, { status: 423 });
+		const partial = toEdgeProblemError({ detail: 'Locked' }, response);
+		expect(partial.status).toBe(423);
+		expect(partial.message).toBe('Locked');
+		const unrelated = toEdgeProblemError({ retryable: true }, response, 'Lock failed');
+		expect(unrelated.problem.detail).toBe('Lock failed');
+		expect(unrelated.problem.retryable).toBeUndefined();
+		const err = toEdgeProblemError(
+			{ status: 200, code: 'locked', retryable: false, holderId: 1.5, remediation_tou_id: 1e20 },
+			response
+		);
+		expect(err.status).toBe(423);
+		expect(err.problem).toMatchObject({ status: 423, code: 'locked', retryable: false });
+		expect(err.problem.holderId).toBeUndefined();
+		expect(err.problem.remediation_tou_id).toBeUndefined();
+	});
+
 	it('supports allowStatuses pass-through for 401 when explicitly configured', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(
 			new Response(
@@ -400,6 +461,29 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 		await expect(deleteRule(12)).rejects.toThrow('Rule request failed (503)');
 
 		await expect(saveOfflineWindow('90d', () => true)).rejects.toThrow('Failed to save offline window');
+	});
+
+	it('signs and sends middleware fetch overrides instead of the original Edge method and body', async () => {
+		const sign = vi.fn().mockResolvedValue('proof');
+		dpopMock.peekDpopKeySync.mockReturnValue({ sign });
+		dpopMock.accessTokenForProofs.mockReturnValue('tok-1');
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+		const client = createEdgeClient();
+		const send = createDpopEdgeFetch();
+		const body = JSON.stringify({ enabled: false });
+		client.use({
+			onRequest({ request }) {
+				return send(request, { method: 'put', headers: { 'Content-Type': 'application/json' }, body });
+			}
+		});
+
+		await client.DELETE('/api/settings/rules/{id}', { params: { path: { id: 7 } } });
+		expect(sign).toHaveBeenCalledWith('PUT', `https://${location.host}/api/settings/rules/7`, 'tok-1');
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(fetch).toHaveBeenCalledWith(
+			'/api/settings/rules/7',
+			expect.objectContaining({ method: 'PUT', body })
+		);
 	});
 
 	it('preserves openapi-fetch onRequest middleware header mutations', async () => {

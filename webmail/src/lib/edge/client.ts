@@ -29,7 +29,7 @@ export const EDGE_DEFAULT_ALLOW_STATUSES: readonly number[] = [
 ];
 
 export interface EdgeClientOptions {
-	/** Optional base URL prefix (defaults to root-relative `''`). */
+	/** Optional same-origin base URL prefix (defaults to root-relative `''`). */
 	baseUrl?: string;
 	/** Default request headers merged into every request. */
 	headers?: ClientOptions['headers'];
@@ -89,8 +89,9 @@ export class EdgeProblemError extends Error {
 	}
 }
 
-export function isProblemDetails(value: unknown): value is EdgeProblemDetails {
-	if (!value || typeof value !== 'object') return false;
+// Recognize partial errors for normalization without promising a complete schema match.
+function isProblemCandidate(value: unknown): value is Record<string, unknown> {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
 	const candidate = value as Record<string, unknown>;
 	return (
 		typeof candidate.status === 'number' ||
@@ -98,6 +99,26 @@ export function isProblemDetails(value: unknown): value is EdgeProblemDetails {
 		typeof candidate.title === 'string' ||
 		typeof candidate.type === 'string' ||
 		typeof candidate.code === 'string'
+	);
+}
+
+function isProblemId(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
+export function isProblemDetails(value: unknown): value is EdgeProblemDetails {
+	if (!isProblemCandidate(value)) return false;
+	return (
+		typeof value.status === 'number' &&
+		Number.isInteger(value.status) &&
+		value.status >= 100 &&
+		value.status <= 599 &&
+		['type', 'title', 'detail', 'code', 'instance', 'remediation'].every(
+			(key) => value[key] === undefined || typeof value[key] === 'string'
+		) &&
+		(value.retryable === undefined || typeof value.retryable === 'boolean') &&
+		(value.remediation_tou_id === undefined || isProblemId(value.remediation_tou_id)) &&
+		(value.holderId === undefined || isProblemId(value.holderId))
 	);
 }
 
@@ -118,23 +139,23 @@ export function toEdgeProblemError(
 	fallbackMessage?: string
 ): EdgeProblemError {
 	const requestId = readEdgeRequestId(response);
-	if (isProblemDetails(error)) {
-		const candidate = error as Partial<EdgeProblemDetails>;
+	if (isProblemCandidate(error)) {
+		const candidate = error;
 		return new EdgeProblemError(
 			{
 				type: typeof candidate.type === 'string' ? candidate.type : 'about:blank',
 				title: typeof candidate.title === 'string' ? candidate.title : undefined,
-				status: typeof candidate.status === 'number' ? candidate.status : response.status,
+				// RFC 9457 section 3.1.2 makes the body status advisory.
+				status: response.status,
 				detail: typeof candidate.detail === 'string' ? candidate.detail : undefined,
 				code: typeof candidate.code === 'string' ? candidate.code : undefined,
 				instance: typeof candidate.instance === 'string' ? candidate.instance : undefined,
 				remediation: typeof candidate.remediation === 'string' ? candidate.remediation : undefined,
-				remediation_tou_id:
-					typeof candidate.remediation_tou_id === 'number'
-						? candidate.remediation_tou_id
-						: undefined,
+				remediation_tou_id: isProblemId(candidate.remediation_tou_id)
+					? candidate.remediation_tou_id
+					: undefined,
 				retryable: typeof candidate.retryable === 'boolean' ? candidate.retryable : undefined,
-				holderId: typeof candidate.holderId === 'number' ? candidate.holderId : undefined
+				holderId: isProblemId(candidate.holderId) ? candidate.holderId : undefined
 			},
 			fallbackMessage,
 			requestId
@@ -149,6 +170,12 @@ export function toEdgeProblemError(
 		fallbackMessage,
 		requestId
 	);
+}
+
+function edgeOrigin(): string {
+	return typeof location !== 'undefined' && location.origin && location.origin !== 'null'
+		? location.origin
+		: 'http://localhost';
 }
 
 /**
@@ -171,13 +198,9 @@ class EdgeRequest extends Request {
 				: input instanceof URL
 					? input.toString()
 					: input.url;
-		const syntheticOrigin =
-			typeof location !== 'undefined' && location.origin && location.origin !== 'null'
-				? location.origin
-				: 'http://localhost';
 		const requestInput =
 			typeof input === 'string' && input.startsWith('/')
-				? `${syntheticOrigin}${input}`
+				? `${edgeOrigin()}${input}`
 				: input;
 		const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
 		const isBinaryBody =
@@ -195,13 +218,19 @@ class EdgeRequest extends Request {
 }
 
 function toRootRelativePath(rawUrl: string): string {
-	if (rawUrl.startsWith('/')) return rawUrl;
-	try {
-		const parsed = new URL(rawUrl);
-		return `${parsed.pathname}${parsed.search}`;
-	} catch {
-		return rawUrl;
+	const origin = edgeOrigin();
+	const parsed = new URL(rawUrl, origin);
+	// A leading double slash would turn a local pathname back into an authority.
+	if (
+		parsed.origin !== origin ||
+		parsed.username ||
+		parsed.password ||
+		!parsed.pathname.startsWith('/') ||
+		parsed.pathname.startsWith('//')
+	) {
+		throw new TypeError('Expected a same-origin Edge request URL');
 	}
+	return `${parsed.pathname}${parsed.search}`;
 }
 
 const CANONICAL_HEADER_NAMES: Record<string, string> = {
@@ -300,8 +329,8 @@ export function createDpopEdgeFetch(options: EdgeClientOptions = {}): typeof fet
 
 		if (input instanceof EdgeRequest) {
 			path = toRootRelativePath(input.edgeRawUrl);
-			method = input.edgeMethod;
-			body = input.edgeRawBody;
+			method = (init?.method ?? input.edgeMethod).toUpperCase();
+			body = init?.body ?? input.edgeRawBody;
 			// Prefer `input.headers` so openapi-fetch `onRequest` middleware header
 			// mutations are preserved rather than overwritten by initial raw headers.
 			headers = normalizeHeadersForBody(init?.headers ?? input.headers, body);
