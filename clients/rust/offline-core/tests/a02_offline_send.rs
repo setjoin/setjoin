@@ -2515,6 +2515,41 @@ fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
 }
 
 #[test]
+fn a02_revocation_after_concurrent_confirmation_denies_a_late_absent_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-revoke-after-confirm");
+    let (owner, session) = stage_sample(core.clone());
+    let inbox = SyntheticInbox::default();
+    let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+    session
+        .attempt_send_queued("q", &inbox, NOW_MS + 1)
+        .unwrap();
+    let settle_then_revoke = || {
+        let settled = session
+            .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+            .unwrap();
+        assert_eq!(settled.state, A02OutboxState::Confirmed);
+        core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 4)
+            .unwrap();
+    };
+    let slow = SyntheticInbox {
+        during_lookup: Some(&settle_then_revoke),
+        ..Default::default()
+    };
+    assert_eq!(
+        session.reconcile_unconfirmed("q", &slow, NOW_MS + 2),
+        Err(A02Error::AuthRevoked)
+    );
+    let stored = session.get_outbox("q", NOW_MS + 5).unwrap().unwrap();
+    assert_eq!(stored.operation_id, queued.operation_id);
+    assert_eq!(stored.state, A02OutboxState::Confirmed);
+    assert_eq!(stored.updated_at, NOW_MS + 3);
+    assert!(stored.last_error.is_none());
+    assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+    assert!(slow.deliveries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
     for (confirmed, started_at) in [(false, NOW_MS + 2), (false, NOW_MS + 3), (true, NOW_MS + 2)] {
         let dir = tempfile::tempdir().unwrap();
