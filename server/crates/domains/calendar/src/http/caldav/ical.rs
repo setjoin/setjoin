@@ -59,8 +59,10 @@ fn zone_offset(name: &str, unix: i64) -> Option<i32> {
     }
 }
 
-fn valid_tzid(name: &str) -> bool {
-    valid_tzid_syntax(name) && zone_offset(name, Timestamp::now().as_second()).is_some()
+fn use_tzid(name: &str) -> bool {
+    name != "UTC"
+        && valid_tzid_syntax(name)
+        && zone_offset(name, Timestamp::now().as_second()).is_some()
 }
 
 fn format_offset(seconds: i32) -> String {
@@ -341,7 +343,7 @@ fn write_dt(out: &mut String, property: &str, raw: &str, is_all_day: bool, timez
             "{property};VALUE=DATE:{}\r\n",
             formatted(raw, "%Y%m%d")
         ));
-    } else if !timezone.is_empty() && timezone != "UTC" && valid_tzid(timezone) {
+    } else if use_tzid(timezone) {
         // Convert UTC instant into the event's local timezone wall clock (#302).
         out.push_str(&format!(
             "{property};TZID={timezone}:{}\r\n",
@@ -522,6 +524,18 @@ pub(super) fn render(
     let name = text(event, "timezone");
     if kind != "VJOURNAL" && !name.is_empty() && name != "UTC" {
         if let Some(zone) = timezone(name) {
+            out.push_str(&zone);
+        }
+    }
+    // RFC 5545 section 3.6.5 requires a definition for each referenced
+    // TZID. A moved occurrence may use a different zone from the master.
+    let mut seen = std::collections::HashSet::new();
+    for (detached, _) in overrides {
+        let tzid = text(detached, "timezone");
+        if all_day(detached) || tzid == name || !seen.insert(tzid) || !use_tzid(tzid) {
+            continue;
+        }
+        if let Some(zone) = timezone(tzid) {
             out.push_str(&zone);
         }
     }

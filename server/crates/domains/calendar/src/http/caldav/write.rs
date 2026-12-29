@@ -320,17 +320,20 @@ fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
     Some(())
 }
 
-fn object(event: &Event) -> Value {
-    let zone = if event.timezone.is_empty() {
+fn event_zone(event: &Event) -> &str {
+    if event.timezone.is_empty() {
         "UTC"
     } else {
         &event.timezone
-    };
+    }
+}
+
+fn object(event: &Event) -> Value {
     let mut obj = json!({
         "uid": event.uid, "title": event.title, "description": event.description,
         "location": event.location, "componentType": event.component,
         "start": event.start.and_then(timestamp), "end": event.end.and_then(timestamp),
-        "isAllDay": event.all_day, "timeZone": zone, "status": event.status,
+        "isAllDay": event.all_day, "timeZone": event_zone(event), "status": event.status,
         "recurrenceRule": event.rrule, "rdate": event.migration.get("rdate"),
         "attendees": event.attendees,
     });
@@ -387,6 +390,7 @@ impl Occurrence<'_> {
                 "end": event.end.and_then(timestamp),
                 "status": event.status,
                 "isAllDay": event.all_day,
+                "timeZone": event_zone(event),
             }),
         }
     }
@@ -1189,6 +1193,154 @@ mod tests {
             assert_eq!(event["isAllDay"], day);
         }
         assert!(appointment("DTSTART;VALUE=DATE:20261201\nDTEND;VALUE=DATE:20261201").is_none());
+    }
+
+    // RFC 5545 sections 3.1, 3.6.5 and 3.8.4.4. On March 8, 2026,
+    // New York changes from UTC-5 to -4 and Los Angeles from -8 to -7.
+    #[test]
+    fn rendered_exceptions_keep_timed_zones_slots_and_folded_text() {
+        let master = json!({
+            "uid":"travel", "timezone":"America/New_York", "rrule":"FREQ=DAILY;COUNT=4",
+            "start_at":"2026-03-06T14:00:00Z", "end_at":"2026-03-06T15:00:00Z",
+            "exdate":["2026-03-07T14:00:00Z", "2026-03-08T13:00:00Z", "2026-03-09T13:00:00Z"]
+        });
+        // The first 74 bytes of SUMMARY fit before the four-byte train.
+        let title = format!("{}🚆  Café, 東京; 変更", "旅".repeat(22));
+        let moves = [
+            (
+                "2026-03-07T14:00:00Z",
+                "America/Los_Angeles",
+                "2026-03-08T02:00:00Z",
+                "2026-03-08T03:00:00Z",
+            ),
+            (
+                "2026-03-08T13:00:00Z",
+                "America/Los_Angeles",
+                "2026-03-09T01:00:00Z",
+                "2026-03-09T02:00:00Z",
+            ),
+            (
+                "2026-03-09T13:00:00Z",
+                "America/New_York",
+                "2026-03-09T16:00:00Z",
+                "2026-03-09T17:00:00Z",
+            ),
+        ];
+        let overrides = moves.map(|(slot, zone, start, end)| {
+            let row = json!({
+                "uid":"travel", "title":title, "timezone":zone,
+                "recurrence_override":slot, "start_at":start, "end_at":end
+            });
+            (row, vec![])
+        });
+        let ics = render(&master, &[], &overrides);
+        let (header, body) = ics.split_once("BEGIN:VEVENT\r\n").unwrap();
+        assert_eq!(header.matches("BEGIN:VTIMEZONE\r\n").count(), 2);
+        assert_eq!(header.matches("TZID:America/New_York\r\n").count(), 1);
+        assert_eq!(header.matches("TZID:America/Los_Angeles\r\n").count(), 1);
+        assert!(!body.contains("VTIMEZONE"));
+        assert_eq!(body.matches("\r\n 🚆  Café").count(), 3);
+        assert!(body.contains("DTSTART;TZID=America/Los_Angeles:20260307T180000\r\n"));
+        assert!(body.contains("DTSTART;TZID=America/Los_Angeles:20260308T180000\r\n"));
+        assert!(body.contains("DTSTART;TZID=America/New_York:20260309T120000\r\n"));
+        let events = prepared(&ics).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(object(&events[0])["timeZone"], "America/New_York");
+        let patches = occurrence_patches(&events[0], &events);
+        assert_eq!(patches.len(), moves.len());
+        assert_eq!(events[0].exdates.len(), moves.len());
+        for (index, (slot, zone, start, end)) in moves.into_iter().enumerate() {
+            let original = slot.parse::<jiff::Timestamp>().unwrap().as_second();
+            assert_eq!(events[0].exdates[index], original);
+            assert_eq!(events[index + 1].recurrence_id, Some(original));
+            let patch = patches[&original].patch();
+            assert_eq!(patch["title"], title);
+            assert_eq!(patch["timeZone"], zone);
+            assert_eq!(patch["start"], start);
+            assert_eq!(patch["end"], end);
+            assert_eq!(patch["isAllDay"], false);
+        }
+    }
+
+    #[test]
+    fn rendered_exceptions_replace_a_prior_named_zone_with_explicit_utc() {
+        let master = json!({
+            "uid":"trip", "component_type":"VEVENT", "rrule":"FREQ=DAILY;COUNT=2",
+            "start_at":"2026-12-01T09:00:00Z", "end_at":"2026-12-01T10:00:00Z",
+            "exdate":["2026-12-02T09:00:00Z"]
+        });
+        let slot = "2026-12-02T09:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second();
+        let before = Exceptions {
+            exdates: BTreeSet::from([slot]),
+            overrides: BTreeSet::from([slot]),
+        };
+        for zone in ["Asia/Kathmandu", "UTC", "", "Unknown/Zone"] {
+            let moved = json!({
+                "uid":"trip", "timezone":zone, "recurrence_override":"2026-12-02T09:00:00Z",
+                "start_at":"2026-12-02T11:00:00Z", "end_at":"2026-12-02T12:00:00Z"
+            });
+            let ics = render(&master, &[], &[(moved, vec![])]);
+            let events = prepared(&ics).unwrap();
+            let patches = occurrence_patches(&events[0], &events);
+            assert_eq!(before.validate(Some(&master), &events[0], &patches), Ok(()));
+            assert!(!before.preserved(&slot, &patches[&slot]));
+            let patch = patches[&slot].patch();
+            assert_eq!(patch["start"], "2026-12-02T11:00:00Z");
+            assert_eq!(patch["end"], "2026-12-02T12:00:00Z");
+            if zone == "Asia/Kathmandu" {
+                assert!(ics.contains("TZID:Asia/Kathmandu\r\n"));
+                assert_eq!(patch["timeZone"], zone);
+            } else {
+                assert!(!ics.contains("VTIMEZONE"));
+                assert!(ics.contains("DTSTART:20261202T110000Z\r\n"));
+                // A missing key would retain the previous detached zone.
+                assert_eq!(patch["timeZone"], "UTC");
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_exceptions_keep_all_day_dates_and_cancelled_slot() {
+        let master = json!({
+            "uid":"days", "all_day":true, "rrule":"FREQ=DAILY;COUNT=3",
+            "start_at":"2026-12-01T00:00:00Z", "end_at":"2026-12-02T00:00:00Z",
+            "exdate":["2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z"]
+        });
+        let moved = json!({
+            "uid":"days", "all_day":true, "timezone":"Asia/Kathmandu",
+            "recurrence_override":"2026-12-02T00:00:00Z",
+            "start_at":"2026-12-04T00:00:00Z", "end_at":"2026-12-05T00:00:00Z"
+        });
+        let ics = render(&master, &[], &[(moved, vec![])]);
+        assert!(!ics.contains("VTIMEZONE"));
+        assert!(ics.contains("RECURRENCE-ID;VALUE=DATE:20261202\r\n"));
+        assert!(ics.contains("DTSTART;VALUE=DATE:20261204\r\nDTEND;VALUE=DATE:20261205\r\n"));
+        let events = prepared(&ics).unwrap();
+        let patches = occurrence_patches(&events[0], &events);
+        assert_eq!(patches.len(), 2);
+        let moved = "2026-12-02T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second();
+        let cancelled = moved + 86_400;
+        assert_eq!(events[0].exdates, [moved, cancelled]);
+        let patch = patches[&moved].patch();
+        assert_eq!(patch["isAllDay"], true);
+        assert_eq!(patch["timeZone"], "UTC");
+        assert_eq!(patch["start"], "2026-12-04T00:00:00Z");
+        assert_eq!(patch["end"], "2026-12-05T00:00:00Z");
+        assert_eq!(patches[&cancelled].patch(), json!({"excluded":true}));
+
+        let id = "RECURRENCE-ID;VALUE=DATE:20261202";
+        assert!(prepared(&ics.replace(id, "RECURRENCE-ID;VALUE=DATE:20261232")).is_none());
+        let cancellation = ics.replace(id, &format!("{id}\r\nSTATUS:CANCELLED"));
+        let events = prepared(&cancellation).unwrap();
+        let patches = occurrence_patches(&events[0], &events);
+        assert!(matches!(patches[&moved], Occurrence::Cancel));
+        assert_eq!(patches[&moved].patch(), json!({"excluded":true}));
     }
 
     #[test]

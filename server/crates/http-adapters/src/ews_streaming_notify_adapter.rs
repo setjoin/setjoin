@@ -3,7 +3,8 @@
 //! and revokes the handle on loss of access. No background sender or registry.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -70,10 +71,11 @@ struct State {
     last_frame_secs: u64,
 }
 
-#[derive(Clone)]
 struct Delivery {
     kind: wire::FrameKind,
     xml: Bytes,
+    // A successful reconnect takes over before its first body poll.
+    retired: AtomicBool,
 }
 
 enum FrameOrigin {
@@ -217,7 +219,7 @@ impl Subscription {
         &self,
         owner: Owner,
         request: wire::GetStreamingEvents<'_>,
-    ) -> Result<wire::Connection, StatusCode> {
+    ) -> Result<(wire::Connection, Option<Weak<Delivery>>), StatusCode> {
         if self.owner != owner {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -236,17 +238,15 @@ impl Subscription {
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             })?;
         state.last_frame_secs = now;
-        Ok(connection)
+        Ok((connection, state.pending.as_ref().map(Arc::downgrade)))
     }
 
     async fn acknowledge(&self, delivery: &Arc<Delivery>) {
         let mut state = self.state.lock().await;
         // A late poll of an old body cannot acknowledge a reconnect's replay.
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(p, delivery))
-        {
+        if state.pending.as_ref().is_some_and(|pending| {
+            Arc::ptr_eq(pending, delivery) && !delivery.retired.load(Ordering::Acquire)
+        }) {
             state.pending = None;
         }
     }
@@ -264,7 +264,11 @@ impl Subscription {
                 // connection deadline is capped by the subscription expiry.
                 if state.subscription.can_deliver(&connection.id(), now) {
                     if let Some(pending) = state.pending.as_deref() {
-                        let replay = Arc::new(pending.clone());
+                        let replay = Arc::new(Delivery {
+                            kind: pending.kind,
+                            xml: pending.xml.clone(),
+                            retired: false.into(),
+                        });
                         state.pending = Some(Arc::clone(&replay));
                         return Some(replay);
                     }
@@ -282,6 +286,7 @@ impl Subscription {
                     let delivery = Arc::new(Delivery {
                         kind: frame.kind,
                         xml: Bytes::from(frame.xml),
+                        retired: false.into(),
                     });
                     if frame.watermark != frame.previous_watermark {
                         state.pending = Some(Arc::clone(&delivery));
@@ -315,9 +320,18 @@ async fn stream_body(
     // No future is polled until every open succeeds. On failure or cancellation
     // dropping the set releases every exclusive connection already acquired.
     let waits = FuturesUnordered::new();
+    let mut previous_deliveries = Vec::new();
     for (subscription, request) in subscriptions {
-        let connection = subscription.open(owner, request).await?;
+        let (connection, pending) = subscription.open(owner, request).await?;
+        previous_deliveries.extend(pending);
         waits.push(wait_for_frame(subscription, connection));
+    }
+    // Commit only after every open succeeds. Weak references hold neither
+    // queue locks nor revoked pages while a sibling open is pending.
+    for previous in previous_deliveries {
+        if let Some(delivery) = previous.upgrade() {
+            delivery.retired.store(true, Ordering::Release);
+        }
     }
     let previous: Option<(Arc<Subscription>, Arc<Delivery>)> = None;
     let check = DeliveryCheck(Arc::default());
@@ -935,6 +949,135 @@ mod tests {
             .await
             .contains("<t:Watermark>1</t:Watermark>"));
         assert_eq!(first.created.elapsed(), Duration::ZERO);
+    }
+
+    // DOX "EWS streaming delivery": only subscriptions in the same HTTP
+    // response close together. A live retry replays Missed before new mail.
+    #[tokio::test(start_paused = true)]
+    async fn missed_replay_and_resync_leave_another_mailbox_stream_running() {
+        let first = subscription();
+        let peer = Owner {
+            actor: ActorId::new(8).unwrap(),
+            mailbox: MailboxId::new(9).unwrap(),
+            ..owner()
+        };
+        let second = Arc::new(Subscription::from_owner(peer, "peer", 0, 120, 1).unwrap());
+        let mut other = authenticated(
+            post(SOAP.replace(ID, "peer")),
+            peer,
+            &context(),
+            REQUEST_ID,
+            async |ids| {
+                assert_eq!(ids, ["peer"]);
+                Ok(vec![Arc::clone(&second)])
+            },
+        )
+        .await;
+        assert_eq!(other.status(), StatusCode::OK);
+        let check = other.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        let mut old = connect(&first, owner()).await;
+        let original_check = old.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        for watermark in [1, 2] {
+            first.enqueue_for(owner(), change(watermark)).await.unwrap();
+        }
+        let missed = read_xml(old.body_mut()).await;
+        assert!(original_check.can_deliver().await);
+        assert!(missed.contains("ErrorMissedNotificationEvents"));
+        assert!(missed.contains("<t:Watermark>2</t:Watermark>"));
+        assert!(missed.contains("<m:ConnectionStatus>Closed</m:ConnectionStatus>"));
+
+        let mut item = change(2);
+        item.payload.item.id = "peer-item";
+        second.enqueue_for(peer, item).await.unwrap();
+        let page = read_xml(other.body_mut()).await;
+        assert!(check.can_deliver().await);
+        assert!(page.contains("<t:SubscriptionId>peer</t:SubscriptionId>"));
+        assert!(page.contains("<t:PreviousWatermark>0</t:PreviousWatermark>"));
+        assert!(page.contains(r#"<t:ItemId Id="peer-item"/>"#));
+
+        first.enqueue_for(owner(), change(3)).await.unwrap();
+        let mut retry = connect(&first, owner()).await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let replay_check = retry.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        // The old EOF arrives after the new headers, before any replay demand.
+        assert!(old.body_mut().frame().await.is_none());
+        assert_eq!(read_xml(retry.body_mut()).await, missed);
+        assert!(replay_check.can_deliver().await);
+        assert!(retry.body_mut().frame().await.is_none());
+        let mut resumed = connect(&first, owner()).await.into_body();
+        let next = read_xml(&mut resumed).await;
+        assert!(next.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+        assert!(next.contains("<t:Watermark>3</t:Watermark>"));
+        assert!(next.contains(r#"<t:ItemId Id="private-item"/>"#));
+
+        let heartbeat = read_xml(other.body_mut()).await;
+        assert!(check.can_deliver().await);
+        assert!(heartbeat.contains("<t:SubscriptionId>peer</t:SubscriptionId>"));
+        assert!(heartbeat.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+        assert!(heartbeat.contains("<t:StatusEvent><t:Watermark>2</t:Watermark>"));
+        assert_eq!(second.created.elapsed().as_secs(), wire::HEARTBEAT_SECS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_body_cannot_acknowledge_a_page_after_reconnect() {
+        for old_poll_first in [true, false] {
+            let sub = subscription();
+            sub.enqueue_for(owner(), change(1)).await.unwrap();
+            let mut old = connect(&sub, owner()).await.into_body();
+            let page = read_xml(&mut old).await;
+            assert!(page.contains("<t:Watermark>1</t:Watermark>"));
+            // The one-minute connection ends halfway through the lease.
+            tokio::time::advance(Duration::from_secs(60)).await;
+            sub.enqueue_for(owner(), change(2)).await.unwrap();
+            let mut retry = connect(&sub, owner()).await;
+            assert_eq!(retry.status(), StatusCode::OK);
+            let check = retry.extensions_mut().remove::<DeliveryCheck>().unwrap();
+            if old_poll_first {
+                assert!(old.frame().await.is_none());
+            }
+            assert_eq!(read_xml(retry.body_mut()).await, page);
+            assert!(check.can_deliver().await);
+            if !old_poll_first {
+                assert!(old.frame().await.is_none());
+            }
+            // Drop before the replacement acknowledges the replay. Even a
+            // later old poll must leave the replay available a second time.
+            drop(retry);
+            let mut resumed = connect(&sub, owner()).await.into_body();
+            assert_eq!(read_xml(&mut resumed).await, page);
+            let next = read_xml(&mut resumed).await;
+            assert!(next.contains("<t:PreviousWatermark>1</t:PreviousWatermark>"));
+            assert!(next.contains("<t:Watermark>2</t:Watermark>"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_pair_open_preserves_the_original_missed_acknowledgement() {
+        for cancel in [false, true] {
+            let first = subscription();
+            first.enqueue_for(owner(), change(1)).await.unwrap();
+            first.enqueue_for(owner(), change(2)).await.unwrap();
+            let mut old = connect(&first, owner()).await.into_body();
+            let missed = read_xml(&mut old).await;
+            assert!(missed.contains("ErrorMissedNotificationEvents"));
+            if cancel {
+                let second = subscription_with_id("other");
+                let blocked = second.state.lock().await;
+                let mut opening = Box::pin(connect_pair(&first, &second));
+                assert!(futures_util::poll!(&mut opening).is_pending());
+                drop(opening);
+                drop(blocked);
+            } else {
+                let rejected = connect_pair(&first, &first).await;
+                assert_empty(rejected, StatusCode::NOT_FOUND).await;
+            }
+            assert!(old.frame().await.is_none());
+            first.enqueue_for(owner(), change(3)).await.unwrap();
+            let mut resumed = connect(&first, owner()).await.into_body();
+            let page = read_xml(&mut resumed).await;
+            assert!(page.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+            assert!(page.contains("<t:Watermark>3</t:Watermark>"));
+        }
     }
 
     #[tokio::test(start_paused = true)]
