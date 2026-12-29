@@ -304,6 +304,54 @@ async fn full_pcm_queue_during_retries_cannot_strand_an_ended_track() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pcm_timeout_releases_the_last_vad_slot_while_rtp_is_idle() {
+    struct IdleAfterSpeech(Box<FakeReader>, CancellationToken);
+
+    #[async_trait]
+    impl RtpReader for IdleAfterSpeech {
+        fn id(&self) -> String {
+            self.0.id()
+        }
+
+        async fn read_rtp(&mut self) -> Option<Vec<u8>> {
+            if let Some(packet) = self.0.read_rtp().await {
+                return Some(packet);
+            }
+            self.1.cancel();
+            std::future::pending().await
+        }
+    }
+
+    let vad = Arc::new(vad::Manager::new(1, VAD_THRESHOLD, VAD_HANGOVER_FRAMES));
+    let worker = TrackWorker::new(
+        "room",
+        "alice",
+        Box::new(FakeDecoder {
+            failed_payload: "",
+            decoded: Arc::default(),
+        }),
+        vad.clone(),
+        Arc::new(crate::funasr::Client::new("invalid")),
+        collector().0,
+    );
+    let idle = CancellationToken::new();
+    let track = IdleAfterSpeech(reader("track", &["speech"; 33]), idle.clone());
+    let cancel = CancellationToken::new();
+    let run = worker.run(cancel.clone(), Box::new(track));
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert!(!vad.update("other", 700.0));
+    tokio::select! {
+        _ = &mut run => panic!("the track is still subscribed"),
+        _ = idle.cancelled() => {}
+        _ = tokio::time::sleep(PCM_SEND_TIMEOUT + RESULT_DRAIN_TIMEOUT) => panic!("still blocked"),
+    }
+    assert!(vad.update("other", 700.0));
+    cancel.cancel();
+    run.await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn timed_out_final_cannot_publish_after_the_next_partial() {
     let recognizer = FakeRecognizer::new(vec![vec![res("old", true)], vec![res("new", false)]]);
     let (collect, frames) = collector();

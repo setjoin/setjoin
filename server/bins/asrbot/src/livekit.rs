@@ -275,16 +275,71 @@ async fn build_pc(
     Ok(Arc::new(pc))
 }
 
+fn nested_message<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], LkError> {
+    let len = prost::decode_length_delimiter(&mut *bytes).map_err(err)?;
+    let (message, rest) = bytes
+        .split_at_checked(len)
+        .ok_or_else(|| LkError("truncated LiveKit message".into()))?;
+    *bytes = rest;
+    Ok(message)
+}
+
+// Prost keeps the last scalar value. A second SID or state can redirect or
+// erase a disconnect before the participant update reaches the room.
+fn check_binary_participants(mut bytes: &[u8], join: bool) -> Result<(), LkError> {
+    use prost::encoding::{decode_key, skip_field};
+
+    let mut body = nested_message(&mut bytes)?;
+    let mut local_seen = false;
+    while !body.is_empty() {
+        let (tag, wire) = decode_key(&mut body).map_err(err)?;
+        match (join, tag) {
+            (true, 2) if local_seen => return Err(LkError("duplicate local participant".into())),
+            (true, 2) => local_seen = true,
+            (true, 3) | (false, 1) => {}
+            _ => {
+                skip_field(wire, tag, &mut body, Default::default()).map_err(err)?;
+                continue;
+            }
+        }
+        let mut participant = nested_message(&mut body)?;
+        let mut seen = 0_u8;
+        while !participant.is_empty() {
+            let (tag, wire) = decode_key(&mut participant).map_err(err)?;
+            if (1..=3).contains(&tag) {
+                if seen & (1 << tag) != 0 {
+                    return Err(LkError("duplicate LiveKit participant field".into()));
+                }
+                seen |= 1 << tag;
+            }
+            if tag == 3 {
+                // Prost narrows enum varints to i32 before state validation.
+                let state = prost::encoding::decode_varint(&mut participant).map_err(err)?;
+                i32::try_from(state).map_err(err)?;
+            } else {
+                skip_field(wire, tag, &mut participant, Default::default()).map_err(err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_binary_signal(mut bytes: &[u8]) -> Result<lk::SignalResponse, LkError> {
     // Prost merges oneof fields, so a later update could erase an earlier Leave.
     let mut message = None;
     while !bytes.is_empty() {
         let (tag, wire) = prost::encoding::decode_key(&mut bytes).map_err(err)?;
+        let raw = bytes;
         let mut field = lk::SignalResponse::default();
         field
             .merge_field(tag, wire, &mut bytes, Default::default())
             .map_err(err)?;
         let Some(next) = field.message else { continue };
+        match &next {
+            Resp::Join(_) => check_binary_participants(raw, true)?,
+            Resp::Update(_) => check_binary_participants(raw, false)?,
+            _ => {}
+        }
         if message.replace(next).is_some() {
             return Err(LkError("multiple LiveKit signal messages".into()));
         }
@@ -333,7 +388,8 @@ impl Room {
         )
         .await;
         let failure = match outcome {
-            Ok(Ok(room)) => return Ok(room),
+            Ok(Ok(Some(room))) => return Ok(room),
+            Ok(Ok(None)) => return Err(LkError("server left before join".into())),
             Ok(Err(first)) => first,
             Err(_) => LkError("could not connect: timed out".into()),
         };
@@ -364,7 +420,7 @@ impl Room {
         events: Arc<dyn RoomEvents>,
         options: Options,
         started: Arc<Mutex<Option<Arc<Inner>>>>,
-    ) -> Result<Room, LkError> {
+    ) -> Result<Option<Room>, LkError> {
         if room_url.is_empty() {
             return Err(LkError("url not provided".into()));
         }
@@ -394,8 +450,14 @@ impl Room {
                 break decoded?;
             }
         };
-        let Some(Resp::Join(join)) = join.message else {
-            return Err(LkError("unexpected first signal message".into()));
+        let join = match join.message {
+            Some(Resp::Join(join)) => join,
+            Some(Resp::Leave(_)) => {
+                // There is no room owner yet to acknowledge the server's Leave.
+                let _ = signal.leave().await;
+                return Ok(None);
+            }
+            _ => return Err(LkError("unexpected first signal message".into())),
         };
         if room_name.is_empty() || join.room.as_ref().is_none_or(|room| room.name != room_name) {
             return Err(LkError("LiveKit room does not match admission".into()));
@@ -481,7 +543,7 @@ impl Room {
         inner
             .wait_connected(if join.subscriber_primary { 1 } else { 0 })
             .await?;
-        Ok(Room { inner })
+        Ok(Some(Room { inner }))
     }
 
     /// Publish one data packet the way `LocalParticipant.PublishDataPacket(UserData(p))` does:
@@ -893,12 +955,10 @@ async fn handle_signal(
                 participants.update(p);
             }
         }
-        Some(Resp::Leave(leave)) => {
-            // Only a plain disconnect ends the session; Go resumes/reconnects on the other actions.
-            let _ = leave;
-            return true;
-        }
-        _ => {}
+        // This connection has already joined. A new roster cannot replace
+        // the admitted session while its media workers are still running.
+        Some(Resp::Join(_) | Resp::Leave(_)) => return true,
+        None => {}
     }
     false
 }
@@ -1138,6 +1198,30 @@ mod tests {
                 Some(Err(_))
             ));
         }
+    }
+
+    #[test]
+    fn binary_participant_fields_are_unique_per_record() {
+        // Join.participant, Join.other_participants and Update.participants.
+        for (outer, inner) in [(0x0a, 0x12), (0x0a, 0x1a), (0x2a, 0x0a)] {
+            let signal = |fields: &[u8]| {
+                let len = fields.len() as u8;
+                let mut frame = vec![outer, len + 2, inner, len];
+                frame.extend_from_slice(fields);
+                decode_signal(Message::binary(frame)).unwrap()
+            };
+            assert!(signal(b"\x0a\x01a\x0a\x01b\x18\x03").is_err());
+            assert!(signal(b"\x0a\x01a\x12\x01b\x12\x01c").is_err());
+            assert!(signal(b"\x0a\x01a\x18\x03\x18\x02").is_err());
+            // 2^32 + ACTIVE must not narrow to ACTIVE.
+            assert!(signal(b"\x0a\x01a\x18\x82\x80\x80\x80\x10").is_err());
+            // Two tracks and an unknown extension are legal.
+            assert!(signal(b"\x0a\x01a\x18\x02\x22\x00\x22\x00\x7a\x00").is_ok());
+        }
+        let locals = b"\x0a\x0a\x12\x03\x0a\x01a\x12\x03\x0a\x01b";
+        assert!(decode_binary_signal(locals).is_err());
+        let peers = b"\x2a\x0a\x0a\x03\x0a\x01a\x0a\x03\x0a\x01b";
+        assert!(decode_binary_signal(peers).is_ok());
     }
 
     #[test]
