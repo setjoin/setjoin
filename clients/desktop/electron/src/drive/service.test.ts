@@ -2236,8 +2236,18 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', loseMembershipDuringLookup: true,
 		},
 		{
+			name: 'cancels Office launch when the Windows snapshot revokes this node during editor lookup',
+			file: 'report.docx', localBytes: 'x', baseVersionId: 1, error: 'session changed during open',
+			revokeDuringLookup: true,
+		},
+		{
 			name: 'cancels Office launch when the file changes during editor lookup', file: 'report.docx',
 			localBytes: 'x', baseVersionId: 1, error: 'file changed during open', editDuringLookup: 'edited',
+		},
+		{
+			name: 'cancels Office launch when a linked parent redirects the same file outside the mirror',
+			file: 'docs/report.docx', localBytes: 'x', baseVersionId: 1, error: 'file changed during open',
+			redirectDuringLookup: true,
 		},
 		{
 			name: 'cancels Office launch when the indexed version changes during editor lookup', file: 'report.docx',
@@ -2246,6 +2256,15 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 	])('$name', async (scenario) => {
 		const { file, localBytes, baseVersionId, error } = scenario;
 		const edit = 'editDuringLookup' in scenario ? scenario.editDuringLookup : undefined;
+		let revoked = false;
+		const windowsRoots = 'revokeDuringLookup' in scenario && scenario.revokeDuringLookup
+			? new WindowsRoots(userDataDir, {
+				choose: async () => mirrorBase, review: async () => true, failed: async () => {},
+			}) : undefined;
+		if (windowsRoots) vi.spyOn(windowsRoots, 'select').mockResolvedValue({
+			root: await realpath(mirrorBase), refresh: async () => {}, includes: () => !revoked, check: async () => {},
+			downloadRevoked: (nodeId) => revoked && nodeId === 23,
+		});
 		const native = sqliteBackedNative();
 		const sender = new AbortController();
 		const launch = vi.fn(async () => undefined);
@@ -2276,8 +2295,10 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			deviceLabel: 'd',
 			locale: 'en',
 			openPath: () => {},
+			windowsRoots,
 			officeSenderSignal: () => sender.signal,
 			localOffice: createLocalOfficeLauncher('linux', async () => {
+				if (windowsRoots) revoked = true;
 				if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) sender.abort();
 				if ('expireDuringLookup' in scenario && scenario.expireDuringLookup) {
 					vi.useFakeTimers({ toFake: ['Date'] });
@@ -2289,6 +2310,12 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 					expect((await svc.status()).perSpace[0].state).toBe('policy-blocked');
 				}
 				if (typeof edit === 'string') await writeFile(path.join(rootOf(svc), file), edit);
+				if ('redirectDuringLookup' in scenario && scenario.redirectDuringLookup) {
+					const parent = path.dirname(path.join(rootOf(svc), file));
+					const moved = path.join(mirrorBase, 'moved');
+					await rename(parent, moved);
+					await symlink(moved, parent, 'junction');
+				}
 				if ('syncDuringLookup' in scenario && scenario.syncDuringLookup) {
 					const index = testMirrorIndex(native);
 					const row = await index.getMirror(23);
@@ -2300,6 +2327,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			pollMs: 10_000_000,
 		});
 		try {
+			if (windowsRoots) await svc.setPaused(true);
 			await svc.configure(cfg);
 			await svc.refreshToken(fakeJwt(1), new Date(expiresAt).toISOString());
 			await flush();
@@ -2309,6 +2337,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 				 VALUES (23, 1, ?, ?, 1, 0, 1, NULL)`,
 			).run(file, syncedSha);
 			const expected = path.join(rootOf(svc), file);
+			if ('redirectDuringLookup' in scenario && scenario.redirectDuringLookup) await mkdir(path.dirname(expected));
 			await writeFile(expected, localBytes);
 
 			const open = svc.openLocalOffice(1, 23, 'libreoffice');
