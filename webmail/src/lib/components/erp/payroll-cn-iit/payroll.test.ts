@@ -187,6 +187,32 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
 	});
 
+	it('rejects a slot reported missing by a proxy even if its own property remains', () => {
+		let removed = false;
+		const employees = new Proxy([basic, {
+			...insured,
+			get grossFen() {
+				removed = true;
+				return insured.grossFen;
+			}
+		}], {
+			has: (target, key) => !(removed && key === '0') && Reflect.has(target, key)
+		});
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('withholds row diagnostics if the run switches to a mixed batch during calculation', () => {
+		const batch = { ...run, employees: [basic] };
+		batch.employees.push({
+			...insured,
+			get grossFen() {
+				batch.employees = [{ ...basic, companyId: 'company-b' }, insured];
+				return -1n;
+			}
+		});
+		expect(validatePayrollRun(scope, batch)).toStrictEqual({ status: 'unavailable' });
+	});
+
 	it('checks the run and every row against the same active company', () => {
 		const active = { ...scope };
 		const batch = {
@@ -234,13 +260,13 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
 	});
 
-	it('calculates only the row that passed the company check', () => {
+	it.each([scope.companyId, 'company-b'])('rejects a checked slot replaced by a row from %s', companyId => {
 		const employees = [basic];
 		let reads = 0;
 		Object.defineProperty(employees, 0, {
-			get: () => ++reads === 1 ? basic : { ...insured, companyId: 'company-b' }
+			get: () => ++reads === 1 ? basic : { ...insured, companyId }
 		});
-		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual(preview(basic));
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
 	});
 
 	it('checks history against the period captured from the run header', () => {

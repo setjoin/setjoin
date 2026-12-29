@@ -181,7 +181,7 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	if (!validId(tenantId) || !validId(companyId) || !validId(identityId) ||
 		!validGeneration(authGeneration) || !validGeneration(capabilityGeneration) ||
 		!matches(active, run)) return { status: 'unavailable' };
-	const rows = run.employees;
+	let rows = run.employees;
 	if (!Array.isArray(rows)) return { status: 'unavailable' };
 	// Check the entire batch before returning even a row-specific diagnostic.
 	const employees: PayrollLine[] = [];
@@ -194,9 +194,11 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 		employees.push(employee);
 	}
 	const result = previewEmployees(run, employees);
-	if (rows.length !== count ||
-		employees.some((employee, index) => !Object.hasOwn(rows, index) || !matches(active, employee)) ||
-		!matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
+	rows = run.employees;
+	if (!Array.isArray(rows) ||
+		employees.some((employee, index) => !(index in rows) || !Object.hasOwn(rows, index) ||
+			rows[index] !== employee || !matches(active, employee)) ||
+		rows.length !== count || !matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
 	return result;
 }
 
