@@ -12,7 +12,7 @@ import { driveSharing, type SharedNode, type SharedSnapshot } from './shared';
 const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
-		user: writable({ accountType: 'member', userId: 1 }),
+		user: writable<{ accountType?: 'guest' | 'member'; userId: number }>({ accountType: 'member', userId: 1 }),
 		authIdentity: (user: { userId: number }) => String(user.userId),
 		authGeneration: writable(1),
 		discoveryRevision: writable(2),
@@ -156,6 +156,21 @@ describe('/drive/shared', () => {
 		expect(screen.queryByText(copy.en.sent)).toBeNull();
 	});
 
+	it('checks the receipt against the reviewed link even if the host rewrites its request', async () => {
+		const { resend } = mount();
+		resend.mockImplementationOnce(async request => {
+			Object.assign(request, { linkId: 'different' });
+			return { ...request, revision: 5 };
+		});
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+		expect(resend).toHaveBeenCalledOnce();
+		expect(await screen.findByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByText(copy.en.sent)).toBeNull();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+	});
+
 	it('discards late quick views and distinguishes unsupported filters from empty results', async () => {
 		const pending = Promise.withResolvers<DriveQuickViewItem[]>();
 		api.listDriveQuickView.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([]);
@@ -174,8 +189,9 @@ describe('/drive/shared', () => {
 		expect(await screen.findByText(copy.en.empty)).toBeVisible();
 	});
 
-	it.each(['unresolved', 'guest', 'guest account', 'disabled'])('does not load Drive when %s', async mode => {
+	it.each(['unresolved', 'unknown account type', 'guest', 'guest account', 'disabled'])('does not load Drive when %s', async mode => {
 		if (mode === 'unresolved') stores.sessionResolved.set(false);
+		if (mode === 'unknown account type') stores.user.set({ userId: 1 });
 		if (mode === 'guest') stores.isGuestSession.set(true);
 		if (mode === 'guest account') stores.user.set({ userId: 1, accountType: 'guest' });
 		if (mode === 'disabled') stores.effectiveCaps.set({ enabledApps: [] });

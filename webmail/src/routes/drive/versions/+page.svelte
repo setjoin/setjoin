@@ -24,9 +24,13 @@
 		const id = Number(ids[0]);
 		return validId(id) ? id : null;
 	});
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+	const allowed = $derived($sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
 	const owner = $derived($user && authIdentity($user));
+	// File navigation and retries must keep the login that authorized this session.
+	const session = $derived(allowed && owner ? {
+		auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal()
+	} : null);
 
 	// The Drive convenience methods don't forward an AbortSignal. Keep all three
 	// reads on the typed Edge transport and bind them to the same lifetime.
@@ -58,6 +62,7 @@
 			: !versions.data.some(version => version.id === headVersionId)) return 'failed' as const;
 		if (versions.data.some(v => !validId(v.id) || (v.parentVersionId !== null && !validId(v.parentVersionId))
 			|| (v.branchId !== null && !validId(v.branchId)))
+			|| Object.keys(Object.groupBy(versions.data, v => v.id)).length !== versions.data.length
 			|| branches.data.some(b => !validId(b.id) || !validId(b.headVersionId) || !validId(b.forkedFromVersionId))
 			|| Object.keys(Object.groupBy(branches.data, b => b.id)).length !== branches.data.length) {
 			return 'failed' as const;
@@ -79,16 +84,13 @@
 	let retry = $state(0);
 
 	$effect.pre(() => {
-		// A replacement account or discovery can have identical app permissions.
-		void $authGeneration;
-		void $discoveryRevision;
 		void retry;
 		result = 'loading';
 		const id = fileId;
-		if (!allowed || !owner || !id) return;
+		if (!session || !id) return;
 
 		const request = new AbortController();
-		const login = mailLoginSignal();
+		const { login } = session;
 		function revoke() {
 			request.abort();
 			result = 'unavailable';

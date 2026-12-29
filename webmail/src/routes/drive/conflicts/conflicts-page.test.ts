@@ -8,7 +8,7 @@ import ConflictsPage, { driveConflictQueue, type DriveConflictSnapshot } from '.
 
 const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
-	type Account = { userId: number; accountType: 'guest' | 'member' };
+	type Account = { userId: number; accountType?: 'guest' | 'member' };
 	return {
 		user: writable<Account | null>(null),
 		authIdentity: (account: Account) => String(account.userId),
@@ -109,8 +109,9 @@ describe('/drive/conflicts', () => {
 		expect(button('Review conflict')).toHaveAttribute('aria-haspopup', 'dialog');
 	});
 
-	it.each(['signed out', 'guest account', 'guest session', 'Drive disabled'])('blocks %s before reading the queue', mode => {
+	it.each(['signed out', 'unknown account type', 'guest account', 'guest session', 'Drive disabled'])('blocks %s before reading the queue', mode => {
 		if (mode === 'signed out') stores.user.set(null);
+		if (mode === 'unknown account type') stores.user.set({ userId: 1 });
 		if (mode === 'guest account') stores.user.set({ userId: 1, accountType: 'guest' });
 		if (mode === 'guest session') stores.isGuestSession.set(true);
 		if (mode === 'Drive disabled') stores.effectiveCaps.set({ enabledApps: [] });

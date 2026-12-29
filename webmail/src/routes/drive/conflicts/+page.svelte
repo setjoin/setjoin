@@ -46,7 +46,7 @@
 	}[$locale]);
 
 	const queue = getContext<Readable<DriveConflictSnapshot | null> | undefined>(driveConflictQueue);
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+	const allowed = $derived($sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
 	const session = $derived(allowed && $user ? {
 		owner: authIdentity($user),
