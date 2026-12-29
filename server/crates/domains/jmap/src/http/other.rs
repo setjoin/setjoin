@@ -171,7 +171,10 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
         }
         "Mailbox/query" => {
             let position = match get_i64("position") {
-                Ok(n) => i32::try_from(n).ok()?,
+                Ok(n) => match i32::try_from(n) {
+                    Ok(position) => position,
+                    Err(_) => return invalid(raw_account_id, "position is out of range".into()),
+                },
                 Err(msg) => return invalid(raw_account_id, msg),
             };
             let limit = match get_i64("limit") {
@@ -282,6 +285,24 @@ mod tests {
             panic!("unexpected argument error");
         };
         valid_since_state(&read)
+    }
+
+    #[test]
+    fn mailbox_position_overflow_preserves_the_account_for_resolution() {
+        for position in [i64::from(i32::MIN) - 1, i64::from(i32::MAX) + 1] {
+            let args = json!({"accountId":"42","position":position});
+            let request = classify_call("Mailbox/query", &args.to_string(), "c").unwrap();
+            assert_eq!(request.raw_account_id, "42");
+            assert!(matches!(request.args, OtherArgs::Invalid(_)));
+        }
+        for position in [i32::MIN, i32::MAX] {
+            let args = json!({"accountId":"12","position":position});
+            let request = classify_call("Mailbox/query", &args.to_string(), "c").unwrap();
+            assert!(matches!(
+                request.args,
+                OtherArgs::Valid { read: Read::Query { position: n, .. }, .. } if n == position
+            ));
+        }
     }
 
     #[test]

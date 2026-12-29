@@ -362,6 +362,7 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
     let args = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(args)) => args,
         Ok(Value::Null) => return Ok(()),
+        Ok(_) if method == "Core/echo" => return Ok(()),
         _ => {
             return Err(ws_request::method_error(
                 "invalidArguments",
@@ -402,6 +403,25 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+fn argument_account(raw: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Target {
+        #[serde(rename = "accountId")]
+        account: String,
+    }
+    serde_json::from_str::<setjoin_http_wire::input::Object<Target>>(raw)
+        .map(|object| object.0.account)
+        .unwrap_or_default()
+}
+
+fn argument_error(access: Result<(), account::AccountError>, detail: &str) -> (String, String) {
+    let error = match access {
+        Err(error) => error.json(),
+        Ok(()) => reply::jmap_error_json("invalidArguments", 400, detail),
+    };
+    ("error".into(), error)
 }
 
 /// The command a single JMAP call is expressible as.
@@ -753,13 +773,25 @@ impl JmapCommands {
         let digest_bytes: [u8; 32] = Sha256::digest(raw_args.as_bytes()).into();
         let digest = Digest(digest_bytes);
 
+        // Some classifiers discard accountId on a field error. Recover only
+        // that selector so a rejected call still passes its normal account gate.
+        let invalid = async |gate, detail: &str| {
+            let account = argument_account(raw_args);
+            let access = if gate == family::Gate::Read {
+                self.resolve_mail_read(authorized, client_ip, method_name, &account)
+                    .await
+                    .map(|_| ())
+            } else {
+                account::resolve_principal(tx, authorized, &account, gate, client_ip)
+                    .await
+                    .map(|_| ())
+            };
+            argument_error(access, detail)
+        };
         let seen = match claimed {
             Claimed::Identity(request) => {
                 if let identity::Args::Invalid(msg) = &request.args {
-                    return (
-                        "error".into(),
-                        reply::jmap_error_json("invalidArguments", 400, msg),
-                    );
+                    return invalid(family::Gate::Personal, msg).await;
                 }
                 if let Err(e) = account::resolve_principal(
                     tx,
@@ -807,16 +839,16 @@ impl JmapCommands {
             }
             Claimed::MailboxSet(request) => {
                 if request.method == "Mailbox/set" {
+                    if let mailbox_set::MailboxSetArgs::Invalid(msg) = &request.args {
+                        return invalid(family::Gate::Mutate, msg).await;
+                    }
                     return request
                         .execute_locked(self, authorized, client_ip, operation, digest)
                         .await;
                 }
                 let (create, update, destroy, bad) = match request.args {
                     mailbox_set::MailboxSetArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, &msg),
-                        );
+                        return invalid(family::Gate::Personal, &msg).await;
                     }
                     mailbox_set::MailboxSetArgs::Valid {
                         create,
@@ -875,10 +907,7 @@ impl JmapCommands {
             Claimed::Other(request) => {
                 let (read, bad, too_many) = match request.args {
                     other::OtherArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, &msg),
-                        );
+                        return invalid(family::Gate::Read, &msg).await;
                     }
                     other::OtherArgs::Valid {
                         read,
@@ -932,10 +961,7 @@ impl JmapCommands {
             }
             Claimed::Submission(request) => {
                 if let Some(err) = request.early_error() {
-                    return (
-                        "error".into(),
-                        reply::jmap_error_json(err.kind, err.status, &err.detail),
-                    );
+                    return invalid(family::Gate::Submit, &err.detail).await;
                 }
                 let resolved = match account::resolve_principal(
                     tx,
@@ -974,10 +1000,7 @@ impl JmapCommands {
             Claimed::Changes(request) => {
                 let (raw_account_id, since_state, max_changes) = match request.args {
                     changes::ChangesArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, &msg),
-                        );
+                        return invalid(family::Gate::Read, &msg).await;
                     }
                     changes::ChangesArgs::Valid {
                         raw_account_id,
@@ -1024,6 +1047,9 @@ impl JmapCommands {
                 };
             }
             Claimed::Set(request) => {
+                if let set::SetArgs::Invalid(msg) = &request.args {
+                    return invalid(family::Gate::Mutate, msg).await;
+                }
                 return request
                     .execute_locked(self, authorized, client_ip, operation, digest)
                     .await;
@@ -1031,10 +1057,7 @@ impl JmapCommands {
             Claimed::Batch(request) => {
                 let (ids, bad) = match &request.args {
                     batch::BatchArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, msg),
-                        );
+                        return invalid(family::Gate::Mutate, msg).await;
                     }
                     batch::BatchArgs::Valid { ids, bad } => (ids.clone(), bad.clone()),
                 };
@@ -1092,10 +1115,7 @@ impl JmapCommands {
             Claimed::Dismiss(request) => {
                 let thread_id = match &request.args {
                     batch::DismissArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, msg),
-                        );
+                        return invalid(family::Gate::Mutate, msg).await;
                     }
                     batch::DismissArgs::Valid { thread_id } => thread_id.clone(),
                 };
@@ -1149,10 +1169,7 @@ impl JmapCommands {
             Claimed::Paged(request) => {
                 let (limit, position) = match request.args {
                     batch::PagedArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, &msg),
-                        );
+                        return invalid(family::Gate::Read, &msg).await;
                     }
                     batch::PagedArgs::Valid { limit, position } => (limit, position),
                 };
@@ -1179,10 +1196,7 @@ impl JmapCommands {
             Claimed::Query(request) => {
                 let (raw_account_id, filter, sort, position, limit) = match request.args {
                     query::QueryArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, &msg),
-                        );
+                        return invalid(family::Gate::Read, &msg).await;
                     }
                     query::QueryArgs::Valid {
                         raw_account_id,
@@ -1251,10 +1265,7 @@ impl JmapCommands {
             Claimed::Get(request) => {
                 let (raw_account_id, ids, bad, properties, too_many) = match request.args {
                     get::GetArgs::Invalid(msg) => {
-                        return (
-                            "error".into(),
-                            reply::jmap_error_json("invalidArguments", 400, &msg),
-                        );
+                        return invalid(family::Gate::Read, &msg).await;
                     }
                     get::GetArgs::Valid {
                         raw_account_id,
@@ -1544,6 +1555,37 @@ pub(super) async fn push_tokens(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn account_refusal_precedes_argument_errors() {
+        let raw = r#"{"ids":false,"accountId":"0012","accountID":"41"}"#;
+        assert_eq!(argument_account(raw), "0012");
+        let denied = account::AccountError {
+            kind: "accountNotFound",
+            detail: "accountId does not match authenticated user",
+        };
+        let detail = "invalid string array argument";
+        assert_eq!(argument_error(Err(denied.clone()), detail).1, denied.json());
+        assert_eq!(
+            argument_error(Ok(()), detail).1,
+            reply::jmap_error_json("invalidArguments", 400, detail)
+        );
+        for raw in [
+            r#"{"accountId":12}"#,
+            r#"{"accountId":null}"#,
+            r#"{"accountID":"12"}"#,
+        ] {
+            assert_eq!(argument_account(raw), "");
+        }
+    }
+
+    #[test]
+    fn echo_accepts_scalar_and_array_arguments_without_relaxing_mail_methods() {
+        for raw in [r#""text""#, "false", "7", "[1,null]"] {
+            assert_eq!(validate_resolved_args("Core/echo", raw), Ok(()));
+            assert!(validate_resolved_args("Mailbox/get", raw).is_err());
+        }
+    }
 
     #[test]
     fn resolved_set_limit_counts_all_phases_before_classification() {

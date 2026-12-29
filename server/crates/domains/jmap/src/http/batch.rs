@@ -185,9 +185,10 @@ pub fn classify_paged_call(method: &str, raw_args: &str, client_id: &str) -> Opt
     };
     let position = match fields.get("position") {
         None => 0,
-        Some(raw) => match i64_field(raw.get()) {
-            Ok(None) => 0,
-            Ok(Some(n)) => i32::try_from(n).ok()?,
+        Some(raw) => match i64_field(raw.get()).and_then(|value| {
+            i32::try_from(value.unwrap_or(0)).map_err(|_| "position is out of range".to_owned())
+        }) {
+            Ok(position) => position,
             Err(msg) => {
                 return Some(PagedRequest {
                     raw_account_id,
@@ -368,6 +369,18 @@ mod tests {
             panic!("expected valid");
         };
         assert_eq!(ids.len(), 300);
+    }
+
+    #[test]
+    fn paged_position_overflow_retains_the_account_and_rejects_the_call() {
+        for method in ["Email/deletedQuery", "Email/bundles", "Email/nudges"] {
+            for position in [i64::from(i32::MIN) - 1, i64::from(i32::MAX) + 1] {
+                let raw = format!(r#"{{"accountId":"12","position":{position}}}"#);
+                let request = classify_paged_call(method, &raw, "c").unwrap();
+                assert_eq!(request.raw_account_id, "12");
+                assert!(matches!(request.args, PagedArgs::Invalid(_)));
+            }
+        }
     }
 
     #[test]
