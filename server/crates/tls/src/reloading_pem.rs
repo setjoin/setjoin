@@ -164,6 +164,9 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
 
 /// Validate a nonempty, parseable PEM chain and matching private key in memory (#322).
 pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
+    if cert_pem.len() > MAX_PEM_BYTES || key_pem.len() > MAX_PEM_BYTES {
+        return Err(format!("TLS PEM input exceeds {MAX_PEM_BYTES} byte limit"));
+    }
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid certificate PEM: {e}"))?;
@@ -446,6 +449,25 @@ mod tests {
         assert!(stale_cert.is_err());
         assert!(stale_key.is_err());
         assert_eq!(current.unwrap().cert[0], *pair.cert.der());
+    }
+
+    #[test]
+    fn validate_pem_pair_enforces_the_file_limit_per_input() {
+        let pair = rcgen::generate_simple_self_signed(["mail.example.test".to_owned()]).unwrap();
+        let padded = |pem: String| {
+            let mut bytes = pem.into_bytes();
+            bytes.push(b'\n');
+            bytes.resize(super::MAX_PEM_BYTES, b' ');
+            bytes
+        };
+        let mut cert = padded(pair.cert.pem());
+        let mut key = padded(pair.signing_key.serialize_pem());
+        assert!(validate_pem_pair(&cert, &key).is_ok());
+        cert.push(b'\n');
+        assert!(validate_pem_pair(&cert, &key).is_err());
+        cert.pop();
+        key.push(b'\n');
+        assert!(validate_pem_pair(&cert, &key).is_err());
     }
 
     #[test]
