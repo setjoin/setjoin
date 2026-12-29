@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 mod offline;
 use offline::{marshal_go, TrustStore};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::RwLock,
 };
@@ -71,6 +71,20 @@ struct Admitted {
 struct State {
     bundles: BTreeMap<String, Admitted>,
     floor: BTreeMap<String, u64>,
+}
+impl State {
+    fn distinct_paths(&self, replacement: Option<&Bundle>) -> bool {
+        let mut paths = BTreeSet::new();
+        self.bundles
+            .values()
+            .map(|entry| &entry.bundle)
+            .filter(|bundle| replacement.is_none_or(|next| next.slug != bundle.slug))
+            .chain(replacement)
+            .all(|bundle| {
+                paths.insert(format!("{}.json", bundle.slug))
+                    && paths.insert(format!("{}_{}", bundle.slug, bundle.filename))
+            })
+    }
 }
 pub struct Store {
     dir: PathBuf,
@@ -225,6 +239,9 @@ impl Store {
                     },
                 );
             }
+        }
+        if !state.distinct_paths(None) {
+            return Err("updates: conflicting offline bundle paths".into());
         }
         drop(state);
         Ok(store)
@@ -418,6 +435,9 @@ impl Store {
         if floor != 0 && target.metadata_version <= floor {
             return Err(failed(409, "offline target metadata rollback detected"));
         }
+        if !state.distinct_paths(Some(&bundle)) {
+            return Err(failed(409, "conflicting offline bundle paths"));
+        }
         let used = state
             .bundles
             .iter()
@@ -546,6 +566,41 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_paths_cannot_alias_another_payload_or_sidecar() {
+        let bundle = |slug: &str, filename: &str| Bundle {
+            slug: slug.into(),
+            filename: filename.into(),
+            ..Bundle::default()
+        };
+        let mut state = State::default();
+        let current = bundle("desktop_arm", "client.json");
+        state.bundles.insert(
+            current.slug.clone(),
+            Admitted {
+                bundle: current.clone(),
+                expiry: Timestamp::MAX,
+            },
+        );
+        assert!(state.distinct_paths(None));
+        assert!(state.distinct_paths(Some(&current)));
+        assert!(state.distinct_paths(Some(&bundle("desktop_arm", "next.bin"))));
+        assert!(state.distinct_paths(Some(&bundle("desktop", "client.json"))));
+        assert!(!state.distinct_paths(Some(&bundle("desktop", "arm.json"))));
+        assert!(!state.distinct_paths(Some(&bundle("desktop_arm_client", "other.bin"))));
+
+        let alias = bundle("desktop", "arm_client.json");
+        assert!(!state.distinct_paths(Some(&alias)));
+        state.bundles.insert(
+            alias.slug.clone(),
+            Admitted {
+                bundle: alias,
+                expiry: Timestamp::MAX,
+            },
+        );
+        assert!(!state.distinct_paths(None));
+    }
 
     #[test]
     fn rollback_floor_survives_store_path_variants() {
