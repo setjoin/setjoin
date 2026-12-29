@@ -53,10 +53,11 @@ Run the read-only health check before driving any feature or when anything looks
 bash .agents/skills/verify-setjoin/scripts/doctor.sh \
   --base "http://127.0.0.1:${E2E_GATEWAY_PORT}" \
   --db "${E2E_DB_NAME}" \
-  --pid-file "${EVIDENCE_DIR}/stack.pid"
+  --pid-file "${EVIDENCE_DIR}/stack.pid" \
+  --proof "${EVIDENCE_DIR}/doctor-pass.json"
 ```
 
-Checks: supervisor PID alive, `GET /health` returns 200, `GET /.well-known/jwks.json` returns valid JSON keys, TCP listener on `E2E_GATEWAY_PORT` is active, and PostgreSQL reports a loaded `schema_migrations` version in `E2E_DB_NAME`. Zero mutations.
+Checks: supervisor PID alive, `GET /health` returns 200, `GET /.well-known/jwks.json` returns valid JSON keys, TCP listener on `E2E_GATEWAY_PORT` is active, and PostgreSQL reports a loaded `schema_migrations` version in `E2E_DB_NAME`. Zero mutations. When `--proof` is supplied, writes a JSON receipt (`"ok": true` on pass, `"ok": false` with `"error"` on failure) even when exiting non-zero.
 
 ## Drive
 
@@ -88,24 +89,18 @@ Store all proofs in `$EVIDENCE_DIR` (survives cleanup):
 
 ## Cleanup
 
-Stop only the supervisor PID recorded in `$EVIDENCE_DIR/stack.pid` (never kill by process name) and drop the disposable DB. Leave `$EVIDENCE_DIR` intact.
+Use `scripts/cleanup.sh`, which enforces strict safety boundaries: refuses DB names outside `^mailserver_vskill_[a-z0-9_]+$`, refuses `--run-dir` outside `/tmp/setjoin-e2e-mailserver_vskill_*`, refuses PID 1 or stale/foreign PIDs whose `/proc/<pid>/cmdline` does not contain `start-test-stack.sh`, and never deletes `$EVIDENCE_DIR`.
 
 ```bash
-if [ -f "$EVIDENCE_DIR/stack.pid" ]; then
-  STACK_PID="$(cat "$EVIDENCE_DIR/stack.pid")"
-  kill -TERM "$STACK_PID" 2>/dev/null || true
-  for _ in $(seq 1 30); do
-    kill -0 "$STACK_PID" 2>/dev/null || break
-    sleep 0.5
-  done
-  kill -KILL "$STACK_PID" 2>/dev/null || true
-fi
-PGPASSWORD=mail psql -h 127.0.0.1 -p 5432 -U mail -d postgres -v ON_ERROR_STOP=1 \
-  -c "DROP DATABASE IF EXISTS ${E2E_DB_NAME} WITH (FORCE);"
-ls -lh "$EVIDENCE_DIR"
+bash .agents/skills/verify-setjoin/scripts/cleanup.sh \
+  --db "${E2E_DB_NAME}" \
+  --pid-file "${EVIDENCE_DIR}/stack.pid" \
+  --evidence-dir "${EVIDENCE_DIR}"
 ```
 
 ## Helpers
 
-- `scripts/doctor.sh` — read-only liveness, JWKS, listener, and schema version check:
-  `bash .agents/skills/verify-setjoin/scripts/doctor.sh --base http://127.0.0.1:18080 --db mailserver_vskill_e2e --pid-file "$EVIDENCE_DIR/stack.pid"`
+- `scripts/doctor.sh` — read-only liveness, JWKS, listener, and schema version check with optional `--proof <json>` receipt:
+  `bash .agents/skills/verify-setjoin/scripts/doctor.sh --base http://127.0.0.1:18080 --db mailserver_vskill_e2e --pid-file "$EVIDENCE_DIR/stack.pid" --proof "$EVIDENCE_DIR/doctor-pass.json"`
+- `scripts/cleanup.sh` — safety-checked teardown of only the verified supervisor PID, disposable `mailserver_vskill_*` database, and optional run dir while preserving `$EVIDENCE_DIR`:
+  `bash .agents/skills/verify-setjoin/scripts/cleanup.sh --db mailserver_vskill_e2e --pid-file "$EVIDENCE_DIR/stack.pid" --evidence-dir "$EVIDENCE_DIR"`
