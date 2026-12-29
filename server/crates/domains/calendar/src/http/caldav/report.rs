@@ -72,6 +72,38 @@ fn query_filters(root: &xml::Input) -> Result<QueryFilters, FilterError> {
     Ok(filters)
 }
 
+fn parse_report(bytes: &[u8], parts: &[String]) -> Result<(xml::Input, i64), u16> {
+    let root = xml::parse(bytes).map_err(|_| 400u16)?;
+    let namespace = match root.name.as_str() {
+        "sync-collection" => "DAV:",
+        "calendar-query" | "calendar-multiget" | "free-busy-query" => xml::CAL,
+        _ => return Err(501),
+    };
+    if root.ns != namespace {
+        return Err(400);
+    }
+    let calendar = parts
+        .first()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    if root.name == "sync-collection" && (parts.len() != 1 || calendar <= 0) {
+        return Err(404);
+    }
+    Ok((root, calendar))
+}
+
+fn sync_cursor(root: &xml::Input) -> Option<String> {
+    let mut tokens = root
+        .children
+        .iter()
+        .filter(|n| n.name == "sync-token" && n.ns == "DAV:");
+    let token = tokens.next()?;
+    if tokens.next().is_some() || !token.children.is_empty() {
+        return None;
+    }
+    valid_token(&token.text)
+}
+
 fn valid_token(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -158,51 +190,18 @@ pub(super) async fn handle(
         Ok(b) => b,
         Err(status) => return MOUNT.body_error(status, r, c, id),
     };
-    let body = String::from_utf8_lossy(&bytes);
-    let sync = body.contains("sync-collection");
-    let freebusy = !sync && body.contains("free-busy-query");
-    let multiget = !sync && !freebusy && body.contains("calendar-multiget");
-    let query = !sync && !freebusy && !multiget && body.contains("calendar-query");
-    if !sync && !freebusy && !multiget && !query {
-        return reply(501, String::new(), None, c.scheme, id);
-    }
-    let name = if sync {
-        "sync-collection"
-    } else if freebusy {
-        "free-busy-query"
-    } else if multiget {
-        "calendar-multiget"
-    } else {
-        "calendar-query"
-    };
-    let namespace = if sync { "DAV:" } else { xml::CAL };
-    let Some(root) = xml::parse(&bytes)
-        .ok()
-        .filter(|n| n.name == name && n.ns == namespace)
-    else {
-        return reply(400, String::new(), None, c.scheme, id);
-    };
     let (_, parts) = MOUNT.path(r);
-    let calendar = parts
-        .first()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    if sync {
-        // Unlike query, an absent/non-numeric collection is never a home query.
-        if parts.first().is_none_or(|s| s.parse::<i64>().is_err()) {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
+    let (root, calendar) = match parse_report(&bytes, &parts) {
+        Ok(report) => report,
+        Err(status) => return reply(status, String::new(), None, c.scheme, id),
+    };
+    if root.name == "sync-collection" {
         let cal = match crate::dav::calendar(tx, user, calendar).await {
             Ok(Some(cal)) => cal,
             Ok(None) => return reply(404, String::new(), None, c.scheme, id),
             Err(_) => return read_failed(r, c, id),
         };
-        let token = root
-            .children
-            .iter()
-            .find(|n| n.name == "sync-token" && n.ns == "DAV:")
-            .map_or("", |n| n.text.as_str());
-        let Some(since) = valid_token(token) else {
+        let Some(since) = sync_cursor(&root) else {
             return invalid_token(c, id);
         };
         let Ok(cal_mb_id) = MailboxId::new(cal.mailbox) else {
@@ -239,13 +238,13 @@ pub(super) async fn handle(
             id,
         );
     }
-    let responses = if freebusy {
+    let responses = if root.name == "free-busy-query" {
         let Ok(range) = free_busy_bounds(&root) else {
             return reply(400, String::new(), None, c.scheme, id);
         };
         free_busy(tx, auth, user, &client_ip, calendar, range).await
     } else {
-        let filters = if query {
+        let filters = if root.name == "calendar-query" {
             match query_filters(&root) {
                 Ok(filters) => filters,
                 Err(FilterError::Invalid) => return reply(400, String::new(), None, c.scheme, id),
@@ -275,7 +274,7 @@ pub(super) async fn handle(
         } else {
             None
         };
-        if multiget {
+        if root.name == "calendar-multiget" {
             multiget_events(tx, user, calendar, &root).await
         } else {
             query_events(tx, user, target, &root, filters).await
@@ -429,6 +428,49 @@ async fn query_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_dispatch_uses_the_root_even_when_a_uid_contains_a_report_name() {
+        let (root, _) = parse_report(
+            br#"<c:calendar-multiget xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+                <d:href>/42/sync-collection.ics</d:href>
+                <d:href>/42/free-busy-query.ics</d:href>
+            </c:calendar-multiget>"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(root.name, "calendar-multiget");
+        assert_eq!(parse_report(b"<sync-collection/>", &[]).err(), Some(400));
+        assert_eq!(parse_report(b"<unknown/>", &[]).err(), Some(501));
+    }
+
+    #[test]
+    fn sync_targets_only_the_collection_itself() {
+        let doc = br#"<sync-collection xmlns="DAV:"><sync-token/></sync-collection>"#;
+        let target = |parts: &[String]| parse_report(doc, parts).map(|(_, id)| id);
+        assert_eq!(target(&["42".into()]), Ok(42));
+        assert_eq!(target(&[]), Err(404));
+        assert_eq!(target(&["42".into(), "event.ics".into()]), Err(404));
+    }
+
+    #[test]
+    fn sync_requires_one_explicit_dav_token_without_child_elements() {
+        let cursor = |fields: &str| {
+            let doc = format!(r#"<sync-collection xmlns="DAV:">{fields}</sync-collection>"#);
+            sync_cursor(&xml::parse(doc.as_bytes()).unwrap())
+        };
+        assert_eq!(cursor("<sync-token/>").as_deref(), Some(""));
+        assert_eq!(cursor("<sync-token>42</sync-token>").as_deref(), Some("42"));
+        for invalid in [
+            "",
+            r#"<sync-token xmlns="urn:other"/>"#,
+            "<sync-token/><sync-token>42</sync-token>",
+            "<sync-token>42</sync-token><sync-token/>",
+            "<sync-token>4<other/>2</sync-token>",
+        ] {
+            assert_eq!(cursor(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn parses_mounted_and_unmounted_event_hrefs() {
