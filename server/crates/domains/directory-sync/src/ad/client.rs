@@ -365,6 +365,9 @@ impl AdClient {
         ldap: &mut Ldap,
         cursor: i64,
     ) -> Result<(Vec<AdUser>, i64), ClientError> {
+        if cursor < 0 {
+            return Err(ClientError::Search("AD: invalid USN cursor".into()));
+        }
         let base = if self.user_filter.is_empty() {
             DEFAULT_FILTER
         } else {
@@ -375,17 +378,8 @@ impl AdClient {
             .chain(USER_ATTRS)
             .map(str::to_owned)
             .collect();
-        let mut users = vec![];
-        let mut max_usn = 0i64;
         let entries = search_pages(ldap, &self.base_dn, &filter, attrs).await?;
-        for entry in &entries {
-            let (user, include) = user_from_entry(entry, &self.subject_attribute)?;
-            if !include {
-                continue;
-            }
-            max_usn = max_usn.max(user.usn_changed);
-            users.push(user);
-        }
+        let (mut users, max_usn) = decode_delta(&entries, &self.subject_attribute, cursor)?;
         self.resolve_manager_subjects(ldap, &mut users).await?;
         Ok((users, max_usn))
     }
@@ -466,17 +460,16 @@ impl AdClient {
                 status.rc, status.text
             )));
         }
-        if entries.is_empty() {
-            return Err(ClientError::Search(
-                "AD user lookup: no entry matched objectGUID".into(),
-            ));
-        }
-        if entries.len() > 1 {
+        let mut entries = entries.into_iter();
+        let entry = entries.next().ok_or_else(|| {
+            ClientError::Search("AD user lookup: no entry matched objectGUID".into())
+        })?;
+        if entries.next().is_some() {
             return Err(ClientError::Search(
                 "AD user lookup: multiple entries matched objectGUID".into(),
             ));
         }
-        let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
+        let entry = SearchEntry::construct(entry);
         if entry.dn.trim().is_empty() {
             return Err(ClientError::Search(
                 "AD user lookup: matched entry has empty DN".into(),
@@ -619,13 +612,25 @@ fn raw_value(entry: &SearchEntry, name: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn all_values(entry: &SearchEntry, name: &str) -> Vec<String> {
-    entry
-        .attrs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default()
+fn proxy_addresses(entry: &SearchEntry) -> Result<Vec<String>, ClientError> {
+    let mut addresses = None;
+    for (key, values) in &entry.attrs {
+        let mut parts = key.split(';');
+        if !parts
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("proxyAddresses"))
+        {
+            continue;
+        }
+        // A ranged response can include an empty bare attribute alongside the slice.
+        if parts.next().is_some() || addresses.is_some() {
+            return Err(ClientError::Search(
+                "AD: incomplete or ambiguous proxyAddresses".into(),
+            ));
+        }
+        addresses = Some(values);
+    }
+    Ok(addresses.cloned().unwrap_or_default())
 }
 
 /// Go `immutableSubject`: `objectGUID` as GUID text, `msDS-ConsistencyGuid` as
@@ -641,12 +646,35 @@ fn immutable_subject(entry: &SearchEntry, attribute: &str) -> String {
     }
 }
 
+fn decode_delta(
+    entries: &[SearchEntry],
+    attribute: &str,
+    cursor: i64,
+) -> Result<(Vec<AdUser>, i64), ClientError> {
+    let mut users = vec![];
+    let mut max_usn = 0;
+    for entry in entries {
+        let (user, include) = user_from_entry(entry, attribute)?;
+        if !include {
+            continue;
+        }
+        if user.usn_changed < cursor {
+            return Err(ClientError::Search("AD: uSNChanged below cursor".into()));
+        }
+        max_usn = max_usn.max(user.usn_changed);
+        users.push(user);
+    }
+    Ok((users, max_usn))
+}
+
 /// Go `userFromEntry`; `include` is false for an unparsable `uSNChanged`
 /// (logged and skipped, #183) and an unparsable `userAccountControl` is a logged fail-closed error.
 fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool), ClientError> {
     crate::ldap::client::validate_text(entry, Some(attribute))?;
-    for name in [attribute, "uSNChanged", "userAccountControl"] {
-        validate_scalar(entry, name)?;
+    for name in std::iter::once(attribute).chain(USER_ATTRS) {
+        if name != "proxyAddresses" {
+            validate_scalar(entry, name)?;
+        }
     }
     let get = |name: &str| first_value(entry, name);
     let mut user = AdUser {
@@ -662,7 +690,7 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
         title: get("title"),
         manager_dn: get("manager"),
         phone: get("telephoneNumber"),
-        proxy_addresses: all_values(entry, "proxyAddresses"),
+        proxy_addresses: proxy_addresses(entry)?,
         ..Default::default()
     };
     let uac = get("userAccountControl");
@@ -722,6 +750,64 @@ pub fn known_manager_subjects(users: &mut [AdUser]) -> (HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ad_delta_rejects_stale_rows_without_requiring_sorted_results() {
+        let entry = |usn: &str| SearchEntry {
+            dn: format!("cn=User{usn}"),
+            attrs: HashMap::from([("uSNChanged".into(), vec![usn.into()])]),
+            bin_attrs: HashMap::new(),
+        };
+        let rows = [entry("101"), entry("99")];
+        let (users, highest) = decode_delta(&rows, SUBJECT_ATTRIBUTE, 99).unwrap();
+        assert_eq!((users.len(), highest), (2, 101));
+        for stale in ["98", "-1", ""] {
+            assert!(matches!(
+                decode_delta(&[entry("101"), entry(stale)], SUBJECT_ATTRIBUTE, 99),
+                Err(ClientError::Search(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn partial_or_ambiguous_ad_addresses_abort_the_delta() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![1; 16]])]),
+        };
+        let aliases = vec![
+            "SMTP:a@example.org".to_owned(),
+            "smtp:b@example.org".to_owned(),
+        ];
+        for (key, bare) in [
+            ("proxyAddresses;range=0-1499", false),
+            ("PROXYADDRESSES;Range=1500-*", true),
+            ("PROXYADDRESSES", true),
+        ] {
+            if bare {
+                entry.attrs.insert("proxyAddresses".into(), vec![]);
+            }
+            entry.attrs.insert(key.into(), aliases.clone());
+            assert!(matches!(
+                user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+                Err(ClientError::Search(_))
+            ));
+            entry.attrs.clear();
+        }
+        entry.attrs.insert("PROXYADDRESSES".into(), aliases.clone());
+        let (user, include) = user_from_entry(&entry, SUBJECT_ATTRIBUTE).unwrap();
+        assert!(include);
+        assert_eq!(user.proxy_addresses, aliases);
+        for key in ["mail", "userPrincipalName", "sAMAccountName", "manager"] {
+            entry.attrs.insert(key.into(), vec!["a".into(), "b".into()]);
+            assert!(matches!(
+                user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+                Err(ClientError::Search(_))
+            ));
+            entry.attrs.remove(key);
+        }
+    }
 
     #[test]
     fn ambiguous_ad_anchor_cursor_and_disable_flag_abort_the_entry() {

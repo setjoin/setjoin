@@ -294,6 +294,7 @@ impl Budget {
         };
         let mut seen = Vec::new();
         seen.try_reserve(allowed.len()).map_err(|_| Capacity)?;
+        let mut primary_seen = false;
         for item in items {
             let fields = item.as_object().ok_or(InvalidValue)?;
             if fields.is_empty() || fields.len() > allowed.len() {
@@ -314,6 +315,12 @@ impl Budget {
                 self.charge(field.len())?;
                 if field == "primary" {
                     self.boolean(Some(scalar))?;
+                    if matches!(scalar, Value::Bool(true)) {
+                        if primary_seen {
+                            return Err(InvalidValue);
+                        }
+                        primary_seen = true;
+                    }
                 } else {
                     self.text(Some(scalar))?;
                 }
@@ -499,6 +506,22 @@ mod tests {
             check(User, &[replace("name.givenName.extra", json!("A"))]),
             Err(PathTooDeep)
         );
+    }
+
+    #[test]
+    fn preflight_and_applier_reject_competing_primary_emails_per_operation() {
+        let first = json!({"value":"a@example.org","primary":true});
+        let second = json!({"value":"b@example.org","PRIMARY":true});
+        let ops = [replace("emails", json!([first, second]))];
+        assert_eq!(check(User, &ops), Err(InvalidValue));
+        assert!(patch::apply_user(&mut wire::User::default(), &ops).is_err());
+
+        let ops = [
+            replace("emails", json!([first])),
+            replace("emails", json!([second])),
+        ];
+        assert_eq!(check(User, &ops), Ok(()));
+        assert!(patch::apply_user(&mut wire::User::default(), &ops).is_ok());
     }
 
     #[test]

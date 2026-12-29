@@ -44,7 +44,7 @@ pub type Touched = BTreeSet<String>;
 fn canonical(path: &str) -> String {
     let path = lower(path);
     match path.as_str() {
-        "" | "active" => "active".into(),
+        "active" => "active".into(),
         "displayname" => "displayName".into(),
         "title" => "title".into(),
         "name.givenname" => "givenName".into(),
@@ -89,7 +89,8 @@ fn replace(
 ) -> Result<(), HttpError> {
     let path = lower(raw_path);
     match path.as_str() {
-        "" | "active" => {
+        "" => return Err(invalid("pathless PATCH")),
+        "active" => {
             let active = wire::raw_bool(value).map_err(|_| invalid("active"))?;
             user.active = Some(active);
         }
@@ -194,14 +195,7 @@ pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
             "displayname" => Ok(GroupStep::Rename(
                 wire::raw_string(op.value.as_ref()).map_err(|_| invalid("displayName"))?,
             )),
-            "members" => {
-                let members = match &op.value {
-                    None => Err(()),
-                    Some(v) => wire::members(v),
-                }
-                .map_err(|_| invalid("members"))?;
-                Ok(GroupStep::Replace(external_ids(members)))
-            }
+            "members" => group_member_ids(op.value.as_ref(), true).map(GroupStep::Replace),
             _ => Err(http(
                 400,
                 format!("Unsupported PATCH path: {}", op.path),
@@ -225,7 +219,7 @@ pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
                     )
                 });
             }
-            let ids = group_member_ids(op.value.as_ref())?;
+            let ids = group_member_ids(op.value.as_ref(), false)?;
             Ok(if remove {
                 GroupStep::Remove(ids)
             } else {
@@ -240,21 +234,78 @@ pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
     }
 }
 
-fn group_member_ids(value: Option<&serde_json::Value>) -> Result<Vec<String>, HttpError> {
-    let bad = || http(400, "Invalid value for members", "invalidValue");
+fn group_member_ids(
+    value: Option<&serde_json::Value>,
+    replace: bool,
+) -> Result<Vec<String>, HttpError> {
+    let bad = || invalid("members");
     let value = value.ok_or_else(bad)?;
-    if let Ok(list) = wire::members(value) {
-        return Ok(external_ids(list));
+    let ids = if value.is_array() {
+        external_ids(wire::members(value).map_err(|_| bad())?)
+    } else if !replace && value.is_object() {
+        vec![wire::member(value).map_err(|_| bad())?.value]
+    } else {
+        return Err(bad());
+    };
+    if (!replace && ids.is_empty()) || ids.iter().any(|id| id.trim().is_empty()) {
+        return Err(bad());
     }
-    wire::member(value)
-        .map(|m| vec![m.value])
-        .map_err(|_| bad())
+    Ok(ids)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pathless_boolean_cannot_change_account_status_or_commit_prior_edits() {
+        for verb in ["add", "replace"] {
+            for active in [true, false] {
+                let mut user = User {
+                    active: Some(active),
+                    ..Default::default()
+                };
+                let ops = wire::decode_patch(&json!({"Operations": [
+                    {"op": "replace", "path": "title", "value": "New title"},
+                    {"op": verb, "value": !active}
+                ]}))
+                .unwrap();
+                let err = apply_user(&mut user, &ops).unwrap_err();
+                assert_eq!((err.status, err.scim_type), (400, "invalidValue"));
+                assert_eq!(user.active, Some(active));
+                assert!(user.title.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_empty_replacement_can_clear_members() {
+        for verb in ["replace", "add", "remove"] {
+            let mut op = Op {
+                op: verb.into(),
+                path: "members".into(),
+                value: Some(json!([])),
+            };
+            if verb == "replace" {
+                assert!(matches!(group_step(&op), Ok(GroupStep::Replace(ids)) if ids.is_empty()));
+            } else {
+                assert!(group_step(&op).is_err());
+            }
+            for value in [
+                json!(null),
+                json!([null]),
+                json!([{"value": "alice"}, {}]),
+                json!([{"value": " "}]),
+            ] {
+                op.value = Some(value);
+                assert!(matches!(
+                    group_step(&op),
+                    Err(e) if e.status == 400 && e.scim_type == "invalidValue"
+                ));
+            }
+        }
+    }
 
     #[test]
     fn invalid_department_suffix_rolls_back_earlier_operations() {
