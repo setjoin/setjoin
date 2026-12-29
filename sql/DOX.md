@@ -31,6 +31,14 @@ the locked source. Legacy rows stay null, even if their stored MIME has a
 valid header. Keep `messages.message_id` for delivery reports, reply links,
 tracking and audit. The new field has no default or independent grant.
 
+[Recovery](reducers/jmap_email.sql) preserves Inbox membership and records
+the displaced primary location and original message UID on the single
+`created` change. The [VANISHED reader](reducers/imap_modseq.sql) also
+understands older Inbox locators. A creation shows removal only with an
+exact matching location retirement at that MODSEQ. Keep existing journal
+and ledger records unchanged during upgrade. Both functions run with
+caller privileges on the application and worker connections.
+
 Run each standalone role pass with `psql -X -v ON_ERROR_STOP=1 --single-transaction -f`.
 Before replacing functions or granting broad access, inspect existing grants.
 An unknown grantee, PUBLIC execution or grant option on a protected function
@@ -79,7 +87,8 @@ and fresh installation with two provisioning passes. Check [reservation](tests/s
 [mixed Chat attachments](tests/chat_mixed_worm.pg), [EAS policy](tests/eas_bound_policy.pg),
 [EAS wipe evidence](tests/ex13_09_11_ics_eas.pg),
 [restore scopes](tests/drive_restore_scopes.pg), [COPY](tests/imap_batch_copy.pg),
-[STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
+[STORE](tests/imap_store_deleted.pg), [historical UID replay](tests/imap_modseq_journal.pg),
+[approval roots](tests/approval_mime_gc.pg),
 [mailbox hierarchy](tests/jmap_mailbox_hierarchy.pg), [calendar events](tests/jmap_calendar.pg),
 [Webcal](tests/calendar_subscription_refresh.pg), [Drive](tests/drive_bound_chunk_size_matches.pg)
 and [Meet](tests/meet_reconciliation.pg). The [integrity guard](../scripts/guards/check-v036-mail-integrity.sh)

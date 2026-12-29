@@ -55,7 +55,9 @@ For [EAS](../../../sql/DOX.md#provision-and-remote-wipe), check the immutable
 wipe evidence, application read policy, trigger bindings and new enrollment
 constraints. Both application writers use worker definers. Only the worker
 can invoke their shared transition directly. Provisioning rejects stale
-enrollment and retention bodies and never reconstructs historical keys.
+enrollment, retention and recovery bodies and never reconstructs historical
+keys. The Email/recover and VANISHED invokers retain both callers. Check
+their installed bodies and argument defaults together.
 The Drive check verifies forced RLS and both trigger bindings, including
 the exact policy columns and condition. Keep app execution for the existing
 refcount trigger and deny it for the policy trigger. Verification also

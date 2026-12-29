@@ -156,13 +156,22 @@ def check(files):
     copy = installed["imap_batch_copy"][0]
     ordered(copy, "public.ex13_lock_ics_mailbox(p_mailbox_id, true)",
             "ORDER BY m.id, m.received_at FOR UPDATE OF m",
+            "SELECT array_agg(parts.total ORDER BY i.ord) INTO v_attachment_counts",
+            "b.sha256 = a.blob_sha256 AND b.size_bytes = a.size_bytes",
+            "g.blob_sha256 = a.blob_sha256 AND g.gc_state = 'purging'",
+            "m.mailbox_id = p_mailbox_id AND parts.total = parts.live",
+            "NOT m.has_attachments OR parts.total > 0",
+            "m.size_bytes > 0 AND m.raw_ref COLLATE \"C\" ~ '^(inbound|blobs)/[0-9a-f]{64}$'",
+            "cardinality(v_attachment_counts) IS DISTINCT FROM v_count",
+            "UPDATE public.tags SET imap_uid_next", "UPDATE public.mailboxes mb SET used_bytes",
             "SELECT m.* INTO STRICT v_message FROM public.messages m",
             "m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at",
             "INSERT INTO public.messages (", "received_at, message_id, subject",
             "submission_handed_off, imap_append_message_id", ") VALUES (",
             "v_uid, source_received_at, v_message.message_id,", "v_message.body_text, v_message.body_html",
             "v_message.smime_issuer_cn, false, v_message.imap_append_message_id",
-            "RETURNING id, received_at INTO STRICT destination_id, destination_received_at")
+            "RETURNING id, received_at INTO STRICT destination_id, destination_received_at",
+            "IF v_locked IS DISTINCT FROM v_attachment_counts[ordinal] THEN")
     copy_digest = hashlib.sha256(copy.split("$$", 2)[1].encode()).hexdigest()
     for stage in ("source", "target"):
         contract = between(ddl, f"-- V036 IMAP APPEND {stage}.", f"-- End V036 IMAP APPEND {stage}.")
@@ -257,7 +266,8 @@ def check(files):
                             "-- End V036 enrollment and retention bodies.")
     for name in ("chat_channel_set_classification", "ex13_lock_mailbox", "eas_wipe_transition_guard",
                  "eas_partnership_transition", "eas_partnership_apply", "eas_partnership_apply_bound",
-                 "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy"):
+                 "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy",
+                 "imap_vanished_uids_since", "jmap_email_recover"):
         statement = installed[name][0]
         header, body, _ = statement.split("$$", 2)
         digest = hashlib.sha256(body.encode()).hexdigest()
@@ -452,6 +462,36 @@ def check(files):
             "pg_advisory_xact_lock(hashtextextended(", "public.drive_file_restore_version_with_manifest(")
     for name in ("drive_share_approval_decide", "drive_member_grant"):
         require("public.drive_space_worm_pending(" in installed[name][0], f"{name} lost pending gate")
+    for signature in ("jmap_email_recover(bigint,bigint[])",
+                      "imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])"):
+        require(f"('public.{signature}', true, true, false, false, false, NULL)" in values,
+                f"{signature} must remain an app and worker invoker")
+    recover = installed["jmap_email_recover"][0]
+    ordered(recover, "SECURITY INVOKER", "FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE",
+            "SELECT m.received_at, m.size_bytes, m.imap_uid",
+            "other.mailbox_id = p_mailbox_id AND other.id = v_id", "other.received_at <> m.received_at",
+            "IF NOT check_quota(p_mailbox_id, v_size_bytes)", "v_had_inbox := public.rule_message_in_inbox(",
+            "SELECT mt.tag_id INTO v_removed_tag", "t.mailbox_id = p_mailbox_id",
+            "mt.message_id = v_id AND mt.received_at = v_received_at",
+            "mt.is_primary AND t.exclusive_group = 'location'", "FOR UPDATE OF mt",
+            "UPDATE public.messages SET is_deleted = FALSE", "AND mailbox_id = p_mailbox_id AND is_deleted",
+            "PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE)",
+            "array_append(v_removed_tags, v_removed_tag)", "array_append(v_legacy_uids, v_imap_uid)",
+            "v_new_state := bump_email_state(p_mailbox_id)", "PERFORM public.append_email_change(",
+            "v_recovered_ids[v_idx], 'created'", "v_removed_tags[v_idx], v_legacy_uids[v_idx]")
+    require(recover.count("bump_email_state(")==1 and recover.count("append_email_change(")==1,
+            "recovery must keep one batch state and one journal append per recovered message")
+    ordered(installed["imap_vanished_uids_since"][0],
+            "LANGUAGE plpgsql STABLE SECURITY INVOKER", "v_scoped_mb IS DISTINCT FROM p_mailbox_id",
+            "t.exclusive_group = 'location' AND t.name <> 'Inbox'", "JOIN public.tags t ON t.mailbox_id = m.id",
+            "WHEN p_use_membership_uid THEN l.imap_uid", "WHEN j.op = 'created' THEN j.imap_uid",
+            "l.tag_id = p_tag_id", "l.message_id = j.entity_id", "l.active = FALSE",
+            "l.retired_modseq > v_since_modseq", "l.retired_modseq = j.state_seq + 1",
+            "j.mailbox_id = p_mailbox_id", "j.state_seq > v_since_state AND j.state_seq <= v_current",
+            "j.op = 'created' AND v_recovery_source AND l.imap_uid IS NOT NULL",
+            "j.collection_id IN (p_tag_id, public.get_tag_id('Inbox', p_mailbox_id))",
+            "array_agg(DISTINCT cand.uid ORDER BY cand.uid)", "cand.uid = ANY(p_known_uids)",
+            "m.mailbox_id = p_mailbox_id", "mt.tag_id = p_tag_id", "mt.is_primary = TRUE")
     ordered(installed["jmap_mailbox_parent_valid"][0], "STABLE SECURITY INVOKER",
             "v_max_depth CONSTANT INT := 64", "t.id <> ALL(a.visited)",
             "FROM ancestors WHERE parent_id IS NULL", "FROM subtree WHERE depth > v_max_depth")
@@ -538,6 +578,15 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (migration, "^(inbound|blobs)/[0-9a-f]{64}$", "^blobs/"),
+        (migration, "parts.total = parts.live", "parts.total >= parts.live"),
+        (migration, "v_removed_tags[v_idx], v_legacy_uids[v_idx]", "NULL, v_legacy_uids[v_idx]"),
+        (migration, "l.retired_modseq = j.state_seq + 1", "l.retired_modseq >= j.state_seq + 1"),
+        (migration, "WHEN j.op = 'created' THEN j.imap_uid", "WHEN j.op = 'created' THEN l.imap_uid"),
+        (ownership, "imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true",
+                    "imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', false, true"),
+        (provision, "jmap_email_recover(bigint,bigint[])', true, true",
+                    "jmap_email_recover(bigint,bigint[])', true, false"),
         (migration, "ADD COLUMN imap_append_message_id text;", "ADD COLUMN imap_append_message_id text DEFAULT '';"),
         (migration, "false, v_message.imap_append_message_id", "false, v_message.message_id"),
         (provision, "a.attnotnull OR a.atthasdef OR a.atthasmissing", "a.attnotnull"),

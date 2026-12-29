@@ -30,6 +30,8 @@ from schema_preimage import (
 )
 
 COPY = "public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])"
+RECOVER = "public.jmap_email_recover(bigint,bigint[])"
+VANISHED = "public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])"
 RESERVE = "public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)"
 CONTACT = "public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)"
 LIVE = "public.blob_live_catalog()"
@@ -128,10 +130,43 @@ SEED = """
 INSERT INTO public.domains (id,name,is_local) VALUES (73600,'v036.invalid',true);
 INSERT INTO public.users (id,username,domain_id,email,display_name,enabled) VALUES
     (73601,'sender',73600,'sender@v036.invalid','Sender',true),
-    (73602,'holder',73600,'holder@v036.invalid','Holder',true);
+    (73602,'holder',73600,'holder@v036.invalid','Holder',true),
+    (73603,'journal',73600,'journal@v036.invalid','Journal',true);
 INSERT INTO public.mailboxes (id,user_id,domain_id,email,display_name,type,is_primary)
 SELECT id+10,id,domain_id,email,display_name,'personal',true FROM public.users
-WHERE domain_id=73600 AND id IN (73601,73602);
+WHERE domain_id=73600 AND id IN (73601,73602,73603);
+
+-- RFC 7162 applies to the disappearing location independently of JMAP's
+-- creation. A V035 recovery recorded Inbox at state 2 (MODSEQ 3). Later
+-- operations recorded a different UID. Also retain incomplete evidence.
+INSERT INTO public.tags(mailbox_id,name) VALUES (73613,'Kept');
+INSERT INTO public.messages
+    (mailbox_id,folder_id,imap_uid,message_id,from_addr,thread_id,raw_ref,size_bytes)
+VALUES (73613,public.get_tag_id('Sent',73613),701,'<recover@v036.invalid>',
+        'journal@v036.invalid','journal','recovery-source',60);
+INSERT INTO public.message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+SELECT m.id,m.received_at,t.id,true,CASE WHEN t.name='Sent' THEN 73 ELSE 75 END
+  FROM public.messages m JOIN public.tags t ON t.mailbox_id=m.mailbox_id
+ WHERE m.mailbox_id=73613 AND m.message_id='<recover@v036.invalid>' AND t.name IN ('Sent','Kept')
+ ORDER BY t.name DESC;
+UPDATE public.mailboxes SET used_bytes=60,jmap_email_state=5 WHERE id=73613 AND user_id=73603;
+INSERT INTO public.jmap_changes_journal(mailbox_id,state_seq,entity_id,op,collection_id,imap_uid)
+SELECT t.mailbox_id,j.state,j.entity,j.op,t.id,j.uid FROM (VALUES
+    (1,73901,'destroyed','Sent',501), (2,73901,'created','Inbox',501),
+    (3,73901,'updated','Inbox',902), (5,73901,'destroyed','Inbox',902),
+    (3,73902,'created','Sent',502), (3,73903,'created','Sent',NULL),
+    (4,73904,'created','Trash',504), (4,73905,'created','Sent',505),
+    (4,73906,'created','Sent',506), (4,73907,'created','Sent',507)
+) j(state,entity,op,folder,uid)
+JOIN public.tags t ON t.mailbox_id=73613 AND t.name=j.folder;
+INSERT INTO public.imap_membership_uid_ledger
+    (tag_id,imap_uid,message_id,received_at,active,retired_at,retired_modseq)
+SELECT t.id,l.uid,l.entity,now(),false,now(),l.modseq FROM (VALUES
+    ('Sent',101,73901,3), ('Kept',108,73901,3), ('Sent',102,73902,5),
+    ('Sent',103,73903,4), ('Sent',104,73904,5), ('Sent',106,73906,NULL),
+    ('Sent',107,73907,5)
+) l(folder,uid,entity,modseq)
+JOIN public.tags t ON t.mailbox_id=73613 AND t.name=l.folder;
 
 INSERT INTO public.outbound_queue_hot
     (mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref,dedup_key)
@@ -383,7 +418,14 @@ def snapshot(dsn):
             (SELECT jsonb_agg(jsonb_build_array(m,t) ORDER BY m.id,t.tag_id)
                FROM public.messages m JOIN public.message_tags t
                  ON (t.message_id,t.received_at)=(m.id,m.received_at)
-              WHERE m.mailbox_id=73611 AND m.message_id='<append-8@setjoin.local>'))
+              WHERE m.mailbox_id=73611 AND m.message_id='<append-8@setjoin.local>'),
+            (SELECT jsonb_agg(j ORDER BY j.state_seq,j.entity_id)
+               FROM public.jmap_changes_journal j WHERE mailbox_id=73613 AND datatype='email'),
+            (SELECT jsonb_agg(l ORDER BY l.tag_id,l.imap_uid)
+               FROM public.imap_membership_uid_ledger l JOIN public.tags t ON t.id=l.tag_id
+              WHERE t.mailbox_id=73613),
+            (SELECT jsonb_build_array(m.jmap_email_state,m.used_bytes)
+               FROM public.mailboxes m WHERE m.id=73613 AND m.user_id=73603))
     """,
     )
 
@@ -439,6 +481,14 @@ def check_preserved(before, after):
     require(
         actual[11] == expected[11] and actual[3] == expected[3],
         "V036 rewrote message identity, MIME, flags, membership or attachment evidence",
+    )
+    require(
+        len(expected[12]) == 10 and len(expected[13]) == 9 and expected[14] == [5, 60],
+        "missing recovery journal, retained memberships or historical retirement records",
+    )
+    require(
+        actual[12:] == expected[12:],
+        "V036 changed a stored locator, retirement, mailbox state or quota",
     )
     legacy = expected[10]
     require(
@@ -1197,6 +1247,8 @@ def exercise_eas_contract(app, worker):
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
+        (RECOVER, "pg_monitor", False),
+        (VANISHED, "setjoin_app", True),
         (CONTACT, "PUBLIC", False),
         (CONTACT, "pg_monitor", False),
         (CONTACT, "setjoin_app", True),
@@ -1459,6 +1511,91 @@ def live_claim(dsn):
     )
 
 
+def exercise_recovery_journal(app):
+    """Exercise both UID namespaces from the pre-reload upgrade, then roll back."""
+    sql(
+        app,
+        """
+        BEGIN;
+        SET LOCAL app.current_user_id='73603';
+        SET LOCAL app.current_mailbox_id='73613';
+        SET LOCAL app.current_tenant_id='73600';
+        DO $recovery$
+        DECLARE
+            sent bigint := public.get_tag_id('Sent',73613);
+            inbox bigint := public.get_tag_id('Inbox',73613);
+            kept bigint := public.get_tag_id('Kept',73613);
+            src public.messages%ROWTYPE;
+            checkpoint bigint;
+            result jsonb;
+        BEGIN
+            IF public.imap_vanished_uids_since(73613,sent,2,true)
+                   IS DISTINCT FROM '{"highestModseq":6,"vanished":[101,103,107],"resyncRequired":false}'::jsonb
+               OR public.imap_vanished_uids_since(73613,sent,2)
+                   IS DISTINCT FROM '{"highestModseq":6,"vanished":[501,507],"resyncRequired":false}'::jsonb
+               OR public.imap_vanished_uids_since(73613,sent,2,true,ARRAY[107,101,101,102])->'vanished'
+                   IS DISTINCT FROM '[101,107]'::jsonb
+               OR public.imap_vanished_uids_since(73613,sent,3,false,ARRAY[501,502,504,505,506,902])->'vanished'
+                   IS DISTINCT FROM '[]'::jsonb
+               OR public.imap_vanished_uids_since(73613,sent,3,true,ARRAY[101])->'vanished'
+                   IS DISTINCT FROM '[]'::jsonb
+               OR public.imap_vanished_uids_since(73613,kept,2,true)->'vanished'
+                   IS DISTINCT FROM '[]'::jsonb THEN
+                RAISE EXCEPTION 'pre-V036 locators require exact retirement evidence';
+            END IF;
+
+            SELECT * INTO STRICT src FROM public.messages
+             WHERE mailbox_id=73613 AND message_id='<recover@v036.invalid>';
+            PERFORM public.imap_store_deleted(73613,sent,ARRAY[src.id],true);
+            checkpoint := public.imap_mailbox_highestmodseq(73613);
+            IF checkpoint IS DISTINCT FROM 7 OR NOT EXISTS (
+                SELECT FROM public.mailboxes WHERE id=73613 AND user_id=73603 AND used_bytes=0
+            ) THEN RAISE EXCEPTION 'missing post-STORE checkpoint'; END IF;
+            result := public.jmap_email_recover(73613,ARRAY[src.id]);
+            IF result IS DISTINCT FROM jsonb_build_object(
+                'accountId','73613','newState',checkpoint::text,
+                'recovered',jsonb_build_array(src.id::text),'notRecovered','{}'::jsonb)
+               OR NOT (
+                SELECT count(*)=1 AND bool_and(
+                    op='created' AND entity_id=src.id AND state_seq=checkpoint
+                    AND collection_id IS NOT DISTINCT FROM sent AND imap_uid IS NOT DISTINCT FROM 701)
+                  FROM public.jmap_changes_journal
+                 WHERE mailbox_id=73613 AND datatype='email' AND state_seq>=checkpoint
+               ) OR NOT EXISTS (
+                SELECT FROM public.imap_membership_uid_ledger l
+                 WHERE l.tag_id=sent AND l.imap_uid=73 AND NOT l.active AND l.message_id=src.id
+                   AND l.received_at=src.received_at AND l.retired_modseq=checkpoint+1
+               ) OR NOT EXISTS (
+                SELECT FROM public.message_tags mt JOIN public.tags t ON t.id=mt.tag_id
+                 WHERE t.mailbox_id=73613 AND mt.tag_id=kept AND mt.imap_uid=75
+                   AND mt.message_id=src.id AND mt.received_at=src.received_at AND mt.is_primary
+               ) THEN RAISE EXCEPTION 'recovery lost its source or changed the surviving label'; END IF;
+
+            IF public.imap_vanished_uids_since(73613,sent,checkpoint,true,ARRAY[73,701])->'vanished'
+                    IS DISTINCT FROM '[73]'::jsonb
+               OR public.imap_vanished_uids_since(73613,sent,checkpoint,false,ARRAY[73,701])->'vanished'
+                    IS DISTINCT FROM '[701]'::jsonb
+               OR public.imap_vanished_uids_since(73613,inbox,checkpoint,true)->'vanished'
+                    IS DISTINCT FROM '[]'::jsonb
+               OR public.imap_vanished_uids_since(73613,kept,checkpoint,false)->'vanished'
+                    IS DISTINCT FROM '[]'::jsonb THEN
+                RAISE EXCEPTION 'the displaced Sent UID must vanish in its own namespace only';
+            END IF;
+            result := public.jmap_email_recover(73613,ARRAY[src.id]);
+            IF result->'notRecovered'->(src.id::text)->>'type' IS DISTINCT FROM 'notFound'
+               OR public.imap_vanished_uids_since(73613,sent,checkpoint+1,true)->'vanished'
+                    IS DISTINCT FROM '[]'::jsonb
+               OR NOT EXISTS (
+                SELECT FROM public.mailboxes WHERE id=73613 AND user_id=73603
+                  AND jmap_email_state=checkpoint AND used_bytes=60
+               ) THEN RAISE EXCEPTION 'replay repeated a state change, quota charge or retirement'; END IF;
+        END;
+        $recovery$;
+        ROLLBACK;
+    """,
+    )
+
+
 def exercise_reducers(app, worker):
     # Separate transactions preserve the submission-before-mailbox lock order.
     sql(
@@ -1706,6 +1843,7 @@ def rehearse(binary, dsn, owner, app, worker):
     installed_snapshot = snapshot(dsn)
     check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
+    exercise_recovery_journal(app)
     exercise_reducers(app, worker)
     inspect_target(owner, True)
     exercise_queue_drift(dsn, owner, run, upgraded=True)
@@ -1747,7 +1885,7 @@ def rehearse(binary, dsn, owner, app, worker):
     sql(
         owner,
         f"""
-        REVOKE EXECUTE ON FUNCTION {CONTACT} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY}, {CHAT}, {EAS_TRANSITION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EAS_BOUND} FROM setjoin_app;
         GRANT EXECUTE ON FUNCTION {SEEN} TO setjoin_worker;
@@ -1791,6 +1929,7 @@ def rehearse(binary, dsn, owner, app, worker):
         "current apply changed the in-flight delivery checkpoint",
     )
     check_state(dsn, worker, upgraded=True)
+    exercise_recovery_journal(app)
     check_parameter_bootstrap(dsn, owner)
 
 

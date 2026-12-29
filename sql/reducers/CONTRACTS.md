@@ -54,8 +54,12 @@ otherwise). Even same-folder and repeated copies get fresh IDs, UIDs and
 attachment rows. COPY preserves the internal `message_id` and nullable
 `imap_append_message_id` independently from each locked source row.
 IMAP search and display use the validated outer header when present.
-Older rows keep their stored fallback. Copies share immutable content and retain the original
-receipt time and stronger hold or retention protection. The quota charge,
+Older rows keep their stored fallback. An SMTP message with positive wire
+size and an exact `inbound/<sha256>` or `blobs/<sha256>` key can carry all
+parts inside its original MIME. Check every detached row against a live
+blob and its exact size before quota or UID allocation. Copies share
+immutable content and retain the original receipt time and stronger hold
+or retention protection. The quota charge,
 ordered mappings, one batch audit and one created change per copy
 succeed or fail together.
 
@@ -66,7 +70,17 @@ publishes `created`. Replays leave state unchanged. Marks retain all
 memberships and UIDs with a null `deleted_at`. Only JMAP soft deletion
 detaches the labels and starts the deleted-items retention clock.
 
-Email/recover keeps an existing Inbox UID. EXPUNGE and CLOSE call
+Email/recover keeps an existing Inbox UID. Before a location swap, capture
+the old primary location and message UID for the creation at the batch state.
+A message ID shared by different receipt times is ambiguous. Leave both
+rows untouched. For a creation, [VANISHED](imap_modseq.sql) requires an
+inactive ledger row for that folder and entity at exactly `state_seq + 1`.
+Accept the historical Inbox locator or that source location. Membership
+mode uses the retired UID. Legacy mode uses only the creation's recorded
+message UID. Exclude surviving memberships, then intersect any known UID
+set. A later update or purge supplies no evidence for an earlier recovery.
+
+EXPUNGE and CLOSE call
 Email/purge with notifications enabled. Purge removes labels while the
 message still supplies size and read state. A refused parent delete rolls
 back the item's labels, UID retirements and orphan hint. Only BZ015 with

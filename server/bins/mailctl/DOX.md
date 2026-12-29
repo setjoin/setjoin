@@ -474,7 +474,10 @@ It verifies that repeated parameter grants leave existing ACLs unchanged
 and uses the non-superuser owner for apply and repair. A historical APPEND
 fixture retains its stored identity, raw CRLF MIME, flags and UID with an
 empty projection. The rehearsal rejects a colliding column, partition
-defaults, unique expression indexes and a stale COPY body. It checks rejected
+defaults, unique expression indexes and a stale COPY body. The historical
+recovery probe keeps old Inbox locators and exact UID retirement records.
+It checks both UID modes, a later update and purge, absent evidence, a
+new Sent recovery and replay after role repair. It checks rejected
 hot rows, both sequence states, failure at ledger insert, legacy delivery
 quarantine, Webcal owner matching, stable contact pages and a durable
 in-flight checkpoint across repeated provisioning. Inspect the target
