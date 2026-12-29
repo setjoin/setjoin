@@ -652,10 +652,10 @@ fn check_path(chain: &[&[u8]], anchor: &Pin, floor: &Floor, now: i64) -> Result<
             })?,
             None => (None, None),
         };
-        let usage = cert.key_usage().map_err(|_| InvalidCertificate)?;
+        let usage = crate::certificate::key_usage(&cert).map_err(|_| InvalidCertificate)?;
         if (leaf && (ca.is_some() || depth.is_some()))
             || (!leaf && (ca != Some(true) || !basic.is_some_and(|b| b.critical)))
-            || usage.is_some_and(|u| u.value.key_cert_sign() == leaf)
+            || usage.is_some_and(|u| u.key_cert_sign() == leaf)
         {
             return Err(InvalidIssuer);
         }
@@ -1164,6 +1164,17 @@ mod tests {
         let b = binding();
         let chain: &[&[u8]] = &[&cert(3, 3, 1, &san(names)), &ca(1, 1, root)];
         guard().evaluate(live(&b), Request { binding: &b, chain }, 0, direct)
+    }
+
+    #[test]
+    fn issuer_key_usage_must_be_complete_even_when_sans_match() {
+        let names = [dns("mail.example.org")];
+        let sign = b"\x03\x02\x02\x04";
+        assert_eq!(check(&names, &ext("2.5.29.15", sign)), Ok(()));
+        assert_eq!(
+            check(&names, &ext("2.5.29.15", &sign.repeat(2))),
+            Err(InvalidCertificate)
+        );
     }
 
     #[test]

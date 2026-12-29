@@ -226,11 +226,8 @@ pub fn first_certificate_encrypt_capable(text: &[u8]) -> bool {
         return false;
     };
     cert.public_key().algorithm.algorithm.to_id_string() == "1.2.840.113549.1.1.1"
-        && cert
-            .key_usage()
-            .ok()
-            .flatten()
-            .is_none_or(|usage| usage.value.flags == 0 || usage.value.key_encipherment())
+        && certificate::key_usage(&cert)
+            .is_ok_and(|usage| usage.is_none_or(|u| u.flags == 0 || u.key_encipherment()))
 }
 
 /// First nonblank SAN rfc822Name, normalized as Go's certFirstEmail.

@@ -191,16 +191,16 @@ pub(crate) fn check_constraints(
             })
             .map_err(|_| Denial::InvalidCertificate)?,
     };
-    let usage = cert.key_usage().map_err(|_| Denial::InvalidCertificate)?;
+    let usage = crate::certificate::key_usage(cert).map_err(|_| Denial::InvalidCertificate)?;
     let Some(depth) = ca_below else {
-        if ca.is_some() || limit.is_some() || usage.is_some_and(|u| u.value.key_cert_sign()) {
+        if ca.is_some() || limit.is_some() || usage.is_some_and(|u| u.key_cert_sign()) {
             return Err(Denial::InvalidLeaf);
         }
         return Ok(());
     };
     if ca != Some(true)
         || !extension.is_some_and(|ext| ext.critical)
-        || usage.is_some_and(|u| !u.value.key_cert_sign())
+        || usage.is_some_and(|u| !u.key_cert_sign())
     {
         return Err(Denial::InvalidIssuer);
     }
@@ -377,6 +377,12 @@ mod tests {
 
     impl Fixture {
         fn der(&self) -> Vec<u8> {
+            self.der_with_tails(&[], &[], &[])
+        }
+
+        fn der_with_tails(&self, ext_tail: &[u8], tbs_tail: &[u8], cert_tail: &[u8]) -> Vec<u8> {
+            let mut extensions = seq(&[&self.extensions]);
+            extensions.extend_from_slice(ext_tail);
             let tbs = seq(&[
                 &explicit(0, &2u8.to_der().unwrap()),
                 &self.subject.to_der().unwrap(),
@@ -385,9 +391,10 @@ mod tests {
                 &self.dates,
                 &name(self.subject),
                 &self.spki,
-                &explicit(3, &seq(&[&self.extensions])),
+                &explicit(3, &extensions),
+                tbs_tail,
             ]);
-            seq(&[&tbs, &self.signature, &bits(&[1])])
+            seq(&[&tbs, &self.signature, &bits(&[1]), cert_tail])
         }
     }
 
@@ -487,6 +494,48 @@ mod tests {
             let mut chain = path(2);
             chain[0].extensions = invalid;
             assert_eq!(check(&chain, START), Err(Denial::InvalidLeaf));
+        }
+    }
+
+    #[test]
+    fn key_usage_must_be_one_complete_bit_string_at_every_depth() {
+        for index in 0..3 {
+            let mut chain = path(3);
+            let usage = if index == 0 {
+                b"\x03\x02\x05\x20"
+            } else {
+                b"\x03\x02\x02\x04"
+            };
+            let original = chain[index].extensions.clone();
+            chain[index]
+                .extensions
+                .extend(extension("2.5.29.15", usage));
+            assert_eq!(check(&chain, START), Ok(()));
+            for invalid in [usage.repeat(2), vec![3, 3, 6, usage[3], 0x40]] {
+                chain[index].extensions = original.clone();
+                chain[index]
+                    .extensions
+                    .extend(extension("2.5.29.15", &invalid));
+                assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+            }
+        }
+    }
+
+    #[test]
+    fn recipient_key_usage_distinguishes_absence_from_malformed_data() {
+        let mut chain = path(2);
+        let capable = |leaf: &Fixture| {
+            crate::first_certificate_encrypt_capable(crate::encode_pem(&leaf.der()).as_bytes())
+        };
+        assert!(capable(&chain[0]));
+        for (usage, expected) in [
+            (&b"\x03\x02\x05\x20"[..], true),
+            (b"\x03\x02\x07\x80", false),
+            (b"\x03\x02\x05\x20\x05\x00", false),
+            (b"\x03\x03\x06\x20\x40", false),
+        ] {
+            chain[0].extensions = extension("2.5.29.15", usage);
+            assert_eq!(capable(&chain[0]), expected);
         }
     }
 
@@ -625,6 +674,21 @@ mod tests {
         ] {
             chain[0].dates = dates;
             assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+        }
+    }
+
+    #[test]
+    fn certificate_wrappers_reject_unconsumed_fields() {
+        let chain = path(2);
+        let leaf = &chain[0];
+        let extensions = seq(&[&leaf.extensions]);
+        assert!(crate::certificate::accepts_der(&leaf.der()));
+        for invalid in [
+            leaf.der_with_tails(&extensions, &[], &[]),
+            leaf.der_with_tails(&[], &explicit(3, &extensions), &[]),
+            leaf.der_with_tails(&[], &[], &bits(&[1])),
+        ] {
+            assert!(!crate::certificate::accepts_der(&invalid));
         }
     }
 

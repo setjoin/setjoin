@@ -5,7 +5,12 @@ use der::{
     Decode, Reader, SliceReader, Tag, TagNumber, Tagged,
 };
 use std::collections::HashSet;
-use x509_parser::{certificate::X509Certificate, x509::X509Name};
+use x509_parser::{
+    certificate::X509Certificate,
+    extensions::{KeyUsage, ParsedExtension},
+    oid_registry::OID_X509_EXT_KEY_USAGE,
+    x509::X509Name,
+};
 type Result<T> = std::result::Result<T, ()>;
 
 // RustCrypto der owns tag/length/value decoding and typed primitive reads.
@@ -465,6 +470,9 @@ fn profile(der: &[u8]) -> Result<()> {
     let mut tbs = tagged(&mut certificate, Tag::Sequence)?.value();
     let outer_algorithm = tagged(&mut certificate, Tag::Sequence)?;
     bits(tagged(&mut certificate, Tag::BitString)?)?;
+    if !certificate.is_empty() {
+        return Err(());
+    }
     let version = if has(tbs, context(0, true)) {
         let mut explicit = tagged(&mut tbs, context(0, true))?.value();
         let version = signed(tagged(&mut explicit, Tag::Integer)?)?;
@@ -512,6 +520,9 @@ fn profile(der: &[u8]) -> Result<()> {
         if version == 2 && has(tbs, context(3, true)) {
             let mut explicit = tagged(&mut tbs, context(3, true))?.value();
             let mut extensions = tagged(&mut explicit, Tag::Sequence)?.value();
+            if !explicit.is_empty() {
+                return Err(());
+            }
             let mut seen = HashSet::new();
             while !extensions.is_empty() {
                 let mut fields = tagged(&mut extensions, Tag::Sequence)?.value();
@@ -535,7 +546,25 @@ fn profile(der: &[u8]) -> Result<()> {
             }
         }
     }
+    if !tbs.is_empty() {
+        return Err(());
+    }
     Ok(())
+}
+
+// Decoded flags alone do not distinguish a complete KeyUsage from a valid prefix.
+pub(crate) fn key_usage<'a>(cert: &'a X509Certificate<'_>) -> Result<Option<&'a KeyUsage>> {
+    let Some(ext) = cert
+        .get_extension_unique(&OID_X509_EXT_KEY_USAGE)
+        .map_err(|_| ())?
+    else {
+        return Ok(None);
+    };
+    let bits = BitStringRef::from_der(ext.value).map_err(|_| ())?;
+    match ext.parsed_extension() {
+        ParsedExtension::KeyUsage(usage) if bits.bit_len() <= 9 => Ok(Some(usage)),
+        _ => Err(()),
+    }
 }
 
 pub fn parse(der: &[u8]) -> Result<X509Certificate<'_>> {
