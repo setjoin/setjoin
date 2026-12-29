@@ -106,7 +106,9 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 			query = fromStore(writable(''));
 			get rawSearch() { return this.query.current; }
 			set rawSearch(value: string) { this.query.current = value; }
-			accountOverride: string | null = null;
+			account = fromStore(writable<string | null>(null));
+			get accountOverride() { return this.account.current; }
+			set accountOverride(value: string | null) { this.account.current = value; }
 			mailboxes = [];
 			bundles = [{ listId: 'news@example.test', latestEmailId: 'first' }, { latestEmailId: 'second' }];
 			emails = [];
@@ -384,6 +386,18 @@ async function mountLinkedThread() {
 	expect(store.selectedEmail?.id).toBe('first');
 	return store;
 }
+
+it('deactivates the reading overlay while the selected mailbox differs from the URL', async () => {
+	const store = await mountLinkedThread();
+	const pane = target.querySelector('.sj-inbox__reading');
+	expect(pane?.classList.contains('sj-inbox__reading--active')).toBe(true);
+
+	store.accountOverride = 'shared';
+	await tick();
+	expect(store.selectedEmail?.id).toBe('first');
+	expect(pane?.querySelector('.sj-inbox__empty-reading')).toBeTruthy();
+	expect(pane?.classList.contains('sj-inbox__reading--active')).toBe(false);
+});
 
 it('never mounts the personal selection under the destination mailbox during a switch', async () => {
 	const store = await mountLinkedThread();
