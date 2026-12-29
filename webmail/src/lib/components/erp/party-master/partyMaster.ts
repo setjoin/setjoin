@@ -54,7 +54,7 @@ export function validateParty(companyId: string, party: Party): PartyError | nul
 
 export function validSequence({ series, lastNumber, asOfMs }: DocumentSequence): boolean {
 	return typeof series === 'string' && series.length > 0 && series.trim() === series &&
-		!/[\p{Cc}\p{Bidi_Control}\u200B\u2060\uFEFF]/u.test(series) &&
+		!/[\u2800\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(series) &&
 		Number.isSafeInteger(lastNumber) && lastNumber >= 0 &&
 		Number.isSafeInteger(asOfMs) && Math.abs(asOfMs) <= 8_640_000_000_000_000;
 }
