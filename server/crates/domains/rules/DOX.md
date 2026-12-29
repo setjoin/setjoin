@@ -72,7 +72,10 @@ regret finding requires three rescues and at least one rescue per ten
 matches. A dead rule needs a verified 60 days of continuous enablement and
 zero matches. To prove a shadow, the earlier stop must use only stable
 equalities joined by AND. The later conjunction must require every one of
-those equalities. It may also include the [preview exception](../../../../docs/ref/RULES.md#preview-a-personal-rule)
+those equalities. For `list_id` and `to_or_cc`, the proof trims leading
+and trailing spaces, tabs, CR, LF, form feeds and vertical tabs as
+[`eval_condition`](../../../../sql/reducers/rule_engine.sql) does. Other fields
+retain their whitespace. The later rule may also include the [preview exception](../../../../docs/ref/RULES.md#preview-a-personal-rule)
 that excludes protected messages. A rule with this exception cannot prove
 an earlier stop because protection can change during delivery. Other operators
 supply no proof. Dismissed rules still stop later rules.

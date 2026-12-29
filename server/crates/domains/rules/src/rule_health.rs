@@ -233,6 +233,50 @@ mod tests {
     }
 
     #[test]
+    fn shadow_proof_trims_only_sql_header_whitespace() {
+        let shadow = Finding::Shadowed { rule_id: 2, by: 8 };
+        for (field, stop, later, expected) in [
+            (
+                "to_or_cc",
+                " \t\ra@example.org\n\x0c\x0b",
+                "a@example.org",
+                true,
+            ),
+            ("to_or_cc", "a@example.org", "\ta@example.org ", true),
+            (
+                "list_id",
+                " news.example.org ",
+                "\nnews.example.org\t",
+                true,
+            ),
+            ("to_or_cc", " a@example.org ", "b@example.org", false),
+            ("to_or_cc", "a@example.org", "a@ example.org", false),
+            ("to_or_cc", "a@example.org", "\u{a0}a@example.org", false),
+            ("list_id", " news.example.org ", "other.example.org", false),
+            ("from_addr", " a@example.org ", "a@example.org", false),
+            ("subject", " report ", "report", false),
+            ("subject", "weekly", "report", false), // Only the body matches this value.
+        ] {
+            let broad = serde_json::from_value(json!({
+                "field":field,"op":"equals","value":stop
+            }))
+            .unwrap();
+            let narrow = serde_json::from_value(json!({"operator":"AND","conditions":[
+                {"field":field,"op":"equals","value":later},
+                {"field":"body","op":"equals","value":"weekly"}
+            ]}))
+            .unwrap();
+            let mut first = rule(8, 0, &broad);
+            first.stop_processing = true;
+            assert_eq!(
+                findings(&[rule(2, 1, &narrow), first]),
+                expected.then_some(shadow).as_slice(),
+                "{field} {stop:?} vs {later:?}"
+            );
+        }
+    }
+
+    #[test]
     fn partial_overlap_or_unproven_conditions_cannot_shadow() {
         let sender = json!({"field":"sender_domain","op":"equals","value":"example.org"});
         let subject = json!({"field":"subject","op":"equals","value":"report"});

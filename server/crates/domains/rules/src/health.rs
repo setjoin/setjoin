@@ -76,7 +76,7 @@ pub fn diagnose(
     ordered.sort_unstable_by_key(|r| (r.priority, r.id));
 
     let mut findings = Vec::new();
-    let mut stops: Vec<(i64, Vec<&RuleConditionLeaf>)> = Vec::new();
+    let mut stops: Vec<(i64, Vec<Equality<'_>>)> = Vec::new();
     for rule in ordered {
         let rule_id = rule.id;
         if !rule.dismissed {
@@ -166,11 +166,30 @@ fn check_leaf(leaf: &RuleConditionLeaf) -> Result<(), InvalidSnapshot> {
     input::validate_leaf(leaf, true).map_err(|_| InvalidSnapshot)
 }
 
+type Equality<'a> = (&'a str, &'a str);
+
+fn stable_equality(leaf: &RuleConditionLeaf) -> Option<Equality<'_>> {
+    let Some(RuleConditionValue::String(value)) = &leaf.value else {
+        return None;
+    };
+    if leaf.op != "equals" || value.trim().is_empty() {
+        return None;
+    }
+    let field = leaf.field.as_str();
+    let operand = match field {
+        // eval_condition uses btrim with these six characters for header operands.
+        "list_id" | "to_or_cc" => value.trim_matches([' ', '\t', '\r', '\n', '\x0c', '\x0b']),
+        "from_addr" | "sender_domain" | "subject" | "body" => value.as_str(),
+        _ => return None,
+    };
+    Some((field, operand))
+}
+
 // The replay exception narrows a later rule without relaxing its required
 // equalities. It cannot prove an earlier stop because protection can change.
 #[derive(Default)]
 struct Conjunction<'a> {
-    equalities: Vec<&'a RuleConditionLeaf>,
+    equalities: Vec<Equality<'a>>,
     excludes_protected: bool,
 }
 
@@ -181,17 +200,11 @@ fn conjunction(program: &RuleConditionProgram) -> Option<Conjunction<'_>> {
         RuleConditionProgram::RuleConditionGroup(group) => {
             collect(and_children(group)?, &mut terms)?
         }
-        RuleConditionProgram::RuleConditionLeaf(leaf) => terms.equalities.push(leaf),
+        RuleConditionProgram::RuleConditionLeaf(leaf) => {
+            terms.equalities.push(stable_equality(leaf)?)
+        }
     }
-    let stable = terms.equalities.iter().all(|leaf| {
-        leaf.op == "equals"
-            && matches!(
-                leaf.field.as_str(),
-                "from_addr" | "sender_domain" | "list_id" | "to_or_cc" | "subject" | "body"
-            )
-            && matches!(&leaf.value, Some(RuleConditionValue::String(s)) if !s.trim().is_empty())
-    });
-    stable.then_some(terms)
+    Some(terms)
 }
 
 fn and_children(group: &RuleConditionGroup) -> Option<&[RuleConditionNode]> {
@@ -210,7 +223,9 @@ fn replay_exception(group: &RuleConditionGroup) -> bool {
 fn collect<'a>(nodes: &'a [RuleConditionNode], terms: &mut Conjunction<'a>) -> Option<()> {
     for node in nodes {
         match node {
-            RuleConditionNode::RuleConditionLeaf(leaf) => terms.equalities.push(leaf),
+            RuleConditionNode::RuleConditionLeaf(leaf) => {
+                terms.equalities.push(stable_equality(leaf)?)
+            }
             RuleConditionNode::RuleConditionGroup(group) if replay_exception(group) => {
                 terms.excludes_protected = true;
             }
