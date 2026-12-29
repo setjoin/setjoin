@@ -26,7 +26,7 @@ impl Bookmarks {
             ends: BTreeMap::new(),
             next: 1,
         };
-        let mut repeated = BTreeSet::new();
+        let mut unusable = BTreeSet::new();
         let mut links = Vec::new();
         let mut instruction = String::new();
         for n in body
@@ -42,14 +42,18 @@ impl Bookmarks {
                     }
                     if let Some(key) = id(n) {
                         if !result.used.insert(key) {
-                            repeated.insert(key);
+                            unusable.insert(key);
                         }
                     }
                 }
                 "bookmarkEnd" => {
                     if let Some(key) = id(n) {
-                        if result.ends.insert(key, n.range().start).is_some() {
-                            repeated.insert(key);
+                        // Reserve every ID, but only a paragraph child can
+                        // pair with the direct start checked by existing().
+                        if result.ends.insert(key, n.range().start).is_some()
+                            || !n.parent().is_some_and(|p| p.has_tag_name((WML_NS, "p")))
+                        {
+                            unusable.insert(key);
                         }
                     }
                 }
@@ -77,7 +81,7 @@ impl Bookmarks {
             }
         }
         result.used.extend(result.ends.keys());
-        for key in repeated {
+        for key in unusable {
             result.ends.remove(&key);
         }
         // Never recycle a deleted target still referenced by another field.
@@ -281,8 +285,16 @@ fn diagnose(
             byte: conflicting_link
                 .or_else(|| links().next())
                 .or_else(|| {
+                    // A split PAGEREF can end with a run containing only
+                    // switches. Locate its first run, past the outer TOC code.
                     p.descendants()
-                        .rfind(|n| n.has_tag_name((WML_NS, "instrText")))
+                        .rev()
+                        .take_while(|n| {
+                            !n.has_tag_name((WML_NS, "fldChar"))
+                                || attr(*n, "fldCharType") != Some("begin")
+                        })
+                        .filter(|n| n.has_tag_name((WML_NS, "instrText")))
+                        .last()
                 })
                 .unwrap_or(p)
                 .range()
