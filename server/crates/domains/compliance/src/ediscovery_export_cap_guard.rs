@@ -114,9 +114,24 @@ impl Policy {
                     return rest == 0;
                 }
                 let size = rest / copies;
-                size * copies == rest && (smallest..=largest).contains(&size)
+                size * copies == rest
+                    && (smallest..=largest).contains(&size)
+                    && (format != Format::Eml
+                        || size.div_ceil(MAX_CHUNK_BYTES)
+                            + (exported - size).div_ceil(MAX_CHUNK_BYTES)
+                            <= chunks)
             });
             if !possible {
+                return Err(Error::InvalidBundle);
+            }
+        } else if primaries > 2 && duplicates > 1 && !duplicate_bytes.is_multiple_of(duplicates) {
+            // Unequal copy sizes require two distinct primaries. Their combined
+            // size must leave room for every other primary in the inventory.
+            let pair_min = exported.saturating_sub((primaries - 2) * MAX_ITEM_BYTES);
+            let pair_max = exported - minimum_bytes(primaries - 2);
+            let rest = duplicates - 2;
+            let possible = pair_min + rest * smallest..=pair_max + rest * largest;
+            if !possible.contains(&duplicate_bytes) {
                 return Err(Error::InvalidBundle);
             }
         }
@@ -904,6 +919,55 @@ mod tests {
                 assert_eq!(POLICY.check_summary(format, summary), expected);
             }
         }
+    }
+
+    #[test]
+    fn unequal_duplicate_sizes_must_fit_two_distinct_primaries() {
+        let mut summary = SUMMARY;
+        summary.inventory.primary_count = 3;
+        let invalid = Err(Error::InvalidBundle);
+        for (exported, chunks, copies, repeated, expected) in [
+            // Two copies can repeat 2 + 4 or 4 + 4, but not seven bytes.
+            (6, 2, 2, 6, Ok(())),
+            (6, 2, 2, 7, invalid),
+            (6, 2, 2, 8, Ok(())),
+            // A third copy can add at most five bytes to the distinct pair.
+            (6, 2, 3, 11, Ok(())),
+            (6, 2, 3, 13, invalid),
+            // Even a maximum-size third primary leaves five bytes for the pair.
+            (MAX_ITEM_BYTES + 5, 10, 2, 3, invalid),
+            (MAX_ITEM_BYTES + 5, 10, 2, 5, Ok(())),
+        ] {
+            summary.inventory.item_count = 3 + copies;
+            summary.inventory.duplicate_count = copies;
+            summary.inventory.exported_bytes = exported;
+            summary.inventory.logical_bytes = exported + repeated;
+            summary.bundle_bytes = exported;
+            summary.chunk_count = chunks;
+            for format in [Format::Pst, Format::Eml] {
+                assert_eq!(POLICY.check_summary(format, summary), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn eml_repeated_primary_and_its_complement_need_separate_chunks() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 4;
+        summary.inventory.primary_count = 2;
+        summary.inventory.duplicate_count = 2;
+        summary.inventory.exported_bytes = 2 * MAX_CHUNK_BYTES;
+        summary.inventory.logical_bytes = 3 * MAX_CHUNK_BYTES;
+        summary.bundle_bytes = summary.inventory.exported_bytes;
+        // Both copies must repeat a half-chunk file. The other file needs two chunks.
+        summary.chunk_count = 2;
+        assert_eq!(
+            POLICY.check_summary(Format::Eml, summary),
+            Err(Error::InvalidBundle)
+        );
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+        summary.chunk_count = 3;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
     }
 
     #[test]
