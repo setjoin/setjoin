@@ -121,6 +121,26 @@ describe('FiscalPeriods', () => {
 		expectUnavailable();
 	});
 
+	it.each(['membership', 'period', 'fx'] as const)(
+		'hides history and the draft when a click detects lost access after an in-place %s change',
+		async (source) => {
+			const current = {
+				...props, membership: { ...membership }, period: { ...closed }, fx: { ...fx }, canReopen: true
+			};
+			const component = mount(FiscalPeriods, { target: document.body, props: current });
+			try {
+				await tick();
+				await createHistoryAndDraft();
+				if (source === 'membership') current.membership.revoked = true;
+				else current[source].companyId = 'company-b';
+				await fireEvent.click(screen.getByRole('button', { name: 'Reopen period' }));
+				expectUnavailable();
+			} finally {
+				await unmount(component);
+			}
+		}
+	);
+
 	it('withholds data during a company switch until both period and quotes match', async () => {
 		const view = render(FiscalPeriods, props);
 		await fireEvent.click(screen.getByRole('button'));
@@ -357,7 +377,12 @@ describe('FiscalPeriods', () => {
 			expect(close).toBeEnabled();
 			euro.rate = 0;
 			await fireEvent.click(close);
-			expect(screen.getByRole('status')).toHaveTextContent('Closing');
+			const status = screen.getByRole('status');
+			expect(status).toHaveTextContent('Closing');
+			expect(status).toHaveTextContent('EUR · Please provide a positive decimal exchange rate.');
+			expect(status).not.toHaveTextContent('Exchange rate checks passed.');
+			expect(screen.getByText('1 EUR = 0 USD')).toBeInTheDocument();
+			expect(close).toBeDisabled();
 			expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
 		} finally {
 			await unmount(component);

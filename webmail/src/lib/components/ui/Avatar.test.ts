@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { render, screen } from '@testing-library/svelte/svelte5';
 import Avatar from './Avatar.svelte';
+import PresenceBadge from './PresenceBadge.svelte';
 import { setLocale } from '$lib/i18n';
 import type { LocalPresence } from './presence';
 
@@ -77,6 +78,15 @@ describe('Avatar', () => {
 	});
 
 	describe('intra-org local presence badge & federation omission guard', () => {
+		it.each(['unknown', 'toString'])('omits a standalone badge for invalid state %s and recovers', async (invalid) => {
+			const { container, rerender } = render(PresenceBadge, { presence: 'busy' });
+			expect(container.querySelector('[data-presence="busy"]')).toBeInTheDocument();
+			await rerender({ presence: invalid as LocalPresence });
+			expect(container.querySelector('.avatar__presence')).toBeNull();
+			await rerender({ presence: 'offline' });
+			expect(container.querySelector('[data-presence="offline"]')).toBeInTheDocument();
+		});
+
 		it('omits presence badge DOM by default when no presence is provided', () => {
 			const { container } = render(Avatar, { name: 'Lena Fischer' });
 			expect(container.querySelector('.avatar__presence')).toBeNull();

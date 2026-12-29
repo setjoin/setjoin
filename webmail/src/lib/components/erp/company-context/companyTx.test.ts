@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { companyMatrix, validateCompanyTx, type CompanyMembership } from './companyTx';
+import { companyMatrix, companyNameKey, validateCompanyTx, type CompanyMembership } from './companyTx';
 
 const a: CompanyMembership = {
 	userId: 'user', companyId: 'a', companyName: 'Company A', status: 'active', roles: ['cfo'],
@@ -75,11 +75,23 @@ describe('CompanyTx preflight', () => {
 		expect(validateCompanyTx({ ...input, targetCompanyId: id }).tx).toBeNull();
 	});
 
-	it('rejects invisible identifiers and blank labels even when the requested IDs match', () => {
+	it.each([
+		['Braille blank', '\u2800'],
+		['control', '\u0085'],
+		['lone surrogate', '\ud800'],
+		['format character', '\u0600'],
+		['line separator', '\u2028'],
+		['paragraph separator', '\u2029'],
+		['zero-width space', '\u200b'],
+		['variation selector', '\ufe0f'],
+	])('rejects a %s in matching IDs and ignores it in company name keys', (_, char) => {
+		expect(companyNameKey(`Lin${char}den`)).toBe('Linden');
 		for (const row of [
-			{ ...a, userId: '\u200b' },
-			{ ...a, companyId: 'a\u200b' },
-			{ ...a, companyName: ' \u200b \u2060 ' },
+			{ ...a, userId: char },
+			{ ...a, userId: `u${char}ser` },
+			{ ...a, companyId: `a${char}` },
+			{ ...a, companyId: `a${char}b` },
+			{ ...a, companyName: ` ${char} \u2060 ` },
 		]) {
 			const input = {
 				...request, userId: row.userId, memberships: [row],

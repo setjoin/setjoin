@@ -23,7 +23,16 @@ describe('combineDateTime', () => {
 		expect(d!.getMinutes()).toBe(30);
 	});
 
+	it.each(['0001-01-01', '0004-02-29', '0099-12-31', '0999-06-15'])('round-trips the local year in %s', (date) => {
+		const d = combineDateTime(date, '08:30');
+		expect(d).not.toBeNull();
+		expect(toDateStr(d!)).toBe(date);
+		expect(toTimeSlot(d!)).toBe('08:30');
+	});
+
 	it('rejects calendar rollover like Feb 31', () => {
+		expect(combineDateTime('0000-01-01', '08:00')).toBeNull();
+		expect(combineDateTime('0001-02-29', '08:00')).toBeNull();
 		expect(combineDateTime('2099-02-31', '08:00')).toBeNull();
 	});
 
@@ -40,6 +49,8 @@ describe('combineDateTime', () => {
 	});
 
 	it('rejects malformed input', () => {
+		expect(combineDateTime(['2099-01-15'] as unknown as string, '08:00')).toBeNull();
+		expect(combineDateTime('2099-01-15', ['08:00'] as unknown as string)).toBeNull();
 		expect(combineDateTime('', '08:00')).toBeNull();
 		expect(combineDateTime('2099-01-15', '8:00')).toBeNull();
 		expect(combineDateTime('2099-01-15', '25:00')).toBeNull();

@@ -111,6 +111,18 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('viewing Lin\u200bden (b) from Linden (a)');
 	});
 
+	it.each([
+		['tab', '\t'],
+		['Braille blank', '\u2800'],
+	])('keeps IDs visible when a %s looks like a space in company labels', async (_, blank) => {
+		const first = { ...group, companyName: 'Linden Works' };
+		const second = { ...b, companyName: `Linden${blank}Works` };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second] } });
+		await fireEvent.click(company('Linden Works (a)'));
+		const report = screen.getByRole('combobox');
+		expect(within(report).getByRole('option', { name: /Linden[\s\u2800]Works \(b\)/ })).toHaveValue('b');
+	});
+
 	it('updates ambiguous labels on refresh without discarding a draft in the same company', async () => {
 		const first = { ...group, companyName: 'Linden Works' };
 		const input = { ...props, memberships: [first, b], children: draft };

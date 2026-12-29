@@ -50,7 +50,12 @@
 	const companies = $derived(context.enabled ? snapshotCompanies : []);
 	const showCompanyIds = $derived.by(() => {
 		const names = companies.map(({ companyName }) => companyNameKey(companyName));
-		return new SvelteSet(names).size < names.length;
+		if (new SvelteSet(names).size < names.length) return true;
+		// Tabs and line breaks can render as spaces even though the key strips them.
+		const spacedNames = companies.map(({ companyName }) =>
+			companyNameKey(companyName.replace(/[\p{White_Space}\u2800]/gu, ' '))
+		);
+		return new SvelteSet(spacedNames).size < spacedNames.length;
 	});
 
 	function companyLabel({ companyName, companyId }: CompanyMembership) {

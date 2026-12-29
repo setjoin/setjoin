@@ -48,8 +48,9 @@ export function validateVoucherHeader(voucher: Voucher) {
 
 export function hasLineFields(lines: readonly VoucherLine[]) {
 	if (!Array.isArray(lines)) return false;
-	// Unlike map/every, iteration visits missing positions in sparse snapshots.
-	for (const line of lines) {
+	for (let index = 0; index < lines.length; index++) {
+		if (!Object.hasOwn(lines, index)) return false;
+		const line = lines[index];
 		if (typeof line?.account !== 'string' || typeof line.debit !== 'string'
 			|| typeof line.credit !== 'string') return false;
 	}

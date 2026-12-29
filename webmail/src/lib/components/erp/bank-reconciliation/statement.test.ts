@@ -193,6 +193,15 @@ describe('statement parser', () => {
 	});
 
 	it.each([
+		['OFX', xmlOfx.replace('<BANKTRANLIST>', '<BANKTRANLIST><BANKACCTFROM><ACCTID>B</ACCTID></BANKACCTFROM>')],
+		['CAMT', camt.replace('<Acct><Id><IBAN>A1</IBAN></Id></Acct>', '')
+			.replace('<Ntry>', '<Ntry><Acct><Id><IBAN>B</IBAN></Id></Acct>')],
+		['CAMT', camt.replace('<Ntry>', '<Ntry><Acct><Id><IBAN>B</IBAN></Id></Acct>')]
+	] satisfies [StatementFormat, string][])('rejects a %s statement account nested among movements %#', (format, input) => {
+		expect(parseStatement(format, input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it.each([
 		xmlOfx.replace('<BANKTRANLIST>', '<BANKACCTFROM xmlns="urn:other"><ACCTID>B</ACCTID></BANKACCTFROM><BANKTRANLIST>'),
 		xmlOfx.replace('</OFX>', '<STMTRS xmlns="urn:other"/></OFX>')
 	])('rejects an OFX account or extra statement hidden by a namespace change %#', input => {

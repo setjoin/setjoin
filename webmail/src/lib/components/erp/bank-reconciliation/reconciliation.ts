@@ -62,7 +62,7 @@ function key(line: LedgerEntry | StatementLine): string {
 }
 
 type Result = { ok: true; rows: MatchRow[] }
-	| { ok: false; error: 'duplicate'; row: number }
+	| { ok: false; error: 'duplicate' | 'structure' | 'date' | 'amount' | 'currency'; row: number }
 	| { ok: false; error: 'scope' | 'ledger' | 'limit' };
 
 /** Rank open entries only. Scores are evidence weights, never permission to post. */
@@ -93,7 +93,12 @@ export function reconcile(
 	const rows: MatchRow[] = [];
 	let options = 0;
 	for (const line of statement.lines) {
-		if (statementIds.has(line.id)) return { ok: false, error: 'duplicate', row: rows.length + 1 };
+		const row = rows.length + 1;
+		if (!validId(line?.id) || typeof line.reference !== 'string') return { ok: false, error: 'structure', row };
+		if (statementIds.has(line.id)) return { ok: false, error: 'duplicate', row };
+		if (!validDate(line.date)) return { ok: false, error: 'date', row };
+		if (!validCurrency(line.currency)) return { ok: false, error: 'currency', row };
+		if (typeof line.amountMinor !== 'bigint' || line.amountMinor === 0n) return { ok: false, error: 'amount', row };
 		statementIds.add(line.id);
 		const candidates: Candidate[] = [];
 		const ref = reference(line.reference);

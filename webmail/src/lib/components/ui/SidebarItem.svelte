@@ -16,6 +16,7 @@
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { TAG_COLORS } from './tag';
 
 	interface Props {
 		label: string;
@@ -43,8 +44,9 @@
 	{onclick}
 >
 	{#if dotColor}
+		{@const hue = TAG_COLORS.includes(dotColor) ? dotColor : 'gray'}
 		<span class="sbitem__icon">
-			<span class="sbitem__dot" style:background={`var(--tag-${dotColor}-dot)`}></span>
+			<span class="sbitem__dot" style:background={`var(--tag-${hue}-dot)`}></span>
 		</span>
 	{:else if icon}
 		<span class="sbitem__icon">{@render icon()}</span>
