@@ -318,19 +318,23 @@ fn reviewed_text(row: &TranscriptSegment<'_>, masked: bool) -> Result<Option<Box
     let mut spans = spans.to_vec();
     merge_spans(&mut spans);
     let mut visible = String::new();
+    let mut has_speech = false;
     let mut cursor = 0;
     for span in spans {
-        if span.start == 0 && span.end == text.len() {
-            return Ok(None);
-        }
-        visible.push_str(
-            text.get(cursor..span.start)
-                .ok_or(PlanError::InvalidPiiRange)?,
-        );
+        let prefix = text
+            .get(cursor..span.start)
+            .ok_or(PlanError::InvalidPiiRange)?;
+        has_speech |= !prefix.trim().is_empty();
+        visible.push_str(prefix);
         visible.push_str(REDACTED);
         cursor = span.end;
     }
-    visible.push_str(text.get(cursor..).ok_or(PlanError::InvalidPiiRange)?);
+    let suffix = text.get(cursor..).ok_or(PlanError::InvalidPiiRange)?;
+    // Neither generated markers nor whitespace between masks count as speech.
+    if !has_speech && suffix.trim().is_empty() {
+        return Ok(None);
+    }
+    visible.push_str(suffix);
     Ok(Some(visible.into_boxed_str()))
 }
 
@@ -649,6 +653,33 @@ mod tests {
         let output = result.segments().first().unwrap();
         assert_eq!(output.text.as_ref(), "A[redacted]BC[redacted]D");
         assert_eq!(output.speaker_number, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn whitespace_between_masks_does_not_assign_a_speaker() -> Result<(), PlanError> {
+        let roster = [participant(7), participant(8)];
+        let rows = [
+            TranscriptSegment {
+                pii_bytes: Some(&[5..8, 1..4]),
+                ..row(8, 0, 10, " one two ")
+            },
+            row(7, 10, 20, "first"),
+            TranscriptSegment {
+                pii_bytes: Some(&[0..3, 4..7]),
+                ..row(8, 20, 30, "one two last")
+            },
+        ];
+        let result = excerpts(grant(snapshot(&roster, &rows)))?;
+        let lines: Vec<_> = result
+            .segments()
+            .iter()
+            .map(|s| (s.speaker_number, s.text.as_ref()))
+            .collect();
+        assert_eq!(
+            lines,
+            [(Some(1), "first"), (Some(2), "[redacted] [redacted] last")]
+        );
         Ok(())
     }
 

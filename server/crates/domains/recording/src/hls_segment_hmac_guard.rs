@@ -181,8 +181,9 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         if now_secs < self.last_now_secs
             || scope.tenant_id != self.tenant_id
             || scope != binding.scope
+            || current.playlist.recording() != scope.recording
             || current.hold != LegalHold::Clear
-            || now_secs >= current.grant_expires_at_secs
+            || current.grant_expires_at_secs <= 0
             || request.exp_s > current.grant_expires_at_secs
             || request.name.len() != "seg-00000000000000000000.m4s".len()
         {
@@ -198,7 +199,7 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         // A trusted clock observation survives expiry denials and pruning.
         // Otherwise a clock rollback could resurrect an expired signature.
         self.last_now_secs = now_secs;
-        if request.exp_s <= now_secs {
+        if now_secs >= current.grant_expires_at_secs || request.exp_s <= now_secs {
             return Err(Denied);
         }
 
@@ -337,9 +338,12 @@ mod tests {
     }
 
     fn manifest(hold: LegalHold, byte: u8) -> SegmentManifest {
-        let scope = request().scope;
+        manifest_for(request().scope.recording, hold, byte)
+    }
+
+    fn manifest_for(recording: RecordingId, hold: LegalHold, byte: u8) -> SegmentManifest {
         let authority = AuthorityKey {
-            actor: scope.viewer,
+            actor: request().scope.viewer,
             scope: ResourceScope::Meeting(MeetingId::new(9).unwrap()),
             generation: Generation(1),
         };
@@ -349,7 +353,7 @@ mod tests {
             duration_us: 10,
             sha256: format!("{byte:02x}").repeat(32),
         });
-        build_segment_manifest(scope.recording, authority, &segments, |recording| {
+        build_segment_manifest(recording, authority, &segments, |recording| {
             Some(ManifestFence {
                 recording,
                 authority,
@@ -423,14 +427,31 @@ mod tests {
     }
 
     #[test]
+    fn matching_fragment_bytes_from_another_recording_are_refused() {
+        let other = manifest_for(RecordingId::new(9).unwrap(), LegalHold::Clear, 0xab);
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        assert!(guard.sign(request(), access(&other), 100).is_err());
+        assert_eq!(
+            guard.verify(request(), access(&other), 100, TAG),
+            Err(Denied)
+        );
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        assert_eq!(guard.verify(request(), access(&playlist), 100, TAG), Ok(()));
+    }
+
+    #[test]
     fn binds_every_field_even_when_the_changed_scope_is_authorized() {
         let playlist = manifest(LegalHold::Clear, 0xab);
+        let other_recording = manifest_for(RecordingId::new(9).unwrap(), LegalHold::Clear, 0xab);
         for field in 0..10 {
             let mut req = request();
             let mut live = access(&playlist);
             match field {
                 0 => req.scope.tenant_id = 2,
-                1 => req.scope.recording = RecordingId::new(9).unwrap(),
+                1 => {
+                    req.scope.recording = other_recording.recording();
+                    live.playlist = &other_recording;
+                }
                 2 => req.scope.viewer = ActorId::new(9).unwrap(),
                 3 => {
                     req.segment_idx = 8;
@@ -492,6 +513,20 @@ mod tests {
         assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
         let mut fresh = Guard::new(1, &KEY).unwrap();
         assert_eq!(fresh.verify(request(), live, 199, TAG), Ok(()));
+    }
+
+    #[test]
+    fn simultaneous_grant_and_url_expiry_survives_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: request().exp_s,
+            ..access(&playlist)
+        };
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        assert!(guard.sign(request(), live, 199).is_ok());
+        assert_eq!(guard.verify(request(), live, 200, TAG), Err(Denied));
+        assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+        assert!(guard.used.is_empty());
     }
 
     #[test]

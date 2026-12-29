@@ -145,6 +145,10 @@ pub fn build_segment_manifest(
 }
 
 impl SegmentManifest {
+    pub(super) fn recording(&self) -> RecordingId {
+        self.fence.recording
+    }
+
     pub fn entries(&self) -> &[ManifestEntry] {
         &self.entries
     }
