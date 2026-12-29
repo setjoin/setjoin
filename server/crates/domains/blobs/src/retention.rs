@@ -91,10 +91,24 @@ pub fn parse(mode: Option<&str>, days: Option<&str>) -> Config {
 }
 
 pub fn config() -> Config {
-    parse(
-        std::env::var("WORM_MODE").ok().as_deref(),
-        std::env::var("WORM_RETENTION_DAYS").ok().as_deref(),
+    config_from_env(
+        std::env::var("WORM_MODE"),
+        std::env::var("WORM_RETENTION_DAYS"),
     )
+}
+
+fn config_from_env(
+    mode: Result<String, std::env::VarError>,
+    days: Result<String, std::env::VarError>,
+) -> Config {
+    use std::env::VarError;
+
+    match (mode, days) {
+        (Err(VarError::NotPresent), _) => Config::Off,
+        (Ok(mode), _) if mode.is_empty() => Config::Off,
+        (Err(VarError::NotUnicode(_)), _) | (_, Err(VarError::NotUnicode(_))) => Config::Invalid,
+        (Ok(mode), days) => parse(Some(&mode), days.ok().as_deref()),
+    }
 }
 
 /// Add `days` to `now`, saturating cleanly at `Timestamp::MIN` / `Timestamp::MAX` without panicking.
@@ -152,6 +166,23 @@ mod tests {
         assert_eq!(parse(Some("compliance"), Some("0")), Config::Invalid);
         assert_eq!(parse(Some("legal"), Some("30")), Config::Invalid);
         assert_eq!(parse(Some("compliance"), Some("x")), Config::Invalid);
+    }
+
+    #[test]
+    fn unreadable_retention_settings_cannot_disable_or_shorten_protection() {
+        use std::env::VarError;
+
+        let invalid = || Err(VarError::NotUnicode(Default::default()));
+        assert_eq!(config_from_env(invalid(), Ok("30".into())), Config::Invalid);
+        assert_eq!(
+            config_from_env(Ok("compliance".into()), invalid()),
+            Config::Invalid
+        );
+        assert_eq!(config_from_env(Ok(String::new()), invalid()), Config::Off);
+        assert_eq!(
+            config_from_env(Ok("compliance".into()), Err(VarError::NotPresent)),
+            parse(Some("compliance"), None)
+        );
     }
 
     #[test]

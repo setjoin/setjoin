@@ -633,7 +633,10 @@ impl S3Store {
                 )
                 .await
                 .map_err(|_| 500u16)?;
-            if result.status_code() != 200 {
+            if result.status_code() != 200
+                || (!result.as_slice().is_empty()
+                    && !valid_write_result(result.as_slice(), b"CompleteMultipartUploadResult"))
+            {
                 return Err(500u16);
             }
             Ok(bytes)
@@ -980,17 +983,47 @@ impl S3Store {
     }
 
     pub async fn promote(&self, from: &str, to: &str) -> Result<(), String> {
-        let code = self
-            .bucket()
-            .await?
-            .copy_object_internal(from, to)
-            .await
-            .map_err(|e| e.to_string())?;
-        if code == 200 {
-            Ok(())
-        } else {
-            Err(format!("S3 copy returned HTTP {code}"))
+        use s3::{
+            command::Command,
+            request::{tokio_backend::ReqwestRequest, Request},
+        };
+        if from.is_empty() || from.split('/').any(|part| matches!(part, "." | "..")) {
+            return Err("invalid S3 copy source".into());
         }
+        // copy_object_internal discards the result XML, including errors sent after HTTP 200.
+        let mut bucket = self.bucket().await?;
+        let source = self.object_url(from)?;
+        bucket.extra_headers.insert(
+            "x-amz-copy-source",
+            source
+                .path()
+                .trim_start_matches('/')
+                .parse()
+                .map_err(|_| "invalid S3 copy source")?,
+        );
+        let response = ReqwestRequest::new(
+            &bucket,
+            to,
+            Command::PutObject {
+                content: &[],
+                content_type: "application/octet-stream",
+                custom_headers: None,
+                multipart: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .response_data(false)
+        .await
+        .map_err(|e| e.to_string())?;
+        let code = response.status_code();
+        if code != 200 {
+            return Err(format!("S3 copy returned HTTP {code}"));
+        }
+        if !valid_write_result(response.as_slice(), b"CopyObjectResult") {
+            return Err("S3 copy returned an error or incomplete result".into());
+        }
+        Ok(())
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -1631,6 +1664,41 @@ fn is_object_lock_xml_error(code: &str, message: &str) -> bool {
         || lm.contains("worm")
         || lm.contains("immutable")
         || lm.contains("legal hold")
+}
+
+// S3 can start a 200 response with whitespace while the operation is pending.
+fn valid_write_result(body: &[u8], expected: &[u8]) -> bool {
+    use quick_xml::events::Event;
+
+    let Ok(xml) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0usize;
+    let mut complete = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                let name = local.as_ref();
+                if complete || name == b"Error" || (depth == 0 && name != expected) {
+                    return false;
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) if depth > 0 => {
+                depth -= 1;
+                complete = depth == 0;
+            }
+            Ok(Event::Eof) => return complete,
+            Ok(Event::Decl(_)) if depth == 0 && !complete => {}
+            Ok(Event::Comment(_)) => {}
+            Ok(Event::Text(e)) if depth > 0 || e.iter().all(u8::is_ascii_whitespace) => {}
+            Ok(Event::GeneralRef(_) | Event::CData(_)) if depth > 0 => {}
+            _ => return false,
+        }
+    }
 }
 
 fn is_strong_s3_etag(tag: &str) -> bool {
@@ -3906,6 +3974,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn promotion_requires_a_complete_copy_result_even_on_http_200() {
+        use std::net::Ipv4Addr;
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = S3Store::new(&endpoint, "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        for (xml, success) in [
+            ("\n <Error><Code>SlowDown</Code></Error>", false),
+            ("<CopyObjectResult><ETag>part</ETag>", false),
+            ("<CopyObjectResult/><Error/>", false),
+            ("", false),
+            (
+                "\n <CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <ETag>&quot;copied&quot;</ETag></CopyObjectResult>",
+                true,
+            ),
+        ] {
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(|req| {
+                    assert_eq!(req.method(), hyper::Method::PUT);
+                    assert_eq!(req.uri().path(), "/mailblobs/key");
+                    assert_eq!(req.headers()["x-amz-copy-source"], "mailblobs/tmp/staged");
+                    let response = Response::new(Full::new(Bytes::from_static(xml.as_bytes())));
+                    std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            };
+            let ((), result) = tokio::time::timeout(super::DEFAULT_S3_HTTP_TIMEOUT, async {
+                tokio::join!(peer, store.promote("tmp/staged", "key"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), success, "{xml}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn drive_chunk_aborts_without_one_strong_part_etag() {
         use http_body_util::BodyExt;
         use hyper::Method;
@@ -3913,15 +4027,25 @@ mod tests {
 
         const START: &[u8] = b"<InitiateMultipartUploadResult><Bucket>mailblobs</Bucket>\
             <Key>chunk</Key><UploadId>partid</UploadId></InitiateMultipartUploadResult>";
-        const CASES: &[(&[&str], bool)] = &[
-            (&[], false),
-            (&["W/\"weak\""], false),
-            (&["\"\"extra\"\""], false),
-            (&["\"a\", \"b\""], false),
-            (&["\"a\"", "\"b\""], false),
-            (&["\"a,b\""], true),
+        const CASES: &[(&[&str], Option<&[u8]>, bool)] = &[
+            (&[], None, false),
+            (&["W/\"weak\""], None, false),
+            (&["\"\"extra\"\""], None, false),
+            (&["\"a\", \"b\""], None, false),
+            (&["\"a\"", "\"b\""], None, false),
+            (&["\"a,b\""], Some(b""), true),
+            (
+                &["\"valid\""],
+                Some(b"<CompleteMultipartUploadResult/>"),
+                true,
+            ),
+            (
+                &["\"valid\""],
+                Some(b"\n<Error><Code>InternalError</Code></Error>"),
+                false,
+            ),
         ];
-        for &(tags, valid) in CASES {
+        for &(tags, completion, valid) in CASES {
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
@@ -3930,8 +4054,14 @@ mod tests {
                 .unwrap()
                 .with_region("us-east-1".into());
             let peer = async {
-                let finish = if valid { Method::POST } else { Method::DELETE };
-                for method in [Method::POST, Method::PUT, finish] {
+                let mut methods = vec![Method::POST, Method::PUT];
+                if completion.is_some() {
+                    methods.push(Method::POST);
+                }
+                if !valid {
+                    methods.push(Method::DELETE);
+                }
+                for method in methods {
                     let (stream, _) = listener.accept().await.unwrap();
                     let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| {
                         assert_eq!(req.method(), &method, "{tags:?}");
@@ -3948,7 +4078,11 @@ mod tests {
                             } else if method == Method::DELETE {
                                 response = response.status(204);
                             }
-                            Bytes::new()
+                            if method == Method::POST {
+                                Bytes::from_static(completion.unwrap())
+                            } else {
+                                Bytes::new()
+                            }
                         };
                         async move {
                             req.into_body().collect().await.unwrap();
