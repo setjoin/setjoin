@@ -864,6 +864,18 @@ describe('EmailActionStore.dispatch — recall', () => {
 });
 
 describe('EmailActionStore.dispatch — sendReply', () => {
+	it.each(['', 'owner', '01'])('never falls back to the default mailbox for an invalid reply source (%s)', async sourceAccount => {
+		loadSession.mockResolvedValueOnce({
+			username: 'me@example.test', primaryAccounts: { 'urn:ietf:params:jmap:mail': sourceAccount },
+			accounts: { [sourceAccount]: { isPersonal: true } },
+		});
+		await expect(new EmailActionStore(makeHost()).dispatch({
+			type: 'sendReply', email: em('source'), text: 'Thanks', selfEmail: 'me@example.test', sourceAccount,
+		})).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
 	it.each(['actor', 'mailbox', 'delegated', 'receipt'])('stops inline preparation when the %s changes', async changed => {
 		const target = em('source', { replyTo: [{ email: 'desk@example.test' }] });
 		const store = new EmailActionStore(makeHost({ selectedEmail: target }));
@@ -944,6 +956,8 @@ describe('EmailActionStore.dispatch — sendReply', () => {
 		expect(created['reply-1'].inReplyTo).toBe('e1');
 		expect(emailSet.mock.calls[0][3]).toBeNull();
 		expect(emailSubmissionSet.mock.calls[0][1]).toBeNull();
+		expect(emailSet.mock.calls[0][4]).toMatchObject({ personalAccountId: '41' });
+		expect(emailSubmissionSet.mock.calls[0][2]).toMatchObject({ personalAccountId: '41' });
 		const submitted = emailSubmissionSet.mock.calls[0][0];
 		expect(submitted['sub-1']).toMatchObject({
 			emailId: 'eReply', onSendUndoWindowSeconds: 5, sendAt: '2030-01-01T00:00:05.000Z',

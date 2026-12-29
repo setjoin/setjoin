@@ -7,6 +7,7 @@ import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerErr
 import { MailWriteIssue } from './mailWrite';
 import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet, mailboxGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet, mailWriteOnline } from '$lib/jmap/offline-client';
+import { offline } from '$lib/offline/state.svelte';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import { mailDraftLease, mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
@@ -1389,6 +1390,92 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 			accounts: { [primary]: { name, isPersonal: true, accountCapabilities: {} } },
 		};
 	}
+
+	it.each(['owner', '71'])('sends ordinary personal mail without a transport probe and pins only a numeric primary (%s)', async primary => {
+		const c = new ComposeStore();
+		c.primaryId = primary;
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: primary }));
+		c.to = 'recipient@example.test';
+		c.editingDraftId = '81';
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery(primary));
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: primary, created: { 'email-1': { id: '82' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: primary, destroyed: ['81'] } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: primary, created: { 'sub-1': { id: '83' } } },
+		});
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).resolves.toEqual({ emailId: '82', held: false });
+		expect(mailWriteOnline).not.toHaveBeenCalled();
+		const pin = primary === '71' ? { personalAccountId: '71' } : {};
+		const options = { current: expect.any(Function), ...pin };
+		expect(emailSet).toHaveBeenNthCalledWith(1, expect.any(Object), null, null, null, options);
+		expect(emailSubmissionSet).toHaveBeenCalledWith(expect.any(Object), null, options);
+		expect(emailSet).toHaveBeenNthCalledWith(2, null, null, ['81'], primary === '71' ? primary : null, guarded);
+		c.teardown();
+	});
+
+	it('refuses to replace or send an ordinary draft after the primary changes', async () => {
+		const c = restoredReply();
+		c.inReplyTo = '';
+		c.replyAccountId = null;
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('72'));
+		await expect(c.saveDraft(null)).resolves.toBe('failed');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		c.teardown();
+	});
+
+	it.each([false, true])('fails offline saves before discovery and keeps Send queue-only (reply: %s)', async reply => {
+		const c = restoredReply();
+		if (!reply) {
+			c.inReplyTo = '';
+			c.replyAccountId = null;
+		}
+		const previous = offline.workOffline;
+		offline.setWorkOffline(true);
+		vi.mocked(mailWriteOnline).mockReturnValue(false);
+		try {
+			await expect(c.saveDraft(null)).resolves.toBe('failed');
+			expect(c.draftSaveError).toBe(true);
+			expect(c.draftSaving).toBe(false);
+			expect(emailSet).not.toHaveBeenCalled();
+			vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'queued', operation: 'create', offline: true });
+			await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'draft' });
+			expect(loadSession).not.toHaveBeenCalled();
+			expect(emailSet).toHaveBeenCalledWith(expect.any(Object), null, null, null,
+				{ current: expect.any(Function), personalAccountId: '71' });
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+			expect(c.editingDraftId).toBe('81');
+		} finally {
+			offline.setWorkOffline(previous);
+			c.teardown();
+		}
+	});
+
+	it.each(['', 'owner', '01', '9223372036854775808'])('never queues personal mail under an invalid primary (%s)', async id => {
+		const c = restoredReply();
+		c.primaryId = id;
+		c.replyAccountId = id;
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: id }));
+		const previous = offline.workOffline;
+		offline.setWorkOffline(true);
+		vi.mocked(mailWriteOnline).mockReturnValue(false);
+		try {
+			const send = () => c.createAndSubmit(null, 'owner@example.test', 'now', 5);
+			await expect(send()).rejects.toMatchObject({ reason: 'stale' });
+			c.replyAccountId = null;
+			c.inReplyTo = '';
+			await expect(send()).rejects.toMatchObject({ reason: 'stale' });
+			expect(loadSession).not.toHaveBeenCalled();
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+		} finally {
+			offline.setWorkOffline(previous);
+			c.teardown();
+		}
+	});
 
 	it('never stages or cleans up after a live discovery 503 even with the right cached primary', async () => {
 		const actual = await vi.importActual<typeof import('$lib/jmap/client')>('$lib/jmap/client');

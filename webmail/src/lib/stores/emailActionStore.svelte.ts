@@ -18,6 +18,7 @@ import { captureMailLogin } from '$lib/offline/personalSession';
 import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, pendingEdit, requireCurrent, type Current, type PendingEdit } from './mailWrite';
 import { emailGet, emailSubmissionCancel, isJmapMethodError, loadSession, setMessageFocus, threadGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
+import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { applyQuickStep } from '$lib/jmap/quicksteps';
 import { messagePolicy } from '$lib/mail/sensitivity';
 import { replyRecipients } from './inboxModel';
@@ -767,7 +768,7 @@ export class EmailActionStore {
 	}
 
 	private async sendReply(scope: Scope, action: Extract<EmailAction, { type: 'sendReply' }>): Promise<ReplyResult> {
-		const { email, text, selfEmail, paneCurrent } = action;
+		const { email, text, selfEmail, paneCurrent, sourceAccount } = action;
 		// A closed pane may not initiate a new submission. Once submitted,
 		// settle the original mailbox's receipt independently of selection.
 		const preparing = () => scope.current() && (paneCurrent?.() ?? true);
@@ -779,9 +780,10 @@ export class EmailActionStore {
 
 		const discovery = await loadSession({ stillCurrent: preparing });
 		requireCurrent(preparing);
-		if (action.sourceAccount && (scope.account !== null || discovery.username !== selfEmail ||
-			discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] !== action.sourceAccount ||
-			discovery.accounts?.[action.sourceAccount]?.isPersonal !== true)) throw new MailWriteIssue('stale');
+		if (sourceAccount !== undefined && (!isPositiveBigIntId(sourceAccount) || scope.account !== null ||
+			discovery.username !== selfEmail || discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] !== sourceAccount ||
+			discovery.accounts?.[sourceAccount]?.isPersonal !== true)) throw new MailWriteIssue('stale');
+		const pin = sourceAccount ? { personalAccountId: sourceAccount } : {};
 		// Inline replies contain only the author's new text, never a source quote.
 		const policy = messagePolicy(email);
 		const msg: Partial<Email> & Record<string, unknown> = {
@@ -794,14 +796,14 @@ export class EmailActionStore {
 			bodyValues: { text: { value: text, partId: 'text' } },
 			textBody: [{ partId: 'text', type: 'text/plain' }],
 		};
-		const created = await emailSet({ 'reply-1': msg }, null, null, scope.account, { current: preparing });
+		const created = await emailSet({ 'reply-1': msg }, null, null, scope.account, { current: preparing, ...pin });
 		requireCurrent(preparing);
 		if (created.kind === 'queued' && created.operation === 'create') {
 			return { submissionId: null, offline: true, queued: 'create' };
 		}
 		if (!created.kind) throw new MailWriteIssue('unavailable');
 		if (created.kind !== 'online') throw new MailWriteIssue('unknown');
-		const account = action.sourceAccount ?? scope.account;
+		const account = sourceAccount ?? scope.account;
 		checkAccount(created.response, account);
 		const replyId = createdItem(created.response, 'reply-1', 'Failed to create reply').id;
 		// Ordinary personal delivery requires a future sendAt to create the
@@ -818,7 +820,7 @@ export class EmailActionStore {
 				onSendUndoWindowSeconds: undoSeconds,
 				sendAt: new SvelteDate(undoUntil).toISOString(),
 			},
-		}, scope.account, { current: scope.current });
+		}, scope.account, { current: scope.current, ...pin });
 		if (submitted.kind === 'unknown') throw new MailWriteIssue('unknown');
 		requireCurrent(scope.current);
 		if (submitted.kind === 'queued' && submitted.operation === 'submission') {
