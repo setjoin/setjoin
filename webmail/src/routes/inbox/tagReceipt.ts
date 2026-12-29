@@ -17,10 +17,13 @@ export function tagChangeConfirmed(response: unknown, accountId: string, change:
 	for (const failure of [result.notCreated, result.notUpdated, result.notDestroyed]) {
 		if (failure != null && (!record(failure) || Object.keys(failure).length)) return false;
 	}
+	if (!('create' in change) && result.created != null && (!record(result.created) || Object.keys(result.created).length)) return false;
+	if (!('update' in change) && result.updated != null && (!record(result.updated) || Object.keys(result.updated).length)) return false;
+	if (!('destroy' in change) && result.destroyed != null && (!Array.isArray(result.destroyed) || result.destroyed.length)) return false;
 	if ('create' in change) {
 		const created = result.created;
 		return record(created) && Object.keys(created).length === 1 && record(created.newTag) &&
-			typeof created.newTag.id === 'string' && created.newTag.id.trim().length > 0;
+			typeof created.newTag.id === 'string' && /^[A-Za-z0-9_-]{1,255}$/.test(created.newTag.id);
 	}
 	if ('update' in change) {
 		const [id] = Object.keys(change.update);

@@ -75,6 +75,15 @@
 	let retry = $state(0);
 	let view = $state.raw<{ resources: Resource[]; nowMs: number } | 'loading' | 'failed' | 'denied'>('loading');
 
+	let page: HTMLDivElement;
+	let heading: HTMLHeadingElement;
+	const visibleOwner = $derived(view === 'denied' ? null : owner);
+	$effect.pre(() => {
+		void visibleOwner;
+		void retry;
+		if (page?.contains(document.activeElement)) heading.focus();
+	});
+
 	$effect.pre(() => {
 		const session = owner;
 		void retry;
@@ -97,8 +106,8 @@
 	});
 </script>
 
-<div class="resources" lang={$locale}>
-	<h1 class="sr-only">{msg('Calendar resources', '日历资源', 'Kalenderressourcen')}</h1>
+<div class="resources" lang={$locale} bind:this={page}>
+	<h1 class="sr-only" bind:this={heading} tabindex="-1">{msg('Calendar resources', '日历资源', 'Kalenderressourcen')}</h1>
 	{#if checking}
 		<ListSkeleton label={t('common.loading')} />
 	{:else if !owner || view === 'denied'}
@@ -149,16 +158,25 @@
 		color: var(--text-primary);
 		overflow-wrap: anywhere;
 	}
+	h1:focus {
+		position: static;
+		width: auto;
+		height: auto;
+		clip-path: none;
+		overflow: visible;
+		margin: 0;
+		font-size: var(--text-xl);
+	}
 	p { margin: 0; }
 	a, .resources :global(.sj-btn) { align-self: flex-start; }
 	a { display: inline-flex; align-items: center; }
-	a:focus-visible {
+	h1:focus, a:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
 
 	@media (forced-colors: active) {
-		a:focus-visible {
+		h1:focus, a:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
 		}

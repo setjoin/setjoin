@@ -94,8 +94,10 @@ describe('/calendar/resources', () => {
 	it('withdraws a rendered directory when only the login signal changes', async () => {
 		render(ResourcesPage);
 		await screen.findByRole('region', { name: 'Cedar' });
+		screen.getByRole('link').focus();
 		login.rotateLoginActivity()(2);
 		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
 		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
 		expect(screen.queryByRole('region')).toBeNull();
 		expect(screen.queryByRole('link')).toBeNull();
@@ -123,9 +125,11 @@ describe('/calendar/resources', () => {
 		render(ResourcesPage);
 		const card = await screen.findByRole('region', { name: 'Cedar' });
 		const back = screen.getByRole('link');
+		back.focus();
 		const finishOldLogin = login.rotateLoginActivity();
 		replace();
 		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
 		finishOldLogin(3);
 		expect(await screen.findByRole('region', { name: 'Cedar' })).not.toBe(card);
 		expect(screen.getByRole('link')).not.toBe(back);
@@ -142,15 +146,18 @@ describe('/calendar/resources', () => {
 
 	it('waits for discovery and removes the directory immediately on revocation', async () => {
 		mocks.sessionResolved.set(false);
-		render(ResourcesPage);
+		const { container } = render(ResourcesPage);
 		const heading = screen.getByRole('heading', { level: 1, name: 'Calendar resources' });
 		expect(heading).toHaveClass('sr-only');
 		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
 		expect(mocks.jmapCall).not.toHaveBeenCalled();
 		mocks.sessionResolved.set(true);
 		expect(await screen.findByRole('region', { name: 'Cedar' })).toBeVisible();
+		const outside = container.appendChild(document.createElement('button'));
+		outside.focus();
 		mocks.effectiveCaps.set({ enabledApps: [] });
 		await tick();
+		expect(outside).toHaveFocus();
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
 		expect(screen.getByRole('alert')).toBeVisible();
 		expect(screen.queryByRole('region')).toBeNull();
@@ -248,6 +255,8 @@ describe('/calendar/resources', () => {
 	it('switches the heading, preview and cards in place without fetching again', async () => {
 		render(ResourcesPage);
 		const card = await screen.findByRole('region', { name: 'Cedar' });
+		const back = screen.getByRole('link');
+		back.focus();
 		setLocale('zh');
 		await tick();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('日历资源');
@@ -258,6 +267,7 @@ describe('/calendar/resources', () => {
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Kalenderressourcen');
 		expect(screen.getByText(/Nur Vorschau/)).toBeVisible();
 		expect(card).toHaveTextContent('Arbeitszeiten Unbekannt (Zeitzone unbekannt)');
+		expect(back).toHaveFocus();
 		expect(mocks.jmapCall).toHaveBeenCalledTimes(1);
 	});
 
@@ -286,6 +296,24 @@ describe('/calendar/resources', () => {
 		expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
 		expect(screen.queryByRole('region')).toBeNull();
 		expect(screen.queryByText('No rooms or equipment listed.')).toBeNull();
+	});
+
+	it('moves focus before removing Retry and leaves the return link focused when the read finishes', async () => {
+		const pending = Promise.withResolvers<JmapResponse>();
+		mocks.jmapCall.mockRejectedValueOnce(new Error()).mockReturnValueOnce(pending.promise);
+		render(ResourcesPage);
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		const connected: boolean[] = [];
+		retry.addEventListener('blur', () => connected.push(retry.isConnected));
+		retry.focus();
+		await fireEvent.click(retry);
+		expect(connected).toEqual([true]);
+		expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
+		const back = screen.getByRole('link');
+		back.focus();
+		pending.resolve(reply([room]));
+		await screen.findByRole('region', { name: 'Cedar' });
+		expect(back).toHaveFocus();
 	});
 
 	it('offers retry on failure and distinguishes a verified empty directory', async () => {

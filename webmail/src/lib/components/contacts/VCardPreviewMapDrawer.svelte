@@ -89,7 +89,8 @@
 	const contactId = $derived(contact.id);
 	const cardKey = $derived(JSON.stringify([open, contactId, vCardText]));
 	const hasText = $derived(Boolean(vCardText.trim()));
-	let exportPhase = $state<ExportPhase | null>(null);
+	let currentExport = $state.raw<{ phase: ExportPhase } | null>(null);
+	const exportPhase = $derived(currentExport?.phase);
 	const busy = $derived(exportPhase === 'copying' || exportPhase === 'downloading');
 	let pending = $state.raw<{ id: string; address: string; endpoint: string; failed?: boolean } | null>(null);
 
@@ -97,26 +98,26 @@
 	$effect(() => {
 		const key = cardKey;
 		if (prevCardKey !== undefined && key !== prevCardKey) {
-			exportPhase = null;
+			currentExport = null;
 			pending = null;
 		}
 		prevCardKey = key;
 	});
 	$effect(() => () => {
-		exportPhase = null;
+		currentExport = null;
 		pending = null;
 	});
 
 	async function exportCard(action: 'copy' | 'download') {
 		if (!open || busy || !hasText) return;
-		const originalKey = cardKey;
+		const request = { phase: action === 'copy' ? 'copying' : 'downloading' } as const;
 		const originalText = vCardText;
-		exportPhase = action === 'copy' ? 'copying' : 'downloading';
+		currentExport = request;
 		try {
 			await (action === 'copy' ? onCopy : onDownload)(originalText);
-			if (cardKey === originalKey) exportPhase = action === 'copy' ? 'copied' : 'downloaded';
+			if (currentExport === request) currentExport = { phase: action === 'copy' ? 'copied' : 'downloaded' };
 		} catch {
-			if (cardKey === originalKey) exportPhase = 'failed';
+			if (currentExport === request) currentExport = { phase: 'failed' };
 		}
 	}
 

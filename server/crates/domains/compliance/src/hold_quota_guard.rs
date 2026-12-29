@@ -271,6 +271,9 @@ fn admit_for(
     if usage.active_locations > limits.active_locations {
         return Err(Error::LocationLimit);
     }
+    if holds.len() == MAX_HOLDS {
+        return Err(Error::InventoryTooLarge);
+    }
     Ok(usage)
 }
 
@@ -490,6 +493,20 @@ mod tests {
             assert_eq!(check(limits, &inventory), Err(error));
             assert!(inventory == [HOLD]);
         }
+    }
+
+    #[test]
+    fn new_hold_must_fit_alongside_reserved_history() {
+        let history: Vec<_> = (100_i64..)
+            .take(MAX_HOLDS)
+            .map(|policy_id| Hold {
+                policy_id,
+                expires_at_unix_seconds: Some(20),
+                ..HOLD
+            })
+            .collect();
+        assert!(check(LIMITS, &history[..MAX_HOLDS - 1]).is_ok());
+        assert_eq!(check(LIMITS, &history), Err(Error::InventoryTooLarge));
     }
 
     #[test]

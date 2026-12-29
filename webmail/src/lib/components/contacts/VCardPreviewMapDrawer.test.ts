@@ -122,6 +122,36 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(screen.getByRole('status').textContent).toBe('');
 	});
 
+	it.each(['success', 'failure'])('ignores late copy %s after reopening the same card', async (outcome) => {
+		const { onCopy, onDownload, rerender } = show();
+		let settleCopy!: () => void;
+		const copy = new Promise<void>((resolve, reject) => {
+			settleCopy = outcome === 'success' ? resolve : () => reject(new Error('Copy failed'));
+		});
+		let finishDownload!: () => void;
+		const download = new Promise<void>((resolve) => { finishDownload = resolve; });
+		onCopy.mockReturnValueOnce(copy);
+		onDownload.mockReturnValueOnce(download);
+		await fireEvent.click(button('Copy vCard'));
+		expect(onCopy).toHaveBeenCalledExactlyOnceWith(vCardText);
+		await rerender({ open: false });
+		await rerender({ open: true });
+		await fireEvent.click(button('Download vCard'));
+		expect(onDownload).toHaveBeenCalledExactlyOnceWith(vCardText);
+
+		settleCopy();
+		await Promise.allSettled([copy]);
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Preparing download…');
+		expect(button('Copy vCard')).toBeDisabled();
+		expect(button('Download vCard')).toBeDisabled();
+		finishDownload();
+		await download;
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Download requested.');
+		expect(button('Copy vCard')).toBeEnabled();
+	});
+
 	it('keeps the export lock through a refresh of the same contact and card', async () => {
 		const { onCopy, onDownload, rerender } = show();
 		let finish!: () => void;

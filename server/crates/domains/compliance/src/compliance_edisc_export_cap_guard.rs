@@ -387,12 +387,12 @@ impl ExportCapGuard {
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        export.preflight(live, self.actor, policy)?;
         // Preserve a valid floor even on a refused plaintext attempt.
         if live.held {
             self.held_floor = true;
             self.last_now = now;
         }
+        export.preflight(live, self.actor, policy)?;
         if self.held_floor && !live.encrypted_at_rest {
             return Err(Denial::EncryptionRequired);
         }
@@ -1057,6 +1057,27 @@ mod tests {
             (0, false, 0, 1)
         );
         assert!(f.admit(&mut g, &mut slots, 0).is_ok());
+    }
+
+    #[test]
+    fn rejected_export_label_cannot_discard_the_held_storage_floor() {
+        let f = Fixture::new(KEY, Format::Eml);
+        let mut g = guard(KEY);
+        let mut slots = pool();
+        let held = Live {
+            held: true,
+            ..f.live()
+        };
+        let invalid = Export {
+            label: "",
+            ..f.export()
+        };
+        assert_eq!(
+            g.admit_with(held, invalid, &mut slots, 2, allow),
+            Err(InvalidLabel)
+        );
+        assert_eq!(f.admit(&mut g, &mut slots, 3), Err(EncryptionRequired));
+        assert!(slots.slots.is_empty());
     }
 
     #[test]

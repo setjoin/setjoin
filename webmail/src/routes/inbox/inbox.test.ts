@@ -15,7 +15,21 @@ describe('inbox tag changes', () => {
 	it('requires the requested creation key and a new ID', () => {
 		expect(confirmed(create, { created: { newTag: { id: 'finance' } } })).toBe(true);
 		expect(confirmed(create, { created: { other: { id: 'finance' } } })).toBe(false);
-		expect(confirmed(create, { created: { newTag: { id: '' } } })).toBe(false);
+		expect(confirmed(create, { created: { newTag: { id: 'a-_'.repeat(85) } } })).toBe(true);
+		for (const id of ['', ' finance', 'a/b', 'a'.repeat(256)]) {
+			expect(confirmed(create, { created: { newTag: { id } } })).toBe(false);
+		}
+	});
+
+	it('rejects extra operations in a single-tag receipt but allows empty result collections', () => {
+		const created = { newTag: { id: 'other' } };
+		const updated = { finance: null };
+		const destroyed = ['finance'];
+		expect(confirmed(create, { created, updated, destroyed: [] })).toBe(false);
+		expect(confirmed(rename, { updated, destroyed })).toBe(false);
+		expect(confirmed(remove, { destroyed, created })).toBe(false);
+		expect(confirmed(create, { created, updated: {}, destroyed: [] })).toBe(true);
+		expect(confirmed(remove, { destroyed, created: null, updated: {} })).toBe(true);
 	});
 
 	it('accepts null and object update patches only for the exact tag', () => {

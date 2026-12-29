@@ -12,6 +12,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { Room } from 'livekit-client';
 import { page } from '$app/state';
 import { t } from '$lib/i18n';
+import { MeetError } from '$lib/meet/api';
 import GuestJoinPage from './[slug]/+page.svelte';
 import { authenticated, authInitializing } from '$lib/stores/auth';
 
@@ -513,6 +514,21 @@ describe('guest waiting controls (#897)', () => {
 	const request = (id: number) => ({ requestId: id, secret: String(id) });
 	const exit = () => screen.getByRole('button', { name: 'Leave waiting room' });
 
+	it.each(['', '   '])('shows a fallback alert for blank meeting error detail %#', async (detail) => {
+		const error = Object.create(MeetError.prototype, { detail: { value: detail } });
+		guestJoinRequest.mockRejectedValueOnce(error).mockResolvedValueOnce(request(1)).mockRejectedValueOnce(error);
+		guestPoll.mockResolvedValueOnce({ state: 'expired' });
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('common.error'));
+		expect(screen.getByLabelText('Your name')).toBeEnabled();
+		await fireEvent.click(screen.getByText('Ask to join'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Ask again' }));
+		expect(await screen.findByText(t('common.error'))).toHaveAttribute('role', 'alert');
+		expect(screen.getByRole('button', { name: 'Ask again' })).toBeEnabled();
+		expect(guestPoll).toHaveBeenCalledOnce();
+	});
+
 	it.each([
 		{ requestId: null, secret: String(1) },
 		request(0),
@@ -816,7 +832,9 @@ describe('guest waiting controls (#897)', () => {
 		expect(roomState.lastRoom).toBeUndefined();
 	});
 
-	it('does not re-enter a room on a delayed reconnect decision after voluntary leave', async () => {
+	it.each(['voluntary leave', 'link change'])('does not re-enter a room on a delayed reconnect decision after %s', async (reason) => {
+		const link = new SvelteMap([['slug', 'meet-slug-1']]);
+		Object.defineProperty(page.params, 'slug', { configurable: true, get: () => link.get('slug') });
 		const pending = Promise.withResolvers<typeof admission>();
 		guestJoinRequest.mockResolvedValueOnce(request(1));
 		guestPoll.mockResolvedValueOnce(admission).mockReturnValueOnce(pending.promise);
@@ -825,8 +843,16 @@ describe('guest waiting controls (#897)', () => {
 		await screen.findByTestId('leave');
 		const previous = roomState.lastRoom!;
 		previous.emit('disconnected', 'SERVER_SHUTDOWN');
-		await vi.waitFor(() => expect(guestPoll).toHaveBeenCalledTimes(2));
-		await fireEvent.click(screen.getByTestId('leave'));
+		expect(await screen.findByText(t('meet.guestJoin.reconnecting'))).toHaveAttribute('role', 'status');
+		expect(screen.queryByTestId('leave')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled();
+		expect(previous.disconnect).toHaveBeenCalledOnce();
+		previous.emit('disconnected', 'SERVER_SHUTDOWN');
+		expect(guestPoll).toHaveBeenCalledTimes(2);
+		if (reason === 'voluntary leave') await fireEvent.click(exit());
+		else link.set('slug', 'meet-slug-2');
+		expect(await screen.findByLabelText('Your name')).toHaveValue(reason === 'voluntary leave' ? 'Example' : '');
+		expect(previous.disconnect).toHaveBeenCalledOnce();
 		pending.resolve(admission);
 		await pending.promise;
 		await flushUI();

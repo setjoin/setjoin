@@ -179,6 +179,29 @@ describe('/drive/shared', () => {
 		expect(resend).toHaveBeenCalledOnce();
 	});
 
+	it('keeps the same revision blocked after discovery temporarily loses access during resend', async () => {
+		const { resend } = mount();
+		const pending = Promise.withResolvers<ShareRef>();
+		resend.mockReturnValueOnce(pending.promise);
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+		stores.sessionResolved.set(false);
+		await tick();
+		expect(resend.mock.calls[0][1].aborted).toBe(true);
+		expect(screen.queryByText('Report')).toBeNull();
+		stores.sessionResolved.set(true);
+		await tick();
+		await fireEvent.click(button(copy.en.shares));
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+		pending.resolve({ ...ref, revision: 5 });
+		await pending.promise;
+		await tick();
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(resend).toHaveBeenCalledOnce();
+	});
+
 	it('keeps an unverified receipt distinct from successful delivery', async () => {
 		const { resend } = mount();
 		resend.mockResolvedValueOnce({ ...ref, linkId: 'different', revision: 5 });

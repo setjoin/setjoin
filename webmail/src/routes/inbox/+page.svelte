@@ -424,7 +424,7 @@
 		try {
 			await store.loadEmails(reset);
 			if (!current() || store.listIssue || !store.listConfirmed) return;
-			await loadMailWorkList();
+			void loadMailWorkList();
 			if (current() && reset && store.listConfirmed) {
 				tourHost?.setInboxReadiness(store.emails.length > 0 ? 'loaded-populated' : 'loaded-empty');
 				markProductReady('inbox-list-visible');
@@ -673,7 +673,9 @@
 		try {
 			const t = $page?.url?.searchParams?.get('t');
 			if (!t) return;
-			const match = selectionFromUrl(
+			const selectedId = store.selectedEmail?.id;
+			const member = store.threadList.find((th) => th.id === t)?.emails.find((email) => email.id === selectedId);
+			const match = member ?? selectionFromUrl(
 				store.threadList.map((th) => ({ id: th.id, emails: th.emails, expanded: th.expanded, muted: th.muted })),
 				t,
 			);
@@ -1524,6 +1526,7 @@
 
 	onDestroy(() => {
 		workspaceEpoch++;
+		mailWorkLoadEpoch++;
 		store.onAfterPushReload = null;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();

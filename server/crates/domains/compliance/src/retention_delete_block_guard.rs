@@ -165,7 +165,7 @@ impl RetentionDeleteBlockGuard {
             || live
                 .holds
                 .is_some_and(|h| h.litigation || h.in_place || h.retention_lock);
-        if self.preserved && (self.floor_days..=self.maximum_days).contains(&live.retention_days) {
+        if (self.floor_days..=self.maximum_days).contains(&live.retention_days) {
             self.floor_days = live.retention_days;
         }
         Ok(())
@@ -573,6 +573,27 @@ mod tests {
         );
         assert_eq!(guard.check(locked, extend(7), 0), Err(Shortening));
         assert_eq!(guard.check(LIVE, Purge, 7 * DAY), Err(Preserved));
+    }
+
+    #[test]
+    fn restored_retention_cannot_be_shortened_without_a_hold() {
+        let extended = Snapshot {
+            retention_days: 5,
+            ..LIVE
+        };
+        for holds in [Some(CLEAR), None] {
+            let mut guard = guard();
+            assert_eq!(guard.observe(Snapshot { holds, ..extended }), Ok(()));
+            assert_eq!(guard.check(LIVE, Purge, 2 * DAY), Err(Shortening));
+            assert_eq!(
+                guard.check(extended, Delete, 5 * DAY - 1),
+                Err(RetentionActive)
+            );
+            assert_eq!(
+                guard.check(extended, Purge, 5 * DAY),
+                Ok(Decision::EligibleForDeletionReview)
+            );
+        }
     }
 
     #[test]
