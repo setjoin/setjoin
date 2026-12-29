@@ -154,11 +154,14 @@
 	}
 
 	function handleBatchKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			clearSelection({ restoreFocus: true });
-		}
+		if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		// Nested popups handle Escape on the shared document stack.
+		if (!(e.target instanceof Element)) return;
+		const owner = e.target.closest('[role="menu"], [role="dialog"], [data-batch-toolbar]');
+		if (owner !== e.currentTarget) return;
+		e.preventDefault();
+		e.stopPropagation();
+		clearSelection({ restoreFocus: true });
 	}
 
 	function handleSort(col: TableColumn) {

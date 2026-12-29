@@ -72,7 +72,7 @@
 	}
 
 	function onTriggerKeydown(e: KeyboardEvent) {
-		if (disabled) return;
+		if (disabled || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			void openMenu('Home');
@@ -83,13 +83,10 @@
 	}
 
 	function onItemKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
 			e.preventDefault();
 			focusItem(nextEnabledMenuIndex(items, activeIndex, e.key));
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			close(true);
 		} else if (e.key === 'Tab') {
 			open = false; // let focus proceed naturally
 		}
@@ -100,6 +97,10 @@
 		onSelect?.(item.id);
 		close(true);
 	}
+
+	$effect(() => {
+		if (open && (disabled || !items.some((item) => !item.disabled))) close(!disabled);
+	});
 
 	$effect(() => {
 		if (!open) return;

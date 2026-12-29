@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
 import { t } from '$lib/i18n';
+import Menu from './Menu.svelte';
 import Table from './Table.svelte';
 import type { TableColumn } from './table';
 
@@ -228,6 +229,28 @@ describe('Table', () => {
 		expect(container.querySelector('[data-cross-page-banner="true"]')?.textContent).toContain(
 			'All 50 matching items selected.'
 		);
+	});
+
+	it('leaves Escape to a nested menu before clearing the batch selection', async () => {
+		render(Table, { columns, rows, selectable: true });
+		const checkbox = screen.getByRole('checkbox', { name: /alpha\.txt/i });
+		await fireEvent.click(checkbox);
+		render(Menu, {
+			target: screen.getByRole('region', { name: t('table.batch.toolbar') }),
+			props: { label: 'Actions', items: [{ id: 'move', label: 'Move' }] }
+		});
+		const trigger = screen.getByRole('button', { name: 'Actions' });
+		await fireEvent.click(trigger);
+		const item = screen.getByRole('menuitem', { name: 'Move' });
+		await fireEvent.keyDown(item, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(checkbox).toBeChecked();
+		expect(trigger).toHaveFocus();
+		await fireEvent.keyDown(trigger, { key: 'Escape', isComposing: true });
+		expect(checkbox).toBeChecked();
+		await fireEvent.keyDown(trigger, { key: 'Escape' });
+		expect(checkbox).not.toBeChecked();
+		expect(checkbox).toHaveFocus();
 	});
 
 	it('clears selection and restores focus on Cancel click or Escape inside batch toolbar', async () => {

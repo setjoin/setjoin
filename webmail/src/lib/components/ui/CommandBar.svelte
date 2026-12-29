@@ -44,12 +44,13 @@
 	}: Props = $props();
 
 	const OVERFLOW_ENTRY_ID = '__sj_cmdbar_overflow__';
+	const MENU_TRIGGER = 'button[aria-haspopup="menu"]';
 
 	let toolbarEl = $state<HTMLDivElement | null>(null);
 	let measuredWidth = $state(0);
 	let measuredSlotWidths = $state<Record<string, number>>({});
 	let lastSlotWidths: Record<string, number> = {};
-	let activeId = $state<string | null>(null);
+	let active = $state<{ id: string; splitTrigger: boolean } | null>(null);
 	let slotEls = $state<Record<string, HTMLElement | null>>({});
 
 	const resolvedOverflowLabel = $derived(overflowLabel ?? t('commandBar.moreActions'));
@@ -79,29 +80,35 @@
 		id: string;
 		kind: CommandBarItemKind;
 		disabled?: boolean;
+		splitTrigger: boolean;
 	}
 
 	const navEntries = $derived.by<NavEntry[]>(() => {
-		const entries: NavEntry[] = visibleItems.map((it) => ({
-			id: it.id,
-			kind: it.kind ?? 'button',
-			disabled: it.disabled
-		}));
+		const entries: NavEntry[] = [];
+		for (const item of visibleItems) {
+			const { id, kind = 'button', disabled } = item;
+			entries.push({ id, kind, disabled, splitTrigger: false });
+			if (kind === 'split' && item.splitItems?.length) {
+				entries.push({ id, kind, disabled, splitTrigger: true });
+			}
+		}
 		if (hasOverflow) {
-			entries.push({ id: OVERFLOW_ENTRY_ID, kind: 'menu', disabled: false });
+			entries.push({ id: OVERFLOW_ENTRY_ID, kind: 'menu', splitTrigger: false });
 		}
 		return entries;
 	});
 
 	const activeNavIndex = $derived.by(() => {
-		if (activeId) {
+		if (active) {
+			const { id, splitTrigger } = active;
 			const idx = navEntries.findIndex(
-				(e) => e.id === activeId && e.kind !== 'separator' && !e.disabled
+				(e) => e.id === id && e.splitTrigger === splitTrigger && e.kind !== 'separator' && !e.disabled
 			);
 			if (idx !== -1) return idx;
 		}
 		return nextToolbarIndex(-1, 'ArrowRight', navEntries);
 	});
+	const activeEntry = $derived(navEntries[activeNavIndex]);
 
 	const overflowMenuEntries = $derived.by(() => {
 		const entries: Array<{
@@ -166,15 +173,21 @@
 		match?.run();
 	}
 
-	function focusSlotButton(entryId: string) {
-		const slot = slotEls[entryId];
-		const btn = slot?.querySelector('button:not([disabled])') as HTMLButtonElement | null;
-		btn?.focus();
+	function focusSlotButton(entry: NavEntry) {
+		const selector = entry.splitTrigger ? MENU_TRIGGER : 'button:not([disabled])';
+		slotEls[entry.id]?.querySelector<HTMLButtonElement>(selector)?.focus();
+	}
+
+	function ownsTarget(target: EventTarget | null): target is HTMLElement {
+		return (
+			target instanceof HTMLElement &&
+			target.closest('[role="toolbar"], [role="menu"], [role="dialog"]') === toolbarEl
+		);
 	}
 
 	function handleToolbarKeydown(e: KeyboardEvent) {
-		const target = e.target as HTMLElement | null;
-		if (target?.closest('[role="menu"], [role="dialog"]')) return;
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (!ownsTarget(e.target)) return;
 
 		if (
 			e.key !== 'ArrowRight' &&
@@ -189,15 +202,12 @@
 		if (nextIdx === -1) return;
 
 		e.preventDefault();
-		const targetEntry = navEntries[nextIdx];
-		activeId = targetEntry.id;
-		focusSlotButton(targetEntry.id);
+		focusSlotButton(navEntries[nextIdx]);
 	}
 
-	function recordSlotFocus(entry: NavEntry) {
-		if (entry.kind !== 'separator' && !entry.disabled) {
-			activeId = entry.id;
-		}
+	function recordSlotFocus(id: string, event: FocusEvent, split = false) {
+		if (!ownsTarget(event.target)) return;
+		active = { id, splitTrigger: split && event.target.matches(MENU_TRIGGER) };
 	}
 
 	$effect(() => {
@@ -264,11 +274,11 @@
 				aria-orientation="vertical"
 			></span>
 		{:else}
-			{@const isTabStop = navEntries[activeNavIndex]?.id === item.id}
+			{@const isTabStop = activeEntry?.id === item.id}
 			<span
 				class="sj-cmdbar__slot"
 				bind:this={slotEls[item.id]}
-				onfocusin={() => recordSlotFocus({ id: item.id, kind: item.kind ?? 'button', disabled: item.disabled })}
+				onfocusin={(event) => recordSlotFocus(item.id, event, item.kind === 'split')}
 			>
 				{#if item.kind === 'icon'}
 					<IconButton
@@ -310,8 +320,8 @@
 						tooltip={item.tooltip}
 						align={item.align ?? 'start'}
 						disabled={item.disabled}
-						primaryTabIndex={isTabStop ? 0 : -1}
-						triggerTabIndex={isTabStop ? 0 : -1}
+						primaryTabIndex={isTabStop && !activeEntry.splitTrigger ? 0 : -1}
+						triggerTabIndex={isTabStop && activeEntry.splitTrigger ? 0 : -1}
 						onclick={item.onclick}
 						onSelect={item.onSplitSelect}
 					/>
@@ -333,14 +343,14 @@
 	{/each}
 
 	{#if hasOverflow}
-		{@const overflowTabStop = navEntries[activeNavIndex]?.id === OVERFLOW_ENTRY_ID}
+		{@const overflowTabStop = activeEntry?.id === OVERFLOW_ENTRY_ID}
 		{#if firstEndAlignIndex === -1}
 			<div class="sj-cmdbar__spacer" aria-hidden="true"></div>
 		{/if}
 		<span
 			class="sj-cmdbar__slot sj-cmdbar__overflow"
 			bind:this={slotEls[OVERFLOW_ENTRY_ID]}
-			onfocusin={() => recordSlotFocus({ id: OVERFLOW_ENTRY_ID, kind: 'menu' })}
+			onfocusin={(event) => recordSlotFocus(OVERFLOW_ENTRY_ID, event)}
 		>
 			<Menu
 				items={overflowMenuItems}
