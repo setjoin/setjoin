@@ -739,9 +739,24 @@ of calendar write access. Only the resolved owner or a delegate with
 `send_as` on that person's enabled primary mailbox can act as the organizer.
 The resolved identity supplies the organizer name. Denials record `BZ002`.
 
-The target's `message_copy_for_sent_as_enabled` and
-`message_copy_for_send_on_behalf_enabled` both default to true. The V017
-administrative policy trigger protects both columns. At handoff,
+V025 initially enabled both `message_copy_for_sent_as_enabled` and
+`message_copy_for_send_on_behalf_enabled`.
+[V035](dbschema/V035__longtail_r1_consolidation_and_smtp_fence.sql) changed both
+column defaults to false and preserved existing values. Inserts that omit
+both flags get delegate-only placement for both modes even though
+`delegated_sent_policy` defaults to `both`. Adding a delegate leaves the
+flags unchanged. This differs from the dual-copy default for new shared
+mailboxes specified in #1548 Q2, #1553 and
+[ARCH-044](../docs/adr/ARCH-044-unified-mailbox-primitive-and-orthogonal-policies.md).
+
+The [policy trigger](reducers/mail_policy_write_guard.sql) accepts matching
+flags on insert with policy `both`. An authorized sharing administrator can
+change either flag through the worker-only
+[`mail_delegation_policy_set`](reducers/mail_delegation_policy_set.sql).
+A JSON patch preserves omitted settings. For [Exchange cutover](../server/crates/domains/mailboxes/RUNNER_EXCHANGE.md#ews-cutover-1563-1564-stage-b),
+provision the target to match both source settings before freeze.
+
+At handoff,
 [`mail_sent_policy`](reducers/mail_sent_policy.sql) selects the flag for the
 verified mode. A missing target, missing or unknown policy, or null flag for
 the selected mode raises `BZ003`. An enabled flag preserves existing placement.

@@ -385,18 +385,23 @@ async fn check_placement(app: &AppPool, target: &Account, sent_as: bool, behalf:
         .run_mailbox_read_pipelined(
             &target.select(target),
             "SELECT message_copy_for_sent_as_enabled, message_copy_for_send_on_behalf_enabled,
-                    public.mail_sent_policy(m, 'send_as'), public.mail_sent_policy(m, 'send_on_behalf')
+                    public.mail_sent_policy(m, 'send_as'), public.mail_sent_policy(m, 'send_on_behalf'),
+                    public.mail_sent_policy(m, 'owner'), delegated_sent_policy, is_primary
              FROM public.mailboxes m WHERE id = $1 AND user_id = $2",
             &[(&target.mailbox, Type::INT8), (&target.user, Type::INT8)],
         )
         .await
         .unwrap();
+    assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(row.get::<_, bool>(0), sent_as);
     assert_eq!(row.get::<_, bool>(1), behalf);
     let expected = |enabled| if enabled { "both" } else { "delegate_only" };
     assert_eq!(row.get::<_, String>(2), expected(sent_as));
     assert_eq!(row.get::<_, String>(3), expected(behalf));
+    assert_eq!(row.get::<_, String>(4), "shared_only");
+    assert_eq!(row.get::<_, String>(5), "both");
+    assert!(row.get::<_, bool>(6));
 }
 
 #[tokio::test]
@@ -408,18 +413,23 @@ async fn sent_copy_flags_persist_independently_across_transactions() {
         "ex13_sent_copy",
         [Some("sharing.manage"), None],
         async |app, target, other| {
-            check_placement(app, target, true, true).await;
+            // V035 and the mailboxes DOX specify sender-only defaults for new rows.
+            // Both fixtures are bound primaries. Neither provisions a shared mailbox.
+            check_placement(app, target, false, false).await;
+            check_placement(app, other, false, false).await;
             let denied = write(
                 app,
                 &target.select(target),
-                "UPDATE public.mailboxes SET message_copy_for_sent_as_enabled = false
+                "UPDATE public.mailboxes SET message_copy_for_sent_as_enabled = true
                  WHERE id = $1 AND user_id = $2 RETURNING id",
                 &[(&target.mailbox, Type::INT8), (&target.user, Type::INT8)],
             )
             .await
             .unwrap_err();
             assert_eq!(denied.sqlstate.as_deref(), Some("42501"));
-            for (sent_as, behalf) in [(false, true), (false, false), (true, false)] {
+            check_placement(app, target, false, false).await;
+            check_placement(app, other, false, false).await;
+            for (sent_as, behalf) in [(true, false), (true, true), (false, true), (false, false)] {
                 // V025 protects both columns with mail_policy_write_guard. Mirror
                 // the authorized policy transaction in ex13_05_delegate_send_copy.pg.
                 let tx = worker.transaction().await.unwrap();
@@ -443,7 +453,7 @@ async fn sent_copy_flags_persist_independently_across_transactions() {
                 assert_eq!(changed, 1);
                 tx.commit().await.unwrap();
                 check_placement(app, target, sent_as, behalf).await;
-                check_placement(app, other, true, true).await;
+                check_placement(app, other, false, false).await;
             }
         },
     )
