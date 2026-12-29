@@ -51,9 +51,9 @@
 		book.isShared && book.role === 'owner' && book.id !== page?.notebookId));
 
 	$effect(() => {
-		store.dirty = title !== (page?.title ?? '') || text !== original || files.length > 0
+		store.dirty = title !== (page?.title ?? '') || files.length > 0
 			|| categories !== initialCategories || color !== (page?.color ?? '')
-			|| !!parent || (rich && JSON.stringify(doc) !== initial);
+			|| !!parent || (rich ? JSON.stringify(doc) !== initial : text !== original);
 	});
 
 	function format() {

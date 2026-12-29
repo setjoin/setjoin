@@ -25,7 +25,7 @@ const second = {
 };
 
 function setup(overrides: Partial<Props> = {}) {
-	const onSubmit = vi.fn<(request: OutlookImportRequest) => Promise<void>>().mockResolvedValue(undefined);
+	const onSubmit = vi.fn<(request: OutlookImportRequest) => Promise<void | 'invalid'>>().mockResolvedValue(undefined);
 	const onClose = vi.fn();
 	const view = render(NotesOutlookImportDialog, {
 		batch, items: [conflict, second], ...overrides, onSubmit, onClose
@@ -105,6 +105,21 @@ describe('Outlook import batches', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('keeps a cancellation pending when a conflict page changes', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Cancel import'));
+		await fireEvent.click(button('Discard remaining notes'));
+		await rerender({ items: [{ ...conflict, pageRevision: 8 }, second] });
+		expect(button('Cancel import')).toBeDisabled();
+		expect(button('Apply update')).toBeDisabled();
+		pending.resolve();
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Request accepted');
+		expect(onSubmit).toHaveBeenCalledOnce();
+	});
+
 	it('drops cancellation confirmation when the batch changes', async () => {
 		const { rerender, onSubmit } = setup();
 		await fireEvent.click(button('Cancel import'));
@@ -157,6 +172,35 @@ describe('Outlook invalid note correction', () => {
 		await fireEvent.click(button('Retry'));
 		expect(onSubmit.mock.calls[1]).toStrictEqual(onSubmit.mock.calls[0]);
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('preserves a correction and its retry key across unrelated conflict updates', async () => {
+		const { onSubmit, rerender } = setup({ items: [missing, conflict, second] });
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
+		await fireEvent.input(field('Source note ID'), { target: { value: 'note' } });
+		await fireEvent.click(button('Save correction'));
+		await rerender({ items: [missing, { ...conflict, pageRevision: 8 }, second] });
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.click(button('Save correction'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+		pending.reject(new Error('failed'));
+		await screen.findByRole('alert');
+		await rerender({ items: [missing, { ...conflict, pageRevision: 9 }, second] });
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit).toHaveBeenCalledTimes(2);
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('reports a rejected conflict decision even when a correction form is present', async () => {
+		const { onSubmit } = setup({ items: [missing, conflict, second] });
+		onSubmit.mockResolvedValueOnce('invalid');
+		await fireEvent.click(button('Keep existing'));
+		expect(screen.getByRole('alert')).toHaveTextContent('Request rejected');
+		expect(screen.getByRole('dialog')).not.toHaveTextContent('Correction rejected');
+		expect(button('Keep existing')).toBeEnabled();
 	});
 
 	it('drops the draft and ignores a late failure when the item revision changes', async () => {

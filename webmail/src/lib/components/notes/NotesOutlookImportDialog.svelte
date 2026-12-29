@@ -67,12 +67,19 @@
 	});
 	const correctionKey = $derived(JSON.stringify([batch.batchId, batch.revision, target?.itemId, target?.revision]));
 
-	// A refreshed batch or reviewed item supersedes even an unsettled request.
-	const reviewKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status,
-		current?.itemId, current?.revision, current?.pageRevision, correctionKey]));
+	// Only a change to the submitted batch or item can retire its retry key.
+	const batchKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status]));
+	let submittedKey = $state('');
+	function reviewKey(kind: OutlookImportRequest['kind']) {
+		if (kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
+		if (kind === 'resolve') return JSON.stringify([batchKey, current?.itemId, current?.revision, current?.pageRevision]);
+		return batchKey;
+	}
+
 	$effect.pre(() => {
-		void reviewKey;
+		void batchKey;
 		confirming = false;
+		if (!request || submittedKey === reviewKey(request.kind)) return;
 		request = undefined;
 		phase = 'idle';
 	});
@@ -134,6 +141,7 @@
 	async function send(next: OutlookImportRequest) {
 		if (locked && !(phase === 'failed' && next === request)) return;
 		confirming = false;
+		submittedKey = reviewKey(next.kind);
 		request = next;
 		phase = 'sending';
 		try {
@@ -200,7 +208,7 @@
 							<ImportCorrection rawPayload={target.rawPayload} onCorrect={correct}
 								disabled={locked || !validRevision(target.revision) || !validRevision(batch.revision)} />
 						{/key}
-						{#if phase === 'rejected'}
+						{#if phase === 'rejected' && request?.kind === 'correct'}
 							<p role="alert">{msg('Correction rejected. Check the fields and note size.',
 								'更正未通过，请检查各字段和便笺大小。', 'Korrektur abgelehnt. Prüfen Sie Felder und Größe der Notiz.')}</p>
 						{/if}
@@ -251,6 +259,10 @@
 			{/if}
 		</div>
 		{#if phase === 'failed'}<p role="alert">{t('notes.unknown')}</p>{/if}
+		{#if phase === 'rejected' && request?.kind !== 'correct'}
+			<p role="alert">{msg('Request rejected. Review the import and try again.',
+				'请求被拒绝。请检查导入内容后重试。', 'Anfrage abgelehnt. Prüfen Sie den Import und versuchen Sie es erneut.')}</p>
+		{/if}
 	{/snippet}
 	{#snippet footer()}
 		<div class="actions">

@@ -214,6 +214,22 @@ describe('Note editor', () => {
 		expect(done).toBeDisabled();
 	});
 
+	it('clears dirty state when a plain-text edit is reverted in the link editor', async () => {
+		const { store } = fixture('editor');
+		render(NotePageEditor, { store });
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: 'Temporary' } });
+		await click('Edit links');
+		expect(store.dirty).toBe(true);
+		await fireEvent.input(screen.getByDisplayValue('Temporary'), { target: { value: 'Visible' } });
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.write).not.toHaveBeenCalled();
+		await fireEvent.input(screen.getByLabelText('Link URL'), { target: { value: 'https://example.test/' } });
+		expect(store.dirty).toBe(true);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+	});
+
 	it.each(['\u0001', '\u007f', '\u0080'])('blocks a link containing control character %j', async control => {
 		const { store } = fixture('editor');
 		render(NotePageEditor, { store });
