@@ -132,6 +132,20 @@ describe('PdfSet WASM host startup', () => {
 		expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
 	});
 
+	it.each(['deleteProtected', 'legalHold', 'worm', 'signed'] as const)(
+		'rejects a change to %s during budget reads even when admission stays ReadOnly', field => {
+			const document = { ...options.document, admission: 'ReadOnly' as const };
+			const budget = {
+				...options.budget,
+				get timeoutMs() {
+					Object.assign(document, { [field]: true });
+					return options.budget.timeoutMs;
+				}
+			};
+			expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
+		}
+	);
+
 	it.each([{ pageCount: 1 }, { authorized: false }])(
 		'rejects an in-place change to %j during the final document read', change => {
 			const document = { ...options.document };

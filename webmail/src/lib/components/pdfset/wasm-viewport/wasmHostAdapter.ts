@@ -7,6 +7,7 @@ import { viewportModel, type Tile, type ViewportProps } from './viewportModel';
 import { WorkerTerminationError } from './wasmWorker';
 
 const PAGE_BYTES = 65_536;
+const VERSION_FIELDS = ['pageCount', 'deleteProtected', 'legalHold', 'worm', 'signed'] as const;
 const DENY_DIRECTIVES = new SvelteSet([
 	'default-src', 'connect-src', 'base-uri', 'object-src', 'frame-ancestors', 'form-action',
 	'script-src', 'worker-src', 'style-src', 'img-src', 'font-src', 'media-src', 'frame-src',
@@ -75,7 +76,10 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	// Reading viewport inputs and copying the version can synchronously change policy or grants.
 	if (options.document !== document || pdfAdmissionState(document).admission !== admission
 		|| Object.getOwnPropertyDescriptor(document, 'authorized')?.value !== true
-		|| !Object.is(Object.getOwnPropertyDescriptor(document, 'pageCount')?.value, version.pageCount)) {
+		|| VERSION_FIELDS.some(key => !Object.is(
+			Object.getOwnPropertyDescriptor(document, key)?.value,
+			Object.getOwnPropertyDescriptor(version, key)?.value
+		))) {
 		throw new Error('Rejected');
 	}
 	requireRendererPolicy(options);
