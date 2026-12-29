@@ -93,13 +93,18 @@
 	const busy = $derived(exportPhase === 'copying' || exportPhase === 'downloading');
 	let pending = $state.raw<{ id: string; address: string; endpoint: string; failed?: boolean } | null>(null);
 
+	let prevCardKey: string | undefined;
 	$effect(() => {
-		void cardKey;
-		if (!open) return;
-		return () => {
+		const key = cardKey;
+		if (prevCardKey !== undefined && key !== prevCardKey) {
 			exportPhase = null;
 			pending = null;
-		};
+		}
+		prevCardKey = key;
+	});
+	$effect(() => () => {
+		exportPhase = null;
+		pending = null;
 	});
 
 	async function exportCard(action: 'copy' | 'download') {

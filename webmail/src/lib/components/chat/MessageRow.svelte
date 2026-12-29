@@ -158,18 +158,18 @@
 
 	// ── translate (reuse /assist) — A3 QoL Task 15 ──────────────────────
 	let translated = $state<string | null>(null);
-	const translationId = $derived(message.messageId);
-	const translationBody = $derived(message.body);
+	const translationKey = $derived(JSON.stringify([channelId, message.messageId, message.body, isDeleted, $locale]));
+	let prevTranslationKey: string | undefined;
 	let translationRevision = 0;
 	$effect.pre(() => {
-		channelId;
-		translationId;
-		translationBody;
-		isDeleted;
-		$locale;
-		translated = null;
-		return () => { translationRevision++; };
+		const key = translationKey;
+		if (prevTranslationKey !== undefined && key !== prevTranslationKey) {
+			translated = null;
+			translationRevision++;
+		}
+		prevTranslationKey = key;
 	});
+	$effect(() => () => { translationRevision++; });
 	async function doTranslate(): Promise<void> {
 		moreOpen = false;
 		const revision = ++translationRevision;

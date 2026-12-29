@@ -183,6 +183,8 @@ function edgeOrigin(): string {
  * replayable bodies (including FormData for multipart uploads) survive intact
  * into {@link httpRequest} and its 401 `dpop_admission` replay loop.
  */
+const edgeRequests = new WeakSet<object>();
+
 class EdgeRequest extends Request {
 	readonly edgeRawUrl: string;
 	readonly edgeRawBody: BodyInit | null | undefined;
@@ -214,6 +216,7 @@ class EdgeRequest extends Request {
 		this.edgeSignal = init?.signal;
 		this.edgeCredentials = init?.credentials;
 		this.edgeKeepalive = init?.keepalive;
+		edgeRequests.add(this);
 	}
 }
 
@@ -327,16 +330,17 @@ export function createDpopEdgeFetch(options: EdgeClientOptions = {}): typeof fet
 		let credentials: RequestCredentials | undefined;
 		let keepalive: boolean | undefined;
 
-		if (input instanceof EdgeRequest) {
-			path = toRootRelativePath(input.edgeRawUrl);
-			method = (init?.method ?? input.edgeMethod).toUpperCase();
-			body = init && 'body' in init ? init.body : input.edgeRawBody;
+		if (edgeRequests.has(input as object)) {
+			const edgeReq = input as EdgeRequest;
+			path = toRootRelativePath(edgeReq.edgeRawUrl);
+			method = (init?.method ?? edgeReq.edgeMethod).toUpperCase();
+			body = init && 'body' in init ? init.body : edgeReq.edgeRawBody;
 			// Prefer `input.headers` so openapi-fetch `onRequest` middleware header
 			// mutations are preserved rather than overwritten by initial raw headers.
-			headers = normalizeHeadersForBody(init?.headers ?? input.headers, body);
-			signal = init?.signal ?? input.edgeSignal;
-			credentials = init?.credentials ?? input.edgeCredentials;
-			keepalive = init?.keepalive ?? input.edgeKeepalive;
+			headers = normalizeHeadersForBody(init?.headers ?? edgeReq.headers, body);
+			signal = init?.signal ?? edgeReq.edgeSignal;
+			credentials = init?.credentials ?? edgeReq.edgeCredentials;
+			keepalive = init?.keepalive ?? edgeReq.edgeKeepalive;
 		} else if (input instanceof Request) {
 			path = toRootRelativePath(input.url);
 			method = (init?.method ?? input.method ?? 'GET').toUpperCase();

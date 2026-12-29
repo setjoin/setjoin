@@ -86,11 +86,20 @@
 		}
 	}
 
+	let prevLoadKey: string | undefined;
 	$effect(() => {
-		if (!open) return;
-		void load();
-		return () => { listRequest++; };
+		const key = JSON.stringify([open, nodeId, showClosed]);
+		if (!open) {
+			prevLoadKey = key;
+			listRequest++;
+			return;
+		}
+		if (key !== prevLoadKey) {
+			prevLoadKey = key;
+			void load();
+		}
 	});
+	$effect(() => () => { listRequest++; });
 
 	function toggleShowClosed() {
 		showClosed = !showClosed;

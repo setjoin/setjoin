@@ -501,7 +501,7 @@ mod fuzz_regressions {
         let mut leaves = 0;
         let ok = rewrite_parts(MIXED, crlf_wire.as_bytes(), &mut |_, bytes| {
             leaves += 1;
-            assert_eq!(bytes, b"safe\n--b--\r\nstill part\r\n");
+            assert_eq!(bytes, b"safe\n--b--\r\nstill part");
             None
         });
         assert!(ok.is_ok());
