@@ -57,16 +57,7 @@ async fn sequencing_and_bounds() {
             (
                 "command-token",
                 one(&[
-                    HELLO,
-                    Capabilities,
-                    OK,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    BYE,
+                    HELLO, SYNTAX, OK, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, BYE,
                 ]),
             ),
             (
@@ -77,6 +68,36 @@ async fn sequencing_and_bounds() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn malformed_commands_preserve_the_chunked_transaction() {
+    let case = json!({
+        "name": "malformed-commands-during-bdat",
+        "steps": [
+            {"send": ""},
+            {"send": "HELO\r\n"},
+            {"send": "MAIL FROM:<>\r\n"},
+            {"send": "ehlo remote.test\r\n"},
+            {"send": "MAIL FROM:<>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "BDAT 1\r\nx"},
+            {"send": concat!(
+                "EHLO a b\r\nHELO a\tb\r\nRSET extra\r\n",
+                "DATA \r\nSTARTTLS extra\r\nQUIT extra\r\n"
+            )},
+            {"send": format!("BDAT 998 LAST\r\n{}", "x".repeat(998))},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    let mut replies = one(&[HELLO, SYNTAX, NEED_EHLO, Capabilities, OK, OK, OK]);
+    replies.push(vec![SYNTAX; 6]);
+    replies.push(vec![Code(
+        550,
+        "Line too long: line 1 exceeds 998 characters (999)",
+    )]);
+    replies.push(vec![BYE]);
+    conversation(&case, replies).await;
 }
 
 #[tokio::test]

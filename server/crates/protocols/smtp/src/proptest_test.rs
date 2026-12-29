@@ -145,7 +145,7 @@ proptest! {
 
     #[test]
     fn smtp_framing_command_and_data_never_panic_on_arbitrary_bytes(
-        raw in proptest::collection::vec(any::<u8>(), 0..512),
+        raw in proptest::collection::vec(any::<u8>(), 0..1100),
     ) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -164,9 +164,14 @@ proptest! {
             let _ = data(&mut reader2, sem).await;
         });
 
-        let has_overlong = raw
-            .split(|&b| b == b'\n')
-            .any(|l| l.strip_suffix(b"\r").unwrap_or(l).len() > 998);
+        let has_overlong = raw.split_inclusive(|&b| b == b'\n').any(|line| {
+            let limit = match line {
+                [.., b'\r', b'\n'] => 1000,
+                [.., b'\n'] => 999,
+                _ => 998,
+            };
+            line.len() > limit
+        });
         prop_assert_eq!(long_line(&raw).is_some(), has_overlong);
     }
 

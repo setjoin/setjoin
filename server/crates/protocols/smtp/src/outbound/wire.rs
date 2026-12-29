@@ -309,6 +309,11 @@ impl Session {
         self.write_command(line).await?;
         self.line().await
     }
+    pub(super) async fn reset(&mut self) -> bool {
+        self.command("RSET")
+            .await
+            .is_ok_and(|line| code(&line) == 250)
+    }
     pub async fn ehlo(&mut self, hostname: &str) -> Result<bool, String> {
         // STARTTLS invalidates every extension from the plaintext EHLO.
         self.extensions = Extensions::default();
@@ -953,6 +958,22 @@ mod tests {
             sent(session, peer).await,
             b"EHLO mail.test\r\nEHLO mail.test\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn pooled_reset_requires_a_complete_250_reply() {
+        for (reply, reusable) in [
+            ("250 clean\r\n", true),
+            ("250-first\r\n250\r\n", true),
+            ("221 closing\r\n", false),
+            ("251 forwarded\r\n", false),
+            ("250 partial", false),
+            ("421 unavailable\r\n", false),
+        ] {
+            let (mut session, peer) = scripted(reply.as_bytes()).await;
+            assert_eq!(session.reset().await, reusable, "{reply:?}");
+            assert_eq!(sent(session, peer).await, b"RSET\r\n");
+        }
     }
 
     #[tokio::test]
