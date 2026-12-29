@@ -1097,20 +1097,29 @@
 				if (visible()) showToast(t('compose.messageHeld'));
 				return 'held';
 			}
-			const submissionId = reply.submissionId;
-			if (!submissionId) return 'failed';
 			if (!visible()) return 'accepted';
+			const { submissionId, undoUntil } = reply;
+			const now = Date.now();
+			const deadline = Math.min(undoUntil ?? 0, now + 5000);
+			const remaining = deadline - now;
+			if (!submissionId || remaining <= 0) {
+				showToast(t('compose.sent'));
+				return 'accepted';
+			}
 
-			// The Cancel action follows this accepted submission, not the row
-			// selected later. Releasing the toast also releases its closure.
+			// The action belongs to this reply even after another row is selected.
+			// Pausing the toast cannot extend the accepted deadline.
+			const account = prepared.accountId;
+			const current = () => owner() && onlineMailPrimary($jmapSession) === account;
 			let used = false;
-			showToast('Sending in 5s…', {
-				actionLabel: 'Cancel',
-				durationMs: 5000,
+			showToast(t('compose.sendingIn', { n: String(Math.ceil(remaining / 1000)) }), {
+				actionLabel: t('compose.cancel'),
+				durationMs: remaining,
 				onAction: async () => {
-					if (used || !owner()) return;
+					if (used || !current()) return;
 					used = true;
-					await actionStore.cancelReply(submissionId, owner);
+					const cancelled = Date.now() < deadline && await actionStore.cancelReply(submissionId, current, account);
+					if (!cancelled && current()) showToast(t('mail.cancel_failed'), { variant: 'danger' });
 				},
 			});
 			return 'accepted';

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
 import { SvelteDate } from 'svelte/reactivity';
 import { JmapMethodError } from '$lib/jmap/client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
@@ -831,7 +831,21 @@ describe('EmailActionStore.dispatch — sendReply', () => {
 		expect(() => assertQueueInput(draft)).not.toThrow();
 	});
 
-	it('creates a reply draft and submits it with a 5s undo window, returning the submission id', async () => {
+	// webmail/DOX.md, Undo-send. The legacy personal path only schedules
+	// cancellation when sendAt is in the future (jmap_email_submission.sql).
+	it('schedules a personal reply for five seconds and keeps its confirmed deadline', async () => {
+		const now = Date.parse('2030-01-01T00:00:00Z');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		onTestFinished(() => { clock.mockRestore(); });
+		loadSession.mockResolvedValueOnce({
+			username: 'me@setjoin.local', primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+			accounts: { '41': { isPersonal: true } },
+		});
+		emailSubmissionSet.mockResolvedValueOnce({ kind: 'online', response: {
+			accountId: '41', created: { 'sub-1': {
+				id: 'eReply', emailId: 'eReply', undoStatus: 'pending', sendAt: '2030-01-01T08:00:05+08:00',
+			} },
+		} });
 		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'eReply' } } } });
 		const target = em('e1', { subject: 'Hi', from: [{ email: 'alice@example.com' }] });
 		const host = makeHost({ selectedEmail: target });
@@ -841,16 +855,45 @@ describe('EmailActionStore.dispatch — sendReply', () => {
 			type: 'sendReply',
 			email: target,
 			text: 'thanks',
-			selfEmail: 'me@setjoin.local',
+			selfEmail: 'me@setjoin.local', sourceAccount: '41',
 		});
 
 		const created = emailSet.mock.calls[0][0] as Record<string, { subject: string; inReplyTo: string }>;
 		expect(created['reply-1'].subject).toBe('Re: Hi');
 		expect(created['reply-1'].inReplyTo).toBe('e1');
-		const sub = emailSubmissionSet.mock.calls[0][0] as Record<string, { emailId: string; onSendUndoWindowSeconds: number }>;
-		expect(sub['sub-1'].emailId).toBe('eReply');
-		expect(sub['sub-1'].onSendUndoWindowSeconds).toBe(5);
-		expect(res).toEqual({ reply: { submissionId: 'eReply', offline: false } });
+		expect(emailSet.mock.calls[0][3]).toBeNull();
+		expect(emailSubmissionSet.mock.calls[0][1]).toBeNull();
+		const submitted = emailSubmissionSet.mock.calls[0][0];
+		expect(submitted['sub-1']).toMatchObject({
+			emailId: 'eReply', onSendUndoWindowSeconds: 5, sendAt: '2030-01-01T00:00:05.000Z',
+		});
+		expect(() => assertQueueInput(submitted)).not.toThrow();
+		expect(res).toEqual({ reply: { submissionId: 'eReply', undoUntil: now + 5000, offline: false } });
+	});
+
+	it.each([
+		{ accountId: undefined }, { accountId: '42' },
+		{ id: undefined }, { id: 'other' }, { emailId: undefined }, { emailId: 'other' },
+		{ sendAt: undefined }, { sendAt: 'invalid' }, { sendAt: '2030-01-01T00:00:06Z' },
+	])('refuses an unconfirmed pending inline reply, case %#', async mismatch => {
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+		onTestFinished(() => { clock.mockRestore(); });
+		loadSession.mockResolvedValueOnce({
+			username: 'me@example.test', primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+			accounts: { '41': { isPersonal: true } },
+		});
+		const { accountId, ...item } = {
+			accountId: '41', id: 'stage', emailId: 'stage', undoStatus: 'pending', sendAt: '2030-01-01T00:00:05Z',
+			...mismatch,
+		};
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'stage' } } } });
+		emailSubmissionSet.mockResolvedValueOnce({ kind: 'online', response: { accountId, created: { 'sub-1': item } } });
+		await expect(new EmailActionStore(makeHost()).dispatch({
+			type: 'sendReply', email: em('e1'), selfEmail: 'me@example.test', sourceAccount: '41', text: 'Keep',
+		})).rejects.toMatchObject({ reason: 'unknown' });
+		expect(emailSet).toHaveBeenCalledOnce();
+		expect(emailSubmissionSet).toHaveBeenCalledOnce();
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
 	});
 
 	it('distinguishes an admitted pending submission from an online Cancel window', async () => {
@@ -876,17 +919,28 @@ describe('EmailActionStore.dispatch — sendReply', () => {
 });
 
 describe('EmailActionStore.cancelReply', () => {
-	it('cancels a previously submitted reply', async () => {
-		const host = makeHost();
-		const store = new EmailActionStore(host as never);
-		await store.cancelReply('eReply');
-		expect(emailSubmissionCancel).toHaveBeenCalledWith('eReply', null);
+	it.each([
+		[{ cancelled: true, messageId: 'eReply', accountId: '41' }, true],
+		[{ cancelled: true, messageId: 'eReply' }, true],
+		[{ cancelled: false, messageId: 'eReply' }, false],
+		[{ cancelled: true, messageId: 'other' }, false],
+		[{ cancelled: true }, false],
+		[{ cancelled: true, messageId: 'eReply', accountId: '42' }, false],
+		[undefined, false],
+	] as const)('confirms only an exact inline cancellation receipt (%j)', async (receipt, confirmed) => {
+		emailSubmissionCancel.mockResolvedValueOnce(receipt);
+		const store = new EmailActionStore(makeHost());
+		await expect(store.cancelReply('eReply', () => true, '41')).resolves.toBe(confirmed);
+		expect(emailSubmissionCancel).toHaveBeenCalledWith('eReply', '41');
+		expect(emailSubmissionCancel).toHaveBeenCalledOnce();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
 	});
 
-	it('treats cancellation failure as best effort', async () => {
+	it('reports a failed cancellation without retrying', async () => {
 		emailSubmissionCancel.mockRejectedValueOnce(new Error('already sent'));
-		const store = new EmailActionStore(makeHost() as never);
-		await expect(store.cancelReply('gone')).resolves.toBeUndefined();
+		const store = new EmailActionStore(makeHost());
+		await expect(store.cancelReply('gone')).resolves.toBe(false);
+		expect(emailSubmissionCancel).toHaveBeenCalledOnce();
 	});
 });
 
@@ -1245,14 +1299,27 @@ describe('#756 grants and delayed work', () => {
 	});
 
 	it('returns held review separately and refuses Cancel after replacement', async () => {
+		const now = Date.parse('2030-01-01T00:00:00Z');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		onTestFinished(() => { clock.mockRestore(); });
+		loadSession.mockResolvedValue({
+			username: 'me@x', primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+			accounts: { '41': { isPersonal: true } },
+		});
 		emailSet.mockResolvedValue({ kind: 'online', response: { created: { 'reply-1': { id: 'reply' } } } });
 		emailSubmissionSet.mockResolvedValueOnce({
 			kind: 'online', response: { created: { 'sub-1': { id: 'held', heldForApproval: true } } },
-		});
+		}).mockResolvedValueOnce({ kind: 'online', response: {
+			accountId: '41', created: { 'sub-1': {
+				id: 'reply', emailId: 'reply', undoStatus: 'pending', sendAt: '2030-01-01T00:00:05Z',
+			} },
+		} });
 		const store = new EmailActionStore(makeHost());
-		const reply = () => store.dispatch({ type: 'sendReply', email: em('e1'), text: 'body', selfEmail: 'me@x' });
+		const reply = () => store.dispatch({
+			type: 'sendReply', email: em('e1'), text: 'body', selfEmail: 'me@x', sourceAccount: '41',
+		});
 		await expect(reply()).resolves.toEqual({ reply: { submissionId: null, held: true, offline: false } });
-		await expect(reply()).resolves.toEqual({ reply: { submissionId: 'reply', offline: false } });
+		await expect(reply()).resolves.toEqual({ reply: { submissionId: 'reply', offline: false, undoUntil: now + 5000 } });
 		login++;
 		await store.cancelReply('reply');
 		expect(emailSubmissionCancel).not.toHaveBeenCalled();

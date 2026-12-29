@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
@@ -121,7 +121,7 @@ type SavedSearchDeleteReply = { ok: true } | { ok: false; description: string };
 function setupInboxTest(
 	emails: any[] = [testEmail()],
 	grants?: string[],
-	submissionResponse: Record<string, unknown> = { created: { 'sub-1': { id: 'accepted' } } },
+	submissionResponse?: Record<string, unknown>,
 	extraFolders: { id: string; name: string; role?: string }[] = [],
 	savedSearchSetFailure?: { description: string },
 	initialSavedSearches: { id: string; name: string; query: string; position: number }[] = [],
@@ -156,6 +156,7 @@ function setupInboxTest(
 	let emailSetResolve: ((v: Response) => void) | null = null;
 	let emailSetPromise: Promise<Response> | null = null;
 	const emailSetRequests: { body: any }[] = [];
+	const submissions: { accountId: string; create: Record<string, unknown> }[] = [];
 	const cancellations: { accountId: string; emailId: string }[] = [];
 
 	function createEmailSetPromise() {
@@ -215,12 +216,18 @@ function setupInboxTest(
 						}, callId]);
 						break;
 					}
-					case 'EmailSubmission/set':
-						responses.push([name, submissionResponse, callId]);
+					case 'EmailSubmission/set': {
+						submissions.push(_args);
+						const { emailId, sendAt } = _args.create['sub-1'];
+						responses.push([name, submissionResponse ?? {
+							accountId: _args.accountId,
+							created: { 'sub-1': { id: emailId, emailId, undoStatus: 'pending', sendAt } },
+						}, callId]);
 						break;
+					}
 					case 'EmailSubmission/cancel':
 						cancellations.push(_args);
-						responses.push([name, {}, callId]);
+						responses.push([name, { cancelled: true, messageId: _args.emailId }, callId]);
 						break;
 					case 'Thread/get': {
 						const { accountId, ids } = _args;
@@ -311,6 +318,7 @@ function setupInboxTest(
 		queueMailboxLoad: (gate: Promise<void>) => mailboxGetGates.push(gate),
 		savedSearchListResults,
 		emailSetRequests,
+		submissions,
 		cancellations,
 		queueSavedSearchDelete: (reply: Promise<SavedSearchDeleteReply>) => {
 			savedSearchDeleteReplies.push(reply);
@@ -1601,7 +1609,34 @@ describe('Inbox Page - Coordinator', () => {
 		});
 	});
 
+	// The ordinary personal receipt in jmap_email_submission.sql has no
+	// pending action. A Sent copy and a staged ID cannot prove cancellability.
+	it('does not offer Cancel for an immediate personal reply', async () => {
+		clearToasts();
+		const harness = setupInboxTest([testEmail({ keywords: { $seen: true } })], undefined, {
+			accountId: '1', created: { 'sub-1': { id: 'sent-copy', emailId: 'stage', heldForApproval: false } },
+		});
+		const { container } = await renderInbox();
+		await fireEvent.click(await screen.findByText('Test Email'));
+		const input = container.querySelector<HTMLTextAreaElement>('.sj-reading-body__reply textarea')!;
+		await fireEvent.input(input, { target: { value: 'Got it' } });
+		expect(input).toHaveValue('Got it');
+		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(input).toHaveValue(''));
+		expect(harness.emailSetRequests).toHaveLength(1);
+		expect(harness.submissions).toEqual([{
+			accountId: '1', create: { 'sub-1': expect.objectContaining({ emailId: 'stage' }) },
+		}]);
+		expect(harness.cancellations).toEqual([]);
+		expect(toasts.some(item => item.actionLabel === 'Cancel' || /Sending in/.test(item.message))).toBe(false);
+		expect(toasts.some(item => item.message === 'Message sent')).toBe(true);
+	});
+
 	it('inline reply send submits via EmailSubmission and shows a Sending/Cancel toast', async () => {
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+		onTestFinished(() => { clock.mockRestore(); });
 		clearToasts();
 		const harness = setupInboxTest([testEmail({ keywords: { $seen: true } })]);
 
@@ -1614,9 +1649,8 @@ describe('Inbox Page - Coordinator', () => {
 		const textarea = document.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
 		expect(textarea).toBeTruthy();
 		await fireEvent.input(textarea, { target: { value: 'Got it, thanks!' } });
-		const sendBtn = document.querySelector('.sj-reading-body__reply [aria-label="Send"]') as HTMLButtonElement;
-		expect(sendBtn).toBeTruthy();
-		expect(sendBtn.disabled).toBe(false);
+		const sendBtn = screen.getByRole('button', { name: /^Send$/ });
+		expect(sendBtn).toBeEnabled();
 		await fireEvent.click(sendBtn);
 
 		// The draft Email/set is the controlled promise — resolve it so the
@@ -1626,30 +1660,19 @@ describe('Inbox Page - Coordinator', () => {
 		}));
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'reply-1' } } });
 
-		// kit $8: in-flight send shows "Sending in 5s…" with a Cancel action,
-		// NOT the old "Reply opened in composer" compose hand-off.
-		await waitFor(() => {
-			expect(toasts.some((tt) => /Sending in 5s/i.test(tt.message))).toBe(true);
-		});
-		const sendToast = toasts.find((tt) => /Sending in 5s/i.test(tt.message));
-		expect(sendToast?.actionLabel).toBe('Cancel');
-		expect(toasts.some((tt) => tt.message === 'Reply opened in composer')).toBe(false);
-
-		// An EmailSubmission/set must have been issued (not a compose-store open).
-		const submissionCall = harness.mockFetch.mock.calls.find((c: unknown[]) => {
-			const init = c[1] as RequestInit | undefined;
-			if (!init?.body) return false;
-			try {
-				const b = JSON.parse(init.body as string);
-				return (b.methodCalls || []).some((mc: string[]) => mc[0] === 'EmailSubmission/set');
-			} catch {
-				return false;
-			}
-		});
-		expect(submissionCall).toBeTruthy();
+		await waitFor(() => expect(toasts.some(item => item.message === 'Sending in 5s…')).toBe(true));
+		const sendToast = toasts.find(item => item.actionLabel === 'Cancel');
+		expect(sendToast?.durationMs).toBe(5000);
+		expect(toasts.some(item => item.message === 'Reply opened in composer')).toBe(false);
+		expect(harness.submissions).toEqual([{
+			accountId: '1', create: { 'sub-1': expect.objectContaining({
+				emailId: 'reply-1', onSendUndoWindowSeconds: 5, sendAt: '2030-01-01T00:00:05.000Z',
+			}) },
+		}]);
 		await sendToast!.onAction!();
 		await sendToast!.onAction!();
 		expect(harness.cancellations).toEqual([{ accountId: '1', emailId: 'reply-1' }]);
+		expect(toasts.some(item => item.variant === 'danger')).toBe(false);
 	});
 
 	it('preserves edits during inline submission and ignores Cancel after switching mailboxes', async () => {
@@ -1676,6 +1699,9 @@ describe('Inbox Page - Coordinator', () => {
 
 	it.each([
 		{ status: 'held', response: { created: { 'sub-1': { id: 'hold', heldForApproval: true } } }, copy: /Held for approval/, retained: '' },
+		{ status: 'unconfirmed', response: { accountId: '1', created: { 'sub-1': {
+			id: 'stage', emailId: 'stage', undoStatus: 'pending',
+		} } }, copy: /The result is unconfirmed/, retained: 'Keep my reply' },
 		{ status: 'refused', response: { notCreated: { 'sub-1': { type: 'overQuota', description: 'internal detail' } } }, copy: /Could not submit the reply/, retained: 'Keep my reply' },
 	])('offers no Cancel action for a $status inline reply', async ({ status, response, copy, retained }) => {
 		clearToasts();
@@ -1689,6 +1715,12 @@ describe('Inbox Page - Coordinator', () => {
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
 		await waitFor(() => expect(toasts.some((item) => copy.test(item.message))).toBe(true));
 		expect(input.value).toBe(retained);
+		if (status === 'unconfirmed') {
+			expect(screen.getByRole('button', { name: /^Send$/ })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Schedule send' })).toBeDisabled();
+			expect(harness.emailSetRequests).toHaveLength(1);
+			expect(harness.submissions).toHaveLength(1);
+		}
 		expect(toasts.some((item) => item.actionLabel === 'Cancel' || item.message.includes('internal detail'))).toBe(false);
 		expect(harness.cancellations).toEqual([]);
 	});
@@ -2015,6 +2047,70 @@ describe('Inbox action receipts and lifetimes', () => {
 		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
 		return input;
 	}
+
+	// Undo-send is measured from submission. Hover or keyboard focus can
+	// pause toast dismissal, but cannot extend the server deadline.
+	it.each([1750, 5000])('limits inline Cancel after a %i ms submission delay', async elapsed => {
+		const view = await inbox('delayed');
+		const now = Date.parse('2030-01-01T00:00:00Z');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		const pending = deferred<writes.MailWriteResult>();
+		const submit = vi.spyOn(writes, 'emailSubmissionSet').mockReturnValueOnce(pending.promise);
+		const input = await reply('Got it');
+		await waitFor(() => expect(view.emailSetRequests).toHaveLength(1));
+		view.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+		expect(submit.mock.calls[0][0]['sub-1']).toMatchObject({
+			emailId: 'stage', sendAt: '2030-01-01T00:00:05.000Z', onSendUndoWindowSeconds: 5,
+		});
+		clock.mockReturnValue(now + elapsed);
+		const receipt = { id: 'stage', emailId: 'stage', undoStatus: 'pending', sendAt: '2030-01-01T00:00:05Z' };
+		pending.resolve({ kind: 'online', response: { accountId: '1', created: { 'sub-1': receipt } } });
+		await waitFor(() => expect(input).toHaveValue(''));
+		if (elapsed === 5000) {
+			expect(toasts.some(item => item.message === 'Message sent')).toBe(true);
+			expect(toasts.some(item => item.actionLabel === 'Cancel')).toBe(false);
+		} else {
+			const cancel = await screen.findByRole('button', { name: 'Cancel' });
+			expect(toasts.find(item => item.actionLabel === 'Cancel')).toMatchObject({
+				message: 'Sending in 4s…', durationMs: 3250,
+			});
+			await fireEvent.focusIn(cancel);
+			clock.mockReturnValue(now + 5000);
+			await fireEvent.click(cancel);
+			expect(await screen.findByText('Could not cancel the message. Check its status.')).toBeVisible();
+		}
+		expect(view.cancellations).toEqual([]);
+		expect(submit).toHaveBeenCalledOnce();
+	});
+
+	it.each(['refused', 'failed', 'mailbox change'])('reports an inline Cancel outcome only in its mailbox (%s)', async outcome => {
+		const view = await inbox('cancel');
+		vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+		const pending = Promise.withResolvers<{ cancelled: boolean; messageId: string }>();
+		const request = vi.spyOn(jmap, 'emailSubmissionCancel').mockReturnValueOnce(pending.promise);
+		await reply('Got it');
+		await waitFor(() => expect(view.emailSetRequests).toHaveLength(1));
+		view.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(toasts.some(item => item.actionLabel === 'Cancel')).toBe(true));
+		const cancel = toasts.find(item => item.actionLabel === 'Cancel')!.onAction!;
+		const done = cancel();
+		await cancel();
+		expect(request).toHaveBeenCalledOnce();
+		expect(request).toHaveBeenCalledWith('stage', '1');
+		if (outcome === 'mailbox change') {
+			mailbox('shared');
+			await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		}
+		if (outcome === 'failed') pending.reject(new Error('private detail'));
+		else pending.resolve({ cancelled: false, messageId: 'stage' });
+		await done;
+		expect(toasts.some(item => item.message === 'Could not cancel the message. Check its status.'))
+			.toBe(outcome !== 'mailbox change');
+		expect(toasts.some(item => item.message.includes('private detail'))).toBe(false);
+		expect(view.emailSetRequests).toHaveLength(1);
+		expect(view.submissions).toHaveLength(1);
+	});
 
 	it('keeps Cancel bound to an accepted reply after selecting another message in the same mailbox', async () => {
 		const view = await inbox('accepted', 'pair');

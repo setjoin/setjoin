@@ -11,8 +11,8 @@
 // reaches it through the small `ActionHost` interface so the two stores stay
 // decoupled and the action store is unit-testable against a plain host object.
 
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import type { Email, Mailbox } from '$lib/types/jmap';
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+import type { Email, JmapMethodResponse, Mailbox } from '$lib/types/jmap';
 import { httpRequest } from '$lib/http';
 import { captureMailLogin } from '$lib/offline/personalSession';
 import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, pendingEdit, requireCurrent, type Current, type PendingEdit } from './mailWrite';
@@ -103,6 +103,7 @@ export interface RecallResult {
 /** Result of an inline reply submission. */
 export interface ReplyResult {
 	submissionId: string | null;
+	undoUntil?: number;
 	offline: boolean;
 	queued?: 'submission' | 'create';
 	held?: boolean;
@@ -151,6 +152,16 @@ async function edit({ current, account }: Scope, update: Record<string, unknown>
 	const result = await emailSet(null, update, null, account, { current });
 	requireCurrent(current);
 	return confirmedEdit(result, Object.keys(update), account);
+}
+
+function requireCancellation(receipt: JmapMethodResponse, emailId: string, account: string | null) {
+	checkAccount(receipt, account);
+	if (receipt.type !== undefined || !('messageId' in receipt) || receipt.messageId !== emailId) {
+		throw new MailWriteIssue('unknown');
+	}
+	if (receipt.cancelled !== true) {
+		throw new MailWriteIssue(receipt.cancelled === false ? 'rejected' : 'unknown');
+	}
 }
 
 export class EmailActionStore {
@@ -281,12 +292,16 @@ export class EmailActionStore {
 
 	// The toast owns its one-shot guard and the original mailbox predicate.
 	// Direct calls without a toast remain limited to the store's initial scope.
-	async cancelReply(submissionId: string, allowed: Current = this.#initialMailbox): Promise<void> {
+	async cancelReply(submissionId: string, allowed: Current = this.#initialMailbox, sourceAccount?: string): Promise<boolean> {
 		try {
 			const scope = this.capture(allowed);
-			await emailSubmissionCancel(submissionId, scope.account);
+			const account = sourceAccount ?? scope.account;
+			const receipt = await emailSubmissionCancel(submissionId, account);
+			requireCurrent(scope.current);
+			requireCancellation(receipt, submissionId, account);
+			return true;
 		} catch {
-			/* best effort */
+			return false;
 		}
 	}
 
@@ -762,8 +777,13 @@ export class EmailActionStore {
 		}
 		if (!created.kind) throw new MailWriteIssue('unavailable');
 		if (created.kind !== 'online') throw new MailWriteIssue('unknown');
-		checkAccount(created.response, action.sourceAccount ?? scope.account);
+		const account = action.sourceAccount ?? scope.account;
+		checkAccount(created.response, account);
 		const replyId = createdItem(created.response, 'reply-1', 'Failed to create reply').id;
+		// Ordinary personal delivery requires a future sendAt to create the
+		// scheduled action targeted by EmailSubmission/cancel.
+		const undoSeconds = 5;
+		const undoUntil = Date.now() + undoSeconds * 1000;
 		const submitted = await emailSubmissionSet({
 			'sub-1': {
 				emailId: replyId,
@@ -771,7 +791,8 @@ export class EmailActionStore {
 					mailFrom: { email: selfEmail || 'unknown@unknown' },
 					rcptTo: recipients,
 				},
-				onSendUndoWindowSeconds: 5,
+				onSendUndoWindowSeconds: undoSeconds,
+				sendAt: new SvelteDate(undoUntil).toISOString(),
 			},
 		}, scope.account, { current: scope.current });
 		if (submitted.kind === 'unknown') throw new MailWriteIssue('unknown');
@@ -781,11 +802,17 @@ export class EmailActionStore {
 		}
 		if (!submitted.kind) throw new MailWriteIssue('unavailable');
 		if (submitted.kind !== 'online') throw new MailWriteIssue('unknown');
-		checkAccount(submitted.response, action.sourceAccount ?? scope.account);
+		checkAccount(submitted.response, account);
 		const accepted = createdItem(submitted.response, 'sub-1', 'Failed to submit reply');
 		if (accepted.emailId !== undefined && accepted.emailId !== replyId) throw new MailWriteIssue('unknown');
 		if (accepted.heldForApproval) return { submissionId: null, offline: false, held: true };
-		return { submissionId: replyId, offline: false };
+		if ('undoStatus' in accepted && accepted.undoStatus === 'pending') {
+			if (!account || submitted.response.accountId !== account || accepted.id !== replyId ||
+				accepted.emailId !== replyId || !('sendAt' in accepted) || typeof accepted.sendAt !== 'string' ||
+				Date.parse(accepted.sendAt) !== undoUntil) throw new MailWriteIssue('unknown');
+			if (undoUntil > Date.now()) return { submissionId: replyId, undoUntil, offline: false };
+		}
+		return { submissionId: null, offline: false };
 	}
 
 	private async cancelScheduled(scope: Scope, emailId: string): Promise<null> {
@@ -799,13 +826,7 @@ export class EmailActionStore {
 			try {
 				const receipt = await emailSubmissionCancel(emailId, scope.account);
 				requireCurrent(scope.current);
-				checkAccount(receipt, scope.account ?? session?.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? null);
-				if (receipt.type !== undefined || !('messageId' in receipt) || receipt.messageId !== emailId) {
-					throw new MailWriteIssue('unknown');
-				}
-				if (receipt.cancelled !== true) {
-					throw new MailWriteIssue(receipt.cancelled === false ? 'rejected' : 'unknown');
-				}
+				requireCancellation(receipt, emailId, scope.account ?? session?.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? null);
 			} catch (error) {
 				// Dispatch may already have won, even on a method-level success.
 				await this.refreshAfterFailure(scope, error);
