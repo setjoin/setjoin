@@ -208,6 +208,19 @@
 	let editName = $state('');
 	let editColor = $state<Hue>('blue');
 
+	let previousTagOwner: string | undefined;
+	$effect.pre(() => {
+		const owner = primaryId || primaryEmail;
+		if (owner === previousTagOwner) return;
+		previousTagOwner = owner;
+		showNewTag = false;
+		newTagName = '';
+		newTagColor = 'blue';
+		editingTagId = null;
+		editName = '';
+		editColor = 'blue';
+	});
+
 	function startEdit(tag: Mailbox) {
 		editingTagId = tag.id;
 		editName = tag.name;

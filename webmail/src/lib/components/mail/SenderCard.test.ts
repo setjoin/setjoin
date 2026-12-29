@@ -89,6 +89,26 @@ describe('SenderCard', () => {
 		expect(view.container.textContent).not.toMatch(/Other Person|Unrelated/);
 	});
 
+	it('dismisses sender details on Escape without forwarding it to the reading pane', async () => {
+		const view = render(SenderCard, { name: 'Sender', email: 'sender@example.test' });
+		const trigger = view.getByRole('button', { name: 'Sender details' });
+		await fireEvent.click(trigger);
+		const vip = view.getByRole('button', { name: 'Mark as VIP' });
+		vip.focus();
+		await fireEvent.keyDown(vip, { key: 'Escape', isComposing: true });
+		await fireEvent.keyDown(vip, { key: 'Escape', keyCode: 229 });
+		const consumed = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		vip.dispatchEvent(consumed);
+		expect(view.getByRole('dialog')).toBeInTheDocument();
+		const parentKey = vi.fn();
+		view.container.addEventListener('keydown', parentKey);
+		await fireEvent.keyDown(vip, { key: 'Escape' });
+		expect(parentKey).not.toHaveBeenCalled();
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(trigger).toHaveFocus();
+	});
+
 	it('retires contact details and looks up the new address when the sender changes', async () => {
 		mocks.galSearch.mockResolvedValueOnce([{ email: 'a@example.test', displayName: 'First Person' }]);
 		const view = render(SenderCard, { name: 'A', email: 'a@example.test' });

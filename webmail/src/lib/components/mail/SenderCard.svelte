@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { on } from 'svelte/events';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Avatar, Button } from '$lib/components/ui';
 	import { contactQuery, contactGet, galSearch } from '$lib/jmap/client';
@@ -37,8 +38,10 @@
 	let closed = false;
 	onDestroy(() => { closed = true; });
 	let senderRevision = 0;
+	let previousEmail: string | undefined;
 	$effect(() => {
-		void email;
+		if (previousEmail === email) return;
+		previousEmail = email;
 		senderRevision++;
 		open = false;
 		looked = false;
@@ -111,6 +114,16 @@
 		open = false;
 	}
 
+	function dismissOnEscape(node: HTMLElement) {
+		return { destroy: on(node, 'keydown', event => {
+			if (!open || event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+			event.preventDefault();
+			event.stopPropagation();
+			open = false;
+			triggerEl?.focus();
+		}) };
+	}
+
 	const card = $derived(contact ?? galCard);
 	const displayName = $derived(card?.displayName || name || email);
 	const company = $derived(card?.company ?? '');
@@ -131,7 +144,7 @@
 
 <svelte:window onclick={onWindowClick} />
 
-<span class="sj-sender-card">
+<span class="sj-sender-card" use:dismissOnEscape>
 	<button
 		bind:this={triggerEl}
 		type="button"

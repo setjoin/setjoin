@@ -130,7 +130,8 @@
 		});
 		return fields;
 	}
-	const draft = $derived(editor(settings, readOnly === false && typeof onChange === 'function'));
+	const writable = $derived(readOnly === false && typeof onChange === 'function');
+	const draft = $derived(editor(settings, writable));
 	const busy = $derived(draft?.status === 'busy');
 	const disabled = $derived(!draft?.writable || busy);
 	const next = $derived(draft && effective(draft.values));

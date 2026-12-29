@@ -316,12 +316,15 @@
 	// bound provider cost. Silent-degrade — never an error UI (nice-to-have).
 	let replySuggestions = $state<string[]>([]);
 	const suggestionCache = new SvelteMap<string, string[]>();
+	let pendingSuggestionRevision: number | undefined;
 
 	async function loadReplySuggestions() {
-		if (composeDisabled || isSent || replyText.trim()) return;
+		if (composeDisabled || isSent || replyText.trim() || pendingSuggestionRevision === replyRevision) return;
 		const login = captureMailLogin();
 		const key = replyKey;
-		const current = () => login() && !closed && !composeDisabled && key === replyKey;
+		const revision = replyRevision;
+		const current = () => login() && !closed && !composeDisabled && !isSent &&
+			key === replyKey && revision === replyRevision;
 		const cached = suggestionCache.get(key);
 		if (cached) {
 			replySuggestions = cached;
@@ -333,6 +336,7 @@
 			`Suggest exactly 3 short (max 6 words each) reply options to this email. ` +
 			`One per line, no numbering, no quotes, plain text only:\n\n${text}`;
 		if (exceedsAssistLimit(prompt)) return;
+		pendingSuggestionRevision = revision;
 		try {
 			// SECURITY: chips render as PLAIN TEXT (button label binding, never
 			// {@html}); clicking only fills the reply box for review (never auto-sends).
@@ -347,13 +351,17 @@
 			replySuggestions = parsed;
 		} catch {
 			if (current()) replySuggestions = [];
+		} finally {
+			if (pendingSuggestionRevision === revision) pendingSuggestionRevision = undefined;
 		}
 	}
 
 	// Authored text belongs to the message and mailbox. A newly learned
 	// protection restriction disables the controls without losing that text.
+	let previousReplyOwner: string | undefined;
 	$effect(() => {
-		void replyOwner;
+		if (previousReplyOwner === replyOwner) return;
+		previousReplyOwner = replyOwner;
 		showMailWork = false;
 		showSenderControl = false;
 		closeSnoozePicker();
@@ -363,8 +371,10 @@
 		replyText = '';
 	});
 
+	let previousReplyKey: string | undefined;
 	$effect(() => {
-		void replyKey;
+		if (previousReplyKey === replyKey) return;
+		previousReplyKey = replyKey;
 		dismissAssist();
 		replySuggestions = [];
 	});
@@ -810,7 +820,7 @@
 		     buttons, gated the same way). -->
 		{#if onSendReply}
 		<div class="sj-reading-body__reply" use:replyShortcut>
-			{#if !composeDisabled && replySuggestions.length}
+			{#if !composeDisabled && !isSent && !replyText.trim() && replySuggestions.length}
 				<div class="sj-reading-body__reply-chips">
 					{#each replySuggestions as suggestion (suggestion)}
 						<button
