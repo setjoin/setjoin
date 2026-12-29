@@ -65,15 +65,22 @@ fn ext(name: &str) -> &str {
 }
 
 /// `dedupeZipName`: a repeat of a name gets `-2`, `-3`, ... before its extension.
-/// The suffixed name is not itself recorded, as in Go.
 pub(super) fn dedupe(seen: &mut HashMap<String, usize>, name: String) -> String {
-    let n = *seen.get(&name).unwrap_or(&0);
-    seen.insert(name.clone(), n + 1);
-    if n == 0 {
+    let Some(mut n) = seen.get(&name).copied() else {
+        seen.insert(name.clone(), 1);
         return name;
-    }
+    };
     let e = ext(&name);
-    format!("{}-{}{}", &name[..name.len() - e.len()], n + 1, e)
+    let stem = &name[..name.len() - e.len()];
+    loop {
+        n += 1;
+        let candidate = format!("{stem}-{n}{e}");
+        if !seen.contains_key(&candidate) {
+            seen.insert(name, n);
+            seen.insert(candidate.clone(), 1);
+            return candidate;
+        }
+    }
 }
 
 pub(super) async fn response(
@@ -171,6 +178,26 @@ async fn archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_zip_names_cannot_collide_with_explicit_names_in_either_order() {
+        for (input, expected) in [
+            (
+                ["a.txt", "a-2.txt", "a.txt"],
+                ["a.txt", "a-2.txt", "a-3.txt"],
+            ),
+            (
+                ["a.txt", "a.txt", "a-2.txt"],
+                ["a.txt", "a-2.txt", "a-2-2.txt"],
+            ),
+        ] {
+            let mut seen = HashMap::new();
+            assert_eq!(
+                input.map(|name| dedupe(&mut seen, entry_name(name))),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn final_chunk_respects_the_remaining_archive_budget() {
