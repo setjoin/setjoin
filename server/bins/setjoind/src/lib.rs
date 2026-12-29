@@ -226,15 +226,15 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Release N+1 (#560): refuse retired built-in ACME env vars BEFORE std::env::vars(),
+    // Release N+1 (#560): refuse retired built-in ACME env vars before settings,
     // boot, DB pools, ListenHub, or any listener bind.
     if let Some(error) = crate::acme::retirement_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
 
-    // Consume activation before vars() so a malformed descriptor name cannot
-    // panic during Unicode conversion. Own and mark inherited FDs before
+    // Consume activation before decoding settings so malformed descriptor
+    // names retain their activation diagnostic. Own and mark inherited FDs before
     // building the Tokio runtime or running boot/schema checks, so FD 3+ is
     // never Tokio's own epoll/eventfd and any refusal closes every descriptor
     // with zero `accept()` calls.
@@ -251,7 +251,14 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let environment: Vec<(String, String)> = std::env::vars().collect();
+    let mut environment = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
+            eprintln!("setjoind: environment names and values must be UTF-8");
+            return ExitCode::FAILURE;
+        };
+        environment.push((name, value));
+    }
     let env_get = |k: &str| {
         environment
             .iter()

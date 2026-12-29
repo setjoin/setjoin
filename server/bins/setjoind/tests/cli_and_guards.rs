@@ -99,6 +99,31 @@ fn non_unicode_executable_name_does_not_affect_command_selection() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn non_unicode_environment_is_refused_without_echoing_input() {
+    use crate::common::boot::CommandBootExt;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let key = OsStr::new("GATEWAY_MAX_CONNECTIONS");
+    let invalid = OsStr::from_bytes(b"invalid-marker-\xff");
+    for (name, value) in [(key, invalid), (invalid, key)] {
+        let mut child = Command::new(common::setjoind_bin())
+            .arg("--subsystems=http")
+            .env_clear()
+            .env(name, value)
+            .stderr(std::process::Stdio::piped())
+            .spawn_boot()
+            .unwrap();
+        let error = child
+            .expect_refusal("environment names and values must be UTF-8")
+            .await
+            .unwrap();
+        assert!(!error.contains("invalid-marker"), "{error}");
+    }
+}
+
 #[test]
 fn unknown_options_cannot_replace_the_compiled_router() {
     for flag in ["--routes=external.json", "--proxy-all"] {
