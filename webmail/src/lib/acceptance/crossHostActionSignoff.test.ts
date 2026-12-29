@@ -129,6 +129,46 @@ describe('cross-host original package sign-off', () => {
 		expect(buildCrossHostActionSignoff(plan, [native, sample]).rows[0].evidenceId).toBe(sample.evidenceId);
 	});
 
+	it('rejects unsafe reference evidence with an unchanged candidate', () => {
+		const localReview = review('local');
+		const secondDevice = review('second-device');
+		const reviews = [localReview, secondDevice];
+		const baseline = buildCrossHostActionSignoff(plan, reviews);
+		expect(baseline.rows.map(row => row.verdict)).toEqual(['as-is', 'pending', 'as-is', 'pending', 'pending']);
+		expect(baseline.comparison).toBe('pending');
+		expect(baseline.nativeAlternatives).toEqual([]);
+
+		for (const change of [{ syntheticInput: false }, { isolatedReceiver: false }, { externalDeliveries: 1 }]) {
+			const reference = { ...localReview.reference, ...change };
+			const result = buildCrossHostActionSignoff(plan, [{ ...localReview, reference }, secondDevice]);
+			expect(result.rows[0]).toEqual({
+				scope: 'local', verdict: 'pending', gaps: ['unsafe-run'], evidenceId: null, checks: []
+			});
+			expect(result.rows.slice(1)).toEqual(baseline.rows.slice(1));
+			expect(result.nativeAlternatives).toEqual([]);
+			expect(result.comparison).toBe('pending');
+		}
+
+		expect(buildCrossHostActionSignoff(plan, reviews)).toEqual(baseline);
+		expect(localReview.reference.rollback).toEqual(rollback);
+		expect(localReview.candidate.rollback).toEqual(rollback);
+
+		const reference = { ...localReview.reference, rollback: { ...rollback, restoredDigest: 'd'.repeat(64) } };
+		const failed = buildCrossHostActionSignoff(plan, [{ ...localReview, reference }, secondDevice]);
+		expect(failed.rows[0]).toMatchObject({
+			scope: 'local', verdict: 'unavailable', gaps: ['unsafe-exit'],
+			checks: [
+				{ check: 'action', verdict: 'as-is' },
+				{ check: 'interruption', verdict: 'as-is' },
+				{ check: 'revocation', verdict: 'as-is' },
+				{ check: 'uninstall', verdict: 'as-is' },
+				{ check: 'return-to-host', verdict: 'unavailable', gap: 'unsafe-exit' }
+			]
+		});
+		expect(failed.rows.slice(1)).toEqual(baseline.rows.slice(1));
+		expect(buildCrossHostActionSignoff(plan, reviews)).toEqual(baseline);
+	});
+
 	it('distinguishes missing exit proof from an observed failure on either host', () => {
 		expect(local({ rollback: undefined })).toMatchObject({ verdict: 'pending', gaps: ['missing-rollback'] });
 		expect(local({ rollback: { ...rollback, beforeDigest: '' } }).verdict).toBe('pending');
