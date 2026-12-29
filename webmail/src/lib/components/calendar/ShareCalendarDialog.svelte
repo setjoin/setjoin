@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Select, Spinner, showToast } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { isEmail } from '$lib/validation';
@@ -83,7 +84,21 @@
 		loadFailed = false;
 		try {
 			const grants = await loadShares(current.id);
-			if (session === current) shares = grants;
+			if (session !== current) return;
+			const recipients = new SvelteSet<string>();
+			if (!Array.isArray(grants) || grants.some(grant => {
+				if (typeof grant?.userEmail !== 'string' || !grant.userEmail.trim() ||
+					typeof grant.level !== 'string' || !grant.level.trim()) return true;
+				const key = grant.userEmail.trim().toLowerCase();
+				if (recipients.has(key)) return true;
+				recipients.add(key);
+				return false;
+			})) {
+				shares = [];
+				loadFailed = true;
+				return;
+			}
+			shares = grants;
 		} catch {
 			if (session === current) {
 				shares = [];
@@ -105,7 +120,8 @@
 			const ov = await getSharingOverview();
 			if (session !== current || ov.defaultsEnabled !== true ||
 				!Array.isArray(ov.myDefaults) || !Array.isArray(ov.inheritedDefaults) ||
-				ov.inheritedDefaults.some(row => !row)) return;
+				ov.inheritedDefaults.some(row => !row || !['org', 'ou', 'group'].includes(row.ownerScope) ||
+					!['none', 'freebusy', 'read'].includes(row.level))) return;
 			const saved = ov.myDefaults[0];
 			if (ov.myDefaults.length && (saved?.ownerScope !== 'user' ||
 				!['everyone', 'ou', 'group'].includes(saved.audience) ||

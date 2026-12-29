@@ -129,6 +129,27 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).toHaveBeenCalledTimes(2);
 	});
 
+	it('requires a fresh selection when the same time starts requiring approval', async () => {
+		const { rerender, onSelect } = setup();
+		await fireEvent.click(screen.getByRole('radio'));
+		const updated = { ...first, approvalRequired: true };
+		await rerender({ slots: [updated] });
+		const radio = screen.getByRole('radio', { name: /Approval required/ });
+		expect(radio).not.toBeChecked();
+		await fireEvent.click(radio);
+		expect(onSelect).toHaveBeenCalledTimes(2);
+		expect(onSelect).toHaveBeenLastCalledWith(updated);
+	});
+
+	it('withholds slots for an unrecognized resource type', async () => {
+		const { onSelect } = setup([first], { resourceType: 'other' as BookingResource['resourceType'] });
+		expect(screen.queryByText('Equipment')).toBeNull();
+		const radio = screen.getByRole('radio', { name: /Unknown/ });
+		expect(radio).toBeDisabled();
+		await fireEvent.click(radio);
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
 	it('retires a selection when its ID becomes ambiguous and leaves unrelated slots usable', async () => {
 		const { rerender, onSelect } = setup();
 		await fireEvent.click(screen.getByRole('radio'));

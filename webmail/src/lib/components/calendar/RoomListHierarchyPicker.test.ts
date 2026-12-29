@@ -73,7 +73,7 @@ function setup(directory = buildings) {
 }
 
 describe('RoomListHierarchyPicker', () => {
-	it.each([NaN, Infinity, 4.5])('withholds a room with invalid capacity %s', (capacity) => {
+	it.each([NaN, Infinity, 4.5, 2_147_483_648])('withholds a room with invalid capacity %s', (capacity) => {
 		const { results } = setup([{
 			...buildings[0],
 			floors: [{ ...buildings[0].floors[0], rooms: [{ ...cedar, capacity }] }]
@@ -103,6 +103,21 @@ describe('RoomListHierarchyPicker', () => {
 		expect(results.getByText('Pine')).toBeVisible();
 		await rerender({ buildings });
 		expect(results.getByRole('button', { name: /Cedar/ })).toBeEnabled();
+	});
+
+	it('withholds ambiguous locations while keeping floor IDs local to each building', async () => {
+		const [north, south] = buildings;
+		const [lobby, terrace] = south.floors;
+		const { building, floor, results } = setup([
+			north, { ...north, floors: [] }, { ...north, id: '', floors: [] },
+			{ ...south, floors: [lobby, { ...lobby, rooms: [] }, terrace] }
+		]);
+		expect(within(building).getAllByRole('option')).toHaveLength(2);
+		expect(results.getAllByRole('button')).toHaveLength(1);
+		expect(results.getByText('Ash')).toBeVisible();
+		await fireEvent.change(building, { target: { value: 'south' } });
+		expect(within(floor).getAllByRole('option')).toHaveLength(2);
+		expect(within(floor).getByText('Terrace')).toBeInTheDocument();
 	});
 
 	it('scopes floors to the current building and resets even a shared floor ID', async () => {

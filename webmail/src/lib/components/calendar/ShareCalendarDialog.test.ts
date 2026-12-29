@@ -85,6 +85,17 @@ describe('ShareCalendarDialog', () => {
 		expect(screen.getByText('Add').closest('button')).toBeDisabled();
 	});
 
+	it('withholds grant actions for conflicting rows for the same recipient', async () => {
+		loadShares.mockResolvedValueOnce([
+			{ userEmail: 'bob@x.test', name: 'Bob', level: 'read' },
+			{ userEmail: 'BOB@x.test', name: 'Bob', level: 'admin' }
+		]);
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar access.');
+		expect(screen.queryByText('Remove')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled();
+	});
+
 	it('keeps the draft and pending grant when the same calendar is republished', async () => {
 		const calendar = fromStore(writable({ id: 'a' }));
 		const pending = Promise.withResolvers<void>();
@@ -224,8 +235,10 @@ describe('ShareCalendarDialog', () => {
 		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
 	});
 
-	it('withholds defaults when an inherited grant is missing', async () => {
-		getSharingOverview.mockResolvedValueOnce({ ...OVERVIEW_OFF, defaultsEnabled: true, inheritedDefaults: [null] });
+	it.each([
+		null, { ownerScope: 'org', level: ['read'] }, { ownerScope: 'user', level: 'read' }
+	])('withholds defaults for a missing or malformed inherited grant %#', async grant => {
+		getSharingOverview.mockResolvedValueOnce({ ...OVERVIEW_OFF, defaultsEnabled: true, inheritedDefaults: [grant] });
 		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', onClose: vi.fn() });
 		await screen.findByText('bob@x.test');
 		await tick();

@@ -100,7 +100,8 @@ function expand(series: Series): Expansion {
 	const unsupported = { starts, state: 'unsupported' } as const;
 	const first = canonical(series.start);
 	// Named-zone recurrences need server expansion across DST transitions.
-	if (!first || !series.recurrenceRule || (series.timeZone && series.timeZone !== 'UTC')) {
+	if (!first || typeof series.recurrenceRule !== 'string' || !series.recurrenceRule ||
+		(series.timeZone && series.timeZone !== 'UTC')) {
 		return unsupported;
 	}
 	const rule = previewRule(series.recurrenceRule, first);
@@ -154,7 +155,8 @@ export function previewRecurrence(series: Series, overrides: readonly Recurrence
 	const last = Array.from(starts).at(-1);
 	const uid = typeof series.uid === 'string' && series.uid.trim() ? series.uid : null;
 	const counts = new Map<string, number>();
-	const rows = overrides.map((row) => {
+	const rows = overrides.map((input) => {
+		const row: RecurrenceOverride = input ?? {};
 		const recurrenceId = typeof row.recurrenceId === 'string' ? row.recurrenceId : undefined;
 		const id = canonical(recurrenceId ?? '');
 		const key = typeof row.uid === 'string' && row.uid.trim() && recurrenceId?.trim()
@@ -173,7 +175,9 @@ export function previewRecurrence(series: Series, overrides: readonly Recurrence
 				match = 'unchecked';
 			}
 		}
-		const cancelled = row.status?.toLowerCase() === 'cancelled';
+		const invalidStatus = row.status != null && typeof row.status !== 'string';
+		if (invalidStatus && match === 'matched') match = 'unchecked';
+		const cancelled = typeof row.status === 'string' && row.status.toLowerCase() === 'cancelled';
 		const moved = row.start && !cancelled ? canonical(row.start) : null;
 		return {
 			index, recurrenceId, original: id, duplicate, match,
