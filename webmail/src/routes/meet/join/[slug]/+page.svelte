@@ -413,11 +413,11 @@
 {:else if view === 'reconnecting' || view === 'device-error'}
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-reconnecting">
-			{#if view === 'device-error'}
-				<p class="sj-guestjoin-error" role="alert">{t('meet.prejoin.deniedTitle')}</p>
-			{:else}
+			{#if reconciling}
 				<Spinner />
-				<p>{t('meet.guestJoin.reconnecting')}</p>
+				<p role="status">{t('meet.guestJoin.reconnecting')}</p>
+			{:else}
+				<p class="sj-guestjoin-error" role="alert">{view === 'device-error' ? t('meet.prejoin.deniedTitle') : t('common.error')}</p>
 			{/if}
 			<Button variant="secondary" disabled={reconciling} onclick={handlePostDisconnect}>{t('common.retry')}</Button>
 			<Button variant="ghost" onclick={leaveWaiting}>{t('meet.waiting.leave')}</Button>
