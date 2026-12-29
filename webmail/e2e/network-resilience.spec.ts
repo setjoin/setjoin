@@ -296,46 +296,43 @@ test.describe('Network resilience @user-parallel', () => {
       }
       await route.fallback();
     };
+    // Let the test page dispose of this route. A push can start discovery
+    // even between the last board assertion and an explicit unroute.
     await page.route(isJmapUrl, slowHandler);
 
-    // Keep the route active through the board refresh. Removing the last
-    // route at receipt time can race the page's next discovery request.
+    const ackPromise = waitForTaskSetResponse(page, 15000);
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+    await inFlight;
+
+    let createdId: string;
     try {
-      const ackPromise = waitForTaskSetResponse(page, 15000);
-      await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-      await inFlight;
+      const savingBtn = dialog.getByRole('button', { name: 'Saving...' });
+      await expect(savingBtn).toBeVisible();
+      await expect(savingBtn).toBeDisabled();
 
-      let createdId: string;
-      try {
-        const savingBtn = dialog.getByRole('button', { name: 'Saving...' });
-        await expect(savingBtn).toBeVisible();
-        await expect(savingBtn).toBeDisabled();
-
-        // Attempt a duplicate form submission via Enter while Task/set is in flight.
-        await dialog.getByLabel('Title').press('Enter');
-        expect(postCount).toBe(1);
-      } finally {
-        // Exclude initial reads and capture the ID for cleanup even on failure.
-        sawBoardQuery = false;
-        releaseMutation();
-        createdId = await extractCreatedTaskId(await ackPromise);
-        createdTaskIds.push(createdId);
-      }
-
-      expect(postCount).toBe(1);
-      await expect(dialog).toBeHidden({ timeout: 10000 });
-      const card = page.locator('.task-card', { hasText: title });
-      await expect(card).toHaveCount(1, { timeout: 10000 });
-      expect(sawBoardQuery).toBe(true);
-      await expect(card).toHaveAttribute('data-task-id', createdId);
-      // A push can start another refresh while the previous cards remain visible.
-      const board = page.locator('.kanban[aria-busy="false"]');
-      await expect(board.locator(`.task-card[data-task-id="${createdId}"]`)).toHaveCount(1);
-      await expect(card).toBeVisible();
+      // Attempt a duplicate form submission via Enter while Task/set is in flight.
+      await dialog.getByLabel('Title').press('Enter');
       expect(postCount).toBe(1);
     } finally {
-      await page.unroute(isJmapUrl, slowHandler);
+      // Exclude initial reads and capture the ID for cleanup even on failure.
+      sawBoardQuery = false;
+      releaseMutation();
+      createdId = await extractCreatedTaskId(await ackPromise);
+      createdTaskIds.push(createdId);
     }
+
+    expect(postCount).toBe(1);
+    await expect(dialog).toBeHidden({ timeout: 10000 });
+    const card = page.locator('.task-card', { hasText: title });
+    await expect(card).toHaveCount(1, { timeout: 10000 });
+    expect(sawBoardQuery).toBe(true);
+    await expect(card).toHaveAttribute('data-task-id', createdId);
+    // A push can leave old cards visible. Recheck the idle board on visibility.
+    const board = page.locator('.kanban[aria-busy="false"]');
+    const boardCard = board.locator(`.task-card[data-task-id="${createdId}"]`);
+    await expect(boardCard).toHaveCount(1);
+    await expect(card.and(boardCard)).toBeVisible();
+    expect(postCount).toBe(1);
   });
 
   test.describe(() => {
