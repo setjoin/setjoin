@@ -144,6 +144,7 @@ describe('W16 T52 assessment scope', () => {
 			expect(assessmentStatus({ ...input, read })).toMatchObject({ status: read, evidenceRunId: null, confirmation: null });
 		}
 		expect(assessmentStatus({ ...input, allowed: false }).confirmation).toBeNull();
+		expect(assessmentStatus({ ...input, allowed: 'false' as unknown as boolean }).confirmation).toBeNull();
 		expect(assessmentStatus({ ...input, review: undefined }).confirmation).toBeNull();
 	});
 
@@ -161,7 +162,10 @@ describe('W16 T52 assessment scope', () => {
 			locale: 'de', documentLanguage: 'zh', publish: false, digestSource: digest.from,
 			confirmation: { projectId: 5, runId: 21, impact: 'delete-artifact' }
 		});
-		for (const value of ['', 'a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64)]) {
+		const unverified = { ...digest, from: 'unknown' } as unknown as typeof digest;
+		expect(assessmentStatus({ ...input, review: { ...deletion, digest: unverified } }))
+			.toMatchObject({ invalidDigest: true, digestSource: null, confirmation: null });
+		for (const value of ['', 'a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64), [digest.value] as unknown as string]) {
 			expect(assessmentStatus({ ...input, review: { ...deletion, digest: { ...digest, value } } }))
 				.toMatchObject({ invalidDigest: true, confirmation: null });
 		}
@@ -181,6 +185,7 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			const input = { ...dialog, choice: operation };
 			expect(mailboxTransfer({ ...input, selected: null }).canSubmit).toBe(false);
 			expect(mailboxTransfer({ ...input, allowed: false }).target).toBeNull();
+			expect(mailboxTransfer({ ...input, allowed: 'false' as unknown as boolean }).target).toBeNull();
 			expect(mailboxTransfer({ ...input, rows: [{ ...second, userId: 9 }] }).canSubmit).toBe(false);
 			const selected = { ...second, userId: Number.MAX_SAFE_INTEGER + 1 };
 			expect(mailboxTransfer({ ...input, selected, rows: [selected] }).canSubmit).toBe(false);
@@ -399,6 +404,9 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		expect(cancellationStatus(batch, 'dismissed', list, true).canConfirm).toBe(false);
 		expect(cancellationStatus(batch, 'pending', list, true).canConfirm).toBe(false);
 		expect(cancellationStatus(batch, 'confirming', list, false).canConfirm).toBe(false);
+		const malformed = 'false' as unknown as boolean;
+		expect(cancelReview(list, 42, 'all', malformed).count).toBe(0);
+		expect(cancellationStatus(batch, 'confirming', list, malformed).canConfirm).toBe(false);
 		expect(cancelReview(jobsStatus(2, null, read), 43, 'all', true).count).toBe(0);
 	});
 

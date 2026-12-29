@@ -45,6 +45,7 @@
 
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { uniqueBindings } from './uniqueBindings';
 
 	let {
 		steps,
@@ -62,7 +63,9 @@
 
 	const uid = $props.id();
 	const locked = $derived(readOnly || revoked || !onChange);
-	const objects = $derived(targets.filter(t => Number.isInteger(t.id) && t.id > 0 && t.id <= 0xffffffff));
+	const objects = $derived(uniqueBindings(
+		targets.filter(t => Number.isInteger(t.id) && t.id > 0 && t.id <= 0xffffffff), t => String(t.id)
+	));
 	let targetId = $derived(objects[0]?.id);
 	// A replacement snapshot or permission change discards uncommitted input.
 	let rows: readonly AnimationStep[] = $derived(revoked ? [] : locked ? steps : steps.slice());

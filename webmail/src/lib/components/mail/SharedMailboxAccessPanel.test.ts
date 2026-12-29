@@ -125,6 +125,18 @@ describe('SharedMailboxAccessPanel', () => {
 		expect(screen.getByRole('heading', { name: 'Delegate access' })).toHaveFocus();
 	});
 
+	it('refuses a revoke when the delegate changed in place after confirmation opened', async () => {
+		const grants = mailbox.grants.map(grant => ({ ...grant }));
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		await fireEvent.click(removeSendAs());
+		const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove access' });
+		grants[1].userId = 9;
+		await fireEvent.click(confirm);
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not save');
+	});
+
 	it('drops confirmation when the grant disappears or editing rights change', async () => {
 		const { props, rerender, onChange } = mountPanel();
 		await fireEvent.click(removeSendAs());
@@ -204,6 +216,15 @@ describe('SharedMailboxAccessPanel', () => {
 		await rerender({ mailbox, readOnly: false, onChange: undefined });
 		expect(screen.getByRole('table')).toBeVisible();
 		for (const radio of screen.getAllByRole('radio')) expect(radio).toBeDisabled();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('withholds all sharing controls when a grant row is missing', () => {
+		const grants = mailbox.grants.slice();
+		grants.length++;
+		mountPanel({ ...mailbox, grants });
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('table')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 

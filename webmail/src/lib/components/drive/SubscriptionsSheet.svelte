@@ -51,6 +51,7 @@
 		if (previousOpen === open) return;
 		previousOpen = open;
 		generation++;
+		saving = false;
 		if (open) void load(generation);
 	});
 
@@ -78,7 +79,7 @@
 		} catch (e) {
 			if (current === generation) error = driveErrorMessage(e);
 		} finally {
-			saving = false;
+			if (current === generation) saving = false;
 		}
 	}
 </script>

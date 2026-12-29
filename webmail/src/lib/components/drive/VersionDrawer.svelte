@@ -602,7 +602,7 @@
 	// re-triggers itself → effect_update_depth_exceeded. This effect must
 	// depend only on node/canWrite, never on driveLocks' internals.
 	// Keep the checkout through listing and head refreshes of the same file.
-	const checkoutId = $derived(canWrite ? fileId : null);
+	const checkoutId = $derived(open && canWrite ? fileId : null);
 	let checkoutBusy = $state(false);
 	let lockRequestSeq = 0;
 	$effect(() => {
@@ -645,14 +645,23 @@
 	// this drawer, the FileList quick-toggle, or the SubscriptionsSheet all
 	// stay in sync — no more private per-component cache.
 	let watching = $derived(driveWatches.isWatched(node.id));
+	let watchRequestSeq = 0;
+	let previousWatchKey: string | undefined;
+	$effect(() => {
+		const key = JSON.stringify([spaceId, fileId, open]);
+		if (previousWatchKey === key) return;
+		previousWatchKey = key;
+		watchRequestSeq++;
+	});
 	$effect(() => {
 		void driveWatches.load();
 	});
 	async function toggleWatch() {
+		const request = ++watchRequestSeq;
 		try {
 			await driveWatches.toggle(node.id);
 		} catch (e) {
-			reject('watch', e);
+			if (request === watchRequestSeq) reject('watch', e);
 		}
 	}
 </script>

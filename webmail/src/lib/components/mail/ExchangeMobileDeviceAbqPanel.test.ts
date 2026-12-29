@@ -202,6 +202,21 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 		expect(props.onWipe).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ ...phone, state: 'WipePending' },
+		{ ...phone, deviceId: 'replacement-A123' }
+	] as const)('rechecks the device at wipe confirmation after an in-place change to %j', async replacement => {
+		const devices = [phone];
+		const { props } = mountPanel(devices);
+		await fireEvent.click(wipe());
+		const confirm = button('Wipe device');
+		devices[0] = replacement;
+		await fireEvent.click(confirm);
+		expect(props.onWipe).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm');
+	});
+
 	it('prevents duplicate commands and hides callback failure details', async () => {
 		const { props } = mountPanel();
 		const pending = Promise.withResolvers<void>();

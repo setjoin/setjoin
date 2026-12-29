@@ -73,7 +73,8 @@ function scopeFinding(
 		ticket.environmentRef, ticket.authorizationRef, ticket.reviewerRef, ticket.referenceBuild,
 		ticket.candidateBuild, ticket.role, ticket.language, ticket.region, ticket.configurationRef,
 		ticket.sampleId
-	].every(validRef) || !/^[a-f0-9]{64}$/.test(ticket.sampleSha256)) return 'incomplete-environment';
+	].every(validRef) || typeof ticket.sampleSha256 !== 'string' ||
+		!/^[a-f0-9]{64}$/.test(ticket.sampleSha256)) return 'incomplete-environment';
 	return null;
 }
 

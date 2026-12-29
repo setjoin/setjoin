@@ -15,6 +15,7 @@ const operator: DirectoryOperator = {
 };
 const account = { tenantId: 1, id: 23, name: 'Lin', email: 'lin@example.test', manageable: true } as const;
 const audit = { reasonRef: 'ticket-908', requestRef: 'change-1' } as const;
+const missingFlag = undefined as unknown as boolean;
 
 function request(surface: DirectoryRequest['surface'], query = ''): DirectoryRequest {
 	return { ...identity, subjectId: account.id, surface, query, offset: 0, attempt: 1 };
@@ -102,6 +103,7 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 			expect(reviewDirectoryChange({ ...operator, gate: 'feature-off' }, change).state).toBe('denied');
 		}
 		expect(reviewDirectoryChange(operator, { ...peer, enabled: true }).state).toBe('blocked');
+		expect(reviewDirectoryChange(operator, { ...peer, enabled: missingFlag }).state).toBe('blocked');
 		expect(confirmDirectoryChange(operator, { ...peer, domain: 'second.test' },
 			{ ...audit, state: 'confirm', reviewed: review(peer) }).state).toBe('review-again');
 		expect(review(invite).details).toMatchObject({ recipient: invite.recipient, impact: 'invalidate-invite' });
@@ -135,6 +137,14 @@ describe('T39 — least privilege and audit', () => {
 		expect(reviewDirectoryChange({ ...operator, permissions }, role).state).toBe('denied');
 		const domains = [{ ...operator.domains[0], permissions }];
 		expect(reviewDirectoryChange({ ...operator, domains }, role).state).toBe('blocked');
+	});
+
+	it('blocks a reviewed role edit when protection flags are no longer explicit', () => {
+		const decision = { ...audit, state: 'confirm', reviewed: review(role) } as const;
+		for (const field of ['builtin', 'affectsActor'] as const) {
+			const incomplete = { ...role, [field]: missingFlag };
+			expect(confirmDirectoryChange(operator, incomplete, decision).state).toBe('blocked');
+		}
 	});
 
 	it('blocks conflicting grants for the same tenant and domain in either order', () => {
@@ -206,7 +216,8 @@ describe('T48 — account ownership and safe failure context', () => {
 		const late = { ...loaded, request: { ...current, subjectId: 20 } };
 		expect(assessDirectoryRead(identity, 'available', current, late)).toEqual({ state: 'ignored' });
 		for (const reply of [undefined, failed, late, { ...loaded, request: { ...current, attempt: 2 } },
-			{ ...loaded, rows: [alias, { ...alias, tenantId: 2 }] }, { ...loaded, rows: [{ ...alias, primary: true }] }]) {
+			{ ...loaded, rows: [alias, { ...alias, tenantId: 2 }] }, { ...loaded, rows: [{ ...alias, primary: true }] },
+			{ ...loaded, rows: [{ ...alias, primary: missingFlag }] }]) {
 			expect(reviewDirectoryChange(operator, { ...remove, selection: { current, selectedId: 5, reply } }).state)
 				.toBe('blocked');
 		}
@@ -316,11 +327,13 @@ describe('T49 — department and saved policy changes', () => {
 				.toEqual({ state: 'preview-stale' });
 		}
 		expect(assessPolicyPreview(operator, { ...policy, dirty: true }, sample, preview).state).toBe('preview-stale');
+		expect(assessPolicyPreview(operator, { ...policy, dirty: missingFlag }, sample, preview).state).toBe('preview-stale');
 	});
 
 	it('withdraws confirmation on draft, revision, scope, template or count changes', () => {
 		const decision = { state: 'confirm', reviewed: review(policy), ...audit } as const;
 		expect(confirmDirectoryChange(operator, { ...policy, dirty: true }, decision).state).toBe('preview-stale');
+		expect(confirmDirectoryChange(operator, { ...policy, dirty: missingFlag }, decision).state).toBe('preview-stale');
 		for (const patch of [{ updatedAt: '2024-06-16' }, { template: 'first' }, { conditions: 'department=4' },
 			{ count: null }, { count: 0 }]) {
 			expect(confirmDirectoryChange(operator, { ...policy, ...patch }, decision).state).toBe('review-again');

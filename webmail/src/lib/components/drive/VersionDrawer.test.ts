@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import VersionDrawer from './VersionDrawer.svelte';
 import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 import { driveWatches } from '$lib/drive/watches.svelte';
@@ -716,6 +717,19 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
 	});
 
+	it('acquires a checkout only while the writable drawer is open', async () => {
+		listBranches.mockResolvedValue([]);
+		const { rerender } = render(VersionDrawer, {
+			open: false, node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		expect(openForEdit).not.toHaveBeenCalled();
+		await rerender({ open: true });
+		expect(openForEdit).toHaveBeenCalledOnce();
+		await rerender({ open: false });
+		expect(closeLock).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a hard checkout through a head refresh', async () => {
 		listBranches.mockResolvedValue([]);
 		mockMode = 'hard';
@@ -748,6 +762,29 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(checkin).toHaveAttribute('aria-disabled', 'false'));
 		await fireEvent.click(checkin);
 		expect(closeLock).toHaveBeenCalled();
+	});
+
+	it('keeps the next file’s conflict notice when an earlier watch fails', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const pending = Promise.withResolvers<never>();
+		const toggle = vi.spyOn(driveWatches, 'toggle').mockReturnValueOnce(pending.promise);
+		try {
+			const { rerender } = render(VersionDrawer, {
+				node: node(), versions: [version()], loading: false, classification: 'regular',
+				canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Watch' }));
+			expect(toggle).toHaveBeenCalledWith(5);
+			await rerender({
+				node: node({ id: 6, name: 'other.xlsx', headVersionId: 21 }), versions: [version({ id: 21 })],
+				versionStatus: { message: 'drive.office.conflict' },
+			});
+			pending.reject(new Error('offline'));
+			await tick();
+			expect(screen.getByText(/Version conflict/)).toBeInTheDocument();
+			expect(screen.queryByRole('alert')).toBeNull();
+		} finally { toggle.mockRestore(); }
 	});
 
 	it('watch toggle: calls setWatch then removeWatch, flipping aria-pressed (via the shared driveWatches store)', async () => {

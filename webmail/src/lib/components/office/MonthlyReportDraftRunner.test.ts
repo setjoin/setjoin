@@ -196,6 +196,24 @@ describe('Monthly report PDF draft', () => {
 		expect(onGenerate).not.toHaveBeenCalled();
 	});
 
+	it('rejects a coerced or control-bearing PDF name on generation and verification', async () => {
+		const { onGenerate, onVerify } = mount();
+		const malformed = { ...saved };
+		Reflect.set(malformed, 'fileName', ['May.pdf']);
+		onGenerate.mockResolvedValueOnce(malformed);
+		await fireEvent.click(generate());
+		expect(announcement()).toHaveTextContent('Could not confirm a single PDF');
+		expect(generate()).toBeDisabled();
+		onVerify.mockResolvedValueOnce({ ...saved, fileName: 'May\u0000.pdf' });
+		await fireEvent.click(verify());
+		expect(verify()).toBeEnabled();
+		expect(generate()).toBeDisabled();
+		expect(announcement()).toHaveTextContent('Could not confirm a single PDF');
+		await fireEvent.click(verify());
+		expect(announcement()).toHaveTextContent('Verified May.pdf');
+		expect(onGenerate).toHaveBeenCalledOnce();
+	});
+
 	it('keeps verification and a missing-draft retry bound to the original folder', async () => {
 		const { rerender, onGenerate, onVerify } = mount();
 		const original = { id: request.folderId, name: 'Finance drafts' };

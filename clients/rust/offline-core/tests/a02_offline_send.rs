@@ -2502,7 +2502,7 @@ fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
 
 #[test]
 fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
-    for confirmed in [false, true] {
+    for (confirmed, started_at) in [(false, NOW_MS + 2), (false, NOW_MS + 3), (true, NOW_MS + 2)] {
         let dir = tempfile::tempdir().unwrap();
         let (_, session) = stage_sample(open_core(&dir, "a02-late-lookup"));
         let inbox = SyntheticInbox::default();
@@ -2540,7 +2540,7 @@ fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
             }),
         };
         let result = session
-            .reconcile_unconfirmed("q", &slow, NOW_MS + 2)
+            .reconcile_unconfirmed("q", &slow, started_at)
             .unwrap();
         let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
         assert_eq!(result, stored);

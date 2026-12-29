@@ -8,6 +8,10 @@
 	// window.location.assign(), NEVER rendered as an <a href>, since a
 	// prefetcher/hover-preload on an anchor would consume the grant before
 	// the user's own click.
+	import { onDestroy } from 'svelte';
+	import { get } from 'svelte/store';
+	import { authenticated, authIdentity, impersonating, user } from '$lib/stores/auth';
+	import { mailLoginGeneration, mailTeardownPending } from '$lib/offline/personalSession';
 	import * as api from '$lib/drive/api';
 	import { DriveError, type ExportAction } from '$lib/drive/api';
 	import { typedFetch } from '$lib/http';
@@ -29,6 +33,8 @@
 	let errorMessage = $state('');
 	let requestId = $state<number | null>(null);
 	let storedToken = $state<string | null>(null);
+	let generation = 0;
+	onDestroy(() => { generation++; });
 
 	const STORAGE_KEY = 'drive.exportTokens';
 
@@ -37,6 +43,10 @@
 		token: string;
 		versionId: number;
 		action: ExportAction;
+	}
+
+	function validId(id: unknown): id is number {
+		return typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
 	}
 
 	// ponytail: client-side token retention in sessionStorage — a server-side
@@ -51,7 +61,12 @@
 	function readStore(): StoredToken[] {
 		try {
 			const raw = sessionStorage.getItem(STORAGE_KEY);
-			return raw ? (JSON.parse(raw) as StoredToken[]) : [];
+			const entries: unknown = raw && JSON.parse(raw);
+			if (!Array.isArray(entries)) return [];
+			return entries.filter((entry: Partial<StoredToken> | null): entry is StoredToken =>
+				!!entry && validId(entry.requestId) && validId(entry.versionId) &&
+				(entry.action === 'download' || entry.action === 'print') &&
+				typeof entry.token === 'string' && entry.token.trim().length > 0);
 		} catch {
 			return [];
 		}
@@ -83,31 +98,51 @@
 		return t('drive.export.failed');
 	}
 
+	function exportSession() {
+		const actor = get(user);
+		if (!actor || !get(authenticated) || mailTeardownPending()) return null;
+		return JSON.stringify([authIdentity(actor), actor.accountType, get(impersonating), get(mailLoginGeneration)]);
+	}
+
 	async function submit() {
+		if (phase !== 'idle' || classification === 'regular') return;
+		const current = generation;
+		const session = exportSession();
+		if (session === null) {
+			errorMessage = t('drive.export.failed');
+			phase = 'error';
+			return;
+		}
+		const target = { versionId, action };
 		phase = 'requesting';
 		errorMessage = '';
 		try {
 			const res = await api.requestExport(versionId, action);
+			if (session !== exportSession()) return;
+			if (typeof res.token !== 'string' || !res.token.trim()) throw new Error();
 			if (res.status === 'granted') {
+				if (current !== generation) return;
 				window.location.assign(api.exportDownloadUrl(res.token));
-				phase = 'idle';
 				return;
 			}
 			// pending — persist so a page reload can resume polling instead of
 			// silently losing the only copy of the plaintext token.
-			requestId = res.requestId ?? null;
+			if (res.status !== 'pending' || !validId(res.requestId)) throw new Error();
+			persist({ requestId: res.requestId, token: res.token, ...target });
+			if (current !== generation) return;
+			requestId = res.requestId;
 			storedToken = res.token;
-			if (requestId !== null) {
-				persist({ requestId, token: res.token, versionId, action });
-			}
 			phase = 'pending';
 		} catch (e) {
+			if (current !== generation || session !== exportSession()) return;
 			if (e instanceof DriveError && e.code === 'BZ145') {
 				phase = 'blocked';
 				return;
 			}
 			errorMessage = errMsg(e);
 			phase = 'error';
+		} finally {
+			if (current === generation && phase === 'requesting') phase = 'idle';
 		}
 	}
 
@@ -120,10 +155,13 @@
 	}
 
 	async function pollStatus() {
-		if (requestId === null) return;
+		const id = requestId;
+		if (id === null) return;
+		const current = generation;
 		try {
 			const data = await typedFetch<ApprovalsResponseLite>('/api/me/approvals');
-			const mine = data.myRequests.find((r) => r.id === requestId);
+			if (current !== generation || id !== requestId || phase !== 'pending') return;
+			const mine = data.myRequests.find((r) => r.id === id);
 			if (!mine) return;
 			if (mine.status === 'applied') {
 				phase = 'approved';
@@ -149,9 +187,16 @@
 		requestId = null;
 	}
 
-	// Resume a pending request that survived a page reload — restore from
-	// localStorage and start polling immediately instead of forgetting it.
+	let prevKey: string | undefined;
 	$effect(() => {
+		const key = JSON.stringify([versionId, action, classification]);
+		if (key === prevKey) return;
+		prevKey = key;
+		generation++;
+		phase = 'idle';
+		requestId = null;
+		storedToken = null;
+		if (classification === 'regular') return;
 		const existing = readStore().find((e) => e.versionId === versionId && e.action === action);
 		if (existing) {
 			requestId = existing.requestId;

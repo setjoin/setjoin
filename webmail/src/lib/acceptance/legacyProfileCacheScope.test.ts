@@ -118,7 +118,7 @@ describe('A12 legacy Outlook profile and cache scope', () => {
 			{ isolatedSynthetic: false }, { environmentRef: '' }, { authorizationRef: ' ' },
 			{ reviewerRef: '' }, { referenceBuild: '' }, { candidateBuild: '' }, { role: '' },
 			{ language: '' }, { region: '' }, { configurationRef: '' }, { sampleId: '' },
-			{ sampleSha256: 'ab'.repeat(31) }
+			{ sampleSha256: 'ab'.repeat(31) }, { sampleSha256: ['ab'.repeat(32)] as unknown as string }
 		]) {
 			const report = assessLegacyProfileCacheScope({ windows: { ...ticket('windows'), ...invalid } });
 			expect(report.windows.profile.zeroReconfiguration).toEqual({

@@ -74,6 +74,39 @@ describe('PPTX media and narration', () => {
 		expect(first).toHaveFocus();
 	});
 
+	it('withholds media actions for invalid slide or clip IDs and discards the old draft', async () => {
+		const { rerender, onSave } = setup({ permission: 'granted' });
+		await input(trim('start'), '1');
+		for (const slideId of [0, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+			await rerender({ slideId });
+			expect(screen.getByRole('alert')).toHaveTextContent('Media unavailable');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		for (const objectId of [0, -1, 1.5, 0x100000000, audio.objectId]) {
+			await rerender({ slideId: 42, clips: [audio, { ...video, objectId }] });
+			expect(screen.getByRole('alert')).toHaveTextContent('unique object ID');
+			expect(screen.queryByRole('tab')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		await rerender({ clips: [audio, video] });
+		expect(trim('start')).toHaveValue(0);
+		expect(button('Record narration')).toBeEnabled();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
+	it('aborts recording when a refresh makes clip identity ambiguous', async () => {
+		const { rerender, onRecord } = setup({ permission: 'granted' });
+		const take = Promise.withResolvers<void>();
+		onRecord.mockReturnValueOnce(take.promise);
+		await fireEvent.click(button('Record narration'));
+		await rerender({ clips: [audio, { ...video, objectId: audio.objectId }] });
+		expect(onRecord.mock.calls[0][1].aborted).toBe(true);
+		await rerender({ clips: [audio, video] });
+		take.resolve();
+		await take.promise;
+		expect(screen.getByRole('status')).not.toHaveTextContent('Narration saved.');
+	});
+
 	it.each([-1, 0.5, 100001, Number.NaN])('blocks invalid volume %s even on an unselected clip', async volume => {
 		const { onSave } = setup({ clips: [audio, { ...video, volume }], permission: 'granted' });
 		expect(button('Record narration')).toBeDisabled();

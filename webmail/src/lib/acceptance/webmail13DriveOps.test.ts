@@ -123,6 +123,18 @@ describe('W13 T23 · files, folders and receipts', () => {
 		expect(read({ kind: 'trash', accountId, spaceId: '7' }, empty)).toMatchObject({ status: 'ready', data: empty });
 	});
 
+	it('blocks conflicting file and folder identities before reviewing deletion or restore', () => {
+		const file = { ...item, kind: 'file', name: 'Report' } as const;
+		for (const rows of [[file, item], [item, file]]) {
+			const view = read(folder, { ...listing, rows });
+			expect(reviewOperation(view, { action: 'trash', item: firstItem(view) }, true)).toBeNull();
+			const trash = read({ kind: 'trash', accountId, spaceId: item.spaceId }, { kind: 'trash', rows });
+			for (const action of ['restore', 'permanent-delete'] as const) {
+				expect(reviewOperation(trash, { action, item: firstItem(trash) }, true)).toBeNull();
+			}
+		}
+	});
+
 	it('keeps named trash, pending restore and irreversible subtree deletion distinct', () => {
 		const view = read(folder, listing);
 		const move = required(reviewOperation(view, { action: 'trash', item: firstItem(view) }, true));
@@ -140,10 +152,13 @@ describe('W13 T23 · files, folders and receipts', () => {
 		const conflicting = { ...destroy, name: 'Other folder' };
 		expect(reviewOperation(trash, conflicting, true)).toBeNull();
 		expect(reviewOperation(trash, destroy, false)).toBeNull();
+		expect(reviewOperation(trash, destroy, 'false' as unknown as boolean)).toBeNull();
 		expect(reviewOperation(trash, { ...destroy, item: firstItem(view) }, true)).toBeNull();
 		const review = required(reviewOperation(trash, destroy, true));
 		expect(review).toMatchObject({ name: 'Archive', irreversible: true, includesDescendants: true });
 		expect(submitOperation(trash, review, 'cancel')).toBeNull();
+		const unexpected = 'close' as unknown as Parameters<typeof submitOperation>[2];
+		expect(submitOperation(trash, review, unexpected)).toBeNull();
 		const request = required(submitOperation(trash, review, 'confirm'));
 		expect(operationReceipt(trash, request, { request, error: 'retention' })).toMatchObject({
 			status: 'failed', name: 'Archive', nodeId: '13', error: 'retention',
@@ -227,6 +242,8 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(grantPicker(view, request, { request, candidates: null }).status).toBe('failed');
 		expect(grantPicker(view, request, { request, candidates: new Array<never>(1) }).status).toBe('failed');
 		const alex = { kind: 'user', id: '44', label: 'Alex' } as const;
+		const ambiguous = grantPicker(view, request, { request, candidates: [alex, { ...alex, label: 'Sam' }] });
+		expect(reviewGrant(view, ambiguous, required(ambiguous.candidates[0]), 'viewer', 'self')).toBeNull();
 		const reply = { request, candidates: [alex] };
 		expect(grantPicker(view, startGrantSearch(view, 'Alex'), reply).candidates).toEqual([]);
 		const picker = grantPicker(view, request, reply);
@@ -363,6 +380,9 @@ describe('W13 T38 · space locks and sharing administration', () => {
 			{ id: 1, displayName: 'Alex', email: 'one@example.test' },
 			{ id: 2, displayName: 'Alex', email: 'two@example.test' },
 		];
+		const ambiguous = read(search, { kind: 'members', rows: people.map(person => ({ ...person, id: 1 })) });
+		if (ambiguous.data?.kind !== 'members') throw new Error('Expected candidates');
+		for (const person of ambiguous.data.rows) expect(selectAuditMember(ambiguous, person)).toBeNull();
 		const matches = read(search, { kind: 'members', rows: people });
 		expect(auditStatus(matches)).toBe('choose-member');
 		if (matches.data?.kind !== 'members') throw new Error('Expected candidates');

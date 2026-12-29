@@ -22,6 +22,7 @@
 
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Checkbox, Dialog, Input, Select, Textarea } from '$lib/components/ui';
 
 	type Action = 'save' | 'record' | 'export';
@@ -120,7 +121,17 @@
 		});
 	}
 
-	const source = $derived({ slideId, readOnly, revoked, clips: revoked ? [] : $state.snapshot(clips) });
+	const validIds = $derived.by(() => {
+		if (revoked || !Number.isSafeInteger(slideId) || slideId <= 0 || !Array.isArray(clips)) return false;
+		const ids = new SvelteSet<number>();
+		for (const clip of clips) {
+			const id = clip?.objectId;
+			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || ids.has(id)) return false;
+			ids.add(id);
+		}
+		return true;
+	});
+	const source = $derived({ slideId, readOnly, validIds, clips: validIds ? $state.snapshot(clips) : [] });
 	let prevKey = untrack(() => source);
 	let rows = $state(prevKey.clips.map(draft));
 	let selected = $state(0);
@@ -129,7 +140,7 @@
 	let invalid = $derived(rows.some((row) => trimError(row) !== '' || !validVolume(row)));
 	let format = $state<PptxExportFormat>('pptx');
 	let pending = $state.raw<{ action: Action; controller: AbortController }>();
-	let locked = $derived(readOnly || revoked || !!pending);
+	let locked = $derived(readOnly || !validIds || !!pending);
 	let message = $state('');
 	let failure = $state('');
 	let editor = $state<PptxMediaClip['captions']>();
@@ -139,8 +150,7 @@
 		if (source === prevKey) return;
 		const previous = prevKey;
 		prevKey = source;
-		const reset = source.slideId !== previous.slideId
-			|| (source.readOnly && !previous.readOnly) || (source.revoked && !previous.revoked);
+		const reset = source.slideId !== previous.slideId || !source.validIds || (source.readOnly && !previous.readOnly);
 		if (!reset && (sameClips(source.clips, previous.clips) ||
 			untrack(() => sameClips(source.clips, rows.map(row => row.original))))) return;
 		const selectedId = untrack(() => current?.original.objectId);
@@ -237,6 +247,8 @@
 	<h2 id="{uid}-title">Media and narration</h2>
 	{#if revoked}
 		<p role="alert">Access to this presentation was revoked.</p>
+	{:else if !validIds}
+		<p role="alert">Media unavailable. Check the slide ID and make sure each clip has a unique object ID.</p>
 	{:else}
 		{#if readOnly}<p>Read-only presentation</p>{/if}
 		{#if current}

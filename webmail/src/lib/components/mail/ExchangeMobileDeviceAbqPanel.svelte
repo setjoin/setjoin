@@ -115,11 +115,15 @@
 	const selected = $derived(selection && selection.command === onWipe && rows?.includes(selection.row)
 		? selection.row : null);
 
+	let prevKey: Row | null = null;
 	$effect.pre(() => {
-		if (!selection || selected) return;
+		const expired = selection && !selected ? selection.row : null;
+		if (prevKey === expired) return;
+		prevKey = expired;
+		if (!expired) return;
 		// Check focus before the dialog unmounts and its trap restores the opener.
 		if (panel.querySelector('[role="dialog"]')?.contains(document.activeElement)) {
-			void focusDevice(selection.row.deviceId);
+			void focusDevice(expired.deviceId);
 		}
 		selection = null;
 	});
@@ -144,6 +148,12 @@
 
 	async function send(row: Row, command: Command | undefined) {
 		if (typeof command !== 'function' || !rows?.includes(row) || locked(row)) return;
+		const device = validDevices(devices) ? devices[row.number - 1] : undefined;
+		if (!device || device.deviceId !== row.deviceId || device.state !== row.state
+			|| clean(device.clientVersion) !== row.version || device.lastSyncUtc !== row.lastSyncUtc) {
+			row.status = 'failed';
+			return;
+		}
 		const actions = document.getElementById(id + '-actions-' + row.number);
 		const hadFocus = actions?.contains(document.activeElement);
 		pending.add(row.deviceId);

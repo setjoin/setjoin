@@ -135,15 +135,17 @@ export function assessmentStatus(input: Readonly<{
 }>) {
 	const { selected, read, review } = input;
 	const ready = selected !== null && typeof read !== 'string' && sameRun(selected, read);
-	const bound = ready && review && sameRun(selected, review) && input.allowed ? review : null;
+	const bound = ready && review && sameRun(selected, review) && input.allowed === true ? review : null;
+	const source = bound?.digest?.from;
+	const digestSource = source === 'attested-subject' || source === 'verified-projection' ? source : null;
 	const invalidDigest = bound?.digest
-		? !/^[a-f0-9]{64}$/.test(bound.digest.value ?? '')
+		? !digestSource || typeof bound.digest.value !== 'string' || !/^[a-f0-9]{64}$/.test(bound.digest.value)
 		: bound?.impact === 'delete-artifact';
 	return Object.freeze({
 		locale: input.locale, documentLanguage: input.documentLanguage,
 		status: ready ? 'ready' : typeof read === 'string' ? read : 'loading',
 		evidenceRunId: ready ? selected.runId : null,
-		invalidDigest, digestSource: bound?.digest?.from ?? null,
+		invalidDigest, digestSource,
 		confirmation: bound && !invalidDigest ? Object.freeze({
 			projectId: bound.projectId, runId: bound.runId, generation: bound.generation,
 			impact: bound.impact
@@ -184,7 +186,7 @@ export function mailboxTransfer(input: Readonly<{
 	const row = matches.length === 1 ? matches[0] : null;
 	const target = row && selected && positive(row.id) && row.email === selected.email
 		&& (row.userId === null || positive(row.userId))
-		&& row.userId === selected.userId && input.allowed
+		&& row.userId === selected.userId && input.allowed === true
 		? Object.freeze({ id: row.id, email: row.email, userId: row.userId }) : null;
 	const valid = choice.kind === 'import'
 		? /\.(eml|mbox|zip)$/i.test(choice.file) && positive(choice.bytes) && choice.bytes < 50 * 1024 * 1024
@@ -326,7 +328,7 @@ export function cancelReview(
 	const confirmed = new SvelteSet(complete ? alreadyConfirmed : []);
 	const selection = !complete || selected === 'all' ? null : new SvelteSet(selected);
 	const rows = list.rows.map(({ id, userId, source, status }) => {
-		const eligible = complete && allowed && list.status === 'ready' && positive(batchId)
+		const eligible = complete && allowed === true && list.status === 'ready' && positive(batchId)
 			&& legalActions(status).includes('cancel') && !confirmed.has(id);
 		return Object.freeze({
 			id, userId, source, status, eligible, selected: eligible && (selection === null || selection.has(id))
@@ -355,7 +357,7 @@ export function cancellationStatus(
 	const byId = new Map(list.rows.map(row => [row.id, row] as const));
 	const current = (target: AdminJob) => {
 		const row = byId.get(target.id);
-		return allowed && list.status === 'ready' && row?.userId === target.userId
+		return allowed === true && list.status === 'ready' && row?.userId === target.userId
 			&& row.source === target.source && legalActions(row.status).includes('cancel');
 	};
 	const outcomes = new Map<number, CancelResult['status']>();

@@ -34,6 +34,34 @@ describe('SubscriptionsSheet', () => {
 		expect(create).toBeEnabled();
 	});
 
+	it('allows edits after reopening and keeps the new save locked when the old edit fails', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		watches.watch.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const { rerender } = render(SubscriptionsSheet, { open: true, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('checkbox', { name: t('drive.watch.op.create') }));
+		await rerender({ open: false });
+		await rerender({ open: true });
+
+		const move = await screen.findByRole('checkbox', { name: t('drive.watch.op.move') });
+		const remove = screen.getByRole('button', { name: t('drive.watch.remove') });
+		expect(move).toBeEnabled();
+		expect(remove).toBeEnabled();
+		await fireEvent.click(move);
+		expect(watches.watch).toHaveBeenCalledTimes(2);
+
+		old.reject(new Error('offline'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(move).toBeDisabled();
+		expect(remove).toBeDisabled();
+
+		current.resolve();
+		await tick();
+		expect(move).toBeEnabled();
+		expect(remove).toBeEnabled();
+	});
+
 	it('hides cached subscriptions after a failed reopen even if an earlier load settles later', async () => {
 		const old = Promise.withResolvers<void>();
 		watches.load.mockReturnValueOnce(old.promise).mockRejectedValueOnce(new Error('offline'));

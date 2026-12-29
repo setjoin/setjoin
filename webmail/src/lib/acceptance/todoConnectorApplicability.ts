@@ -48,9 +48,13 @@ export interface TodoConnectorApplicability {
 	readonly externalVerification: 'pending';
 }
 
+function completeSource(source: SyntheticSource): boolean {
+	return [source?.accountId, source?.listId, source?.taskId].every(id => typeof id === 'string' && id.trim() !== '');
+}
+
 function inspectPull(pull?: SyntheticTodoPull): Pick<TodoConnectorApplicability, 'pull' | 'duplicateCount'> {
-	if (!pull || !pull.source.accountId.trim() || !pull.source.listId.trim() || !pull.source.taskId.trim()
-		|| hasMissingEntry(pull.localTasks)) {
+	if (!pull || !completeSource(pull.source) || !Array.isArray(pull.localTasks)
+		|| hasMissingEntry(pull.localTasks) || pull.localTasks.some(row => !completeSource(row.source))) {
 		return { pull: 'not-checked', duplicateCount: null };
 	}
 	const matches = pull.localTasks.filter(({ source }) =>

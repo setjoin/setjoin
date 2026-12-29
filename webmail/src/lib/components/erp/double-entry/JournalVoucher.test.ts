@@ -67,12 +67,12 @@ describe('journal voucher', () => {
 	it('withholds the snapshot for blank Unicode scope and discards prior edits', async () => {
 		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
 		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
-		await view.rerender({ company: { ...company, identityId: ' \u0085 ' } });
+		await view.rerender({ company: { ...company, identityId: ' \u0085\ud800 ' } });
 		expect(view.container.childElementCount).toBe(0);
 		await view.rerender({ company });
 		expect(field('Account 1')).toHaveValue('1001');
 
-		const companyId = '\u200b';
+		const companyId = '\u200b\u2800';
 		await view.rerender({ company: { ...company, companyId }, voucher: { ...draft, companyId } });
 		expect(view.container.childElementCount).toBe(0);
 	});
