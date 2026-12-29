@@ -218,6 +218,13 @@ struct ImportItem {
     description: Option<String>,
 }
 
+fn valid_import_keys(items: &[setjoin_http_wire::input::Object<ImportItem>]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    items
+        .iter()
+        .all(|item| !item.0.key.is_empty() && seen.insert(item.0.key.as_str()))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackupRequest {}
@@ -257,14 +264,14 @@ async fn run_import(
     if items.len() > IMPORT_ITEMS {
         return refuse(413, "too many config items");
     }
+    if !valid_import_keys(&items) {
+        return invalid();
+    }
     // Reject an invalid document before applying even its first item.
     // Each accepted item retains its own transaction and operation ID.
     let mut accepted = Vec::with_capacity(items.len());
     let mut skipped = 0;
     for (index, Object(item)) in items.into_iter().enumerate() {
-        if item.key.is_empty() {
-            return invalid();
-        }
         if !config::WRITABLE.contains(&item.key.as_str()) {
             // An export also contains read-only settings. No write is permitted for these.
             if exported {
@@ -446,6 +453,18 @@ fn mapped<T, U, E>(outcome: CommandOutcome<T, E>, f: impl FnOnce(T) -> U) -> Com
         CommandOutcome::RolledBack(r) => CommandOutcome::RolledBack(r),
         CommandOutcome::Unknown { operation } => CommandOutcome::Unknown { operation },
     }
+}
+
+fn missing_audit_reason(what: Action, headers: &hyper::HeaderMap) -> bool {
+    let Some(value) = headers.get("x-audit-reason") else {
+        return true;
+    };
+    if what != Action::SodSet {
+        return value.as_bytes().is_empty();
+    }
+    std::str::from_utf8(value.as_bytes())
+        .ok()
+        .is_none_or(|reason| reason.trim().is_empty())
 }
 
 fn feature_reason(r: &Request<Body>) -> Result<String, (&'static str, &'static str)> {
@@ -833,9 +852,7 @@ pub async fn handle_authorized(
     }
     if let Some((area, perm)) = reason_area(what) {
         if crate::reason_required(factory, admin_proof, area).await
-            && r.headers()
-                .get("x-audit-reason")
-                .is_none_or(|v| v.as_bytes().is_empty())
+            && missing_audit_reason(what, r.headers())
         {
             crate::missing_reason(factory, user_principal, &ip, perm, operation).await;
             return status_problem(400, "reason_required", c.scheme, id);
@@ -1009,5 +1026,43 @@ pub async fn handle_authorized(
         Action::BackupDownload => status_problem(501, "download not yet implemented", c.scheme, id),
         Action::BackupDelete => status_problem(501, "delete not yet implemented", c.scheme, id),
         _ => status_problem(500, "database error", c.scheme, id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_http_wire::input::{parse_json, Object};
+
+    #[test]
+    fn sod_required_reason_rejects_blank_or_invalid_text() {
+        let action = Action::SodSet;
+        assert_eq!(reason_area(action), Some(("security", "security.write")));
+        let mut headers = hyper::HeaderMap::new();
+        assert!(missing_audit_reason(action, &headers));
+        for raw in [b" \t ".as_slice(), b"\xc2\xa0", b"\xff"] {
+            let value = hyper::header::HeaderValue::from_bytes(raw).unwrap();
+            headers.insert("x-audit-reason", value);
+            assert!(missing_audit_reason(action, &headers));
+        }
+        headers.insert("x-audit-reason", " policy review ".parse().unwrap());
+        assert!(!missing_audit_reason(action, &headers));
+    }
+
+    #[test]
+    fn config_import_rejects_repeated_decoded_keys_before_writes() {
+        let valid = |raw: &[u8]| {
+            let items = parse_json::<Vec<Object<ImportItem>>>(raw).unwrap();
+            valid_import_keys(&items)
+        };
+        assert!(valid(br#"[
+            {"key":"smtp_retry_max","value":3},
+            {"key":"spam_purge_days","value":3}
+        ]"#));
+        assert!(!valid(br#"[
+            {"key":"smtp_retry_max","value":3},
+            {"key":"spam_purge_days","value":7},
+            {"key":"smtp_retry_\u006dax","value":4}
+        ]"#));
     }
 }

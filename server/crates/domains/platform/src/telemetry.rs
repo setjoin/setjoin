@@ -84,8 +84,11 @@ impl TelemetryRateLimiter {
             return false;
         };
         let now = Instant::now();
+        let Some(expires) = now.checked_add(self.window) else {
+            return false;
+        };
         caps.retain(|_, (until, _)| *until >= now);
-        let (_, count) = caps.entry(device).or_insert((now + self.window, 0));
+        let (_, count) = caps.entry(device).or_insert((expires, 0));
         if *count >= self.limit {
             return false;
         }

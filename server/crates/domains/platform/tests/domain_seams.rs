@@ -60,6 +60,12 @@ async fn health_alerts_tracker_emits_only_on_ok_to_error_transitions() {
 }
 
 #[test]
+fn telemetry_rejects_an_unrepresentable_quota_deadline() {
+    let limiter = TelemetryRateLimiter::new(1, Duration::MAX);
+    assert!(!limiter.admitted(42));
+}
+
+#[test]
 fn telemetry_requires_canonical_fields_and_enforces_per_device_quota() {
     let raw = br#"{"device_id":42,"app_version":"1.2.3","os_version":"macOS","crash_count":1,"uptime_hours":5,"feature_usage":{"a":1,"b":2}}"#;
     let (device_id, report) = decode_report(raw).expect("valid telemetry");
@@ -391,6 +397,21 @@ fn http_route_classification_and_gates_match_f08_slices() {
     );
     assert_eq!(gate(Action::Health), setjoin_platform::SYSTEM_CONSOLE);
     assert_eq!(gate(Action::FeatureSet), setjoin_platform::SYSTEM_CONFIG);
+}
+
+#[test]
+fn aggregate_mail_reports_require_organization_wide_access() {
+    use setjoin_platform::http::terms;
+
+    for method in [Method::GET, Method::HEAD] {
+        for path in ["/api/admin/monitor/live", "/api/admin/reports/summary"] {
+            let action = terms::action(&method, path).unwrap();
+            assert_eq!(terms::gate(action), setjoin_platform::MAIL_CONSOLE);
+            assert!(terms::is_org_wide_only(action));
+        }
+    }
+    assert!(!terms::is_org_wide_only(terms::Action::DomainList));
+    assert!(!terms::is_org_wide_only(terms::Action::DnsRecords));
 }
 
 #[test]

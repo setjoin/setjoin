@@ -270,6 +270,8 @@ pub fn is_org_wide_only(what: Action) -> bool {
             | Action::AlertUnsuppress
             | Action::AlertConfigGet
             | Action::AlertConfigSet
+            | Action::MonitorLive
+            | Action::ReportsSummary
             | Action::AppList
             | Action::AppRequest
             | Action::AppRecover
