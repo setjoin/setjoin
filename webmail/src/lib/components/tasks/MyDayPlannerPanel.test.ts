@@ -288,6 +288,26 @@ describe('My Day planner', () => {
 		expect(onChange).toHaveBeenCalledOnce();
 	});
 
+	it.each(['Carry over', 'Start fresh'])('retires %s when a refresh replaces unfinished tasks in the same account', async choice => {
+		const onChange = vi.fn<(next: MyDayPlanner) => void>();
+		const { rerender } = render(MyDayPlannerPanel, { planner: plan(atMs - 1, 'a'), tasks, atMs, onChange });
+		const first = button(choice);
+		first.focus();
+		await fireEvent.keyDown(first, { key: ' ' });
+		await rerender({ planner: plan(atMs - 1, 'a') });
+		expect(first).toHaveFocus();
+
+		await rerender({ planner: plan(atMs - 1, 'b') });
+		expect(first).not.toBeInTheDocument();
+		expect(button(choice)).not.toHaveFocus();
+		expect(checkbox('Complete — Call Lee')).toBeDisabled();
+		expect(onChange).not.toHaveBeenCalled();
+		await activate(button(choice), ' ');
+		expect(onChange).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			taskIds: choice === 'Carry over' ? ['b'] : [],
+		}));
+	});
+
 	it('retires the focused Start fresh button when another account also has unfinished tasks', async () => {
 		const onChange = vi.fn<(next: MyDayPlanner) => void>();
 		const { rerender } = render(MyDayPlannerPanel, { planner: plan(atMs - 1, 'a'), tasks, atMs, onChange });

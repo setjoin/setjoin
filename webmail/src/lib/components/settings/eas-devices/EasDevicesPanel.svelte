@@ -27,7 +27,7 @@
 	const reviewing = $derived(model.flow.phase === 'confirming' ? model.flow : null);
 	const canRequest = $derived(typeof source.request === 'function');
 
-	$effect.pre(() => {
+	function syncDevices() {
 		const previous = untrack(() => model);
 		const next = reconcile(source.devices, previous, prevKey === source.request);
 		prevKey = source.request;
@@ -36,8 +36,9 @@
 		controller?.abort();
 		controller = undefined;
 		if (previous.flow.phase === 'confirming') void restoreFocus();
-	});
+	}
 
+	$effect.pre(syncDevices);
 	onDestroy(() => controller?.abort());
 
 	async function restoreFocus() {
@@ -55,6 +56,8 @@
 	}
 
 	async function submit() {
+		// The host can replace the grant or handler before the pending pre-effect runs.
+		syncDevices();
 		const send = source.request;
 		if (typeof send !== 'function' || !canSubmit(model)) return;
 		// A reset can change the field without dispatching an input event.

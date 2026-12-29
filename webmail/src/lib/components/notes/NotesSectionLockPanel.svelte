@@ -70,6 +70,7 @@
 	import { untrack } from 'svelte';
 	import { Button } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { createDeadlineClock } from './deadlineClock';
 
 	// The parent owns the password prompt, verification, expiry enforcement and fresh metadata.
 	let { sections, onUnlock, onLock }: {
@@ -83,9 +84,8 @@
 	let panel: HTMLElement;
 	let heading: HTMLHeadingElement;
 	let focusedId: string | undefined;
-	const start = Date.now();
-	const mark = performance.now();
-	let now = $state(start);
+	const readTime = createDeadlineClock();
+	let now = $state(readTime());
 
 	function duration(seconds: number) {
 		const parts = [];
@@ -111,7 +111,7 @@
 
 	function refreshTime() {
 		// Suspension can delay a tick, and turning the clock back must never revive a title.
-		now = Math.max(now, Date.now(), start + Math.floor(performance.now() - mark));
+		now = readTime();
 	}
 
 	$effect.pre(() => {

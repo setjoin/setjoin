@@ -104,8 +104,10 @@
 </script>
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Button, Dialog, Input, Switch } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
+	import { documentIdentity } from '../../../routes/erp/documentIdentity.svelte';
 
 	interface Props {
 		/** Replace with a fresh server snapshot after a write or session change. */
@@ -140,13 +142,20 @@
 	const signed = $derived(customer.trim() !== '' && release.trim() !== '' && !duplicate);
 
 	type Result = 'pending' | 'failed' | 'refresh' | 'sent';
-	let operation = $state.raw<Checkpoint & { snapshot: MigrationSnapshot; result: Result }>();
+	const operations = new SvelteMap<string, { result: Result; stale: WeakSet<object> }>();
+	const checkpoint = $derived(validRun ? JSON.stringify([runId, authorityEpoch]) : undefined);
+	const operation = $derived(checkpoint ? operations.get(checkpoint) : undefined);
+	const identity = $derived(documentIdentity(snapshot));
+
+	// A poll observed before settlement cannot verify the write, even after a run switch.
+	$effect.pre(() => {
+		if (operation?.result === 'pending' && identity) operation.stale.add(identity);
+	});
+
 	const result = $derived.by(() => {
-		if (!operation || phase !== 'Shadow' || operation.runId !== runId || operation.authorityEpoch !== authorityEpoch) {
-			return undefined;
-		}
+		if (!operation || phase !== 'Shadow') return undefined;
 		// Polling the same checkpoint must not allow a second request during or after a transfer.
-		if (operation.result === 'pending' || operation.result === 'sent' || operation.snapshot === snapshot) {
+		if (operation.result === 'pending' || operation.result === 'sent' || !identity || operation.stale.has(identity)) {
 			return operation.result;
 		}
 		return undefined;
@@ -172,15 +181,20 @@
 	}
 
 	async function request(change: () => Promise<void>, success: 'sent' | 'refresh') {
-		const current = { snapshot, runId, authorityEpoch, result: 'pending' } as const;
-		operation = current;
+		const key = checkpoint;
+		if (!key || result) return;
+		const stale = operation?.stale ?? new WeakSet<object>();
+		if (identity) stale.add(identity);
+		operations.set(key, { stale, result: 'pending' });
+		let outcome: Result;
 		try {
 			await change();
-			if (operation === current) operation = { ...current, snapshot, result: success };
+			outcome = success;
 		} catch {
-			// A poll that arrived before the failure cannot resolve an uncertain write.
-			if (operation === current) operation = { ...current, snapshot, result: 'failed' };
+			outcome = 'failed';
 		}
+		if (checkpoint === key && identity) stale.add(identity);
+		operations.set(key, { stale, result: outcome });
 	}
 
 	function changeFence(protocol: Protocol, fenced: boolean) {

@@ -204,6 +204,20 @@ describe('Outlook invalid note correction', () => {
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 	});
 
+	it('keeps the reviewed rich text on retry when the source document changes in place', async () => {
+		const row = structuredClone(invalid);
+		const { onSubmit } = setup({ items: [row] });
+		onSubmit.mockRejectedValueOnce(new Error());
+		await fireEvent.input(field('Modified (RFC 3339)'), { target: { value: '' } });
+		await fireEvent.click(button('Save correction'));
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		row.rawPayload.content.content[0].content[0].text = 'Replacement';
+		await fireEvent.click(retry);
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(onSubmit.mock.calls[1][0].body).toMatchObject({ record: { content } });
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
 	it('preserves a correction and its retry key across unrelated conflict updates', async () => {
 		const { onSubmit, rerender } = setup({ items: [missing, conflict, second] });
 		const pending = Promise.withResolvers<void>();
@@ -274,6 +288,14 @@ describe('Outlook invalid note correction', () => {
 });
 
 describe('Outlook conflict review', () => {
+	it('withholds conflict previews and decisions when rows exceed the batch count', () => {
+		setup({ batch: { ...batch, conflictCount: 1, importedCount: 5 } });
+		const dialog = screen.getByRole('dialog');
+		expect(dialog).toHaveTextContent('Conflict details are unavailable');
+		expect(dialog).not.toHaveTextContent(/Budget|Draft|Meeting|Agenda/);
+		expect(screen.queryByRole('button', { name: /Keep existing|Save as copy|Apply update/ })).toBeNull();
+	});
+
 	it.each([
 		{ itemId: conflict.itemId }, { ordinal: conflict.ordinal }, { itemId: '' }, { ordinal: 0 }
 	])('withholds decisions for ambiguous or invalid conflict coordinates %o', patch => {
@@ -437,6 +459,23 @@ describe('Outlook conflict review', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+	});
+
+	it.each(['Keep existing', 'Save as copy'])('keeps %s pending and retryable across page edits', async label => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button(label));
+		await rerender({ items: [{ ...conflict, pageRevision: 8 }, second] });
+		expect(button(label)).toBeDisabled();
+		expect(button('Apply update')).toBeDisabled();
+		pending.reject(new Error());
+		await screen.findByRole('button', { name: 'Retry' });
+		await rerender({ items: [{ ...conflict, pageRevision: 9 }, second] });
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit).toHaveBeenCalledTimes(2);
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 	});
 
 	it.each(['resolve', 'reject'] as const)('ignores a late %s after the reviewed page changes', async outcome => {

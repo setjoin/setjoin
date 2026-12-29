@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { Button } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { createDeadlineClock } from '../deadlineClock';
 	import {
 		formatTimestamp, validateAudioBookmarks, type AudioBookmarkSnapshot, type BookmarkRequest
 	} from './audioBookmarks';
@@ -16,16 +17,15 @@
 
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
-	const start = Date.now();
-	const origin = performance.now();
-	let now = $state(start);
+	const readTime = createDeadlineClock();
+	let now = $state(readTime());
 	let heading: HTMLHeadingElement;
 	let panel: HTMLElement;
 	let pending = $state.raw<BookmarkRequest | null>(null);
 	let result = $state.raw<BookmarkRequest | 'failed' | null>(null);
 
 	function currentTime() {
-		return Math.max(now, Date.now(), start + Math.floor(performance.now() - origin));
+		return Math.max(now, readTime());
 	}
 
 	function refreshTime() {

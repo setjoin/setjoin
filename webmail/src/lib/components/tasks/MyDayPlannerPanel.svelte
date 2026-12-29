@@ -199,10 +199,12 @@
 		{#if view.rollover}
 			<div class="rollover" role="group" aria-labelledby="{uid}-rollover">
 				<p id="{uid}-rollover">Bring unfinished tasks from {view.yesterday ? 'yesterday' : view.previousDay} into My Day?</p>
-				<div class="actions">
-					<button type="button" class="btn btn--primary" disabled={readOnly} onclick={() => rollover(true)}>Carry over</button>
-					<button type="button" class="btn btn--secondary" disabled={readOnly} onclick={() => rollover(false)}>Start fresh</button>
-				</div>
+				{#key JSON.stringify([view.previousDay, view.today.day, view.today.taskIds])}
+					<div class="actions">
+						<button type="button" class="btn btn--primary" disabled={readOnly} onclick={() => rollover(true)}>Carry over</button>
+						<button type="button" class="btn btn--secondary" disabled={readOnly} onclick={() => rollover(false)}>Start fresh</button>
+					</div>
+				{/key}
 			</div>
 		{/if}
 		<div>

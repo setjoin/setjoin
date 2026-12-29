@@ -71,7 +71,8 @@
 		}
 		return true;
 	});
-	const current = $derived(identitiesValid ? conflicts.find(item => item.itemId === selectedId) ?? conflicts[0] : undefined);
+	const current = $derived(identitiesValid && conflicts.length <= batch.conflictCount
+		? conflicts.find(item => item.itemId === selectedId) ?? conflicts[0] : undefined);
 	const target = $derived(identitiesValid && invalid.length === batch.invalidCount
 		? invalid.find(item => item.itemId === invalidId) ?? invalid[0] : undefined);
 	const reason = $derived.by(() => {
@@ -88,9 +89,10 @@
 		|| (request?.kind === 'correct' && target?.itemId !== request.itemId)
 		|| (request?.kind === 'resolve' && current?.itemId !== request.itemId));
 	let submittedKey = $state('');
-	function reviewKey(kind: OutlookImportRequest['kind']) {
-		if (kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
-		if (kind === 'resolve') return JSON.stringify([batchKey, current?.itemId, current?.revision, current?.pageRevision]);
+	function reviewKey(next: OutlookImportRequest) {
+		if (next.kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
+		if (next.kind === 'resolve') return JSON.stringify([batchKey, current?.itemId, current?.revision,
+			next.body.resolution === 'apply_update' ? current?.pageRevision : null]);
 		return batchKey;
 	}
 
@@ -101,7 +103,7 @@
 			prevKey = batchKey;
 			confirming = false;
 		}
-		if (!request || (!batchChanged && locked && ambiguousRequest) || submittedKey === reviewKey(request.kind)) return;
+		if (!request || (!batchChanged && locked && ambiguousRequest) || submittedKey === reviewKey(request)) return;
 		request = undefined;
 		phase = 'idle';
 	});
@@ -164,7 +166,7 @@
 	async function send(next: OutlookImportRequest) {
 		if (locked && !(phase === 'failed' && next === request && !ambiguousRequest)) return;
 		confirming = false;
-		submittedKey = reviewKey(next.kind);
+		submittedKey = reviewKey(next);
 		request = next;
 		phase = 'sending';
 		try {
@@ -230,7 +232,7 @@
 							options={invalid.map(item => ({ value: item.itemId, label: label(item) }))} />
 						<p>{reason}</p>
 						{#key correctionKey}
-							<ImportCorrection rawPayload={request?.kind === 'correct' && submittedKey === reviewKey('correct')
+							<ImportCorrection rawPayload={request?.kind === 'correct' && submittedKey === reviewKey(request)
 								? request.body.record : target.rawPayload} onCorrect={correct}
 								disabled={locked || !validRevision(target.revision) || !validRevision(batch.revision)} />
 						{/key}

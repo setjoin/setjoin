@@ -39,7 +39,7 @@
 	let pollResults = $derived(pollId != null ? chatStore.pollResultsByPollId[pollId] : undefined);
 	let canClosePoll = $derived(isMine || canModerate);
 	const groupId = $props.id();
-	const inputs: Record<number, HTMLInputElement | null> = {};
+	const inputs = $state<Record<number, HTMLInputElement | null>>({});
 	const pollKey = $derived(`${$authGeneration}:${pollId}`);
 	const pending = $derived(pendingPolls.has(pollKey));
 

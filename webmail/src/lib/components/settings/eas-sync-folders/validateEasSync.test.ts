@@ -46,6 +46,24 @@ describe('validateEasSync', () => {
 		expect(validateEasSync(report)).toEqual({ state: 'revoked' });
 	});
 
+	it('prioritizes revocation even when the same checkpoint read fails', () => {
+		for (const throws of [false, true]) {
+			const report = {
+				...snapshot,
+				revoked: false,
+				mail: {
+					deviceToServer: 1,
+					get serverToDevice() {
+						report.revoked = true;
+						if (throws) throw new Error('Unavailable');
+						return -1;
+					}
+				}
+			};
+			expect(validateEasSync(report)).toEqual({ state: 'revoked' });
+		}
+	});
+
 	it('requires an explicit own revocation flag and complete own direction pairs', () => {
 		for (const value of [
 			null, undefined, false, {}, [], Object.assign([], snapshot),

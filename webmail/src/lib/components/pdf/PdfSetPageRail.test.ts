@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { flushSync, tick } from 'svelte';
 import { goto } from '$app/navigation';
 import { setLocale } from '$lib/i18n';
 import { createHistory } from '$lib/pdf/operations';
@@ -185,6 +185,25 @@ describe('PdfSet Phase A', () => {
 		expect(railButtons()[1]).toBe(first);
 		expect(first).toHaveTextContent('Deleted');
 		expect(second).not.toHaveTextContent('Deleted');
+	});
+
+	it('drops the pending Delete target on explicit blur after reinsertion but before tick', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		flushSync();
+		expect(railButtons()[1]).toBe(first);
+		expect(second).toHaveAttribute('aria-current', 'page');
+		first.focus();
+		first.blur();
+		first.focus();
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(first).toHaveFocus();
 	});
 
 	it('does not reclaim focus when a toolbar control takes and releases it during a move', async () => {

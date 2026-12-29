@@ -40,13 +40,12 @@
 
 	let canvasEl = $state<HTMLDivElement | undefined>();
 	let handle: WhiteboardHandle | null = null;
-	let exporting = false;
 	let loading = $state(true);
 	let mountFailed = $state(false);
-	let prevKey: { room: MeetRoom; channelId: number | null } | undefined;
+	let prevKey: { room: MeetRoom; channelId: number | null; exporting: boolean } | undefined;
 	$effect.pre(() => {
 		if (prevKey && prevKey.room === room && prevKey.channelId === chatChannelId) return;
-		prevKey = { room, channelId: chatChannelId };
+		prevKey = { room, channelId: chatChannelId, exporting: false };
 	});
 
 	/** "Export PNG to chat" (spec §4.4): the PNG rides the EXISTING A2 chat
@@ -57,8 +56,8 @@
 	async function exportToChat(blob: Blob, owner: MeetRoom, channelId: number): Promise<void> {
 		const grant = prevKey;
 		const current = () => handle !== null && grant === prevKey && room === owner && chatChannelId === channelId;
-		if (!grant || !current() || exporting) return;
-		exporting = true;
+		if (!grant || !current() || grant.exporting) return;
+		grant.exporting = true;
 		try {
 			if (chatStore.activeChannelId !== channelId) await chatStore.openChannel(channelId);
 			if (!current() || chatStore.activeChannelId !== channelId) return;
@@ -73,7 +72,7 @@
 		} catch {
 			if (current()) showToast(t('common.error'), { variant: 'danger' });
 		} finally {
-			exporting = false;
+			grant.exporting = false;
 		}
 	}
 

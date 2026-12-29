@@ -205,6 +205,19 @@ describe('FederationRosterSheet', () => {
 		expect(onChanged).not.toHaveBeenCalled();
 	});
 
+	it('closes on logout without registering the callback result as effect cleanup', async () => {
+		const cleanup = vi.fn();
+		const onClose = vi.fn(() => cleanup);
+		const { unmount } = render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose });
+		await screen.findByText('Invite organization…');
+		endLogin();
+		await tick();
+		expect(onClose).toHaveBeenCalledTimes(1);
+		expect(getFederationRoomRoster).toHaveBeenCalledTimes(1);
+		unmount();
+		expect(cleanup).not.toHaveBeenCalled();
+	});
+
 	it.each(['logout', 'unmount'])('drops a pending invite completion after %s', async (reason) => {
 		const invitation = Promise.withResolvers<void>();
 		inviteFederationMember.mockReturnValueOnce(invitation.promise);

@@ -170,6 +170,17 @@ describe('Protected section and page recovery', () => {
 		expect(screen.queryByRole('list')).toBeNull();
 	});
 
+	it('redacts bookmarks on schedule when the clock rolls back before expiry', async () => {
+		const { status, container } = setup(page);
+		vi.setSystemTime(page.relockAtMs - 500);
+		await fireEvent(window, new Event('pageshow'));
+		expect(screen.getByText('Agenda')).toBeVisible();
+		vi.setSystemTime(start);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(status).toHaveTextContent('Please unlock');
+		expect(container.innerHTML).not.toMatch(/Agenda|Decision|00:01:15/);
+	});
+
 	it('keeps bookmarks redacted after a refresh observes expiry before the timer fires', async () => {
 		const { status, rerender, container } = setup(page);
 		vi.setSystemTime(page.relockAtMs);

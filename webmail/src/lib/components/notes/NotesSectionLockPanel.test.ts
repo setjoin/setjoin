@@ -162,6 +162,17 @@ describe('Idle lock and backoff', () => {
 		expect(container.innerHTML).not.toContain(open.title);
 	});
 
+	it('expires the remaining grant after a clock advance followed by rollback', async () => {
+		const { container } = setup([open]);
+		vi.setSystemTime(open.relockAtMs - 500);
+		await fireEvent(window, new Event('pageshow'));
+		expect(screen.getByRole('timer')).toHaveTextContent('Locks in 1 s');
+		vi.setSystemTime(start);
+		await advance(500);
+		expect(container.innerHTML).not.toContain(open.title);
+		expect(screen.getByRole('button')).toHaveAccessibleName('Unlock Section 1');
+	});
+
 	it('ignores a stale lock click if a background timer was throttled', async () => {
 		const { onLock, onUnlock } = setup([open]);
 		vi.setSystemTime(open.relockAtMs);

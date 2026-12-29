@@ -264,6 +264,9 @@ describe('ChannelSettingsSheet', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Invite guest' }));
 		await waitFor(() => expect(inviteGuest).toHaveBeenCalledWith({ email: 'pat@example.com', displayName: 'Pat External' }));
 		expect(screen.queryByText('Request guest access')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Invite guest' })).toBeNull();
+		expect(screen.getByLabelText('Add guest by exact email')).toHaveValue('pat@example.com');
+		expect(screen.getByRole('button', { name: 'Preview access' })).toBeEnabled();
 	});
 
 	it('never repeats an uncertain initial create and uses explicit re-invite for replacement', async () => {
@@ -293,6 +296,9 @@ describe('ChannelSettingsSheet', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Create replacement invitation' }));
 		expect(reinviteGuest).toHaveBeenCalledTimes(2);
 		expect(inviteGuest).toHaveBeenCalledTimes(1);
+		expect(screen.queryByText('Create replacement invitation')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Invite guest' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Preview access' })).toBeEnabled();
 	});
 
 	it('renders roster lifecycle badges only from external and removed server fields', () => {
