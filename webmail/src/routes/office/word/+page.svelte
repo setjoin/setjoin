@@ -161,7 +161,7 @@
 		}
 		const notes = (['footnote', 'endnote'] as const).flatMap(kind => {
 			const part = parts[`word/${kind}s.xml`];
-			return part ? elements(part, kind).filter(n => !n.hasAttributeNS(word, 'type'))
+			return part ? elements(part, kind).filter(n => (n.getAttributeNS(word, 'type') ?? 'normal') === 'normal')
 				.map((node, id) => ({ kind, id, number: id + 1, text: textOf(node) })) : [];
 		});
 		const pageCount = Number(parts['docProps/app.xml']?.getElementsByTagNameNS('*', 'Pages')[0]?.textContent);

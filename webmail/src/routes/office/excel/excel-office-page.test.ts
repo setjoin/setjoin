@@ -293,13 +293,31 @@ describe('/office/excel', () => {
 		expect(button('Refresh')).toBeEnabled();
 	});
 
-	it.each(['', '0', '1', '+001', '2e0', '4294967296'])('refuses invalid or duplicate sheetId %j across distinct worksheet links', async sheetId => {
+	it.each(['nested', 'duplicate'])('refuses a %s worksheet list before opening the grid', async kind => {
+		const list = '<sheets><sheet name="Grid" sheetId="1" r:id="r1"/></sheets>';
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+				xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				${kind === 'nested' ? `<workbookPr>${list}</workbookPr>` : list + '<sheets/>'}
+			</workbook>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		render(Excel);
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(recalculateWorkbook).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		...['', '0', '1', '+001', '2e0', '4294967296'].map(sheetId => ({ sheetId, name: 'Data' })),
+		{ sheetId: '2', name: 'Grid' }, { sheetId: '2', name: 'gRID' }
+	])('refuses invalid or duplicate worksheet identity $sheetId / $name across distinct links', async ({ sheetId, name }) => {
 		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 		const contentBase64 = printWorkbook('', {
 			'xl/workbook.xml': `<workbook xmlns="${main}" xmlns:r="${rel}"><sheets>
 				<sheet name="Grid" sheetId="1" r:id="r1"/>
-				<sheet name="Data" sheetId="${sheetId}" r:id="r2"/>
+				<sheet name="${name}" sheetId="${sheetId}" r:id="r2"/>
 			</sheets></workbook>`,
 			'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 				<Relationship Id="r1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/>
@@ -404,6 +422,30 @@ describe('/office/excel', () => {
 			'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 				<sheetData><row r="1"><c r="A1" t="n"><v>${value}</v></c></row></sheetData>
 			</worksheet>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it.each(['missing', 'external', 'misdirected', 'duplicate'])('rejects a %s shared string relationship after recalculation', async kind => {
+		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const target = kind === 'misdirected' ? 'worksheets/sheet1.xml' : 'sharedStrings.xml';
+		const mode = kind === 'external' ? 'External' : 'Internal';
+		const contentBase64 = printWorkbook('', {
+			'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+				<Relationship Id="r1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/>
+				${kind === 'missing' ? '' : `<Relationship Id="r2" Type="${rel}/sharedStrings" Target="${target}" TargetMode="${mode}"/>`}
+				${kind === 'duplicate' ? `<Relationship Id="r3" Type="${rel}/sharedStrings" Target="/xl/sharedStrings.xml"/>` : ''}
+			</Relationships>`,
+			'xl/sharedStrings.xml': `<sst xmlns="${main}"><si><t>Unlinked text</t></si></sst>`,
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}"><sheetData><row r="1">
+				<c r="A1" t="s"><v>0</v></c>
+			</row></sheetData></worksheet>`
 		});
 		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
 		await show();
