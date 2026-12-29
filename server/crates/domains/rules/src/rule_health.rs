@@ -45,19 +45,6 @@ pub struct Descriptor {
     pub choices: Vec<Offer>,
 }
 
-// Delivery breaks priority ties by ID. Only a strictly higher priority qualifies
-// for cleanup. The engine returns the first covering stop in delivery order, so
-// a tie cannot hide a qualifying earlier stop.
-fn eligible(finding: Finding, rules: &[PersonalRule<'_>]) -> bool {
-    let Finding::Shadowed { rule_id, by } = finding else {
-        return true;
-    };
-    let priority = |id| rules.iter().find(|r| r.id == id).map(|r| r.priority);
-    priority(by)
-        .zip(priority(rule_id))
-        .is_some_and(|(stop, target)| stop < target)
-}
-
 /// Return findings in delivery order. The scoped planner validates every row
 /// and applies scoped dismissals through [crate::health::diagnose]. It checks
 /// `rescues >= 3 && rescues * 10 >= matches` in widened integers. Zero matches
@@ -68,9 +55,6 @@ pub fn diagnose(scope: Scope, snapshot: &Snapshot<'_>) -> Result<Vec<Diagnostic>
     let mut diagnostics = Vec::new();
     for group in offers.chunk_by(|a, b| a.finding == b.finding) {
         let finding = group.first().ok_or(InvalidSnapshot)?.finding;
-        if !eligible(finding, snapshot.rules) {
-            continue;
-        }
         let mut actions: Vec<Descriptor> = Vec::new();
         for &offer in group {
             let action = CleanupAction::from(offer.action);
@@ -96,11 +80,7 @@ pub fn confirm(
     requested: Offer,
     confirmed: Option<Offer>,
 ) -> Result<Plan, Rejection> {
-    let plan = cleanup::plan(scope, current, requested, confirmed)?;
-    if !eligible(requested.finding, current.rules) {
-        return Err(Rejection::Unavailable);
-    }
-    Ok(plan)
+    cleanup::plan(scope, current, requested, confirmed)
 }
 
 #[cfg(test)]

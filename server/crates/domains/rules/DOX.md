@@ -78,12 +78,14 @@ and trailing spaces, tabs, CR, LF, form feeds and vertical tabs as
 retain their whitespace. The later rule may also include the [preview exception](../../../../docs/ref/RULES.md#preview-a-personal-rule)
 that excludes protected messages. A rule with this exception cannot prove
 an earlier stop because protection can change during delivery. Other operators
-supply no proof. Dismissed rules still stop later rules.
+supply no proof. Dismissed rules still stop later rules. Delivery diagnostics
+can report a shadow when the stop wins a priority tie by ID.
 
 ## Rule Health cleanup
 
 The [#804 review](src/rule_health.rs) groups [planner](src/health/cleanup.rs)
-offers by finding. A shadow requires a strictly higher-priority stop.
+offers by finding. The planner requires a strictly higher-priority stop
+both when offering shadow cleanup and when confirming it.
 `NarrowOrExclude` lets the owner narrow a rule or exclude protected mail.
 Owners can disable or delete Dead rules and reorder or merge Shadowed rules.
 Confirmation binds the live tenant, owner, mailbox, revision, finding,

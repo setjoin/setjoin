@@ -68,6 +68,19 @@ pub struct Offer {
     pub action: Action,
 }
 
+// Delivery breaks priority ties by ID. Only a strictly higher priority qualifies
+// for cleanup. The engine returns the first covering stop in delivery order, so
+// a tie cannot hide a qualifying earlier stop.
+fn eligible(finding: Finding, rules: &[PersonalRule<'_>]) -> bool {
+    let Finding::Shadowed { rule_id, by } = finding else {
+        return true;
+    };
+    let priority = |id| rules.iter().find(|r| r.id == id).map(|r| r.priority);
+    priority(by)
+        .zip(priority(rule_id))
+        .is_some_and(|(stop, target)| stop < target)
+}
+
 /// Rebuild on confirmation from current evidence. Unlike the diagnostic
 /// projection, a mixed snapshot cannot yield even a partial set of offers.
 pub fn offers(scope: Scope, snapshot: &Snapshot<'_>) -> Result<Vec<Offer>, InvalidSnapshot> {
@@ -99,6 +112,9 @@ pub fn offers(scope: Scope, snapshot: &Snapshot<'_>) -> Result<Vec<Offer>, Inval
     // At most two findings per rule (regret and dead are mutually exclusive).
     let mut result = Vec::new();
     for finding in diagnose(scope.mailbox, &rows)? {
+        if !eligible(finding, &rows) {
+            continue;
+        }
         for action in finding.actions() {
             result.push(Offer {
                 scope,
