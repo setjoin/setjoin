@@ -11,7 +11,8 @@ macro_rules! approval_cols {
  'nodeId',d.node_id::text,'spaceId',d.space_id::text,'requestedCapabilities',to_jsonb(d.requested_capabilities),
  'requestedPropagation',d.requested_propagation,'requestedExpiresAt',d.requested_expires_at,'requestedMaxUses',d.requested_max_uses,
  'emergency',d.emergency,'reason',d.reason,'expectedEpoch',d.expected_epoch::text,'grantId',CASE WHEN d.grant_id IS NULL THEN NULL ELSE d.grant_id::text END)
- FROM drive_access_request_details d WHERE d.request_id=approval_requests.id),'{}'::jsonb) ELSE payload END)::text"#
+ FROM drive_access_request_details d WHERE d.request_id=approval_requests.id),
+ CASE WHEN status <> 'pending' THEN '{}'::jsonb END) ELSE payload END)::text"#
     };
 }
 
@@ -494,6 +495,17 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
 #[cfg(test)]
 mod tests {
     use super::{AUDIT_REQUESTS, EMAIL_WORKER_REQUEST, NOTIFY_DELIVER, NOTIFY_STEPS};
+
+    #[test]
+    fn missing_pending_drive_details_leave_a_null_payload_in_both_lists() {
+        for query in [&super::MY_APPROVALS_PENDING, &super::MY_APPROVALS_MINE] {
+            let sql = query.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(sql.contains(
+                "FROM drive_access_request_details d WHERE d.request_id=approval_requests.id), \
+                 CASE WHEN status <> 'pending' THEN '{}'::jsonb END) ELSE payload END)::text"
+            ));
+        }
+    }
 
     #[test]
     fn delivery_rechecks_role_membership_in_a_new_statement_after_locking() {
