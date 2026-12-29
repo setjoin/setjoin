@@ -445,14 +445,15 @@ impl<A: Authority> FileApi<A> {
             after: subscription.watermark,
             limit: MAX_PAGE_SIZE,
         };
-        let page = read(query).inspect_err(|error| {
+        let mut require_rescan = |error: &Error| {
             if *error == Error::RescanRequired {
                 subscription.needs_rescan = true;
             }
-        })?;
+        };
+        let page = read(query).inspect_err(&mut require_rescan)?;
         page.validate(query)?;
         if page.scanned_through != query.after {
-            apply(&page)?;
+            apply(&page).inspect_err(require_rescan)?;
             subscription.watermark = page.scanned_through;
         }
         Ok(page.has_more)
@@ -1107,6 +1108,32 @@ mod tests {
         );
         assert_eq!(result, Ok(false));
         assert_eq!(fresh.watermark(), 101);
+    }
+
+    #[test]
+    fn rescan_required_during_apply_blocks_the_old_subscription() {
+        let mut api = api();
+        let mut feed = subscribe(&mut api);
+        let read = |query| Ok(delta(query, 11, vec![change(11)]));
+        assert_eq!(
+            api.reconcile(&mut feed, None, read, |_| Err(RescanRequired)),
+            Err(RescanRequired)
+        );
+        let mut queried = false;
+        assert_eq!(
+            api.reconcile(
+                &mut feed,
+                None,
+                |query| {
+                    queried = true;
+                    read(query)
+                },
+                |_| Ok(()),
+            ),
+            Err(RescanRequired)
+        );
+        assert!(!queried);
+        assert_eq!(feed.watermark(), 10);
     }
 
     #[test]
