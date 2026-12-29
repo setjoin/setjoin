@@ -433,7 +433,7 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         }
     } else if matches!(property, "DTSTART" | "DTEND") {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid endpoint")?;
-        let (date_only, zone) = date_parameters(name).ok_or("invalid endpoint parameters")?;
+        let (date_only, zone) = date_parameters(name, true).ok_or("invalid endpoint parameters")?;
         let parsed = match (date_only, zone) {
             (true, Some(_)) => return Err("TZID on DATE"),
             (true, None) => {
@@ -894,18 +894,20 @@ fn recurrence_dates(line: &str) -> Option<Vec<i64>> {
         .collect()
 }
 
-fn date_parameters(name: &str) -> Option<(bool, Option<&str>)> {
+fn date_parameters(name: &str, allow_empty_tzid: bool) -> Option<(bool, Option<&str>)> {
     let (mut form, mut timezone) = (None, None);
     for parameter in name.split(unquoted(';')).skip(1) {
         let (key, value) = parameter.split_once('=')?;
+        let key = key.trim();
         let value = unquote(value.trim());
-        if key.trim().is_empty() || value.is_empty() {
+        let empty_tzid_ok = allow_empty_tzid && key.eq_ignore_ascii_case("TZID");
+        if key.is_empty() || (value.is_empty() && !empty_tzid_ok) {
             return None;
         }
-        if form.is_none() && key.trim().eq_ignore_ascii_case("VALUE") {
+        if form.is_none() && key.eq_ignore_ascii_case("VALUE") {
             form = Some(value);
         }
-        if timezone.is_none() && key.trim().eq_ignore_ascii_case("TZID") {
+        if timezone.is_none() && key.eq_ignore_ascii_case("TZID") {
             timezone = Some(value);
         }
     }
@@ -917,7 +919,7 @@ fn date_parameters(name: &str) -> Option<(bool, Option<&str>)> {
 }
 
 fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
-    let (date_only, timezone) = date_parameters(name)?;
+    let (date_only, timezone) = date_parameters(name, false)?;
     let to_utc = wall_to_utc(timezone.unwrap_or(""));
     Some(move |value: &str| {
         if date_only {
@@ -1481,6 +1483,20 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_allows_empty_tzid_as_utc_while_recurrence_rejects_it() {
+        let body = "BEGIN:VEVENT\nUID:empty-tz\nDTSTART:20261202T110000Z\n\
+            DTEND;TZID=;VALUE=DATE-TIME:20261202T120000\nEND:VEVENT\n";
+        let events = parse_objects(body).expect("empty endpoint TZID resolves as UTC");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].end.map(rfc3339).as_deref(),
+            Some("2026-12-02T12:00:00Z")
+        );
+        let bad = "BEGIN:VEVENT\nUID:empty-tz\nRECURRENCE-ID;TZID=:20261202T120000\nEND:VEVENT\n";
+        assert!(parse_objects(bad).is_err());
+    }
+
+    #[test]
     fn outlook_request_preserves_eastern_wall_time_and_moved_slot_in_either_order() {
         let zone = "BEGIN:VTIMEZONE\nTZID:Eastern Standard Time\n\
             BEGIN:STANDARD\nDTSTART:20071104T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\n\
@@ -1589,7 +1605,11 @@ mod tests {
 
     #[test]
     fn detached_invalid_transparency_rejects_the_series() {
-        for line in ["TRANSP:", "TRANSP:BUSY", "TRANSP:OPAQUE\ntransp:transparent"] {
+        for line in [
+            "TRANSP:",
+            "TRANSP:BUSY",
+            "TRANSP:OPAQUE\ntransp:transparent",
+        ] {
             let moved = MOVED.replace("END:VEVENT", &format!("{line}\nEND:VEVENT"));
             let body = format!("{MASTER}{moved}");
             assert!(parse_objects(&body).is_err(), "{line}");
