@@ -14,7 +14,7 @@ vi.mock('$lib/offline/mailLogin', async importOriginal => ({
 }));
 vi.mock('$lib/stores/auth', async () => {
 	const { readable } = await import('svelte/store');
-	return { user: readable({ userId: 1, accountType: 'member' }), authIdentity: () => 'user:1' };
+	return { user: readable({ userId: 1, accountType: 'member' }), authIdentity: () => 'user:1', authGeneration: readable(1) };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { readable } = await import('svelte/store');

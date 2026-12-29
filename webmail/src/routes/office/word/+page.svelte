@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
@@ -21,6 +22,7 @@
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
+	import { validPart } from '../compatibility';
 	import {
 		inspectedParts, supportsWordPackage, versionProtection, word, wordLabels, type WordParts
 	} from './wordCompatibility';
@@ -103,7 +105,7 @@
 				}
 				if (written !== length) unavailable();
 			}
-			if (data.length !== length) unavailable();
+			if (data.length !== length || !validPart(data, u32(entry + 16))) unavailable();
 			const xml = decoder.decode(data);
 			if (/<!DOCTYPE/i.test(xml)) unavailable();
 			const part = new DOMParser().parseFromString(xml, 'application/xml');
@@ -150,7 +152,7 @@
 			const author = node.getAttributeNS(word, 'author');
 			const date = node.getAttributeNS(word, 'date');
 			if (!author || !date || !Number.isFinite(Date.parse(date))) continue;
-			const attribution = { id: items.length, author, timestampUtc: new Date(date).toISOString() };
+			const attribution = { id: items.length, author, timestampUtc: new SvelteDate(date).toISOString() };
 			if (node.localName === 'comment') {
 				items.push({ ...attribution, kind: 'comment', body: textOf(node), replies: [], resolved: false });
 			} else if (node.localName === 'del') {

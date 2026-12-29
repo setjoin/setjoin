@@ -175,7 +175,8 @@
 		for (const item of workbook.querySelectorAll('definedNames > definedName')) {
 			const name = item.getAttribute('name');
 			if (name?.toLowerCase() === '_xlnm.print_area') printArea = true;
-			if (name && !item.hasAttribute('localSheetId') && item.getAttribute('hidden') !== '1') {
+			const hidden = item.getAttribute('hidden')?.trim() ?? '0';
+			if (name && !item.hasAttribute('localSheetId') && (hidden === '0' || hidden === 'false')) {
 				names.push({ kind: 'name', name, range: item.textContent, scope: 'workbook' });
 			}
 		}
@@ -220,7 +221,8 @@
 						break;
 					case 'n': case null:
 						if (raw) {
-							requireValid(Number.isFinite(Number(raw)));
+							requireValid(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) &&
+								Number.isFinite(Number(raw)));
 							cell.value = Number(raw);
 						}
 						break;
@@ -266,7 +268,7 @@
 	import {
 		OfficeApiError, openOfficeDocument, recalculateWorkbook, saveOfficeVersion, exportOfficePdf
 	} from '$lib/office/nativeOfficeApi';
-	import { user, authIdentity } from '$lib/stores/auth';
+	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 
@@ -316,7 +318,9 @@
 			throw new OfficeApiError('revoked');
 		}
 		const versionId = meta.headVersionId;
-		if (!versionId || versionId < 1 || !Number.isSafeInteger(versionId) || !/\.xlsx$/i.test(meta.name)) {
+		if (!versionId || versionId < 1 || !Number.isSafeInteger(versionId) ||
+			!Number.isSafeInteger(meta.spaceId) || meta.spaceId < 1 ||
+			typeof meta.name !== 'string' || !/\.xlsx$/i.test(meta.name)) {
 			throw new OfficeApiError('invalid-input');
 		}
 		const target = { nodeId, versionId, family: 'xlsx' as const };
@@ -342,6 +346,7 @@
 	}
 
 	$effect.pre(() => {
+		void $authGeneration;
 		void retry;
 		current = null;
 		panel = null;

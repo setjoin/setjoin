@@ -19,7 +19,7 @@
 		exportOfficePdf, OfficeApiError, openOfficeDocument, type OfficeVersion
 	} from '$lib/office/nativeOfficeApi';
 	import type { PptxSlide } from '$lib/office/pptxEditorStore.svelte';
-	import { user } from '$lib/stores/auth';
+	import { authGeneration, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 	import { compatibility, overwriteBlock, readProtection, validPart, type Protection } from '../compatibility';
@@ -226,7 +226,8 @@
 			signal.throwIfAborted();
 			const file = rows[0];
 			if (rows.length !== 1 || file.nodeId !== nodeId || file.kind !== 'file' || file.deletedAt !== null
-				|| file.traverseOnly !== false || !/\.pptx$/i.test(file.name)
+				|| file.traverseOnly !== false || !Number.isSafeInteger(file.spaceId) || file.spaceId < 1
+				|| typeof file.name !== 'string' || !/\.pptx$/i.test(file.name)
 				|| !Array.isArray(file.capabilities) || !file.capabilities.includes('download')) {
 				throw new OfficeApiError('revoked');
 			}
@@ -251,6 +252,7 @@
 	}
 
 	$effect.pre(() => {
+		void $authGeneration;
 		void attempt;
 		deck = undefined;
 		errorKey = '';

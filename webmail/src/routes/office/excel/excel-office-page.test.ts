@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from '$app/state';
 import { getNodesMeta, listVersions, type DriveNodeMeta } from '$lib/drive/api';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
+import { authGeneration } from '$lib/stores/auth';
 import { sessionResolved } from '$lib/stores/session';
 import {
 	OfficeApiError, exportOfficePdf, openOfficeDocument, recalculateWorkbook, saveOfficeVersion,
@@ -25,8 +26,8 @@ vi.mock('$lib/offline/mailLogin', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/offline/mailLogin')>(), mailLoginSignal: vi.fn()
 }));
 vi.mock('$lib/stores/auth', async () => {
-	const { readable } = await import('svelte/store');
-	return { user: readable({ userId: 1, accountType: 'member' }), authIdentity: () => 'user:1' };
+	const { readable, writable } = await import('svelte/store');
+	return { user: readable({ userId: 1, accountType: 'member' }), authIdentity: () => 'user:1', authGeneration: writable(1) };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { derived, readable, writable } = await import('svelte/store');
@@ -82,6 +83,7 @@ let login: AbortController;
 
 beforeEach(() => {
 	vi.resetAllMocks();
+	authGeneration.set(1);
 	sessionResolved.set(true);
 	page.url.search = '?fileId=7';
 	login = new AbortController();
@@ -190,6 +192,26 @@ describe('/office/excel', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it('discards a pending save when the same account enters a new auth generation', async () => {
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		await show();
+		const signal = vi.mocked(openOfficeDocument).mock.calls[0][1];
+		await fireEvent.click(button('Refresh'));
+		await screen.findByText(/may ignore the saved print area/);
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof listVersions>>>();
+		vi.mocked(listVersions).mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Save new version'));
+		expect(listVersions).toHaveBeenCalledTimes(2);
+		authGeneration.set(2);
+		await tick();
+		expect(signal.aborted).toBe(true);
+		pending.resolve([driveVersion(23)]);
+		expect(await screen.findByText(/Check the print area/)).toBeVisible();
+		expect(openOfficeDocument).toHaveBeenCalledTimes(2);
+		expect(button('Save new version')).toBeDisabled();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it('refuses an embedded object without displaying its payload', async () => {
 		const contentBase64 = printWorkbook('', { 'xl/embeddings/object.bin': 'private payload' });
 		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
@@ -220,6 +242,47 @@ describe('/office/excel', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent(/damaged or unsupported/);
 		expect(screen.queryByRole('grid')).toBeNull();
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it.each(['0x10', '0b11', '   '])('rejects non-decimal numeric cells %j after recalculation', async value => {
+		const contentBase64 = printWorkbook('', {
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+				<sheetData><row r="1"><c r="A1" t="n"><v>${value}</v></c></row></sheetData>
+			</worksheet>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('shows decimal exponents and lists only visible workbook names for both XML boolean forms', async () => {
+		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="${main}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				<sheets><sheet name="Grid" sheetId="1" r:id="r1"/></sheets>
+				<definedNames>
+					<definedName name="PublicText" hidden="false">Grid!$A$1</definedName>
+					<definedName name="PublicDigit" hidden="0">Grid!$A$1</definedName>
+					<definedName name="HiddenText" hidden="true">Grid!$A$1</definedName>
+					<definedName name="HiddenDigit" hidden="1">Grid!$A$1</definedName>
+				</definedNames>
+			</workbook>`,
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}">
+				<sheetData><row r="1"><c r="A1"><v>-1.5E+2</v></c></row></sheetData>
+			</worksheet>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		expect(screen.getByRole('textbox', { name: 'Formula' })).toHaveValue('-150');
+		await fireEvent.click(button('Details'));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Defined names' }));
+		expect(screen.getByText('PublicText')).toBeVisible();
+		expect(screen.getByText('PublicDigit')).toBeVisible();
+		expect(screen.queryByText('HiddenText')).toBeNull();
+		expect(screen.queryByText('HiddenDigit')).toBeNull();
 	});
 
 	it('defaults to the first tab when the workbook view or attribute is missing', () => {
@@ -262,7 +325,8 @@ describe('/office/excel', () => {
 
 	it.each<Partial<DriveNodeMeta>>([
 		{ nodeId: 8 }, { deletedAt: 'deleted' }, { kind: 'folder' }, { name: 'Budget.docx' },
-		{ headVersionId: null }, { headVersionId: 1.5 }, { capabilities: ['preview'] }
+		{ headVersionId: null }, { headVersionId: 1.5 }, { capabilities: ['preview'] },
+		{ spaceId: 0 }, { spaceId: 1.5 }, { name: [meta.name] as unknown as string }
 	])('refuses an unsuitable Drive response %o', async overrides => {
 		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, ...overrides }]);
 		render(Excel);

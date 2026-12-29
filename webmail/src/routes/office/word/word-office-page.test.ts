@@ -565,6 +565,21 @@ describe('/office/word', () => {
 		expect(actions.getByRole('button', { name: 'Save new version' })).toBeDisabled();
 	});
 
+	it('rejects a checksum mismatch even when the damaged settings still parse as unprotected', async () => {
+		const data = fixture(undefined, '', {
+			'word/settings.xml': `<w:settings ${ns}><w:documentProtection w:enforcement="1"/></w:settings>`
+		});
+		const offset = data.indexOf('w:enforcement="1"');
+		expect(offset).toBeGreaterThan(0);
+		data[offset + 'w:enforcement="'.length] = '0'.charCodeAt(0);
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this file');
+		expect(screen.queryByRole('region', { name: 'Word document editor' })).toBeNull();
+		expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it('reports a malformed package without exposing bytes, then retries', async () => {
 		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: 'UEsDBBQAAAA=' });
 		render(WordPage);
