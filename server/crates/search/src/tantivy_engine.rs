@@ -462,15 +462,17 @@ impl TantivySearchEngine {
     fn check_manifest_progress(&self, disk: &EpochManifest) -> Result<(), SearchError> {
         if self.current_manifest().is_some_and(|loaded| {
             (disk.epoch, disk.purge_count) < (loaded.epoch, loaded.purge_count)
+                || disk.generation < loaded.generation
+                || (disk.epoch > loaded.epoch && disk.generation == loaded.generation)
         }) {
             return Err(SearchError::CorruptIndex(
-                "search epoch or purge count regressed".to_owned(),
+                "search epoch, generation or purge count regressed".to_owned(),
             ));
         }
         Ok(())
     }
 
-    /// Reload a newer epoch or a purge published within the current epoch.
+    /// Reload a newer epoch or a new generation within the current epoch.
     pub fn reload_if_disk_epoch_advanced(&self) -> Result<bool, SearchError> {
         let disk = self.state.read_disk_manifest_checked()?;
         self.reload_from_observation(disk.as_ref())
@@ -479,7 +481,7 @@ impl TantivySearchEngine {
     fn reload_from_observation(&self, disk: Option<&EpochManifest>) -> Result<bool, SearchError> {
         let snapshot = self.state.loaded.load();
         let loaded = snapshot.as_ref().as_ref();
-        if loaded.map(|e| e.manifest.rebuild_fence()) == disk.map(EpochManifest::rebuild_fence) {
+        if loaded.map(|e| &e.manifest) == disk {
             return Ok(false);
         }
         drop(snapshot);
@@ -498,7 +500,7 @@ impl TantivySearchEngine {
             let disk = self.state.read_disk_manifest_checked()?.ok_or_else(|| {
                 SearchError::Unavailable("search manifest CURRENT missing".to_owned())
             })?;
-            if old.manifest.rebuild_fence() == disk.rebuild_fence() {
+            if old.manifest == disk {
                 return Ok(false);
             }
         }
@@ -1259,12 +1261,15 @@ impl SharedState {
                 on_disk: disk.epoch,
             });
         }
-        if disk.schema_hash != loaded.schema_hash || disk.purge_count < loaded.purge_count {
+        if disk.schema_hash != loaded.schema_hash
+            || disk.purge_count < loaded.purge_count
+            || disk.generation < loaded.generation
+        {
             return Err(SearchError::CorruptIndex(
                 "search manifest regressed or changed schema".to_owned(),
             ));
         }
-        let next_gen = next_counter(loaded.generation.max(disk.generation))?;
+        let next_gen = next_counter(disk.generation)?;
         Ok((disk, next_gen))
     }
 
@@ -1781,9 +1786,7 @@ fn validate_batch_bounds(docs: &[IndexDocument]) -> Result<(), SearchError> {
         .map(|d| {
             d.title.len()
                 + d.sort_name.len()
-                + d.body
-                    .as_ref()
-                    .map_or(0, |b| b.len().min(MAX_DOC_BODY_BYTES))
+                + d.body.as_ref().map_or(0, String::len)
                 + d.headers.iter().map(String::len).sum::<usize>()
                 + d.identifiers.iter().map(String::len).sum::<usize>()
         })

@@ -234,6 +234,18 @@ fn invalid_or_destructive_policies_fail_even_when_all_mail_is_held() {
 }
 
 #[test]
+fn nonempty_records_cannot_claim_the_empty_content_digest() {
+    let mut record = row(1, 99, CLEAR);
+    record.content.sha256 = ItemDigest::from_bytes(1, b"").sha256;
+    for operation in [ARCHIVE, Operation::Export] {
+        assert_eq!(
+            preview(operation, &[record], FREE).err(),
+            Some(Denial::Evidence(Error::InvalidItem))
+        );
+    }
+}
+
+#[test]
 fn incomplete_foreign_and_oversize_evidence_is_never_truncated() {
     let first = row(1, 99, CLEAR);
     let foreign = Mailbox {

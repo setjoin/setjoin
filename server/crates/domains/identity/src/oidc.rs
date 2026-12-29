@@ -375,17 +375,12 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
     if uri.contains('#') {
         return Some("The requested redirect_uri must not contain a fragment.");
     }
+    if uri.contains('\\') || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Some(MISSING);
+    }
     let registered = client.redirects.iter().any(|s| s == uri);
-    if client.public {
-        let target = loopback_target(uri);
-        if registered {
-            return if target.is_some() || !uri.starts_with("http://") {
-                None
-            } else {
-                Some(HTTP)
-            };
-        }
-        let Some(target) = target else {
+    if client.public && !registered {
+        let Some(target) = loopback_target(uri) else {
             return Some(MISSING);
         };
         return if client
@@ -401,6 +396,19 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
     if !registered {
         return Some(MISSING);
     }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return Some(MISSING);
+    };
+    if matches!(parsed.scheme(), "http" | "https")
+        && !uri.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case(parsed.scheme()) && !rest.starts_with('/')
+        })
+    {
+        return Some(MISSING);
+    }
+    if client.public {
+        return (parsed.scheme() == "http" && loopback_target(uri).is_none()).then_some(HTTP);
+    }
     if uri.starts_with("https://") || (uri.starts_with("http://") && response_type == "code") {
         None
     } else if uri.starts_with("http://") {
@@ -415,6 +423,37 @@ mod tests {
     use super::{completion_auth_time, decode_client};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn exact_redirects_require_absolute_uris_and_apply_http_policy_regardless_of_case() {
+        use super::{redirect_error, Client};
+
+        let check = |public, uri: &str| {
+            let client = Client {
+                id: "client".into(),
+                redirects: vec![uri.into()],
+                scopes: vec![],
+                grants: vec![],
+                public,
+            };
+            redirect_error(&client, uri, "code")
+        };
+        for public in [false, true] {
+            assert_eq!(check(public, "https://rp.example/cb"), None);
+            for uri in [
+                "/cb",
+                "//rp.example/cb",
+                "https:///rp.example/cb",
+                "https://rp.example/cb ",
+                "https://rp.example/\\cb",
+            ] {
+                assert!(check(public, uri).is_some(), "{uri}");
+            }
+        }
+        assert!(check(true, "HtTp://rp.example/cb").is_some());
+        assert_eq!(check(true, "HtTp://localhost:3456/cb"), None);
+        assert_eq!(check(true, "com.example.app:/cb"), None);
+    }
 
     #[test]
     fn redirect_uris_reject_fragments_even_on_exact_and_loopback_matches() {
@@ -483,6 +522,11 @@ mod tests {
         ] {
             assert!(redirect_error(&client, uri, "code").is_some(), "{uri}");
         }
+        let client = Client {
+            redirects: vec!["http://localhost/a\\b".into()],
+            ..client
+        };
+        assert!(redirect_error(&client, "http://localhost:3456/a\\b", "code").is_some());
     }
 
     #[test]

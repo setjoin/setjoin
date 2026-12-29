@@ -250,6 +250,9 @@ pub fn template_problem(template: &str) -> Option<String> {
     if !template.contains('@') {
         return Some("template must contain @".into());
     }
+    if template.contains(['\0', '\r', '\n']) {
+        return Some("template must not contain NUL or line breaks".into());
+    }
     let bytes = template.as_bytes();
     let mut found = false;
     let mut at = 0;
@@ -636,6 +639,22 @@ mod tests {
         let domains = Some(vec![7_i64, 11]);
         assert_eq!(policy_filter(&departments), departments.as_deref());
         assert_eq!(policy_filter(&domains), domains.as_deref());
+    }
+
+    #[test]
+    fn address_templates_reject_nul_and_line_breaks() {
+        for template in [
+            "{user_name}\0@{domain}",
+            "{user_name}@example\r.test",
+            "{user_name}@{domain}\n",
+            "{user_name}@{domain}\r\n{surname}@{domain}",
+        ] {
+            assert_eq!(
+                template_problem(template).as_deref(),
+                Some("template must not contain NUL or line breaks")
+            );
+        }
+        assert_eq!(template_problem("{user_name}@{domain}"), None);
     }
 
     #[test]

@@ -539,6 +539,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ingest_counts_the_full_body_before_cloning_the_batch() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let mut doc = mail_doc(4, 1, "", None, vec![], vec![], false);
+        doc.body = Some("a".repeat(MAX_INFLIGHT_BYTES + 1));
+        assert!(matches!(
+            engine.upsert_batch(&[doc]).await,
+            Err(SearchError::Unavailable(reason)) if reason.contains("MAX_INFLIGHT_BYTES")
+        ));
+        assert!(!engine.current_manifest_path().exists());
+    }
+
+    #[tokio::test]
+    async fn readers_follow_same_epoch_commits_and_reject_generation_rollback() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let base = writer.rebuild_epoch(&[], 1, None).expect("publish");
+        let reader = TantivySearchEngine::open_read_only(cfg).expect("reader");
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        writer
+            .upsert_batch(std::slice::from_ref(&doc))
+            .await
+            .expect("index");
+        let updated = writer.current_manifest().expect("updated");
+        assert_eq!(updated.epoch, base.epoch);
+        assert!(updated.generation > base.generation);
+        assert!(reader.load_snapshot().is_some());
+        assert_eq!(reader.current_manifest(), Some(updated.clone()));
+        assert!(reader.contains_doc_key(&doc.key).expect("indexed key"));
+
+        let previous = serde_json::to_vec(&base).expect("json");
+        std::fs::write(writer.current_manifest_path(), previous).expect("restore old manifest");
+        assert!(reader.load_snapshot().is_none());
+        assert!(matches!(
+            writer.try_load_current(),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            writer.commit_generation().await,
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert_eq!(writer.current_manifest(), Some(updated));
+    }
+
+    #[tokio::test]
     async fn readers_reject_unfinished_and_regressed_purge_manifests() {
         let dir = TempDir::new().expect("tempdir");
         let cfg = SearchConfig {

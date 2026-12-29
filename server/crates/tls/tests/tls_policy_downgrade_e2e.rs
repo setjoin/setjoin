@@ -10,7 +10,7 @@ use rustls::{
 };
 use setjoin_tls::{
     alpn_protocol_allow_guard::{Error as AlpnError, ListenerRole, Requirement},
-    cipher_suite_floor_guard::{CipherSuiteFloor, FloorError, Mode},
+    cipher_suite_floor_guard::{CipherSuiteFloor, FloorError, Mode, MAX_TICKET_LIFETIME_SECS},
     classical_client_provider, reloading_server_config_raw, validate_pem_pair, ReloadingPem,
 };
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
@@ -109,6 +109,18 @@ async fn handshake(
             assert_eq!(peer.alpn_protocol(), Some(alpn));
             Ok(stream.into_inner().1)
         }
+    }
+}
+
+#[test]
+fn reloading_listener_enforces_server_order_and_one_bounded_ticket() {
+    let pair = Pair::new("listener-policy");
+    let floor = CipherSuiteFloor::new(TLSv1_2, Mode::Standard, MAX_TICKET_LIFETIME_SECS).unwrap();
+    for pqc in [false, true] {
+        let config = reloading_server_config_raw(&pair.cert, &pair.key, pqc).unwrap();
+        assert!(config.ignore_client_order);
+        assert_eq!(config.send_tls13_tickets, 1);
+        assert_eq!(floor.check_server_config(&config), Ok(()));
     }
 }
 

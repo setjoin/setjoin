@@ -46,17 +46,7 @@ pub fn process(xml_bytes: &[u8], keys: &[PinnedKey], expect: &Expect<'_>) -> Res
         let doc = xml::parse(text)?;
         let root = doc.root_element();
         // Unsigned, so only ever a refusal: an IdP that reports failure is not a login.
-        let status = root
-            .children()
-            .find(|c| xml::is_el(*c, xml::SAMLP, "Status"))
-            .and_then(|s| {
-                s.children()
-                    .find(|c| xml::is_el(*c, xml::SAMLP, "StatusCode"))
-            })
-            .and_then(|c| c.attribute("Value"));
-        if status != Some("urn:oasis:names:tc:SAML:2.0:status:Success") {
-            return Err(Fail::new("status", "the IdP did not report success"));
-        }
+        assertion::check_response_status(root)?;
         if root
             .attribute("Destination")
             .is_some_and(|d| d != expect.acs_url)

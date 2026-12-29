@@ -205,6 +205,7 @@ describe('/calendar/resources', () => {
 		['sign-out before user teardown', () => mocks.authenticated.set(false)],
 		['reauthentication', () => mocks.authInitializing.set(true)],
 		['impersonation', () => mocks.impersonating.set(true)],
+		['array-shaped discovery', () => mocks.jmapSession.set(Object.assign([], discovery))],
 		['calendar revocation in discovery', () => mocks.jmapSession.set({
 			...discovery, effectiveCapabilities: { apps: { calendar: false }, features: {} }
 		})]
@@ -230,6 +231,14 @@ describe('/calendar/resources', () => {
 		render(ResourcesPage);
 		expect(mocks.jmapCall).not.toHaveBeenCalled();
 		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+	});
+
+	it('does not read the directory when an array carries its own valid discovery fields', () => {
+		mocks.jmapSession.set(Object.assign([], discovery));
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
 	});
 
 	it.each(['primaryAccounts', 'accounts', 'effectiveCapabilities'] as const)('does not read the directory with inherited %s', field => {

@@ -1382,10 +1382,19 @@ struct S3XmlError {
 #[derive(Default, Debug, PartialEq, Eq)]
 struct ParsedListVersions {
     is_list_versions_result: bool,
+    prefix: Option<String>,
     is_truncated: bool,
     next_key_marker: String,
     next_version_id_marker: String,
     entries: Vec<ObjectVersionEntry>,
+}
+
+impl ParsedListVersions {
+    fn matches_prefix(&self, prefix: &str) -> bool {
+        self.prefix.as_deref().is_none_or(|p| p == prefix)
+            && (!self.is_truncated || self.next_key_marker.starts_with(prefix))
+            && self.entries.iter().all(|e| e.key.starts_with(prefix))
+    }
 }
 
 /// Streaming `quick_xml::Reader` parser for S3 `ListObjectVersions` XML (#551).
@@ -1404,6 +1413,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Field {
         None,
+        Prefix,
         IsTruncated,
         NextKeyMarker,
         NextVersionIdMarker,
@@ -1420,6 +1430,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     let mut field = Field::None;
     let mut root_fields = Vec::new();
     let mut entry_fields = Vec::new();
+    let mut prefix = String::new();
     let mut truncated = String::new();
     let mut cur_key = String::new();
     let mut cur_vid = String::new();
@@ -1472,6 +1483,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                         cur_mod.clear();
                         field = Field::None;
                     }
+                    (Container::Root, 2, b"Prefix") => field = Field::Prefix,
                     (Container::Root, 2, b"IsTruncated") => field = Field::IsTruncated,
                     (Container::Root, 2, b"NextKeyMarker") => field = Field::NextKeyMarker,
                     (Container::Root, 2, b"NextVersionIdMarker") => {
@@ -1489,6 +1501,10 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                         _,
                         b"Version"
                         | b"DeleteMarker"
+                        | b"Key"
+                        | b"VersionId"
+                        | b"LastModified"
+                        | b"Prefix"
                         | b"IsTruncated"
                         | b"NextKeyMarker"
                         | b"NextVersionIdMarker"
@@ -1520,6 +1536,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     .xml10_content()
                     .map_err(|err| format!("decode ListObjectVersions XML text: {err}"))?;
                 match field {
+                    Field::Prefix => prefix.push_str(&text),
                     Field::IsTruncated => truncated.push_str(&text),
                     Field::NextKeyMarker => out.next_key_marker.push_str(&text),
                     Field::NextVersionIdMarker => out.next_version_id_marker.push_str(&text),
@@ -1544,6 +1561,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                         .to_owned()
                 };
                 match field {
+                    Field::Prefix => prefix.push_str(&resolved),
                     Field::NextKeyMarker => out.next_key_marker.push_str(&resolved),
                     Field::NextVersionIdMarker => out.next_version_id_marker.push_str(&resolved),
                     Field::Key => cur_key.push_str(&resolved),
@@ -1556,6 +1574,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
             Ok(Event::CData(e)) => {
                 let text = String::from_utf8_lossy(e.as_ref());
                 match field {
+                    Field::Prefix => prefix.push_str(&text),
                     Field::IsTruncated => truncated.push_str(&text),
                     Field::NextKeyMarker => out.next_key_marker.push_str(&text),
                     Field::NextVersionIdMarker => out.next_version_id_marker.push_str(&text),
@@ -1616,6 +1635,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     if !saw_root_end {
         return Err("truncated ListVersionsResult XML".into());
     }
+    out.prefix = root_fields.contains(&Field::Prefix).then_some(prefix);
     if out.is_truncated && out.next_key_marker.is_empty() {
         return Err("S3 ListObjectVersions truncated without a next key marker".into());
     }
@@ -1849,6 +1869,9 @@ impl S3Store {
                     return Err("S3 version listing changed format during pagination".into());
                 }
                 return Ok(VersionListing::Unversioned);
+            }
+            if !parsed.matches_prefix(prefix) {
+                return Err("S3 version listing does not match the requested prefix".into());
             }
             for entry in parsed.entries {
                 if exact_key.is_none_or(|k| entry.key == k) {
@@ -3715,6 +3738,11 @@ mod tests {
             (200, b"<ListBucketResult/>"),
             (
                 200,
+                b"<ListVersionsResult><DeleteMarker><Key>other</Key><VersionId>v2</VersionId>\
+                  </DeleteMarker></ListVersionsResult>",
+            ),
+            (
+                200,
                 b"<ListVersionsResult><Version><Key>ke\xffy</Key><VersionId>v2</VersionId>\
                   </Version></ListVersionsResult>",
             ),
@@ -3781,7 +3809,35 @@ mod tests {
     }
 
     #[test]
+    fn version_listing_checks_the_requested_prefix_before_exact_key_filtering() {
+        let matches = |fields: &str| {
+            let xml = format!("<ListVersionsResult>{fields}</ListVersionsResult>");
+            super::parse_list_versions_xml(&xml)
+                .unwrap()
+                .matches_prefix("a&b")
+        };
+        assert!(matches(""));
+        assert!(matches(
+            "<Prefix>a&amp;<![CDATA[b]]></Prefix><IsTruncated>true</IsTruncated>\
+             <NextKeyMarker>a&amp;b2</NextKeyMarker>\
+             <Version><Key>a&amp;b2</Key><VersionId>v1</VersionId></Version>"
+        ));
+        assert!(!matches("<Prefix/>"));
+        assert!(!matches("<Prefix>a&amp;b2</Prefix>"));
+        assert!(!matches(
+            "<IsTruncated>true</IsTruncated><NextKeyMarker>other</NextKeyMarker>"
+        ));
+        assert!(!matches(
+            "<Version><Key>other</Key><VersionId>v1</VersionId></Version>"
+        ));
+    }
+
+    #[test]
     fn version_listing_rejects_incomplete_identities_before_sweeping() {
+        for field in ["Key", "VersionId", "LastModified"] {
+            let xml = format!("<ListVersionsResult><{field}>value</{field}></ListVersionsResult>");
+            assert!(super::parse_list_versions_xml(&xml).is_err(), "{xml}");
+        }
         for element in ["Version", "DeleteMarker"] {
             for wrapper in ["ListBucketResult", "ListVersionsResult", "Wrapper"] {
                 let xml = format!(

@@ -176,11 +176,14 @@ pub fn reloading_server_config_raw(
     pqc: bool,
 ) -> Result<ServerConfig, String> {
     let resolver = Arc::new(crate::ReloadingPem::load(cert, key)?);
-    let config = ServerConfig::builder_with_provider(standard_server_provider_with_pqc(pqc))
+    let mut config = ServerConfig::builder_with_provider(standard_server_provider_with_pqc(pqc))
         .with_protocol_versions(&[&TLS12, &TLS13])
         .map_err(|e| format!("TLS protocol versions: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
+    config.ignore_client_order = true;
+    config.send_tls13_tickets = 1;
+    config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(|e| e.to_string())?;
     Ok(config)
 }
 

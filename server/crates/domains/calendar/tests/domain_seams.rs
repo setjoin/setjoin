@@ -230,6 +230,38 @@ async fn imip_does_not_retry_an_uncertain_enqueue() {
 }
 
 #[tokio::test]
+async fn booking_invite_requires_a_deliverable_envelope_before_storage() {
+    use setjoin_calendar::booking_mail::send_invite;
+
+    let store = MockBookingObjectStore(Mutex::default());
+    let queue = MockBookingQueue(Mutex::default());
+    let payload = |organizer: &str, guest: &str| {
+        serde_json::json!({
+            "uid":"slot", "start":"2026-12-02T10:00:00Z", "end":"2026-12-02T11:00:00Z",
+            "organizerEmail":organizer, "attendees":[{"email":guest}]
+        })
+        .to_string()
+    };
+    let host = "host@example.test";
+    let guest = "guest@example.test";
+    for (from, to) in [
+        (host, host),
+        (host, ""),
+        (host, "two@@example.test"),
+        ("", guest),
+    ] {
+        send_invite(Some(&store), &queue, &payload(from, to)).await;
+        assert!(store.0.lock().unwrap().is_empty());
+        assert!(queue.0.lock().unwrap().is_empty());
+    }
+    send_invite(Some(&store), &queue, &payload(host, guest)).await;
+    assert_eq!(store.0.lock().unwrap().len(), 1);
+    let sent = queue.0.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].recipients, [guest]);
+}
+
+#[tokio::test]
 async fn booking_verification_never_queues_unstored_bytes() {
     let queue = MockBookingQueue(Mutex::default());
     for store in [None, Some(&FailedUpload as &dyn BookingMailObjectStore)] {

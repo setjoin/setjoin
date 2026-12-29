@@ -760,6 +760,18 @@ async fn free_busy(
     out.json(200, format!("{{\"results\":[{}]}}\n", rendered.join(",")))
 }
 
+fn subscription_name(name: &str) -> &str {
+    let name = name.trim();
+    if name.is_empty() {
+        return "Subscribed calendar";
+    }
+    let mut end = name.len().min(200);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 async fn subscribe(
     deps: &CalendarDeps<'_>,
     mut r: Request<Body>,
@@ -814,19 +826,7 @@ async fn subscribe(
     let Some(feed) = validated_feed_url(trimmed) else {
         return status_problem(400, "couldn't reach that URL", out.c.scheme, &out.id);
     };
-    let mut name = body.name.trim().to_owned();
-    if name.is_empty() {
-        name = "Subscribed calendar".into();
-    }
-    let name_bytes = name.as_bytes();
-    let name = if name_bytes.len() > 200 {
-        match std::str::from_utf8(&name_bytes[..200]) {
-            Ok(text) => text.to_owned(),
-            Err(_) => return status_problem(500, "database error", out.c.scheme, &out.id),
-        }
-    } else {
-        name
-    };
+    let name = subscription_name(&body.name);
     if auth.context().mailbox_id() == 0 {
         return status_problem(404, "mailbox not found", out.c.scheme, &out.id);
     }
@@ -839,7 +839,7 @@ async fn subscribe(
     let Ok(cal) = mb.require_manage_calendar() else {
         return status_problem(403, "Forbidden", out.c.scheme, &out.id);
     };
-    match crate::subscribe(tx, &cal, &name, &feed, operation).await {
+    match crate::subscribe(tx, &cal, name, &feed, operation).await {
         CommandOutcome::Committed((subscription, calendar)) => {
             if let Some(kick) = deps.kick {
                 kick.kick(subscription, calendar, feed.clone());
@@ -861,8 +861,18 @@ async fn subscribe(
 
 #[cfg(test)]
 mod tests {
-    use super::free_busy_interval;
+    use super::{free_busy_interval, subscription_name};
     use serde_json::json;
+
+    #[test]
+    fn subscription_name_keeps_complete_characters_within_200_bytes() {
+        let prefix = "a".repeat(199);
+        assert_eq!(subscription_name(&format!("{prefix}é")), prefix);
+        assert_eq!(subscription_name(&"日".repeat(67)), "日".repeat(66));
+        let exact = format!("{}é", "a".repeat(198));
+        assert_eq!(subscription_name(&format!(" {exact}z ")), exact);
+        assert_eq!(subscription_name("  "), "Subscribed calendar");
+    }
 
     #[test]
     fn known_free_busy_intervals_require_complete_increasing_bounds_and_status() {

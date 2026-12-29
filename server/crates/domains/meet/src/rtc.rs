@@ -164,6 +164,27 @@ pub fn empty(status: StatusCode, mut headers: HeaderMap) -> Response<Body> {
     resp
 }
 
+fn rewrite_request_headers(h: &mut HeaderMap, client_ip: &str, scheme: &'static str) {
+    let host = h.remove(hyper::header::HOST);
+    // Strip incoming Connection options before adding the proxy's own fields.
+    strip_hop_by_hop(h);
+    for name in [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    ] {
+        h.remove(name);
+    }
+    if let Ok(v) = HeaderValue::from_str(client_ip) {
+        h.insert("x-forwarded-for", v);
+    }
+    if let Some(host) = host {
+        h.insert("x-forwarded-host", host);
+    }
+    h.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
+}
+
 pub async fn serve(
     mut req: Request<Body>,
     scheme: &'static str,
@@ -203,34 +224,16 @@ pub async fn serve(
 
     let upgrade = upgrade_type(req.headers());
     let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut req));
-    let host = req.headers().get(hyper::header::HOST).cloned();
     let method = req.method().clone();
     let (mut parts, body) = req.into_parts();
     let h = &mut parts.headers;
-    // Rewrite: client forwarding headers are replaced by SetXForwarded.
-    for name in [
-        "forwarded",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-    ] {
-        h.remove(name);
-    }
-    if let Ok(v) = HeaderValue::from_str(client_ip) {
-        h.insert("x-forwarded-for", v);
-    }
-    if let Some(host) = host {
-        h.insert("x-forwarded-host", host);
-    }
-    h.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     // The front door drops `Te` before Go sees it, so `Te: trailers` is never
     // re-added upstream (the recorded oracle runs behind the same gateway).
-    strip_hop_by_hop(h);
+    rewrite_request_headers(h, client_ip, scheme);
     if let Some(proto) = &upgrade {
         h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         h.insert(UPGRADE, proto.clone());
     }
-    h.remove(hyper::header::HOST);
     // net/http's Transport asks for gzip itself and decodes the answer.
     let own_gzip =
         !h.contains_key("accept-encoding") && !h.contains_key("range") && method != Method::HEAD;
@@ -627,6 +630,30 @@ fn reencode_query(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_options_cannot_remove_proxy_forwarding_headers() {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("meet.example"));
+        h.insert("forwarded", HeaderValue::from_static("proto=http"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("unknown"));
+        h.insert("x-hop", HeaderValue::from_static("local"));
+        h.append(
+            CONNECTION,
+            HeaderValue::from_static("X-Hop, X-Forwarded-For"),
+        );
+        h.append(
+            CONNECTION,
+            HeaderValue::from_static("X-Forwarded-Host, X-Forwarded-Proto"),
+        );
+
+        rewrite_request_headers(&mut h, "192.0.2.1", "https");
+
+        assert_eq!(h.len(), 3);
+        assert_eq!(h["x-forwarded-for"], "192.0.2.1");
+        assert_eq!(h["x-forwarded-host"], "meet.example");
+        assert_eq!(h["x-forwarded-proto"], "https");
+    }
 
     #[test]
     fn mount_prefix_and_escaping_follow_go() {

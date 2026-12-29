@@ -540,6 +540,20 @@ fn clock_skew_cannot_make_empty_or_reversed_conditions_valid() {
     }
 }
 #[test]
+fn bearer_confirmation_must_overlap_conditions_before_clock_skew() {
+    let check = |not_before| {
+        let o = Opts {
+            not_before,
+            scd_not_on_or_after: NOW,
+            ..Opts::default()
+        };
+        run(&signed(&o), rsa_idp())
+    };
+    ok(check(NOW - 1));
+    assert_eq!(class(check(NOW)), "conditions");
+    assert_eq!(class(check(NOW + 1)), "conditions");
+}
+#[test]
 fn conditions_reject_duplicate_one_time_use() {
     let idp = rsa_idp();
     let spec = SigSpec::new(idp);
@@ -677,6 +691,32 @@ fn a_failure_status_beside_a_signed_assertion_is_refused() {
     let xml = signed_assertion(&Opts::default(), &SigSpec::new(idp))
         .replace("status:Success", "status:Responder");
     assert_eq!(class(run(&xml, idp)), "status");
+}
+#[test]
+fn response_requires_version_two_and_a_single_status_and_code() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let o = Opts::default();
+    let failure = r#"<samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Responder"/>"#;
+    for xml in [
+        response(&o, &template(1, &o.response_id, &spec), &assertion(&o, "")),
+        response(&o, "", &assertion(&o, &template(1, &o.assertion_id, &spec))),
+    ] {
+        let check = |message: String| class(run(&sign(&message, 1, &spec), idp));
+        for version in ["", r#" Version="1.1""#] {
+            assert_eq!(
+                check(xml.replacen(r#" Version="2.0""#, version, 1)),
+                "structure"
+            );
+        }
+        for extra in [
+            failure.to_owned(),
+            format!("</samlp:Status><samlp:Status>{failure}"),
+        ] {
+            let message = xml.replace("</samlp:Status>", &format!("{extra}</samlp:Status>"));
+            assert_eq!(check(message), "status");
+        }
+    }
 }
 #[test]
 fn signed_info_must_read_the_same_in_the_signed_bytes() {

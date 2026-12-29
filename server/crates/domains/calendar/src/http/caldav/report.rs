@@ -36,6 +36,9 @@ impl QueryFilters {
 }
 
 fn bounds(range: &xml::Input) -> Result<(String, String), FilterError> {
+    if !range.children.is_empty() || !range.text.trim().is_empty() {
+        return Err(FilterError::Invalid);
+    }
     let bound = |key: &str| {
         let mut attrs = range.attrs.iter().filter(|(name, _)| name == key);
         let Some((_, value)) = attrs.next() else {
@@ -713,6 +716,7 @@ mod tests {
         for invalid in [
             "",
             r#"<time-range xmlns="DAV:" start="20261201T000000Z" end="20261202T000000Z"/>"#,
+            r#"<time-range start="20261201T000000Z" end="20261202T000000Z">bad</time-range>"#,
             &range.repeat(2),
             &format!("{range}<time-range/>"),
         ] {
@@ -746,6 +750,9 @@ mod tests {
         }
         for invalid in [
             "<time-range/>",
+            &format!(
+                r#"<time-range start="20261201T000000Z" end="20261202T000000Z">{range}</time-range>"#
+            ),
             r#"<time-range xmlns:d="DAV:" d:start="20261201T000000Z" d:end="20261202T000000Z"/>"#,
             r#"<time-range start="20261201T000000Z" end=""/>"#,
             r#"<time-range start="20261201T000000Z" end="20261201T000000Z"/>"#,

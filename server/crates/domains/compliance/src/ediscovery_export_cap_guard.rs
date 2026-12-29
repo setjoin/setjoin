@@ -82,6 +82,7 @@ impl Policy {
         let smallest = exported.saturating_sub((primaries - 1) * MAX_ITEM_BYTES);
         let mut largest = MAX_ITEM_BYTES.min(exported - minimum_bytes(primaries - 1));
         let duplicate_bytes = inventory.logical_bytes - exported;
+        let unequal_copies = duplicates > 1 && !duplicate_bytes.is_multiple_of(duplicates);
         if format == Format::Eml {
             // Each other nonempty primary needs at least one whole chunk.
             if primaries > chunks + 1 {
@@ -93,7 +94,9 @@ impl Policy {
             let unused = chunks * capacity - exported;
             let min_chunks = duplicate_bytes.div_ceil(capacity);
             let required = min_chunks * capacity - duplicate_bytes;
-            if required > duplicates.min(min_chunks) * unused {
+            // Unequal copies cannot all repeat the same primary's unused capacity.
+            let max_repeats = duplicates - u64::from(unequal_copies);
+            if required > max_repeats.min(min_chunks) * unused {
                 return Err(Error::InvalidBundle);
             }
             let other_nonempty = primaries.saturating_sub(2);
@@ -124,7 +127,7 @@ impl Policy {
             if !possible {
                 return Err(Error::InvalidBundle);
             }
-        } else if primaries > 2 && duplicates > 1 && !duplicate_bytes.is_multiple_of(duplicates) {
+        } else if primaries > 2 && unequal_copies {
             // Unequal copy sizes require two distinct primaries. Their combined
             // size must leave room for every other primary in the inventory.
             let pair_min = exported.saturating_sub((primaries - 2) * MAX_ITEM_BYTES);
@@ -1022,6 +1025,28 @@ mod tests {
             summary.chunk_count += 1;
             assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
         }
+    }
+
+    #[test]
+    fn unequal_eml_copies_cannot_reuse_the_same_chunk_slack() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 5;
+        summary.inventory.primary_count = 3;
+        summary.inventory.duplicate_count = 2;
+        summary.chunk_count = 2;
+        summary.bundle_bytes = 2 * MAX_CHUNK_BYTES - 2;
+        summary.inventory.exported_bytes = summary.bundle_bytes;
+        // One primary is empty. Two different nonempty copies must fill both files.
+        summary.inventory.logical_bytes = 2 * summary.bundle_bytes - 2;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+        summary.inventory.logical_bytes += 1;
+        assert_eq!(
+            POLICY.check_summary(Format::Eml, summary),
+            Err(Error::InvalidBundle)
+        );
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+        summary.chunk_count = 3;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
     }
 
     #[test]

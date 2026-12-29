@@ -211,7 +211,8 @@ pub fn resource_name_problem(raw: &str) -> Option<&'static str> {
     let base = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     if [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+        "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
     ]
     .contains(&base.as_str())
     {
@@ -873,6 +874,19 @@ mod tests {
             Some("resource name ends with a dot")
         );
         assert_eq!(resource_name_problem(" fine name "), None);
+    }
+
+    #[test]
+    fn resource_names_reject_windows_superscript_device_names() {
+        for name in ["COM¹", "com².txt", "Com³", "LPT¹.log", "lpt²", "Lpt³.csv"] {
+            assert_eq!(
+                resource_name_problem(name),
+                Some("resource name is a reserved device name")
+            );
+        }
+        for name in ["COM¹team", "LPT²-ops", "team.COM³"] {
+            assert_eq!(resource_name_problem(name), None);
+        }
     }
 
     #[test]

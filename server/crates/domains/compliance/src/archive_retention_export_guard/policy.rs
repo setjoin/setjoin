@@ -11,6 +11,7 @@ use super::{
 use crate::retention_label_cascade::{resolve, Decision, PolicyTags, RetentionPolicyTag};
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Digest, Generation};
+use sha2::{Digest as _, Sha256};
 
 // UTC through 9999-12-31, consistent with the compliance retention guards.
 const MAX_UNIX_US: i64 = 253_402_300_799_999_999;
@@ -144,8 +145,9 @@ impl Session {
             projected_bytes: capacity.used_bytes,
             capacity,
         };
+        let empty_digest = Digest(Sha256::digest(b"").into());
         for &record in records {
-            if record.content.sha256 == Digest([0; 32]) {
+            if record.content.sha256 == Digest([0; 32]) || record.content.sha256 == empty_digest {
                 return Err(Error::InvalidItem.into());
             }
             let holds = record.holds.ok_or(Error::IncompleteHolds)?;

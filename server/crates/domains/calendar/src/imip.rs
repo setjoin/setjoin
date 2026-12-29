@@ -49,7 +49,7 @@ const HEADERS: [&str; 7] = [
 /// An RFC 5322 dot-atom addr-spec: ASCII atext atoms, a dotted LDH domain,
 /// local part at most 64 and the whole at most 320 bytes. No quoted local
 /// parts, comments, whitespace, controls or `<>,;"`.
-fn addr_spec(value: &str) -> bool {
+pub(crate) fn addr_spec(value: &str) -> bool {
     const SPECIAL: &str = "!#$%&'*+-/=?^_`{|}~";
     if value.len() > MAX_ADDRESS_BYTES {
         return false;

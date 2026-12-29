@@ -793,15 +793,25 @@ mod tests {
                 organizer_email: "",
                 ..key
             },
+            BookingKey {
+                organizer_email: "two@@example.test",
+                ..key
+            },
+            BookingKey {
+                resource_email: "room..one@example.test",
+                ..key
+            },
         ] {
             let rev = Revision {
                 key: invalid,
                 sequence: 0,
             };
-            assert_eq!(
-                process_itip(&p, None, rev, request(Single(&FREE)), 0),
-                Err(Error::InvalidMessage)
-            );
+            for method in [request(Single(&FREE)), Method::Cancel] {
+                assert_eq!(
+                    process_itip(&p, None, rev, method, 0),
+                    Err(Error::InvalidMessage)
+                );
+            }
         }
         assert_eq!(
             process_itip(&p, None, revision(-1), Method::Cancel, 0),

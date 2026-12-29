@@ -307,25 +307,35 @@ pub fn validate_resource_indicator(
     resource: &str,
     expected_mcp_resource: &str,
 ) -> Result<(), OAuthError> {
-    let trimmed = resource.trim();
-    if trimmed.is_empty() {
+    if resource.trim().is_empty() {
         return Err(OAuthError::invalid_request(
             "RFC 8707 resource parameter is required",
         ));
     }
-    let parsed = url::Url::parse(trimmed)
+    let parsed = url::Url::parse(resource)
         .map_err(|_| OAuthError::invalid_request("invalid RFC 8707 resource URI"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.fragment().is_some() {
         return Err(OAuthError::invalid_request(
             "resource indicator must be an http(s) URI without fragment",
         ));
     }
-    if trimmed != expected_mcp_resource {
+    if resource != expected_mcp_resource {
         return Err(OAuthError::invalid_grant(
             "resource does not match this MCP protected resource",
         ));
     }
     Ok(())
+}
+
+fn refresh_resource<'a>(
+    resource: Option<&'a str>,
+    expected_mcp_resource: &str,
+) -> Result<&'a str, OAuthError> {
+    let value = resource.unwrap_or("");
+    if !value.is_empty() {
+        validate_resource_indicator(value, expected_mcp_resource)?;
+    }
+    Ok(value)
 }
 
 pub fn is_valid_pkce_challenge_s256(challenge: &str) -> bool {
@@ -750,7 +760,7 @@ pub async fn exchange_code(
                 &code_hash,
                 &client_id.trim(),
                 &redirect_uri.trim(),
-                &resource.trim(),
+                &resource,
                 &computed_challenge,
                 &new_refresh_hash,
                 &grant_name,
@@ -775,9 +785,7 @@ pub async fn rotate_refresh_token(
     resource: Option<&str>,
     scope: Option<&str>,
 ) -> Result<TokenExchangeResponse, OAuthError> {
-    if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
-        validate_resource_indicator(res, expected_mcp_resource)?;
-    }
+    let res_param = refresh_resource(resource, expected_mcp_resource)?;
     let scopes_opt: Option<Vec<String>> = match scope.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let mut list = Vec::new();
@@ -798,7 +806,6 @@ pub async fn rotate_refresh_token(
     let new_refresh = generate_prefixed_token("sjr_")?;
     let new_refresh_hash = sha256_hex(new_refresh.as_bytes());
     let uid = user.user().get();
-    let res_param = resource.map(str::trim).unwrap_or("");
 
     let env = user_envelope(
         user.user(),
@@ -958,6 +965,23 @@ mod tests {
         assert!(validate_resource_indicator("", &expected).is_err());
         assert!(validate_resource_indicator("https://other.example/mcp", &expected).is_err());
         assert!(validate_resource_indicator("https://mail.example/mcp#frag", &expected).is_err());
+    }
+
+    #[test]
+    fn resource_binding_rejects_padding_including_on_refresh() {
+        let expected = "https://mail.example/mcp";
+        assert_eq!(refresh_resource(None, expected), Ok(""));
+        assert_eq!(refresh_resource(Some(""), expected), Ok(""));
+        assert_eq!(refresh_resource(Some(expected), expected), Ok(expected));
+        for raw in [
+            " https://mail.example/mcp",
+            "https://mail.example/mcp\n",
+            "\u{a0}https://mail.example/mcp",
+            " ",
+        ] {
+            assert!(validate_resource_indicator(raw, expected).is_err());
+            assert!(refresh_resource(Some(raw), expected).is_err());
+        }
     }
 
     #[test]

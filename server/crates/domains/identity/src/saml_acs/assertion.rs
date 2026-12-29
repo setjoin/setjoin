@@ -74,14 +74,7 @@ fn response_checks<'a, 'i>(root: Node<'a, 'i>, expect: &Expect<'_>) -> Result<No
     if root.attribute("Destination") != Some(expect.acs_url) {
         return Err(bad("destination", "Destination is not this ACS"));
     }
-    let status = root
-        .children()
-        .find(|c| is_el(*c, SAMLP, "Status"))
-        .and_then(|s| s.children().find(|c| is_el(*c, SAMLP, "StatusCode")))
-        .and_then(|c| c.attribute("Value"));
-    if status != Some(SUCCESS) {
-        return Err(bad("status", "the IdP did not report success"));
-    }
+    check_response_status(root)?;
     if let Some(issuer) = child_els(root, SAML, "Issuer").next() {
         if xml::text_of(issuer) != expect.idp_entity_id {
             return Err(bad("issuer", "Response Issuer is not the registered IdP"));
@@ -93,6 +86,23 @@ fn response_checks<'a, 'i>(root: Node<'a, 'i>, expect: &Expect<'_>) -> Result<No
         (Some(a), None) => Ok(a),
         _ => Err(bad("structure", "exactly one Assertion is required")),
     }
+}
+
+pub(super) fn check_response_status(root: Node<'_, '_>) -> Result<(), Fail> {
+    if root.attribute("Version") != Some("2.0") {
+        return Err(bad("structure", "unsupported SAML response version"));
+    }
+    let invalid = || bad("status", "the IdP did not report success");
+    let mut statuses = child_els(root, SAMLP, "Status");
+    let status = statuses.next().ok_or_else(invalid)?;
+    let mut codes = child_els(status, SAMLP, "StatusCode");
+    if statuses.next().is_some()
+        || codes.next().and_then(|c| c.attribute("Value")) != Some(SUCCESS)
+        || codes.next().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// `InResponseTo` on the Response, when present, must be the expected request.
@@ -199,7 +209,8 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     let start = bound("NotBefore")?;
     let end = bound("NotOnOrAfter")?;
     // SAML Core 2.5.1.2 requires a strictly ordered interval before clock skew.
-    if matches!((start, end), (Some(start), Some(end)) if start >= end) {
+    let effective_end = end.map_or(scd_end, |t| t.min(scd_end));
+    if start.is_some_and(|t| t >= effective_end) {
         return Err(bad("conditions", "empty assertion validity interval"));
     }
     if end.is_some_and(|t| t.as_nanosecond() <= nanos(expect.now.saturating_sub(skew))) {

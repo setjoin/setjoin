@@ -26,7 +26,7 @@ use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// Current schema extractor version stamped into `public.search_extracted_text`.
-pub const EXTRACTOR_VERSION: i16 = 6;
+pub const EXTRACTOR_VERSION: i16 = 7;
 
 /// Hard input payload cap (20 MiB). Inputs larger than this yield `TruncatedLimit`.
 pub const MAX_EXTRACT_INPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -697,6 +697,22 @@ pub fn extract_html_text(html: &str) -> String {
                 let is_block = matches!(
                     name.to_ascii_lowercase().as_str(),
                     "p" | "div"
+                        | "body"
+                        | "title"
+                        | "blockquote"
+                        | "pre"
+                        | "hr"
+                        | "dt"
+                        | "dd"
+                        | "address"
+                        | "aside"
+                        | "figure"
+                        | "figcaption"
+                        | "main"
+                        | "nav"
+                        | "form"
+                        | "summary"
+                        | "details"
                         | "br"
                         | "li"
                         | "tr"
@@ -729,8 +745,7 @@ pub fn extract_html_text(html: &str) -> String {
                 }
             }
             scraper::Node::Text(t) => {
-                out.push_str(&t.text);
-                out.push(' ');
+                append_sanitized_text(&mut out, t.text.chars(), MAX_EXTRACTED_TEXT_BYTES + 256);
             }
             _ => {
                 if !closing {
@@ -1219,6 +1234,8 @@ fn extract_ooxml_word_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                 let local = xml_local_name(qname.as_ref());
                 if local == b"t" || local == b"instrText" {
                     in_text = true;
+                } else if local == b"noBreakHyphen" {
+                    out.push('\u{2011}');
                 } else if local == b"p" && !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 } else if local == b"tab" {
@@ -1424,6 +1441,37 @@ fn is_pdf_name_boundary(b: &u8) -> bool {
     b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b)
 }
 
+fn pdf_dict_value<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let pos = dict.windows(key.len()).rposition(|word| word == key)?;
+    let value = &dict[pos + key.len()..];
+    is_pdf_name_boundary(value.first()?).then(|| value.trim_ascii_start())
+}
+
+fn pdf_stream_bounds<'a>(dict: &[u8], data: &'a [u8]) -> Option<(&'a [u8], usize)> {
+    let direct = pdf_dict_value(dict, b"/Length").and_then(|value| {
+        let digits = value.iter().position(|b| !b.is_ascii_digit())?;
+        let rest = value[digits..].trim_ascii_start();
+        (rest.starts_with(b"/") || rest.starts_with(b">>")).then_some(&value[..digits])
+    });
+    let Some(digits) = direct else {
+        let end = find_subslice(data, b"endstream")?;
+        let raw = &data[..end];
+        let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+        return Some((raw.strip_suffix(b"\r").unwrap_or(raw), end));
+    };
+    let len = std::str::from_utf8(digits).ok()?.parse::<usize>().ok()?;
+    let tail = data.get(len..)?;
+    let marker = tail
+        .strip_prefix(b"\r\n")
+        .or_else(|| tail.strip_prefix(b"\n"))
+        .or_else(|| tail.strip_prefix(b"\r"))
+        .unwrap_or(tail);
+    let rest = marker.strip_prefix(b"endstream")?;
+    rest.first()
+        .is_none_or(is_pdf_name_boundary)
+        .then_some((&data[..len], data.len() - marker.len()))
+}
+
 fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
     let mime = base_mime.or_else(|| Some("application/pdf".to_owned()));
     if !has_pdf_header(bytes) {
@@ -1453,7 +1501,7 @@ fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
         };
         let kw_pos = pos + rel;
         // Skip `endstream` false matches.
-        if kw_pos >= 3 && &bytes[kw_pos - 3..kw_pos] == b"end" {
+        if kw_pos > 0 && !is_pdf_name_boundary(&bytes[kw_pos - 1]) {
             pos = kw_pos + 6;
             continue;
         }
@@ -1466,23 +1514,16 @@ fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
             pos = kw_pos + 6;
             continue;
         }
-        let Some(end_rel) = find_subslice(&bytes[data_start..], b"endstream") else {
-            break;
-        };
         if streams_scanned >= MAX_PDF_STREAMS {
             hit_limit = true;
             break;
         }
-        let mut data_end = data_start + end_rel;
-        if data_end > data_start && bytes[data_end - 1] == b'\n' {
-            data_end -= 1;
-        }
-        if data_end > data_start && bytes[data_end - 1] == b'\r' {
-            data_end -= 1;
-        }
-        let raw_stream = &bytes[data_start..data_end];
         let dict_start = kw_pos.saturating_sub(512).max(previous_stream_end);
         let dict_window = &bytes[dict_start..kw_pos];
+        let Some((raw_stream, end_rel)) = pdf_stream_bounds(dict_window, &bytes[data_start..])
+        else {
+            return ExtractionResult::failed(mime, "pdf_invalid_stream_bounds");
+        };
         let is_flate = find_subslice(dict_window, b"/FlateDecode").is_some()
             || find_subslice(dict_window, b"/Fl ").is_some();
         let is_image = find_subslice(dict_window, b"/Subtype /Image").is_some()
@@ -1513,6 +1554,13 @@ fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
             }
             if read_ok {
                 parse_pdf_content_stream(&decoded, &mut out);
+            } else if pdf_dict_value(dict_window, b"/Filter").is_some_and(|filter| {
+                filter
+                    .strip_prefix(b"/FlateDecode")
+                    .or_else(|| filter.strip_prefix(b"/Fl"))
+                    .is_some_and(|rest| rest.first().is_none_or(is_pdf_name_boundary))
+            }) {
+                return ExtractionResult::failed(mime, "pdf_stream_decode_failed");
             }
         } else {
             parse_pdf_content_stream(raw_stream, &mut out);
@@ -1922,6 +1970,20 @@ mod tests {
     }
 
     #[test]
+    fn word_nonbreaking_hyphens_remain_part_of_the_word() {
+        let xml =
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:r><w:t>one</w:t><w:noBreakHyphen/><w:t>two</w:t>
+            <w:noBreakHyphen></w:noBreakHyphen><w:t>three</w:t></w:r></w:p></w:body></w:document>"#;
+        let result = extract_bytes(&make_zip(&[("word/document.xml", xml)]), None, None);
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(
+            result.extracted_text.as_deref(),
+            Some("one\u{2011}two\u{2011}three")
+        );
+    }
+
+    #[test]
     fn rich_text_runs_preserve_words_and_explicit_boundaries() {
         let xlsx = make_zip(&[
             (
@@ -2031,6 +2093,22 @@ mod tests {
     }
 
     #[test]
+    fn html_budget_counts_visible_text_across_inline_runs() {
+        let padding = " ".repeat(MAX_EXTRACTED_TEXT_BYTES + 257);
+        let html = format!("<title>Report</title><p>Fore<b>cast</b>{padding}<i>total</i></p>");
+        let result = extract_bytes(html.as_bytes(), Some("text/html"), None);
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(
+            result.extracted_text.as_deref(),
+            Some("Report\nForecast total")
+        );
+        assert_eq!(
+            extract_html_text("A<hr>B<dl><dt>C</dt><dd>D</dd></dl>"),
+            "A\nB\nC\nD"
+        );
+    }
+
+    #[test]
     fn extracts_html_text_csv_gb18030_eml_and_pdf() {
         let html = b"<html><head><style>body{color:red}</style><script>evil()</script></head><body><h1>Notice</h1><p>Hello <b>World</b></p></body></html>";
         let r = extract_bytes(html, Some("text/html; charset=utf-8"), Some("note.html"));
@@ -2097,6 +2175,47 @@ mod tests {
         let result = extract_bytes(&pdf, None, None);
         assert_eq!(result.status, ExtractionStatus::Extracted);
         assert_eq!(result.extracted_text.as_deref(), Some("Forecast 100%"));
+    }
+
+    #[test]
+    fn pdf_endstream_in_literal_text_does_not_cut_off_the_stream() {
+        let pdf = make_minimal_pdf(b"BT (the endstream keyword) Tj ET", false);
+        let result = extract_bytes(&pdf, None, None);
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(
+            result.extracted_text.as_deref(),
+            Some("the endstream keyword")
+        );
+        let invalid = b"%PDF-1.7\n1 0 obj\n<< /Length 999 >>\nstream\n\
+                        BT (partial) Tj ET\nendstream\nendobj\n%%EOF";
+        let result = extract_bytes(invalid, None, None);
+        assert_eq!(result.status, ExtractionStatus::Failed);
+        assert_eq!(result.extracted_text, None);
+    }
+
+    #[test]
+    fn corrupt_pdf_stream_discards_text_from_earlier_streams() {
+        let mut pdf = make_minimal_pdf(b"BT (partial) Tj ET", false);
+        pdf.truncate(pdf.len() - b"%%EOF\n".len());
+        let mut chained = pdf.clone();
+        chained.extend_from_slice(
+            b"3 0 obj\n<< /Filter [/ASCIIHexDecode /FlateDecode] /Length 17 >>\n\
+              stream\n789c030000000001>\nendstream\nendobj\n%%EOF",
+        );
+        let result = extract_bytes(&chained, None, None);
+        assert_eq!(result.extracted_text.as_deref(), Some("partial"));
+
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Filter /FlateDecode /Length 4 >>\nstream\nxxxx\nendstream\nendobj\n%%EOF",
+        );
+        let result = extract_bytes(&pdf, None, None);
+        assert_eq!(result.status, ExtractionStatus::Failed);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some("pdf_stream_decode_failed")
+        );
+        assert_eq!(result.extracted_text, None);
+        assert_eq!(result.extracted_bytes, 0);
     }
 
     #[test]

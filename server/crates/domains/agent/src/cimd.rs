@@ -377,8 +377,8 @@ pub fn validate_cimd_document(
         )));
     }
 
-    let doc: Value = serde_json::from_slice(body)
-        .map_err(|e| CimdError::InvalidDocument(format!("malformed JSON: {e}")))?;
+    let doc: Value = setjoin_contracts::json::parse_json(body)
+        .map_err(|_| CimdError::InvalidDocument("malformed JSON".into()))?;
     let obj = doc
         .as_object()
         .ok_or_else(|| CimdError::InvalidDocument("CIMD metadata must be a JSON object".into()))?;
@@ -433,8 +433,8 @@ pub fn validate_cimd_document(
         .unwrap_or(&fallback_name);
     let client_name: String = raw_name.chars().take(128).collect();
 
-    let allowed_scopes = match obj.get("scope").and_then(Value::as_str) {
-        Some(raw_scope) => {
+    let allowed_scopes = match obj.get("scope") {
+        Some(Value::String(raw_scope)) => {
             let parsed: Vec<String> = raw_scope
                 .split_whitespace()
                 .filter(|s| VALID_SCOPES.contains(s))
@@ -447,6 +447,7 @@ pub fn validate_cimd_document(
             }
             Some(parsed)
         }
+        Some(_) => return Err(CimdError::InvalidDocument("scope must be a string".into())),
         None => None,
     };
 
@@ -588,6 +589,48 @@ mod tests {
 
         let oversized = vec![b'a'; MAX_CIMD_BODY + 1];
         assert!(validate_cimd_document(cid, Some("application/json"), &oversized, None).is_err());
+    }
+
+    #[test]
+    fn cimd_only_omitted_scope_allows_defaults() -> Result<(), CimdError> {
+        let cid = "https://client.example/meta.json";
+        let mut doc = serde_json::json!({
+            "client_id": cid,
+            "redirect_uris": ["https://client.example/callback"],
+        });
+        let parse = |doc: &Value| {
+            let body = doc.to_string();
+            validate_cimd_document(cid, Some("application/json"), body.as_bytes(), None)
+        };
+        assert_eq!(parse(&doc)?.allowed_scopes, None);
+        for scope in [
+            Value::Null,
+            serde_json::json!(["mail:read"]),
+            Value::Bool(false),
+        ] {
+            doc["scope"] = scope;
+            assert!(matches!(parse(&doc), Err(CimdError::InvalidDocument(_))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cimd_rejects_duplicate_decoded_scope_names() {
+        let body = br#"{
+            "client_id": "https://client.example/meta.json",
+            "redirect_uris": ["https://client.example/callback"],
+            "scope": "mail:read",
+            "sc\u006fpe": "drive:read"
+        }"#;
+        assert!(matches!(
+            validate_cimd_document(
+                "https://client.example/meta.json",
+                Some("application/json"),
+                body,
+                None
+            ),
+            Err(CimdError::InvalidDocument(_))
+        ));
     }
 
     async fn spawn_once_http(response: String) -> String {

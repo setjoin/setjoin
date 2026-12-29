@@ -547,14 +547,16 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     calendar += "END:VEVENT\r\nEND:VCALENDAR\r\n";
 
     let mut to = Vec::new();
+    let mut recipients = Vec::new();
     for a in &attendees {
         let email = a.email.clone().unwrap_or_default();
-        if email != organizer_email {
+        if !email.eq_ignore_ascii_case(&organizer_email) {
             to.push(format!(
                 "{} <{}>",
                 crate::imip::mime_display_name(a.name.as_deref().unwrap_or_default()),
                 strip_header(&email)
             ));
+            recipients.push(email);
         }
     }
     if to.is_empty() {
@@ -568,13 +570,6 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
             .strftime("%a, %d %b %Y %H:%M:%S +0000"),
     );
     let key = format!("imip/{}.eml", sha256_hex(&mime));
-    let recipients = attendees
-        .iter()
-        .filter_map(|a| {
-            let email = a.email.clone().unwrap_or_default();
-            (email != organizer_email).then_some(email)
-        })
-        .collect();
     Ok(Some(Invite {
         mime,
         key,
@@ -594,6 +589,15 @@ pub async fn send_invite(
     let Ok(Some(invite)) = invite(payload) else {
         return;
     };
+    if invite.recipients.is_empty()
+        || !crate::imip::addr_spec(&invite.organizer)
+        || invite
+            .recipients
+            .iter()
+            .any(|to| !crate::imip::addr_spec(to))
+    {
+        return;
+    }
     if put(store, &invite.key, &invite.mime).await.is_err() {
         return;
     }
@@ -713,6 +717,12 @@ mod tests {
         let alone = invite(&event.to_string()).unwrap().unwrap();
         assert!(alone.recipients.is_empty());
         assert!(alone.mime.contains("\r\nTo: host@example.test\r\n"));
+        event["attendees"] = serde_json::json!([
+            {"email":"host@EXAMPLE.test"}, {"email":"desk@example.test","name":"Desk"}
+        ]);
+        let mixed = invite(&event.to_string()).unwrap().unwrap();
+        assert_eq!(mixed.recipients, ["desk@example.test"]);
+        assert!(mixed.mime.contains("\r\nTo: Desk <desk@example.test>\r\n"));
         event["attendees"] = serde_json::json!([]);
         assert!(invite(&event.to_string()).unwrap().is_none());
     }

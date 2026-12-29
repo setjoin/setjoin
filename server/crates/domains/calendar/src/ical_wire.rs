@@ -86,20 +86,7 @@ fn quote_param(cleaned: &str) -> String {
 }
 
 fn cal_address_value(email: &str) -> Option<&str> {
-    let (local, domain) = email.split_once('@')?;
-    if local.is_empty() || domain.is_empty() {
-        return None;
-    }
-    let valid_char =
-        |c: char| c.is_ascii_alphanumeric() || c == '@' || "!#$%&'*+-/=?^_`{|}~.".contains(c);
-    if !email.chars().all(valid_char)
-        || domain.starts_with('-')
-        || domain.ends_with('-')
-        || domain.contains("..")
-    {
-        return None;
-    }
-    Some(email)
+    crate::imip::addr_spec(email).then_some(email)
 }
 
 /// Values from the two mail payloads. CalDAV accepts a different address
