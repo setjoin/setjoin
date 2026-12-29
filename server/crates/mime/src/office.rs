@@ -1802,25 +1802,23 @@ fn office_document_target(xml: &[u8]) -> Result<Option<String>, ()> {
         }
         let attrs = attributes(element)?;
         let relationship_type = attr(&attrs, "type").ok_or(())?;
-        if !relationship_type
-            .trim()
-            .to_ascii_lowercase()
-            .ends_with("/officedocument")
-        {
+        if !matches!(
+            relationship_type,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+                | "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
+        ) {
             return Ok(());
         }
-        let mode = attr(&attrs, "targetmode").unwrap_or("Internal");
-        if mode.eq_ignore_ascii_case("external") {
-            return Ok(());
+        match attr(&attrs, "targetmode") {
+            None | Some("Internal") => {}
+            Some("External") => return Ok(()),
+            _ => return Err(()),
         }
         let value = attr(&attrs, "target").ok_or(())?.trim();
-        if value.is_empty() {
+        if value.is_empty() || target.is_some() {
             return Err(());
         }
-        match &target {
-            Some(previous) if previous != value => return Err(()),
-            _ => target = Some(value.to_owned()),
-        }
+        target = Some(value.to_owned());
         Ok(())
     })?;
     if !root_seen {
