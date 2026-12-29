@@ -88,7 +88,32 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(onDownload).not.toHaveBeenCalled();
 	});
 
-	it.each([null, { text: vCardText }, ' \u200B\r\n\u200D\u2060\uFE0F'])(
+	it('skips malformed email and phone entries and falls back to the primary email', async () => {
+		const email = 'primary@example.org';
+		const { rerender } = show({
+			contact: {
+				...contact, email,
+				emails: [null, { address: 123 }, contact.emails[0]] as unknown as typeof contact.emails,
+				phones: [null, { number: 456 }, contact.phones[0]] as unknown as typeof contact.phones,
+			},
+		});
+		expect(screen.getByText(contact.emails[0].address)).toBeVisible();
+		expect(screen.getByText(contact.phones[0].number)).toBeVisible();
+		expect(screen.queryByText(email)).toBeNull();
+		expect(screen.queryByText(/^(123|456)$/)).toBeNull();
+		await rerender({
+			contact: {
+				...contact, email,
+				emails: [null] as unknown as typeof contact.emails,
+				phones: 'invalid' as unknown as typeof contact.phones,
+			},
+		});
+		expect(screen.getByText(email)).toBeVisible();
+		expect(screen.queryByText(contact.phones[0].number)).toBeNull();
+		expect(button('Copy vCard')).toBeEnabled();
+	});
+
+	it.each([null, { text: vCardText }, ' \u200B\r\n\u200D\u2060\uFE0F', '\u0000\r\n\u001B\u007F'])(
 		'keeps contact details but disables exports for malformed or invisible card text %#', async (value) => {
 			const { onCopy, onDownload } = show({ vCardText: value as unknown as string });
 			expect(screen.getByRole('heading', { name: contact.displayName })).toBeVisible();
