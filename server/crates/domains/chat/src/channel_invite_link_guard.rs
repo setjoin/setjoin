@@ -196,16 +196,12 @@ impl ChannelInviteLinkGuard {
         if invite.digest != digest || invite.revoked {
             return Err(Denial::Forbidden);
         }
-        if now_secs >= invite.expires_at_secs {
-            // A verified but expired link must stay expired across rollback.
+        if now_secs >= invite.expires_at_secs || invite.uses >= invite.max_uses {
+            // A verified retry must not let rollback revive another expired link.
             self.last_secs = now_secs;
             return Err(Denial::Forbidden);
         }
-        let next = invite.uses.checked_add(1).ok_or(Denial::Forbidden)?;
-        if next > invite.max_uses {
-            return Err(Denial::Forbidden);
-        }
-        invite.uses = next;
+        invite.uses = invite.uses.checked_add(1).ok_or(Denial::Forbidden)?;
         self.last_secs = now_secs;
         Ok(())
     }
@@ -506,6 +502,23 @@ mod tests {
         assert_eq!(guard.redeem(JOINER, link, &TOKEN, 20), Err(Forbidden));
         assert_eq!(guard.redeem(JOINER, link, &TOKEN, 19), Err(Forbidden));
         assert_eq!(guard.find(link).unwrap().uses, 1);
+    }
+
+    #[test]
+    fn spent_link_retry_fences_rollback_for_other_links() -> Result<(), Denial> {
+        let (mut guard, short) = issued();
+        let request = Issue {
+            ttl_secs: 20,
+            max_uses: 1,
+            ..REQUEST
+        };
+        let long = guard.issue(ADMIN, request, &[8; 32], 10)?;
+        guard.redeem(JOINER, long, &[8; 32], 11)?;
+        assert_eq!(guard.redeem(JOINER, long, &[8; 32], 20), Err(Forbidden));
+        assert_eq!(guard.redeem(JOINER, short, &TOKEN, 19), Err(Forbidden));
+        assert_eq!(guard.find(short)?.uses, 0);
+        assert_eq!(guard.find(long)?.uses, 1);
+        Ok(())
     }
 
     #[test]
