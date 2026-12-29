@@ -844,6 +844,9 @@ fn egress_id(item: &Value) -> Result<&str, ()> {
 }
 
 fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
+    if item.get("code").is_some() {
+        return Err(());
+    }
     let id = egress_id(item)?;
     match (item.get("roomName"), item.get("room_name")) {
         (Some(_), Some(_)) => return Err(()),
@@ -1187,6 +1190,7 @@ mod tests {
             "null",
             "[]",
             r#"{"code":"unavailable"}"#,
+            r#"{"egressId":"EG_live","code":"unavailable"}"#,
             r#"{"egressId":"EG_other"}"#,
             r#"{"egressId":"EG_other","egressId":"EG_live"}"#,
             r#"{"egressId":"EG_live","egress_id":"EG_other"}"#,
@@ -1219,6 +1223,7 @@ mod tests {
             r#"{"egressId":"EG_one","egressId":"EG_two"}"#,
             r#"{"egressId":"EG_one","egress_id":"EG_two"}"#,
             r#"{"egressId":"EG_one","error":"failed"}"#,
+            r#"{"egressId":"EG_one","code":"unavailable"}"#,
             r#"{"egressId":"EG_one","status":"EGRESS_FAILED"}"#,
             r#"{"egressId":"EG_one","status":"EGRESS_ENDING"}"#,
             r#"{"egressId":"EG_one","roomName":"other"}"#,
@@ -1310,6 +1315,7 @@ mod tests {
             r#"{"items":{}}"#,
             r#"{"items":[{"egressId":"EG_live"}],"items":[]}"#,
             r#"{"items":[{"egressId":"EG_other"},{}]}"#,
+            r#"{"items":[{"egressId":"EG_live"},{"egressId":"EG_other","code":"unavailable"}]}"#,
             r#"{"items":[{"egressId":"EG_live"},{"egressId":"EG_live","status":3}]}"#,
             r#"{"items":[{"egressId":" "}]}"#,
             r#"{"items":[{"egressId":"EG_live","status":"UNKNOWN"}]}"#,

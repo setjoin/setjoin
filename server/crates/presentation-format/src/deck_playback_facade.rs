@@ -363,11 +363,7 @@ fn object_ids(root: Node<'_, '_>) -> Result<BTreeSet<ObjectId>, DeckError> {
                 (Some(PM_NS), "sp" | "pic" | "graphicFrame" | "cxnSp" | "contentPart") => {}
                 _ => continue,
             }
-            let props = drawing
-                .children()
-                .find_map(|n| child(n, PM_NS, "cNvPr"))
-                .ok_or(INVALID)?;
-            if !ids.insert(ObjectId(numeric_id(props)?)) {
+            if !ids.insert(slide_diff::drawing_id(drawing)?) {
                 return Err(INVALID);
             }
         }
@@ -634,6 +630,19 @@ mod tests {
             },
         );
         assert_eq!(DeckPlayback::from_pptx(&f.bytes()).err(), Some(unknown));
+    }
+
+    #[test]
+    fn grouped_shapes_cannot_supply_ambiguous_playback_targets() {
+        let mut f = Fixture::standard();
+        f.replace(
+            SLIDE,
+            "</p:spTree>",
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="998"/></p:nvGrpSpPr>
+              <p:sp><p:nvSpPr><p:cNvPr id="999"/><p:cNvPr id="997"/></p:nvSpPr></p:sp>
+            </p:grpSp></p:spTree>"#,
+        );
+        assert_eq!(DeckPlayback::from_pptx(&f.bytes()).err(), Some(INVALID));
     }
 
     #[test]

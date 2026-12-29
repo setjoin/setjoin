@@ -146,26 +146,22 @@ pub async fn list(
     } else {
         format!("%{}%", q.text)
     };
-    let count = factory
+    let rows = factory
         .run_admin_read_contract(
             admin,
-            &sql::AUDIT_LIST_COUNT,
-            &[&q.action, &q.user, &q.target, &pattern],
-        )
-        .await?;
-    let total: i64 = count
-        .first()
-        .ok_or_else(invalid)?
-        .try_get(0)
-        .map_err(|_| invalid())?;
-    let mut tx = factory.begin_admin_read(admin).await?;
-    let rows = tx
-        .query_contract(
             &sql::AUDIT_LIST_ROWS,
             &[&q.action, &q.user, &q.target, &pattern, &q.limit, &q.offset],
         )
         .await?;
-    tx.finish().await?;
+    let first = rows.first().ok_or_else(invalid)?;
+    let total: i64 = first.try_get(11).map_err(|_| invalid())?;
+    if q.limit == 0 || q.offset >= total {
+        let id: Option<i64> = first.try_get(0).map_err(|_| invalid())?;
+        if rows.len() != 1 || id.is_some() {
+            return Err(invalid());
+        }
+        return Ok(finish(format!("{{\"items\":null,\"total\":{total}}}")));
+    }
     let mut items = Vec::new();
     for r in rows {
         let entry = (|| {

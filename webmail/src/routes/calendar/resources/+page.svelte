@@ -65,7 +65,8 @@
 			[['CalendarEvent/resourceList', { accountId }, '0']], undefined, signal, current
 		);
 		if (!current()) return;
-		if (!Object.hasOwn(response, 'methodResponses')) throw new Error();
+		if (!response || typeof response !== 'object' || Array.isArray(response)
+			|| !Object.hasOwn(response, 'methodResponses')) throw new Error();
 		const { methodResponses } = response;
 		if (!Array.isArray(methodResponses) || methodResponses.length !== 1 || !Object.hasOwn(methodResponses, 0)) throw new Error();
 		const invocation = methodResponses[0];

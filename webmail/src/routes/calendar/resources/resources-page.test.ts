@@ -342,6 +342,15 @@ describe('/calendar/resources', () => {
 		expect(screen.queryByRole('region')).toBeNull();
 	});
 
+	it('rejects a top-level array even with its own valid methodResponses', async () => {
+		mocks.jmapCall.mockResolvedValueOnce(Object.assign([], reply([room])));
+		render(ResourcesPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByText('No rooms or equipment listed.')).toBeNull();
+	});
+
 	it.each([
 		['array-like object', { 0: reply([room]).methodResponses[0], length: 1 }],
 		['inherited invocation', withInheritedEntry(reply([room]).methodResponses, 0)],

@@ -37,6 +37,7 @@ pub const STALE_WINDOW_SECS: i64 = 600;
 const CAPTIONS_GRACE: f64 = 60.0;
 pub const BATCH: i64 = 16;
 const CHUNK: u64 = 4 * 1024 * 1024;
+const RECORDING_BYTES: std::ops::RangeInclusive<u64> = 1..=i64::MAX as u64;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -528,6 +529,10 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                     }
                 };
                 let info = match size {
+                    Some(n) if !RECORDING_BYTES.contains(&n) => {
+                        warn("invalid staging recording size", row.id);
+                        continue;
+                    }
                     Some(n) => format!(
                         r#"{{"status":"EGRESS_COMPLETE","fileResults":[{{"size":"{n}"}}]}}"#
                     ),
@@ -608,11 +613,14 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         started_micros: i64,
     ) -> Result<(), String> {
         let store = self.store.as_ref().ok_or("no object store")?;
-        let space = self.db.ensure_meeting_space(meeting).await?;
         let size = store
             .stat_size(key)
             .await?
             .ok_or_else(|| "The specified key does not exist.".to_owned())?;
+        if !RECORDING_BYTES.contains(&size) {
+            return Err("invalid staging recording size".into());
+        }
+        let space = self.db.ensure_meeting_space(meeting).await?;
         let mut whole = Sha256::new();
         let mut manifest: Vec<(String, u64)> = Vec::new();
         let mut total = 0u64;
@@ -640,15 +648,11 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             total += block.len() as u64;
             manifest.push((sha, block.len() as u64));
         }
-        let manifest_json = if manifest.is_empty() {
-            "null".to_owned()
-        } else {
-            let items: Vec<String> = manifest
-                .iter()
-                .map(|(s, n)| format!(r#"{{"sha256":"{s}","size":{n}}}"#))
-                .collect();
-            format!("[{}]", items.join(","))
-        };
+        let items: Vec<String> = manifest
+            .iter()
+            .map(|(s, n)| format!(r#"{{"sha256":"{s}","size":{n}}}"#))
+            .collect();
+        let manifest_json = format!("[{}]", items.join(","));
         let started = jiff::Timestamp::from_microsecond(started_micros)
             .map_err(|_| "bad start time")?
             .to_zoned(jiff::tz::TimeZone::system());

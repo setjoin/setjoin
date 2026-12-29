@@ -17,9 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::archive::{read_archive, Entries};
 use crate::model::{ro, RT_SLIDE, RT_SLIDE_LAYOUT, RT_SLIDE_MASTER, RT_THEME};
-use crate::ooxml::{
-    child, is_el, parse_xml, part_bytes, part_text, MC_NS, PKG_REL_NS, PM_NS, R_NS,
-};
+use crate::ooxml::{is_el, parse_xml, part_bytes, part_text, MC_NS, PKG_REL_NS, PM_NS, R_NS};
 use crate::{ObjectId, ReadOnlyCode, ReadOnlyReason, SlideId};
 
 pub const MAX_SLIDES: usize = 1_000;
@@ -610,6 +608,20 @@ fn unique_child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Node<'
     Ok(only)
 }
 
+pub(crate) fn drawing_id(object: Node<'_, '_>) -> Result<ObjectId> {
+    let container = match object.tag_name().name() {
+        "sp" => "nvSpPr",
+        "pic" => "nvPicPr",
+        "graphicFrame" => "nvGraphicFramePr",
+        "grpSp" => "nvGrpSpPr",
+        "cxnSp" => "nvCxnSpPr",
+        "contentPart" => "nvContentPartPr",
+        _ => return Err(invalid()),
+    };
+    let props = unique_child(object, container)?;
+    numeric_id(unique_child(props, "cNvPr")?).map(ObjectId)
+}
+
 fn read_slide(
     reader: &mut DeckReader<'_>,
     part: &str,
@@ -627,11 +639,7 @@ fn read_slide(
     let mut skip = BTreeSet::new();
     let tree = unique_child(unique_child(root, "cSld")?, "spTree")?;
     for object in tree.children().filter(|n| drawing(*n)) {
-        let props = object
-            .children()
-            .find_map(|n| child(n, PM_NS, "cNvPr"))
-            .ok_or_else(invalid)?;
-        let object_id = ObjectId(numeric_id(props)?);
+        let object_id = drawing_id(object)?;
         let key = Target::Element(id, object_id);
         if slide
             .parts
@@ -1203,6 +1211,29 @@ mod tests {
                 Deck::from_pptx(&bytes).unwrap_err().code,
                 ReadOnlyCode::InconsistentPresentation
             );
+            assert!(matches!(
+                crate::deck_playback_facade::DeckPlayback::from_pptx(&bytes),
+                Err(crate::deck_playback_facade::DeckError::Package(
+                    ReadOnlyCode::InconsistentPresentation
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn ambiguous_drawing_ids_cannot_enter_diff_or_playback() {
+        for props in [
+            r#"<p:nvSpPr><p:cNvPr id="2"/><p:cNvPr id="5"/></p:nvSpPr>"#,
+            r#"<p:nvSpPr><p:cNvPr id="2"/></p:nvSpPr><p:nvSpPr><p:cNvPr id="5"/></p:nvSpPr>"#,
+            r#"<p:extLst><p:cNvPr id="2"/></p:extLst>"#,
+        ] {
+            let mut fixture = ordered(&[256]);
+            fixture.set(
+                SLIDE,
+                objects(1).replace(r#"<p:nvSpPr><p:cNvPr id="2"/></p:nvSpPr>"#, props),
+            );
+            let bytes = fixture.bytes();
+            assert_eq!(Deck::from_pptx(&bytes).unwrap_err(), invalid());
             assert!(matches!(
                 crate::deck_playback_facade::DeckPlayback::from_pptx(&bytes),
                 Err(crate::deck_playback_facade::DeckError::Package(

@@ -110,17 +110,7 @@ pub struct PollView<'a> {
 }
 
 fn invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
-                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'
-        )
+    c.is_control() || crate::breakout_broadcast_guard::invisible(c)
 }
 
 fn label(raw: &str, limit: usize, invalid: Denial) -> Result<String, Denial> {
@@ -404,6 +394,8 @@ mod tests {
             "Q\u{2060}",
             "Q\u{2066}",
             "Q\u{feff}",
+            "\u{13430}",
+            "Q\u{13430}",
             "Q\u{e0001}",
             "Q\u{e007f}",
             "\u{2800}",

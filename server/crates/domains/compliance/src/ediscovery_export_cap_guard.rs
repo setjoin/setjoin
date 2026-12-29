@@ -102,6 +102,24 @@ impl Policy {
         if !(duplicates * smallest..=duplicates * largest).contains(&duplicate_bytes) {
             return Err(Error::InvalidBundle);
         }
+        if primaries == 2 && duplicates > 1 {
+            // Pair copies of opposite primaries. Each pair costs exactly the
+            // exported total, and every unpaired copy has the same size.
+            let possible = (0..=duplicates / 2).any(|pairs| {
+                let Some(rest) = duplicate_bytes.checked_sub(pairs * exported) else {
+                    return false;
+                };
+                let copies = duplicates - 2 * pairs;
+                if copies == 0 {
+                    return rest == 0;
+                }
+                let size = rest / copies;
+                size * copies == rest && (smallest..=largest).contains(&size)
+            });
+            if !possible {
+                return Err(Error::InvalidBundle);
+            }
+        }
         Ok(())
     }
 }
@@ -863,6 +881,29 @@ mod tests {
         assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
         summary.inventory.logical_bytes += 1;
         assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+    }
+
+    #[test]
+    fn two_primaries_require_whole_duplicate_copies() {
+        let mut summary = SUMMARY;
+        summary.inventory.primary_count = 2;
+        summary.inventory.exported_bytes = 5;
+        summary.bundle_bytes = 5;
+        summary.chunk_count = 2;
+        for (copies, logical, expected) in [
+            (2, 8, Err(Error::InvalidBundle)),
+            (2, 9, Ok(())),
+            (2, 10, Ok(())),
+            (3, 9, Err(Error::InvalidBundle)),
+            (3, 12, Ok(())),
+        ] {
+            summary.inventory.item_count = 2 + copies;
+            summary.inventory.duplicate_count = copies;
+            summary.inventory.logical_bytes = logical;
+            for format in [Format::Pst, Format::Eml] {
+                assert_eq!(POLICY.check_summary(format, summary), expected);
+            }
+        }
     }
 
     #[test]

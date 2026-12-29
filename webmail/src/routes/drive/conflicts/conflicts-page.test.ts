@@ -257,6 +257,31 @@ describe('/drive/conflicts', () => {
 		expect(button('Review conflict')).toBeEnabled();
 	});
 
+	it('allows review of a new target on a reused head without unlocking the completed copy', async () => {
+		const { queue, current, onResolve } = mountQueue();
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Save a copy'));
+		expect(button('Review conflict')).toBeDisabled();
+
+		current.copyName = 'Notes (3).txt';
+		queue.set({ ...scope, current });
+		await tick();
+		await fireEvent.click(button('Review conflict'));
+		expect(screen.getByRole('dialog')).toHaveTextContent('Notes (3).txt');
+		current.copyName = 'Notes (2).txt';
+		queue.set({ ...scope, current });
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Review conflict')).toBeDisabled();
+
+		current.kind = 'RevokedWipe';
+		queue.set({ ...scope, current });
+		await tick();
+		await fireEvent.click(button('Review conflict'));
+		expect(screen.getByRole('dialog', { name: 'Access revoked' })).toBeVisible();
+		expect(onResolve).toHaveBeenCalledOnce();
+	});
+
 	it.each(['discovery', 'authentication'])('keeps a completed copy locked across a gap in %s', async event => {
 		const { queue, current, onResolve } = mountQueue();
 		await fireEvent.click(button('Review conflict'));

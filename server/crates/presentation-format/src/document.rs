@@ -215,17 +215,19 @@ impl PresentationDocument {
         let mut entries = entries;
 
         let layout_xml = part_text(&entries, &state.first_layout_part).map_err(to_integrity)?;
-        let layout_seeds = slide::layout_placeholders_for_new_slide(layout_xml).unwrap_or_default();
+        let mut layout_seeds =
+            slide::layout_placeholders_for_new_slide(layout_xml).unwrap_or_default();
         let mut occupied = BTreeSet::new();
         for seed in &layout_seeds {
             let idx = seed.idx.unwrap_or(0);
             if !occupied.insert(idx) {
                 return Err(EditError::InvalidEdit(format!(
-                    "{}: duplicate-placeholder-id: multiple content placeholders at {idx}",
+                    "{}: duplicate-placeholder-id: multiple layout placeholders at {idx}",
                     state.first_layout_part
                 )));
             }
         }
+        layout_seeds.retain(|seed| seed.effective_kind().is_content());
         let new_slide_xml = if layout_seeds.is_empty() {
             slide::new_slide_xml(state.slide_width, state.slide_height)
         } else {

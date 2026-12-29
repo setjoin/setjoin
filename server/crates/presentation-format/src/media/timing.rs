@@ -97,7 +97,14 @@ fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<(Start, u32)>
     };
     let mut conditions = list.children().filter(Node::is_element);
     let cond = conditions.next().ok_or(MediaError::InvalidTiming)?;
-    if conditions.next().is_some() || !is_el(cond, PM_NS, "cond") {
+    if conditions.next().is_some()
+        || !is_el(cond, PM_NS, "cond")
+        || has_non_whitespace_text(list)
+        || has_non_whitespace_text(cond)
+        || cond
+            .attributes()
+            .any(|attr| attr.namespace().is_some() || !matches!(attr.name(), "evt" | "delay"))
+    {
         return Err(MediaError::InvalidTiming);
     }
     match (
