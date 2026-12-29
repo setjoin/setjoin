@@ -190,13 +190,24 @@ impl UrlDetonationQuotaGuard {
         self.tenants.try_reserve(1).map_err(|_| Denial::AtCapacity)
     }
 
-    fn check_hash(&self, tenant_id: i64, hash: &Fingerprint) -> Result<(), Denial> {
-        match self.tenants.get(&tenant_id) {
-            Some(bucket) if bucket.contains(hash) => Err(Denial::Malicious),
-            Some(bucket) if bucket.sealed => Err(Denial::AtCapacity),
-            None if self.sealed_untracked => Err(Denial::AtCapacity),
-            _ => Ok(()),
+    fn check_hash(
+        &mut self,
+        tenant_id: i64,
+        hash: &Fingerprint,
+        now_ms: i64,
+    ) -> Result<(), Denial> {
+        let reason = match self.tenants.get(&tenant_id) {
+            Some(bucket) if bucket.contains(hash) => Denial::Malicious,
+            Some(bucket) if bucket.sealed => Denial::AtCapacity,
+            None if self.sealed_untracked => Denial::AtCapacity,
+            _ => return Ok(()),
+        };
+        // Verdicts take precedence over clock errors, but a valid tick still
+        // counts toward the deadlines of other outstanding attempts.
+        if now_ms.checked_add(DAY_MS).is_some() {
+            self.last_ms = self.last_ms.max(now_ms);
         }
+        Err(reason)
     }
 
     pub fn admit(
@@ -210,7 +221,7 @@ impl UrlDetonationQuotaGuard {
             return Err(Denial::InvalidTenant);
         }
         let (hash, port) = target(url)?;
-        self.check_hash(tenant, &hash)?;
+        self.check_hash(tenant, &hash, now_ms)?;
         if !(1..=MAX_PER_DAY).contains(&policy.max_per_day)
             || policy.max_redirects > MAX_REDIRECTS
             || !(1..=MAX_TIMEOUT_MS).contains(&policy.timeout_ms)
@@ -254,7 +265,7 @@ impl UrlDetonationQuotaGuard {
         })
     }
 
-    fn check_chain(&self, attempt: &mut Attempt) -> Result<(), Denial> {
+    fn check_chain(&mut self, attempt: &mut Attempt, now_ms: i64) -> Result<(), Denial> {
         if !Arc::ptr_eq(&self.identity, &attempt.issuer) {
             return Err(Denial::InvalidState);
         }
@@ -262,7 +273,7 @@ impl UrlDetonationQuotaGuard {
             return Err(reason);
         }
         for hash in &attempt.chain {
-            self.check_hash(attempt.tenant_id, hash)
+            self.check_hash(attempt.tenant_id, hash, now_ms)
                 .inspect_err(|&e| attempt.phase = Phase::Failed(e))?;
         }
         if attempt.phase == Phase::Finished {
@@ -303,7 +314,7 @@ impl UrlDetonationQuotaGuard {
         answers: &[IpAddr],
         now_ms: i64,
     ) -> Result<(SocketAddr, Duration), Denial> {
-        self.check_chain(attempt)?;
+        self.check_chain(attempt, now_ms)?;
         let remaining = self.remaining(attempt, now_ms, Phase::AwaitingDns)?;
         let Some(&peer) = answers.first().filter(|_| {
             answers.len() <= MAX_DNS_ANSWERS && answers.iter().copied().all(public_address)
@@ -322,10 +333,10 @@ impl UrlDetonationQuotaGuard {
         url: &str,
         now_ms: i64,
     ) -> Result<(), Denial> {
-        self.check_chain(attempt)?;
+        self.check_chain(attempt, now_ms)?;
         let next = target(url);
         if let Ok((hash, _)) = &next {
-            self.check_hash(attempt.tenant_id, hash)
+            self.check_hash(attempt.tenant_id, hash, now_ms)
                 .inspect_err(|&e| attempt.phase = Phase::Failed(e))?;
         }
         self.remaining(attempt, now_ms, Phase::InFlight)?;
@@ -343,7 +354,7 @@ impl UrlDetonationQuotaGuard {
 
     /// A late successful response is still a terminal timeout.
     pub fn finish(&mut self, attempt: &mut Attempt, now_ms: i64) -> Result<(), Denial> {
-        self.check_chain(attempt)?;
+        self.check_chain(attempt, now_ms)?;
         self.remaining(attempt, now_ms, Phase::InFlight)?;
         attempt.phase = Phase::Finished;
         Ok(())
@@ -912,6 +923,28 @@ mod tests {
         assert_eq!(guard.finish(&mut first, 150), Err(Denial::TimedOut));
         assert_eq!(guard.finish(&mut second, 149), Err(Denial::TimedOut));
         assert_eq!(guard.finish(&mut second, 150), Err(Denial::TimedOut));
+    }
+
+    #[test]
+    fn verdict_denials_preserve_the_clock_for_other_attempts() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut first = guard.admit(POLICY, URL, 0).unwrap();
+        let mut second = guard.admit(POLICY, NEXT, 10).unwrap();
+        guard.dispatch(&mut first, &[PUBLIC], 10).unwrap();
+        guard.mark_malicious(1, URL).unwrap();
+
+        assert_eq!(
+            guard.admit(POLICY, URL, i64::MAX).err(),
+            Some(Denial::Malicious)
+        );
+        assert_eq!(guard.admit(POLICY, URL, 20).err(), Some(Denial::Malicious));
+        assert_eq!(
+            guard.dispatch(&mut second, &[PUBLIC], 19),
+            Err(Denial::InvalidTime)
+        );
+        guard.dispatch(&mut second, &[PUBLIC], 20).unwrap();
+        assert_eq!(guard.finish(&mut first, 110), Err(Denial::Malicious));
+        assert_eq!(guard.finish(&mut second, 109), Err(Denial::TimedOut));
     }
 
     #[test]

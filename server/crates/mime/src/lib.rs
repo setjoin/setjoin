@@ -425,13 +425,12 @@ fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut found = Vec::new();
-    let walked = walk::walk_with_id(id, content, body, &mut |headers, part| {
+    let walked = walk::walk_with_id(id, content, body, &mut |headers, part, content| {
         if !found.is_empty() {
             return;
         }
-        let content = header_value(headers, "Content-Type");
-        if parse_media_type(&content).is_ok_and(|(kind, _)| kind == wanted) {
-            found = body_part(headers, part, &content);
+        if parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted) {
+            found = body_part(headers, part, content);
         }
     });
     if walked.is_err() {

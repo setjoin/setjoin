@@ -504,6 +504,7 @@ pub async fn users_all_in_domain(
 }
 
 /// Go's `mapProtectionErr` audit: autocommit, so it survives the rollback.
+#[must_use = "only a committed outcome confirms the protection denial was audited"]
 pub async fn protection_denied(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -511,11 +512,11 @@ pub async fn protection_denied(
     code: &str,
     ip: &str,
     operation: [u8; 16],
-) {
+) -> CommandOutcome<(), StatementFailure> {
     let actor = user.user().get();
     let after = json!({"code": code, "actor_id": actor, "target_id": target}).to_string();
     let env = envelope(user.user(), user.generation(), operation, &after);
-    let _ = factory
+    factory
         .run_user_write_contract_pipelined(
             user,
             &env,
@@ -524,7 +525,7 @@ pub async fn protection_denied(
             &[&actor, &target, &after, &ip],
             |rows| protection_audit_result(&rows),
         )
-        .await;
+        .await
 }
 
 fn protection_audit_result<T>(rows: &[T]) -> Result<(), StatementFailure> {
@@ -818,6 +819,17 @@ pub async fn enqueue_bulk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_denied_returns_the_audit_outcome() {
+        type Outcome = CommandOutcome<(), StatementFailure>;
+        fn check<F>(_: F)
+        where
+            F: std::ops::AsyncFn(&TxFactory, &UserPrincipal, i64, &str, &str, [u8; 16]) -> Outcome,
+        {
+        }
+        check(protection_denied);
+    }
 
     #[test]
     fn protection_audit_requires_one_void_row() {

@@ -2373,6 +2373,45 @@ fn duplicate_content_type_defaults_cannot_hide_active_content() {
 }
 
 #[test]
+fn main_part_requires_one_recognized_internal_office_relationship() {
+    let assess = |links: &str, main: Vec<u8>| {
+        let rels = format!(r#"<Relationships xmlns="{PKG_REL_NS}">{links}</Relationships>"#);
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml".to_owned(),
+                content_types(&[("word/document.xml", WORD_CT)]),
+            ),
+            ("_rels/.rels".to_owned(), rels.into_bytes()),
+            ("word/document.xml".to_owned(), main),
+        ]);
+        run("main.docx", &bytes)
+    };
+    let link = |id: u8, namespace: &str, mode: &str| {
+        format!(
+            r#"<Relationship Id="rId{id}" Type="{namespace}/officeDocument" Target="word/document.xml" TargetMode="{mode}"/>"#
+        )
+    };
+    let strict = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+    assert_eq!(
+        assess(&link(1, strict, "Internal"), strict_document()).outcome,
+        AdmissionOutcome::Editable
+    );
+    assert_blocked(
+        &assess(&link(1, "urn:unrelated", "Internal"), word_document()),
+        AdmissionReason::MissingRequiredPart,
+    );
+    assert_blocked(
+        &assess(&link(1, REL_NS, "Unknown"), word_document()),
+        AdmissionReason::InvalidXml,
+    );
+    let duplicate = link(1, REL_NS, "Internal") + &link(2, REL_NS, "Internal");
+    assert_blocked(
+        &assess(&duplicate, word_document()),
+        AdmissionReason::InvalidXml,
+    );
+}
+
+#[test]
 fn main_part_target_edges_and_empty_zip_fail_closed() {
     let traversal = zip(&[
         (

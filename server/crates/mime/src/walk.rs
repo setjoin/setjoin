@@ -164,7 +164,13 @@ fn split_multipart<'a>(
     Err(WalkError)
 }
 
-pub(super) fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
+#[derive(PartialEq, Eq)]
+pub(super) struct Multipart {
+    boundary: Vec<u8>,
+    digest: bool,
+}
+
+pub(super) fn boundary_strict(content_type: &[u8]) -> Res<Multipart> {
     if content_type.len() > crate::header_folding_abuse_guard::MAX_FIELD_BYTES {
         return Err(WalkError);
     }
@@ -174,20 +180,25 @@ pub(super) fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
     }
     let boundary = params.remove(b"boundary".as_slice()).ok_or(WalkError)?;
     validate_boundary(&boundary).map_err(|_| WalkError)?;
-    Ok(boundary)
+    Ok(Multipart {
+        boundary,
+        digest: media == b"multipart/digest",
+    })
 }
 
 /// Walk a multipart body, calling the visitor for each leaf part.
 /// Callbacks can run before a later framing error. Commit the result only on success.
 pub fn walk_parts(content_type: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], &[u8])) -> Res<()> {
-    walk_with_id(None, content_type, body, leaf)
+    walk_with_id(None, content_type, body, &mut |headers, bytes, _| {
+        leaf(headers, bytes)
+    })
 }
 
 pub(super) fn walk_with_id(
     root_id: Option<&[u8]>,
     content_type: &[u8],
     body: &[u8],
-    leaf: &mut dyn FnMut(&[u8], &[u8]),
+    leaf: &mut dyn FnMut(&[u8], &[u8], &[u8]),
 ) -> Res<()> {
     if body.len() > MimeLimits::MAX.max_wire_bytes {
         return Err(WalkError);
@@ -209,44 +220,51 @@ pub fn rewrite_parts(
     body: &[u8],
     leaf: &mut impl FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
 ) -> Res<Vec<u8>> {
-    rewrite_with_id(None, content_type, body, leaf)
+    rewrite_with_id(None, content_type, body, &mut |headers, bytes, _| {
+        leaf(headers, bytes)
+    })
 }
 
 pub(super) fn rewrite_with_id(
     root_id: Option<&[u8]>,
     content_type: &[u8],
     body: &[u8],
-    leaf: &mut impl FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
+    leaf: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>,
 ) -> Res<Vec<u8>> {
     let mut replacements = Vec::new();
     let mut replacement_bytes = Some(0usize);
-    walk_with_id(root_id, content_type, body, &mut |headers, bytes| {
-        let Some(total) = replacement_bytes else {
-            return;
-        };
-        if let Some(replacement) = leaf(headers, bytes) {
-            let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
-            // An empty leaf can share its header separator's newline with
-            // the next delimiter. Inserting content needs a separate newline.
-            let framing = if bytes.is_empty()
-                && !replacement.is_empty()
-                && body[start..].starts_with(b"--")
-            {
-                let prefix = &body[..start];
-                &prefix[strip_eol(prefix).len()..]
-            } else {
-                &[]
-            };
-            replacement_bytes = total
-                .checked_add(replacement.len())
-                .and_then(|n| n.checked_add(framing.len()))
-                .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes);
-            if replacement_bytes.is_none() {
+    walk_with_id(
+        root_id,
+        content_type,
+        body,
+        &mut |headers, bytes, content| {
+            let Some(total) = replacement_bytes else {
                 return;
+            };
+            if let Some(replacement) = leaf(headers, bytes, content) {
+                let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
+                // An empty leaf can share its header separator's newline with
+                // the next delimiter. Inserting content needs a separate newline.
+                let framing = if bytes.is_empty()
+                    && !replacement.is_empty()
+                    && body[start..].starts_with(b"--")
+                {
+                    let prefix = &body[..start];
+                    &prefix[strip_eol(prefix).len()..]
+                } else {
+                    &[]
+                };
+                replacement_bytes = total
+                    .checked_add(replacement.len())
+                    .and_then(|n| n.checked_add(framing.len()))
+                    .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes);
+                if replacement_bytes.is_none() {
+                    return;
+                }
+                replacements.push((start, start + bytes.len(), replacement, framing));
             }
-            replacements.push((start, start + bytes.len(), replacement, framing));
-        }
-    })?;
+        },
+    )?;
     let retained = replacements
         .iter()
         .try_fold(body.len(), |len, (start, end, _, _)| {
@@ -277,7 +295,7 @@ pub(super) fn rewrite_with_id(
         // A replacement can close an enclosing multipart early and still
         // parse successfully. Each replacement must remain one complete leaf.
         let mut expected = spans.into_iter().peekable();
-        walk_with_id(root_id, content_type, &output, &mut |_, bytes| {
+        walk_with_id(root_id, content_type, &output, &mut |_, bytes, _| {
             let _ = expected.next_if(|span| std::ptr::eq(bytes, &output[span.clone()]));
         })?;
         if expected.next().is_some() {
@@ -288,16 +306,16 @@ pub(super) fn rewrite_with_id(
 }
 
 fn walk(
-    boundary: &[u8],
+    parent: &Multipart,
     body: &[u8],
-    leaf: &mut dyn FnMut(&[u8], &[u8]),
+    leaf: &mut dyn FnMut(&[u8], &[u8], &[u8]),
     depth: usize,
     state: &mut Walk,
 ) -> Res<()> {
     if depth >= MAX_NESTING {
         return Err(WalkError);
     }
-    for seg in split_multipart(body, boundary, &mut state.parts_left)? {
+    for seg in split_multipart(body, &parent.boundary, &mut state.parts_left)? {
         let (end, sep) = header_split(seg).ok_or(WalkError)?;
         let (headers, part_body) = (&seg[..end], &seg[end + sep..]);
         let fields = checked_fields(headers).map_err(|_| WalkError)?;
@@ -308,7 +326,13 @@ fn walk(
             walk(&inner, part_body, leaf, depth + 1, state)?;
             continue;
         }
-        leaf(headers, strip_eol(part_body));
+        // RFC 2046 §5.1.5 defaults only direct digest children to encapsulated mail.
+        let content = if parent.digest && content.is_empty() {
+            b"message/rfc822".as_slice()
+        } else {
+            content
+        };
+        leaf(headers, strip_eol(part_body), content);
     }
     Ok(())
 }

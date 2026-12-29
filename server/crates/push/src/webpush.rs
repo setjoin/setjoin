@@ -102,12 +102,10 @@ pub(crate) async fn send(
     if !matches!(parsed.scheme(), "http" | "https")
         || raw_authority.is_empty()
         || raw_authority.contains('@')
-        || raw_path.split('/').any(|segment| {
-            matches!(segment, "." | "..")
-                || segment.eq_ignore_ascii_case("%2e")
-                || segment.eq_ignore_ascii_case(".%2e")
-                || segment.eq_ignore_ascii_case("%2e.")
-                || segment.eq_ignore_ascii_case("%2e%2e")
+        || parsed.path().strip_prefix('/') != Some(raw_path)
+        || parsed.query() != endpoint.split_once('?').map(|(_, query)| query)
+        || endpoint.split('%').skip(1).any(|escape| {
+            escape.len() < 2 || !escape.bytes().take(2).all(|b| b.is_ascii_hexdigit())
         })
         || endpoint
             .bytes()

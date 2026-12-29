@@ -120,13 +120,18 @@ fn invalid_endpoint_components_never_reach_transport() {
             "https://192.0.2.1/a/.%2e/channel",
             "https://192.0.2.1/a/%2E./channel",
             "https://192.0.2.1/a/%2e%2E/channel",
+            "https://192.0.2.1/a<channel>",
+            "https://192.0.2.1/channel?key=a'b",
+            "https://192.0.2.1/channel%",
+            "https://192.0.2.1/channel%2?next=a",
+            "https://192.0.2.1/channel?key=%xz",
         ] {
             assert_eq!(
                 refusal(&mut set, &subscription(endpoint), b"").await,
                 "webpush send: invalid endpoint"
             );
         }
-        let device = subscription("https://192.0.2.1/a%2eb/channel?next=/../");
+        let device = subscription("https://192.0.2.1/a%2eb/channel?next=/../&key=a%27b%25");
         assert_eq!(
             refusal(&mut set, &device, b"").await,
             "webpush send: Post \"https://192.0.2.1/[redacted]\": URL is not allowed (must be http/https to a public host)"
