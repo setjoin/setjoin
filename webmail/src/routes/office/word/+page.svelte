@@ -122,6 +122,13 @@
 		for (const part of Object.values(parts)) {
 			if (!part) continue;
 			for (const alternate of Array.from(part.getElementsByTagNameNS(mc, 'AlternateContent'))) alternate.remove();
+			for (const vanish of Array.from(part.getElementsByTagNameNS(word, 'vanish'))) {
+				if (['0', 'false', 'off'].includes(vanish.getAttributeNS(word, 'val') ?? '')) continue;
+				const props = vanish.parentElement;
+				const run = props?.parentElement;
+				if (props?.namespaceURI === word && props.localName === 'rPr' &&
+					run?.namespaceURI === word && run.localName === 'r') run.remove();
+			}
 		}
 		const root = parts['word/document.xml']?.documentElement;
 		const body = root?.getElementsByTagNameNS(word, 'body')[0];

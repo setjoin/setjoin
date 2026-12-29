@@ -472,7 +472,13 @@ describe('/office/excel', () => {
 
 	it.each([
 		['nested data', '<sheetData/><sheetPr><sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData></sheetPr>'],
+		['orphan cell', '<sheetPr><row r="1"><c r="A1"><v>2</v></c></row></sheetPr><sheetData/>'],
 		['mismatched row', '<sheetData><row r="2"><c r="A1"><v>2</v></c></row></sheetData>'],
+		['mixed inferred row', '<sheetData><row><c r="A1"/><c r="B2"/></row></sheetData>'],
+		['duplicate row', '<sheetData><row r="1"><c r="A1"/></row><row r="+01"><c r="B1"/></row></sheetData>'],
+		['duplicate empty row', '<sheetData><row r="1"/><row r="1"><c r="A1"/></row></sheetData>'],
+		['out-of-range empty row', '<sheetData><row r="1048577"/></sheetData>'],
+		['reversed rows', '<sheetData><row r="2"><c r="A2"/></row><row r="1"><c r="A1"/></row></sheetData>'],
 		['duplicate value', '<sheetData><row r="1"><c r="A1"><v>2</v><v>3</v></c></row></sheetData>'],
 		['duplicate formula', '<sheetData><row r="1"><c r="A1"><f>1+1</f><f>1+2</f><v>2</v></c></row></sheetData>'],
 		['nested value', '<sheetData><row r="1"><c r="A1"><f><v>2</v></f></c></row></sheetData>'],
@@ -490,6 +496,19 @@ describe('/office/excel', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
 		expect(screen.queryByRole('grid')).toBeNull();
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('infers consistent row numbers from cell addresses across sparse rows', async () => {
+		const contentBase64 = printWorkbook('', {
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+				<sheetData><row><c r="A1"><v>2</v></c><c r="B1"><v>3</v></c></row>
+				<row><c r="A3"><v>4</v></c></row></sheetData>
+			</worksheet>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		expect(screen.getByRole('gridcell', { name: 'B1 3' })).toBeVisible();
+		expect(screen.getByRole('gridcell', { name: 'A3 4' })).toBeVisible();
 	});
 
 	it.each(['0x10', '0b11', '   ', '1e-400', '-2.5E-999'])('rejects invalid or underflowing numeric cells %j after recalculation', async value => {

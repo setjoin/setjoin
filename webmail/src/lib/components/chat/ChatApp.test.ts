@@ -242,6 +242,27 @@ describe('ChatApp', () => {
 		expect(screen.getByText('No channels yet')).toBeVisible();
 	});
 
+	it('keeps the guest reconnect load pending when the initial conversation request fails late', async () => {
+		user.set({ email: 'guest@example.test', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		const initial = Promise.withResolvers<never>();
+		const reconnect = Promise.withResolvers<never>();
+		const load = vi.spyOn(chatStore, 'loadConversations')
+			.mockReturnValueOnce(initial.promise).mockReturnValueOnce(reconnect.promise);
+		render(ChatApp);
+		await waitFor(() => expect(capturedGuestOpen).not.toBeNull());
+		capturedGuestOpen!();
+		expect(load).toHaveBeenCalledTimes(2);
+
+		initial.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('Waiting for access')).toBeNull();
+
+		reconnect.reject(refusal());
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+		expect(screen.getByText('Waiting for access')).toBeVisible();
+	});
+
 	it('does not read a late conversation error after unmount', async () => {
 		const late = Promise.withResolvers<never>();
 		const load = vi.spyOn(chatStore, 'loadConversations').mockReturnValueOnce(late.promise);
@@ -252,6 +273,67 @@ describe('ChatApp', () => {
 		late.reject(Object.defineProperty(refusal(), 'detail', { get: detail }));
 		await tick();
 		expect(detail).not.toHaveBeenCalled();
+	});
+
+	it('ignores a late deep-link failure after selecting the same channel successfully', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const late = Promise.withResolvers<never>();
+		const jump = vi.spyOn(chatStore, 'openChannelAt').mockReturnValueOnce(late.promise);
+		const select = vi.spyOn(chatStore, 'openChannel').mockResolvedValueOnce(undefined);
+		render(ChatApp, { props: { deepLinkChannel: 1, deepLinkSeq: 4 } });
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(jump).toHaveBeenCalledExactlyOnceWith(1, 4);
+		expect(select).toHaveBeenCalledExactlyOnceWith(1);
+
+		late.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('keeps the newer deep-link error when an earlier channel selection fails late', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const late = Promise.withResolvers<never>();
+		const select = vi.spyOn(chatStore, 'openChannel').mockReturnValueOnce(late.promise);
+		vi.spyOn(chatStore, 'openChannelAt').mockRejectedValueOnce(refusal());
+		const view = render(ChatApp, { props: { deepLinkChannel: null, deepLinkSeq: null } });
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(select).toHaveBeenCalledExactlyOnceWith(1);
+		await view.rerender({ deepLinkChannel: 1, deepLinkSeq: 4 });
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+
+		late.reject(new Error());
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('private details');
+	});
+
+	it('keeps a deep-link error when the initial conversation list finishes loading', async () => {
+		const list = Promise.withResolvers<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
+		listConversations.mockReturnValueOnce(list.promise);
+		vi.spyOn(chatStore, 'openChannelAt').mockRejectedValueOnce(refusal());
+		render(ChatApp, { props: { deepLinkChannel: 1, deepLinkSeq: 4 } });
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+
+		list.resolve({ conversations: [conv()], attachmentsEnabled: true });
+		await screen.findByText('eng');
+		expect(screen.getByRole('alert')).toHaveTextContent('private details');
+	});
+
+	it('ignores a pending channel selection failure after switching to search', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		searchMessages.mockResolvedValue([]);
+		const late = Promise.withResolvers<never>();
+		const select = vi.spyOn(chatStore, 'openChannel').mockReturnValueOnce(late.promise);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(select).toHaveBeenCalledExactlyOnceWith(1);
+		const sidebar = screen.getByPlaceholderText('Search messages');
+		await fireEvent.input(sidebar, { target: { value: 'report' } });
+		await fireEvent.keyDown(sidebar, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenCalledExactlyOnceWith('report', {});
+
+		late.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('discards channel selection and deep-link failures after a 401 retires chat', async () => {

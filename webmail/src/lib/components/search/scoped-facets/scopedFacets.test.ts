@@ -163,6 +163,18 @@ describe('projectScopedFacets', () => {
 		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
 	});
 
+	it('does not read a title if checking its version retargets another denial to the hit', () => {
+		const deny = { ...grant(file), id: 'other', canReadTitle: false };
+		const hit = {
+			...file,
+			get version() { deny.id = file.id; return file.version; },
+			get title(): never { throw new Error('Read disputed title'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [grant(file), deny],
+		})).toStrictEqual(empty);
+	});
+
 	it('rejects in-place grant changes during version matching before reading the title', () => {
 		for (const change of [{ canReadTitle: false }, { id: 'other' }, { version: 'v3' }]) {
 			const decision = { ...grant(file) };
@@ -187,6 +199,16 @@ describe('projectScopedFacets', () => {
 		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
 			...acl, grants: [decision],
 		})).toStrictEqual(empty);
+	});
+
+	it('does not read a preview if the title replaces another grant with a conflicting denial', () => {
+		const grants = [grant(file), grant(transcript)];
+		const hit = {
+			...file,
+			get title() { grants[1] = { ...grant(file), canReadTitle: false }; return file.title; },
+			get snippet(): never { throw new Error('Read disputed preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
 	});
 
 	it('does not read a preview if the title changes the hit identity in place', () => {

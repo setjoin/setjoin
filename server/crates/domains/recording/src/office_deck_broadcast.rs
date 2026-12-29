@@ -135,6 +135,9 @@ impl OfficeDeckBroadcast {
         if self.state() != BroadcastState::Idle {
             return Err(BroadcastError::InvalidTransition);
         }
+        if sha256.0 == [0; 32] {
+            return Err(BroadcastError::RevisionMismatch);
+        }
         position.validate()?;
         let frame = SnapshotFrame {
             sha256,
@@ -353,6 +356,24 @@ mod tests {
             (CueEvent::Resumed, 30),
             (CueEvent::Ended, 40),
         ]));
+    }
+
+    #[test]
+    fn missing_deck_digest_leaves_start_available() -> Result<(), BroadcastError> {
+        let mut b = OfficeDeckBroadcast::default();
+        assert_eq!(
+            b.start(alice(), Digest([0; 32]), FIRST, 0),
+            Err(BroadcastError::RevisionMismatch)
+        );
+        assert_eq!(b.state(), BroadcastState::Idle);
+        assert_eq!(b.snapshot(), None);
+        assert_eq!(b.cues().len(), 0);
+
+        let start = b.start(alice(), REVISION, FIRST, 0)?;
+        assert_eq!(start.event, CueEvent::Started);
+        assert_eq!(start.frame.sha256, REVISION);
+        assert!(b.cues().copied().eq([start]));
+        Ok(())
     }
 
     #[test]

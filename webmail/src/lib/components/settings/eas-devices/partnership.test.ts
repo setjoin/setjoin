@@ -126,9 +126,13 @@ describe('ActiveSync partnership evidence', () => {
 	it('keeps revocation across an invalid list and a stale active refresh', () => {
 		const revoked = { ...phone, revoked: true };
 		const invalid = { ...phone, enrollmentId: 'enrollment-2', deviceId: 'Invalid ID' };
+		const unreadable = Proxy.revocable(phone, {});
+		unreadable.revoke();
 		const sparse: EasDevice[] = [];
 		sparse[1] = revoked;
-		for (const devices of [[revoked, invalid], [invalid, revoked], [phone, revoked], sparse]) {
+		for (const devices of [
+			[revoked, invalid], [invalid, revoked], [unreadable.proxy, revoked], [phone, revoked], sparse
+		]) {
 			const withdrawn = reconcile(devices, review(), true);
 			expect(withdrawn.rows).toBeNull();
 			expect(withdrawn.flow.phase).toBe('idle');
@@ -137,6 +141,23 @@ describe('ActiveSync partnership evidence', () => {
 			expect(review(stale)).toBe(stale);
 			const replacement = reconcile([{ ...phone, enrollmentId: 'replacement' }], stale);
 			expect(review(replacement).flow.phase).toBe('confirming');
+		}
+	});
+
+	it('keeps enrollment denials when a missing policy verdict invalidates the same row', () => {
+		for (const [device, expected] of [
+			[{ ...phone, revoked: true }, 'revoked'],
+			[{ ...phone, partnership: 'wipePending' }, 'uncertain'],
+			[{ ...phone, partnership: 'wipeAcknowledged' }, 'uncertain'],
+			[{ ...phone, partnership: 'wiped' }, 'uncertain']
+		] as const) {
+			Reflect.deleteProperty(device, 'policyKey');
+			const withdrawn = reconcile([device], review(), true);
+			expect(withdrawn.rows).toBeNull();
+			expect(withdrawn.flow.phase).toBe('idle');
+			const stale = reconcile([phone], withdrawn);
+			expect(posture(stale, first(stale))).toMatchObject({ partnership: expected, eligible: false });
+			expect(review(stale)).toBe(stale);
 		}
 	});
 

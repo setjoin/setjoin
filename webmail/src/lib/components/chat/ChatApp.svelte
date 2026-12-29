@@ -53,22 +53,30 @@
 	}
 
 	let sessionRevision = 0;
+	let navigationRevision = 0;
 	function captureSession() {
 		const revision = sessionRevision;
 		const generation = get(authGeneration);
 		return () => revision === sessionRevision && generation === get(authGeneration);
 	}
 
+	let listRead: AbortController | null = null;
 	async function loadConversations(background = false) {
-		const current = captureSession();
+		const session = captureSession();
+		listRead?.abort();
+		const read = new AbortController();
+		listRead = read;
+		const current = () => !read.signal.aborted && session();
+		const navigation = navigationRevision;
 		if (!background) loading = true;
 		try {
-			await chatStore.loadConversations();
-			if (current()) bannerError = '';
+			await chatStore.loadConversations({ signal: read.signal, stillCurrent: current });
+			if (current() && navigation === navigationRevision) bannerError = '';
 		} catch (e) {
 			if (current()) bannerError = errorMessage(e);
 		} finally {
-			if (!background && current()) loading = false;
+			if (current()) loading = false;
+			if (listRead === read) listRead = null;
 		}
 	}
 
@@ -152,10 +160,16 @@
 		return () => { current = false; };
 	});
 
-	function selectChannel(channelId: number) {
+	function beginChannelNavigation() {
 		const current = captureSession();
+		const navigation = ++navigationRevision;
 		mainView = 'conversation';
 		showPinsPanel = false;
+		return () => navigation === navigationRevision && current();
+	}
+
+	function selectChannel(channelId: number) {
+		const current = beginChannelNavigation();
 		chatStore.openChannel(channelId).catch((e) => {
 			if (current()) bannerError = errorMessage(e);
 		});
@@ -238,18 +252,21 @@
 	let showSettingsSheet = $state(false);
 
 	function openSaved(): void {
+		navigationRevision++;
 		mainView = 'saved';
 		showPinsPanel = false;
 		openThreadId = null;
 		chatStore.activeChannelId = null;
 	}
 	function openThreads(): void {
+		navigationRevision++;
 		mainView = 'threads';
 		showPinsPanel = false;
 		openThreadId = null;
 		chatStore.activeChannelId = null;
 	}
 	function openSearch(scopeChannelId: number | null, query = ''): void {
+		navigationRevision++;
 		mainView = 'search';
 		searchRequest = { query, channelId: scopeChannelId };
 		showPinsPanel = false;
@@ -260,9 +277,7 @@
 	 *  "all click-throughs → openChannelAt"): returns to the conversation view
 	 *  and jumps to the target message. */
 	function jumpTo(channelId: number, seq: number): void {
-		const current = captureSession();
-		mainView = 'conversation';
-		showPinsPanel = false;
+		const current = beginChannelNavigation();
 		chatStore.openChannelAt(channelId, seq).catch((e) => {
 			if (current()) bannerError = errorMessage(e);
 		});
@@ -323,6 +338,7 @@
 	 *  conversation-selection state (matching the fixed rows' own "not a real
 	 *  channel" semantics); a real open conversation deselects as before. */
 	function handleBack(): void {
+		navigationRevision++;
 		if (mainView !== 'conversation') {
 			mainView = 'conversation';
 			return;
@@ -421,6 +437,7 @@
 		const teardown = registerAuthSessionTeardown(retireSession);
 		return () => {
 			sessionRevision++;
+			listRead?.abort();
 			unsubscribe();
 			teardown();
 			retireActions();
@@ -617,6 +634,7 @@
 
 	function retireSession() {
 		sessionRevision++;
+		listRead?.abort();
 		bannerError = '';
 		loading = false;
 		retireActions();

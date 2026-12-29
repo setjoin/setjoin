@@ -269,15 +269,28 @@
 			requireValid(data);
 			if (unsupportedObjects(sheet, sheetTags)) unsupported = true;
 			const cells: XlsxSheet['cells'] = {};
-			for (const node of data.getElementsByTagNameNS(spreadsheet, 'c')) {
+			let rowIndex = 0;
+			let inferRow = false;
+			for (const node of sheet.getElementsByTagNameNS(spreadsheet, '*')) {
+				if (node.localName === 'row') {
+					requireValid(node.parentElement === data);
+					const rowId = node.getAttribute('r')?.trim();
+					requireValid(rowId === undefined || /^\+?\d+$/.test(rowId));
+					const next = rowId === undefined ? rowIndex + 1 : Number(rowId);
+					requireValid(next > rowIndex && next <= 1_048_576);
+					rowIndex = next;
+					inferRow = rowId === undefined;
+					continue;
+				}
+				if (node.localName !== 'c') continue;
 				const row = node.parentElement;
 				requireValid(row?.namespaceURI === spreadsheet && row.localName === 'row' && row.parentElement === data);
 				const address = node.getAttribute('r');
 				requireValid(remaining-- > 0 && address && parseCellReference(address) && !cells[address]);
-				const rowId = row.getAttribute('r')?.trim();
-				if (rowId !== undefined) {
-					requireValid(/^\+?\d+$/.test(rowId) && Number(rowId) === Number(/\d+$/.exec(address)?.[0]));
-				}
+				const index = Number(/\d+$/.exec(address)?.[0]);
+				requireValid(inferRow ? index >= rowIndex : index === rowIndex);
+				rowIndex = index;
+				inferRow = false;
 				const type = node.getAttribute('t');
 				const value = singleChild(node, 'v');
 				const formula = singleChild(node, 'f');

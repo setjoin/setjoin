@@ -147,7 +147,7 @@ export function projectScopedFacets(
 			&& own(decision, 'canReadTitle') === true
 			&& (!readSnippet || own(decision, 'canReadSnippet') === true);
 		const rowIsCurrent = () => matchesKey(hit, key) && grantIsCurrent()
-			&& scopeIsCurrent() && own(hits, i) === hit && own(decisions, grant.index) === decision;
+			&& snapshotIsCurrent() && own(hits, i) === hit && own(decisions, grant.index) === decision;
 		if (!rowIsCurrent()) return { rows: [], facets: [] };
 		const title = own(hit, 'title');
 		if (typeof title !== 'string' || !title.trim()) continue;
