@@ -96,7 +96,7 @@ function editorBinding(value: unknown): value is EditorBinding {
 		|| new TextEncoder().encode(announcement).length > 256
 		|| /[\p{Cc}\p{Cs}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(announcement)) return false;
 	// Joiners and variation selectors may accompany text, but cannot form a label alone.
-	if (!announcement.replace(/[\s\u00ad\u200b-\u200d\u2060]|[\ufe00-\ufe0f]/gu, '')) return false;
+	if (!announcement.replace(/[\s\p{Default_Ignorable_Code_Point}]/gu, '')) return false;
 	if (key === 'Tab') return command === (shift ? 'FocusPrevious' : 'FocusNext');
 	if (shift) return false;
 	switch (key) {
@@ -166,13 +166,14 @@ export function openWasmViewport(
 	}
 
 	function finish(reply: unknown, usage: HostUsage): Tile {
-		if (!record(reply) || !dataProperty(reply, 'sequence')) throw new Error('InvalidReply');
-		const { sequence: token } = reply;
+		if (typeof reply !== 'object' || reply === null) throw new Error('InvalidReply');
+		const token: unknown = Object.getOwnPropertyDescriptor(reply, 'sequence')?.value;
 		if (!integer(token, 1, U32_MAX)) throw new Error('InvalidReply');
 		const pending = current(token);
 		if (pending.ready) throw new Error('Stale');
 		// Retire the request before inspecting the outcome, including malformed replies.
 		frame = undefined;
+		if (!record(reply)) throw new Error('InvalidReply');
 		if (!dataProperty(usage, 'elapsedMs')) throw new Error('Timeout');
 		if (!dataProperty(usage, 'peakPages')) throw new Error('OutOfMemory');
 		const { elapsedMs, peakPages } = usage;
@@ -194,6 +195,8 @@ export function openWasmViewport(
 			|| width * height * 4 > peakPages * 65536) {
 			throw new Error('InvalidTile');
 		}
+		// Reading a proxied result can synchronously start a newer render.
+		if (sequence !== token) throw new Error('Stale');
 		frame = { extent: pending.extent, ready: true };
 		return { width, height, sha256 };
 	}
@@ -217,33 +220,34 @@ export function openWasmViewport(
 				if (!exact(message, 'kind', 'sequence', 'point') || !inside(message.point, extent)) {
 					throw new Error('InvalidGeometry');
 				}
-				return;
+				break;
 			case 'annotationOverlay':
 			case 'imeCaret':
 				editable();
 				if (!exact(message, 'kind', 'sequence', 'rect') || !rectangle(message.rect, extent)) {
 					throw new Error('InvalidGeometry');
 				}
-				return;
+				break;
 			case 'accessibilityMirror': {
 				if (!exact(message, 'kind', 'sequence', 'focus', 'binding')) throw new Error('InvalidMirror');
 				const { binding, focus } = message;
 				if (!editorBinding(binding)) throw new Error('InvalidMirror');
 				if (!rectangle(focus, extent)) throw new Error('InvalidGeometry');
-				return;
+				break;
 			}
 			case 'saveRedactedCopy': {
 				editable();
 				if (!exact(message, 'kind', 'sequence', 'copySha256')) throw new Error('AuditRequired');
 				const { copySha256 } = message;
-				if (!digest(copySha256) || !serverAudit || serverAudit.copySha256 !== copySha256
+				if (!digest(copySha256) || !serverAudit || !dataProperty(serverAudit, 'copySha256')
+					|| serverAudit.copySha256 !== copySha256
 					|| ('visualOnly' in serverAudit && !dataProperty(serverAudit, 'visualOnly'))) {
 					throw new Error('AuditRequired');
 				}
 				const { visualOnly } = serverAudit;
 				if ((visualOnly !== undefined && visualOnly !== false)
 					|| redactionStatus(serverAudit) !== 'verified_zero_text') throw new Error('AuditRequired');
-				return;
+				break;
 			}
 			case 'networkEgress': throw new Error('NetworkEgress');
 			case 'replaceOriginal':
@@ -254,6 +258,7 @@ export function openWasmViewport(
 			case 'overrideAdmission': throw new Error('ServerOnly');
 			default: throw new Error('InvalidMessage');
 		}
+		current(token);
 	}
 
 	return { begin, cancel, finish, retire, validate };
