@@ -170,7 +170,7 @@ describe('purchase order budget preview', () => {
 	});
 
 	it('prevents a multiline paste from joining digits and routing a different amount', async () => {
-		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '100' } });
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '100.5' } });
 		const input = screen.getByRole<HTMLInputElement>('textbox');
 		expect(screen.getByRole('status')).toHaveTextContent('Morgan');
 		input.setSelectionRange(1, 3);
@@ -179,10 +179,33 @@ describe('purchase order budget preview', () => {
 		});
 		await fireEvent(input, paste);
 		expect(paste.defaultPrevented).toBe(true);
-		expect(input).toHaveValue('12 34');
+		expect(input).toHaveValue('12 34.5');
+		expect(input.selectionStart).toBe(5);
+		expect(input.selectionEnd).toBe(5);
 		expect(input).toBeInvalid();
 		expect(screen.getByRole('status')).toHaveTextContent('two decimal places');
 		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
+	it.each(['6\n00', '6\r00', '6\r\n00'])('blocks a multiline drop of %j before digits can merge', async (text) => {
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '100' } });
+		const input = screen.getByRole('textbox');
+		const drop = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+			dataTransfer: { getData: (type: string) => type === 'text/plain' ? text : '' }
+		});
+		await fireEvent(input, drop);
+		expect(drop.defaultPrevented).toBe(true);
+		expect(input).toHaveValue('100');
+		expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Morgan');
+	});
+
+	it('leaves single-line drops to the browser', async () => {
+		render(PurchaseOrderBudget, { props: { ...context, policy } });
+		const drop = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+			dataTransfer: { getData: () => '600.25' }
+		});
+		await fireEvent(screen.getByRole('textbox'), drop);
+		expect(drop.defaultPrevented).toBe(false);
 	});
 
 	it('formats large caps and distinguishes adjacent tier and budget boundaries to the cent', async () => {
