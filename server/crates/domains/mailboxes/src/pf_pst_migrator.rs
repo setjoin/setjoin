@@ -465,7 +465,7 @@ fn review_folders<'a>(inventory: &'a Inventory, issues: &mut Vec<Remediation<'a>
 fn bare_smtp(address: &str) -> bool {
     address.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty()
-            && !domain.is_empty()
+            && domain.split('.').all(|label| !label.is_empty())
             && !domain.contains('@')
             && !address.contains(':')
             && !address.contains(char::is_whitespace)
@@ -727,6 +727,30 @@ mod tests {
         let result = plan(&inventory, 1);
         assert!(result.is_ready());
         assert_eq!(result.folders[0].folder.mail.as_ref(), Some(&identity));
+    }
+
+    #[test]
+    fn empty_smtp_domain_labels_block_public_folder_migration() {
+        let primary = "team@example..org";
+        let proxies = ["smtp:team@.example.org", "SMTP:team@example.org."];
+        let inventory = Inventory {
+            folders: vec![PublicFolder {
+                mail: Some(mail("team", primary, &proxies)),
+                ..folder("a", None, 1)
+            }],
+            mailboxes: vec![mailbox(1, 1, 0)],
+            ..Inventory::default()
+        };
+        let result = plan(&inventory, 1);
+        assert!(!result.is_ready());
+        assert_eq!(result.remediation.len(), 1 + proxies.len());
+        for value in std::iter::once(primary).chain(proxies) {
+            assert!(result.remediation.contains(&Remediation::InvalidMailValue {
+                folder: "a",
+                field: MailField::Address,
+                value,
+            }));
+        }
     }
 
     #[test]
