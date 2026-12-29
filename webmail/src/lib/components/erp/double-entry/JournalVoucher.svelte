@@ -19,6 +19,7 @@
 
 	let { enabled = false, company, voucher }: Props = $props();
 
+	const fields = ['account', 'debit', 'credit'] as const;
 	const revoked = $derived(enabled === true && company?.status === 'revoked');
 	const companyId = $derived(company?.status === 'active' ? company.companyId : null);
 	const identityId = $derived(company?.status === 'active' ? company.identityId : null);
@@ -29,6 +30,9 @@
 		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
 		const day = validateVoucherHeader(voucher);
 		if (day === null || !hasLineFields(voucher.lines)) return null;
+		// Single-line inputs strip CR and LF, leaving the editor and preview with different values.
+		if (voucher.status === 'draft' && voucher.lines.some(line =>
+			fields.some(field => /[\r\n]/.test(line[field])))) return null;
 		return { companyId, identityId, voucher, day };
 	});
 
@@ -40,7 +44,6 @@
 	});
 
 	const blank = () => ({ account: '', debit: '', credit: '' });
-	const fields = ['account', 'debit', 'credit'] as const;
 	const sides = ['debit', 'credit'] as const;
 
 	const initialSheet = $derived.by(() => {
