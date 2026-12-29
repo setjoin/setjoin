@@ -272,7 +272,10 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
         if name == "people-boolean-filter" {
             directory_contract::domain_filters(&mut socket).await;
         }
-        if matches!(name, "people" | "people-boolean-filter") {
+        if matches!(
+            name,
+            "people" | "people-boolean-filter" | "people-all-attrs"
+        ) {
             // Invalid rebinds clear the old session before credential verification.
             let mut rebind = client::decode(&requests[0]);
             let LdapOp::BindRequest(bind) = &mut rebind.op else {
@@ -281,6 +284,9 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
             let expected = if name == "people" {
                 bind.cred = ldap3_proto::proto::LdapBindCred::Simple(String::new());
                 LdapResultCode::InappropriateAuthentication
+            } else if name == "people-all-attrs" {
+                bind.dn = "cn=alice,ou=People,dc=other,dc=test".into();
+                LdapResultCode::InvalidCredentials
             } else {
                 bind.dn = r"cn=alice,ou=People,dc=ldap1,dc=test\2".into();
                 LdapResultCode::InvalidCredentials

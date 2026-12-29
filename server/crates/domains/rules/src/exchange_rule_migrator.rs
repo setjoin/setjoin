@@ -158,9 +158,15 @@ fn translate(source_index: usize, rule: &ExchangeRule, blocked_stop: bool) -> Ru
     }
 
     let mut nodes = Vec::new();
+    let mut predicates = std::collections::BTreeSet::new();
     for (i, clause) in rule.predicates.iter().enumerate() {
         match predicate(clause, rule.kind) {
-            Ok(node) => nodes.push(node),
+            Ok(node) if predicates.insert(&clause.name) => nodes.push(node),
+            Ok(_) => report(
+                Source::Predicate(i),
+                &clause.name,
+                "resolve repeated Exchange predicate parameters before migration",
+            ),
             Err(reason) => report(Source::Predicate(i), &clause.name, reason),
         }
     }
@@ -687,6 +693,22 @@ mod tests {
             assert_eq!(downstream.remediation.len(), 1);
             assert_eq!(downstream.remediation[0].name, "EarlierStopProcessingRules");
         }
+    }
+
+    #[test]
+    fn repeated_sender_predicates_block_the_stop_and_later_drafts() {
+        let mut stop = rule(InboxRule, 1);
+        stop.predicates = vec![
+            clause("From", json!("a@example.test")),
+            clause("ExceptIfFrom", json!("b@example.test")),
+            clause("From", json!("c@example.test")),
+        ];
+        let plan = translate_rules(&[rule(InboxRule, 2), stop]);
+        assert!(plan.iter().all(|r| r.translated.is_none()));
+        assert_eq!(plan[0].remediation.len(), 1);
+        assert_eq!(plan[0].remediation[0].source, Source::Predicate(2));
+        assert_eq!(plan[0].remediation[0].name, "From");
+        assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
     }
 
     #[test]

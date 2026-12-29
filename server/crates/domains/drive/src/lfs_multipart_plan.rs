@@ -6,7 +6,7 @@
 
 use crate::{
     git_blob_gc_plan::BlobDigest,
-    lfs_pointer::{LfsPointer, MAX_OBJECT_BYTES},
+    lfs_pointer::{LfsPointer, EMPTY_OID, MAX_OBJECT_BYTES},
 };
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -116,7 +116,10 @@ impl MultipartUpload {
         }
         // LfsPointer::new normalizes case. Reject noncanonical input first.
         let digest = Digest::from_hex(oid).map_err(|_| UploadError::InvalidOid)?;
-        if !(1..=MAX_OBJECT_BYTES).contains(&size) {
+        if digest.0 == [0; 32] {
+            return Err(UploadError::InvalidOid);
+        }
+        if oid == EMPTY_OID || !(1..=MAX_OBJECT_BYTES).contains(&size) {
             return Err(UploadError::InvalidSize);
         }
         if !(MIN_PART_BYTES..=MAX_PART_BYTES).contains(&part_bytes) {
@@ -333,6 +336,7 @@ mod tests {
     #[test]
     fn rejects_noncanonical_oids_and_invalid_bounds_before_planning() {
         for oid in [
+            "0".repeat(64),
             ABC.to_uppercase(),
             format!("sha256:{ABC}"),
             "a".repeat(63),
@@ -341,6 +345,7 @@ mod tests {
         ] {
             assert_eq!(plan(&oid, 3, MIN_PART_BYTES).err(), Some(InvalidOid));
         }
+        assert_eq!(plan(EMPTY_OID, 1, MIN_PART_BYTES).err(), Some(InvalidSize));
         for size in [0, MAX_OBJECT_BYTES + 1, u64::MAX] {
             assert_eq!(plan(ABC, size, MIN_PART_BYTES).err(), Some(InvalidSize));
         }

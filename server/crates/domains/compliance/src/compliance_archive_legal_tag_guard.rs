@@ -487,11 +487,14 @@ impl ComplianceArchiveLegalTagGuard {
 
         // Retain stronger verified evidence even on a denied proposal. Advance
         // time with expiry reclamation so rollback cannot revive a spent vote.
-        self.inherit(&parent, cap, now)?;
+        self.inherit(&parent, now)?;
         self.current_floor = current;
         self.min_revision = policy.revision;
         self.last_now = now;
 
+        if self.held_floor.len() > cap {
+            return Err(Denial::TagLimit);
+        }
         if request.revision != policy.revision {
             return Err(Denial::StaleRevision);
         }
@@ -525,7 +528,7 @@ impl ComplianceArchiveLegalTagGuard {
         })
     }
 
-    fn inherit(&mut self, parent: &[Tag], cap: usize, now: i64) -> Result<(), Denial> {
+    fn inherit(&mut self, parent: &[Tag], now: i64) -> Result<(), Denial> {
         // Combine at most two bounded inventories. Keep the strongest active
         // term per (tag, case), even after the source is moved away.
         let count = self
@@ -544,8 +547,12 @@ impl ComplianceArchiveLegalTagGuard {
         );
         floor.sort_unstable_by_key(|t| (t.key(), std::cmp::Reverse(t.term)));
         floor.dedup_by_key(|t| t.key());
-        if floor.len() > cap {
-            return Err(Denial::TagLimit);
+        // Keep one more than the ceiling, longest terms first. Until that
+        // extra hold expires every proposal is blocked, and by then all
+        // omitted terms have expired too.
+        if floor.len() > self.ceiling + 1 {
+            floor.sort_unstable_by_key(|t| std::cmp::Reverse(t.term));
+            floor.truncate(self.ceiling + 1);
         }
         self.held_floor = floor;
         Ok(())
@@ -1033,7 +1040,35 @@ mod tests {
             ),
             Err(TagLimit)
         );
+        let incoming = [
+            Tag {
+                tag_id: 37,
+                term: Term::Until(99),
+                ..HOLD
+            },
+            third,
+        ];
+        let overflow = Live {
+            parent: Some(&incoming),
+            ..LIVE
+        };
+        assert_eq!(g.check(overflow, DETACH, 98, single), Err(TagLimit));
+        assert_eq!(g.held_floor.len(), LIMITS.max_tags + 1);
+        assert_eq!(g.check(LIVE, DETACH, 99, single), Err(TagLimit));
         assert_eq!(g.check(next, DETACH, 99, single), Err(TagLimit));
+        assert_eq!(g.check(LIVE, DETACH, 98, single), Err(InvalidTime));
+        assert_eq!(
+            g.check(
+                LIVE,
+                Request {
+                    proposed: &[OTHER],
+                    ..DETACH
+                },
+                100,
+                single
+            ),
+            Err(InheritanceRequired)
+        );
         assert_eq!(g.check(next, DETACH, 100, single), Err(InheritanceRequired));
         assert_eq!(g.check(next, DETACH, 99, single), Err(InvalidTime));
         let exact = [OTHER, third];

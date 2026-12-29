@@ -68,13 +68,19 @@ impl Policy {
         // Counts are bounded above. Each duplicate repeats one primary, and
         // every delivered chunk must contain at least one byte.
         let chunks = summary.chunk_count as u64;
-        let duplicate_bytes = inventory.logical_bytes - inventory.exported_bytes;
-        let duplicate_limit =
-            inventory.duplicate_count as u64 * MAX_ITEM_BYTES.min(inventory.exported_bytes);
+        let primaries = inventory.primary_count as u64;
+        let duplicates = inventory.duplicate_count as u64;
+        let exported = inventory.exported_bytes;
+        // All empty objects share one digest, so at most one primary is empty.
+        if !(primaries - 1..=primaries * MAX_ITEM_BYTES).contains(&exported) {
+            return Err(Error::InvalidBundle);
+        }
+        // Bound a repeated primary by the bytes the other primaries can occupy.
+        let smallest = exported.saturating_sub((primaries - 1) * MAX_ITEM_BYTES);
+        let largest = MAX_ITEM_BYTES.min(exported - primaries.saturating_sub(2));
+        let duplicate_bytes = inventory.logical_bytes - exported;
         if !(chunks..=chunks * MAX_CHUNK_BYTES).contains(&summary.bundle_bytes)
-            || inventory.exported_bytes > inventory.primary_count as u64 * MAX_ITEM_BYTES
-            || duplicate_bytes > duplicate_limit
-            || (inventory.primary_count == 1 && duplicate_bytes != duplicate_limit)
+            || !(duplicates * smallest..=duplicates * largest).contains(&duplicate_bytes)
             // EML files cannot share chunks. Only one primary can be empty.
             || (format == Format::Eml && inventory.primary_count > summary.chunk_count + 1)
         {
@@ -811,6 +817,35 @@ mod tests {
         summary.inventory.logical_bytes = 1;
         assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
         summary.inventory.logical_bytes = 2;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+    }
+
+    #[test]
+    fn primary_and_duplicate_bytes_must_fit_distinct_objects() {
+        let mut summary = SUMMARY;
+        summary.chunk_count = 1;
+        summary.bundle_bytes = 1;
+        summary.inventory.item_count = 3;
+        summary.inventory.primary_count = 3;
+        summary.inventory.logical_bytes = 1;
+        summary.inventory.exported_bytes = 1;
+        let invalid = Err(Error::InvalidBundle);
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.logical_bytes = 2;
+        summary.inventory.exported_bytes = 2;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+
+        summary.inventory.item_count = 4;
+        summary.inventory.duplicate_count = 1;
+        summary.inventory.logical_bytes = 4;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.logical_bytes = 3;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+
+        summary.inventory.exported_bytes = 2 * MAX_ITEM_BYTES + 1;
+        summary.inventory.logical_bytes = summary.inventory.exported_bytes;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.logical_bytes += 1;
         assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
     }
 

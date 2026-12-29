@@ -58,12 +58,13 @@ pub(super) struct Reply {
     pub code: i32,
     pub text: String,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Disposition {
     Retry,
     Interrupted,
     Uncertain,
 }
+#[derive(Debug)]
 pub(super) struct Failure {
     pub disposition: Disposition,
     pub tls: bool,
@@ -315,7 +316,7 @@ impl Session {
             .await
             .is_ok_and(|line| code(&line) == 250)
     }
-    pub async fn ehlo(&mut self, hostname: &str) -> Result<bool, String> {
+    pub async fn ehlo(&mut self, hostname: &str) -> Result<bool, Failure> {
         // STARTTLS invalidates every extension from the plaintext EHLO.
         self.extensions = Extensions::default();
         self.write_command(&format!("EHLO {hostname}"))
@@ -338,8 +339,10 @@ impl Session {
             })
             .await
             .map_err(|e| format!("ehlo response: {e}"))?;
-        if code(&line) != 250 {
-            return Err(format!("ehlo rejected: {line}"));
+        match code(&line) {
+            250 => {}
+            400..=599 => return Err(refused("ehlo rejected", line, self.tls)),
+            _ => return Err(format!("ehlo rejected: {line}").into()),
         }
         self.extensions = extensions;
         Ok(self.extensions.starttls)
@@ -457,16 +460,15 @@ impl Session {
         self.tls = true;
         self.ehlo(hostname).await.map_err(|e| {
             UpgradeError::PostTlsEhlo(Failure {
-                disposition: Disposition::Retry,
                 tls: true,
-                code: 0,
-                text: String::new(),
                 error: format!(
                     "ehlo after tls: {}",
-                    e.strip_prefix("ehlo response: ")
-                        .or_else(|| e.strip_prefix("ehlo: "))
-                        .unwrap_or(&e)
+                    e.error
+                        .strip_prefix("ehlo response: ")
+                        .or_else(|| e.error.strip_prefix("ehlo: "))
+                        .unwrap_or(&e.error)
                 ),
+                ..e
             })
         })?;
         Ok(self)
@@ -1373,6 +1375,47 @@ mod tests {
             })
             .await
             .expect("bounded STARTTLS loopback exchange");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_tls_ehlo_preserves_only_complete_refusals() {
+        let (acceptor, trust) = loopback_tls();
+        for (reply, code, text) in [
+            ("421-busy\r\n421 later\r\n", 421, "421 later"),
+            ("550 denied\r\n", 550, "550 denied"),
+            ("550-incomplete\r\n", 0, ""),
+        ] {
+            let (client, mut peer) = tokio::io::duplex(8192);
+            let session = Session::with_stream(Box::new(client), Timeouts::default());
+            let server = async {
+                let mut starttls = [0; 10];
+                peer.read_exact(&mut starttls).await.unwrap();
+                assert_eq!(&starttls, b"STARTTLS\r\n");
+                peer.write_all(b"220 Ready\r\n").await.unwrap();
+                let mut tls = acceptor.accept(peer).await.unwrap();
+                let mut ehlo = [0; b"EHLO mail.test\r\n".len()];
+                tls.read_exact(&mut ehlo).await.unwrap();
+                assert_eq!(&ehlo, b"EHLO mail.test\r\n");
+                tls.write_all(reply.as_bytes()).await.unwrap();
+                tls.shutdown().await.unwrap();
+            };
+            let upgrade = session.upgrade(
+                "mx.posttls.test",
+                "mail.test",
+                trust.clone(),
+                None,
+                setjoin_tls::client_provider_with_pqc(true),
+                None,
+            );
+            let ((), result) = tokio::join!(server, upgrade);
+            let Err(UpgradeError::PostTlsEhlo(failure)) = result else {
+                panic!("expected post-TLS EHLO failure");
+            };
+            assert!(failure.tls);
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.text, text);
+            assert_eq!(failure.disposition, Disposition::Retry);
         }
     }
 

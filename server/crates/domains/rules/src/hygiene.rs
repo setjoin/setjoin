@@ -21,6 +21,7 @@ const TRIAGE_THRESHOLD: usize = 3;
 const NOISE_THRESHOLD: usize = 5;
 const TRIAGE_WINDOW: Duration = Duration::from_secs(1_209_600); // 14 days
 const NOISE_WINDOW: Duration = Duration::from_secs(2_592_000); // 30 days
+const REPLAY_DAYS: u16 = 90;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Subject<'a> {
@@ -324,10 +325,10 @@ impl Probes {
         for (input, report) in self.inputs.iter().zip(reports) {
             if report.mailbox != self.mailbox
                 || report.as_of != self.as_of
-                || report.days != 90
+                || report.days != REPLAY_DAYS
                 || report.input != input
                 || report.result.total_scanned != total_scanned
-                || !complete(input, report.result, &mut population)
+                || !complete(input, report.result, self.as_of, &mut population)
             {
                 return None;
             }
@@ -336,6 +337,36 @@ impl Probes {
                 && report.result.match_count > 0
             {
                 suggestion = Some(input);
+            }
+        }
+        // Every observed sender is known across probes. Beyond the sample cap,
+        // unseen hits for the exact address must also fit in its domain.
+        let unobserved = usize::try_from(total_scanned)
+            .ok()?
+            .checked_sub(population.len())?;
+        let mut unseen_address = 0;
+        for report in reports {
+            let (field, value) = predicate(report.input)?;
+            let known = match field {
+                "list_id" => continue,
+                "from_addr" => population
+                    .values()
+                    .filter(|(from, _)| from.as_str() == value)
+                    .count(),
+                "sender_domain" => population
+                    .values()
+                    .filter(|(from, _)| sender_domain(from) == Some(value))
+                    .count(),
+                _ => return None,
+            };
+            let unseen = usize::try_from(report.result.match_count)
+                .ok()?
+                .checked_sub(known)?;
+            if unseen > unobserved || unseen < unseen_address {
+                return None;
+            }
+            if field == "from_addr" {
+                unseen_address = unseen;
             }
         }
         suggestion
@@ -348,6 +379,7 @@ type ReplayHeaders<'a> = BTreeMap<(i64, &'a String), (&'a String, &'a String)>;
 fn complete<'a>(
     input: &RuleReplayInput,
     result: &'a RuleReplayResult,
+    as_of: SystemTime,
     population: &mut ReplayHeaders<'a>,
 ) -> bool {
     use setjoin_edge_contract::generated::{RuleConditionNode, RuleConditionOperator};
@@ -379,7 +411,17 @@ fn complete<'a>(
         id > 0
             && at.len() == 27
             && at.ends_with('Z')
-            && setjoin_contracts::rfc3339::parse_strict(at).is_some()
+            && setjoin_contracts::rfc3339::parse_strict(at).is_some_and(|timestamp| {
+                let micros = timestamp.as_microsecond();
+                let offset = Duration::from_micros(micros.unsigned_abs());
+                let received = if micros < 0 {
+                    SystemTime::UNIX_EPOCH.checked_sub(offset)
+                } else {
+                    SystemTime::UNIX_EPOCH.checked_add(offset)
+                };
+                let window = Duration::from_secs(u64::from(REPLAY_DAYS) * 86_400);
+                received.is_some_and(|time| recent(as_of, time, window))
+            })
             && subject.len() <= 3992 // At most 998 four-byte UTF-8 characters.
             && subject.chars().count() <= 998
             && !subject.contains(['\r', '\n', '\0'])
