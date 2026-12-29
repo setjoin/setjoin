@@ -562,11 +562,7 @@ pub async fn run_subsystems(
     }
 
     // Spawn ONE shared DB_DIRECT_DSN ListenHub for all subsystems in this process.
-    let db_dsn = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty());
-    let direct_dsn = std::env::var("DB_DIRECT_DSN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| db_dsn.clone());
+    let direct_dsn = runtime::shared_listen_hub_dsn(|name| std::env::var(name))?;
     let (listen_hub, _hub_guard) = direct_dsn
         .map(spawn_listen_hub)
         .transpose()

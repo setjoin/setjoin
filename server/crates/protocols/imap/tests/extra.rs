@@ -573,6 +573,11 @@ async fn search_response_mode_is_connection_scoped() {
         first.expect("explicit", "a OK SEARCH completed").await;
         first.expect("rev1", "* SEARCH 5 12 14 20").await;
         first.expect("rev1", "b OK SEARCH completed").await;
+        first.send("n UID SEARCH RETURN (COUNT) NEW\r\n").await;
+        first
+            .expect("unseen but not recent", "* ESEARCH (TAG \"n\") UID COUNT 0")
+            .await;
+        first.expect("new", "n OK SEARCH completed").await;
         first.send("c UNSELECT\r\n").await;
         first.expect("unselect", peer::CLOSED).await;
         first.expect("unselect", "c OK UNSELECT completed").await;
@@ -1201,7 +1206,12 @@ async fn command_text_requires_utf8_and_a_valid_tag() {
         peer.send(request).await;
         peer.expect("malformed text", "* BAD Invalid command").await;
     }
-    peer.send(b"x2 NOOP\r\n").await;
+    peer.send(b"n NOOP extra\r\ns NAMESPACE extra\r\nx2 NOOP\r\n")
+        .await;
+    peer.expect("noop arguments", "n BAD Invalid arguments")
+        .await;
+    peer.expect("namespace arguments", "s BAD Invalid arguments")
+        .await;
     peer.expect("recovery", "x2 OK NOOP completed").await;
     drop(peer);
     running.finish().await;

@@ -343,6 +343,7 @@ fn forwarding_enforces_smtp_octet_limits_on_save_and_reload() -> Result<(), Erro
 #[test]
 fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Error> {
     let oversized_label = format!("team@{}.test", "a".repeat(64));
+    let oversized_unicode = format!("team@{}.test", "é".repeat(60));
     for address in [
         "@example.test",
         "team@",
@@ -357,10 +358,12 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
         "team@bad_name.test",
         "team@example.test/path",
         oversized_label.as_str(),
+        oversized_unicode.as_str(),
         "\"team@example.test",
         "team\"@example.test",
         "\"te\"am\"@example.test",
         "\"team\\\"@example.test",
+        "\"t\\éam\"@example.test",
         "<team@example.test>",
         "team@[example.test",
         "team@example.test]",
@@ -390,6 +393,7 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
         assert_eq!(e.rows(), &[STEP]);
         assert_eq!(e.draft(), Some(draft));
     }
+    let unicode = format!("team@{}.test", "é".repeat(40));
     loaded(Row {
         item: Item::Step {
             position: 1,
@@ -398,8 +402,10 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
                 Action::ForwardTo("team.mail@example.test"),
                 Action::ForwardTo("team_name+alerts@mail-2.example.test"),
                 Action::ForwardTo("team@bücher.test"),
+                Action::ForwardTo(&unicode),
                 Action::ForwardTo("\"team..mail\"@example.test"),
                 Action::ForwardTo("\"te\\\"am\"@example.test"),
+                Action::ForwardTo("\"téam\"@example.test"),
                 Action::ForwardTo("team@[192.0.2.1]"),
                 Action::ForwardTo("team@[IPv6:2001:db8::1]"),
             ],

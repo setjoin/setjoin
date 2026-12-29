@@ -869,7 +869,7 @@ impl SearchParser {
                 match key.as_str() {
                     "ALL" | "OLD" => Ok("TRUE".into()),
                     "SEEN" => Ok("m.is_read = TRUE".into()),
-                    "UNSEEN" | "NEW" => Ok("m.is_read = FALSE".into()),
+                    "UNSEEN" => Ok("m.is_read = FALSE".into()),
                     "DELETED" => Ok("m.is_deleted = TRUE".into()),
                     "UNDELETED" => Ok("m.is_deleted = FALSE".into()),
                     "ANSWERED" => Ok("m.is_answered = TRUE".into()),
@@ -878,7 +878,8 @@ impl SearchParser {
                     "UNFLAGGED" => Ok("m.is_flagged = FALSE".into()),
                     "DRAFT" => Ok("m.is_draft = TRUE".into()),
                     "UNDRAFT" => Ok("m.is_draft = FALSE".into()),
-                    "RECENT" => Ok("FALSE".into()),
+                    // RFC 3501 §6.4.4 defines NEW as RECENT AND UNSEEN.
+                    "RECENT" | "NEW" => Ok("FALSE".into()),
                     "NOT" => {
                         let inner = self.parse_key()?;
                         self.headers.not();

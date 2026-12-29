@@ -432,6 +432,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_reload_preserves_retained_epochs_and_refuses_writes() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let first = writer.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let reader = TantivySearchEngine::open_read_only(cfg).expect("verify");
+        let stage = writer.begin_rebuild().expect("stage");
+        let next = writer.commit_rebuild_online(stage, None).expect("publish");
+        let current = std::fs::read(writer.current_manifest_path()).expect("CURRENT");
+
+        assert!(reader.reload_if_disk_epoch_advanced().expect("reload"));
+        assert_eq!(reader.inspect_epoch().expect("inspect").epoch, next.epoch);
+        assert!(writer.epoch_dir_path(first.epoch).is_dir());
+        assert_eq!(reader.garbage_collect_stale_epochs(), 0);
+        assert!(matches!(
+            reader.begin_rebuild(),
+            Err(SearchError::Unavailable(_))
+        ));
+        assert!(matches!(
+            reader.commit_generation().await,
+            Err(SearchError::Unavailable(_))
+        ));
+        assert_eq!(reader.try_load_current().expect("read CURRENT"), next);
+        assert_eq!(
+            std::fs::read(writer.current_manifest_path()).expect("CURRENT"),
+            current
+        );
+        assert!(writer.epoch_dir_path(first.epoch).is_dir());
+    }
+
+    #[tokio::test]
     async fn online_rebuild_cannot_restore_a_purge_after_another_writer_commits() {
         let dir = TempDir::new().expect("tempdir");
         let cfg = SearchConfig {

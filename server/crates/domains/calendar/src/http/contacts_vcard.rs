@@ -86,10 +86,7 @@ fn components(value: &str, separator: char) -> impl Iterator<Item = String> + '_
 }
 
 pub fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace('\n', "\\n")
+    crate::ical_wire::escape_text(s)
 }
 
 /// vCard property and parameter names use ASCII case insensitivity.
@@ -329,22 +326,22 @@ fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Resu
 /// Go's `splitVCF`: raw text of each `BEGIN:VCARD` .. `END:VCARD` block.
 pub fn split(data: &str) -> Vec<String> {
     let mut blocks = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0i32;
+    let mut current = None;
+    let mut depth = 0usize;
     for line in data.split_inclusive('\n') {
         let up = upper(line.trim_end_matches(['\r', '\n']));
         if up == "BEGIN:VCARD" {
-            current.clear();
+            current = (depth == 0).then(String::new);
             depth += 1;
         }
-        if depth > 0 {
-            current.push_str(line);
+        if let Some(block) = &mut current {
+            block.push_str(line);
         }
         if up == "END:VCARD" {
-            if !current.is_empty() {
-                blocks.push(current.clone());
+            depth = depth.saturating_sub(1);
+            if let Some(block) = current.take() {
+                blocks.push(block);
             }
-            depth -= 1;
         }
     }
     blocks
@@ -715,6 +712,15 @@ mod tests {
     }
 
     #[test]
+    fn escaped_text_preserves_carriage_returns_without_raw_line_breaks() {
+        let note = "one\r\ntwo\rthree\\r";
+        let escaped = escape(note);
+        assert_eq!(escaped, r"one\r\ntwo\rthree\\r");
+        let wire = format!("BEGIN:VCARD\r\nUID:u\r\nNOTE:{escaped}\r\nEND:VCARD\r\n");
+        assert_eq!(parse_resource(&wire).unwrap().note, note);
+    }
+
+    #[test]
     fn unfolding_consumes_only_the_continuation_marker() {
         let card = "BEGIN:VCARD\r\nUID:folded\r\nNOTE:one\r\n  two\r\n\t\tthree \r\n END:VCARD\r\nEND:VCARD\r\n";
         assert_eq!(split(card), [card]);
@@ -814,6 +820,16 @@ mod tests {
         ] {
             assert!(parse_resource(input).is_err(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn stray_and_nested_boundaries_never_replay_or_merge_imports() {
+        let first = "BEGIN:VCARD\nUID:a\nEND:VCARD\n";
+        let second = "BEGIN:VCARD\nUID:b\nEND:VCARD\n";
+        let batch = format!("{first}END:VCARD\n{second}");
+        assert_eq!(split(&batch), [first, second]);
+        let nested = format!("BEGIN:VCARD\nUID:outer\n{first}END:VCARD\n{second}");
+        assert_eq!(split(&nested), [second]);
     }
 
     #[test]

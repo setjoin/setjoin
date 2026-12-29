@@ -122,6 +122,11 @@ impl DirectoryDn {
         if target.cn.is_some() && target.departments.len() > 1 {
             return None;
         }
+        // A decoded slash inside one OU cannot be represented in the
+        // slash-delimited department path. Person lookups use the literal name.
+        if target.cn.is_none() && target.departments.iter().any(|ou| ou.contains('/')) {
+            return None;
+        }
         Some(target)
     }
 }
@@ -1183,6 +1188,25 @@ mod tests {
             ops.as_slice(),
             [LdapOp::SearchResultEntry(e)] if e.dn == "ou=People,dc=example,dc=test"
         ));
+    }
+
+    #[test]
+    fn department_path_separators_must_come_from_distinct_rdns() {
+        let suffix = format!("ou=People,{}", base(DOMAIN));
+        for unit in [
+            "ou=North/Sales",
+            r"ou=North\2fSales",
+            r"ou=Sales,ou=North\2FWest",
+        ] {
+            assert!(DirectoryDn::parse(&format!("{unit},{suffix}"), DOMAIN).is_none());
+        }
+        let nested = format!("ou=Sales,ou=North,{suffix}");
+        let target = DirectoryDn::parse(&nested, DOMAIN).unwrap();
+        assert_eq!(target.departments, ["North", "Sales"]);
+
+        let person = format!(r"cn=A,ou=North\2fSales,{suffix}");
+        let target = DirectoryDn::parse(&person, DOMAIN).unwrap();
+        assert_eq!(target.departments, ["North/Sales"]);
     }
 
     #[test]

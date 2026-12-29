@@ -403,6 +403,39 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
+    fn code_exchange_and_revocation_preserve_client_lookup_errors() {
+        use super::ClientLookupError::{Failed, Rejected};
+
+        let disabled = Rejected("client disabled: example".into()).token_error();
+        assert_eq!(disabled.status(), 401);
+        assert_eq!(disabled.wire(), "{\"error\":\"invalid_client\"}\n");
+        let malformed = Failed("invalid client row").token_error();
+        assert_eq!(malformed.status(), 500);
+        assert_eq!(
+            malformed.wire(),
+            "{\"error\":\"server_error\",\"error_description\":\"invalid client row\"}\n"
+        );
+
+        for (source, entry) in [
+            (
+                include_str!("oidc/grants.rs"),
+                "pub async fn code_exchange(",
+            ),
+            (include_str!("oidc/consumers.rs"), "pub async fn revoke("),
+        ] {
+            let (_, body) = source.split_once(entry).unwrap();
+            let (body, _) = body.split_once("\n}").unwrap();
+            assert!(
+                body.split(';').any(|statement| {
+                    statement.contains("lookup_client(")
+                        && statement.contains(".map_err(ClientLookupError::token_error)")
+                }),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
     fn token_client_rejection_is_distinct_from_lookup_failure() -> Result<(), &'static str> {
         let missing = decode_client("example", Ok(&[]))
             .err()

@@ -388,9 +388,17 @@ fn parse_feed(body: &[u8]) -> Result<Vec<ics::Event>, FetchError> {
                 // A dropped component marker must not turn its body into
                 // calendar metadata and an apparently empty replacement.
                 if (name.eq_ignore_ascii_case("VERSION") && value != "2.0")
-                    || ["DTSTART", "DTEND", "RRULE", "EXDATE", "RECURRENCE-ID"]
-                        .iter()
-                        .any(|key| name.eq_ignore_ascii_case(key))
+                    || [
+                        "DTSTART",
+                        "DTEND",
+                        "DUE",
+                        "RRULE",
+                        "RDATE",
+                        "EXDATE",
+                        "RECURRENCE-ID",
+                    ]
+                    .iter()
+                    .any(|key| name.eq_ignore_ascii_case(key))
                 {
                     return Err(invalid());
                 }
@@ -547,6 +555,8 @@ mod tests {
             "BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20260701T090000Z\nEND:VEVENT\n",
             "BEGIN:VEVENT\nUID:one\nRDATE:20260701T090000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20260701T090000Z\nSTATUS:CANCELLED\nEND:VEVENT\n",
             "DTSTART:20260701T090000Z\n",
+            "UID:task\ndue;VALUE=DATE:20260701\n",
+            "UID:series\nRDATE:20260701T090000Z\n",
             "BEGIN:VEEVENT\nUID:typo\nEND:VEEVENT\n",
             "END:VCALENDAR\nBEGIN:VCALENDAR\n",
             "<html>not an empty calendar</html>\n",

@@ -47,7 +47,7 @@ fn valid_forward_parts(user: &str, domain: &str) -> bool {
     if let Some(inner) = user.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
-            if c == '"' || (c == '\\' && chars.next().is_none()) {
+            if c == '"' || (c == '\\' && !matches!(chars.next(), Some(' '..='~'))) {
                 return false;
             }
         }
@@ -57,9 +57,10 @@ fn valid_forward_parts(user: &str, domain: &str) -> bool {
     match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Some(inner) => valid_address_literal(inner),
         None => domain.split('.').all(|label| {
-            // RFC 5321 §4.1.2. The DNS octet limit applies to the ASCII form.
+            // Punycode needs at least one octet per scalar after the xn-- prefix.
+            let max_chars = if label.is_ascii() { 63 } else { 59 };
             !label.is_empty()
-                && (!label.is_ascii() || label.len() <= 63)
+                && label.chars().count() <= max_chars
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label

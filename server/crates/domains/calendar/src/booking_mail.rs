@@ -425,6 +425,13 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     };
     let (start_dt, start) = parse(&p.start)?;
     let (end_dt, end) = parse(&p.end)?;
+    crate::imip::validate_invite_fields(
+        p.sequence.unwrap_or(0),
+        p.status.as_deref().unwrap_or_default(),
+        all_day,
+        (start_dt, start),
+        (end_dt, end),
+    )?;
     let uid = p.uid.clone().unwrap_or_default();
     let title = p.title.clone().unwrap_or_default();
     let description = p.description.clone().unwrap_or_default();
@@ -507,6 +514,9 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
         calendar += &format!("DTEND;VALUE=DATE:{}\r\n", end_dt.strftime("%Y%m%d"));
     } else {
         for (property, wall, instant) in [("DTSTART", start_dt, start), ("DTEND", end_dt, end)] {
+            if property == "DTEND" && start == end {
+                continue;
+            }
             // RFC 5545 resolves a repeated local time to its first instant.
             if tz != "UTC" && local.to_timestamp(wall).ok() == Some(instant) {
                 calendar += &format!(
@@ -705,6 +715,21 @@ mod tests {
         assert!(alone.mime.contains("\r\nTo: host@example.test\r\n"));
         event["attendees"] = serde_json::json!([]);
         assert!(invite(&event.to_string()).unwrap().is_none());
+    }
+
+    #[test]
+    fn booking_rejects_invalid_sequence_and_multiline_status() {
+        let mut event = serde_json::json!({
+            "uid":"slot", "start":"2026-12-02T10:00:00Z", "end":"2026-12-02T11:00:00Z",
+            "organizerEmail":"host@example.test", "attendees":[{"email":"guest@example.test"}]
+        });
+        for sequence in [-1, i64::from(i32::MAX) + 1] {
+            event["sequence"] = sequence.into();
+            assert!(matches!(invite(&event.to_string()), Err(e) if e == "invalid sequence"));
+        }
+        event["sequence"] = 0.into();
+        event["status"] = "confirmed\r\nSTATUS:CANCELLED".into();
+        assert!(matches!(invite(&event.to_string()), Err(e) if e == "invalid event status"));
     }
 
     #[test]

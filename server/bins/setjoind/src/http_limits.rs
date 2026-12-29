@@ -72,6 +72,20 @@ struct State {
     unflushed_write: Option<Instant>,
 }
 
+impl State {
+    fn header_or_idle_deadline(&self, idle: Duration) -> Option<Instant> {
+        self.header.or_else(|| {
+            (self.requests.is_empty() && self.unflushed_write.is_none())
+                .then(|| deadline(self.idle_since, idle))
+        })
+    }
+
+    fn latch_input_timeout(&mut self, now: Instant, idle: Duration) {
+        let at = self.header_or_idle_deadline(idle);
+        self.timed_out |= at.is_some_and(|at| at <= now);
+    }
+}
+
 pub(crate) struct Activity {
     state: watch::Sender<State>,
     limits: HttpLimits,
@@ -101,6 +115,7 @@ impl Activity {
             id = state.next_id;
             state.next_id += 1;
             let now = Instant::now();
+            state.latch_input_timeout(now, self.limits.idle);
             let write = deadline(now, self.limits.write);
             let read = state
                 .header
@@ -138,8 +153,11 @@ impl Activity {
     fn input(&self, http2: bool) {
         self.state.send_if_modified(|state| {
             if http2 {
-                if state.header.take().is_some() {
-                    state.idle_since = Instant::now();
+                if state.header.is_some() {
+                    let now = Instant::now();
+                    state.latch_input_timeout(now, self.limits.idle);
+                    state.header = None;
+                    state.idle_since = now;
                     true
                 } else {
                     false
@@ -154,7 +172,9 @@ impl Activity {
                     .values()
                     .all(|request| request.read.is_none())
             {
-                state.header = Some(deadline(Instant::now(), self.limits.read));
+                let now = Instant::now();
+                state.latch_input_timeout(now, self.limits.idle);
+                state.header = Some(deadline(now, self.limits.read));
                 true
             } else {
                 false
@@ -206,19 +226,13 @@ impl Activity {
                         return;
                     }
                     state
-                        .header
+                        .header_or_idle_deadline(self.limits.idle)
                         .into_iter()
                         .chain(state.pending_write)
                         .chain(state.unflushed_write)
                         .chain(state.requests.values().flat_map(|request| {
                             request.read.into_iter().chain(Some(request.write))
                         }))
-                        .chain(
-                            (state.requests.is_empty()
-                                && state.unflushed_write.is_none()
-                                && state.header.is_none())
-                            .then_some(deadline(state.idle_since, self.limits.idle)),
-                        )
                         .min()
                 };
             match deadline {
@@ -499,6 +513,7 @@ impl HttpBody for ResponseBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     #[test]
     fn rejects_unrepresentable_listener_deadlines() {
@@ -544,6 +559,46 @@ mod tests {
         let activity = Activity::new(limits);
         activity.expired().await;
         assert_eq!(Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_h1_request_cannot_clear_an_expired_header() {
+        let limits = HttpLimits::default();
+        let activity = Activity::new(limits);
+        activity.input(false);
+        tokio::time::advance(limits.read).await;
+        let (_request, _) = activity.start(true);
+        assert!(activity.expired().now_or_never().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_h2_preface_cannot_clear_an_expired_read() {
+        let limits = HttpLimits::default();
+        let activity = Activity::new(limits);
+        tokio::time::advance(limits.read).await;
+        activity.input(true);
+        assert!(activity.expired().now_or_never().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_input_respects_the_idle_deadline_on_h1_and_h2() {
+        let limits = HttpLimits::default();
+        for http2 in [false, true] {
+            for expired in [false, true] {
+                let activity = Activity::new(limits);
+                activity.input(http2);
+                let (first, _) = activity.start(true);
+                drop(first);
+                activity.write_started();
+                activity.write_flushed();
+
+                let remaining = if expired { 0 } else { 1 };
+                tokio::time::advance(limits.idle - Duration::from_millis(remaining)).await;
+                activity.input(http2);
+                let (_next, _) = activity.start(true);
+                assert_eq!(activity.expired().now_or_never().is_some(), expired);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -226,9 +226,9 @@ pub async fn code_exchange(
     // BEFORE the single-use code is consumed, so a code holder who cannot
     // authenticate cannot burn it (frozen Go consumes first).
 
-    let client = client(exec, get("client_id"))
+    let client = lookup_client(exec, get("client_id"))
         .await
-        .map_err(|_| OAuthError::new("invalid_client", ""))?;
+        .map_err(ClientLookupError::token_error)?;
     if !client.public && !secret(exec, &client.id, get("client_secret")).await {
         return Err(OAuthError::new(
             "invalid_client",
