@@ -307,10 +307,29 @@ fn forwarding_enforces_smtp_octet_limits_on_save_and_reload() -> Result<(), Erro
     let domain = format!("{}.{label}.{label}.test", "a".repeat(56));
     let limit = format!("{local}@{domain}");
     assert_eq!(limit.len(), 254);
-    for (address, valid) in [
-        (format!("{local}a@example.test"), false),
-        (format!("{local}@a{domain}"), false),
-        (limit, true),
+    // A single é encodes to xn--9ca, eight octets with its DNS length byte.
+    let prefix = "é.".repeat(30);
+    for (address, error) in [
+        (format!("{local}a@example.test"), Some(Error::Limit)),
+        (format!("{local}@a{domain}"), Some(Error::Limit)),
+        (limit, None),
+        (format!("team@{}.test", "é".repeat(57)), None),
+        (
+            format!("team@{}.test", "é".repeat(58)),
+            Some(Error::Invalid),
+        ),
+        (format!("team@a{}.test", "é".repeat(55)), None),
+        (
+            format!("team@a{}.test", "é".repeat(56)),
+            Some(Error::Invalid),
+        ),
+        (format!("team@é{}.test", "ü".repeat(55)), None),
+        (
+            format!("team@é{}.test", "ü".repeat(56)),
+            Some(Error::Invalid),
+        ),
+        (format!("team@{prefix}abcdefgh.test"), None),
+        (format!("team@{prefix}abcdefghi.test"), Some(Error::Invalid)),
     ] {
         let actions = [Action::ForwardTo(&address)];
         let draft = Row {
@@ -323,18 +342,18 @@ fn forwarding_enforces_smtp_octet_limits_on_save_and_reload() -> Result<(), Erro
         };
         let mut e = loaded(STEP)?;
         e.edit(AUTH, draft)?;
-        if valid {
+        if let Some(error) = error {
+            assert_eq!(e.save(AUTH), Err(error));
+            let load = e.load(SCOPE)?;
+            assert_eq!(e.loaded(load, Some(&[draft])), Err(error));
+            assert_eq!(e.rows(), &[STEP]);
+            assert_eq!(e.draft(), Some(draft));
+        } else {
             let save = e.save(AUTH)?;
             e.finish(AUTH, save, true)?;
             let load = e.load(SCOPE)?;
             e.loaded(load, Some(&[draft]))?;
             assert_eq!(e.rows(), &[draft]);
-        } else {
-            assert_eq!(e.save(AUTH), Err(Error::Limit));
-            let load = e.load(SCOPE)?;
-            assert_eq!(e.loaded(load, Some(&[draft])), Err(Error::Limit));
-            assert_eq!(e.rows(), &[STEP]);
-            assert_eq!(e.draft(), Some(draft));
         }
     }
     Ok(())
@@ -920,6 +939,36 @@ fn failed_load_retries_in_place_and_late_results_preserve_edits() -> Result<(), 
         w.finish(AUTH, fresh, Receipt::Load(Some(&original)))?,
         Outcome::Preserved
     );
+    Ok(())
+}
+
+#[test]
+fn welcome_load_denied_at_completion_requires_a_fresh_read() -> Result<(), Error> {
+    let original = config();
+    let revoked = Access {
+        welcome_admin: false,
+        ..AUTH
+    };
+    for data in [None, Some(&original)] {
+        let mut w = Welcome::new(AUTH, &original, Locale::De)?;
+        w.insert(AUTH, SELECTION, "{{Email}}")?;
+        let load = w.begin(AUTH, MailOp::Load)?;
+        assert_eq!(
+            w.finish(revoked, load, Receipt::Load(data)),
+            Err(Error::Permission)
+        );
+        assert!(w.load_failed());
+        assert_eq!(w.begin(AUTH, MailOp::Test), Err(Error::ReadOnly));
+        assert_eq!(w.begin(AUTH, MailOp::Save), Err(Error::ReadOnly));
+        let retry = w.begin(AUTH, MailOp::Load)?;
+        assert_eq!(
+            w.finish(AUTH, retry, Receipt::Load(Some(&original)))?,
+            Outcome::Preserved
+        );
+        assert_eq!(w.current(AUTH)?.html, "😀{{Email}}");
+        let save = w.begin(AUTH, MailOp::Save)?;
+        assert_eq!(w.finish(AUTH, save, Receipt::Save(true))?, Outcome::Success);
+    }
     Ok(())
 }
 

@@ -322,6 +322,9 @@ impl Welcome {
             return Err(Error::Stale);
         }
         self.requests.consume(ticket)?;
+        if op == Operation::Load {
+            self.load_failed = true;
+        }
         self.check(access)?;
         if op != Operation::Load {
             self.requests.scope.write(access)?;
@@ -329,7 +332,6 @@ impl Welcome {
         let changed = ticket.request.revision != self.revision;
         match receipt {
             Receipt::Load(data) => {
-                self.load_failed = true;
                 let Some(data) = data else {
                     return Ok(Outcome::Failed);
                 };
