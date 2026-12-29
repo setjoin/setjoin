@@ -202,6 +202,19 @@ pub async fn restore_version(
         .await
 }
 
+fn restore_parts(mut prepared: Value) -> Result<(Value, Option<Value>), StatementFailure> {
+    let fields = prepared.as_object_mut().ok_or_else(invalid_result)?;
+    let saved = fields.remove("saved").unwrap_or(Value::Null);
+    let source = fields.remove("source");
+    if (saved.is_null() && source.is_none())
+        || (!saved.is_null() && !saved.is_object())
+        || source.as_ref().is_some_and(|value| !value.is_object())
+    {
+        return Err(invalid_result());
+    }
+    Ok((saved, source))
+}
+
 async fn restore_locked(
     tx: &mut setjoin_pg::UserTx<setjoin_pg::ReadWrite>,
     actor: i64,
@@ -211,9 +224,9 @@ async fn restore_locked(
     store: &impl RestoreStore,
 ) -> Result<Value, StatementFailure> {
     let args: &[&(dyn ToSql + Sync)] = &[&actor, &node, &payload];
-    let mut prepared = first_json(&tx.query_contract(&sql::RESTORE_PREPARE, args).await?)?;
-    let mut saved = prepared["saved"].take();
-    if let Some(mut source) = prepared.get_mut("source").map(Value::take) {
+    let prepared = first_json(&tx.query_contract(&sql::RESTORE_PREPARE, args).await?)?;
+    let (mut saved, source) = restore_parts(prepared)?;
+    if let Some(mut source) = source {
         let space = source["spaceId"]
             .as_i64()
             .filter(|s| *s > 0)
@@ -353,6 +366,43 @@ mod tests {
                 .is_none());
             Ok(())
         }
+    }
+
+    #[test]
+    fn restore_preparation_requires_an_object_with_a_receipt_or_source() {
+        for invalid in [
+            Value::Null,
+            json!(false),
+            json!(1),
+            json!("error"),
+            json!([]),
+            json!({}),
+            json!({"saved": null}),
+            json!({"saved": false}),
+            json!({"source": null}),
+            json!({"source": []}),
+        ] {
+            assert!(restore_parts(invalid).is_err());
+        }
+        let saved = json!({"_result": {"versionId": 9}});
+        let source = json!({"sourceVersionId": 7});
+        assert_eq!(
+            restore_parts(json!({"saved": saved})),
+            Ok((saved.clone(), None))
+        );
+        for transfer in [
+            json!({"source": source}),
+            json!({"saved": null, "source": source}),
+        ] {
+            assert_eq!(
+                restore_parts(transfer),
+                Ok((Value::Null, Some(source.clone())))
+            );
+        }
+        assert_eq!(
+            restore_parts(json!({"saved": saved, "source": source})),
+            Ok((saved, Some(source)))
+        );
     }
 
     #[test]

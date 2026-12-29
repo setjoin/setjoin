@@ -17,7 +17,30 @@ const WINDOW: Duration = Duration::from_secs(60);
 
 pub struct DriveWatch {
     dsn: String,
-    recent: Mutex<HashMap<(i64, i64, String), Instant>>,
+    recent: Mutex<Recent>,
+}
+
+struct Recent {
+    entries: HashMap<(i64, i64, String), Instant>,
+    last_sweep: Instant,
+}
+
+impl Recent {
+    fn reserve(&mut self, key: (i64, i64, String), now: Instant) -> bool {
+        if now.duration_since(self.last_sweep) >= WINDOW {
+            self.entries.retain(|_, t| now.duration_since(*t) < WINDOW);
+            self.last_sweep = now;
+        }
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|t| now.duration_since(*t) < WINDOW)
+        {
+            return false;
+        }
+        self.entries.insert(key, now);
+        true
+    }
 }
 
 enum Event {
@@ -44,7 +67,10 @@ impl DriveWatch {
     pub fn new(worker_dsn: String) -> Self {
         Self {
             dsn: worker_dsn,
-            recent: Mutex::new(HashMap::new()),
+            recent: Mutex::new(Recent {
+                entries: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
         }
     }
 
@@ -59,14 +85,9 @@ impl DriveWatch {
         let reserved_at = {
             let mut recent = cache()?;
             let now = Instant::now();
-            let key = (user, node, op.to_owned());
-            if recent
-                .get(&key)
-                .is_some_and(|t| now.duration_since(*t) < WINDOW)
-            {
+            if !recent.reserve((user, node, op.to_owned()), now) {
                 return Ok(());
             }
-            recent.insert(key, now);
             now
         };
         let delivery = send.await;
@@ -74,8 +95,8 @@ impl DriveWatch {
             // A later window may already have replaced this reservation.
             let mut recent = cache()?;
             let key = (user, node, op.to_owned());
-            if recent.get(&key) == Some(&reserved_at) {
-                recent.remove(&key);
+            if recent.entries.get(&key) == Some(&reserved_at) {
+                recent.entries.remove(&key);
             }
         }
         delivery.map(drop)
@@ -217,6 +238,23 @@ mod tests {
             event(r#"{"spaceId":1,"kind":"lock","nodeId":1}"#),
             Some((1, Event::Lock(1)))
         ));
+    }
+
+    #[test]
+    fn watch_sweep_drops_idle_keys_and_preserves_live_reservations() {
+        let start = Instant::now();
+        let mut recent = Recent {
+            entries: HashMap::new(),
+            last_sweep: start,
+        };
+        let idle = (1, 2, "lock".to_owned());
+        let live = (1, 3, "lock".to_owned());
+        let later = start + Duration::from_secs(1);
+        assert!(recent.reserve(idle.clone(), start));
+        assert!(recent.reserve(live.clone(), later));
+        assert!(!recent.reserve(live.clone(), start + WINDOW));
+        assert!(!recent.entries.contains_key(&idle));
+        assert!(recent.reserve(live, later + WINDOW));
     }
 
     #[tokio::test]
