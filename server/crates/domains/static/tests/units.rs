@@ -130,6 +130,9 @@ fn autoconfig_domain_is_the_lowercase_host_without_port() {
         ("MAIL.test:8443", "mail.test"),
         ("[::1]:80", "::1"),
         ("[::1]", "[::1]"),
+        ("[Mail.Test]:443]", "[mail.test]:443]"),
+        ("[Mail.Test]:[443", "[mail.test]:[443"),
+        ("[[Mail.Test]:443", "[[mail.test]:443"),
         ("a:b:c", "a:b:c"),
     ] {
         assert_eq!(wellknown::autoconfig_domain(host), want, "{host}");

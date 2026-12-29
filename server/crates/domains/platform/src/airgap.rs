@@ -171,7 +171,7 @@ impl Target {
 }
 
 pub fn valid_part(part: &str) -> bool {
-    !part.is_empty() && !matches!(part, "." | "..") && !part.contains(['/', '\\'])
+    !part.is_empty() && !matches!(part, "." | "..") && !part.contains(['/', '\\', '\0'])
 }
 impl Store {
     pub fn load(dir: impl AsRef<Path>, root: impl AsRef<Path>) -> Result<Self, String> {
@@ -216,7 +216,11 @@ impl Store {
             else {
                 continue;
             };
-            if !valid_part(&bundle.slug) || !valid_part(&bundle.filename) || bundle.size_bytes < 0 {
+            if path.file_stem() != Some(std::ffi::OsStr::new(&bundle.slug))
+                || !valid_part(&bundle.slug)
+                || !valid_part(&bundle.filename)
+                || bundle.size_bytes < 0
+            {
                 continue;
             }
             let Ok((metadata, expiry)) = store.authenticate(&bundle) else {
@@ -568,6 +572,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn load_only_indexes_and_raises_the_floor_for_the_signed_slug_sidecar() {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("updates");
+        std::fs::create_dir(&dir).unwrap();
+        let roots = parent.path().join("roots.json");
+        let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+        let document = serde_json::json!({"schema_version":1,"purpose":"offline-update","keys":[{
+            "id":"client","algorithm":"ed25519","public_key":STANDARD_NO_PAD.encode(pair.public_key())
+        }]});
+        std::fs::write(&roots, document.to_string()).unwrap();
+        let payload = dir.join("desktop.arm_client.bin");
+        std::fs::write(&payload, b"data").unwrap();
+        let mut target = Target {
+            schema_version: 1,
+            metadata_version: 7,
+            expires_at: "2100-01-01T00:00:00Z".into(),
+            slug: "desktop.arm".into(),
+            version: "1.0".into(),
+            platform: "desktop".into(),
+            filename: "client.bin".into(),
+            size_bytes: 4,
+            sha256: format!("{:x}", Sha256::digest(b"data")),
+            key_id: "client".into(),
+            ..Target::default()
+        };
+        target.signature = STANDARD_NO_PAD.encode(pair.sign(&target.canonical().unwrap()).as_ref());
+        let bundle = Bundle {
+            target_metadata: serde_json::to_string(&target).unwrap(),
+            slug: target.slug,
+            version: target.version,
+            platform: target.platform,
+            filename: target.filename,
+            size_bytes: target.size_bytes,
+            sha256: target.sha256,
+            metadata_version: target.metadata_version,
+            expires_at: target.expires_at,
+            key_id: target.key_id,
+            ..Bundle::default()
+        };
+        let misplaced = dir.join("other_payload.json");
+        std::fs::write(&misplaced, Store::encode_bundle(&bundle)).unwrap();
+        let store = Store::load(&dir, &roots).unwrap();
+        assert_eq!(store.appcast(), "{\"updates\":[]}\n");
+        assert!(store.file(&bundle.slug, &bundle.filename).is_none());
+        assert!(store.state.read().unwrap().floor.is_empty());
+
+        std::fs::rename(misplaced, dir.join("desktop.arm.json")).unwrap();
+        let store = Store::load(&dir, &roots).unwrap();
+        assert_eq!(store.file(&bundle.slug, &bundle.filename), Some(payload));
+        assert_eq!(store.state.read().unwrap().floor[&bundle.slug], 7);
+    }
+
+    #[test]
     fn bundle_paths_cannot_alias_another_payload_or_sidecar() {
         let bundle = |slug: &str, filename: &str| Bundle {
             slug: slug.into(),
@@ -627,6 +689,7 @@ mod tests {
         assert!(!valid_part(r"foo\bar.tar.gz"));
         assert!(!valid_part("../evil.tar.gz"));
         assert!(!valid_part("a/b.tar.gz"));
+        assert!(!valid_part("client\0.bin"));
         assert!(!valid_part(""));
     }
 

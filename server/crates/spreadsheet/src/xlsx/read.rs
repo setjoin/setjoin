@@ -1003,6 +1003,11 @@ fn parse_sheet(
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
                 }
+                if has_relationship_attr_deep(child) {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: <{name}> contains a relationship reference that would dangle"
+                    )));
+                }
                 validate_merge_cells(child, styles, part)?;
                 layout
                     .after_data
@@ -1083,6 +1088,11 @@ fn parse_sheet(
     }
     let sheet_data =
         sheet_data.ok_or_else(|| Error::Invalid(format!("{part}: missing <sheetData>")))?;
+    if has_relationship_attr(root) || has_relationship_attr(sheet_data) {
+        return Err(Error::Unsupported(format!(
+            "{part}: unexpected relationship reference on worksheet or sheetData"
+        )));
+    }
     let (rows, array_anchors) = parse_sheet_data(
         sheet_data,
         xml,
@@ -1223,6 +1233,11 @@ fn parse_sheet_data(
             return Err(Error::Unsupported(format!(
                 "{part}: sheetData child <{}> is not supported",
                 row_node.tag_name().name()
+            )));
+        }
+        if has_relationship_attr(row_node) {
+            return Err(Error::Unsupported(format!(
+                "{part}: unexpected relationship reference on row"
             )));
         }
         let row_index = match attr_value(row_node, "r") {
@@ -2545,9 +2560,10 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         }
         for rule in &mut parsed.conditional_formats {
             if let Some(dxf_id) = rule.dxf_id {
-                if let Some(style) = styles.dxf(dxf_id) {
-                    rule.style = style.clone();
-                }
+                let style = styles.dxf(dxf_id).ok_or_else(|| {
+                    Error::Invalid(format!("{}: cfRule has missing dxfId {dxf_id}", raw.part))
+                })?;
+                rule.style = style.clone();
             }
         }
         for (addr, end_opt) in parsed.array_anchors {
@@ -3084,6 +3100,42 @@ mod tests {
             Err(Error::Unsupported(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn conditional_format_rejects_missing_differential_style() {
+        let xml = worksheet_xml(
+            r#"<sheetData/><conditionalFormatting sqref="A1">
+                <cfRule type="expression" priority="1" dxfId="0"><formula>1</formula></cfRule>
+            </conditionalFormatting>"#,
+        );
+        let bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+        assert!(matches!(
+            Workbook::from_bytes(&bytes),
+            Err(Error::Invalid(message)) if message.contains("missing dxfId 0")
+        ));
+    }
+
+    #[test]
+    fn worksheet_layout_rejects_dangling_relationships_by_namespace() {
+        for body in [
+            r#"<worksheet link:id="missing"><sheetData/></worksheet>"#,
+            r#"<worksheet><sheetData link:id="missing"/></worksheet>"#,
+            r#"<worksheet><sheetData><row link:id="missing"/></sheetData></worksheet>"#,
+            r#"<worksheet><sheetData/><mergeCells link:id="missing"/></worksheet>"#,
+            r#"<worksheet><sheetData/><mergeCells>
+                <mergeCell ref="A1:B1" link:id="missing"/>
+            </mergeCells></worksheet>"#,
+        ] {
+            let xml = body.replace(
+                "<worksheet",
+                &format!(r#"<worksheet xmlns="{MAIN_NS}" xmlns:link="{OFFICE_REL_NS}""#),
+            );
+            assert!(
+                matches!(parse_sheet_xml(&xml), Err(Error::Unsupported(_))),
+                "{body}"
+            );
+        }
     }
 
     #[test]

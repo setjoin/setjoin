@@ -70,7 +70,8 @@ fn split_host_port(h: &str) -> Option<&str> {
     if let Some(rest) = h.strip_prefix('[') {
         let end = rest.find(']')?;
         let port = rest[end + 1..].strip_prefix(':')?;
-        return (!port.contains(':')).then_some(&rest[..end]);
+        let host = &rest[..end];
+        return (!host.contains('[') && !port.contains([':', '[', ']'])).then_some(host);
     }
     let i = h.rfind(':')?;
     let host = &h[..i];

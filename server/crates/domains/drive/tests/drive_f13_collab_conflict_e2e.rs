@@ -188,6 +188,25 @@ fn revoked_or_changed_grants_cannot_save_or_read_conflict_history() {
 }
 
 #[test]
+fn committed_draft_cannot_be_replayed_after_two_more_saves() -> Result<(), Error> {
+    let grant = editor(1, 101);
+    let live = Some(grant);
+    let mut file = CollabFile::new(grant.file, App::PdfSet, version(30, 4, 25), 7);
+    let first = file.open(live, App::PdfSet, id(30), 4, 0, 10)?;
+    let current = advance(&mut file, first, grant, version(40, 5, 30), 1);
+    let current = advance(&mut file, current, grant, version(50, 6, 40), 2);
+    let head = version(60, 7, 50);
+    let current = advance(&mut file, current, grant, head, 3);
+
+    for edit in [first, current] {
+        assert_eq!(file.save(edit, live, id(40), 4), Err(Error::ReusedVersion));
+        assert_eq!(file.head(), head);
+    }
+    advance(&mut file, current, grant, version(45, 8, 60), 5);
+    Ok(())
+}
+
+#[test]
 fn rejected_opens_and_reused_draft_ids_preserve_lock_and_lineage() {
     let grant = editor(1, 101);
     let live = Some(grant);
