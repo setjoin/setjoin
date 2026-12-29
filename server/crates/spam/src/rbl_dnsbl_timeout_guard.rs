@@ -347,7 +347,9 @@ impl<'a> Batch<'a> {
                     return Poll::Ready(Answer::Timeout);
                 }
                 let reply = query.as_mut().poll(cx);
-                if start.elapsed() >= self.timeout {
+                if start.elapsed() >= self.timeout
+                    || (reply.is_ready() && timer.as_mut().poll(cx).is_ready())
+                {
                     Poll::Ready(Answer::Timeout)
                 } else {
                     reply
@@ -704,6 +706,35 @@ mod tests {
             result.as_mut().poll(&mut cx),
             Poll::Ready(Verdict::TempFail)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_reached_during_lookup_poll_prevents_a_clean_verdict() -> Result<(), Denial> {
+        use std::cell::Cell;
+
+        for (strict, expected) in [(true, Verdict::TempFail), (false, Verdict::Inconclusive)] {
+            let elapsed = Cell::new(false);
+            let batch = guard()?.admit(7, 0, Policy { strict, ..POLICY }, PEER, ONE)?;
+            let result = poll(batch.resolve(
+                |_, _| {
+                    poll_fn(|_| {
+                        elapsed.set(true);
+                        Poll::Ready(Answer::NoData)
+                    })
+                },
+                |_| {
+                    poll_fn(|_| {
+                        if elapsed.get() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+            ));
+            assert_eq!(result, Poll::Ready(expected));
+        }
         Ok(())
     }
 

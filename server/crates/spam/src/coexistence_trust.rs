@@ -326,6 +326,7 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
     };
     let mut instance = None;
     let mut cv = None;
+    let mut signed_from = false;
     let mut seen = std::collections::HashSet::new();
     for tag in tags.split_terminator(';') {
         let (key, body) = tag.split_once('=').ok_or(InvalidArc)?;
@@ -343,7 +344,17 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
         if name.eq_ignore_ascii_case("ARC-Seal") && key.eq_ignore_ascii_case("h") {
             return Err(InvalidArc);
         }
-        if key.eq_ignore_ascii_case("i") {
+        if key == "h" {
+            // Each AMS inherits RFC 6376's From requirement, including older
+            // instances for which only the seal chain was verified.
+            for field in body.split(':') {
+                let field = field.trim_matches([' ', '\t']);
+                if field.is_empty() || !field.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(InvalidArc);
+                }
+                signed_from |= field.eq_ignore_ascii_case("From");
+            }
+        } else if key.eq_ignore_ascii_case("i") {
             if (!aar && key != "i")
                 || instance.is_some()
                 || body.starts_with('0')
@@ -366,7 +377,7 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
         if !cv.ok_or(InvalidArc)?.eq_ignore_ascii_case(expected) {
             return Err(InvalidArc);
         }
-    } else if cv.is_some() {
+    } else if cv.is_some() || (!aar && !signed_from) {
         return Err(InvalidArc);
     }
     Ok((1_u64 << (i - 1), spf_pass))
@@ -791,6 +802,25 @@ mod tests {
             ("SpF/1=PaSs; dkim=fail", Ok(Trust::InternalRelayArc)),
         ] {
             let original = arc_set(1).replace("spf=pass", result);
+            let raw = format!("{RECEIVED}{}{original}{FROM}\r\n", arc_set(2));
+            let proof = Evidence {
+                spf: Spf::Fail,
+                arc: verified(2),
+                ..evidence(&raw)
+            };
+            assert_eq!(decide(proof).map(|d| d.trust), expected);
+        }
+    }
+
+    #[test]
+    fn every_arc_message_signature_requires_a_complete_list_covering_from() {
+        for (signed, expected) in [
+            ("s=mail", Err(InvalidArc)),
+            ("h=subject:x-from", Err(InvalidArc)),
+            ("h=from::subject", Err(InvalidArc)),
+            ("h=subject : FrOm : date", Ok(Trust::InternalRelayArc)),
+        ] {
+            let original = arc_set(1).replace("h=from", signed);
             let raw = format!("{RECEIVED}{}{original}{FROM}\r\n", arc_set(2));
             let proof = Evidence {
                 spf: Spf::Fail,
