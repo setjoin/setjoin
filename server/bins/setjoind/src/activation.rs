@@ -520,6 +520,10 @@ impl SdNotify {
             return Ok(false);
         };
         let sock = UnixDatagram::unbound()?;
+        if state == "STOPPING=1" {
+            // A full notification queue must not stall the shutdown deadline.
+            sock.set_nonblocking(true)?;
+        }
         #[cfg(target_os = "linux")]
         if let Some(abstract_name) = target.strip_prefix('@') {
             use std::os::linux::net::SocketAddrExt;
@@ -706,6 +710,30 @@ mod tests {
         let mut buf = [0u8; 1];
         assert_eq!(peer1.read(&mut buf).unwrap(), 0);
         assert_eq!(peer2.read(&mut buf).unwrap(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_does_not_wait_for_a_full_notification_queue() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notify.sock");
+        let server = UnixDatagram::bind(&path)?;
+        let filler = UnixDatagram::unbound()?;
+        filler.set_nonblocking(true)?;
+        let full = (0..65_536).find_map(|_| filler.send_to(b"x", &path).err());
+        assert_eq!(full.map(|e| e.kind()), Some(std::io::ErrorKind::WouldBlock));
+
+        let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let _ = tx.send(notify.notify_stopping());
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Release a blocked sender even if the regression returns.
+        server.recv(&mut [0])?;
+        assert!(sender.join().is_ok());
+        assert!(matches!(result, Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        Ok(())
     }
 
     #[test]

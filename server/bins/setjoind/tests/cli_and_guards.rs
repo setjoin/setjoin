@@ -112,6 +112,9 @@ async fn non_unicode_environment_is_refused_without_echoing_input() {
         (key, invalid),
         (invalid, key),
         (OsStr::new("NOTIFY_SOCKET"), invalid),
+        (OsStr::new("LISTEN_PID"), invalid),
+        (OsStr::new("LISTEN_FDS"), invalid),
+        (OsStr::new("LISTEN_FDNAMES"), invalid),
     ] {
         let mut child = Command::new(common::setjoind_bin())
             .arg("--subsystems=http")
