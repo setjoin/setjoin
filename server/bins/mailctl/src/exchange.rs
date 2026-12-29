@@ -29,6 +29,13 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             &["json", "offline", "doctor"],
             false,
         );
+        if !f.positional.is_empty() {
+            return Err(Failure::from(concat!(
+                "usage: mailctl exchange assess preflight [--offline] [--doctor] [--json] ",
+                "[--write-config <new-file>]"
+            ))
+            .exit(2));
+        }
         let registry: Value = serde_json::from_slice(REGISTRY).unwrap();
         let runtime = format!(
             "{}/{}",
@@ -73,7 +80,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     }
     if verb == "sample" {
         let f = crate::flags::parse("exchange assess sample", a, &["output"], &["json"], false);
-        if f.get("output").is_empty() {
+        if !f.positional.is_empty() || f.get("output").is_empty() {
             return Err(Failure::from(
                 "usage: mailctl exchange assess sample --output <new-dir> [--json]",
             )
@@ -335,7 +342,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             .map_err(api_exit)?;
         let id = run["id"].as_i64().unwrap_or(0);
         let generation = run["generation"].as_i64().unwrap_or(0);
-        if id < 1 || generation < 1 {
+        if id < 1 || generation < 1 || run.get("error").is_some() {
             return Err(
                 Failure::from("IMPORT-004: server returned an invalid run receipt").exit(10),
             );
@@ -359,10 +366,17 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             .map_err(api_exit)?;
         let artifact: Value =
             crate::offline::strict(&response).map_err(|e| Failure::from(e).exit(6))?;
-        if artifact.as_object().is_none_or(|obj| obj.is_empty())
+        let committed = artifact["runGeneration"]
+            .as_i64()
+            .is_some_and(|g| generation.checked_add(1).is_some_and(|next| g >= next));
+        if artifact.get("error").is_some()
+            || artifact
+                .get("runId")
+                .is_some_and(|v| v.as_i64() != Some(id))
             || artifact
                 .get("stored")
                 .is_some_and(|v| v.as_bool() != Some(true))
+            || (!committed && artifact != json!({"stored": true}))
         {
             return Err(
                 Failure::from("IMPORT-004: server returned an invalid artifact receipt").exit(10),

@@ -44,7 +44,7 @@ pub enum ConfigSecretError {
     NotEnvelope { config_key: String, detail: String },
     /// `format` or `version` is not the supported one.
     UnsupportedFormat { config_key: String },
-    /// `sourceKey` does not match the source derived from the config key.
+    /// The config key cannot be bound or its derived source differs from `sourceKey`.
     SourceMismatch { config_key: String },
     /// The record names a key version that is neither active nor retiring.
     UnavailableKeyVersion { config_key: String, version: u32 },
@@ -351,12 +351,24 @@ pub fn source_key(config_key: &str) -> String {
     }
 }
 
+fn checked_source_key(config_key: &str) -> Result<String, ConfigSecretError> {
+    if config_key.contains('\0') {
+        return Err(ConfigSecretError::SourceMismatch {
+            config_key: "[REDACTED]".into(),
+        });
+    }
+    Ok(source_key(config_key))
+}
+
 impl ConfigSecretCodec {
     /// Validate the deployment and key versions before sealing or opening records.
     pub fn new(keyring: ConfigSecretKeyring) -> Result<Self, ConfigSecretError> {
         let deployment_id = keyring.deployment_id.trim().to_owned();
         if deployment_id.is_empty() || deployment_id.len() > 255 {
             return keyring_err("config secret deployment ID must be 1..255 characters");
+        }
+        if deployment_id.contains('\0') {
+            return keyring_err("config secret deployment ID must not contain NUL");
         }
         if keyring.active_version == 0 {
             return keyring_err("config secret active key version must be non-zero");
@@ -414,7 +426,7 @@ impl ConfigSecretCodec {
         config_key: &str,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, ConfigSecretError> {
-        let source = source_key(config_key);
+        let source = checked_source_key(config_key)?;
         let aad = self.aad(&source, config_key, self.active_version);
         let sealed = envelope::seal(self.active_profile, &self.active_key, plaintext, &aad)
             .map_err(|cause| ConfigSecretError::Encrypt {
@@ -437,6 +449,7 @@ impl ConfigSecretCodec {
     }
 
     pub fn decrypt(&self, config_key: &str, stored: &[u8]) -> Result<Vec<u8>, ConfigSecretError> {
+        let source = checked_source_key(config_key)?;
         let owned = || config_key.to_owned();
         let Object(record) =
             parse_json::<Object<Record>>(stored).map_err(|_| ConfigSecretError::NotEnvelope {
@@ -448,7 +461,7 @@ impl ConfigSecretCodec {
                 config_key: owned(),
             });
         }
-        if record.source_key != source_key(config_key) {
+        if record.source_key != source {
             return Err(ConfigSecretError::SourceMismatch {
                 config_key: owned(),
             });

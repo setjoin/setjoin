@@ -462,7 +462,7 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
     } else if property == "ATTENDEE" {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid ATTENDEE")?;
         let email = calendar_address(value);
-        let (mut cn, mut role, mut status, mut rsvp) = ("", None, "needs-action".to_owned(), true);
+        let (mut cn, mut role, mut status, mut rsvp) = ("", None, None, None);
         for param in name.split(unquoted(';')).skip(1) {
             let (key, value) = param.split_once('=').ok_or("invalid ATTENDEE parameter")?;
             match key.trim().to_ascii_uppercase().as_str() {
@@ -479,14 +479,35 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
                         _ => return Err("invalid ATTENDEE role"),
                     });
                 }
-                "PARTSTAT" => status = value.to_ascii_lowercase(),
-                "RSVP" => rsvp = value.eq_ignore_ascii_case("TRUE"),
+                "PARTSTAT" => {
+                    let token = unquote(value);
+                    if status.is_some()
+                        || token.is_empty()
+                        || !token
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return Err("invalid ATTENDEE PARTSTAT");
+                    }
+                    status = Some(token);
+                }
+                "RSVP" => {
+                    if rsvp.is_some() {
+                        return Err("duplicate ATTENDEE RSVP");
+                    }
+                    rsvp = Some(match unquote(value).to_ascii_uppercase().as_str() {
+                        "TRUE" => true,
+                        "FALSE" => false,
+                        _ => return Err("invalid ATTENDEE RSVP"),
+                    });
+                }
                 _ => {}
             }
         }
         ev.attendees.push(serde_json::json!({
             "email": email, "name": common_name(cn), "role": role.unwrap_or("required"),
-            "participationStatus": status, "expectReply": rsvp
+            "participationStatus": status.unwrap_or("needs-action").to_ascii_lowercase(),
+            "expectReply": rsvp.unwrap_or(true)
         }));
     } else if is("ORGANIZER:") || is("ORGANIZER;") {
         if let Some((name, value)) = line.split_once(unquoted(':')) {
@@ -1403,6 +1424,53 @@ mod tests {
             assert_eq!(errors, 0);
             assert_eq!(feed[0].attendees, request.attendees);
             assert_eq!(parse_component(&body).unwrap().attendees, request.attendees);
+        }
+    }
+
+    #[test]
+    fn attendee_reply_parameters_preserve_defaults_and_explicit_values() {
+        let body = "BEGIN:VEVENT\r\nUID:u\r\n\
+            ATTENDEE;RSVP=FALSE;PARTSTAT=ACCEPTED:mailto:a@example.test\r\n\
+            ATTENDEE:mailto:b@example.test\r\n\
+            ATTENDEE;rsvp=\"Tr\r\n ue\";partstat=\"X-Away\":mailto:c@example.test\r\n\
+            END:VEVENT";
+        let events = parse_objects(body).unwrap();
+        let (_, request) = parse_itip(&format!("METHOD:REQUEST\r\n{body}")).unwrap();
+        assert_eq!(request.attendees.len(), 3);
+        assert_eq!(events[0].attendees, request.attendees);
+        for (index, reply, status) in [
+            (0, false, "accepted"),
+            (1, true, "needs-action"),
+            (2, true, "x-away"),
+        ] {
+            assert_eq!(request.attendees[index]["expectReply"], reply);
+            assert_eq!(request.attendees[index]["participationStatus"], status);
+        }
+    }
+
+    #[test]
+    fn attendee_reply_parameters_reject_malformed_or_repeated_values() {
+        for params in [
+            "RSVP=",
+            "RSVP=YES",
+            "RSVP=TRUE;rsvp=FALSE",
+            "RSVP=FALSE;RSVP=FALSE",
+            "PARTSTAT=\"\"",
+            "PARTSTAT=ACCEPTED,DECLINED",
+            "PARTSTAT=DECLINED;part\r\n\tstat=ACCEPTED",
+        ] {
+            let body = format!(
+                "BEGIN:VEVENT\nUID:u\nATTENDEE;{params}:mailto:guest@example.test\nEND:VEVENT"
+            );
+            assert!(parse_component(&body).is_err(), "{params}");
+            assert!(parse_objects(&body).is_err(), "{params}");
+            assert!(
+                parse_itip(&format!("METHOD:REPLY\n{body}")).is_err(),
+                "{params}"
+            );
+            let (feed, errors) = split_and_parse(body.as_bytes());
+            assert!(feed.is_empty(), "{params}");
+            assert_eq!(errors, 1, "{params}");
         }
     }
 

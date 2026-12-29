@@ -156,6 +156,8 @@ def upload(case, got, raw, doc):
 def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
     for action, usage in (
+        ("preflight", "[--offline] [--doctor] [--json] [--write-config <new-file>]"),
+        ("sample", "--output <new-dir> [--json]"),
         ("inspect", "<bundle.sja> [--json]"),
         ("diagnose", "<bundle.sja> --output <new-file>"),
         ("report", "<bundle.sja> --output <new-dir> [--format html,json] [--inventory <independent-counts.json>]"),
@@ -185,9 +187,22 @@ def check_assessment_boundaries(binary, observe, cases):
 
     raw = case["files"]["bundle.sja"]
     run = case["responses"][0]
-    calls = upload_calls(case, raw, json.loads(raw), json.loads(run["body"]))
+    receipt = json.loads(run["body"])
+    generation = receipt["generation"]
+    calls = upload_calls(case, raw, json.loads(raw), receipt)
     valid = dict(case, args=[*prefix, "--project-id", "17", "--json", path])
     upload(valid, observe(binary, valid), raw, json.loads(raw))
+    denied = {"body": compact(dict(receipt, error="denied"))}
+    failed(
+        observe(binary, dict(case, responses=[denied])),
+        "IMPORT-004: server returned an invalid run receipt",
+        calls=calls[:1],
+        code=10,
+    )
+    artifact = {"runId": receipt["id"], "runGeneration": generation + 1}
+    for committed in (artifact, dict(artifact, runGeneration=generation + 2)):
+        imported = dict(case, responses=[run, {"body": compact(committed)}])
+        upload(imported, observe(binary, imported), raw, json.loads(raw))
     invalid = "IMPORT-004: server returned an invalid artifact receipt"
     for body, code, error in (
         ('{"stored":false,"stored":true}', 6, 'duplicate JSON key "stored"'),
@@ -195,6 +210,15 @@ def check_assessment_boundaries(binary, observe, cases):
         ("{}", 10, invalid),
         ('{"stored":false}', 10, invalid),
         ('{"stored":"true"}', 10, invalid),
+        (compact({"runId": receipt["id"]}), 10, invalid),
+        ('{"error":"denied"}', 10, invalid),
+        ('{"stored":true,"error":"denied"}', 10, invalid),
+        (compact(dict(artifact, error="denied")), 10, invalid),
+        (compact(dict(artifact, stored=False)), 10, invalid),
+        (compact(dict(artifact, runId=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(artifact, runGeneration=generation)), 10, invalid),
+        (compact(dict(artifact, runGeneration=generation - 1, stored=True)), 10, invalid),
+        (compact(dict(artifact, runGeneration=str(generation + 1))), 10, invalid),
     ):
         failed(
             observe(binary, dict(case, responses=[run, {"body": body}])),
@@ -202,6 +226,19 @@ def check_assessment_boundaries(binary, observe, cases):
             calls=calls,
             code=code,
         )
+
+    maximum = 2**63 - 1
+    last_run = dict(receipt, generation=maximum)
+    responses = [
+        {"body": compact(last_run)},
+        {"body": compact(dict(artifact, runGeneration=maximum))},
+    ]
+    failed(
+        observe(binary, dict(case, responses=responses)),
+        invalid,
+        calls=upload_calls(case, raw, json.loads(raw), last_run),
+        code=10,
+    )
 
 
 def verify_report_landmarks(page, locale):
