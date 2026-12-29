@@ -224,7 +224,7 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             continue;
         }
         if let Some(event) = current.as_mut() {
-            component_line(event, line)?;
+            component_line(event, raw)?;
         }
     }
     if current.is_some() || in_tz {
@@ -272,9 +272,12 @@ fn calendar_address(value: &str) -> &str {
     }
 }
 
-fn component_line(ev: &mut Event, line: &str) -> Result<(), &'static str> {
+fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
+    let line = trim_space(raw);
     let upper = line.to_ascii_uppercase();
     let is = |p: &str| upper.starts_with(p);
+    // RFC 5545 sections 3.1 and 3.3.11 keep trailing spaces and tabs in TEXT.
+    let text = || unescape(raw.split_once(':').map_or("", |(_, value)| value));
     let property = upper.split([';', ':']).next().unwrap_or_default();
     if property.trim_end() != property {
         return Err("invalid property name");
@@ -289,11 +292,11 @@ fn component_line(ev: &mut Event, line: &str) -> Result<(), &'static str> {
             return Err("invalid UID");
         }
     } else if is("SUMMARY:") {
-        ev.title = unescape(strip(line, "SUMMARY:"));
+        ev.title = text();
     } else if is("DESCRIPTION:") {
-        ev.description = unescape(strip(line, "DESCRIPTION:"));
+        ev.description = text();
     } else if is("LOCATION:") {
-        ev.location = unescape(strip(line, "LOCATION:"));
+        ev.location = text();
     } else if is("STATUS:") {
         ev.status = strip(line, "STATUS:").to_ascii_lowercase();
     } else if is("RRULE:") {
@@ -1057,7 +1060,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
             }
             sequence = true;
         }
-        component_line(&mut event, line)?;
+        component_line(&mut event, raw)?;
     }
     if alarm {
         return Err("unterminated VALARM");
@@ -1218,6 +1221,41 @@ mod tests {
         assert_eq!(events[0].title, "Team meeting");
         assert_eq!(events[0].description, "One\tTwo\tThree");
         assert_eq!(events[0].location, "A  B");
+    }
+
+    #[test]
+    fn final_fold_preserves_calendar_text_whitespace() {
+        // CalDAV unfolds before parsing. Both representations have the same TEXT.
+        let folded = concat!(
+            "SUMMARY:Team\r\n   \r\n",
+            "DESCRIPTION:One\\,two\r\n\t\t\r\n  \r\n",
+            "LOCATION:Room: A\r\n \r\n\t \r\n",
+        );
+        let plain = "SUMMARY:Team  \r\nDESCRIPTION:One\\,two\t \r\nLOCATION:Room: A \r\n";
+        for fields in [folded, plain] {
+            let body = format!(
+                "BEGIN:VEVENT\r\nUID:fold \r\nSEQUENCE:3 \r\n\
+                 DTSTART:20270101T090000Z\r\n{fields}END:VEVENT\r\n"
+            );
+            let imported = parse_component(&body).unwrap();
+            let objects = parse_objects(&body).unwrap();
+            let (_, invitation) = parse_itip(&format!("METHOD:REQUEST\r\n{body}")).unwrap();
+            let (feed, errors) = split_and_parse(body.as_bytes());
+            assert_eq!(errors, 0);
+            assert_eq!(objects.len(), 1);
+            assert_eq!(feed.len(), 1);
+            for event in [&imported, &objects[0], &invitation, &feed[0]] {
+                assert_eq!(event.uid, "fold");
+                assert_eq!(event.sequence, 3);
+                assert_eq!(event.title, "Team  ");
+                assert_eq!(event.description, "One,two\t ");
+                assert_eq!(event.location, "Room: A ");
+            }
+            let json: serde_json::Value = serde_json::from_str(&events_to_json(&feed)).unwrap();
+            assert_eq!(json[0]["title"], "Team  ");
+            assert_eq!(json[0]["description"], "One,two\t ");
+            assert_eq!(json[0]["location"], "Room: A ");
+        }
     }
 
     #[test]

@@ -111,12 +111,13 @@ proptest! {
         );
         let ev = parse_component(&ics).expect("valid VEVENT parses");
         prop_assert_eq!(ev.uid.as_str(), uid.as_str());
-        prop_assert_eq!(ev.title.as_str(), summary.trim_end());
+        prop_assert_eq!(ev.title.as_str(), summary.as_str());
         prop_assert_eq!(ev.sequence, seq);
         let json_str = events_to_json(&[ev]);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON output");
         prop_assert!(parsed.is_array());
         prop_assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+        prop_assert_eq!(parsed[0]["title"].as_str(), Some(summary.as_str()));
     }
 
     #[test]
