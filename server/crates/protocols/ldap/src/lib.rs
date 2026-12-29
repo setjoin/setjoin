@@ -294,23 +294,14 @@ impl Server {
         sessions.shutdown().await;
         Ok(())
     }
-    fn normalize(&self, email: &str) -> String {
-        if let Some((attribute, local)) =
-            email.split(',').next().and_then(|rdn| rdn.split_once('='))
-        {
-            if attribute.eq_ignore_ascii_case("cn") {
-                return format!("{local}@{}", self.domain);
-            }
-        }
-        email.to_owned()
-    }
     async fn authenticate(
         &self,
         email: &str,
         password: String,
         peer: &str,
     ) -> Result<BoundPrincipal, LdapResultCode> {
-        let email = self.normalize(email);
+        let email = directory::bind_address(email, &self.domain)
+            .ok_or(LdapResultCode::InvalidCredentials)?;
         let outcome = self.authenticate_inner(&email, password, peer).await;
         if let Some(tx_factory) = self.tx_factory.as_ref() {
             let app = tx_factory.app_pool();

@@ -261,22 +261,24 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
         if name == "people-boolean-filter" {
             directory_contract::domain_filters(&mut socket).await;
         }
-        if name == "people" {
-            // A named rebind with no password clears the old session without
-            // recording a credential attempt against the supplied name.
+        if matches!(name, "people" | "people-boolean-filter") {
+            // Invalid rebinds clear the old session before credential verification.
             let mut rebind = client::decode(&requests[0]);
             let LdapOp::BindRequest(bind) = &mut rebind.op else {
                 panic!("expected Bind")
             };
-            bind.cred = ldap3_proto::proto::LdapBindCred::Simple(String::new());
+            let expected = if name == "people" {
+                bind.cred = ldap3_proto::proto::LdapBindCred::Simple(String::new());
+                LdapResultCode::InappropriateAuthentication
+            } else {
+                bind.dn = r"cn=alice,ou=People,dc=ldap1,dc=test\2".into();
+                LdapResultCode::InvalidCredentials
+            };
             rebind.msgid = 524;
             client::send(&mut socket, rebind).await;
             assert_eq!(
                 client::receive(&mut socket).await,
-                client::message(
-                    524,
-                    client::bind(LdapResultCode::InappropriateAuthentication)
-                )
+                client::message(524, client::bind(expected))
             );
             let mut search = client::decode(&requests[1]);
             search.msgid = 525;

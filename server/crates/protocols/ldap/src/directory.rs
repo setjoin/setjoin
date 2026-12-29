@@ -55,10 +55,7 @@ struct DirectoryDn {
 }
 
 impl DirectoryDn {
-    fn parse(dn: &str, domain: &str) -> Option<Self> {
-        if dn.is_empty() {
-            return Some(Self::default());
-        }
+    fn rdns(dn: &str) -> Option<Vec<(&str, String)>> {
         super::dn_depth_guard::validate_dn(dn).ok()?;
         // Consume escaped separators as data. Hex pairs encode octets, so
         // decode UTF-8 only after collecting a complete single-valued RDN.
@@ -86,6 +83,14 @@ impl DirectoryDn {
             }
             parts.push((name, String::from_utf8(value).ok()?));
         }
+        Some(parts)
+    }
+
+    fn parse(dn: &str, domain: &str) -> Option<Self> {
+        if dn.is_empty() {
+            return Some(Self::default());
+        }
+        let mut parts = Self::rdns(dn)?;
         for label in domain.rsplit('.') {
             let (name, value) = parts.pop()?;
             if !name.eq_ignore_ascii_case("dc") || !value.eq_ignore_ascii_case(label) {
@@ -119,6 +124,17 @@ impl DirectoryDn {
         }
         Some(target)
     }
+}
+
+pub(super) fn bind_address(name: &str, domain: &str) -> Option<String> {
+    if !name.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("cn=")) {
+        return Some(name.to_owned());
+    }
+    let (_, local) = DirectoryDn::rdns(name)?.into_iter().next()?;
+    if local.contains('@') {
+        return None;
+    }
+    Some(format!("{local}@{domain}"))
 }
 
 fn escape(s: &str) -> String {
@@ -1081,6 +1097,32 @@ mod tests {
                 assert!(query.contains("display_name)=LOWER($2)))"));
                 assert!(query.ends_with("LIMIT $3"));
             }
+        }
+    }
+
+    #[test]
+    fn bind_address_decodes_the_complete_leading_cn_once() {
+        for (name, address) in [
+            ("reader+tag@example.test", "reader+tag@example.test"),
+            (r"CN=reader\+tag", "reader+tag@example.test"),
+            (
+                r"Cn=reader\2Btag,ou=People,dc=example,dc=test",
+                "reader+tag@example.test",
+            ),
+            (r"cn=J\C3\B6rg\,A,ou=People", "Jörg,A@example.test"),
+            (r"cn=a\5C2B", r"a\2B@example.test"),
+        ] {
+            assert_eq!(bind_address(name, DOMAIN).as_deref(), Some(address));
+        }
+        for name in [
+            r"cn=a\2",
+            r"cn=a\FF",
+            r"cn=a\00",
+            r"cn=a\40other",
+            "cn=a+uid=b",
+            "cn=a,ou=",
+        ] {
+            assert_eq!(bind_address(name, DOMAIN), None);
         }
     }
 
