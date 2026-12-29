@@ -59,6 +59,16 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(drawer.querySelector('img, a, iframe')).toBeNull();
 	});
 
+	it.each([
+		[' \u200B\u200D\u2060\uFE0F ', 'Ada', 'Wong', 'Ada Wong'],
+		['\u200B', '\u2060', 'Wong', 'Wong'],
+		['\u200B', '\u200D', '\uFE0F', 'Unnamed contact'],
+		[' علی\u200Cرضا ', 'Ada', 'Wong', 'علی\u200Cرضا'],
+	])('skips invisible name fields and preserves joiners in visible names %#', (displayName, firstName, lastName, expected) => {
+		show({ contact: { ...contact, displayName, firstName, lastName } });
+		expect(screen.getByRole('heading', { name: expected }).textContent).toBe(expected);
+	});
+
 	it('keeps directory aliases out of maps and disables empty exports', () => {
 		const { onCopy, onDownload } = show({
 			contact: {

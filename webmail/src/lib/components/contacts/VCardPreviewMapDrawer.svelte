@@ -81,9 +81,11 @@
 	}
 
 	const uid = $props.id();
-	const name = $derived(contact.displayName?.trim()
-		|| [contact.firstName, contact.lastName].filter(Boolean).join(' ').trim()
-		|| labels.unnamed);
+	const name = $derived(typeof contact.displayName === 'string' && hasVisibleText(contact.displayName)
+		? contact.displayName.trim()
+		: [contact.firstName, contact.lastName]
+			.filter((part) => typeof part === 'string' && hasVisibleText(part))
+			.join(' ').trim() || labels.unnamed);
 	const emails = $derived(contact.emails?.length ? contact.emails
 		: contact.email ? [{ type: '', address: contact.email }] : []);
 	const addresses = $derived(Array.isArray(contact.postalAddresses)
