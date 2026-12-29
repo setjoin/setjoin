@@ -133,6 +133,18 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
+fn migration_job_id(args: &[String]) -> Result<i64, String> {
+    let id = match args {
+        [] => return Err("job ID required".into()),
+        [id] => id,
+        _ => return Err("expected exactly one job ID".into()),
+    };
+    id.parse::<i64>()
+        .ok()
+        .filter(|&n| n > 0 && id.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| "job ID must be a positive decimal identifier".into())
+}
+
 fn execute(
     api: &Api,
     options: &Options,
@@ -202,34 +214,27 @@ fn execute(
         return Ok(());
     }
     if cmd == "migration" && action == "list" {
+        if !args.is_empty() {
+            return Err("migration list accepts no arguments".into());
+        }
         let v = api.call("GET", "/admin/migration/jobs", None, true)?;
         options.list(&v);
         return Ok(());
     }
     if cmd == "migration" && action == "status" {
-        let v = api.call(
-            "GET",
-            &format!(
-                "/admin/migration/jobs/{}",
-                args.first().ok_or("job ID required")?
-            ),
-            None,
-            true,
-        )?;
+        let id = migration_job_id(args)?;
+        let v = api.call("GET", &format!("/admin/migration/jobs/{id}"), None, true)?;
         options.output(&v);
         return Ok(());
     }
     if cmd == "migration" && action == "cancel" {
-        let v = api.call(
+        let id = migration_job_id(args)?;
+        api.call(
             "POST",
-            &format!(
-                "/admin/migration/jobs/{}/cancel",
-                args.first().ok_or("job ID required")?
-            ),
+            &format!("/admin/migration/jobs/{id}/cancel"),
             None,
             false,
         )?;
-        let _ = v;
         return Ok(());
     }
     if cmd == "storage" && action == "status" {
@@ -706,7 +711,6 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> (Self, &[String]) {
         let mut options = Self::default();
-        let mut short_yes = false;
         let mut i = 0;
         while let Some(arg) = args.get(i) {
             if arg == "--" {
@@ -715,31 +719,21 @@ impl Options {
             if !arg.starts_with('-') || arg == "-" {
                 break;
             }
-            let (name, value) = arg
-                .trim_start_matches('-')
-                .split_once('=')
-                .unwrap_or((arg.trim_start_matches('-'), "true"));
+            let raw = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+            let (name, value) = raw.split_once('=').unwrap_or((raw, "true"));
             let flag = match name {
                 "json" => &mut options.json,
                 "quiet" => &mut options.quiet,
-                "yes" => &mut options.yes,
-                "y" => &mut short_yes,
-                _ => {
-                    options.yes |= short_yes;
-                    return (options, args);
-                }
+                "yes" | "y" => &mut options.yes,
+                _ => return (options, args),
             };
             *flag = match value {
                 "true" | "1" | "t" | "TRUE" | "T" | "True" => true,
                 "false" | "0" | "f" | "FALSE" | "F" | "False" => false,
-                _ => {
-                    options.yes |= short_yes;
-                    return (options, args);
-                }
+                _ => return (options, args),
             };
             i += 1;
         }
-        options.yes |= short_yes;
         (options, &args[i..])
     }
     fn list(&self, value: &Value) {
