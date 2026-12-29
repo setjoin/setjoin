@@ -130,8 +130,26 @@ pub(super) fn bind_address(name: &str, domain: &str) -> Option<String> {
     if !name.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("cn=")) {
         return Some(name.to_owned());
     }
-    let (_, local) = DirectoryDn::rdns(name)?.into_iter().next()?;
+    let mut parts = DirectoryDn::rdns(name)?.into_iter();
+    let (_, local) = parts.next()?;
     if local.contains('@') {
+        return None;
+    }
+    // Short CN binds may omit the naming context. An explicit DC suffix
+    // must match every configured label, including when spelled as an OID.
+    let mut labels = domain.split('.');
+    let mut in_domain = false;
+    for (key, value) in parts {
+        if key.eq_ignore_ascii_case("dc") || key == "0.9.2342.19200300.100.1.25" {
+            in_domain = true;
+            if !value.eq_ignore_ascii_case(labels.next()?) {
+                return None;
+            }
+        } else if in_domain {
+            return None;
+        }
+    }
+    if in_domain && labels.next().is_some() {
         return None;
     }
     Some(format!("{local}@{domain}"))
@@ -348,6 +366,35 @@ fn search_views(
     }
 }
 
+// Bound the work before either container matching or SQL expansion. The
+// listener accepts discovery filters outside the Outlook attribute profile.
+fn check_filter_shape(
+    filter: &LdapFilter,
+    depth: usize,
+    nodes: &mut usize,
+    wildcards: &mut usize,
+) -> Result<(), LdapResultCode> {
+    use LdapResultCode::AdminLimitExceeded;
+    let depth = depth.checked_sub(1).ok_or(AdminLimitExceeded)?;
+    *nodes = nodes.checked_sub(1).ok_or(AdminLimitExceeded)?;
+    let gaps = match filter {
+        LdapFilter::And(children) | LdapFilter::Or(children) => {
+            if children.len() > *nodes {
+                return Err(AdminLimitExceeded);
+            }
+            return children
+                .iter()
+                .try_for_each(|child| check_filter_shape(child, depth, nodes, wildcards));
+        }
+        LdapFilter::Not(child) => return check_filter_shape(child, depth, nodes, wildcards),
+        LdapFilter::Present(_) => 1,
+        LdapFilter::Substring(_, parts) => parts.any.len().saturating_add(1),
+        _ => 0,
+    };
+    *wildcards = wildcards.checked_sub(gaps).ok_or(AdminLimitExceeded)?;
+    Ok(())
+}
+
 fn search_limit(
     request: &LdapSearchRequest,
     controls: &[LdapControl],
@@ -355,6 +402,17 @@ fn search_limit(
     if request.sizelimit < 0 || request.timelimit < 0 {
         return Err(LdapResultCode::ProtocolError);
     }
+    if request.scope == LdapSearchScope::Children {
+        return Err(LdapResultCode::UnwillingToPerform);
+    }
+    let mut nodes = super::gal_filter::MAX_NODES;
+    let mut wildcards = super::gal_filter::MAX_WILDCARDS;
+    check_filter_shape(
+        &request.filter,
+        super::gal_filter::MAX_DEPTH,
+        &mut nodes,
+        &mut wildcards,
+    )?;
     let mut limit = if request.sizelimit > 0 {
         request.sizelimit.min(1000) as usize
     } else {
@@ -989,6 +1047,49 @@ mod tests {
     }
 
     #[test]
+    fn children_scope_cannot_fall_through_to_an_ou_subtree() {
+        let mut r = request(LdapSearchScope::Children, Present("objectClass".into()));
+        r.base = format!("ou=People,{}", base(DOMAIN));
+        assert_eq!(search_limit(&r, &[]), Err(LdapResultCode::UnwillingToPerform));
+    }
+
+    #[test]
+    fn small_pages_still_bound_the_entire_decoded_filter() {
+        use crate::gal_filter::{MAX_DEPTH, MAX_NODES, MAX_WILDCARDS};
+        use LdapResultCode::AdminLimitExceeded;
+        let page = [LdapControl::SimplePagedResults {
+            size: 1,
+            cookie: vec![],
+        }];
+        let check = |filter| search_limit(&request(Subtree, filter), &page);
+        let leaf = Equality("cn".into(), "a%_*".into());
+        let mut deep = leaf.clone();
+        for _ in 1..MAX_DEPTH {
+            deep = Not(Box::new(deep));
+        }
+        assert_eq!(check(deep.clone()), Ok(1));
+        assert_eq!(check(Not(Box::new(deep))), Err(AdminLimitExceeded));
+        let branch = Or(vec![leaf.clone(); MAX_NODES - 3]);
+        assert_eq!(check(And(vec![branch.clone(), leaf.clone()])), Ok(1));
+        assert_eq!(
+            check(And(vec![branch, Not(Box::new(leaf))])),
+            Err(AdminLimitExceeded)
+        );
+        let gaps = Substring(
+            "cn".into(),
+            LdapSubstringFilter {
+                any: vec!["a".into(); MAX_WILDCARDS - 1],
+                ..Default::default()
+            },
+        );
+        assert_eq!(check(gaps.clone()), Ok(1));
+        assert_eq!(
+            check(Or(vec![Present("objectClass".into()), gaps])),
+            Err(AdminLimitExceeded)
+        );
+    }
+
+    #[test]
     fn search_limits_reject_invalid_bounds_and_never_restart_an_abandon() {
         use LdapResultCode::{ProtocolError, UnwillingToPerform};
         let mut r = request(Subtree, Present("objectClass".into()));
@@ -1149,6 +1250,24 @@ mod tests {
             r"cn=a\40other",
             "cn=a+uid=b",
             "cn=a,ou=",
+        ] {
+            assert_eq!(bind_address(name, DOMAIN), None);
+        }
+    }
+
+    #[test]
+    fn bind_requires_a_complete_matching_domain_when_supplied() {
+        assert_eq!(
+            bind_address(r"CN=a\2Cdc=other,ou=People,DC=\45xample,dc=TEST", DOMAIN).as_deref(),
+            Some("a,dc=other@example.test")
+        );
+        for name in [
+            "cn=a,ou=People,dc=other,dc=test",
+            "cn=a,dc=example",
+            "cn=a,dc=example,dc=test,dc=extra",
+            "cn=a,dc=example,ou=People,dc=test",
+            "cn=a,dc=example,dc=test,ou=People",
+            "cn=a,0.9.2342.19200300.100.1.25=other,dc=example,dc=test",
         ] {
             assert_eq!(bind_address(name, DOMAIN), None);
         }
