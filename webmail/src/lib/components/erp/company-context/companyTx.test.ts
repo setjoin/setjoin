@@ -75,6 +75,19 @@ describe('CompanyTx preflight', () => {
 		expect(validateCompanyTx({ ...input, targetCompanyId: id }).tx).toBeNull();
 	});
 
+	it('rejects company IDs that become indistinguishable when labels collapse whitespace', () => {
+		const ids = ['1 2', '1  2', '1\u00a02'];
+		const input = { ...request, memberships: [group, ...ids.map((companyId) => ({ ...b, companyId }))] };
+		expect(companyMatrix(input)).toEqual([group]);
+		for (const companyId of ids) {
+			expect(validateCompanyTx({ ...input, targetCompanyId: companyId }))
+				.toEqual({ tx: null, denial: 'unavailable' });
+			expect(validateCompanyTx({
+				...input, activeCompanyId: companyId, targetCompanyId: companyId, operation: 'write',
+			})).toEqual({ tx: null, denial: 'unavailable' });
+		}
+	});
+
 	it.each([
 		['Braille blank', '\u2800'],
 		['control', '\u0085'],

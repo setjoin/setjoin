@@ -282,6 +282,28 @@ describe('Table', () => {
 		}
 	);
 
+	it('requires a boolean opt-in before expanding a page selection to all matches', async () => {
+		const batchActions = createRawSnippet((params: () => { count: number; scope: string }) => ({
+			render: () => `<button type="button">Bulk (${params().count}, ${params().scope})</button>`,
+		}));
+		const { rerender } = render(Table, {
+			columns, rows, selectable: true, selectedKeys: new SvelteSet(['b-001']),
+			allMatchingSelected: 'false' as unknown as boolean, totalCount: 50,
+			onSelectAllMatching: vi.fn(), batchActions
+		});
+		const header = screen.getByRole('checkbox', { name: /select all rows on this page/i });
+		const second = screen.getByRole('checkbox', { name: /beta\.txt/i });
+		expect(header).toBePartiallyChecked();
+		expect(second).not.toBeChecked();
+		expect(screen.getByRole('button', { name: 'Bulk (1, page)' })).toBeInTheDocument();
+		expect(screen.queryByText('All 50 matching items selected.')).toBeNull();
+
+		await rerender({ allMatchingSelected: true });
+		expect(header).toBeChecked();
+		expect(second).toBeChecked();
+		expect(screen.getByText('All 50 matching items selected.')).toBeInTheDocument();
+	});
+
 	it('enforces page-scoped select-all and shows explicit cross-page opt-in banner only when all page rows selected', async () => {
 		const onSelectionChange = vi.fn();
 		const onSelectAllMatching = vi.fn();

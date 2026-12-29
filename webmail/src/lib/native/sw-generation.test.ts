@@ -304,6 +304,20 @@ describe('shell generation state', () => {
 		expect(candidateExpired(repeated, nowMs, 15_000)).toBe(expired);
 	});
 
+	it('keeps the original activation deadline on install replay but permits a retry after failure', () => {
+		const install = { type: 'installed' as const, buildId: 'b1', members: ['/index.html'] };
+		const installed = reduceShellGenerationState(emptyShellGenerationState(), install);
+		const active = reduceShellGenerationState(installed, { type: 'activated', buildId: 'b1', activatedAtMs: 1_000 });
+		const replayed = reduceShellGenerationState(active, install);
+		expect(replayed).toEqual(active);
+		const activate = { type: 'activated' as const, buildId: 'b1', activatedAtMs: 16_000 };
+		expect(candidateExpired(reduceShellGenerationState(replayed, activate), 16_000, 15_000)).toBe(true);
+
+		const failed = reduceShellGenerationState(replayed, { type: 'failed', buildId: 'b1' });
+		const retry = reduceShellGenerationState(failed, install);
+		expect(reduceShellGenerationState(retry, activate).candidateActivatedAtMs).toBe(16_000);
+	});
+
 	it('does not mount an installed candidate before activation evidence exists', () => {
 		let state = reduceShellGenerationState(emptyShellGenerationState(), {
 			type: 'installed', buildId: 'b1', members: ['/index.html'],

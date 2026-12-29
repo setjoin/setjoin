@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+	import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { derived } from 'svelte/store';
 	import * as api from '$lib/drive/api';
 	import {
@@ -150,6 +150,7 @@
 		destroyError = '';
 		creatingFolder = false;
 		showNewFolderDialog = false;
+		newFolderName = '';
 		newFolderError = '';
 	}
 
@@ -1036,7 +1037,12 @@
 		return () => login === loginGeneration && selectedSpaceId === spaceId && generation === accessGeneration;
 	}
 
+	const pendingTrashChanges = new SvelteSet<number>();
+
 	async function handleTrash(node: DriveNode) {
+		if (pendingTrashChanges.has(node.id)) return;
+		const login = loginGeneration;
+		pendingTrashChanges.add(node.id);
 		const current = trackSpaceAction();
 		try {
 			await api.trashNode(node.id);
@@ -1063,10 +1069,15 @@
 				return;
 			}
 			bannerError = driveErrorMessage(e);
+		} finally {
+			if (login === loginGeneration) pendingTrashChanges.delete(node.id);
 		}
 	}
 
 	async function handleRestore(node: DriveNode) {
+		if (pendingTrashChanges.has(node.id)) return;
+		const login = loginGeneration;
+		pendingTrashChanges.add(node.id);
 		const current = trackSpaceAction();
 		try {
 			await api.restoreNode(node.id);
@@ -1087,10 +1098,13 @@
 				return;
 			}
 			bannerError = driveErrorMessage(e);
+		} finally {
+			if (login === loginGeneration) pendingTrashChanges.delete(node.id);
 		}
 	}
 
 	function requestDestroy(node: DriveNode) {
+		if (pendingTrashChanges.has(node.id)) return;
 		destroyError = '';
 		destroyTarget = node;
 	}
@@ -1169,7 +1183,7 @@
 
 	async function submitNewFolder() {
 		const name = newFolderName.trim();
-		if (!name || !canCreate || selectedSpaceId === null || creatingFolder) return;
+		if (!name || !canCreate || selectedSpaceId === null || creatingFolder || listingLoading) return;
 		const targetSpaceId = selectedSpaceId;
 		const current = trackSpaceAction();
 		creatingFolder = true;
@@ -1292,6 +1306,7 @@
 		const unsubscribe = session.subscribe(() => {
 			if (!mounted) return;
 			loginGeneration++;
+			pendingTrashChanges.clear();
 			initialUploads.clear();
 			clearFolderAccess();
 			closedEntry = '';
@@ -1328,9 +1343,10 @@
 
 	function handleFilePicked(e: Event) {
 		const files = (e.target as HTMLInputElement).files;
-		if (!files?.length || !selectedSpace || versionSave.showChangeNote) return;
+		if (!files?.length) return;
 		const list = Array.from(files);
 		(e.target as HTMLInputElement).value = '';
+		if (!selectedSpace || versionSave.showChangeNote || listingLoading) return;
 		pickedLocation = {
 			spaceId: selectedSpace.id, parentId: currentFolderId,
 			classification: selectedSpace.classification, aclMode: selectedSpace.aclMode, aclEpoch: selectedSpace.aclEpoch,
@@ -1451,20 +1467,21 @@
 								{t('drive.members.title')}
 							</Button>
 							{#if canCreate && !deletedView && !asOfMode}
-								<Button variant="secondary" size="sm" onclick={() => { newFolderError = ''; showNewFolderDialog = true; }}>
+								<Button variant="secondary" size="sm" disabled={listingLoading} onclick={() => { newFolderError = ''; showNewFolderDialog = true; }}>
 									<Icon name="Folder" size={14} />
 									{t('drive.tree.newFolder')}
 								</Button>
 								<input
 									bind:this={uploadInput}
 									type="file"
+									disabled={listingLoading}
 									multiple
 									onchange={handleFilePicked}
 									class="drive-app__file-input"
 									aria-hidden="true"
 									tabindex="-1"
 								/>
-								<Button variant="primary" size="sm" onclick={() => uploadInput?.click()}>
+								<Button variant="primary" size="sm" disabled={listingLoading} onclick={() => uploadInput?.click()}>
 									<Icon name="Upload" size={14} />
 									{t('drive.upload.drop')}
 								</Button>
@@ -1609,6 +1626,7 @@
 								nodes={listing}
 								loading={listingLoading}
 								{deletedView}
+								{pendingTrashChanges}
 								onOpenFolder={openFolder}
 								onSelectFile={(node, trigger) => {
 									fileTrigger = trigger;
@@ -1711,7 +1729,7 @@
 		{/if}
 	</div>
 	{#snippet footer()}
-		<Button variant="primary" disabled={creatingFolder || !newFolderName.trim()} onclick={submitNewFolder}>
+		<Button variant="primary" disabled={creatingFolder || listingLoading || !newFolderName.trim()} onclick={submitNewFolder}>
 			{creatingFolder ? t('common.loading') : t('common.save')}
 		</Button>
 		<Button variant="secondary" disabled={creatingFolder} onclick={() => { newFolderError = ''; showNewFolderDialog = false; }}>{t('common.cancel')}</Button>

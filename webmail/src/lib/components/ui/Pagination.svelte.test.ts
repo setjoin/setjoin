@@ -56,11 +56,18 @@ describe('Pagination', () => {
 		expect(onPageChange).toHaveBeenLastCalledWith(2);
 	});
 
-	it('emits the numeric page size from the select', async () => {
+	it('emits the numeric page size but keeps the select and range in sync until accepted', async () => {
 		const onPageSizeChange = vi.fn();
-		render(Pagination, { page: 1, pageSize: 50, total: 1283, onPageSizeChange });
-		await fireEvent.change(screen.getByLabelText('Rows per page'), { target: { value: '100' } });
+		const { rerender } = render(Pagination, { page: 1, pageSize: 50, total: 1283, onPageSizeChange });
+		const select = screen.getByLabelText('Rows per page');
+		await fireEvent.change(select, { target: { value: '100' } });
 		expect(onPageSizeChange).toHaveBeenCalledWith(100);
+		expect(select).toHaveValue('50');
+		expect(screen.getByText('1–50 of 1,283')).toBeInTheDocument();
+		await rerender({ pageSize: 100 });
+		expect(select).toHaveValue('100');
+		expect(screen.getByText('1–100 of 1,283')).toBeInTheDocument();
+		expect(onPageSizeChange).toHaveBeenCalledTimes(1);
 	});
 
 	it('offers unique valid sizes and rejects changes outside the current options', async () => {

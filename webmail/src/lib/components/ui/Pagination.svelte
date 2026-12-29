@@ -47,6 +47,7 @@
 		disabled={sizes.size === 0}
 		onchange={(e) => {
 			const size = Number(e.currentTarget.value);
+			e.currentTarget.value = String(pageSize);
 			if (sizes.has(size)) onPageSizeChange?.(size);
 		}}
 	>

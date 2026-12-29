@@ -154,6 +154,15 @@
 	let showSenderControl = $state(false);
 	let showMailWork = $state(false);
 
+	// The rail loads its generation and private comments only for its opening thread.
+	let previousWorkOwner: string | null = null;
+	$effect.pre(() => {
+		const owner = mailWorkEnabled ? JSON.stringify([accountId, email.id, email.threadId]) : null;
+		if (owner === previousWorkOwner) return;
+		previousWorkOwner = owner;
+		showMailWork = false;
+	});
+
 	// The conversation to stack — the full thread when supplied, else the single
 	// context message (so a one-message thread renders exactly one card).
 	const cards = $derived(emails && emails.length ? emails : [email]);
@@ -362,7 +371,6 @@
 	$effect(() => {
 		if (previousReplyOwner === replyOwner) return;
 		previousReplyOwner = replyOwner;
-		showMailWork = false;
 		showSenderControl = false;
 		closeSnoozePicker();
 		closeFollowUpPicker();

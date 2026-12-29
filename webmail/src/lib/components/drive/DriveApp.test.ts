@@ -228,6 +228,85 @@ describe('DriveApp', () => {
 		expect(screen.queryByRole('tree')).toBeNull();
 	});
 
+	it('keeps creation tied to the confirmed folder during navigation', async () => {
+		const navigation = Promise.withResolvers<unknown[]>();
+		render(DriveApp);
+		await screen.findByText(file.name);
+		const create = screen.getByRole('button', { name: 'New folder' });
+		const upload = screen.getByRole('button', { name: 'Upload' });
+		await fireEvent.click(create);
+		await fireEvent.input(screen.getByLabelText('New folder', { selector: 'input' }), { target: { value: 'Root draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+		h.tree.mockReturnValueOnce(navigation.promise);
+		await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+		expect(create).toBeDisabled();
+		expect(upload).toBeDisabled();
+		await fireEvent.click(create);
+		expect(screen.queryByRole('dialog', { name: 'New folder' })).toBeNull();
+
+		navigation.resolve([]);
+		await screen.findByText('This folder is empty');
+		expect(upload).toBeEnabled();
+		await fireEvent.click(create);
+		const input = screen.getByLabelText('New folder', { selector: 'input' });
+		expect(input).toHaveValue('');
+		await fireEvent.input(input, { target: { value: 'Evidence' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(h.createNode).toHaveBeenCalledExactlyOnceWith({ spaceId: space.id, parentId: folder.id, kind: 'folder', name: 'Evidence' });
+	});
+
+	it.each(['Move to trash', 'Restore'])('locks only the pending row for %s and allows retry after rejection', async action => {
+		const { DriveError } = await import('$lib/drive/api');
+		const pending = Promise.withResolvers<void>();
+		const write = action === 'Restore' ? h.restoreNode : h.trashNode;
+		write.mockReturnValueOnce(pending.promise);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		if (action === 'Restore') await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+		const [other, target] = await screen.findAllByRole('button', { name: action });
+		if (action === 'Move to trash') {
+			await fireEvent.keyDown(screen.getByRole('button', { name: /Roadmap.docx/ }), { key: 'Delete', repeat: true });
+			expect(write).not.toHaveBeenCalled();
+		}
+		await fireEvent.click(target);
+		expect(target).toBeDisabled();
+		expect(other).toBeEnabled();
+		await fireEvent.click(target);
+		if (action === 'Restore') {
+			expect(screen.getAllByRole('button', { name: 'Delete permanently' })[1]).toBeDisabled();
+		} else {
+			await fireEvent.keyDown(screen.getByRole('button', { name: /Roadmap.docx/ }), { key: 'Delete' });
+		}
+		expect(write).toHaveBeenCalledExactlyOnceWith(file.id);
+		pending.reject(new DriveError({ status: 409, code: 'BZ145', detail: 'locked' }));
+		await screen.findByRole('alert');
+		expect(target).toBeEnabled();
+		await fireEvent.click(target);
+		expect(write).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps the new account’s trash request locked when an old request for the same node settles', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		h.tree.mockResolvedValue([file]);
+		h.trashNode.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const view = renderSignedIn();
+		try {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Move to trash' }));
+			await view.switchAccount();
+			const trash = screen.getByRole('button', { name: 'Move to trash' });
+			await fireEvent.click(trash);
+			expect(h.trashNode).toHaveBeenCalledTimes(2);
+			old.resolve();
+			await old.promise;
+			await tick();
+			expect(trash).toBeDisabled();
+			current.resolve();
+			await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Move to trash' })).toBeEnabled());
+		} finally { await view.close(); }
+	});
+
 	it('keeps a pending folder navigation when a trash receipt arrives from the previous folder', async () => {
 		const write = Promise.withResolvers<void>();
 		const navigation = Promise.withResolvers<unknown[]>();

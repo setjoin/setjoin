@@ -2333,6 +2333,11 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', loseMembershipDuringLookup: true,
 		},
 		{
+			name: 'requires fresh Office approval when membership returns during editor lookup', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'session changed during open',
+			loseMembershipDuringLookup: true, restoreMembership: true,
+		},
+		{
 			name: 'cancels Office launch when approval is withdrawn while membership is offline', file: 'report.docx',
 			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', withdrawDuringLookup: true,
 		},
@@ -2357,6 +2362,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 	])('$name', async (scenario) => {
 		const { file, localBytes, baseVersionId, error } = scenario;
 		const edit = 'editDuringLookup' in scenario ? scenario.editDuringLookup : undefined;
+		const restoreMembership = 'restoreMembership' in scenario && scenario.restoreMembership;
 		let revoked = false;
 		const windowsRoots = 'revokeDuringLookup' in scenario && scenario.revokeDuringLookup
 			? new WindowsRoots(userDataDir, {
@@ -2405,10 +2411,15 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 					vi.useFakeTimers({ toFake: ['Date'] });
 					vi.setSystemTime(expiresAt);
 				}
-				if ('loseMembershipDuringLookup' in scenario && scenario.loseMembershipDuringLookup) {
+				if ('loseMembershipDuringLookup' in scenario && scenario.loseMembershipDuringLookup && authorizations === 1) {
 					baseFetch = fakeFetch([]);
 					await svc.configure(cfg);
 					expect((await svc.status()).perSpace[0].state).toBe('policy-blocked');
+					if (restoreMembership) {
+						baseFetch = fakeFetch([{ id: 1, name: 'Team Space' }]);
+						await svc.configure(cfg);
+						expect((await svc.status()).perSpace[0].aclMode).toBe('acl');
+					}
 				}
 				if ('withdrawDuringLookup' in scenario && scenario.withdrawDuringLookup) {
 					baseFetch = async () => { throw new Error('offline'); };
@@ -2459,6 +2470,11 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 				expect(await readFile(expected, 'utf8')).toBe(edit ?? localBytes);
 			}
 			expect(authorizations).toBe(file === 'drawing.dwg' ? 0 : 1);
+			if (restoreMembership) {
+				await svc.openLocalOffice(1, 23, 'libreoffice');
+				expect(authorizations).toBe(2);
+				expect(launch).toHaveBeenCalledExactlyOnceWith('/usr/bin/libreoffice', [expected]);
+			}
 			if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) {
 				expect(authorizationSignal?.aborted).toBe(true);
 			}

@@ -33,6 +33,24 @@ it('rejects a Save All summary reporting partial progress as complete despite a 
 	}
 });
 
+it('rejects impossible Save All counts even when the success flags agree', () => {
+	const summary = { total: 2, completed: 1, failed: 0, cancelled: 0, expired: 0, allComplete: false, indeterminate: true };
+	const audit = { partialNotSuccess: true, unknownSizesIndeterminate: true };
+	expect(auditE5SaveAllPartial({ ...audit, summary }).ok).toBe(true);
+	for (const change of [
+		{ total: Infinity, completed: Infinity, allComplete: true },
+		{ completed: 3 },
+		{ failed: 1, cancelled: 1 },
+		{ failed: -1 },
+		{ cancelled: 0.5 },
+		{ expired: NaN },
+	]) {
+		expect(auditE5SaveAllPartial({ ...audit, summary: { ...summary, ...change } })).toMatchObject({
+			ok: false, cause: expect.stringContaining('invalid-count'),
+		});
+	}
+});
+
 it('requires distinct nonblank freshness labels after trimming', () => {
 	const valid = { neverSyncedKey: 'never', unknownKey: 'unknown', unknownProjectedIdle: true, committedPairsAgree: true };
 	expect(auditE5NeverUnknown(valid).ok).toBe(true);

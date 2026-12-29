@@ -136,6 +136,7 @@ export function reduceShellGenerationState(
 	};
 	if (!isBuildId(event.buildId)) return state;
 	if (event.type === 'installed') {
+		if (state.candidateBuildId === event.buildId && state.candidateActivatedAtMs !== null) return state;
 		if (!hasMemberList(event.members)) return state;
 		const retained = state.generations[event.buildId];
 		const members = [...event.members].sort().filter((path, index, sorted) => index === 0 || path !== sorted[index - 1]);

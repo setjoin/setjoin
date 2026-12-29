@@ -109,7 +109,8 @@
 	type Row = ReturnType<typeof makeRow>;
 
 	// Late results belong to the original row. Keep outstanding commands locked across refreshes.
-	const rows = $derived(validDevices(devices) ? devices.map(makeRow) : null);
+	const snapshot = $derived(devices);
+	const rows = $derived(validDevices(snapshot) ? snapshot.map(makeRow) : null);
 	const pending = new SvelteSet<string>();
 	let selection = $state.raw<{ row: Row; command: Command } | null>(null);
 	const selected = $derived(selection && selection.command === onWipe && rows?.includes(selection.row)

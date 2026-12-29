@@ -723,6 +723,10 @@ export function auditE5SaveAllPartial(audit: E5SaveAllPartialAudit): CaseVerdict
 	if (!audit.partialNotSuccess || (allComplete && (completed !== total || failed !== 0 || cancelled !== 0 || expired !== 0))) {
 		return violated(caseId, 'partial-reported-success', observations);
 	}
+	if ([total, completed, failed, cancelled, expired].some(count => !Number.isSafeInteger(count) || count < 0) ||
+		completed + failed + cancelled + expired > total) {
+		return violated(caseId, 'invalid-count', observations);
+	}
 	if (!audit.unknownSizesIndeterminate) return violated(caseId, 'unknown-size-determinate', observations);
 	return ok(caseId, observations);
 }

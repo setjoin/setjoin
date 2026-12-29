@@ -129,9 +129,7 @@
 		const result = validPeriod(live) && previewKey(live, current) === lastPreviewKey
 			? transitionPeriod({ ...change, ...current, fx: source, at: new SvelteDate().toISOString() })
 			: null;
-		if (!result?.ok || current.canReopen !== access.canReopen || current.membership !== access.membership) {
-			validationRevision++;
-		}
+		validationRevision++;
 		if (!result?.ok) return;
 		advancing = true;
 		preview = {

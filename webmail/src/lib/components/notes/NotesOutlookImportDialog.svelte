@@ -222,18 +222,20 @@
 	{#snippet children()}
 		<div class="review">
 			<div role="status" aria-live="polite">
-				<strong class="status" data-status={batch.status}>{status}</strong>
+				<strong class="status" data-status={validBatch ? batch.status : undefined}>{status}</strong>
 				{#if phase === 'sending'}
 					{msg('Sending request…', '正在提交…', 'Anfrage wird gesendet…')}
 				{:else if phase === 'sent'}
 					{msg('Request accepted.', '请求已受理。', 'Anfrage angenommen.')}
 				{/if}
 			</div>
-			<dl>
-				{#each counts as [name, count] (name)}
-					<div><dt>{name}</dt><dd>{count}</dd></div>
-				{/each}
-			</dl>
+			{#if validBatch}
+				<dl>
+					{#each counts as [name, count] (name)}
+						<div><dt>{name}</dt><dd>{count}</dd></div>
+					{/each}
+				</dl>
+			{/if}
 			{#if active && batch.invalidCount > 0}
 				<p>{msg('Correct invalid notes before running the import again.', '请更正无效便笺后重新导入。', 'Korrigieren Sie ungültige Notizen vor dem nächsten Importlauf.')}</p>
 				{#if target}

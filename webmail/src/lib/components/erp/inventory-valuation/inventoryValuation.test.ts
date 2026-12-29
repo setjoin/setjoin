@@ -172,6 +172,12 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('discards all totals when negative postings reduce an earlier receipt', () => {
+		expect(checkPostingBalance([entry(10n, 10n), entry(-3n, -3n)])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
 	it('rejects doubled postings even when the matching issue leaves closing inventory unchanged', () => {
 		const { entries } = calculate('fifo', [receipt('1', '5'), issue('1')]);
 		const doubled = entries.map((move) => ({ ...move, lines: [...move.lines, ...move.lines] }));

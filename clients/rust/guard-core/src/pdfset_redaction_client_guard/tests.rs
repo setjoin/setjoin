@@ -297,6 +297,33 @@ fn version_only_rewrite_cannot_hide_a_retained_revision() {
 }
 
 #[test]
+fn framing_line_endings_cannot_hide_unchanged_objects() {
+    let source = b"%PDF-1.7\r\n2 0 obj <6F7263686964> endobj\n%%EOF";
+    let shorter = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF".as_slice();
+    let longer = b"%PDF-1.7\r\n2 0 obj <6F7263686964> endobj\r\n%%EOF".as_slice();
+    let targets = &TARGETS[..1];
+    let empty: &[u8] = &[];
+    for (copy, decoded_objects) in [(shorter, empty), (longer, empty), (COPY, shorter)] {
+        let audit = RedactionAudit {
+            source_sha256: sha256(source),
+            copy_sha256: sha256(copy),
+            burned: targets,
+            decoded_objects,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(source),
+                SafeEditable(copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
 fn embedded_source_revision_contradicts_a_clean_burn() {
     let source = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF\n".as_slice();
     let embedded = [
@@ -410,12 +437,15 @@ fn ambiguous_or_oversized_plans_fail_even_when_the_audit_agrees() {
 
 #[test]
 fn scan_budget_is_shared_and_never_wraps() {
-    let mut budget = 6;
+    let mut budget = 8;
+    assert_eq!(skip_whitespace(b"\r\nx", &mut budget), Ok(b"x".as_slice()));
+    assert_eq!(budget, 6);
     assert_eq!(
         check_probe(b"aaaa", b"ab", &mut budget),
         Err(Denial::ScanLimit)
     );
     assert_eq!(budget, 0);
+    assert_eq!(skip_whitespace(b" ", &mut budget), Err(Denial::ScanLimit));
     assert_eq!(check_probe(b"x", b"x", &mut budget), Err(Denial::ScanLimit));
     assert_eq!(
         check_probe(b"x", b"", &mut budget),

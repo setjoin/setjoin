@@ -241,6 +241,28 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 		expect(props.onWipe).toHaveBeenCalledOnce();
 	});
 
+	it('keeps a wipe locked until a new device snapshot even if other callbacks change', async () => {
+		const { props, rerender } = mountPanel();
+		const pending = Promise.withResolvers<void>();
+		props.onWipe.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(wipe());
+		await fireEvent.click(button('Wipe device'));
+		await rerender({ onAllow: vi.fn() });
+		expect(wipe()).toBeDisabled();
+		pending.resolve();
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Request sent');
+		await rerender({ onBlock: vi.fn() });
+		expect(button('Block')).toBeDisabled();
+		expect(wipe()).toBeDisabled();
+		await fireEvent.click(wipe());
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(props.onWipe).toHaveBeenCalledOnce();
+		await rerender({ devices: [{ ...phone, state: 'Wiped' }] });
+		expect(screen.getByText('Wiped')).toBeVisible();
+		expect(screen.queryByRole('status')).toBeNull();
+	});
+
 	it('keeps an in-flight device locked across refresh and ignores stale errors', async () => {
 		const { props, rerender } = mountPanel();
 		const pending = Promise.withResolvers<void>();

@@ -17,13 +17,7 @@
 	import RawSource from './RawSource.svelte';
 	import { httpRequest } from '$lib/http';
 
-	let {
-		emailId,
-		rawUrl,
-		open,
-		onResend,
-		onClose,
-	}: {
+	let props: {
 		emailId: string;
 		rawUrl?: string;
 		open: boolean;
@@ -31,6 +25,7 @@
 		onResend?: () => void;
 		onClose: () => void;
 	} = $props();
+	const { emailId, rawUrl, open, onResend, onClose } = $derived(props);
 
 	// ── Trace state ──────────────────────────────────────────────────────────
 	let loading = $state(false);

@@ -130,6 +130,7 @@ export interface MirrorServiceDeps {
 interface SpaceRuntime {
 	selection?: RootSession;
 	spaceId: number;
+	aclGeneration: number;
 	name: string;
 	root: string;
 	excludes: string[];
@@ -372,11 +373,13 @@ export class MirrorService {
 		const rt = this.spaces.get(spaceId);
 		if (!rt || !this.index) throw new Error('office-local: space is not mirrored');
 		const { token, tokenGeneration, serverOrigin } = this;
+		const { aclGeneration } = rt;
 		if (!token || this.vaultLocked) throw new Error('office-local: authorization is unavailable');
 		const sender = this.deps.officeSenderSignal?.();
 		const assertActive = () => {
 			if (sender?.aborted || this.shutdown.signal.aborted || this.vaultLocked ||
-				rt.mirror.aclMode !== 'acl' || this.tokenExpiresAt === null || Date.now() >= this.tokenExpiresAt ||
+				rt.mirror.aclMode !== 'acl' || rt.aclGeneration !== aclGeneration ||
+				this.tokenExpiresAt === null || Date.now() >= this.tokenExpiresAt ||
 				this.token !== token || this.tokenGeneration !== tokenGeneration ||
 				this.serverOrigin !== serverOrigin || this.spaces.get(spaceId) !== rt ||
 				rt.selection?.downloadRevoked?.(nodeId)) {
@@ -1000,6 +1003,7 @@ export class MirrorService {
 			const existing = this.spaces.get(cfg.spaceId);
 			if (existing) {
 				if (existing.mirror.aclMode !== aclMode) {
+					existing.aclGeneration++;
 					existing.mirror.aclMode = aclMode;
 					existing.state = aclMode ? 'idle' : 'policy-blocked';
 					existing.replayStoppedChanges = !!aclMode;
@@ -1081,6 +1085,7 @@ export class MirrorService {
 			const runtime: SpaceRuntime = {
 				selection,
 				spaceId: cfg.spaceId,
+				aclGeneration: 0,
 				name,
 				root,
 				excludes,

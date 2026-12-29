@@ -430,6 +430,36 @@ describe('FiscalPeriods', () => {
 		}
 	});
 
+	it.each([
+		{ before: 1.08, after: 0 },
+		{ before: 0, after: 1.08 }
+	])('refreshes close eligibility when a quote changes in place from $before to $after', async ({ before, after }) => {
+		const euro = { ...fx.rates[0], rate: before };
+		const component = mount(FiscalPeriods, {
+			target: document.body,
+			props: { ...props, fx: { ...fx, rates: [euro, fx.rates[1]] } }
+		});
+		try {
+			await tick();
+			expect(screen.getByText(`1 EUR = ${before} USD`)).toBeInTheDocument();
+			euro.rate = after;
+			await fireEvent.click(screen.getByRole('button', { name: 'Start closing' }));
+			expect(screen.getByText(`1 EUR = ${after} USD`)).toBeInTheDocument();
+			const close = screen.getByRole('button', { name: 'Close period' });
+			const status = screen.getByRole('status');
+			if (after === 0) {
+				expect(status).toHaveTextContent('EUR · Please provide a positive decimal exchange rate.');
+				expect(close).toBeDisabled();
+			} else {
+				expect(status).toHaveTextContent('Exchange rate checks passed.');
+				expect(close).toBeEnabled();
+			}
+			expect(screen.getByRole('list', { name: 'Audit history' })).toHaveTextContent('Open → Closing');
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('rechecks the live quote before recording a close', async () => {
 		const euro = { ...fx.rates[0] };
 		const component = mount(FiscalPeriods, {

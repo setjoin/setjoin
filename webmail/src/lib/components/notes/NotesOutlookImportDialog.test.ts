@@ -44,11 +44,15 @@ afterEach(() => {
 
 describe('Outlook import batches', () => {
 	it.each([
-		{ batchId: ' ' }, { revision: 0 }, { totalItems: 11 },
+		{ batchId: ' ' }, { revision: 0 }, { totalItems: 11 }, { status: 'unverified-status' },
+		{ skippedCount: 'unverified-count' as unknown as number },
+		{ resolvedCount: { toString: null } as unknown as number },
 		{ totalItems: 501, importedCount: 494 }, { pendingCount: 0.5, importedCount: 3.5 }
 	])('withholds previews and writes for invalid batch metadata %o', patch => {
 		setup({ batch: { ...batch, pendingCount: 1, importedCount: 3, ...patch } });
 		expect(screen.getByRole('status')).toHaveTextContent('Unavailable');
+		expect(screen.queryByRole('definition')).toBeNull();
+		expect(screen.getByRole('dialog').innerHTML).not.toContain('unverified-');
 		expect(screen.getByRole('dialog')).not.toHaveTextContent(/Budget|Draft/);
 		expect(screen.queryByRole('button', { name: /import|existing|update|copy/i })).toBeNull();
 	});

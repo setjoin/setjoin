@@ -32,7 +32,7 @@
 		selectedKeys,
 		onSelectionChange,
 		totalCount,
-		allMatchingSelected = false,
+		allMatchingSelected: allMatchingOptIn = false,
 		onSelectAllMatching,
 		toolbar,
 		batchActions,
@@ -73,6 +73,7 @@
 		scrollLabel?: string;
 	} = $props();
 
+	const allMatchingSelected = $derived(allMatchingOptIn === true);
 	let internalSelected = $state.raw<Set<string>>(new SvelteSet<string>());
 	let scrollRegion = $state<HTMLDivElement>();
 	let headerSelectWrap = $state<HTMLElement | undefined>(undefined);

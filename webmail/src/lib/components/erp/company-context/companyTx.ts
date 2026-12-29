@@ -73,7 +73,7 @@ export function companyMatrix({ enabled, userId, memberships }: CompanyContext):
 
 	const rows = new SvelteMap<string, CompanyMembership | null>();
 	for (const row of memberships) {
-		if (row?.userId !== userId || !validId(row.companyId)) continue;
+		if (row?.userId !== userId || !validId(row.companyId) || /\s/.test(row.companyId)) continue;
 		const usable =
 			!rows.has(row.companyId) &&
 			row.status === 'active' &&

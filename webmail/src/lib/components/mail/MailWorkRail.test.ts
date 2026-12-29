@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, within } from '@testing-library/svelte/svelte5';
 import { SvelteDate } from 'svelte/reactivity';
 import MailWorkRail from './MailWorkRail.svelte';
+import ReadingPane from './ReadingPane.svelte';
+import { t } from '$lib/i18n';
+import type { Email } from '$lib/types/jmap';
 import { endMailLogin } from '$lib/offline/personalSession';
 import { user } from '$lib/stores/auth';
 
@@ -54,6 +57,40 @@ beforeEach(() => {
 });
 
 describe('MailWorkRail', () => {
+	it('retires private comments and drafts when the same message changes threads', async () => {
+		const email: Email = {
+			id: 'message-1', threadId: 'thread-1', mailboxIds: { inbox: true }, keywords: { $seen: true },
+			from: [{ name: 'Sender', email: 'sender@example.test' }], to: [], subject: 'Update',
+			preview: 'Details', bodyText: 'Details', receivedAt: '2026-06-14T10:00:00Z',
+		};
+		mocks.commentGet.mockResolvedValueOnce([{
+			kind: 'comment', id: 'c1', authorUserId: '7', authorDisplay: 'Agent', body: 'Original note', tombstoned: false,
+		}]);
+		const view = render(ReadingPane, {
+			email, accountId: '99', mailboxes: [], currentRole: null, toolbarMaxWidth: 1200,
+			mailWorkEnabled: true, mailWorkCanCollaborate: true,
+			actions: {
+				onArchive: vi.fn(), onSnooze: vi.fn(), onTrash: vi.fn(), onMute: vi.fn(), onStar: vi.fn(),
+				onReply: vi.fn(), onForward: vi.fn(), onRemoveTag: vi.fn(), onAddTag: vi.fn(),
+				onCreateTag: vi.fn(), onScheduleReply: vi.fn(),
+			},
+		});
+		const openRail = () => fireEvent.click(view.getByRole('button', { name: t('inbox.work.title') }));
+		await openRail();
+		await fireEvent.input(await view.findByLabelText('Private comment'), { target: { value: 'Private draft' } });
+		await view.rerender({ email: { ...email, subject: 'Updated subject' } });
+		expect(view.getByLabelText('Private comment')).toHaveValue('Private draft');
+		expect(view.getByText('Original note')).toBeVisible();
+
+		await view.rerender({ email: { ...email, threadId: 'thread-2' } });
+		expect(view.queryByLabelText('Private comment')).toBeNull();
+		expect(view.queryByText('Original note')).toBeNull();
+		await openRail();
+		expect(await view.findByLabelText('Private comment')).toHaveValue('');
+		expect(mocks.commentGet).toHaveBeenLastCalledWith('99', 'thread-2');
+		expect(mocks.commentSet).not.toHaveBeenCalled();
+	});
+
 	it('stops the read chain before comments and policy after the login changes', async () => {
 		const late = Promise.withResolvers<{ list: never[] }>();
 		mocks.get.mockReturnValueOnce(late.promise);

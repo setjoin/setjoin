@@ -366,6 +366,24 @@ describe('DeliveryPanel', () => {
 		expect(http.request).toHaveBeenCalledTimes(3);
 	});
 
+	it('keeps the current trace and pending raw read when only callbacks change', async () => {
+		const pending = Promise.withResolvers<string>();
+		http.request.mockResolvedValueOnce({ text: () => pending.promise });
+		const view = render(DeliveryPanel, { emailId: 'same', rawUrl: '/raw', open: true, onClose: vi.fn() });
+		await screen.findByRole('list');
+		await fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+		const signal = http.request.mock.calls[0][1].signal as AbortSignal;
+		await view.rerender({ onResend: vi.fn() });
+		expect(signal.aborted).toBe(false);
+		expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-label', 'Raw');
+		pending.resolve('Subject: Original');
+		expect(await screen.findByText(/Subject: Original/)).toBeVisible();
+		await view.rerender({ onClose: vi.fn() });
+		expect(screen.getByText(/Subject: Original/)).toBeVisible();
+		expect(mockTrace).toHaveBeenCalledOnce();
+		expect(http.request).toHaveBeenCalledOnce();
+	});
+
 	it('discards raw source when another message uses the same URL', async () => {
 		const view = render(DeliveryPanel, { emailId: 'first', rawUrl: '/raw', open: true, onClose: vi.fn() });
 		await fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));

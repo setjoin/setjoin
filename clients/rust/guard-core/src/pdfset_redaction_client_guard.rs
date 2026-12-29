@@ -109,19 +109,34 @@ pub fn verify_redacted_copy<'a>(
 
     let mut budget = 4 * MAX_PDF_BYTES;
     let channels = [copy, audit.extracted_text.as_bytes(), audit.decoded_objects];
+    // Version and framing whitespace can change without rewriting any object.
+    let content = &source_revision[HEADER_LEN..source_revision.len() - b"%%EOF".len()];
+    let content = skip_whitespace(content, &mut budget)?;
+    let last = content
+        .iter()
+        .rposition(|byte| !whitespace(byte))
+        .ok_or(Denial::IncompleteBurn)?;
+    budget = budget
+        .checked_sub(content.len() - last - 1)
+        .ok_or(Denial::ScanLimit)?;
+    let content = &content[..=last];
     // A complete source revision can survive inside a stream even when its
     // text is encoded. Charge full comparisons only at PDF headers.
     for bytes in channels {
-        let candidates = bytes.windows(source_revision.len());
+        let candidates = bytes.windows(HEADER_LEN + content.len() + b"%%EOF".len());
         budget = budget
             .checked_sub(candidates.len())
             .ok_or(Denial::ScanLimit)?;
-        for candidate in candidates.filter(|w| w.starts_with(b"%PDF-")) {
-            budget = budget
-                .checked_sub(source_revision.len())
-                .ok_or(Denial::ScanLimit)?;
-            // Changing the version alone leaves every source object intact.
-            if candidate[HEADER_LEN..] == source_revision[HEADER_LEN..] {
+        for (offset, window) in candidates.enumerate() {
+            if !window.starts_with(b"%PDF-") {
+                continue;
+            }
+            budget = budget.checked_sub(window.len()).ok_or(Denial::ScanLimit)?;
+            let candidate = skip_whitespace(&bytes[offset + HEADER_LEN..], &mut budget)?;
+            let Some(tail) = candidate.strip_prefix(content) else {
+                continue;
+            };
+            if skip_whitespace(tail, &mut budget)?.starts_with(b"%%EOF") {
                 return Err(Denial::IncompleteBurn);
             }
         }
@@ -162,6 +177,18 @@ fn check_probe(bytes: &[u8], probe: &[u8], budget: &mut usize) -> Result<(), Den
     Ok(())
 }
 
+fn whitespace(byte: &u8) -> bool {
+    matches!(*byte, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ')
+}
+
+fn skip_whitespace<'a>(mut bytes: &'a [u8], budget: &mut usize) -> Result<&'a [u8], Denial> {
+    while bytes.first().is_some_and(whitespace) {
+        *budget = budget.checked_sub(1).ok_or(Denial::ScanLimit)?;
+        bytes = &bytes[1..];
+    }
+    Ok(bytes)
+}
+
 // Match the P01 size and framing windows as a sanity check. Object admission
 // and signature verification remain upstream.
 fn check_pdf(bytes: &[u8]) -> Result<&[u8], Denial> {
@@ -176,7 +203,6 @@ fn check_pdf(bytes: &[u8]) -> Result<&[u8], Denial> {
     let [major, b'.', minor, body @ ..] = &bytes[start + 5..] else {
         return Err(Denial::InvalidPdf);
     };
-    let whitespace = |byte: &u8| matches!(*byte, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ');
     if !matches!((*major, *minor), (b'1', b'0'..=b'7') | (b'2', b'0'))
         || !body.first().is_some_and(whitespace)
     {
