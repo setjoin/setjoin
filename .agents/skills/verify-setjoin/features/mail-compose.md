@@ -17,6 +17,7 @@ Lets an authenticated user compose a message, send it through the real submissio
 Preconditions:
 
 - `doctor.sh` reports `DOCTOR PASS` on `http://127.0.0.1:18080`.
+- Stack launched with `E2E_BROWSER_COMPLETE=1` so `start-test-stack.sh` enables `RUST_WORKERS_ON` (`work-queue`, etc.) required to flush the undo-send window into Sent.
 - Seeded users `alice` and `bob` exist from `webmail/e2e/fixtures/seed.sql`.
 
 - **Navigate to Mail.** Click `Mail` in `getByRole('navigation', { name: 'Main navigation' })`. URL matches `/inbox/`.

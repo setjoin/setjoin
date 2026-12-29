@@ -32,6 +32,8 @@ export E2E_DB_NAME=mailserver_vskill_e2e
 export E2E_GATEWAY_PORT=18080 E2E_S3_PORT=19000
 export E2E_SMTP_INBOUND_PORT=11025 E2E_SMTP_SUBMISSION_PORT=11587 E2E_IMAP_PORT=11143
 export E2E_SKIP_WEBMAIL_BUILD=0 E2E_SKIP_RUST_BUILD=0
+# Activates RUST_WORKERS_ON (including work-queue) required for compose undo-send delivery.
+export E2E_BROWSER_COMPLETE=1
 
 bash webmail/e2e/scripts/start-test-stack.sh >"$EVIDENCE_DIR/stack.log" 2>&1 &
 STACK_PID=$!
