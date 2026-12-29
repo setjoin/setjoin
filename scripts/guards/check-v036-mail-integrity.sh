@@ -762,6 +762,121 @@ def check(files):
     require("public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true" in values,
             "Drive length comparison requires a scoped definer")
 
+    # Keep the two send overloads distinct. The twenty-argument app call
+    # and the worker-only extended call carry different defaults and roles.
+    transfer_cases = (
+        ("drain_outbound_hot()", False, False, False, False),
+        ("jmap_email_get(bigint,bigint[],text[])", True, False, False, False),
+        ("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)", False, True, True, False),
+        ("jmap_email_submission_get(bigint,bigint[])", True, False, True, False),
+        ("jmap_email_submission_query(bigint,jsonb,integer,integer)", True, False, False, False),
+        ("mail_external_approval_decide(bigint,bigint,text,text)", True, True, False, False),
+        ("rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)", True, False, False, False),
+        ("send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)", True, False, True, False),
+        ("send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)", False, True, True, False),
+        ("smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)", False, True, True, False),
+        ("smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)", False, True, False, True),
+        ("smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)", False, True, False, True),
+    )
+    catalog = between(files[rehearsal], 'SUBMISSION_CATALOG = """\n', '\n"""')
+    require(catalog in files[roles_test], "fresh and upgraded submission catalog checks differ")
+    ordered(catalog, "NOT p.prosecdef AND NOT p.proisstrict", "pg_get_function_result(p.oid)=e.result",
+            "pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM e.expressions", "p.prosrc",
+            "p.proowner=CASE", "NOT has_function_privilege('public'", "has_function_privilege('setjoin_app'",
+            "has_function_privilege('setjoin_worker'", "g.grantor=p.proowner AND NOT g.is_grantable",
+            "array_agg(g.grantee ORDER BY g.grantee)", "cardinality(p.proconfig)=1+e.utc::int+e.dispatch::int",
+            "search_path=pg_catalog, public, pg_temp", "timezone=utc", "app.smtp_submission_phase=dispatch")
+    ordered(digest_checks, "p.proisstrict OR p.provolatile<>'v'", "p.proretset IS DISTINCT FROM",
+            "pg_catalog.pg_get_function_result(p.oid) IS DISTINCT FROM CASE",
+            "TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)",
+            "WHEN p.proname='jmap_email_get' THEN 'NULL::text[]'",
+            "WHEN p.proname='jmap_email_submission_set' THEN 'NULL::jsonb, NULL::jsonb'",
+            "WHEN p.proname='jmap_email_submission_get' THEN 'NULL::bigint[]'",
+            "WHEN p.proname='jmap_email_submission_query' THEN 'NULL::jsonb, 0, 50'",
+            "WHEN p.proname='send' AND p.pronargs=20",
+            "NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone")
+    for signature, app, owned, utc, dispatch in transfer_cases:
+        name = signature.split("(", 1)[0]
+        setting = "'app.smtp_submission_phase=dispatch'" if dispatch else "NULL"
+        flags = ", ".join(str(x).lower() for x in (app, True, owned, False, utc))
+        require(f"('public.{signature}', {flags}, {setting})" in values, f"wrong authority for {signature}")
+        candidates = installed[name]
+        if name == "send":
+            candidates = [s for s in candidates if ("p_mode text," in s.split("$$",1)[0]) == owned]
+        require(len(candidates)==1, f"wrong overload count for {signature}")
+        header, body, _ = candidates[0].split("$$",2)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        defaults = len(re.findall(r"\bDEFAULT\b", header, re.I))
+        require(f"('public.{signature}', '{digest}', {defaults})" in " ".join(digest_checks.split()),
+                f"missing body verification for {signature}")
+        flags = ", ".join(str(x).lower() for x in (app, owned, utc, dispatch))
+        require(f"('public.{signature}', {flags}, {defaults}, " in " ".join(catalog.split())
+                and digest in catalog, f"missing direct execution test for {signature}")
+    drain = installed["drain_outbound_hot"][0]
+    ordered(drain, "SECURITY INVOKER", "DELETE FROM public.outbound_queue_hot RETURNING *",
+            "INSERT INTO public.outbound_queue SELECT * FROM drained;")
+    require("ON CONFLICT" not in drain.upper(), "the drain must abort on duplicate handoffs")
+    ordered(ddl, "AND c.relnatts = 16 AND NOT c.relispartition", "$queue_shape$;",
+            "ROW(b.*) IS DISTINCT FROM ROW(h.*)", "DROP TABLE pg_temp.v036_hot_before;",
+            "ALTER TABLE public.outbound_queue_hot ADD COLUMN requires_binarymime boolean NOT NULL DEFAULT false;",
+            "ALTER TABLE public.outbound_queue ADD COLUMN requires_binarymime boolean NOT NULL DEFAULT false;",
+            "FROM public.outbound_queue_hot WHERE requires_binarymime IS DISTINCT FROM false",
+            "FROM public.outbound_queue WHERE requires_binarymime IS DISTINCT FROM false", "$binary_history$;",
+            "CREATE OR REPLACE FUNCTION public.drain_outbound_hot()")
+    ordered(queue, "c.relnatts = 17", "ORDER BY col.attnum", "col.attidentity = '' AND col.attgenerated = ''",
+            "'message_pk:bigint', 'requires_binarymime:boolean'", "flag.attnum=17 AND flag.attname='requires_binarymime'",
+            "flag.attnotnull AND flag.atthasdef AND flag.atttypid='boolean'::regtype",
+            "pg_catalog.pg_get_expr(def.adbin,def.adrelid)='false'", "pg_catalog.aclexplode(flag.attacl)")
+    ordered(installed["smtp_submission_reserve"][0], "IF v_staged IS NOT NULL THEN",
+            "v_prior IS NULL OR v_phase IS DISTINCT FROM 'dispatch'", "pg_input_is_valid(v_staged,'jsonb')",
+            "jsonb_typeof(v_transfer->'requires_binarymime') IS DISTINCT FROM 'boolean'",
+            "'xid',pg_current_xact_id()::text,'authority',v_plan->'authority','envelope',p_envelope",
+            "'raw_ref',p_raw_ref,'message_id',v_transfer->>'message_id'", "SMTP transfer metadata changed",
+            "(v_transfer - 'authority' - 'envelope')::text,true)")
+    for fn in ("smtp_submission_send","smtp_submit_resolved"):
+        ordered(installed[fn][0], "public.smtp_submission_reserve(", "current_setting('app.smtp_submission_transfer'",
+                "v_transfer->>'message_id' IS DISTINCT FROM p_message_id", "SMTP transfer Message-ID changed",
+                "send(", "set_config('app.smtp_submission_transfer','',true)", "public.smtp_submission_plan(")
+    for fn in installed["send"]:
+        ordered(fn, "WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged()",
+                "current_setting('app.smtp_submission_transfer',true)", "'xid',pg_current_xact_id_if_assigned()::text",
+                "'message_id',p_message_id,'requires_binarymime',true",
+                "CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)",
+                "outbound_queue_hot", "requires_binarymime", "v_requires_binarymime",
+                "outbound_queue", "requires_binarymime", "v_requires_binarymime")
+    ordered(extended[0], "v_future AND NOT v_delegated AND NOT v_smtp",
+            "current_setting('app.webhook_origin',true) = 'jmap_submission'", "p_context->'authority' = v_identity",
+            "jsonb_build_object('jmap_identity_id',p_context->'jmap_identity_id')", "Prepared SMTP binary object changed")
+    ordered(installed["rule_apply_action"][0], "IN ('dispatch','replay')", "app.smtp_vacation_creates",
+            "p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged()",
+            "public.smtp_submission_assert_target(m.domain_id,m.id)", "forward_unwrap_links,",
+            "requires_binarymime)", "pg_current_xact_id_if_assigned()", "'message_id',message_id",
+            "WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id")
+    ordered(installed["mail_external_approval_decide"][0], "Mail release requires worker authority",
+            "decided_by_user_id = p_actor FOR UPDATE", "jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean'",
+            "Invalid SMTP transfer mode", "public.smtp_submission_reserve(", "IF v_p->'requires_binarymime'='true'::jsonb",
+            "set_config('app.smtp_submission_transfer',jsonb_build_object(", "v_sent_id := send(",
+            "set_config('app.smtp_submission_transfer','',true)")
+    ordered(installed["jmap_email_get"][0], "public.jmap_email_read_state(p_mailbox_id)",
+            "'replyParentId' = ANY(p_properties)", "current_setting('app.current_mailbox_id'",
+            "public.account_scope(p_mailbox_id)", "current_setting('app.current_user_id'",
+            "v_reply_parent AND v_row.is_draft AND v_row.reply_parent_id > 0", "v_row.reply_parent_id <> v_row.id",
+            "public.verified_reply_parent(p_mailbox_id", "public.resolve_reply_parent(p_mailbox_id",
+            "(resolved.id, resolved.received_at) = (parent.id, parent.received_at)")
+    ordered(installed["jmap_email_submission_set"][0], "public.mail_submit_identity(", "v_identity_id := NULL",
+            "v_identity->>'mode' = 'owner'", "to_jsonb('i' || p_user_id::text)", "v_identity->>'personal_mailbox_id'",
+            "a.mailbox_id = p_mailbox_id AND lower(a.email) = v_identity->>'authorized_from'",
+            "to_jsonb('a' || a.id::text)", "FOR SHARE;", "v_sub->'identityId' IS DISTINCT FROM to_jsonb(v_identity_id)",
+            "Invalid submission identity", "mail_draft_submission_authorize(", "'jmap_identity_id',v_identity_id")
+    for fn in ("jmap_email_submission_get","jmap_email_submission_query"):
+        ordered(installed[fn][0], "WITH account AS MATERIALIZED", "mb.user_id::text = v_actor",
+                "SELECT DISTINCT ON (sa.payload->>'message_id')", "sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id)",
+                "pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')",
+                "sa.mailbox_id = p_mailbox_id AND sa.action_kind = 'send'",
+                "ORDER BY sa.payload->>'message_id', sa.fire_at, sa.id")
+    ordered(installed["jmap_email_submission_query"][0], "matched AS MATERIALIZED", "p.identity_id IN",
+            "FROM matched", "ORDER BY fire_at, action_id", "OFFSET GREATEST(p_position, 0)", "count(*) FROM matched")
+
     predicate = "ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved')"
     roots = json.loads(files[manifest])["live_roots"]
     require([r["predicate"] for r in roots if (r["table"], r["column"]) == ("approval_requests", "payload")]

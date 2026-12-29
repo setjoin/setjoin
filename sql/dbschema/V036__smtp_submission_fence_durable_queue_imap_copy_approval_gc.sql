@@ -108,6 +108,7 @@ BEGIN
     ('public.chat_channel_set_classification(bigint,bigint,text)', false, true, true, true, false, NULL),
     ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
+    ('public.drain_outbound_hot()', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
     ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
@@ -145,6 +146,9 @@ BEGIN
     ('public.jmap_email_read_state(bigint)', true, true, false, false, false, NULL),
     ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
     ('public.jmap_email_get(bigint,bigint[],text[])', true, true, false, false, false, NULL),
+    ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)', false, true, true, false, true, NULL),
+    ('public.jmap_email_submission_get(bigint,bigint[])', true, true, false, false, true, NULL),
+    ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_changes(bigint,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_query_deleted(bigint,integer,integer)', true, true, false, false, true, NULL),
@@ -204,6 +208,7 @@ BEGIN
     ('public.get_queue_summary(text)', true, true, false, false, false, NULL),
     ('public.list_queue(text,text,integer,integer)', true, true, false, false, false, NULL),
     ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
+    ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)', true, true, false, false, false, NULL),
     ('public.rule_replay_eligible(bigint,bigint,timestamptz,boolean,timestamptz,boolean,boolean)', true, true, false, false, false, NULL),
     ('public.rust_mailsec_queue_retry(bigint)', false, true, false, false, false, NULL),
     ('public.rust_mailsec_queue_bounce(bigint)', false, true, false, false, false, NULL),
@@ -397,7 +402,7 @@ BEGIN
     IF NOT EXISTS (
       SELECT FROM pg_catalog.pg_class c
        WHERE c.oid = v_rel AND c.relkind = 'r' AND c.relowner = current_user::regrole
-         AND NOT c.relispartition AND NOT c.relrowsecurity
+         AND c.relnatts = 16 AND NOT c.relispartition AND NOT c.relrowsecurity
          AND (c.relpersistence = 'p' OR
               (v_rel = 'public.outbound_queue_hot'::regclass AND c.relpersistence = 'u'))
          AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = c.oid)
@@ -425,7 +430,7 @@ BEGIN
     RAISE EXCEPTION 'V036 requires drainable hot queue rows';
   END IF;
 
-  -- The drain currently ignores conflicts on id. Never permit an accepted
+  -- The V035 drain ignored conflicts on id. Never permit an accepted
   -- envelope to disappear behind an existing cold row or deduplication key.
   IF EXISTS (SELECT FROM public.outbound_queue_hot h JOIN public.outbound_queue q USING (id))
      OR EXISTS (SELECT FROM public.outbound_queue_hot h JOIN public.outbound_queue q USING (dedup_key))
@@ -463,6 +468,19 @@ BEGIN
 END;
 $queue_preserved$;
 DROP TABLE pg_temp.v036_hot_before;
+
+-- The positional drain requires the same final column on both heaps.
+-- Historical SMTP declarations are unknown. Never infer one from the object.
+ALTER TABLE public.outbound_queue_hot ADD COLUMN requires_binarymime boolean NOT NULL DEFAULT false;
+ALTER TABLE public.outbound_queue ADD COLUMN requires_binarymime boolean NOT NULL DEFAULT false;
+DO $binary_history$
+BEGIN
+  IF EXISTS (SELECT FROM public.outbound_queue_hot WHERE requires_binarymime IS DISTINCT FROM false)
+     OR EXISTS (SELECT FROM public.outbound_queue WHERE requires_binarymime IS DISTINCT FROM false) THEN
+    RAISE EXCEPTION 'V036 changed a historical SMTP transfer declaration';
+  END IF;
+END;
+$binary_history$;
 
 -- Support exact approval reference probes, including long prefixed keys.
 CREATE INDEX approval_requests_external_raw_ref_idx
@@ -2016,6 +2034,18 @@ BEGIN
     PERFORM notify_meet_state(p_meeting_id, 'captions_state',
         jsonb_build_object('on', false, 'botIdentity', 'cc:' || p_meeting_id));
     RETURN true;
+END;
+$$;
+
+-- Source: sql/reducers/drain_outbound_hot.sql
+
+CREATE OR REPLACE FUNCTION public.drain_outbound_hot() RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+BEGIN
+  WITH drained AS (
+    DELETE FROM public.outbound_queue_hot RETURNING *
+  )
+  INSERT INTO public.outbound_queue SELECT * FROM drained;
 END;
 $$;
 
@@ -5868,6 +5898,14 @@ DECLARE
   -- message_to_jmap_email(p_row messages) — a RECORD can't cast to a named type.
   v_row       messages%ROWTYPE;
   v_state     BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  -- Opt in only for an authenticated owner's selected mailbox. A read
+  -- grant or a mailbox-only call cannot recover a personal reply target.
+  v_reply_parent BOOLEAN := 'replyParentId' = ANY(p_properties)
+    AND p_mailbox_id = NULLIF(current_setting('app.current_mailbox_id', true), '')::bigint
+    AND EXISTS (
+      SELECT 1 FROM public.account_scope(p_mailbox_id) AS owner_scope
+      WHERE owner_scope.user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint
+    );
   v_obj       JSONB;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
@@ -5925,6 +5963,19 @@ BEGIN
         ELSE NULL
       END
     );
+    -- A replacement draft will be created with this local Email ID.
+    -- Require the stored tuple and the unambiguous create-time lookup
+    -- to select the same live message, even with duplicate wire headers.
+    IF v_reply_parent AND v_row.is_draft AND v_row.reply_parent_id > 0
+       AND v_row.reply_parent_id <> v_row.id AND NULLIF(v_row.in_reply_to, '') IS NOT NULL THEN
+      v_obj := v_obj || COALESCE((
+        SELECT jsonb_build_object('replyParentId', parent.id::text)
+        FROM public.verified_reply_parent(p_mailbox_id, v_row.reply_parent_id,
+          v_row.reply_parent_received_at, v_row.in_reply_to) AS parent
+        JOIN public.resolve_reply_parent(p_mailbox_id, to_jsonb(v_row.reply_parent_id::text)) AS resolved
+          ON (resolved.id, resolved.received_at) = (parent.id, parent.received_at)
+      ), '{}'::jsonb);
+    END IF;
     -- Property projection: when p_properties is given, keep only requested keys
     -- (id is always retained as the object identity). NULL => full object (legacy).
     -- ponytail: jsonb_each filter; upgrade to a jsonb_path_exists index if hotpath.
@@ -7253,6 +7304,687 @@ BEGIN
   RETURN v_result;
 END;
 $$;
+
+-- Source: sql/reducers/jmap_email_submission.sql
+
+CREATE OR REPLACE FUNCTION jmap_email_submission_set(
+  p_mailbox_id        BIGINT,
+  p_user_id           BIGINT,
+  p_submissions       JSONB,
+  p_processed_raw_ref JSONB DEFAULT NULL, -- Phase 3: map creationId → processed-blob-ref (signed and/or encrypted; NULL = unchanged)
+  p_is_encrypted      JSONB DEFAULT NULL  -- Phase 3: map creationId → bool (TRUE = encrypted-at-rest; 3.3 nulls body cols)
+) RETURNS JSONB AS $$
+DECLARE
+  v_created       JSONB := '{}'::JSONB;
+  v_notCreated    JSONB := '{}'::JSONB;
+  v_old_state     BIGINT;
+  v_new_state     BIGINT;
+  v_creation_id   TEXT;
+  v_sub           JSONB;
+  v_email_id      BIGINT;
+  v_msg           RECORD;
+  v_to_addrs      JSONB;
+  v_cc_addrs      JSONB;
+  v_bcc_addrs     JSONB;
+  v_send_at       TIMESTAMPTZ;
+  v_sent_id       BIGINT;
+  v_processed_ref TEXT;
+  v_is_enc        BOOLEAN;
+  v_clear_text    TEXT;       -- cleartext body kept for send()'s in-txn DLP scan on the encrypted path
+  v_clear_html    TEXT;
+  v_old_raw_ref   TEXT;
+  v_shared        INT;
+  v_webhook_rcpts JSONB;
+  v_webhook_rcpt  JSONB;
+  v_webhook_ordinal BIGINT;
+  v_webhook_from TEXT;
+  v_identity jsonb;
+  v_identity_id text;
+  v_prepared jsonb;
+  v_extended boolean;
+  v_private boolean;
+  v_undo boolean;
+  v_preserve_source boolean;
+  v_full boolean;
+  v_lease boolean;
+BEGIN
+  PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id OR (user_id=p_user_id AND is_primary)
+    ORDER BY id FOR UPDATE;
+  SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+
+  FOR v_creation_id, v_sub IN SELECT * FROM jsonb_each(p_submissions)
+  LOOP
+    BEGIN
+      v_prepared := p_processed_raw_ref->v_creation_id;
+      IF v_sub->>'identityId' LIKE 'd%' THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      IF EXISTS (SELECT 1 FROM jsonb_each(p_submissions) WHERE value ? 'inlineEmail') THEN
+        IF (SELECT count(*) FROM jsonb_each(p_submissions))<>1 THEN
+          RAISE EXCEPTION 'Inline submission must be isolated' USING ERRCODE='BZ301';
+        END IF;
+        v_created := v_created || public.mail_inline_submit(p_mailbox_id,p_user_id,
+          v_creation_id,v_sub,v_prepared);
+        CONTINUE;
+      END IF;
+      v_email_id := (v_sub->>'emailId')::BIGINT;
+      IF v_email_id IS NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'emailId is required'));
+        CONTINUE;
+      END IF;
+
+      -- R1: load the draft AND verify ownership in the same statement.
+      SELECT m.* INTO v_msg
+      FROM messages m
+      WHERE m.id = v_email_id AND m.mailbox_id = p_mailbox_id
+        AND m.received_at = (
+          SELECT min(c.received_at) FROM public.messages c
+          WHERE c.mailbox_id = p_mailbox_id AND c.id = v_email_id HAVING count(*) = 1
+        );
+
+      IF v_msg.id IS NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+          jsonb_build_object('type', 'notFound', 'description', 'emailId not found'));
+        CONTINUE;
+      END IF;
+
+      -- Validate explicit non-null envelope BEFORE any authorization side effect
+      -- or draft/blob mutation (draftSessionId, raw_ref swap, orphaned blob, or
+      -- encrypted body-nulling UPDATE). Absent/null envelope falls through.
+      IF (v_sub ? 'envelope') AND jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'null' THEN
+        IF jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'object'
+           OR jsonb_typeof(v_sub->'envelope'->'rcptTo') IS DISTINCT FROM 'array' THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+            jsonb_build_object('type', 'invalidProperties',
+              'description', 'envelope must be an object with a rcptTo array'));
+          CONTINUE;
+        ELSIF (v_sub->'envelope') ? 'mailFrom' AND (
+            jsonb_typeof(v_sub#>'{envelope,mailFrom}') IS DISTINCT FROM 'object'
+            OR jsonb_typeof(v_sub#>'{envelope,mailFrom,email}') IS DISTINCT FROM 'string'
+            OR (v_sub#>>'{envelope,mailFrom,email}') !~ '^[^@[:space:]<>]+@[^@[:space:]<>]+$') THEN
+          RAISE EXCEPTION 'Invalid envelope.mailFrom' USING ERRCODE='BZ301';
+        ELSIF NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
+          WHERE jsonb_typeof(rcpt) = 'object'
+            AND jsonb_typeof(rcpt->'email') = 'string'
+            AND btrim(rcpt->>'email') <> ''
+        ) THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+            jsonb_build_object('type', 'invalidProperties',
+              'description', 'envelope.rcptTo must contain at least one recipient email'));
+          CONTINUE;
+        END IF;
+      END IF;
+      v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,v_msg.from_addr,v_sub->>'delegateMode',true);
+      IF v_msg.is_deleted OR (v_sub#>'{envelope,mailFrom}' IS NOT NULL AND
+         lower(btrim(v_sub#>>'{envelope,mailFrom,email}')) IS DISTINCT FROM v_identity->>'envelope_from') THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      -- Full access controls draft editing only. The identity check above authorizes sending.
+      v_full := v_identity->>'mode'='owner' OR EXISTS (SELECT 1 FROM public.mailbox_delegates
+        WHERE mailbox_id=p_mailbox_id AND user_id=p_user_id AND permission='full_access');
+      v_lease := EXISTS (SELECT 1 FROM public.mail_draft_collaboration
+        WHERE mailbox_id=p_mailbox_id AND message_id=v_email_id AND received_at=v_msg.received_at AND state='active');
+      IF (NOT v_full AND (NOT v_lease OR v_sub ? 'onSuccessUpdateEmail'))
+         OR (v_lease AND NOT (v_sub ? 'draftSessionId')) THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      -- RFC 8621 §7. A selector can assert the already authorized sender.
+      -- Only the owner has personal Identity/get IDs in this account.
+      -- mail_submit_identity locked the actor, mailbox and selected alias.
+      v_identity_id := NULL;
+      IF v_identity->>'mode' = 'owner' THEN
+        -- A personal alias can repeat the primary address. Omission
+        -- prefers the primary, while an explicit selector must match exactly.
+        IF (NOT (v_sub ? 'identityId') OR v_sub->'identityId' = to_jsonb('i' || p_user_id::text))
+           AND v_identity->>'personal_mailbox_id' = p_mailbox_id::text AND EXISTS (
+             SELECT 1 FROM public.users u WHERE u.id = p_user_id AND u.enabled
+               AND lower(u.email) = v_identity->>'authorized_from'
+           ) THEN
+          v_identity_id := 'i' || p_user_id::text;
+        ELSE
+          SELECT 'a' || a.id::text INTO v_identity_id FROM public.aliases a
+           WHERE a.mailbox_id = p_mailbox_id AND lower(a.email) = v_identity->>'authorized_from'
+             AND (NOT (v_sub ? 'identityId') OR v_sub->'identityId' = to_jsonb('a' || a.id::text))
+           FOR SHARE;
+        END IF;
+      END IF;
+      IF v_sub ? 'identityId' AND v_sub->'identityId' IS DISTINCT FROM to_jsonb(v_identity_id) THEN
+        RAISE EXCEPTION 'Invalid submission identity'
+          USING ERRCODE='BZ301', HINT='{"type":"invalidProperties"}';
+      END IF;
+      IF v_sub ? 'draftSessionId' OR v_sub ? 'draftLeaseEpoch' OR v_sub ? 'draftRevision' THEN
+        IF NOT (v_sub ? 'draftSessionId' AND v_sub ? 'draftLeaseEpoch' AND v_sub ? 'draftRevision') THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+            jsonb_build_object('type','invalidArguments','description','complete shared draft lease tuple is required'));
+          CONTINUE;
+        END IF;
+        PERFORM mail_draft_submission_authorize(
+          p_mailbox_id,p_user_id,(v_sub->>'draftSessionId')::uuid,
+          (v_sub->>'draftLeaseEpoch')::bigint,(v_sub->>'draftRevision')::bigint,
+          v_email_id,v_msg.received_at);
+      END IF;
+      SELECT * INTO STRICT v_msg FROM public.messages WHERE id=v_email_id AND mailbox_id=p_mailbox_id
+        AND received_at=v_msg.received_at AND NOT is_deleted FOR UPDATE;
+      PERFORM 1 FROM public.message_attachments WHERE message_id=v_email_id AND received_at=v_msg.received_at FOR SHARE;
+      IF v_identity IS DISTINCT FROM public.mail_submit_identity(p_user_id,p_mailbox_id,
+           v_msg.from_addr,v_sub->>'delegateMode',true) THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_is_enc := COALESCE((p_is_encrypted ->> v_creation_id)::BOOLEAN,FALSE);
+      v_preserve_source := v_identity->>'mode'<>'owner' AND NOT v_is_enc;
+      SELECT public.mail_sent_policy(mb,v_identity->>'mode')='delegate_only'
+        INTO v_private FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
+      IF jsonb_typeof(v_prepared)='object' THEN
+        IF v_prepared->'authority' IS DISTINCT FROM v_identity OR v_prepared->>'source' IS DISTINCT FROM
+           public.mail_source_fingerprint(p_mailbox_id,v_email_id,v_msg.received_at) THEN
+          RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+        END IF;
+        v_processed_ref := v_prepared->>'raw_ref';
+        IF v_prepared ? 'size' THEN
+          v_msg.size_bytes := (v_prepared->>'size')::bigint;
+          IF NOT v_preserve_source THEN
+            UPDATE public.messages SET size_bytes=v_msg.size_bytes WHERE mailbox_id=p_mailbox_id
+              AND id=v_email_id AND received_at=v_msg.received_at;
+          END IF;
+        END IF;
+      ELSE
+        v_processed_ref := p_processed_raw_ref->>v_creation_id;
+        IF NOT v_full OR (v_identity->>'mode'<>'owner' AND v_processed_ref IS NOT NULL) THEN
+          RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+        END IF;
+      END IF;
+      IF v_preserve_source AND v_processed_ref IS NOT NULL THEN
+        -- Only the dispatch snapshot gets assembled bytes. Cancellation must
+        -- reopen the original draft, not its signed or multipart wire.
+        v_msg.raw_ref := v_processed_ref;
+      ELSIF v_processed_ref IS NOT NULL AND v_processed_ref IS DISTINCT FROM v_msg.raw_ref THEN
+        -- lock the draft row for the swap (closes the concurrent-submission TOCTOU)
+        SELECT raw_ref INTO v_old_raw_ref
+          FROM messages WHERE id = v_email_id AND mailbox_id = p_mailbox_id
+            AND received_at = v_msg.received_at FOR UPDATE;
+        -- orphan the old (unprocessed) blob if no other message references it (raw_ref
+        -- is NOT ref-counted; messages is partitioned by received_at so dedup keys on both).
+        SELECT COUNT(*) INTO v_shared FROM messages
+          WHERE raw_ref = v_old_raw_ref AND (id != v_email_id OR received_at != v_msg.received_at);
+        IF v_shared = 0 THEN
+          INSERT INTO orphaned_message_blobs(raw_ref) VALUES (v_old_raw_ref) ON CONFLICT DO NOTHING;
+        END IF;
+        -- swap (R3: ownership in the same WHERE)
+        UPDATE messages SET raw_ref = v_processed_ref WHERE id = v_email_id AND mailbox_id = p_mailbox_id
+          AND received_at = v_msg.received_at;
+        v_msg.raw_ref := v_processed_ref;  -- REQUIRED: the immediate send() below passes the snapshot
+      END IF;
+
+
+      -- Keep cleartext for in-transaction DLP before any encrypted source is scrubbed. The worker scans
+      -- p_body_text/p_body_html (step 5a) but stores NULL when p_is_encrypted, so
+      -- we MUST keep feeding it the cleartext (the "scan cleartext, store ciphertext"
+      -- contract). v_msg already holds the cleartext draft bodies; capture them so
+      -- nulling the stored draft row below doesn't also blank what send() scans.
+      v_clear_text := v_msg.body_text;
+      v_clear_html := v_msg.body_html;
+      IF v_is_enc AND v_processed_ref IS NULL THEN
+        RAISE EXCEPTION 'Missing encrypted wire' USING ERRCODE='BZ301';
+      END IF;
+
+      -- Recipients: explicit envelope wins (validated pre-mutation above and
+      -- partitioned against message headers so Bcc never leaks into To/Cc).
+      -- Only absent or null envelope falls through to draft headers.
+      IF NOT (v_sub ? 'envelope') OR jsonb_typeof(v_sub->'envelope') = 'null' THEN
+        v_to_addrs := v_msg.to_addrs;
+        v_cc_addrs := v_msg.cc_addrs;
+        v_bcc_addrs := v_msg.bcc_addrs;
+      ELSE
+        SELECT COALESCE(jsonb_agg(jsonb_set(t.elem, '{email}', to_jsonb(btrim(t.elem->>'email'))) ORDER BY t.ord), '[]'::JSONB)
+        INTO v_to_addrs
+        FROM (
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
+          FROM jsonb_array_elements(COALESCE(v_msg.to_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem->'email') = 'string'
+            AND btrim(elem->>'email') <> ''
+            AND EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
+              WHERE jsonb_typeof(rcpt) = 'object'
+                AND jsonb_typeof(rcpt->'email') = 'string'
+                AND lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
+            )
+          ORDER BY lower(btrim(elem->>'email')), ord
+        ) t;
+
+        SELECT COALESCE(jsonb_agg(jsonb_set(c.elem, '{email}', to_jsonb(btrim(c.elem->>'email'))) ORDER BY c.ord), '[]'::JSONB)
+        INTO v_cc_addrs
+        FROM (
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
+          FROM jsonb_array_elements(COALESCE(v_msg.cc_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem->'email') = 'string'
+            AND btrim(elem->>'email') <> ''
+            AND EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
+              WHERE jsonb_typeof(rcpt) = 'object'
+                AND jsonb_typeof(rcpt->'email') = 'string'
+                AND lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(v_to_addrs) AS t
+              WHERE lower(btrim(t->>'email')) = lower(btrim(elem->>'email'))
+            )
+          ORDER BY lower(btrim(elem->>'email')), ord
+        ) c;
+
+        SELECT COALESCE(jsonb_agg(jsonb_set(b.elem, '{email}', to_jsonb(btrim(b.elem->>'email'))) ORDER BY b.ord), '[]'::JSONB)
+        INTO v_bcc_addrs
+        FROM (
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
+          FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') WITH ORDINALITY AS a(elem, ord)
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem->'email') = 'string'
+            AND btrim(elem->>'email') <> ''
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(v_to_addrs) AS t
+              WHERE lower(btrim(t->>'email')) = lower(btrim(elem->>'email'))
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(v_cc_addrs) AS c
+              WHERE lower(btrim(c->>'email')) = lower(btrim(elem->>'email'))
+            )
+          ORDER BY lower(btrim(elem->>'email')), ord
+        ) b;
+      END IF;
+      v_webhook_rcpts := COALESCE(v_to_addrs,'[]'::jsonb)
+        || COALESCE(v_cc_addrs,'[]'::jsonb) || COALESCE(v_bcc_addrs,'[]'::jsonb);
+      v_webhook_from := COALESCE(v_sub->'envelope'->'mailFrom'->>'email',v_msg.from_addr);
+
+      -- B2: parse the namespaced sendAt (future = scheduled send).
+      v_send_at := NULL;
+      IF v_sub ? 'sendAt' AND (v_sub->>'sendAt') IS NOT NULL THEN
+        v_send_at := (v_sub->>'sendAt')::TIMESTAMPTZ;
+      END IF;
+      v_undo := (v_identity->>'mode'<>'owner' OR v_is_enc) AND COALESCE(v_send_at<=now(),true)
+        AND COALESCE((v_sub->>'onSendUndoWindowSeconds')::int,0)>0;
+      IF v_undo THEN
+        v_send_at := now()+make_interval(secs=>(v_sub->>'onSendUndoWindowSeconds')::int);
+      END IF;
+      PERFORM set_config('app.webhook_origin','jmap_submission',true);
+      PERFORM set_config('app.webhook_envelope_rcpts',v_webhook_rcpts::text,true);
+      v_extended := v_identity->>'mode'<>'owner' OR v_is_enc OR COALESCE(v_send_at>now(),false);
+      IF v_extended THEN
+        v_sent_id := public.send(p_user_id,p_mailbox_id,v_msg.raw_ref,v_msg.message_id,v_msg.from_addr,
+          v_to_addrs,v_cc_addrs,v_bcc_addrs,v_msg.subject,v_msg.in_reply_to,v_msg.references_hdr,
+          v_clear_text,v_clear_html,v_msg.size_bytes,v_msg.has_attachments,v_send_at,v_is_enc,false,
+          v_email_id,v_msg.received_at,v_identity->>'mode',jsonb_build_object('authority',v_identity,'undo',v_undo,
+            'jmap_identity_id',v_identity_id,
+            'prepared_wire',CASE WHEN v_processed_ref IS NOT NULL AND jsonb_typeof(v_prepared)='object'
+              THEN encode(sha256(convert_to(v_processed_ref,'UTF8')),'hex') END));
+        IF v_send_at>now() AND v_sent_id IS NOT NULL THEN
+          v_created := v_created||jsonb_build_object(v_creation_id,jsonb_build_object(
+            'id',v_email_id::text,'emailId',v_email_id::text,'undoStatus','pending','sendAt',v_send_at));
+          CONTINUE;
+        END IF;
+      ELSE
+        v_sent_id := send(
+          p_user_id, p_mailbox_id, v_msg.raw_ref, v_msg.message_id, v_msg.from_addr,
+          v_to_addrs, v_cc_addrs, v_bcc_addrs, v_msg.subject,
+          v_msg.in_reply_to, v_msg.references_hdr, v_clear_text, v_clear_html,
+          v_msg.size_bytes, v_msg.has_attachments,
+          CASE WHEN (v_sub->>'onSendUndoWindowSeconds')::INT > 0
+               THEN now() + make_interval(secs => (v_sub->>'onSendUndoWindowSeconds')::INT)
+               ELSE NULL END,
+          v_is_enc,
+          -- The draft (v_email_id/v_msg.received_at) is the attachment-metadata
+          -- source: send() threads this through to deliver() so a LOCAL recipient's
+          -- copy also gets the draft's message_attachments rows, not just the Sent
+          -- copy (copied separately below).
+          p_source_message_id => v_email_id,
+          p_source_received_at => v_msg.received_at
+        );
+
+        IF v_sent_id IS NOT NULL THEN
+          FOR v_webhook_rcpt,v_webhook_ordinal IN
+            SELECT value,ordinality FROM jsonb_array_elements(v_webhook_rcpts) WITH ORDINALITY
+          LOOP
+            PERFORM webhook_mail_committed_publish(
+              v_sent_id,'mail.sent','jmap_submission',v_webhook_from,
+              v_webhook_rcpt->>'email',v_webhook_ordinal::integer);
+          END LOOP;
+          PERFORM mail_work_record_first_response(p_mailbox_id,p_user_id,v_msg.thread_id,v_sent_id);
+        END IF;
+
+        -- Carry the draft's attachment metadata onto the Sent copy so the sender's
+        -- reading pane shows + downloads the attachments (the wire bytes are already in
+        -- the assembled raw_ref). The V075 trigger bumps the blob ref_count for the Sent
+        -- copy; the draft's rows decrement it back when the draft is deleted below.
+        IF v_sent_id IS NOT NULL AND v_msg.has_attachments THEN
+          INSERT INTO message_attachments
+            (message_id, received_at, blob_sha256, content_type, filename, content_id, disposition, size_bytes)
+          SELECT v_sent_id, ms.received_at, ma.blob_sha256, ma.content_type, ma.filename,
+                 ma.content_id, ma.disposition, ma.size_bytes
+          FROM message_attachments ma, messages ms
+          WHERE ma.message_id = v_email_id AND ma.received_at = v_msg.received_at
+            AND ms.id = v_sent_id AND ms.mailbox_id = p_mailbox_id
+            AND ms.received_at = now();
+        END IF;
+      END IF;
+
+      -- RFC 8621 §7 onSuccessUpdateEmail: when present, keep the draft and apply
+      -- the requested patch (tag-on-send). When absent, delete the draft (legacy).
+      -- T7: v_sent_id IS NULL when send() held the message for external-send approval
+      -- (no Sent copy was created). Guard draft deletion and patch application on
+      -- v_sent_id IS NOT NULL — the draft must survive to keep the raw_ref blob
+      -- ref_count ≥ 1 for the approve-replay path. Use COALESCE so the JMAP `id`
+      -- field is never null (held path returns the draft's own id).
+      IF v_sub ? 'onSuccessUpdateEmail' AND jsonb_typeof(v_sub->'onSuccessUpdateEmail') = 'object' THEN
+        -- Only apply the patch when the send actually completed (v_sent_id IS NOT NULL).
+        -- Held sends skip the patch: the send hasn't happened yet.
+        IF v_sent_id IS NOT NULL THEN
+          DECLARE
+            v_patch_key   TEXT;
+            v_patch_val   JSONB;
+            v_norm        JSONB := '{}'::JSONB;
+          BEGIN
+            -- The retained source is distinct from the newly submitted copy.
+            -- Mark old drafts before a success patch can clear their $draft flag.
+            IF v_msg.is_draft AND v_msg.submission_handed_off IS NULL THEN
+              UPDATE public.messages m SET submission_handed_off = false
+               WHERE m.mailbox_id = p_mailbox_id AND m.id = v_email_id
+                 AND m.received_at = v_msg.received_at AND m.submission_handed_off IS NULL
+                 AND NOT public.rule_replay_eligible(m.mailbox_id,m.id,m.received_at,
+                     m.is_draft,m.scheduled_at,m.submission_handed_off,true);
+            END IF;
+            -- The patch map is keyed by an Email id or a "#creationId" back-ref.
+            -- We re-key every patch onto the actual draft id (v_email_id) and
+            -- delegate to jmap_email_set_update, which enforces p_mailbox_id (R1/R3).
+            FOR v_patch_key, v_patch_val IN SELECT * FROM jsonb_each(v_sub->'onSuccessUpdateEmail')
+            LOOP
+              v_norm := v_norm || jsonb_build_object(v_email_id::TEXT, v_patch_val);
+            END LOOP;
+            PERFORM jmap_email_set_update(p_mailbox_id, v_norm);
+          END;
+        END IF;
+
+        v_created := v_created || jsonb_build_object(v_creation_id, jsonb_build_object(
+          'id', CASE WHEN v_private THEN v_email_id ELSE COALESCE(v_sent_id,v_email_id) END::text,
+          'emailId', v_email_id::TEXT,
+          -- T7: held for external-send approval → the client shows a "held" state and
+          -- must NOT arm the undo-send timer (no scheduled/undo row exists — it is an
+          -- approval_request). v_sent_id IS NULL exactly when send() held the message.
+          'heldForApproval', (v_sent_id IS NULL)
+        ));
+      ELSE
+        -- Legacy path: delete the draft on a normal (non-held) send. send() above
+        -- already pushed the state change, so suppress the helper's bump (p_notify =>
+        -- FALSE) to preserve the no-double-bump invariant, and record an exact
+        -- 'destroyed' journal entry for the deleted draft on that same state seq
+        -- so JMAP Email/changes & IMAP QRESYNC VANISHED observe the draft removal (#554).
+        -- T7: skip deletion when held (v_sent_id IS NULL) — the draft must survive.
+        IF v_sent_id IS NOT NULL AND v_private THEN
+          PERFORM public.delete_draft_message(v_email_id,v_msg.received_at,p_mailbox_id,true);
+        ELSIF v_sent_id IS NOT NULL THEN
+          DECLARE
+            v_draft_tag_id BIGINT;
+            v_cur_state    BIGINT;
+          BEGIN
+            SELECT mt.tag_id INTO v_draft_tag_id
+            FROM message_tags mt
+            JOIN tags t ON t.id = mt.tag_id
+            WHERE mt.message_id = v_email_id
+              AND mt.received_at = v_msg.received_at
+              AND t.mailbox_id = p_mailbox_id
+              AND mt.is_primary = TRUE
+            LIMIT 1;
+            SELECT jmap_email_state INTO v_cur_state FROM mailboxes WHERE id = p_mailbox_id;
+            IF v_cur_state IS NOT NULL THEN
+              PERFORM set_config('app.imap_retire_modseq', (GREATEST(v_cur_state, 0) + 1)::TEXT, TRUE);
+            END IF;
+            PERFORM delete_draft_message(v_email_id, v_msg.received_at, p_mailbox_id, FALSE);
+            PERFORM set_config('app.imap_retire_modseq', '', TRUE);
+            IF v_cur_state IS NOT NULL THEN
+              PERFORM append_email_change(
+                p_mailbox_id, v_cur_state, v_email_id, 'destroyed',
+                COALESCE(v_draft_tag_id, v_msg.folder_id), v_msg.imap_uid
+              );
+            END IF;
+          END;
+        END IF;
+
+        v_created := v_created || jsonb_build_object(v_creation_id, jsonb_build_object(
+          'id', CASE WHEN v_private THEN v_email_id ELSE COALESCE(v_sent_id,v_email_id) END::text,
+          'emailId', v_email_id::TEXT,
+          -- T7: held for external-send approval (see above) → client shows "held",
+          -- must NOT arm undo-send. v_sent_id IS NULL exactly when send() held it.
+          'heldForApproval', (v_sent_id IS NULL)
+        ));
+      END IF;
+
+    EXCEPTION WHEN OTHERS THEN
+      v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+        jsonb_build_object(
+          -- BZ004 (daily sending quota, raised by send()) maps to the RFC 8621
+          -- SetError type the client can branch on. Flattening it to
+          -- invalidArguments destroyed the classification at this boundary and
+          -- the UI showed "Please try again" for a quota that resets tomorrow.
+          'type', CASE WHEN SQLSTATE='BZ004' THEN 'overQuota'
+              WHEN SQLSTATE IN ('BZ002','BZ003') THEN 'forbidden'
+              WHEN SQLSTATE='BZ301' THEN 'invalidProperties' ELSE 'invalidArguments' END,
+          'description', SQLERRM));
+    END;
+  END LOOP;
+
+  -- Each per-submission path (immediate send → notify_state_change inside send();
+  -- scheduled send → notify_state_change above) has already advanced
+  -- jmap_email_state through the single owner. Read the authoritative current
+  -- value for the JMAP response instead of open-coding another bump (which would
+  -- double-count and bypass the trigger/helper).
+  SELECT jmap_email_state INTO v_new_state FROM mailboxes WHERE id = p_mailbox_id;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', v_old_state::TEXT,
+    'newState', v_new_state::TEXT,
+    'created', v_created,
+    'notCreated', v_notCreated
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_email_submission_get(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[] DEFAULT NULL
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_list      JSONB;
+  v_not_found JSONB;
+  v_state     BIGINT;
+  v_actor     text := NULLIF(current_setting('app.current_user_id',true),'');
+BEGIN
+  WITH account AS MATERIALIZED (
+    SELECT mb.jmap_email_state AS state,
+           CASE WHEN mb.user_id::text = v_actor
+                  OR (v_actor IS NULL AND public.rls_caller_is_privileged())
+                THEN mb.user_id END AS owner_id
+    FROM public.mailboxes mb WHERE mb.id = p_mailbox_id
+  ), pending AS MATERIALIZED (
+    -- A message can have redundant actions. Select the earliest complete
+    -- action before filtering. Never borrow an identity from a sibling UUID.
+    SELECT DISTINCT ON (sa.payload->>'message_id')
+           sa.payload->>'message_id' AS mid, sa.fire_at, sa.id AS action_id,
+           sa.payload->>'undo' = 'true' AS undo,
+           CASE WHEN a.owner_id > 0
+             AND jsonb_typeof(sa.payload->'message_id') = 'number'
+             AND jsonb_typeof(sa.payload->'received_at') = 'string'
+             AND pg_input_is_valid(sa.payload->>'received_at','timestamptz')
+             AND jsonb_typeof(sa.payload#>'{authority,authorized_from}') = 'string'
+             AND sa.payload#>>'{authority,authorized_from}' <> ''
+             AND sa.payload#>'{authority,authorized_from}' = sa.payload#>'{authority,envelope_from}'
+             AND sa.payload @> jsonb_build_object(
+               'version',17,'actor_user_id',a.owner_id,'submission_mailbox_id',p_mailbox_id,
+               'authority',jsonb_build_object('mode','owner','actor_user_id',a.owner_id,
+                                               'submission_mailbox_id',p_mailbox_id))
+             AND jsonb_typeof(sa.payload->'jmap_identity_id') = 'string'
+             AND ((sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+                   AND sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id))
+                  OR (sa.payload->>'jmap_identity_id' ~ '^a[1-9][0-9]{0,18}$'
+                      AND pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')))
+             THEN sa.payload->>'jmap_identity_id' END AS identity_id
+    FROM public.scheduled_actions sa CROSS JOIN account a
+    WHERE sa.mailbox_id = p_mailbox_id AND sa.action_kind = 'send'
+      AND sa.status IN ('pending','enqueued')
+      AND (p_ids IS NULL OR (sa.payload->>'message_id')::bigint = ANY(p_ids))
+    ORDER BY sa.payload->>'message_id', sa.fire_at, sa.id
+  ), requested AS (
+    SELECT r.mid, min(r.ord) AS ord
+    FROM unnest(p_ids) WITH ORDINALITY AS r(mid,ord)
+    GROUP BY r.mid
+  )
+  SELECT (SELECT state FROM account),
+         COALESCE((SELECT jsonb_agg(
+           jsonb_build_object('id',p.mid,'emailId',p.mid,'undoStatus','pending',
+                              'sendAt',p.fire_at,'undoSendBefore',CASE WHEN p.undo THEN p.fire_at END)
+           || CASE WHEN p.identity_id IS NULL THEN '{}'::jsonb
+                   ELSE jsonb_build_object('identityId',p.identity_id) END
+           ORDER BY p.fire_at,p.action_id) FROM pending p), '[]'::jsonb),
+         COALESCE((SELECT jsonb_agg(r.mid::text ORDER BY r.ord)
+                   FROM requested r
+                   WHERE NOT EXISTS (SELECT 1 FROM pending p WHERE p.mid::bigint = r.mid)),
+                  '[]'::jsonb)
+    INTO v_state,v_list,v_not_found;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'state', COALESCE(v_state, 0)::TEXT,
+    'list', v_list,
+    'notFound', v_not_found
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_email_submission_query(
+  p_mailbox_id BIGINT,
+  p_filter     JSONB DEFAULT NULL,
+  p_position   INT   DEFAULT 0,
+  p_limit      INT   DEFAULT 50
+) RETURNS JSONB AS $$
+DECLARE
+  v_ids    JSONB;
+  v_total  BIGINT;
+  v_state  BIGINT;
+  v_filter JSONB := CASE WHEN p_filter IS NOT NULL AND jsonb_typeof(p_filter) = 'object'
+                         THEN p_filter ELSE '{}'::JSONB END;
+  v_before TIMESTAMPTZ;
+  v_after  TIMESTAMPTZ;
+  v_undo   TEXT;
+  v_actor  text := NULLIF(current_setting('app.current_user_id',true),'');
+  v_identity_ids jsonb;
+BEGIN
+  IF v_filter ? 'before' AND NULLIF(v_filter->>'before', '') IS NOT NULL THEN
+    v_before := (v_filter->>'before')::TIMESTAMPTZ;
+  END IF;
+  IF v_filter ? 'after' AND NULLIF(v_filter->>'after', '') IS NOT NULL THEN
+    v_after := (v_filter->>'after')::TIMESTAMPTZ;
+  END IF;
+  IF v_filter ? 'undoStatus' AND (v_filter->>'undoStatus') IS NOT NULL THEN
+    v_undo := v_filter->>'undoStatus';
+  END IF;
+
+  IF v_filter ? 'identityIds' THEN
+    v_identity_ids := v_filter->'identityIds';
+    IF jsonb_typeof(v_identity_ids) <> 'array' THEN
+      v_identity_ids := '[]'::jsonb;
+    ELSIF EXISTS (SELECT 1 FROM jsonb_array_elements(v_identity_ids) e
+                  WHERE jsonb_typeof(e) <> 'string') THEN
+      v_identity_ids := '[]'::jsonb;
+    END IF;
+  END IF;
+
+  -- Count and page the same scoped, filtered snapshot, including empty pages.
+  WITH account AS MATERIALIZED (
+    SELECT mb.jmap_email_state AS state,
+           CASE WHEN mb.user_id::text = v_actor
+                  OR (v_actor IS NULL AND public.rls_caller_is_privileged())
+                THEN mb.user_id END AS owner_id
+    FROM public.mailboxes mb WHERE mb.id = p_mailbox_id
+  ), pending AS (
+    -- A message can have redundant actions. Select the earliest complete
+    -- action before filtering. Never borrow an identity from a sibling UUID.
+    SELECT DISTINCT ON (sa.payload->>'message_id')
+           sa.payload->>'message_id' AS mid, sa.fire_at, sa.id AS action_id,
+           sa.payload->>'received_at' AS received_at,
+           CASE WHEN a.owner_id > 0
+             AND jsonb_typeof(sa.payload->'message_id') = 'number'
+             AND jsonb_typeof(sa.payload->'received_at') = 'string'
+             AND pg_input_is_valid(sa.payload->>'received_at','timestamptz')
+             AND jsonb_typeof(sa.payload#>'{authority,authorized_from}') = 'string'
+             AND sa.payload#>>'{authority,authorized_from}' <> ''
+             AND sa.payload#>'{authority,authorized_from}' = sa.payload#>'{authority,envelope_from}'
+             AND sa.payload @> jsonb_build_object(
+               'version',17,'actor_user_id',a.owner_id,'submission_mailbox_id',p_mailbox_id,
+               'authority',jsonb_build_object('mode','owner','actor_user_id',a.owner_id,
+                                               'submission_mailbox_id',p_mailbox_id))
+             AND jsonb_typeof(sa.payload->'jmap_identity_id') = 'string'
+             AND ((sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+                   AND sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id))
+                  OR (sa.payload->>'jmap_identity_id' ~ '^a[1-9][0-9]{0,18}$'
+                      AND pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')))
+             THEN sa.payload->>'jmap_identity_id' END AS identity_id
+    FROM public.scheduled_actions sa CROSS JOIN account a
+    WHERE sa.mailbox_id = p_mailbox_id AND sa.action_kind = 'send'
+      AND sa.status IN ('pending','enqueued')
+    ORDER BY sa.payload->>'message_id', sa.fire_at, sa.id
+  ), matched AS MATERIALIZED (
+    SELECT p.mid,p.fire_at,p.action_id FROM pending p
+    WHERE (v_before IS NULL OR p.fire_at < v_before)
+      AND (v_after IS NULL OR p.fire_at >= v_after)
+      AND (v_undo IS NULL OR v_undo = 'pending')
+      AND (v_identity_ids IS NULL OR p.identity_id IN (
+        SELECT jsonb_array_elements_text(v_identity_ids)
+      ))
+      AND (
+        NOT (v_filter ? 'emailIds')
+        OR jsonb_typeof(v_filter->'emailIds') <> 'array'
+        OR p.mid IN (SELECT jsonb_array_elements_text(v_filter->'emailIds'))
+      )
+      AND (
+        NOT (v_filter ? 'threadIds')
+        OR jsonb_typeof(v_filter->'threadIds') <> 'array'
+        OR EXISTS (
+          SELECT 1 FROM public.messages m
+          WHERE m.mailbox_id = p_mailbox_id AND m.id = p.mid::bigint
+            AND (p.received_at IS NULL OR m.received_at =
+                 CASE WHEN pg_input_is_valid(p.received_at,'timestamptz')
+                      THEN p.received_at::timestamptz END)
+            AND m.thread_id IN (SELECT jsonb_array_elements_text(v_filter->'threadIds'))
+        )
+      )
+  ), page AS (
+    SELECT mid, fire_at, action_id FROM matched
+    ORDER BY fire_at, action_id
+    OFFSET GREATEST(p_position, 0)
+    LIMIT LEAST(GREATEST(p_limit, 1), 256)
+  )
+  SELECT (SELECT state FROM account), (SELECT count(*) FROM matched),
+         COALESCE(jsonb_agg(mid ORDER BY fire_at, action_id), '[]'::jsonb)
+    INTO v_state,v_total,v_ids FROM page;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'queryState', COALESCE(v_state, 0)::TEXT,
+    'canCalculateChanges', FALSE,
+    'position', GREATEST(p_position, 0),
+    'total', v_total,
+    'ids', v_ids
+  );
+END;
+$$ LANGUAGE plpgsql;
 
 -- Source: sql/reducers/jmap_entity_changes.sql
 
@@ -8898,7 +9630,7 @@ BEGIN
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'mail.external_send'
-     AND status = v_status AND decided_by_user_id = p_actor;
+     AND status = v_status AND decided_by_user_id = p_actor FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE = 'BZ108';
   END IF;
@@ -8913,6 +9645,12 @@ BEGIN
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
     v_origin := v_p->>'p_webhook_origin';
     IF v_origin='smtp_submission' THEN
+      -- Legacy SMTP holds have no declaration. A corrupt present verdict
+      -- must never silently downgrade an accepted binary object to DATA.
+      IF v_p ? 'requires_binarymime'
+         AND jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean' THEN
+        RAISE EXCEPTION 'Invalid SMTP transfer mode' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+      END IF;
       -- A held submission cannot be reparsed here. Older requests without
       -- the automatic-submission verdict still release but cannot answer.
       IF v_p->'suppress_vacation' IS DISTINCT FROM 'false'::jsonb THEN
@@ -8944,6 +9682,11 @@ BEGIN
       PERFORM set_config('app.smtp_submission_phase','replay',true);
       v_plan := public.smtp_submission_reserve(v_submitter,v_mailbox_id,v_p->>'p_from_addr',
         v_mode,v_envelope,v_p->>'p_raw_ref');
+      IF v_p->'requires_binarymime'='true'::jsonb THEN
+        PERFORM set_config('app.smtp_submission_transfer',jsonb_build_object(
+          'xid',pg_current_xact_id()::text,'raw_ref',v_p->>'p_raw_ref',
+          'message_id',v_p->>'p_message_id','requires_binarymime',true)::text,true);
+      END IF;
     END IF;
     v_rcpts := COALESCE(NULLIF(v_p->'p_webhook_envelope_rcpts','null'::jsonb),
       COALESCE(v_p->'p_to_addrs','[]'::jsonb)
@@ -9014,6 +9757,7 @@ BEGIN
     );
     END IF;
     IF v_origin='smtp_submission' THEN
+      PERFORM set_config('app.smtp_submission_transfer','',true);
       IF public.smtp_submission_plan(v_submitter,v_mailbox_id,v_p->>'p_from_addr',v_mode,v_envelope)
          IS DISTINCT FROM v_plan THEN
         RAISE serialization_failure USING MESSAGE='SMTP approval routing changed';
@@ -11623,6 +12367,332 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Source: sql/reducers/rule_apply_action.sql
+
+CREATE OR REPLACE FUNCTION public.rule_apply_action(
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ,
+  p_mailbox_id  BIGINT,
+  p_action      JSONB,
+  p_rule_id     BIGINT,
+  p_organize_only BOOLEAN
+) RETURNS BOOLEAN LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_type      TEXT := p_action->>'type';
+  v_params    JSONB := p_action->'params';
+  v_folder_id      BIGINT;
+  v_forward_to     TEXT;
+  v_smtp_transfer  JSONB;
+  v_was_primary    BOOLEAN;
+  v_location_count BIGINT;
+  v_muted_tag_id   BIGINT;
+  v_muted_added    BOOLEAN := FALSE;
+  v_email_state    BIGINT;
+BEGIN
+  -- Retro sweep (organize_only) must NOT re-fire send-time actions: forward_to /
+  -- redirect / bcc queue or mutate the outbound recipient set, add_header /
+  -- append_footer inject into outbound MIME — replaying any of them over
+  -- historical mail would mass re-send. Organize actions (move_to / flag /
+  -- mark_read / categorize / archive / mute_thread / delete / discard) reshape only
+  -- the local mailbox and still run. Single root-cause guard in the shared reducer
+  -- (all callers route through here), not a fork.
+  IF p_organize_only AND v_type IN ('forward_to','redirect','bcc','append_footer','add_header') THEN
+    RETURN FALSE;
+  END IF;
+
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+
+  CASE v_type
+
+    WHEN 'move_to' THEN
+      SELECT id INTO v_folder_id FROM tags
+      WHERE mailbox_id = p_mailbox_id
+        AND name = COALESCE(NULLIF(v_params->>'folder', ''), NULLIF(v_params->>'role', ''))
+      LIMIT 1;
+      IF v_folder_id IS NULL THEN
+        RETURN FALSE;
+      END IF;
+      PERFORM transition_message_location(
+        p_message_id, p_received_at,
+        (SELECT name FROM tags WHERE id = v_folder_id AND mailbox_id = p_mailbox_id),
+        p_mailbox_id, 'rule');
+
+    WHEN 'archive', 'mute_thread' THEN
+      -- Check target tag existence before locking/removing the location tag so a
+      -- missing Muted tag fails closed without partial archival.
+      IF v_type = 'mute_thread' THEN
+        SELECT id INTO v_muted_tag_id FROM tags
+        WHERE mailbox_id = p_mailbox_id AND name = 'Muted';
+        IF v_muted_tag_id IS NULL THEN
+          RETURN FALSE;
+        END IF;
+      END IF;
+
+      -- The shared KEY SHARE above remains compatible with a second archiver.
+      -- Serialize membership changes before locking the exact message.
+      PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+      PERFORM 1 FROM messages
+       WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
+       FOR NO KEY UPDATE;
+      IF NOT FOUND THEN
+        RETURN FALSE;
+      END IF;
+
+      WITH removed AS (
+        DELETE FROM message_tags mt USING tags t, messages m
+         WHERE mt.tag_id = t.id AND t.mailbox_id = p_mailbox_id AND t.exclusive_group = 'location'
+           AND m.id = p_message_id AND m.received_at = p_received_at AND m.mailbox_id = p_mailbox_id
+           AND mt.message_id = m.id AND mt.received_at = m.received_at
+        RETURNING mt.tag_id, mt.is_primary
+      )
+      SELECT count(*), min(tag_id), bool_or(is_primary)
+        INTO v_location_count, v_folder_id, v_was_primary FROM removed;
+      IF v_location_count > 1 THEN
+        RAISE EXCEPTION 'message % carries % location tags (expected <=1)', p_message_id, v_location_count
+          USING ERRCODE = 'BZ035',
+                HINT = jsonb_build_object('type', 'location_invariant_violation',
+                                          'message_id', p_message_id, 'count', v_location_count)::text;
+      END IF;
+
+      IF v_type = 'mute_thread' THEN
+        -- Skip INSERT when Muted already exists under the mailbox lock so the
+        -- BEFORE INSERT UID trigger never creates an orphan UID ledger row.
+        IF NOT EXISTS (
+          SELECT 1 FROM message_tags mt
+           WHERE mt.message_id = p_message_id
+             AND mt.received_at = p_received_at
+             AND mt.tag_id = v_muted_tag_id
+        ) THEN
+          INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+          VALUES (p_message_id, p_received_at, v_muted_tag_id, 'rule', FALSE)
+          ON CONFLICT (message_id, received_at, tag_id) DO NOTHING;
+          v_muted_added := FOUND;
+        END IF;
+        IF v_location_count = 0 AND NOT v_muted_added THEN
+          RETURN TRUE;
+        END IF;
+      ELSIF v_location_count = 0 THEN
+        RETURN TRUE;
+      END IF;
+
+      -- Match Email/set's choice among surviving labels without reallocating
+      -- their IMAP membership UIDs or replacing snooze and provenance fields.
+      IF v_was_primary THEN
+        UPDATE message_tags mt SET is_primary = TRUE
+         WHERE (mt.message_id, mt.received_at, mt.tag_id) = (
+           SELECT s.message_id, s.received_at, s.tag_id
+             FROM message_tags s
+             JOIN tags t ON t.id = s.tag_id AND t.mailbox_id = p_mailbox_id
+             JOIN messages m ON m.id = s.message_id AND m.received_at = s.received_at
+            WHERE m.id = p_message_id AND m.received_at = p_received_at AND m.mailbox_id = p_mailbox_id
+            ORDER BY s.is_primary DESC, s.tag_id LIMIT 1
+         ) AND NOT mt.is_primary;
+      END IF;
+      v_email_state := notify_state_change(
+        p_mailbox_id, COALESCE(v_folder_id, v_muted_tag_id), p_message_id, 'updated');
+      IF v_folder_id IS NOT NULL AND v_muted_added AND v_email_state IS NOT NULL THEN
+        UPDATE tags
+           SET imap_modseq = GREATEST(COALESCE(imap_modseq, 0), GREATEST(v_email_state, 0) + 1)
+         WHERE id = v_muted_tag_id
+           AND mailbox_id = p_mailbox_id;
+      END IF;
+
+    WHEN 'flag' THEN
+      UPDATE messages SET is_flagged = TRUE
+      WHERE id = p_message_id AND received_at = p_received_at
+        AND mailbox_id = p_mailbox_id;
+      -- Mailbox-wide change (no single tag) → bump email state and push.
+      PERFORM notify_state_change(p_mailbox_id, NULL, p_message_id, 'updated');
+
+    WHEN 'mark_read' THEN
+      DECLARE
+        v_already_read BOOL;
+      BEGIN
+        SELECT is_read INTO v_already_read FROM messages
+        WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;
+        UPDATE messages SET is_read = TRUE
+        WHERE id = p_message_id AND received_at = p_received_at
+          AND mailbox_id = p_mailbox_id;
+        -- Adjust tag unread counts for all tags on this message. The per-tag
+        -- jmap_state bump here is the counter side (orthogonal to the
+        -- mailbox-level email-state bump done by notify_state_change below).
+        IF NOT v_already_read THEN
+          UPDATE tags SET
+            unread_count = GREATEST(0, unread_count - 1),
+            jmap_state = jmap_state + 1
+          WHERE mailbox_id = p_mailbox_id AND id IN (
+            SELECT tag_id FROM message_tags
+            WHERE message_id = p_message_id AND received_at = p_received_at
+          );
+        END IF;
+      END;
+      -- Mailbox-wide change (read flag) → bump email state and push.
+      PERFORM notify_state_change(p_mailbox_id, NULL, p_message_id, 'updated');
+
+    WHEN 'categorize' THEN
+      UPDATE messages SET
+        categories = array_append(categories, v_params->>'category')
+      WHERE id = p_message_id AND received_at = p_received_at
+        AND mailbox_id = p_mailbox_id
+        AND NOT (v_params->>'category' = ANY(categories));
+      -- Mailbox-wide change → bump email state and push only if row changed.
+      IF FOUND THEN
+        PERFORM notify_state_change(p_mailbox_id, NULL, p_message_id, 'updated');
+      END IF;
+
+    WHEN 'delete' THEN
+      -- Move to Trash + notify consolidated into the single location seam (it
+      -- resolves the Trash tag id and emits the one notify_state_change).
+      PERFORM transition_message_location(p_message_id, p_received_at, 'Trash', p_mailbox_id, 'rule');
+
+    WHEN 'discard' THEN
+      IF NOT (SELECT litigation_hold FROM mailboxes WHERE id = p_mailbox_id) THEN
+        BEGIN
+          PERFORM delete_draft_message(p_message_id, p_received_at, p_mailbox_id);
+        EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+          -- A hold can veto deletion after tag removal. Roll back only the
+          -- discard so an accepted forward survives, as for a mailbox hold.
+          RETURN FALSE;
+        END;
+      ELSE
+        RETURN FALSE;
+      END IF;
+
+    WHEN 'forward_to' THEN
+      v_forward_to := v_params->>'address';
+      IF NOT rule_forwarding_address_valid(v_params->'address') THEN
+        RAISE invalid_parameter_value USING MESSAGE = 'invalid forwarding recipient';
+      END IF;
+
+      -- Rules run before the surviving-copy list is recorded. Only a new
+      -- matching object in this dispatch can inherit the transfer requirement.
+      IF current_setting('app.smtp_submission_phase',true) IN ('dispatch','replay')
+         AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL
+         AND p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged() THEN
+        v_smtp_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+        IF v_smtp_transfer IS NOT NULL THEN
+          PERFORM public.smtp_submission_assert_target(m.domain_id,m.id)
+            FROM public.mailboxes m WHERE m.id=p_mailbox_id;
+        END IF;
+      END IF;
+
+      -- Queue a copy for forwarding via the outbound SMTP pipeline.
+      -- LINK-PROTECT rail (security correctness): the stored raw_ref body of an
+      -- inbound message has had external URLs rewritten to the RECIPIENT's
+      -- /link-protect?token=… redirects, which (a) are broken for the forward
+      -- target and (b) leak the recipient mailbox_id + message_id encoded in the
+      -- HMAC token. forward_unwrap_links=TRUE makes SMTP egress un-rewrite those
+      -- tokens back to the original URLs before signing/transmission, so the
+      -- forwarded copy never re-emits the recipient's protected redirects.
+      INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links,
+                                  requires_binarymime)
+      SELECT message_id,
+             'noreply-forward@' || COALESCE(
+               (SELECT name FROM domains WHERE is_primary = TRUE LIMIT 1),
+               (SELECT name FROM domains WHERE is_local = TRUE LIMIT 1),
+               'localhost'
+             ),
+             ARRAY[v_forward_to],
+             raw_ref,
+             'pending',
+             TRUE,
+             CASE WHEN v_smtp_transfer IS NULL THEN false ELSE
+               v_smtp_transfer = jsonb_build_object(
+                 'xid',pg_current_xact_id_if_assigned()::text,'raw_ref',raw_ref,
+                 'message_id',message_id,'requires_binarymime',true) END
+      FROM messages
+      WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
+        AND raw_ref ~ '[^[:space:]]';
+      IF NOT FOUND THEN
+        RAISE no_data_found USING MESSAGE = 'forwarding source message or raw data unavailable';
+      END IF;
+
+    WHEN 'add_header' THEN
+      -- Stored as metadata; Go SMTP layer injects into outbound messages.
+      UPDATE messages SET spam_headers =
+        coalesce(spam_headers,'{}') || jsonb_build_object(
+          'X-Rule-' || p_rule_id::TEXT, v_params->>'value')
+      WHERE id = p_message_id AND received_at = p_received_at
+        AND mailbox_id = p_mailbox_id;
+
+    WHEN 'bcc' THEN
+      -- Silent copy: appended to bcc_addrs — never a visible header (that's the
+      -- definition of BCC). Mirrors the existing per-identity auto-BCC in
+      -- send.sql (the "Auto-BCC" step); send() re-reads bcc_addrs from this row
+      -- right after apply_rules() so a rule-added BCC reaches the real outbound
+      -- recipient set (SMTP envelope RCPT TO / local deliver() fan-out), not
+      -- just this row. Deduped so a stacked/repeated bcc action targeting the
+      -- same address doesn't add it twice.
+      UPDATE messages SET bcc_addrs =
+        COALESCE(bcc_addrs, '[]'::JSONB) || jsonb_build_array(
+          jsonb_build_object('email', lower(v_params->>'address')))
+      WHERE id = p_message_id AND received_at = p_received_at
+        AND mailbox_id = p_mailbox_id
+        AND NOT COALESCE(bcc_addrs, '[]'::JSONB) @> jsonb_build_array(
+          jsonb_build_object('email', lower(v_params->>'address')));
+
+    WHEN 'append_footer' THEN
+      -- Disclaimer/footer append. Idempotent (skips if the exact text is
+      -- already present, so stacked footer actions append once) — same guard
+      -- style as the identity-signature append in send.sql. Reaches the Sent
+      -- copy, any local recipient's stored copy, and JMAP body rendering
+      -- (message_to_jmap_email reads body_text/body_html directly). KNOWN
+      -- CEILING (ponytail): this does NOT rewrite the wire raw_ref MIME blob,
+      -- so an externally-SMTP-relayed recipient's own mail client (or this
+      -- server's IMAP FETCH, which serves raw_ref verbatim) will not see it —
+      -- the same pre-existing gap the identity-signature append already has.
+      -- Upgrade path if wire-level disclaimer injection becomes a real need:
+      -- Go-side raw_ref MIME rewrite in the outbound worker, mirroring the
+      -- existing link-protect-unwrap/DKIM-sign step (internal/smtp/outbound.go).
+      -- SP1: skipped entirely on the encrypted-at-rest path (crypto_type =
+      -- 'smime-encrypted') — body_text/body_html are NULL by design there
+      -- (raw_ref carries the ciphertext); appending would inject a cleartext
+      -- footer into a column that must stay NULL.
+      UPDATE messages SET
+        body_text = CASE
+          WHEN COALESCE(body_text,'') LIKE '%' || (v_params->>'text') || '%' THEN body_text
+          ELSE COALESCE(body_text,'') || E'\n\n' || (v_params->>'text')
+        END,
+        body_html = CASE
+          WHEN body_html IS NULL THEN NULL
+          WHEN body_html LIKE '%' || replace(v_params->>'text', E'\n', '<br>') || '%' THEN body_html
+          ELSE body_html || '<br><br>' || replace(v_params->>'text', E'\n', '<br>')
+        END
+      WHERE id = p_message_id AND received_at = p_received_at
+        AND mailbox_id = p_mailbox_id
+        AND crypto_type IS DISTINCT FROM 'smime-encrypted';
+      RETURN FOUND;
+
+    WHEN 'redirect' THEN
+      -- Exchange-parity semantics: REDIRECT REPLACES the recipient set (to/cc/
+      -- bcc all become just the redirect target) — the original addressee is
+      -- never notified (no bounce, no forward-marker; their copy is simply
+      -- never queued/delivered). This differs deliberately from forward_to,
+      -- which ADDS a copy alongside normal delivery. send() re-reads to/cc/
+      -- bcc_addrs from this row right after apply_rules() so the replacement
+      -- reaches the real outbound recipient set.
+      -- Loop protection: no new primitive is needed. Unlike distribution-group
+      -- expansion (deliver()'s p_depth recursion guard, capped at 10), redirect
+      -- fires once per send() call and does not re-invoke apply_rules against
+      -- the new target — there is nothing here that can recurse within a
+      -- single send.
+      UPDATE messages SET
+        to_addrs = jsonb_build_array(jsonb_build_object('email', lower(v_params->>'address'))),
+        cc_addrs = '[]'::JSONB,
+        bcc_addrs = '[]'::JSONB
+      WHERE id = p_message_id AND received_at = p_received_at
+        AND mailbox_id = p_mailbox_id;
+
+    ELSE
+      RAISE WARNING 'rule_engine: unknown action type % for rule_id=%', p_action, p_rule_id;
+      RETURN FALSE;
+  END CASE;
+  RETURN TRUE;
+END;
+$$;
+
 -- Source: sql/reducers/rule_replay_eligible.sql
 
 CREATE OR REPLACE FUNCTION public.rule_replay_eligible(
@@ -11836,6 +12906,12 @@ DECLARE
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
   v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_requires_binarymime boolean := CASE
+    WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
+        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                           'message_id',p_message_id,'requires_binarymime',true)
+    ELSE false END;
   -- Only worker-generated vacation sends enter the scoped evidence collector.
   -- From remains the verified mailbox address for the message itself.
   v_vacation      boolean := p_user_id IS NULL AND
@@ -12121,7 +13197,8 @@ BEGIN
                   WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
                   ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
                 END
-              ),
+              ) || CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)
+                        ELSE '{}'::jsonb END,
               v_match.winner_policy_id,
               v_akind,
               v_aref,
@@ -12360,14 +13437,18 @@ BEGIN
     IF array_length(v_external_rcpts, 1) > 0 THEN
       IF p_send_at IS NULL OR p_send_at <= now() THEN
         INSERT INTO outbound_queue_hot
-          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk,
+           requires_binarymime)
         VALUES
-          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id,
+           v_requires_binarymime);
       ELSE
         INSERT INTO outbound_queue
-          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk,
+           requires_binarymime)
         VALUES
-          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id,
+           v_requires_binarymime);
       END IF;
     END IF;
     -- 9. The Sent copy is provisional until every recipient is handed off.
@@ -12449,6 +13530,12 @@ DECLARE
   v_stage jsonb;
   v_unprocessed jsonb;
   v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_requires_binarymime boolean := CASE
+    WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
+        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                           'message_id',p_message_id,'requires_binarymime',true)
+    ELSE false END;
   v_smtp_plan jsonb;
   v_smtp_envelope jsonb;
   v_sender_alias jsonb;
@@ -12541,6 +13628,15 @@ BEGIN
     'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
     'approved',v_approved,'staged_charge',0,
     'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  -- The worker pins the personal selector at submission. A future
+  -- approval reuses it even if the same address now has a new alias ID.
+  -- Keep this display metadata outside the authority compared at dispatch.
+  IF v_future AND NOT v_delegated AND NOT v_smtp
+     AND current_setting('app.webhook_origin',true) = 'jmap_submission'
+     AND p_context->'authority' = v_identity
+     AND jsonb_typeof(p_context->'jmap_identity_id') = 'string' THEN
+    v_evidence := v_evidence || jsonb_build_object('jmap_identity_id',p_context->'jmap_identity_id');
+  END IF;
   IF v_sender_alias IS NOT NULL THEN
     v_evidence := v_evidence || jsonb_build_object('sender_alias',v_sender_alias);
   END IF;
@@ -12643,6 +13739,9 @@ BEGIN
     END IF;
   END IF;
   IF v_smtp THEN
+    IF v_requires_binarymime AND v_snapshot->>'raw_ref' IS DISTINCT FROM v_original_raw THEN
+      RAISE serialization_failure USING MESSAGE='Prepared SMTP binary object changed';
+    END IF;
     -- Effective recipients on older encrypted holds may lack optional lists.
     v_snapshot := v_snapshot || jsonb_build_object(
       'to_addrs',COALESCE(NULLIF(v_snapshot->'to_addrs','null'::jsonb),'[]'::jsonb),
@@ -12788,7 +13887,8 @@ BEGIN
                   WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
                   ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
                 END
-              ),
+              ) || CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)
+                        ELSE '{}'::jsonb END,
               v_match.winner_policy_id,
               v_akind,
               v_aref,
@@ -12917,12 +14017,14 @@ BEGIN
   END IF;
   IF cardinality(v_external)>0 THEN
     INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
-      mailbox_id,message_pk,dedup_key)
+      mailbox_id,message_pk,dedup_key,requires_binarymime)
     VALUES(p_message_id,v_identity->>'envelope_from',v_external,v_snapshot->>'raw_ref',
-      'pending',now(),v_dest,v_id,p_context->>'dedup_key');
+      'pending',now(),v_dest,v_id,p_context->>'dedup_key',v_requires_binarymime);
   END IF;
-  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links)
-    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true
+  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links,
+    requires_binarymime)
+    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true,
+      v_requires_binarymime
       FROM jsonb_array_elements_text(v_snapshot->'forward');
   IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
     IF v_mailbox.litigation_hold THEN
@@ -13695,6 +14797,8 @@ DECLARE
   v_versions jsonb;
   v_lock_ms integer;
   v_verified text := NULLIF(current_setting('app.smtp_submission_verified',true),'');
+  v_staged text := NULLIF(current_setting('app.smtp_submission_transfer',true),'');
+  v_transfer jsonb;
   v_try boolean := v_phase IS NOT DISTINCT FROM 'replay' OR v_prior IS NOT NULL OR
     COALESCE(current_setting('app.smtp_submission_xid',true)=pg_current_xact_id_if_assigned()::text,false);
 BEGIN
@@ -13711,6 +14815,24 @@ BEGIN
        current_setting('app.smtp_submission_xid',true) IS DISTINCT FROM pg_current_xact_id_if_assigned()::text OR
        current_setting('app.smtp_submission_raw_key',true) IS DISTINCT FROM public.blob_gc_lock_key(p_raw_ref)::text) THEN
     RAISE serialization_failure USING MESSAGE='SMTP submission reservation changed';
+  END IF;
+  -- Only a second entry through a worker wrapper can consume a staged
+  -- transfer. Bind the exact post-rewrite object as well as the lock key.
+  -- The wrapper checks the Message-ID before either send overload runs.
+  IF v_staged IS NOT NULL THEN
+    IF v_prior IS NULL OR v_phase IS DISTINCT FROM 'dispatch'
+       OR NOT pg_input_is_valid(v_staged,'jsonb') THEN
+      RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer metadata';
+    END IF;
+    v_transfer := v_staged::jsonb;
+    IF jsonb_typeof(v_transfer->'requires_binarymime') IS DISTINCT FROM 'boolean'
+       OR NULLIF(v_transfer->>'message_id','') IS NULL
+       OR v_transfer IS DISTINCT FROM jsonb_build_object(
+         'xid',pg_current_xact_id()::text,'authority',v_plan->'authority','envelope',p_envelope,
+         'raw_ref',p_raw_ref,'message_id',v_transfer->>'message_id',
+         'requires_binarymime',v_transfer->'requires_binarymime') THEN
+      RAISE serialization_failure USING MESSAGE='SMTP transfer metadata changed';
+    END IF;
   END IF;
   SELECT array_agg((t->>'mailbox_id')::bigint ORDER BY (t->>'mailbox_id')::bigint)
     INTO v_ids FROM jsonb_array_elements(v_plan->'targets') t;
@@ -13883,6 +15005,12 @@ BEGIN
   IF v_lock_ms=0 OR v_lock_ms>3000 THEN
     PERFORM set_config('lock_timeout',v_lock_ms::text,true);
   END IF;
+  IF v_transfer IS NOT NULL THEN
+    -- An active transfer lacks the two reservation fields and can never
+    -- serve as the staged input to another dispatch, even in the same XID.
+    PERFORM set_config('app.smtp_submission_transfer',
+      (v_transfer - 'authority' - 'envelope')::text,true);
+  END IF;
   PERFORM set_config('app.smtp_submission_verified','',true);
   PERFORM set_config('app.smtp_submission_xid',pg_current_xact_id()::text,true);
   PERFORM set_config('app.smtp_submission_raw_key',public.blob_gc_lock_key(p_raw_ref)::text,true);
@@ -13921,6 +15049,7 @@ CREATE OR REPLACE FUNCTION smtp_submission_send(
 SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
   v_plan jsonb;
+  v_transfer jsonb;
   v_message_id bigint;
   v_to jsonb;
   v_cc jsonb;
@@ -13935,6 +15064,10 @@ BEGIN
   -- NULL retains the short overload's existing owner/delegation selection.
   v_plan := public.smtp_submission_reserve(
     p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts,p_raw_ref);
+  v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+  IF v_transfer IS NOT NULL AND v_transfer->>'message_id' IS DISTINCT FROM p_message_id THEN
+    RAISE serialization_failure USING MESSAGE='SMTP transfer Message-ID changed';
+  END IF;
 
   -- Only RCPT TO authorizes delivery. Keep the first local spelling and
   -- use headers for display names and visibility, preferring To over Cc.
@@ -13964,6 +15097,7 @@ BEGIN
     p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references_hdr,
     p_body_text,p_body_html,p_size_bytes,p_has_attachments,p_send_at);
+  PERFORM set_config('app.smtp_submission_transfer','',true);
 
   IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts)
      IS DISTINCT FROM v_plan THEN
@@ -14009,6 +15143,7 @@ CREATE OR REPLACE FUNCTION public.smtp_submit_resolved(
 SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
   v_plan jsonb;
+  v_transfer jsonb;
   v_identity jsonb;
   v_sent bigint;
   v_to jsonb;
@@ -14017,6 +15152,10 @@ DECLARE
 BEGIN
   v_plan := public.smtp_submission_reserve(
     p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope,p_raw_ref);
+  v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+  IF v_transfer IS NOT NULL AND v_transfer->>'message_id' IS DISTINCT FROM p_message_id THEN
+    RAISE serialization_failure USING MESSAGE='SMTP transfer Message-ID changed';
+  END IF;
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,true);
   IF p_mode IS NULL OR p_mode NOT IN ('send_as','send_on_behalf')
       OR lower(v_identity->>'wire_from') IS DISTINCT FROM lower(p_header_from)
@@ -14051,6 +15190,7 @@ BEGIN
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references,p_body_text,p_body_html,
     p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity,
       'prepared_wire',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex')));
+  PERFORM set_config('app.smtp_submission_transfer','',true);
   IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope)
      IS DISTINCT FROM v_plan THEN
     RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
@@ -14735,6 +15875,28 @@ BEGIN
              WHERE c.oid IN (pg_catalog.to_regclass('public.outbound_queue'),
                              pg_catalog.to_regclass('public.outbound_queue_hot'))
                AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = ledger.relowner
+               AND c.relnatts = 17
+               AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)
+               AND (SELECT array_agg(col.attname::text || ':' || pg_catalog.format_type(col.atttypid,col.atttypmod)
+                                     ORDER BY col.attnum)
+                      FROM pg_catalog.pg_attribute col
+                     WHERE col.attrelid = c.oid AND col.attnum > 0 AND NOT col.attisdropped
+                       AND col.attidentity = '' AND col.attgenerated = '') = ARRAY[
+                   'id:bigint','message_id:text','from_addr:text','rcpt_addrs:text[]','raw_ref:text',
+                   'dkim_signed:boolean','status:text','attempt_count:integer',
+                   'next_attempt_at:timestamp with time zone','last_error:text',
+                   'queued_at:timestamp with time zone','delivered_at:timestamp with time zone',
+                   'mailbox_id:bigint','dedup_key:text','forward_unwrap_links:boolean','message_pk:bigint',
+                   'requires_binarymime:boolean']
+               AND EXISTS (
+                 SELECT FROM pg_catalog.pg_attribute flag
+                   JOIN pg_catalog.pg_attrdef def ON def.adrelid=flag.attrelid AND def.adnum=flag.attnum
+                  WHERE flag.attrelid=c.oid AND flag.attnum=17 AND flag.attname='requires_binarymime'
+                    AND flag.attnotnull AND flag.atthasdef AND flag.atttypid='boolean'::regtype
+                    AND pg_catalog.pg_get_expr(def.adbin,def.adrelid)='false'
+                    AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(flag.attacl) g
+                                     WHERE g.grantee<>c.relowner OR g.grantor<>c.relowner OR g.is_grantable)
+               )
                AND NOT c.relrowsecurity AND NOT c.relispartition
                AND NOT a.attisdropped AND a.atttypid = 'bigint'::regtype
                AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', seq.oid::regclass))
@@ -14873,13 +16035,31 @@ BEGIN
         ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
          'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
-         'c71160de1b7d19b8414c930ea2e3df683bbf88b275b61db7a4f19e9917f3f883', 0),
+         '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6', 0),
+        ('public.drain_outbound_hot()',
+         '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f', 0),
+        ('public.jmap_email_get(bigint,bigint[],text[])',
+         '8e943184db22017b04df5892247d8d8098e9bd1758ce123003895857ecbed2e5', 1),
+        ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)',
+         '79b02ec577173858ab57f5aab3da1f6c37e121f71d2e22d47cc7852c829825df', 2),
+        ('public.jmap_email_submission_get(bigint,bigint[])',
+         '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630', 1),
+        ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
+         'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407', 3),
+        ('public.mail_external_approval_decide(bigint,bigint,text,text)',
+         'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7', 0),
+        ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
+         '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba', 0),
+        ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
+         '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2', 5),
+        ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
+         '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e', 0),
         ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
          '3bee98a0d55020e66fccc2732d1b7421a9b2cc9fae07df5e8d8a931468bab3d6', 0),
         ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
-         '0bfc1e26cff88c150ddab26cc8f39d0a9a0ade6f9a662721809e03efaf00932d', 0),
+         '51acfe7a75df8ba846b0009d018115c7d54a28c9ef6d97d4687e70fcd431e8ff', 0),
         ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
-         '115157d37acff520684f0f7ac726409da9f77f9179ee21255da0b793dfc85a95', 0),
+         'ed3874a3666b91d7f3c9c14487c30cef5bacc4c65c3964a86e224ea57ac5fbb0', 0),
         ('public.chat_channel_set_classification(bigint,bigint,text)',
          'ce05f5171b4a47dc92f70f64e50b8cd4c97711fb44416c90bba4541b330a1c8e', 0),
         ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)',
@@ -14917,6 +16097,27 @@ BEGIN
       ) AS wanted(signature,source_sha256,defaults)
       LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
+         OR (p.proname IN ('drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
+                           'jmap_email_submission_get','jmap_email_submission_query','mail_external_approval_decide',
+                           'rule_apply_action','send','smtp_submission_reserve','smtp_submission_send','smtp_submit_resolved')
+             AND (p.proisstrict OR p.provolatile<>'v'
+                  OR p.proretset IS DISTINCT FROM (p.proname IN ('smtp_submission_send','smtp_submit_resolved'))
+                  OR pg_catalog.pg_get_function_result(p.oid) IS DISTINCT FROM CASE
+                    WHEN p.proname='drain_outbound_hot' THEN 'void'
+                    WHEN p.proname='mail_external_approval_decide' THEN 'text'
+                    WHEN p.proname='rule_apply_action' THEN 'boolean'
+                    WHEN p.proname='send' THEN 'bigint'
+                    WHEN p.proname IN ('smtp_submission_send','smtp_submit_resolved')
+                      THEN 'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)'
+                    ELSE 'jsonb' END
+                  OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE
+                    WHEN p.proname='jmap_email_get' THEN 'NULL::text[]'
+                    WHEN p.proname='jmap_email_submission_set' THEN 'NULL::jsonb, NULL::jsonb'
+                    WHEN p.proname='jmap_email_submission_get' THEN 'NULL::bigint[]'
+                    WHEN p.proname='jmap_email_submission_query' THEN 'NULL::jsonb, 0, 50'
+                    WHEN p.proname='send' AND p.pronargs=20
+                      THEN 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone'
+                    ELSE NULL::text END))
          OR (p.proname IN ('identity_source_batch_begin','jmap_email_set_update',
                            'jmap_calendar_event_get','jmap_calendar_event_set_occurrence',
                            'jmap_mailbox_query','jmap_mailbox_query_changes')

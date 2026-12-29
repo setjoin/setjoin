@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(25);
+SELECT plan(27);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -128,6 +128,87 @@ SELECT is(
       AND pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM expected.expressions
       AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']),
   2::bigint, 'personal event reads and occurrence edits retain their call signatures and settings');
+
+-- V036 submission routines. Keep the declaration and privilege checks
+-- identical on the standalone fresh install and the populated upgrade.
+SELECT ok((
+WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions,result,body_hash) AS (VALUES
+    ('public.drain_outbound_hot()',
+     false, false, false, false, 0, NULL::text,
+     'void', '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f'),
+    ('public.jmap_email_get(bigint,bigint[],text[])',
+     true, false, false, false, 1, 'NULL::text[]',
+     'jsonb', '8e943184db22017b04df5892247d8d8098e9bd1758ce123003895857ecbed2e5'),
+    ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)',
+     false, true, true, false, 2, 'NULL::jsonb, NULL::jsonb',
+     'jsonb', '79b02ec577173858ab57f5aab3da1f6c37e121f71d2e22d47cc7852c829825df'),
+    ('public.jmap_email_submission_get(bigint,bigint[])',
+     true, false, true, false, 1, 'NULL::bigint[]',
+     'jsonb', '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630'),
+    ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
+     true, false, false, false, 3, 'NULL::jsonb, 0, 50',
+     'jsonb', 'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407'),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text)',
+     true, true, false, false, 0, NULL::text,
+     'text', 'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7'),
+    ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
+     true, false, false, false, 0, NULL::text,
+     'boolean', '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba'),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
+     true, false, true, false, 5, 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone',
+     'bigint', '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2'),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
+     false, true, true, false, 0, NULL::text,
+     'bigint', '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6'),
+    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
+     false, true, true, false, 0, NULL::text,
+     'jsonb', '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e'),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
+     false, true, false, true, 0, NULL::text,
+     'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)', '51acfe7a75df8ba846b0009d018115c7d54a28c9ef6d97d4687e70fcd431e8ff'),
+    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
+     false, true, false, true, 0, NULL::text,
+     'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)', 'ed3874a3666b91d7f3c9c14487c30cef5bacc4c65c3964a86e224ea57ac5fbb0')
+), observed AS (
+    SELECT p.proname,p.pronargs,p.proconfig,
+        (p.prokind='f' AND NOT p.prosecdef AND NOT p.proisstrict AND p.provolatile='v'
+         AND p.proretset=e.dispatch AND pg_get_function_result(p.oid)=e.result
+         AND p.pronargdefaults=e.defaults
+         AND pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM e.expressions
+         AND encode(sha256(convert_to(replace(p.prosrc,chr(13),''),'UTF8')),'hex')=e.body_hash
+         AND p.proowner=CASE WHEN e.worker_owned THEN 'setjoin_worker'::regrole ELSE c.relowner END
+         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+         AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+         AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+         AND (SELECT bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+                     AND array_agg(g.grantee ORDER BY g.grantee)=ARRAY(
+                        SELECT DISTINCT role_id FROM (VALUES
+                            (p.proowner,true),('setjoin_worker'::regrole::oid,true),
+                            ('setjoin_app'::regrole::oid,e.app_entry)
+                        ) AS allowed(role_id,admitted) WHERE admitted ORDER BY role_id)
+                FROM aclexplode(p.proacl) g)) IS TRUE AS valid,
+        (cardinality(p.proconfig)=1+e.utc::int+e.dispatch::int
+         AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+         AND (NOT e.utc OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc'))
+         AND (NOT e.dispatch OR 'app.smtp_submission_phase=dispatch'=ANY(p.proconfig))) IS TRUE AS settings
+      FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+      JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+)
+SELECT count(*)=12 AND bool_and(valid AND settings) FROM observed
+), 'all submission, reply and transfer invokers retain their exact bodies, defaults, roles and settings');
+
+SELECT ok((
+SELECT count(*)=2 AND bool_and((
+    c.relnatts=17 AND a.attnum=17 AND NOT a.attisdropped AND a.attnotnull AND a.atthasdef
+    AND a.attidentity='' AND a.attgenerated='' AND a.atttypid='boolean'::regtype
+    AND pg_get_expr(d.adbin,d.adrelid)='false'
+    AND NOT EXISTS (SELECT FROM aclexplode(a.attacl) g WHERE g.grantee<>c.relowner
+                    OR g.grantor<>c.relowner OR g.is_grantable)
+) IS TRUE)
+FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='requires_binarymime'
+ JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+WHERE c.oid IN ('public.outbound_queue_hot'::regclass,'public.outbound_queue'::regclass)
+), 'hot and cold queues share the final non-null false BINARYMIME flag without column grants');
 
 -- V036 direct grants are distinct from inherited worker execution.
 WITH expected(signature, app_entry) AS (VALUES

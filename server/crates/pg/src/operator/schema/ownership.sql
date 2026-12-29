@@ -164,6 +164,28 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                       WHERE c.oid IN (pg_catalog.to_regclass('public.outbound_queue'),
                                       pg_catalog.to_regclass('public.outbound_queue_hot'))
                         AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = ledger.relowner
+                        AND c.relnatts = 17
+                        AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)
+                        AND (SELECT array_agg(col.attname::text || ':' || pg_catalog.format_type(col.atttypid,col.atttypmod)
+                                              ORDER BY col.attnum)
+                               FROM pg_catalog.pg_attribute col
+                              WHERE col.attrelid = c.oid AND col.attnum > 0 AND NOT col.attisdropped
+                                AND col.attidentity = '' AND col.attgenerated = '') = ARRAY[
+                            'id:bigint','message_id:text','from_addr:text','rcpt_addrs:text[]','raw_ref:text',
+                            'dkim_signed:boolean','status:text','attempt_count:integer',
+                            'next_attempt_at:timestamp with time zone','last_error:text',
+                            'queued_at:timestamp with time zone','delivered_at:timestamp with time zone',
+                            'mailbox_id:bigint','dedup_key:text','forward_unwrap_links:boolean','message_pk:bigint',
+                            'requires_binarymime:boolean']
+                        AND EXISTS (
+                          SELECT FROM pg_catalog.pg_attribute flag
+                            JOIN pg_catalog.pg_attrdef def ON def.adrelid=flag.attrelid AND def.adnum=flag.attnum
+                           WHERE flag.attrelid=c.oid AND flag.attnum=17 AND flag.attname='requires_binarymime'
+                             AND flag.attnotnull AND flag.atthasdef AND flag.atttypid='boolean'::regtype
+                             AND pg_catalog.pg_get_expr(def.adbin,def.adrelid)='false'
+                             AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(flag.attacl) g
+                                              WHERE g.grantee<>c.relowner OR g.grantor<>c.relowner OR g.is_grantable)
+                        )
                         AND NOT c.relrowsecurity AND NOT c.relispartition
                         AND NOT a.attisdropped AND a.atttypid = 'bigint'::regtype
                         AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', seq.oid::regclass))
@@ -319,13 +341,31 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                    ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
                     'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
                    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
-                    'c71160de1b7d19b8414c930ea2e3df683bbf88b275b61db7a4f19e9917f3f883', 0),
+                    '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6', 0),
+                   ('public.drain_outbound_hot()',
+                    '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f', 0),
+                   ('public.jmap_email_get(bigint,bigint[],text[])',
+                    '8e943184db22017b04df5892247d8d8098e9bd1758ce123003895857ecbed2e5', 1),
+                   ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)',
+                    '79b02ec577173858ab57f5aab3da1f6c37e121f71d2e22d47cc7852c829825df', 2),
+                   ('public.jmap_email_submission_get(bigint,bigint[])',
+                    '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630', 1),
+                   ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
+                    'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407', 3),
+                   ('public.mail_external_approval_decide(bigint,bigint,text,text)',
+                    'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7', 0),
+                   ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
+                    '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba', 0),
+                   ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
+                    '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2', 5),
+                   ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
+                    '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e', 0),
                    ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
                     '3bee98a0d55020e66fccc2732d1b7421a9b2cc9fae07df5e8d8a931468bab3d6', 0),
                    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
-                    '0bfc1e26cff88c150ddab26cc8f39d0a9a0ade6f9a662721809e03efaf00932d', 0),
+                    '51acfe7a75df8ba846b0009d018115c7d54a28c9ef6d97d4687e70fcd431e8ff', 0),
                    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
-                    '115157d37acff520684f0f7ac726409da9f77f9179ee21255da0b793dfc85a95', 0),
+                    'ed3874a3666b91d7f3c9c14487c30cef5bacc4c65c3964a86e224ea57ac5fbb0', 0),
                    ('public.chat_channel_set_classification(bigint,bigint,text)',
                     'ce05f5171b4a47dc92f70f64e50b8cd4c97711fb44416c90bba4541b330a1c8e', 0),
                    ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)',
@@ -363,6 +403,27 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                  ) AS wanted(signature,source_sha256,defaults)
                  LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
                  WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
+                    OR (p.proname IN ('drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
+                                      'jmap_email_submission_get','jmap_email_submission_query','mail_external_approval_decide',
+                                      'rule_apply_action','send','smtp_submission_reserve','smtp_submission_send','smtp_submit_resolved')
+                        AND (p.proisstrict OR p.provolatile<>'v'
+                             OR p.proretset IS DISTINCT FROM (p.proname IN ('smtp_submission_send','smtp_submit_resolved'))
+                             OR pg_catalog.pg_get_function_result(p.oid) IS DISTINCT FROM CASE
+                               WHEN p.proname='drain_outbound_hot' THEN 'void'
+                               WHEN p.proname='mail_external_approval_decide' THEN 'text'
+                               WHEN p.proname='rule_apply_action' THEN 'boolean'
+                               WHEN p.proname='send' THEN 'bigint'
+                               WHEN p.proname IN ('smtp_submission_send','smtp_submit_resolved')
+                                 THEN 'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)'
+                               ELSE 'jsonb' END
+                             OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE
+                               WHEN p.proname='jmap_email_get' THEN 'NULL::text[]'
+                               WHEN p.proname='jmap_email_submission_set' THEN 'NULL::jsonb, NULL::jsonb'
+                               WHEN p.proname='jmap_email_submission_get' THEN 'NULL::bigint[]'
+                               WHEN p.proname='jmap_email_submission_query' THEN 'NULL::jsonb, 0, 50'
+                               WHEN p.proname='send' AND p.pronargs=20
+                                 THEN 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone'
+                               ELSE NULL::text END))
                     OR (p.proname IN ('identity_source_batch_begin','jmap_email_set_update',
                                       'jmap_calendar_event_get','jmap_calendar_event_set_occurrence',
                                       'jmap_mailbox_query','jmap_mailbox_query_changes')
@@ -528,6 +589,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.chat_channel_set_classification(bigint,bigint,text)', false, true, true, true, false, NULL),
     ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
+    ('public.drain_outbound_hot()', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
     ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
@@ -565,6 +627,9 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.jmap_email_read_state(bigint)', true, true, false, false, false, NULL),
     ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
     ('public.jmap_email_get(bigint,bigint[],text[])', true, true, false, false, false, NULL),
+    ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)', false, true, true, false, true, NULL),
+    ('public.jmap_email_submission_get(bigint,bigint[])', true, true, false, false, true, NULL),
+    ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_changes(bigint,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_query_deleted(bigint,integer,integer)', true, true, false, false, true, NULL),
@@ -624,6 +689,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.get_queue_summary(text)', true, true, false, false, false, NULL),
     ('public.list_queue(text,text,integer,integer)', true, true, false, false, false, NULL),
     ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
+    ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)', true, true, false, false, false, NULL),
     ('public.rule_replay_eligible(bigint,bigint,timestamptz,boolean,timestamptz,boolean,boolean)', true, true, false, false, false, NULL),
     ('public.rust_mailsec_queue_retry(bigint)', false, true, false, false, false, NULL),
     ('public.rust_mailsec_queue_bounce(bigint)', false, true, false, false, false, NULL),

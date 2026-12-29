@@ -46,6 +46,13 @@ OCCURRENCE = (
     "public.jmap_calendar_event_set_occurrence("
     "bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)"
 )
+DRAIN = "public.drain_outbound_hot()"
+EMAIL_GET = "public.jmap_email_get(bigint,bigint[],text[])"
+SUBMIT_SET = "public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)"
+SUBMIT_GET = "public.jmap_email_submission_get(bigint,bigint[])"
+SUBMIT_QUERY = "public.jmap_email_submission_query(bigint,jsonb,integer,integer)"
+RULE_ACTION = "public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)"
+APPROVE = "public.mail_external_approval_decide(bigint,bigint,text,text)"
 EMAIL_UPDATE = "public.jmap_email_set_update(bigint,jsonb)"
 SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
 CHAT = "public.chat_channel_set_classification(bigint,bigint,text)"
@@ -157,6 +164,45 @@ INSERT INTO public.users (id,username,domain_id,email,display_name,enabled) VALU
 INSERT INTO public.mailboxes (id,user_id,domain_id,email,display_name,type,is_primary)
 SELECT id+10,id,domain_id,email,display_name,'personal',true FROM public.users
 WHERE domain_id=73600 AND id IN (73601,73602,73603);
+
+-- Identity IDs have an independent namespace. An alias can share the
+-- owner's numeric suffix, or even repeat their primary address.
+INSERT INTO public.users(id,username,domain_id,email,display_name,enabled)
+VALUES (73604,'submit',73600,'submit@v036.invalid','Submitter',true);
+INSERT INTO public.mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+VALUES (73614,73604,73600,'submit@v036.invalid','Submitter','personal',true),
+       (74502,NULL,73600,'team@v036.invalid','Team','personal',false);
+INSERT INTO public.aliases(id,mailbox_id,domain_id,email)
+VALUES (73604,73614,73600,'selector@v036.invalid'),(73605,73614,73600,'submit@v036.invalid');
+INSERT INTO public.mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (73614,73603,'read',73604),(74502,73604,'send_as',73602),(74502,73604,'full_access',73602);
+
+-- Two equal wire headers are separate live messages. Only the persisted
+-- ID, receipt timestamp and header can identify a saved draft's parent.
+INSERT INTO public.messages
+    (id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,received_at,
+     is_draft,submission_handed_off,in_reply_to,reply_parent_id,reply_parent_received_at)
+SELECT n,73614,public.get_tag_id(CASE WHEN n<75103 THEN 'Inbox' ELSE 'Drafts' END,73614),
+       CASE WHEN n<75103 THEN '<parent@v036.invalid>' ELSE '<draft-'||n||'@v036.invalid>' END,
+       'submit@v036.invalid','reply','reply-'||n,10,now(),n>=75103,false,
+       CASE WHEN n>=75103 THEN '<parent@v036.invalid>' END,
+       CASE WHEN n>=75103 THEN 75101 END,
+       CASE WHEN n=75103 THEN now() WHEN n=75104 THEN now()-interval '1 day' END
+  FROM generate_series(75101,75104) n;
+INSERT INTO public.messages
+    (id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,bcc_addrs,
+     size_bytes,thread_id,raw_ref,received_at,is_draft,submission_handed_off)
+SELECT n,mb,public.get_tag_id('Drafts',mb),'<schedule-'||n||'@v036.invalid>','Scheduled',
+       CASE WHEN mb=74502 THEN 'team@v036.invalid' WHEN n IN (75112,75114,75119)
+            THEN 'selector@v036.invalid' ELSE 'submit@v036.invalid' END,
+       '[{"email":"reader@outside.invalid"}]','[]','[]',10,'schedule-'||n,
+       CASE WHEN mb=74502 THEN 'From: team@v036.invalid'||chr(10)||'Subject: Schedule'||chr(10)||chr(10)||'body'
+            ELSE 'wire-'||n END,now(),true,false
+  FROM (SELECT n,CASE WHEN n>=75120 THEN 74502 ELSE 73614 END AS mb FROM generate_series(75110,75121) n) drafts;
+INSERT INTO public.message_tags(message_id,received_at,tag_id,added_by,is_primary)
+SELECT id,received_at,folder_id,'user',true FROM public.messages
+ WHERE (mailbox_id=73614 AND id BETWEEN 75101 AND 75119)
+    OR (mailbox_id=74502 AND id IN (75120,75121));
 
 -- Direct fixture IDs give independent expectations for cached root, child
 -- and foreign matches. Keep the historical state away from the default 0.
@@ -1174,6 +1220,550 @@ def exercise_calendar(app, worker, history):
     return history
 
 
+SUBMISSION_SCOPE = """
+    BEGIN;
+    SET LOCAL TIME ZONE 'UTC';
+    SET LOCAL app.current_tenant_id='73600';
+    SET LOCAL app.current_user_id='73604';
+    SET LOCAL app.current_mailbox_id='73614';
+"""
+
+
+def submission_history(worker):
+    # The independent APPEND check covers that one new nullable column.
+    return sql(
+        worker,
+        """
+        SELECT jsonb_build_array(
+            (SELECT jsonb_agg(to_jsonb(m)-'imap_append_message_id' ORDER BY m.id,m.received_at)
+               FROM public.messages m WHERE m.mailbox_id IN (73614,74502)),
+            (SELECT jsonb_agg(t ORDER BY t.message_id,t.received_at,t.tag_id)
+               FROM public.messages m JOIN public.message_tags t
+                 ON (t.message_id,t.received_at)=(m.id,m.received_at)
+              WHERE m.mailbox_id IN (73614,74502)),
+            (SELECT jsonb_agg(s ORDER BY s.id) FROM public.scheduled_actions s
+              WHERE s.mailbox_id IN (73614,74502) AND s.action_kind='send'),
+            (SELECT jsonb_agg(a ORDER BY a.id) FROM public.approval_requests a
+              WHERE a.requester_user_id=73604 AND a.consumer_type='mail.external_send'),
+            (SELECT jsonb_agg(jsonb_build_array(id,jmap_email_state,jmap_tag_state,used_bytes,sending_sent_today)
+                              ORDER BY id) FROM public.mailboxes WHERE id IN (73614,74502)),
+            (SELECT jsonb_agg(j ORDER BY mailbox_id,state_seq,entity_id) FROM public.jmap_changes_journal j
+              WHERE j.mailbox_id IN (73614,74502) AND j.datatype='email'),
+            (SELECT jsonb_agg(n ORDER BY n.id) FROM public.notify_intents n
+              WHERE n.channel IN ('tag:73614','tag:74502')))
+        """,
+    )
+
+
+def seed_submission_history(worker):
+    # Produce real V035 V017 schedules and holds with no identity or SMTP
+    # declaration. Keep the grant and address still live across the upgrade.
+    sql(
+        worker,
+        SUBMISSION_SCOPE
+        + """
+        DO $legacy$
+        DECLARE previous boolean; policy bigint; result jsonb; sent bigint;
+        BEGIN
+            PERFORM public.message_schedule(73614,75110,'2100-01-01 00:00Z');
+            result := public.jmap_email_submission_set(73614,73604,'{
+                "primary":{"emailId":"75111","sendAt":"2100-01-02T00:00:00Z"},
+                "alias":{"emailId":"75112","sendAt":"2100-01-03T00:00:00Z"}}');
+            IF result#>>'{created,primary,id}' IS DISTINCT FROM '75111'
+               OR result#>>'{created,alias,id}' IS DISTINCT FROM '75112' THEN
+                RAISE EXCEPTION 'missing V035 owner schedules: %', result;
+            END IF;
+            result := public.jmap_email_submission_set(74502,73604,
+                '{"shared":{"emailId":"75120","delegateMode":"send_as","sendAt":"2100-01-04T00:00:00Z"}}');
+            IF result#>>'{created,shared,id}' IS DISTINCT FROM '75120' THEN
+                RAISE EXCEPTION 'missing V035 delegated schedule: %', result;
+            END IF;
+
+            SELECT enabled INTO STRICT previous FROM public.feature_toggles
+             WHERE key='approval.mail_external' FOR UPDATE;
+            UPDATE public.feature_toggles SET enabled=true WHERE key='approval.mail_external';
+            INSERT INTO public.approval_policies(consumer_type,name,priority,conditions,approver_spec)
+            VALUES ('mail.external_send','V035 review',1,'{"external":true}','{"kind":"named","user_id":73602}')
+            RETURNING id INTO policy;
+            SELECT message_id INTO STRICT sent FROM public.smtp_submission_send(
+                73604,73614,'legacy-held','<legacy@v036.invalid>','submit@v036.invalid',
+                '[]','[]','[]','legacy approval',NULL,NULL,'body',NULL,4,false,NULL,'["reader@outside.invalid"]');
+            result := public.jmap_email_submission_set(73614,73604,
+                '{"held":{"emailId":"75119","sendAt":"2100-01-05T00:00:00Z"}}');
+            IF sent IS NOT NULL OR result#>>'{created,held,heldForApproval}' IS DISTINCT FROM 'true' THEN
+                RAISE EXCEPTION 'missing V035 SMTP or JMAP approval: %', result;
+            END IF;
+            UPDATE public.approval_policies SET enabled=false WHERE id=policy AND consumer_type='mail.external_send';
+            UPDATE public.feature_toggles SET enabled=previous WHERE key='approval.mail_external';
+        END $legacy$;
+        COMMIT;
+        """,
+    )
+    history = submission_history(worker)
+    actions, approvals = json.loads(history)[2:4]
+    payloads = {a["payload"]["message_id"]: a["payload"] for a in actions}
+    require(
+        len(actions) == 4
+        and set(payloads) == {75110, 75111, 75112, 75120}
+        and "version" not in payloads[75110]
+        and payloads[75111]["authority"]["mode"] == "owner"
+        and payloads[75112]["authority"]["authorized_from"] == "selector@v036.invalid"
+        and payloads[75120]["authority"]["mode"] == "send_as"
+        and all("jmap_identity_id" not in p for p in payloads.values())
+        and len(approvals) == 2
+        and {a["payload"]["p_webhook_origin"] for a in approvals}
+        == {"smtp_submission", "jmap_submission"}
+        and all(
+            a["status"] == "pending"
+            and "requires_binarymime" not in a["payload"]
+            and "jmap_identity_id" not in a["payload"].get("evidence", {})
+            for a in approvals
+        ),
+        "invalid pre-upgrade submission history",
+    )
+    return history
+
+
+def check_personal_reply(app, *, upgraded):
+    result = sql(
+        app,
+        SUBMISSION_SCOPE
+        + """
+        SELECT jsonb_build_array(
+            public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId'])#>'{list,0}',
+            public.jmap_email_get(73614,ARRAY[75103]::bigint[],NULL)#>'{list,0}',
+            public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['id'])#>'{list,0}',
+            public.jmap_email_get(73614,ARRAY[75104]::bigint[],ARRAY['replyParentId'])#>'{list,0}',
+            public.jmap_email_get(73614,ARRAY[75101]::bigint[],ARRAY['replyParentId'])#>'{list,0}');
+        COMMIT;
+        """,
+    )
+    exact, full, narrow, stale, ordinary = json.loads(result.splitlines()[-2])
+    expected = {"id": "75103"}
+    if upgraded:
+        expected["replyParentId"] = "75101"
+    require(
+        exact == expected
+        and "replyParentId" not in full
+        and narrow == {"id": "75103"}
+        and stale == {"id": "75104"}
+        and ordinary == {"id": "75101"},
+        "saved reply parent must be requested and match the original tuple",
+    )
+    return full
+
+
+def check_submission_reads(app, worker, history, full):
+    require(submission_history(worker) == history, "submission evidence changed")
+    require(check_personal_reply(app, upgraded=True) == full, "legacy draft changed")
+    sql(
+        app,
+        SUBMISSION_SCOPE
+        + """
+        DO $read$
+        DECLARE result jsonb; request_id bigint;
+        BEGIN
+            BEGIN
+                PERFORM public.drain_outbound_hot();
+                RAISE EXCEPTION 'app drained the outbound queue';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.jmap_email_submission_set(73614,73604,'{}');
+                RAISE EXCEPTION 'app admitted to worker submission path';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.send(73604,73614,'denied','<denied@v036.invalid>','submit@v036.invalid',
+                    '[]','[]','[]','denied',NULL,NULL,'body',NULL,4,false,NULL,false,false,NULL,NULL,'owner','{}');
+                RAISE EXCEPTION 'app admitted to extended send';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+            SELECT id INTO STRICT request_id FROM public.approval_requests
+             WHERE requester_user_id=73604 AND consumer_type='mail.external_send'
+               AND payload->>'p_raw_ref'='legacy-held' AND status='pending';
+            BEGIN
+                PERFORM public.mail_external_approval_decide(request_id,73602,'approve','wrong role');
+                RAISE EXCEPTION 'app released a protected approval';
+            EXCEPTION WHEN insufficient_privilege THEN
+                IF SQLERRM<>'Mail release requires worker authority' THEN RAISE; END IF;
+            END;
+
+            result := public.jmap_email_submission_get(73614,ARRAY[75110,75111,75112,75112,75120]::bigint[]);
+            IF result->'notFound' IS DISTINCT FROM '["75120"]'::jsonb
+               OR (SELECT jsonb_agg(e->>'id' ORDER BY e->>'id') FROM jsonb_array_elements(result->'list') e)
+                    IS DISTINCT FROM '["75110","75111","75112"]'::jsonb
+               OR EXISTS (SELECT FROM jsonb_array_elements(result->'list') e WHERE e ? 'identityId')
+               OR public.jmap_email_submission_query(73614,
+                    '{"identityIds":["i73604","a73604","73614"],"emailIds":["75110","75111","75112"]}')->'ids'
+                    IS DISTINCT FROM '[]'::jsonb THEN
+                RAISE EXCEPTION 'legacy actions acquired invented identities';
+            END IF;
+            PERFORM set_config('app.current_user_id','',true);
+            IF public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId'])#>'{list,0}'
+                IS DISTINCT FROM '{"id":"75103"}'::jsonb THEN
+                RAISE EXCEPTION 'missing actor acquired the reply parent';
+            END IF;
+            PERFORM set_config('app.current_user_id','73603',true);
+            IF public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId'])#>'{list,0}'
+                IS DISTINCT FROM '{"id":"75103"}'::jsonb THEN
+                RAISE EXCEPTION 'delegate acquired the personal reply parent';
+            END IF;
+            PERFORM set_config('app.current_user_id','73601',true);
+            BEGIN
+                PERFORM public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId']);
+                RAISE EXCEPTION 'foreign actor read a draft';
+            EXCEPTION WHEN SQLSTATE 'BZ006' THEN NULL;
+            END;
+        END $read$;
+        ROLLBACK;
+        """,
+    )
+    require(submission_history(worker) == history, "read or refusal changed a draft")
+
+
+def create_scheduled_identities(worker):
+    sql(
+        worker,
+        SUBMISSION_SCOPE
+        + """
+        DO $schedule$
+        DECLARE result jsonb; before_draft jsonb;
+        BEGIN
+            SELECT to_jsonb(m) INTO STRICT before_draft FROM public.messages m WHERE m.mailbox_id=73614 AND m.id=75116;
+            result := public.jmap_email_submission_set(73614,73604,'{
+              "sameAddress":{"emailId":"75113","identityId":"a73605","sendAt":"2101-01-01T00:00:00Z"},
+              "alias":{"emailId":"75114","identityId":"a73604","sendAt":"2101-01-02T00:00:00Z"},
+              "primary":{"emailId":"75115","identityId":"i73604","sendAt":"2101-01-03T00:00:00Z"},
+              "refused":{"emailId":"75116","identityId":"a73604","sendAt":"2101-01-04T00:00:00Z"},
+              "omitted":{"emailId":"75117","sendAt":"2101-01-05T00:00:00Z"}}');
+            IF (SELECT jsonb_object_agg(key,value->>'id') FROM jsonb_each(result->'created')) IS DISTINCT FROM
+                    '{"sameAddress":"75113","alias":"75114","primary":"75115","omitted":"75117"}'::jsonb
+               OR result->'notCreated' IS DISTINCT FROM
+                    '{"refused":{"type":"invalidProperties","description":"Invalid submission identity"}}'::jsonb
+               OR (SELECT to_jsonb(m) FROM public.messages m WHERE m.mailbox_id=73614 AND m.id=75116)
+                      IS DISTINCT FROM before_draft
+               OR EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=73614 AND payload->>'message_id'='75116')
+               OR EXISTS (SELECT FROM public.outbound_queue_hot WHERE mailbox_id=73614)
+               OR EXISTS (SELECT FROM public.outbound_queue WHERE mailbox_id=73614)
+            THEN RAISE EXCEPTION 'invalid mixed submission effects: %',result; END IF;
+            result := public.jmap_email_submission_set(74502,73604,
+                '{"delegated":{"emailId":"75121","delegateMode":"send_as","sendAt":"2101-01-06T00:00:00Z"}}');
+            IF result#>>'{created,delegated,id}' IS DISTINCT FROM '75121' THEN
+                RAISE EXCEPTION 'missing delegated submission: %',result;
+            END IF;
+            UPDATE public.scheduled_actions SET status='enqueued'
+             WHERE mailbox_id=73614 AND action_kind='send' AND payload->>'message_id'='75114';
+        END $schedule$;
+        COMMIT;
+        """,
+    )
+
+
+def check_identity_projection(app):
+    sql(
+        app,
+        SUBMISSION_SCOPE
+        + """
+        DO $identities$
+        DECLARE result jsonb;
+        BEGIN
+            result := public.jmap_email_submission_get(73614,ARRAY[75113,75114,75114,75115,75116,75116,75117]::bigint[]);
+            IF result->'notFound' IS DISTINCT FROM '["75116"]'::jsonb
+               OR jsonb_array_length(result->'list')<>4
+               OR (SELECT jsonb_object_agg(e->>'id',e->>'identityId') FROM jsonb_array_elements(result->'list') e)
+                    IS DISTINCT FROM '{"75113":"a73605","75114":"a73604","75115":"i73604","75117":"i73604"}'::jsonb
+               OR public.jmap_email_submission_query(73614,'{"identityIds":["i73604"]}')->'ids'
+                    IS DISTINCT FROM '["75115","75117"]'::jsonb
+               OR public.jmap_email_submission_query(73614,'{"identityIds":["a73604"]}')->'ids'
+                    IS DISTINCT FROM '["75114"]'::jsonb
+               OR public.jmap_email_submission_query(73614,'{"identityIds":["a73605"]}',1,1)
+                    @> '{"total":1,"ids":[]}'::jsonb IS NOT TRUE
+               OR public.jmap_email_submission_query(73614,'{"identityIds":["i73604",1]}')->'ids'
+                    IS DISTINCT FROM '[]'::jsonb THEN
+                RAISE EXCEPTION 'incorrect immutable identities or paging: %',result;
+            END IF;
+            PERFORM set_config('app.current_mailbox_id','74502',true);
+            result := public.jmap_email_submission_get(74502,ARRAY[75120,75121]::bigint[]);
+            IF jsonb_array_length(result->'list') IS DISTINCT FROM 2
+               OR EXISTS (SELECT FROM jsonb_array_elements(result->'list') e WHERE e ? 'identityId')
+               OR public.jmap_email_submission_query(74502,'{"identityIds":["i73604","a73604"]}')->'ids'
+                    IS DISTINCT FROM '[]'::jsonb THEN
+                RAISE EXCEPTION 'delegated action disclosed a personal identity';
+            END IF;
+        END $identities$;
+        COMMIT;
+        """,
+    )
+
+
+def exercise_binary_drain(worker):
+    # Reach the actual SMTP reservation twice for one object. Also issue
+    # an unstaged legacy call in the same transaction to detect leakage.
+    sql(
+        worker,
+        SUBMISSION_SCOPE
+        + """
+        DO $stage$
+        DECLARE
+            rcpts jsonb := '["reader@outside.invalid"]';
+            mode boolean;
+            plan jsonb;
+            sent bigint;
+        BEGIN
+            FOREACH mode IN ARRAY ARRAY[true,false,NULL::boolean] LOOP
+                IF mode IS NOT NULL THEN
+                    plan := public.smtp_submission_reserve(73604,73614,'submit@v036.invalid','owner',rcpts,'same-object');
+                    PERFORM set_config('app.smtp_submission_transfer',jsonb_build_object(
+                        'xid',pg_current_xact_id()::text,'authority',plan->'authority','envelope',rcpts,
+                        'raw_ref','same-object','message_id','<same@v036.invalid>','requires_binarymime',mode)::text,true);
+                    BEGIN
+                        PERFORM public.smtp_submission_send(73604,73614,'same-object','<wrong@v036.invalid>',
+                            'submit@v036.invalid','[]','[]','[]','same',NULL,NULL,'body',NULL,4,false,NULL,rcpts);
+                        RAISE EXCEPTION 'transfer mode crossed Message-IDs';
+                    EXCEPTION WHEN serialization_failure THEN
+                        IF SQLERRM<>'SMTP transfer Message-ID changed' THEN RAISE; END IF;
+                    END;
+                END IF;
+                SELECT message_id INTO STRICT sent FROM public.smtp_submission_send(
+                    73604,73614,'same-object','<same@v036.invalid>','submit@v036.invalid',
+                    '[]','[]','[]','same',NULL,NULL,'body',NULL,4,false,NULL,rcpts);
+                IF sent IS NULL OR NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
+                    RAISE EXCEPTION 'transfer mode was not consumed';
+                END IF;
+            END LOOP;
+            IF (SELECT array_agg(requires_binarymime ORDER BY id) FROM public.outbound_queue_hot
+                 WHERE mailbox_id=73614 AND raw_ref='same-object' AND message_id='<same@v036.invalid>')
+                 IS DISTINCT FROM ARRAY[true,false,false]
+               OR EXISTS (SELECT FROM public.outbound_queue_hot WHERE mailbox_id=73614 AND message_id='<wrong@v036.invalid>')
+            THEN RAISE EXCEPTION 'binary declaration did not follow the accepted envelope'; END IF;
+        END $stage$;
+
+        -- A terminal cold key is not a lifetime identity. Keep both accepted
+        -- IDs. Within the staged heap itself a live key must still be unique.
+        UPDATE public.outbound_queue_hot SET dedup_key='v036-terminal'
+         WHERE mailbox_id=73614 AND raw_ref='same-object' AND requires_binarymime;
+        CREATE TEMP TABLE accepted_hot ON COMMIT DROP AS TABLE public.outbound_queue_hot;
+        CREATE TEMP TABLE previous_cold ON COMMIT DROP AS TABLE public.outbound_queue;
+        DO $key$
+        BEGIN
+            BEGIN
+                UPDATE public.outbound_queue_hot SET dedup_key='v036-terminal'
+                 WHERE mailbox_id=73614 AND raw_ref='same-object' AND NOT requires_binarymime;
+                RAISE EXCEPTION 'duplicate hot key accepted';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+        END $key$;
+        SAVEPOINT collision;
+        INSERT INTO public.outbound_queue(id,mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref)
+        SELECT id,mailbox_id,'different-id',from_addr,rcpt_addrs,'conflicting-object'
+          FROM public.outbound_queue_hot WHERE mailbox_id=73614 AND raw_ref='same-object' AND requires_binarymime;
+        DO $conflict$
+        BEGIN
+            BEGIN
+                PERFORM public.drain_outbound_hot();
+                RAISE EXCEPTION 'drain suppressed a cold ID collision';
+            EXCEPTION WHEN unique_violation THEN
+                IF NOT EXISTS (SELECT FROM public.outbound_queue q JOIN pg_temp.accepted_hot h USING (id)
+                                WHERE q.mailbox_id=73614 AND q.raw_ref='conflicting-object' AND h.requires_binarymime)
+                   OR EXISTS (TABLE pg_temp.accepted_hot EXCEPT TABLE public.outbound_queue_hot)
+                   OR EXISTS (TABLE public.outbound_queue_hot EXCEPT TABLE pg_temp.accepted_hot)
+                   OR EXISTS (TABLE pg_temp.previous_cold EXCEPT TABLE public.outbound_queue)
+                THEN RAISE EXCEPTION 'collision altered an accepted envelope'; END IF;
+            END;
+        END $conflict$;
+        ROLLBACK TO collision;
+        SAVEPOINT interrupted;
+        SELECT public.drain_outbound_hot();
+        DO $moved$
+        BEGIN
+            IF EXISTS (TABLE public.outbound_queue_hot)
+               OR EXISTS (TABLE pg_temp.accepted_hot EXCEPT TABLE public.outbound_queue)
+            THEN RAISE EXCEPTION 'drain did not transfer all columns before interruption'; END IF;
+        END $moved$;
+        ROLLBACK TO interrupted;
+        DO $retry$
+        BEGIN
+            IF EXISTS (TABLE pg_temp.accepted_hot EXCEPT TABLE public.outbound_queue_hot)
+               OR EXISTS (TABLE public.outbound_queue_hot EXCEPT TABLE pg_temp.accepted_hot)
+               OR EXISTS (TABLE pg_temp.previous_cold EXCEPT TABLE public.outbound_queue)
+               OR EXISTS (TABLE public.outbound_queue EXCEPT TABLE pg_temp.previous_cold)
+            THEN RAISE EXCEPTION 'interruption left partial queue work'; END IF;
+            PERFORM public.drain_outbound_hot();
+            PERFORM public.drain_outbound_hot();
+            IF EXISTS (TABLE public.outbound_queue_hot)
+               OR EXISTS (TABLE pg_temp.accepted_hot EXCEPT TABLE public.outbound_queue)
+               OR EXISTS (TABLE pg_temp.previous_cold EXCEPT TABLE public.outbound_queue)
+               OR (SELECT count(*) FROM public.outbound_queue) <>
+                  (SELECT count(*) FROM pg_temp.previous_cold)+(SELECT count(*) FROM pg_temp.accepted_hot)
+               OR (SELECT count(*) FROM public.outbound_queue WHERE dedup_key='v036-terminal')<>2
+            THEN RAISE EXCEPTION 'repeat drain lost, duplicated or altered a handoff'; END IF;
+        END $retry$;
+        ROLLBACK;
+        """,
+    )
+
+
+def exercise_schedule_replay(worker):
+    # Two UUIDs can name one public message. An earlier row without evidence
+    # cannot borrow the alias from a later row, even when fire_at ties.
+    sql(
+        worker,
+        SUBMISSION_SCOPE
+        + """
+        DO $actions$
+        DECLARE
+            first_id uuid := '00000000-0000-0000-0000-000000000001';
+            action public.scheduled_actions%ROWTYPE;
+            reply jsonb;
+        BEGIN
+            INSERT INTO public.scheduled_actions(id,action_kind,mailbox_id,fire_at,payload,dedup_key)
+            SELECT first_id,'send',mailbox_id,'2101-01-01 00:00Z',
+                   jsonb_build_object('message_id',id,'received_at',received_at,'undo',true),first_id::text
+              FROM public.messages WHERE mailbox_id=73614 AND id=75114;
+            FOR i IN 1..2 LOOP
+                reply := public.jmap_email_submission_get(73614,ARRAY[75114]::bigint[]);
+                IF jsonb_array_length(reply->'list') IS DISTINCT FROM 1
+                   OR (reply#>'{list,0}') ? 'identityId'
+                   OR reply#>>'{list,0,undoSendBefore}' IS NULL
+                   OR public.jmap_email_submission_query(73614,
+                       '{"identityIds":["a73604"],"emailIds":["75114"]}')->>'total' IS DISTINCT FROM '0'
+                THEN RAISE EXCEPTION 'query chose a hidden identity'; END IF;
+                UPDATE public.scheduled_actions SET fire_at='2101-01-02 00:00Z'
+                 WHERE id=first_id AND mailbox_id=73614 AND action_kind='send';
+            END LOOP;
+            reply := public.message_cancel(73614,75114);
+            IF reply->>'cancelled' IS DISTINCT FROM 'true'
+               OR public.jmap_email_submission_get(73614,ARRAY[75114]::bigint[])#>>'{list,0,identityId}'
+                  IS DISTINCT FROM 'a73604' THEN
+                RAISE EXCEPTION 'cancellation retagged the surviving schedule';
+            END IF;
+            -- The same scheduled action must remain consumed after a drain.
+            UPDATE public.scheduled_actions SET fire_at=now()-interval '1 second'
+             WHERE mailbox_id=73614 AND action_kind='send' AND payload->>'message_id'='75115'
+             RETURNING * INTO STRICT action;
+            reply := public.scheduled_action_send(action);
+            IF reply IS DISTINCT FROM '{"status":"ok","note":"sent"}'::jsonb THEN
+                RAISE EXCEPTION 'scheduled handoff failed: %',reply;
+            END IF;
+            PERFORM public.drain_outbound_hot();
+            reply := public.scheduled_action_send(action);
+            IF reply IS DISTINCT FROM '{"status":"ok","note":"already handed off"}'::jsonb
+               OR EXISTS (SELECT FROM public.outbound_queue_hot WHERE mailbox_id=73614)
+               OR (SELECT count(*) FROM public.outbound_queue
+                    WHERE mailbox_id=73614 AND dedup_key=action.dedup_key AND NOT requires_binarymime)<>1
+            THEN RAISE EXCEPTION 'scheduled replay duplicated or lost the original handoff'; END IF;
+
+            UPDATE public.scheduled_actions SET payload=payload #- '{authority,personal_mailbox_id}'
+             WHERE mailbox_id=73614 AND action_kind='send' AND payload->>'message_id'='75117';
+            IF (public.jmap_email_submission_get(73614,ARRAY[75117]::bigint[])#>'{list,0}') ? 'identityId'
+               OR public.jmap_email_submission_query(73614,
+                   '{"emailIds":["75117"],"identityIds":["i73604"]}')->>'total' IS DISTINCT FROM '0'
+            THEN RAISE EXCEPTION 'primary identity lacked stored personal mailbox evidence'; END IF;
+        END $actions$;
+        ROLLBACK;
+        """,
+    )
+
+
+def exercise_historical_approvals(worker):
+    sql(
+        worker,
+        SUBMISSION_SCOPE
+        + """
+        DO $holds$
+        DECLARE
+            legacy public.approval_requests%ROWTYPE;
+            bad_id bigint;
+            binary_id bigint;
+            alias_id bigint;
+        BEGIN
+            SELECT * INTO STRICT legacy FROM public.approval_requests
+             WHERE requester_user_id=73604 AND consumer_type='mail.external_send'
+               AND status='pending' AND payload->>'p_raw_ref'='legacy-held';
+            SELECT id INTO STRICT alias_id FROM public.approval_requests
+             WHERE requester_user_id=73604 AND consumer_type='mail.external_send'
+               AND status='pending' AND payload->>'p_source_message_id'='75119';
+            bad_id := public.approval_request_create(legacy.consumer_type,73604,legacy.subject,
+                legacy.payload||'{"requires_binarymime":null}',legacy.policy_id,'user',73602,60);
+            binary_id := public.approval_request_create(legacy.consumer_type,73604,legacy.subject,
+                legacy.payload||'{"requires_binarymime":true}',legacy.policy_id,'user',73602,60);
+            BEGIN
+                PERFORM public.mail_external_approval_decide(bad_id,73602,'approve','malformed');
+                RAISE EXCEPTION 'approval accepted a null mode';
+            EXCEPTION WHEN SQLSTATE 'BZ301' THEN
+                IF SQLERRM<>'Invalid SMTP transfer mode' THEN RAISE; END IF;
+            END;
+            IF NOT EXISTS (SELECT FROM public.approval_requests
+                            WHERE id=bad_id AND requester_user_id=73604 AND status='pending')
+               OR EXISTS (SELECT FROM public.outbound_queue_hot WHERE mailbox_id=73614)
+            THEN RAISE EXCEPTION 'invalid declaration changed approval or queued mail'; END IF;
+            IF public.mail_external_approval_decide(binary_id,73602,'approve','binary') IS DISTINCT FROM 'applied'
+               OR NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
+                RAISE EXCEPTION 'failed to consume the approved binary requirement';
+            END IF;
+            IF public.mail_external_approval_decide(legacy.id,73602,'approve','legacy') IS DISTINCT FROM 'applied'
+               OR (SELECT array_agg(requires_binarymime ORDER BY id) FROM public.outbound_queue_hot
+                    WHERE mailbox_id=73614 AND raw_ref='legacy-held') IS DISTINCT FROM ARRAY[true,false]
+            THEN RAISE EXCEPTION 'legacy SMTP hold inherited another transfer mode'; END IF;
+            IF public.mail_external_approval_decide(alias_id,73602,'approve','alias') IS DISTINCT FROM 'applied' THEN
+                RAISE EXCEPTION 'historical owner alias failed approval';
+            END IF;
+            IF NOT EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=73614
+                AND action_kind='send' AND payload->>'message_id'='75119'
+                AND NOT (payload ? 'jmap_identity_id')) THEN
+                RAISE EXCEPTION 'legacy approval acquired a new alias ID';
+            END IF;
+        END $holds$;
+        ROLLBACK;
+        """,
+    )
+
+
+def check_stale_reply(dsn):
+    # These corruptions exist only in a rollback on the disposable fixture.
+    # Project as the application after every change to the physical tuple.
+    sql(
+        dsn,
+        SUBMISSION_SCOPE
+        + """
+        SAVEPOINT stale;
+        UPDATE public.messages SET is_deleted=true
+         WHERE mailbox_id=73614 AND id=75101 AND message_id='<parent@v036.invalid>';
+        SET LOCAL ROLE setjoin_app;
+        DO $deleted$
+        BEGIN
+            IF public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId'])#>'{list,0}'
+               IS DISTINCT FROM '{"id":"75103"}'::jsonb THEN
+                RAISE EXCEPTION 'a duplicate header displaced a deleted parent';
+            END IF;
+        END $deleted$;
+        ROLLBACK TO stale;
+        INSERT INTO public.messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,received_at)
+        SELECT id,mailbox_id,folder_id,'<other@v036.invalid>',from_addr,thread_id,'ambiguous',10,
+               received_at+interval '1 microsecond' FROM public.messages WHERE mailbox_id=73614 AND id=75101;
+        SET LOCAL ROLE setjoin_app;
+        DO $ambiguous$
+        BEGIN
+            IF public.jmap_email_get(73614,ARRAY[75103]::bigint[],ARRAY['replyParentId'])#>'{list,0}'
+               IS DISTINCT FROM '{"id":"75103"}'::jsonb THEN
+                RAISE EXCEPTION 'an ambiguous local ID supplied a new reply parent';
+            END IF;
+        END $ambiguous$;
+        ROLLBACK;
+        """,
+    )
+
+
+def exercise_submission_upgrade(app, worker, history, full):
+    check_submission_reads(app, worker, history, full)
+    check_identity_projection(app)
+    exercise_historical_approvals(worker)
+    exercise_schedule_replay(worker)
+    exercise_binary_drain(worker)
+    require(submission_history(worker) == history, "submission replay leaked changes")
+
+
 def deliver_legacy_wipes(worker):
     # The V035 guard checks device identity and rejects acknowledgement
     # in the same transaction as delivery. Preserve the actual commit cut.
@@ -1293,6 +1883,9 @@ def check_preserved(before, after):
         {row["message_id"] for row in expected[1]} >= held,
         "legacy delivery fixture lacks a quarantinable sender",
     )
+    for row in expected[0] + expected[1]:
+        require("requires_binarymime" not in row, "binary flag predates V036")
+        row["requires_binarymime"] = False
     for row in expected[1]:
         if row["message_id"] in held:
             row["status"] = "uncertain"
@@ -1429,6 +2022,10 @@ def check_state(dsn, worker, *, upgraded):
                 dsn,
                 f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
+               AND has_function_privilege('setjoin_app','public.drain_outbound_hot()','EXECUTE')
+               AND NOT EXISTS (SELECT FROM pg_attribute
+                     WHERE attrelid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass)
+                       AND attname='requires_binarymime' AND NOT attisdropped)
                AND to_regclass('public.smtp_outbound_claims') IS NULL
                AND to_regclass('public.{ALLOCATION_INDEX}') IS NULL
                AND NOT EXISTS (SELECT FROM pg_attribute
@@ -1448,6 +2045,8 @@ def check_state(dsn, worker, *, upgraded):
             "V036 objects survived a refused migration",
         )
         return
+    require(sql(dsn, SUBMISSION_INSTALLED) == "t", "invalid submission catalog")
+    require(sql(dsn, TRANSFER_COLUMNS) == "t", "invalid BINARYMIME column layout")
     require(sql(dsn, ROUTINES) == "t", "unexpected V036 function settings or grants")
     require(
         sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
@@ -1511,6 +2110,100 @@ DEFINERS = """
                  AND count(*) FILTER (WHERE g.grantee='setjoin_app'::regrole)=r.app_entry::integer
                FROM aclexplode(p.proacl) g) IS TRUE)
     FROM expected r JOIN pg_proc p ON p.oid=to_regprocedure(r.signature)
+"""
+
+
+# Both fixtures check the precise overloads and every direct EXECUTE grant.
+SUBMISSION_CATALOG = """
+WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions,result,body_hash) AS (VALUES
+    ('public.drain_outbound_hot()',
+     false, false, false, false, 0, NULL::text,
+     'void', '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f'),
+    ('public.jmap_email_get(bigint,bigint[],text[])',
+     true, false, false, false, 1, 'NULL::text[]',
+     'jsonb', '8e943184db22017b04df5892247d8d8098e9bd1758ce123003895857ecbed2e5'),
+    ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)',
+     false, true, true, false, 2, 'NULL::jsonb, NULL::jsonb',
+     'jsonb', '79b02ec577173858ab57f5aab3da1f6c37e121f71d2e22d47cc7852c829825df'),
+    ('public.jmap_email_submission_get(bigint,bigint[])',
+     true, false, true, false, 1, 'NULL::bigint[]',
+     'jsonb', '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630'),
+    ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
+     true, false, false, false, 3, 'NULL::jsonb, 0, 50',
+     'jsonb', 'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407'),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text)',
+     true, true, false, false, 0, NULL::text,
+     'text', 'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7'),
+    ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
+     true, false, false, false, 0, NULL::text,
+     'boolean', '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba'),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
+     true, false, true, false, 5, 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone',
+     'bigint', '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2'),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
+     false, true, true, false, 0, NULL::text,
+     'bigint', '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6'),
+    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
+     false, true, true, false, 0, NULL::text,
+     'jsonb', '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e'),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
+     false, true, false, true, 0, NULL::text,
+     'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)', '51acfe7a75df8ba846b0009d018115c7d54a28c9ef6d97d4687e70fcd431e8ff'),
+    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
+     false, true, false, true, 0, NULL::text,
+     'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)', 'ed3874a3666b91d7f3c9c14487c30cef5bacc4c65c3964a86e224ea57ac5fbb0')
+), observed AS (
+    SELECT p.proname,p.pronargs,p.proconfig,
+        (p.prokind='f' AND NOT p.prosecdef AND NOT p.proisstrict AND p.provolatile='v'
+         AND p.proretset=e.dispatch AND pg_get_function_result(p.oid)=e.result
+         AND p.pronargdefaults=e.defaults
+         AND pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM e.expressions
+         AND encode(sha256(convert_to(replace(p.prosrc,chr(13),''),'UTF8')),'hex')=e.body_hash
+         AND p.proowner=CASE WHEN e.worker_owned THEN 'setjoin_worker'::regrole ELSE c.relowner END
+         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+         AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+         AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+         AND (SELECT bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+                     AND array_agg(g.grantee ORDER BY g.grantee)=ARRAY(
+                        SELECT DISTINCT role_id FROM (VALUES
+                            (p.proowner,true),('setjoin_worker'::regrole::oid,true),
+                            ('setjoin_app'::regrole::oid,e.app_entry)
+                        ) AS allowed(role_id,admitted) WHERE admitted ORDER BY role_id)
+                FROM aclexplode(p.proacl) g)) IS TRUE AS valid,
+        (cardinality(p.proconfig)=1+e.utc::int+e.dispatch::int
+         AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+         AND (NOT e.utc OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc'))
+         AND (NOT e.dispatch OR 'app.smtp_submission_phase=dispatch'=ANY(p.proconfig))) IS TRUE AS settings
+      FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+      JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+)
+"""
+SUBMISSION_INSTALLED = SUBMISSION_CATALOG + """
+SELECT count(*)=12 AND bool_and(valid AND settings) FROM observed
+"""
+
+# Standalone replay restores these three source declarations before the
+# operator normalizes paths. The actual definitions and ACLs must still match.
+SUBMISSION_RELOADED = SUBMISSION_CATALOG + """
+SELECT count(*)=12 AND bool_and((valid AND CASE
+    WHEN proname IN ('jmap_email_submission_query','drain_outbound_hot') THEN proconfig IS NULL
+    WHEN proname='send' AND pronargs=22 THEN
+        cardinality(proconfig)=2 AND 'search_path=pg_catalog, public'=ANY(proconfig)
+        AND EXISTS (SELECT FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc')
+    ELSE settings END) IS TRUE) FROM observed
+"""
+
+TRANSFER_COLUMNS = """
+SELECT count(*)=2 AND bool_and((
+    c.relnatts=17 AND a.attnum=17 AND NOT a.attisdropped AND a.attnotnull AND a.atthasdef
+    AND a.attidentity='' AND a.attgenerated='' AND a.atttypid='boolean'::regtype
+    AND pg_get_expr(d.adbin,d.adrelid)='false'
+    AND NOT EXISTS (SELECT FROM aclexplode(a.attacl) g WHERE g.grantee<>c.relowner
+                    OR g.grantor<>c.relowner OR g.is_grantable)
+) IS TRUE)
+FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='requires_binarymime'
+ JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+WHERE c.oid IN ('public.outbound_queue_hot'::regclass,'public.outbound_queue'::regclass)
 """
 
 
@@ -1705,7 +2398,14 @@ def refusal_state(dsn, upgraded):
         if upgraded
         else None
     )
-    return snapshot(dsn), catalog, claims, drive_state(dsn), calendar_history(dsn)
+    return (
+        snapshot(dsn),
+        catalog,
+        claims,
+        drive_state(dsn),
+        calendar_history(dsn),
+        submission_history(dsn),
+    )
 
 
 def inspect_target(owner, valid, *, append_valid=True, source=False, v035_valid=True):
@@ -2150,6 +2850,10 @@ def exercise_replay_drift(dsn, owner, run):
         (MAILBOX_QUERY, "DEFAULT 0", "DEFAULT 1"),
         (MAILBOX_DELTA, "DEFAULT '0'::text", "DEFAULT '1'::text"),
         (OCCURRENCE, "DEFAULT false", "DEFAULT true"),
+        (EMAIL_GET, "DEFAULT NULL::text[]", "DEFAULT ARRAY['id']::text[]"),
+        (SUBMIT_SET, "DEFAULT NULL::jsonb", "DEFAULT '{}'::jsonb"),
+        (SUBMIT_GET, "DEFAULT NULL::bigint[]", "DEFAULT ARRAY[1]::bigint[]"),
+        (SUBMIT_QUERY, "DEFAULT 50", "DEFAULT 49"),
     ):
         saved = sql(owner, f"SELECT pg_get_functiondef('{signature}'::regprocedure)")
         for old, new in (
@@ -2167,6 +2871,25 @@ def exercise_replay_drift(dsn, owner, run):
                 "V036 enrollment or retention definition drift",
                 upgraded=True,
             )
+
+    for signature, old, new in (
+        (DRAIN, "SELECT * FROM drained;", "SELECT * FROM drained ON CONFLICT DO NOTHING;"),
+        (RULE_ACTION, "p_received_at=transaction_timestamp()", "true"),
+        (RESERVE, "Unexpected SMTP transfer metadata", "previous transfer check"),
+        (APPROVE, "Invalid SMTP transfer mode", "previous approval check"),
+    ):
+        saved = sql(owner, f"SELECT pg_get_functiondef('{signature}'::regprocedure)")
+        stale = saved.replace(old, new, 1)
+        require(stale != saved, f"missing submission control for {signature}")
+        reject_drift(
+            dsn,
+            owner,
+            run,
+            stale,
+            saved,
+            "V036 enrollment or retention definition drift",
+            upgraded=True,
+        )
 
     saved = sql(owner, f"SELECT pg_get_functiondef('{EVENT_GET}'::regprocedure)")
     stale = saved.replace("END, v_free_busy_status)", "END, NULL)", 1)
@@ -2217,6 +2940,12 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
         (BATCH, "pg_monitor", False),
+        (DRAIN, "pg_monitor", False),
+        (RULE_ACTION, "setjoin_app", True),
+        (EMAIL_GET, "pg_monitor", False),
+        (SUBMIT_SET, "PUBLIC", False),
+        (SUBMIT_QUERY, "setjoin_worker", True),
+        (SUBMIT_GET, "setjoin_app", True),
         (EVENT_GET, "PUBLIC", False),
         (EVENT_GET, "setjoin_worker", True),
         (OCCURRENCE, "pg_monitor", False),
@@ -2353,6 +3082,29 @@ def exercise_queue_drift(dsn, owner, run, *, upgraded):
                 )
         finally:
             sql(owner, restore)
+
+
+def exercise_transfer_drift(dsn, owner, run):
+    # Damage one heap at a time. Any positional or default mismatch can
+    # change the meaning of the drain's INSERT SELECT *.
+    for table in ("public.outbound_queue_hot", "public.outbound_queue"):
+        prefix = f"ALTER TABLE {table} ALTER COLUMN requires_binarymime"
+        for damage, repair in (
+            (f"{prefix} SET DEFAULT true", f"{prefix} SET DEFAULT false"),
+            (f"{prefix} DROP DEFAULT", f"{prefix} SET DEFAULT false"),
+            (f"{prefix} DROP NOT NULL", f"{prefix} SET NOT NULL"),
+            (
+                f"ALTER TABLE {table} RENAME requires_binarymime TO bad_transfer",
+                f"ALTER TABLE {table} RENAME bad_transfer TO requires_binarymime",
+            ),
+            (
+                f"GRANT UPDATE (requires_binarymime) ON {table} TO pg_monitor",
+                f"REVOKE UPDATE (requires_binarymime) ON {table} FROM pg_monitor",
+            ),
+        ):
+            reject_drift(
+                dsn, owner, run, damage, repair, QUEUE_FAILURE, upgraded=True
+            )
 
 
 def exercise_authority_drift(dsn, owner, run):
@@ -2994,6 +3746,8 @@ def rehearse(binary, dsn, owner, app, worker):
     events = calendar_history(worker)
     check_stored_moves(app, worker, events, upgraded=False)
     deliver_legacy_wipes(worker)
+    submissions = seed_submission_history(worker)
+    full_draft = check_personal_reply(app, upgraded=False)
     before = snapshot(dsn)
     before_drive = drive_state(dsn)
     require(
@@ -3012,6 +3766,16 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_drive_drift(dsn, owner, run, upgraded=False)
     exercise_grant_drift(dsn, owner, run, upgraded=False)
     exercise_queue_drift(dsn, owner, run, upgraded=False)
+    reject_drift(
+        dsn,
+        owner,
+        run,
+        "ALTER TABLE public.outbound_queue RENAME message_pk TO requires_binarymime",
+        "ALTER TABLE public.outbound_queue RENAME requires_binarymime TO message_pk",
+        "V036 incompatible queue layout or ID default",
+        upgraded=False,
+        local=False,
+    )
     require(snapshot(dsn) == before, "pre-upgrade drift checks left changes behind")
     check_state(dsn, worker, upgraded=False)
 
@@ -3065,6 +3829,8 @@ def rehearse(binary, dsn, owner, app, worker):
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE
+               OR ({SUBMISSION_INSTALLED}) IS NOT TRUE
+               OR ({TRANSFER_COLUMNS}) IS NOT TRUE
                OR ({MAILBOX_INVOKERS}) IS NOT TRUE
                OR ({DEFINERS}) IS NOT TRUE OR NOT EXISTS (
                 SELECT FROM pg_class WHERE oid='public.outbound_queue_hot'::regclass
@@ -3083,6 +3849,8 @@ def rehearse(binary, dsn, owner, app, worker):
         "ledger rejection left catalog, definition or grant changes behind",
     )
     require(snapshot(dsn) == before, "ledger rejection left data changes behind")
+    require(submission_history(worker) == submissions, "ledger fault changed schedules")
+    require(check_personal_reply(app, upgraded=False) == full_draft, "draft drift")
     require(cached_root_query(app) == old_token, "ledger rejection changed V035 query")
     require(ad_evidence(worker) == history, "ledger rejection changed AD history")
     require(open_page_history(worker) == pending, "ledger rejection changed AD work")
@@ -3106,6 +3874,11 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_archive(app, worker, archived)
     exercise_batch_limits(worker, history)
     events = exercise_calendar(app, worker, events)
+    check_submission_reads(app, worker, submissions, full_draft)
+    check_stale_reply(dsn)
+    create_scheduled_identities(worker)
+    submissions = submission_history(worker)
+    exercise_submission_upgrade(app, worker, submissions, full_draft)
     require(
         f"  applied {CATALOG[35][1]}\n" in output,
         "mailctl did not report the expected V036 apply",
@@ -3139,6 +3912,7 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_reducers(app, worker)
     inspect_target(owner, True)
     exercise_queue_drift(dsn, owner, run, upgraded=True)
+    exercise_transfer_drift(dsn, owner, run)
     exercise_erp_drift(dsn, owner, run)
     exercise_eas_contract(app, worker)
     exercise_append_drift(dsn, owner, run, upgraded=True)
@@ -3192,6 +3966,9 @@ def rehearse(binary, dsn, owner, app, worker):
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {EMAIL_UPDATE} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {EMAIL_GET}, {SUBMIT_GET}, {SUBMIT_QUERY}, {RULE_ACTION}
+            FROM setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION {DRAIN}, {SUBMIT_SET} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EVENT_GET} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {OCCURRENCE} FROM setjoin_app;
         GRANT EXECUTE ON FUNCTION {BATCH} TO setjoin_app;
@@ -3221,6 +3998,7 @@ def rehearse(binary, dsn, owner, app, worker):
         exercise_archive(app, worker, archived)
         check_stored_moves(app, worker, events, upgraded=True)
         replay_occurrence(app, worker, events)
+        exercise_submission_upgrade(app, worker, submissions, full_draft)
         require(
             live_claim(worker) == checkpoint,
             "provisioning changed the live delivery checkpoint",
@@ -3244,6 +4022,7 @@ def rehearse(binary, dsn, owner, app, worker):
         live_claim(worker) == checkpoint,
         "current apply changed the in-flight delivery checkpoint",
     )
+    require(submission_history(worker) == submissions, "current apply changed schedules")
     check_state(dsn, worker, upgraded=True)
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
@@ -3255,6 +4034,14 @@ def rehearse(binary, dsn, owner, app, worker):
             "identity_source_batch_begin.sql",
             "jmap_mailbox.sql",
             "jmap_email.sql",
+            "jmap_email_submission.sql",
+            "drain_outbound_hot.sql",
+            "mail_external_approval_decide.sql",
+            "rule_apply_action.sql",
+            "send.sql",
+            "smtp_submission_reserve.sql",
+            "smtp_submission_send.sql",
+            "smtp_submit_resolved.sql",
             "jmap_calendar.sql",
             "calendar_recurrence.sql",
         ):
@@ -3262,6 +4049,10 @@ def rehearse(binary, dsn, owner, app, worker):
                 owner, source=(ROOT / "sql/reducers" / reducer).read_text("utf-8")
             )
         require(sql(owner, DEFINERS) == "t", "reload changed worker definer grants")
+        require(
+            sql(owner, SUBMISSION_RELOADED) == "t",
+            "reload changed submission bodies, defaults or authority",
+        )
         run("provision-roles")
         inspect_target(owner, True)
         check_state(dsn, worker, upgraded=True)
@@ -3271,6 +4062,7 @@ def rehearse(binary, dsn, owner, app, worker):
         exercise_archive(app, worker, archived)
         check_stored_moves(app, worker, events, upgraded=True)
         replay_occurrence(app, worker, events)
+        exercise_submission_upgrade(app, worker, submissions, full_draft)
         require(sql(dsn, stamps) == installed, "reducer reload changed the ledger")
         require(snapshot(dsn) == with_claim, "reducer reload changed protected rows")
         require(live_claim(worker) == checkpoint, "reducer reload changed a live claim")
