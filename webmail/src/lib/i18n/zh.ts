@@ -8190,6 +8190,8 @@ const zh: Record<string, string> = {
   "chat.row.question": "提问",
   "chat.row.edited": "（已编辑）",
   "chat.row.react": "添加反应",
+  "chat.row.reactionUnconfirmed":
+    "无法确认表情反应是否已更新。请先刷新对话并查看该消息，再决定是否重试。",
   "chat.row.reply": "在话题中回复",
   "chat.row.discard": "放弃",
   "chat.row.quarantineWarning": "可能是垃圾消息 — 来自 {domain}",

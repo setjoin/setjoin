@@ -8528,6 +8528,8 @@ const en: Record<string, string> = {
   "chat.row.question": "Question",
   "chat.row.edited": "(edited)",
   "chat.row.react": "Add a reaction",
+  "chat.row.reactionUnconfirmed":
+    "Couldn’t confirm your reaction. Refresh the conversation and check the message before trying again.",
   "chat.row.reply": "Reply in thread",
   "chat.row.discard": "Discard",
   "chat.row.quarantineWarning": "Possible spam — from {domain}",

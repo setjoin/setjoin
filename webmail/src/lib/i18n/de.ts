@@ -8734,6 +8734,8 @@ const de: Record<string, string> = {
   "chat.row.question": "Frage",
   "chat.row.edited": "(bearbeitet)",
   "chat.row.react": "Reaktion hinzufügen",
+  "chat.row.reactionUnconfirmed":
+    "Ihre Reaktion konnte nicht bestätigt werden. Aktualisieren Sie die Unterhaltung und prüfen Sie die Nachricht, bevor Sie es erneut versuchen.",
   "chat.row.reply": "Im Thread antworten",
   "chat.row.discard": "Verwerfen",
   "chat.row.quarantineWarning": "Möglicher Spam — von {domain}",
