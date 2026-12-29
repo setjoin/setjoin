@@ -197,6 +197,35 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		expect(screen.queryByLabelText('Your name')).toBeNull();
 	});
 
+	it.each([true, false])('rejects a decoded path separator in a meeting code (signed in: %s)', async (signedIn) => {
+		Object.defineProperty(page.params, 'slug', { configurable: true, value: 'one/two' });
+		authenticated.set(signedIn);
+		render(GuestJoinPage);
+		await flushUI();
+		expect(screen.getByRole('alert')).toHaveTextContent(t('meet.app.invalidLink'));
+		expect(screen.queryByLabelText('Your name')).toBeNull();
+		expect(gotoMock).not.toHaveBeenCalled();
+		expect(guestJoinRequest).not.toHaveBeenCalled();
+	});
+
+	it('redirects once for the new signed-in snapshot when a recheck finishes before render', async () => {
+		const first = Promise.withResolvers<void>();
+		gotoMock.mockReturnValueOnce(first.promise);
+		authenticated.set(true);
+		render(GuestJoinPage);
+		await flushUI();
+		expect(gotoMock).toHaveBeenCalledOnce();
+		authInitializing.set(true);
+		authInitializing.set(false);
+		await flushUI();
+		expect(gotoMock).toHaveBeenCalledTimes(2);
+		expect(gotoMock).toHaveBeenLastCalledWith('/meet?slug=meet-slug-1', { replaceState: true });
+		first.reject(new Error('Navigation cancelled'));
+		await flushUI();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByLabelText('Your name')).toBeNull();
+	});
+
 	it('retries a failed signed-in redirect without submitting a guest request', async () => {
 		authenticated.set(true);
 		gotoMock.mockRejectedValueOnce(new Error('Navigation failed'));
@@ -556,6 +585,28 @@ describe('guest waiting controls (#897)', () => {
 		expect(guestPoll).not.toHaveBeenCalled();
 	});
 
+	it.each(['auth recheck', 'link change'])('drops an admission queued just before a %s without opening a room', async (change) => {
+		const link = new SvelteMap([['slug', 'meet-slug-1']]);
+		Object.defineProperty(page.params, 'slug', { configurable: true, get: () => link.get('slug') });
+		const pending = Promise.withResolvers<typeof admission>();
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockReturnValueOnce(pending.promise);
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		await vi.waitFor(() => expect(guestPoll).toHaveBeenCalledOnce());
+		pending.resolve(admission);
+		if (change === 'auth recheck') {
+			authInitializing.set(true);
+			authInitializing.set(false);
+		} else {
+			link.set('slug', 'meet-slug-2');
+		}
+		await flushUI();
+		expect(roomState.lastRoom).toBeUndefined();
+		expect(guestPoll).toHaveBeenCalledOnce();
+		expect(screen.getByLabelText('Your name')).toHaveValue(change === 'auth recheck' ? 'Alex Guest' : '');
+	});
+
 	it('retires guest media and ignores a late admission when authentication is rechecked', async () => {
 		const pending = Promise.withResolvers<typeof admission>();
 		const stream = fakeStream();
@@ -640,6 +691,8 @@ describe('guest waiting controls (#897)', () => {
 		request(Number.MAX_SAFE_INTEGER + 1),
 		{ requestId: 1, secret: null },
 		{ requestId: 1, secret: '  ' },
+		{ requestId: 1, secret: '1\n2' },
+		{ requestId: 1, secret: '1 ' },
 	])('keeps the form editable without polling for invalid join response %#', async (invalid) => {
 		guestJoinRequest.mockResolvedValueOnce(invalid).mockResolvedValueOnce(request(2));
 		guestPoll.mockReturnValue(new Promise(() => {}));
@@ -656,7 +709,7 @@ describe('guest waiting controls (#897)', () => {
 		expect(guestPoll).toHaveBeenCalledOnce();
 	});
 
-	it.each([request(1), { requestId: 2, secret: '' }])(
+	it.each([request(1), { requestId: 2, secret: '' }, { requestId: 2, secret: '2\r3' }])(
 		'keeps the expired lobby retryable after an unusable replacement %#', async (invalid) => {
 			guestJoinRequest.mockResolvedValueOnce(request(1)).mockResolvedValueOnce(invalid)
 				.mockResolvedValueOnce(request(3));
