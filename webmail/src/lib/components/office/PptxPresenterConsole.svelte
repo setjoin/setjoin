@@ -45,8 +45,8 @@
 	let localBlackScreen = $state(false);
 	let consoleRoot: HTMLElement | undefined;
 
-	const paused = $derived(hostPaused ?? localPaused);
-	const blackScreen = $derived(hostBlackScreen ?? localBlackScreen);
+	const paused = $derived(hostPaused === undefined ? localPaused : hostPaused === true);
+	const blackScreen = $derived(hostBlackScreen === undefined ? localBlackScreen : hostBlackScreen === true);
 	const visible = $derived(slides.flatMap((slide, i) =>
 		slide.hidden === undefined || slide.hidden === false ? [i] : []));
 	const index = $derived.by(() => {

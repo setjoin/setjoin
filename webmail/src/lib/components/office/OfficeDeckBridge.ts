@@ -111,7 +111,7 @@ export class OfficeDeckBridge {
 		this.#sequence = checkpointSeq;
 		this.#generation = presenterGeneration;
 		this.#presenter = presenterParticipantId;
-		if (cp.status !== 'ACTIVE' || !positive(cp.myParticipantId) ||
+		if (cp.status !== 'ACTIVE' || !positive(cp.myParticipantId) || !Array.isArray(slides) ||
 			!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex > MAX_PAGE_INDEX) return false;
 
 		const indices: number[] = [];

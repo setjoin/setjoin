@@ -202,6 +202,22 @@ function reviewedFunctions() {
 }
 
 describe('LTSC 2024 function picker', () => {
+	it.each(['input', 'wizard'])('requires boolean availability for %s', async operation => {
+		const catalog = reviewedFunctions().filter(row => row.name === 'SUM').map(row => ({
+			...row,
+			checks: row.checks.map(check => check.operation === operation && check.actual
+				? { ...check, actual: { ...check.actual, available: 'false' as unknown as boolean } }
+				: check)
+		}));
+		expect(catalog).toHaveLength(1);
+		const { fx, editor } = setup({ formula: '=1+', catalog });
+		await fireEvent.click(fx);
+		const picker = within(screen.getByRole('dialog'));
+		expect(picker.getByRole('status')).toHaveTextContent('No matching functions');
+		await key(picker.getByRole('searchbox'), 'Enter');
+		expect(editor).toHaveValue('=1+');
+	});
+
 	it('requires input and wizard availability for each version-locked spelling', async () => {
 		const catalog = reviewedFunctions();
 		expect(catalog).toHaveLength(4);

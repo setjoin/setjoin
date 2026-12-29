@@ -137,7 +137,9 @@
 	const mapping = $derived(selection?.schema === schema ? selection.fields : mergeFields.map(field => matchColumn(field.name)));
 	const validRowIndices = $derived.by(() => {
 		const indices = new SvelteSet<number>();
-		for (const { rowIndex } of source?.rows ?? []) {
+		for (const row of source?.rows ?? []) {
+			if (!row) return false;
+			const { rowIndex } = row;
 			if (!Number.isSafeInteger(rowIndex) || rowIndex < 0 || indices.has(rowIndex)) return false;
 			indices.add(rowIndex);
 		}

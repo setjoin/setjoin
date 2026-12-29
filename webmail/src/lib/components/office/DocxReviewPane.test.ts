@@ -115,6 +115,16 @@ describe('DOCX review pane', () => {
 		expect(filter).toHaveFocus();
 	});
 
+	it('does not present an unknown review kind as an actionable deletion', async () => {
+		const { rerender } = setup();
+		const unknown = { ...insertion, kind: 'formatting' } as unknown as DocxReviewItem;
+		await rerender({ items: [unknown] });
+		expect(screen.queryByRole('button', { name: /^(Deletion|Accept|Reject)/ })).toBeNull();
+		await rerender({ items: [unknown, insertion] });
+		expect(button('Accept')).toBeDisabled();
+		expect(button('Reject')).toBeDisabled();
+	});
+
 	it('checks revision IDs across filters independently of comment IDs', async () => {
 		const { filter, rerender, onReview } = setup();
 		await rerender({ items: [thread, insertion, { ...deletion, id: insertion.id }] });
@@ -220,8 +230,8 @@ describe('DOCX review pane', () => {
 		expect(onReview).toHaveBeenCalledTimes(1);
 	});
 
-	it('permits inspection and filtering but blocks every write in read-only mode', async () => {
-		const { filter, status, onReview } = setup(false);
+	it.each([false, 'false'])('permits inspection but blocks writes with canReview = %j', async canReview => {
+		const { filter, status, onReview } = setup(canReview as boolean);
 		expect(status).toHaveTextContent('Read-only.');
 		for (const control of screen.getAllByRole('button', { name: /^(Reply|Resolve$|Reopen|Accept|Reject)/ })) {
 			expect(control).toBeDisabled();

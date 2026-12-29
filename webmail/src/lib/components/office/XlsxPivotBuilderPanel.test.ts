@@ -169,6 +169,8 @@ describe('XlsxPivotBuilderPanel', () => {
 
 	it.each<[PivotSource | null, string]>([
 		[null, 'Select a valid worksheet range or table.'],
+		[{ ...source, name: null as unknown as string }, 'Select a valid worksheet range or table.'],
+		[{ ...source, valid: 'false' as unknown as boolean }, 'Select a valid worksheet range or table.'],
 		[{ ...source, valid: false }, 'Select a valid worksheet range or table.'],
 		[{ ...source, fields: [] }, 'Select a source with headers and data rows.'],
 		[{ ...source, fields: 'Sales' as unknown as string[] }, 'Select a source with headers and data rows.'],
