@@ -68,6 +68,15 @@ pub struct EpochManifest {
     pub generation: u64,
     pub watermark_ts: Option<Timestamp>,
     pub clean_shutdown: bool,
+    /// Per-epoch purge fence, independent of ordinary incremental commits.
+    #[serde(default)]
+    pub purge_count: u64,
+}
+
+impl EpochManifest {
+    fn rebuild_fence(&self) -> (u64, &str, u64) {
+        (self.epoch, &self.schema_hash, self.purge_count)
+    }
 }
 
 /// Inspection summary of the active on-disk Tantivy epoch (used by `mailctl search verify`).
@@ -158,6 +167,7 @@ impl Directory for ReadOnlyDirectory {
 /// Drops any uncommitted staging directory automatically if aborted before commit.
 pub struct StagingEpoch {
     min_epoch: u64,
+    base_manifest: Option<EpochManifest>,
     staging_dir: PathBuf,
     fields: SearchFields,
     writer: Option<IndexWriter<TantivyDocument>>,
@@ -525,10 +535,15 @@ impl TantivySearchEngine {
                 current_path.display()
             )));
         }
-        let raw = fs::read(&current_path)
-            .map_err(|e| SearchError::CorruptIndex(format!("read CURRENT: {e}")))?;
-        let mut manifest: EpochManifest = serde_json::from_slice(&raw)
-            .map_err(|e| SearchError::CorruptIndex(format!("parse CURRENT JSON: {e}")))?;
+        let _guard = self
+            .state
+            .write_mutex
+            .lock()
+            .map_err(|_| SearchError::Internal("write mutex poisoned".to_owned()))?;
+        let (_lock, manifest) = self.state.lock_rebuild_manifest()?;
+        let mut manifest = manifest.ok_or_else(|| {
+            SearchError::Unavailable("search manifest CURRENT missing".to_owned())
+        })?;
         if manifest.schema_hash != schema_hash() {
             return Err(SearchError::CorruptIndex(format!(
                 "schema_hash mismatch: manifest={} expected={}",
@@ -542,9 +557,7 @@ impl TantivySearchEngine {
         if !manifest.clean_shutdown {
             manifest.generation = next_counter(manifest.generation)?;
             manifest.clean_shutdown = true;
-            if let Ok(_lock) = self.state.acquire_rebuild_lock() {
-                let _ = self.state.write_manifest_atomic(&manifest);
-            }
+            self.state.write_manifest_atomic(&manifest)?;
         }
         let epoch_dir = self.state.epoch_dir_path(manifest.epoch);
         let loaded = open_loaded_epoch(
@@ -729,23 +742,44 @@ impl SharedState {
     }
 
     fn read_disk_manifest(&self) -> Option<EpochManifest> {
-        let raw = fs::read(self.current_manifest_path()).ok()?;
-        serde_json::from_slice(&raw).ok()
+        self.read_disk_manifest_checked().ok().flatten()
     }
 
-    fn acquire_rebuild_lock(&self) -> Result<File, SearchError> {
+    fn read_disk_manifest_checked(&self) -> Result<Option<EpochManifest>, SearchError> {
+        let raw = match fs::read(self.current_manifest_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(SearchError::CorruptIndex(format!("read CURRENT: {e}"))),
+        };
+        serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|e| SearchError::CorruptIndex(format!("parse CURRENT JSON: {e}")))
+    }
+
+    fn open_rebuild_lock(&self) -> Result<File, SearchError> {
         self.ensure_private_index_dir()?;
         let lock_path = self.config.index_dir.join("rebuild.lock");
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|e| SearchError::Io(format!("open rebuild.lock: {e}")))?;
+            .map_err(|e| SearchError::Io(format!("open rebuild.lock: {e}")))
+    }
+
+    fn acquire_rebuild_lock(&self) -> Result<File, SearchError> {
+        let file = self.open_rebuild_lock()?;
         file.try_lock()
             .map_err(|e| SearchError::Unavailable(format!("rebuild.lock busy: {e}")))?;
         Ok(file)
+    }
+
+    fn lock_rebuild_manifest(&self) -> Result<(File, Option<EpochManifest>), SearchError> {
+        let file = self.open_rebuild_lock()?;
+        file.lock()
+            .map_err(|e| SearchError::Io(format!("lock rebuild.lock: {e}")))?;
+        Ok((file, self.read_disk_manifest_checked()?))
     }
 
     fn write_manifest_atomic(&self, manifest: &EpochManifest) -> Result<(), SearchError> {
@@ -841,7 +875,7 @@ impl SharedState {
     ) -> Result<EpochManifest, SearchError> {
         // Always read the latest CURRENT manifest from disk under rebuild.lock so
         // both epoch and generation advance strictly monotonically.
-        let disk_manifest = self.read_disk_manifest();
+        let disk_manifest = self.read_disk_manifest_checked()?;
         let disk_epoch = disk_manifest.as_ref().map_or(0, |m| m.epoch);
         let disk_gen = disk_manifest.as_ref().map_or(0, |m| m.generation);
         let loaded_snap = self.loaded.load();
@@ -896,6 +930,7 @@ impl SharedState {
                 generation: next_generation,
                 watermark_ts,
                 clean_shutdown: true,
+                purge_count: 0,
             };
 
             // Validate by opening a fresh MmapDirectory + IndexReader before publishing CURRENT.
@@ -936,6 +971,10 @@ impl SharedState {
     }
 
     fn begin_rebuild_sync(&self, min_epoch: u64) -> Result<StagingEpoch, SearchError> {
+        let base_manifest = {
+            let (_lock, manifest) = self.lock_rebuild_manifest()?;
+            manifest
+        };
         // Stage into a unique private directory under `epochs/.staging-...` WITHOUT
         // holding `rebuild.lock` so live writers and concurrent rebuilds never block
         // or collide. Authoritative epoch numbering and atomic rename into
@@ -963,6 +1002,7 @@ impl SharedState {
 
         Ok(StagingEpoch {
             min_epoch: min_epoch.max(1),
+            base_manifest,
             staging_dir,
             fields,
             writer: Some(writer),
@@ -977,6 +1017,12 @@ impl SharedState {
         watermark_ts: Option<Timestamp>,
         prune_old: bool,
     ) -> Result<EpochManifest, SearchError> {
+        let epochs_dir = self.config.index_dir.join("epochs");
+        if staging.staging_dir.parent() != Some(epochs_dir.as_path()) {
+            return Err(SearchError::Unavailable(
+                "staging belongs to a different search index".to_owned(),
+            ));
+        }
         let _guard = self
             .write_mutex
             .lock()
@@ -993,10 +1039,16 @@ impl SharedState {
 
         // Acquire `rebuild.lock` strictly around authoritative epoch allocation,
         // atomic directory rename into `epochs/index-vNNNNNN`, and `CURRENT` swap.
-        let _lock = self.acquire_rebuild_lock()?;
-        let disk_manifest = self.read_disk_manifest();
-        let disk_epoch = disk_manifest.as_ref().map_or(0, |m| m.epoch);
-        let disk_gen = disk_manifest.as_ref().map_or(0, |m| m.generation);
+        let (_lock, disk_manifest) = self.lock_rebuild_manifest()?;
+        let base = staging.base_manifest.as_ref();
+        let disk = disk_manifest.as_ref();
+        if base.map(EpochManifest::rebuild_fence) != disk.map(EpochManifest::rebuild_fence) {
+            return Err(SearchError::Unavailable(
+                "search epoch or purge changed during rebuild".to_owned(),
+            ));
+        }
+        let disk_epoch = disk.map_or(0, |m| m.epoch);
+        let disk_gen = disk.map_or(0, |m| m.generation);
         let loaded_snap = self.loaded.load();
         let mem_epoch = loaded_snap
             .as_ref()
@@ -1025,6 +1077,7 @@ impl SharedState {
             generation: final_gen,
             watermark_ts,
             clean_shutdown: true,
+            purge_count: 0,
         };
 
         let validated = open_loaded_epoch(
@@ -1230,7 +1283,7 @@ impl SharedState {
         writer
             .commit()
             .map_err(|e| SearchError::Io(format!("tantivy commit: {e}")))?;
-        self.publish_reloaded_generation_locked(epoch, next_gen, lease_lost)?;
+        self.publish_reloaded_generation_locked(epoch, dirty_manifest, next_gen, lease_lost)?;
         Ok(docs.len())
     }
 
@@ -1264,7 +1317,7 @@ impl SharedState {
         writer
             .commit()
             .map_err(|e| SearchError::Io(format!("tantivy delete commit: {e}")))?;
-        self.publish_reloaded_generation_locked(epoch, next_gen, lease_lost)?;
+        self.publish_reloaded_generation_locked(epoch, dirty_manifest, next_gen, lease_lost)?;
         Ok(keys.len())
     }
 
@@ -1280,8 +1333,8 @@ impl SharedState {
         let Some(epoch) = snapshot.as_ref().as_ref() else {
             return Err(SearchError::Unavailable("no active epoch".to_owned()));
         };
-        let (_, next_gen) = self.prepare_generation(&epoch.manifest)?;
-        self.publish_reloaded_generation_locked(epoch, next_gen, lease_lost)
+        let (manifest, next_gen) = self.prepare_generation(&epoch.manifest)?;
+        self.publish_reloaded_generation_locked(epoch, manifest, next_gen, lease_lost)
     }
 
     /// Physically evict purged document keys and compact segments so purged document
@@ -1308,8 +1361,8 @@ impl SharedState {
         };
         let epoch_num = epoch.manifest.epoch;
         let epoch_dir = epoch.epoch_dir.clone();
-        let old_manifest = epoch.manifest.clone();
-        let (mut dirty_manifest, next_gen) = self.prepare_generation(&old_manifest)?;
+        let (mut dirty_manifest, next_gen) = self.prepare_generation(&epoch.manifest)?;
+        dirty_manifest.purge_count = next_counter(dirty_manifest.purge_count)?;
 
         let mut writer =
             create_bounded_writer(&epoch.index, self.config.effective_writer_heap_bytes())?;
@@ -1346,7 +1399,7 @@ impl SharedState {
 
         // Publish freshly reloaded generation FIRST, dropping the old snapshot/IndexReader
         // so Tantivy's ManagedDirectory GC can physically unlink every superseded segment file.
-        let mut updated = old_manifest;
+        let mut updated = dirty_manifest;
         updated.generation = next_gen;
         updated.watermark_ts = Some(Timestamp::now());
         updated.clean_shutdown = true;
@@ -1451,10 +1504,10 @@ impl SharedState {
     fn publish_reloaded_generation_locked(
         &self,
         epoch: &LoadedEpoch,
+        mut updated: EpochManifest,
         next_gen: u64,
         lease_lost: Option<&AtomicBool>,
     ) -> Result<u64, SearchError> {
-        let mut updated = epoch.manifest.clone();
         updated.generation = next_gen;
         updated.watermark_ts = Some(Timestamp::now());
         updated.clean_shutdown = true;

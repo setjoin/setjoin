@@ -136,6 +136,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Input, ()> {
     loop {
         match reader.read_event().map_err(|_| ())? {
             Event::Start(e) => {
+                // Bound recursive traversal and drop, as in the CardDAV REPORT preflight.
+                if stack.len() >= 32 {
+                    return Err(());
+                }
                 let (ns, name) = reader.resolver().resolve_element(e.name());
                 let ns = match ns {
                     ResolveResult::Bound(n) => String::from_utf8_lossy(n.as_ref()).into_owned(),
@@ -326,6 +330,13 @@ mod tests {
         let parsed = parse(body.as_bytes()).unwrap();
         assert_eq!(parsed.text, "海 & < > \" '\t\n\r\u{fffd} <extra> ★");
         assert_eq!(parsed.ns, "");
+    }
+
+    #[test]
+    fn dav_tree_limits_nesting_including_empty_elements() {
+        let nested = |depth| format!("{}<leaf/>{}", "<x>".repeat(depth), "</x>".repeat(depth));
+        assert!(parse(nested(31).as_bytes()).is_ok());
+        assert!(parse(nested(32).as_bytes()).is_err());
     }
 
     #[test]

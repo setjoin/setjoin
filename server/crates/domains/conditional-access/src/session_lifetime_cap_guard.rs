@@ -238,14 +238,14 @@ impl SessionLifetimeCapGuard {
             self.closed = Some(Denial::IdleExpired);
             return Err(Denial::IdleExpired);
         }
+        // A renewal overflow leaves the clock and activity unchanged, but
+        // cannot undo a validated tightening of the existing session.
+        self.limits = limits;
         let expires_at = match action {
             Action::Check => idle.min(absolute),
             Action::Renew => deadline(now, limits.idle_secs)?,
         };
-        // Retain the clock and tighter ceilings even when a full renewal
-        // won't fit. Do not advance last_activity or issue a partial renewal.
         self.last_check = now;
-        self.limits = limits;
         if expires_at > absolute {
             return Err(Denial::BeyondAbsoluteCap);
         }
@@ -558,6 +558,29 @@ mod tests {
             }
         }
         assert_eq!(guard.evaluate(&binding(), active(), Check, 0), Ok(10));
+    }
+
+    #[test]
+    fn renewal_overflow_cannot_restore_a_looser_absolute_cap() {
+        let start = i64::MAX - 25;
+        let mut guard = issue(start);
+        let key = binding();
+        assert_eq!(
+            guard.evaluate(&key, active(), Renew, start + 9),
+            Ok(start + 19)
+        );
+        let strict = Policy {
+            risk_tier: limits(10, 17),
+            ..policy()
+        };
+        assert_eq!(
+            guard.evaluate(&key, Evidence::Active(actor(), strict), Renew, start + 16),
+            Err(Overflow)
+        );
+        assert_eq!(
+            guard.evaluate(&key, active(), Check, start + 17),
+            Err(AbsoluteExpired)
+        );
     }
 
     #[test]

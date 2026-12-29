@@ -397,6 +397,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn online_rebuild_accepts_live_upserts_but_rejects_superseded_staging() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let live = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let base = live.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let rebuild = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let mut staging = rebuild.begin_rebuild().expect("stage");
+        let stale = rebuild.begin_rebuild().expect("competing rebuild");
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        staging.add_batch(std::slice::from_ref(&doc)).expect("add");
+        live.upsert_batch(std::slice::from_ref(&doc))
+            .await
+            .expect("live upsert");
+        let updated = live.current_manifest().expect("updated");
+        assert_eq!(updated.epoch, base.epoch);
+        assert!(updated.generation > base.generation);
+        assert_ne!(updated.watermark_ts, base.watermark_ts);
+
+        let published = rebuild.commit_rebuild_online(staging, None).expect("swap");
+        assert!(published.epoch > updated.epoch);
+        assert!(published.generation > updated.generation);
+        assert!(matches!(
+            rebuild.commit_rebuild_online(stale, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(published));
+        assert!(reopened.contains_doc_key(&doc.key).expect("staged key"));
+    }
+
+    #[tokio::test]
+    async fn online_rebuild_cannot_restore_a_purge_after_another_writer_commits() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let live = TantivySearchEngine::open_or_degraded(cfg.clone());
+        live.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let rebuild = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        live.upsert_batch(std::slice::from_ref(&doc))
+            .await
+            .expect("index");
+        let mut staging = rebuild.begin_rebuild().expect("stage");
+        staging.add_batch(std::slice::from_ref(&doc)).expect("add");
+        live.evict_and_compact(std::slice::from_ref(&doc.key))
+            .await
+            .expect("purge");
+        let fresh = rebuild.begin_rebuild().expect("stage after purge");
+        rebuild.commit_generation().await.expect("advance");
+        let current = rebuild.current_manifest().expect("current");
+        assert!(matches!(
+            rebuild.commit_rebuild_online(staging, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(current));
+        assert!(!reopened.contains_doc_key(&doc.key).expect("purged key"));
+        rebuild
+            .commit_rebuild_online(fresh, None)
+            .expect("post-purge staging used the on-disk counter");
+    }
+
+    #[tokio::test]
     async fn exhausted_epoch_or_generation_preserves_the_published_index() {
         let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
         let docs = std::slice::from_ref(&doc);
@@ -463,6 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn online_rebuild_rejects_staging_from_a_different_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let open = |name: &str| {
+            TantivySearchEngine::open_or_degraded(SearchConfig {
+                tier2_enabled: true,
+                index_dir: dir.path().join(name),
+                ..SearchConfig::default()
+            })
+        };
+        let source = open("source");
+        let target = open("target");
+        let staging = source.begin_rebuild().expect("source stage");
+        let local = target.begin_rebuild().expect("target stage");
+        assert!(matches!(
+            target.commit_rebuild_online(staging, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        assert!(!target.current_manifest_path().exists());
+        target.commit_rebuild_online(local, None).expect("publish");
+    }
+
+    #[test]
     fn epoch_cleanup_preserves_disk_index_when_current_is_unreadable() {
         let dir = TempDir::new().expect("tempdir");
         let cfg = SearchConfig {
@@ -474,8 +566,25 @@ mod tests {
         let published = TantivySearchEngine::open_or_degraded(cfg)
             .rebuild_epoch(&[], 1, None)
             .expect("publish");
+        let staging = stale.begin_rebuild().expect("stage");
         std::fs::write(stale.current_manifest_path(), b"{").expect("truncate manifest");
         assert_eq!(stale.garbage_collect_stale_epochs(), 0);
+        assert!(matches!(
+            stale.commit_rebuild_online(staging, None),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            stale.begin_rebuild(),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            stale.rebuild_epoch(&[], 1, None),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert_eq!(
+            std::fs::read(stale.current_manifest_path()).expect("read"),
+            b"{"
+        );
         assert!(stale.epoch_dir_path(published.epoch).is_dir());
     }
 

@@ -20,6 +20,14 @@ pub(super) fn report_kind(root: &xml::Input) -> Result<&str, u16> {
     Ok(&root.name)
 }
 
+fn report_book(parts: &[String], kind: &str) -> Option<i64> {
+    match parts {
+        [] if matches!(kind, "addressbook-query" | "addressbook-multiget") => Some(0),
+        [id] => id.parse::<i64>().ok().filter(|id| *id > 0),
+        _ => None,
+    }
+}
+
 pub(super) fn sync_token(root: &xml::Input) -> Option<&str> {
     let mut tokens = root
         .children
@@ -88,7 +96,8 @@ pub(super) async fn handle(
         Ok(b) => b,
         Err(status) => return MOUNT.body_error(status, r, c, id),
     };
-    if MOUNT.path(r).1.first().is_some_and(|p| p == "gal") {
+    let (_, parts) = MOUNT.path(r);
+    if matches!(parts.as_slice(), [part] if part == "gal") {
         return super::gal::report(tx, gal, user, &bytes, c, id).await;
     }
     let Ok(root) = query::report_tree(&bytes) else {
@@ -98,15 +107,10 @@ pub(super) async fn handle(
         Ok(kind) => kind,
         Err(status) => return reply(status, String::new(), None, c.scheme, id),
     };
-    let (_, parts) = MOUNT.path(r);
-    let book = parts
-        .first()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
+    let Some(book) = report_book(&parts, kind) else {
+        return reply(404, String::new(), None, c.scheme, id);
+    };
     if kind == "sync-collection" {
-        if parts.first().is_none_or(|s| s.parse::<i64>().is_err()) {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
         let book = match crate::carddav::book(tx, user, book).await {
             Ok(Some(book)) => book,
             Ok(None) => return reply(404, String::new(), None, c.scheme, id),
@@ -180,10 +184,6 @@ pub(super) async fn handle(
                 .collect()
         }
     } else {
-        // Only the home collection can search all of this actor's books.
-        if !parts.is_empty() && (parts.len() != 1 || book <= 0) {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
         if book > 0 {
             match crate::carddav::book(tx, user, book).await {
                 Ok(Some(_)) => {}
@@ -241,7 +241,27 @@ pub(super) async fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_contact_href, query, report_kind, sync_token};
+    use super::{parse_contact_href, query, report_book, report_kind, sync_token};
+
+    #[test]
+    fn reports_never_widen_invalid_targets_to_the_home_or_parent_book() {
+        for kind in [
+            "addressbook-query",
+            "addressbook-multiget",
+            "sync-collection",
+        ] {
+            assert_eq!(report_book(&["42".into()], kind), Some(42));
+            for id in ["bad", "0", "-1", "9223372036854775808"] {
+                assert_eq!(report_book(&[id.into()], kind), None, "{kind} {id}");
+            }
+            for id in ["42", "gal"] {
+                assert_eq!(report_book(&[id.into(), "u1.vcf".into()], kind), None);
+            }
+        }
+        assert_eq!(report_book(&[], "addressbook-query"), Some(0));
+        assert_eq!(report_book(&[], "addressbook-multiget"), Some(0));
+        assert_eq!(report_book(&[], "sync-collection"), None);
+    }
 
     #[test]
     fn report_names_in_directory_search_text_do_not_change_dispatch() {

@@ -246,6 +246,7 @@ fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Resu
         if up == "BEGIN:VCARD" || up == "END:VCARD" {
             continue;
         }
+        let property = up.split([';', ':']).next().unwrap_or_default();
         let after_colon = || line.split_once(':').map(|(_, v)| v).unwrap_or("");
         if up.starts_with("UID:") {
             vc.uid = unescape(after_colon());
@@ -279,21 +280,21 @@ fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Resu
             || up.starts_with("KIND:")
             || up.starts_with("PRODID:")
         {
-        } else if up.starts_with("X-IMPP") || up.starts_with("IMPP") {
+        } else if matches!(property, "X-IMPP" | "IMPP") {
             if let Some(v) = param_value(line) {
                 vc.impps.push(v);
             }
-        } else if up.starts_with("EMAIL") {
+        } else if property == "EMAIL" {
             if let Some(v) = param_value(line) {
                 vc.emails.push(v);
             }
-        } else if up.starts_with("TEL") {
+        } else if property == "TEL" {
             if let Some(v) = param_value(line) {
                 vc.phones.push(v);
             }
         } else if up.starts_with("ADR:") || up.starts_with("ADR;") {
             vc.addresses.push(address(line)?);
-        } else if up.starts_with("URL") {
+        } else if property == "URL" {
             if let Some(v) = param_value(line) {
                 vc.urls.push(v);
             }
@@ -301,7 +302,7 @@ fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Resu
         if up.starts_with("CATEGORIES:") || up.starts_with("CATEGORIES;") {
             let (_, value) = line.split_once(':').ok_or("missing CATEGORIES value")?;
             vc.categories.extend(components(value, ','));
-        } else if up.starts_with("PHOTO") && line.contains("/blobs/") {
+        } else if property == "PHOTO" && line.contains("/blobs/") {
             let parts = line.split("/blobs/").collect::<Vec<_>>();
             if parts.len() == 2 {
                 vc.photo_uri = parts[1].trim().into();
@@ -592,6 +593,24 @@ mod tests {
             }
         );
         assert_eq!(parse("FN:x").unwrap_err(), "missing UID");
+    }
+
+    #[test]
+    fn vcard_group_names_do_not_create_contact_fields() {
+        let card = parse_resource(concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Lee\r\nN:Lee;;;;\r\n",
+            "EMAIL.NOTE:label\r\nTEL.X-Label:desk\r\nURL.X-Label:site\r\n",
+            "IMPP.X-Label:work\r\nX-IMPP.X-Label:home\r\nPHOTO.X-Label:/blobs/label\r\n",
+            "email;TYPE=WORK:lee@example.test\r\nTEL:123\r\nEND:VCARD\r\n"
+        ))
+        .unwrap();
+        assert_eq!(card.emails.len(), 1);
+        assert_eq!(card.emails[0].value, "lee@example.test");
+        assert_eq!(card.phones.len(), 1);
+        assert_eq!(card.phones[0].value, "123");
+        assert!(card.urls.is_empty());
+        assert!(card.impps.is_empty());
+        assert!(card.photo_uri.is_empty());
     }
 
     #[test]

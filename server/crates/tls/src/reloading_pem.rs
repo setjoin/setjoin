@@ -45,6 +45,7 @@ pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Default cooldown before retrying the exact same failing `(cert_sig, key_sig)`.
 pub const DEFAULT_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileSig {
     dev: u64,
@@ -53,6 +54,14 @@ struct FileSig {
     mtime_nsec: i64,
     ctime: i64,
     ctime_nsec: i64,
+    len: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileSig {
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
     len: u64,
 }
 
@@ -73,18 +82,9 @@ impl FileSig {
 
     #[cfg(not(unix))]
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .unwrap_or_default();
         Self {
-            dev: 0,
-            ino: 0,
-            mtime: modified.as_secs() as i64,
-            mtime_nsec: modified.subsec_nanos() as i64,
-            ctime: 0,
-            ctime_nsec: 0,
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
             len: meta.len(),
         }
     }
