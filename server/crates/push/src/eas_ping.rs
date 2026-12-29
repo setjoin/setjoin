@@ -190,9 +190,11 @@ impl Guard {
         if live.device_id <= 0 || live.enrollment_generation == 0 {
             return Err(Denial::Unauthorized);
         }
-        // A committed device revocation can arrive while its owner is revoked.
-        // Keep the enrollment fence without reopening the owner's generation.
-        if !(revoking && self.revoked && live.access == self.access) {
+        // A committed device revocation can arrive after owner renewal.
+        // Check its scope without reopening or rolling back owner authority.
+        if revoking && live.access.auth_generation <= self.access.auth_generation {
+            self.check_scope(live.access)?;
+        } else {
             self.refresh(live.access)?;
         }
         if let Some(device) = self.devices.get_mut(&live.device_id) {
@@ -886,6 +888,40 @@ mod tests {
         };
         let _wait = start(&mut guard, renewed, now)?;
         assert!(sibling.revocation().has_changed().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_device_revocation_survives_owner_renewal_until_reenrollment() -> Result<(), Denial> {
+        let mut guard = Guard::new(OWNER)?;
+        let now = Instant::now();
+        guard.refresh_binding(LIVE, false)?;
+        let access = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        guard.refresh(access)?;
+        let current = Binding { access, ..LIVE };
+        let wait = start(&mut guard, current, now)?;
+        let sibling = start(&mut guard, Binding { access, ..OTHER }, now)?;
+
+        guard.refresh_binding(LIVE, true)?;
+        assert!(wait.revocation().has_changed().is_err());
+        assert_eq!(
+            start(&mut guard, current, now).err(),
+            Some(Denial::Unauthorized)
+        );
+        let renewed = Binding {
+            enrollment_generation: 607,
+            ..current
+        };
+        let replacement = start(&mut guard, renewed, now)?;
+        assert_eq!(guard.refresh_binding(LIVE, true), Err(Denial::Unauthorized));
+        assert!(sibling.revocation().has_changed().is_ok());
+        assert_eq!(
+            guard.finish(&replacement, renewed, now),
+            Ok(Completion::BeforeDeadline)
+        );
         Ok(())
     }
 
