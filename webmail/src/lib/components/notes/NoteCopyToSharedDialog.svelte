@@ -135,6 +135,8 @@
 					<p role="alert">This notebook is read-only. Choose another notebook.</p>
 				{:else if book && !book.sections.length}
 					<p role="alert">This notebook has no sections.</p>
+				{:else if book && !sections.length}
+					<p role="alert">All section IDs are duplicated. Refresh the notebook before copying.</p>
 				{:else if review.kind === 'blocked' && sectionId}
 					<p role="alert">{problems[review.reason]}</p>
 				{:else if review.kind === 'preview' && book && section}

@@ -143,6 +143,24 @@ describe('Copy to shared notebook', () => {
 		expect(button('Copy page')).toBeDisabled();
 	});
 
+	it('explains when duplicate IDs leave no selectable section and recovers on refresh', async () => {
+		const duplicates = [book.sections[0], { id: 'minutes', title: 'Other minutes' }];
+		const { rerender } = render(NoteCopyToSharedDialog, {
+			...copyProps(), destinations: [{ ...book, sections: duplicates }]
+		});
+		await select('Shared notebook', 'team');
+		expect(screen.getByRole('combobox', { name: 'Section' })).toBeDisabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('All section IDs are duplicated');
+		expect(button('Copy page')).toBeDisabled();
+
+		await rerender({ destinations: [{ ...book, sections: [...duplicates, book.sections[1]] }] });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('combobox', { name: 'Section' })).toBeEnabled();
+		expect(screen.queryByRole('option', { name: /minutes/i })).toBeNull();
+		await select('Section', 'ideas');
+		expect(screen.getByRole('checkbox', { name: /Team.*Ideas/ })).not.toBeChecked();
+	});
+
 	it('keeps a pending and submitted copy locked across equivalent refreshes', async () => {
 		const props = copyProps();
 		const copy = Promise.withResolvers<void>();
