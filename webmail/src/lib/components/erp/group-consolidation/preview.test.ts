@@ -39,6 +39,13 @@ describe('validateConsolidationPreview', () => {
 		}
 	});
 
+	it('rejects a matched elimination when the grant and balance share an invisible debtor ID', () => {
+		const debtorId = '\u034f';
+		expect(validateConsolidationPreview(true, { ...scope, companyIds: ['North', debtorId] }, {
+			...snapshot, balances: [{ ...balance, debtorId }]
+		})).toEqual({ status: 'unavailable' });
+	});
+
 	it.each(['2027-02-29', '2028-02-30', '2028-2-9', '2028-02-29T00:00Z', '0000-01-01'])(
 		'rejects invalid or ambiguous reporting date %s', asOf => {
 			expect(validateConsolidationPreview(true, scope, { ...snapshot, asOf }))
@@ -60,6 +67,7 @@ describe('validateConsolidationPreview', () => {
 		{ currency: 'USD' },
 		{ reference: balance.reference },
 		{ reference: ' ' },
+		{ reference: '\ufe0f' },
 		{ reference: 'IC-\u202e23' },
 		{ payableMinor: -1 },
 		{ receivableMinor: 1.5 },
