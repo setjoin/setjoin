@@ -90,7 +90,7 @@ export function deviceLookup(
 	const query = input.trim();
 	if (!query && submitted === null) return 'initial';
 	if (!query || query !== submitted) return 'unsubmitted';
-	if (typeof result === 'string') return result;
+	if (typeof result === 'string') return result === 'loading' ? 'loading' : 'failed';
 	if (!/^[1-9]\d*$/.test(query) || !safePositiveInt(Number(query)) ||
 		hasMissingEntry(result) || result.some(row => !safePositiveInt(row.id) || row.user_id !== Number(query))) return 'failed';
 	return result.length ? 'results' : 'empty';

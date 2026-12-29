@@ -280,7 +280,7 @@ export function createContractBridge(options: {
 		return table;
 	}
 
-	function engineRefusal(sql: string, batch = false): string | null {
+	function engineRefusal(sql: string, entry: ContractBridgeLog['entry']): string | null {
 		const tokenized = tokenizeStatement(sql);
 		if (tokenized.unterminated) return 'unterminated-literal';
 		if (tokenized.hasStatementSeparator) return 'multi-statement';
@@ -290,8 +290,11 @@ export function createContractBridge(options: {
 			return 'transaction-control';
 		}
 		if (['pragma', 'attach', 'detach', 'vacuum'].includes(keyword)) return 'forbidden-keyword';
-		if (batch && ['create', 'alter', 'drop'].includes(keyword)) return 'schema-ddl';
-		return null;
+		if (entry === 'migrateStore') return null;
+		if (['create', 'alter', 'drop'].includes(keyword)) return entry === 'execSchemaInit' ? null : 'schema-ddl';
+		if (['select', 'values', 'with'].includes(keyword)) return null;
+		if (entry !== 'query' && ['insert', 'replace', 'update', 'delete'].includes(keyword)) return null;
+		return 'forbidden-keyword';
 	}
 
 	function applyStatement(appKey: NativeDbAppKey, statement: NativeBatchStatement): void {
@@ -341,7 +344,7 @@ export function createContractBridge(options: {
 		for (const statement of statements) {
 			if (budget && admitted.length >= budget.maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
 			const sql = statement.sql;
-			const refusal = engineRefusal(sql, budget !== undefined);
+			const refusal = engineRefusal(sql, budget ? 'transactionBatch' : 'migrateStore');
 			if (refusal !== null) {
 				if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'refused', reason: refusal });
 				throw new Error(`native batch refused: ${refusal}`);
@@ -389,7 +392,7 @@ export function createContractBridge(options: {
 		},
 		async exec(appKey, sql, params = []) {
 			if (!authorized.has(appKey)) refuse('exec', appKey, 'foreign-app-handle');
-			const refusal = engineRefusal(sql);
+			const refusal = engineRefusal(sql, 'exec');
 			if (refusal !== null) refuse('exec', appKey, refusal);
 			log.push({ entry: 'exec', appKey, disposition: 'admitted', statementCount: 1 });
 			applyStatement(appKey, { sql, params });
@@ -397,7 +400,7 @@ export function createContractBridge(options: {
 		},
 		async query<T = Record<string, unknown>>(appKey: NativeDbAppKey, sql: string, params: unknown[] = []): Promise<T[]> {
 			if (!authorized.has(appKey)) refuse('query', appKey, 'foreign-app-handle');
-			const refusal = engineRefusal(sql);
+			const refusal = engineRefusal(sql, 'query');
 			if (refusal !== null) refuse('query', appKey, refusal);
 			log.push({ entry: 'query', appKey, disposition: 'admitted', statementCount: 1 });
 			const lower = sql.toLowerCase();
@@ -464,7 +467,7 @@ export function createContractBridge(options: {
 			const statements = sql.split(';').map((part) => part.trim()).filter(Boolean);
 			if (statements.length === 0) refuse('execSchemaInit', appKey, 'empty-statement');
 			for (const statement of statements) {
-				const refusal = engineRefusal(statement);
+				const refusal = engineRefusal(statement, 'execSchemaInit');
 				if (refusal !== null) refuse('execSchemaInit', appKey, refusal);
 			}
 			if (appKey === 'mail') refuse('execSchemaInit', appKey, 'managed-store');

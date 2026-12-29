@@ -194,6 +194,8 @@ describe('CN compliance live activation', () => {
 		const { rerender } = render(Page, { props: { data } });
 		await submit();
 		const options = send.mock.calls[0][1];
+		await rerender({ data: { ...data, liveClient: { ...data.liveClient } } });
+		expect(version()).toHaveValue('1');
 		expect(options?.stillCurrent?.()).toBe(true);
 		expect(screen.getByText('Activating pack…')).toBeVisible();
 		expect(activate()).toBeDisabled();

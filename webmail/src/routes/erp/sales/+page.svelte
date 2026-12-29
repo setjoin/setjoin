@@ -12,6 +12,7 @@
 	import CreditNotePanel from '$lib/components/erp/credit-notes/CreditNotePanel.svelte';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import { locale } from '$lib/i18n';
+	import { isPlainData } from '../documentIdentity.svelte';
 	import { isAccessDenied, ownData as own, routeEnabled } from '../ownData';
 
 	interface SalesSnapshot {
@@ -28,19 +29,6 @@
 		activeCompanyId?: string | null;
 		revoked?: boolean;
 		liveClient?: Pick<ReturnType<typeof createV032TradeClient>, 'salesOrderConfirm'>;
-	}
-
-	// Child validators read nested fields directly. Accept only plain data throughout each preview.
-	function isPlainData(value: unknown, seen = new WeakSet<object>()): boolean {
-		if (value === null || typeof value !== 'object') return typeof value !== 'function';
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== null && proto !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
-		if (seen.has(value)) return true;
-		seen.add(value);
-		return Object.getOwnPropertyNames(value).every(key => {
-			const desc = Object.getOwnPropertyDescriptor(value, key);
-			return desc && 'value' in desc && isPlainData(desc.value, seen);
-		});
 	}
 
 	function preview<K extends keyof SalesSnapshot>(source: SalesSnapshot, key: K) {

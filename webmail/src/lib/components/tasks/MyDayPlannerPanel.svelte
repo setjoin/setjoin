@@ -42,7 +42,7 @@
 		if (!day || !Array.isArray(tasks)) return null;
 		const items = new SvelteMap<string, { title: string; reasons: string[] }>();
 		for (const task of tasks) {
-			if (!task) return null;
+			if (!task || typeof task.accountId !== 'string' || !task.accountId.trim()) return null;
 			if (task.accountId !== accountId) continue;
 			if (typeof task.id !== 'string' || !task.id.trim() || items.has(task.id)
 				|| typeof task.title !== 'string') return null;

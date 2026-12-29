@@ -15,7 +15,7 @@
 	import VendorRfq from '$lib/components/erp/vendor-rfq/VendorRfq.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
-	import { documentIdentity } from '../documentIdentity.svelte';
+	import { documentIdentity, isPlainData } from '../documentIdentity.svelte';
 	import { isAccessDenied, routeEnabled } from '../ownData';
 
 	interface PurchasingSnapshot {
@@ -81,7 +81,8 @@
 		const request = own(approval, 'request');
 		const poId = own(request, 'poId');
 		if (!(grant instanceof AbortSignal) || grant.aborted || typeof send !== 'function'
-			|| !idempotencyKey || !poId || tenantId !== own(request, 'tenantId')
+			|| typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+			|| typeof poId !== 'string' || !poId.trim() || tenantId !== own(request, 'tenantId')
 			|| activeCompanyId !== own(request, 'companyId')
 			|| typeof stillCurrent !== 'function' || !currentGrant(stillCurrent)) return null;
 		return { send, grant, stillCurrent, idempotencyKey, poId };
@@ -148,20 +149,6 @@
 		status = stillCurrent() ? result : 'stale';
 	}
 
-	// Children read and spread these records directly. Reject accessors and custom
-	// prototypes throughout a panel, including its nested scope and documents.
-	function plainData(value: unknown, seen = new WeakSet<object>()): boolean {
-		if (value === null || typeof value !== 'object') return typeof value !== 'function';
-		if (seen.has(value)) return true;
-		seen.add(value);
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== null && proto !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
-		return Object.getOwnPropertyNames(value).every(key => {
-			const desc = Object.getOwnPropertyDescriptor(value, key);
-			return desc && 'value' in desc && plainData(Reflect.get(value, key), seen);
-		});
-	}
-
 	const panels = $derived(enabled ? (hasOwn(data, 'snapshot') ? own(data, 'snapshot') : data) : undefined);
 	const rfq = $derived(own(panels, 'rfq'));
 	const purchaseOrder = $derived(own(panels, 'purchaseOrder'));
@@ -209,7 +196,7 @@
 				const owner = documentTenants.get(identity);
 				if (owner && owner !== tenantId) return;
 			}
-			return plainData(panel) ? panel : undefined;
+			return isPlainData(panel) ? panel : undefined;
 		}
 		const scope = own(rfq, 'scope');
 		return {

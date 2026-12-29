@@ -192,6 +192,17 @@ describe('My Day planner', () => {
 		expect(screen.getByText('No more open tasks.')).toBeVisible();
 	});
 
+	it('does not report an empty preview when a detail has no account identity', async () => {
+		const planner = createMyDayPlanner(accountId, zone, atMs, []);
+		const unowned = { ...tasks[0] };
+		Reflect.deleteProperty(unowned, 'accountId');
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks: [unowned], atMs, readOnly: true });
+		expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+		expect(screen.queryByText('No more open tasks.')).toBeNull();
+		await rerender({ tasks: [tasks[6]] });
+		expect(screen.getByText('No more open tasks.')).toBeVisible();
+	});
+
 	it('keeps floating dates on the account calendar and ignores unusable due times', async () => {
 		const dated = [
 			{ ...tasks[0], dueAt: '2026-04-10' },

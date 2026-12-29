@@ -177,6 +177,9 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 		expect(createButton()).toBeDisabled();
 		await submit();
+		await rerender({ data: { ...data, liveClient: { journalCreate } } });
+		expect(codeField()).toHaveValue(' BK ');
+		expect(nameField()).toHaveValue(' Operating ');
 		expect(container).toHaveTextContent('Creating bank journal');
 		expect(createButton()).toBeDisabled();
 		await fireEvent.click(createButton());
@@ -191,6 +194,7 @@ describe('/erp/banking live client', () => {
 
 		held.resolve('9223372036854775807');
 		expect(await screen.findByText('9223372036854775807')).toBeVisible();
+		await rerender({ data });
 		expect(container).toHaveTextContent('Bank journal created');
 		expect(createButton()).toBeDisabled();
 		await rerender({ data: { ...data, scope: { ...scope, capabilityKey: 'grant-2' } } });

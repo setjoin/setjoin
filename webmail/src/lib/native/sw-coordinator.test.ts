@@ -53,6 +53,18 @@ function stubCandidate() {
 }
 
 describe('service worker generation coordinator', () => {
+	it('stays inactive when browser policy blocks access to the service worker container', () => {
+		const read = vi.fn(() => { throw new DOMException('Access denied', 'SecurityError'); });
+		vi.stubGlobal('navigator', Object.defineProperty({}, 'serviceWorker', { get: read }));
+		vi.stubGlobal('fetch', vi.fn());
+
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		coordinator.setSafeToActivate(true);
+		coordinator.dispose();
+		expect(read).toHaveBeenCalledOnce();
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
 	it('acknowledges the mounted executable build without exposing identity', async () => {
 		const postMessage = vi.fn();
 		const registration = new EventTarget() as ServiceWorkerRegistration;

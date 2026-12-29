@@ -171,12 +171,27 @@ describe('native contract bridge', () => {
 		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
 	});
 
+	it.each(['ANALYZE', 'REINDEX', 'INVALID'])('refuses %s before committing a preceding write', async (statement) => {
+		const bridge = createContractBridge();
+		await expect(bridge.transactionBatch!('mail', [page, { sql: statement }], budget)).rejects.toThrow('forbidden-keyword');
+		expect(bridge.log).toEqual([{ entry: 'transactionBatch', appKey: 'mail', disposition: 'refused', reason: 'forbidden-keyword' }]);
+		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
+	});
+
+	it('refuses writes through the query entry point', async () => {
+		const bridge = createContractBridge();
+		await expect(bridge.query('mail', sql, page.params)).rejects.toThrow('forbidden-keyword');
+		expect(bridge.log).toEqual([{ entry: 'query', appKey: 'mail', disposition: 'refused', reason: 'forbidden-keyword' }]);
+	});
+
 	it('refuses schema changes before the first write and requires managed mail migration', async () => {
 		const bridge = createContractBridge();
 		const ddl = 'CREATE TABLE IF NOT EXISTS extra (id INTEGER)';
 		await expect(bridge.transactionBatch!('mail', [page, { sql: ddl }], budget)).rejects.toThrow('schema-ddl');
+		await expect(bridge.exec('mail', ddl)).rejects.toThrow('schema-ddl');
+		await expect(bridge.query('mail', ddl)).rejects.toThrow('schema-ddl');
 		await expect(bridge.execSchemaInit!('mail', ddl)).rejects.toThrow('managed-store');
-		expect(bridge.log.map(entry => entry.disposition)).toEqual(['refused', 'refused']);
+		expect(bridge.log.map(entry => entry.disposition)).toEqual(['refused', 'refused', 'refused', 'refused']);
 		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
 		expect(bridge.table('mail', '__ddl')).toEqual([]);
 	});
@@ -191,6 +206,7 @@ describe('native contract bridge', () => {
 	it.each([
 		[' ; ', 'empty-statement'],
 		['; PRAGMA user_version', 'forbidden-keyword'],
+		['; INVALID', 'forbidden-keyword'],
 		['; ABORT', 'transaction-control'],
 	])('refuses invalid drive initialization before applying DDL or consuming the one shot (%s)', async (suffix, reason) => {
 		const bridge = createContractBridge({ authorizedAppKeys: ['drive'] });

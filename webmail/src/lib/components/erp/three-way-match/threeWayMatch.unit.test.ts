@@ -45,6 +45,51 @@ describe('validateThreeWayMatch', () => {
 		});
 	});
 
+	it.each(sources)('does not fill a missing %s from another company’s snapshot', source => {
+		const input = documents();
+		Object.setPrototypeOf(input, { ...documents(), companyId: 'C-18' });
+		Reflect.deleteProperty(input, source);
+		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+			result: 'invalid', canRelease: false, rows: []
+		});
+	});
+
+	it('does not apply an inherited tolerance to an overpriced bill', () => {
+		const input = documents();
+		input.vendorBill.lines[0].unitPriceMinor = 20_000;
+		Object.setPrototypeOf(input, { toleranceBps: 10_000 });
+		Reflect.deleteProperty(input, 'toleranceBps');
+		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+			result: 'tolerance', canRelease: false, rows: []
+		});
+	});
+
+	it('rejects inherited bill details, links, lines and amounts', () => {
+		for (const [field, result] of [
+			['id', 'invalid'], ['orderId', 'documents'], ['lines', 'lines'],
+			['quantity', 'lines'], ['lineId', 'lines'], ['unitPriceMinor', 'invalid']
+		] as const) {
+			const input = documents();
+			const bill = input.vendorBill;
+			const target = Object.hasOwn(bill, field) ? bill : bill.lines[0];
+			Object.setPrototypeOf(target, { ...target });
+			Reflect.deleteProperty(target, field);
+			expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+				result, canRelease: false, rows: []
+			});
+		}
+	});
+
+	it('blocks a missing receipt line even when the array inherits a matching entry', () => {
+		const input = documents();
+		const lines = input.receipt.lines;
+		Object.setPrototypeOf(lines, [...lines]);
+		Reflect.deleteProperty(lines, 0);
+		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+			result: 'lines', canRelease: false, rows: []
+		});
+	});
+
 	it('joins by PO line, preserves PO order and leaves the input untouched', () => {
 		const input = documents();
 		input.receipt.lines.reverse();

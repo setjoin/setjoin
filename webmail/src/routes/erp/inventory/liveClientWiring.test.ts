@@ -252,11 +252,22 @@ describe('inventory live stock moves', () => {
 		expect(screen.getByRole('button', action)).toBeEnabled();
 	});
 
-	it.each(['qtyMilli', 'unitCostMinor'] as const)('withholds moves with an inexact numeric %s', async field => {
+	it.each([' ', true])('withholds the move for an invalid retry key %j', key => {
+		const data = inventory();
+		const move = { ...data.liveMove };
+		Reflect.set(move, 'idempotencyKey', key);
+		render(Page, { props: { data: { ...data, liveMove: move } } });
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it.each(['qtyMilli', 'unitCostMinor'] as const)('withholds moves with a malformed or inexact %s', async field => {
 		const data = inventory();
 		const { container, rerender } = render(Page, { props: { data } });
-		for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-			await rerender({ data: refresh(data, { [field]: value }) });
+		for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}]) {
+			const input = refresh(data, {});
+			Reflect.set(input.liveMove.request, field, value);
+			await rerender({ data: input });
 			expect(screen.queryByRole('button', action)).toBeNull();
 			expect(container).not.toHaveTextContent(request.referenceKey);
 		}

@@ -112,6 +112,9 @@ describe('T40 — device lookup and waiting queue', () => {
 		expect(deviceLookup('12', '11', [])).toBe('unsubmitted');
 		expect(deviceLookup('11', '11', 'loading')).toBe('loading');
 		expect(deviceLookup('11', '11', 'failed')).toBe('failed');
+		for (const result of ['empty', 'results']) {
+			expect(deviceLookup('11', '11', result as unknown as typeof device[])).toBe('failed');
+		}
 		expect(deviceLookup('11', '11', [other])).toBe('failed');
 		expect(deviceLookup('11', '11', [{ ...device, user_id: '11' as unknown as number }])).toBe('failed');
 		expect(deviceLookup('11', '11', new Array<typeof device>(1))).toBe('failed');

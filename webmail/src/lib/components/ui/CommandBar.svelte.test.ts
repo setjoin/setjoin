@@ -470,6 +470,41 @@ describe('CommandBar', () => {
 		expect(select).toHaveBeenCalledTimes(1);
 	});
 
+	it('keeps matching toolbar and overflow IDs distinct when the toolbar narrows', async () => {
+		const reply = vi.fn();
+		const replyAll = vi.fn();
+		const forward = vi.fn();
+		const forwardAsAttachment = vi.fn();
+		const { rerender } = render(CommandBar, {
+			label: 'Actions', maxVisibleWidth: 300,
+			items: [{
+				id: 'send', kind: 'split', label: 'Reply', onclick: reply,
+				splitItems: [{ id: 'extra', label: 'Reply all' }], onSplitSelect: replyAll
+			}],
+			overflowItems: [{
+				id: 'send', kind: 'split', label: 'Forward', onclick: forward,
+				splitItems: [{ id: 'extra', label: 'Forward as attachment' }], onSplitSelect: forwardAsAttachment
+			}]
+		});
+		expect(screen.getByRole('button', { name: 'Reply' })).toBeInTheDocument();
+		const more = screen.getByRole('button', { name: 'More actions' });
+		await fireEvent.click(more);
+		await tick();
+		const original = screen.getByRole('menuitem', { name: 'Forward' });
+		expect(original).toHaveFocus();
+		await rerender({ maxVisibleWidth: 32 });
+		expect(screen.getAllByRole('menuitem')).toHaveLength(4);
+		expect(original).toHaveFocus();
+		await fireEvent.click(original);
+		expect(forward).toHaveBeenCalledTimes(1);
+		expect(reply).not.toHaveBeenCalled();
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Forward as attachment' }));
+		expect(forwardAsAttachment).toHaveBeenCalledTimes(1);
+		expect(forwardAsAttachment).toHaveBeenCalledWith('extra');
+		expect(replyAll).not.toHaveBeenCalled();
+	});
+
 	it('supports explicit overflowItems fallback prop', async () => {
 		render(CommandBar, {
 			props: {

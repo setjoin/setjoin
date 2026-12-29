@@ -135,13 +135,19 @@ describe('W16 T52 assessment scope', () => {
 			.toMatchObject({ evidenceRunId: null, confirmation: null });
 		for (const change of [{ projectId: 6 }, { runId: 20 }, { generation: 3 }, { request: 5 }]) {
 			const selected = { ...run, ...change };
-			expect(assessmentStatus({ ...input, selected })).toMatchObject({ evidenceRunId: null, confirmation: null });
+			expect(assessmentStatus({ ...input, selected })).toMatchObject({
+				status: 'loading', evidenceRunId: null, confirmation: null
+			});
 			expect(assessmentStatus({ ...input, selected, read: selected })).toMatchObject({
-				evidenceRunId: selected.runId, confirmation: null
+				status: 'ready', evidenceRunId: selected.runId, confirmation: null
 			});
 		}
 		for (const read of ['loading', 'empty', 'failed'] as const) {
 			expect(assessmentStatus({ ...input, read })).toMatchObject({ status: read, evidenceRunId: null, confirmation: null });
+		}
+		for (const read of ['ready', 'unexpected', null]) {
+			expect(assessmentStatus({ ...input, read: read as unknown as typeof run }))
+				.toMatchObject({ status: 'failed', evidenceRunId: null, confirmation: null });
 		}
 		expect(assessmentStatus({ ...input, allowed: false }).confirmation).toBeNull();
 		expect(assessmentStatus({ ...input, allowed: 'false' as unknown as boolean }).confirmation).toBeNull();

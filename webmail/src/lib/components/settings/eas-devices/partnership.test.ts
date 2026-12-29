@@ -123,6 +123,34 @@ describe('ActiveSync partnership evidence', () => {
 		}
 	});
 
+	it('keeps revocation across an invalid list and a stale active refresh', () => {
+		const revoked = { ...phone, revoked: true };
+		const invalid = { ...phone, enrollmentId: 'enrollment-2', deviceId: 'Invalid ID' };
+		const sparse: EasDevice[] = [];
+		sparse[1] = revoked;
+		for (const devices of [[revoked, invalid], [invalid, revoked], [phone, revoked], sparse]) {
+			const withdrawn = reconcile(devices, review(), true);
+			expect(withdrawn.rows).toBeNull();
+			expect(withdrawn.flow.phase).toBe('idle');
+			const stale = reconcile([phone], withdrawn);
+			expect(posture(stale, first(stale))).toMatchObject({ partnership: 'revoked', eligible: false });
+			expect(review(stale)).toBe(stale);
+			const replacement = reconcile([{ ...phone, enrollmentId: 'replacement' }], stale);
+			expect(review(replacement).flow.phase).toBe('confirming');
+		}
+	});
+
+	it('blocks a repeat wipe without claiming completion from conflicting rows', () => {
+		const wiped = { ...phone, partnership: 'wiped' as const };
+		const ambiguous = reconcile([phone, wiped]);
+		expect(ambiguous.rows).toBeNull();
+		const stale = reconcile([phone], ambiguous);
+		expect(posture(stale, first(stale))).toMatchObject({ partnership: 'uncertain', eligible: false });
+		expect(review(stale)).toBe(stale);
+		const verified = reconcile([wiped], stale);
+		expect(posture(verified, first(verified)).partnership).toBe('wiped');
+	});
+
 	it('never rolls back a wipe or revocation on renewal, disappearance or stale reads', () => {
 		let model = reconcile([phone]);
 		for (const partnership of ['wipePending', 'wipeAcknowledged', 'wiped'] as const) {

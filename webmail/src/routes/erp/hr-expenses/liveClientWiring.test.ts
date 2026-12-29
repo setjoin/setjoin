@@ -183,7 +183,7 @@ describe('HR expenses live client', () => {
 		await fireEvent.click(button());
 		expect(panel().getByRole('status')).toHaveTextContent('Preparing payroll');
 		await rerender({ data: {
-			...data, context: { ...data.context }, scope: { ...data.scope },
+			...data, liveClient: { ...data.liveClient }, context: { ...data.context }, scope: { ...data.scope },
 			payroll: { ...data.payroll, request: { ...request } }
 		} });
 		expect(button()).toBeDisabled();
@@ -230,11 +230,13 @@ describe('HR expenses live client', () => {
 	});
 
 	it.each(['grossMinor', 'socialMinor', 'taxMinor', 'netMinor'] as const)(
-		'withholds payroll for an inexact numeric %s', async field => {
+		'withholds payroll for a malformed or inexact %s', async field => {
 			const { rerender } = render(Page, { props: { data } });
 			expect(button()).toBeEnabled();
-			for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-				await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request, [field]: value } } } });
+			for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}]) {
+				const input = { ...request };
+				Reflect.set(input, field, value);
+				await rerender({ data: { ...data, payroll: { ...data.payroll, request: input } } });
 				expect(panel().queryByRole('button')).toBeNull();
 				expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
 			}
@@ -281,6 +283,8 @@ describe('HR expenses live client', () => {
 		expect(panel().queryByRole('alert')).toBeNull();
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		await rerender({ data: { ...data, liveClient: { ...data.liveClient } } });
+		expect(panel().queryByRole('button')).toBeNull();
 		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request } } } });
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
@@ -359,6 +363,19 @@ describe('HR expenses live client', () => {
 		expect(screen.getByLabelText('Business purpose')).toHaveValue('');
 		expect(screen.getByLabelText('NoteSet task')).toHaveValue('');
 		expect(screen.getByLabelText('Hours worked')).toHaveValue('');
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each(['scopeKey', 'capabilityKey'] as const)('drops the expense draft when %s rotates for the same member', async key => {
+		const { rerender } = render(Page, { props: { data } });
+		const purpose = () => screen.getByLabelText('Business purpose');
+		await fireEvent.input(purpose(), { target: { value: 'Travel' } });
+		await rerender({ data: { ...data, scope: { ...data.scope } } });
+		expect(purpose()).toHaveValue('Travel');
+		await rerender({ data: {
+			...data, scope: { ...data.scope, [key]: 'next' }, payroll: { ...data.payroll, [key]: 'next' }
+		} });
+		expect(purpose()).toHaveValue('');
 		expect(prepare).not.toHaveBeenCalled();
 	});
 

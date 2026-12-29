@@ -134,7 +134,8 @@ export function assessmentStatus(input: Readonly<{
 	review?: Review;
 }>) {
 	const { selected, read, review } = input;
-	const ready = selected !== null && typeof read !== 'string' && sameRun(selected, read);
+	const run = typeof read === 'object' && read !== null ? read : null;
+	const ready = selected !== null && run !== null && sameRun(selected, run);
 	const bound = ready && review && sameRun(selected, review) && input.allowed === true ? review : null;
 	const source = bound?.digest?.from;
 	const digestSource = source === 'attested-subject' || source === 'verified-projection' ? source : null;
@@ -143,7 +144,8 @@ export function assessmentStatus(input: Readonly<{
 		: bound?.impact === 'delete-artifact';
 	return Object.freeze({
 		locale: input.locale, documentLanguage: input.documentLanguage,
-		status: ready ? 'ready' : typeof read === 'string' ? read : 'loading',
+		status: ready ? 'ready' : run !== null || read === 'loading' ? 'loading'
+			: read === 'empty' ? 'empty' : 'failed',
 		evidenceRunId: ready ? selected.runId : null,
 		invalidDigest, digestSource,
 		confirmation: bound && !invalidDigest ? Object.freeze({
