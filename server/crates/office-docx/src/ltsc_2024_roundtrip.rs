@@ -17,7 +17,8 @@ use crate::package::{
     PACKAGE_RELS_PART, WML_NS,
 };
 use crate::pagination::{
-    HeaderFooterBinding, HeaderFooterContent, LayoutDocument, LayoutParagraph, Margins, Section,
+    HeaderFooterBinding, HeaderFooterContent, LayoutDocument, LayoutParagraph, LayoutRun, Margins,
+    Section,
 };
 use crate::review::ReviewDocument;
 use crate::{revision_id_guard, Limits};
@@ -285,9 +286,15 @@ fn print_proof(
     let page_break = heading
         .descendants()
         .any(|n| n.has_tag_name((WML_NS, "pageBreakBefore")));
-    layout.append_paragraph(
-        LayoutParagraph::text(text_of(heading)).with_page_break_before(page_break),
-    );
+    // The specimen comparison pins a single directly formatted heading run.
+    let properties = heading
+        .descendants()
+        .find(|n| n.has_tag_name((WML_NS, "rPr")))
+        .ok_or(Error::InvalidPart(DOCUMENT_PART))?;
+    let (style, _) = crate::wordml::parse_run_properties(properties)
+        .map_err(|_| Error::InvalidPart(DOCUMENT_PART))?;
+    let run = LayoutRun::new(text_of(heading), style);
+    layout.append_paragraph(LayoutParagraph::new(vec![run]).with_page_break_before(page_break));
     for row in root
         .descendants()
         .filter(|n| n.has_tag_name((WML_NS, "tr")))

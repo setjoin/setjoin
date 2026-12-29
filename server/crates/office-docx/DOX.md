@@ -1039,8 +1039,8 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   restricted to emitted glyphs so text stays selectable and extractable without
   adding font crates or bundled font binaries. Body lines honor resolved
   paragraph run font sizes and `LayoutConfig::default_tab_stop_twips` tab
-  stops; per-run bold/italic/color/family metadata is not yet carried on B02
-  `PlacedLine`, so body rendering uses Helvetica/Type0 fallback. No
+  stops. The writer reads bold and italic from the layout runs for each
+  line, using Helvetica faces for WinAnsi and simulated styles for Type0. No
   TrueType/OpenType outline embedding or font subsetting is performed; visual
   glyph substitution relies on host PDF viewer CJK fonts.
 - **Safe hyperlinks:** Clickable `/Subtype /Link` `/URI` annotations are
@@ -1067,6 +1067,13 @@ objects, selectable ASCII + CJK + supplementary-plane `/ToUnicode`, multi-sectio
 B02 headers/footers/page numbers, `O(N)` URL scanning on large whitespace,
 non-ASCII auto-detected URLs, and hyperlink escaping plus unsafe-scheme
 refusal.
+
+The [B13 offline relay proof](src/ltsc_2024_roundtrip.rs) checks a fixed
+review package and exports two clean pages. Only the `Handoff` heading
+uses bold. The [relay tests](tests/ext_b13_word_relay_print_e2e.rs) check
+the font selected for each text run after reopening the review thread and
+compare individual page exports with the full proof. Native Word LTSC 2024
+editing and print comparison remain unverified.
 
 ## B14 templates and long documents (#1073)
 

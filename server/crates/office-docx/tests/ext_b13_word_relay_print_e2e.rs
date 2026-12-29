@@ -9,7 +9,7 @@ use setjoin_office_docx::ltsc_2024_roundtrip::{
 };
 use setjoin_office_docx::pagination::{
     HeaderFooterBinding, HeaderFooterContent, LayoutDocument, LayoutError, LayoutParagraph,
-    Margins, PageStartCause, Section,
+    LayoutRun, Margins, PageStartCause, Section,
 };
 use setjoin_office_docx::review::{
     Attribution, CommentAnchor, OoxmlFragments, ReviewDocument, ReviewError, RevisionKind,
@@ -152,7 +152,11 @@ fn only_an_unchanged_thread_can_reproduce_the_package_proof() -> Result<(), Revi
     parts.insert(EXTENDED.into(), reopened.comments_extended_xml.into_bytes());
     let repacked = repack(parts);
     assert_ne!(repacked, bytes);
-    assert_eq!(verify_roundtrip(&repacked).expect("reopened proof"), proof);
+    let reopened_proof = verify_roundtrip(&repacked).expect("reopened proof");
+    assert_eq!(reopened_proof, proof);
+    assert_printed_runs(&page_streams(&String::from_utf8_lossy(
+        &reopened_proof.bytes,
+    )));
     Ok(())
 }
 
@@ -276,11 +280,42 @@ fn page_streams(pdf: &str) -> Vec<&str> {
         .collect()
 }
 
-fn printed(stream: &str) -> Vec<&str> {
+// Each ASCII run selects its own font before showing text. All four Helvetica
+// faces are declared on every page, even when only the regular face is used.
+fn printed_runs(stream: &str) -> Vec<(&str, &str)> {
     stream
-        .lines()
-        .filter_map(|line| line.split_once(" Tm (")?.1.strip_suffix(") Tj"))
+        .split("BT\n")
+        .skip(1)
+        .map(|object| {
+            let (selection, command) = object.split_once(" Tf\n").expect("font selection");
+            let (font, _) = selection.split_once(' ').expect("font and size");
+            let (_, literal) = command.split_once(" Tm (").expect("ASCII text");
+            let (text, _) = literal.split_once(") Tj\nET").expect("end of text");
+            (font, text)
+        })
         .collect()
+}
+
+fn assert_printed_runs(pages: &[&str]) {
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        printed_runs(pages[0]),
+        [
+            ("/F1", "Relay review"),
+            ("/F1", "Review delivery on Friday"),
+            ("/F1", "Internal draft")
+        ]
+    );
+    assert_eq!(
+        printed_runs(pages[1]),
+        [
+            ("/F1", "Relay review"),
+            ("/F2", "Handoff"),
+            ("/F1", "Owner | Day"),
+            ("/F1", "Alex | Friday"),
+            ("/F1", "Internal draft")
+        ]
+    );
 }
 
 #[test]
@@ -291,25 +326,7 @@ fn print_ranges_match_the_proof_and_expire_after_reflow() -> Result<(), PdfExpor
     assert_eq!(proof.exported_pages, [1, 2]);
     let pdf = String::from_utf8_lossy(&proof.bytes);
     let pages = page_streams(&pdf);
-    assert_eq!(pages.len(), 2);
-    assert_eq!(
-        printed(pages[0]),
-        [
-            "Relay review",
-            "Review delivery on Friday",
-            "Internal draft"
-        ]
-    );
-    assert_eq!(
-        printed(pages[1]),
-        [
-            "Relay review",
-            "Handoff",
-            "Owner | Day",
-            "Alex | Friday",
-            "Internal draft"
-        ]
-    );
+    assert_printed_runs(&pages);
 
     let story = |text: &str| HeaderFooterBinding::new().with_odd(HeaderFooterContent::text(text));
     let section = Section::letter()
@@ -321,7 +338,9 @@ fn print_ranges_match_the_proof_and_expire_after_reflow() -> Result<(), PdfExpor
     layout.append_paragraph(LayoutParagraph::text(
         review(&support::unzip(&bytes))?.accepted_text(),
     ));
-    layout.append_paragraph(LayoutParagraph::text("Handoff").with_page_break_before(true));
+    let mut heading = LayoutRun::plain("Handoff");
+    heading.style.bold = true;
+    layout.append_paragraph(LayoutParagraph::new(vec![heading]).with_page_break_before(true));
     layout.append_paragraph(LayoutParagraph::text("Owner | Day"));
     layout.append_paragraph(LayoutParagraph::text("Alex | Friday"));
     let mut options = PdfExportOptions::default();
