@@ -810,6 +810,10 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             ("UID STORE\u{a0}3 FLAGS ()", "Unknown UID command"),
             ("STORE 1\tFLAGS ()", "Invalid STORE arguments"),
             ("UID STORE 3 FLAGS ( )", "Invalid flag list"),
+            (
+                "UID SEARCH RETURN (COUNT)MODSEQ 1",
+                "Invalid SEARCH separator",
+            ),
         ] {
             let wire = format!("x {request}\r\n");
             assert_eq!(
@@ -824,6 +828,20 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             "* 1 FETCH (FLAGS (\\Seen))\r\nf1 OK FETCH completed\r\n"
         );
         assert!(!f_flags.contains(" \r\n"));
+
+        for request in [
+            "x FETCH 2 BODY[ ]\r\n",
+            "x UID FETCH 5 (BODY[] BODY.PEEK[TEXT ])\r\n",
+        ] {
+            assert_eq!(
+                say(&mut s, request, "x ").await,
+                "x BAD Unsupported BODY section\r\n"
+            );
+        }
+        assert_eq!(
+            say(&mut s, "x FETCH 2 FLAGS\r\n", "x ").await,
+            "* 2 FETCH (FLAGS (\\Flagged))\r\nx OK FETCH completed\r\n"
+        );
 
         // 2. FETCH BODY.PEEK[TEXT] downloads body WITHOUT marking \Seen.
         let f_peek = say(&mut s, "f2 FETCH 2 (BODY.PEEK[TEXT])\r\n", "f2 ").await;
@@ -976,6 +994,20 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
                 .unwrap()
         };
         assert!(modseq(&ordinary) > modseq(&before));
+        for (options, result, state) in [
+            ("MIN", "MIN 1", modseq(&before)),
+            ("MAX", "MAX 8", modseq(&ordinary)),
+            ("MIN MAX", "MIN 1 MAX 8", modseq(&ordinary)),
+            ("MIN COUNT", "MIN 1 COUNT 2", modseq(&ordinary)),
+        ] {
+            let request = format!("m5 SEARCH RETURN ({options}) 1,8 MODSEQ 1\r\n");
+            assert_eq!(
+                say(&mut s, &request, "m5 ").await,
+                format!(
+                    "* ESEARCH (TAG \"m5\") {result} MODSEQ {state}\r\nm5 OK SEARCH completed\r\n"
+                )
+            );
+        }
         assert_eq!(
             say(&mut s, "m2 UID SEARCH 1,8 MODSEQ 1\r\n", "m2 ").await,
             before

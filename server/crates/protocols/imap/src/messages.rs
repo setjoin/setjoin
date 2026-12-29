@@ -557,11 +557,21 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && bytes[i] == b' ' {
             i += 1;
         }
         if i >= bytes.len() {
             break;
+        }
+        if bytes[i].is_ascii_control() {
+            return Err("BAD Invalid SEARCH separator");
+        }
+        if i > 0 && !matches!(bytes[i - 1], b' ' | b'(') && bytes[i] != b')' {
+            return Err(if bytes[i] == b'"' {
+                "BAD Unexpected string where SEARCH key expected"
+            } else {
+                "BAD Invalid SEARCH separator"
+            });
         }
         match bytes[i] {
             b'(' => {
@@ -604,9 +614,8 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
             _ => {
                 let start = i;
                 while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && bytes[i] != b'('
-                    && bytes[i] != b')'
+                    && !bytes[i].is_ascii_control()
+                    && !matches!(bytes[i], b' ' | b'(' | b')' | b'"')
                 {
                     i += 1;
                 }
@@ -1620,6 +1629,8 @@ impl Session {
         let resolve = async {
             let mut out = Vec::with_capacity(rows.len());
             let mut max_modseq: Option<i64> = None;
+            let mut first_modseq = None;
+            let mut last_modseq = None;
             let mut remaining = MAX_FETCH;
             for row in &rows {
                 let row_uid = row.try_get::<_, i64>(0).ok()?;
@@ -1637,7 +1648,15 @@ impl Session {
                     }
                 }
                 out.push(if is_uid { row_uid } else { row_seq });
+                first_modseq.get_or_insert(ms);
+                last_modseq = Some(ms);
                 max_modseq = Some(max_modseq.map_or(ms, |cur| cur.max(ms)));
+            }
+            // RFC 4731: without ALL or COUNT only the returned endpoints contribute.
+            if let Some(opts) = parsed.return_opts.filter(|o| !o.all && !o.count) {
+                max_modseq = first_modseq
+                    .filter(|_| opts.min)
+                    .max(last_modseq.filter(|_| opts.max));
             }
             Some((out, max_modseq))
         };
@@ -3181,7 +3200,7 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
 fn parse_body_section(raw_inside: &str) -> Result<BodySectionSpec, &'static str> {
     // Parse part numbers before the suffix. Dots in a header field name
     // are data, never part separators.
-    let mut suffix = raw_inside.trim();
+    let mut suffix = raw_inside;
     if suffix.is_empty() {
         return Ok(BodySectionSpec::All);
     }
@@ -3342,7 +3361,7 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
             }
             out.push(FetchItem::BodySection {
                 section,
-                label: inside.trim().to_string(),
+                label: inside.to_string(),
                 peek,
                 partial,
             });
@@ -4403,6 +4422,9 @@ mod tests {
     #[test]
     fn nested_mime_invalid_section_and_partial_syntax_refuse_the_entire_fetch() {
         for section in [
+            " ",
+            " HEADER",
+            "1.TEXT ",
             "1.",
             "1..1",
             "1.00",
@@ -4665,6 +4687,23 @@ mod tests {
             );
         }
         assert!(parse_search_query(r#"SINCE 1-Mar-2025 SENTON "01-Mar-2025""#, 3).is_ok());
+    }
+
+    #[test]
+    fn search_requires_spaces_between_tokens_outside_quotes() {
+        for query in [
+            "RETURN(COUNT) ALL",
+            "RETURN (COUNT)MODSEQ 1",
+            "OR (SEEN)(UNSEEN)",
+            "UID\t1:3",
+            r#"SUBJECT "a"SEEN"#,
+            r#"HEADER "Subject""a""#,
+            r#"SUBJECT a"b"#,
+        ] {
+            assert!(parse_search_query(query, 3).is_err(), "{query}");
+        }
+        let parsed = parse_search_query("OR ((SEEN)) (SUBJECT \"a\t(b)\")", 3).unwrap();
+        assert_eq!(parsed.params, ["%a\t(b)%"]);
     }
 
     #[test]
