@@ -181,6 +181,8 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "reset",
         "set_config",
         "setseed",
+        "nextval",
+        "setval",
         "into",
         "insert",
         "update",
