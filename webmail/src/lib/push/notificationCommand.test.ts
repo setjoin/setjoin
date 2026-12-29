@@ -1,11 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
 	runNotificationCommand,
 	type NotificationClientsPort,
+	type NotificationFetchPort,
 	type NotificationWindowClient,
 } from './notificationCommand';
+
+vi.mock('$service-worker', () => ({ build: [], files: [], version: 'test' }));
 
 const origin = 'https://mail.example.test';
 
@@ -414,5 +417,146 @@ describe('runNotificationCommand', () => {
 		expect(JSON.parse(String(fetchPort.mock.calls[1]?.[1]?.body)).methodCalls.map((c: string[]) => c[0]))
 			.toEqual(['Email/get', 'Mailbox/get']);
 		expect(windows.openWindow).toHaveBeenCalledTimes(1);
+	});
+});
+
+// #756 and Webmail DOX, Web Push / Inbox workflows (#902). Exercise the
+// registered listener and its fetch adapter. The page's signed admission
+// recovery is unavailable here, so a 401 must end this attempt.
+describe('Archive from a service worker notification', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	async function archiveWorker(network: NotificationFetchPort, clients: NotificationClientsPort) {
+		vi.resetModules();
+		const worker = Object.assign(new EventTarget(), { location: { origin }, clients });
+		vi.stubGlobal('self', worker);
+		vi.stubGlobal('fetch', network);
+		const { buildMailNotification } = await import('../../service-worker');
+
+		return (mail: { messageId?: string; threadId?: string } = { messageId: 'message-a', threadId: 'thread-a' }) => {
+			const notification = buildMailNotification({ type: 'mail', ...mail });
+			if (!notification) throw new Error('Mail notification missing');
+			const close = vi.fn();
+			const waitUntil = vi.fn<(command: Promise<unknown>) => void>();
+			worker.dispatchEvent(Object.assign(new Event('notificationclick'), {
+				action: 'archive', notification: { data: notification.options.data, close }, waitUntil,
+			}));
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(waitUntil).toHaveBeenCalledTimes(1);
+			expect(close.mock.invocationCallOrder[0]).toBeLessThan(waitUntil.mock.invocationCallOrder[0]);
+			return waitUntil.mock.calls[0][0];
+		};
+	}
+
+	function requests(network: ReturnType<typeof makeFetch>) {
+		return network.mock.calls.map(([url, init]) => {
+			expect(init).toMatchObject({ credentials: 'include', redirect: 'error' });
+			if (init?.method === 'GET') {
+				expect(url).toBe(origin + '/.well-known/jmap');
+				expect(init.cache).toBe('no-store');
+				return 'discovery';
+			}
+			expect(url).toBe(origin + '/jmap');
+			expect(init?.method).toBe('POST');
+			const { methodCalls }: { methodCalls: [string, unknown, string][] } = JSON.parse(String(init?.body));
+			return methodCalls.map(([name]) => name);
+		});
+	}
+
+	it.each([
+		[1, 'session-request-failed'],
+		[2, 'mail-state-request-failed'],
+		[3, 'archive-request-failed'],
+	] as const)('stops at admission 401 on request %i and permits a later explicit click', async (refused, reason) => {
+		const success = makeFetch();
+		let attempt = 0;
+		const network = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (++attempt === refused) {
+				return Response.json({ status: 401, code: 'dpop_admission' }, {
+					status: 401, headers: { 'content-type': 'application/problem+json' },
+				});
+			}
+			return success(input, init);
+		});
+		const inbox = client(origin + '/inbox');
+		const compose = client(origin + '/compose');
+		const windows = clientsPort([inbox, compose]);
+		const click = await archiveWorker(network, windows);
+		const first = click();
+		const duplicate = click();
+		expect(duplicate).toBe(first);
+		await expect(first).resolves.toEqual({ kind: 'failed', reason, fallback: 'opened' });
+		const sequence = ['discovery', ['Email/get', 'Mailbox/get'], ['Email/set']];
+		expect(requests(network)).toEqual(sequence.slice(0, refused));
+		expect(windows.openWindow).toHaveBeenCalledExactlyOnceWith(origin + '/inbox?t=message-a');
+
+		await expect(click()).resolves.toEqual({ kind: 'archived' });
+		expect(requests(network)).toEqual([...sequence.slice(0, refused), ...sequence]);
+		expect(windows.matchAll).toHaveBeenCalledExactlyOnceWith({ type: 'window', includeUncontrolled: true });
+		expect(windows.openWindow).toHaveBeenCalledTimes(1);
+		for (const existing of [inbox, compose]) {
+			expect(existing.focus).not.toHaveBeenCalled();
+			expect(existing.navigate).not.toHaveBeenCalled();
+		}
+	});
+
+	it('rejects a matching Email/set receipt on HTTP 401 and focuses the exact message once', async () => {
+		const success = makeFetch();
+		const network = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const response = await success(input, init);
+			return success.mock.calls.length === 3 ? new Response(await response.text(), { status: 401 }) : response;
+		});
+		const exact = client(origin + '/inbox?t=message-a');
+		const windows = clientsPort([exact]);
+		const click = await archiveWorker(network, windows);
+		await expect(click()).resolves.toEqual({ kind: 'failed', reason: 'archive-request-failed', fallback: 'focused' });
+		expect(requests(network)).toEqual(['discovery', ['Email/get', 'Mailbox/get'], ['Email/set']]);
+		expect(exact.focus).toHaveBeenCalledTimes(1);
+		expect(exact.navigate).not.toHaveBeenCalled();
+		expect(windows.openWindow).not.toHaveBeenCalled();
+	});
+
+	it('opens mail once when the session expired and the exact window detached', async () => {
+		const network = makeFetch().mockResolvedValueOnce(Response.json({ title: 'Unauthorized', status: 401 }, { status: 401 }));
+		const exact = client(origin + '/inbox?t=message-a', { focus: vi.fn().mockRejectedValue(new Error('detached')) });
+		const windows = clientsPort([exact]);
+		const click = await archiveWorker(network, windows);
+		await expect(click()).resolves.toEqual({ kind: 'failed', reason: 'session-request-failed', fallback: 'opened' });
+		expect(requests(network)).toEqual(['discovery']);
+		expect(exact.focus).toHaveBeenCalledTimes(1);
+		expect(exact.navigate).not.toHaveBeenCalled();
+		expect(windows.openWindow).toHaveBeenCalledExactlyOnceWith(origin + '/inbox?t=message-a');
+	});
+
+	it('shares one pending fallback when discovery returns a malformed 401 and the window cannot open', async () => {
+		const network = makeFetch().mockResolvedValueOnce(new Response('{', { status: 401 }));
+		const windows = clientsPort([]);
+		const opening = Promise.withResolvers<void>();
+		const result = Promise.withResolvers<null>();
+		windows.openWindow.mockImplementation(() => {
+			opening.resolve();
+			return result.promise;
+		});
+		const click = await archiveWorker(network, windows);
+		const first = click();
+		try {
+			await Promise.race([opening.promise, first]);
+			expect(click()).toBe(first);
+		} finally {
+			result.resolve(null);
+			await first;
+		}
+		await expect(first).resolves.toEqual({ kind: 'failed', reason: 'session-request-failed', fallback: 'failed' });
+		expect(requests(network)).toEqual(['discovery']);
+		expect(windows.openWindow).toHaveBeenCalledExactlyOnceWith(origin + '/inbox?t=message-a');
+	});
+
+	it('hands off a thread-only notification without requesting mail', async () => {
+		const network = makeFetch();
+		const windows = clientsPort([]);
+		const click = await archiveWorker(network, windows);
+		await expect(click({ threadId: 'a/b & c' })).resolves.toEqual({ kind: 'opened' });
+		expect(network).not.toHaveBeenCalled();
+		expect(windows.openWindow).toHaveBeenCalledExactlyOnceWith(origin + '/inbox?t=a%2Fb%20%26%20c');
 	});
 });
