@@ -213,6 +213,27 @@ describe('MessageList', () => {
 		expect(screen.queryByTestId('new-divider')).toBeNull();
 	});
 
+	it('never uses a failed send or its retry as a read divider or history cursor', async () => {
+		chatStore.conversations = [conv({ lastReadSeq: 5 })];
+		chatStore.messagesByChannel[1] = [
+			{ ...msg({ messageId: -1, seq: 6 }), status: 'failed', clientId: 'c1' },
+		];
+		render(MessageList, { channelId: 1 });
+		const log = screen.getByTestId('message-list-scroll');
+		await fireEvent.scroll(log);
+		expect(screen.queryByTestId('new-divider')).toBeNull();
+		expect(listMessages).not.toHaveBeenCalled();
+		chatStore.messagesByChannel[1][0].status = 'sending';
+		await fireEvent.scroll(log);
+		expect(screen.queryByTestId('new-divider')).toBeNull();
+		expect(listMessages).not.toHaveBeenCalled();
+		chatStore.messagesByChannel[1] = [msg({ messageId: 10, seq: 7 })];
+		await tick();
+		await fireEvent.scroll(log);
+		expect(screen.getByTestId('new-divider')).toBeTruthy();
+		expect(listMessages).toHaveBeenCalledWith(1, { beforeSeq: 7, limit: 50 });
+	});
+
 	it('renders a sticky "New" divider at the first message past lastReadSeq, frozen for the session', async () => {
 		chatStore.conversations = [conv({ lastReadSeq: 2 })];
 		chatStore.messagesByChannel[1] = [
@@ -318,6 +339,19 @@ describe('MessageList', () => {
 		];
 		await rerender({ channelId: 1 });
 		expect(screen.getByText('Several people are typing…')).toBeTruthy();
+	});
+
+	it('keeps keyboard focus on the same message when older history is prepended', async () => {
+		chatStore.messagesByChannel[1] = [msg({ messageId: 5, seq: 5 })];
+		listMessages.mockResolvedValueOnce([msg({ messageId: 4, seq: 4 })]);
+		render(MessageList, { channelId: 1 });
+		const log = screen.getByTestId('message-list-scroll');
+		await fireEvent.keyDown(log, { key: 'ArrowDown' });
+		await fireEvent.scroll(log);
+		await screen.findByTestId('msg-4');
+		expect(screen.getByTestId('msg-5')).toHaveClass('ml__row--focused');
+		await fireEvent.keyDown(log, { key: 'ArrowUp' });
+		expect(screen.getByTestId('msg-4')).toHaveClass('ml__row--focused');
 	});
 
 	it('arrow-key navigation moves the focused row without stealing DOM focus', async () => {

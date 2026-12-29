@@ -74,9 +74,12 @@
 	// push, so this rides that cadence for free rather than its own poll
 	// timer).
 	let threadsUnread = $state(0);
+	let threadsRevision = 0;
 	async function loadThreadsUnread() {
+		const revision = ++threadsRevision;
 		try {
 			const threads = await chatApi.listMyThreads();
+			if (revision !== threadsRevision) return;
 			threadsUnread = threads.reduce((sum, th) => sum + th.unreadCount, 0);
 		} catch {
 			// stale count beats a broken refresh — next conversations change retries

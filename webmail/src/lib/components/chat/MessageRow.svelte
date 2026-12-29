@@ -117,15 +117,18 @@
 		const rows = chatStore.messagesByChannel[channelId];
 		if (!rows) return;
 		pinPending = true;
-		const idx = rows.findIndex((r) => r.messageId === message.messageId);
+		const id = message.messageId;
+		const idx = rows.findIndex((r) => r.messageId === id);
+		const seq = rows[idx]?.seq;
+		const currentIndex = () => rows.findIndex((r) => r.messageId === id && r.seq === seq);
 		const before = idx >= 0 ? rows[idx].pinned : undefined;
 		if (idx >= 0) rows[idx] = { ...rows[idx], pinned: !before };
 		try {
-			const { pinned } = await chatApi.togglePin(message.messageId);
-			const cur = rows.findIndex((r) => r.messageId === message.messageId);
+			const { pinned } = await chatApi.togglePin(id);
+			const cur = currentIndex();
 			if (cur >= 0) rows[cur] = { ...rows[cur], pinned };
 		} catch (err) {
-			const cur = rows.findIndex((r) => r.messageId === message.messageId);
+			const cur = currentIndex();
 			if (cur >= 0) rows[cur] = { ...rows[cur], pinned: before };
 			// [UX #7/#14, pipeline review] doTogglePin used to re-throw into this
 			// bare onclick handler — an unhandled promise rejection with no user
@@ -154,21 +157,35 @@
 	}
 
 	// ── translate (reuse /assist) — A3 QoL Task 15 ──────────────────────
-	let showingTranslation = $state(false);
 	let translated = $state<string | null>(null);
+	const translationId = $derived(message.messageId);
+	const translationBody = $derived(message.body);
+	let translationRevision = 0;
+	$effect.pre(() => {
+		channelId;
+		translationId;
+		translationBody;
+		isDeleted;
+		$locale;
+		translated = null;
+		return () => { translationRevision++; };
+	});
 	async function doTranslate(): Promise<void> {
 		moreOpen = false;
+		const revision = ++translationRevision;
 		try {
-			translated = await chatStore.translateMessage(message.messageId, $locale);
-			showingTranslation = true;
+			const result = await chatStore.translateMessage(message.messageId, $locale);
+			if (revision === translationRevision) translated = result;
 		} catch (err) {
+			if (revision !== translationRevision) return;
 			// [UX #7/#14, pipeline review] was silent — the original body just
 			// kept showing with no signal the click did anything at all.
 			showToast(chatErrorMessage(err), { variant: 'danger' });
 		}
 	}
 	function showOriginal(): void {
-		showingTranslation = false;
+		translationRevision++;
+		translated = null;
 	}
 
 	// ── read receipts (DES-010, watermark projection) — A3 QoL Task 15 ──
@@ -593,7 +610,7 @@
 		{/if}
 		<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 		<p class="ml__body">{@html renderChatMarkdown(message.body)}{#if message.editedAt}<span class="mrow__edited"> {t('chat.row.edited')}</span>{/if}</p>
-		{#if showingTranslation && translated != null}
+		{#if translated != null}
 			<div class="mrow__translation">
 				<p class="mrow__translation-text">{translated}</p>
 				<button type="button" class="mrow__btn" onclick={showOriginal}>{t('chat.row.showOriginal')}</button>

@@ -189,6 +189,34 @@ describe('Composer', () => {
 		expect(chatStore.send).toHaveBeenCalledWith('@Bob hi', null, [43], null);
 	});
 
+	it('drops a removed mention even if its name is typed again as plain text', async () => {
+		searchMembers.mockResolvedValue([member()]);
+		render(Composer, { channelId: 1 });
+		const ta = getTextarea();
+		await fireEvent.input(ta, { target: { value: '@bo' } });
+		await fireEvent.click(await screen.findByText('@Bob'));
+		await fireEvent.input(ta, { target: { value: '' } });
+		await fireEvent.input(ta, { target: { value: '@Bob as text' } });
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(chatStore.send).toHaveBeenCalledWith('@Bob as text', null, [], null);
+	});
+
+	it('schedules only the surviving selection after deleting a same-name mention before it', async () => {
+		searchMembers.mockResolvedValueOnce([member()]).mockResolvedValueOnce([member({ userId: 44 })]);
+		render(Composer, { channelId: 1 });
+		const ta = getTextarea();
+		for (let i = 0; i < 2; i++) {
+			await fireEvent.input(ta, { target: { value: ta.value + '@bo' } });
+			await fireEvent.click(await screen.findByText('@Bob'));
+		}
+		expect(ta.value).toBe('@Bob @Bob ');
+		ta.setRangeText('', 0, 5, 'start');
+		await fireEvent.input(ta);
+		await fireEvent.click(screen.getByLabelText('Send later'));
+		await fireEvent.click(screen.getByText('In 1 hour'));
+		expect(chatStore.scheduleSend).toHaveBeenCalledWith(1, '@Bob', expect.any(String), null, [44], null);
+	});
+
 	it('renders External for an active external mention candidate from the server flag', async () => {
 		searchMembers.mockResolvedValue([member({ displayName: 'Partner', external: true })]);
 		render(Composer, { channelId: 1 });
@@ -260,6 +288,24 @@ describe('Composer', () => {
 		await fireEvent.keyDown(ta, { key: 'Enter' });
 
 		expect(chatStore.send).toHaveBeenCalledWith('@channel urgent', null, [], 'channel');
+	});
+
+	it('retires selected and pending broadcasts when permission is revoked mid-draft', async () => {
+		const lookup = Promise.withResolvers<RosterMember[]>();
+		const view = render(Composer, { channelId: 1, canBroadcast: true });
+		const ta = getTextarea();
+		await fireEvent.input(ta, { target: { value: '@ch' } });
+		await fireEvent.click(await screen.findByText('@channel'));
+		searchMembers.mockReturnValueOnce(lookup.promise);
+		await fireEvent.input(ta, { target: { value: '@channel @al' } });
+		expect(searchMembers).toHaveBeenLastCalledWith(1, 'al');
+		await view.rerender({ canBroadcast: false });
+		lookup.resolve([]);
+		await lookup.promise;
+		await tick();
+		expect(screen.queryByRole('listbox')).toBeNull();
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(chatStore.send).toHaveBeenCalledWith('@channel @al', null, [], null);
 	});
 
 	it('without canBroadcast, "@channel"/"@all" are not offered as candidates', async () => {

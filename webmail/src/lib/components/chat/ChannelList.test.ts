@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ChannelList from './ChannelList.svelte';
 import type { Conversation, RosterMember } from '$lib/chat/api';
@@ -332,6 +333,23 @@ describe('ChannelList', () => {
 				onBrowse: noop,
 			});
 			await waitFor(() => expect(screen.getByText('7')).toBeTruthy());
+		});
+
+		it('ignores a late thread count after a newer conversation refresh', async () => {
+			const first = Promise.withResolvers<{ unreadCount: number }[]>();
+			listMyThreads.mockReturnValueOnce(first.promise).mockResolvedValueOnce([{ unreadCount: 2 }]);
+			const view = render(ChannelList, {
+				conversations: [conv()], activeChannelId: null, selfUserId: 42,
+				onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+			});
+			await waitFor(() => expect(listMyThreads).toHaveBeenCalledOnce());
+			await view.rerender({ conversations: [conv({ changeSeq: 6 })] });
+			await screen.findByText('2');
+			first.resolve([{ unreadCount: 7 }]);
+			await first.promise;
+			await tick();
+			expect(screen.getByText('2')).toBeTruthy();
+			expect(screen.queryByText('7')).toBeNull();
 		});
 
 		it('submits a global search query from the header input on Enter', async () => {

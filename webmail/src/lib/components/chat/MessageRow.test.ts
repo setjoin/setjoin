@@ -473,6 +473,26 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 			expect(chatStore.messagesByChannel[1][0].pinned).toBe(false);
 		});
 
+		it.each(['receipt', 'rollback'])('keeps a newer replayed pin state after a late %s', async (outcome) => {
+			const request = Promise.withResolvers<{ pinned: boolean }>();
+			vi.mocked(chatApi.togglePin).mockReturnValueOnce(request.promise);
+			const message = msg({ pinned: false });
+			chatStore.messagesByChannel[1] = [message];
+			render(MessageRow, { ...baseProps, message, canModerate: true });
+			const more = screen.getByLabelText('More actions');
+			await fireEvent.click(more);
+			await fireEvent.click(screen.getByText('Pin message'));
+			expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
+			const replay = { ...message, seq: 3, pinned: outcome === 'rollback' };
+			chatStore.messagesByChannel[1][0] = replay;
+			await fireEvent.click(more);
+			expect(screen.getByText('Pin message')).toBeDisabled();
+			if (outcome === 'rollback') request.reject(chatError('BZ161', 'access denied'));
+			else request.resolve({ pinned: true });
+			await waitFor(() => expect(screen.getByText('Pin message')).toBeEnabled());
+			expect(chatStore.messagesByChannel[1][0]).toMatchObject(replay);
+		});
+
 		it('a rejected translate toasts instead of silently leaving the body unchanged', async () => {
 			jmapSession.set({ effectiveCapabilities: { features: { assist: true } } } as never);
 			vi.mocked(chatApi.translateMessage).mockRejectedValue(chatError('BZ163', 'not a member'));
@@ -528,6 +548,38 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		expect(screen.getByText('hello')).toBeTruthy(); // original still shown, never replaced
 		await fireEvent.click(screen.getByText('Show original'));
 		expect(screen.queryByText('bonjour')).toBeNull();
+	});
+
+	it('keeps a translation through reaction updates but removes it on a same-ID edit', async () => {
+		vi.mocked(chatApi.translateMessage).mockResolvedValueOnce({ translated: 'bonjour' });
+		const message = msg();
+		const { rerender } = render(MessageRow, { ...baseProps, message });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByText('Translate'));
+		await screen.findByText('bonjour');
+		await rerender({ message: { ...message, reactions: [{ emoji: '👍', count: 1, mine: false }] } });
+		expect(screen.getByText('bonjour')).toBeTruthy();
+		await rerender({ message: { ...message, seq: 2, body: 'goodbye', editedAt: '2026-07-11T00:01:00Z' } });
+		expect(screen.getByTestId('msg-1')).toHaveTextContent('goodbye');
+		expect(screen.queryByText('bonjour')).toBeNull();
+	});
+
+	it('ignores a translation that resolves after the source message is edited', async () => {
+		const request = Promise.withResolvers<string>();
+		const translate = vi.spyOn(chatStore, 'translateMessage').mockReturnValueOnce(request.promise);
+		try {
+			const { rerender } = render(MessageRow, { ...baseProps, message: msg() });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText('Translate'));
+			expect(translate).toHaveBeenCalledOnce();
+			await rerender({ message: msg({ seq: 2, body: 'goodbye', editedAt: '2026-07-11T00:01:00Z' }) });
+			request.resolve('bonjour');
+			await request.promise;
+			await tick();
+			expect(screen.queryByText('bonjour')).toBeNull();
+		} finally {
+			translate.mockRestore();
+		}
 	});
 
 	it('an already-deleted message offers no overflow menu at all', () => {
