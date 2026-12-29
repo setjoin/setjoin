@@ -708,7 +708,7 @@ impl RelyingParty {
         }
         let actual = client["challenge"].as_str().unwrap_or("");
         let expected = session["challenge"].as_str().unwrap_or("");
-        if !bool::from(actual.as_bytes().ct_eq(expected.as_bytes())) {
+        if expected.is_empty() || !bool::from(actual.as_bytes().ct_eq(expected.as_bytes())) {
             return Err("Error validating challenge".into());
         }
         let origin = client["origin"].as_str().unwrap_or("");
@@ -727,13 +727,15 @@ impl RelyingParty {
         if canonical(origin).is_none() || canonical(origin) != canonical(&self.origin) {
             return Err("Error validating origin".into());
         }
-        if client["crossOrigin"] == true {
+        if client
+            .get("crossOrigin")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        {
             return Err("Error validating cross origin flag".into());
         }
         if client
             .get("topOrigin")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|v| v.as_str() != Some(""))
         {
             return Err("Error validating topOrigin".into());
         }
@@ -765,14 +767,21 @@ struct Assertion {
     client: Vec<u8>,
     signature: Vec<u8>,
 }
-fn parse_assertion(request: &serde_json::Value) -> Result<Assertion, String> {
+fn credential_id(request: &serde_json::Value) -> Result<Vec<u8>, &'static str> {
     let id = request["id"].as_str().unwrap_or("");
     if id.is_empty() {
-        return Err("CredentialAssertionResponse with ID missing".into());
+        return Err("CredentialAssertionResponse with ID missing");
     }
-    if decode_url(id).is_none() {
-        return Err("CredentialAssertionResponse with ID not base64url encoded".into());
+    let id = decode_url(id).ok_or("CredentialAssertionResponse with ID not base64url encoded")?;
+    let raw = request["rawId"].as_str().and_then(decode_url);
+    if id.is_empty() || id.len() > 1023 || raw.as_ref() != Some(&id) {
+        return Err("Parse error for Assertion");
     }
+    Ok(id)
+}
+
+fn parse_assertion(request: &serde_json::Value) -> Result<Assertion, String> {
+    let id = credential_id(request)?;
     if request["type"] != "public-key" {
         return Err("CredentialAssertionResponse with bad type".into());
     }
@@ -786,7 +795,7 @@ fn parse_assertion(request: &serde_json::Value) -> Result<Assertion, String> {
     // Delegate authenticator framing/extensions to the unmodified low-level parser.
     webauthn_rs_core::internals::AuthenticatorData::<webauthn_rs_core::proto::Authentication>::try_from(auth.as_slice()).map_err(|_|"Error unmarshalling auth data")?;
     Ok(Assertion {
-        id: decode(&request["rawId"])?,
+        id,
         handle: decode(&response["userHandle"])?,
         client,
         auth,
@@ -808,22 +817,21 @@ fn decode_standard(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 fn session_expired(session: &serde_json::Value) -> bool {
+    let Ok(now) = jiff::Timestamp::try_from(std::time::SystemTime::now()) else {
+        return true;
+    };
+    session_expired_at(session, now)
+}
+fn session_expired_at(session: &serde_json::Value, now: jiff::Timestamp) -> bool {
     let Some(text) = session["expires"].as_str() else {
         return true;
     };
     if text == "0001-01-01T00:00:00Z" {
         return true;
     }
-    match text.parse::<jiff::Timestamp>() {
-        Ok(t) => {
-            t.as_second()
-                < std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-        }
-        Err(_) => true,
-    }
+    text.parse::<jiff::Timestamp>()
+        .ok()
+        .is_none_or(|expiry| now >= expiry)
 }
 fn signature_error(key: &[u8]) -> String {
     let algorithm = serde_cbor_2::from_slice::<serde_cbor_2::Value>(key)
@@ -1010,13 +1018,8 @@ impl RelyingParty {
         use serde_cbor_2::Value as C;
         let request: serde_json::Value =
             serde_json::from_slice(raw).map_err(|_| "Parse error for Registration")?;
-        if request["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .and_then(decode_url)
-            .is_none()
-            || request["type"] != "public-key"
-        {
+        let id = credential_id(&request).map_err(|_| "Parse error for Registration")?;
+        if request["type"] != "public-key" {
             return Err("Parse error for Registration".into());
         }
         let response = &request["response"];
@@ -1040,10 +1043,9 @@ impl RelyingParty {
             return Err("Error parsing attestation response".into());
         }
         let length = u16::from_be_bytes(auth[53..55].try_into().unwrap()) as usize;
-        if length > 1023 || auth.len() < 55 + length {
+        if auth.get(55..55 + length) != Some(id.as_slice()) {
             return Err("Error parsing attestation response".into());
         }
-        let id = auth[55..55 + length].to_vec();
         let (value, used) =
             go_cbor_first(&auth[55 + length..]).ok_or("Error parsing attestation response")?;
         let key = serde_cbor_2::to_vec(&value).map_err(|_| "Error parsing attestation response")?;
@@ -1681,9 +1683,127 @@ pub async fn factors_for_user(exec: &AuthDb, user: i64) -> Result<(bool, bool), 
 
 #[cfg(test)]
 mod wave5b_tests {
-    use super::{session_expired, session_expiry_rfc3339, validate_cose_key};
+    use super::{
+        session_expired, session_expired_at, session_expiry_rfc3339, validate_cose_key,
+        RelyingParty,
+    };
     use serde_cbor_2::Value as C;
     use serde_json::json;
+
+    #[test]
+    fn credential_id_must_match_the_raw_id_and_fit_the_authenticator_limit() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let id = URL_SAFE_NO_PAD.encode([7; 1023]);
+        let oversized = URL_SAFE_NO_PAD.encode([7; 1024]);
+        assert_eq!(
+            super::credential_id(&json!({"id":id, "rawId":id})),
+            Ok(vec![7; 1023])
+        );
+        for request in [
+            json!({"id":"AQ", "rawId":"Ag"}),
+            json!({"id":"AQ"}),
+            json!({"id":"", "rawId":""}),
+            json!({"id":oversized, "rawId":oversized}),
+        ] {
+            assert!(super::credential_id(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn registration_binds_the_envelope_to_the_attested_id() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use sha2::{Digest, Sha256};
+        let origin = "https://example.com";
+        let rp = RelyingParty::new(&[0; 32], "example.com", "Example", origin).unwrap();
+        let session = json!({
+            "challenge": "abc", "expires": session_expiry_rfc3339(),
+            "user_id": "AQ==", "credParams": [{"alg": -8}]
+        });
+        let client = json!({"type":"webauthn.create", "challenge":"abc", "origin":origin});
+        let mut auth = Sha256::digest(b"example.com").to_vec();
+        auth.push(0x41);
+        auth.extend([0; 20]); // Counter and AAGUID.
+        auth.extend([0, 1, 7]); // One-byte credential ID.
+        let key = C::Map(
+            [
+                (C::Integer(1), C::Integer(1)),
+                (C::Integer(3), C::Integer(-8)),
+                (C::Integer(-1), C::Integer(6)),
+                (C::Integer(-2), C::Bytes(vec![7; 32])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        auth.extend(serde_cbor_2::to_vec(&key).unwrap());
+        let object = C::Map(
+            [
+                (C::Text("fmt".into()), C::Text("none".into())),
+                (C::Text("authData".into()), C::Bytes(auth)),
+                (C::Text("attStmt".into()), C::Map(Default::default())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let response = json!({
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(client.to_string()),
+            "attestationObject": URL_SAFE_NO_PAD.encode(serde_cbor_2::to_vec(&object).unwrap())
+        });
+        let verify = |id: &str| {
+            let request = json!({"id":id, "rawId":id, "type":"public-key", "response":response});
+            rp.verify_registration(&[1], &session, request.to_string().as_bytes())
+        };
+        assert_eq!(verify("Bw").unwrap().id, [7]);
+        assert_eq!(
+            verify("CA").err().as_deref(),
+            Some("Error parsing attestation response")
+        );
+    }
+
+    #[test]
+    fn ceremony_expires_at_the_exact_deadline() {
+        let session = json!({"expires": "2026-01-01T00:00:00.500Z"});
+        for (instant, expired) in [
+            ("2026-01-01T00:00:00.499Z", false),
+            ("2026-01-01T00:00:00.500Z", true),
+            ("2026-01-01T00:00:00.501Z", true),
+        ] {
+            assert_eq!(
+                session_expired_at(&session, instant.parse().unwrap()),
+                expired
+            );
+        }
+    }
+
+    #[test]
+    fn client_data_requires_a_challenge_and_typed_origin_flags() {
+        let origin = "https://example.com";
+        let rp = RelyingParty::new(&[0; 32], "example.com", "Example", origin).unwrap();
+        for kind in ["webauthn.get", "webauthn.create"] {
+            let check = |client: serde_json::Value, session: &serde_json::Value| {
+                rp.verify_client(client.to_string().as_bytes(), session, kind)
+            };
+            let mut client = json!({"type":kind, "origin":origin});
+            assert!(check(client.clone(), &json!({})).is_err());
+            client["challenge"] = json!("");
+            assert!(check(client.clone(), &json!({"challenge":""})).is_err());
+            let session = json!({"challenge":"abc"});
+            client["challenge"] = json!("abc");
+            assert!(check(client.clone(), &session).is_ok());
+            client["crossOrigin"] = json!(false);
+            assert!(check(client.clone(), &session).is_ok());
+            for (field, value) in [
+                ("crossOrigin", json!(true)),
+                ("crossOrigin", json!("false")),
+                ("crossOrigin", json!(null)),
+                ("topOrigin", json!(false)),
+                ("topOrigin", json!("https://other.example")),
+            ] {
+                let mut malformed = client.clone();
+                malformed[field] = value;
+                assert!(check(malformed, &session).is_err());
+            }
+        }
+    }
 
     #[test]
     fn session_expired_rejects_zero_missing_past_and_malformed() {

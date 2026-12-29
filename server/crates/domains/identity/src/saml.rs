@@ -648,18 +648,15 @@ impl Registration {
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()?
                 .as_secs() as i64;
-            for name in ["exp", "iat", "nbf"] {
+            if !session_unexpired(&claims, now) {
+                return None;
+            }
+            for name in ["iat", "nbf"] {
                 let value = match claims.get(name) {
                     None | Some(Value::Null) => 0,
                     Some(value) => value.as_i64()?,
                 };
-                if value != 0
-                    && if name == "exp" {
-                        now > value
-                    } else {
-                        now < value
-                    }
-                {
+                if value != 0 && now < value {
                     return None;
                 }
             }
@@ -671,6 +668,12 @@ impl Registration {
         };
         check().is_some()
     }
+}
+
+fn session_unexpired(claims: &Value, now: i64) -> bool {
+    claims
+        .get("exp")
+        .is_none_or(|exp| exp.as_i64().is_some_and(|end| now < end))
 }
 
 #[path = "saml_flow.rs"]
@@ -893,6 +896,35 @@ mod tests {
             mappings: Vec::new(),
         };
         (reg, public)
+    }
+
+    #[test]
+    fn tracking_and_session_jwt_expiry_is_exclusive() {
+        let (reg, _) = test_registration(
+            "https://idp.example.test/sso",
+            "https://auth.example.test/acs",
+            "https://auth.example.test/metadata",
+        );
+        let mut claims = json!({
+            "iss": reg.root, "aud": [reg.root], "reg": reg.id, "sub": "relay",
+            "saml-authn-request": true, "purpose": "login", "id": "request",
+            "nbf": 100, "exp": 190
+        });
+        assert!(reg.tracking_claims("relay", &claims, 69).is_none());
+        assert!(reg.tracking_claims("relay", &claims, 70).is_some());
+        for now in [189, 190, 191] {
+            assert_eq!(
+                reg.tracking_claims("relay", &claims, now).is_some(),
+                now < 190
+            );
+            assert_eq!(session_unexpired(&claims, now), now < 190);
+        }
+        claims["nbf"] = json!(190);
+        assert!(reg.tracking_claims("relay", &claims, 189).is_none());
+        for invalid in [json!(0), json!(null), json!("190")] {
+            claims["exp"] = invalid;
+            assert!(!session_unexpired(&claims, 189));
+        }
     }
 
     fn verify_signed_authn_request(

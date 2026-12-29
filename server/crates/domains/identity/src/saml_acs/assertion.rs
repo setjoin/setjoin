@@ -188,17 +188,25 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     }
     // Conditions: window, audience, nothing unknown.
     let conditions = one(a, "Conditions")?;
-    if let Some(end) = conditions.attribute("NotOnOrAfter") {
-        let end = time(end).ok_or_else(|| bad("conditions", "invalid NotOnOrAfter"))?;
-        if expect.now >= end.saturating_add(skew) {
-            return Err(bad("conditions", "the assertion has expired"));
-        }
+    let bound = |name: &str| {
+        conditions
+            .attribute(name)
+            .map(str::parse::<jiff::Timestamp>)
+            .transpose()
+            .map_err(|_| bad("conditions", "invalid condition timestamp"))
+    };
+    let start = bound("NotBefore")?;
+    let end = bound("NotOnOrAfter")?;
+    // SAML Core 2.5.1.2 requires a strictly ordered interval before clock skew.
+    if matches!((start, end), (Some(start), Some(end)) if start >= end) {
+        return Err(bad("conditions", "empty assertion validity interval"));
     }
-    if let Some(start) = conditions.attribute("NotBefore") {
-        let start = time(start).ok_or_else(|| bad("conditions", "invalid NotBefore"))?;
-        if expect.now < start.saturating_sub(skew) {
-            return Err(bad("conditions", "the assertion is not yet valid"));
-        }
+    let nanos = |seconds: i64| i128::from(seconds) * 1_000_000_000;
+    if end.is_some_and(|t| t.as_nanosecond() <= nanos(expect.now.saturating_sub(skew))) {
+        return Err(bad("conditions", "the assertion has expired"));
+    }
+    if start.is_some_and(|t| t.as_nanosecond() > nanos(expect.now.saturating_add(skew))) {
+        return Err(bad("conditions", "the assertion is not yet valid"));
     }
     let mut restrictions = 0;
     for condition in conditions.children().filter(Node::is_element) {
