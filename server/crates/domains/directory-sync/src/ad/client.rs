@@ -4,7 +4,7 @@
 //! mode); servers come from `ad_sync_ldap_host` or from DNS SRV discovery of
 //! `_ldap._tcp.<domain>`, and a bind never happens on a plain connection.
 use crate::ldap::client::{
-    first_value, normalize_dn, search_paged, validate_scalar, ClientError, LdapClient,
+    first_value, normalize_dn, search_paged, text_value, validate_scalar, ClientError, LdapClient,
 };
 use crate::ldap::filter;
 use ldap3::{Ldap, Scope, SearchEntry, SearchOptions};
@@ -668,9 +668,8 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
         proxy_addresses: all_values(entry, "proxyAddresses"),
         ..Default::default()
     };
-    let uac = get("userAccountControl");
-    if !uac.is_empty() {
-        let value = sscanf_d(&uac).ok_or_else(|| {
+    if let Some(uac) = text_value(entry, "userAccountControl") {
+        let value = sscanf_d(uac).ok_or_else(|| {
             eprintln!(
                 "setjoin-gateway: ad-sync: refusing AD entry with unparsable userAccountControl dn={:?} value={:?}",
                 entry.dn, uac
@@ -679,9 +678,8 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
         })?;
         user.disabled = value & 2 != 0;
     }
-    let usn = get("uSNChanged");
-    if !usn.is_empty() {
-        match sscanf_d(&usn) {
+    if let Some(usn) = text_value(entry, "uSNChanged") {
+        match sscanf_d(usn) {
             Some(n) => user.usn_changed = n,
             None => {
                 eprintln!(
@@ -759,6 +757,30 @@ mod tests {
             user_from_entry(&entry, SUBJECT_ATTRIBUTE),
             Err(ClientError::Search(_))
         ));
+    }
+
+    #[test]
+    fn empty_ad_numbers_follow_parse_failures_instead_of_absent_defaults() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let decode = |entry: &SearchEntry| user_from_entry(entry, SUBJECT_ATTRIBUTE);
+        assert!(matches!(decode(&entry), Ok((user, true)) if !user.disabled));
+        entry
+            .attrs
+            .insert("UserAccountControl".into(), vec![String::new()]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+        entry
+            .attrs
+            .insert("UserAccountControl".into(), vec!["514".into()]);
+        entry.attrs.insert("USNCHANGED".into(), vec![String::new()]);
+        assert!(matches!(decode(&entry), Ok((_, false))));
+        entry.attrs.insert("USNCHANGED".into(), vec!["7".into()]);
+        assert!(
+            matches!(decode(&entry), Ok((user, true)) if user.disabled && user.usn_changed == 7)
+        );
     }
 
     #[test]

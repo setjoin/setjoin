@@ -347,6 +347,12 @@ impl LdapClient {
         ] {
             validate_scalar(entry, name)?;
         }
+        let uac = text_value(entry, "userAccountControl");
+        if uac.is_some_and(|value| parse_int64(value).is_none()) {
+            return Err(ClientError::Search(
+                "LDAP: invalid userAccountControl".into(),
+            ));
+        }
         let get = |name: &str| first_value(entry, name);
         Ok(LdapUser {
             dn: entry.dn.clone(),
@@ -364,7 +370,7 @@ impl LdapClient {
             disabled: entry_disabled(
                 &get("nsAccountLock"),
                 &get("pwdAccountLockedTime"),
-                &get("userAccountControl"),
+                uac.unwrap_or_default(),
             ),
             manager_subject: String::new(),
         })
@@ -533,16 +539,19 @@ pub(crate) fn validate_scalar(entry: &SearchEntry, name: &str) -> Result<(), Cli
     Ok(())
 }
 
-pub(crate) fn first_value(entry: &SearchEntry, name: &str) -> String {
+pub(crate) fn text_value<'a>(entry: &'a SearchEntry, name: &str) -> Option<&'a str> {
     if name.is_empty() {
-        return String::new();
+        return None;
     }
     entry
         .attrs
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .and_then(|(_, v)| v.first().cloned())
-        .unwrap_or_default()
+        .and_then(|(_, v)| v.first().map(String::as_str))
+}
+
+pub(crate) fn first_value(entry: &SearchEntry, name: &str) -> String {
+    text_value(entry, name).unwrap_or_default().to_owned()
 }
 
 /// Known `normalized dn -> subject` from the page, and the manager DNs still unknown.
@@ -673,6 +682,30 @@ mod tests {
                 Err(ClientError::Search(_))
             ));
         }
+    }
+
+    #[test]
+    fn malformed_account_control_cannot_enable_an_ldap_user() {
+        let client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::new(),
+        };
+        assert!(matches!(client.user_from_entry(&entry), Ok(user) if !user.disabled));
+        for value in ["", "invalid", "9223372036854775808"] {
+            entry
+                .attrs
+                .insert("USERACCOUNTCONTROL".into(), vec![value.into()]);
+            assert!(matches!(
+                client.user_from_entry(&entry),
+                Err(ClientError::Search(_))
+            ));
+        }
+        entry
+            .attrs
+            .insert("USERACCOUNTCONTROL".into(), vec!["514".into()]);
+        assert!(matches!(client.user_from_entry(&entry), Ok(user) if user.disabled));
     }
 
     #[test]
