@@ -52,6 +52,31 @@ fn component_marker(line: &str) -> String {
     }
 }
 
+fn skip_timezone_line(
+    marker: &str,
+    in_tz: &mut bool,
+    in_component: bool,
+) -> Result<bool, &'static str> {
+    match marker {
+        "BEGIN:VTIMEZONE" => {
+            if *in_tz || in_component {
+                return Err("invalid VTIMEZONE nesting");
+            }
+            *in_tz = true;
+        }
+        "END:VTIMEZONE" => {
+            if !*in_tz {
+                return Err("unexpected END:VTIMEZONE");
+            }
+            *in_tz = false;
+        }
+        _ if !*in_tz => return Ok(false),
+        "" | "BEGIN:STANDARD" | "END:STANDARD" | "BEGIN:DAYLIGHT" | "END:DAYLIGHT" => {}
+        _ => return Err("invalid VTIMEZONE nesting"),
+    }
+    Ok(true)
+}
+
 /// `migration.extractVTIMEZONE`'s result is only attached to `VTIMEZONE`, which the
 /// JSON never carries, so the shared block is not materialised.
 pub fn split_components(data: &str) -> Vec<String> {
@@ -84,22 +109,10 @@ fn component_blocks(data: &str) -> (Vec<String>, bool) {
         }
         let normalized = component_marker(trimmed);
         let marker = normalized.as_str();
-        if marker == "BEGIN:VTIMEZONE" {
-            if in_tz || depth != 0 {
-                return (components, false);
-            }
-            in_tz = true;
-            continue;
-        }
-        if marker == "END:VTIMEZONE" {
-            if !in_tz {
-                return (components, false);
-            }
-            in_tz = false;
-            continue;
-        }
-        if in_tz {
-            continue;
+        match skip_timezone_line(marker, &mut in_tz, depth != 0) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => return (components, false),
         }
         if matches!(marker, "BEGIN:VCALENDAR" | "END:VCALENDAR") {
             let opening = marker == "BEGIN:VCALENDAR";
@@ -236,21 +249,7 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
     for (index, raw) in lines.iter().enumerate() {
         let marker = component_marker(trim_space(raw));
         let line = marker.as_str();
-        if line == "BEGIN:VTIMEZONE" {
-            if current.is_some() || in_tz {
-                return Err("invalid VTIMEZONE nesting");
-            }
-            in_tz = true;
-            continue;
-        }
-        if line == "END:VTIMEZONE" {
-            if !in_tz {
-                return Err("unexpected END:VTIMEZONE");
-            }
-            in_tz = false;
-            continue;
-        }
-        if in_tz {
+        if skip_timezone_line(line, &mut in_tz, current.is_some())? {
             continue;
         }
         if matches!(line, "BEGIN:VCALENDAR" | "END:VCALENDAR") {
@@ -509,25 +508,36 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
             "participationStatus": status.unwrap_or("needs-action").to_ascii_lowercase(),
             "expectReply": rsvp.unwrap_or(true)
         }));
-    } else if is("ORGANIZER:") || is("ORGANIZER;") {
-        if let Some((name, value)) = line.split_once(unquoted(':')) {
-            ev.migration.insert(
-                "organizer_email".into(),
-                serde_json::json!(calendar_address(value)),
-            );
-            for param in name.split(unquoted(';')).skip(1) {
-                let Some((key, val)) = param.split_once('=') else {
-                    continue;
-                };
-                if key.eq_ignore_ascii_case("CN") {
-                    ev.migration
-                        .insert("organizer_name".into(), serde_json::json!(common_name(val)));
-                } else if key.eq_ignore_ascii_case("SENT-BY") {
-                    ev.migration.insert(
-                        "sent_by".into(),
-                        serde_json::json!(calendar_address(val.trim_matches('"'))),
-                    );
+    } else if property == "ORGANIZER" {
+        if ev.migration.contains_key("organizer_email") {
+            return Err("duplicate ORGANIZER");
+        }
+        let (name, value) = line.split_once(unquoted(':')).ok_or("invalid ORGANIZER")?;
+        let email = calendar_address(value);
+        if email.trim().is_empty() {
+            return Err("invalid ORGANIZER");
+        }
+        ev.migration
+            .insert("organizer_email".into(), serde_json::json!(email));
+        for param in name.split(unquoted(';')).skip(1) {
+            let (key, val) = param.split_once('=').ok_or("invalid ORGANIZER parameter")?;
+            if key.eq_ignore_ascii_case("CN") {
+                ev.migration
+                    .insert("organizer_name".into(), serde_json::json!(common_name(val)));
+            } else if key.trim().eq_ignore_ascii_case("SENT-BY") {
+                let sender = unquote(val);
+                if ev.migration.contains_key("sent_by")
+                    || key.trim() != key
+                    || sender == val
+                    || sender.contains('"')
+                    || calendar_address(sender).trim().is_empty()
+                {
+                    return Err("invalid SENT-BY");
                 }
+                ev.migration.insert(
+                    "sent_by".into(),
+                    serde_json::json!(calendar_address(sender)),
+                );
             }
         }
     } else if matches!(property, "PRIORITY" | "PERCENT-COMPLETE") {
@@ -1086,21 +1096,8 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     let lines = unfold(data);
     for (index, raw) in lines.iter().enumerate() {
         let line = trim_space(raw);
-        if line.eq_ignore_ascii_case("BEGIN:VTIMEZONE") {
-            if in_timezone || current.is_some() {
-                return Err("invalid VTIMEZONE nesting");
-            }
-            in_timezone = true;
-            continue;
-        }
-        if line.eq_ignore_ascii_case("END:VTIMEZONE") {
-            if !in_timezone {
-                return Err("unexpected END:VTIMEZONE");
-            }
-            in_timezone = false;
-            continue;
-        }
-        if in_timezone {
+        let marker = component_marker(line);
+        if skip_timezone_line(&marker, &mut in_timezone, current.is_some())? {
             continue;
         }
         let property = line.split([';', ':']).next().unwrap_or("");
@@ -1124,7 +1121,7 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
             }
             continue;
         }
-        match component_marker(line).as_str() {
+        match marker.as_str() {
             marker @ ("BEGIN:VCALENDAR" | "END:VCALENDAR") => {
                 calendar_boundary(&lines, index, marker, &mut calendar_start)?;
             }
@@ -1178,7 +1175,6 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
         ..Event::default()
     };
     let mut alarm = false;
-    let mut organizer = false;
     let mut sequence = false;
     for raw in lines {
         let line = trim_space(raw);
@@ -1199,32 +1195,15 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
         }
         let property = line.split([';', ':']).next().unwrap_or("");
         if property.eq_ignore_ascii_case("ORGANIZER") {
-            if organizer {
-                return Err("duplicate ORGANIZER");
-            }
-            organizer = true;
             let (params, _) = line.split_once(unquoted(':')).ok_or("invalid ORGANIZER")?;
-            let mut delegated = false;
             for param in params.split(unquoted(';')).skip(1) {
-                if param
-                    .split('=')
-                    .next()
-                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("SENT-BY"))
+                let (key, value) = param.split_once('=').ok_or("invalid ORGANIZER parameter")?;
+                if key.eq_ignore_ascii_case("SENT-BY")
+                    && !unquote(value)
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
                 {
-                    let (key, value) = param.split_once('=').ok_or("invalid SENT-BY")?;
-                    if delegated
-                        || key.trim() != key
-                        || !value.starts_with('"')
-                        || !value.ends_with('"')
-                        || unquote(value).contains('"')
-                        || !value
-                            .get(1..8)
-                            .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
-                        || value.len() <= 9
-                    {
-                        return Err("invalid SENT-BY");
-                    }
-                    delegated = true;
+                    return Err("invalid SENT-BY");
                 }
             }
         } else if property.eq_ignore_ascii_case("SEQUENCE") {
@@ -2208,6 +2187,29 @@ mod tests {
     }
 
     #[test]
+    fn timezone_cannot_hide_a_calendar_boundary_or_detached_event() {
+        let wrapped = |contents: &str| {
+            format!(
+                "BEGIN:VCALENDAR\nMETHOD:REQUEST\n{MASTER}BEGIN:VTIMEZONE\n\
+                 {contents}END:VTIMEZONE\nEND:VCALENDAR\n"
+            )
+        };
+        let valid = wrapped("BEGIN:STANDARD\nDTSTART:20071104T020000\nEND:STANDARD\n");
+        assert!(parse_component(&valid).is_ok());
+        assert!(parse_itip(&valid).is_ok());
+        assert_eq!(split_and_parse(valid.as_bytes()).1, 0);
+        for hidden in ["end:vcal\r\n endar\nBEGIN:VCALENDAR\n", MOVED] {
+            let body = wrapped(hidden);
+            assert!(parse_component(&body).is_err());
+            assert!(parse_objects(&body).is_err());
+            assert!(parse_itip(&body).is_err());
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty());
+            assert_eq!(errors, 1);
+        }
+    }
+
+    #[test]
     fn itip_ignores_timezone_contents_when_selecting_method_and_events() {
         let zone = "BEGIN:VTIMEZONE\nBEGIN:STANDARD\nMETHOD:CANCEL\nEND:STANDARD\nEND:VTIMEZONE\n";
         let event = "BEGIN:VEVENT\nUID:actual\nEND:VEVENT\n";
@@ -2348,6 +2350,30 @@ mod tests {
                 assert_eq!(event.attendees[0]["name"], display, "{wire}");
                 assert_eq!(event.attendees[0]["role"], "optional");
             }
+        }
+    }
+
+    #[test]
+    fn organizer_and_delegate_must_come_from_one_unambiguous_property() {
+        let delegated = "ORGANIZER;CN=Owner;SENT-BY=\"mailto:writer@example.test\"";
+        let component = |fields: &str| format!("BEGIN:VEVENT\nUID:u\n{fields}\nEND:VEVENT");
+        let owner = format!("{delegated}:mailto:owner@example.test");
+        let event = parse_component(&component(&owner)).unwrap();
+        assert_eq!(event.migration["organizer_email"], "owner@example.test");
+        assert_eq!(event.migration["sent_by"], "writer@example.test");
+        for fields in [
+            format!("{owner}\norga\r\n nizer:mailto:other@example.test"),
+            format!("{delegated};sent-by=\"mailto:other@example.test\":mailto:owner@example.test"),
+            format!("{delegated}:mailto:"),
+            "ORGANIZER;SENT-BY=\"mailto:\":mailto:owner@example.test".to_owned(),
+        ] {
+            let body = component(&fields);
+            assert!(parse_component(&body).is_err(), "{fields}");
+            assert!(parse_objects(&body).is_err(), "{fields}");
+            assert!(parse_itip(&format!("METHOD:REQUEST\n{body}")).is_err());
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty());
+            assert_eq!(errors, 1);
         }
     }
 

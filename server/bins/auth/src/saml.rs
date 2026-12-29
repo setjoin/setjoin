@@ -407,29 +407,31 @@ impl AuthServer {
                 .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
                 .await;
         }
+        let mut repeated_response = false;
+        let mut repeated_relay = false;
         for (key, value) in fields {
-            let slot = match &*key {
-                "SAMLResponse" => &mut response,
-                "RelayState" => &mut relay,
-                _ => continue,
-            };
-            if slot.replace(value).is_some() {
-                return self
-                    .acs_refuse(
-                        &reg,
-                        400,
-                        "malformed",
-                        "repeated form field",
-                        &path,
-                        &ip,
-                        None,
-                    )
-                    .await;
+            match &*key {
+                "SAMLResponse" => repeated_response |= response.replace(value).is_some(),
+                "RelayState" => repeated_relay |= relay.replace(value).is_some(),
+                _ => {}
             }
         }
         let relay = relay.unwrap_or_default();
-        let clear = setjoin_identity::saml::valid_relay(&relay)
+        let clear = (!repeated_relay && setjoin_identity::saml::valid_relay(&relay))
             .then(|| self.acs_cookie_clear(secure, &reg, &relay));
+        if repeated_response || repeated_relay {
+            return self
+                .acs_refuse(
+                    &reg,
+                    400,
+                    "malformed",
+                    "repeated form field",
+                    &path,
+                    &ip,
+                    clear,
+                )
+                .await;
+        }
         let Some(response) = response.filter(|s| !s.is_empty()) else {
             return self
                 .acs_refuse(&reg, 400, "malformed", "no SAMLResponse", &path, &ip, clear)

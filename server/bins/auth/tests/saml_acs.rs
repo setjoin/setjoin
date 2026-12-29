@@ -941,6 +941,53 @@ async fn link_nameid(through_gateway: bool) {
 // ---- transport shape ------------------------------------------------------------
 
 #[tokio::test]
+async fn duplicate_acs_fields_clear_only_an_unambiguous_tracking_cookie() {
+    let _serial = SERIAL.lock().await;
+    let w = World::start(Opts::default()).await.unwrap();
+    let result = async {
+        let started = start_login(&w).await?;
+        let cookie = tracking(&started);
+        let relay = format!("RelayState={}", started.relay);
+        let response = "SAMLResponse=QQ%3D%3D";
+        for (payload, clear) in [
+            (format!("{response}&{response}&{relay}"), true),
+            (format!("{relay}&{response}&{response}"), true),
+            (format!("{response}&{relay}&{relay}"), false),
+            (format!("{relay}&{response}&{response}&{relay}"), false),
+        ] {
+            let reply = request(
+                w.srv.addr,
+                "POST",
+                &acs_path(),
+                payload,
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("cookie", cookie.as_str()),
+                ],
+            )
+            .await?;
+            assert_eq!(reply.0, 400);
+            let cookies = set_cookies(&reply);
+            if clear {
+                assert_eq!(cookies.len(), 1);
+                assert!(cookies[0].starts_with(&format!(
+                    "{}=; Path={}; Max-Age=0;",
+                    started.cookie,
+                    acs_path()
+                )));
+            } else {
+                assert!(cookies.is_empty());
+            }
+        }
+        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 4]);
+        Ok::<_, Err>(())
+    }
+    .await;
+    w.close().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn malformed_oversized_and_ambiguous_posts_are_refused() {
     use http_body_util::{BodyExt, Limited};
 

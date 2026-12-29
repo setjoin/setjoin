@@ -55,7 +55,7 @@ impl TrustedProxies {
                 Some(b) => b
                     .parse::<u8>()
                     .ok()
-                    .filter(|b| *b <= max)
+                    .filter(|width| *width <= max && b.bytes().all(|c| c.is_ascii_digit()))
                     .ok_or_else(|| format!("invalid trusted proxy prefix {item:?}"))?,
                 None => max,
             };
@@ -255,6 +255,15 @@ mod tests {
         let trusted = TrustedProxies::parse("127.0.0.1").unwrap();
         assert!(trusted.contains(ip("::ffff:127.0.0.1")));
         assert!(!trusted.contains(ip("127.0.0.2")));
+    }
+
+    #[test]
+    fn proxy_prefix_lengths_require_unsigned_decimal_digits() {
+        for (address, width) in [("192.0.2.1", 32), ("2001:db8::1", 128)] {
+            assert!(TrustedProxies::parse(&format!("{address}/{width}")).is_ok());
+            assert!(TrustedProxies::parse(&format!("{address}/+{width}")).is_err());
+            assert!(TrustedProxies::parse(&format!("{address}/+0")).is_err());
+        }
     }
 
     #[test]

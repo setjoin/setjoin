@@ -255,12 +255,9 @@ impl AuthServer {
                     .split(',')
                     .map(|s| s.trim().trim_end_matches('/'))
                     .any(|s| s.eq_ignore_ascii_case(origin)));
-        let preflight = req.method() == Method::OPTIONS
-            && req
-                .headers()
-                .get("access-control-request-method")
-                .is_some_and(|h| !h.is_empty());
-        if preflight {
+        if req.method() == Method::OPTIONS
+            && req.headers().contains_key("access-control-request-method")
+        {
             reply = finish_response(
                 Response::builder().status(204).header(
                     "vary",
@@ -268,9 +265,7 @@ impl AuthServer {
                 ),
                 body(""),
             );
-            let method = req.headers()["access-control-request-method"]
-                .to_str()
-                .unwrap_or("");
+            let method = dpop::single_header(req, "access-control-request-method");
             let headers_ok = req
                 .headers()
                 .get_all("access-control-request-headers")
@@ -290,7 +285,7 @@ impl AuthServer {
                         })
                     })
                 });
-            if allowed && matches!(method, "GET" | "HEAD" | "POST") && headers_ok {
+            if allowed && matches!(method, Some("GET" | "HEAD" | "POST")) && headers_ok {
                 reply.headers_mut().insert(
                     "access-control-allow-origin",
                     req.headers()["origin"].clone(),
@@ -2449,6 +2444,47 @@ mod unit_tests {
         let mut s = AuthServer::new(pool);
         s.config = config;
         s
+    }
+
+    #[tokio::test]
+    async fn oidc_preflight_requires_one_requested_method() -> Result<(), Error> {
+        let mut config = Config::for_secret(String::new());
+        config.oidc_enabled = true;
+        let origin = format!("https://{}", config.oidc_hostname);
+        let server = test_server(config);
+        for methods in [
+            &["POST"][..],
+            &[""],
+            &["POST, DELETE"],
+            &["POST", "DELETE"],
+            &["POST", "POST"],
+        ] {
+            let mut request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/oauth/token")
+                .header("origin", origin.as_str())
+                .header("access-control-request-headers", "content-type");
+            for &method in methods {
+                request = request.header("access-control-request-method", method);
+            }
+            let reply = server.handle(request.body(body(""))?).await;
+            assert_eq!(reply.status(), 204);
+            let headers = reply.headers();
+            assert_eq!(
+                headers["vary"],
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+            );
+            if methods == ["POST"] {
+                assert_eq!(headers["access-control-allow-origin"], origin.as_str());
+                assert_eq!(headers["access-control-allow-methods"], "POST");
+                assert_eq!(headers["access-control-allow-headers"], "content-type");
+            } else {
+                assert!(!headers.contains_key("access-control-allow-origin"));
+                assert!(!headers.contains_key("access-control-allow-methods"));
+                assert!(!headers.contains_key("access-control-allow-headers"));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
