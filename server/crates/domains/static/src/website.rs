@@ -81,6 +81,7 @@ impl Website {
                         _ => return Err("unsupported static encoding".into()),
                     };
                     if sidecar.path != format!("{path}{suffix}")
+                        || sidecar.bytes <= 0
                         || sidecar.bytes >= asset.identity_bytes
                     {
                         return Err("misbound static sidecar".into());

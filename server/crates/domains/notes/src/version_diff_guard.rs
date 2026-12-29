@@ -143,11 +143,11 @@ fn blocks(body: &Value) -> Result<Vec<Block<'_>>, DiffError> {
     let mut result = Vec::with_capacity(nodes.len());
     for node in nodes {
         let kind = node.get("type").and_then(Value::as_str).ok_or(invalid)?;
-        if let ("taskList" | "bulletList" | "orderedList", Some(items)) =
-            (kind, node.get("content").and_then(Value::as_array))
-        {
+        if matches!(kind, "taskList" | "bulletList" | "orderedList") {
             result.push(Block::ListHeader(kind, node.get("attrs")));
-            result.extend(items.iter().map(Block::Node));
+            if let Some(items) = node.get("content").and_then(Value::as_array) {
+                result.extend(items.iter().map(Block::Node));
+            }
         } else {
             result.push(Block::Node(node));
         }
@@ -495,6 +495,19 @@ mod tests {
                 .to_string()
                 .into_bytes()
         };
+        let empty_list = br#"{"type":"doc","content":[{"type":"taskList"}]}"#;
+        assert_eq!(
+            compare(empty_list, &list(0)).map(|s| s.edit_distance),
+            Ok(0)
+        );
+        assert_eq!(
+            compare(empty_list, &list(MAX_EDIT_DISTANCE)).map(|s| s.edit_distance),
+            Ok(MAX_EDIT_DISTANCE)
+        );
+        assert_eq!(
+            compare(empty_list, &list(MAX_EDIT_DISTANCE + 1)),
+            Err(EditLimit)
+        );
         assert_eq!(compare(EMPTY, &list(MAX_BLOCKS - 1)), Err(EditLimit));
         assert_eq!(compare(EMPTY, &list(MAX_BLOCKS)), Err(BlockLimit));
         assert_eq!(

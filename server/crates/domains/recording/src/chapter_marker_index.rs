@@ -75,7 +75,7 @@ fn plain_title(raw: &str) -> Option<&str> {
         || raw.chars().any(|c| {
             c.is_control()
                 || matches!(c, '<' | '>' | '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                    | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
         })
     {
         return None;
@@ -243,6 +243,9 @@ mod tests {
         assert_eq!(check("مرحبا بالعالم"), Ok(()));
         let invalid = Err(IndexError::InvalidTitle { index: 0 });
         assert_eq!(check(&format!("{full} ")), invalid);
+        for control in '\u{2060}'..='\u{2065}' {
+            assert_eq!(check(&control.to_string()), invalid);
+        }
         for title in ["", " \u{3000}", "<b>", "\nTitle", "a\0b", "a\u{85}b"] {
             assert_eq!(check(title), invalid);
         }

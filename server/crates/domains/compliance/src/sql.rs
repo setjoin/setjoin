@@ -195,7 +195,7 @@ pub const SEARCH_RESULTS: SqlContract = SqlContract {
     domain: "compliance",
     sql: "SELECT m.id,m.subject,m.from_addr,to_char(m.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),mb.email \
           FROM ediscovery_search_results r JOIN messages m ON m.id=r.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id \
-          WHERE r.search_id=$1 ORDER BY m.received_at DESC LIMIT 500",
+          WHERE r.search_id=$1 ORDER BY m.received_at DESC, m.id DESC LIMIT 500",
     params: &[Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -581,7 +581,7 @@ pub const CONTENT_SEARCH_FILTERED: SqlContract = SqlContract {
             AND (CASE WHEN $3::text = '' THEN TRUE ELSE m.received_at >= $3::timestamptz END) \
             AND (CASE WHEN $4::text = '' THEN TRUE ELSE m.received_at <= $4::timestamptz END) \
             AND ($5::bigint[] IS NULL OR m.mailbox_id = ANY($5::bigint[])) \
-          ORDER BY m.received_at DESC LIMIT 500",
+          ORDER BY m.received_at DESC, m.id DESC LIMIT 500",
     params: &[
         Type::TEXT,
         Type::TEXT,
@@ -690,8 +690,10 @@ pub const RETENTION_DELETE: SqlContract = SqlContract {
 pub const RETENTION_LOG_GET: SqlContract = SqlContract {
     id: "compliance.retention_log_get",
     domain: "compliance",
-    sql: "SELECT value::text FROM system_config WHERE key=$1",
-    params: &[Type::TEXT],
+    sql: "SELECT CASE WHEN c.key IS NULL THEN 'null' ELSE c.value::text END \
+          FROM unnest($1::text[]) WITH ORDINALITY AS requested(key, ord) \
+          LEFT JOIN system_config c ON c.key=requested.key ORDER BY requested.ord",
+    params: &[Type::TEXT_ARRAY],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -771,6 +773,24 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_retention_reads_all_keys_in_one_snapshot_with_missing_slots() {
+        assert_eq!(RETENTION_LOG_GET.params, &[Type::TEXT_ARRAY]);
+        let sql = RETENTION_LOG_GET.sql;
+        assert!(sql.contains("unnest($1::text[]) WITH ORDINALITY"));
+        assert!(sql.contains("LEFT JOIN system_config c ON c.key=requested.key"));
+        assert!(sql.contains("ORDER BY requested.ord"));
+    }
+
+    #[test]
+    fn bounded_message_searches_break_timestamp_ties_before_limiting() {
+        for query in [SEARCH_RESULTS, CONTENT_SEARCH_FILTERED] {
+            assert!(query
+                .sql
+                .contains("ORDER BY m.received_at DESC, m.id DESC LIMIT 500"));
+        }
+    }
 
     #[test]
     fn audit_pages_and_csv_break_timestamp_ties_before_limiting() {

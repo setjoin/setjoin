@@ -153,6 +153,14 @@ impl russh::Signer for RsaSigner {
         result.map_err(SignError)
     }
 }
+fn ssh_address(host: &str) -> String {
+    if host.ends_with(']') || !host.contains(':') {
+        format!("{host}:22")
+    } else {
+        host.to_owned()
+    }
+}
+
 pub(super) async fn call(
     host: &str,
     user: &str,
@@ -182,11 +190,7 @@ pub(super) async fn call(
             Vec::new(),
         )
     })?;
-    let addr = if host.contains(':') {
-        host.to_owned()
-    } else {
-        format!("{host}:22")
-    };
+    let addr = ssh_address(host);
     let connecting = async {
         let mut client_config = client::Config::default();
         // Go offers certificate algorithms before bare keys. The callback still
@@ -262,12 +266,23 @@ pub(super) async fn call(
     let result = tokio::select! {r=&mut collect=>Some(r),_=run.cancel.cancelled()=>{let _=session.disconnect(Disconnect::ByApplication,"","").await;match tokio::time::timeout(std::time::Duration::from_secs(5),&mut collect).await{Ok((output,status,signal))=>{if status.is_none()&&signal.is_none(){run.unknown.store(true,Ordering::Release);return Err((format!("deployment cancelled during {host} with unconfirmed remote termination (wait: remote command exited without exit status or exit signal): context canceled"),output));}return Err((format!("deployment cancelled during {host}: context canceled"),output));},Err(_)=>{run.unknown.store(true,Ordering::Release);return Err((format!("deployment cancelled during {host} with unconfirmed remote termination: context canceled"),Vec::new()));}}}};
     let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
     let (output, status, signal) = result.unwrap();
+    command_result(run, output, status, signal)
+}
+
+fn command_result(
+    run: &Run,
+    output: Vec<u8>,
+    status: Option<u32>,
+    signal: Option<(String, String)>,
+) -> Result<Vec<u8>, (String, Vec<u8>)> {
     // x/crypto/ssh Waitmsg: an explicit zero wins; otherwise synthesize
     // 128+signal only when the peer omitted exit-status, then retain its message.
     if status == Some(0) {
         return Ok(output);
     }
     if status.is_none() && signal.is_none() {
+        run.unknown.store(true, Ordering::Release);
+        run.cancel.cancel();
         return Err((
             "wait: remote command exited without exit status or exit signal".into(),
             output,
@@ -304,6 +319,39 @@ pub(super) async fn call(
 #[cfg(test)]
 mod secfix11_tests {
     use super::*;
+
+    #[test]
+    fn ssh_default_port_respects_bracketed_ipv6_and_explicit_ports() {
+        for (host, address) in [
+            ("node.example", "node.example:22"),
+            ("node.example:2222", "node.example:2222"),
+            ("[2001:db8::1]", "[2001:db8::1]:22"),
+            ("[2001:db8::1]:2222", "[2001:db8::1]:2222"),
+        ] {
+            assert!(crate::deploy::valid_host(host));
+            assert_eq!(ssh_address(host), address);
+        }
+    }
+
+    #[test]
+    fn missing_exit_evidence_cancels_and_fences_an_active_run() {
+        let run = Run {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            done: tokio::sync::watch::channel(false).1,
+            unknown: Arc::default(),
+        };
+        assert!(command_result(&run, vec![], Some(0), None).is_ok());
+        assert!(command_result(&run, vec![], Some(1), None).is_err());
+        let signal = Some(("TERM".into(), String::new()));
+        assert!(command_result(&run, vec![], None, signal).is_err());
+        assert!(!run.cancel.is_cancelled());
+        assert!(!run.unknown.load(Ordering::Acquire));
+
+        assert!(command_result(&run, vec![], None, None).is_err());
+        assert!(run.cancel.is_cancelled());
+        assert!(run.unknown.load(Ordering::Acquire));
+    }
+
     /// #542: remote output is bounded while it is read, not only when it is reported.
     #[test]
     fn remote_output_is_capped_while_reading() {

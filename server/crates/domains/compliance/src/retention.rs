@@ -146,25 +146,22 @@ pub async fn log_get(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
-    let mut values = Vec::new();
-    for key in [
-        "message_trace",
-        "mailbox_audit",
-        "auth_event",
-        "webhook_delivery",
-    ] {
-        let key = format!("log_retention_{key}_days");
-        let rows = factory
-            .run_admin_read_contract(admin, &sql::RETENTION_LOG_GET, &[&key])
-            .await?;
-        let raw = rows
-            .first()
-            .map(|row| row.try_get::<_, String>(0))
-            .transpose()
-            .map_err(|_| invalid())?;
-        let value = raw
-            .and_then(|text| serde_json::from_str::<i64>(&text).ok())
-            .filter(|n| *n > 0);
+    let keys: &[&str] = &[
+        "log_retention_message_trace_days",
+        "log_retention_mailbox_audit_days",
+        "log_retention_auth_event_days",
+        "log_retention_webhook_delivery_days",
+    ];
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::RETENTION_LOG_GET, &[&keys])
+        .await?;
+    if rows.len() != keys.len() {
+        return Err(invalid());
+    }
+    let mut values = Vec::with_capacity(keys.len());
+    for row in rows {
+        let raw: String = row.try_get(0).map_err(|_| invalid())?;
+        let value = serde_json::from_str::<i64>(&raw).ok().filter(|n| *n > 0);
         values.push(value.map_or("null".into(), |n| n.to_string()));
     }
     Ok(format!(

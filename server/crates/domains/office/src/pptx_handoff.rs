@@ -13,6 +13,7 @@ use setjoin_presentation_format::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::external_editor::valid_lock;
 use crate::{deadline, invalid, sql, token_hash, token_hash_bytes, user_envelope, Launch};
 
 pub const CONTENT_TYPE: &str =
@@ -387,6 +388,9 @@ impl PreparedSave<'_> {
         let Ok(key) = self.operation_key(user.user(), request.operation_key) else {
             return CommandOutcome::RolledBack(Rejection::Body(invalid()));
         };
+        if request.lock.is_some_and(|v| !valid_lock(v.as_bytes())) {
+            return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+        }
         let env = user_envelope(user.user(), user.generation(), request.operation_id);
         let mut replay = None;
         let outcome = factory

@@ -365,6 +365,25 @@ fn ready_without_original_journal_requires_reconciliation() {
     assert!(s.tx.writes.is_empty());
 }
 #[test]
+fn lost_journal_after_a_hold_change_reconciles_only_the_fenced_acceptance() {
+    let (mut s, q) = fixture();
+    assert!(publish(&mut s, q).receipt.is_some());
+    s.tx.journal = None;
+    s.tx.held_policy = true;
+    let o = publish(&mut s, q);
+    assert!(o.reconcile && o.receipt.is_none() && o.error.is_none());
+    assert_eq!(o.staging, StagingDisposition::Keep);
+
+    let mut changed = q;
+    changed.publish.publication.content.bytes += 1;
+    assert_eq!(publish(&mut s, changed).error, Some(Error::Conflict));
+    s.tx.commit_allowed = false;
+    assert_eq!(publish(&mut s, q).error, Some(Error::Forbidden));
+    assert!(s.tx.journal.is_none());
+    assert_eq!(s.tx.writes.len(), 7);
+    assert_eq!(s.tx.reference.shared_count, 1);
+}
+#[test]
 fn contradictory_evidence_retained_without_settlement_or_new_issuance() {
     let (mut s, q) = fixture();
     for n in [1, 2, 1] {

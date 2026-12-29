@@ -62,14 +62,8 @@ impl Policy {
                 || (!self.mx.is_empty() && self.mx.iter().all(|m| !m.is_empty())))
     }
     fn from_body(body: &[u8], fetched: i128, id: Option<String>) -> Option<Self> {
-        let mut policy = Self {
-            mode: String::new(),
-            version: String::new(),
-            mx: vec![],
-            max_age: 86400,
-            fetched,
-            id,
-        };
+        let (mut version, mut mode, mut max_age) = (None, None, None);
+        let mut mx = Vec::new();
         for line in std::str::from_utf8(body).ok()?.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -79,15 +73,16 @@ impl Policy {
                 continue;
             };
             let value = value.trim();
-            match key.trim().to_ascii_lowercase().as_str() {
-                "version" => policy.version = value.into(),
-                "mode" => policy.mode = value.into(),
+            // RFC 8461 §3.2 uses the first occurrence of each singleton.
+            match key {
+                "version" if version.is_none() => version = Some(value),
+                "mode" if mode.is_none() => mode = Some(value),
                 "mx" => {
                     // Reject empty MX entries (#282 item 6 / RFC 8461 §3.2).
                     if value.is_empty() {
                         return None;
                     }
-                    policy.mx.push(value.into());
+                    mx.push(value.into());
                 }
                 "max_age" => {
                     // The field is an unsigned decimal number of seconds.
@@ -95,11 +90,19 @@ impl Policy {
                     if !value.bytes().all(|b| b.is_ascii_digit()) {
                         return None;
                     }
-                    policy.max_age = value.parse().ok()?;
+                    max_age.get_or_insert(value.parse().ok()?);
                 }
                 _ => {}
             }
         }
+        let policy = Self {
+            mode: mode?.into(),
+            version: version?.into(),
+            mx,
+            max_age: max_age.unwrap_or(86400),
+            fetched,
+            id,
+        };
         policy.is_well_formed().then_some(policy)
     }
     fn valid(&self) -> bool {
@@ -180,7 +183,7 @@ impl MtaSts {
             let mut loaded = HashMap::new();
             if let Ok(rows) = crate::worker_query(
                 &self.db,
-                "SELECT domain,policy_json::text,to_char(fetched_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM mta_sts_policies",
+                "SELECT domain,policy_json::text,to_char(fetched_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM mta_sts_policies ORDER BY fetched_at, domain",
                 &[],
             )
             .await
@@ -197,7 +200,8 @@ impl MtaSts {
                         continue;
                     };
                     if let Some(policy) = Policy::from_json(&raw, fetched).filter(Policy::valid) {
-                        loaded.insert(domain, policy);
+                        // Keep the newest valid policy across legacy case variants.
+                        loaded.insert(domain.to_ascii_lowercase(), policy);
                     }
                 }
             }
@@ -206,6 +210,8 @@ impl MtaSts {
     }
     pub async fn lookup(&self, domain: &str) -> Option<Policy> {
         self.initialize().await;
+        let domain = domain.to_ascii_lowercase();
+        let domain = domain.as_str();
         let cached = {
             let cache = self.cache.lock().await;
             cache
@@ -266,7 +272,7 @@ impl MtaSts {
             }
             let _ = crate::worker_query(
                 &self.db,
-                "DELETE FROM mta_sts_policies WHERE domain = $1",
+                "DELETE FROM mta_sts_policies WHERE lower(domain COLLATE \"C\") = $1",
                 &[(&domain, Type::TEXT)],
             )
             .await;
@@ -343,6 +349,41 @@ mod tests {
         );
         assert_eq!(discover_policy_id(&["v=STSv1".into()]), None);
         assert_eq!(discover_policy_id(&["v=STSv1; id=".into()]), None);
+    }
+
+    #[test]
+    fn fetched_policy_keeps_first_singletons_and_all_mx_entries() {
+        let body = b"version: STSv1\nMODE: none\nmode: enforce\nmx: mx.example.test\nmax_age: 60\n\
+                     mode: none\nmax_age: 0\nmx: backup.example.test\n";
+        let policy = Policy::from_body(body, 0, None).unwrap();
+        assert_eq!(policy.mode, "enforce");
+        assert_eq!(policy.max_age, 60);
+        assert!(policy.matches("mx.example.test"));
+        assert!(policy.matches("backup.example.test"));
+        assert!(Policy::from_body(
+            b"version: STSv2\nversion: STSv1\nmode: none\nmax_age: 0\n",
+            0,
+            None,
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_enforcement_applies_to_mixed_case_recipient_domains() {
+        let pool = WorkerPool::from_dsn("application_name=setjoin-smtp-test", 1).unwrap();
+        let sts = MtaSts::new(pool);
+        let policy = Policy::from_body(
+            b"version: STSv1\nmode: enforce\nmx: mx.example.test\nmax_age: 3600\n",
+            jiff::Timestamp::now().as_nanosecond(),
+            None,
+        )
+        .unwrap();
+        *sts.cache.lock().await = Some(HashMap::from([("example.test".into(), policy)]));
+
+        let cached = sts.lookup("ExAmPlE.TEST").await.unwrap();
+        assert_eq!(cached.mode, "enforce");
+        assert!(!cached.matches("other.example.test"));
+        assert!(sts.lookup("sub.example.test").await.is_none());
     }
 
     #[test]

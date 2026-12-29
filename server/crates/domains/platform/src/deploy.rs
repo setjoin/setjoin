@@ -193,7 +193,16 @@ fn verify_output(kind: commands::VerifyKind, output: &[u8]) -> Result<(), String
     match kind {
         commands::VerifyKind::None => Ok(()),
         commands::VerifyKind::PrimaryReplication => {
-            if stdout.contains("(0 rows)") || !stdout.to_ascii_lowercase().contains("streaming") {
+            let streaming = stdout.lines().any(|line| {
+                let fields: Vec<_> = line.split('|').map(str::trim).collect();
+                match fields.as_slice() {
+                    [_, _, .., state, _, _] | [_, state] | [state] => {
+                        state.eq_ignore_ascii_case("streaming")
+                    }
+                    _ => false,
+                }
+            });
+            if stdout.contains("(0 rows)") || !streaming {
                 Err("no active streaming replicas reported by pg_stat_replication".into())
             } else {
                 Ok(())
@@ -614,7 +623,7 @@ impl Inner {
                             extra.extend(job.secrets);
                             let error = redact(error.as_bytes(), &extra);
                             let output = redact(&output, &extra);
-                            if job.nonfatal {
+                            if job.nonfatal && !run.cancel.is_cancelled() {
                                 continue;
                             }
                             let mut detail = job.prefix.into_bytes();
@@ -656,6 +665,22 @@ impl Inner {
 #[cfg(test)]
 mod secfix11_tests {
     use super::*;
+
+    #[test]
+    fn primary_replication_requires_streaming_in_the_state_column() {
+        use commands::VerifyKind::PrimaryReplication;
+
+        for output in [
+            "replicator | streaming | catchup | async | 0",
+            "streaming | replica | startup | async | 0",
+            "replicator | replica | not streaming | async | 0",
+            "replicator | replica | catchup | async | 0\n[stderr]\nstreaming",
+        ] {
+            assert!(verify_output(PrimaryReplication, output.as_bytes()).is_err());
+        }
+        let active = b"replicator | replica | streaming | async | 0\n(1 row)\n";
+        assert!(verify_output(PrimaryReplication, active).is_ok());
+    }
     #[test]
     fn diagnostics_preserve_text_or_withhold_the_entire_malformed_value() {
         assert_eq!(diagnostic("a<&>雪".as_bytes()), "a<&>雪");

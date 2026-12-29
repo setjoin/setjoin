@@ -372,6 +372,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_sidecars_refuse_startup_even_with_matching_digests() -> Result<(), std::io::Error> {
+        for (coding, suffix) in [("br", ".br"), ("gzip", ".gz")] {
+            let build = Build::new();
+            let path = build.0.join(website::MANIFEST);
+            let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            let sidecar = format!("{JS}{suffix}");
+            fs::write(build.0.join(&sidecar[1..]), b"")?;
+            manifest["assets"][1]["representations"][coding] = json!({
+                "path": sidecar, "bytes": 0,
+                "sha256": format!("{:x}", Sha256::digest(b""))
+            });
+            fs::write(path, manifest.to_string())?;
+            assert_eq!(
+                Website::load(&build.0).err().as_deref(),
+                Some("misbound static sidecar"),
+                "{coding}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn positional_manifest_asset_and_sidecar_refuse_startup() {
         let build = Build::new();
         let path = build.0.join(website::MANIFEST);

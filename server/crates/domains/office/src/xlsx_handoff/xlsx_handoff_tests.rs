@@ -418,6 +418,33 @@ fn reject_unknown_macro_protected_and_corrupt_packages_before_edit() {
 }
 
 #[test]
+fn rejects_zip64_directory_even_when_classic_counts_match() {
+    let mut bytes = sample();
+    let end = bytes.split_off(bytes.len() - 22);
+    let count = u16::from_le_bytes([end[10], end[11]]);
+    let size = u32::from_le_bytes(end[12..16].try_into().unwrap());
+    let offset = u32::from_le_bytes(end[16..20].try_into().unwrap());
+    let record = bytes.len() as u64;
+    bytes.extend_from_slice(b"PK\x06\x06");
+    bytes.extend_from_slice(&44u64.to_le_bytes());
+    bytes.extend_from_slice(&[45, 0, 45, 0]);
+    bytes.extend_from_slice(&[0; 8]);
+    for value in [u64::from(count), count.into(), size.into(), offset.into()] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"PK\x06\x07");
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&record.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&end);
+
+    let archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(archive.len(), usize::from(count));
+    assert_eq!(archive.offset(), 0);
+    assert_eq!(read(&bytes).err(), Some(Refusal::InvalidPackage));
+}
+
+#[test]
 fn enforce_package_directory_expansion_and_sheet_limits() {
     let bytes = sample();
     let big = vec![0; LIMITS.max_package_bytes + 1];

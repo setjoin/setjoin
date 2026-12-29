@@ -22,7 +22,7 @@ fn valid_provider(id: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-fn valid_lock(bytes: &[u8]) -> bool {
+pub(super) fn valid_lock(bytes: &[u8]) -> bool {
     (1..=16_384).contains(&bytes.len())
         && std::str::from_utf8(bytes).is_ok_and(|value| {
             value.chars().count() <= 4096

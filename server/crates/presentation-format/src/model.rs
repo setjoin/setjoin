@@ -1130,6 +1130,10 @@ fn next_slide_number(entries: &Entries, content_types: &ContentTypes) -> Option<
         if !entries.contains_key(&part)
             && !entries.contains_key(&rels)
             && !content_types.overrides.contains_key(&part)
+            && content_types
+                .overrides
+                .get(&rels)
+                .is_none_or(|kind| kind == RELS_CT)
         {
             return Some(number);
         }
@@ -1711,6 +1715,25 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             "presentation has slide relationships not referenced by p:sldIdLst",
         ));
     }
+    for rel in root_rels.iter().chain(&presentation_rels) {
+        let expected = match rel.kind.as_str() {
+            RT_CORE => CORE_CT,
+            RT_EXTENDED => APP_CT,
+            RT_VIEW_PROPS => VIEW_PROPS_CT,
+            RT_TABLE_STYLES => TABLE_STYLES_CT,
+            RT_THEME => THEME_CT,
+            _ => continue,
+        };
+        if expected_content_type(&rel.resolved) != Some(expected) {
+            return Err(ro(
+                ReadOnlyCode::UnsupportedRelationship,
+                format!(
+                    "relationship {} of type {} cannot target {}",
+                    rel.id, rel.kind, rel.resolved
+                ),
+            ));
+        }
+    }
     let disk_slide_parts: BTreeSet<&String> = entries
         .keys()
         .filter(|name| numbered_part(name, "ppt/slides/slide", ".xml"))
@@ -2236,6 +2259,32 @@ mod tests {
     }
 
     #[test]
+    fn property_and_theme_relationships_cannot_target_a_layout() {
+        for (part, target) in [
+            ("_rels/.rels", "docProps/core.xml"),
+            ("_rels/.rels", "docProps/app.xml"),
+            (PRESENTATION_RELS_PART, "viewProps.xml"),
+            (PRESENTATION_RELS_PART, "tableStyles.xml"),
+            (PRESENTATION_RELS_PART, "theme/theme1.xml"),
+        ] {
+            let mut fixture = Fixture::standard();
+            fixture.replace(
+                PRESENTATION_RELS_PART,
+                "</Relationships>",
+                &format!(
+                    r#"<Relationship Id="rId9" Type="{RT_THEME}" Target="theme/theme1.xml"/></Relationships>"#
+                ),
+            );
+            assert!(crate::open(fixture.bytes()).is_editable());
+            fixture.replace(part, target, "/ppt/slideLayouts/slideLayout1.xml");
+            let bytes = fixture.bytes();
+            let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+            assert!(refused.has_code(ReadOnlyCode::UnsupportedRelationship));
+            assert_eq!(refused.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
     fn slide_layout_relationship_requires_a_nonblank_id() {
         use crate::ltsc_2024_transitions::{preflight_pptx, PreflightError};
 
@@ -2288,6 +2337,24 @@ mod tests {
         doc.add_slide().unwrap();
         let reopened = editable(doc.to_bytes().unwrap());
         assert_eq!(reopened.snapshot().slides[4].part, "ppt/slides/slide6.xml");
+    }
+
+    #[test]
+    fn new_slides_skip_conflicting_relationship_part_overrides() {
+        let mut fixture = Fixture::standard();
+        fixture.replace(
+            "[Content_Types].xml",
+            "</Types>",
+            r#"<Override PartName="/ppt/slides/_rels/SLIDE5.xml.rels" ContentType="application/xml"/></Types>"#,
+        );
+        let mut doc = editable(fixture.bytes());
+        doc.add_slide().unwrap();
+        let reopened = editable(doc.to_bytes().unwrap());
+        assert_eq!(reopened.snapshot().slides[4].part, "ppt/slides/slide6.xml");
+        assert!(doc.undo());
+        doc.duplicate_slide(SlideId(256)).unwrap();
+        let reopened = editable(doc.to_bytes().unwrap());
+        assert_eq!(reopened.snapshot().slides[1].part, "ppt/slides/slide6.xml");
     }
 
     #[test]

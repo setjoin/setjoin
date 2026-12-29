@@ -72,14 +72,16 @@
 
 		const signal = getAbortSignal();
 		let prevKey: DriveConflictSnapshot['current'] | undefined;
+		let previous: DriveConflictSnapshot['current'] = null;
 		const unsubscribe = untrack(() => queue?.subscribe(value => {
 			if (login.aborted || signal.aborted) return;
 			snapshot = value && { ...value };
 			const next = untrack(() => current);
-			if (next === prevKey) return;
+			if (next === prevKey && next?.kind === previous?.kind && next?.fileName === previous?.fileName
+				&& next?.copyName === previous?.copyName && next?.onResolve === previous?.onResolve) return;
 			reviewing = false;
-			if (next === undefined) return;
 			prevKey = next;
+			previous = next ? { ...next } : null;
 			if (next === null) completed = undefined;
 		}));
 		function revoke() {
@@ -137,7 +139,7 @@
 								const signal = AbortSignal.any([active.login, cancel]);
 								signal.throwIfAborted();
 								await head.onResolve(resolution, signal);
-								if (!signal.aborted && session === active && head === current) {
+								if (!signal.aborted && reviewing && session === active && head === current) {
 									completed = { session: active, head: new WeakRef(head) };
 								}
 							}}

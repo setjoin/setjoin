@@ -39,7 +39,11 @@ fn target(node: Node<'_, '_>) -> Result<Option<ObjectId>> {
     let choice = container
         .first_element_child()
         .ok_or(MediaError::InvalidTiming)?;
-    if choice.next_sibling_element().is_some() {
+    if choice.next_sibling_element().is_some()
+        || choice.first_element_child().is_some()
+        || has_non_whitespace_text(container)
+        || has_non_whitespace_text(choice)
+    {
         return Err(MediaError::InvalidTiming);
     }
     if is_el(choice, PM_NS, "sldTgt") {

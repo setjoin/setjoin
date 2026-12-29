@@ -20,18 +20,29 @@ pub const PROFILE_UPDATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// RLS filters inputs, but an ungrouped aggregate still emits a row.
+// Only the verified user should receive a zero for an empty result.
+macro_rules! user_count_scope {
+    () => {
+        " HAVING $1::bigint::text = current_setting('app.current_user_id', true)"
+    };
+}
+
 pub const QUOTA_GET: SqlContract = SqlContract {
     id: "user_settings.quota_get",
     domain: "user-settings",
-    sql: "SELECT COALESCE(SUM(used_bytes), 0)::text, COALESCE(SUM(quota_bytes), 0)::text \
-          FROM mailboxes WHERE user_id = $1",
+    sql: concat!(
+        "SELECT COALESCE(SUM(used_bytes), 0)::text, COALESCE(SUM(quota_bytes), 0)::text \
+         FROM mailboxes WHERE user_id = $1",
+        user_count_scope!()
+    ),
     params: &[Type::INT8],
     columns: &[
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
     ],
     scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
+    rls_check: RlsCheck::PrepareExplainAndRlsDenyProbe,
     audit: SqlAuditPosture::Standard,
 };
 
@@ -150,11 +161,14 @@ pub const SIGNATURE_LIST: SqlContract = SqlContract {
 pub const SIGNATURE_OTHERS: SqlContract = SqlContract {
     id: "user_settings.signature_others",
     domain: "user-settings",
-    sql: "SELECT COUNT(*)::bigint FROM user_signatures WHERE user_id = $1 AND alias_email <> $2",
+    sql: concat!(
+        "SELECT COUNT(*)::bigint FROM user_signatures WHERE user_id = $1 AND alias_email <> $2",
+        user_count_scope!()
+    ),
     params: &[Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
+    rls_check: RlsCheck::PrepareExplainAndRlsDenyProbe,
     audit: SqlAuditPosture::Standard,
 };
 
@@ -456,21 +470,14 @@ pub const LOGIN_HISTORY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-// RLS filters inputs, but COUNT still emits a row. Only the verified user
-// should receive a zero count when there are no matching events or devices.
-macro_rules! user_count_scope {
-    () => {
-        " HAVING $1::bigint::text = current_setting('app.current_user_id', true)"
-    };
-}
-
 pub const LOGIN_HISTORY_SUMMARY: SqlContract = SqlContract {
     id: "user_settings.login_history_summary",
     domain: "user-settings",
     sql: concat!(
-        "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, COALESCE(to_char(MIN(occurred_at) AT TIME ZONE 'UTC', ",
+        "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, \
+         CASE WHEN COUNT(*) = 0 THEN '' ELSE to_char(MIN(occurred_at) AT TIME ZONE 'UTC', ",
         rfc3339_fmt!(),
-        "), '') \
+        ") END \
          FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - interval '7 days'",
         user_count_scope!()
     ),
@@ -672,6 +679,8 @@ mod tests {
     #[test]
     fn account_counts_gate_the_aggregate_row_on_user_scope() {
         for contract in [
+            QUOTA_GET,
+            SIGNATURE_OTHERS,
             LOGIN_HISTORY_SUMMARY,
             SECURITY_SCORE_FAILED_LOGINS,
             SECURITY_SCORE_DEVICE_COUNT,
@@ -692,6 +701,13 @@ mod tests {
     fn history_summary_formats_the_first_failure_in_utc() {
         let sql = LOGIN_HISTORY_SUMMARY.sql;
         assert!(sql.contains("to_char(MIN(occurred_at) AT TIME ZONE 'UTC', "));
+    }
+
+    #[test]
+    fn history_summary_defaults_since_only_for_zero_failures() {
+        let sql = LOGIN_HISTORY_SUMMARY.sql;
+        assert!(sql.contains("CASE WHEN COUNT(*) = 0 THEN '' ELSE to_char(MIN(occurred_at)"));
+        assert!(!sql.contains("COALESCE"));
     }
 
     #[test]

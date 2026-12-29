@@ -50,7 +50,7 @@
 		const { id, name: rawName, resourceType, bookingPolicy, capacity } = value as Record<string, unknown>;
 		if (typeof rawName !== 'string' || /\p{Surrogate}/u.test(rawName)) throw new Error();
 		const name = rawName.replace(/\p{Bidi_Control}/gu, '').trim();
-		if (!isPositiveBigIntId(id) || !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(name)
+		if (!isPositiveBigIntId(id) || !/[^\s\u2800\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(name)
 			|| (resourceType !== 'room' && resourceType !== 'equipment')
 			|| (bookingPolicy !== 'manual' && bookingPolicy !== 'auto-accept' && bookingPolicy !== 'decline-conflict')
 			|| (capacity != null && (typeof capacity !== 'number' || !Number.isSafeInteger(capacity) || capacity < 0))) {

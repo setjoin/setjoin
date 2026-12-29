@@ -31,9 +31,9 @@ use crate::model::{
     RT_SLIDE_MASTER, RT_THEME,
 };
 use crate::ooxml::{
-    append_child_markup, child, element_children, insert_attr, is_el, parse_xml, part_text,
-    replace_element_inner, splice, valid_drawing_transform, xml_escape_attr, A_NS, PKG_REL_NS,
-    PM_NS,
+    append_child_markup, child, element_children, has_non_whitespace_text, insert_attr, is_el,
+    parse_xml, part_text, replace_element_inner, splice, valid_drawing_transform, xml_escape_attr,
+    A_NS, PKG_REL_NS, PM_NS,
 };
 use crate::slide;
 
@@ -1876,6 +1876,26 @@ pub(crate) fn set_placeholder_geometry(
     }
     let shape = unique_placeholder(root, part, selector)?;
     let updated = if let Some(xfrm) = shape_transform(shape)? {
+        if has_non_whitespace_text(xfrm)
+            || xfrm.children().filter(Node::is_element).any(|node| {
+                let fields = if is_el(node, A_NS, "off") {
+                    ["x", "y"]
+                } else if is_el(node, A_NS, "ext") {
+                    ["cx", "cy"]
+                } else {
+                    return true;
+                };
+                node.first_element_child().is_some()
+                    || has_non_whitespace_text(node)
+                    || node
+                        .attributes()
+                        .any(|attr| attr.namespace().is_some() || !fields.contains(&attr.name()))
+            })
+        {
+            return Err(invalid_edit(format!(
+                "{part}: geometry edit would discard unsupported a:xfrm content"
+            )));
+        }
         let (off, ext) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry)?;
         replace_element_inner(&xml, xfrm.range(), &format!("{off}{ext}"))
             .ok_or_else(|| invalid_edit(format!("{part}: could not rewrite a:xfrm")))?
@@ -2750,6 +2770,39 @@ mod tests {
             assert_eq!(doc.to_bytes().unwrap(), before);
             assert!(doc.redo());
             assert!(doc.snapshot().slides[0].hidden);
+        }
+    }
+
+    #[test]
+    fn geometry_edits_cannot_discard_unmodeled_transform_content() {
+        for inner in [
+            r#"<a:off x="1" y="2"/><extra xmlns="urn:extension"/>"#,
+            r#"<a:ext cx="3" cy="4" xmlns:e="urn:extension" e:cx="5"/>"#,
+            r#"<a:off x="1" y="2"><extra xmlns="urn:extension"/></a:off>"#,
+            r#"<a:ext cx="3" cy="4">data</a:ext>"#,
+            "data",
+        ] {
+            let mut deck = Fixture::standard();
+            let props = format!("<p:spPr><a:xfrm>{inner}</a:xfrm></p:spPr>");
+            add_shape(
+                &mut deck,
+                LAYOUT_PART,
+                &slide_shape(2, BODY).replace("<p:spPr/>", &props),
+            );
+            let mut doc = editable(deck.bytes());
+            let before = doc.to_bytes().unwrap();
+            doc.set_slide_hidden(FIRST, true).unwrap();
+            assert!(doc.undo());
+            assert!(matches!(
+                doc.set_placeholder_geometry(
+                    LAYOUT_PART,
+                    PlaceholderRef::by_idx(7),
+                    Geometry::new(10, 20, 30, 40),
+                ),
+                Err(EditError::InvalidEdit(detail)) if detail.contains("would discard")
+            ));
+            assert_eq!(doc.to_bytes().unwrap(), before);
+            assert!(doc.redo());
         }
     }
 

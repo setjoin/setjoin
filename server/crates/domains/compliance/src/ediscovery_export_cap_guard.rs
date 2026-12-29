@@ -87,12 +87,13 @@ impl Policy {
             if primaries > chunks + 1 {
                 return Err(Error::InvalidBundle);
             }
-            // A duplicate repeats whole chunks. Their unused capacity cannot
-            // exceed the unused capacity of the entire bundle per duplicate.
+            // Each repeated chunk and each duplicate can omit at most the
+            // bundle's unused capacity. More chunks only add to the byte floor.
             let capacity = MAX_CHUNK_BYTES.min(exported);
             let unused = chunks * capacity - exported;
-            let required = duplicate_bytes.div_ceil(capacity) * capacity - duplicate_bytes;
-            if required > duplicates * unused {
+            let min_chunks = duplicate_bytes.div_ceil(capacity);
+            let required = min_chunks * capacity - duplicate_bytes;
+            if required > duplicates.min(min_chunks) * unused {
                 return Err(Error::InvalidBundle);
             }
             let other_nonempty = primaries.saturating_sub(2);
@@ -916,6 +917,26 @@ mod tests {
             summary.chunk_count += 1;
             assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
         }
+    }
+
+    #[test]
+    fn empty_duplicates_cannot_lower_the_minimum_nonempty_eml_chunk() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 5;
+        summary.inventory.primary_count = 3;
+        summary.inventory.duplicate_count = 2;
+        summary.chunk_count = 2;
+        summary.bundle_bytes = 2 * MAX_CHUNK_BYTES - 2;
+        summary.inventory.exported_bytes = summary.bundle_bytes;
+        // Repeat the empty primary and the smaller of the two nonempty files.
+        summary.inventory.logical_bytes = summary.bundle_bytes + MAX_CHUNK_BYTES - 2;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+        summary.inventory.logical_bytes -= 1;
+        assert_eq!(
+            POLICY.check_summary(Format::Eml, summary),
+            Err(Error::InvalidBundle)
+        );
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
     }
 
     #[test]

@@ -28,7 +28,7 @@
 	let ended = $state(false);
 	let filter = $state<Filter>('shared');
 	let refresh = $state(0);
-	let snapshot = $state.raw<SharedSnapshot | null>(null);
+	let snapshot = $state.raw<{ source: SharedSnapshot } | null>(null);
 	let loading = $state(false);
 	let failed = $state(false);
 	let now = $state(0);
@@ -37,7 +37,7 @@
 	let publication: AbortController | undefined;
 	let attemptScope: typeof scope = null;
 	const attempts = new SvelteMap<string, 'sending' | 'sent' | 'unknown'>();
-	const rows = $derived(scope && snapshot ? projectRows(scope, snapshot, filter, now) : []);
+	const rows = $derived(scope && snapshot ? projectRows(scope, snapshot.source, filter, now) : []);
 
 	function closeReview() {
 		review = null;
@@ -49,7 +49,7 @@
 		publication = value?.resend ? new AbortController() : undefined;
 		closeReview();
 		now = Date.now();
-		snapshot = value;
+		snapshot = value && { source: value };
 	}
 
 	$effect.pre(() => {
@@ -136,7 +136,7 @@
 
 	async function resend() {
 		const session = scope;
-		const source = snapshot;
+		const source = snapshot?.source;
 		if (!review || !session || session.login.aborted || !source?.resend || !publication) return;
 		const ref = confirmedResend(session, source, filter, review, confirmed, Date.now());
 		closeReview();
@@ -225,7 +225,7 @@
 									<p role="status">{text[attempt]}</p>
 								{:else}
 									{@render audience(link)}
-									{#if snapshot?.resend}
+									{#if snapshot?.source.resend}
 										<Button variant="secondary" aria-haspopup="dialog" aria-label={text.review + ' · ' + row.name}
 											onclick={() => startReview(row)}>{text.review}</Button>
 									{:else}

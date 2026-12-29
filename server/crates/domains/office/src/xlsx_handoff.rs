@@ -1,6 +1,7 @@
 //! Pinned XLSX editing through the Office save contract.
 #![forbid(unsafe_code)]
 
+use crate::external_editor::valid_lock;
 use crate::{deadline, decode, invalid, sql, token_hash, token_hash_bytes, user_envelope, Launch};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -92,8 +93,18 @@ fn read(bytes: &[u8]) -> Result<Workbook, Refusal> {
     if count > LIMITS.max_entries {
         return Err(Refusal::Limit);
     }
+    let directory_size = u32::from_le_bytes([end[12], end[13], end[14], end[15]]);
+    let directory_offset = u32::from_le_bytes([end[16], end[17], end[18], end[19]]);
+    if u64::from(directory_offset) + u64::from(directory_size) != (bytes.len() - 22) as u64
+        || bytes[bytes.len().saturating_sub(42)..].starts_with(b"PK\x06\x07")
+    {
+        return Err(Refusal::InvalidPackage);
+    }
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| Refusal::InvalidPackage)?;
-    if archive.len() != count || archive.offset() != 0 {
+    if archive.len() != count
+        || archive.offset() != 0
+        || archive.central_directory_start() != u64::from(directory_offset)
+    {
         return Err(Refusal::InvalidPackage);
     }
     // Detect hidden local entries, overlapping data and ambiguous names
@@ -542,7 +553,7 @@ impl Prepared {
             || key.contains('\0')
             || request.token.is_empty()
             || request.token.len() > 4096
-            || request.lock.is_some_and(|v| v.is_empty() || v.len() > 1024)
+            || request.lock.is_some_and(|v| !valid_lock(v.as_bytes()))
         {
             return CommandOutcome::RolledBack(Rejection::Body(invalid()));
         }
