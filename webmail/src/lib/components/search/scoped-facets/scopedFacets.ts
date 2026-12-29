@@ -108,17 +108,19 @@ export function projectScopedFacets(
 	if (!snapshot) return { rows: [], facets: [] };
 	const hitSnapshot = snapshotItems<SearchHit>(hits);
 	if (!hitSnapshot) return { rows: [], facets: [] };
+	const grantIdentities = snapshot.map(itemKey);
 	const scopeIsCurrent = () => own(acl, 'grants') === decisions && own(page, 'hits') === hits
 		&& canSearchScope(scopeKey, page, acl)
 		&& decisions.length === snapshot.length && hits.length === hitSnapshot.length;
-	const snapshotIsCurrent = () => scopeIsCurrent()
+	const snapshotIsCurrent = () => snapshot.every((grant, i) => itemKey(grant)?.key === grantIdentities[i]?.key)
+		&& scopeIsCurrent()
 		&& snapshot.every((grant, i) => Object.hasOwn(decisions, i) && decisions[i] === grant)
 		&& hitSnapshot.every((hit, i) => Object.hasOwn(hits, i) && hits[i] === hit);
 
 	// A conflicting decision must never be resolved by grant order.
 	const grants = new SvelteMap<string, { index: number; version: string; canReadSnippet: boolean } | null>();
 	for (const [index, grant] of snapshot.entries()) {
-		const identity = itemKey(grant);
+		const identity = grantIdentities[index];
 		if (!identity) continue;
 		const { key, explicit } = identity;
 		const version = !grants.has(key) && explicit && hasOwnRef(grant) && own(grant, 'canReadTitle') === true

@@ -121,6 +121,21 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it('rejects a denial retargeted in place during permission evaluation in either grant order', () => {
+		const hit = { ...file, get title(): never { throw new Error('Read disputed title'); } };
+		for (const [before, after] of [[file.id, 'other'], ['other', file.id]] as const) {
+			for (const denialFirst of [true, false]) {
+				const deny = { ...grant(file), id: before, canReadTitle: false };
+				const allow = {
+					...grant(file),
+					get canReadTitle() { deny.id = after; return true; },
+				};
+				const grants = denialFirst ? [deny, allow] : [allow, deny];
+				expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
+			}
+		}
+	});
+
 	it('rejects an in-place hit replacement during permission evaluation before reading its title', () => {
 		const hits = [file];
 		const decision = {
@@ -193,6 +208,17 @@ describe('projectScopedFacets', () => {
 		};
 		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, {
 			...acl, grants: [earlier, grant(file)],
+		})).toStrictEqual(empty);
+	});
+
+	it('discards rows and facets if the last preview retargets a denial to an earlier hit', () => {
+		const deny = { ...grant(transcript), id: 'other', canReadTitle: false };
+		const hit = {
+			...file,
+			get snippet() { deny.id = transcript.id; return 'Last preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, {
+			...acl, grants: [grant(transcript), grant(file), deny],
 		})).toStrictEqual(empty);
 	});
 
