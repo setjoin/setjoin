@@ -186,6 +186,29 @@ describe('ReadingPane', () => {
 		expect(onAddTag).toHaveBeenCalledWith('label');
 	});
 
+	it('keeps tag input local to its mailbox and ignores IME confirmation', async () => {
+		const onCreateTag = vi.fn();
+		const view = render(ReadingPane, {
+			accountId: '42', email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onCreateTag }),
+		});
+		const open = () => fireEvent.click(view.getByRole('button', { name: '+ tag' }));
+		await open();
+		const input = view.getByPlaceholderText('Create new tag...');
+		await fireEvent.input(input, { target: { value: 'Pending' } });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+		expect(onCreateTag).not.toHaveBeenCalled();
+		expect(input).toHaveValue('Pending');
+		await view.rerender({ accountId: '77' });
+		expect(view.queryByRole('region', { name: 'Tags' })).toBeNull();
+		await open();
+		const next = view.getByPlaceholderText('Create new tag...');
+		expect(next).toHaveValue('');
+		await fireEvent.input(next, { target: { value: 'Current' } });
+		await fireEvent.keyDown(next, { key: 'Enter' });
+		expect(onCreateTag).toHaveBeenCalledExactlyOnceWith('Current');
+	});
+
 	it('renders breadcrumb label for nested tags', () => {
 		const parent = makeTag('mb1', 'Finance', 'blue');
 		const child = makeTag('mb2', 'Invoices', 'teal', 'mb1');
@@ -645,6 +668,16 @@ describe('ReadingPane — A2 triage actions', () => {
 		expect(onFollowUp).toHaveBeenCalledOnce();
 		const sel = onFollowUp.mock.calls[0][0];
 		expect(sel.dueAt instanceof Date).toBe(true);
+	});
+
+	it.each(['reminders.snooze', 'triage.follow_up'] as const)('closes %s when the selected message changes', async label => {
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onFollowUp: vi.fn() }),
+		});
+		await fireEvent.click(view.getByRole('button', { name: t(label) }));
+		expect(view.container.querySelector('.sj-reading-pane__snooze-dropdown')).toBeInTheDocument();
+		await view.rerender({ email: makeEmail({ id: 'e2' }) });
+		expect(view.container.querySelector('.sj-reading-pane__snooze-dropdown')).toBeNull();
 	});
 
 	it('shows a due-date chip when flagDueAt is set', () => {
@@ -1345,6 +1378,33 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(chips).toHaveLength(3);
 			await fireEvent.click(chips[0]);
 			expect(textarea.value).toBe('Sounds good');
+		});
+
+		it.each([true, false])('protects the draft on access revocation (suggestions pending %s)', async pending => {
+			const result = Promise.withResolvers<string>();
+			vi.mocked(assistComplete).mockReturnValueOnce(result.promise);
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const input = view.container.querySelector('textarea')!;
+			await fireEvent.focus(input);
+			expect(assistComplete).toHaveBeenCalledOnce();
+			if (!pending) {
+				result.resolve('Suggested');
+				await view.findByRole('button', { name: /Use suggested reply/ });
+			}
+			await fireEvent.input(input, { target: { value: 'My reply' } });
+			await view.rerender({ composeDisabled: true, composeDisabledReason: 'Read only' });
+			if (pending) result.resolve('Suggested');
+			await result.promise;
+			await tick();
+			expect(input).toBeDisabled();
+			expect(view.queryByRole('button', { name: /Use suggested reply/ })).toBeNull();
+			expect(input).toHaveValue('My reply');
+			if (pending) {
+				await view.rerender({ composeDisabled: false });
+				expect(view.queryByRole('button', { name: /Use suggested reply/ })).toBeNull();
+			}
 		});
 
 		it('deduplicates normalized suggestions before rendering the three keyed chips', async () => {

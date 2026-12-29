@@ -93,6 +93,7 @@
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			handleRowClick();
