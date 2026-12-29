@@ -35,6 +35,20 @@ describe('ActiveSync partnership evidence', () => {
 		expect(reconcile(ambiguous).rows).toBeNull();
 	});
 
+	it('rejects an inherited wipe grant exposed while reading the device', () => {
+		const device = {
+			...phone,
+			canWipe: false,
+			get revoked() {
+				Reflect.deleteProperty(this, 'canWipe');
+				return false;
+			}
+		};
+		Object.setPrototypeOf(device, { canWipe: true });
+
+		expect(reconcile([device]).rows).toBeNull();
+	});
+
 	it('requires an unambiguous snapshot and explicit grants', () => {
 		const inherited = { ...phone };
 		Reflect.deleteProperty(inherited, 'revoked');

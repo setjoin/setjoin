@@ -32,9 +32,9 @@ export type WipeResult = 'accepted' | 'rejected' | 'revoked';
  */
 export type RequestWipe = (target: WipeTarget, signal: AbortSignal) => Promise<WipeResult>;
 
-const fields = [
-	'enrollmentId', 'deviceId', 'partnership', 'policyKey', 'previouslyActive', 'revoked', 'canWipe'
-] as const;
+function own<K extends keyof EasDevice>(row: EasDevice, field: K): EasDevice[K] | undefined {
+	return Object.hasOwn(row, field) ? row[field] : undefined;
+}
 
 /** Copy just the display and decision fields. Never choose between ambiguous targets. */
 function readDevices(devices: readonly EasDevice[] | null): readonly EasDevice[] | null {
@@ -47,12 +47,17 @@ function readDevices(devices: readonly EasDevice[] | null): readonly EasDevice[]
 		for (let i = 0; i < count; i++) {
 			if (!Object.hasOwn(devices, i)) return null;
 			const row = (devices as readonly EasDevice[])[i];
-			if (!row || typeof row !== 'object' || Array.isArray(row)
-				|| !fields.every(field => Object.hasOwn(row, field))) return null;
-			const { enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe } = row;
+			if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+			const enrollmentId = own(row, 'enrollmentId');
+			const deviceId = own(row, 'deviceId');
+			const partnership = own(row, 'partnership');
+			const policyKey = own(row, 'policyKey');
+			const previouslyActive = own(row, 'previouslyActive');
+			const revoked = own(row, 'revoked');
+			const canWipe = own(row, 'canWipe');
 			if (typeof enrollmentId !== 'string' || !enrollmentId.trim()
 				|| typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId)
-				|| !partnerships.includes(partnership) || !policies.includes(policyKey)
+				|| !partnership || !partnerships.includes(partnership) || !policyKey || !policies.includes(policyKey)
 				|| typeof previouslyActive !== 'boolean' || typeof revoked !== 'boolean'
 				|| typeof canWipe !== 'boolean') return null;
 			// Keep temporary lookups out of the panel's reactive dependencies.
