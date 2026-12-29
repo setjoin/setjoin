@@ -15,7 +15,7 @@ export async function expectGatewayPathGap<T extends Record<string, ErpApiPath>>
 	const catalog = readFileSync('../server/crates/edge-contract/src/erp_api_contract.rs', 'utf8');
 	const reducers = Array.from(catalog.matchAll(/^\s*(\d+),\s*"(erp_\w+)",/gm))
 		.filter(([, version]) => Number(version) === migration)
-		.map(([, reducer]) => reducer);
+		.map(([, , reducer]) => reducer);
 	expect(reducers.sort()).toStrictEqual(Object.keys(routes).sort());
 
 	const paths = reducers.map(reducer => ({
