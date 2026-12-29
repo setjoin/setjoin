@@ -3014,6 +3014,8 @@ mod tests {
         Ok(())
     }
 
+    mod calendar_recurrence;
+
     // MS-ASCMD Calendar FilterType 4 and MS-ASCAL Recurrence/Exceptions.
     // 1, 8 and 15 December 2026 are Tuesdays. The end of the first
     // appointment remains the trusted wire value for the whole series.
