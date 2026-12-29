@@ -215,6 +215,64 @@ fn toc_growth_changes_layout_until_the_cache_matches_the_saved_pages() {
 }
 
 #[test]
+fn long_toc_shares_a_prefix_when_default_namespace_fallback_is_taken() -> Result<(), Error> {
+    // The default namespace covers elements. Only the style attributes have
+    // a local Word prefix, and two other prefixes already have owners.
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let chapter = format!(
+        "<p><pPr><pStyle xmlns:s='{WML}' s:val='Heading1'/></pPr><r><t>Chapter</t></r></p>"
+    );
+    let chapters = chapter
+        .repeat(120)
+        .replacen("<p>", "<p xmlns:wToc1='urn:chapter'>", 1);
+    let xml = format!(
+        "<document xmlns='{WML}'><body xmlns:wToc='urn:body'>{chapters}\
+         <w:sectPr xmlns:w='{WML}' xmlns:r='{rel}'>\
+         <w:headerReference w:type='default' r:id='top'/></w:sectPr></body></document>"
+    );
+    let header = format!("<w:hdr xmlns:w='{WML}'><w:p/></w:hdr>");
+    let links = support::document_rels().replace(
+        "</Relationships>",
+        &format!(
+            "<Relationship Id='top' Type='{rel}/header' Target='header1.xml'/></Relationships>"
+        ),
+    );
+    let types = support::content_types().replace(
+        "</Types>",
+        "<Override PartName='/word/header1.xml' \
+         ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml'/>\
+         </Types>",
+    );
+    let input = package_with_parts(
+        "",
+        &[
+            ("word/document.xml", xml.as_bytes()),
+            ("word/header1.xml", header.as_bytes()),
+            ("word/_rels/document.xml.rels", links.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+        ],
+    );
+    let engine = Engine::default();
+    assert_eq!(engine.inspect(&input)?.headings.len(), 120);
+    let copy = engine.insert(&input, CODE)?;
+    let saved = document_text(&copy.docx);
+    assert!(saved.contains("xmlns:wToc='urn:body'"));
+    assert!(saved.contains("xmlns:wToc1='urn:chapter'"));
+    let original_count = xml.matches("xmlns").count();
+    assert_eq!(saved.matches("xmlns").count(), original_count + 1);
+    let report = engine.inspect(&copy.docx)?;
+    assert_eq!(report.headings.len(), 120);
+    assert_eq!(report.fields[0].entries.len(), 120);
+    for (entry, heading) in report.fields[0].entries.iter().zip(&report.headings) {
+        assert!(heading.bookmark.is_some());
+        assert_eq!(entry.hyperlink, heading.bookmark);
+    }
+    assert_eq!(engine.refresh(&copy.docx)?.docx, copy.docx);
+    assert_eq!(document_text(&input), xml);
+    Ok(())
+}
+
+#[test]
 fn locks_nested_fields_missing_conflicting_and_duplicate_targets() {
     let engine = Engine::default();
     for lock in ["1", "true", "on"] {

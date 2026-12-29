@@ -325,24 +325,40 @@ fn title_segment<'a, 'i>(
     (last, p.range().end)
 }
 
-// A default namespace alone cannot qualify WordprocessingML attributes. Share
-// one body declaration where the fallback is free. If it is already bound to
-// another namespace, keep the declarations local to the generated elements.
-const FALLBACK_PREFIX: &str = "wToc";
-
-fn wml_prefix<'a>(scope: Node<'a, '_>, bind_fallback: &mut bool) -> Option<&'a str> {
-    if scope.lookup_namespace_uri(Some("w")) == Some(WML_NS) {
-        return Some("w");
+// A default namespace alone cannot qualify WordprocessingML attributes.
+// Choose a body binding once, avoiding shadows in later heading scopes.
+fn unused_prefix(scope: Node<'_, '_>) -> String {
+    let mut used = BTreeSet::new();
+    for node in scope.document().descendants().filter(Node::is_element) {
+        for name in node.namespaces().filter_map(|ns| ns.name()) {
+            if name.starts_with("wToc") {
+                used.insert(name);
+            }
+        }
     }
-    let prefix = scope
-        .namespaces()
-        .filter(|ns| ns.uri() == WML_NS)
-        .find_map(|ns| ns.name());
-    if prefix.is_none() && scope.lookup_namespace_uri(Some(FALLBACK_PREFIX)).is_none() {
-        *bind_fallback = true;
-        return Some(FALLBACK_PREFIX);
+    let mut prefix = String::from("wToc");
+    let mut suffix = 0;
+    while used.contains(prefix.as_str()) {
+        suffix += 1;
+        prefix = format!("wToc{suffix}");
     }
     prefix
+}
+
+fn wml_prefix<'a>(scope: Node<'a, '_>, fallback: &'a mut Option<String>) -> &'a str {
+    if scope.lookup_namespace_uri(Some("w")) == Some(WML_NS) {
+        return "w";
+    }
+    if let Some(prefix) = scope
+        .namespaces()
+        .filter(|ns| ns.uri() == WML_NS)
+        .find_map(|ns| ns.name())
+    {
+        return prefix;
+    }
+    fallback
+        .get_or_insert_with(|| unused_prefix(scope))
+        .as_str()
 }
 
 // A bookmark must sit outside hyperlinks and preserved fields. fields::scan
@@ -378,7 +394,7 @@ fn bookmark_xml(
     segment_end: usize,
     id: u32,
     name: &str,
-    prefix: Option<&str>,
+    prefix: &str,
 ) -> Result<String> {
     let raw = &xml[p.range()];
     let mut start = p
@@ -416,13 +432,9 @@ fn bookmark_xml(
         }
         start = cut.range().end - p.range().start;
     }
-    let (prefix, decl) = match prefix {
-        Some(prefix) => (prefix, String::new()),
-        None => ("w", format!(" xmlns:w=\"{WML_NS}\"")),
-    };
     Ok(format!(
-        "{}{close_run}<{prefix}:bookmarkStart{decl} {prefix}:id=\"{id}\" {prefix}:name=\"{name}\"/>\
-         {open_run}{}<{prefix}:bookmarkEnd{decl} {prefix}:id=\"{id}\"/>{}",
+        "{}{close_run}<{prefix}:bookmarkStart {prefix}:id=\"{id}\" {prefix}:name=\"{name}\"/>\
+         {open_run}{}<{prefix}:bookmarkEnd {prefix}:id=\"{id}\"/>{}",
         &raw[..start],
         &raw[start..end],
         &raw[end..]
@@ -431,10 +443,7 @@ fn bookmark_xml(
 
 // fields::render emits standalone paragraphs. Only their common parent survives
 // replacement, so a binding on the old first paragraph cannot be inherited.
-fn field_xml(parent: Node<'_, '_>, rendered: String, prefix: Option<&str>) -> Result<String> {
-    let Some(prefix) = prefix else {
-        return Ok(rendered);
-    };
+fn field_xml(parent: Node<'_, '_>, rendered: String, prefix: &str) -> Result<String> {
     let opening = format!("<w:p xmlns:w=\"{WML_NS}\">");
     let xml = rendered.replace(&opening, "<w:p>");
     if prefix == "w" {
@@ -509,7 +518,7 @@ pub(super) fn build(
     };
     let mut books = Bookmarks::collect(body, &fields)?;
     let mut changes = Changes::default();
-    let mut bind_fallback = false;
+    let mut fallback = None;
     let mut headings = Vec::new();
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
@@ -541,7 +550,7 @@ pub(super) fn build(
         let mut bookmark = books.existing(p, start..end);
         if write && bookmark.is_none() && content_lock(paragraph).is_none() {
             let (id, name) = books.allocate();
-            let prefix = wml_prefix(p, &mut bind_fallback);
+            let prefix = wml_prefix(p, &mut fallback);
             changes.replace(
                 p.range(),
                 bookmark_xml(&input.xml, p, boundary, end, id, &name, prefix)?,
@@ -597,16 +606,16 @@ pub(super) fn build(
             let parent = first.parent_element().ok_or(invalid(first, "TOC parent"))?;
             let end = paragraphs[field.paragraphs.end - 1].range().end;
             let rendered = fields::render(&field.instruction, &entries)?;
-            let prefix = wml_prefix(parent, &mut bind_fallback);
+            let prefix = wml_prefix(parent, &mut fallback);
             let replacement = field_xml(parent, rendered, prefix)?;
             changes.replace(first.range().start..end, replacement)?;
         }
     }
-    if bind_fallback {
+    if let Some(prefix) = fallback {
         let header =
             crate::model::tag_header(&input.xml[body.range()]).ok_or(invalid(body, "body"))?;
         let at = body.range().start + header.len();
-        changes.replace(at..at, format!(" xmlns:{FALLBACK_PREFIX}=\"{WML_NS}\""))?;
+        changes.replace(at..at, format!(" xmlns:{prefix}=\"{WML_NS}\""))?;
     }
     let report = Report {
         headings,
