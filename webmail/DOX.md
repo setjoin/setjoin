@@ -5,7 +5,9 @@ scope; historical status is not permission to implement or enable flags.
 
 # Webmail — AGENTS.md (DOX child)
 
-SvelteKit SPA serving the mail client (inbox, compose, calendar, contacts, tasks, quarantine) and the platform admin console. JMAP over HTTP + WebSocket. Deployed as a static build served by the Go gateway.
+The Rust gateway serves this static SvelteKit SPA for mail, calendar,
+contacts, tasks, quarantine and platform administration. The client uses
+JMAP over HTTP and WebSocket.
 
 Parent: `/AGENTS.md`. Root rail: `/AGENTS.md`.
 
@@ -13,7 +15,9 @@ Parent: `/AGENTS.md`. Root rail: `/AGENTS.md`.
 
 ## 1. Purpose
 
-This area is the entire browser-side product: user mail client, PIM (calendar/contacts/tasks), user settings, and admin console — all routes under `webmail/src/routes/`. It is a thin presentation layer; all data mutations call JMAP reducers or REST endpoints in the Go gateway. No business logic lives here.
+Webmail owns the browser routes under `webmail/src/routes/`, including user
+settings and the admin console. The UI sends mutations through the Rust
+gateway's JMAP and REST APIs. Reducers own business logic.
 
 ---
 
@@ -342,7 +346,24 @@ teardown, audit persistence and isolated Teams comparison remain pending.
 - **Mailbox cache coordination (ARCH-032, #776).** The signed-in member layout registers the primary mailbox with the shared `SyncCoordinator` when the native mail database supports atomic batches and discovery supplies its device-bound policy. Browsers and delegated mailboxes use online stores. Wakeup, reconnect and explicit refresh use the same per-consumer single flight. Pages share 64 records, 2 MiB and a five-second deadline. Critical activity aborts optional requests. Scope revocation detaches the adapter and fences late writes before purging the native primary-mail cache.
 - **Native pages and policy.** `offline/boot.ts` uses server-resolved background admission, automatic-network and attachment-prefetch limits independently. Missing cost evidence pauses an unmetered-only request. Policy notifications invalidate admission until device-bound discovery succeeds. The mail adapter commits a bounded metadata page and its cursor in one SQLCipher batch guarded by the durable job lease. A window scan persists its original delta anchor. The attachment adapter resumes native SHA-256 blob writes in ranges of at most 256 KiB using a freshly authorized transfer token. Native scope purge covers bytes and metadata.
 - **Settings.** The authorized admin editor owns the background switch, network ceiling and attachment ceiling. Preview uses the server-resolved user/device projection. Device settings keep requested and effective values separate, save through `PUT /api/user/offline/sync-preferences` and publish the acknowledged projection for the active account. Cache status follows the registered native cache.
-- **Web Push (QoL #9).** The SW dispatches mail and chat payloads by `type`; mail supports Archive/Reply, while body-free chat notifications deep-link to the exact channel/sequence. `src/lib/push/notificationCommand.ts` is the worker-safe command owner: it takes injected fetch/client ports, validates same-origin session data plus exact JMAP method/call IDs and `notUpdated`, coalesces duplicate in-process commands, and returns `archived` with **no navigation** only after semantic archive success (already outside Inbox is idempotent success). Failure uses one bounded safe fallback: focus an exact target, else navigate only a client carrying the explicit non-sensitive `idleInbox:true` port attestation, else attempt `openWindow` once. Idle is never guessed from `/inbox`: compose state is not encoded in the URL, so the production `WindowClient` adapter currently supplies no attestation and fails closed to a new window rather than overwrite compose/tasks/chat/settings work. `handleNotificationClick` closes immediately and registers exactly one `waitUntil`. Chat copy comes only from generated `push.generated.ts`; locale bootstrap/live switches post the non-sensitive `SETJOIN_PUSH_LOCALE` signal and a fresh worker defaults safely to English. Subscription remains an explicit Settings action, never a page-load permission prompt; native-shell OS push remains the separate `window.__setjoinPushAction` bridge path. Producer/reducer authority lives in `server/AGENTS.md` and `mailserver/internal/chat/AGENTS.md`.
+- **Web Push (QoL #9).** The service worker dispatches by `type`. Mail supports
+  Archive and Reply. Body-free chat notifications link to the exact channel
+  and sequence. `handleNotificationClick` closes immediately and registers
+  exactly one `waitUntil`. [Notification commands](src/lib/push/notificationCommand.ts)
+  use injected fetch and client ports. For [Archive](#inbox-workflows-902),
+  check same-origin discovery, exact JMAP methods and call IDs, and
+  `notUpdated`. Confirmed success returns `archived` without navigation.
+  On failure, try to focus the exact target. Navigate an existing inbox
+  only with an explicit, non-sensitive `idleInbox: true` attestation.
+  The production `WindowClient` adapter supplies none because the URL
+  cannot identify an open composer. If focus fails, attempt `openWindow`
+  once, preserving other work.
+- Chat copy comes only from generated `push.generated.ts`. Locale startup
+  and changes post the non-sensitive `SETJOIN_PUSH_LOCALE` signal. A fresh
+  worker defaults to English. Subscription requires an explicit Settings
+  action. Native OS push uses the separate `window.__setjoinPushAction`
+  bridge. See [Chat delivery](../server/crates/worker-adapters/DOX.md#chat-delivery)
+  and [SQL reducers](../sql/AGENTS.md).
 - **PWA manifest:** `static/manifest.webmanifest` (installable: `standalone`, `start_url:/`, indigo `theme_color #4A50D0`); linked from `app.html` via a non-script `<link rel="manifest">` + `<meta name="theme-color">`. Icons `static/icon-192.png` / `static/icon-512.png` are referenced but **not yet committed** — placeholder follow-up (manifest test does not assert PNG bytes).
 
 ### Dependency policy
@@ -362,13 +383,15 @@ teardown, audit persistence and isolated Teams comparison remain pending.
 
 ### App shell (`src/routes/+layout.svelte`)
 
-The signed-in shell loads the [navigation drawer, command palette, keyboard
-shortcuts and welcome tour](src/lib/components/shellOverlays.ts) together.
-Public login skips this import. The rail, topbar, quick commands and route
-render independently. If a user opens a dialog while the import is pending,
-the shared dialog keeps focus and accepts Escape. Import failure offers
-Retry. Leaving the shell clears pending requests. Guest restrictions still
-apply when the views mount. See the [layout tests](src/routes/layout.test.ts).
+The signed-in shell starts one import for the [navigation drawer, command
+palette, keyboard shortcuts and welcome tour](src/lib/components/shellOverlays.ts)
+when it mounts. Public login skips the import. The rail, topbar, quick
+commands and route render independently. If a dialog opens during loading,
+it holds focus. Escape withdraws the request and restores the trigger. Open
+only the latest outstanding dialog when the import resolves. On failure,
+offer a local Retry without displaying the import error or losing the
+trigger. Leaving the shell clears pending requests. Apply guest restrictions
+when the views mount. See the [layout tests](src/routes/layout.test.ts).
 
 The topbar uses the same [palette shortcut](src/lib/shortcuts/format.ts)
 as the full registry. The shell and tour share one [pending request](src/lib/onboarding/request.svelte.ts).
@@ -377,13 +400,15 @@ drawer immediately and loads the [editor](src/lib/components/QuickCommandEditor.
 inside it. The drawer owns focus and shortcut handling throughout loading,
 retry and editing. The editor and the shell's loading and retry dialogs
 [block single-key inbox shortcuts](src/lib/actions/blockDialogShortcuts.ts).
-Changing accounts retires the open editor.
+[Changing accounts](src/lib/components/QuickCommandBar.test.ts) retires
+the editor even if its import is still pending.
 
 The [view loaders](src/lib/components/deferredViews.ts) request each module
 separately. [Error recovery](src/lib/components/ErrorFallback.svelte) renders
 its heading and actions immediately. It requests the optional copy controls
 only for allowed support details. If that import fails, the disclosure
-still offers the same safe reference as selectable text.
+still offers the same [safe reference](src/lib/components/ErrorFallback.test.ts)
+as selectable text. Never expose raw errors or import URLs.
 
 On an authenticated guest visit to exactly `/meet`, keep the requested link
 while session discovery is pending. Mount the route child only when the existing
@@ -618,8 +643,12 @@ and `EmailSubmission/get`. It clears pending searches and hides message
 search, filters and sorting. Keep the folder drawer, saved searches and
 cancellation available. Selecting a tag returns to All Mail. Require a
 matching `messageId` and `cancelled: true` from `EmailSubmission/cancel`.
-Reject a conflicting `accountId` if supplied. Refresh the original list
-after a refusal or uncertain result.
+Reject a conflicting `accountId` if supplied. Suppress duplicate clicks
+while cancellation is pending. After a valid receipt, refresh the list
+and show [confirmation without Undo](src/routes/inbox-all-mail.test.ts).
+On refusal or uncertainty, refresh without claiming success. Never resubmit
+the message. Limit both refresh and feedback to the [originating login
+and mailbox](src/lib/stores/emailActionStore.svelte.test.ts).
 
 [Command palette](src/lib/components/CommandPalette.svelte) folder actions
 clear the thread link and keep the current mailbox. Once its folders load,
@@ -666,8 +695,12 @@ same-origin `/jmap` endpoint without redirects. Validate the primary
 personal mail account, message, mailbox membership and exact JMAP replies.
 Remove only the confirmed Inbox ID, preserving labels such as Archive.
 Only an acknowledged update for that message or a verified absence of
-Inbox membership counts as success. Concurrent identical commands share
-one request. Any failure follows the existing safe open or focus path.
+Inbox membership counts as success. [Worker tests](src/lib/push/notificationCommand.test.ts)
+cover HTTP 401 at discovery, read and write. Stop immediately even if the
+body contains a matching receipt. Concurrent identical clicks share the
+attempt and its single safe open or focus fallback. Only a later explicit
+click starts fresh discovery. A thread-only notification opens the target
+without a mail request.
 
 [Compose](#compose-srclibcomponentscomposescreensvelte) protects unsaved
 changes in each window. [Browser checks](e2e/DOX.md#inbox-and-draft-checks-902)
@@ -1432,8 +1465,11 @@ token suppresses repeat submits. The check requires an in-flight duplicate
 attempt, exactly one observed `Task/set` POST and one card for the receipt ID
 on the latest refresh. It retains that ID for cleanup even if rendering fails.
 
-Live server, UI and [E2E verification](e2e/DOX.md#single-task-submit-945)
-remain pending. Count the hosted isolated scenario separately from setup and
+The [slow-network browser case](e2e/network-resilience.spec.ts) checks the
+receipt ID again on the board with `aria-busy="false"`. A push refresh can
+leave old cards visible. Require exactly one matching card and one create
+POST. Live server, UI and [hosted verification](e2e/DOX.md#single-task-submit-945)
+remain pending. Count the isolated scenario separately from setup and
 teardown, then run the unchanged strict browser workflow. No W0 promotion.
 
 #### Native My Day planner (U07, #1020)
@@ -1512,8 +1548,9 @@ recurrence behavior, and rejection of old sessions.
 
 The window loads the [visual rows](src/lib/components/ReminderRows.svelte)
 only for an unlocked, nonempty list. The window keeps its subscription and
-live region while the rows load. Retrying a failed import keeps the current
-list and announcement. Locking or clearing the list retires pending rows.
+live region while the rows load. [Retry](src/lib/components/RemindersWindow.test.ts)
+repeats only the failed import, preserving the list and announcement without
+another read. Locking or clearing the list retires pending rows.
 
 - The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. Reminder wakeups refresh the panel. A scope change clears cached rows, fences old reads and reloads remaining sources. Only login teardown or unmount disposes the store. The panel keeps up to 500 seen `${id}:${snoozedUntil ?? firedAt ?? fireAt}` keys in tab-scoped `sessionStorage` under `setjoin.reminders.seen.${userId}`. Reloading the tab as the same user preserves them. Logout, an account switch or scope revocation clears them. While the vault is locked, including after reconnect or unsuccessful unlock, the panel is absent and the live region is empty. Lock clears tab storage but the mounted window keeps previously announced firing keys in memory so only new firings are announced on unlock. Successful unlock restores those keys to tab storage even if the list is empty or unchanged. Login generations stay in memory. A snoozed reminder that fires again gets a new key. Same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
 
@@ -1715,13 +1752,20 @@ Downloaded plaintext copies cannot be recalled.
 
 #### Two Windows file inventories (F07, #1150)
 
-`src/lib/acceptance/twoDeviceFileManifest.ts` and its test use pure TypeScript
-and synthetic observations only. Drive stays default OFF. For one run, account,
-space and client build, the comparator aligns two devices and an optional
-gateway by file ID. It compares Windows relative paths, sizes, SHA-256,
-tombstones, conflict parents and ordered restore history. Missing rows are
-distinct from deletions. Scope mismatches, unexpected deletions, divergent
-deletion states and reported unconfirmed queue loss stop comparison.
+The [comparator](src/lib/acceptance/twoDeviceFileManifest.ts) and its
+[tests](src/lib/acceptance/twoDeviceFileManifest.test.ts) use synthetic
+observations only. Drive stays default OFF. For one run, account and space,
+align two distinct devices on the same client build and an optional gateway
+by file ID. Compare Windows relative paths, sizes, SHA-256, tombstones,
+conflict parents and ordered restore history. A missing row does not imply
+deletion. Matching device lists without a gateway remain incomplete.
+
+Check live paths separately in each inventory after Windows case and separator
+normalization. An exact collision or a file used as an ancestor directory in
+either order stops comparison with `duplicate-path` and no file results.
+Tombstoned ancestors and mere text prefixes are allowed. Scope mismatches,
+unexpected deletions, divergent deletion states and reported unconfirmed
+queue loss also stop comparison.
 
 Lab status stays pending even when all observations match. Live server capture,
 review UI, two real Windows devices and an approved isolated OneDrive comparison
@@ -1813,9 +1857,16 @@ index differences such as JIS, and excludes Microsoft 365-only and preview
 entries. Assign each discovery a work package. A version lock describes
 the supplied Windows build, language, region and redacted input, wizard
 and reopen observations. It compares supplied SHA-256 digests without
-fetching catalogs or opening workbooks. Sign-off stays pending. Live server
-and UI integration, device checks and authorized comparisons with isolated
-Excel originals remain pending.
+fetching catalogs or opening workbooks.
+
+When given a reviewed catalog, the [formula picker](src/lib/components/office/XlsxFormulaBar.svelte)
+checks each built-in spelling and legacy alias independently. Require a
+non-excluded `version-locked` row with actual availability for both input
+and wizard insertion. Reopen availability is separate. Insert only a current
+filtered match at the caret, leaving commit to the user. The [picker tests](src/lib/components/office/XlsxFormulaBar.test.ts)
+use synthetic aliases. The Excel route keeps its formula bar read-only.
+Catalog integration, device checks, authorized comparisons with isolated
+Excel originals and sign-off remain pending.
 
 ### Collaborative file conflicts (F13, #1120)
 
@@ -1889,8 +1940,11 @@ and service wiring and authorized comparisons with originals remain pending.
 pure, default-OFF evidence model with [synthetic tests](src/lib/acceptance/crossHostActionSignoff.test.ts).
 Use one plan per directed Word, Excel or Outlook operation. Bind both independent
 copies to the approved COM/VSTO original, sample and package digests, builds,
-role, locale, region, configuration and isolated receiver. Supply redacted
-records only. The model loads no add-in and delivers nothing.
+role, locale, region, configuration and isolated receiver. An all-zero
+package or sample digest invalidates the plan. An all-zero pre-rollback
+or restored digest on either copy leaves return to host pending even if
+the values agree. Supply redacted records only. The model loads no add-in
+and delivers nothing.
 
 Each scope compares output, permissions and state through interruption,
 revocation, uninstall and return to the original host. Missing proof or an
@@ -1994,6 +2048,8 @@ remain pending.
 [`officeJsSignoffMatrix.ts`](src/lib/acceptance/officeJsSignoffMatrix.ts)
 is a pure review model with [synthetic tests](src/lib/acceptance/officeJsSignoffMatrix.test.ts).
 Supply one plan per host, package version, build pair, sample and scope.
+An all-zero package or sample SHA-256 leaves all nine checks pending even
+when both copies repeat it.
 Record redacted steps and results for independent copies of the same synthetic
 input. Keep load, commands, events, data, task results, rollback, offline use,
 revocation and uninstall rollback separate. Record missing calls explicitly
@@ -2584,7 +2640,16 @@ device, network, load and sampling window. Register limits before sampling.
 Available bandwidth is a minimum. Other limits are maxima. Weak networks,
 device hotplug, audio/video switching and excess load need separate records.
 Keep the candidate result separate from paired differences and review.
-Even a consistent refusal or degradation leaves support **unverified**.
+
+The [synthetic cases](src/lib/acceptance/mediaQualityCapacity.test.ts)
+require distinct copy IDs and independent snapshots of the registered plan
+and both observations at review time. Match the authorization, reviewer,
+registration time, license, endpoints, device conditions and limits, plus
+each run's start, operation, outcome and seven readings. A revision or rerun
+requires fresh review even under the same IDs. A stale decision leaves an
+otherwise valid pair pending with its readings visible. A failed boundary
+blocks the comparison. Even a consistent refusal or degradation leaves
+support **unverified**.
 
 Meet stays default OFF. This pure check collects no media and grants no approval.
 Live server enforcement, admin UI, second endpoints, cameras and peripherals,
@@ -3284,11 +3349,20 @@ narrow layouts and browser E2E verification remain pending for W23.
 The [pure Stage-0 model](src/lib/governance/firstRoundCandidateAdjudication.ts)
 groups 68 expected original IDs across apps. The [tests](src/lib/governance/firstRoundCandidateAdjudication.test.ts)
 use synthetic records. The original roster and owner decisions remain unverified.
-Each proposal records its dated source, version, scope, duplicate target, evidence
-and expected versus actual outcome. Missing evidence, changed or unsigned records,
-device checks and Classic lifecycle conflicts stay pending. The retirement date
-is preserved. A signed review can recommend a merge, evidence retention or a new
-requirement. It cannot adopt a requirement or assign implementation.
+Supply a separate extract of 68 unique originals without proposed verdicts.
+Match IDs exactly, including case and leading zeros. Report missing originals
+even when a signed replacement fills the count. Without the extract, proposals
+remain drafts. An invalid extract blocks every verdict.
+
+Compare each proposal's facts with its original, including source and date,
+version, scope, duplicate target, evidence, expected and actual outcomes,
+device sample and lifecycle. The owner signs the entire proposal including
+the verdict. A new signature cannot excuse changed facts. Keep the original
+retirement date when Classic claims conflict. A matching roster still needs
+68 valid reviews for completion. Outstanding device checks, conflicts or
+missing evidence keep the affected rows pending. A signed review can recommend
+a merge, evidence retention or a new requirement. It cannot adopt a requirement
+or assign implementation.
 
 Rollout remains OFF. Live server validation, review UI, device checks with
 app-specific minimum samples and independent product comparisons remain pending.
@@ -3299,9 +3373,13 @@ The [pure TypeScript model](src/lib/governance/rollingAuditAdjudication.ts) and
 [synthetic tests](src/lib/governance/rollingAuditAdjudication.test.ts) cover
 Stage 0 only, default OFF. Each of 68 slots stays pending until product scope,
 dated sources, version differences, expected and actual findings, duplicate checks
-and an owner decision are recorded. Only public GA evidence before the last two
-rounds can support a proposal. Preview, tenant notices and independent reports
-stay separate. Retired items cannot enter scope. No decision creates a requirement.
+and an owner decision are recorded. Every entry, including service changes,
+previews, duplicates and exclusions, needs two nonempty versions that differ
+after trimming. The comparison is case-sensitive. Without a difference, withhold the
+review target and all decisions. A changed version pair needs fresh review.
+Only public GA evidence before the last two rounds can support a proposal.
+Preview, tenant notices and independent reports stay separate. Retired items
+cannot enter scope. No decision creates a requirement.
 
 The original 68 records and owner sign-off remain unverified. Live server validation,
 review UI, device checks and product comparisons remain pending.
@@ -3315,6 +3393,13 @@ approved live result for full availability. A version, build hash, configuration
 digest, policy, role or key revision change invalidates prior evidence. Withdrawal
 and expiry (including exception expiry) also make it stale. Active exceptions
 remain restricted. Missing, ambiguous or synthetic evidence cannot establish a pass.
+
+Filter receipts to the viewer's tenant and each target's app, feature, platform
+and workflow before counting IDs. Require one receipt per cell and one use of
+each valid ID across the report. Competing receipts or reuse across columns
+or apps leave every affected cell pending as `ambiguous`. Withhold its ID,
+expected and actual values even on first use. Unrelated scopes cannot create
+a conflict. Repeated invalid IDs remain unknown.
 
 Only authorized viewers receive rows with reason codes, expected and actual outcomes
 and evidence IDs. Raw materials stay out of the projection. The
@@ -3442,12 +3527,23 @@ messages remain. A missing folder can also return 204, so refresh the listing.
 
 [`nativeNotesRoundtrip.ts`](src/lib/acceptance/nativeNotesRoundtrip.ts) is a pure,
 default-OFF [synthetic contract](src/lib/acceptance/nativeNotesRoundtrip.test.ts).
-It checks supplied SHA-256 digests for independent
-copies, identical steps and the saved artifact. It compares ink, media, attachments,
-page versions and section protection by object. Private originals, shared copies
-and mail references require separate access. Missing preservation evidence for
-unknown objects or permissions blocks overwrite. Even a complete synthetic report
-remains unverified and grants no write access.
+Check access independently for private originals, shared copies and mail
+references. Return `originalLookup` only for an authorized, valid
+`privateOriginal` sample. A shared copy or mail reference always returns
+null for that lookup, even with a separate private grant.
+
+Bind observations to the approved notebook, environment, authorization,
+reviewer, role, language, region and configuration. Require the same source,
+sample and steps, two distinct copy IDs with their exact builds, and the
+digest of the changed saved artifact. Discard unbound observations and
+leave the steps unverified. A mismatch in cloud approval or environment
+alone withholds native sync evidence while retaining local results.
+
+Compare ink, media, attachments, page versions and section protection by kind
+and object ID. Require matching SHA-256 values or the exact alternate digest
+and decision in the approved manifest. Missing, duplicate or extra objects
+block fidelity. Check unknown object and permission preservation separately.
+Even a complete report stays unverified and never permits overwrite.
 
 Live server enforcement, UI recovery, device checks and the approved isolated
 OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
@@ -3850,9 +3946,15 @@ The [pure Stage 0 model](src/lib/governance/twelveRoundFamilyAdjudication.ts)
 and [synthetic tests](src/lib/governance/twelveRoundFamilyAdjudication.test.ts)
 join 65 candidate records and 17 downgrade proposals to the first-round and
 unverified lists by original number. These counts describe coverage only.
-Notes, duplicates and first-round matches add no scope. Open disputes, missing
-evidence and device checks stay pending. Only explicit owner approval of the
-current record can produce a simulated delivery commitment.
+Both lists require sources. Within each list, reject duplicate IDs, empty
+slots and surrounding whitespace. Preserve leading zeros. Only the unverified
+list may be empty. Reusing an owner decision receipt anywhere in the
+batch, including a returned decision, invalidates the whole dossier and
+withholds all approval targets and commitments.
+
+Version and license notes, duplicates and first-round matches add no scope.
+Open disputes, missing evidence and device checks stay pending. Only explicit
+owner approval of the current record can produce a simulated delivery commitment.
 
 J02 stays OFF by default. Original records and scope await owner verification.
 Live server approval checks, UI, device testing and authorized product comparisons
@@ -4504,10 +4606,19 @@ Live MFA and production rollout remain outside the synthetic checks.
 #### Controlled acceptance requests by scenario (J06, #1056)
 
 [`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
-is a pure TypeScript model with synthetic fixtures. Each named combination
-needs distinct synthetic, controlled-device and representative-environment
-runs valid through the review day, owner sign-off and independent review.
-Missing evidence, unexplained differences and stale receipts keep it pending.
+is a pure TypeScript model with [synthetic fixtures](src/lib/acceptance/scenarioAcceptanceRequest.test.ts).
+Each named combination needs one run per layer with distinct raw results
+valid through the review day. The synthetic, controlled-device and
+representative-environment runs must all explicitly record `withdrawn: false`
+and `retried: false`. A withdrawn or retried run, or a missing or nonboolean
+flag, leaves the request pending with neither signature target available.
+
+The owner signs the frozen scope and ordered evidence, including run status.
+The independent reviewer signs that exact owner receipt. Require distinct
+signers and receipts. The reviewer role must differ from both the owner's
+role and the scenario role. Both receipts must explicitly record
+`withdrawn: false`. Missing evidence, unexplained differences and stale
+receipts keep the request pending.
 Even `ready-to-request` leaves approval, switching and publishing OFF.
 Live server authorization and receipt verification, UI integration, device
 runs and representative comparisons remain unverified.
@@ -4626,8 +4737,8 @@ bash scripts/ci/verify-webmail-performance.sh rehearsal --prior-artifact <retain
 
 The deterministic gate owns the build-bound Brotli budgets, compressed
 sidecars, system-first CJK/physical shards, active-locale closure, worker cache
-boundary/generations, and production Go responder. Browser lanes run through
-the real `mailserverd` gateway and fixed mailbox corpus, retain exact cold/warm
+boundary/generations, and production Rust responder. Browser lanes run through
+the [Rust gateway](e2e/scripts/start-test-stack.sh) and fixed mailbox corpus, retain exact cold/warm
 product marks plus CacheStorage/network/screenshots, and fail on missing,
 duplicate, malformed, skipped, failed, or flaky evidence. Each attempt gets a
 unique database and immutable run directory; only a complete timing pass advances
