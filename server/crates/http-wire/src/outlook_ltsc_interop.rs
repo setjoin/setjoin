@@ -10,6 +10,8 @@
 //! None of these controls establishes a successful handshake or OST reuse.
 #![forbid(unsafe_code)]
 
+pub mod rehearsal;
+
 pub const OUTLOOK_BUILD: &str = "16.0.17932";
 pub const EXCHANGE_SE_CU: &str = "15.2.1748.39";
 
@@ -136,6 +138,8 @@ pub struct DirectMatrix {
 }
 
 impl DirectMatrix {
+    /// Protocol preflight only. [rehearsal::compare] also checks the path,
+    /// isolated submission and uncached read on each copy.
     pub fn passed(&self) -> bool {
         self.fresh_isolated_profile
             && self.transport == Transport::MapiHttp

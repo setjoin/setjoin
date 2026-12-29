@@ -446,3 +446,459 @@ fn mixed_evidence_aborts_even_when_another_operation_failed() {
         }
     }
 }
+
+// #980 requires two independent fresh profiles and direct business I/O.
+// Profile retention and full OST downloads remain separate observations.
+mod rehearsal {
+    use super::{Auth, AuthEvidence, Error, Observation, Scope, Status, Transport, AUTH, SCOPE};
+    use setjoin_http_wire::outlook_ltsc_interop::{
+        rehearsal::{
+            compare, ComparisonError, Delivery, Download, Probe, Profile, Report, Route, Run,
+            Sample, Start,
+        },
+        CacheContinuity as Cache, ProfileContinuity as ProfileResult,
+    };
+
+    const SAMPLE: Sample = Sample {
+        id: 41,
+        settings_sha256: [4; 32],
+        body_sha256: [5; 32],
+        body_bytes: 2071,
+    };
+
+    // The isolated copies intentionally reuse local identifiers, as two
+    // clones of the same synthetic mailbox might.
+    fn run(copy: u64) -> Run<'static> {
+        let active = Profile {
+            copy,
+            scope: SCOPE,
+            id: 71,
+            ost: Some(72),
+        };
+        let probe = Probe {
+            route: Route::Native {
+                copy,
+                profile: active.id,
+            },
+            result: Observation::Success(SCOPE),
+        };
+        Run {
+            server_build: 100 + copy,
+            sample: SAMPLE,
+            active,
+            start: Start::Fresh,
+            transport: Transport::MapiHttp,
+            autodiscover: probe,
+            mailbox: probe,
+            directory: probe,
+            send: probe,
+            delivery: Some(Delivery {
+                copy,
+                sample: SAMPLE.id,
+                submissions: 1,
+                deliveries: 1,
+                inbox_message: 81,
+                body_sha256: SAMPLE.body_sha256,
+            }),
+            fetch: probe,
+            download: Some(Download {
+                copy,
+                inbox_message: 81,
+                body_sha256: SAMPLE.body_sha256,
+                body_bytes: SAMPLE.body_bytes,
+                cache_miss: Some(true),
+            }),
+        }
+    }
+
+    fn incomplete(changed: &Run<'_>) -> Report {
+        let clean = run(1);
+        let result = compare(&clean, changed).unwrap();
+        assert!(!result.matches_fresh_script());
+        let reversed = compare(changed, &clean).unwrap();
+        assert!(!reversed.matches_fresh_script());
+        assert_eq!(reversed.reference, result.candidate);
+        result.candidate
+    }
+
+    #[test]
+    fn fresh_self_delivery_and_uncached_download_are_repeatable_without_ost_history() {
+        let reference = run(1);
+        let candidate = run(2);
+        let initial = compare(&reference, &candidate).unwrap();
+        assert!(initial.matches_fresh_script());
+        for report in [initial.reference, initial.candidate] {
+            assert!(report.protocols.passed());
+            assert_eq!(report.send, Status::Passed);
+            assert_eq!(report.uncached_read, Status::Passed);
+            assert_eq!(report.continuity.profile_continuity, ProfileResult::NotRun);
+            assert_eq!(report.continuity.cache_continuity, Cache::NotRun);
+        }
+        let mut relayed = candidate;
+        relayed.send.route = Route::ViaSource;
+        let report = incomplete(&relayed);
+        assert!(report.protocols.passed());
+        assert_eq!(report.send, Status::Failed);
+        assert_eq!(report.uncached_read, Status::Passed);
+        assert_eq!(compare(&reference, &candidate), Ok(initial));
+    }
+
+    #[test]
+    fn every_stage_needs_native_evidence_for_the_active_copy_and_profile() {
+        let clean = run(2);
+        let success = Observation::Success(SCOPE);
+        for (route, result, expected) in [
+            (Route::ViaSource, success, Status::Failed),
+            (Route::Proxy, success, Status::Failed),
+            (Route::EwsOnly, success, Status::Failed),
+            (Route::Imap, success, Status::Failed),
+            (Route::LocalCache, success, Status::Failed),
+            (run(1).send.route, success, Status::Failed),
+            (
+                Route::Native {
+                    copy: 2,
+                    profile: 99,
+                },
+                success,
+                Status::Failed,
+            ),
+            (Route::Unobserved, success, Status::NotRun),
+            (Route::Unobserved, Observation::Failed, Status::Failed),
+            (Route::ViaSource, Observation::NotRun, Status::Failed),
+            (clean.send.route, Observation::NotRun, Status::NotRun),
+            (clean.send.route, Observation::Failed, Status::Failed),
+        ] {
+            for index in 0..5 {
+                let mut probes = [clean.send; 5];
+                probes[index] = Probe { route, result };
+                let [autodiscover, mailbox, directory, send, fetch] = probes;
+                let report = incomplete(&Run {
+                    autodiscover,
+                    mailbox,
+                    directory,
+                    send,
+                    fetch,
+                    ..clean
+                });
+                let mut statuses = [Status::Passed; 5];
+                statuses[index] = expected;
+                assert_eq!(
+                    [
+                        report.protocols.autodiscover,
+                        report.protocols.mailbox,
+                        report.protocols.directory,
+                        report.send,
+                        report.uncached_read,
+                    ],
+                    statuses,
+                );
+            }
+        }
+        for transport in [Transport::NoSession, Transport::ImapFallback] {
+            let report = incomplete(&Run { transport, ..clean });
+            assert!(!report.protocols.passed());
+        }
+    }
+
+    #[test]
+    fn target_delivery_must_commit_exactly_once_even_if_the_inbox_looks_correct() {
+        let clean = run(2);
+        let d = clean.delivery.unwrap();
+        let wrong_copy = incomplete(&Run {
+            delivery: run(1).delivery,
+            ..clean
+        });
+        assert_eq!(wrong_copy.send, Status::Failed);
+        assert_eq!(wrong_copy.uncached_read, Status::Failed);
+        for delivery in [
+            Delivery { sample: 42, ..d },
+            Delivery {
+                submissions: 0,
+                ..d
+            },
+            Delivery {
+                submissions: 2,
+                ..d
+            },
+            Delivery { deliveries: 0, ..d },
+            Delivery { deliveries: 2, ..d },
+            Delivery {
+                inbox_message: 0,
+                ..d
+            },
+            Delivery {
+                body_sha256: [9; 32],
+                ..d
+            },
+        ] {
+            let report = incomplete(&Run {
+                delivery: Some(delivery),
+                ..clean
+            });
+            assert_eq!(report.send, Status::Failed);
+        }
+        let missing = incomplete(&Run {
+            delivery: None,
+            ..clean
+        });
+        assert_eq!(missing.send, Status::NotRun);
+        assert_eq!(missing.uncached_read, Status::NotRun);
+    }
+
+    #[test]
+    fn a_cached_body_or_a_different_message_cannot_prove_a_download() {
+        let clean = run(2);
+        let d = clean.download.unwrap();
+        for download in [
+            run(1).download.unwrap(),
+            Download {
+                inbox_message: 0,
+                ..d
+            },
+            Download {
+                inbox_message: 82,
+                ..d
+            },
+            Download {
+                body_bytes: SAMPLE.body_bytes - 1,
+                ..d
+            },
+            Download {
+                body_sha256: [9; 32],
+                ..d
+            },
+            Download {
+                cache_miss: Some(false),
+                ..d
+            },
+        ] {
+            let report = incomplete(&Run {
+                download: Some(download),
+                ..clean
+            });
+            assert_eq!(report.send, Status::Passed);
+            assert_eq!(report.uncached_read, Status::Failed);
+        }
+        for download in [
+            None,
+            Some(Download {
+                cache_miss: None,
+                ..d
+            }),
+        ] {
+            let report = incomplete(&Run { download, ..clean });
+            assert_eq!(report.uncached_read, Status::NotRun);
+        }
+    }
+
+    fn reopened(before: Profile<'static>, adjusted: bool, full: bool) -> Start<'static> {
+        Start::Reopened {
+            before,
+            admin_adjusted: adjusted,
+            cache_unsupported: false,
+            delta_sync_completed: true,
+            full_redownload: full,
+        }
+    }
+
+    #[test]
+    fn profile_and_ost_identities_are_independent_and_neither_can_make_a_fresh_run() {
+        let clean = run(2);
+        let before = clean.active;
+        for (prior_id, adjusted, profile) in [
+            (71, false, ProfileResult::Preserved),
+            (71, true, ProfileResult::AdminAdjusted),
+            (70, false, ProfileResult::Rebuilt),
+            (70, true, ProfileResult::Rebuilt),
+        ] {
+            for (prior_ost, current_ost, full, cache) in [
+                (Some(72), Some(72), false, Cache::Incremental),
+                (Some(72), Some(73), false, Cache::NotRun),
+                (None, None, false, Cache::NotRun),
+                (Some(72), Some(72), true, Cache::FullRedownload),
+                (Some(72), Some(73), true, Cache::FullRedownload),
+            ] {
+                let report = incomplete(&Run {
+                    start: reopened(
+                        Profile {
+                            id: prior_id,
+                            ost: prior_ost,
+                            ..before
+                        },
+                        adjusted,
+                        full,
+                    ),
+                    active: Profile {
+                        ost: current_ost,
+                        ..before
+                    },
+                    ..clean
+                });
+                assert!(!report.protocols.fresh_isolated_profile);
+                assert_eq!(report.continuity.profile_continuity, profile);
+                assert_eq!(report.continuity.cache_continuity, cache);
+                assert_eq!(report.uncached_read, Status::Passed);
+            }
+        }
+        let unobserved = incomplete(&Run {
+            start: Start::Unobserved,
+            ..clean
+        });
+        assert_eq!(
+            unobserved.continuity.profile_continuity,
+            ProfileResult::NotRun
+        );
+    }
+
+    #[test]
+    fn scope_drift_aborts_even_after_a_failed_protocol_or_full_transfer() {
+        for (scope, error) in [
+            (
+                Scope {
+                    account: [8; 16],
+                    ..SCOPE
+                },
+                Error::IdentityMismatch,
+            ),
+            (
+                Scope {
+                    store: [8; 16],
+                    ..SCOPE
+                },
+                Error::StoreMismatch,
+            ),
+            (
+                Scope {
+                    auth: Some(AuthEvidence {
+                        emsmdb: Auth::OAuth,
+                        ..AUTH
+                    }),
+                    ..SCOPE
+                },
+                Error::AuthMismatch,
+            ),
+            (
+                Scope {
+                    auth: None,
+                    ..SCOPE
+                },
+                Error::MissingEvidence,
+            ),
+            (
+                Scope {
+                    outlook_build: "unverified",
+                    ..SCOPE
+                },
+                Error::UnsupportedBuild,
+            ),
+            (
+                Scope {
+                    exchange_cu: "unverified",
+                    ..SCOPE
+                },
+                Error::UnsupportedCu,
+            ),
+        ] {
+            let mut clean = run(2);
+            clean.mailbox.result = Observation::Failed;
+            clean.send.route = Route::ViaSource;
+            let mut send = clean;
+            send.send.result = Observation::Success(scope);
+            let mut fetch = clean;
+            fetch.fetch.result = Observation::Success(scope);
+            let mut legacy = clean;
+            legacy.start = reopened(
+                Profile {
+                    scope,
+                    ..clean.active
+                },
+                false,
+                true,
+            );
+            for changed in [send, fetch, legacy] {
+                assert_eq!(
+                    compare(&run(1), &changed),
+                    Err(ComparisonError::Candidate(error))
+                );
+                assert_eq!(
+                    compare(&changed, &run(1)),
+                    Err(ComparisonError::Reference(error))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_copies_altered_inputs_and_placeholder_ids_are_rejected() {
+        let clean = run(2);
+        assert_eq!(
+            compare(&clean, &clean),
+            Err(ComparisonError::IncomparableCopies)
+        );
+        let mut altered = clean;
+        altered.sample.settings_sha256 = [6; 32];
+        assert_eq!(
+            compare(&run(1), &altered),
+            Err(ComparisonError::IncomparableCopies)
+        );
+        let active = clean.active;
+        let recycled = Run {
+            start: reopened(run(1).active, false, false),
+            ..clean
+        };
+        assert_eq!(
+            compare(&run(1), &recycled),
+            Err(ComparisonError::Candidate(Error::IdentityMismatch))
+        );
+        for changed in [
+            Run {
+                active: Profile { copy: 0, ..active },
+                ..clean
+            },
+            Run {
+                server_build: 0,
+                ..clean
+            },
+            Run {
+                active: Profile { id: 0, ..active },
+                ..clean
+            },
+            Run {
+                active: Profile {
+                    ost: Some(0),
+                    ..active
+                },
+                ..clean
+            },
+            Run {
+                start: reopened(Profile { id: 0, ..active }, false, false),
+                ..clean
+            },
+        ] {
+            assert_eq!(
+                compare(&run(1), &changed),
+                Err(ComparisonError::Candidate(Error::MissingEvidence))
+            );
+        }
+        for sample in [
+            Sample { id: 0, ..SAMPLE },
+            Sample {
+                settings_sha256: [0; 32],
+                ..SAMPLE
+            },
+            Sample {
+                body_sha256: [0; 32],
+                ..SAMPLE
+            },
+            Sample {
+                body_bytes: 0,
+                ..SAMPLE
+            },
+        ] {
+            assert_eq!(
+                compare(&Run { sample, ..run(1) }, &Run { sample, ..clean }),
+                Err(ComparisonError::Reference(Error::MissingEvidence)),
+            );
+        }
+    }
+}
