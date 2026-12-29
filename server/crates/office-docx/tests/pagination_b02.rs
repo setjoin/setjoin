@@ -1127,6 +1127,60 @@ fn explicit_page_break_before_only_breaks_when_page_has_content() {
 }
 
 #[test]
+fn numbering_can_restart_after_the_maximum_displayed_page() {
+    let table = metrics();
+    let cfg = config();
+    let opening = Section::a4().with_page_numbering(PageNumbering::start_at(u32::MAX - 1));
+    let mut document = LayoutDocument::new(opening);
+    document.append_paragraph(mixed_paragraph("A"));
+    document.append_paragraph(mixed_paragraph("B").with_page_break_before(true));
+    let divider = document.push_section(
+        Section::letter()
+            .with_margins(Margins::new(800, 1100, 700, 900))
+            .with_header_footer_distances(400, 500)
+            .with_header_footer_heights(600, 700)
+            .with_different_odd_even(true)
+            .with_headers(HeaderFooterBinding::new().with_even(labeled_footer("H")))
+            .with_footers(HeaderFooterBinding::new().with_even(labeled_footer("F"))),
+    );
+    document.push_section(Section::a4());
+    document.append_paragraph(mixed_paragraph("C"));
+
+    assert!(matches!(
+        document.layout(&table, &cfg),
+        Err(LayoutError::InvalidSection {
+            section_index: 0,
+            ..
+        })
+    ));
+    // An explicit restart needs no successor to the previous displayed number.
+    document.sections_mut()[divider].page_numbering = PageNumbering::start_at(0);
+    let layout = document.layout(&table, &cfg).expect("restart at divider");
+    assert_eq!(layout.page_count(), 4);
+    assert_eq!(layout.pages[1].displayed_number, u32::MAX);
+    let page = &layout.pages[2];
+    assert_eq!(page.start_cause, PageStartCause::SectionBreak);
+    assert!(page.lines.is_empty());
+    assert_eq!(page.displayed_number, 0);
+    let header = page.header.as_ref().expect("even header");
+    let footer = page.footer.as_ref().expect("even footer");
+    assert_eq!(header.variant, HeaderFooterVariant::Even);
+    assert_eq!(footer.variant, HeaderFooterVariant::Even);
+    assert_eq!(header.text, "H p0/4 s1/1");
+    assert_eq!(footer.text, "F p0/4 s1/1");
+    assert_eq!(
+        page.body_rect,
+        Rect {
+            x_twips: 900,
+            y_twips: 1000,
+            width_twips: 12240 - 900 - 1100,
+            height_twips: 15840 - 1000 - 1200,
+        }
+    );
+    assert_eq!(layout.pages[3].displayed_number, 1);
+}
+
+#[test]
 fn continuous_and_restarted_numbering_reflow_after_paragraph_insert_and_delete() {
     let table = metrics();
     let cfg = config();

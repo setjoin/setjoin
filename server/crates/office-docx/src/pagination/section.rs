@@ -157,7 +157,7 @@ pub enum PageNumberStart {
     /// Continue one past the previous section's last displayed number (the
     /// first section starts at 1).
     Continue,
-    /// Restart displayed numbering at this one-based value.
+    /// Restart displayed numbering at this value, including zero.
     StartAt(u32),
 }
 
@@ -176,7 +176,7 @@ impl PageNumbering {
         }
     }
 
-    /// Restart numbering at `start` (must be at least 1).
+    /// Restart displayed numbering at `start`. Section positions still begin at one.
     pub const fn start_at(start: u32) -> Self {
         Self {
             start: PageNumberStart::StartAt(start),

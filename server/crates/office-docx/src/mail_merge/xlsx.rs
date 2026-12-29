@@ -1029,9 +1029,10 @@ fn classify_format(num_fmt_id: u32, custom: Option<&str>) -> NumberFormatKind {
         }
         return classify_format_code(code).unwrap_or(NumberFormatKind::General);
     }
+    // Match the localized clock formats in spreadsheet/src/format.rs.
     match num_fmt_id {
-        14..=17 | 22 | 27..=36 | 50..=58 => NumberFormatKind::Date,
-        18..=21 | 45 | 47 => NumberFormatKind::Time,
+        14..=17 | 22 | 27..=31 | 36 | 50..=54 | 57..=58 => NumberFormatKind::Date,
+        18..=21 | 32..=35 | 45 | 47 | 55..=56 => NumberFormatKind::Time,
         46 => NumberFormatKind::Duration,
         _ => NumberFormatKind::General,
     }

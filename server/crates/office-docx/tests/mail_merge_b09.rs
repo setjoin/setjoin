@@ -1135,6 +1135,93 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
 }
 
 #[test]
+fn xlsx_localized_clocks_survive_repeated_fields_and_docx_retry() {
+    use setjoin_office_docx::review::ReviewDocument;
+    use setjoin_office_docx::{
+        compute_data_table_content_sha256, generate_batch, retry_failed_rows,
+        BatchGenerationConfig, Document, MailMergeTemplate,
+    };
+    use std::collections::BTreeMap;
+
+    // The spreadsheet engine's built-in formats 32–35 and 55–56 show only
+    // the clock. Neighboring formats 31 and 57 still represent calendar dates.
+    let styles = styles_xml(&[0, 32, 33, 34, 35, 55, 56, 31, 57]);
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "邮箱"),
+                inline_cell("B1", "日期"),
+                inline_cell("C1", "签到"),
+                inline_cell("D1", "开始"),
+                inline_cell("E1", "结束"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "lin@example.org"),
+                r#"<c s="7"><v>45292</v></c>"#.into(),
+                r#"<c s="1"><v>0.25</v></c>"#.into(),
+                r#"<c s="2"><v>0.375</v></c>"#.into(),
+                r#"<c s="3"><f>D2+1/8</f><v>0.5</v></c>"#.into(),
+            ],
+        ),
+        row_xml(
+            3,
+            &[
+                inline_cell("A3", "mei@example.org"),
+                r#"<c s="8"><v>45293</v></c>"#.into(),
+                r#"<c s="4"><v>45293.5</v></c>"#.into(),
+                r#"<c s="5"><v>0.75</v></c>"#.into(),
+                r#"<c s="6"><f>D3+1/8</f><v>0.875</v></c>"#.into(),
+            ],
+        ),
+    ];
+    let sheets = [("日程".into(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("日程")).expect("schedule");
+    let body = "{{日期}} 签到 {{签到}}，{{开始}}-{{结束}}，{{开始}} 准时开始";
+    let fields = ["日期", "签到", "开始", "结束"]
+        .into_iter()
+        .map(|name| FieldMapping::new(name, name, true))
+        .collect();
+    let mapping = MergeMapping::new(body, "邮箱", fields).expect("mapping");
+    let previews = mapping.render_valid_records(&table);
+    let review = ReviewDocument::from_paragraphs([body]).expect("schedule template");
+    let template = MailMergeTemplate::from_review_document(&review).expect("template");
+    let mut config = BatchGenerationConfig::new("开始 {{开始}}", mapping);
+    config.expected_source_content_sha256 = compute_data_table_content_sha256(&table);
+    let batch = generate_batch(&template, &table, &config, &BTreeMap::new()).expect("merge");
+    let retry = retry_failed_rows(&batch, &template, &table, &config).expect("retry");
+    assert_eq!(previews.len(), 2);
+    assert_eq!(batch.generated_count(), 2);
+    assert_eq!(retry.skipped_already_succeeded_count(), 2);
+    let schedules = [
+        (
+            "lin@example.org",
+            "开始 09:00:00",
+            "2024-01-01 签到 06:00:00，09:00:00-12:00:00，09:00:00 准时开始",
+        ),
+        (
+            "mei@example.org",
+            "开始 18:00:00",
+            "2024-01-02 签到 12:00:00，18:00:00-21:00:00，18:00:00 准时开始",
+        ),
+    ];
+    for (index, (email, subject, expected)) in schedules.into_iter().enumerate() {
+        assert_eq!(previews[index].rendered, expected);
+        let item = batch.rows[index].item.as_ref().expect("recipient copy");
+        assert_eq!(item.draft.recipient_email, email);
+        assert_eq!(item.draft.subject, subject);
+        assert_eq!(item.draft.body_text, expected);
+        let doc = Document::open(&item.docx.bytes).expect("reopen schedule");
+        assert_eq!(doc.paragraphs().expect("body")[0].text(), expected);
+        assert_eq!(retry.rows[index].item.as_ref(), Some(item));
+    }
+}
+
+#[test]
 fn xlsx_shared_string_amplification_is_bounded_by_materialized_budget() {
     let shared_value = "A".repeat(1024);
     let shared = shared_strings_xml(&[shared_value.as_str()]);

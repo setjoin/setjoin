@@ -15,7 +15,7 @@ use std::fmt;
 use crate::error::ReadOnlyReason;
 use crate::pagination::diagnostics::{LayoutDiagnostic, MissingFont};
 use crate::pagination::document::{Alignment, LayoutDocument, LayoutParagraph, LineSpacing};
-use crate::pagination::font::{FontMetricsTable, FontSlot, BUILTIN_FALLBACK_LABEL};
+use crate::pagination::font::{FontMetrics, FontMetricsTable, FontSlot, BUILTIN_FALLBACK_LABEL};
 use crate::pagination::linebreak::{
     choose_line_end, is_combining_kana_mark, is_east_asian_wide, line_text, trimmed_width, Glyph,
 };
@@ -370,6 +370,18 @@ impl<'a> ResolutionContext<'a> {
         character: char,
         style: &RunStyle,
     ) -> Glyph {
+        self.measure_with_metrics(paragraph_index, run_index, character, style)
+            .0
+    }
+
+    /// Return the table entry used for measurement, including any fallback.
+    pub(crate) fn measure_with_metrics(
+        &mut self,
+        paragraph_index: usize,
+        run_index: usize,
+        character: char,
+        style: &RunStyle,
+    ) -> (Glyph, &'a FontMetrics) {
         let wide = is_east_asian_wide(character);
         let (slot, family) = select_font_family(style, wide, self.config);
         let fallback_label = match &self.config.fallback_font {
@@ -428,7 +440,7 @@ impl<'a> ResolutionContext<'a> {
                 metrics.units_per_em,
             )
         };
-        Glyph {
+        let glyph = Glyph {
             ch: character,
             advance_twips,
             ascent_twips: scale_units(metrics.ascent, size_half_points, metrics.units_per_em),
@@ -436,7 +448,8 @@ impl<'a> ResolutionContext<'a> {
             line_gap_twips: scale_units(metrics.line_gap, size_half_points, metrics.units_per_em),
             is_space: matches!(character, ' ' | '\t' | '\u{3000}'),
             is_wide: wide,
-        }
+        };
+        (glyph, metrics)
     }
 }
 
@@ -1193,7 +1206,10 @@ pub(crate) fn layout_document(
             }
         }
         section_page_counts.push(section_ordinal);
-        if section_index + 1 < sections.len() {
+        if sections
+            .get(section_index + 1)
+            .is_some_and(|next| next.page_numbering.start == PageNumberStart::Continue)
+        {
             next_page_number =
                 Some(start_number.checked_add(section_ordinal).ok_or_else(|| {
                     LayoutError::InvalidSection {

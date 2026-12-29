@@ -91,7 +91,7 @@ impl Bookmarks {
         Ok(result)
     }
 
-    fn existing(&self, p: Node<'_, '_>, after: usize) -> Option<String> {
+    fn existing(&self, p: Node<'_, '_>, segment: Range<usize>) -> Option<String> {
         for n in p
             .children()
             .filter(|n| n.has_tag_name((WML_NS, "bookmarkStart")))
@@ -102,7 +102,7 @@ impl Bookmarks {
                 if name
                     .get(..4)
                     .is_some_and(|s| s.eq_ignore_ascii_case("_Toc"))
-                    && n.range().start >= after
+                    && segment.contains(&n.range().start)
                     && name.len() <= 40
                     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     && !self.duplicates.contains(&bookmark_key(name))
@@ -293,9 +293,14 @@ fn diagnose(
     }
 }
 
-fn leading_break<'a, 'i>(p: Node<'a, 'i>, hidden: &source::HiddenRuns) -> Option<Node<'a, 'i>> {
-    // Match source::layout's first non-empty visible segment.
+// Match source::layout's first non-empty visible segment. Keep its leading
+// break for bookmark insertion and stop reusing targets at the next break.
+fn title_segment<'a, 'i>(
+    p: Node<'a, 'i>,
+    hidden: &source::HiddenRuns,
+) -> (Option<Node<'a, 'i>>, usize) {
     let mut last = None;
+    let mut seen_text = false;
     for run in p
         .descendants()
         .filter(|n| n.has_tag_name((WML_NS, "r")) && !hidden.contains(&n.range().start))
@@ -306,15 +311,18 @@ fn leading_break<'a, 'i>(p: Node<'a, 'i>, hidden: &source::HiddenRuns) -> Option
                     .filter(Node::is_text)
                     .any(|t| t.text().is_some_and(|s| !s.trim().is_empty()))
             {
-                return last;
+                seen_text = true;
             }
             if n.has_tag_name((WML_NS, "br")) && matches!(attr(n, "type"), Some("page" | "column"))
             {
+                if seen_text {
+                    return (last, n.range().start);
+                }
                 last = Some(n);
             }
         }
     }
-    last
+    (last, p.range().end)
 }
 
 // A default namespace alone cannot qualify WordprocessingML attributes. Share
@@ -337,10 +345,37 @@ fn wml_prefix<'a>(scope: Node<'a, '_>, bind_fallback: &mut bool) -> Option<&'a s
     prefix
 }
 
+// A bookmark must sit outside hyperlinks and preserved fields. fields::scan
+// has checked the markers and excluded nested fields in heading paragraphs.
+// If the next marker is a separator or end, the cut is still inside a field.
+// Include hidden markers even though their runs do not contribute title text.
+fn bookmark_boundary<'a, 'i>(p: Node<'a, 'i>, br: Node<'a, 'i>) -> Node<'a, 'i> {
+    let outside_link = |node: Node<'a, 'i>| {
+        node.ancestors()
+            .find(|n| n.has_tag_name((WML_NS, "hyperlink")))
+            .unwrap_or(node)
+    };
+    let mut cut = outside_link(br);
+    for marker in p
+        .descendants()
+        .filter(|n| n.has_tag_name((WML_NS, "fldChar")))
+    {
+        if marker.range().start < cut.range().end {
+            continue;
+        }
+        if attr(marker, "fldCharType") == Some("begin") {
+            break;
+        }
+        cut = outside_link(marker);
+    }
+    cut
+}
+
 fn bookmark_xml(
     xml: &str,
     p: Node<'_, '_>,
     boundary: Option<Node<'_, '_>>,
+    segment_end: usize,
     id: u32,
     name: &str,
     prefix: Option<&str>,
@@ -356,25 +391,30 @@ fn bookmark_xml(
     let end = raw.rfind("</").ok_or(invalid(p, "heading end"))?;
     let mut close_run = String::new();
     let mut open_run = String::new();
-    // The jump must land on the same page as the first title text. If the
-    // break shares its run, split it and retain the exact run formatting.
     if let Some(br) = boundary {
-        let run = br
-            .parent()
-            .filter(|r| r.parent() == Some(p) && r.has_tag_name((WML_NS, "r")))
-            .ok_or(invalid(br, "nested heading break"))?;
-        if br.next_sibling_element().is_some() {
-            let (opening, qname) =
-                crate::model::opening_tag(&xml[run.range()]).ok_or(invalid(run, "run"))?;
-            close_run = format!("</{qname}>");
-            open_run = opening;
-            if let Some(props) = child(run, "rPr") {
-                open_run.push_str(&xml[props.range()]);
+        let mut cut = bookmark_boundary(p, br);
+        if cut.parent() != Some(p) {
+            let run = cut
+                .parent()
+                .filter(|r| r.parent() == Some(p) && r.has_tag_name((WML_NS, "r")))
+                .ok_or(invalid(cut, "nested heading break"))?;
+            if cut.next_sibling_element().is_some() {
+                // Split the run at the cut and retain its exact formatting.
+                let (opening, qname) =
+                    crate::model::opening_tag(&xml[run.range()]).ok_or(invalid(run, "run"))?;
+                close_run = format!("</{qname}>");
+                open_run = opening;
+                if let Some(props) = child(run, "rPr") {
+                    open_run.push_str(&xml[props.range()]);
+                }
+            } else {
+                cut = run;
             }
-            start = br.range().end - p.range().start;
-        } else {
-            start = run.range().end - p.range().start;
         }
+        if cut.range().end > segment_end {
+            return Err(invalid(br, "no bookmark position in title segment"));
+        }
+        start = cut.range().end - p.range().start;
     }
     let (prefix, decl) = match prefix {
         Some(prefix) => (prefix, String::new()),
@@ -496,14 +536,15 @@ pub(super) fn build(
             return Err(Error::Limit("headings"));
         }
         let page = &layout.pages[layout.paragraphs[placements[paragraph]].first_page_index];
-        let boundary = leading_break(p, hidden);
-        let mut bookmark = books.existing(p, boundary.map_or(0, |br| br.range().end));
+        let (boundary, end) = title_segment(p, hidden);
+        let start = boundary.map_or(p.range().start, |br| br.range().end);
+        let mut bookmark = books.existing(p, start..end);
         if write && bookmark.is_none() && content_lock(paragraph).is_none() {
             let (id, name) = books.allocate();
             let prefix = wml_prefix(p, &mut bind_fallback);
             changes.replace(
                 p.range(),
-                bookmark_xml(&input.xml, p, boundary, id, &name, prefix)?,
+                bookmark_xml(&input.xml, p, boundary, end, id, &name, prefix)?,
             )?;
             bookmark = Some(name);
         }

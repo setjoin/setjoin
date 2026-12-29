@@ -917,6 +917,7 @@ impl<'a> BodyLayout<'a> {
         let mut index = runs.partition_point(|&(end, _)| end <= start);
         let x = f64::from(line.x_twips) / TWIPS_PER_POINT;
         let mut advance_twips = 0;
+        let mut previous_metrics = None;
         position_text(&line.text, x, |offset, ch, _| {
             while runs[index].0 <= start + offset {
                 index += 1;
@@ -931,13 +932,22 @@ impl<'a> BodyLayout<'a> {
                 bold: style.bold,
                 italic: style.italic,
             };
-            let mut glyph = self.metrics.measure(line.paragraph_index, index, ch, style);
+            let (mut glyph, metrics) =
+                self.metrics
+                    .measure_with_metrics(line.paragraph_index, index, ch, style);
+            // A single PDF scale would average the advances of distinct
+            // families sharing one face. Compare immutable table entries so
+            // runs using the same fallback can still share a text span.
+            let metrics_changed = previous_metrics
+                .replace(metrics)
+                .is_some_and(|previous| !std::ptr::eq(previous, metrics));
             advance_twips = advance_glyph(
                 &mut glyph,
                 advance_twips,
                 self.config.default_tab_stop_twips,
             );
-            (font, f64::from(glyph.advance_twips) / TWIPS_PER_POINT)
+            let width = f64::from(glyph.advance_twips) / TWIPS_PER_POINT;
+            (font, width, metrics_changed)
         })
     }
 }
@@ -1696,7 +1706,11 @@ fn span_rect(
     let right = covered.last()?.x_at(line_text, end_byte);
     let font_pt = covered.iter().map(|s| s.font.pt).fold(0.0, f64::max);
     let llx = left.clamp(0.0, page_width_pt);
-    let urx = right.max(llx + 6.0).min(page_width_pt);
+    // Padding a short label can put the next glyph inside two links.
+    let urx = right.clamp(0.0, page_width_pt);
+    if urx <= llx {
+        return None;
+    }
     let lly = (baseline_pt - font_pt * 0.25).clamp(0.0, page_height_pt);
     let ury = (baseline_pt + font_pt * 0.90).clamp((lly + 1.0).min(page_height_pt), page_height_pt);
     Some([llx, lly, urx, ury])
@@ -1853,7 +1867,7 @@ impl TextSpan {
 fn position_text(
     text: &str,
     x_pt: f64,
-    mut measure: impl FnMut(usize, char, f64) -> (TextFont, f64),
+    mut measure: impl FnMut(usize, char, f64) -> (TextFont, f64, bool),
 ) -> Vec<TextSpan> {
     let mut spans: Vec<TextSpan> = Vec::new();
     let mut advance = 0.0;
@@ -1862,7 +1876,7 @@ fn position_text(
         if (ch < ' ' && ch != '\t') || ch == '\x7F' {
             continue;
         }
-        let (font, width) = measure(offset, ch, advance);
+        let (font, width, metrics_changed) = measure(offset, ch, advance);
         if ch == '\t' {
             previous_cell_pt = 0.0;
             advance += width;
@@ -1870,10 +1884,9 @@ fn position_text(
         }
         let unicode = winansi_byte(ch).is_none();
         let end = start + ch.len_utf8();
-        if let Some(span) = spans
-            .last_mut()
-            .filter(|s| s.end == start && s.font == font && s.unicode == unicode)
-        {
+        if let Some(span) = spans.last_mut().filter(|s| {
+            !metrics_changed && s.end == start && s.font == font && s.unicode == unicode
+        }) {
             span.end = end;
             span.width_pt += width;
             span.natural_pt += font.width(ch);
@@ -1914,7 +1927,7 @@ fn emit_mixed_text_run(
         } else {
             font.width(ch)
         };
-        (font, width)
+        (font, width, false)
     }) {
         span.emit(out, text, baseline_pt, unicode_glyphs);
     }

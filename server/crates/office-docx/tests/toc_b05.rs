@@ -378,6 +378,115 @@ fn heading_jump_follows_leading_manual_break_and_retains_run_style() {
 }
 
 #[test]
+fn repeated_tocs_retarget_a_bookmark_beyond_a_page_or_column_break() -> Result<(), Error> {
+    check_repeated_toc_targets("", "<w:r><w:t>Part</w:t><w:br/></w:r>", 1)
+}
+
+#[test]
+fn repeated_tocs_follow_a_leading_break_in_a_hyperlink() -> Result<(), Error> {
+    let link = r#"<w:hyperlink w:anchor="_TocTail"><w:r><w:br w:type="page"/></w:r></w:hyperlink>"#;
+    check_repeated_toc_targets(link, "<w:r><w:t>Part</w:t><w:br/></w:r>", 2)?;
+    // An unrelated field after the link must stay after the new bookmark.
+    let following = format!(
+        r#"{BEGIN}<w:r><w:instrText> REF _TocTail </w:instrText></w:r>{SEP}<w:r><w:t>Part</w:t></w:r>{END}<w:r><w:br/></w:r>"#
+    );
+    check_repeated_toc_targets(link, &following, 2)
+}
+
+#[test]
+fn repeated_tocs_preserve_a_ref_with_a_leading_break() -> Result<(), Error> {
+    for end in [
+        END,
+        r#"<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ] {
+        let reference = format!(
+            r#"{BEGIN}<w:r><w:instrText> REF _TocTail </w:instrText></w:r>{SEP}<w:r><w:br w:type="page"/><w:t>Part</w:t></w:r>{end}"#
+        );
+        check_repeated_toc_targets(&reference, "<w:r><w:br/></w:r>", 2)?;
+    }
+    Ok(())
+}
+
+fn check_repeated_toc_targets(
+    before_target: &str,
+    after_target: &str,
+    page: u32,
+) -> Result<(), Error> {
+    let engine = Engine::default();
+    let tail = r#"<w:bookmarkStart w:id="9" w:name="_TocTail"/><w:r><w:t>Appendix</w:t></w:r><w:bookmarkEnd w:id="9"/>"#;
+    let link = r#"<w:p><w:hyperlink w:anchor="_TocTail"><w:r><w:t>See appendix</w:t></w:r></w:hyperlink></w:p>"#;
+    let body = format!(
+        r#"{}<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+        {before_target}{after_target}{tail}</w:p>{link}
+        <w:sectPr><w:cols w:num="2"/></w:sectPr>"#,
+        field("false", "").repeat(2)
+    );
+    let original = engine.refresh(&package_with_body(&body))?;
+    assert_eq!(
+        original.report.headings[0].bookmark.as_deref(),
+        Some("_TocTail")
+    );
+
+    // Only the break changes. Both cached titles and displayed numbers still match.
+    let xml = document_text(&original.docx);
+    for kind in ["page", "column"] {
+        let next = after_target.replace("<w:br/>", &format!(r#"<w:br w:type="{kind}"/>"#));
+        let edited = xml.replace(after_target, &next);
+        let input = replace_xml(&original.docx, &edited);
+        let before = engine.inspect(&input)?;
+        assert!(before.headings[0].bookmark.is_none());
+        assert_eq!(before.diagnostics.len(), 2);
+        let copy = engine.refresh(&input)?;
+        assert_eq!(copy.input_diagnostics, before.diagnostics);
+        let report = engine.inspect(&copy.docx)?;
+        assert_eq!(report, copy.report);
+        assert!(report.diagnostics.is_empty());
+        let heading = &report.headings[0];
+        let target = heading.bookmark.as_deref().expect("new heading target");
+        assert_ne!(target, "_TocTail");
+        assert_eq!(report.by_bookmark(target), Some(heading));
+        let saved = document_text(&copy.docx);
+        assert_eq!(heading.page_number, page);
+        assert!(saved.contains(&format!("{before_target}<w:bookmarkStart ")));
+        assert!(saved.contains(&format!(r#"w:name="{target}"/>{next}"#)));
+        assert!(saved.contains(tail) && saved.contains(link));
+        assert_eq!(report.fields.len(), 2);
+        for (index, toc) in report.fields.iter().enumerate() {
+            let diagnostic = &before.diagnostics[index];
+            assert_eq!(diagnostic.field, index);
+            assert_eq!(diagnostic.problem, Problem::BrokenTarget);
+            assert_eq!(diagnostic.target.as_deref(), Some("_TocTail"));
+            assert_eq!(toc.entries.len(), 1);
+            let entry = &toc.entries[0];
+            assert_eq!(entry.text, "Part Appendix");
+            assert_eq!(entry.page_number, Some(page));
+            assert_eq!(entry.hyperlink, heading.bookmark);
+            assert_eq!(entry.page_ref, heading.bookmark);
+        }
+        assert_eq!(engine.refresh(&copy.docx)?.docx, copy.docx);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bookmark_cannot_skip_the_title_to_escape_a_preserved_field() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+        {BEGIN}<w:r><w:instrText> REF Title </w:instrText></w:r>{SEP}
+        <w:r><w:br w:type="page"/><w:t>Part</w:t><w:br w:type="page"/></w:r>
+        {END}</w:p>"#
+    );
+    let input = package_with_body(&body);
+    assert!(matches!(
+        Engine::default().insert(&input, CODE),
+        Err(Error::Invalid {
+            reason: "no bookmark position in title segment",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn reject_unsafe_or_oversize_sources_and_combined_output() {
     let mut engine = Engine::default();
     let bad_styles = format!(
