@@ -50,7 +50,7 @@ export type ConfirmationRequest = Pick<FulfillmentLink, 'orderId' | 'deliveryId'
 function validId(value: string): boolean {
 	return typeof value === 'string' && value.trim() === value &&
 		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
-		!/[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value);
+		!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(value);
 }
 
 function inScope(access: SalesAccess, record: CompanyScope): boolean {
@@ -74,13 +74,13 @@ export function validateSalesOrder({ enabled, access, order, fulfillment }: Sale
 		access?.canConfirm !== true || access.revoked !== false ||
 		!validId(access.tenantId) || !validId(access.companyId) || !validId(access.identityKey) ||
 		!Number.isSafeInteger(access.sessionGeneration) || access.sessionGeneration < 0 ||
-		!order || order.revoked !== false || !inScope(access, order) || !validId(order.orderId) ||
-		(fulfillment && fulfillment.revoked !== false)
+		!order || order.revoked !== false || !inScope(access, order) || !validId(order.orderId)
 	) return blocked('unavailable');
+	const linked = !!fulfillment && inScope(access, fulfillment) && fulfillment.orderId === order.orderId;
+	if (linked && fulfillment.revoked !== false) return blocked('unavailable');
 	if (order.status !== 'draft') return blocked('notDraft');
 	if (
-		!fulfillment || !inScope(access, fulfillment) || fulfillment.orderId !== order.orderId ||
-		!validId(fulfillment.deliveryId) || !validDate(fulfillment.deliveryDate) ||
+		!linked || !validId(fulfillment.deliveryId) || !validDate(fulfillment.deliveryDate) ||
 		(fulfillment.invoiceId !== undefined && !validId(fulfillment.invoiceId))
 	) return blocked('unlinked');
 
