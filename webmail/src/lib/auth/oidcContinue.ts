@@ -1,6 +1,7 @@
 const OIDC_OP_COMPLETE_PATH = '/auth/oidc/op/complete';
 const MAX_CONTINUATION_BYTES = 1024;
 const MAX_REQUEST_ID_BYTES = 256;
+const utf8Encoder = new TextEncoder();
 
 /**
  * Accept only the one same-origin continuation that the OIDC OP login hand-off
@@ -10,10 +11,12 @@ const MAX_REQUEST_ID_BYTES = 256;
  */
 export function parseOIDCOPContinuation(raw: string | null): string | null {
 	if (
-		!raw ||
+		typeof raw !== 'string' ||
 		raw.length > MAX_CONTINUATION_BYTES ||
-		!raw.startsWith('/') ||
-		raw.startsWith('//')
+		utf8Encoder.encode(raw).length > MAX_CONTINUATION_BYTES ||
+		// URL normalizes dot segments and hides an empty fragment.
+		!raw.startsWith(`${OIDC_OP_COMPLETE_PATH}?`) ||
+		raw.includes('#')
 	) {
 		return null;
 	}
@@ -36,7 +39,7 @@ export function parseOIDCOPContinuation(raw: string | null): string | null {
 	if (
 		ids.length !== 1 ||
 		ids[0].length === 0 ||
-		ids[0].length > MAX_REQUEST_ID_BYTES ||
+		utf8Encoder.encode(ids[0]).length > MAX_REQUEST_ID_BYTES ||
 		[...parsed.searchParams.keys()].some((key) => key !== 'id')
 	) {
 		return null;
