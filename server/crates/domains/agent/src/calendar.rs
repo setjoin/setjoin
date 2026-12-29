@@ -1185,6 +1185,19 @@ fn cancels_event(action: &str, status: Option<&str>) -> bool {
             && status.is_some_and(|s| s.trim().eq_ignore_ascii_case("cancelled")))
 }
 
+fn calendar_update_summary(
+    event_id: i64,
+    attendees: Option<&[AgentCalendarAttendeeInput]>,
+) -> String {
+    match attendees {
+        Some(list) => {
+            let count = list.len();
+            format!("Update calendar event #{event_id} ({count} attendee(s))")
+        }
+        None => format!("Update calendar event #{event_id} (attendee list not supplied)"),
+    }
+}
+
 fn precheck_calendar_mutate_request(
     req: &AgentCalendarMutateRequest,
     own_mailbox_id: Option<i64>,
@@ -1576,10 +1589,9 @@ pub async fn calendar_propose_mutate(
                 "Cancel calendar event #{}",
                 event_id_opt.unwrap_or_default()
             ),
-            "update" => format!(
-                "Update calendar event #{} ({att_count} attendee(s))",
-                event_id_opt.unwrap_or_default()
-            ),
+            "update" => {
+                calendar_update_summary(event_id_opt.unwrap_or_default(), req.attendees.as_deref())
+            }
             "delete" => format!(
                 "Delete calendar event #{}",
                 event_id_opt.unwrap_or_default()
@@ -1993,6 +2005,18 @@ mod tests {
                 Err(AgentError::Unavailable(_))
             ));
         }
+    }
+
+    #[test]
+    fn update_confirmation_distinguishes_omitted_and_empty_attendees() {
+        assert_eq!(
+            calendar_update_summary(7, None),
+            "Update calendar event #7 (attendee list not supplied)"
+        );
+        assert_eq!(
+            calendar_update_summary(7, Some(&[])),
+            "Update calendar event #7 (0 attendee(s))"
+        );
     }
 
     #[test]

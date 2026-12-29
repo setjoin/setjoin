@@ -302,13 +302,25 @@ pub fn frame_federated_untrusted_content(
 }
 
 pub fn is_allowed_text_file(filename: Option<&str>, content_type: &str) -> bool {
+    if content_type.contains(['\r', '\n', '\0']) {
+        return false;
+    }
     let mime = content_type
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if mime.is_empty() || is_executable_attachment(filename, &mime) {
+    let Some((_, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    if subtype.len() > 127
+        || !subtype.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+        || is_executable_attachment(filename, &mime)
+    {
         return false;
     }
     if matches!(
@@ -648,6 +660,26 @@ mod tests {
             total += env.content.len();
         }
         assert!(total <= MAX_RESPONSE_BYTES - 8 * 1024);
+    }
+
+    #[test]
+    fn text_file_requires_a_valid_mime_subtype_before_parameters() {
+        for mime in [
+            "text/",
+            "text/*",
+            "text/plain/extra",
+            "text/plain, text/html",
+            "application/foo/bar+json",
+            "text/plain; charset=utf-8\r\nextra",
+            "text/plain; charset=\0",
+        ] {
+            assert!(!is_allowed_text_file(None, mime));
+        }
+        assert!(is_allowed_text_file(None, "Application/Vnd.Example+JSON"));
+        let mut mime = format!("text/{}", "a".repeat(127));
+        assert!(is_allowed_text_file(None, &mime));
+        mime.push('a');
+        assert!(!is_allowed_text_file(None, &mime));
     }
 
     #[test]

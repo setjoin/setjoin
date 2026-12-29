@@ -40,6 +40,18 @@ fn request_id(req: &Value) -> Result<Option<Value>, McpDispatch> {
     }
 }
 
+fn request_params<'a>(req: &'a Value, id: &Value) -> Result<&'a Value, McpDispatch> {
+    match req.get("params") {
+        None => Ok(&Value::Null),
+        Some(params @ Value::Object(_)) => Ok(params),
+        Some(_) => Err(McpDispatch::JsonResponse(rpc_error(
+            id.clone(),
+            -32602,
+            "Invalid params",
+        ))),
+    }
+}
+
 pub fn agent_me(agent: &AgentPrincipal) -> AgentMeResponse {
     AgentMeResponse {
         user_id: agent.user().get(),
@@ -113,7 +125,10 @@ pub async fn handle_jsonrpc(
         }
         return McpDispatch::Accepted;
     };
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    let params = match request_params(&req, &rpc_id) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
 
     match method {
         "initialize" => {
@@ -1330,6 +1345,26 @@ mod tests {
                     Value::Null,
                     -32600,
                     "Invalid Request"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_request_params_must_be_named_when_supplied() {
+        let id = json!("r1");
+        let mut req = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        assert!(request_params(&req, &id).is_ok());
+        req["params"] = json!({"_meta":{"trace":"ok"}});
+        assert_eq!(request_params(&req, &id), Ok(&req["params"]));
+        for params in [Value::Null, json!(false), json!(1), json!(""), json!([])] {
+            req["params"] = params;
+            assert_eq!(
+                request_params(&req, &id),
+                Err(McpDispatch::JsonResponse(rpc_error(
+                    id.clone(),
+                    -32602,
+                    "Invalid params"
                 )))
             );
         }
