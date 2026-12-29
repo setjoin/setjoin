@@ -12,8 +12,8 @@
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const personalCalendar = $derived.by(() => {
-		const primary = $jmapSession?.primaryAccounts;
-		const accounts = $jmapSession?.accounts;
+		if (!$jmapSession || !Object.hasOwn($jmapSession, 'primaryAccounts') || !Object.hasOwn($jmapSession, 'accounts')) return false;
+		const { primaryAccounts: primary, accounts } = $jmapSession;
 		if (!primary || Array.isArray(primary) || !Object.hasOwn(primary, calendars)) return false;
 		const id = primary[calendars];
 		if (!isPositiveBigIntId(id) || !accounts || Array.isArray(accounts) || !Object.hasOwn(accounts, id)) return false;

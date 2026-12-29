@@ -197,6 +197,15 @@ describe('/calendar/resources', () => {
 		expect(mocks.jmapCall).toHaveBeenCalledOnce();
 	});
 
+	it.each(['primaryAccounts', 'accounts'] as const)('does not read the directory with inherited %s', field => {
+		const { [field]: inherited, ...own } = discovery;
+		mocks.jmapSession.set(Object.assign(Object.create({ [field]: inherited }), own));
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
+	});
+
 	it.each([
 		['invalid guest flag', { isGuest: null }],
 		['inherited primary', { primaryAccounts: Object.create(discovery.primaryAccounts) }],
