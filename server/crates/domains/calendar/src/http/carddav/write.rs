@@ -76,8 +76,11 @@ fn acknowledged(result: &Value, kind: Operation, contact: i64) -> Result<i64, Wr
         return Err(WriteError(failure(&result[failures][&key])));
     }
     match kind {
-        Operation::Create => result["created"]["k1"]["id"]
-            .as_str()
+        Operation::Create => result["created"]
+            .as_object()
+            .filter(|items| items.len() == 1)
+            .and_then(|items| items.get("k1"))
+            .and_then(|item| item["id"].as_str())
             .and_then(|id| id.parse::<i64>().ok())
             .filter(|id| *id > 0)
             .ok_or(WriteError(500)),
@@ -310,6 +313,11 @@ mod tests {
         assert!(matches!(
             acknowledged(&created, Operation::Create, 0),
             Ok(42)
+        ));
+        let extra = json!({"created":{"k1":{"id":"42"},"k2":{"id":"43"}}, "notCreated":{}});
+        assert!(matches!(
+            acknowledged(&extra, Operation::Create, 0),
+            Err(WriteError(500))
         ));
         let updated = json!({"updated":[42], "notUpdated":{}});
         assert!(acknowledged(&updated, Operation::Update, 43).is_err());

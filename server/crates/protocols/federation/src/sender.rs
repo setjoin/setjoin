@@ -238,8 +238,12 @@ impl Sender {
     }
 
     async fn send(&self, f: &Frame) -> Result<(), FedError> {
-        self.stream
-            .write_frame(f)
+        let writer = self.stream.reserve_writer().await;
+        if !self.flags.federation_enabled() {
+            return Err(FedError::Disabled);
+        }
+        writer
+            .write(f)
             .await
             .map_err(|e| FedError::other(e.to_string()))
     }
@@ -249,7 +253,7 @@ impl Sender {
     async fn drain(&self) -> Result<(), FedError> {
         loop {
             if !self.flags.federation_enabled() {
-                return Ok(());
+                return Err(FedError::Disabled);
             }
             let (low, limit) = {
                 let c = self
@@ -378,6 +382,9 @@ impl Sender {
             let f = self.stream.read_frame().await.map_err(|e| {
                 FedError::other(format!("federation: read from {}: {e}", self.peer))
             })?;
+            if !self.flags.federation_enabled() {
+                return Err(FedError::Disabled);
+            }
             match f.kind.as_str() {
                 KIND_ACK | KIND_RECEIPT => {
                     let seq = wire::decode_seq(f.payload.as_deref()).map_err(|e| {
@@ -832,6 +839,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_drain_closes_stream_with_idle_reader() {
+        use futures_util::FutureExt;
+
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            tokio::io::sink(),
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(
+            db,
+            flags.clone(),
+            "peer.test",
+            stream.clone(),
+            receiver,
+            Logger::discard(),
+        );
+        let ctx = CancellationToken::new();
+        let reader = tokio::spawn(sender.clone().read_loop(ctx.clone()));
+        let mut driver = std::pin::pin!(sender.clone().drive(&ctx, reader));
+        assert!(driver.as_mut().now_or_never().is_none());
+        flags.store(false, std::sync::atomic::Ordering::Relaxed);
+        sender.wake();
+        assert_eq!(driver.now_or_never(), Some(Err(FedError::Disabled)));
+        assert!(stream.is_closed());
+    }
+
+    #[tokio::test]
+    async fn disable_while_reading_receipt_preserves_pending_frame() {
+        use futures_util::FutureExt;
+
+        let (reader, mut peer) = tokio::io::duplex(1024);
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            reader,
+            tokio::io::sink(),
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(
+            db,
+            flags.clone(),
+            "peer.test",
+            stream,
+            receiver,
+            Logger::discard(),
+        );
+        let mut expected = 0;
+        assert!(sender
+            .send_outbox_row(1, "s1", "text/plain", None, "opaque".into(), &mut expected)
+            .await
+            .unwrap());
+        let mut reading = std::pin::pin!(sender.clone().read_loop(CancellationToken::new()));
+        assert!(reading.as_mut().now_or_never().is_none());
+        flags.store(false, std::sync::atomic::Ordering::Relaxed);
+        let receipt = Frame::new(KIND_RECEIPT, "s1", Some(wire::encode_seq(1)));
+        wire::write_frame(&mut peer, &receipt).await.unwrap();
+        assert_eq!(reading.now_or_never(), Some(Err(FedError::Disabled)));
+        let cursors = sender.cursors.lock().unwrap();
+        assert_eq!((cursors.sent, cursors.acked), (1, 0));
+        assert_eq!(cursors.pending.get(&1).map(String::as_str), Some("opaque"));
+    }
+
+    #[tokio::test]
     async fn disable_while_waiting_for_writer_preserves_cursor_and_sends_nothing() {
         use futures_util::FutureExt;
         use tokio::io::AsyncReadExt;
@@ -865,9 +941,13 @@ mod tests {
             &mut expected,
         ));
         assert!(queued.as_mut().now_or_never().is_none());
+        let ack = Frame::new(KIND_ACK, "s1", Some(wire::encode_seq(1)));
+        let mut reply = std::pin::pin!(sender.send(&ack));
+        assert!(reply.as_mut().now_or_never().is_none());
         flags.store(false, std::sync::atomic::Ordering::Relaxed);
         drop(reserved);
         assert_eq!(queued.await, Err(FedError::Disabled));
+        assert_eq!(reply.await, Err(FedError::Disabled));
         sender
             .send_ephemeral(encode_ephemeral("typing", "room"))
             .await

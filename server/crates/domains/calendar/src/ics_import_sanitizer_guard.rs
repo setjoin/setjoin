@@ -471,12 +471,14 @@ fn weekday(s: &str) -> bool {
 // Require a finite COUNT independent of the eventual query window. This
 // subset has no sub-day selectors, cross-products or alternative end bounds.
 fn rule_count(value: &str) -> Result<usize, Denial> {
-    if value.len() > MAX_RULE_BYTES || crate::ical_wire::clean_rrule(value).is_none() {
+    if value.len() > MAX_RULE_BYTES || value.contains(':') {
         return Err(InvalidRule);
     }
+    let ordered = crate::ical_wire::clean_rrule(value).ok_or(InvalidRule)?;
     let mut rule = String::new();
-    rule.try_reserve_exact(value.len()).map_err(|_| Capacity)?;
-    rule.push_str(value);
+    rule.try_reserve_exact(ordered.len())
+        .map_err(|_| Capacity)?;
+    rule.push_str(&ordered);
     rule.make_ascii_uppercase();
     let mut parts = rule.split(';');
     let freq = parts
@@ -745,6 +747,19 @@ mod tests {
                 one(&format!("ATTENDEE:mailto:{address}")),
                 Err(InvalidAddress)
             );
+        }
+    }
+
+    #[test]
+    fn recurrence_charges_count_even_when_frequency_is_last() {
+        let counts = one("RRULE:COUNT=2;FREQ=DAILY").unwrap();
+        assert_eq!(counts.rrules, 1);
+        assert_eq!(counts.occurrences, 2);
+        for line in [
+            "RRULE:RRULE:FREQ=DAILY;COUNT=2",
+            "RRULE:COUNT=2;FREQ=DAILY;COUNT=3",
+        ] {
+            assert_eq!(one(line), Err(InvalidRule));
         }
     }
 

@@ -664,8 +664,11 @@ fn master_id(result: &Value, existing: Option<i64>) -> Result<i64, StatementFail
     let id = if let Some(id) = existing {
         (result["updated"] == json!([id]) && result["notUpdated"] == json!({})).then_some(id)
     } else {
-        result["created"]["k1"]
-            .as_str()
+        result["created"]
+            .as_object()
+            .filter(|items| items.len() == 1)
+            .and_then(|items| items.get("k1"))
+            .and_then(Value::as_str)
             .and_then(|id| id.parse::<i64>().ok())
             .filter(|_| result["notCreated"] == json!({}))
     };
@@ -1945,6 +1948,8 @@ mod tests {
         let created = json!({"created": {"k1": "42"}, "notCreated": {}});
         assert_eq!(master_id(&created, None), Ok(42));
         assert!(master_id(&created, Some(42)).is_err());
+        let extra = json!({"created": {"k1": "42", "k2": "43"}, "notCreated": {}});
+        assert!(master_id(&extra, None).is_err());
         let mut updated = json!({"updated": [42], "notUpdated": {}});
         assert_eq!(master_id(&updated, Some(42)), Ok(42));
         assert!(master_id(&updated, Some(43)).is_err());

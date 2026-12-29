@@ -12,9 +12,8 @@ pub(super) enum Error {
     Collation,
 }
 
-// The shared DAV decoder keeps local attribute names and stops at the first
-// document. Check the raw names before that information is lost, and bound
-// depth before building the recursive tree.
+// The shared DAV decoder stops at the first document. Check the full input
+// and bound depth before building the recursive tree.
 pub(super) fn report_tree(bytes: &[u8]) -> Result<Input, ()> {
     let mut reader = Reader::from_str(std::str::from_utf8(bytes).map_err(|_| ())?);
     reader.config_mut().expand_empty_elements = true;

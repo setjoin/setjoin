@@ -314,8 +314,9 @@ pub fn compare(
     if reference.run.copy_id == candidate.run.copy_id {
         return Err(Error::ReusedCopy);
     }
-    let expected = reference.result.map_err(|_| Error::Pending)?;
-    validate_value(case, expected)?;
+    if let Ok(value) = reference.result {
+        validate_value(case, value)?;
+    }
     let actual = candidate.result.map_err(|failure| {
         let recovery = match failure {
             Failure::AuthenticationDenied => Recovery::Reauthenticate,
@@ -325,6 +326,7 @@ pub fn compare(
         };
         Error::RecoveryRequired(recovery)
     })?;
+    let expected = reference.result.map_err(|_| Error::Pending)?;
     validate_value(case, actual)?;
 
     if let (Value::Reconnected(before), Value::Reconnected(after)) = (expected, actual) {
@@ -646,6 +648,21 @@ mod tests {
                 Err(Error::InvalidEvidence)
             );
         }
+    }
+
+    #[test]
+    fn failed_reference_cannot_mask_an_uncertain_submission() {
+        let [mut reference, mut actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        actual.result = Err(Failure::UnknownCommit);
+        for failure in [Failure::UnknownCommit, Failure::MissingEvidence] {
+            reference.result = Err(failure);
+            assert_eq!(
+                compare(&POLICY, &reference, &actual),
+                Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+            );
+        }
+        actual.result = Err(Failure::MissingEvidence);
+        assert_eq!(compare(&POLICY, &reference, &actual), Err(Error::Pending));
     }
 
     #[test]
