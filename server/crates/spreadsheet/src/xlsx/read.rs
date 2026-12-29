@@ -1050,6 +1050,7 @@ fn parse_sheet(
                         .ok_or_else(|| Error::Invalid(format!("{part}: tablePart missing r:id")))?;
                     table_part_rel_ids.push(rid.to_owned());
                 }
+                crate::table::validate_table_count(child, table_part_rel_ids.len(), part)?;
             }
             "printOptions" | "pageMargins" | "pageSetup" | "headerFooter" => {
                 if !seen_layout.insert(name) {
