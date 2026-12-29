@@ -581,13 +581,13 @@ impl LiveKit {
         else {
             return false;
         };
-        let Ok(header) = serde_json::from_slice::<Value>(&head_raw) else {
+        let Ok(header) = setjoin_http_wire::input::parse_json::<Value>(&head_raw) else {
             return false;
         };
         if header.get("alg").and_then(Value::as_str) != Some("HS256") {
             return false;
         }
-        let Ok(claims) = serde_json::from_slice::<Value>(&payload_raw) else {
+        let Ok(claims) = setjoin_http_wire::input::parse_json::<Value>(&payload_raw) else {
             return false;
         };
         if claims.get("iss").and_then(Value::as_str) != Some(self.key.as_str()) {
@@ -760,23 +760,44 @@ fn text(raw: Option<&str>) -> Result<String, ()> {
 }
 
 fn int64(raw: Option<&str>) -> Result<i64, ()> {
-    let integral = |f: f64| {
-        (f.fract() == 0.0 && f >= -9.223372036854776e18 && f < 9.223372036854776e18)
-            .then_some(f as i64)
-            .ok_or(())
+    let decoded;
+    let number = match raw {
+        None | Some("null") => return Ok(0),
+        Some(v) if v.starts_with('"') => {
+            decoded = serde_json::from_str::<String>(v).map_err(|_| ())?;
+            decoded.as_str()
+        }
+        Some(v) => v,
     };
-    match raw {
-        None | Some("null") => Ok(0),
-        Some(v) => match serde_json::from_str::<Value>(v).map_err(|_| ())? {
-            Value::Number(n) => n
-                .as_i64()
-                .map_or_else(|| integral(n.as_f64().ok_or(())?), Ok),
-            Value::String(s) => s
-                .parse::<i64>()
-                .or_else(|_| integral(s.parse::<f64>().map_err(|_| ())?)),
-            _ => Err(()),
-        },
+    // Keep the original decimal digits. A float can round a fraction into
+    // an integer or change a recording size above 2^53.
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| ())?),
+        None => (number, 0),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((_, "")) => return Err(()),
+        Some(parts) => parts,
+        None => (mantissa, ""),
+    };
+    let integer = whole.strip_prefix('-').unwrap_or(whole);
+    if integer.is_empty()
+        || !integer.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(());
     }
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() || significant == "-" {
+        return Ok(0);
+    }
+    let zeros = i64::from(exponent) + whole.len() as i64 - significant.len() as i64;
+    let factor = 10_i64
+        .checked_pow(u32::try_from(zeros).map_err(|_| ())?)
+        .ok_or(())?;
+    let coefficient = significant.parse::<i64>().map_err(|_| ())?;
+    coefficient.checked_mul(factor).ok_or(())
 }
 
 /// Go's `ReceiveWebhookEvent` decode step for the fields the receiver uses.
@@ -1359,6 +1380,30 @@ mod tests {
     }
 
     #[test]
+    fn webhook_rejects_duplicate_signed_algorithm_or_expiration() {
+        let key = crate::http::random_16().unwrap();
+        let secret = URL_SAFE_NO_PAD.encode(key);
+        let client = LiveKit::new("test", &secret, "", false, false);
+        let body = br#"{"event":"participant_left"}"#;
+        let digest = STANDARD.encode(Sha256::digest(body));
+        let verify = |header: &str, extra: &str| {
+            let exp = now() + 3600;
+            let claims = format!(r#"{{"iss":"test","sha256":"{digest}",{extra}"exp":{exp}}}"#);
+            let head = URL_SAFE_NO_PAD.encode(header);
+            let payload = URL_SAFE_NO_PAD.encode(claims);
+            let input = format!("{head}.{payload}");
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+            client.verify_webhook(Some(&format!("{input}.{signature}")), body)
+        };
+        let header = r#"{"alg":"HS256"}"#;
+        assert!(verify(header, ""));
+        assert!(!verify(header, r#""exp":0,"#));
+        assert!(!verify(r#"{"alg":"none","alg":"HS256"}"#, ""));
+    }
+
+    #[test]
     fn webhook_preserves_recording_sizes_and_omits_default_fields() {
         let event = parse_webhook(
             br#"{
@@ -1381,6 +1426,25 @@ mod tests {
                 "egressId":"record-a","roomName":"main","status":"EGRESS_COMPLETE",
                 "fileResults":[{"size":"9007199254740993","duration":"2500"},{"duration":"500"},{}]
             })
+        );
+    }
+
+    #[test]
+    fn webhook_decodes_recording_numbers_without_float_rounding() {
+        let event = parse_webhook(
+            br#"{"egressInfo":{"fileResults":[
+                {"size":9007199254740993.0,"duration":"9.223372036854775807e18"},
+                {"size":"90071992547409930e-1","duration":2.50e3}
+            ]}}"#,
+        )
+        .unwrap();
+        let info = event.egress.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&info.info_json).unwrap()["fileResults"],
+            json!([
+                {"size":"9007199254740993","duration":"9223372036854775807"},
+                {"size":"9007199254740993","duration":"2500"}
+            ])
         );
     }
 
@@ -1412,6 +1476,9 @@ mod tests {
             r#"{"egressInfo":{"status":2147483648}}"#,
             r#"{"egressInfo":{"fileResults":[{"size":1},{"duration":0.125}]}}"#,
             r#"{"egressInfo":{"fileResults":[{"size":"9223372036854775808"}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"size":"-9223372036854775809"}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"duration":9007199254740992.5}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"duration":"1e-400"}]}}"#,
             r#"{"egressInfo":{"fileResults":[{"size":false}]}}"#,
             r#"{"egressInfo":{"fileResults":[null]}}"#,
         ] {
