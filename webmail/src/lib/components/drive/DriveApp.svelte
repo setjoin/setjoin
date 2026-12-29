@@ -142,7 +142,9 @@
 		driveSearch.query(searchQuery, { spaceId: searchScope === 'current' ? selectedSpaceId : null });
 	}
 
+	let accessGeneration = 0;
 	function clearFolderAccess() {
+		accessGeneration++;
 		inAppRenderer.close();
 		pickedLocation = null;
 		if (selectedSpaceId !== null) initialUploads.clear(selectedSpaceId);
@@ -154,6 +156,7 @@
 		searchQuery = '';
 		driveSearch.clear();
 		showNewFolderDialog = false;
+		creatingFolder = false;
 		folderAdminsFor = null;
 		void focusAccessError();
 		fileTrigger = null;
@@ -185,6 +188,7 @@
 
 	async function openSearchResult(item: DriveSearchItem) {
 		fileTrigger = null;
+		virtualAnchor = null;
 		searchQuery = '';
 		driveSearch.clear();
 		if (selectedSpaceId !== item.spaceId) {
@@ -405,6 +409,13 @@
 		} finally {
 			if (login === loginGeneration) spacesLoading = false;
 		}
+	}
+
+	function leaveSpace() {
+		clearFolderAccess();
+		spaces = spaces.filter(space => space.id !== selectedSpaceId);
+		selectedSpaceId = null;
+		void loadSpaces();
 	}
 
 	function selectSpace(id: number) {
@@ -640,6 +651,7 @@
 			if (isStale()) return;
 			// Commit the target location atomically only after the listing read succeeds.
 			fileVersionGen += 1;
+			if (id === null) virtualAnchor = null;
 			currentFolderId = id;
 			currentFolderCapabilities = nextCaps;
 			confirmedFolderTrail = resolvedTrail;
@@ -989,13 +1001,13 @@
 
 	// ── node actions ─────────────────────────────────────────────────────────
 	async function handleRename(node: DriveNode, newName: string) {
-		const login = loginGeneration;
+		const current = trackSpaceAction();
 		try {
 			await api.renameNode(node.id, newName);
-			if (login !== loginGeneration) return;
+			if (!current()) return;
 			await loadListing();
 		} catch (e) {
-			if (login !== loginGeneration) return;
+			if (!current()) return;
 			if (isUnauthorizedError(e)) return handleSessionExpired();
 			bannerError = driveErrorMessage(e);
 		}
@@ -1004,7 +1016,8 @@
 	function trackSpaceAction() {
 		const login = loginGeneration;
 		const spaceId = selectedSpaceId;
-		return () => login === loginGeneration && selectedSpaceId === spaceId;
+		const generation = accessGeneration;
+		return () => login === loginGeneration && selectedSpaceId === spaceId && generation === accessGeneration;
 	}
 
 	async function handleTrash(node: DriveNode) {
@@ -1642,7 +1655,7 @@
 	{isManager}
 	selfEmail={$user?.email ?? ''}
 	onClose={() => (showMembers = false)}
-	onLeft={() => void loadSpaces()}
+	onLeft={leaveSpace}
 />
 
 <Dialog open={showNewSpaceDialog} title={t('drive.space.create')} onClose={() => { if (creatingSpace) return; newSpaceError = ''; showNewSpaceDialog = false; }}>

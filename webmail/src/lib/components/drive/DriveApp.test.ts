@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
 	getNodeAccess: vi.fn(), getNodesMeta: vi.fn(), listDriveQuickView: vi.fn(), history: vi.fn(), listSpaces: vi.fn(), tree: vi.fn(), changesPage: vi.fn(), treePage: vi.fn(), listVersions: vi.fn(), changes: vi.fn(), createSpace: vi.fn(), createNode: vi.fn(),
 	renameNode: vi.fn(), trashNode: vi.fn(), restoreNode: vi.fn(), restoreVersion: vi.fn(), destroyNode: vi.fn(), spaceAsOf: vi.fn(),
 	fetchVersionContent: vi.fn(), searchNodes: vi.fn(), listBranches: vi.fn(), lockFile: vi.fn(), unlockFile: vi.fn(),
+	listMembers: vi.fn(), revokeMember: vi.fn(),
 	watch: vi.fn(), unwatch: vi.fn(), loadWatches: vi.fn(), showToast: vi.fn(), subscribeEvent: vi.fn(),
 	watchHandler: undefined as undefined | ((event: { nodeId?: number; op?: string }) => void),
 }));
@@ -21,7 +22,7 @@ vi.mock('$lib/drive/api', async () => ({
 	createSpace: h.createSpace, createNode: h.createNode, renameNode: h.renameNode, trashNode: h.trashNode,
 	restoreNode: h.restoreNode, restoreVersion: h.restoreVersion, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
 	fetchVersionContent: h.fetchVersionContent, searchNodes: h.searchNodes, listBranches: h.listBranches,
-	activity: async () => ({ items: [] }), listMembers: async () => [],
+	activity: async () => ({ items: [] }), listMembers: h.listMembers, revokeMember: h.revokeMember,
 	lockFile: h.lockFile, unlockFile: h.unlockFile,
 }));
 vi.mock('$lib/drive/watches.svelte', () => ({
@@ -44,6 +45,7 @@ describe('DriveApp', () => {
 	beforeEach(() => {
 		for (const mock of Object.values(h)) if (typeof mock === 'function' && 'mockReset' in mock) (mock as ReturnType<typeof vi.fn>).mockReset();
 		h.history.mockRejectedValue({ status: 404 });
+		h.listMembers.mockResolvedValue([]);
 		h.listSpaces.mockResolvedValue([space]); h.tree.mockResolvedValue([folder, file]); h.listVersions.mockResolvedValue([version]);
 		h.changes.mockResolvedValue({ changed: [], newState: 2 }); h.createSpace.mockResolvedValue({ id: 8 }); h.createNode.mockResolvedValue({ id: 30 });
 		h.renameNode.mockResolvedValue(undefined); h.trashNode.mockResolvedValue(undefined); h.restoreNode.mockResolvedValue(undefined); h.destroyNode.mockResolvedValue(undefined);
@@ -201,6 +203,31 @@ describe('DriveApp', () => {
 		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
 	});
 
+	it.each(['Rename', 'Move to trash'])('ignores a late %s receipt after folder access is lost', async action => {
+		const pending = Promise.withResolvers<void>();
+		const write = action === 'Rename' ? h.renameNode : h.trashNode;
+		write.mockReturnValueOnce(pending.promise);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getAllByLabelText(action)[1]);
+		if (action === 'Rename') {
+			const rename = screen.getByRole('textbox', { name: 'Rename' });
+			await fireEvent.input(rename, { target: { value: 'Revised.docx' } });
+			await fireEvent.keyDown(rename, { key: 'Enter' });
+		}
+		expect(write).toHaveBeenCalledOnce();
+		h.tree.mockRejectedValueOnce({ status: 403 });
+		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+		await screen.findByRole('alert');
+		h.tree.mockClear();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(h.tree).not.toHaveBeenCalled();
+		expect(screen.queryByText(/Roadmap\.docx/)).toBeNull();
+		expect(screen.queryByRole('tree')).toBeNull();
+	});
+
 	function renderSignedIn() {
 		const signedIn = vi.spyOn(authenticated, 'subscribe').mockImplementation(writable(true).subscribe);
 		user.set({ email: 'first@example.test', userId: 1, isAdmin: false, hasMailbox: true });
@@ -218,6 +245,24 @@ describe('DriveApp', () => {
 			},
 		};
 	}
+
+	it('discards a space after leaving even when refreshing the space list fails', async () => {
+		h.listSpaces.mockResolvedValueOnce([{ ...space, role: 'editor' }]).mockRejectedValueOnce(new Error('offline'));
+		h.listMembers.mockResolvedValue([{ userId: 1, email: 'first@example.test', role: 'editor', grantedAt: version.createdAt }]);
+		h.revokeMember.mockResolvedValueOnce(undefined);
+		const view = renderSignedIn();
+		try {
+			await screen.findByText(file.name);
+			await fireEvent.click(screen.getByRole('button', { name: t('drive.members.title') }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Leave space' }));
+			await screen.findByRole('alert');
+			expect(h.revokeMember).toHaveBeenCalledWith(space.id, 1);
+			expect(h.listSpaces).toHaveBeenCalledTimes(2);
+			expect(screen.queryByText(file.name)).toBeNull();
+			expect(screen.queryByText(space.name)).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+		} finally { await view.close(); }
+	});
 
 	it.each(['drive.watch.title', 'drive.members.title', 'drive.activity.title', 'drive.asof.title'])(
 		'closes %s when another account opens the same space', async key => {
@@ -677,6 +722,37 @@ describe('DriveApp', () => {
 		await screen.findByRole('alert');
 		expect(screen.queryByText(file.name)).toBeNull();
 		expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull();
+	});
+
+	it.each(['search', 'breadcrumb'])('resumes root sync after leaving a shared file via %s', async route => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Shared.docx', spaceName: space.name, nodeKind: 'file',
+		}]);
+		h.getNodesMeta.mockResolvedValue([{ ...file, nodeId: 32, name: 'Shared.docx', parentId: 31 }]);
+		h.searchNodes.mockResolvedValue({ items: [{ ...file, sizeBytes: file.size }] });
+		const view = render(DriveApp);
+		try {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Shared with me' }));
+			await fireEvent.click(await screen.findByRole('button', { name: /Shared.docx/ }));
+			await screen.findByRole('heading', { name: 'Word document (DOCX) · Shared.docx' });
+			if (route === 'search') {
+				await fireEvent.input(screen.getByRole('searchbox', { name: 'Search files' }), { target: { value: 'road' } });
+			} else {
+				await fireEvent.click(screen.getByRole('button', { name: space.name, current: 'page' }));
+			}
+			await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+			await screen.findByRole('heading', { name: 'Word document (DOCX) · Roadmap.docx' });
+			expect(screen.getByRole('tree')).toBeInTheDocument();
+			h.changesPage.mockResolvedValueOnce({ changed: [{ seq: 9 }], newState: 9, hasMore: false, bytes: 60 });
+			h.treePage.mockResolvedValueOnce({ nodes: [folder], head: 9, hasMore: false, bytes: 80 });
+			const coordinator = getWebmailSyncCoordinator('member');
+			coordinator.handleWakeup({ scopeKind: 'space', scopeId: '7', seq: 9 });
+			await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+			await coordinator.flush();
+			expect(screen.queryByRole('heading', { name: /Roadmap.docx/ })).toBeNull();
+			expect(screen.queryByRole('button', { name: /Roadmap.docx/ })).toBeNull();
+		} finally { await view.unmount(); }
 	});
 
 	it('uses the authorized main head for shared files even when a branch is newer', async () => {

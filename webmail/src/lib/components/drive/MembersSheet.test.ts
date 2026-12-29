@@ -94,10 +94,14 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 
 	it('does not search until the query has at least two characters', async () => {
 		listMembers.mockResolvedValue([]);
+		directorySearch.mockResolvedValue([]);
 		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
-		await fireEvent.input(screen.getByPlaceholderText('Search by name or email'), { target: { value: 'a' } });
-		await Promise.resolve();
+		const input = screen.getByPlaceholderText('Search by name or email');
+		await fireEvent.input(input, { target: { value: 'a' } });
+		await fireEvent.input(input, { target: { value: ' \u{20000} ' } });
 		expect(directorySearch).not.toHaveBeenCalled();
+		await fireEvent.input(input, { target: { value: ' \u{20000}a ' } });
+		expect(directorySearch.mock.calls).toEqual([['\u{20000}a', 8]]);
 	});
 
 	it('only offers decimal directory IDs after the current roster excludes existing members', async () => {
@@ -257,14 +261,18 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 	});
 
 	it('leaving calls onClose and onLeft after revoking self', async () => {
+		const leave = Promise.withResolvers<void>();
 		listMembers.mockResolvedValue([member({ userId: 1, email: 'me@example.com', role: 'editor' })]);
-		revokeMember.mockResolvedValue(undefined);
+		revokeMember.mockReturnValueOnce(leave.promise);
 		const onClose = vi.fn();
 		const onLeft = vi.fn();
 		render(MembersSheet, { open: true, spaceId: 3, isManager: false, selfEmail: 'me@example.com', onClose, onLeft });
 		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Leave space' })).toBeTruthy());
 		await fireEvent.click(screen.getByRole('button', { name: 'Leave space' }));
 		await vi.waitFor(() => expect(revokeMember).toHaveBeenCalledWith(3, 1));
+		await fireEvent.click(screen.getByLabelText('Close'));
+		expect(onClose).not.toHaveBeenCalled();
+		leave.resolve();
 		await vi.waitFor(() => expect(onClose).toHaveBeenCalled());
 		expect(onLeft).toHaveBeenCalled();
 	});

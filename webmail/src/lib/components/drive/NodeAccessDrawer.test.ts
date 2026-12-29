@@ -211,6 +211,18 @@ describe('NodeAccessDrawer', () => {
 		expect(await screen.findByRole('button', { name: /Casey/ })).toBeEnabled();
 	});
 
+	it('rejects a direct grant anchored to another node before offering removal', async () => {
+		h.get.mockResolvedValueOnce(detail({ grants: [{ ...detail().grants[0], anchorNodeId: '11' }] }));
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		const error = await screen.findByRole('alert');
+		expect(screen.queryByRole('button', { name: 'Remove access' })).toBeNull();
+		expect(screen.queryByText('Alice')).toBeNull();
+		await fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByRole('button', { name: 'Remove access' })).toBeEnabled();
+		expect(screen.getByText('Inherited (1)')).toBeTruthy();
+		expect(h.revoke).not.toHaveBeenCalled();
+	});
+
 	it('requires typed confirmation, revokes a direct grant, and refreshes access', async () => {
 		const onChanged = vi.fn();
 		render(NodeAccessDrawer, { node, onClose: vi.fn(), onChanged });

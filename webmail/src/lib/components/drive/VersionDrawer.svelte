@@ -227,10 +227,7 @@
 	// mergedFromVersionId, so that lineage isn't reachable from this read yet.
 	let branches = $state<DriveBranch[]>([]);
 	let branchesRequestSeq = 0;
-	$effect(() => {
-		if (loading) return;
-		const nodeId = fileId;
-		void versions;
+	function loadBranches(nodeId: number) {
 		const reqId = ++branchesRequestSeq;
 		branches = [];
 		api
@@ -243,8 +240,7 @@
 				if (reqId !== branchesRequestSeq || node?.id !== nodeId) return;
 				branches = [];
 			});
-		return () => { branchesRequestSeq++; };
-	});
+	}
 
 	interface Lane {
 		branchId: number | null;
@@ -460,12 +456,16 @@
 		void loadHistory(false);
 	}
 
+	const readKey = $derived(open && !loading ? { spaceId, fileId, versions } : null);
+	let prevKey: typeof readKey | undefined;
 	$effect(() => {
-		if (loading) return;
-		void versions;
+		if (prevKey === readKey) return;
+		prevKey = readKey;
+		if (!readKey) return;
+		loadBranches(readKey.fileId);
 		void loadHistory(true);
 		return () => {
-			// Invalidate an in-flight response when the drawer switches files.
+			branchesRequestSeq++;
 			historyRequestId += 1;
 		};
 	});
