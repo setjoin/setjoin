@@ -376,6 +376,14 @@ fn action(kind: &str, param: Option<(&str, &str)>) -> RuleAction {
     }
 }
 
+fn destinations(value: &Value) -> Result<Vec<&str>, &'static str> {
+    let names = strings(value)?;
+    if names.iter().any(|name| name.chars().any(char::is_control)) {
+        return Err("supply folder and category names without control characters");
+    }
+    Ok(names)
+}
+
 fn append_action(
     actions: &mut Vec<RuleAction>,
     clause: &Clause,
@@ -398,7 +406,7 @@ fn append_action(
             ));
         }
         (InboxRule, "MoveToFolder") => {
-            let values = strings(&clause.value)?;
+            let values = destinations(&clause.value)?;
             let [folder] = values.as_slice() else {
                 return Err("resolve to one destination folder");
             };
@@ -412,7 +420,7 @@ fn append_action(
             });
         }
         (InboxRule, "ApplyCategory") => {
-            for category in strings(&clause.value)? {
+            for category in destinations(&clause.value)? {
                 actions.push(action("categorize", Some(("category", category))));
             }
         }
@@ -745,6 +753,23 @@ mod tests {
             assert!(plan.iter().all(|r| r.translated.is_none()));
             assert_eq!(plan[0].remediation[0].source, Source::Action(2));
             assert_eq!(plan[0].remediation[0].name, "MoveToFolder");
+            assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
+        }
+    }
+
+    #[test]
+    fn control_characters_in_destinations_block_the_stop_and_later_drafts() {
+        for (name, value) in [
+            ("MoveToFolder", json!("Archive\r\n")),
+            ("MoveToFolder", json!("Sa\tles")),
+            ("ApplyCategory", json!(["Blue", "Green\u{7f}"])),
+        ] {
+            let mut stop = rule(InboxRule, 1);
+            stop.actions = vec![clause(name, value)];
+            let plan = translate_rules(&[rule(InboxRule, 2), stop]);
+            assert!(plan.iter().all(|r| r.translated.is_none()));
+            assert_eq!(plan[0].remediation[0].source, Source::Action(0));
+            assert_eq!(plan[0].remediation[0].name, name);
             assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
         }
     }

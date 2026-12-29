@@ -373,6 +373,59 @@ fn a_dismissed_sibling_address_vetoes_only_the_shared_domain_in_its_mailbox() {
 }
 
 #[test]
+fn list_replay_respects_mailbox_opt_outs_absent_from_filing_history() {
+    let rows = recent_filings_of_old_mail();
+    let mut hit = result(false);
+    hit.sample_matches[0].from_addr = "other@example.net".into();
+    let mut exact = result(false);
+    exact.sample_matches[0].message_id += 1;
+    for key in [
+        Subject::FromAddr("other@example.net"),
+        Subject::SenderDomain("example.net"),
+    ] {
+        let local = Dismissals::from([(mailbox(), key)]);
+        let probes = triage(NOW, rows[2], &rows, &local).unwrap();
+        let inputs = probes.inputs();
+        let list = report(&inputs[0], &hit);
+        assert_eq!(probes.suggestion(&[list]), None);
+        assert_eq!(
+            probes.suggestion(&[list, report(&inputs[1], &exact)]),
+            Some(&inputs[1])
+        );
+        let foreign = Dismissals::from([(MailboxId::new(15).unwrap(), key)]);
+        let other = triage(NOW, rows[2], &rows, &foreign).unwrap();
+        assert_eq!(other.suggestion(&[list]), Some(&inputs[0]));
+    }
+}
+
+#[test]
+fn list_opt_out_check_requires_all_hits_but_allows_exact_sender_fallback() {
+    let rows = recent_filings_of_old_mail();
+    let dismissed = Dismissals::from([(mailbox(), Subject::FromAddr("other@example.net"))]);
+    let probes = triage(NOW, rows[2], &rows, &dismissed).unwrap();
+    let inputs = probes.inputs();
+    let mut hit = result(false);
+    hit.match_count = 25;
+    hit.sample_matches = (1..=25)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..hit.sample_matches[0].clone()
+        })
+        .collect();
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &hit)]),
+        Some(&inputs[0])
+    );
+    hit.match_count = 26;
+    let list = report(&inputs[0], &hit);
+    assert_eq!(probes.suggestion(&[list]), None);
+    assert_eq!(
+        probes.suggestion(&[list, report(&inputs[1], &hit)]),
+        Some(&inputs[1])
+    );
+}
+
+#[test]
 fn first_zero_hurt_result_wins_only_after_complete_ordered_probes() {
     let probes = worklist();
     let inputs = probes.inputs();
@@ -779,6 +832,33 @@ fn ordinary_mail_engagement_blocks_direct_list_cleanup_through_day_thirty() {
     assert!(offer(&rows).is_none());
     rows[0].message.received_at -= Duration::from_micros(1);
     assert!(offer(&rows).is_some());
+}
+
+#[test]
+fn archive_replay_checks_dismissed_list_senders_beyond_the_engagement_window() {
+    let rows = [1, 2, 3, 4, 5].map(delivery);
+    let list = Subject::ListId(LIST);
+    let draft = archive_probe(list).unwrap();
+    let mut hit = result(false);
+    hit.sample_matches[0].received_at = "1969-12-01T00:00:00.000000Z".into();
+    hit.sample_matches[0].from_addr = "other@example.net".into();
+    for message_id in 1..=5 {
+        hit.sample_matches.push(RuleReplayMatch {
+            message_id,
+            received_at: "1969-12-12T00:00:00.000000Z".into(),
+            from_addr: SENDER.into(),
+            subject: String::new(),
+        });
+    }
+    hit.match_count = 6;
+    let archive = Some(scoped(&draft, &hit));
+    let dismissed = Dismissals::from([(mailbox(), Subject::FromAddr("other@example.net"))]);
+    assert!(snapshot()
+        .cleanup_offer(list, &rows, &Dismissals::new(), archive, None)
+        .is_some());
+    assert!(snapshot()
+        .cleanup_offer(list, &rows, &dismissed, archive, None)
+        .is_none());
 }
 
 #[test]

@@ -128,6 +128,7 @@ impl Snapshot {
                 mailbox: self.mailbox,
                 as_of: self.as_of,
                 inputs: vec![archive_probe(subject)?],
+                dismissed_senders: super::dismissed_senders(self.mailbox, dismissals),
             };
             Some(probes.suggestion(&[entry.report])?.clone())
         } else {
