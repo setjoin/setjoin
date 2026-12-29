@@ -143,7 +143,7 @@ fn in_location(l: &Value, c: &Context) -> bool {
 }
 fn time_matches(v: &Value, c: &Context) -> bool {
     let (start, end) = (text(v, "start"), text(v, "end"));
-    if start.is_empty() || end.is_empty() {
+    if start.is_empty() && end.is_empty() {
         return true;
     }
     let tz = TimeZone::get(text(v, "tz")).unwrap_or(TimeZone::UTC);
@@ -156,18 +156,32 @@ fn time_matches(v: &Value, c: &Context) -> bool {
     };
     let t = ts.to_zoned(tz);
     let minute = i64::from(t.hour()) * 60 + i64::from(t.minute());
-    let parse = |s: &str| {
-        let Some((h, m)) = s.split_once(':') else {
-            return minute;
-        };
-        (h.parse::<i64>().unwrap_or(0) * 60 + m.parse::<i64>().unwrap_or(0)).rem_euclid(1440)
+    let parse = |s: &str, unbounded| {
+        if s.is_empty() {
+            return Some(unbounded);
+        }
+        if !super::is_valid_time_of_day(s) {
+            return None;
+        }
+        let (h, m) = s.split_once(':')?;
+        Some(i64::from(h.parse::<u8>().ok()?) * 60 + i64::from(m.parse::<u8>().ok()?))
     };
-    let (s, e) = (parse(start), parse(end));
+    let (Some(s), Some(e)) = (parse(start, 0), parse(end, 1440)) else {
+        return false;
+    };
     if s <= e {
         minute >= s && minute < e
     } else {
         minute >= s || minute < e
     }
+}
+fn condition_id(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        // The schema accepts integral decimals. Beyond the safe integer range
+        // adjacent IDs can round to the same float, so require integer encoding.
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0).then_some(n as i64)
+    })
 }
 fn first_failed(p: &Value, c: &Context, s: &Snapshot) -> Option<&'static str> {
     let cond = &p["conditions"];
@@ -203,9 +217,7 @@ fn first_failed(p: &Value, c: &Context, s: &Snapshot) -> Option<&'static str> {
         }
     }
     if !cond["user_group"].is_null()
-        && !cond["user_group"]
-            .as_i64()
-            .is_some_and(|id| c.group_ids.contains(&id))
+        && !condition_id(&cond["user_group"]).is_some_and(|id| c.group_ids.contains(&id))
     {
         return Some("user_group");
     }
@@ -220,13 +232,16 @@ fn first_failed(p: &Value, c: &Context, s: &Snapshot) -> Option<&'static str> {
     if !absent("client_type") && cond["client_type"].as_str() != Some(&c.client_type) {
         return Some("client_type");
     }
-    if !cond["location_in"].is_null()
-        && !s.locations.as_ref().is_some_and(|ls| {
+    if !cond["location_in"].is_null() {
+        let Some(id) = condition_id(&cond["location_in"]) else {
+            return Some("location_in");
+        };
+        if !s.locations.as_ref().is_some_and(|ls| {
             ls.iter()
-                .any(|l| l["id"] == cond["location_in"] && in_location(l, c))
-        })
-    {
-        return Some("location_in");
+                .any(|l| condition_id(&l["id"]) == Some(id) && in_location(l, c))
+        }) {
+            return Some("location_in");
+        }
     }
     if !cond["location_trusted"].is_null() {
         let Some(locs) = s.locations.as_ref() else {
@@ -373,6 +388,81 @@ pub use super::runtime::{risk_score, Engine};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integral_decimal_conditions_match_exact_group_and_location_ids() {
+        let ctx = Context {
+            group_ids: vec![2],
+            country: "CA".into(),
+            ..Default::default()
+        };
+        for (conditions, expected) in [
+            (json!({"user_group": 2.0}), "block"),
+            (json!({"location_in": 7.0}), "block"),
+            (json!({"user_group": 2, "location_in": 7}), "block"),
+            (json!({"user_group": 3.0}), "allow"),
+            (json!({"location_in": 8.0}), "allow"),
+        ] {
+            assert!(crate::policy::validate_document(conditions.as_object(), None).is_ok());
+            let snapshot = Snapshot {
+                policies: vec![Policy::from_document(json!({
+                    "id": 1, "state": "on", "scope_type": "global",
+                    "conditions": conditions, "actions": {"action": "block"}
+                }))],
+                locations: Some(vec![json!({"id": 7, "countries": ["CA"]})]),
+                ..Default::default()
+            };
+            assert_eq!(evaluate(&snapshot, &ctx).decision, expected);
+        }
+        assert_eq!(condition_id(&json!(2.5)), None);
+        assert_eq!(condition_id(&json!("2")), None);
+        assert_eq!(condition_id(&json!(9_007_199_254_740_992.0)), None);
+        let large = 9_007_199_254_740_993_i64;
+        assert_eq!(condition_id(&json!(large)), Some(large));
+    }
+
+    #[test]
+    fn open_time_ranges_keep_the_other_bound() {
+        let matches = |start: &str, end: &str, minute: i64| {
+            time_matches(
+                &json!({"start": start, "end": end, "tz": "UTC"}),
+                &Context {
+                    request_time: Some(minute * 60),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(!matches("09:00", "", 539));
+        assert!(matches("09:00", "", 540));
+        assert!(matches("", "09:00", 539));
+        assert!(!matches("", "09:00", 540));
+        assert!(!matches("", "00:00", 0));
+        assert!(matches("", "", 0));
+        assert!(matches("23:00", "01:00", 0));
+    }
+
+    #[test]
+    fn malformed_grants_cannot_be_ignored_alongside_an_allow() {
+        for operator in ["all", "one"] {
+            let decision = |grants: Value| {
+                let snapshot = Snapshot {
+                    policies: vec![Policy::from_document(json!({
+                        "id": 1, "state": "on", "scope_type": "global",
+                        "actions": {"operator": operator, "grants": grants}
+                    }))],
+                    ..Default::default()
+                };
+                evaluate(&snapshot, &Context::default()).decision
+            };
+            assert_eq!(decision(json!([{"type": "allow"}])), "allow");
+            assert_eq!(decision(json!([{"type": "allow"}, null])), "block");
+            assert_eq!(decision(json!([false, {"action": "allow"}])), "block");
+            assert_eq!(
+                decision(json!([{"type": "allow"}, {"type": "unknown"}])),
+                "block"
+            );
+        }
+    }
 
     #[test]
     fn report_only_sets_would_decision_only_when_no_policy_enforced() {

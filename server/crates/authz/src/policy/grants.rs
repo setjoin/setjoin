@@ -145,6 +145,11 @@ pub(super) fn dispatch(p: &Value, c: &Context, s: &Snapshot) -> Result {
         reason: text(a, "reason").into(),
         ..Result::default()
     };
+    if super::validate_document(None, a.as_object()).is_err() {
+        r.decision = "block".into();
+        r.reason = format!("policy {name:?} blocked (invalid actions)");
+        return r;
+    }
     if a["require_compliant_device"] == true {
         if c.device_bound && c.enroll_state == "approved" {
             r.reason = "compliant device (bound + approved)".into();
