@@ -318,10 +318,10 @@
 	const suggestionCache = new SvelteMap<string, string[]>();
 
 	async function loadReplySuggestions() {
-		if (!featureAssist || isSent || replyText.trim()) return;
+		if (composeDisabled || isSent || replyText.trim()) return;
 		const login = captureMailLogin();
 		const key = replyKey;
-		const current = () => login() && !closed && key === replyKey;
+		const current = () => login() && !closed && !composeDisabled && key === replyKey;
 		const cached = suggestionCache.get(key);
 		if (cached) {
 			replySuggestions = cached;
@@ -356,6 +356,9 @@
 		void replyOwner;
 		showMailWork = false;
 		showSenderControl = false;
+		closeSnoozePicker();
+		closeFollowUpPicker();
+		closeTagPicker();
 		replyRevision++;
 		replyText = '';
 	});
@@ -760,7 +763,7 @@
 						label="New tag name"
 						placeholder="Create new tag..."
 						bind:value={newTagName}
-						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') handleCreateTag(); }}
+						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !ignoreComposeShortcut(e)) void handleCreateTag(); }}
 					/>
 				</div>
 			</div>
@@ -807,7 +810,7 @@
 		     buttons, gated the same way). -->
 		{#if onSendReply}
 		<div class="sj-reading-body__reply" use:replyShortcut>
-			{#if replySuggestions.length}
+			{#if !composeDisabled && replySuggestions.length}
 				<div class="sj-reading-body__reply-chips">
 					{#each replySuggestions as suggestion (suggestion)}
 						<button

@@ -142,6 +142,33 @@ describe('PST import batch ledger', () => {
 		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
 	});
 
+	it.each(['loading', 'readOnly'] as const)('keeps a pending checkpoint locked across job switches and %s', async state => {
+		const pending = Promise.withResolvers<void>();
+		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise)
+			.mockResolvedValue(preview);
+		const { rerender } = render(PstBatchLedger, { ...props, onBatch });
+		await fireEvent.click(button(en.preview));
+		await fireEvent.click(await screen.findByRole('button', { name: en.resume }));
+		await rerender({ ledger: { ...ledger } });
+		expect(screen.getByText(en.applying)).toBeVisible();
+		expect(button(en.preview)).toBeDisabled();
+
+		await rerender({ ledger: { ...ledger, jobId: 6 } });
+		await fireEvent.click(button(en.preview));
+		expect(await screen.findByText(en.review)).toBeVisible();
+		await rerender({ ledger: { ...ledger } });
+		expect(button(en.preview)).toBeDisabled();
+		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
+		await rerender({ [state]: true });
+		await act(() => pending.reject(new Error('unconfirmed')));
+		await rerender({ [state]: false });
+		expect(screen.getByRole('alert')).toHaveTextContent(en.uncertain);
+		expect(button(en.preview)).toBeDisabled();
+		await rerender({ ledger: { ...ledger } });
+		expect(button(en.preview)).toBeEnabled();
+		expect(onBatch).toHaveBeenCalledTimes(3);
+	});
+
 	it('ignores a late write failure after another job has been previewed', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise)

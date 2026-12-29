@@ -71,8 +71,7 @@
 		}
 	}
 
-	// Keep a distinct lifetime even if the user switches back to the same order.
-	const live = $derived.by(() => {
+	const candidate = $derived.by(() => {
 		if (!client || revoked !== false || !tenantId || !activeCompanyId) return null;
 		const send = own(client, 'purchaseOrderApprove');
 		const grant = own(approval, 'signal');
@@ -84,9 +83,20 @@
 			|| !idempotencyKey || !poId || tenantId !== own(request, 'tenantId')
 			|| activeCompanyId !== own(request, 'companyId')
 			|| typeof stillCurrent !== 'function' || !currentGrant(stillCurrent)) return null;
+		return { send, grant, stillCurrent, idempotencyKey, poId };
+	});
+
+	// Keep a distinct lifetime even if the user switches back to the same order.
+	const send = $derived(candidate?.send);
+	const grant = $derived(candidate?.grant);
+	const check = $derived(candidate?.stillCurrent);
+	const idempotencyKey = $derived(candidate?.idempotencyKey);
+	const poId = $derived(candidate?.poId);
+	const live = $derived.by(() => {
+		if (!tenantId || !activeCompanyId || !send || !grant || !check || !idempotencyKey || !poId) return null;
 		return {
 			send, request: { tenantId, companyId: activeCompanyId, poId }, idempotencyKey,
-			stillCurrent, grant, controller: new AbortController()
+			stillCurrent: check, grant, controller: new AbortController()
 		};
 	});
 	let status = $state<'idle' | 'pending' | 'approved' | 'error' | 'stale'>('idle');

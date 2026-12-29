@@ -32,6 +32,22 @@ describe('LobbyWaiting', () => {
 		expect(onAdmitted).toHaveBeenCalledWith({ token: 'tok', wsPath: '/rtc', expiresAt: 'later' }, false, false, '');
 	});
 
+	it('never polls or delivers an admission again if the admission callback throws', async () => {
+		vi.useFakeTimers();
+		try {
+			guestPoll.mockResolvedValue({ state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' });
+			const onAdmitted = vi.fn(() => { throw new Error('Connection failed'); });
+			render(LobbyWaiting, { slug: 'sample', requestId: 1, secret: String(1), onAdmitted });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('admitted');
+			await vi.advanceTimersByTimeAsync(11000);
+			expect(guestPoll).toHaveBeenCalledOnce();
+			expect(onAdmitted).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	// Meet B2 Task 10, D5's flicker-window belt.
 	it('the pending screen shows the recording consent line when the poll carries recordingActive', async () => {
 		guestPoll.mockResolvedValue({ state: 'pending', recordingActive: true });

@@ -174,6 +174,7 @@
 		} else {
 			body = { resolution, expectedRevision };
 		}
+		selectedId = current.itemId;
 		void send({ kind: 'resolve', batchId: batch.batchId, itemId: current.itemId,
 			idempotencyKey: crypto.randomUUID(), body });
 	}

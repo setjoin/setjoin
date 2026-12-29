@@ -236,6 +236,27 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
+	it('keeps the same command locked across a failed refresh until the pending request settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onAction = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		await rerender({ loading: true });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await rerender({ loading: false, error: 'Cannot load batches.' });
+		await rerender({ error: null, batches: [{ ...copying }, paused] });
+		expect(button('Freeze Finance')).toBeDisabled();
+		expect(button('Resume Research')).toBeEnabled();
+		await act(() => pending.reject(new Error('old request')));
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(button('Freeze Finance')).toBeEnabled();
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		expect(onAction).toHaveBeenCalledTimes(2);
+		expect(screen.getByText('Freeze requested for Finance.')).toBeVisible();
+	});
+
 	it('announces a revision change and unlocks actions while the old request is pending', async () => {
 		const pending = Promise.withResolvers<void>();
 		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction: () => pending.promise });

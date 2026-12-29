@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import { flushSync, tick } from 'svelte';
 import axe from 'axe-core';
-import { setLocale } from '$lib/i18n';
+import { setLocale, t } from '$lib/i18n';
 import MessageList from './MessageList.svelte';
 import * as virtualList from './virtualList';
 import { getOpenSwipeRowId, setOpenSwipeRowId } from './mailRowSwipe.svelte';
@@ -125,6 +125,38 @@ describe('MessageList', () => {
 		const { container } = render(MessageList, { ...baseProps, threads, viewMode: 'threaded' });
 		const subject = container.querySelector('.sj-msglist__thread-subject');
 		expect(subject?.textContent?.trim()).toBe('Team sync');
+	});
+
+	it.each(['smime-encrypted', 'pgp-encrypted'] as const)('withholds the %s subject in both thread states', async cryptoType => {
+		const emails = [makeEmail({ cryptoType, subject: 'Protected subject' }), makeEmail({ id: 'e2' })];
+		const view = render(MessageList, { ...baseProps, viewMode: 'threaded', threads: [makeThread({ emails })] });
+		for (const expanded of [false, true]) {
+			if (expanded) await view.rerender({ threads: [makeThread({ emails, expanded })] });
+			const header = view.container.querySelector('.sj-msglist__thread-header');
+			expect(header).toHaveAttribute('aria-expanded', String(expanded));
+			expect(header).toHaveTextContent(t('inbox.encrypted_placeholder'));
+			expect(view.container.innerHTML).not.toContain('Protected subject');
+		}
+	});
+
+	it('ignores consumed and composing keys for grid navigation, thread toggles and row activation', async () => {
+		const onOpen = vi.fn();
+		const onToggleThread = vi.fn();
+		const threads = [makeThread({ expanded: true, emails: [makeEmail(), makeEmail({ id: 'e2' })] })];
+		const { container } = render(MessageList, { ...baseProps, threads, viewMode: 'threaded', onOpen, onToggleThread });
+		const header = container.querySelector('.sj-msglist__thread-header')!;
+		const subject = container.querySelector('.sj-mailrow__subject')!;
+		for (const [target, key] of [[header, 'j'], [header, 'Enter'], [subject, ' ']] as const) {
+			await fireEvent.keyDown(target, { key, isComposing: true });
+			await fireEvent.keyDown(target, { key, keyCode: 229 });
+			const consumed = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			consumed.preventDefault();
+			target.dispatchEvent(consumed);
+		}
+		expect(onOpen).not.toHaveBeenCalled();
+		expect(onToggleThread).not.toHaveBeenCalled();
+		await fireEvent.keyDown(header, { key: 'j' });
+		expect(onOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'e1' }));
 	});
 
 	it('clicking thread header calls onToggleThread', async () => {

@@ -98,6 +98,40 @@ describe('CommandBar', () => {
 		expect(btnNew).toHaveFocus();
 	});
 
+	it('exposes the pressed state only for toggle icons', async () => {
+		const toggle = { id: 'star', kind: 'icon', label: 'Star', active: false } as const;
+		const action = { id: 'archive', kind: 'icon', label: 'Archive' } as const;
+		const { rerender } = render(CommandBar, { label: 'Actions', items: [toggle, action] });
+		const star = screen.getByRole('button', { name: 'Star' });
+		expect(star).toHaveAttribute('aria-pressed', 'false');
+		expect(screen.getByRole('button', { name: 'Archive' })).not.toHaveAttribute('aria-pressed');
+		await rerender({ items: [{ ...toggle, active: true }, action] });
+		expect(star).toHaveAttribute('aria-pressed', 'true');
+	});
+
+	it('leaves focus and navigation keys to controls inside an anchored popover', async () => {
+		const popover = createRawSnippet(() => ({
+			render: () => '<div><input aria-label="Find"><button type="button">Apply</button></div>'
+		}));
+		render(CommandBar, {
+			label: 'Actions',
+			items: [
+				{ id: 'archive', label: 'Archive' },
+				{ id: 'filter', kind: 'icon', label: 'Filter', popover, expanded: true }
+			]
+		});
+		const input = screen.getByRole('textbox', { name: 'Find' });
+		const apply = screen.getByRole('button', { name: 'Apply' });
+		for (const control of [input, apply]) {
+			control.focus();
+			for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+				expect(await fireEvent.keyDown(control, { key })).toBe(true);
+				expect(control).toHaveFocus();
+			}
+			expect(screen.getByRole('button', { name: 'Archive' })).toHaveAttribute('tabindex', '0');
+		}
+	});
+
 	it('roves between both halves of a split button inside a dialog with one toolbar Tab stop', async () => {
 		const onClose = vi.fn();
 		render(Dialog, {

@@ -148,6 +148,12 @@ describe('/erp/banking live client', () => {
 		await tick();
 		expect(screen.getByRole('status')).toHaveTextContent('Access revoked');
 		expect(screen.queryByRole('textbox')).toBeNull();
+		Reflect.deleteProperty(host, 'scope');
+		await tick();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		Object.assign(host, { scope });
+		await tick();
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 

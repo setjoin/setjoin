@@ -83,10 +83,24 @@
 		}
 	}
 
-	function editableLeaf(paragraph: NoteNode, index: number) {
-		paragraph.content ??= [];
-		paragraph.content[index] ??= { type: 'text', text: '' };
-		return paragraph.content[index];
+	function leafEditor(node: NoteNode, initialLeaf: NoteNode | undefined) {
+		const originalContent = node.content;
+		const originalMarks = initialLeaf?.marks;
+		const originalLink = originalMarks?.find(mark => mark.type === 'link')?.attrs?.href ?? '';
+		return (leaf: NoteNode | undefined, field: 'text' | 'link', value: string) => {
+			if (!leaf) {
+				node.content = [{ type: 'text', text: '' }];
+				leaf = node.content[0];
+			}
+			if (field === 'text') leaf.text = value;
+			else if (value !== originalLink) setLink(leaf, value);
+			else if (originalMarks) leaf.marks = originalMarks;
+			else delete leaf.marks;
+			if (node.type === 'paragraph' && !originalContent?.length && !leaf.text && !leaf.marks?.length) {
+				if (originalContent) node.content = originalContent;
+				else delete node.content;
+			}
+		};
 	}
 
 	function setLink(node: NoteNode, href: string) {
@@ -116,14 +130,15 @@
 	{#if node.type === 'paragraph' || node.type === 'text'}
 		{@const leaves = node.type === 'text' ? [node] : node.content}
 		{#each leaves?.length ? leaves : [undefined] as leaf, i (i)}
+			{@const edit = untrack(() => leafEditor(node, leaf))}
 			{@const disabled = store.blocked || (!leaf && remaining <= 0)}
 			{@const href = leaf?.marks?.find(mark => mark.type === 'link')?.attrs?.href ?? ''}
 			{#if canEdit}
 				<Textarea label={t('notes.body')} rows={2} value={leaf?.text ?? ''}
-					oninput={e => { if (!disabled) (leaf ?? editableLeaf(node, i)).text = e.currentTarget.value; }} {disabled} />
+					oninput={e => { if (!disabled) edit(leaf, 'text', e.currentTarget.value); }} {disabled} />
 				<Input label={t('notes.link')} value={href} maxlength={2048} {disabled}
 					error={href && !validLink(href) ? t('notes.invalidLink') : undefined}
-					oninput={e => { if (!disabled) setLink(leaf ?? editableLeaf(node, i), e.currentTarget.value); }} />
+					oninput={e => { if (!disabled) edit(leaf, 'link', e.currentTarget.value); }} />
 			{:else if validLink(href)}
 				<a {href} rel="noreferrer noopener" target="_blank">{leaf?.text}</a>
 			{:else}
@@ -132,9 +147,15 @@
 		{/each}
 	{:else}
 		{#if node.type === 'taskItem'}
+			{@const initialAttrs = untrack(() => node.attrs)}
 			<Checkbox label={t('notes.done')} disabled={!canEdit || store.blocked}
 				checked={node.attrs?.checked ?? false}
-				onchange={e => { node.attrs = { checked: e.currentTarget.checked }; }} />
+				onchange={e => {
+					const checked = e.currentTarget.checked;
+					if (checked !== (initialAttrs?.checked ?? false)) node.attrs = { ...initialAttrs, checked };
+					else if (initialAttrs) node.attrs = initialAttrs;
+					else delete node.attrs;
+				}} />
 		{/if}
 		{@const children = node.content ?? []}
 		{@const blocks = canEdit ? children : noteDisplayBlocks(node.type, children)}

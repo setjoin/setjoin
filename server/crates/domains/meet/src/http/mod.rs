@@ -12,7 +12,7 @@ use crate::livekit::{parse_uuid, parse_webhook, GrantSpec, LiveKit, WEBHOOK_MAX_
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::StatementFailure;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -60,7 +60,13 @@ pub trait PublicMeetExecutor: Send + Sync {
 /// Go's `admittedMintFence`: the first admitted mint per join request opens a
 /// 15 minute window; a full store of live windows refuses new first mints.
 #[derive(Default)]
-pub struct MintFence(Mutex<HashMap<i64, Instant>>);
+pub struct MintFence(Mutex<MintWindows>);
+
+#[derive(Default)]
+struct MintWindows {
+    first: BTreeMap<i64, Instant>,
+    retired_through: i64,
+}
 
 impl MintFence {
     pub fn allow(&self, request: i64) -> bool {
@@ -75,34 +81,55 @@ impl MintFence {
         spec: &GrantSpec,
     ) -> Result<Option<(String, String)>, ()> {
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let first = !open.contains_key(&request);
-        if !Self::allow_at(&mut open, request, Instant::now()) {
-            return Ok(None);
-        }
-        // Signing is local. Roll back only this reservation before another poll can use it.
-        let result = livekit.mint(spec);
-        if first && result.is_err() {
-            open.remove(&request);
-        }
-        result.map(Some)
+        open.issue_at(request, Instant::now(), || livekit.mint(spec))
     }
 
-    fn allow_at(open: &mut HashMap<i64, Instant>, request: i64, at: Instant) -> bool {
-        let within_window = |first| {
-            at.checked_duration_since(first)
-                .is_some_and(|age| age < ADMITTED_WINDOW)
-        };
-        if let Some(first) = open.get(&request) {
-            return within_window(*first);
-        }
-        if open.len() >= MAX_WINDOWS {
-            open.retain(|_, first| within_window(*first));
-            if open.len() >= MAX_WINDOWS {
-                return false;
+    fn allow_at(open: &mut MintWindows, request: i64, at: Instant) -> bool {
+        matches!(open.issue_at(request, at, || Ok(())), Ok(Some(())))
+    }
+}
+
+impl MintWindows {
+    fn issue_at<T>(
+        &mut self,
+        request: i64,
+        at: Instant,
+        issue: impl FnOnce() -> Result<T, ()>,
+    ) -> Result<Option<T>, ()> {
+        if let Some(&first) = self.first.get(&request) {
+            if at
+                .checked_duration_since(first)
+                .is_none_or(|age| age >= ADMITTED_WINDOW)
+            {
+                return Ok(None);
             }
+            return issue().map(Some);
         }
-        open.insert(request, at);
-        true
+        if request <= self.retired_through {
+            return Ok(None);
+        }
+        // Reclaim only the lowest expired ID under pressure. Unknown IDs at or
+        // below that floor must fail closed, but live windows remain usable.
+        let retire = if self.first.len() >= MAX_WINDOWS {
+            let expired = self.first.iter().find_map(|(&id, &first)| {
+                at.checked_duration_since(first)
+                    .filter(|age| *age >= ADMITTED_WINDOW)
+                    .map(|_| id)
+            });
+            let Some(id) = expired else {
+                return Ok(None);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let result = issue()?;
+        if let Some(id) = retire {
+            self.first.remove(&id);
+            self.retired_through = self.retired_through.max(id);
+        }
+        self.first.insert(request, at);
+        Ok(Some(result))
     }
 }
 
@@ -1555,12 +1582,12 @@ mod tests {
         };
         for ttl in [0, i64::MAX / 2, i64::MAX] {
             assert!(poll(ttl).is_err());
-            assert!(mints.0.lock().unwrap().is_empty());
+            assert!(mints.0.lock().unwrap().first.is_empty());
         }
         assert!(poll(900).is_ok());
-        let first = mints.0.lock().unwrap()[&7];
+        let first = mints.0.lock().unwrap().first[&7];
         assert!(poll(0).is_err());
-        assert_eq!(mints.0.lock().unwrap()[&7], first);
+        assert_eq!(mints.0.lock().unwrap().first[&7], first);
     }
 
     #[test]
@@ -1576,7 +1603,33 @@ mod tests {
         ));
         assert!(!MintFence::allow_at(&mut open, 7, deadline));
         assert!(MintFence::allow_at(&mut open, 8, deadline));
-        assert_eq!(open[&7], first);
+        assert_eq!(open.first[&7], first);
+    }
+
+    #[test]
+    fn lobby_capacity_reuse_cannot_reopen_an_expired_window() {
+        let mut open = super::MintWindows::default();
+        let first = Instant::now();
+        let deadline = first + ADMITTED_WINDOW;
+        let last = i64::try_from(super::MAX_WINDOWS).unwrap() + 1;
+        for request in 3..=last {
+            assert!(MintFence::allow_at(&mut open, request, first));
+        }
+        let later = first + Duration::from_secs(1);
+        assert!(MintFence::allow_at(&mut open, 1, later));
+        assert!(!MintFence::allow_at(&mut open, 2, later));
+        assert_eq!(open.issue_at(2, deadline, || Err::<(), _>(())), Err(()));
+        assert_eq!(open.retired_through, 0);
+        assert_eq!(open.first[&3], first);
+        assert!(MintFence::allow_at(&mut open, 2, deadline));
+        assert_eq!(open.first.len(), super::MAX_WINDOWS);
+        assert!(!MintFence::allow_at(&mut open, 3, deadline));
+        assert!(MintFence::allow_at(&mut open, 1, deadline));
+        assert_eq!(open.first[&1], later);
+        let later_deadline = later + ADMITTED_WINDOW;
+        assert!(!MintFence::allow_at(&mut open, 1, later_deadline));
+        assert!(MintFence::allow_at(&mut open, last + 1, later_deadline));
+        assert!(!MintFence::allow_at(&mut open, 3, later_deadline));
     }
 
     #[test]
@@ -1608,7 +1661,7 @@ mod tests {
             grant["identity"] = json!(identity);
             assert!(poll(json!({"state": "admitted", "grant": grant})).is_err());
         }
-        assert!(mints.0.lock().unwrap().is_empty());
+        assert!(mints.0.lock().unwrap().first.is_empty());
         for (request, identity) in [(7, "g:7"), (8, "u:42")] {
             grant["identity"] = json!(identity);
             let admitted = json!({"state": "admitted", "grant": grant});

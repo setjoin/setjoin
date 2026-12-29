@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { V034RequestError, type createV034Phase2Client, type V034Request } from '$lib/api/erp/v034Phase2';
 	import HrLeavePreview from '$lib/components/erp/hr-leave/HrLeavePreview.svelte';
@@ -106,7 +107,7 @@
 	});
 
 	// Matching keys can rotate together, so the action itself must track each key.
-	const action = $derived.by(() => {
+	const candidate = $derived.by(() => {
 		if (!client || typeof client.payrollRunPrepare !== 'function' || !payroll || !canSubmit(context) || !scope) return null;
 		const { identityId, scopeKey, capabilityKey, idempotencyKey } = payroll;
 		if (scope.companyId !== context.companyId || identityId !== context.requesterId || identityId !== scope.identityId ||
@@ -121,9 +122,23 @@
 		const { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor } = request;
 		if (tenantId !== context.tenantId || companyId !== context.companyId) return null;
 		return {
-			idempotencyKey, client, controller: new AbortController(),
+			identityId, scopeKey, capabilityKey, idempotencyKey, client, send: client.payrollRunPrepare,
+			controller: new AbortController(),
 			request: { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor }
 		};
+	});
+
+	function sameAction(a: typeof candidate, b: typeof candidate) {
+		if (!a || !b) return a === b;
+		const fields = Object.keys(a.request) as (keyof typeof a.request)[];
+		return a.client === b.client && a.send === b.send && a.identityId === b.identityId &&
+			a.scopeKey === b.scopeKey && a.capabilityKey === b.capabilityKey && a.idempotencyKey === b.idempotencyKey &&
+			fields.every(key => Object.is(a.request[key], b.request[key]));
+	}
+
+	let action = $state.raw(untrack(() => candidate));
+	$effect.pre(() => {
+		if (!sameAction(action, candidate)) action = candidate;
 	});
 
 	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
@@ -139,10 +154,11 @@
 		const current = action;
 		if (!current || (status !== 'idle' && status !== 'failed')) return;
 		const { signal } = current.controller;
-		const stillCurrent = () => !signal.aborted && action === current;
+		const stillCurrent = () => !signal.aborted && action === current && sameAction(current, candidate);
+		if (!stillCurrent()) return;
 		status = 'pending';
 		try {
-			const id = await current.client.payrollRunPrepare(current.request, {
+			const id = await current.send.call(current.client, current.request, {
 				enabled: true, idempotencyKey: current.idempotencyKey, signal, stillCurrent
 			});
 			if (!stillCurrent()) return;

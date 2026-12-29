@@ -193,6 +193,7 @@
 	}
 
 	function handleNewTagKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter') {
 			submitNewTag();
 		} else if (e.key === 'Escape') {
@@ -230,6 +231,7 @@
 	}
 
 	function handleEditKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter') commitEdit();
 		else if (e.key === 'Escape') cancelEdit();
 	}

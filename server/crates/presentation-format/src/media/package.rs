@@ -277,10 +277,16 @@ fn bindings<'a, 'i>(root: Node<'a, 'i>) -> impl Iterator<Item = Result<(ObjectId
     root.descendants()
         .filter(|n| is_el(*n, PM_NS, "nvPr") && n.descendants().any(is_media))
         .map(|properties| {
-            let object = properties
+            let parent = properties
                 .parent_element()
-                .and_then(|parent| child(parent, PM_NS, "cNvPr"))
-                .and_then(|n| n.attribute("id"))
+                .ok_or(MediaError::InvalidPresentation)?;
+            let mut identities = parent.children().filter(|n| is_el(*n, PM_NS, "cNvPr"));
+            let identity = identities.next().ok_or(MediaError::InvalidPresentation)?;
+            if identities.next().is_some() {
+                return Err(MediaError::InvalidPresentation);
+            }
+            let object = identity
+                .attribute("id")
                 .and_then(|v| v.parse().ok())
                 .map(ObjectId)
                 .ok_or(MediaError::InvalidPresentation)?;
@@ -624,6 +630,28 @@ mod tests {
                 assert_eq!(deck.payload(cue), None);
             }
         }
+    }
+
+    #[test]
+    fn media_shape_with_two_distinct_identities_blocks_playback_and_save() {
+        let mut package = mp3_package();
+        package.replace(
+            SLIDE,
+            r#"<p:cNvPr id="5" name="Cue"/>"#,
+            r#"<p:cNvPr id="5" name="Cue"/><p:cNvPr id="6" name="Other"/>"#,
+        );
+        let bytes = package.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(
+            deck.diagnostics(),
+            &[MediaDiagnostic {
+                id: None,
+                error: MediaError::InvalidPresentation,
+            }]
+        );
+        assert!(deck.clips().is_empty());
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
+        assert_eq!(deck.original_bytes(), bytes);
     }
 
     #[test]

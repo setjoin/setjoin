@@ -17,6 +17,7 @@ use crate::mail_merge::{
     validate_headers, Cell, CellValue, DataRow, DataSourceFormat, DataTable, DataVersion,
     DateSystem, FormulaStatus, MailMergeError, SourceEncoding, TableLimits, SPREADSHEETML_NS,
 };
+use crate::package::declared_entry_count;
 
 const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -450,21 +451,6 @@ fn parse_u32_attr(value: &str, context: &str) -> Result<u32, MailMergeError> {
     })
 }
 
-fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
-    let start = bytes.len().saturating_sub(65_557);
-    let mut position = bytes.len();
-    while position > start {
-        position -= 1;
-        let signature = bytes.get(position..position.saturating_add(4));
-        if signature == Some(b"PK\x05\x06".as_slice()) {
-            let count = bytes.get(position + 10..position + 12)?;
-            let count = usize::from(u16::from_le_bytes([count[0], count[1]]));
-            return Some(if count == 0xffff { usize::MAX } else { count });
-        }
-    }
-    None
-}
-
 fn validate_entry_name(name: &str) -> Result<(), MailMergeError> {
     if name.is_empty()
         || name.len() > 512
@@ -532,7 +518,12 @@ fn inspect_zip<'a>(
         if !names.insert(name.clone()) {
             return Err(MailMergeError::DuplicateEntry(name));
         }
-        declared_total = declared_total.saturating_add(file.size());
+        declared_total = declared_total.checked_add(file.size()).ok_or(
+            MailMergeError::UncompressedTooLarge {
+                bytes: u64::MAX,
+                limit: limits.max_uncompressed_bytes as u64,
+            },
+        )?;
         if declared_total > limits.max_uncompressed_bytes as u64 {
             return Err(MailMergeError::UncompressedTooLarge {
                 bytes: declared_total,

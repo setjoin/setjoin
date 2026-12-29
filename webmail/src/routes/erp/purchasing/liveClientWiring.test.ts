@@ -137,6 +137,7 @@ describe('Purchasing live approval', () => {
 		expect(screen.getByText(request.poId)).toBeVisible();
 		await fireEvent.click(approve());
 		await rerender({ data: { ...data } });
+		await rerender({ data: { ...data, approval: { ...data.approval, request: { ...request } } } });
 		expect(approve()).toBeDisabled();
 		expect(screen.getByRole('status')).toHaveTextContent('Approving…');
 		await fireEvent.click(approve());
@@ -149,6 +150,7 @@ describe('Purchasing live approval', () => {
 
 		pending.resolve();
 		expect(await screen.findByText('Approved')).toBeVisible();
+		await rerender({ data });
 		expect(approve()).toBeDisabled();
 		await rerender({ data: { ...data, revoked: true } });
 		expectStale();
@@ -169,9 +171,14 @@ describe('Purchasing live approval', () => {
 	it('retires a denied order instead of offering another approval', async () => {
 		const data = purchasing();
 		data.liveClient.purchaseOrderApprove.mockRejectedValue(new TradeError({ status: 403 }));
-		render(Page, { props: { data } });
+		const { rerender } = render(Page, { props: { data } });
 		await fireEvent.click(approve());
 		expectStale();
+		await rerender({ data: { ...data, approval: { ...data.approval, request: { ...request } } } });
+		expectStale();
+		const grant = new AbortController();
+		await rerender({ data: { ...data, approval: { ...data.approval, signal: grant.signal } } });
+		expect(approve()).toBeEnabled();
 	});
 
 	it('discards a late success even after switching back to the original company', async () => {

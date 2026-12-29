@@ -152,12 +152,15 @@ pub async fn denied(
 }
 
 pub async fn reason_required(factory: &TxFactory, proof: &AdminPermissionProof) -> bool {
-    factory
+    let rows = factory
         .run_admin_read_contract(proof, &sql::SHARING_REASON_REQUIRED, &[])
         .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
+        .ok();
+    sharing_reason_required(rows.as_deref())
+}
+
+fn sharing_reason_required(rows: Option<&[Row]>) -> bool {
+    !matches!(rows, Some([row]) if row.try_get::<_, bool>(0).ok() == Some(false))
 }
 
 pub async fn missing_reason(
@@ -352,4 +355,15 @@ pub async fn oversight(
         "calendarGrants": grants,
         "defaults": defaults
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_or_missing_sharing_policy_cannot_waive_the_reason() {
+        assert!(sharing_reason_required(None));
+        assert!(sharing_reason_required(Some(&[])));
+    }
 }

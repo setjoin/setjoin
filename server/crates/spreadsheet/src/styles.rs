@@ -579,7 +579,8 @@ impl StyleTable {
     }
 
     fn num_fmt_id_for(&mut self, code: &str) -> Result<u32> {
-        if let Some(id) = Self::builtin_id_for_code(code) {
+        let builtin = Self::builtin_id_for_code(code);
+        if let Some(id) = builtin.filter(|id| !self.num_fmts.contains_key(id)) {
             return Ok(id);
         }
         if let Some((id, _)) = self
@@ -1442,6 +1443,23 @@ mod tests {
         assert!(rendered
             .contains("<ns:alignment horizontal=\"right\" vertical=\"bottom\" wrapText=\"1\"/>"));
         assert!(parse_xml(&rendered, "rendered styles").is_ok());
+    }
+
+    #[test]
+    fn requested_date_format_preserves_an_overridden_builtin() -> Result<()> {
+        let xml = style_sheet(&format!(
+            "<numFmts count=\"1\"><numFmt numFmtId=\"14\" formatCode=\"0.000\"/></numFmts>{}",
+            base_style_body()
+        ));
+        let mut table = StyleTable::parse(Some(&xml))?;
+        let number = table.derive_number_format(None, "0.000")?;
+        let date = table.derive_number_format(Some(number), "mm-dd-yy")?;
+        let rendered = table.render()?;
+        let reopened = StyleTable::parse(Some(&rendered))?;
+        assert_eq!(reopened.number_format(number), Some("0.000"));
+        assert_eq!(reopened.number_format(date), Some("mm-dd-yy"));
+        assert!(reopened.is_date_style(Some(date)));
+        Ok(())
     }
 
     #[test]

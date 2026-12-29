@@ -27,6 +27,7 @@
 	} from './virtualList';
 	import type { Email, Mailbox } from '$lib/types/jmap';
 	import type { MailWorkItem } from '$lib/mail/mailWork';
+	import { isCiphertext } from '$lib/mail/protectedMail';
 	import { formatNumber, t } from '$lib/i18n';
 
 	/**
@@ -536,6 +537,7 @@
 	}
 
 	function handleListKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		const target = e.target as HTMLElement | null;
 		const tag = target?.tagName;
@@ -612,6 +614,7 @@
 	}
 
 	function handleThreadKeydown(e: KeyboardEvent, threadId: string) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			onToggleThread(threadId);
@@ -702,6 +705,7 @@
 						</div>
 					</div>
 				{:else if item.kind === 'thread-header'}
+					{@const first = item.thread.emails[0]}
 					{@const unread = item.thread.emails.some((email) => !email.keywords?.['$seen'])}
 					<div
 						class="sj-msglist__item sj-msglist__thread"
@@ -735,7 +739,7 @@
 									<Icon name={item.thread.expanded ? 'ChevronDown' : 'ChevronRight'} size={14} strokeWidth={1.75} />
 								</span>
 								<span class="sj-msglist__thread-subject">
-									{item.thread.emails[0].subject || '(no subject)'}
+									{isCiphertext(first) ? t('inbox.encrypted_placeholder') : first.subject || '(no subject)'}
 								</span>
 								<span class="sj-msglist__thread-count">{item.thread.emails.length}</span>
 								{#if workFor(item.thread.id)}

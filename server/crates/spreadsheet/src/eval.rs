@@ -236,10 +236,19 @@ pub(crate) fn parse_with_bindings(
     text: &str,
     bind_calls: bool,
 ) -> std::result::Result<Expr, String> {
+    parse_with_options(text, bind_calls, true)
+}
+
+pub(crate) fn parse_with_options(
+    text: &str,
+    bind_calls: bool,
+    align_sumif: bool,
+) -> std::result::Result<Expr, String> {
     let trimmed = text.trim();
     let formula = trimmed.strip_prefix('=').unwrap_or(trimmed);
     let mut parser = Parser {
         bind_calls,
+        align_sumif,
         formula,
         pos: 0,
         depth: 0,
@@ -308,6 +317,7 @@ fn expr_depth(expr: &Expr) -> usize {
 
 struct Parser<'a> {
     bind_calls: bool,
+    align_sumif: bool,
     formula: &'a str,
     pos: usize,
     depth: usize,
@@ -516,7 +526,7 @@ impl<'a> Parser<'a> {
                     if let Some(spill) = stored_spill_reference(&name, &args) {
                         return Ok(spill);
                     }
-                    if name.eq_ignore_ascii_case("SUMIF") {
+                    if self.align_sumif && name.eq_ignore_ascii_case("SUMIF") {
                         functions_x01::align_sum_range(&mut args);
                     }
                     return Ok(if self.bind_calls {

@@ -56,16 +56,31 @@
 		snapshot: ownValue(data, 'snapshot')
 	} : null);
 
+	function plainRecord(value: unknown) {
+		if (value == null) return true;
+		if (typeof value !== 'object' || Array.isArray(value)) return false;
+		const proto = Object.getPrototypeOf(value);
+		return (proto === null || proto === Object.prototype) &&
+			Object.values(Object.getOwnPropertyDescriptors(value)).every(desc => Object.hasOwn(desc, 'value'));
+	}
+
+	const validInputs = $derived(host && [host.scope, host.subscription, host.record].every(plainRecord));
+	const recordMatches = $derived.by(() => {
+		if (!host || !validInputs) return false;
+		const { scope, record } = host;
+		return !scope || !record || record.access !== 'granted' ||
+			(record.tenantId === scope.tenantId && record.companyId === scope.companyId);
+	});
+
 	// Only a host-supplied row can identify a live target. Preview events stay local.
 	const subscriptionTransition = $derived(ownValue(host?.liveClient, 'subscriptionTransition'));
 	const request = $derived.by((): SubscriptionTransitionRequest | null => {
-		if (!host || typeof subscriptionTransition !== 'function') return null;
+		if (!host || !recordMatches || typeof subscriptionTransition !== 'function') return null;
 		const { scope, subscription, record } = host;
 		if (!scope || !subscription || subscription.revoked) return null;
 		const subId = ownValue(subscription, 'subId');
-		if (!subId) return null;
-		if (record && (record.access !== 'granted' || record.tenantId !== scope.tenantId ||
-			record.companyId !== scope.companyId)) return null;
+		if (typeof subId !== 'string' || !subId.trim()) return null;
+		if (record && record.access !== 'granted') return null;
 		const row = validateSubscription(scope, subscription);
 		if (!row || row === 'revoked' || dunningHold(row) ||
 			(row.status !== 'active' && row.status !== 'paused')) return null;
@@ -110,10 +125,12 @@
 {#if host}
 	<div class="operations" lang={$locale}>
 		<h1>{labels.title}</h1>
-		{#if host.liveClient && (!request || status === 'stale')}
+		{#if !validInputs || (host.liveClient && (!request || status === 'stale'))}
 			<p role="status">{labels.stale}</p>
 		{:else}
-			<SuiteBindingsPanel enabled record={host.record} references={host.references} />
+			{#if recordMatches}
+				<SuiteBindingsPanel enabled record={host.record} references={host.references} />
+			{/if}
 			{#if request}
 				<Card title={labels.live + ' · ' + request.subId}>
 					<Button disabled={status === 'pending' || status === 'success'}

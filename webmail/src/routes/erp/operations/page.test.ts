@@ -69,6 +69,16 @@ describe('ERP operations', () => {
 		expect(screen.getByText(/The schedule is unavailable/)).toBeVisible();
 	});
 
+	it.each(['tenantId', 'companyId'] as const)('hides retained suite references when %s changes locally', async key => {
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('region', { name: 'Suite references' })).toHaveTextContent(data.references[0].label);
+		await rerender({ data: {
+			...data, scope: { ...data.scope, [key]: 'other' }, subscription: { ...data.subscription, [key]: 'other' }
+		} });
+		expect(screen.queryByText(/Order review in/)).toBeNull();
+		expect(screen.getByRole('region', { name: 'Subscription preview' })).toHaveTextContent('Draft');
+	});
+
 	it('clears the page and discards local changes when switched off', async () => {
 		const { container, rerender } = render(Page, { props: { data } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));

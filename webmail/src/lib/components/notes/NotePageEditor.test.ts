@@ -230,6 +230,59 @@ describe('Note editor', () => {
 		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
 	});
 
+	it('restores sparse paragraphs and implicit task state after undoing rich edits', async () => {
+		const { store, api } = fixture('editor');
+		const content = { type: 'doc', content: [
+			{ type: 'paragraph', content: [] },
+			{ type: 'taskList', content: [{ type: 'taskItem', content: [{ type: 'paragraph' }] }] }
+		] };
+		store.page = { ...store.page!, content };
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		const body = screen.getAllByLabelText('Page text')[0];
+		const link = screen.getAllByLabelText('Link URL')[0];
+		await fireEvent.input(body, { target: { value: 'Draft' } });
+		await fireEvent.input(link, { target: { value: 'https://example.test/' } });
+		await fireEvent.input(body, { target: { value: '' } });
+		expect(store.dirty).toBe(true);
+		expect(link).toHaveValue('https://example.test/');
+		await fireEvent.input(link, { target: { value: '' } });
+		expect(store.dirty).toBe(false);
+
+		const task = screen.getByRole('checkbox', { name: 'Completed' });
+		await fireEvent.click(task);
+		expect(store.dirty).toBe(true);
+		await fireEvent.click(task);
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		const taskBody = screen.getAllByLabelText('Page text')[1];
+		await fireEvent.input(taskBody, { target: { value: 'Temporary' } });
+		await fireEvent.input(taskBody, { target: { value: '' } });
+		expect(store.dirty).toBe(false);
+		await fireEvent.input(taskBody, { target: { value: 'Keep' } });
+		await click('Save');
+		expect(save).toHaveBeenCalledWith('page', expect.objectContaining({ content: { type: 'doc', content: [
+			{ type: 'paragraph', content: [] },
+			{ type: 'taskList', content: [{ type: 'taskItem', content: plainDocument('Keep').content }] }
+		] } }));
+	});
+
+	it('restores the original mark order when a removed link is reentered', async () => {
+		const { store } = fixture('editor');
+		const href = 'https://example.test/';
+		const marks = [{ type: 'link', attrs: { href } }, { type: 'bold' }];
+		store.page = { ...store.page!, content: { type: 'doc', content: [
+			{ type: 'paragraph', content: [{ type: 'text', text: 'Guide', marks }] }
+		] } };
+		render(NotePageEditor, { store });
+		const link = screen.getByLabelText('Link URL');
+		await fireEvent.input(link, { target: { value: '' } });
+		expect(store.dirty).toBe(true);
+		await fireEvent.input(link, { target: { value: href } });
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+	});
+
 	it.each(['\u0001', '\u007f', '\u0080'])('blocks a link containing control character %j', async control => {
 		const { store } = fixture('editor');
 		render(NotePageEditor, { store });

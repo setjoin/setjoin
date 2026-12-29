@@ -13,11 +13,10 @@ impl Rgb {
 
     /// Parse `RRGGBB` or `AARRGGBB`; the last six hex digits are the colour.
     pub fn from_hex(text: &str) -> Option<Self> {
-        let hex = match text.len() {
-            6 => text,
-            8 => &text[2..],
-            _ => return None,
-        };
+        if !matches!(text.len(), 6 | 8) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hex = &text[text.len() - 6..];
         let mut channels = [0u8; 3];
         for (index, channel) in channels.iter_mut().enumerate() {
             let start = index * 2;
@@ -441,6 +440,14 @@ mod tests {
         assert_eq!(Rgb::from_hex("00FF0000"), Some(Rgb::new(255, 0, 0)));
         assert_eq!(Rgb::from_hex("xyz"), None);
         assert_eq!(Rgb::new(0x12, 0x34, 0xAB).to_argb_hex(), "FF1234AB");
+    }
+
+    #[test]
+    fn rgb_rejects_non_hex_alpha_and_channels() {
+        for text in ["€12345", "GG112233", "+10000", "FF00+100"] {
+            assert_eq!(Rgb::from_hex(text), None, "{text:?}");
+        }
+        assert_eq!(Rgb::from_hex("ffaAbBcC"), Some(Rgb::new(0xaa, 0xbb, 0xcc)));
     }
 
     #[test]

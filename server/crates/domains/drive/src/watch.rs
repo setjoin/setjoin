@@ -108,7 +108,7 @@ impl DriveWatch {
             let users = client
                 .query_typed(
                     sql::WATCH_MATCHING_USERS.sql,
-                    &[(&node, Type::INT8), (&op, Type::TEXT)],
+                    &[(&node, Type::INT8), (&op, Type::TEXT), (&space, Type::INT8)],
                 )
                 .await?;
             let out = format!(

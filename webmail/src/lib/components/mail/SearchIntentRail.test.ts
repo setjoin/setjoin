@@ -10,6 +10,19 @@ const intent = {
 };
 
 describe('SearchIntentRail', () => {
+	it('keeps the filter editor open while the IME handles Enter or Escape', async () => {
+		const onEdit = vi.fn();
+		const view = render(SearchIntentRail, { intent, mailboxes: [], onEdit, onApply: vi.fn() });
+		await fireEvent.click(view.container.querySelector('.sj-search-intent__label')!);
+		const input = view.getByRole('textbox');
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+		expect(onEdit).not.toHaveBeenCalled();
+		expect(input).toBeInTheDocument();
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onEdit).toHaveBeenCalledExactlyOnceWith('is:unread');
+	});
+
 	it('keeps zero-result broadening explicit and user-controlled', async () => {
 		const onEdit = vi.fn();
 		const { getByRole, getByLabelText } = render(SearchIntentRail, {

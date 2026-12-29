@@ -312,6 +312,9 @@ impl Lobby {
             .find(|k| k.id == knock_id)
             .ok_or(Error::StaleKnock)?
             .identity;
+        if target == Identity::User(actor) {
+            return Err(Error::Forbidden);
+        }
         match decision {
             Decision::Admit if meeting.policy.locked => return Err(Error::Locked),
             Decision::Admit => meeting.admit(target)?,
@@ -568,6 +571,28 @@ mod tests {
             lobby.decide(id, user(1), retry.id, Decision::Deny, now),
             Err(Error::StaleKnock)
         );
+    }
+
+    #[test]
+    fn promotion_cannot_authorize_a_decision_on_the_moderators_own_knock() {
+        let mut lobby = lobby();
+        let id = meeting(1);
+        let now = Instant::now();
+        let pending = knock(&mut lobby, 1, 4, now);
+        let policy = MeetingPolicy::new(user(1), &[user(4)], &[], false, MAIN, &[CHILD]).unwrap();
+        lobby.apply_policy(id, policy).unwrap();
+        for decision in [Decision::Admit, Decision::Deny] {
+            assert_eq!(
+                lobby.decide(id, user(4), pending.id, decision, now),
+                Err(Error::Forbidden)
+            );
+            assert!(!lobby.is_admitted(id, pending.identity));
+            assert_eq!(lobby.pending(id, user(1), now).unwrap(), &[pending]);
+        }
+        lobby
+            .decide(id, user(1), pending.id, Decision::Admit, now)
+            .unwrap();
+        assert!(lobby.is_admitted(id, pending.identity));
     }
 
     #[test]

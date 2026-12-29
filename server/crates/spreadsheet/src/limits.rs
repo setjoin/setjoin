@@ -194,13 +194,29 @@ impl LimitProfile {
         // Check the authored tree first when that fold is possible, then
         // validate and retain the bound references for the dependency graph.
         if text.contains('"') && text.contains('(') {
-            self.parse_checked(text, false)?;
+            self.parse_checked(text, false, false)?;
         }
-        self.parse_checked(text, true)
+        // SUMIF can shrink its third argument, including a bound INDIRECT target.
+        // Check the original endpoints as well as the range actually read.
+        if (self.max_rows < CellAddr::MAX_ROW || self.max_columns < CellAddr::MAX_COLUMN)
+            && text
+                .as_bytes()
+                .windows(6)
+                .any(|s| s.eq_ignore_ascii_case(b"SUMIF("))
+        {
+            self.parse_checked(text, true, false)?;
+        }
+        self.parse_checked(text, true, true)
     }
 
-    fn parse_checked(&self, text: &str, bind_calls: bool) -> Result<(Expr, usize), RecalcError> {
-        let expression = parse_with_bindings(text, bind_calls).map_err(|message| {
+    fn parse_checked(
+        &self,
+        text: &str,
+        bind_calls: bool,
+        align_sumif: bool,
+    ) -> Result<(Expr, usize), RecalcError> {
+        let parsed = crate::eval::parse_with_options(text, bind_calls, align_sumif);
+        let expression = parsed.map_err(|message| {
             // The C02 parser also has a hard expression-stack guard, which
             // can reject input before an AST is available for inspection.
             if message.starts_with("formula nesting exceeds ") {
@@ -593,6 +609,36 @@ mod tests {
             assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
             book.recalculate_incremental()?;
             assert!(!book.to_bytes()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sumif_checks_both_original_and_aligned_grid_endpoints() -> crate::Result<()> {
+        let profile = LimitProfile {
+            max_rows: 2,
+            max_columns: 3,
+            ..LimitProfile::default()
+        };
+        profile.check_formula("=SUMIF(A1:A2,1,B1)")?;
+        let token = CancelToken::new();
+        for (formula, expected) in [
+            ("=sUmIf(A1:A2,1,B1:B3)", LimitKind::Rows),
+            (r#"=SUMIF(A1:A2,1,INDIRECT("B1:D2"))"#, LimitKind::Columns),
+            ("=SUMIF(A1:A2,1,B2)", LimitKind::Rows),
+        ] {
+            assert!(matches!(
+                profile.check_formula(formula),
+                Err(RecalcError::LimitExceeded { kind, .. }) if kind == expected
+            ));
+            let mut book = Workbook::new();
+            book.set_formula(0, CellAddr::from_a1("C1")?, formula)?;
+            let refused = book.recalculate_with_limits(RecalcMode::Full, &profile, &token);
+            assert!(matches!(
+                refused.result,
+                Err(RecalcError::LimitExceeded { kind, .. }) if kind == expected
+            ));
+            assert_eq!(refused.telemetry.evaluations, 0);
         }
         Ok(())
     }

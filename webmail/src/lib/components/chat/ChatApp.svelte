@@ -417,7 +417,7 @@
 		openThreadId = null;
 	});
 
-	let selfRole = $derived(activeRoster.find((m) => m.userId === chatStore.selfUserId)?.role);
+	let selfRole = $derived(activeRoster.find((m) => m.userId === chatStore.selfUserId && m.removed === false)?.role);
 	let canBroadcast = $derived(selfRole === 'owner' || selfRole === 'admin');
 	// Task 16 makes this live: chat_conversation_list has carried postPermission
 	// since Task 7/8 (api.ts's Conversation type only gained it in this task) —
@@ -899,6 +899,7 @@
 						channelId={conv.channelId}
 						roster={activeRoster}
 						selfUserId={chatStore.selfUserId}
+						canModerate={!guestSession && canBroadcast}
 						{presenceByUserId}
 						onOpenThread={(id) => {
 							openThreadId = id;

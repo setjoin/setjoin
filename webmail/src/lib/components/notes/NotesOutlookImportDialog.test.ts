@@ -326,6 +326,20 @@ describe('Outlook conflict review', () => {
 		expect(onSubmit.mock.calls[1]).toStrictEqual(onSubmit.mock.calls[0]);
 	});
 
+	it('retains the default conflict and its retry key when a refresh reorders items', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender({ items: [second, conflict] });
+		expect(screen.getByRole('combobox')).toHaveValue(conflict.itemId);
+		expect(button('Save as copy')).toBeDisabled();
+		pending.reject(new Error());
+		await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+	});
+
 	it.each(['resolve', 'reject'] as const)('ignores a late %s after the reviewed page changes', async outcome => {
 		const { onSubmit, rerender } = setup();
 		const pending = Promise.withResolvers<void>();

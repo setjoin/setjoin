@@ -809,7 +809,9 @@ fn resolve_target(source_part: &str, target: &str) -> Option<String> {
         || target.contains('%')
         || target.contains('?')
         || target.contains('#')
-        || target.starts_with("//")
+        || target.contains(':')
+        || target.contains("//")
+        || matches!(target.rsplit('/').next()?, "" | "." | "..")
     {
         return None;
     }
@@ -831,7 +833,7 @@ fn resolve_target(source_part: &str, target: &str) -> Option<String> {
     };
     for segment in rest.split('/') {
         match segment {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 segments.pop()?;
             }
@@ -1167,6 +1169,12 @@ fn parse_section_list(
                     format!("section {name:?} p14:sldId has no id"),
                 )
             })?;
+            if has_non_whitespace_text(candidate) || candidate.attributes().len() != 1 {
+                return Err(ro(
+                    ReadOnlyCode::InconsistentSections,
+                    "p14:sldId contains data that section edits cannot preserve",
+                ));
+            }
             let numeric: u32 = raw.parse().map_err(|_| {
                 ro(
                     ReadOnlyCode::InconsistentSections,
@@ -1400,8 +1408,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
     let mut master_id_list: Option<Node<'_, '_>> = None;
     let mut slide_id_list: Option<Node<'_, '_>> = None;
     let mut presentation_ext_list: Option<Node<'_, '_>> = None;
-    let mut slide_width: i64 = 9_144_000;
-    let mut slide_height: i64 = 6_858_000;
+    let mut slide_size = None;
     for candidate in element_children(root) {
         if is_el(candidate, PM_NS, "sldMasterIdLst") {
             if master_id_list.replace(candidate).is_some() {
@@ -1428,8 +1435,12 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                 .filter(|value| (914_400..=51_206_400).contains(value));
             match (width, height) {
                 (Some(width), Some(height)) => {
-                    slide_width = width;
-                    slide_height = height;
+                    if slide_size.replace((width, height)).is_some() {
+                        return Err(ro(
+                            ReadOnlyCode::UnsupportedPresentation,
+                            "duplicate p:sldSz",
+                        ));
+                    }
                 }
                 _ => {
                     return Err(ro(
@@ -1459,6 +1470,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
         }
     }
 
+    let (slide_width, slide_height) = slide_size.unwrap_or((9_144_000, 6_858_000));
     let master_id_list = master_id_list.ok_or_else(|| {
         ro(
             ReadOnlyCode::UnsupportedPresentation,
@@ -1800,6 +1812,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
     for theme_part in &theme_parts {
         validate_part_root(entries, theme_part, crate::ooxml::A_NS, "theme")?;
     }
+    let mut layout_masters = BTreeMap::new();
     for layout_part in &layout_parts {
         validate_part_root(entries, layout_part, PM_NS, "sldLayout")?;
         let rels_part = rels_part_for(layout_part).ok_or_else(|| {
@@ -1851,6 +1864,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                 ),
             ));
         }
+        layout_masters.insert(layout_part.as_str(), master_rel.resolved.clone());
     }
 
     let mut referenced_themes: BTreeSet<String> = BTreeSet::new();
@@ -1883,11 +1897,11 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                     ));
                 }
             } else if rel.kind == RT_SLIDE_LAYOUT {
-                if !layout_parts.contains(&rel.resolved) {
+                if layout_masters.get(rel.resolved.as_str()) != Some(master_part) {
                     return Err(ro(
                         ReadOnlyCode::InconsistentPresentation,
                         format!(
-                            "{rels_part}: master points at layout {} which is not present",
+                            "{rels_part}: master points at layout {} without a matching slideMaster relationship",
                             rel.resolved
                         ),
                     ));

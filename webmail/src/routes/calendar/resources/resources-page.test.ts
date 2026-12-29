@@ -264,6 +264,7 @@ describe('/calendar/resources', () => {
 	it.each([
 		reply([room], '99'), reply([room, room]), reply([room, null]),
 		reply([{ ...room, name: ' \u2066 \u2069 ' }]),
+		reply([device, { ...room, name: '\u200b \u200d' }]),
 		reply([{ ...room, bookingPolicy: 'unknown' }]), reply([{ ...room, capacity: -1 }]),
 		{ methodResponses: [] },
 		{ methodResponses: [['CalendarEvent/resourceList', { accountId: '42' }, '0']] },

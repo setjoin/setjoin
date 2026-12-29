@@ -679,6 +679,7 @@ fn indirect_ref(text: &str, base: Option<CellAddr>) -> Outcome<Option<Reference>
     }
     let mut parser = Parser {
         bind_calls: true,
+        align_sumif: true,
         formula: text,
         pos,
         depth: 0,

@@ -399,6 +399,27 @@ describe('MailSidebar manage labels', () => {
 		expect(group?.querySelectorAll('.sj-swatch').length).toBe(8);
 	});
 
+	it.each(['New tag', 'Edit label'])('keeps %s open through IME and consumed keys', async name => {
+		const onNewTag = vi.fn();
+		const onUpdateTag = vi.fn();
+		const view = render(MailSidebar, { ...baseProps, mailboxes, onNewTag, onUpdateTag });
+		await fireEvent.click(view.getByRole('button', { name }));
+		const input = view.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: 'Pending' } });
+		await fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+		const consumed = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		input.dispatchEvent(consumed);
+		expect(onNewTag).not.toHaveBeenCalled();
+		expect(onUpdateTag).not.toHaveBeenCalled();
+		expect(view.getByRole('textbox')).toHaveValue('Pending');
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		if (name === 'New tag') expect(onNewTag).toHaveBeenCalledExactlyOnceWith('Pending', 'blue');
+		else expect(onUpdateTag).toHaveBeenCalledExactlyOnceWith('finance', expect.objectContaining({ name: 'Pending' }));
+	});
+
 	it('opens the inline edit form and Save calls onUpdateTag with the patch', async () => {
 		const onUpdateTag = vi.fn();
 		const { container } = render(MailSidebar, { ...baseProps, mailboxes, onUpdateTag });

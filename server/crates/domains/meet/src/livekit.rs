@@ -392,14 +392,16 @@ impl LiveKit {
             )
             .await?;
         let (id, active, _) = egress_entry(&out).map_err(|()| PeripheralError::Failed)?;
+        let room_name = match (out.get("roomName"), out.get("room_name")) {
+            (Some(_), Some(_)) => return Err(PeripheralError::Failed),
+            (name, alias) => name.or(alias),
+        };
         if !active
             || out
                 .get("status")
                 .is_some_and(|status| status == "EGRESS_ENDING" || status == 2)
             || out.get("error").is_some_and(|e| e.as_str() != Some(""))
-            || out
-                .get("roomName")
-                .is_some_and(|r| r.as_str() != Some(room))
+            || room_name.is_some_and(|r| r.as_str() != Some(room))
         {
             return Err(PeripheralError::Failed);
         }
@@ -450,26 +452,23 @@ impl LiveKit {
         .await
     }
 
+    async fn evict(&self, method: &str, room: &str, body: Value) -> Result<(), ()> {
+        let grant = json!({"roomAdmin":true,"room":room});
+        match self.twirp_call("RoomService", method, grant, body).await {
+            Ok(Value::Object(fields)) if fields.is_empty() => Ok(()),
+            _ => Err(()),
+        }
+    }
+
     /// The kick/assign eviction call.
     pub async fn remove_participant(&self, room: &str, identity: &str) -> Result<(), ()> {
-        self.twirp(
-            "RoomService",
-            "RemoveParticipant",
-            json!({"roomAdmin":true,"room":room}),
-            json!({"room":room,"identity":identity}),
-        )
-        .await
+        let body = json!({"room":room,"identity":identity});
+        self.evict("RemoveParticipant", room, body).await
     }
 
     /// The end/close eviction call (#176: signed with room-scoped `roomAdmin`).
     pub async fn delete_room(&self, room: &str) -> Result<(), ()> {
-        self.twirp(
-            "RoomService",
-            "DeleteRoom",
-            json!({"roomAdmin":true,"room":room}),
-            json!({"room":room}),
-        )
-        .await
+        self.evict("DeleteRoom", room, json!({"room":room})).await
     }
 
     pub async fn stop_egress(&self, egress_id: &str) -> Result<(), ()> {
@@ -1099,6 +1098,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eviction_requires_an_empty_protojson_acknowledgement() {
+        let invalid = ["", "{", "null", "[]", "{}{}", r#"{"code":"unavailable"}"#];
+        for (path, participant) in [
+            ("/twirp/livekit.RoomService/RemoveParticipant", true),
+            ("/twirp/livekit.RoomService/DeleteRoom", false),
+        ] {
+            let replies = invalid.into_iter().chain(["{}"]);
+            let (client, peer) = twirp_responses(path, replies.clone()).await;
+            for body in replies {
+                let result = if participant {
+                    client.remove_participant("main", "u:42").await
+                } else {
+                    client.delete_room("main").await
+                };
+                assert_eq!(result.is_ok(), body == "{}", "{path} {body:?}");
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn recording_start_requires_a_usable_egress_id() {
         let invalid = [
             "{}",
@@ -1113,10 +1133,17 @@ mod tests {
             r#"{"egressId":"EG_one","status":"EGRESS_FAILED"}"#,
             r#"{"egressId":"EG_one","status":"EGRESS_ENDING"}"#,
             r#"{"egressId":"EG_one","roomName":"other"}"#,
+            r#"{"egressId":"EG_one","room_name":"other"}"#,
+            r#"{"egressId":"EG_one","roomName":"main","room_name":"other"}"#,
+            r#"{"egressId":"EG_one","roomName":"main","room_name":"main"}"#,
+        ];
+        let valid = [
+            r#"{"egressId":"EG_live"}"#,
+            r#"{"egressId":"EG_live","room_name":"main"}"#,
         ];
         let (client, peer) = twirp_responses(
             "/twirp/livekit.Egress/StartRoomCompositeEgress",
-            invalid.into_iter().chain([r#"{"egressId":"EG_live"}"#]),
+            invalid.into_iter().chain(valid),
         )
         .await;
         for body in invalid {
@@ -1126,10 +1153,13 @@ mod tests {
                 "{body}"
             );
         }
-        assert_eq!(
-            client.start_room_composite("main", "file.mp4").await,
-            Ok("EG_live".into())
-        );
+        for body in valid {
+            assert_eq!(
+                client.start_room_composite("main", "file.mp4").await,
+                Ok("EG_live".into()),
+                "{body}"
+            );
+        }
         peer.await.unwrap();
     }
 

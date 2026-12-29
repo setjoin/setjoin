@@ -76,6 +76,7 @@
 	} = $props();
 
 	let editing = $state(false);
+	let mutationPending = $state(false);
 	let draft = $state('');
 	let reactPopoverOpen = $state(false);
 	let reactionPending = $state(false);
@@ -201,21 +202,22 @@
 	let isDelivered = $derived(isMine && message.deliveredAt != null);
 	let channelReaderCount = $state<number | null>(null);
 	$effect(() => {
-		if (!isLatestMine || convKind !== 'channel') {
-			channelReaderCount = null;
-			return;
-		}
+		channelReaderCount = null;
+		if (!isLatestMine || convKind !== 'channel') return;
+		let current = true;
 		const cid = channelId;
 		const seq = message.seq;
 		const self = chatStore.selfUserId;
 		chatApi
 			.getChannelReaders(cid)
 			.then((readers) => {
+				if (!current) return;
 				channelReaderCount = readers.filter((r) => r.lastReadSeq >= seq && r.userId !== self).length;
 			})
 			.catch(() => {
-				channelReaderCount = null;
+				if (current) channelReaderCount = null;
 			});
+		return () => { current = false; };
 	});
 
 	// isCall selects the MessageBodyCall genre in the dispatch chain below;
@@ -364,22 +366,28 @@
 	let unfurlCollapsed = $state(false);
 
 	function startEdit(): void {
+		if (!canEdit || mutationPending) return;
 		draft = message.body;
 		editing = true;
 	}
 
 	async function saveEdit(): Promise<void> {
-		const body = draft.trim();
+		if (!editing || !canEdit || mutationPending) return;
+		const submitted = draft;
+		const body = submitted.trim();
 		if (!body) return;
+		mutationPending = true;
 		// A4a Task 13: the store re-throws (chatStore.editMessage has no
 		// try/catch of its own) — a gxp channel's BZ193 used to leave the edit
 		// box just sitting there with no signal at all. The box now STAYS OPEN
 		// on failure (editing is only ever set false on the success path).
 		try {
 			await chatStore.editMessage(channelId, message.messageId, body);
-			editing = false;
+			if (draft === submitted) editing = false;
 		} catch (err) {
 			showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			mutationPending = false;
 		}
 	}
 
@@ -388,10 +396,14 @@
 	}
 
 	async function doDelete(): Promise<void> {
+		if (!canDelete || mutationPending) return;
+		mutationPending = true;
 		try {
 			await chatStore.deleteMessage(channelId, message.messageId);
 		} catch (err) {
 			showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			mutationPending = false;
 		}
 	}
 
@@ -403,7 +415,12 @@
 	// confirm dialog ever existed there, and this task does not add one
 	// outside the federated-room context).
 	let showDeleteConfirm = $state(false);
+	$effect.pre(() => {
+		if (!canDelete || !isFederatedRoom) showDeleteConfirm = false;
+		if (!canEdit) editing = false;
+	});
 	function requestDelete(): void {
+		if (!canDelete || mutationPending) return;
 		if (isFederatedRoom) {
 			showDeleteConfirm = true;
 		} else {
@@ -417,7 +434,7 @@
 
 	async function react(emoji: string): Promise<void> {
 		// A rollback restores every reaction on this row, so other emoji must wait too.
-		if (reactionPending) return;
+		if (!canReact || reactionPending) return;
 		reactionPending = true;
 		reactPopoverOpen = false;
 		try {
@@ -559,7 +576,7 @@
 			{/if}
 			<textarea class="mrow__edit-input" bind:value={draft} rows="2"></textarea>
 			<div class="mrow__edit-actions">
-				<button type="button" class="mrow__btn" onclick={saveEdit}>{t('common.save')}</button>
+				<button type="button" class="mrow__btn" disabled={mutationPending} onclick={saveEdit}>{t('common.save')}</button>
 				<button type="button" class="mrow__btn" onclick={cancelEdit}>{t('common.cancel')}</button>
 			</div>
 		</div>
@@ -612,7 +629,7 @@
 		<MessageAttachments {message} />
 	{/if}
 
-	{#if message.reactions.length > 0}
+	{#if canReact && message.reactions.length > 0}
 		<div class="mrow__reactions">
 			{#each message.reactions as r (r.emoji)}
 				<button
@@ -737,12 +754,12 @@
 								</button>
 							{/if}
 							{#if canEdit}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={() => { startEdit(); moreOpen = false; }}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { startEdit(); moreOpen = false; }}>
 									{t('common.edit')}
 								</button>
 							{/if}
 							{#if canDelete}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={() => { moreOpen = false; requestDelete(); }}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { moreOpen = false; requestDelete(); }}>
 									{t('common.delete')}
 								</button>
 							{/if}

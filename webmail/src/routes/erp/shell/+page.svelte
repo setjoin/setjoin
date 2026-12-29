@@ -88,6 +88,17 @@
 		de: 'Firmenrollen geladen. Für die Vorschau sind Firmendaten erforderlich.'
 	};
 
+	function roleKeys(value: unknown): string[] {
+		if (!Array.isArray(value)) return [];
+		const keys: string[] = [];
+		for (let i = 0; i < value.length; i++) {
+			const key: unknown = ownData(value, i);
+			if (typeof key !== 'string') return [];
+			keys.push(key);
+		}
+		return keys;
+	}
+
 	async function load(client: LiveClient, snapshot?: ErpShellSnapshot | null): Promise<LiveState> {
 		if (snapshot === null || (snapshot && validateErpShell(snapshot).state !== 'ready')) {
 			return { status: 'stale' };
@@ -96,16 +107,16 @@
 			if (!snapshot) {
 				const currentCompanyRoles = ownData(client, 'currentCompanyRoles');
 				if (typeof currentCompanyRoles !== 'function') return { status: 'stale' };
-				const roles = await currentCompanyRoles({});
-				return roles?.length ? { status: 'ready' } : { status: 'denied' };
+				const roles = roleKeys(await currentCompanyRoles({}));
+				return roles.length ? { status: 'ready' } : { status: 'denied' };
 			}
 			// Entry checks the exact IDs against the bound session. Live roles
 			// can only narrow the host's grants for the current subject.
 			const companyTxEnter = ownData(client, 'companyTxEnter');
 			if (typeof companyTxEnter !== 'function') return { status: 'stale' };
 			const { tenantId, companyId } = snapshot.session;
-			const roles = await companyTxEnter({ tenantId, companyId });
-			if (!Array.isArray(roles)) return { status: 'denied' };
+			const roles = roleKeys(await companyTxEnter({ tenantId, companyId }));
+			if (!roles.length) return { status: 'denied' };
 			const bindings = snapshot.bindings.filter(binding =>
 				v030Roles.some(([key, label]) => label !== null && label === binding.role && roles.includes(key))
 			);

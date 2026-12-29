@@ -396,6 +396,20 @@ fn main_and_part_content_type_gates() {
 }
 
 #[test]
+fn conflicting_slide_sizes_are_read_only() {
+    presentation_ro(
+        |xml| {
+            xml.replace(
+                "<p:sldSz ",
+                r#"<p:sldSz cx="914400" cy="914400"/><p:sldSz "#,
+            )
+        },
+        ReadOnlyCode::UnsupportedPresentation,
+        "duplicate p:sldSz",
+    );
+}
+
+#[test]
 fn presentation_root_and_child_structure_gates() {
     presentation_ro(
         |xml| {
@@ -759,6 +773,24 @@ fn presentation_slide_relationship_errors() {
 }
 
 #[test]
+fn malformed_layout_targets_cannot_alias_a_package_part() {
+    for target in [
+        "../slideLayouts//slideLayout1.xml",
+        "../slideLayouts/slideLayout1.xml/",
+        "../slideLayouts/slideLayout1.xml/.",
+        "../slideLayouts/slideLayout1.xml/child/..",
+        "file:ignored/../../slideLayouts/slideLayout1.xml",
+    ] {
+        part_ro(
+            "ppt/slides/_rels/slide1.xml.rels",
+            |xml| xml.replace("../slideLayouts/slideLayout1.xml", target),
+            ReadOnlyCode::UnsupportedRelationship,
+            "cannot be resolved inside the package",
+        );
+    }
+}
+
+#[test]
 fn slide_relationship_graph_gates() {
     // Slide has more than one slideLayout relationship.
     part_ro(
@@ -863,6 +895,41 @@ fn slide_relationship_graph_gates() {
 }
 
 #[test]
+fn master_cannot_claim_a_layout_bound_to_another_master() {
+    let mut fixture = Fixture::standard();
+    let second = "ppt/slideMasters/slideMaster2.xml";
+    fixture.set(
+        second,
+        fixture
+            .text("ppt/slideMasters/slideMaster1.xml")
+            .replace("2147483649", "2147483651"),
+    );
+    fixture.set(
+        "ppt/slideMasters/_rels/slideMaster2.xml.rels",
+        fixture.text("ppt/slideMasters/_rels/slideMaster1.xml.rels"),
+    );
+    fixture.replace(
+        CONTENT_TYPES_PART,
+        "</Types>",
+        &format!(r#"<Override PartName="/{second}" ContentType="{MASTER_CT}"/></Types>"#),
+    );
+    fixture.replace(
+        PRESENTATION_PART,
+        "</p:sldMasterIdLst>",
+        r#"<p:sldMasterId id="2147483650" r:id="rId9"/></p:sldMasterIdLst>"#,
+    );
+    fixture.replace(
+        PRESENTATION_RELS_PART,
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="rId9" Type="{MASTER_REL}" Target="/{second}"/></Relationships>"#
+        ),
+    );
+    let refused = assert_code(bytes_of(&fixture), ReadOnlyCode::InconsistentPresentation);
+    assert!(error_detail(&refused).contains("without a matching slideMaster relationship"));
+}
+
+#[test]
 fn master_relationship_graph_gates() {
     // Master theme relationship target is missing.
     part_ro(
@@ -943,6 +1010,20 @@ fn master_relationship_graph_gates() {
         ReadOnlyCode::InconsistentPresentation,
         "slide master has no slideLayout relationship",
     );
+}
+
+#[test]
+fn section_slide_references_refuse_data_that_reordering_would_drop() {
+    for entry in [
+        r#"<p14:sldId id="257">extra</p14:sldId>"#,
+        r#"<p14:sldId id="257" label="extra"/>"#,
+    ] {
+        presentation_ro(
+            |xml| xml.replace(r#"<p14:sldId id="257"/>"#, entry),
+            ReadOnlyCode::InconsistentSections,
+            "section edits cannot preserve",
+        );
+    }
 }
 
 #[test]

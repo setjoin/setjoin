@@ -345,6 +345,30 @@ describe('ChatApp', () => {
 		expect(screen.queryByRole('button', { name: 'Start call' })).toBeNull();
 	});
 
+	it.each([
+		{ accountType: 'guest', removed: false, allowed: false },
+		{ accountType: 'member', removed: true, allowed: false },
+		{ accountType: 'member', removed: false, allowed: true },
+	] as const)('gates timeline moderation for a $accountType with an admin roster entry (removed=$removed)', async ({ accountType, removed, allowed }) => {
+		if (accountType === 'member') verified();
+		else user.set({ email: 'pat@example.test', userId: 42, isAdmin: false, hasMailbox: false, accountType });
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		listMembers.mockResolvedValue([{ ...members[0], role: 'admin', removed }, members[1]]);
+		listMessages.mockResolvedValue([{
+			messageId: 1, channelId: 1, seq: 5, authorId: 43, authorExternal: false, authorRemoved: false,
+			parentMessageId: null, msgType: 'text', broadcast: null, body: 'hello', editedAt: null,
+			deletedAt: null, createdAt: '2026-07-11T00:00:00Z', reactions: [], mentionsMe: false,
+			replyCount: 0, lastReplyAt: null,
+		}]);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		const row = within(await screen.findByTestId('msg-1'));
+		await row.findByText('Bob');
+		await fireEvent.click(row.getByLabelText('More actions'));
+		expect(row.queryByRole('menuitem', { name: 'Delete' }) !== null).toBe(allowed);
+		expect(row.queryByRole('menuitem', { name: 'Pin message' }) !== null).toBe(allowed);
+	});
+
 	it('renders the channel list once conversations load, with a placeholder main pane', async () => {
 		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
 		render(ChatApp);

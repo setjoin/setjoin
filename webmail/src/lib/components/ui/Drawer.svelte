@@ -99,7 +99,10 @@
 			</div>
 		{/if}
 	</header>
-	<div class="sj-drawer__body">{@render children()}</div>
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="sj-drawer__body" role="region" aria-label={ariaLabel ?? title} tabindex="0">
+		{@render children()}
+	</div>
 	{#if footer}
 		<footer class="sj-drawer__footer">{@render footer()}</footer>
 	{/if}
@@ -213,6 +216,11 @@
 		padding: var(--space-3) var(--space-4);
 	}
 
+	.sj-drawer__body:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
 	.sj-drawer__footer {
 		display: flex;
 		align-items: center;
@@ -257,7 +265,8 @@
 			border-left: 1px solid ButtonBorder;
 		}
 
-		.sj-drawer:focus-visible {
+		.sj-drawer:focus-visible,
+		.sj-drawer__body:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
 		}

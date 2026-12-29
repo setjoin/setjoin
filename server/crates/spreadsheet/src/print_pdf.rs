@@ -580,12 +580,19 @@ fn validate_csv_options(options: &CsvOptions) -> Result<(), PrintPdfError> {
 }
 
 fn line_column_from_prefix(text: &str) -> (usize, usize) {
-    let row = text.matches('\n').count() + 1;
-    let column = text
-        .rsplit('\n')
-        .next()
-        .map(|tail| tail.chars().count() + 1)
-        .unwrap_or(1);
+    let (mut row, mut column) = (1, 1);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '\r' | '\n') {
+            if c == '\r' {
+                chars.next_if_eq(&'\n');
+            }
+            row += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
     (row, column)
 }
 
@@ -4446,6 +4453,23 @@ mod coverage_tests {
             Some(CellValue::Text("abc".to_owned()))
         );
         assert_eq!(workbook.sheet(0).expect("sheet").cell_count(), 2);
+    }
+
+    #[test]
+    fn csv_encoding_error_after_quoted_record_counts_each_line_ending_once() {
+        for ending in ["\r", "\r\n", "\n"] {
+            let mut bytes = format!("\"a,b\"{ending},").into_bytes();
+            bytes.push(0xff);
+            assert!(matches!(
+                parse_csv(&bytes, &CsvOptions::comma()),
+                Err(PrintPdfError::Csv(CsvDiagnostic {
+                    kind: CsvDiagnosticKind::Encoding,
+                    row: 2,
+                    column: 2,
+                    ..
+                }))
+            ));
+        }
     }
 
     #[test]

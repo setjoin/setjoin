@@ -20,17 +20,41 @@
 	}
 
 	let { items, active, disabled = false, onChange }: Props = $props();
+	let buttons = $state<HTMLButtonElement[]>([]);
+	let focusedId = $state<string>();
+	const tabStop = $derived.by(() => {
+		if (!disabled && items.some((item) => item.id === focusedId)) return focusedId;
+		return items.find((item) => item.id === active)?.id ?? items[0]?.id;
+	});
+
+	function handleKeydown(e: KeyboardEvent, index: number) {
+		if (disabled || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
+		let next: number;
+		if (e.key === 'ArrowRight') next = (index + 1) % items.length;
+		else if (e.key === 'ArrowLeft') next = (index + items.length - 1) % items.length;
+		else if (e.key === 'Home') next = 0;
+		else if (e.key === 'End') next = items.length - 1;
+		else return;
+		e.preventDefault();
+		buttons[next]?.focus();
+	}
 </script>
 
 <div class="tabs" role="tablist">
-	{#each items as item (item.id)}
+	{#each items as item, i (item.id)}
 		<button
+			bind:this={buttons[i]}
 			type="button"
 			role="tab"
 			aria-selected={active === item.id}
+			tabindex={tabStop === item.id ? 0 : -1}
 			disabled={disabled && active !== item.id}
 			class="tab"
 			class:tab--active={active === item.id}
+			onfocus={() => { focusedId = item.id; }}
+			onblur={() => { focusedId = undefined; }}
+			onkeydown={(e) => handleKeydown(e, i)}
 			onclick={() => { if (!disabled) onChange?.(item.id); }}
 		>
 			{item.label}

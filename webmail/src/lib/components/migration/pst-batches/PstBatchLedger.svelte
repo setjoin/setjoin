@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Badge, Button, ListSkeleton, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
@@ -36,8 +37,11 @@
 	const result = $derived(ledger && !revoked && !loading && !unavailable
 		? inspectLedger(ledger, measuredManifestSha256) : null);
 	const report = $derived(result && 'totals' in result ? result : null);
+	function writeKey({ tenantId, mailboxId, jobId, sourceManifestSha256, checkpointSha256 }: PstCommand | PstLedger) {
+		return JSON.stringify([tenantId, mailboxId, jobId, sourceManifestSha256, checkpointSha256]).toLowerCase();
+	}
 	const session = $derived(report?.command && !readOnly && onBatch
-		? { ledger, report, command: report.command, run: onBatch } : null);
+		? { ledger, report, command: report.command, key: writeKey(report.command), run: onBatch } : null);
 
 	type Phase = 'previewing' | 'review' | 'previewFailed' | 'applying' | 'requested' | 'uncertain';
 	type Request = {
@@ -46,29 +50,42 @@
 		preview?: ReturnType<typeof reviewPreview>;
 	};
 	let request = $state.raw<Request | null>(null);
-	// Reviews expire with access. A submitted write stays locked until the host replaces the ledger.
-	const write = $derived(request?.phase === 'applying' || request?.phase === 'requested' || request?.phase === 'uncertain');
-	const current = $derived((write ? request?.owner.ledger === ledger : request?.owner === session) ? request : null);
-	const locked = $derived(current !== null && (write || current.phase === 'previewing'));
+	const applying = new SvelteMap<string, Request>();
+	const submitted = $derived(request?.phase === 'requested' || request?.phase === 'uncertain');
+	const current = $derived((session && applying.get(session.key)) ??
+		((submitted ? request?.owner.ledger === ledger : request?.owner === session) ? request : null));
+	const locked = $derived(current !== null && current.phase !== 'review' && current.phase !== 'previewFailed');
 
 	async function run(dryRun: boolean) {
 		const owner = session;
 		if (!owner || locked) return;
-		if (!dryRun && (!current?.preview || current.preview.exceedsLimit)) return;
-		request = { owner, phase: dryRun ? 'previewing' : 'applying' };
+		if (!dryRun) {
+			if (!current?.preview || current.preview.exceedsLimit) return;
+			request = { owner, phase: 'applying' };
+			applying.set(owner.key, request);
+			let phase: 'requested' | 'uncertain';
+			try {
+				await owner.run({ ...owner.command, dryRun });
+				phase = 'requested';
+			} catch {
+				phase = 'uncertain';
+			}
+			applying.delete(owner.key);
+			if (ledger && writeKey(ledger) === owner.key) {
+				request = { owner: { ...owner, ledger }, phase };
+			} else if (request.owner === owner) {
+				request = { owner, phase };
+			}
+			return;
+		}
+		request = { owner, phase: 'previewing' };
 		try {
 			const response = await owner.run({ ...owner.command, dryRun });
-			if (request.owner !== owner || (dryRun && session !== owner)) return;
-			if (dryRun) {
-				const preview = reviewPreview(owner.report, response);
-				request = { owner, phase: preview ? 'review' : 'previewFailed', preview };
-			} else {
-				request = { owner, phase: 'requested' };
-			}
+			if (request.owner !== owner || session !== owner) return;
+			const preview = reviewPreview(owner.report, response);
+			request = { owner, phase: preview ? 'review' : 'previewFailed', preview };
 		} catch {
-			if (request.owner === owner && (!dryRun || session === owner)) {
-				request = { owner, phase: dryRun ? 'previewFailed' : 'uncertain' };
-			}
+			if (request.owner === owner && session === owner) request = { owner, phase: 'previewFailed' };
 		}
 	}
 </script>

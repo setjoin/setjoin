@@ -138,9 +138,12 @@ mod tests {
 
     #[test]
     fn rejects_zip64_total_overflow_at_max_limit() {
+        use crate::mail_merge::{parse_xlsx, MailMergeError, XlsxOptions};
+
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default();
         writer.start_file(DOCUMENT_PART, options).expect("document");
+        writer.write_all(b"x").expect("nonempty first entry");
         let other = "word/media/image.png";
         writer
             .start_file(other, options.large_file(true))
@@ -161,6 +164,16 @@ mod tests {
             max_total_uncompressed_bytes: usize::MAX,
             ..Limits::default()
         };
+        assert!(matches!(
+            Document::open_with_limits(&original, &limits),
+            Err(crate::OpenError::TotalUncompressedTooLarge { .. })
+        ));
+        let mut options = XlsxOptions::new("Sheet1");
+        options.limits.max_uncompressed_bytes = usize::MAX;
+        assert!(matches!(
+            parse_xlsx(&original, &options),
+            Err(MailMergeError::UncompressedTooLarge { .. })
+        ));
         assert!(matches!(
             rewrite_package(&original, b"x", &limits),
             Err(SaveError::TotalUncompressedTooLarge { .. })

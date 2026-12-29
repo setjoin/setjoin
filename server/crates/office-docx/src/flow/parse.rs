@@ -454,6 +454,16 @@ fn row(
         range: tr.range(),
     };
     if let Some(props) = one(tr, W, "trPr")? {
+        if props.prev_sibling_element().is_some() {
+            return Err(Invalid("misplaced row properties"));
+        }
+        for name in ["gridBefore", "gridAfter"] {
+            if let Some(skip) = one(props, W, name)? {
+                if number::<u32>(skip, "val")? != 0 {
+                    return Err(Invalid("skipped grid columns"));
+                }
+            }
+        }
         if let Some(h) = one(props, W, "trHeight")? {
             row.min_height = number(h, "val")?;
             if !(0..=10_000_000).contains(&row.min_height) {
@@ -483,17 +493,31 @@ fn row(
         let cell_bindings = local_bindings(tc);
         let mut simple = tc.attributes().len() == 0 && !cell_bindings;
         if let Some(props) = one(tc, W, "tcPr")? {
+            if props.prev_sibling_element().is_some() {
+                return Err(Invalid("misplaced cell properties"));
+            }
+            if one(props, W, "hMerge")?.is_some() {
+                return Err(Invalid("legacy horizontal merge"));
+            }
             if grid.fixed {
                 preferred = twips(props, "tcW")?;
             }
+            simple &= props.attributes().len() == 0;
             simple &= props
                 .children()
                 .filter(Node::is_element)
                 .all(|c| c.has_tag_name((W, "gridSpan")) || c.has_tag_name((W, "vMerge")));
             if let Some(s) = one(props, W, "gridSpan")? {
                 span = number::<usize>(s, "val")?;
+                simple &= s.attributes().len() == 1 && !s.has_children();
             }
             if let Some(v) = one(props, W, "vMerge")? {
+                if v.has_children()
+                    || v.attributes()
+                        .any(|a| a.namespace() != Some(W) || a.name() != "val")
+                {
+                    return Err(Invalid("invalid vMerge"));
+                }
                 merge_tag = Some(v.range());
                 merge = Some(match v.attribute((W, "val")) {
                     Some("restart") => VerticalMerge::Restart,

@@ -317,6 +317,10 @@ describe('inventory live stock moves', () => {
 		expect(screen.queryByRole('button', action)).toBeNull();
 		await rerender({ data: { ...data, activeTenantId: 'another-tenant' } });
 		expect(container).not.toHaveTextContent('Central');
+		await rerender({ data });
+		expect(container).not.toHaveTextContent('Central');
+		await rerender({ data: { ...data, activeTenantId: scope.tenantId } });
+		expect(container).toHaveTextContent('Central');
 		await rerender({ data: { ...data, activeCompanyId: 'another-company' } });
 		expect(container).not.toHaveTextContent('Central');
 		expect(screen.queryByRole('textbox', { name: 'Move reference' })).toBeNull();
