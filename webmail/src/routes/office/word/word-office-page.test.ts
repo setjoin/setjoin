@@ -376,6 +376,49 @@ describe('/office/word', () => {
 		expect(exportOfficePdf).toHaveBeenCalledWith(version, expect.anything());
 	});
 
+	it('rejects markup before export and retries the clean copy on the original pin', async () => {
+		const originalVersion = { ...version };
+		const originalPackage = bytes.toString('base64');
+		function expectOriginalDocument() {
+			expect(openOfficeDocument).toHaveBeenCalledExactlyOnceWith(pin, expect.any(AbortSignal));
+			expect(saveOfficeVersion).not.toHaveBeenCalled();
+			expect(opened).toEqual({ ...originalVersion, contentBase64: originalPackage });
+		}
+
+		render(WordPage);
+		const region = await editor();
+		await fireEvent.click(button('Print'));
+		const dialog = screen.getByRole('dialog', { name: 'Print or export to PDF' });
+		const controls = within(dialog);
+		await fireEvent.click(controls.getByRole('tab', { name: 'Export to PDF' }));
+		const markup = controls.getByRole('checkbox', { name: 'Comments and tracked changes' });
+		const submit = controls.getByRole('button', { name: 'Export to PDF' });
+		await fireEvent.click(markup);
+		expect(controls.getByRole('status')).toHaveTextContent('With markup');
+		await fireEvent.click(submit);
+
+		expect(await controls.findByRole('alert')).toHaveTextContent('Could not export the PDF. Try again.');
+		expect(dialog).toBeVisible();
+		expect(markup).toBeChecked();
+		expect(submit).toBeEnabled();
+		expect(exportOfficePdf).not.toHaveBeenCalled();
+		expect(downloadBlob).not.toHaveBeenCalled();
+		expectOriginalDocument();
+
+		await fireEvent.click(markup);
+		expect(controls.getByRole('status')).toHaveTextContent('Clean copy');
+		await fireEvent.click(submit);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(exportOfficePdf).toHaveBeenCalledExactlyOnceWith(originalVersion, expect.any(AbortSignal));
+		expect(downloadBlob).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), 'Brief.pdf');
+		expect(vi.mocked(downloadBlob).mock.calls[0][0].type).toBe('application/pdf');
+		expectOriginalDocument();
+		expect(screen.getByText(/Pinned Drive version/)).toHaveTextContent('Pinned Drive version 7');
+		expect(region).toBeVisible();
+		expect(within(region).getByRole('textbox')).toHaveValue('First paragraph');
+		expect(within(region).getByText('Next steps')).toBeVisible();
+	});
+
 	describe('Print', () => {
 		const url = 'blob:word-pdf';
 		const createObjectURL = vi.fn(() => url);
