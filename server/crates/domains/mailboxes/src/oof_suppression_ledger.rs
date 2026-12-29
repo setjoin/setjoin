@@ -239,7 +239,7 @@ fn check_headers(headers: &[(&str, &str)]) -> Result<(), LedgerError> {
 
 // Accept RFC 3834 "no" with simple token parameters. Suppress ambiguous
 // syntax, including coalesced duplicate values such as "no; x=y, auto-replied".
-fn explicitly_manual(value: &str) -> bool {
+pub(super) fn explicitly_manual(value: &str) -> bool {
     fn token(value: &str) -> bool {
         let value = value.trim_matches([' ', '\t']);
         !value.is_empty()

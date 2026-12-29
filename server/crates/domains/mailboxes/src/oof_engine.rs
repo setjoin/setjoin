@@ -123,8 +123,15 @@ impl<'a> OofEngine<'a> {
         if to.eq_ignore_ascii_case(self.mailbox) {
             return Err(Suppression::SelfSend);
         }
+        let mut seen_auto = false;
         for &(name, value) in message.headers {
-            if let Some(reason) = header_suppression(name.trim(), value.trim()) {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("Auto-Submitted") {
+                if seen_auto || !crate::oof_suppression_ledger::explicitly_manual(value) {
+                    return Err(Suppression::AutoSubmitted);
+                }
+                seen_auto = true;
+            } else if let Some(reason) = header_suppression(name, value.trim()) {
                 return Err(reason);
             }
         }
@@ -175,13 +182,7 @@ fn sender_address(path: &str) -> Option<&str> {
 }
 
 fn header_suppression(name: &str, value: &str) -> Option<Suppression> {
-    if name.eq_ignore_ascii_case("Auto-Submitted") {
-        // RFC 3834 permits parameters after the keyword.
-        let keyword = value.split_once(';').map_or(value, |(word, _)| word.trim());
-        if !keyword.eq_ignore_ascii_case("no") {
-            return Some(Suppression::AutoSubmitted);
-        }
-    } else if name.eq_ignore_ascii_case("List-Id") {
+    if name.eq_ignore_ascii_case("List-Id") {
         return Some(Suppression::MailingList);
     } else if name.eq_ignore_ascii_case("Precedence") {
         if has_token(value, &["bulk", "list", "junk"]) {
@@ -324,6 +325,27 @@ mod tests {
             );
         }
         assert!(engine.evaluate(0, incoming("other@example.org")).is_ok());
+    }
+
+    #[test]
+    fn ambiguous_auto_submitted_does_not_reserve_a_reply() {
+        let mut engine = OofEngine::new(MAILBOX, SETTINGS, 1);
+        let manual = ("Auto-Submitted", "no; x=y");
+        for headers in [
+            &[("Auto-Submitted", "no; x=y, auto-replied")][..],
+            &[manual, ("AUTO-SUBMITTED", "no")],
+        ] {
+            let message = Incoming {
+                headers,
+                ..incoming("sender@example.net")
+            };
+            assert_eq!(engine.evaluate(0, message), Err(Suppression::AutoSubmitted));
+        }
+        let message = Incoming {
+            headers: &[manual],
+            ..incoming("sender@example.net")
+        };
+        assert!(engine.evaluate(0, message).is_ok());
     }
 
     #[test]
