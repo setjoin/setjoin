@@ -78,6 +78,9 @@
 			result = 'uncertain';
 		}
 		if (signal.aborted) return;
+		// A queued result can run before the pre-effect retires a replaced request.
+		syncDevices();
+		if (signal.aborted) return;
 		controller = undefined;
 		model = transition(model, { type: 'result', request, result });
 	}

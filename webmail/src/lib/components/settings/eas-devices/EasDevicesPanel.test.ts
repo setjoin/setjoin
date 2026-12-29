@@ -226,6 +226,30 @@ describe('ActiveSync device settings', () => {
 		}
 	});
 
+	it('keeps a wipe closed when the handler changes before a queued refusal is applied', async () => {
+		const { onRequestWipe, resolve } = pendingRequest();
+		const handler = writable(onRequestWipe);
+		const scope = fromStore(handler);
+		const panel = mount(EasDevicesPanel, {
+			target: document.body,
+			props: { devices: [phone], get onRequestWipe() { return scope.current; } }
+		});
+		try {
+			await tick();
+			await requestWipe();
+			const signal = onRequestWipe.mock.calls[0][1];
+			resolve('rejected');
+			handler.set(vi.fn<RequestWipe>());
+			await tick();
+
+			expect(signal.aborted).toBe(true);
+			expect(screen.getByRole('status')).toHaveTextContent('could not be verified');
+			expect(screen.queryByRole('button')).toBeNull();
+		} finally {
+			await unmount(panel);
+		}
+	});
+
 	it('ignores a late refusal after revocation and a stale active snapshot', async () => {
 		const { onRequestWipe, resolve } = pendingRequest();
 		const { rerender } = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
