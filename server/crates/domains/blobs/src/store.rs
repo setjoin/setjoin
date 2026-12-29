@@ -1480,8 +1480,8 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                         .xml10_content()
                         .map_err(|err| format!("decode XML entity ref: {err}"))?;
                     quick_xml::escape::resolve_xml_entity(&name)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("&{name};"))
+                        .ok_or("unknown ListObjectVersions XML entity")?
+                        .to_owned()
                 };
                 match field {
                     Field::NextKeyMarker => out.next_key_marker.push_str(&resolved),
@@ -1724,9 +1724,10 @@ impl S3Store {
             if page == 0 && (status == 404 || status == 501) {
                 return Ok(VersionListing::Unversioned);
             }
-            let body_str = String::from_utf8_lossy(&body);
+            let body_str =
+                std::str::from_utf8(&body).map_err(|_| "invalid UTF-8 in S3 ListObjectVersions")?;
             if status != 200 {
-                let err: S3XmlError = quick_xml::de::from_str(&body_str).unwrap_or_default();
+                let err: S3XmlError = quick_xml::de::from_str(body_str).unwrap_or_default();
                 if page == 0
                     && matches!(
                         err.code.as_str(),
@@ -1740,7 +1741,7 @@ impl S3Store {
                     err.code, err.message
                 ));
             }
-            let parsed = parse_list_versions_xml(&body_str)?;
+            let parsed = parse_list_versions_xml(body_str)?;
             if !parsed.is_list_versions_result {
                 if page != 0 {
                     return Err("S3 version listing changed format during pagination".into());
@@ -2015,10 +2016,19 @@ impl S3Store {
     /// Probes once whether an unversioned backend enforces `If-Match` on `DELETE`
     /// (`PUT` probe -> `DELETE` with mismatched `If-Match` expecting `412`) (#551).
     pub async fn probe_unversioned_conditional_delete(&self, timeout: std::time::Duration) -> bool {
+        self.conditional_delete_support(timeout)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn conditional_delete_support(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
         use std::sync::atomic::Ordering;
         match self.conditional_delete_supported.load(Ordering::Relaxed) {
-            1 => return true,
-            2 => return false,
+            1 => return Ok(true),
+            2 => return Ok(false),
             _ => {}
         }
         let mut buf = [0u8; 16];
@@ -2028,31 +2038,27 @@ impl S3Store {
             "probe".to_owned()
         };
         let probe_key = format!("tmp/blob-upload/.cond-delete-probe-{suffix}");
-        let supported = if self
-            .put(&probe_key, b"probe", "application/octet-stream")
-            .await
-            .is_ok()
-        {
-            match self
-                .delete_object_version(
-                    &probe_key,
-                    None,
-                    Some("\"00000000000000000000000000000000\""),
-                    timeout,
-                )
-                .await
-            {
-                Ok(DeleteVersionOutcome::PreconditionFailed) => {
-                    let _ = self.remove_inner(&probe_key, Some(timeout)).await;
-                    true
-                }
-                _ => {
-                    let _ = self.remove_inner(&probe_key, Some(timeout)).await;
-                    false
-                }
+        self.put(&probe_key, b"probe", "application/octet-stream")
+            .await?;
+        let probe = self
+            .send_signed_or_unsigned(
+                reqwest::Method::DELETE,
+                &probe_key,
+                &[],
+                &[("if-match", "\"00000000000000000000000000000000\"")],
+                timeout,
+            )
+            .await;
+        let _ = self.remove_inner(&probe_key, Some(timeout)).await;
+        // Only a successful mismatched DELETE proves that the store ignores If-Match.
+        let supported = match probe?.0 {
+            412 => true,
+            200 | 204 => false,
+            status => {
+                return Err(format!(
+                    "S3 conditional delete probe returned HTTP {status}"
+                ))
             }
-        } else {
-            false
         };
         let code = if supported { 1 } else { 2 };
         let _ = self.conditional_delete_supported.compare_exchange(
@@ -2066,7 +2072,7 @@ impl S3Store {
                 "blob-gc: unversioned S3 backend does not enforce If-Match on DELETE; relying on proactive purging_at blob.promote_verify fencing"
             );
         }
-        supported
+        Ok(supported)
     }
 
     async fn delete_all_versions_entries(
@@ -2132,7 +2138,7 @@ impl S3Store {
                 self.delete_all_versions_entries(entries, timeout).await
             }
             VersionListing::Unversioned => {
-                let etag_owned = if self.probe_unversioned_conditional_delete(timeout).await {
+                let etag_owned = if self.conditional_delete_support(timeout).await? {
                     match self.head_etag_with_timeout(key, timeout).await? {
                         Some(etag) => Some(etag),
                         None => return Ok(BlobDeleteOutcome::Deleted),
@@ -3533,14 +3539,25 @@ mod tests {
     async fn continuation_failure_never_downgrades_a_versioned_listing() {
         use std::net::Ipv4Addr;
 
-        const FIRST: &str = "<ListVersionsResult><IsTruncated>true</IsTruncated>\
+        const FIRST: &[u8] = b"<ListVersionsResult><IsTruncated>true</IsTruncated>\
             <NextKeyMarker>key</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>\
             <Version><Key>key</Key><VersionId>v1</VersionId></Version></ListVersionsResult>";
-        for (status, body) in [
-            (404u16, ""),
-            (400, "<Error><Code>InvalidRequest</Code></Error>"),
-            (200, "<ListBucketResult/>"),
-        ] {
+        const CASES: &[(u16, &[u8])] = &[
+            (404, b""),
+            (400, b"<Error><Code>InvalidRequest</Code></Error>"),
+            (200, b"<ListBucketResult/>"),
+            (
+                200,
+                b"<ListVersionsResult><Version><Key>ke\xffy</Key><VersionId>v2</VersionId>\
+                  </Version></ListVersionsResult>",
+            ),
+            (
+                200,
+                b"<ListVersionsResult><Version><Key>key</Key><VersionId>&unknown;</VersionId>\
+                  </Version></ListVersionsResult>",
+            ),
+        ];
+        for &(status, body) in CASES {
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
@@ -3561,7 +3578,7 @@ mod tests {
                         assert_eq!(query.contains("key-marker=key"), xml != FIRST);
                         let response = Response::builder()
                             .status(code)
-                            .body(Full::new(Bytes::from_static(xml.as_bytes())))
+                            .body(Full::new(Bytes::from_static(xml)))
                             .unwrap();
                         std::future::ready(Ok::<_, std::convert::Infallible>(response))
                     });
@@ -3574,7 +3591,7 @@ mod tests {
             };
             let listing = store.list_object_versions_exact("key", super::DEFAULT_S3_HTTP_TIMEOUT);
             let ((), result) = tokio::join!(peer, listing);
-            assert!(result.is_err(), "{status} {body}: {result:?}");
+            assert!(result.is_err(), "{status} {body:?}: {result:?}");
         }
     }
 
@@ -3759,6 +3776,7 @@ mod tests {
     #[tokio::test]
     async fn aws_unversioned_null_version_takes_if_match_path_and_expired_403_is_error() {
         use super::{BlobDeleteOutcome, DeleteVersionOutcome};
+        let probes = Arc::new(AtomicUsize::new(0));
         let seen_if_match = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_if_match_s = seen_if_match.clone();
         let future_until =
@@ -3773,10 +3791,12 @@ mod tests {
                     return;
                 };
                 let seen_c = seen_if_match_s.clone();
+                let probes = probes.clone();
                 let future_c = future_until_s.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req| {
                         let seen_r = seen_c.clone();
+                        let probes = probes.clone();
                         let future_r = future_c.clone();
                         async move {
                             let method = req.method().clone();
@@ -3810,16 +3830,20 @@ mod tests {
                             } else if method == hyper::Method::DELETE
                                 && path.contains(".cond-delete-probe-")
                             {
-                                let status = if if_match.is_some() { 412 } else { 204 };
+                                let status = if if_match.is_none() {
+                                    204
+                                } else if probes.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    503
+                                } else {
+                                    412
+                                };
                                 Response::builder()
                                     .status(status)
                                     .body(Full::new(Bytes::new()))
                                     .unwrap()
                             } else if method == hyper::Method::DELETE && path.ends_with("/null-key")
                             {
-                                if let Some(im) = if_match {
-                                    seen_r.lock().unwrap().push(im);
-                                }
+                                seen_r.lock().unwrap().push(if_match.unwrap_or_default());
                                 Response::builder()
                                     .status(204)
                                     .body(Full::new(Bytes::new()))
@@ -3871,6 +3895,12 @@ mod tests {
         let store = S3Store::new(&format!("http://{addr}"), "mailblobs", "", "").unwrap();
         *store.region.lock().await = Some("us-east-1".into());
         let timeout = std::time::Duration::from_secs(3);
+
+        assert_eq!(
+            store.delete_blob_checked_inner("null-key", timeout).await,
+            Err("S3 conditional delete probe returned HTTP 503".into())
+        );
+        assert!(seen_if_match.lock().unwrap().is_empty());
 
         // 1. AWS unversioned `"null"` version takes unversioned path and sends If-Match ETag
         let res = store
