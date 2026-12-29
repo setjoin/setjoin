@@ -1309,6 +1309,7 @@ mod tests {
 
     struct FolderStore {
         state: std::sync::Mutex<SyncState>,
+        reserved_id: Mutex<String>,
         owner: AtomicBool,
         fail: AtomicBool,
     }
@@ -1356,7 +1357,7 @@ mod tests {
 
     impl FolderWriter for FolderStore {
         fn reserve_folder_id(&self) -> Option<String> {
-            Some("new".to_owned())
+            Some(self.reserved_id.lock().ok()?.clone())
         }
 
         fn commit_folder(
@@ -1388,6 +1389,7 @@ mod tests {
             let state = SyncState::enroll(binding, &mut enrollment).map_err(diagnostic)?;
             Ok(Arc::new(Self {
                 state: std::sync::Mutex::new(state),
+                reserved_id: Mutex::new("new".to_owned()),
                 owner: AtomicBool::new(true),
                 fail: AtomicBool::new(false),
             }))
@@ -1429,6 +1431,185 @@ mod tests {
         sync_key: SyncKey(0),
         command: folder::Command::FolderSync,
     };
+
+    #[tokio::test]
+    async fn invalid_folder_ids_leave_the_checkpoint_and_last_receipt_intact() -> TestResult {
+        let store = FolderStore::fixture()?;
+        let first = store.run(INITIAL, &[INBOX], 200).await?;
+        let key = store.saved()?.folder_key();
+        let create = folder::Request {
+            sync_key: key,
+            command: folder::Command::FolderCreate {
+                parent_id: "0",
+                display_name: "A B",
+                folder_type: 12,
+            },
+        };
+        let delta = folder::Request {
+            sync_key: key,
+            ..INITIAL
+        };
+        let too_long = format!("{}x", "é".repeat(128));
+        for id in ["A B", "A\u{2003}B", &too_long] {
+            *store.reserved_id.lock().map_err(diagnostic)? = id.to_owned();
+            assert!(store.run(create, &[INBOX], 503).await?.is_empty());
+            let snapshot = [
+                INBOX,
+                folder::Folder {
+                    server_id: id,
+                    folder_type: 12,
+                    ..INBOX
+                },
+            ];
+            if id == too_long {
+                // Oversized input is rejected by the existing snapshot check.
+                assert_eq!(
+                    store.run(delta, &snapshot, 200).await?,
+                    delta
+                        .encode_error(folder::Error::InvalidId)
+                        .map_err(diagnostic)?
+                );
+            } else {
+                assert!(store.run(delta, &snapshot, 503).await?.is_empty());
+            }
+            let saved = store.saved()?;
+            assert_eq!(saved.folder_key(), key);
+            assert_eq!(saved.high_water(), key);
+            assert_eq!(saved.folders().collect::<Vec<_>>(), [INBOX]);
+            assert_eq!(store.run(INITIAL, &[INBOX], 200).await?, first);
+        }
+        *store.reserved_id.lock().map_err(diagnostic)? = "new".to_owned();
+        let response = store.run(create, &[INBOX], 200).await?;
+        let added = folder::Folder {
+            server_id: "new",
+            display_name: "A B",
+            folder_type: 12,
+            ..INBOX
+        };
+        assert!(store.saved()?.folders().any(|row| row == added));
+        *store.reserved_id.lock().map_err(diagnostic)? = "bad reservation".to_owned();
+        assert_eq!(store.run(create, &[INBOX, added], 200).await?, response);
+        assert_eq!(store.saved()?.high_water(), SyncKey(key.0 + 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_folder_rename_delete_and_reset_preserve_the_exact_sibling() -> TestResult {
+        let store = FolderStore::fixture()?;
+        let peer = folder::Folder {
+            server_id: "AB",
+            folder_type: 12,
+            ..INBOX
+        };
+        let legacy = folder::Folder {
+            server_id: "A B",
+            ..peer
+        };
+        let other = folder::Folder {
+            server_id: "A\u{2003}B",
+            ..peer
+        };
+        store.run(INITIAL, &[INBOX, peer], 200).await?;
+        // Simulate a checkpoint saved by the older, space-tolerant issuer.
+        {
+            let mut saved = store.state.lock().map_err(diagnostic)?;
+            for row in [legacy, other] {
+                saved.folders.insert(
+                    row.server_id.to_owned(),
+                    FolderInfo {
+                        parent: row.parent_id.to_owned(),
+                        name: row.display_name.to_owned(),
+                        kind: row.folder_type,
+                    },
+                );
+            }
+        }
+        let rename = folder::Request {
+            sync_key: store.saved()?.folder_key(),
+            command: folder::Command::FolderUpdate {
+                server_id: legacy.server_id,
+                parent_id: "0",
+                display_name: "Renamed",
+            },
+        };
+        let original = [INBOX, peer, legacy, other];
+        let renamed = folder::Folder {
+            display_name: "Renamed",
+            ..legacy
+        };
+        let reply = store.run(rename, &original, 200).await?;
+        let after = [INBOX, peer, renamed, other];
+        assert_eq!(store.run(rename, &after, 200).await?, reply);
+        assert!(store.saved()?.folders().any(|row| row == renamed));
+        let key = SyncKey(rename.sync_key.0 + 1);
+        // A full refresh would issue those IDs as Adds again. Withhold the
+        // new baseline while keeping the previous key usable for cleanup.
+        assert_eq!(
+            store.run(INITIAL, &after, 200).await?,
+            INITIAL
+                .encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
+        );
+        assert!(store.run(INITIAL, &after, 503).await?.is_empty());
+        assert_eq!(store.saved()?.folder_key(), key);
+        let delta = folder::Request {
+            sync_key: key,
+            ..INITIAL
+        };
+        // The other client renamed one legacy ID and removed the other.
+        let changed = folder::Folder {
+            display_name: "Changed",
+            ..other
+        };
+        let current = [INBOX, peer, changed];
+        store.fail.store(true, Ordering::Relaxed);
+        assert!(store.run(delta, &current, 503).await?.is_empty());
+        assert_eq!(store.saved()?.high_water(), key);
+        assert_eq!(store.run(rename, &after, 200).await?, reply);
+        store.fail.store(false, Ordering::Relaxed);
+        let bytes = store.run(delta, &current, 200).await?;
+        assert_eq!(store.run(delta, &current, 200).await?, bytes);
+        let doc = wbxml::decode(&bytes).map_err(diagnostic)?;
+        let [_, _, Node::Element(changes)] = doc.root.children.as_slice() else {
+            return Err("missing FolderSync Changes".to_owned());
+        };
+        assert_eq!(changes.children.len(), 3);
+        for (node, tag, id) in [
+            (&changes.children[1], 0x11, other.server_id),
+            (&changes.children[2], 0x10, legacy.server_id),
+        ] {
+            let Node::Element(entry) = node else {
+                return Err("missing change".to_owned());
+            };
+            assert_eq!((entry.page, entry.tag), (7, tag));
+            let Node::Element(field) = &entry.children[0] else {
+                return Err("missing ServerId".to_owned());
+            };
+            assert_eq!((field.page, field.tag), (7, 8));
+            assert_eq!(field.children, [Node::Text(id)]);
+        }
+        let delete = folder::Request {
+            sync_key: SyncKey(key.0 + 1),
+            command: folder::Command::FolderDelete {
+                server_id: other.server_id,
+            },
+        };
+        let removed = store.run(delete, &current, 200).await?;
+        let survivors = [INBOX, peer];
+        assert_eq!(store.run(delete, &survivors, 200).await?, removed);
+        assert_eq!(store.saved()?.folders().collect::<Vec<_>>(), [peer, INBOX]);
+        assert_eq!(
+            store.run(delta, &survivors, 200).await?,
+            delta
+                .encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
+        );
+        let full = store.run(INITIAL, &survivors, 200).await?;
+        assert_eq!(store.run(INITIAL, &survivors, 200).await?, full);
+        assert_eq!(store.saved()?.high_water(), SyncKey(key.0 + 3));
+        assert_eq!(store.saved()?.folders().collect::<Vec<_>>(), [peer, INBOX]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn hierarchy_status_nine_allows_a_fresh_full_baseline_and_retry() -> TestResult {

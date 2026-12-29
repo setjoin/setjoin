@@ -14,6 +14,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_http_wire::eas_activesync_air_filter::{BodyType, MimeSupport, SyncOptions};
+use setjoin_http_wire::eas_folder_sync;
 use setjoin_http_wire::eas_provision as wire;
 use setjoin_http_wire::eas_sync::{
     DeviceState, Error, ItemOperation, PolicyKey, Provision, ProvisionResponse, RemoteWipe,
@@ -95,6 +96,9 @@ pub struct BodyPreference {
 #[derive(Debug)]
 pub enum MailboxCommand<'a> {
     Policy,
+    /// Return one page 7 Changes element with Count and complete inline
+    /// entries. Key zero accepts only Adds. Use the exact prior ServerId for
+    /// an Update or Delete, including previously published IDs with spaces.
     FolderSync {
         previous: SyncKey,
         next: SyncKey,
@@ -359,11 +363,12 @@ impl EasHandler<'_> {
             let [key] = fields(&doc.root, [FOLDER_KEY])?;
             let previous = SyncKey(number(text(doc, key)?)?);
             let (status, next, changes) = match staged.folder_sync(policy, previous) {
-                Ok(next) => (
-                    "1",
-                    next,
-                    execute(MailboxCommand::FolderSync { previous, next })?,
-                ),
+                Ok(next) => {
+                    let changes = execute(MailboxCommand::FolderSync { previous, next })?;
+                    eas_folder_sync::validate_change_ids(previous, &changes)
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                    ("1", next, changes)
+                }
                 // FolderHierarchy has its own invalid-key status (MS-ASCMD).
                 Err(Error::InvalidFolderSyncKey) => ("9", SyncKey(0), Vec::new()),
                 Err(error) => return Err(refusal(error)),
@@ -1166,6 +1171,115 @@ mod tests {
             &[3, 1, 106, 0, 0, 7, 0x56, 0x4c, 3, b'9', 0, 1, 0x52, 3, b'0', 0, 1, 1]
         );
         assert_eq!(device.folder_sync(PolicyKey(2), SyncKey(1)), Ok(SyncKey(2)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn folder_sync_checks_raw_changes_before_publishing_the_cursor() -> TestResult {
+        // The unmounted callback bypasses the typed FolderHierarchy encoder.
+        // Use literal MS-ASWBXML page 7 entries and the next actual Sync.
+        fn change(tag: u8, id: &str) -> Node<'_> {
+            let mut fields = vec![value((7, 8), id)];
+            if tag != 0x10 {
+                fields.extend([
+                    value((7, 9), "0"),
+                    value((7, 7), "Display name"),
+                    value((7, 10), "12"),
+                ]);
+            }
+            node((7, tag), fields)
+        }
+        fn pair<'a>(first: Node<'a>, second: Node<'a>) -> Vec<Node<'a>> {
+            vec![node((7, 14), vec![value((7, 23), "2"), first, second])]
+        }
+        let req = |key| {
+            request(
+                "FolderSync",
+                encode(FOLDER_SYNC, vec![value(FOLDER_KEY, key)]).map_err(|e| e.to_string())?,
+            )
+        };
+        let mut device = active();
+        let id = "é".repeat(128);
+        let too_long = format!("{id}x");
+        for bad in [
+            change(0x0f, "A B"),
+            change(0x0f, "A\u{00a0}B"),
+            change(0x0f, &too_long),
+            change(0x0f, "inbox"),
+            change(0x11, "A B"),
+            change(0x10, "A B"),
+            node((7, 0x0f), vec![]),
+            node((0, 0x0f), vec![value((7, 8), "A B")]),
+        ] {
+            let response = ON
+                .handle(req("0")?, &mut device, |op| {
+                    assert!(matches!(
+                        op,
+                        MailboxCommand::FolderSync {
+                            next: SyncKey(1),
+                            ..
+                        }
+                    ));
+                    Some(pair(change(0x0f, "inbox"), bad))
+                })
+                .await;
+            check(response, 503).await?;
+        }
+        let handler = EasHandler {
+            enabled: true,
+            collections: &["inbox", &id],
+        };
+        let entries = pair(change(0x0f, "inbox"), change(0x0f, &id));
+        let first = handler
+            .handle(req("0")?, &mut device, |_| Some(entries.clone()))
+            .await;
+        let bytes = check(first, 200).await?;
+        let doc = wbxml::decode(&bytes).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(doc.root.children[1], value(FOLDER_KEY, "1"));
+        assert_eq!(&doc.root.children[2..], &entries);
+        let initial = handler
+            .handle(sync(&id, "0")?, &mut device, |op| {
+                let MailboxCommand::Sync {
+                    collection_id,
+                    window,
+                    ..
+                } = op
+                else {
+                    return None;
+                };
+                assert_eq!(collection_id, id);
+                assert_eq!(window.sync_key, SyncKey(2));
+                Some(vec![])
+            })
+            .await;
+        check(initial, 200).await?;
+        // Legacy references are still bounded, and may use spaces verbatim.
+        for bad in [
+            change(0x10, &too_long),
+            change(0x11, "x\t"),
+            change(0x0f, "A B"),
+        ] {
+            let response = handler
+                .handle(req("1")?, &mut device, |_| {
+                    Some(pair(change(0x11, "inbox"), bad))
+                })
+                .await;
+            check(response, 503).await?;
+        }
+        let legacy = pair(change(0x11, "A B"), change(0x10, "A\u{2003}B"));
+        let delta = handler
+            .handle(req("1")?, &mut device, |_| Some(legacy.clone()))
+            .await;
+        let bytes = check(delta, 200).await?;
+        let doc = wbxml::decode(&bytes).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(doc.root.children[1], value(FOLDER_KEY, "3"));
+        assert_eq!(&doc.root.children[2..], &legacy);
+        assert_eq!(
+            device
+                .sync(PolicyKey(2), &id, SyncKey(2), 1)
+                .map(|w| w.sync_key),
+            Ok(SyncKey(4))
+        );
         Ok(())
     }
 

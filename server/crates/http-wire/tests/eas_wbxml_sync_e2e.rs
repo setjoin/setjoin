@@ -373,6 +373,69 @@ fn only_the_current_final_policy_key_unlocks_a_fresh_hierarchy() {
 }
 
 #[test]
+fn folder_add_ids_work_verbatim_in_initial_sync_and_bad_pages_consume_no_keys() {
+    // MS-ASCMD FolderSync ServerId becomes the Sync CollectionId. Exercise
+    // the actual collection reader with case-sensitive, byte-counted IDs.
+    let mut session = Session::new(PHONE, 1, POLICY).unwrap();
+    let temporary = offer(&mut session, ACCESS);
+    let active = activate(&mut session, ACCESS, temporary);
+    let id255 = format!("A{}", "é".repeat(127));
+    let id256 = format!("{id255}B");
+    let id257 = format!("{id256}C");
+    fn row(server_id: &str) -> Folder<'_> {
+        Folder {
+            server_id,
+            display_name: "A B",
+            folder_type: 12,
+            ..INBOX
+        }
+    }
+    for id in ["A B", "A\u{00a0}B", "A\u{2003}B", " A", "A ", &id257] {
+        assert_eq!(
+            folders(&mut session, active, ZERO, &[INBOX, row(id)]),
+            Err(Error::Folder(folder::Error::InvalidId)),
+            "{id:?}"
+        );
+        assert_eq!(session.phase(), Phase::FolderSyncRequired);
+    }
+    let ids = ["AB", "ab", &id255, &id256];
+    let snapshot = ids.map(row);
+    let (key, bytes) = folders(&mut session, active, ZERO, &snapshot).unwrap();
+    assert_eq!(key, SyncKey(1));
+    let doc = wbxml::decode(&bytes).unwrap();
+    let [_, _, wbxml::Node::Element(changes)] = doc.root.children.as_slice() else {
+        panic!("missing FolderSync Changes");
+    };
+    assert_eq!(changes.children.len(), 1 + ids.len());
+    for (index, id) in ids.into_iter().enumerate() {
+        let wbxml::Node::Element(add) = &changes.children[index + 1] else {
+            panic!("missing Add");
+        };
+        assert_eq!((add.page, add.tag), (7, 0x0f));
+        let wbxml::Node::Element(field) = &add.children[0] else {
+            panic!("missing ServerId");
+        };
+        assert_eq!((field.page, field.tag), (7, 0x08));
+        assert_eq!(field.children, [wbxml::Node::Text(id)]);
+        let window = sync(&mut session, active, id, ZERO, 1).unwrap();
+        assert_eq!(window.sync_key, SyncKey(2 + index as u64));
+    }
+    // A late invalid Add cannot remove siblings or replace their cursors.
+    assert_eq!(
+        folders(&mut session, active, key, &[INBOX, row("A B")]),
+        Err(Error::Folder(folder::Error::InvalidId))
+    );
+    assert_eq!(
+        sync(&mut session, active, "ab", SyncKey(3), 1)
+            .unwrap()
+            .sync_key,
+        SyncKey(6)
+    );
+    let (next, _) = folders(&mut session, active, key, &snapshot).unwrap();
+    assert_eq!(next, SyncKey(7));
+}
+
+#[test]
 fn hierarchy_deltas_and_collection_conflicts_share_one_monotonic_issuer() {
     let (mut session, active, first) = ready();
     let inbox = sync(&mut session, active, "inbox", ZERO, 999).unwrap();

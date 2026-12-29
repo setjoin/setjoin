@@ -2,10 +2,13 @@
 //! validate it against the authorized mailbox snapshot and device cursor.
 //! The host stages a fresh key with the mailbox operation and commits both
 //! only after response encoding succeeds. This module holds no device state.
-//! This profile accepts opaque IDs up to 256 bytes, display names up to
-//! 256 Unicode scalar values, and canonical unsigned decimal sync keys.
+//! Newly issued IDs must also be usable as Sync CollectionIds. Previously
+//! published IDs remain addressable verbatim for updates and deletions.
+//! Display names allow 256 Unicode scalar values. Sync keys are canonical
+//! unsigned decimals.
 #![forbid(unsafe_code)]
 
+use crate::eas_meeting_response::MAX_ID_BYTES;
 pub use crate::eas_sync::SyncKey;
 use crate::wbxml::{self, Document, Element, Node};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,12 +100,21 @@ pub enum Command<'a> {
     },
 }
 
+// Historical IDs can contain spaces. Never trim or normalize one to find
+// a target, refer to a parent, or deliver an Update or Delete.
 fn check_id(id: &str, parent: bool) -> Result<(), Error> {
     if (!parent && id == ROOT)
-        || id.len() > 256
+        || id.len() > MAX_ID_BYTES
         || id.trim().is_empty()
         || id.contains(char::is_control)
     {
+        return Err(Error::InvalidId);
+    }
+    Ok(())
+}
+
+fn check_new_id(id: &str) -> Result<(), Error> {
+    if !crate::eas_sync::valid_id(id) {
         return Err(Error::InvalidId);
     }
     Ok(())
@@ -183,11 +195,19 @@ fn decimal<T: std::str::FromStr>(value: &str) -> Result<T, Error> {
 // Every field is required once. Accept either WBXML string representation,
 // but reject mixed content, wrong code pages and unrecognized extensions.
 fn fields<'a, const N: usize>(doc: &Document<'a>, tags: [u8; N]) -> Result<[&'a str; N], Error> {
-    if doc.root.children.len() != N {
+    field_values(&doc.root, tags, Some(doc))
+}
+
+fn field_values<'a, const N: usize>(
+    parent: &Element<'a>,
+    tags: [u8; N],
+    doc: Option<&Document<'a>>,
+) -> Result<[&'a str; N], Error> {
+    if parent.children.len() != N {
         return Err(Error::Malformed);
     }
     let mut values = [""; N];
-    for child in &doc.root.children {
+    for child in &parent.children {
         let Node::Element(field) = child else {
             return Err(Error::Malformed);
         };
@@ -201,7 +221,10 @@ fn fields<'a, const N: usize>(doc: &Document<'a>, tags: [u8; N]) -> Result<[&'a 
         }
         *slot = match field.children.as_slice() {
             [Node::Text(s)] => *s,
-            [Node::TableString(offset)] => doc.table_string(*offset).map_err(Error::Wbxml)?,
+            [Node::TableString(offset)] => doc
+                .ok_or(Error::Malformed)?
+                .table_string(*offset)
+                .map_err(Error::Wbxml)?,
             _ => return Err(Error::Malformed),
         };
         if slot.is_empty() {
@@ -468,6 +491,57 @@ pub enum Success<'a> {
     Done,
 }
 
+fn check_change_id(tag: u8, id: &str, full: bool) -> Result<(), Error> {
+    match tag {
+        ADD => check_new_id(id),
+        UPDATE | DELETE if !full => check_id(id, false),
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// Check the legacy handler's inline Changes subtree before publishing its
+/// staged key. The host still owns the authorized snapshot and net delta.
+pub fn validate_change_ids(previous: SyncKey, nodes: &[Node<'_>]) -> Result<(), Error> {
+    let [Node::Element(changes)] = nodes else {
+        return Err(Error::Malformed);
+    };
+    let [Node::Element(count), entries @ ..] = changes.children.as_slice() else {
+        return Err(Error::Malformed);
+    };
+    let full = previous == SyncKey(0);
+    let limit = if full { MAX_FOLDERS } else { 2 * MAX_FOLDERS };
+    if entries.len() > limit {
+        return Err(Error::TooManyFolders);
+    }
+    if (changes.page, changes.tag) != (PAGE, CHANGES)
+        || (count.page, count.tag) != (PAGE, COUNT)
+        || count.children != [Node::Text(&entries.len().to_string())]
+    {
+        return Err(Error::Malformed);
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let Node::Element(change) = entry else {
+            return Err(Error::Malformed);
+        };
+        let id = match (change.page, change.tag) {
+            (PAGE, ADD | UPDATE) => {
+                let [id, parent, _, _] =
+                    field_values(change, [SERVER_ID, PARENT_ID, DISPLAY_NAME, TYPE], None)?;
+                check_id(parent, true)?;
+                id
+            }
+            (PAGE, DELETE) => field_values(change, [SERVER_ID], None)?[0],
+            _ => return Err(Error::Malformed),
+        };
+        check_change_id(change.tag, id, full)?;
+        if !seen.insert(id) {
+            return Err(Error::DuplicateId);
+        }
+    }
+    Ok(())
+}
+
 fn changes_node<'a>(
     index: &Hierarchy<'a>,
     changes: &[Change<'a>],
@@ -492,11 +566,10 @@ fn changes_node<'a>(
     for &change in changes {
         let (tag, id) = match change {
             Change::Add(id) => (ADD, id),
-            Change::Update(id) if !full => (UPDATE, id),
-            Change::Delete(id) if !full => (DELETE, id),
-            _ => return Err(Error::Malformed),
+            Change::Update(id) => (UPDATE, id),
+            Change::Delete(id) => (DELETE, id),
         };
-        check_id(id, false)?;
+        check_change_id(tag, id, full)?;
         if !seen.insert(id) {
             return Err(Error::DuplicateId);
         }
@@ -552,7 +625,7 @@ impl Validated<'_> {
                 )?);
             }
             (Command::FolderCreate { .. }, Success::Created(id)) => {
-                check_id(id, false)?;
+                check_new_id(id)?;
                 if self.index.contains_key(id) {
                     return Err(Error::DuplicateId);
                 }
@@ -1025,6 +1098,82 @@ mod tests {
             new.encode_success(SyncKey(8), Success::Created("b")),
             Err(Error::DuplicateId)
         );
+    }
+
+    #[test]
+    fn raw_folder_changes_require_a_complete_bounded_list_of_unambiguous_ids() {
+        let count = value(COUNT, "1");
+        let tombstone = Node::Element(element(DELETE, vec![value(SERVER_ID, "A B")]));
+        let reference = Node::Element(element(SERVER_ID, vec![Node::TableString(0)]));
+        let unresolved = Node::Element(element(DELETE, vec![reference]));
+        let changes = |children| Node::Element(element(CHANGES, children));
+        for invalid in [
+            vec![],
+            vec![changes(vec![])],
+            vec![changes(vec![count.clone()])],
+            vec![changes(vec![count.clone(), Node::Text("A B")])],
+            vec![changes(vec![count.clone(), tombstone.clone()]); 2],
+            vec![changes(vec![count.clone(), unresolved])],
+        ] {
+            assert_eq!(validate_change_ids(KEY, &invalid), Err(Error::Malformed));
+        }
+        let mut oversized = vec![count];
+        oversized.resize(2 * MAX_FOLDERS + 2, tombstone);
+        assert_eq!(
+            validate_change_ids(KEY, &[changes(oversized)]),
+            Err(Error::TooManyFolders)
+        );
+    }
+
+    #[test]
+    fn new_ids_must_be_syncable_but_legacy_targets_remain_exact_and_bounded() {
+        let next = SyncKey(KEY.0 + 1);
+        let create = create(ROOT, "A B").validate(KEY, &[]).unwrap();
+        let id255 = format!("x{}", "é".repeat(127));
+        let id256 = format!("{id255}x");
+        let id257 = format!("{id256}x");
+        for id in ["x", "X", "x:+/?", &id255, &id256] {
+            let bytes = create.encode_success(next, Success::Created(id)).unwrap();
+            assert_eq!(
+                wbxml::decode(&bytes).unwrap().root.children.last(),
+                Some(&value(SERVER_ID, id))
+            );
+        }
+        for id in ["", ROOT, " ", "x\t", "x\u{7f}", &id257] {
+            assert_eq!(
+                create.encode_success(next, Success::Created(id)),
+                Err(Error::InvalidId)
+            );
+            assert_eq!(delete(id).encode(), Err(Error::InvalidId));
+            assert_eq!(
+                SYNC.validate(KEY, &[])
+                    .unwrap()
+                    .encode_success(next, Success::Changes(&[Change::Delete(id)])),
+                Err(Error::InvalidId)
+            );
+        }
+        for id in ["A B", " A", "A ", "A\u{2003}B"] {
+            assert_eq!(
+                create.encode_success(next, Success::Created(id)),
+                Err(Error::InvalidId)
+            );
+            let folders = [folder(id, ROOT), folder("AB", ROOT)];
+            let sync = SYNC.validate(KEY, &folders).unwrap();
+            assert_eq!(
+                sync.encode_success(next, Success::Changes(&[Change::Add(id)])),
+                Err(Error::InvalidId)
+            );
+            for req in [update(id, ROOT), delete(id)] {
+                let bytes = req.encode().unwrap();
+                let decoded = Request::decode(&bytes).unwrap();
+                assert_eq!(decoded, req);
+                assert!(decoded.validate(KEY, &folders).is_ok());
+                assert_eq!(
+                    decoded.validate(KEY, &folders[1..]),
+                    Err(Error::FolderNotFound)
+                );
+            }
+        }
     }
 
     #[test]
