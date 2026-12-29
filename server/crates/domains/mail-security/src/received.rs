@@ -398,29 +398,16 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
     let trim_sp =
         |s: &[u8]| -> usize { s.iter().take_while(|c| **c == b' ' || **c == b'\t').count() };
     p = &p[trim_sp(p)..];
-    let mut date = text.clone();
-    let zone_at = p.iter().position(|c| *c == b'+' || *c == b'-');
-    match zone_at {
-        Some(ind) if p.len() >= ind + 5 => {
-            if is_digit(p, ind + 5) {
-                return None;
-            }
-            date = p[..ind + 5].to_vec();
-            p = &p[ind + 5..];
+    let comment = p.iter().position(|c| *c == b'(').unwrap_or(p.len());
+    let mut date = trim_ws(&p[..comment]);
+    let zone_at = date.iter().position(|c| *c == b'+' || *c == b'-');
+    if let Some(ind) = zone_at.filter(|&i| date.len() >= i + 5) {
+        if is_digit(date, ind + 5) {
+            return None;
         }
-        _ => {
-            let mut ind = p.iter().position(|c| *c == b'T');
-            if ind == Some(0) {
-                ind = p[1..].iter().position(|c| *c == b'T').map(|i| i + 1);
-            }
-            if let Some(i) = ind {
-                if p.len() >= i + 5 {
-                    date = p[..i + 1].to_vec();
-                    p = &p[i + 1..];
-                }
-            }
-        }
+        date = &date[..ind + 5];
     }
+    p = &p[date.len()..];
     // Reject an unterminated comment, including nested comments.
     p = &p[trim_sp(p)..];
     while p.first() == Some(&b'(') {
@@ -441,7 +428,7 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
         }
         p = &p[trim_sp(p)..];
     }
-    layouts().iter().find_map(|l| parse_with(l, &date))
+    layouts().iter().find_map(|l| parse_with(l, date))
 }
 fn replace_crlf(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
@@ -478,27 +465,25 @@ struct Patterns {
     from: Regex,
     by: Regex,
     with: Regex,
-    ip: Regex,
     rdns: Regex,
 }
-fn patterns() -> &'static Patterns {
-    static P: OnceLock<Patterns> = OnceLock::new();
+fn patterns() -> Option<&'static Patterns> {
+    static P: OnceLock<Option<Patterns>> = OnceLock::new();
     P.get_or_init(|| {
         // Use ASCII whitespace, keyword case and word boundaries.
         let sp = r"[\t\n\f\r ]";
         let word = r"[A-Za-z0-9.\-_]";
-        Patterns {
-            from: Regex::new(&format!(r"(?i-u:\bfrom){sp}+({word}{{1,253}})")).expect("re"),
-            by: Regex::new(&format!(r"(?i-u:\bby){sp}+({word}{{1,253}})")).expect("re"),
-            with: Regex::new(&format!(r"(?i-u:\bwith){sp}+([A-Za-z0-9()/\-]{{1,40}})"))
-                .expect("re"),
-            ip: Regex::new(r"\[([0-9a-fA-F:.]{3,45})\]").expect("re"),
+        Some(Patterns {
+            from: Regex::new(&format!(r"(?i-u:\bfrom){sp}+({word}{{1,253}})")).ok()?,
+            by: Regex::new(&format!(r"(?i-u:\bby){sp}+({word}{{1,253}})")).ok()?,
+            with: Regex::new(&format!(r"(?i-u:\bwith){sp}+([A-Za-z0-9()/\-]{{1,40}})")).ok()?,
             rdns: Regex::new(&format!(
                 r"(?i-u:from){sp}+{word}+{sp}+\(({word}{{1,253}}){sp}"
             ))
-            .expect("re"),
-        }
+            .ok()?,
+        })
     })
+    .as_ref()
 }
 fn capture<'a>(re: &Regex, body: &'a str, valid_start: impl Fn(usize) -> bool) -> Option<&'a str> {
     let token = re
@@ -517,10 +502,24 @@ fn capture<'a>(re: &Regex, body: &'a str, valid_start: impl Fn(usize) -> bool) -
     Some(token.as_str())
 }
 
-fn split_received_date(line: &str) -> (&str, &str, Vec<bool>) {
+fn bracketed_ip(rest: &str) -> Option<&str> {
+    let literal = rest.split_inclusive(['[', ']']).next()?.strip_suffix(']')?;
+    if let Some((tag, address)) = literal.split_once(':') {
+        if tag.eq_ignore_ascii_case("IPv6") {
+            address.parse::<std::net::Ipv6Addr>().ok()?;
+            return Some(address);
+        }
+    }
+    literal.parse::<std::net::IpAddr>().ok()?;
+    Some(literal)
+}
+
+fn split_received_date(line: &str) -> (&str, &str, Vec<bool>, Option<&str>) {
     let mut top_level = vec![false; line.len()];
     let mut comments = 0;
     let mut closing = None;
+    let mut in_path = false;
+    let mut ip = None;
     let mut chars = line.char_indices();
     while let Some((index, ch)) = chars.next() {
         match ch {
@@ -531,20 +530,30 @@ fn split_received_date(line: &str) -> (&str, &str, Vec<bool>) {
             _ if closing.is_some() => {}
             '(' => comments += 1,
             ')' if comments > 0 => comments -= 1,
+            '[' => {
+                // Relay addresses often appear in comments, never in a recipient path.
+                if !in_path && !line[..index].ends_with('@') && ip.is_none() {
+                    ip = bracketed_ip(&line[index + 1..]);
+                }
+                if comments == 0 {
+                    closing = Some(']');
+                }
+            }
             _ if comments > 0 => {}
             '"' => closing = Some('"'),
-            '[' => closing = Some(']'),
-            ';' => return (&line[..index], &line[index + 1..], top_level),
+            '<' => in_path = true,
+            '>' => in_path = false,
+            ';' => return (&line[..index], &line[index + 1..], top_level, ip),
             _ => top_level[index] = true,
         }
     }
-    (line, "", top_level)
+    (line, "", top_level, ip)
 }
 
-fn parse_line(index: usize, line: &str) -> Hop {
+fn parse_line(index: usize, line: &str) -> Option<Hop> {
     let line = &line[..line.floor_char_boundary(MAX_LINE_LEN)];
-    let p = patterns();
-    let (body, ts, top_level) = split_received_date(line);
+    let p = patterns()?;
+    let (body, ts, top_level, ip) = split_received_date(line);
     let clause = |re: &Regex| capture(re, body, |i| top_level[i]);
     let from_host = clause(&p.from)
         .map(str::to_ascii_lowercase)
@@ -559,20 +568,17 @@ fn parse_line(index: usize, line: &str) -> Hop {
         .unwrap_or_default()
         .to_ascii_uppercase();
     let tls_active = upper.contains("ESMTPS") || upper.contains("TLS");
-    let ip = capture(&p.ip, body, |_| true)
-        .unwrap_or_default()
-        .to_owned();
     let rdns = clause(&p.rdns)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let timestamp = parse_date(ts.trim().as_bytes());
     let parse_ok = !from_host.is_empty() || !by_host.is_empty();
-    Hop {
+    Some(Hop {
         index,
         from_host,
         by_host,
         with_protocol,
-        ip,
+        ip: ip.unwrap_or_default().to_owned(),
         rdns,
         timestamp,
         delay_ms: None,
@@ -580,7 +586,7 @@ fn parse_line(index: usize, line: &str) -> Hop {
         is_our_infra: false,
         parse_ok,
         raw_line: line.to_owned(),
-    }
+    })
 }
 
 /// Clamp the difference to signed 64-bit nanoseconds, then truncate to milliseconds.
@@ -667,7 +673,7 @@ pub fn parse_trace(raw: &[u8], identity: &Identity) -> Option<String> {
     let n = values.len();
     let mut hops = Vec::with_capacity(n);
     for (index, value) in values.iter().rev().enumerate() {
-        hops.push(parse_line(index, std::str::from_utf8(value).ok()?));
+        hops.push(parse_line(index, std::str::from_utf8(value).ok()?)?);
     }
     for i in 1..n {
         if let (Some(a), Some(b)) = (hops[i].timestamp, hops[i - 1].timestamp) {

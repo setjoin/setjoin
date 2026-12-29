@@ -355,6 +355,24 @@ fn malformed_numeric_zones_do_not_create_transit_times() {
 }
 
 #[test]
+fn received_zone_ends_before_trailing_comments() {
+    let mut cases = Examples::new();
+    for (zone, stamp) in [
+        ("UTC (unfinished", None),
+        ("UTC (local) (unfinished", None),
+        ("UTC (clock +0100)", Some(UTC)),
+        ("GMT (UTC-0500)", Some(UTC)),
+        ("+00 (UTC)", Some(UTC)),
+    ] {
+        let date = format!("Mon, 02 Jan 2006 15:04:05 {zone}");
+        cases.check(
+            format!("Received: {RELAY} {date}\r\n\r\n"),
+            single(relay(0, &date, stamp, None)),
+        );
+    }
+}
+
+#[test]
 fn field_boundaries_unfolding_and_invalid_octets() {
     let mut cases = Examples::new();
     let empty = || trace(&[], None, None);
@@ -640,6 +658,32 @@ fn relay_keywords_must_be_outside_comments_and_quoted_values() {
     let mut expected = hop(0, line, "a", "b");
     expected["withProtocol"] = json!("SMTP(TLS)");
     cases.check(format!("Received: {line}\r\n\r\n"), single(expected));
+}
+
+#[test]
+fn relay_ip_ignores_quoted_text_recipient_literals_and_invalid_addresses() {
+    let mut cases = Examples::new();
+    for line in [
+        r#"by b id "[192.0.2.1]""#,
+        r#"by b for <"team\"[192.0.2.1]"@example.test>"#,
+        "by b for <ops@[192.0.2.1]>",
+        "by b for ops@[192.0.2.1]",
+        "by b [abc.def] [300.0.0.1] [IPv6:192.0.2.1]",
+    ] {
+        cases.check(
+            format!("Received: {line}\r\n\r\n"),
+            single(hop(0, line, "", "b")),
+        );
+    }
+
+    for (line, ip) in [
+        (r#"by b id "a\"[192.0.2.1]" ([203.0.113.5])"#, "203.0.113.5"),
+        ("by b [abc.def] (relay ([iPv6:2001:db8::1]))", "2001:db8::1"),
+    ] {
+        let mut expected = hop(0, line, "", "b");
+        expected["ip"] = json!(ip);
+        cases.check(format!("Received: {line}\r\n\r\n"), single(expected));
+    }
 }
 
 #[test]
