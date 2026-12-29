@@ -80,14 +80,17 @@ function matchesRecord(value: unknown, snapshot: object): boolean {
 	}
 }
 
-function readRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+function readRecord(
+	value: unknown, keys: readonly string[], descriptorsOnly = false
+): Record<string, unknown> | undefined {
 	if (!hasRecordShape(value, keys)) return undefined;
 	const initial = Object.getOwnPropertyDescriptors(value);
+	if (!hasExactKeys(initial, keys)) return undefined;
 	const record: Record<string, unknown> = Object.create(null);
 	for (const key of keys) {
 		// A proxy read can change the next property. Check each descriptor immediately before use.
-		const descriptor = readDataProperty(value, key, initial);
-		if (!descriptor) return undefined;
+		const descriptor = descriptorsOnly ? initial[key] : readDataProperty(value, key, initial);
+		if (!descriptor || !Object.hasOwn(descriptor, 'value')) return undefined;
 		record[key] = descriptor.value;
 	}
 	return hasExactKeys(value, keys) ? record : undefined;
@@ -98,10 +101,10 @@ function member<T extends string>(values: readonly T[], value: unknown): value i
 }
 
 // There is no executable payload, destination, expression or user-defined operation.
-function readWorkflow(value: unknown): Workflow | undefined {
+function readWorkflow(value: unknown, descriptorsOnly = false): Workflow | undefined {
 	let record: Record<string, unknown> | undefined;
 	try {
-		record = readRecord(value, workflowKeys);
+		record = readRecord(value, workflowKeys, descriptorsOnly);
 	} catch {
 		return undefined;
 	}
@@ -150,6 +153,18 @@ function validateFields(input: unknown): SchemaResult {
 	const count = denseLength(input);
 	if (count === undefined) return { ok: false, error: 'invalidField' };
 	const initial = Object.getOwnPropertyDescriptors(input);
+	if (Reflect.ownKeys(initial).length !== count + 1) return { ok: false, error: 'invalidField' };
+	// Array descriptors retain live references. Capture nested data before any proxy value read.
+	const snapshots: Record<string, unknown>[] = [];
+	for (let index = 0; index < count; index++) {
+		if (!Object.hasOwn(initial, index) || !Object.hasOwn(initial[index], 'value')) {
+			return { ok: false, error: 'invalidField' };
+		}
+		const snapshot = readRecord(initial[index].value, fieldKeys, true);
+		if (!snapshot) return { ok: false, error: 'invalidField' };
+		if (snapshot.workflow !== null) snapshot.workflow = readWorkflow(snapshot.workflow, true);
+		snapshots.push(snapshot);
+	}
 	if (readDataProperty(input, 'length', initial)?.value !== count || !hasDataValue(input, 'length', count)) {
 		return { ok: false, error: 'invalidField' };
 	}
@@ -177,9 +192,11 @@ function validateFields(input: unknown): SchemaResult {
 		const workflow = rawWorkflow === null ? null : readWorkflow(rawWorkflow);
 		if (workflow === undefined) return { ok: false, error: 'invalidWorkflow' };
 
+		const field = { key, label, type, required, workflow };
+		if (!sameRecordData(snapshots[index], field, fieldKeys)) return { ok: false, error: 'invalidField' };
 		seen[key] = true;
 		sources.push({ value: descriptor.value, row });
-		fields.push({ key, label, type, required, workflow });
+		fields.push(field);
 	}
 	if (input.length !== count) return { ok: false, error: 'invalidField' };
 	// Later reads can change earlier entries without changing any key counts.

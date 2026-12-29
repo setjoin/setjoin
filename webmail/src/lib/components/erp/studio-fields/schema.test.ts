@@ -119,6 +119,17 @@ describe('Studio schema validation', () => {
 		expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it('rejects an approval changed in place before the workflow is read', () => {
+		const workflow = { ...field.workflow };
+		const row = new Proxy({ ...field, workflow }, {
+			get(target, key) {
+				if (key === 'key') Reflect.set(workflow, 'action', 'notifyOwner');
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it.each(['label', 'workflow'] as const)(
 		'rejects a primitive or null %s replaced during the first read',
 		(property) => {
@@ -170,6 +181,21 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it('rejects extra company metadata visible only during the descriptor snapshot', () => {
+		function withCompany<T extends object>(value: T) {
+			let scans = 0;
+			return new Proxy(Object.assign(value, { companyId: 'other' }), {
+				ownKeys(target) {
+					const keys = Reflect.ownKeys(target);
+					return ++scans === 2 ? keys : keys.filter((key) => key !== 'companyId');
+				}
+			});
+		}
+		expect(validateSchema(withCompany([field]))).toStrictEqual({ ok: false, error: 'invalidField' });
+		expect(validateSchema([withCompany({ ...field })])).toStrictEqual({ ok: false, error: 'invalidField' });
+		expect(isWorkflow(withCompany({ ...field.workflow }))).toBe(false);
+	});
+
 	it('does not accept a partial schema when the input shrinks during validation', () => {
 		const rows: unknown[] = [];
 		const first = new Proxy(field, {
@@ -202,6 +228,17 @@ describe('Studio schema validation', () => {
 			}
 		}), field);
 		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('rejects a duplicate renamed in place while reading an earlier field', () => {
+		const second = { ...field };
+		const first = new Proxy(field, {
+			get(target, key) {
+				if (key === 'key') second.key = 'reference';
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([first, second])).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
 	it('rejects an already-read array entry replaced without changing the length', () => {
