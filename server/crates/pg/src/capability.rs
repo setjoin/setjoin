@@ -1657,39 +1657,17 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
 /// methods so unaudited branches can never commit (#546a).
 #[must_use = "rollback-only admin transactions must be rolled back"]
 pub struct AdminRollbackOnlyTx {
-    lease: ManagedLease,
-    principal: VerifiedAdmin,
-    lifecycle: TransactionLifecycle,
+    tx: AdminWriteTx<Unaudited>,
 }
 
 impl AdminRollbackOnlyTx {
     pub const fn actor(&self) -> ActorId {
-        self.principal.actor
+        self.tx.actor()
     }
 
     /// Explicitly roll back this unaudited admin transaction.
-    pub async fn rollback(mut self) -> Result<(), StatementFailure> {
-        let _ = self.lifecycle.request_rollback();
-        match rollback_write(&self.lease).await {
-            Ok(()) => {
-                let _ = self
-                    .lifecycle
-                    .observe_rollback(RollbackObservation::Acknowledged);
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self
-                    .lifecycle
-                    .observe_rollback(RollbackObservation::Unknown);
-                self.lease.quarantine();
-                Err(e)
-            }
-        }
+    pub async fn rollback(self) -> Result<(), StatementFailure> {
+        self.tx.rollback().await
     }
 }
 
@@ -1910,11 +1888,7 @@ impl AdminWriteTx<Unaudited> {
             })
         } else {
             Ok(AdminReducerOutcome::NoOp {
-                tx: AdminRollbackOnlyTx {
-                    lease: self.lease,
-                    principal: self.principal,
-                    lifecycle: self.lifecycle,
-                },
+                tx: AdminRollbackOnlyTx { tx: self },
                 rows,
             })
         }

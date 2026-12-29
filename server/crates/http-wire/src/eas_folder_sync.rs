@@ -344,7 +344,14 @@ type Hierarchy<'a> = BTreeMap<&'a str, Folder<'a>>;
 
 // A bounded iterative walk also handles unordered snapshots and components
 // disconnected from the root. Never recurse down a client-supplied chain.
-fn path<'a>(folders: &Hierarchy<'a>, mut id: &'a str) -> Result<Vec<&'a str>, Error> {
+fn path<'a>(folders: &Hierarchy<'a>, id: &'a str) -> Result<Vec<&'a str>, Error> {
+    walk_path(id, |id| folders.get(id).map(|folder| folder.parent_id))
+}
+
+fn walk_path<'a>(
+    mut id: &'a str,
+    mut parent: impl FnMut(&'a str) -> Option<&'a str>,
+) -> Result<Vec<&'a str>, Error> {
     let mut seen = Vec::new();
     while id != ROOT {
         if seen.contains(&id) {
@@ -354,7 +361,7 @@ fn path<'a>(folders: &Hierarchy<'a>, mut id: &'a str) -> Result<Vec<&'a str>, Er
             return Err(Error::TooDeep);
         }
         seen.push(id);
-        id = folders.get(id).ok_or(Error::ParentNotFound)?.parent_id;
+        id = parent(id).ok_or(Error::ParentNotFound)?;
     }
     Ok(seen)
 }
@@ -519,27 +526,27 @@ pub fn validate_change_ids(previous: SyncKey, nodes: &[Node<'_>]) -> Result<(), 
     {
         return Err(Error::Malformed);
     }
-    let mut seen = BTreeSet::new();
+    let mut parents = BTreeMap::new();
     let mut previous_count = 0;
     let mut current_count = 0;
     for entry in entries {
         let Node::Element(change) = entry else {
             return Err(Error::Malformed);
         };
-        let id = match (change.page, change.tag) {
+        let (id, parent) = match (change.page, change.tag) {
             (PAGE, ADD | UPDATE) => {
                 let [id, parent, name, kind] =
                     field_values(change, [SERVER_ID, PARENT_ID, DISPLAY_NAME, TYPE], None)?;
                 check_id(parent, true)?;
                 check_name(name)?;
                 type_text(decimal(kind)?)?;
-                id
+                (id, Some(parent))
             }
-            (PAGE, DELETE) => field_values(change, [SERVER_ID], None)?[0],
+            (PAGE, DELETE) => (field_values(change, [SERVER_ID], None)?[0], None),
             _ => return Err(Error::Malformed),
         };
         check_change_id(change.tag, id, full)?;
-        if !seen.insert(id) {
+        if parents.insert(id, parent).is_some() {
             return Err(Error::DuplicateId);
         }
         // Updates occupy a slot in both snapshots.
@@ -548,6 +555,24 @@ pub fn validate_change_ids(previous: SyncKey, nodes: &[Node<'_>]) -> Result<(), 
         if previous_count > MAX_FOLDERS || current_count > MAX_FOLDERS {
             return Err(Error::TooManyFolders);
         }
+    }
+    // Only a delta can omit an unchanged parent. It occupies a slot in
+    // both snapshots and contributes at least one level to the path.
+    let mut retained = BTreeSet::new();
+    for (&id, parent) in &parents {
+        if parent.is_some() {
+            walk_path(id, |id| match parents.get(id) {
+                Some(parent) => *parent,
+                None if !full => {
+                    retained.insert(id);
+                    Some(ROOT)
+                }
+                None => None,
+            })?;
+        }
+    }
+    if previous_count.max(current_count) + retained.len() > MAX_FOLDERS {
+        return Err(Error::TooManyFolders);
     }
     Ok(())
 }
@@ -1134,6 +1159,60 @@ mod tests {
             assert_eq!(check("a", "20"), Err(Error::InvalidType));
             assert_eq!(check("a", "012"), Err(Error::Malformed));
         }
+    }
+
+    fn raw_changes(key: SyncKey, entries: &[(u8, &str, &str)]) -> Result<(), Error> {
+        let count = entries.len().to_string();
+        let mut children = vec![value(COUNT, &count)];
+        for &(tag, id, parent) in entries {
+            let mut fields = vec![value(SERVER_ID, id)];
+            if tag != DELETE {
+                fields.extend([
+                    value(PARENT_ID, parent),
+                    value(DISPLAY_NAME, "Projects"),
+                    value(TYPE, "12"),
+                ]);
+            }
+            children.push(Node::Element(element(tag, fields)));
+        }
+        validate_change_ids(key, &[Node::Element(element(CHANGES, children))])
+    }
+
+    #[test]
+    fn raw_folder_changes_check_parent_paths_after_collecting_all_ids() {
+        let child = (ADD, "child", "parent");
+        for key in [SyncKey(0), KEY] {
+            assert_eq!(raw_changes(key, &[child, (ADD, "parent", ROOT)]), Ok(()));
+            assert_eq!(
+                raw_changes(key, &[child, (ADD, "parent", "child")]),
+                Err(Error::Cycle)
+            );
+        }
+        assert_eq!(
+            raw_changes(SyncKey(0), &[child]),
+            Err(Error::ParentNotFound)
+        );
+        assert_eq!(raw_changes(KEY, &[child]), Ok(()));
+        assert_eq!(
+            raw_changes(KEY, &[(DELETE, "parent", ""), (UPDATE, "child", "parent")]),
+            Err(Error::ParentNotFound)
+        );
+    }
+
+    #[test]
+    fn raw_folder_changes_count_omitted_parents_toward_depth_and_size() {
+        let ids: Vec<_> = (1..=MAX_FOLDERS).map(|i| i.to_string()).collect();
+        let chain: Vec<_> = ids
+            .windows(2)
+            .take(MAX_DEPTH)
+            .map(|pair| (ADD, pair[1].as_str(), pair[0].as_str()))
+            .collect();
+        assert_eq!(raw_changes(KEY, &chain[..MAX_DEPTH - 1]), Ok(()));
+        assert_eq!(raw_changes(KEY, &chain), Err(Error::TooDeep));
+
+        let siblings: Vec<_> = ids.iter().map(|id| (ADD, id.as_str(), "parent")).collect();
+        assert_eq!(raw_changes(KEY, &siblings[..MAX_FOLDERS - 1]), Ok(()));
+        assert_eq!(raw_changes(KEY, &siblings), Err(Error::TooManyFolders));
     }
 
     #[test]

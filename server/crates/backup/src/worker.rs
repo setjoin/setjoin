@@ -780,9 +780,9 @@ impl Engine {
                 }
             }
         };
-        let runs = rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
-        for (id, stamp) in prunable_runs(runs, depths) {
-            let mut removed = true;
+        let mut runs: Vec<_> = rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        'batch: for batch in prunable_runs(&mut runs, depths) {
+            let (id, stamp) = &batch[0];
             for key in [
                 format!("manifests/incr-{stamp}.json"),
                 format!("config-{stamp}.json"),
@@ -790,11 +790,10 @@ impl Engine {
             ] {
                 if let Err(e) = self.backup.delete(&key).await {
                     eprintln!("backup retention keeps run {id} for retry: {e}");
-                    removed = false;
-                    break;
+                    continue 'batch;
                 }
             }
-            if removed {
+            for &(id, _) in batch {
                 match self.pool.begin_read_write().await {
                     Ok(mut tx) => {
                         match tx
@@ -841,12 +840,15 @@ fn parse_retention_depths(mut scheme: &str) -> Result<[usize; 3], String> {
     }
 }
 
-fn prunable_runs(mut runs: Vec<(i64, String)>, depths: [usize; 3]) -> Vec<(i64, String)> {
+fn prunable_runs(
+    runs: &mut [(i64, String)],
+    depths: [usize; 3],
+) -> impl Iterator<Item = &[(i64, String)]> {
     // A reclaimed job can publish a newer snapshot than a later queued job.
     runs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     let mut seen = Default::default();
-    runs.retain(|(_, stamp)| !retain_manifest_stamp(&mut seen, depths, stamp));
-    runs
+    runs.chunk_by(|a, b| a.1 == b.1)
+        .filter(move |batch| !retain_manifest_stamp(&mut seen, depths, &batch[0].1))
 }
 
 fn retain_manifest_stamp(
@@ -1040,11 +1042,26 @@ mod tests {
             (1, "20260102T120000Z".to_owned()),
         ];
         for depths in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            let mut sorted = runs.clone();
             assert_eq!(
-                super::prunable_runs(runs.clone(), depths),
-                [runs[0].clone()]
+                super::prunable_runs(&mut sorted, depths).collect::<Vec<_>>(),
+                [&runs[..1]]
             );
         }
+    }
+
+    #[test]
+    fn retention_attempts_each_expired_object_set_once_per_pass() {
+        let mut runs = [
+            (1, "20260102T110000Z".to_owned()),
+            (2, "20260102T120000Z".to_owned()),
+            (3, "20260102T100000Z".to_owned()),
+            (4, "20260102T110000Z".to_owned()),
+        ];
+        let batches = super::prunable_runs(&mut runs, [1, 0, 0])
+            .map(|batch| batch.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(batches, [vec![4, 1], vec![3]]);
     }
 
     #[test]

@@ -209,20 +209,16 @@ impl ListenHub {
     /// Wait until the actor has an active direct PostgreSQL connection.
     pub async fn wait_connected(&self) -> Result<(), ListenHubError> {
         let mut rx = self.inner.connected_rx.clone();
-        if rx.borrow().is_some() {
-            return Ok(());
-        }
         loop {
+            if self.inner.shutdown.is_cancelled() {
+                return Err(ListenHubError::Closed);
+            }
+            if rx.borrow_and_update().is_some() {
+                return Ok(());
+            }
             tokio::select! {
                 _ = self.inner.shutdown.cancelled() => return Err(ListenHubError::Closed),
-                res = rx.changed() => {
-                    if res.is_err() {
-                        return Err(ListenHubError::Closed);
-                    }
-                    if rx.borrow().is_some() {
-                        return Ok(());
-                    }
-                }
+                res = rx.changed() => res.map_err(|_| ListenHubError::Closed)?,
             }
         }
     }
@@ -325,6 +321,9 @@ impl ListenSubscription {
     /// Returns `None` once the owning [`ListenHub`] has shut down.
     pub async fn recv(&mut self) -> Option<ListenEvent> {
         loop {
+            if self.rx.is_closed() {
+                return None;
+            }
             let (dirty_epoch, watermark_seq) = *self.dirty_state.borrow_and_update();
             if dirty_epoch > self.last_seen_epoch {
                 self.last_seen_epoch = dirty_epoch;
@@ -898,8 +897,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (hub, mut socket) = pending_startup().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let mut unread = tokio::time::timeout(Duration::from_secs(5), async {
             let mut sub = hub.subscribe("during_startup").await.unwrap();
+            let unread = hub.subscribe("during_startup").await.unwrap();
             socket
                 .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
                 .await
@@ -919,10 +919,14 @@ mod tests {
                 Some(ListenEvent::ResyncRequired { epoch: 1 })
             );
             assert_eq!(*hub.connection_epochs().borrow(), Some(1));
+            hub.inner.shutdown.cancel();
+            assert_eq!(hub.wait_connected().await, Err(ListenHubError::Closed));
+            unread
         })
         .await
         .unwrap();
         hub.shutdown().await;
+        assert_eq!(unread.recv().await, None);
     }
 
     #[tokio::test]

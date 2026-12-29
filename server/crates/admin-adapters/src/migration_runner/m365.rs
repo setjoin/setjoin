@@ -402,6 +402,9 @@ impl M365Connector {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return refuse("link carries userinfo");
         }
+        if !super::delta_checkpoint::valid_graph_escapes(link) {
+            return refuse("invalid percent escape");
+        }
         Ok(())
     }
     async fn get(&mut self, url: &str, accept: &str, immutable: bool) -> Result<Vec<u8>, String> {
@@ -927,7 +930,10 @@ fn graph_item(v: &Value, kind: ItemKind) -> Result<SourceItem, String> {
     };
     // The operation ledger rejects a changed payload for a previously
     // committed version. Distinguish enriched projections on old jobs.
-    if enriched {
+    if kind == ItemKind::Contact && surname_only(v) {
+        item.version = format!("graph-v3:{}", item.version);
+        validate_id(&item.version)?;
+    } else if enriched {
         item.version = format!("graph-v2:{}", item.version);
         validate_id(&item.version)?;
     }
@@ -1110,11 +1116,13 @@ fn event_lines(
     }
     let start = wall_time(&v["start"], zone)?;
     let end = wall_time(&v["end"], zone)?;
-    if end <= start {
+    let dtstart = datetime(start, zone, all_day)?;
+    let dtend = datetime(end, zone, all_day)?;
+    if end <= start || dtend == dtstart {
         return Err("invalid Graph event range".into());
     }
-    lines.push(format!("DTSTART{}", datetime(start, zone, all_day)?));
-    lines.push(format!("DTEND{}", datetime(end, zone, all_day)?));
+    lines.push(format!("DTSTART{dtstart}"));
+    lines.push(format!("DTEND{dtend}"));
     if graph_bool(v, "isCancelled")? {
         lines.push("STATUS:CANCELLED".into());
     }
@@ -1238,6 +1246,11 @@ fn event_ics(v: &Value) -> Result<String, String> {
     }
     Ok(data)
 }
+
+fn surname_only(v: &Value) -> bool {
+    v["givenName"].is_null() && !s(v, "surname").trim().is_empty()
+}
+
 fn contact_vcf(v: &Value) -> String {
     let mut lines = vec!["BEGIN:VCARD".into(), "VERSION:3.0".into()];
     let uid = s(v, "id");
@@ -1247,7 +1260,7 @@ fn contact_vcf(v: &Value) -> String {
     if !s(v, "displayName").is_empty() {
         lines.push(format!("FN:{}", escape(s(v, "displayName"))));
     }
-    if v["givenName"].is_string() {
+    if v["givenName"].is_string() || surname_only(v) {
         lines.push(format!(
             "N:{};{};;;",
             escape(s(v, "surname")),
@@ -1353,6 +1366,10 @@ mod tests {
             assert!(!source.links.contains_key(scope));
             assert!(source
                 .restore(&BTreeMap::from([(scope.into(), "/relative".into())]), &[])
+                .is_err());
+            let malformed = format!("{collection}?$skiptoken=page%2");
+            assert!(source
+                .restore(&BTreeMap::from([(scope.into(), malformed)]), &[])
                 .is_err());
 
             let mut snapshot = Snapshot {
@@ -1497,6 +1514,26 @@ mod tests {
     }
 
     #[test]
+    fn surname_without_given_name_gets_a_distinct_contact_projection() -> Result<(), String> {
+        let contact = json!({"id":"contact","changeKey":"v1",
+            "displayName":"Dr Smith","surname":"Smith"});
+        let mut enriched = contact.clone();
+        enriched["givenName"] = Value::Null;
+        enriched["companyName"] = json!("Shop");
+        for input in [&contact, &enriched] {
+            let item = graph_item(input, ItemKind::Contact)?;
+            let card = crate::contacts_vcard::parse(&item.vcf)?;
+            assert_eq!(json!(crate::contacts_vcard::last_name(&card.n)), "Smith");
+            assert_eq!(item.version, "graph-v3:v1");
+        }
+        enriched["givenName"] = json!("Alex");
+        let item = graph_item(&enriched, ItemKind::Contact)?;
+        assert_eq!(item.version, "graph-v2:v1");
+        assert!(item.vcf.contains("N:Smith;Alex;;;"));
+        Ok(())
+    }
+
+    #[test]
     fn contact_without_a_name_keeps_company_and_phones() -> Result<(), String> {
         let contact = json!({"id":"contact","changeKey":"v1","companyName":"Shop, Inc.; East",
             "mobilePhone":"+123","homePhones":["456","","789"]});
@@ -1607,6 +1644,18 @@ mod tests {
             item.as_object_mut().unwrap().remove(key);
         }
         assert!(graph_item(&item, ItemKind::Mail).is_err());
+    }
+
+    #[test]
+    fn event_range_must_remain_positive_at_icalendar_precision() -> Result<(), String> {
+        let mut event = json!({"id":"entry","changeKey":"v1",
+            "start":{"dateTime":"2025-03-01T12:00:00.1000000","timeZone":"UTC"},
+            "end":{"dateTime":"2025-03-01T12:00:00.9000000","timeZone":"UTC"}});
+        assert_eq!(event_ics(&event), Err("invalid Graph event range".into()));
+        event["end"]["dateTime"] = json!("2025-03-01T12:00:01.0000000");
+        let item = graph_item(&event, ItemKind::Calendar)?;
+        assert!(item.ics.contains("DTEND:20250301T120001Z"));
+        Ok(())
     }
 
     #[test]

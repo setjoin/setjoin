@@ -427,6 +427,9 @@ fn bearer_token<'a>(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or(missing)?;
+    if value.get("error").is_some() {
+        return Err("oauth2: conflicting token and error response");
+    }
     if let Some(kind) = value.get("token_type") {
         let kind = kind.as_str().unwrap_or_default();
         if !kind.eq_ignore_ascii_case("Bearer") {
@@ -465,8 +468,13 @@ async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
         .map_err(|e| format!("hms oauth decode: {e}"))?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("hms oauth decode: {e}"))?;
-    let token = bearer_token(&value, "hms oauth: empty access_token (bad app id/secret)")?;
-    Ok(token.into())
+    hms_token(&value, now())
+}
+
+fn hms_token(value: &serde_json::Value, at: u64) -> Result<String, String> {
+    let missing = "hms oauth: empty access_token (bad app id/secret)";
+    let token = oauth_token(value, at, missing)?;
+    Ok(token.value)
 }
 
 fn pem(raw: &str) -> Result<(String, Vec<u8>), String> {
@@ -542,7 +550,10 @@ async fn fcm_oauth(sa: &serde_json::Value) -> Result<Token, String> {
     fcm_token(&value, now())
 }
 fn fcm_token(value: &serde_json::Value, at: u64) -> Result<Token, String> {
-    let access = bearer_token(value, "oauth2: server response missing access_token")?;
+    oauth_token(value, at, "oauth2: server response missing access_token")
+}
+fn oauth_token(value: &serde_json::Value, at: u64, missing: &'static str) -> Result<Token, String> {
+    let access = bearer_token(value, missing)?;
     // RFC 6749 permits an omitted lifetime. Use such a token only once.
     let expires = value
         .get("expires_in")
@@ -600,6 +611,41 @@ mod tests {
             assert_eq!(hex(&vec![0xab; size], limit), Some("ab".repeat(size)));
             assert_eq!(hex(&vec![0xab; size + 1], limit), None);
         }
+    }
+
+    #[test]
+    fn oauth_errors_override_tokens_for_both_providers() {
+        let response = json!({
+            "access_token": "fixture",
+            "expires_in": 60,
+            "error": "invalid_client",
+            "error_description": "private information"
+        });
+        let expected = Some("oauth2: conflicting token and error response");
+        assert_eq!(fcm_token(&response, 100).err().as_deref(), expected);
+        assert_eq!(hms_token(&response, 100).err().as_deref(), expected);
+    }
+
+    #[test]
+    fn hms_rejects_expired_or_invalid_lifetimes_before_use() -> Result<(), String> {
+        let mut response = json!({"access_token": "fixture"});
+        assert_eq!(hms_token(&response, 100)?, "fixture");
+        for ttl in [
+            json!(0),
+            json!("0"),
+            json!(-1),
+            json!(null),
+            json!(u64::MAX),
+        ] {
+            response["expires_in"] = ttl;
+            assert_eq!(
+                hms_token(&response, 100).err().as_deref(),
+                Some("oauth2: invalid expires_in")
+            );
+        }
+        response["expires_in"] = json!("60");
+        assert_eq!(hms_token(&response, 100)?, "fixture");
+        Ok(())
     }
 
     #[test]

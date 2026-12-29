@@ -694,6 +694,13 @@ pub struct WorkHeartbeatGuard {
 }
 
 impl WorkHeartbeatGuard {
+    fn ticks(started: tokio::time::Instant, lease_secs: i32) -> tokio::time::Interval {
+        let period = Duration::from_secs(lease_secs.max(1) as u64) / 3;
+        let mut ticks = tokio::time::interval_at(started + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks
+    }
+
     /// Renew every third of the lease, including subsecond ticks for short leases.
     pub fn spawn(
         queue: WorkQueue,
@@ -702,14 +709,14 @@ impl WorkHeartbeatGuard {
         worker_id: String,
         lease_secs: i32,
     ) -> Self {
-        let period = Duration::from_secs(lease_secs.max(1) as u64) / 3;
+        // Time waiting for the first task poll already counts against the lease.
+        let started = tokio::time::Instant::now();
         let lease_lost = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
         let lost = Arc::clone(&lease_lost);
         let token = cancel.clone();
         let handle = tokio::spawn(async move {
-            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks = Self::ticks(started, lease_secs);
             loop {
                 ticks.tick().await;
                 // A database error leaves ownership unknown. Retry at the next tick.
@@ -1021,6 +1028,13 @@ fn parse_fail_outcome(rows: &[Row]) -> Result<FailOutcome, WorkQueueError> {
 mod tests {
     use super::*;
     use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn delayed_first_poll_keeps_the_original_heartbeat_deadline() {
+        let started = tokio::time::Instant::now() - Duration::from_millis(750);
+        let mut ticks = WorkHeartbeatGuard::ticks(started, 1);
+        assert_eq!(ticks.tick().await, started + Duration::from_secs(1) / 3);
+    }
 
     #[tokio::test]
     async fn overdue_reclaims_cannot_starve_ready_work() {

@@ -134,8 +134,12 @@ fn envelope(input: &str) -> Result<Element, String> {
                 text.push_str(value);
             }
         }
-        if name == "t:ItemId" && (!children.is_empty() || !text.trim().is_empty()) {
-            return Err("invalid EWS ItemId content".into());
+        if matches!(
+            name.as_str(),
+            "t:ItemId" | "t:FolderId" | "t:ParentFolderId"
+        ) && (!children.is_empty() || !text.trim().is_empty())
+        {
+            return Err(format!("invalid EWS {} content", node.tag_name().name()));
         }
         if !text.trim().is_empty()
             && (!children.is_empty()

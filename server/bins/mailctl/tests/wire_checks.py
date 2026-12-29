@@ -184,6 +184,30 @@ def check_dane_bounds(binary, observe, cases):
     )
 
 
+def check_office_dependencies(binary, observe):
+    def doctor(*extra):
+        rows = [
+            {"key": "feature.office_editing", "enabled": True},
+            {"key": "feature.office_local_open", "enabled": False},
+            *extra,
+        ]
+        return observe(
+            binary,
+            {"args": ["office", "doctor", "--quiet"], "responses": [{"body": json.dumps(rows)}]},
+        )
+
+    calls = [admin("GET", "features")]
+    drive = {"key": "feature.drive", "enabled": True}
+    check(doctor(drive), calls=calls)
+    for got in (doctor(), doctor(dict(drive, gatewayEffective="false"))):
+        check(
+            got,
+            calls=calls,
+            code=1,
+            err="Error: office doctor: server did not report 1 required Office/History feature flag(s)\n",
+        )
+
+
 def check_admin_mutations(binary, observe, cases):
     fixtures = {case["name"]: case for case in cases}
     for args in (
@@ -209,6 +233,14 @@ def check_admin_mutations(binary, observe, cases):
             code=1,
             err=f"Error: {args[0]} {args[1]} accepts flags only\n",
         )
+    for action in ("configure", "qualify", "activate"):
+        args = fixtures[f"b-office-{action}"]["args"]
+        for provider in ("", "..", "one/two", "one#two", "one?two", "%2e"):
+            check(
+                observe(binary, {"args": [*args, "--provider", provider]}),
+                code=1,
+                err="Error: --provider must be a single provider identifier\n",
+            )
     activate = fixtures["b-office-activate"]["args"].copy()
     activate[activate.index("--scope") + 1] = "null"
     check(
@@ -823,6 +855,7 @@ def check_wire(binary, observe, cases):
 
     check_assessment_boundaries(binary, observe, cases)
     check_dane_bounds(binary, observe, cases)
+    check_office_dependencies(binary, observe)
     check_admin_mutations(binary, observe, cases)
     check_query_targets(binary, observe)
     check_migration_jobs(binary, observe)

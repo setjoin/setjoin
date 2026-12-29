@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Dialog, Input, Progress, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
@@ -83,7 +84,6 @@
 	// A host can refresh all props together. Invalidate local edits only when
 	// the corresponding source value changes, not on a connection update.
 	const incomingFolders = $derived(folders);
-	const incomingPause = $derived(paused);
 	const incomingUpload = $derived(uploadKbps);
 	const incomingDownload = $derived(downloadKbps);
 
@@ -91,7 +91,15 @@
 	let rows = $derived(incomingFolders.map(folder => ({
 		...folder, sourceName: folder.name, name: folder.name.split(/[\\/]/).pop() || '—'
 	})));
-	let isPaused = $derived(incomingPause);
+	let prevPaused = untrack(() => paused);
+	let pauseRevision = 0;
+	let isPaused = $state(untrack(() => paused));
+	$effect.pre(() => {
+		if (paused === prevPaused) return;
+		prevPaused = paused;
+		pauseRevision++;
+		isPaused = paused;
+	});
 	let upload = $derived(String(incomingUpload));
 	let download = $derived(String(incomingDownload));
 	let feedback = $state<'busy' | 'failed' | 'saved' | 'cleared' | null>(null);
@@ -118,11 +126,11 @@
 	}
 
 	function togglePause() {
-		const source = incomingPause;
+		const rev = pauseRevision;
 		const next = !isPaused;
 		void run(async () => {
 			await onPausedChange(next);
-			if (source === incomingPause) isPaused = next;
+			if (rev === pauseRevision) isPaused = next;
 		});
 	}
 

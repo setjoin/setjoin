@@ -419,7 +419,7 @@ struct Row {
     facts: Option<Box<serde_json::value::RawValue>>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Report {
     schema_version: String,
     phase: String,
@@ -472,6 +472,8 @@ fn html(r: &Report, locale: &str) -> String {
         .replace("{{.Locale}}", &escape(locale))
         .replace("{{.Report.Phase}}", &escape(&r.phase));
     out=out.replace("{{if eq .Locale \"zh-CN\"}}不可作为产品评估导入或替代承诺。{{else}}Not importable as a product assessment or replacement commitment.{{end}}",if locale=="zh-CN"{"不可作为产品评估导入或替代承诺。"}else{"Not importable as a product assessment or replacement commitment."});
+    let mut template = out.as_str();
+    let mut rendered = String::with_capacity(template.len());
     for (k, v) in [
         (
             "{{.Report.Source.Organization}}",
@@ -483,8 +485,14 @@ fn html(r: &Report, locale: &str) -> String {
         ("{{.Report.RegistryDigest}}", r.registry_digest.clone()),
         ("{{.Report.RowSetDigest}}", r.row_set_digest.clone()),
     ] {
-        out = out.replace(k, &escape(&v));
+        if let Some((before, after)) = template.split_once(k) {
+            rendered.push_str(before);
+            rendered.push_str(&escape(&v));
+            template = after;
+        }
     }
+    rendered.push_str(template);
+    let mut out = rendered;
     for row in r.rows.as_deref().unwrap_or_default() {
         let facts = row
             .facts
@@ -570,17 +578,20 @@ fn write_report(output: &str, locale: &str, r: &Report, pdf: bool) -> Result<(),
             )
             .into());
         }
-        if std::fs::metadata(&pdf_path).map_or(true, |m| m.len() == 0) {
+        if std::fs::symlink_metadata(&pdf_path).map_or(true, |m| !m.is_file() || m.len() == 0) {
             return Err("Microsoft Edge did not produce report.pdf".into());
         }
         std::fs::set_permissions(&pdf_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
     }
     let mut artifacts = std::collections::BTreeMap::new();
-    for name in ["report.html", "report.json", "report.pdf"] {
-        if let Ok(data) = std::fs::read(staging.0.join(name)) {
-            artifacts.insert(name.into(), crate::offline::digest(&data));
-        }
+    for name in ["report.html", "report.json"]
+        .into_iter()
+        .chain(pdf.then_some("report.pdf"))
+    {
+        let data = std::fs::read(staging.0.join(name))
+            .map_err(|_| format!("cannot read {name} for report manifest"))?;
+        artifacts.insert(name.into(), crate::offline::digest(&data));
     }
     let manifest = Manifest {
         schema_version: "setjoin.exchange.a0.manifest/v0",
@@ -663,6 +674,9 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
                     row.capability_id
                 )
                 .into());
+            }
+            if !row.detail.is_empty() && !text(&row.detail, 1024) {
+                return Err(format!("invalid report row detail for {}", row.capability_id).into());
             }
             complete += 1;
         } else if !matches!(

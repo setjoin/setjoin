@@ -993,6 +993,29 @@ mod tests {
     }
 
     #[test]
+    fn folder_identifiers_reject_text_and_nested_elements() -> Result<(), String> {
+        let valid = folder("c", "Work", 0, true).replace(
+            r#"<t:FolderId Id="c"/>"#,
+            r#"<t:FolderId Id="c"></t:FolderId><t:ParentFolderId Id="p"></t:ParentFolderId>"#,
+        );
+        assert_eq!(
+            folder_page(&valid, &mut FolderTree::default(), None, 0)?,
+            None
+        );
+        for field in ["FolderId", "ParentFolderId"] {
+            let close = format!("</t:{field}>");
+            for content in ["junk", r#"<t:FolderId Id="inner"/>"#] {
+                let page = valid.replace(&close, &format!("{content}{close}"));
+                assert_eq!(
+                    folder_page(&page, &mut FolderTree::default(), None, 0),
+                    Err(format!("invalid EWS {field} content"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn walk_uses_opaque_ids_and_keeps_the_nested_path_across_pages() {
         let mut tree = FolderTree::default();
         assert!(find_folders(None, 0).contains("msgfolderroot"));

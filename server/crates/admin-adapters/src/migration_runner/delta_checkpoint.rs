@@ -154,6 +154,7 @@ impl Scope<'_> {
             || url.password().is_some()
             || url.fragment().is_some()
             || value.contains('\\')
+            || !valid_graph_escapes(value)
         {
             return false;
         }
@@ -192,6 +193,13 @@ impl Scope<'_> {
         }
         found
     }
+}
+
+pub(super) fn valid_graph_escapes(value: &str) -> bool {
+    value
+        .split('%')
+        .skip(1)
+        .all(|part| part.len() >= 2 && part.bytes().take(2).all(|b| b.is_ascii_hexdigit()))
 }
 
 fn cursor_fingerprint(scope: &str, progress: Progress, cursor: &str) -> String {
@@ -508,6 +516,22 @@ mod tests {
             );
             assert_eq!(restored.progress(), PAGE);
         }
+    }
+
+    #[test]
+    fn malformed_graph_escapes_cannot_advance_a_checkpoint() -> Result<(), CheckpointError> {
+        let mut cp = DeltaCheckpoint::new(GRAPH, PAGE, LINK)?;
+        let original = cp.encode();
+        let next = Progress {
+            sequence: 8,
+            ..PAGE
+        };
+        for token in ["%", "%A", "%G0", "%0G", "%2F%"] {
+            let link = LINK.replace("opaque-page", token);
+            assert_eq!(cp.advance(GRAPH, next, &link), Err(InvalidCursor));
+            assert_eq!(cp.encode(), original);
+        }
+        cp.advance(GRAPH, next, &LINK.replace("opaque-page", "%25%2f"))
     }
 
     #[test]

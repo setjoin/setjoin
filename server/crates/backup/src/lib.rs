@@ -116,7 +116,7 @@ impl Drop for TempFile {
     }
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DumpEnvelope {
     pub schema: String,
     pub object_key: String,

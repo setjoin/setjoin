@@ -213,6 +213,39 @@ fn crash_expiry_reclaims_original_short_page_and_fences_old_worker() {
 }
 
 #[test]
+fn resume_rejects_waits_beyond_the_scheduling_policy() -> Result<(), Error> {
+    let source = start(&mut Journal::default(), 1);
+    let mut db = Journal::default();
+    let mut delta = target(&mut db);
+    delta.write(&mut db, 9, Side::Target, entry(1), 104)?;
+    let mut retry = Fence::resume(&mut db, SCOPE)?;
+    let claim = retry.claim(&mut db, 109)?;
+    retry.retry(&mut db, claim, 110)?;
+
+    for fence in [source, delta, retry] {
+        let mut state = fence.state;
+        let Pending::Waiting { due_utc, .. } = &mut state.pending else {
+            return Err(Error::Incomplete);
+        };
+        *due_utc += 1;
+        let bytes = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
+        let version = Version {
+            sha256: hash(&bytes),
+            ..fence.version()
+        };
+        let mut invalid = Journal {
+            row: Some((version, bytes)),
+            ..Journal::default()
+        };
+        assert!(matches!(
+            Fence::resume(&mut invalid, SCOPE),
+            Err(Error::InvalidCheckpoint)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn resume_rejects_impossible_cutover_lease_deadlines() -> Result<(), Error> {
     let mut db = Journal::default();
     let mut f = start(&mut db, 1);

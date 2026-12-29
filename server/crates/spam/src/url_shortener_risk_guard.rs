@@ -253,7 +253,7 @@ fn check_url_text(raw: &str) -> Result<(), Denial> {
     // cannot turn an ordinary word into a bare destination key.
     let target = raw.split_once('#').map_or(raw, |(target, _)| target);
     if let Some((_, query)) = target.split_once('?') {
-        for pair in query.split('&') {
+        for pair in query.split(['&', ';']) {
             if !pair.contains('=') && redirect_key(decode(pair)?.as_ref()) {
                 return Err(Denial::OpenRedirect);
             }
@@ -666,6 +666,8 @@ mod tests {
             "next=//example.com",
             "q=a&%72eDiReCt_UrI=https%3A%2F%2Fexample.com",
             "q=1;returnTo=/path",
+            "q=1;returnTo",
+            "q=1;%4Eext;page=2",
             "dest=",
             "dest",
             "q=1&%4Eext",
@@ -683,6 +685,8 @@ mod tests {
             "?nextPage",
             "#next",
             "?q=a%26dest",
+            "?q=a%3Bdest",
+            "?q=a#section;dest",
         ] {
             let url = format!("{END}{suffix}");
             assert_eq!(g.evaluate(&[direct(&url)])?, Risk::default());

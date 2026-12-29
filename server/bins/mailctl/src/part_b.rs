@@ -3022,6 +3022,19 @@ fn reconcile_roles(
     Ok(changed)
 }
 
+fn office_provider(f: &crate::flags::Flags) -> Result<&str, Failure> {
+    let provider = flag_default(f, "provider", "collabora");
+    if matches!(provider, "" | "." | "..")
+        || provider.contains(['/', '\\', '?', '#', '%'])
+        || provider
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("--provider must be a single provider identifier".into());
+    }
+    Ok(provider)
+}
+
 fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "status" {
         if !args.is_empty() {
@@ -3060,7 +3073,7 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         {
             return Err("usage: mailctl office configure --generation N --discovery-url URL --wopi-base-url URL --editor-url URL --reason TEXT [--profile existing-provider]".into());
         }
-        let provider = flag_default(&f, "provider", "collabora");
+        let provider = office_provider(&f)?;
         let profile = flag_default(&f, "profile", "existing-provider");
         let build = if f.get("build-id").is_empty() {
             Value::Null
@@ -3105,10 +3118,7 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
             api,
             o,
             "POST",
-            &format!(
-                "/admin/office/providers/{}/qualify",
-                flag_default(&f, "provider", "collabora")
-            ),
+            &format!("/admin/office/providers/{}/qualify", office_provider(&f)?),
             f.get("reason"),
             "",
             serde_json::json!({"expectedGeneration":generation,"syntheticReceiptId":receipt,"buildDigest":f.get("build-digest"),"routeRevision":route}),
@@ -3140,10 +3150,7 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
             api,
             o,
             "POST",
-            &format!(
-                "/admin/office/providers/{}/activate",
-                flag_default(&f, "provider", "collabora")
-            ),
+            &format!("/admin/office/providers/{}/activate", office_provider(&f)?),
             f.get("reason"),
             "",
             serde_json::json!({"expectedGeneration":generation,"qualificationId":f.get("qualification"),"scope":scope}),
@@ -3246,15 +3253,14 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
     let mut statuses = Vec::new();
     let mut missing = 0;
     let mut blockers = 0;
-    let drive = array(&rows)
+    let drive_enabled = array(&rows)
         .iter()
         .rev()
-        .find(|r| text(r, "key") == "feature.drive");
-    let drive_off = drive.is_some_and(|r| {
-        !r["gatewayEffective"]
-            .as_bool()
-            .unwrap_or(boolean(r, "enabled"))
-    });
+        .find(|r| text(r, "key") == "feature.drive")
+        .and_then(|r| match &r["gatewayEffective"] {
+            Value::Null => r["enabled"].as_bool(),
+            value => value.as_bool(),
+        });
     for (key, label, configuration_hint) in specs {
         let row = array(&rows).iter().rev().find(|r| text(r, "key") == key);
         let empty = Value::Null;
@@ -3284,7 +3290,7 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
             "off"
         };
         if effective
-            && drive_off
+            && drive_enabled != Some(true)
             && array(&dependencies)
                 .iter()
                 .any(|v| v.as_str() == Some("feature.drive"))
@@ -3313,6 +3319,9 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
             }
         }
         statuses.push(status);
+    }
+    if blockers > 0 && drive_enabled.is_none() {
+        missing += 1;
     }
     let doctor = action == "doctor";
     let mut hints = Vec::new();

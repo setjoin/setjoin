@@ -307,11 +307,20 @@ impl State {
         }
         self.source.validate(self, Side::Source)?;
         self.target.validate(self, Side::Target)?;
-        let (_, progress) = self.active();
+        let (side, progress) = self.active();
         match self.pending {
             Pending::Idle if progress.cursor() == progress.head => Ok(()),
             Pending::Waiting { due_utc, through } if due_utc > 0 => {
                 self.batch(through)?;
+                // Later writes can shorten the remaining wait but never extend it.
+                let max_wait = match (through, side) {
+                    (Some(_), _) => p.retry_secs,
+                    (None, Side::Target) => p.delta_delay_secs,
+                    (None, Side::Source) => 0,
+                };
+                if due_utc - self.updated_utc > i64::from(max_wait) {
+                    return Err(Error::InvalidCheckpoint);
+                }
                 deadline(due_utc.max(self.updated_utc), p.lease_secs)?;
                 Ok(())
             }

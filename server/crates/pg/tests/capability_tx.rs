@@ -2636,6 +2636,7 @@ async fn interactive_capability_tx_local_refusal_rolls_back_cleanly_without_unkn
 
 #[tokio::test]
 async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
+    use futures_util::FutureExt;
     use setjoin_pg::{
         AdminReducerOutcome, ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope,
     };
@@ -2723,6 +2724,29 @@ async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
             panic!("branch-only 404 return without audit_write MUST NOT transition to Audited")
         }
     }
+
+    // The rollback-only transition must retain the original command deadline.
+    let env = make_envelope(admin.authority());
+    let limit = Instant::now() + Duration::from_secs(1);
+    let tx = admin_pool
+        .begin_admin_write(&env, &admin, limit)
+        .await
+        .unwrap();
+    let AdminReducerOutcome::NoOp { tx, .. } = tx
+        .execute_audited_reducer_contract(&ROLE_DELETE_CONTRACT, &[&scope_global, &missing_id, &ip])
+        .await
+        .unwrap()
+    else {
+        panic!("missing role must yield a rollback-only transaction");
+    };
+    assert_eq!(tx.actor(), admin.actor());
+    tokio::time::sleep_until(limit.into()).await;
+    let error = tx
+        .rollback()
+        .now_or_never()
+        .expect("expired no-op rollback must not wait for the server")
+        .unwrap_err();
+    assert!(error.message.contains("admin write timed out"));
 
     // 3. Successful deletion invokes audit_write(p_actor, ..., 'core') ->
     //    PostgreSQL sets app.core_audit_written='1' -> transitions to Audited

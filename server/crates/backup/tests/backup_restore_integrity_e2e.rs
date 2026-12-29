@@ -41,6 +41,22 @@ impl Drop for Workspace {
 }
 
 #[test]
+fn empty_dump_requires_explicit_size_even_with_matching_mac() -> Result<(), String> {
+    let dump = TempFile::new("backup-integrity-", ".dump")?;
+    let key = "archives/database.dump";
+    let sidecar = seal_dump(&dump.path, key, MAC_KEY)?;
+    verify_dump(&dump.path, key, MAC_KEY, &sidecar)?;
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&sidecar).map_err(|e| e.to_string())?;
+    assert_eq!(fields.remove("sizeBytes"), Some(serde_json::json!(0)));
+    assert!(
+        verify_dump(&dump.path, key, MAC_KEY, json(&fields).as_bytes())
+            .is_err_and(|e| e.contains("missing field `sizeBytes`"))
+    );
+    Ok(())
+}
+
+#[test]
 fn dump_rejects_positional_sidecar_with_matching_mac() -> Result<(), String> {
     let dump = TempFile::new("backup-integrity-", ".dump")?;
     let key = "archives/database.dump";

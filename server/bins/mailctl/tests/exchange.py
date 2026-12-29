@@ -182,9 +182,73 @@ def check_a0_objects(binary, observe, fixtures):
             assert got.get("files", {}) == dict.fromkeys(case.get("capture_files", []))
 
 
+def check_a0_reports(binary, observe, fixtures):
+    case = fixtures["c-exchange-a0-report"]
+    renderer = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+pdf = Path(next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--print-to-pdf=")))
+"""
+    for operation, error in (
+        ('pdf.symlink_to("report.html")', "Microsoft Edge did not produce report.pdf"),
+        ('pdf.with_name("report.json").rename(pdf)', "cannot read report.json for report manifest"),
+    ):
+        broken = dict(
+            case,
+            args=[*case["args"], "--pdf"],
+            files={**case["files"], "renderer": renderer + operation + "\n"},
+            file_modes={"renderer": 0o700},
+            env={"SETJOIN_A0_EDGE": "$HOME/renderer"},
+            capture_files=[*case["capture_files"], "report/report.pdf"],
+        )
+        failed(observe(binary, broken), error, files=dict.fromkeys(broken["capture_files"]))
+
+    attest = fixtures["c-exchange-a0-attest"]
+    verify = fixtures["c-exchange-a0-verify-receipt"]
+    report = json.loads(attest["files"]["report.json"])
+    first = report["rows"][0]
+
+    def with_first_row(**fields):
+        row = {k: first[k] for k in ("capabilityId", "title", "outcome")}
+        row.update(fields)
+        row["facts"] = first["facts"]
+        rows = [row, *report["rows"][1:]]
+        return dict(report, rows=rows, rowSetDigest=sha(canonical(compact(rows))))
+
+    empty = with_first_row(status="blocked", diagnosticId="A0-MISSING", detail="No data")
+    empty["complete"] = 0
+    valid = dict(attest, files={"report.json": compact(empty)})
+    a0(valid, observe(binary, valid))
+    for field in ("importable", "complete"):
+        incomplete = empty.copy()
+        del incomplete[field]
+        raw = compact(incomplete)
+        failed(
+            observe(binary, dict(attest, files={"report.json": raw})),
+            f"decode A0 report: missing field `{field}`",
+            files={"receipt.json": None},
+        )
+        receipt = json.loads(verify["files"]["receipt.json"])
+        receipt.update(reportDigest=sha(raw), receiptId="")
+        receipt["receiptId"] = sha(canonical(compact(receipt)))
+        files = {"report.json": raw, "receipt.json": compact(receipt)}
+        failed(
+            observe(binary, dict(verify, files=files)),
+            f"decode bound A0 report: missing field `{field}`",
+        )
+    for detail in ("a" * 1025, "bad\ntext"):
+        invalid = with_first_row(status="observed", detail=detail)
+        failed(
+            observe(binary, dict(attest, files={"report.json": compact(invalid)})),
+            "receipt requires a valid non-importable A0/v0 report",
+            files={"receipt.json": None},
+        )
+
+
 def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
     check_a0_objects(binary, observe, fixtures)
+    check_a0_reports(binary, observe, fixtures)
     attest = fixtures["c-exchange-a0-attest"]
     args = attest["args"]
     retention = args.index("--retention-days")
@@ -249,6 +313,19 @@ def check_assessment_boundaries(binary, observe, cases):
         return dict(case, files={name: raw.replace('{"servers":2}', facts)})
 
     report = fixtures["c-exchange-a0-report"]
+    source = json.loads(report["files"]["input.json"])
+    source["source"].update(
+        organization="Example <{{.Report.Source.Topology}}>",
+        topology="site {{.Report.Complete}}",
+    )
+    literal = dict(report, files={"input.json": compact(source)})
+    got = observe(binary, literal)
+    assert got["exit"] == 0 and not got["requests"] and not got["stderr"]
+    page = got["files"]["report/report.html"]["body"]
+    assert (
+        "Example &lt;{{.Report.Source.Topology}}&gt; · site {{.Report.Complete}} · 1/4 observed"
+        in page
+    )
     for facts in ('{"servers":2,"servers":3}', "[" * 62 + "0" + "]" * 62):
         for action in ("validate", "report"):
             case = with_facts(fixtures[f"c-exchange-a0-{action}"], facts)
