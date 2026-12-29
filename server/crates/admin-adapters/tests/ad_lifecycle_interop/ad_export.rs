@@ -1,6 +1,6 @@
 //! Synthetic AD export replay. Only the directory read is a fixture. This
 //! exercises the normalized worker and PostgreSQL, not LDAP, login or Outlook.
-use super::{one, AdClient, ClientConfig, Param, Type, WorkerPool, WorkerTx};
+use super::{one, AdClient, ClientConfig, Db, Param, Type, WorkerPool, WorkerTx};
 use setjoin_directory_sync::{
     ad::{guid_from_string, guid_to_string},
     ldap::{canonical_address, entry_disabled, new_uuid, SyncResult},
@@ -87,8 +87,8 @@ pub(super) fn validate_snapshots() -> &'static str {
 
 struct ExportPage<'a> {
     ad: AdConnector<'a>,
-    // None forbids a fetch. Some(&[]) is a successful empty delta.
-    snapshots: Option<&'a [Snapshot]>,
+    // A page can be fetched only once. None forbids even the first fetch.
+    snapshots: std::sync::Mutex<Option<&'a [Snapshot]>>,
     previous: i64,
 }
 
@@ -109,7 +109,12 @@ impl Connector for ExportPage<'_> {
     async fn fetch(&self, before: &str) -> Result<(Vec<Object>, String), FetchError> {
         // No page is available when another worker owns the lease or a
         // restarted worker must drain its durable blocked batch first.
-        let snapshots = self.snapshots.expect("unexpected export read");
+        let snapshots = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected export read");
         assert!(snapshots.len() <= 2);
         assert_eq!(before, self.previous.to_string());
         let mut after = self.previous;
@@ -189,7 +194,7 @@ impl Source {
         let worker = &self.worker;
         let page = ExportPage {
             ad: AdConnector(worker),
-            snapshots,
+            snapshots: std::sync::Mutex::new(snapshots),
             previous,
         };
         sync_with(&page, &worker.db, &worker.instance, &worker.source_key).await
@@ -211,6 +216,17 @@ async fn observe(
     domain: i64,
     step: usize,
     empty_polls: i64,
+) -> Receipt {
+    observe_attempt(reader, source, domain, step, empty_polls, 1).await
+}
+
+async fn observe_attempt(
+    reader: &WorkerPool,
+    source: &Source,
+    domain: i64,
+    step: usize,
+    empty_polls: i64,
+    attempts: i32,
 ) -> Receipt {
     let mut tx = reader.begin_repeatable_read_only().await.unwrap();
     let snapshot = SNAPSHOTS[step];
@@ -251,7 +267,7 @@ async fn observe(
             AND b.entry_count=1 AND b.applied_count=1 AND b.quarantined_count=0
          JOIN identity_source_inbox i ON i.source_id=s.id AND i.batch_id=b.batch_id
             AND i.object_key=l.external_subject AND i.immutable_subject=l.external_subject
-            AND i.state='applied' AND i.attempt_count=1 AND i.sanitized_payload->>'cursorValue'=$7
+            AND i.state='applied' AND i.attempt_count=$11 AND i.sanitized_payload->>'cursorValue'=$7
             AND i.sanitized_payload->>'email'=$5
          JOIN identity_link_events e ON e.id=i.applied_event_id AND e.source_id=s.id
             AND e.user_id=u.id AND e.link_id=l.id AND e.action='source_entry_applied'
@@ -281,6 +297,7 @@ async fn observe(
             (&snapshot.display, Type::TEXT),
             (&enabled, Type::BOOL),
             (&user_usn, Type::INT8),
+            (&attempts, Type::INT4),
         ],
     )
     .await;
@@ -363,14 +380,14 @@ async fn check_discovery(reader: &WorkerPool, source: &Source) {
     tx.commit().await.unwrap();
 }
 
-async fn replay_disable(source: &Source, disabled: &Receipt) {
+async fn replay_terminal(source: &Source, receipt: &Receipt) {
     // A second fetch would produce a new batch. Retry the exact terminal
     // inbox key and finish the same batch after its lease has been released.
     let mut tx = source.worker.db.begin_read_write().await.unwrap();
     let params: [Param<'_>; 4] = [
         (&source.id, Type::INT8),
         (&source.generation, Type::INT8),
-        (&disabled.batch, Type::TEXT),
+        (&receipt.batch, Type::TEXT),
         (&GUID, Type::TEXT),
     ];
     assert!(one(
@@ -442,7 +459,11 @@ async fn check_source_conflict(
     }
 }
 
-pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static str) {
+async fn setup_export(
+    worker: &url::Url,
+    clone: &str,
+    domain: &str,
+) -> (WorkerPool, WorkerPool, WorkerTx, i64) {
     let writer = WorkerPool::from_dsn(worker.as_str(), 1).expect("worker pool");
     let reader = WorkerPool::from_dsn(worker.as_str(), 1).expect("observation pool");
     let mut tx = writer.begin_read_write().await.unwrap();
@@ -476,6 +497,191 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
     if aligned {
         one(&mut tx, "SELECT nextval('public.mailboxes_id_seq')", &[]).await;
     }
+    (writer, reader, tx, domain)
+}
+
+async fn control_accounts(reader: &WorkerPool, domain: i64) -> String {
+    let mut tx = reader.begin_repeatable_read_only().await.unwrap();
+    let row = one(
+        &mut tx,
+        "SELECT jsonb_agg(jsonb_build_array(u.id,u.display_name,u.enabled,u.email,
+                                            m.id,m.display_name,m.email) ORDER BY u.id)::text
+         FROM users u JOIN mailboxes m ON m.user_id=u.id AND m.domain_id=u.domain_id
+         WHERE u.domain_id=$1 AND m.is_primary AND m.type='personal' AND m.email=u.email
+         HAVING count(*)=2 AND bool_and(u.id<>m.id)
+            AND bool_or(u.enabled) AND bool_or(NOT u.enabled)",
+        &[(&domain, Type::INT8)],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    row.get(0)
+}
+
+async fn blocked_mailbox_batch(reader: &WorkerPool, source: &Source, domain: i64) -> String {
+    let mut tx = reader.begin_repeatable_read_only().await.unwrap();
+    let row = one(
+        &mut tx,
+        "SELECT b.batch_id::text
+         FROM identity_sources s
+         JOIN identity_source_batches b ON b.source_id=s.id AND b.source_generation=s.generation
+            AND b.state='blocked' AND b.last_error_code='23514' AND b.completed_at IS NULL
+            AND b.entry_count=1 AND b.applied_count=0 AND b.quarantined_count=0
+            AND b.remote_cursor=s.pending_cursor AND b.remote_cursor_digest=s.pending_cursor_digest
+         JOIN identity_source_inbox i ON i.source_id=s.id AND i.batch_id=b.batch_id
+            AND i.source_generation=s.generation AND i.object_key=$4 AND i.immutable_subject=$4
+            AND i.state='pending' AND i.attempt_count=1 AND i.last_error_code='23514'
+            AND i.applied_event_id IS NULL AND i.applied_at IS NULL
+            AND i.sanitized_payload->>'email'=$5 AND i.sanitized_payload->>'cursorValue'=$6
+         WHERE s.id=$1 AND s.generation=$2 AND s.state='active'
+           AND s.last_error_code='23514' AND s.last_failure_at IS NOT NULL AND s.last_success_at IS NULL
+           AND s.committed_cursor IS NULL AND s.committed_cursor_digest IS NULL
+           AND s.pending_cursor=jsonb_build_object('usn',$6::text)
+           AND (SELECT count(*) FROM identity_source_batches WHERE source_id=s.id)=1
+           AND (SELECT count(*) FROM identity_source_inbox WHERE source_id=s.id)=1
+           AND NOT EXISTS (SELECT FROM identity_source_leases WHERE source_id=s.id)
+           AND NOT EXISTS (SELECT FROM users
+                           WHERE domain_id=$3 OR email=$5 OR ad_object_guid=$4::text::uuid)
+           AND NOT EXISTS (SELECT FROM mailboxes WHERE domain_id=$3 OR email=$5)
+           AND NOT EXISTS (SELECT FROM user_identity_links WHERE source_id=s.id)
+           AND NOT EXISTS (SELECT FROM admin_audit_log WHERE action='account_provision'
+                              AND after_state->>'email'=$5)
+           AND NOT EXISTS (SELECT FROM identity_link_events WHERE source_id=s.id
+                              AND action IN ('source_entry_applied','source_cursor_committed'))",
+        &[
+            (&source.id, Type::INT8),
+            (&source.generation, Type::INT8),
+            (&domain, Type::INT8),
+            (&GUID, Type::TEXT),
+            (&MAIL, Type::TEXT),
+            (&SNAPSHOTS[0].usn.to_string(), Type::TEXT),
+        ],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    row.get(0)
+}
+
+async fn recovered_mailbox(
+    reader: &WorkerPool,
+    source: &Source,
+    domain: i64,
+    batch: &str,
+) -> (Receipt, i64) {
+    let receipt = observe_attempt(reader, source, domain, 0, 0, 2).await;
+    assert_eq!(receipt.batch, batch);
+    let mut tx = reader.begin_repeatable_read_only().await.unwrap();
+    let row = one(
+        &mut tx,
+        "SELECT a.id::bigint, a.target_type='user' AND a.target_id=$3 AND a.notes='ad'
+                AND (a.after_state->>'mailbox_id')::bigint=$4
+         FROM identity_sources s
+         JOIN identity_source_batches b ON b.source_id=s.id AND b.batch_id=$2::text::uuid
+         JOIN identity_source_inbox i ON i.source_id=s.id AND i.batch_id=b.batch_id
+         JOIN admin_audit_log a ON a.action='account_provision' AND a.after_state->>'email'=$5
+         WHERE s.id=$1 AND s.last_failure_at IS NULL AND s.pending_cursor_digest IS NULL
+           AND s.committed_cursor_digest=b.remote_cursor_digest AND b.completed_at IS NOT NULL
+           AND b.last_error_code IS NULL AND i.last_error_code IS NULL AND i.applied_at IS NOT NULL
+           AND i.source_generation=s.generation
+           AND (SELECT count(*) FROM user_identity_links WHERE source_id=s.id)=1
+           AND NOT EXISTS (SELECT FROM guest_accounts WHERE user_id=$3)",
+        &[
+            (&source.id, Type::INT8),
+            (&batch, Type::TEXT),
+            (&receipt.identity.0, Type::INT8),
+            (&receipt.identity.1, Type::INT8),
+            (&MAIL, Type::TEXT),
+        ],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    assert!(row.get::<_, bool>(1), "audit must identify the AD account");
+    (receipt, row.get(0))
+}
+
+async fn mailbox_fault_ddl(fixture: &Db, clone: &str, ddl: &str) {
+    let client = fixture.connect().await.expect("clone fixture connection");
+    client
+        .query_one("SELECT 1 WHERE current_database()::text=$1", &[&clone])
+        .await
+        .expect("mailbox fault requires the disposable clone");
+    client.batch_execute(ddl).await.expect("mailbox fault DDL");
+}
+
+pub(super) async fn mailbox_recovery(worker: url::Url, clone: String, mut owner: url::Url) {
+    let domain = validate_snapshots();
+    let (writer, reader, mut tx, domain) = setup_export(&worker, &clone, domain).await;
+    let mut source = Source::seed(&mut tx, &writer).await;
+    one(
+        &mut tx,
+        "SELECT 1 FROM identity_sources WHERE id=$1 AND committed_cursor IS NULL
+           AND pending_cursor IS NULL",
+        &[(&source.id, Type::INT8)],
+    )
+    .await;
+    let controls = one(
+        &mut tx,
+        "INSERT INTO domains(name,is_local) VALUES('ad-controls.test',true) RETURNING id",
+        &[],
+    )
+    .await
+    .get(0);
+    one(
+        &mut tx,
+        "SELECT provision_account('enabled@ad-controls.test','Enabled Control',p_create_only=>true),
+                provision_account('disabled@ad-controls.test','Disabled Control',
+                                  p_enabled=>false,p_create_only=>true)",
+        &[],
+    )
+    .await;
+    tx.commit().await.unwrap();
+    let baseline = control_accounts(&reader, controls).await;
+
+    // The lane connection creates the clone. Only its separate owner connection
+    // may install the fault between the person insert and the provisioning audit.
+    owner.set_path(&clone);
+    let fixture = Db {
+        dsn: owner.to_string(),
+        direct: owner.into(),
+        app: None,
+        worker: None,
+    };
+    let fault = format!("ad_mailbox_{}", new_uuid().replace('-', ""));
+    let install = format!(
+        "ALTER TABLE public.mailboxes ADD CONSTRAINT {fault}
+         CHECK (NOT (is_primary AND type='personal' AND email='member@ad-export.test'))"
+    );
+    mailbox_fault_ddl(&fixture, &clone, &install).await;
+    let error = source.cycle(0, Some(&SNAPSHOTS[..1])).await.unwrap_err();
+    assert!(error.contains("(SQLSTATE 23514)") && error.contains(&fault));
+    let batch = blocked_mailbox_batch(&reader, &source, domain).await;
+    assert!(error.contains(&format!("batch {batch} remains blocked with 1 pending")));
+    assert_eq!(control_accounts(&reader, controls).await, baseline);
+
+    let remove = format!("ALTER TABLE public.mailboxes DROP CONSTRAINT {fault}");
+    mailbox_fault_ddl(&fixture, &clone, &remove).await;
+    source.worker.instance = new_uuid();
+    let report = source.cycle(0, None).await.unwrap();
+    assert_eq!(
+        (
+            report.checked,
+            report.updated,
+            report.skipped,
+            report.errors
+        ),
+        (1, 1, 0, 0)
+    );
+    let recovered = recovered_mailbox(&reader, &source, domain, &batch).await;
+    assert_eq!(control_accounts(&reader, controls).await, baseline);
+    replay_terminal(&source, &recovered.0).await;
+    assert_eq!(
+        recovered_mailbox(&reader, &source, domain, &batch).await,
+        recovered
+    );
+    assert_eq!(control_accounts(&reader, controls).await, baseline);
+}
+
+pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static str) {
+    let (writer, reader, mut tx, domain) = setup_export(&worker, &clone, domain).await;
     let mut source = Source::seed(&mut tx, &writer).await;
     let other = Source::seed(&mut tx, &writer).await;
     tx.commit().await.unwrap();
@@ -523,7 +729,7 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
             .await;
             read.commit().await.unwrap();
         } else if step == DISABLE_STEP {
-            replay_disable(&source, &receipt).await;
+            replay_terminal(&source, &receipt).await;
             assert_eq!(observe(&reader, &source, domain, step, 0).await, receipt);
         } else if step > DISABLE_STEP {
             assert_eq!(receipt.revocation, receipts[DISABLE_STEP].revocation);
@@ -535,7 +741,7 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
     check_source_conflict(&reader, other, &source, domain, active).await;
 
     // A late retry of the completed disable must not rewind reactivation.
-    replay_disable(&source, &receipts[DISABLE_STEP]).await;
+    replay_terminal(&source, &receipts[DISABLE_STEP]).await;
     assert_eq!(
         observe(&reader, &source, domain, FINAL_STEP, 0).await,
         *active
