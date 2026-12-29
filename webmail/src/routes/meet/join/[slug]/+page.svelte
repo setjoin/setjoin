@@ -65,6 +65,7 @@
 	const nameId = $props.id();
 	let attempt = 0;
 	let opening: MeetRoom | null = null;
+	let reconnectMute: Pick<MeetRoom, 'localMuted' | 'localCameraOff'> | null = null;
 
 	function currentAttempt() {
 		const id = attempt;
@@ -187,6 +188,8 @@
 		// failed closed to '') is dissolved; the guest attests real cc frames
 		// exactly like a member does.
 		const r = new PreJoinRoom(choice, guestCcIdentity, current);
+		if (reconnectMute?.localMuted) r.localMuted = true;
+		if (reconnectMute?.localCameraOff) r.localCameraOff = true;
 		opening = r;
 		view = 'connecting';
 		// design #7: a direct listener on the underlying Room, not a reactive
@@ -203,6 +206,7 @@
 				closeOpeningRoom();
 			} else if (room === r && view === 'in-room') {
 				attempt++;
+				reconnectMute = { localMuted: r.localMuted, localCameraOff: r.localCameraOff };
 				room = null;
 				view = 'reconnecting';
 				r.disconnect();
@@ -292,6 +296,7 @@
 		secret = '';
 		pendingAdmittedToken = null;
 		deviceChoice = null;
+		reconnectMute = null;
 		guestCaptionsOn = false;
 		guestCcIdentity = '';
 		formError = '';

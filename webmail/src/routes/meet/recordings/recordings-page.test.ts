@@ -236,6 +236,21 @@ describe('Meet recordings route', () => {
 		}
 	});
 
+	it.each(['enabled', 'revoked'])('withdraws the deck and timeline on a malformed %s flag', async (flag) => {
+		const { host } = mountHost();
+		const [, , publish] = host.mock.calls[0];
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		const invalid = recording();
+		if (flag === 'enabled') Object.assign(invalid.deck.presentation, { enabled: 'false' });
+		else Object.assign(invalid.deck, { revoked: 0 });
+		publish(invalid);
+		await tick();
+		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+	});
+
 	it('discards a keyboard preview when the host switches recordings', async () => {
 		const { host } = mountHost();
 		const [, , publish] = host.mock.calls[0];

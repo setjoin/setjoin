@@ -13,6 +13,7 @@ import { Room } from 'livekit-client';
 import { page } from '$app/state';
 import { t } from '$lib/i18n';
 import { MeetError } from '$lib/meet/api';
+import { PreJoinRoom } from '$lib/meet/room.svelte';
 import GuestJoinPage from './[slug]/+page.svelte';
 import { authenticated, authInitializing } from '$lib/stores/auth';
 
@@ -643,6 +644,33 @@ describe('guest waiting controls (#897)', () => {
 		const second = roomState.lastRoom!;
 		expect(second).not.toBe(first);
 		expectGuestCapture(second);
+	});
+
+	it.each([
+		{ muted: true, cameraOff: false },
+		{ muted: false, cameraOff: true },
+	])('respects in-room capture changes on guest reconnect (muted=$muted, cameraOff=$cameraOff)', async ({ muted, cameraOff }) => {
+		const connect = vi.spyOn(PreJoinRoom.prototype, 'connect');
+		try {
+			const waiting = await submitGuestPreview();
+			guestPoll.mockResolvedValueOnce(admission);
+			waiting.resolve(admission);
+			await screen.findByTestId('leave');
+			const first = roomState.lastRoom!;
+			expectGuestCapture(first);
+			const live = connect.mock.contexts[0] as PreJoinRoom;
+			live.localMuted = muted;
+			live.localCameraOff = cameraOff;
+			first.emit('disconnected', 'SERVER_SHUTDOWN');
+			await vi.waitFor(() => expect(roomState.lastRoom).not.toBe(first));
+			await screen.findByTestId('leave');
+			const replacement = roomState.lastRoom!;
+			expect(replacement.switchActiveDevice.mock.calls).toEqual(selected);
+			expect(replacement.localParticipant.setMicrophoneEnabled.mock.calls).toEqual([[!muted]]);
+			expect(replacement.localParticipant.setCameraEnabled.mock.calls).toEqual([[!cameraOff]]);
+		} finally {
+			connect.mockRestore();
+		}
 	});
 
 	it.each([
