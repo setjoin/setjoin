@@ -22,8 +22,14 @@ const DEFINITE_ABORT_CLASSES: [&str; 6] = ["23", "22", "25", "40", "P0", "BZ"];
 /// resources `53`, or an error synthesised by PgBouncer) stays `Unknown`.
 pub fn commit_failure_observation(sqlstate: Option<&str>) -> CommitObservation {
     match sqlstate {
+        // statement_completion_unknown is in class 40 but proves no rollback.
+        Some("40003") => CommitObservation::Unknown,
         Some(code)
-            if code.len() == 5 && DEFINITE_ABORT_CLASSES.iter().any(|c| code.starts_with(c)) =>
+            if code.len() == 5
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && DEFINITE_ABORT_CLASSES.iter().any(|c| code.starts_with(c)) =>
         {
             CommitObservation::RolledBack
         }

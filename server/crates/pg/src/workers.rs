@@ -76,11 +76,7 @@ impl DirectListener {
         state: Arc<RwLock<S>>,
         on_disconnect: impl FnOnce(&mut S) + Send + 'static,
     ) -> Result<Self, Error> {
-        if channel.is_empty()
-            || !channel
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c))
-        {
+        if !crate::listen_hub::valid_channel(channel) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid notification channel",
@@ -126,11 +122,7 @@ impl DirectListener {
     }
 
     async fn channel_command(&self, command: &str, channel: &str) -> Result<(), Error> {
-        if channel.is_empty()
-            || !channel
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c))
-        {
+        if !crate::listen_hub::valid_channel(channel) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid notification channel",

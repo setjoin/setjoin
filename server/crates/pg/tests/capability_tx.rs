@@ -318,6 +318,7 @@ struct CountingProxy {
     c2s_bytes: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
     drop_next_c2s: Arc<AtomicBool>,
+    stall_next_parse: Arc<AtomicBool>,
     dropped_on_c2s: Arc<AtomicUsize>,
     _task: tokio::task::JoinHandle<()>,
 }
@@ -330,6 +331,8 @@ impl CountingProxy {
         let c2s_bytes = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));
         let drop_next_c2s = Arc::new(AtomicBool::new(false));
+        let stall_next_parse = Arc::new(AtomicBool::new(false));
+        let stall = Arc::clone(&stall_next_parse);
         let dropped_on_c2s = Arc::new(AtomicUsize::new(0));
 
         let rtts_c = Arc::clone(&rtts);
@@ -349,6 +352,7 @@ impl CountingProxy {
                 let rtts = Arc::clone(&rtts_c);
                 let bytes = Arc::clone(&bytes_c);
                 let arm = Arc::clone(&arm_c);
+                let stall = Arc::clone(&stall);
                 let drops = Arc::clone(&drops_c);
                 // Track direction: false = last packet was server->client (so next c2s starts a new RTT)
                 let awaiting_server = Arc::new(AtomicBool::new(false));
@@ -361,10 +365,15 @@ impl CountingProxy {
 
                     let c2s = async {
                         let mut buf = vec![0u8; 65536];
+                        let mut stalled = false;
                         loop {
                             let n = cr.read(&mut buf).await?;
                             if n == 0 {
                                 break;
+                            }
+                            if stalled || (buf[0] == b'P' && stall.swap(false, Ordering::SeqCst)) {
+                                stalled = true;
+                                continue;
                             }
                             if arm.swap(false, Ordering::SeqCst) {
                                 // Half-open fault: client thought the socket was alive
@@ -408,6 +417,7 @@ impl CountingProxy {
             c2s_bytes,
             connections,
             drop_next_c2s,
+            stall_next_parse,
             dropped_on_c2s,
             _task: task,
         }
@@ -1141,6 +1151,45 @@ async fn admin_write_and_sensitive_read_commit_core_audit_under_lean_policy_and_
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn worker_commit_requires_a_complete_successful_statement() {
+    use futures_util::TryStreamExt;
+
+    let Some(fx) = setup_fixture("worker_incomplete").await else {
+        return;
+    };
+    let pool = WorkerPool::from_dsn(&fx.worker_dsn, 1).unwrap();
+    let mut tx = pool.begin_read_write().await.unwrap();
+    let err = tx.execute("SELECT 1 / 0", &[]).await.unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("22012"));
+    assert!(matches!(
+        tx.commit_outcome(next_op(), 42).await,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
+
+    let mut tx = pool.begin_read_write().await.unwrap();
+    // Poll once, then drop the pending statement without dropping the transaction.
+    tokio::select! {
+        biased;
+        result = tx.query("SELECT 1", &[]) => panic!("unexpected completion: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(tx.query("SELECT 2", &[]).await.is_err());
+    assert!(tx.commit().await.is_err());
+
+    for drain in [false, true] {
+        let mut tx = pool.begin_repeatable_read_only().await.unwrap();
+        let mut rows = tx.query_stream("SELECT 1", &[]).await.unwrap();
+        assert!(rows.try_next().await.unwrap().is_some());
+        if drain {
+            assert!(rows.try_next().await.unwrap().is_none());
+        }
+        drop(rows);
+        assert_eq!(tx.commit().await.is_ok(), drain);
+    }
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn worker_scan_delivers_rows_before_a_later_database_error() {
     use futures_util::TryStreamExt;
 
@@ -1824,6 +1873,80 @@ async fn held_lock_cancel_request_releases_advisory_xact_lock_promptly_before_st
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn deadlines_cover_checkout_and_preparation_before_begin() {
+    use setjoin_db::lifecycle::LifecycleError;
+
+    let Some(fx) = setup_fixture("pre_begin_timeout").await else {
+        return;
+    };
+    let proxy = CountingProxy::start(parse_target_addr(&fx.app_dsn)).await;
+    let pool = AppPool::from_dsn_configured(
+        &replace_host_port(&fx.app_dsn, proxy.addr),
+        1,
+        Timeouts {
+            pool_wait: Duration::from_secs(5),
+            create: Duration::from_secs(5),
+            statement: Duration::from_millis(300),
+        },
+        PreparedStatementMode::OptIn(PgBouncerAttestation::new(200, false, 3).unwrap()),
+        PlanCacheHint::Auto,
+    )
+    .unwrap();
+    let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        MailboxId::new(fx.mailbox_a).unwrap(),
+        Generation(1),
+    );
+    let bound = Duration::from_secs(2);
+    let short = || Instant::now() + Duration::from_millis(300);
+    pool.debug_prepared_cache_stats().await.unwrap();
+    let held = pool.begin_mailbox_read(&mb).await.unwrap();
+    let env = make_envelope(mb.authority());
+    let out = tokio::time::timeout(
+        bound,
+        pool.run_mailbox_write(&env, &mb, short(), async |_| Ok::<_, ()>(())),
+    )
+    .await
+    .expect("checkout exceeded the command deadline");
+    assert!(matches!(
+        out,
+        CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed))
+    ));
+    held.finish().await.unwrap();
+
+    proxy.stall_next_parse.store(true, Ordering::SeqCst);
+    let err = tokio::time::timeout(bound, pool.run_public_read_pipelined("SELECT 1", &[]))
+        .await
+        .expect("unbounded read preparation")
+        .unwrap_err();
+    assert!(!proxy.stall_next_parse.load(Ordering::SeqCst));
+    assert!(
+        err.message.contains("read preparation timed out"),
+        "{err:?}"
+    );
+
+    // Quarantine must release the only slot for a fresh connection.
+    pool.debug_prepared_cache_stats().await.unwrap();
+    proxy.stall_next_parse.store(true, Ordering::SeqCst);
+    let env = make_envelope(mb.authority());
+    let out = tokio::time::timeout(
+        bound,
+        pool.run_mailbox_write_pipelined(&env, &mb, short(), "SELECT 1", &[], |_| Ok(())),
+    )
+    .await
+    .expect("unbounded write preparation");
+    assert!(!proxy.stall_next_parse.load(Ordering::SeqCst));
+    assert!(matches!(
+        out,
+        CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed))
+    ));
+    pool.debug_prepared_cache_stats().await.unwrap();
+    proxy._task.abort();
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn opt_in_prepared_lru_cap_force_custom_plan_and_unnamed_zero_typeinfo() {
     let Some(fx) = setup_fixture("prepared_lru_and_unnamed").await else {
         return;
@@ -1919,6 +2042,95 @@ async fn opt_in_prepared_lru_cap_force_custom_plan_and_unnamed_zero_typeinfo() {
 // ---------------------------------------------------------------------------
 // 13. Interactive Capability Tx Local Refusal Rolls Back Cleanly (No Unknown)
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ignored_contract_errors_and_cancelled_statements_block_interactive_commit() {
+    use setjoin_pg::{RlsCheck, SqlAuditPosture, SqlContract, SqlScope, StatementFailure};
+
+    static USER_QUERY: SqlContract = SqlContract {
+        id: "test.interactive_user",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    let Some(fx) = setup_fixture("interactive_rollback").await else {
+        return;
+    };
+    let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        actor,
+        MailboxId::new(fx.mailbox_a).unwrap(),
+        Generation(1),
+    );
+    for cancel in [false, true] {
+        let env = make_envelope(mb.authority());
+        let out = pool
+            .run_mailbox_write(&env, &mb, deadline(), async |tx| {
+                let count = tx
+                    .execute(
+                        "UPDATE messages SET is_read=TRUE WHERE mailbox_id=$1 AND id=$2",
+                        &[(&fx.mailbox_a, Type::INT8), (&fx.message_a, Type::INT8)],
+                    )
+                    .await?;
+                assert_eq!(count, 1);
+                if cancel {
+                    tokio::select! {
+                        biased;
+                        result = tx.query("SELECT 1", &[]) => panic!("completed: {result:?}"),
+                        _ = std::future::ready(()) => {}
+                    }
+                } else {
+                    let err = tx
+                        .execute_contract(&USER_QUERY, &[&fx.user_a])
+                        .await
+                        .unwrap_err();
+                    assert!(err.message.contains("contract scope mismatch"));
+                }
+                Ok::<_, StatementFailure>(())
+            })
+            .await;
+        let CommandOutcome::RolledBack(Rejection::Statement(failure)) = out else {
+            panic!("unexpected transaction outcome: {out:?}");
+        };
+        let reason = if cancel {
+            "write statement cancelled"
+        } else {
+            "contract scope mismatch"
+        };
+        assert!(failure.message.contains(reason), "{failure:?}");
+        let row = fx
+            .owner
+            .query_one(
+                "SELECT is_read FROM messages WHERE mailbox_id=$1 AND id=$2",
+                &[&fx.mailbox_a, &fx.message_a],
+            )
+            .await
+            .unwrap();
+        assert!(!row.get::<_, bool>(0));
+    }
+
+    let user = mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let env = make_envelope(user.authority());
+    let out = pool
+        .run_user_write(&env, &user, deadline(), async |tx| {
+            let err = tx.query_contract(&USER_QUERY, &[]).await.unwrap_err();
+            assert!(err.message.contains("contract parameter count mismatch"));
+            Ok::<_, StatementFailure>(())
+        })
+        .await;
+    assert!(matches!(
+        out,
+        CommandOutcome::RolledBack(Rejection::Statement(f))
+            if f.message.contains("contract parameter count mismatch")
+    ));
+    fx.cleanup().await;
+}
 
 #[tokio::test]
 async fn interactive_capability_tx_local_refusal_rolls_back_cleanly_without_unknown() {
@@ -3129,7 +3341,10 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
     );
     let clone = lock.clone();
     let clone_err = clone.release().await.expect_err("clone release must fail");
-    assert!(clone_err.contains("while workers hold clones"), "{clone_err}");
+    assert!(
+        clone_err.contains("while workers hold clones"),
+        "{clone_err}"
+    );
     lock.release().await.expect("release");
 
     // Verify connection_lost() resolves when ONLY lock2's advisory-lock backend terminates,
@@ -3153,8 +3368,15 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
         )
         .await
         .expect("terminate lock2 backend");
-    assert_eq!(term_rows.len(), 1, "expected exactly 1 backend terminated for lock2");
-    assert!(term_rows[0].get::<_, bool>(0), "pg_terminate_backend(lock2) returned false");
+    assert_eq!(
+        term_rows.len(),
+        1,
+        "expected exactly 1 backend terminated for lock2"
+    );
+    assert!(
+        term_rows[0].get::<_, bool>(0),
+        "pg_terminate_backend(lock2) returned false"
+    );
     tokio::time::timeout(Duration::from_secs(5), lock2.connection_lost())
         .await
         .expect("connection_lost resolves");
@@ -3166,7 +3388,10 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
 
     // 2. WorkerSkipGuc::Dlp and read-only refusal
     let mut ro = worker_keys.begin_repeatable_read_only().await.expect("ro");
-    let ro_err = ro.set_skip_guc(WorkerSkipGuc::Dlp, true).await.expect_err("ro refuses skip");
+    let ro_err = ro
+        .set_skip_guc(WorkerSkipGuc::Dlp, true)
+        .await
+        .expect_err("ro refuses skip");
     assert!(ro_err.message.contains("read-only"), "{ro_err:?}");
     ro.rollback().await.expect("ro rollback");
 
@@ -3203,7 +3428,10 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
         .await
         .expect("protocol_statement_contract");
 
-    let mut pre = admin_keys.begin_pre_auth_read().await.expect("pre_auth_read");
+    let mut pre = admin_keys
+        .begin_pre_auth_read()
+        .await
+        .expect("pre_auth_read");
     let r3 = pre
         .query_contract(&TEST_AUTH_PRE_SELECT, &[&v])
         .await
@@ -3234,7 +3462,10 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
             |_| Ok(()),
         )
         .await;
-    assert!(matches!(bad_cmd, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        bad_cmd,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
     let bad_tx = auth_db
         .run_protocol_tx_contract(&TEST_USER_SCOPED_SELECT, &[(&v, Type::INT8)], |_| Ok(()))
         .await;
@@ -3342,7 +3573,10 @@ async fn protocol_command_rollback_and_scope_mismatches() {
     let out1 = auth_db
         .run_protocol_command_contract("t", next_op(), &BAD_DDL, &[], |_| Ok(()))
         .await;
-    assert!(matches!(out1, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        out1,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
     // 2. SQL error inside tx -> rollback
     let out2 = auth_db
         .run_protocol_command_contract(
@@ -3353,14 +3587,24 @@ async fn protocol_command_rollback_and_scope_mismatches() {
             |_| Ok(()),
         )
         .await;
-    assert!(matches!(out2, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        out2,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
     // 3. decode() error -> rollback
     let out3: CommandOutcome<(), _> = auth_db
         .run_protocol_command_contract("t", next_op(), &PROTO_OK, &[(&v, Type::INT8)], |_| {
-            Err(StatementFailure { sqlstate: None, hint: None, message: "decode failed".into() })
+            Err(StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "decode failed".into(),
+            })
         })
         .await;
-    assert!(matches!(out3, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        out3,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
     // 4. success without a receipt
     let op_ok = next_op();
     let out4 = auth_db
@@ -3373,7 +3617,6 @@ async fn protocol_command_rollback_and_scope_mismatches() {
 
     fx.cleanup().await;
 }
-
 
 #[tokio::test]
 async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
@@ -3492,7 +3735,10 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
             |_| std::future::ready(()),
         )
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     let out = auth_db
         .run_user_proof_command_contract(
@@ -3504,7 +3750,10 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
             |_| Ok(()),
         )
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     let out = auth_db
         .run_user_async_proof_command_contract_with_tail(
@@ -3517,7 +3766,10 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
             |_| std::future::ready(()),
         )
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     let out = auth_db
         .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
@@ -3531,24 +3783,29 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
             |_| std::future::ready(()),
         )
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     // admit() refusal & SQL error rollback & proof timeout in run_pool_user_command_inner
     let out = auth_db
         .run_user_command_contract(actor, next_op(), &BAD_SQL_DDL, &[], |_| Ok(()))
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     let out = auth_db
-        .run_user_command_contract(
-            actor,
-            next_op(),
-            &USER_DIV,
-            &[(&zero, Type::INT4)],
-            |_| Ok(()),
-        )
+        .run_user_command_contract(actor, next_op(), &USER_DIV, &[(&zero, Type::INT4)], |_| {
+            Ok(())
+        })
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     let out = auth_db
         .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
@@ -3565,12 +3822,18 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
             |_| std::future::ready(()),
         )
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     let out = auth_db
         .run_user_command_contract(actor, next_op(), &USER_SLEEP, &[], |_| Ok(()))
         .await;
-    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+    assert!(
+        matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))),
+        "unexpected outcome: {out:?}"
+    );
 
     // 2. AuthDb::run_protocol_tx_contract + AdminWorkerPool autocommit timeouts + statement errors
     let admin = worker.admin_pool();
@@ -3586,14 +3849,23 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
     let out_cmd = auth_db
         .run_protocol_command_contract("t_to", next_op(), &PROTO_SLEEP, &[], |_| Ok(()))
         .await;
-    assert!(matches!(out_cmd, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        out_cmd,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
 
-    assert!(admin.protocol_query_contract(&PROTO_SLEEP, &[]).await.is_err());
+    assert!(admin
+        .protocol_query_contract(&PROTO_SLEEP, &[])
+        .await
+        .is_err());
     assert!(admin
         .run_autocommit_query("SELECT 1 / $1::int4", &[(&zero, Type::INT4)])
         .await
         .is_err());
-    assert!(admin.protocol_statement_contract(&PROTO_SLEEP, &[]).await.is_err());
+    assert!(admin
+        .protocol_statement_contract(&PROTO_SLEEP, &[])
+        .await
+        .is_err());
     assert!(admin
         .run_autocommit_statement("SELECT 1 / $1::int4", &[(&zero, Type::INT4)])
         .await
@@ -3626,7 +3898,10 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
             |_| Ok(()),
         )
         .await;
-    assert!(matches!(bad_auth_out, CommandOutcome::RolledBack(Rejection::Authority(_))));
+    assert!(matches!(
+        bad_auth_out,
+        CommandOutcome::RolledBack(Rejection::Authority(_))
+    ));
 
     let closed_timeouts = Timeouts {
         pool_wait: Duration::from_millis(30),
@@ -3640,9 +3915,12 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
     )
     .unwrap();
     assert!(closed_worker.verify_bypassrls().await.is_err());
-    let closed_app =
-        AppPool::from_dsn_with("postgres://postgres@127.0.0.1:1/setjoin", 1, closed_timeouts)
-            .unwrap();
+    let closed_app = AppPool::from_dsn_with(
+        "postgres://postgres@127.0.0.1:1/setjoin",
+        1,
+        closed_timeouts,
+    )
+    .unwrap();
     let closed_auth_db = AuthDb::from_pools(closed_app, closed_worker.admin_pool());
     assert!(closed_auth_db
         .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |_| Ok(()))
@@ -3660,16 +3938,19 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
     let p_app = AppPool::from_dsn_with(&fx.app_dsn, 1, fast_timeouts).unwrap();
     let p_auth_db = AuthDb::from_pools(p_app, p_worker.admin_pool());
     let _ = p_auth_db
-        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |r| {
+            Ok(r[0].get::<_, i32>(0))
+        })
         .await;
     proxy.arm_drop_on_next_c2s();
     let _ = p_auth_db
-        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |r| {
+            Ok(r[0].get::<_, i32>(0))
+        })
         .await;
 
     fx.cleanup().await;
 }
-
 
 #[tokio::test]
 async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
@@ -3770,7 +4051,11 @@ async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
             })
         })
         .await;
-    assert!(matches!(out_dec, CommandOutcome::RolledBack(Rejection::Body(_)) | CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        out_dec,
+        CommandOutcome::RolledBack(Rejection::Body(_))
+            | CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
 
     // 2. AdminWorkerPool reads, parameter mismatch and proven commands
     let r1 = admin
@@ -3788,13 +4073,19 @@ async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
     let p_wrong = admin
         .run_worker_proven_contract(actor, next_op(), wrong_proven, |_| Ok(()))
         .await;
-    assert!(matches!(p_wrong, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        p_wrong,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
 
     let bad_param_proven = ProvenContract::new(&PROTO_BAD_PARAM);
     let p_badp = admin
         .run_worker_proven_contract(actor, next_op(), bad_param_proven, |_| Ok(()))
         .await;
-    assert!(matches!(p_badp, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(
+        p_badp,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
 
     let ok_proven = ProvenContract::new(&PROTO_OK).bind(v, Type::INT8);
     let p_ok = admin
@@ -3806,7 +4097,8 @@ async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
 
     // 3. A historical marker cannot interfere with ordinary commands.
     // A duplicate on an admitted effect must roll back the actual mutation.
-    let dup_env = make_envelope(mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1)).authority());
+    let dup_env =
+        make_envelope(mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1)).authority());
     let op = dup_env.operation;
     let mut first = worker.begin_read_write().await.unwrap();
     first
@@ -3873,7 +4165,9 @@ async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
             let _ = mp_owner.ensure().await;
         }
     }
-    let _ = app.upgrade_boot_secrets(true, |_| Err("intentional abort".into())).await;
+    let _ = app
+        .upgrade_boot_secrets(true, |_| Err("intentional abort".into()))
+        .await;
     let _ = app.upgrade_boot_secrets(false, |_| Ok((0, None))).await;
 
     // Close-port timeout on PreAuthReadTx
@@ -3887,7 +4181,9 @@ async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
         },
     )
     .unwrap();
-    let _ = closed_worker.run_read_only_pipelined(None, None, "SELECT 1", &[]).await;
+    let _ = closed_worker
+        .run_read_only_pipelined(None, None, "SELECT 1", &[])
+        .await;
 
     fx.cleanup().await;
 }
@@ -3937,7 +4233,9 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
     let two: i32 = 2;
     assert_eq!(
         pw_auth
-            .run_protocol_tx_contract(&PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+            .run_protocol_tx_contract(&PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(
+                r[0].get::<_, i32>(0)
+            ))
             .await
             .unwrap(),
         2
@@ -3964,11 +4262,15 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
             |r| Ok(r[0].get::<_, i32>(0)),
         )
         .await;
-    assert!(matches!(pcmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001"));
+    assert!(
+        matches!(pcmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001")
+    );
 
     w_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
     let ptx_refused = pw_auth
-        .run_protocol_tx_contract(&PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .run_protocol_tx_contract(&PROTO_INT_P4, &[(&two, Type::INT4)], |r| {
+            Ok(r[0].get::<_, i32>(0))
+        })
         .await;
     assert!(ptx_refused.is_err());
 
@@ -4004,12 +4306,19 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
     let actor_id = ActorId::new(fx.user_a).unwrap();
     let verified = mint::user(setjoin_pg_mint::AUTHORITY, actor_id, Generation(1));
     // Warm up app pool connection
-    let _ = pa_app.run_user_read_pipelined(&verified, "SELECT 1::int4", &[]).await.unwrap();
+    let _ = pa_app
+        .run_user_read_pipelined(&verified, "SELECT 1::int4", &[])
+        .await
+        .unwrap();
     a_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
     let ucmd_refused = pa_auth
-        .run_user_command_contract(actor_id, next_op(), &USER_NOOP_P4, &[], |r| Ok(r[0].get::<_, String>(0)))
+        .run_user_command_contract(actor_id, next_op(), &USER_NOOP_P4, &[], |r| {
+            Ok(r[0].get::<_, String>(0))
+        })
         .await;
-    assert!(matches!(ucmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001"));
+    assert!(
+        matches!(ucmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001")
+    );
 
     // 3. PreAuthReadTx::finish error & WorkerSessionLock error paths via CountingProxy
     let cproxy = CountingProxy::start(parse_target_addr(&fx.worker_dsn)).await;
@@ -4037,7 +4346,9 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
     let upstream = parse_target_addr(&fx.worker_dsn);
     let rev_task = tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
-            let Ok(mut server) = TcpStream::connect(upstream).await else { continue; };
+            let Ok(mut server) = TcpStream::connect(upstream).await else {
+                continue;
+            };
             tokio::spawn(async move {
                 let (mut cr, mut cw) = client.split();
                 let (mut sr, mut sw) = server.split();
