@@ -113,6 +113,9 @@ impl Store {
                     .into(),
             );
         }
+        if endpoint.path() != "/" || endpoint.query().is_some() {
+            return Err("storage: endpoint must not include a path prefix or query".into());
+        }
         setjoin_tls::install_default_provider();
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -599,6 +602,21 @@ mod tests {
             header::HeaderValue::from_static("bytes 0-1/3"),
         );
         assert!(check_full_read(StatusCode::OK, &headers).is_err());
+    }
+
+    #[test]
+    fn endpoint_cannot_override_object_path_or_query() -> Result<(), String> {
+        let new = |endpoint| Store::new(endpoint, "", "bucket", "", "");
+        assert!(new("https://storage.invalid/team/").is_err());
+        assert!(new("https://storage.invalid/?versionId=other").is_err());
+        let request = new("https://storage.invalid/")?
+            .with_aws_operation_query()
+            .request(Method::DELETE, "dir/dump", &digest(b""))?
+            .build()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(request.url().path(), "/bucket/dir/dump");
+        assert_eq!(request.url().query(), Some("x-id=DeleteObject"));
+        Ok(())
     }
 
     #[test]

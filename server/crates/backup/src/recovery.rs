@@ -335,6 +335,17 @@ fn protected_value(value: &serde_json::Value) -> bool {
         })
 }
 
+// PostgreSQL rejects NUL even in a JSONB member hidden by a later duplicate.
+fn has_jsonb_nul(mut raw: &str) -> bool {
+    while let Some((_, escape)) = raw.split_once('\\') {
+        if escape.starts_with("u0000") {
+            return true;
+        }
+        raw = escape.strip_prefix('\\').unwrap_or(escape);
+    }
+    false
+}
+
 pub(crate) struct UniqueConfig;
 impl<'de> serde::de::Visitor<'de> for UniqueConfig {
     type Value = Self;
@@ -347,7 +358,11 @@ impl<'de> serde::de::Visitor<'de> for UniqueConfig {
             // Workers export JSONB text and the original encrypted bit.
             let value: serde_json::Value = serde_json::from_str(&entry.value)
                 .map_err(|_| serde::de::Error::custom("invalid configuration JSONB text"))?;
-            if key.is_empty() || !names.insert(key) || (entry.encrypted && !protected_value(&value))
+            if key.is_empty()
+                || key.contains('\0')
+                || !names.insert(key)
+                || has_jsonb_nul(&entry.value)
+                || (entry.encrypted && !protected_value(&value))
             {
                 return Err(serde::de::Error::custom(
                     "invalid or duplicate configuration entry",
