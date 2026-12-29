@@ -437,12 +437,14 @@ async fn copied_submission_fetches_verified_mime_after_sent_purge() {
     };
     run_with_server("imap-copy-submission", configure, async |owner, client, _| {
         let size = WIRE.len() as i64;
+        // Match the historical session fixtures. COPY applies the default
+        // 30-day retention period from INTERNALDATE, including during cleanup.
         let source: i64 = owner
             .query_one(
                 "INSERT INTO messages(mailbox_id,folder_id,imap_uid,message_id,thread_id,
-                     from_addr,subject,body_text,raw_ref,size_bytes,has_attachments,is_read,sent_at)
+                     from_addr,subject,body_text,raw_ref,size_bytes,has_attachments,is_read,sent_at,received_at)
                  SELECT mailbox_id,id,7,'<sent@imap3.test>','sent','alice@imap3.test',
-                        'Sent file','body',$1,$2,true,true,now()
+                        'Sent file','body',$1,$2,true,true,'2025-03-15 10:00:00+00','2025-03-15 10:00:00+00'
                    FROM tags WHERE mailbox_id=9345021 AND name='Sent' RETURNING id",
                 &[&key, &size],
             )
@@ -479,7 +481,12 @@ async fn copied_submission_fetches_verified_mime_after_sent_purge() {
                     AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=9345021 AND id=$3)
                     AND NOT EXISTS (SELECT FROM orphaned_message_blobs WHERE raw_ref=$1)
                     AND (SELECT count(DISTINCT m.id)=2 FROM messages m
+                         JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+                         JOIN retention_policies p ON p.id=r.policy_id AND p.domain_id IS NULL
+                           AND p.is_default AND p.action='delete' AND p.retain_days=30
                          WHERE m.mailbox_id=9345021 AND m.raw_ref=$1 AND m.size_bytes=$2
+                           AND m.received_at='2025-03-15 10:00:00+00' AND m.sent_at=m.received_at
+                           AND r.expires_at='2025-04-14 10:00:00+00' AND r.expires_at<now()
                            AND m.has_attachments AND NOT EXISTS (SELECT FROM message_attachments a
                              WHERE (a.message_id,a.received_at)=(m.id,m.received_at)))
                    FROM mailboxes WHERE id=9345021",
