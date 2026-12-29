@@ -124,7 +124,8 @@ fn assertion(
     }
     let col = match (ou, name.as_str()) {
         ("people", "mail") => "address->>'email'",
-        ("people", "cn" | "displayname") => "v.display_name",
+        ("people", "cn") => "SPLIT_PART(v.email,'@',1)",
+        ("people", "displayname") => "v.display_name",
         ("people", "sn") => "v.last_name",
         ("people", "givenname") => "v.first_name",
         ("people", "telephonenumber") => "v.phone",
@@ -314,7 +315,7 @@ mod tests {
         ]);
         assert_eq!(
             sql(&filter, "people", 1, &mut values),
-            "(TRUE) AND (LOWER(v.display_name)=LOWER($4)) \
+            "(TRUE) AND (LOWER(SPLIT_PART(v.email,'@',1))=LOWER($4)) \
              AND (LOWER(v.last_name)=LOWER($5)) AND (v.last_name IS NOT NULL)"
         );
         assert_eq!(values, ["Sales", "Sales/%", r" A%_*\B ", ""]);

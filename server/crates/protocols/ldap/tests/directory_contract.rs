@@ -86,6 +86,13 @@ pub async fn domain_filters(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) 
     )
     .await;
     check(
+        "ou=Engineering,ou=People,dc=ldap1,dc=test",
+        OneLevel,
+        class("person"),
+        &[BOB],
+    )
+    .await;
+    check(
         DOMAIN,
         Subtree,
         class("top"),
@@ -163,6 +170,21 @@ pub async fn domain_filters(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) 
     )
     .await;
 
+    // Bob is a grandchild of People and must not consume a page slot.
+    id += 1;
+    check_dns(
+        socket,
+        id,
+        search_request("ou=People,dc=ldap1,dc=test", OneLevel, class("person")),
+        vec![LdapControl::SimplePagedResults {
+            size: 2,
+            cookie: vec![],
+        }],
+        &[ALICE, FOREIGN],
+        Success,
+    )
+    .await;
+
     // Three People exactly fill the page. Only a fourth visible match in
     // Contacts warrants truncation, even with two other views in between.
     for (filter, code) in [
@@ -183,6 +205,37 @@ pub async fn domain_filters(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) 
             code,
         )
         .await;
+    }
+}
+
+pub async fn people_cn_after_rename(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+    use LdapResultCode::{CompareFalse, CompareTrue, Success};
+    for (name, value, code) in [
+        ("CN", "BOB", CompareTrue),
+        ("cn", "Robert Builder", CompareFalse),
+        ("displayName", "Robert Builder", CompareTrue),
+        ("displayName", "bob", CompareFalse),
+    ] {
+        let filter = LdapFilter::Equality(name.into(), value.into());
+        check_dns(
+            socket,
+            561,
+            search_request(BOB, LdapSearchScope::Base, filter),
+            vec![],
+            if code == CompareTrue { &[BOB] } else { &[] },
+            Success,
+        )
+        .await;
+        let compare = LdapOp::CompareRequest(LdapCompareRequest {
+            dn: BOB.into(),
+            atype: name.into(),
+            val: value.as_bytes().to_vec(),
+        });
+        client::send(socket, client::message(562, compare)).await;
+        assert_eq!(
+            client::receive(socket).await,
+            client::message(562, LdapOp::CompareResult(client::result(code, "")))
+        );
     }
 }
 
