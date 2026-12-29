@@ -185,7 +185,8 @@ export const nextState = Object.freeze({ open: 'closing', closing: 'closed', clo
 export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
 	const { period, to } = change;
 	if (change.enabled !== true) return { code: 'disabled' };
-	if (!canAccessPeriod(change, period, change.fx)) return { code: 'unavailable' };
+	const fx = change.fx;
+	if (!canAccessPeriod(change, period, fx)) return { code: 'unavailable' };
 	if (!validPeriod(period)) return { code: 'invalidPeriod' };
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
 	if (to === 'open') {
@@ -194,20 +195,24 @@ export function validateTransition(change: Omit<Transition, 'at'>): Issue | null
 			return { code: 'reasonRequired' };
 		}
 	}
-	return to === 'closed' ? validateFxRates(change.fx) : null;
+	return to === 'closed' ? validateFxRates(fx) : null;
 }
 
 /** A successful preview always returns the new period and its audit event together. */
 export function transitionPeriod(change: Transition): Result {
-	const { period, to, actorId, at } = change;
-	const issue = validateTransition(change);
+	const { period: source, to, actorId, at, enabled, activeCompanyId, membership, fx, canReopen } = change;
+	const period = source && snapshotPeriod(source);
+	const draft = to === 'open' ? change.reason : undefined;
+	const issue = validateTransition({
+		enabled, activeCompanyId, actorId, membership, period, to, fx, canReopen, reason: draft
+	});
 	if (issue) return { ok: false, issue };
 	if (!Number.isFinite(utcInstant(at))) return { ok: false, issue: { code: 'invalidAuditTime' } };
 
-	const reason = to === 'open' ? change.reason?.trim() ?? null : null;
+	const reason = draft?.trim() ?? null;
 	return {
 		ok: true,
-		period: { ...snapshotPeriod(period), state: to },
+		period: { ...period, state: to },
 		audit: Object.freeze({
 			companyId: period.companyId, periodId: period.id, from: period.state, to, actorId, at, reason
 		})

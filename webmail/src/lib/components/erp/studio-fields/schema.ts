@@ -128,6 +128,7 @@ function validateFields(input: unknown): SchemaResult {
 	for (let index = 0; index < count; index++) {
 		const descriptor = Object.getOwnPropertyDescriptor(input, index);
 		if (!descriptor || !Object.hasOwn(descriptor, 'value')) return { ok: false, error: 'invalidField' };
+		if (input[index] !== descriptor.value) return { ok: false, error: 'invalidField' };
 		const row = readRecord(descriptor.value, ['key', 'label', 'type', 'required', 'workflow']);
 		if (!row) return { ok: false, error: 'invalidField' };
 		const { key, label, type, required, workflow: rawWorkflow } = row;

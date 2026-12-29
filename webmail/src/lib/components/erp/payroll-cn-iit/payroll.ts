@@ -93,7 +93,7 @@ const topBracket = [null, 45n, 18_192_000n] as const;
 function validId(value: string): boolean {
 	// Reject blank labels and hidden separators without rewriting opaque IDs.
 	return typeof value === 'string' && value.trim() === value &&
-		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
+		/[^\s\p{Default_Ignorable_Code_Point}\u2800]/u.test(value) &&
 		!/[\p{Cc}\p{Cs}\p{Bidi_Control}\u00AD\u200B\u2028\u2029\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/u.test(value);
 }
 
@@ -174,11 +174,15 @@ const deductionKeys = [
 export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun | null): PayrollPreview {
 	if (!scope || !validId(scope.tenantId) || !validId(scope.companyId) || !validId(scope.identityId) ||
 		!validGeneration(scope.authGeneration) || !validGeneration(scope.capabilityGeneration) ||
-		!run || !matches(scope, run) || !Array.isArray(run.employees)) return { status: 'unavailable' };
+		!run || !matches(scope, run)) return { status: 'unavailable' };
+	const rows = run.employees;
+	if (!Array.isArray(rows)) return { status: 'unavailable' };
 	// Check the entire batch before returning even a row-specific diagnostic.
-	const employees: readonly PayrollLine[] = run.employees;
-	for (const employee of employees) {
+	const employees: PayrollLine[] = [];
+	for (let index = 0; index < rows.length; index++) {
+		const employee: PayrollLine = rows[index];
 		if (!matches(scope, employee)) return { status: 'unavailable' };
+		employees.push(employee);
 	}
 	if (typeof run.period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(run.period) ||
 		run.period < '2019-01') return { status: 'invalidPeriod' };

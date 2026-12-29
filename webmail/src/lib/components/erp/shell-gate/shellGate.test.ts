@@ -121,6 +121,45 @@ describe('ERP shell visibility', () => {
 		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
 	});
 
+	it('rejects a grant that overwrites a later revocation without changing the keys', () => {
+		const bindings = [
+			{
+				...sales,
+				get active(): boolean {
+					bindings[1] = sales;
+					return true;
+				}
+			},
+			{ ...sales, active: false }
+		];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('rejects a reversal that would read the same grant twice and skip its revocation', () => {
+		const bindings = [
+			{
+				...sales,
+				get active(): boolean {
+					bindings.reverse();
+					return true;
+				}
+			},
+			{ ...sales, active: false }
+		];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('rejects an index getter that overwrites a revocation during capture', () => {
+		const bindings = [sales, { ...sales, active: false }];
+		Object.defineProperty(bindings, 0, {
+			get() {
+				bindings[1] = sales;
+				return sales;
+			}
+		});
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('rejects a grant appended while reading an inactive binding', () => {
 		const bindings = [{
 			...sales,

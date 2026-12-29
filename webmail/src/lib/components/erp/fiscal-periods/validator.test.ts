@@ -145,6 +145,30 @@ describe('period transitions and audit', () => {
 		expect(canPost(opened.period, asOf, true, scope)).toBe(false);
 	});
 
+	it('rejects a foreign period even if a later read would match the active company', () => {
+		const foreign = { ...period, companyId: 'company-b' };
+		let reads = 0;
+		expect(transitionPeriod({
+			...change, get period() { return reads++ === 0 ? foreign : period; }
+		})).toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
+	it('records the same period and reopening reason that passed validation', () => {
+		let companyReads = 0;
+		let reasonReads = 0;
+		const result = transitionPeriod({
+			...reopen,
+			period: {
+				...reopen.period,
+				get companyId() { return companyReads++ === 0 ? companyId : 'company-b'; }
+			},
+			get reason() { return reasonReads++ === 0 ? '  Correct accrual  ' : ''; }
+		});
+		expect(result).toMatchObject({
+			ok: true, period, audit: { companyId, reason: 'Correct accrual' }
+		});
+	});
+
 	it('rejects skipped, backward and repeated transitions even with reopening permission', () => {
 		for (const state of ['open', 'closing', 'closed'] as const) {
 			const illegal = {
@@ -162,6 +186,16 @@ describe('period transitions and audit', () => {
 		expect(transitionPeriod({
 			...change, period: { ...period, state: 'closing' }, to: 'closed', fx: { ...fx, maxAgeMs: 1 }
 		})).toEqual({ ok: false, issue: { code: 'staleRate', currency: 'EUR' } });
+	});
+
+	it('checks quote age on the same snapshot used for company access', () => {
+		const stale = { ...fx, maxAgeMs: 1 };
+		const foreign = { ...fx, companyId: 'company-b' };
+		let reads = 0;
+		expect(validateTransition({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			get fx() { return reads++ === 0 ? stale : foreign; }
+		})).toEqual({ code: 'staleRate', currency: 'EUR' });
 	});
 
 	it.each([
