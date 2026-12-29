@@ -664,15 +664,7 @@ pub async fn mail_upsert_draft(
     )
     .await?;
 
-    let draft_id_opt = match req
-        .draft_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(parse_positive_id_str(raw, "draftId")?),
-        None => None,
-    };
+    let draft_id_opt = crate::parse_optional_positive_id(req.draft_id.as_deref(), "draftId")?;
 
     let mut draft_obj = Map::new();
     if let Some(to) = &req.to {

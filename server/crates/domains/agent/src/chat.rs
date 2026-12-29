@@ -12,7 +12,7 @@ use crate::{
         is_executable_attachment, sanitize_plain_text, truncate_utf8, ResponseBudget,
         UntrustedContentEnvelope, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
-    parse_reducer_json, record_agent_audit, sql, AgentError,
+    parse_optional_positive_id, parse_reducer_json, record_agent_audit, sql, AgentError,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
@@ -555,16 +555,6 @@ pub async fn chat_read_messages(
     Ok(resp)
 }
 
-fn parse_optional_positive_chat_id(
-    raw: Option<&str>,
-    field: &str,
-) -> Result<Option<i64>, AgentError> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    crate::parse_positive_id_str(trimmed, field).map(Some)
-}
-
 fn validate_chat_post_input(
     req: &AgentChatPostMessageRequest,
 ) -> Result<
@@ -581,14 +571,13 @@ fn validate_chat_post_input(
         .action
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .unwrap_or("post")
         .to_ascii_lowercase();
 
-    let channel_id = parse_optional_positive_chat_id(req.channel_id.as_deref(), "channelId")?;
-    let message_id = parse_optional_positive_chat_id(req.message_id.as_deref(), "messageId")?;
+    let channel_id = parse_optional_positive_id(req.channel_id.as_deref(), "channelId")?;
+    let message_id = parse_optional_positive_id(req.message_id.as_deref(), "messageId")?;
     let parent_id =
-        parse_optional_positive_chat_id(req.parent_message_id.as_deref(), "parentMessageId")?;
+        parse_optional_positive_id(req.parent_message_id.as_deref(), "parentMessageId")?;
 
     let body_opt = match req.body.as_deref() {
         Some(raw) => {
@@ -968,6 +957,30 @@ mod tests {
         assert!(!local_fed);
         assert_eq!(local_src, "chat");
         assert!(local_prov.is_none());
+    }
+
+    #[test]
+    fn blank_reply_target_or_action_cannot_become_a_channel_post() {
+        let mut req = AgentChatPostMessageRequest {
+            action: Some("post".into()),
+            channel_id: Some("101".into()),
+            message_id: None,
+            parent_message_id: Some(" ".into()),
+            body: Some("Reply".into()),
+            ttl_seconds: None,
+        };
+        assert!(matches!(
+            validate_chat_post_input(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        req.parent_message_id = None;
+        req.action = Some(" ".into());
+        assert!(matches!(
+            validate_chat_post_input(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        req.action = None;
+        assert!(validate_chat_post_input(&req).is_ok());
     }
 
     #[test]
