@@ -134,6 +134,55 @@ fn malformed_storage_types_are_neither_absent_nor_replaceable() {
 }
 
 #[test]
+fn wipe_latch_blocks_surviving_secrets_on_an_open_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db").to_string_lossy().into_owned();
+    let vault = GuardCore::new_with_key(path.clone(), rand::random()).unwrap();
+    let id = vault.add_totp_account(authenticator().get_url()).unwrap();
+    vault.meta_set("probe".into(), "marker".into()).unwrap();
+    let wire = push_payload(
+        &vault.push_registration_public_key_hex().unwrap(),
+        b"fixture",
+    );
+    let assertion = guard_core::PushApprovalAssertion {
+        nonce: "fixture".into(),
+        code: "123456".into(),
+        device_id: 7,
+        user_id: 11,
+        session_id: "session-1".into(),
+        issued_at: 100,
+        expires_at: 200,
+    };
+    vault.sign_push_approval(assertion.clone()).unwrap();
+    assert_eq!(
+        vault.decrypt_push_challenge(wire.clone()).unwrap(),
+        "fixture"
+    );
+
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute("INSERT INTO meta (key,value) VALUES ('wiped',X'00')", [])
+        .unwrap();
+    assert!(vault.is_wiped());
+    assert!(vault.meta_get("probe".into()).unwrap().is_none());
+    assert!(vault.list_accounts().unwrap().is_empty());
+    assert!(matches!(vault.generate_totp(id), Err(GuardError::NotFound)));
+    assert!(matches!(
+        vault.decrypt_push_challenge(wire),
+        Err(GuardError::Crypto(_))
+    ));
+    assert!(matches!(
+        vault.sign_push_approval(assertion),
+        Err(GuardError::Wiped)
+    ));
+    assert!(matches!(vault.clear_wiped(), Err(GuardError::Wiped)));
+    assert!(vault.is_wiped());
+    vault.mark_wiped().unwrap();
+    vault.clear_wiped().unwrap();
+    assert!(!vault.is_wiped());
+    assert!(vault.meta_get("probe".into()).unwrap().is_none());
+}
+
+#[test]
 fn wipe_failure_preserves_factors_and_retry_closes_open_handles() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db").to_string_lossy().into_owned();

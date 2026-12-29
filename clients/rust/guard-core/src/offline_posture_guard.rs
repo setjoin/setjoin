@@ -215,6 +215,18 @@ impl OfflinePostureGuard {
         Ok(policy)
     }
 
+    fn check_live(&mut self, live: Option<Live>, now: i64) -> Result<(), Denial> {
+        let live = live.ok_or(Denial::Unavailable)?;
+        self.observe(live)?;
+        if live.checked_at != now
+            || live.revocation_watermark < 0
+            || live.password_changed_at.is_some_and(|at| at < 0)
+        {
+            return Err(Denial::Unavailable);
+        }
+        Ok(())
+    }
+
     /// Only Ok admits. Missing authority, policy or evidence never starts grace.
     pub fn evaluate(
         &mut self,
@@ -225,11 +237,11 @@ impl OfflinePostureGuard {
         access: Access,
         now: i64,
     ) -> Result<(), Denial> {
+        // A live revocation is terminal. Other lookup failures must still let
+        // independently verified posture end grace or revoke the session.
+        let authority = self.check_live(live, now);
         if self.revoked {
             return Err(Denial::Revoked);
-        }
-        if let Some(record) = live {
-            self.observe(record)?;
         }
         if !actor.direct
             || actor.tenant_id != Some(self.binding.tenant_id)
@@ -246,13 +258,6 @@ impl OfflinePostureGuard {
         self.last_now = now;
         if now >= self.expires_at {
             return Err(Denial::InvalidSession);
-        }
-        let live = live.ok_or(Denial::Unavailable)?;
-        if live.checked_at != now
-            || live.revocation_watermark < 0
-            || live.password_changed_at.is_some_and(|at| at < 0)
-        {
-            return Err(Denial::Unavailable);
         }
         let policy = self.tighten(policy.ok_or(Denial::InvalidPolicy)?)?;
         let proof = attestation.ok_or(Denial::InvalidAttestation)?;
@@ -283,6 +288,7 @@ impl OfflinePostureGuard {
         {
             return Err(Denial::InvalidAttestation);
         }
+        authority?;
         match access {
             Access::Online => self.last_online_at = Some(now),
             Access::Offline => {
