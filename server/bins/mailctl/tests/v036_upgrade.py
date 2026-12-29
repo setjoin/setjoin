@@ -171,7 +171,7 @@ SELECT m.id,m.received_at,t.id,false FROM public.messages m
   JOIN public.tags t ON t.mailbox_id=m.mailbox_id AND t.id IN (74611,74612)
  WHERE m.mailbox_id=73611 AND m.id=74701;
 
-UPDATE public.mailboxes SET jmap_mailbox_state=37 WHERE id=73611 AND user_id=73601;
+UPDATE public.mailboxes SET jmap_mailbox_state=37,used_bytes=20 WHERE id=73611 AND user_id=73601;
 
 -- RFC 7162 applies to the disappearing location independently of JMAP's
 -- creation. A V035 recovery recorded Inbox at state 2 (MODSEQ 3). Later
@@ -734,6 +734,7 @@ def seed_archive_history(app, worker):
     rows = json.loads(history)[0]
     require(
         [row[0] for row in rows] == [74701, 74701, 74701, 74702, 74703]
+        and [r[2] for r in rows[:3] if not r[3]] == [74611, 74612]
         and rows[3][2:4] == [74611, False]
         and rows[3][4] > 0,
         "V035 whole-map Archive must preserve a label without a primary",
@@ -742,7 +743,7 @@ def seed_archive_history(app, worker):
 
 
 def exercise_archive(app, worker, history):
-    require(archive_history(worker) == history, "Archive history changed during upgrade")
+    require(archive_history(worker) == history, "upgrade changed Archive history")
     sql(
         app,
         "BEGIN;"
@@ -780,19 +781,25 @@ def exercise_archive(app, worker, history):
                 (6,74701,add_inbox,ARRAY[inbox,74611,74613],inbox,0)
             ) AS cases(ordinal,msg,patch,labels,primary_tag,delta) ORDER BY ordinal
             LOOP
-                SELECT jmap_email_state,jmap_tag_state,used_bytes INTO STRICT before_mb
+                SELECT jmap_email_state,jmap_tag_state,used_bytes,
+                       (SELECT count(*) FROM public.jmap_changes_journal j
+                         WHERE j.mailbox_id=73611 AND j.datatype='email') AS journal
+                  INTO STRICT before_mb
                   FROM public.mailboxes WHERE id=73611 AND user_id=73601;
-                SELECT jsonb_agg(jsonb_build_array(mt.tag_id,mt.imap_uid) ORDER BY mt.tag_id) INTO old_uids
+                SELECT jsonb_agg(jsonb_build_array(m.folder_id,mt.tag_id,mt.imap_uid) ORDER BY mt.tag_id) INTO old_uids
                   FROM public.messages m JOIN public.message_tags mt
                     ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
                  WHERE m.mailbox_id=73611 AND m.id=step.msg;
                 result := public.jmap_email_set_update(73611,jsonb_build_object(step.msg::text,step.patch));
-                SELECT jmap_email_state,jmap_tag_state,used_bytes INTO STRICT after_mb
+                SELECT jmap_email_state,jmap_tag_state,used_bytes,
+                       (SELECT count(*) FROM public.jmap_changes_journal j
+                         WHERE j.mailbox_id=73611 AND j.datatype='email') AS journal
+                  INTO STRICT after_mb
                   FROM public.mailboxes WHERE id=73611 AND user_id=73601;
                 SELECT m.folder_id,array_agg(mt.tag_id ORDER BY mt.tag_id) AS labels,
                        count(*) FILTER (WHERE mt.is_primary) AS primaries,
                        max(mt.tag_id) FILTER (WHERE mt.is_primary) AS primary_tag,
-                       jsonb_agg(jsonb_build_array(mt.tag_id,mt.imap_uid) ORDER BY mt.tag_id) AS uids
+                       jsonb_agg(jsonb_build_array(m.folder_id,mt.tag_id,mt.imap_uid) ORDER BY mt.tag_id) AS uids
                   INTO STRICT memberships FROM public.messages m JOIN public.message_tags mt
                     ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
                  WHERE m.mailbox_id=73611 AND m.id=step.msg GROUP BY m.folder_id;
@@ -802,7 +809,8 @@ def exercise_archive(app, worker, history):
                    OR after_mb.jmap_email_state<>before_mb.jmap_email_state+step.delta
                    OR after_mb.jmap_tag_state<>before_mb.jmap_tag_state+step.delta
                    OR after_mb.used_bytes<>before_mb.used_bytes
-                   OR memberships.labels IS DISTINCT FROM step.labels
+                   OR after_mb.journal<>before_mb.journal+step.delta
+                   OR memberships.labels IS DISTINCT FROM ARRAY(SELECT t FROM unnest(step.labels) t ORDER BY t)
                    OR memberships.primaries<>(step.primary_tag IS NOT NULL)::integer
                    OR memberships.primary_tag IS DISTINCT FROM step.primary_tag
                    OR (step.primary_tag IS NOT NULL AND memberships.folder_id IS DISTINCT FROM step.primary_tag)
@@ -817,7 +825,7 @@ def exercise_archive(app, worker, history):
         ROLLBACK;
         """,
     )
-    require(archive_history(worker) == history, "Archive probe left durable side effects")
+    require(archive_history(worker) == history, "Archive probe left changes")
 
 
 # Another source accepts the same batch UUID as the completed page. One
@@ -884,12 +892,12 @@ def seed_open_page(worker):
     )
     history = open_page_history(worker)
     batches, inbox = json.loads(history)[4:6]
+    status = [(r["object_key"], r["state"]) for r in inbox]
     require(
         len(batches) == 1
         and batches[0]["state"] == "draining"
         and batches[0]["entry_count"] == 2
-        and [(r["object_key"], r["state"]) for r in inbox]
-        == [("first", "applied"), ("second", "pending")],
+        and status == [("first", "applied"), ("second", "pending")],
         "missing V035 partial AD page",
     )
     return history
@@ -1205,7 +1213,7 @@ def check_state(dsn, worker, *, upgraded):
         sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
-    require(sql(dsn, MAILBOX_INVOKERS) == "t", "mailbox and email invokers lost caller authority")
+    require(sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail invoker grants")
     require(
         sql(
             dsn,
@@ -1911,9 +1919,7 @@ def exercise_replay_drift(dsn, owner, run):
             )
 
     saved = sql(owner, f"SELECT pg_get_functiondef('{EMAIL_UPDATE}'::regprocedure)")
-    stale = saved.replace(
-        "COALESCE(v_added_location, v_old_folder)", "v_old_folder", 1
-    )
+    stale = saved.replace("COALESCE(v_added_location, v_old_folder)", "v_old_folder", 1)
     require(stale != saved, "missing Archive Undo implementation")
     reject_drift(
         dsn,
