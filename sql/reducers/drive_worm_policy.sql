@@ -6,7 +6,7 @@ RETURNS TABLE(mode text,deadline timestamptz)
 LANGUAGE sql STABLE SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp AS $$
   WITH refs AS (
-    SELECT v.file_node_id,s.classification,s.worm_mode,
+    SELECT v.id AS version_id,v.file_node_id,s.classification,s.worm_mode,
            CASE WHEN s.classification='gxp'
                 THEN v.created_at+make_interval(days=>s.retention_days) END AS until_at
       FROM public.drive_version_chunks vc
@@ -20,9 +20,14 @@ SET search_path = pg_catalog, public, pg_temp AS $$
       FROM refs
   )
   SELECT CASE WHEN r.strict OR EXISTS (
+           -- A historical attachment can live in a regular, unbound space.
+           -- Only its exact content revision and channel can strengthen the
+           -- policy. The independent GXP Drive reference below grants authority.
            SELECT 1 FROM refs f
-           JOIN public.chat_message_attachments a ON a.file_node_id=f.file_node_id
-           JOIN public.chat_channels ch ON ch.id=a.channel_id
+           JOIN public.chat_message_attachments a
+             ON a.version_id=f.version_id AND a.file_node_id=f.file_node_id
+           JOIN public.chat_messages m ON m.id=a.message_id AND m.channel_id=a.channel_id
+           JOIN public.chat_channels ch ON ch.id=m.channel_id
            WHERE p_scope_key='g' AND ch.classification='gxp' AND ch.worm_mode='compliance'
          ) THEN 'compliance'
          WHEN p_scope_key='g' THEN 'governance'

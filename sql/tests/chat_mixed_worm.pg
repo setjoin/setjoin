@@ -1,6 +1,6 @@
 -- A later Chat upgrade must supersede an earlier Drive governance ACK.
 BEGIN;
-SELECT plan(24);
+SELECT plan(31);
 SELECT mk_account('mixed-worm') AS mb \gset
 SELECT user_id AS actor FROM mailboxes WHERE id=:mb \gset
 INSERT INTO admin_role_groups(name,permissions)
@@ -149,5 +149,46 @@ SELECT is((SELECT worm_pending FROM drive_chunks WHERE scope_key='g' AND sha256=
    false,'a repeated request leaves fresh evidence in place');
 SELECT is((SELECT array_agg(user_id) FROM chat_audit_log WHERE channel_id=:ch AND action='classification.change'),
    ARRAY[:actor::bigint],'one classification event belongs to the verified actor');
+
+-- Give every negative key an independent GXP content owner. An empty
+-- policy would otherwise hide a bad Chat join behind the Drive gate.
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+SELECT :governed,:drive_node,repeat(n::text,64),10,:actor FROM generate_series(5,7) n;
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+SELECT v.id,'content',0,'g',v.content_sha256 FROM drive_file_versions v
+ WHERE v.space_id=:governed AND v.file_node_id=:drive_node AND v.author_user_id=:actor
+   AND v.content_sha256 IN (repeat('5',64),repeat('6',64),repeat('7',64));
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+VALUES (:governed,:drive_node,repeat('1',64),4194304,:actor) RETURNING id AS scoped_v \gset
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+VALUES (:scoped_v,'content',0,'s'||:governed,repeat('1',64));
+UPDATE drive_chunks SET worm_applied_until=now()+interval '110 days 1 microsecond'
+ WHERE scope_key='g' AND sha256=repeat('6',64);
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('5',64))),'governance',
+   'a preview in the attached version cannot strengthen independent Drive content');
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('6',64))),'governance',
+   'an unattached revision of the same file keeps its own mode');
+SELECT is((SELECT deadline FROM drive_worm_policy('g',repeat('6',64))),
+   now()+interval '110 days 1 microsecond','a different revision cannot shorten the finite prior ACK');
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('7',64))),'governance',
+   'a foreign channel, mismatched message or mismatched file cannot strengthen a Drive lock');
+SELECT is((SELECT mode FROM drive_worm_policy('s'||:governed,repeat('1',64))),'governance',
+   'the same digest in a different object scope keeps the Drive mode');
+RESET ROLE;
+
+SAVEPOINT historical_attachment;
+UPDATE drive_spaces SET chat_channel_id=NULL WHERE id=:room AND owner_user_id=:actor AND chat_channel_id=:ch;
+INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes,ordinal)
+VALUES (:ch,:msg,:chat_node,:old_cv,'historical',10,5);
+SET LOCAL ROLE setjoin_worker;
+SELECT ok((SELECT mode='compliance' AND deadline=now()+interval '110 days 1 microsecond'
+             FROM drive_worm_policy('g',repeat('6',64))),
+   'a matching historical attachment in an unbound regular space contributes compliance');
+ROLLBACK TO historical_attachment;
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('6',64))),'governance',
+   'rolling back the matching attachment leaves no policy contribution');
+RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;
