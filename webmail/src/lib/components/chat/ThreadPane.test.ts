@@ -107,6 +107,27 @@ describe('ThreadPane', () => {
 		expect(screen.getByPlaceholderText('Reply in thread…')).toBeTruthy();
 	});
 
+	it('keeps newer thread edits and deletions until channel replay catches up', async () => {
+		const root = msg({ body: 'old root' });
+		const reply = msg({ messageId: 2, parentMessageId: 1, seq: 2, body: 'old reply' });
+		chatStore.messagesByChannel[1] = [root, reply];
+		threadMessages.mockResolvedValue([
+			{ ...root, seq: 3, body: 'edited root', editedAt: '2026-07-11T00:01:00Z' },
+			{ ...reply, seq: 4, body: '', deletedAt: '2026-07-11T00:02:00Z' },
+		]);
+		render(ThreadPane, { parentId: 1, channelId: 1, onClose: vi.fn() });
+		await screen.findByText('Message deleted');
+		expect(screen.getByTestId('msg-1')).toHaveTextContent('edited root');
+		expect(screen.queryByText(/old root|old reply/)).toBeNull();
+
+		chatStore.messagesByChannel[1][0] = {
+			...root, seq: 5, body: 'latest root', editedAt: '2026-07-11T00:03:00Z',
+		};
+		await tick();
+		expect(screen.getByTestId('msg-1')).toHaveTextContent('latest root');
+		expect(screen.getByTestId('msg-2')).toHaveTextContent('Message deleted');
+	});
+
 	it('a new reply landing in the store (live push) appears without a re-fetch', async () => {
 		threadMessages.mockResolvedValue([msg({ messageId: 1, seq: 1, body: 'root' })]);
 		render(ThreadPane, { parentId: 1, channelId: 1, onClose: vi.fn() });

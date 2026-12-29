@@ -52,20 +52,18 @@
 		channelId,
 		roster = [],
 		selfUserId = null,
+		canModerate = false,
 		presenceByUserId = {},
 		onOpenThread,
 	}: {
 		channelId: number;
 		roster?: RosterMember[];
 		selfUserId?: number | null;
+		canModerate?: boolean;
 		presenceByUserId?: Record<number, LocalPresence | null>;
 		onOpenThread?: (messageId: number) => void;
 	} = $props();
 
-	let canModerate = $derived.by(() => {
-		const role = roster.find((m) => m.userId === selfUserId)?.role;
-		return role === 'owner' || role === 'admin';
-	});
 	// Pillar C2 Task 7 — threaded to MessageRow so its edit/delete
 	// confirmations can carry the ratified Q1 divergence warning ONLY inside
 	// a federated room (a plain channel/DM keeps its existing, warning-free
@@ -142,11 +140,7 @@
 		const grew = list.length > prevLength;
 		const tailChanged = currentLast !== prevLastMessageId;
 		if (grew && tailChanged) {
-			if (chatStore.atBottom) {
-				void tick().then(() => {
-					if (containerEl) containerEl.scrollTop = containerEl.scrollHeight;
-				});
-			}
+			if (chatStore.atBottom && containerEl) containerEl.scrollTop = containerEl.scrollHeight;
 			markReadIfEligible();
 			if (skipAnnounce) skipAnnounce = false;
 			else announcement = t('chat.messageList.newMessage');
@@ -168,6 +162,15 @@
 		void maybeLoadOlder();
 	}
 
+	// Capture the viewport just before the prepend renders, after any scrolling
+	// or live arrivals during the history request.
+	let historyDistance = 0;
+	$effect.pre(() => {
+		if (!loadingOlder || !containerEl) return;
+		messages;
+		historyDistance = containerEl.scrollHeight - containerEl.scrollTop;
+	});
+
 	async function maybeLoadOlder(): Promise<void> {
 		if (loadingOlder || exhausted || !containerEl) return;
 		if (containerEl.scrollTop > NEAR_TOP_PX) return;
@@ -175,8 +178,6 @@
 		if (!oldest) return;
 		const revision = historyRevision;
 		loadingOlder = true;
-		const prevScrollHeight = containerEl.scrollHeight;
-		const prevScrollTop = containerEl.scrollTop;
 		try {
 			const added = await chatStore.loadOlderMessages(channelId, oldest.seq);
 			if (revision !== historyRevision) return;
@@ -185,7 +186,7 @@
 				return;
 			}
 			await tick();
-			if (revision === historyRevision && containerEl) containerEl.scrollTop = containerEl.scrollHeight - prevScrollHeight + prevScrollTop;
+			if (revision === historyRevision && containerEl) containerEl.scrollTop = containerEl.scrollHeight - historyDistance;
 		} finally {
 			if (revision === historyRevision) loadingOlder = false;
 		}

@@ -92,7 +92,10 @@
 		const live = channelRows.filter((r) => r.messageId === parentId || r.parentMessageId === parentId);
 		const byId = new SvelteMap<number, StoreMessage>();
 		for (const r of seedRows) byId.set(r.messageId, r);
-		for (const r of live) byId.set(r.messageId, r); // live push data supersedes the seed
+		for (const r of live) {
+			const seed = byId.get(r.messageId);
+			if (!seed || r.seq >= seed.seq) byId.set(r.messageId, r);
+		}
 		return [...byId.values()].sort((a, b) => a.seq - b.seq);
 	});
 

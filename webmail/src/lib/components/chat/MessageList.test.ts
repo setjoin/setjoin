@@ -255,6 +255,27 @@ describe('MessageList', () => {
 		expect(scroller.scrollTop).toBe(scroller.scrollHeight - preLoadScrollHeight);
 	});
 
+	it('anchors a delayed prepend to the latest scroll position after a live append', async () => {
+		const page = Promise.withResolvers<StoreMessage[]>();
+		listMessages.mockReturnValueOnce(page.promise);
+		chatStore.messagesByChannel[1] = [5, 6, 7, 8, 9].map((seq) => msg({ messageId: seq, seq }));
+		render(MessageList, { channelId: 1 });
+		const log = screen.getByTestId('message-list-scroll');
+		stubScrollMetrics(log, { clientHeight: 200, scrollTop: 10 });
+		await fireEvent.scroll(log);
+		await tick();
+		expect(log.scrollTop).toBe(10);
+		expect(listMessages).toHaveBeenCalledWith(1, { beforeSeq: 5, limit: 50 });
+		chatStore.messagesByChannel[1].push(msg({ messageId: 10, seq: 10 }));
+		await tick();
+		log.scrollTop = 160;
+		await fireEvent.scroll(log);
+		page.resolve([msg({ messageId: 4, seq: 4 })]);
+		await screen.findByTestId('msg-4');
+		await waitFor(() => expect(log.scrollTop).toBe(260));
+		expect(chatStore.atBottom).toBe(false);
+	});
+
 	it('mark-read fires on bottom-scroll and on window focus (delegates to store.markReadDebounced, gated there)', async () => {
 		chatStore.conversations = [conv({ changeSeq: 9 })];
 		chatStore.messagesByChannel[1] = [msg({ messageId: 1, seq: 1 })];

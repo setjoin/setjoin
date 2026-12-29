@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import MessageRow, { sameGroup } from './MessageRow.svelte';
 import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
@@ -273,6 +274,45 @@ describe('MessageRow', () => {
 			Reflect.deleteProperty(chatStore, 'deleteMessage');
 		});
 
+		it('serializes saves and keeps text typed while the first edit is pending', async () => {
+			const first = Promise.withResolvers<void>();
+			chatStore.editMessage = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+			render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText('Edit'));
+			const input = screen.getByRole('textbox');
+			const save = screen.getByRole('button', { name: 'Save' });
+			await fireEvent.input(input, { target: { value: 'first' } });
+			await fireEvent.click(save);
+			await fireEvent.input(input, { target: { value: 'second' } });
+			expect(save).toBeDisabled();
+			await fireEvent.click(save);
+			expect(chatStore.editMessage).toHaveBeenCalledExactlyOnceWith(1, 1, 'first');
+			first.resolve();
+			await waitFor(() => expect(save).toBeEnabled());
+			expect(screen.getByRole('textbox')).toHaveValue('second');
+			await fireEvent.click(save);
+			expect(chatStore.editMessage).toHaveBeenNthCalledWith(2, 1, 1, 'second');
+			await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+		});
+
+		it('blocks another delete or edit until a pending delete fails', async () => {
+			const request = Promise.withResolvers<void>();
+			chatStore.deleteMessage = vi.fn().mockReturnValueOnce(request.promise);
+			render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			const more = screen.getByLabelText('More actions');
+			await fireEvent.click(more);
+			await fireEvent.click(screen.getByText('Delete'));
+			await fireEvent.click(more);
+			expect(screen.getByText('Edit')).toBeDisabled();
+			expect(screen.getByText('Delete')).toBeDisabled();
+			await fireEvent.click(screen.getByText('Delete'));
+			expect(chatStore.deleteMessage).toHaveBeenCalledExactlyOnceWith(1, 1);
+			request.reject(chatError('BZ161', 'access denied'));
+			await waitFor(() => expect(screen.getByText('Delete')).toBeEnabled());
+			expect(screen.getByText('Edit')).toBeEnabled();
+		});
+
 		it('an edit rejected with BZ193 keeps the edit box open and toasts the WORM-specific reason', async () => {
 			chatStore.editMessage = vi.fn().mockRejectedValue(chatError('BZ193', 'conflict'));
 			render(MessageRow, { ...baseProps, isMine: true, message: msg({ body: 'hello' }) });
@@ -539,6 +579,23 @@ describe('MessageRow — A3 QoL Task 15: read receipts (DES-010)', () => {
 		render(MessageRow, { ...baseProps, message: m, isMine: true });
 		await waitFor(() => expect(chatApi.getChannelReaders).toHaveBeenCalledWith(1));
 		await waitFor(() => expect(screen.getByText('Read by 1')).toBeTruthy()); // self excluded, only user 2 caught up
+	});
+
+	it('ignores a late reader snapshot for the prior sequence after an edit', async () => {
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof chatApi.getChannelReaders>>>();
+		vi.mocked(chatApi.getChannelReaders).mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce([{ userId: 2, lastReadSeq: 6 }]);
+		chatStore.selfUserId = 1;
+		const message = msg({ authorId: 1, seq: 5 });
+		chatStore.messagesByChannel[1] = [message];
+		const { rerender } = render(MessageRow, { ...baseProps, message, isMine: true });
+		await waitFor(() => expect(chatApi.getChannelReaders).toHaveBeenCalledTimes(1));
+		await rerender({ message: { ...message, seq: 6, editedAt: '2026-07-11T00:01:00Z' } });
+		await screen.findByText('Read by 1');
+		first.resolve([{ userId: 2, lastReadSeq: 5 }, { userId: 3, lastReadSeq: 5 }]);
+		await first.promise;
+		await tick();
+		expect(screen.getByText('Read by 1')).toBeTruthy();
 	});
 
 	it('no read-receipt UI on a message that is not my own latest', () => {
@@ -926,6 +983,20 @@ describe('MessageRow — Pillar C2 Task 7: federation gap marker + divergence wa
 
 		await rerender({ ...baseProps, isMine: true, isFederatedRoom: true, message: msg({ messageId: 72 }) });
 		expect(screen.getByText(/other member organizations keep the original message/)).toBeTruthy();
+	});
+
+	it('retires a pending confirmation and reaction controls when replay deletes the row', async () => {
+		const message = msg({ reactions: [{ emoji: '👍', count: 1, mine: false }] });
+		const { rerender } = render(MessageRow, { ...baseProps, message, canModerate: true, isFederatedRoom: true });
+		expect(screen.getByRole('button', { name: '👍 1' })).toBeEnabled();
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByText('Delete'));
+		expect(screen.getByText('Delete this message?')).toBeTruthy();
+		await rerender({ message: { ...message, seq: 2, deletedAt: '2026-07-11T00:01:00Z' } });
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByText('Delete this message?')).toBeNull();
+		expect(screen.queryByRole('button', { name: '👍 1' })).toBeNull();
+		expect(chatApi.deleteMessage).not.toHaveBeenCalled();
 	});
 
 	it('deleting in a federated room opens a confirm dialog with the divergence warning (no immediate delete)', async () => {
