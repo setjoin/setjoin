@@ -134,6 +134,14 @@ fn listener_setting(
     }
 }
 
+pub(super) fn shared_listen_hub_dsn(
+    get: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    let request = listener_setting("DB_DSN", get("DB_DSN"))?.filter(|dsn| !dsn.is_empty());
+    let direct = listener_setting("DB_DIRECT_DSN", get("DB_DIRECT_DSN"))?;
+    Ok(direct.filter(|dsn| !dsn.is_empty()).or(request))
+}
+
 fn listen_hub_plan(
     injected: bool,
     build_factory: bool,
@@ -189,12 +197,11 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let configuration_exec = std::env::var("DB_DSN")
-        .ok()
+    let listener_env = |name: &str| listener_setting(name, std::env::var(name));
+    let configuration_exec = listener_env("DB_DSN")?
         .filter(|s| !s.is_empty())
         .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
-    let listener_env = |name: &str| listener_setting(name, std::env::var(name));
     let listen = listener_env("GATEWAY_LISTEN")?
         .unwrap_or_else(|| format!("{}:8090", std::net::Ipv4Addr::LOCALHOST));
     let has_https = options.activated.https.is_some();
@@ -1975,6 +1982,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         for name in [
+            "DB_DSN",
             "GATEWAY_LISTEN",
             "GATEWAY_TRUSTED_PROXIES",
             "GATEWAY_MAX_CONNECTIONS",
@@ -1990,6 +1998,36 @@ mod tests {
                 Err(format!("{name} must be UTF-8"))
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_listen_hub_rejects_malformed_dsns_before_fallback() {
+        use std::env::VarError;
+        use std::os::unix::ffi::OsStringExt;
+
+        for invalid in ["DB_DSN", "DB_DIRECT_DSN"] {
+            let result = shared_listen_hub_dsn(|name| {
+                if name == invalid {
+                    let bytes = std::ffi::OsString::from_vec(vec![0xff]);
+                    Err(VarError::NotUnicode(bytes))
+                } else {
+                    Ok("valid".to_owned())
+                }
+            });
+            assert_eq!(result, Err(format!("{invalid} must be UTF-8")));
+        }
+        for direct in [Err(VarError::NotPresent), Ok(String::new())] {
+            let result = shared_listen_hub_dsn(|name| match name {
+                "DB_DIRECT_DSN" => direct.clone(),
+                _ => Ok("request".to_owned()),
+            });
+            assert_eq!(result, Ok(Some("request".to_owned())));
+        }
+        assert_eq!(
+            shared_listen_hub_dsn(|name| Ok(name.to_owned())),
+            Ok(Some("DB_DIRECT_DSN".to_owned()))
+        );
     }
 
     #[cfg(unix)]
