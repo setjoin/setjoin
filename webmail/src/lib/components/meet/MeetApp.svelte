@@ -369,7 +369,7 @@
 	 *  interactions including the OS picker, never ending the meeting. */
 	function presentationFallback(): void {
 		void store.presentation.end();
-		void store.room?.toggleScreenShare();
+		if (store.room && !store.room.screenSharing) void store.room.toggleScreenShare();
 	}
 
 	async function doKick(identity: string): Promise<void> {
@@ -797,6 +797,7 @@
 					onPresentDocument={
 						store.presentation.enabled &&
 						store.currentBreakoutId === null &&
+						!store.whiteboardOpen &&
 						!store.presentation.isLive &&
 						!store.presentation.isPreviewing
 							? () => (store.presentation.pickerOpen = true)

@@ -107,6 +107,20 @@ describe('Meet recap viewer', () => {
 		expect(screen.getByRole('status')).toHaveTextContent(/retention period/);
 	});
 
+	it('redacts the recap on a negative clock at mount and before a request', async () => {
+		vi.setSystemTime(-1);
+		const { container, onRequest } = setup();
+		expectRedacted(container);
+		vi.setSystemTime(1000);
+		document.dispatchEvent(new Event('visibilitychange'));
+		await tick();
+		const button = screen.getByRole('button', { name: 'Play recording' });
+		vi.setSystemTime(-1);
+		await fireEvent.click(button);
+		expect(onRequest).not.toHaveBeenCalled();
+		expectRedacted(container);
+	});
+
 	it('rechecks the clock before dispatching when a timer is delayed', async () => {
 		const { container, onRequest } = setup();
 		const button = screen.getByRole('button', { name: 'Play recording' });

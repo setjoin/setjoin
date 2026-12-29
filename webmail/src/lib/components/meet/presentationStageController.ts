@@ -12,6 +12,7 @@ function own(source: object, key: string) {
 // Office permits omitted visibility. Reject accessors and inherited fields,
 // and never retain the original deck, even while presenting.
 function projectDeck(slides: readonly OfficeSlide[]) {
+	if (!Array.isArray(slides)) return null;
 	const pages: (readonly string[])[] = [];
 	const deck: OfficeSlide[] = [];
 	for (let i = 0; i < slides.length; i++) {

@@ -227,11 +227,19 @@ describe('PreJoin', () => {
 		await fireEvent.click(blur);
 		expect(blur).toHaveAttribute('aria-pressed', 'true');
 
-		setBlur.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+		const pending = Promise.withResolvers<boolean>();
+		setBlur.mockClear().mockResolvedValueOnce(true).mockReturnValueOnce(pending.promise);
 		await fireEvent.change(camera, { target: { value: 'laptop' } });
+		await vi.waitFor(() => expect(setBlur).toHaveBeenCalledTimes(2));
+		const join = screen.getByRole('button', { name: 'Join' });
+		expect(join).toBeDisabled();
+		await fireEvent.click(join);
+		expect(onJoin).not.toHaveBeenCalled();
+		pending.resolve(false);
 		await vi.waitFor(() => expect(blur).toHaveAttribute('aria-pressed', 'false'));
 		expect(setBlur).toHaveBeenLastCalledWith(expect.any(FakeLocalVideoTrack), true);
-		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		expect(join).toBeEnabled();
+		await fireEvent.click(join);
 		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ videoDeviceId: 'laptop', blurEnabled: false }));
 	});
 

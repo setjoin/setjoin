@@ -177,6 +177,21 @@ describe('PresentationStage — presenter surface', () => {
 		await vi.waitFor(() => expect(store.pageIndex).toBe(0));
 	});
 
+	it('leaves modified, composing and already handled arrows out of shared navigation', async () => {
+		const { store } = await mountedStage({});
+		const navigate = vi.spyOn(store, 'navigate');
+		const stage = screen.getByTestId('presentation-stage');
+		for (const flags of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { isComposing: true }]) {
+			const event = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true, ...flags });
+			stage.dispatchEvent(event);
+			expect(event.defaultPrevented).toBe(false);
+		}
+		const handled = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+		handled.preventDefault();
+		stage.dispatchEvent(handled);
+		expect(navigate).not.toHaveBeenCalled();
+	});
+
 	it('arrow keys navigate only within the stage region', async () => {
 		const { store } = await mountedStage({});
 		const stage = screen.getByTestId('presentation-stage');

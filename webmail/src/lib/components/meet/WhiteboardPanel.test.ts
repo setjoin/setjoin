@@ -76,6 +76,36 @@ describe('WhiteboardPanel — mount wiring', () => {
 		expect(room.sendWhiteboard).toHaveBeenCalledWith(['delta']);
 	});
 
+	it('retires the old canvas and its callbacks when the room changes', async () => {
+		const first = fakeRoom();
+		const second = fakeRoom();
+		const oldHandle = fakeHandle();
+		const newHandle = fakeHandle();
+		mountWhiteboardMock.mockReturnValueOnce(oldHandle).mockReturnValueOnce(newHandle);
+		const { rerender, unmount } = render(WhiteboardPanel, {
+			room: first, theme: 'light', chatChannelId: 42, onClose: vi.fn(),
+		});
+		await waitFor(() => expect(wireRoomSyncMock).toHaveBeenCalledWith(first, oldHandle));
+		const old = mountWhiteboardMock.mock.calls[0][1] as MountWhiteboardOptions;
+		await rerender({ room: second });
+		await waitFor(() => expect(wireRoomSyncMock).toHaveBeenCalledWith(second, newHandle));
+		expect(oldHandle.unmount).toHaveBeenCalledOnce();
+		expect(first.onWhiteboard).toHaveBeenCalledWith(null);
+		expect(first.onWhiteboardRequest).toHaveBeenCalledWith(null);
+		old.onChange(['old']);
+		old.onFull?.();
+		expect(toasts).toHaveLength(0);
+		expect(first.sendWhiteboard).not.toHaveBeenCalled();
+		expect(second.sendWhiteboard).not.toHaveBeenCalled();
+		const current = mountWhiteboardMock.mock.calls[1][1] as MountWhiteboardOptions;
+		current.onChange(['new']);
+		unmount();
+		current.onChange(['late']);
+		current.onExport?.(new Blob(['png'], { type: 'image/png' }));
+		expect(chatStore.openChannel).not.toHaveBeenCalled();
+		expect(second.sendWhiteboard).toHaveBeenCalledExactlyOnceWith(['new']);
+	});
+
 	it('hides the export callback entirely when there is no bridged chat channel', async () => {
 		render(WhiteboardPanel, { room: fakeRoom(), theme: 'light', chatChannelId: null, onClose: vi.fn() });
 		await waitFor(() => expect(mountWhiteboardMock).toHaveBeenCalledTimes(1));

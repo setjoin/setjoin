@@ -19,9 +19,9 @@
 	// B2 retro F9: localized instead of a hardcoded "Xh Ym" — de/zh get their
 	// own unit words via the existing `t()` param-substitution path.
 	function durationLabel(row: AttendanceRow): string {
-		if (!row.joinedAt) return '—';
+		if (!row.joinedAt || !row.leftAt) return '—';
 		const start = new SvelteDate(row.joinedAt).getTime();
-		const end = row.leftAt ? new SvelteDate(row.leftAt).getTime() : Date.now();
+		const end = new SvelteDate(row.leftAt).getTime();
 		const ms = end - start;
 		if (!(ms > 0)) return '—';
 		const totalMinutes = Math.round(ms / 60000);

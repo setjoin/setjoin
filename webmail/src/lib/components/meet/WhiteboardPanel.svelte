@@ -15,7 +15,6 @@
 	// as-is — the ONE sanctioned exception to this app's token-only styling
 	// contract. Everything OUTSIDE the canvas (this panel's own header/
 	// loading state) stays token-styled like every other Meet surface.
-	import { onDestroy, onMount } from 'svelte';
 	import type { MeetRoom } from '$lib/meet/room.svelte';
 	import type { WhiteboardHandle, WhiteboardTheme } from '$lib/meet/whiteboard';
 	import { chatStore } from '$lib/chat/store.svelte';
@@ -45,6 +44,10 @@
 	let prevKey: { room: MeetRoom; channelId: number | null; exporting: boolean } | undefined;
 	$effect.pre(() => {
 		if (prevKey && prevKey.room === room && prevKey.channelId === chatChannelId) return;
+		if (prevKey?.room !== room) {
+			loading = true;
+			mountFailed = false;
+		}
 		prevKey = { room, channelId: chatChannelId, exporting: false };
 	});
 
@@ -76,23 +79,27 @@
 		}
 	}
 
-	onMount(() => {
+	$effect(() => {
+		const owner = room;
 		let cancelled = false;
 		void (async () => {
 			try {
 				// Lazy by construction: this is the ONLY import of this module
 				// anywhere in the app, and it is dynamic — see the test guard.
 				const { mountWhiteboard, wireRoomSync } = await import('$lib/meet/whiteboard');
-				if (cancelled || !canvasEl) return;
-				const owner = room;
+				if (cancelled || owner !== room || !canvasEl) return;
 				const channelId = chatChannelId;
 				handle = mountWhiteboard(canvasEl, {
 					theme,
-					onChange: (elements) => room.sendWhiteboard(elements),
-					onExport: channelId != null ? (blob) => void exportToChat(blob, owner, channelId) : undefined,
-					onFull: () => showToast(t('meet.wb.full')),
+					onChange: (elements) => !cancelled && owner === room && owner.sendWhiteboard(elements),
+					onExport: channelId != null ? (blob) => {
+						if (!cancelled) void exportToChat(blob, owner, channelId);
+					} : undefined,
+					onFull: () => {
+						if (!cancelled) showToast(t('meet.wb.full'));
+					},
 				});
-				wireRoomSync(room, handle);
+				wireRoomSync(owner, handle);
 			} catch {
 				if (!cancelled) mountFailed = true;
 			} finally {
@@ -101,20 +108,17 @@
 		})();
 		return () => {
 			cancelled = true;
+			// B3 retro fix (design #9): unregister the room's wb listeners — they
+			// were wired to THIS panel's handle by wireRoomSync (whiteboard.ts);
+			// leaving them registered would let an incoming wb/wb_req frame call
+			// into a now-unmounted Excalidraw handle the next time one arrives,
+			// right up until (if ever) a future WhiteboardPanel re-mounts and
+			// overwrites them.
+			owner.onWhiteboard(null);
+			owner.onWhiteboardRequest(null);
+			handle?.unmount();
+			handle = null;
 		};
-	});
-
-	onDestroy(() => {
-		handle?.unmount();
-		handle = null;
-		// B3 retro fix (design #9): unregister the room's wb listeners — they
-		// were wired to THIS panel's handle by wireRoomSync (whiteboard.ts);
-		// leaving them registered would let an incoming wb/wb_req frame call
-		// into a now-unmounted Excalidraw handle the next time one arrives,
-		// right up until (if ever) a future WhiteboardPanel re-mounts and
-		// overwrites them.
-		room.onWhiteboard(null);
-		room.onWhiteboardRequest(null);
 	});
 
 	// D9: kept in sync with the app theme. No reactive theme store exists

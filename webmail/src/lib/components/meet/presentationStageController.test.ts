@@ -117,6 +117,18 @@ describe('PresentationStageController', () => {
 		expect(stage.applyCheckpoint(fresh, cp, slides, lease)).toBe(false);
 	});
 
+	it('clears the previous frame on a missing or array-like deck without reading its length', () => {
+		const read = vi.fn(() => 2);
+		const malformed = { 0: slides[0], 1: slides[2], get length() { return read(); } };
+		for (const deck of [null, malformed]) {
+			const stage = start();
+			expect(stage.applyCheckpoint(stage.connection, cp, deck as unknown as typeof slides)).toBe(false);
+			expect(stage.audienceFrame).toBeNull();
+			expect(stage.controlState).toBe('disconnected');
+		}
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('rejects inconsistent presenter identity and accessor-backed public text', () => {
 		const stage = start();
 		expect(stage.applyCheckpoint(stage.connection, { ...cp, amPresenter: true }, slides)).toBe(false);
