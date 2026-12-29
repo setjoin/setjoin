@@ -10,7 +10,9 @@ export const DEFAULT_BASE_DELAY_MS = 1000;
 export const DEFAULT_MAX_DELAY_MS = 60_000;
 export const DEFAULT_STABLE_UPTIME_MS = 15_000;
 
-const MAX_EXPONENT = 30;
+// Browser timers convert delays to signed 32-bit milliseconds before scheduling.
+const MAX_EXPONENT = 31;
+const MAX_TIMER_DELAY_MS = 2 ** MAX_EXPONENT - 1;
 
 export interface ReconnectBackoffOptions {
 	/** Base delay in ms for attempt 0 (default: 1000 ms). */
@@ -38,7 +40,7 @@ function clampUnitRandom(raw: number): number {
 }
 
 /**
- * Computes the uncapped-jitter exponential ceiling `min(maxDelayMs, baseDelayMs * 2^attempt)`.
+ * Computes the exponential ceiling before jitter, bounded by the configured cap and timer range.
  */
 export function computeBackoffCeilingMs(
 	attempt: number,
@@ -46,9 +48,9 @@ export function computeBackoffCeilingMs(
 	maxDelayMs = DEFAULT_MAX_DELAY_MS,
 ): number {
 	const safeBase = Math.max(0, Number.isFinite(baseDelayMs) ? baseDelayMs : DEFAULT_BASE_DELAY_MS);
-	const safeMax = Math.max(safeBase, Number.isFinite(maxDelayMs) ? maxDelayMs : DEFAULT_MAX_DELAY_MS);
+	const safeMax = Math.max(0, Number.isFinite(maxDelayMs) ? maxDelayMs : DEFAULT_MAX_DELAY_MS);
 	const safeAttempt = Math.min(MAX_EXPONENT, Math.max(0, Math.floor(Number.isFinite(attempt) ? attempt : 0)));
-	return Math.min(safeMax, safeBase * 2 ** safeAttempt);
+	return Math.min(MAX_TIMER_DELAY_MS, safeMax, safeBase * 2 ** safeAttempt);
 }
 
 /**
@@ -66,7 +68,7 @@ export function computeFullJitterDelayMs(
 }
 
 /**
- * Computes a jittered steady-state poll interval in `[baseIntervalMs, baseIntervalMs + jitterMs]`.
+ * Computes an additive jittered poll interval, saturating at the browser timer limit.
  * Keeping jitter additive preserves server rate ceilings like `<= 1 / 60s` while
  * desynchronizing clients that mounted or reconnected together.
  */
@@ -77,9 +79,8 @@ export function computeJitteredIntervalMs(
 ): number {
 	const safeBase = Math.max(0, Number.isFinite(baseIntervalMs) ? baseIntervalMs : 0);
 	const safeJitter = Math.max(0, Number.isFinite(jitterMs) ? jitterMs : 0);
-	if (safeJitter === 0) return safeBase;
-	const unit = clampUnitRandom(random());
-	return safeBase + (unit >= 1 ? safeJitter : Math.floor(unit * safeJitter));
+	const unit = safeJitter === 0 ? 0 : clampUnitRandom(random());
+	return Math.min(MAX_TIMER_DELAY_MS, safeBase + (unit >= 1 ? safeJitter : Math.floor(unit * safeJitter)));
 }
 
 /**
@@ -110,7 +111,8 @@ export class ReconnectBackoff {
 		);
 		// Defer global lookups until call time so Vitest fake timers and spies take effect.
 		this.#random = options.random ?? (() => Math.random());
-		this.#now = options.now ?? (() => Date.now());
+		// Wall-clock adjustments must not change the observed connection uptime.
+		this.#now = options.now ?? (() => performance.now());
 	}
 
 	/** Current attempt index that will be used on the next disconnect (unless reset by stability). */
@@ -118,7 +120,7 @@ export class ReconnectBackoff {
 		return this.#attempt;
 	}
 
-	/** Timestamp when the current connection became healthy, or null if disconnected. */
+	/** Connection start on the configured clock (performance.now by default), or null if disconnected. */
 	get connectedAt(): number | null {
 		return this.#connectedAt;
 	}
