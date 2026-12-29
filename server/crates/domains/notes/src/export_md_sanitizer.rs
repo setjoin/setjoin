@@ -425,7 +425,7 @@ fn destination(input: &str) -> Result<(&str, &str), NotesError> {
     let mut after_space = false;
     while let Some(c) = chars.next() {
         match c {
-            '\\' => {
+            '\\' if chars.as_str().starts_with(|c: char| c.is_ascii_punctuation()) => {
                 chars.next();
             }
             '"' | '\'' if after_space && depth == 0 => {
@@ -614,6 +614,8 @@ mod tests {
             r"<https://example.org/a\>b)/mail-refs/42>",
             r#"EmailReference:id "a\")private""#,
             "setjoin://mail/id 'a)private'",
+            r#"setjoin://mail/id\ "a)private""#,
+            concat!(r"EmailReference:id\\\", "\t'a)private'"),
         ] {
             let raw = format!("a[subject]({target})![name]({target})b");
             assert_eq!(render(&raw, Format::Markdown).unwrap(), "ab", "{target:?}");
@@ -637,6 +639,7 @@ mod tests {
                 "[outer [subject](EmailReference:id)](https://example.org)",
                 "[subject](<setjoin://mail/id)",
                 "[subject](setjoin://mail/id 'unfinished)",
+                r#"[subject](setjoin://mail/id\ "unfinished)"#,
             ] {
                 assert_eq!(render(malformed, format), Err(NotesError::InvalidDocument));
             }
