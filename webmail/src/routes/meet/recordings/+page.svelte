@@ -81,7 +81,7 @@
 		if (!host) return;
 		try {
 			untrack(() => host(scope, signal, (next) => {
-				if (!signal.aborted && owner === scope) view = next;
+				if (!signal.aborted && owner === scope) view = next ? { ...next } : null;
 			}));
 		} catch {
 			controller.abort();
