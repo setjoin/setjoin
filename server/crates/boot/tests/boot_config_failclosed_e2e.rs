@@ -149,13 +149,56 @@ fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
         let settings = HostConfig::parse_ordered(&yaml, &[(key.into(), value.into())]).unwrap();
         assert!(settings.validate_runtime_dsns().is_err());
     }
-    let owner = HostConfig::parse_ordered(&format!("{yaml}  owner_dsn: null\n"), &[]).unwrap();
-    assert!(owner.validate_runtime_dsns().is_err());
+    for value in ["null", "{}", "{user: operator}"] {
+        let owner =
+            HostConfig::parse_ordered(&format!("{yaml}  owner_dsn: {value}\n"), &[]).unwrap();
+        assert_eq!(
+            owner.validate_runtime_dsns(),
+            Err("DB_OWNER_DSN must be absent from runtime units")
+        );
+    }
     let owner_only = config(&[("DB_OWNER_DSN", ""), ("DB_DSN", "")]);
     assert_eq!(
         owner_only.validate_runtime_dsns(),
         Err("DB_OWNER_DSN must be absent from runtime units")
     );
+}
+
+#[test]
+fn malformed_yaml_cannot_disable_worm_or_drop_a_scoped_secret() {
+    for (yaml, error) in [
+        ("worm:\n  mode: [compliance]", "WORM_MODE must be a string"),
+        (
+            "worm:\n  mode: {policy: compliance}",
+            "WORM_MODE must be a string",
+        ),
+        (
+            "worm:\n  mode: compliance\n  retention_days: {days: 3650}",
+            "WORM_RETENTION_DAYS must be a scalar",
+        ),
+        (
+            "approval:\n  link_secret: {}",
+            "scoped secret must be a string",
+        ),
+    ] {
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &[]).err().as_deref(),
+            Some(error)
+        );
+    }
+    let host = HostConfig::parse_ordered(
+        "worm:\n  mode: {}\n  retention_days: {}\napproval:\n  link_secret: {}",
+        &[
+            ("WORM_MODE".into(), "governance".into()),
+            ("WORM_RETENTION_DAYS".into(), "3650".into()),
+            ("APPROVAL_LINK_SECRET".into(), "ab".repeat(32)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(host.string("worm.mode"), "governance");
+    assert_eq!(host.string("worm.retention_days"), "3650");
+    assert!(host.boolean("worm.legal_hold_enabled"));
+    assert_eq!(*host.approval_link_root().unwrap().unwrap(), [0xab; 32]);
 }
 
 #[test]

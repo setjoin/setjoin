@@ -123,11 +123,20 @@ impl HostConfig {
                 file_keys.insert("internal.domains".into());
             }
         }
+        let worm_mode = values
+            .get("worm.mode")
+            .and_then(Value::as_str)
+            .ok_or("WORM_MODE must be a string")?;
+        let worm_mode_non_empty = !worm_mode.is_empty();
+        if worm_mode_non_empty
+            && matches!(
+                values.get("worm.retention_days"),
+                Some(Value::Object(_) | Value::Array(_))
+            )
+        {
+            return Err("WORM_RETENTION_DAYS must be a scalar".into());
+        }
         if !env_has("WORM_LEGAL_HOLD_ENABLED") {
-            let worm_mode_non_empty = values
-                .get("worm.mode")
-                .and_then(Value::as_str)
-                .is_some_and(|v| !v.is_empty());
             values.insert(
                 "worm.legal_hold_enabled".into(),
                 Value::Bool(worm_mode_non_empty),
@@ -592,6 +601,14 @@ fn transform(name: &str) -> String {
 }
 fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
     if let Value::Object(map) = value {
+        // Keep malformed scalar settings visible to admission after env overrides.
+        let name = prefix.replace('.', "_").to_ascii_uppercase();
+        if ["DB_OWNER_DSN", "WORM_MODE", "WORM_RETENTION_DAYS"].contains(&name.as_str())
+            || SCOPED_SECRET_ENV_KEYS.contains(&name.as_str())
+        {
+            out.insert(prefix.into(), value.clone());
+            return;
+        }
         for (key, value) in map {
             // A literal dot in YAML cannot shadow a nested setting.
             if key.contains('.') {
