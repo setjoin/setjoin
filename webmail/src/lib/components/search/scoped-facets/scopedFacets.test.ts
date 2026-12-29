@@ -109,6 +109,32 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it('cannot match a stale hit by rereading the grant version', () => {
+		let reads = 0;
+		const current = {
+			...grant(file),
+			get version() { return ++reads === 1 ? 'v3' : file.version; },
+		};
+		expect(projectScopedFacets(scopeKey, page, { ...acl, grants: [current] })).toStrictEqual(empty);
+	});
+
+	it('uses the authorized folder kind for preview suppression, rows and counts', () => {
+		const folder: SearchHit = { ...file, kind: 'folder' };
+		let kind = folder.kind;
+		const hit: SearchHit = {
+			...folder,
+			get kind() { return kind; },
+			get title() { kind = file.kind; return folder.title; },
+			get snippet(): never { throw new Error('Read folder preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [grant(folder)],
+		})).toStrictEqual({
+			rows: [{ key: 'folder:drive-item', kind: 'folder', title: 'Agenda' }],
+			facets: [{ kind: 'folder', count: 1 }],
+		});
+	});
+
 	it('fails closed on malformed snapshots and non-boolean permissions', () => {
 		const malformed: readonly unknown[] = [
 			{}, Object.create(acl), { ...acl, grants: null }, { ...acl, canSearch: 'true' },
