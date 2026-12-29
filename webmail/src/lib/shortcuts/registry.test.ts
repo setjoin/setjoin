@@ -25,6 +25,20 @@ describe('shortcuts registry', () => {
 		expect(isApplePlatform(null)).toBe(false);
 	});
 
+	it('keeps Ctrl for Android model names containing "mac"', () => {
+		const apple = isApplePlatform({
+			platform: 'Linux armv8l',
+			userAgent: 'Mozilla/5.0 (Linux; Android 9; motorola one macro) AppleWebKit/537.36',
+		});
+		expect(apple).toBe(false);
+		expect(formatShortcutById('global.command_palette', apple)).toBe('Ctrl+K');
+	});
+
+	it.each(['Macintosh', 'Mac OS X', 'macOS'])('recognizes the %s user agent token alone', (token) => {
+		const apple = isApplePlatform({ platform: '', userAgent: `Mozilla/5.0 (${token})` });
+		expect(formatShortcutById('global.command_palette', apple)).toBe('⌘K');
+	});
+
 	it('formats OS-aware modifier shortcuts cleanly', () => {
 		expect(SHORTCUT_REGISTRY.find(shortcut => shortcut.id === 'global.command_palette'))
 			.toBe(COMMAND_PALETTE_SHORTCUT);

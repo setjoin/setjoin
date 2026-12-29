@@ -32,7 +32,8 @@ export function isApplePlatform(
 	if (platform.includes('MAC') || platform.includes('IPHONE') || platform.includes('IPAD') || platform.includes('IPOD')) {
 		return true;
 	}
-	return /Mac|iPhone|iPad|iPod/i.test(nav.userAgent ?? '');
+	// Android user agents can include model names such as "motorola one macro".
+	return /\bMac(?:intosh|OS|Intel|PPC|68K)?\b|iPhone|iPad|iPod/i.test(nav.userAgent ?? '');
 }
 
 function displayKeyToken(key: string): string {
