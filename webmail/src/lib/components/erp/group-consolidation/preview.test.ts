@@ -71,8 +71,16 @@ describe('validateConsolidationPreview', () => {
 		)).toEqual({ status: 'unavailable' });
 	});
 
+	it('withholds the total when references differ only by Unicode whitespace', () => {
+		expect(check(
+			{ ...balance, reference: 'IC 101 A' },
+			{ ...balance, reference: 'IC\u00a0101 \u2009A' }
+		)).toEqual({ status: 'unavailable' });
+	});
+
 	it.each([
 		{ difference: 'Unicode composition', creditorId: 'Caf\u00e9', debtorId: 'Cafe\u0301' },
+		{ difference: 'nonbreaking space', creditorId: 'South Ltd', debtorId: 'South\u00a0Ltd' },
 		{ difference: 'repeated spaces', creditorId: 'South Ltd', debtorId: 'South  Ltd' }
 	])('rejects company IDs differing only in $difference and requires exact grants', ({ creditorId, debtorId }) => {
 		const grant = { ...scope, companyIds: ['North', creditorId, debtorId] };
@@ -121,6 +129,8 @@ describe('validateConsolidationPreview', () => {
 		{ reference: '\ufe0f' },
 		{ reference: '\u2800 \u034f' },
 		{ reference: 'IC-\u2800101' },
+		{ reference: 'IC-\u2028102' },
+		{ reference: 'IC-\u2029102' },
 		{ reference: 'IC-\u202e23' },
 		{ reference: 'IC-\ud800' },
 		{ reference: 'IC-\udc00' },

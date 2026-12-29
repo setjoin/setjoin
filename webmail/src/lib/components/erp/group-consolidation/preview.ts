@@ -48,11 +48,11 @@ export type ConsolidationPreview =
 
 function validId(value: string): boolean {
 	return typeof value === 'string' && value.length > 0 && value === value.trim() &&
-		!/[\u2800\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u.test(value);
+		!/[\u2800\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 function displayKey(value: string): string {
-	return value.normalize('NFC').replace(/ {2,}/g, ' ');
+	return value.normalize('NFC').replace(/\s+/g, ' ');
 }
 
 function validDay(value: string): boolean {
