@@ -15,7 +15,7 @@ use setjoin_contracts::ids::{Generation, MailboxId};
 use setjoin_http_wire::{
     ews_batch_item_ops as items,
     ews_conversation::FolderId,
-    ews_create_item::ItemId,
+    ews_create_item::{self as item, ItemId},
     ews_delegate_ops as delegates,
     ews_dispatch::{self as wire, GetItemBatch, GetItemResult, Operation, Route},
     ews_soap, input, response,
@@ -104,6 +104,8 @@ pub trait EwsHost: Sync {
         operation: folder::Operation<'_>,
     ) -> impl Future<Output = Result<String, DispatchError>> + Send;
 
+    /// For CreateItem and SendItem return one wire receipt per input.
+    /// Each saved draft needs its own committed ID and ChangeKey.
     fn oof(
         &self,
         principal: &MailboxPrincipal,
@@ -261,10 +263,44 @@ enum ItemRead {
     AccessDenied,
 }
 
-// Require exactly one result per position, including repeated IDs with
-// different ChangeKeys. Never infer success from the request or NoError alone.
 fn get_item_results(bytes: &[u8], requested: &[ItemId]) -> Option<Vec<ItemRead>> {
-    ews_soap::validate_response(bytes, Operation::GetItem).ok()?;
+    let receipts = item_receipts(bytes, Operation::GetItem, requested.len())?;
+    receipts
+        .into_iter()
+        .zip(requested)
+        .map(|(receipt, requested)| {
+            let matches = |id: &ItemId| {
+                id.id == requested.id
+                    && (requested.change_key.is_none() || id.change_key == requested.change_key)
+            };
+            match receipt {
+                ItemReceipt::Item(id) if matches(&id) => Some(ItemRead::Found(id)),
+                ItemReceipt::Message(id) if matches(&id) => Some(ItemRead::Message(id)),
+                ItemReceipt::Error(code) => match code.as_str() {
+                    "ErrorItemNotFound" => Some(ItemRead::NotFound),
+                    "ErrorInvalidChangeKey" if requested.change_key.is_some() => {
+                        Some(ItemRead::Stale)
+                    }
+                    "ErrorAccessDenied" => Some(ItemRead::AccessDenied),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+enum ItemReceipt {
+    Item(ItemId),
+    Message(ItemId),
+    Sent,
+    Error(String),
+}
+
+// Require exactly one result per position. CreateItem uses an empty Items
+// container for sends and errors. SendItem omits the container entirely.
+fn item_receipts(bytes: &[u8], operation: Operation, count: usize) -> Option<Vec<ItemReceipt>> {
+    ews_soap::validate_response(bytes, operation).ok()?;
     let doc = bounded_xml::parse(std::str::from_utf8(bytes).ok()?).ok()?;
     let response = doc
         .root_element()
@@ -287,12 +323,11 @@ fn get_item_results(bytes: &[u8], requested: &[ItemId]) -> Option<Vec<ItemRead>>
         return None;
     }
     let mut entries = messages.children().filter(|n| n.is_element());
-    let mut reads = Vec::with_capacity(requested.len());
-    for requested in requested {
+    let name = format!("{}ResponseMessage", operation.name());
+    let mut receipts = Vec::with_capacity(count);
+    for _ in 0..count {
         let message = entries.next()?;
-        if !message.has_tag_name((MESSAGES, "GetItemResponseMessage"))
-            || message.attributes().len() != 1
-        {
+        if !message.has_tag_name((MESSAGES, name.as_str())) || message.attributes().len() != 1 {
             return None;
         }
         let mut fields = message.children().filter(|n| n.is_element());
@@ -309,17 +344,29 @@ fn get_item_results(bytes: &[u8], requested: &[ItemId]) -> Option<Vec<ItemRead>>
         {
             return None;
         }
-        let read = match (
-            message.attribute("ResponseClass")?,
-            code.text()?,
-            fields.next(),
-        ) {
-            ("Error", "ErrorItemNotFound", None) => ItemRead::NotFound,
-            ("Error", "ErrorInvalidChangeKey", None) if requested.change_key.is_some() => {
-                ItemRead::Stale
+        let mut payload = fields.next();
+        if fields.next().is_some() {
+            return None;
+        }
+        if operation == Operation::CreateItem {
+            let items = payload?;
+            if !items.has_tag_name((MESSAGES, "Items")) || items.attributes().next().is_some() {
+                return None;
             }
-            ("Error", "ErrorAccessDenied", None) => ItemRead::AccessDenied,
-            ("Success", "NoError", Some(items)) if fields.next().is_none() => {
+            if items.first_element_child().is_none() {
+                payload = None;
+            }
+        }
+        let receipt = match (message.attribute("ResponseClass")?, code.text()?, payload) {
+            ("Error", value, None)
+                if value.starts_with("Error")
+                    && (6..=256).contains(&value.len())
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+            {
+                ItemReceipt::Error(value.to_owned())
+            }
+            ("Success", "NoError", None) if operation != Operation::GetItem => ItemReceipt::Sent,
+            ("Success", "NoError", Some(items)) => {
                 let item = items.first_element_child()?;
                 let id = item.first_element_child()?;
                 if !items.has_tag_name((MESSAGES, "Items"))
@@ -334,35 +381,33 @@ fn get_item_results(bytes: &[u8], requested: &[ItemId]) -> Option<Vec<ItemRead>>
                         .any(|a| a.namespace().is_some() || !matches!(a.name(), "Id" | "ChangeKey"))
                     || id.next_sibling_element().is_some()
                     || id.first_child().is_some()
-                    || id.attribute("Id")? != requested.id
                 {
                     return None;
                 }
+                let value = id.attribute("Id")?;
                 let change_key = id.attribute("ChangeKey");
-                if change_key.is_some_and(|key| {
-                    key.is_empty()
-                        || key.len() > 1024
-                        || key.chars().any(|c| c.is_control() || c.is_whitespace())
-                }) || (requested.change_key.is_some()
-                    && change_key != requested.change_key.as_deref())
-                {
+                let invalid = |v: &str| {
+                    !(1..=1024).contains(&v.len())
+                        || v.chars().any(|c| c.is_control() || c.is_whitespace())
+                };
+                if invalid(value) || change_key.is_some_and(invalid) {
                     return None;
                 }
                 let returned = ItemId {
-                    id: requested.id.clone(),
+                    id: value.to_owned(),
                     change_key: change_key.map(str::to_owned),
                 };
                 if item.has_tag_name((TYPES, "Message")) {
-                    ItemRead::Message(returned)
+                    ItemReceipt::Message(returned)
                 } else {
-                    ItemRead::Found(returned)
+                    ItemReceipt::Item(returned)
                 }
             }
             _ => return None,
         };
-        reads.push(read);
+        receipts.push(receipt);
     }
-    entries.next().is_none().then_some(reads)
+    entries.next().is_none().then_some(receipts)
 }
 
 fn encode_get_items(call: &GetItemBatch, reads: &[ItemRead]) -> Option<String> {
@@ -436,6 +481,38 @@ async fn get_items<F: Future<Output = Response<Body>>>(
     result.unwrap_or_else(|status| response::empty_response(status, ctx.identity.proto, request_id))
 }
 
+// Retain only the authorized disposition and count across the host call.
+#[derive(Clone, Copy)]
+enum ItemWrite {
+    Create(item::MessageDisposition, usize),
+    Send(usize),
+}
+
+impl ItemWrite {
+    fn validate(self, xml: &str) -> Option<()> {
+        let (operation, count, saving) = match self {
+            Self::Create(disposition, count) => (
+                Operation::CreateItem,
+                count,
+                disposition == item::MessageDisposition::SaveOnly,
+            ),
+            Self::Send(count) => (Operation::SendItem, count, false),
+        };
+        let receipts = item_receipts(xml.as_bytes(), operation, count)?;
+        let mut saved = std::collections::BTreeSet::new();
+        for receipt in &receipts {
+            match receipt {
+                ItemReceipt::Error(_) => {}
+                ItemReceipt::Sent if !saving => {}
+                ItemReceipt::Message(id)
+                    if saving && id.change_key.is_some() && saved.insert(&id.id) => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
 async fn call_adapter(
     target: Target,
     request: Request<Vec<u8>>,
@@ -448,9 +525,25 @@ async fn call_adapter(
     let operation = match target {
         Target::Adapter(operation) => operation,
         Target::Decoded(request) => {
-            // Reuse the authorized request. finish validates the resulting
-            // SOAP envelope and operation before returning any success.
+            let write = match &request {
+                EwsRequest::CreateItem(item::Request::CreateItem {
+                    disposition,
+                    messages,
+                    ..
+                }) => Some(ItemWrite::Create(*disposition, messages.len())),
+                EwsRequest::CreateItem(item::Request::SendItem { item_ids, .. }) => {
+                    Some(ItemWrite::Send(item_ids.len()))
+                }
+                _ => None,
+            };
             return match host.oof(principal, request).await {
+                Ok(xml) if write.is_some_and(|op| op.validate(&xml).is_none()) => {
+                    response::empty_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ctx.identity.proto,
+                        request_id,
+                    )
+                }
                 Ok(xml) => {
                     response::plain_response(xml, StatusCode::OK, ctx.identity.proto, request_id)
                 }
@@ -581,7 +674,7 @@ mod tests {
     use hyper::Method;
     use setjoin_authz::principals::DelegatePermission;
     use setjoin_contracts::ids::ActorId;
-    use setjoin_http_wire::{ews_create_item as item, ews_dispatch, ews_soap};
+    use setjoin_http_wire::{ews_dispatch, ews_soap};
     use std::cell::Cell;
 
     const INVALID: (StatusCode, Option<&str>) =
@@ -1229,6 +1322,63 @@ mod tests {
             check(&reply, StatusCode::OK);
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_and_send_validate_the_entire_batch_before_dispatch() -> Result<(), BoxError> {
+        let create = sample("CreateItem");
+        let send = sample("SendItem");
+        let folder = "<m:SavedItemFolderId><t:FolderId Id='f'/></m:SavedItemFolderId>";
+        let id = "<t:ItemId Id='draft'/>";
+        for invalid in [
+            create.replace(" MessageDisposition='SaveOnly'", ""),
+            create
+                .replace("SaveOnly", "SendOnly")
+                .replace("<m:Items>", &format!("{folder}<m:Items>")),
+            create
+                .replace("SaveOnly", "SendAndSaveCopy")
+                .replace("</m:Items>", "<t:Message/></m:Items>"),
+            create.replace(
+                "</m:Items>",
+                &format!("{}</m:Items>", "<t:Message/>".repeat(16)),
+            ),
+            send.replace("<m:ItemIds>", &format!("{folder}<m:ItemIds>")),
+            send.replace(id, &id.repeat(17)),
+            send.replace(id, &format!("{id}<t:ItemId Id='b' ChangeKey='bad&#32;key'/>")),
+        ] {
+            refused(post(invalid), SCHEMA).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_write_receipts_match_count_and_disposition() {
+        let create = |messages: &str| get_item_reply(messages).replace("GetItem", "CreateItem");
+        let save = ItemWrite::Create(item::MessageDisposition::SaveOnly, 2);
+        let other = FOUND.replace("Id='a'", "Id='b'");
+        let failure = MISSING.replace(
+            "</m:GetItemResponseMessage>",
+            "<m:Items/></m:GetItemResponseMessage>",
+        );
+        assert!(save.validate(&create(&format!("{FOUND}{other}"))).is_some());
+        assert!(save.validate(&create(&format!("{FOUND}{failure}"))).is_some());
+        for invalid in [
+            FOUND.to_owned(),
+            format!("{FOUND}{other}{failure}"),
+            format!("{FOUND}{FOUND}"),
+            format!("{FOUND}{other}").replace("Id='b'", "Id='b' Other='x'"),
+            format!("{FOUND}{other}").replace("v1", "bad&#32;key"),
+        ] {
+            assert!(save.validate(&create(&invalid)).is_none());
+        }
+        let sent = get_item_reply(MISSING)
+            .replace("GetItem", "SendItem")
+            .replace("ErrorItemNotFound", "NoError")
+            .replace("'Error'", "'Success'");
+        assert!(ItemWrite::Send(1).validate(&sent).is_some());
+        assert!(ItemWrite::Send(2).validate(&sent).is_none());
+        let leaked = get_item_reply(FOUND).replace("GetItem", "SendItem");
+        assert!(ItemWrite::Send(1).validate(&leaked).is_none());
     }
 
     #[tokio::test]
