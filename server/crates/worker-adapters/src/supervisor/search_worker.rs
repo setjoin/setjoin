@@ -1096,6 +1096,23 @@ where
     poll_interval: Duration,
 }
 
+async fn next_leader_renewal(
+    tick: &mut tokio::time::Interval,
+    deadline: tokio::time::Instant,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::time::Instant> {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        _ = shutdown.cancelled() => {
+            // Stop renewing, but fence a slow drain if it outlives the lease.
+            tokio::time::sleep_until(deadline).await;
+            None
+        }
+        _ = tick.tick() => Some(tokio::time::Instant::now()),
+    }
+}
+
 impl<E, S> SearchLeaderElector<E, S>
 where
     E: SearchEngine + SearchIndexer + Send + Sync + 'static,
@@ -1235,7 +1252,8 @@ where
             let hb_node = ctx.node_id.clone();
             let hb_lease_secs = self.lease_secs;
             let hb_cancel = ctx.cancel.clone();
-            let hb_handle = tokio::spawn(async move {
+            let mut heartbeat = JoinSet::new();
+            heartbeat.spawn(async move {
                 let mut tick = tokio::time::interval(retry_interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await;
@@ -1244,10 +1262,8 @@ where
                         .lock()
                         .map(|g| *g)
                         .unwrap_or_else(|_| tokio::time::Instant::now());
-                    tokio::select! {
-                        biased;
-                        _ = hb_cancel.cancelled() => return,
-                        _ = tokio::time::sleep_until(current_deadline) => {
+                    match next_leader_renewal(&mut tick, current_deadline, &hb_cancel).await {
+                        None => {
                             // Local lease TTL expired without a successful renewal -> demote immediately!
                             Self::mark_demoted(
                                 &hb_lost,
@@ -1256,9 +1272,9 @@ where
                             );
                             return;
                         }
-                        _ = tick.tick() => {
-                            let renew_started = tokio::time::Instant::now();
-                            let remaining = current_deadline.saturating_duration_since(renew_started);
+                        Some(renew_started) => {
+                            let remaining =
+                                current_deadline.saturating_duration_since(renew_started);
                             if remaining.is_zero() {
                                 Self::mark_demoted(
                                     &hb_lost,
@@ -1435,8 +1451,7 @@ where
                 }
             }
 
-            hb_handle.abort();
-            let _ = hb_handle.await;
+            heartbeat.shutdown().await;
             let was_active = !leader_lost.load(Ordering::Acquire);
             Self::mark_demoted(
                 &leader_lost,
@@ -1455,6 +1470,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_renewals_but_still_signals_leader_expiry() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        assert!(next_leader_renewal(&mut tick, deadline, &shutdown)
+            .await
+            .is_some());
+        shutdown.cancel();
+        let renewal = next_leader_renewal(&mut tick, deadline, &shutdown);
+        let result = tokio::time::timeout_at(deadline + Duration::from_secs(1), renewal).await;
+        assert!(matches!(result, Ok(None)));
+        assert!(tokio::time::Instant::now() >= deadline);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn settlement_observes_lease_loss_before_the_next_poll() {
