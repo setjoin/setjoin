@@ -314,6 +314,30 @@ fn calendar_address(value: &str) -> &str {
     }
 }
 
+// RFC 6868 escapes apply after splitting parameters and removing their quotes.
+fn common_name(value: &str) -> String {
+    let value = unquote(value);
+    let mut name = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '^' {
+            name.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('^') => name.push('^'),
+            Some('\'') => name.push('"'),
+            Some('n') => name.push('\n'),
+            Some(other) => {
+                name.push('^');
+                name.push(other);
+            }
+            None => name.push('^'),
+        }
+    }
+    name
+}
+
 fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
     let line = trim_space(raw);
     let upper = line.to_ascii_uppercase();
@@ -408,7 +432,7 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         for param in name.split(unquoted(';')).skip(1) {
             let (key, value) = param.split_once('=').ok_or("invalid ATTENDEE parameter")?;
             match key.trim().to_ascii_uppercase().as_str() {
-                "CN" => cn = unquote(value),
+                "CN" => cn = value,
                 "ROLE" => {
                     if role.is_some() {
                         return Err("duplicate ATTENDEE role");
@@ -427,7 +451,7 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
             }
         }
         ev.attendees.push(serde_json::json!({
-            "email": email, "name": cn, "role": role.unwrap_or("required"),
+            "email": email, "name": common_name(cn), "role": role.unwrap_or("required"),
             "participationStatus": status, "expectReply": rsvp
         }));
     } else if is("ORGANIZER:") || is("ORGANIZER;") {
@@ -442,7 +466,7 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
                 };
                 if key.eq_ignore_ascii_case("CN") {
                     ev.migration
-                        .insert("organizer_name".into(), serde_json::json!(unquote(val)));
+                        .insert("organizer_name".into(), serde_json::json!(common_name(val)));
                 } else if key.eq_ignore_ascii_case("SENT-BY") {
                     ev.migration.insert(
                         "sent_by".into(),
@@ -1125,6 +1149,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
                         || key.trim() != key
                         || !value.starts_with('"')
                         || !value.ends_with('"')
+                        || unquote(value).contains('"')
                         || !value
                             .get(1..8)
                             .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
@@ -2047,6 +2072,24 @@ mod tests {
     }
 
     #[test]
+    fn subscription_preserves_non_increasing_move_endpoints_for_reducer_validation() {
+        for (wall, utc) in [
+            ("20260309T100000", "2026-03-09T14:00:00Z"),
+            ("20260309T110000", "2026-03-09T15:00:00Z"),
+        ] {
+            let moved = MOVED.replace("20260309T120000", wall);
+            let (events, errors) = split_and_parse(format!("{MASTER}{moved}").as_bytes());
+            assert_eq!(errors, 0);
+            assert_eq!(events.len(), 1);
+            let rows: serde_json::Value = serde_json::from_str(&events_to_json(&events)).unwrap();
+            let change = &rows[0]["detached"][0];
+            assert_eq!(change["recurrenceId"], "2026-03-09T13:00:00Z");
+            assert_eq!(change["start"], "2026-03-09T15:00:00Z");
+            assert_eq!(change["end"], utc);
+        }
+    }
+
+    #[test]
     fn subscription_refuses_ambiguous_or_orphaned_occurrences() {
         for body in [
             MOVED.to_owned(),
@@ -2100,6 +2143,8 @@ mod tests {
             ("\"Alex\"", "Alex"),
             ("\"\"", ""),
             ("\" Lee, A: QA; 東京 \"", " Lee, A: QA; 東京 "),
+            ("\"Lee, ^\r\n 'Alex^': QA; A^^B\"", "Lee, \"Alex\": QA; A^B"),
+            ("Alex^nLee^^n^x^", "Alex\nLee^n^x^"),
         ] {
             let component = format!(
                 "BEGIN:VEVENT\r\nUID:meeting\r\nORGANIZER;CN={wire}:mailto:owner@example.test\r\n\
@@ -2153,6 +2198,8 @@ mod tests {
             "SEQUENCE:-1",
             "RECURRENCE-ID:bad",
             "ORGANIZER;SENT-BY=\"mailto:a@b\";SENT-BY=\"mailto:c@d\":mailto:x@y",
+            "ORGANIZER;SENT-BY=\"mailto:a@b\",\"mailto:c@d\":mailto:x@y",
+            "ORGANIZER;SENT-BY=\"mailto:a@b\"\"\":mailto:x@y",
         ] {
             assert!(parse_itip(&format!(
                 "METHOD:CANCEL\nBEGIN:VEVENT\nUID:u\n{line}\nEND:VEVENT"
