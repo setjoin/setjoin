@@ -216,10 +216,19 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
         }
         match state {
             State::Attr => {
-                if c == ':' && rest.starts_with(":dn:=") {
-                    (kind, dn, state, pos) = (Some(Kind::Ext), true, State::Condition, pos + 5);
-                } else if c == ':' && rest.starts_with(":dn:") {
-                    (kind, dn, state, pos) = (Some(Kind::Ext), true, State::Rule, pos + 4);
+                if rest
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(":dn:"))
+                {
+                    kind = Some(Kind::Ext);
+                    dn = true;
+                    pos += 4;
+                    if rest.as_bytes().get(4) == Some(&b'=') {
+                        state = State::Condition;
+                        pos += 1;
+                    } else {
+                        state = State::Rule;
+                    }
                 } else if c == ':' && rest.starts_with(":=") {
                     (kind, state, pos) = (Some(Kind::Ext), State::Condition, pos + 2);
                 } else if c == ':' {
@@ -393,6 +402,20 @@ mod tests {
             assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
             assert!(compile(valid).is_some(), "{valid}");
         }
+    }
+
+    #[test]
+    fn extensible_dn_flag_is_case_insensitive() {
+        for (input, canonical) in [
+            ("(cn:DN:=x)", r"(cn:dn:=\78)"),
+            ("(cn:Dn:2.5.13.5:=x)", r"(cn:dn:2.5.13.5:=\78)"),
+            ("(:dN:caseExactMatch:=x)", r"(:dn:caseExactMatch:=\78)"),
+        ] {
+            assert!(crate::ldap::admit_filter(input).is_ok());
+            assert_eq!(compile(input).as_deref(), Some(canonical));
+        }
+        assert!(crate::ldap::admit_filter("(:DN:=x)").is_err());
+        assert_eq!(compile("(:DN:=x)"), None);
     }
 
     #[test]

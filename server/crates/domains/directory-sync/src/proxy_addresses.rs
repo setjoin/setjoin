@@ -199,6 +199,10 @@ fn is_imceaex(value: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(IMCEAEX))
 }
 
+pub(crate) fn is_plain_smtp(value: &str) -> bool {
+    !is_imceaex(value) && mailbox(value).is_ok()
+}
+
 /// `[MS-OXCMAIL]` §2.1.3.1.2 uses `_` for `/` and `+HH` for special bytes.
 /// Preserve DN bytes exactly. Encapsulation may exceed an ordinary 64-byte
 /// local part but the complete address must still fit the SMTP path.
