@@ -53,12 +53,19 @@
 		'stale-preview': 'The preview changed. Review the page and confirm again.'
 	};
 
-	let generation = 0;
 	$effect.pre(() => {
 		// A replacement list can still contain the same selected notebook.
 		void destinations;
 		void review;
 		approved = undefined;
+	});
+
+	const copyKey = $derived(review.kind === 'preview' ? JSON.stringify([
+		newPageId, notebookId, sectionId, review.sourcePageId, review.sourceRevision, review.aclVersion, review.body
+	]) : null);
+	let generation = 0;
+	$effect.pre(() => {
+		void copyKey;
 		pending = false;
 		submitted = false;
 		failed = false;

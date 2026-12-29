@@ -103,6 +103,25 @@ describe('Copy to shared notebook', () => {
 		expect(props.onCopy).not.toHaveBeenCalled();
 	});
 
+	it('keeps a pending and submitted copy locked across equivalent refreshes', async () => {
+		const props = copyProps();
+		const copy = Promise.withResolvers<void>();
+		props.onCopy.mockReturnValueOnce(copy.promise);
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Copy page'));
+		await rerender({ destinations: structuredClone(props.destinations) });
+		expect(button('Cancel')).toBeDisabled();
+		expect(screen.getByRole('checkbox')).toBeDisabled();
+		copy.resolve();
+		await tick();
+		await rerender({ source: structuredClone(source) });
+		expect(screen.getByRole('status')).toHaveTextContent('Copy submitted.');
+		expect(screen.getByRole('checkbox')).toBeDisabled();
+		expect(props.onCopy).toHaveBeenCalledOnce();
+	});
+
 	it.each(lateSettlements)('ignores a late copy $outcome after $change', async ({ change, outcome }) => {
 		const props = copyProps();
 		const copy = Promise.withResolvers<void>();
@@ -257,6 +276,24 @@ describe('Offline note conflicts', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent(/access/);
 		expect(screen.queryByRole('tablist')).toBeNull();
 		expect(props.onResolve).not.toHaveBeenCalled();
+	});
+
+	it('keeps the reviewed conflict locked across equivalent reads before and after submission', async () => {
+		const props = conflictProps();
+		const choice = Promise.withResolvers<void>();
+		props.onResolve.mockReturnValueOnce(choice.promise);
+		const { rerender } = render(NoteConflictResolverModal, props);
+		await fireEvent.click(button('Keep both'));
+		await rerender({ check: structuredClone(check) });
+		expect(button('Cancel')).toBeDisabled();
+		expect(button('Use server')).toBeDisabled();
+		await fireEvent.click(button('Use server'));
+		choice.resolve();
+		await tick();
+		await rerender({ page: structuredClone(page) });
+		expect(screen.getByRole('status')).toHaveTextContent('Choice submitted.');
+		expect(button('Use local')).toBeDisabled();
+		expect(props.onResolve).toHaveBeenCalledOnce();
 	});
 
 	it.each(lateSettlements)('ignores a late choice $outcome after $change', async ({ change, outcome }) => {
