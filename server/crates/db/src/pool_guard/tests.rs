@@ -222,6 +222,23 @@ fn refuses_role_and_session_control_everywhere() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_session_random_seed_changes_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in ["SELECT setseed(0.5)", "SELECT pg_catalog.SeTsEeD($1)"] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT random()")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_session_advisory_lock_changes_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {
