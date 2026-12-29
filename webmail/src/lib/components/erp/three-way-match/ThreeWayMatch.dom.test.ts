@@ -157,7 +157,7 @@ describe('ThreeWayMatch', () => {
 		expect(onRequestRelease.mock.calls).toEqual([['B-37'], ['B-37']]);
 	});
 
-	it('does not redirect a click to a replacement bill before it renders', async () => {
+	it.each(['deferred', 'synchronous'])('does not redirect a click during a %s bill replacement', async timing => {
 		const onRequestRelease = vi.fn();
 		const snapshots = new SvelteMap([['current', documents()]]);
 		const next = documents();
@@ -170,11 +170,15 @@ describe('ThreeWayMatch', () => {
 			flushSync();
 			const request = screen.getByRole('button');
 			expect(screen.getByRole('region', { name: 'Three-way match' })).toHaveTextContent('B-37');
-			request.addEventListener('click', () => snapshots.set('current', next), { capture: true, once: true });
+			request.addEventListener('click', () => {
+				snapshots.set('current', next);
+				if (timing === 'synchronous') flushSync();
+			}, { capture: true, once: true });
 			request.click();
 			await tick();
 			expect(onRequestRelease).not.toHaveBeenCalled();
 			expect(screen.getByRole('region', { name: 'Three-way match' })).toHaveTextContent('B-38');
+			expect(screen.getByRole('status')).toHaveTextContent('All lines match');
 			await fireEvent.click(screen.getByRole('button'));
 			expect(onRequestRelease.mock.calls).toEqual([['B-38']]);
 		} finally {
