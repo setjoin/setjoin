@@ -33,7 +33,14 @@ function isSha256(value: unknown): value is string {
 export function envelopeModel(props: EnvelopeProps = {}): EnvelopeState {
 	if (props.featureEnabled !== true) return blocked('disabled');
 	const { evidence } = props;
-	if (!evidence) return blocked('signature_unverified');
+	if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return blocked('signature_unverified');
+	const fields = [
+		'result', 'truncated', 'signatureVerified', 'signedSha256', 'unwrappedSha256',
+		'signedByteLength', 'unwrappedByteLength'
+	];
+	if (fields.some(key => key in evidence && !Object.hasOwn(evidence, key))) {
+		return blocked('signature_unverified');
+	}
 
 	const { result, truncated } = evidence;
 	if (result === 'wrong_key') return blocked('wrong_key');

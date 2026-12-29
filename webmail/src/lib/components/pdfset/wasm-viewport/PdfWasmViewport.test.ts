@@ -94,6 +94,20 @@ describe('viewport admission', () => {
 		});
 	});
 
+	it('rejects inherited or computed verification without invoking the receipt getter', () => {
+		const inherited = { ...audit };
+		Reflect.deleteProperty(inherited, 'true_burn');
+		Object.setPrototypeOf(inherited, { true_burn: true });
+		const read = vi.fn(() => 0);
+		const computed = Object.defineProperty({ ...audit }, 'recoverable_text_count', { get: read });
+		for (const redaction of [inherited, computed]) {
+			expect(viewportModel({ ...ready, redaction })).toMatchObject({
+				banner: { status: 'rejected', canDownloadOrExport: false }
+			});
+		}
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('requires a true burn with both zero counts to pass the redaction gate', () => {
 		expect(viewportModel(ready)).toMatchObject({
 			banner: { status: 'unverified', canDownloadOrExport: false }

@@ -28,6 +28,8 @@ export interface WasmRenderContext {
 	readonly integrity: string;
 	readonly tile: Tile;
 	readonly memory: WebAssembly.Memory;
+	/** Host performance clock limit, including synchronous worker startup. */
+	readonly deadline: number;
 	/** Persists across renders. Terminate the worker and release memory on abort. */
 	readonly channelSignal: AbortSignal;
 	/** Cancellation of this render only. */
@@ -75,6 +77,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	});
 	const channel = new AbortController();
 	const assets = { wasmPath, integrity, admission, tile: size, channelSignal: channel.signal } as const;
+	let starting = false;
 	let abortRender: ((error: Error) => void) | undefined;
 
 	function close(reason: 'Cancelled' | 'Timeout' | 'Trap') {
@@ -91,17 +94,26 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	) {
 		const memory = channelMemory;
 		if (!memory) throw new Error('Closed');
-		if (abortRender) throw new Error('Busy');
-		const request = Object.freeze(bridge.begin(input, extent));
+		if (starting || abortRender) throw new Error('Busy');
+		// Reading proxied render inputs can synchronously reenter or close the host.
+		let request: WasmRenderContext['request'];
+		starting = true;
+		try {
+			request = Object.freeze(bridge.begin(input, extent));
+		} finally {
+			starting = false;
+		}
+		if (channel.signal.aborted) throw channel.signal.reason;
 		const controller = new AbortController();
 		const { signal } = controller;
 		const start = performance.now();
+		const deadline = start + timeoutMs;
 		const timer = setTimeout(() => close('Timeout'), timeoutMs);
 		function checkDeadline() {
-			const elapsedMs = Math.floor(performance.now() - start);
-			if (elapsedMs >= timeoutMs) close('Timeout');
+			const now = performance.now();
+			if (now >= deadline) close('Timeout');
 			if (signal.aborted) throw signal.reason;
-			return elapsedMs;
+			return Math.floor(now - start);
 		}
 		try {
 			const output = copyPixels ? new Uint8ClampedArray(memory.buffer, 0, size.width * size.height * 4) : undefined;
@@ -116,7 +128,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 					output.fill(0);
 					checkDeadline();
 				}
-				dispatch({ ...assets, memory, request, signal }).then(resolve, reject);
+				dispatch({ ...assets, memory, request, signal, deadline }).then(resolve, reject);
 			}).then(reply => ({ reply }), (error: unknown) => ({ error }));
 			// A busy event loop can deliver a reply or failure before an overdue timer.
 			const elapsedMs = checkDeadline();
@@ -144,6 +156,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	function validate(message: unknown, serverAudit?: CopyAudit) {
 		if (!channelMemory) throw new Error('Closed');
 		bridge.validate(message, serverAudit);
+		if (!channelMemory) throw new Error('Closed');
 	}
 
 	return Object.freeze({ admission, render, validate, close: () => close('Cancelled') });

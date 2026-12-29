@@ -30,6 +30,17 @@ describe('envelopeModel', () => {
 		})).toEqual(disabled);
 	});
 
+	it('blocks export without reading inherited signature verification', () => {
+		const evidence = { ...opened };
+		Reflect.deleteProperty(evidence, 'signatureVerified');
+		const read = vi.fn(() => true);
+		Object.setPrototypeOf(evidence, Object.defineProperty({}, 'signatureVerified', { get: read }));
+		expect(envelopeModel({ featureEnabled: true, evidence })).toEqual({
+			status: 'signature_unverified', canExport: false
+		});
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('returns the exact signed digest only after verifying the opened copy', () => {
 		expect(evaluate({})).toEqual({
 			status: 'unwrapped_verified', canExport: true, signedSha256: digest

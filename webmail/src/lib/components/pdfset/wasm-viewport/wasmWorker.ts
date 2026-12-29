@@ -86,6 +86,10 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 			worker.addEventListener('error', fail);
 			worker.addEventListener('messageerror', fail);
 			if (signal.aborted) return abort();
+			if (performance.now() >= job.deadline) {
+				if (retire()) reject(new Error('Timeout'));
+				return;
+			}
 			signal.addEventListener('abort', abort);
 			worker.postMessage({ request, admission, wasmPath, integrity, tile, memory });
 		} catch {
