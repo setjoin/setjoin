@@ -354,6 +354,14 @@ impl GuestCrossTenantInviteGuard {
     /// Also call on lifecycle notifications without a request. A terminal
     /// observation records the fence and returns its refusal immediately.
     pub fn observe(&mut self, binding: Binding, state: State) -> Result<(), Denial> {
+        self.observe_terminal(binding, state)?;
+        if matches!(state, State::Quarantined) {
+            return Err(Forbidden);
+        }
+        Ok(())
+    }
+
+    fn observe_terminal(&mut self, binding: Binding, state: State) -> Result<(), Denial> {
         if binding != self.binding {
             return Err(Forbidden);
         }
@@ -361,8 +369,7 @@ impl GuestCrossTenantInviteGuard {
             return Err(reason);
         }
         let reason = match state {
-            State::Active => return Ok(()),
-            State::Quarantined => return Err(Forbidden),
+            State::Active | State::Quarantined => return Ok(()),
             State::Revoked => Denial::Revoked,
             State::DomainBlocked => Denial::DomainBlocked,
         };
@@ -370,14 +377,7 @@ impl GuestCrossTenantInviteGuard {
         Err(reason)
     }
 
-    fn check(
-        &mut self,
-        ledger: &TenantInvites,
-        live: Live<'_>,
-        partner: i64,
-        now: i64,
-    ) -> Result<(), Denial> {
-        self.observe(live.binding, live.state)?;
+    fn check_context(&self, ledger: &TenantInvites, partner: i64, now: i64) -> Result<(), Denial> {
         if ledger.tenant_id != self.binding.tenant_id
             || partner <= 0
             || partner == self.binding.tenant_id
@@ -426,7 +426,8 @@ impl GuestCrossTenantInviteGuard {
         now: i64,
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<i64, Denial> {
-        self.check(ledger, live, request.invitee.tenant_id, now)?;
+        self.observe(live.binding, live.state)?;
+        self.check_context(ledger, request.invitee.tenant_id, now)?;
         let policy = live.validated_policy()?;
         let ttl_secs = request.ttl_secs;
         if !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
@@ -483,13 +484,20 @@ impl GuestCrossTenantInviteGuard {
         invitee: Invitee<'_>,
         now: i64,
     ) -> Result<(), Denial> {
-        self.check(ledger, live, invitee.tenant_id, now)?;
+        self.observe_terminal(live.binding, live.state)?;
+        let active = matches!(live.state, State::Active)
+            .then_some(())
+            .ok_or(Forbidden);
+        if let Err(reason) = self.check_context(ledger, invitee.tenant_id, now) {
+            return active.and(Err(reason));
+        }
         let policy = live.validated_policy();
+        let admission = active.and(policy);
         let (recipient, domain) = match invitee.pin() {
             Ok(pin) => pin,
-            Err(reason) => return policy.and(Err(reason)),
+            Err(reason) => return admission.and(Err(reason)),
         };
-        let permitted = policy.and_then(|p| p.check_domain(domain));
+        let permitted = admission.and_then(|p| p.check_domain(domain));
         let mut matched = None;
         for entry in &mut ledger.entries {
             let matches = (entry.recipient.token == recipient.token)
@@ -1145,6 +1153,55 @@ mod tests {
             assert_eq!(ledger.last_now, 0);
             assert_eq!(
                 g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.redeem(&mut ledger, current, request(2).invitee, 59),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_preserves_expiry_and_tightening_only_for_the_matching_pin() {
+        let current = live(1, 2);
+        let short = Policy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (policy, now) in [(None, 60), (Some(short), 1)] {
+            let mut g = guard(current);
+            let mut ledger = ledger();
+            for key in [1, 2] {
+                assert_eq!(
+                    g.issue_with(&mut ledger, current, request(key), 0, allowed),
+                    Ok(60)
+                );
+            }
+            let quarantine = Live {
+                state: State::Quarantined,
+                policy,
+                ..current
+            };
+            assert_eq!(
+                g.redeem(&mut ledger, quarantine, REQUEST.invitee, now),
+                Err(Forbidden)
+            );
+            assert_eq!(ledger.last_now, 0);
+            assert_eq!(
+                g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+                Err(Forbidden)
+            );
+            let transient = Live {
+                policy: Some(POLICY),
+                ..quarantine
+            };
+            assert_eq!(
+                g.redeem(&mut ledger, quarantine, request(2).invitee, i64::MAX),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.redeem(&mut ledger, transient, request(2).invitee, 59),
                 Err(Forbidden)
             );
             assert_eq!(
