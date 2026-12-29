@@ -607,6 +607,19 @@ async fn public(
     }
 }
 
+fn free_busy_interval(item: &serde_json::Value) -> Option<String> {
+    let start = parse_time(item.get("start")?.as_str()?).ok()?;
+    let end = parse_time(item.get("end")?.as_str()?).ok()?;
+    let status = item.get("status")?.as_str()?;
+    if start >= end || status.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{{\"start\":\"{start}\",\"end\":\"{end}\",\"status\":{}}}",
+        json_string(status)
+    ))
+}
+
 async fn free_busy(
     tx: &TxFactory,
     mut r: Request<Body>,
@@ -722,31 +735,10 @@ async fn free_busy(
             Some(serde_json::Value::Array(list)) => {
                 let mut items = Vec::new();
                 for item in list {
-                    let Some(item) = item.as_object() else {
+                    let Some(interval) = free_busy_interval(item) else {
                         return error(500, "failed to parse free/busy data");
                     };
-                    let time = |name: &str| -> Result<String, ()> {
-                        match item.get(name) {
-                            Some(serde_json::Value::String(s)) => Ok(parse_time(s)?.to_string()),
-                            None | Some(serde_json::Value::Null) => {
-                                Ok("0001-01-01T00:00:00Z".to_owned())
-                            }
-                            _ => Err(()),
-                        }
-                    };
-                    let status = match item.get("status") {
-                        None | Some(serde_json::Value::Null) => Ok(String::new()),
-                        Some(serde_json::Value::String(s)) => Ok(s.clone()),
-                        _ => Err(()),
-                    };
-                    let (Ok(start), Ok(end), Ok(status)) = (time("start"), time("end"), status)
-                    else {
-                        return error(500, "failed to parse free/busy data");
-                    };
-                    items.push(format!(
-                        "{{\"start\":\"{start}\",\"end\":\"{end}\",\"status\":{}}}",
-                        json_string(&status)
-                    ));
+                    items.push(interval);
                 }
                 format!("[{}]", items.join(","))
             }
@@ -864,5 +856,40 @@ async fn subscribe(
             status_problem(500, "database error", out.c.scheme, &out.id)
         }
         CommandOutcome::Unknown { .. } => out.unknown(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::free_busy_interval;
+    use serde_json::json;
+
+    #[test]
+    fn known_free_busy_intervals_require_complete_increasing_bounds_and_status() {
+        let valid = json!({
+            "start":"2026-12-02T10:00:00+01:00", "end":"2026-12-02T10:00:00Z", "status":"busy"
+        });
+        assert_eq!(
+            free_busy_interval(&valid).as_deref(),
+            Some(
+                r#"{"start":"2026-12-02T09:00:00Z","end":"2026-12-02T10:00:00Z","status":"busy"}"#
+            )
+        );
+        for key in ["start", "end", "status"] {
+            let mut invalid = valid.clone();
+            assert!(invalid.as_object_mut().unwrap().remove(key).is_some());
+            assert_eq!(free_busy_interval(&invalid), None);
+            invalid[key] = json!(null);
+            assert_eq!(free_busy_interval(&invalid), None);
+        }
+        for (key, value) in [
+            ("end", "2026-12-02T09:00:00Z"),
+            ("end", "2026-12-02T08:59:59Z"),
+            ("status", " "),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!(value);
+            assert_eq!(free_busy_interval(&invalid), None);
+        }
     }
 }

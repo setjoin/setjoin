@@ -14,6 +14,9 @@ use crate::room_policy::{
 };
 use jiff::Timestamp;
 
+// UTC Unix seconds for calendar years 0001 through 9999.
+const VALID_SECONDS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceKind {
     Room,
@@ -109,11 +112,12 @@ pub fn process_itip<'a>(
     now: i64,
 ) -> Result<Option<Transition<'a>>, Error> {
     let key = revision.key;
-    if !(0..i32::MAX).contains(&revision.sequence)
-        || key.uid.trim().is_empty()
-        || key.uid.chars().any(char::is_control)
-    {
+    if revision.sequence < 0 || key.uid.trim().is_empty() || key.uid.chars().any(char::is_control) {
         return Err(Error::InvalidMessage);
+    }
+    // A silent CANCEL must validate the same original slot as a REQUEST.
+    if let Some(id) = key.recurrence_id {
+        calendar_instant(id)?;
     }
     if let Some(last) = previous {
         let master = BookingKey {
@@ -241,8 +245,15 @@ fn address_line(property: &str, email: &str, status: &str) -> Result<String, Err
     .ok_or(Error::InvalidMessage)
 }
 
+fn calendar_instant(seconds: i64) -> Result<Timestamp, Error> {
+    if !VALID_SECONDS.contains(&seconds) {
+        return Err(Error::InvalidMessage);
+    }
+    Timestamp::from_second(seconds).map_err(|_| Error::InvalidMessage)
+}
+
 fn utc(seconds: i64) -> Result<String, Error> {
-    let stamp = Timestamp::from_second(seconds).map_err(|_| Error::InvalidMessage)?;
+    let stamp = calendar_instant(seconds)?;
     jiff::fmt::strtime::format("%Y%m%dT%H%M%SZ", stamp).map_err(|_| Error::InvalidMessage)
 }
 
@@ -713,6 +724,55 @@ mod tests {
             .reply
             .unwrap()
             .contains("RECURRENCE-ID:19700101T010000Z\r\n"));
+    }
+
+    #[test]
+    fn maximum_sequence_is_echoed_once_without_incrementing() {
+        let config = processing();
+        let p = policy(&config);
+        let rev = revision(i32::MAX);
+        let method = request(Single(&FREE));
+        let result = process_itip(&p, Some(revision(i32::MAX - 1)), rev, method, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.decision, ACCEPT);
+        assert!(result.reply.unwrap().contains("SEQUENCE:2147483647\r\n"));
+        assert_eq!(
+            process_itip(&p, Some(result.revision), rev, method, 0),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn detached_cancellations_and_replies_require_calendar_instants() {
+        let config = processing();
+        let p = policy(&config);
+        let mut rev = revision(1);
+        for id in [
+            i64::MIN,
+            -62_135_596_801,
+            Timestamp::MAX.as_second() + 1,
+            253_402_300_800,
+            i64::MAX,
+        ] {
+            rev.key.recurrence_id = Some(id);
+            for method in [Method::Cancel, request(Single(&FREE))] {
+                assert_eq!(
+                    process_itip(&p, None, rev, method, 0),
+                    Err(Error::InvalidMessage)
+                );
+            }
+        }
+        rev.key.recurrence_id = Some(-1);
+        let cancelled = process_itip(&p, None, rev, Method::Cancel, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.decision, Decision::Cancelled);
+        assert_eq!(cancelled.reply, None);
+        assert_eq!(
+            process_itip(&p, Some(cancelled.revision), rev, request(Single(&FREE)), 0),
+            Ok(None)
+        );
     }
 
     #[test]

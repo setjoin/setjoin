@@ -29,7 +29,7 @@ fn formatted(value: &str, layout: &str) -> String {
         .unwrap_or_else(|_| "00010101T000000Z".into())
 }
 
-fn formatted_in_zone(property: &str, value: &str, name: &str) -> Option<String> {
+fn formatted_in_zone(value: &str, name: &str, keep_zone: bool) -> Option<String> {
     if name == "UTC" || !valid_tzid_syntax(name) {
         return None;
     }
@@ -41,8 +41,9 @@ fn formatted_in_zone(property: &str, value: &str, name: &str) -> Option<String> 
             let unix = instant.as_second();
             let offset = zone.find_local_time_type(unix).ok()?.ut_offset();
             // RFC 5545 section 3.3.5 assigns a repeated local time to its
-            // first instant. A later DTEND needs UTC to preserve the interval.
-            if property == "DTEND" {
+            // first instant. Use UTC for the later instant unless the zone
+            // anchors the master's recurrence rule.
+            if !keep_zone {
                 let wall = unix.checked_add(i64::from(offset))?;
                 let dt = tz::UtcDateTime::from_timespec(wall, 0).ok()?;
                 let matches = tz::DateTime::find(
@@ -367,13 +368,20 @@ fn format_attendee(kind: &str, a: &Attendee) -> Option<String> {
     }
 }
 
-fn write_dt(out: &mut String, property: &str, raw: &str, is_all_day: bool, timezone: &str) {
+fn write_dt(
+    out: &mut String,
+    property: &str,
+    raw: &str,
+    is_all_day: bool,
+    timezone: &str,
+    keep_zone: bool,
+) {
     if is_all_day {
         out.push_str(&format!(
             "{property};VALUE=DATE:{}\r\n",
             formatted(raw, "%Y%m%d")
         ));
-    } else if let Some(local) = formatted_in_zone(property, raw, timezone) {
+    } else if let Some(local) = formatted_in_zone(raw, timezone, keep_zone) {
         out.push_str(&format!("{property};TZID={timezone}:{local}\r\n"));
     } else {
         out.push_str(&format!(
@@ -388,7 +396,7 @@ fn component(
     event: &Value,
     attendees: &[Attendee],
     kind: &str,
-    recurrence: Option<(&str, bool, &str)>,
+    recurrence: Option<(&str, bool)>,
 ) {
     let sequence = event["sequence"].as_i64().unwrap_or(0);
     out.push_str(&format!(
@@ -416,17 +424,18 @@ fn component(
     if kind == "VEVENT" {
         let start = text(event, "start_at");
         let end = text(event, "end_at");
-        write_dt(out, "DTSTART", start, all_day(event), timezone);
+        let anchor = recurrence.is_none() && !text(event, "rrule").is_empty();
+        write_dt(out, "DTSTART", start, all_day(event), timezone, anchor);
         // A timed event without DTEND is stored as a zero-length interval.
         // Explicit DTEND must be strictly later than DTSTART.
         if all_day(event) || end != start {
-            write_dt(out, "DTEND", end, all_day(event), timezone);
+            write_dt(out, "DTEND", end, all_day(event), timezone, false);
         }
     } else {
         let start = date(event, "start_at", "%Y%m%dT%H%M%SZ");
         if start != "00010101T000000Z" {
             if kind == "VTODO" && all_day(event) {
-                write_dt(out, "DTSTART", text(event, "start_at"), true, timezone);
+                write_dt(out, "DTSTART", text(event, "start_at"), true, timezone, false);
             } else {
                 out.push_str(&format!("DTSTART:{start}\r\n"));
             }
@@ -434,7 +443,7 @@ fn component(
         if kind == "VTODO" {
             let due_raw = text(event, "due_at");
             if !due_raw.is_empty() {
-                write_dt(out, "DUE", due_raw, all_day(event), timezone);
+                write_dt(out, "DUE", due_raw, all_day(event), timezone, false);
             }
             let completed_raw = text(event, "completed_at");
             if !completed_raw.is_empty() {
@@ -491,27 +500,9 @@ fn component(
         }
     }
     if kind == "VEVENT" {
-        if let Some((instant, day, tz)) = recurrence {
-            if day {
-                let value = instant
-                    .parse::<Timestamp>()
-                    .ok()
-                    .and_then(|t| {
-                        let offset = zone_offset(tz, t.as_second()).unwrap_or(0);
-                        jiff::tz::Offset::from_seconds(offset).ok().map(|off| {
-                            t.to_zoned(off.to_time_zone())
-                                .strftime("%Y%m%d")
-                                .to_string()
-                        })
-                    })
-                    .unwrap_or_default();
-                out.push_str(&format!("RECURRENCE-ID;VALUE=DATE:{value}\r\n"));
-            } else {
-                out.push_str(&format!(
-                    "RECURRENCE-ID:{}\r\n",
-                    formatted(instant, "%Y%m%dT%H%M%SZ")
-                ));
-            }
+        if let Some((instant, day)) = recurrence {
+            // A DATE identifies the same civil day as its backing EXDATE.
+            write_dt(out, "RECURRENCE-ID", instant, day, "UTC", false);
         }
     }
     let org_email = text(event, "organizer_email");
@@ -572,11 +563,7 @@ pub(super) fn render(
             event_override,
             ov_attendees,
             "VEVENT",
-            Some((
-                text(event_override, "recurrence_override"),
-                all_day(event),
-                name,
-            )),
+            Some((text(event_override, "recurrence_override"), all_day(event))),
         );
     }
     out.push_str("END:VCALENDAR\r\n");
@@ -605,6 +592,35 @@ pub struct BusyInterval {
     #[serde(deserialize_with = "busy_time")]
     end: Timestamp,
     status: BusyStatus,
+}
+
+// DAV_FREE_BUSY requests one mailbox. A conflicting second result cannot
+// establish coverage, and an unknown result must never claim free time.
+pub(super) fn owner_intervals(raw: &str, mailbox: i64) -> Result<Option<Vec<BusyInterval>>, ()> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
+    enum Availability {
+        Known {
+            #[serde(rename = "userId")]
+            user_id: String,
+            intervals: Vec<BusyInterval>,
+        },
+        Unknown {
+            intervals: (),
+        },
+    }
+    let [entry]: [Availability; 1] = serde_json::from_str(raw).map_err(|_| ())?;
+    match entry {
+        Availability::Known { user_id, intervals } if user_id == mailbox.to_string() => {
+            // FREEBUSY periods must still increase at wire precision.
+            let second = |t: Timestamp| t.as_nanosecond().div_euclid(1_000_000_000);
+            if intervals.iter().any(|iv| second(iv.start) >= second(iv.end)) {
+                return Err(());
+            }
+            Ok(Some(intervals))
+        }
+        Availability::Unknown { intervals: () } | Availability::Known { .. } => Ok(None),
+    }
 }
 
 pub fn vfreebusy(intervals: &[BusyInterval]) -> String {
@@ -754,6 +770,39 @@ mod tests {
             unfolded.contains("ATTENDEE;CN=Dev;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:dev@example.test\r\n"),
             "{ics}"
         );
+    }
+
+    #[test]
+    fn free_busy_requires_one_unambiguous_owner_result() {
+        let known = r#"{"state":"known","userId":"7","intervals":[]}"#;
+        let unknown = r#"{"state":"unknown","intervals":null}"#;
+        let raw = format!("[{known}]");
+        assert!(matches!(owner_intervals(&raw, 7), Ok(Some(v)) if v.is_empty()));
+        assert!(matches!(owner_intervals(&raw, 8), Ok(None)));
+        assert!(matches!(
+            owner_intervals(&format!("[{unknown}]"), 7),
+            Ok(None)
+        ));
+        for raw in [
+            "[]".to_owned(),
+            format!("[{known},{known}]"),
+            format!("[{unknown},{known}]"),
+        ] {
+            assert!(owner_intervals(&raw, 7).is_err());
+        }
+        let mut raw = json!([{"state":"known","userId":"7","intervals":[
+            {"start":"2026-12-01T08:00:00Z","end":"2026-12-01T09:00:00Z","status":"busy"},
+            {"start":"2026-12-01T09:00:00Z","end":"2026-12-01T09:00:01Z","status":"busy"}
+        ]}]);
+        assert!(matches!(owner_intervals(&raw.to_string(), 7), Ok(Some(v)) if v.len() == 2));
+        for end in [
+            "2026-12-01T09:00:00.5Z",
+            "2026-12-01T09:00:00Z",
+            "2026-12-01T08:59:59Z",
+        ] {
+            raw[0]["intervals"][1]["end"] = end.into();
+            assert!(owner_intervals(&raw.to_string(), 7).is_err());
+        }
     }
 
     #[test]
