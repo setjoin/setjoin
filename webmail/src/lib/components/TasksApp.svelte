@@ -1664,7 +1664,7 @@
 					personalRefreshError = t('tasks.read.failed');
 				}
 				if ((e as Error)?.name === 'AbortError') throw e;
-				throw new Error(t('tasks.read.failed'));
+				throw new Error(t('tasks.read.failed'), { cause: e });
 			}
 		};
 		error = '';
