@@ -127,9 +127,17 @@ fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Validate a PEM certificate chain and private key pair in memory (#322):
-/// requires at least one parseable certificate, a parseable private key, and
-/// matching public/private keys under rustls's aws-lc-rs provider.
+// PEM decoding only checks the envelope. CertifiedKey checks the leaf against
+// the key, so parse the rest before publishing the chain. This does not verify trust.
+fn validate_chain_tail(chain: &[CertificateDer<'_>]) -> Result<(), String> {
+    for cert in chain.iter().skip(1) {
+        rustls::server::ParsedCertificate::try_from(cert)
+            .map_err(|_| "invalid certificate DER in chain".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Validate a nonempty, parseable PEM chain and matching private key in memory (#322).
 pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
@@ -137,6 +145,7 @@ pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Certifie
     if chain.is_empty() {
         return Err("certificate PEM contains no certificate".into());
     }
+    validate_chain_tail(&chain)?;
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| format!("invalid private key PEM: {e}"))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
@@ -158,6 +167,7 @@ fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, Str
             cert_path.display()
         ));
     }
+    validate_chain_tail(&chain)?;
     let key_bytes = read_bounded_pem(key_path, "TLS key")?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;

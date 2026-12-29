@@ -367,6 +367,41 @@ fn symlink_target_rotation_reloads_like_letsencrypt_live() {
 }
 
 #[test]
+fn malformed_der_after_a_valid_chain_never_replaces_the_served_chain() {
+    let dir = TempDir::new("chain-der");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["mail.example.test".into()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let chain = format!("{}\n{}", leaf.pem(), ca.pem());
+    let key_pem = key.serialize_pem();
+    assert!(setjoin_tls::validate_pem_pair(chain.as_bytes(), key_pem.as_bytes()).is_ok());
+    std::fs::write(&cert_path, &chain).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+    let expected = vec![leaf.der().clone(), ca.der().clone()];
+    assert_eq!(resolver.served_chain(), expected);
+
+    // Valid PEM and base64, but the decoded empty sequence is not a certificate.
+    let broken = format!("{chain}\n-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n");
+    assert!(setjoin_tls::validate_pem_pair(broken.as_bytes(), key_pem.as_bytes()).is_err());
+    atomic_write(&cert_path, broken.as_bytes());
+    assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
+    assert_eq!(resolver.served_chain(), expected);
+    assert_eq!(resolver.reload_attempts(), 1);
+}
+
+#[test]
 fn rejects_oversized_and_mismatched_files_at_startup() {
     let dir = TempDir::new("bounds");
     let cert_path = dir.0.join("cert.pem");
