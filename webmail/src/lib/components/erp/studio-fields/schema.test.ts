@@ -61,6 +61,30 @@ describe('Studio schema validation', () => {
 		expect(validateSchema([field, { ...field, type: 'text' }])).toEqual({ ok: false, error: 'duplicateKey' });
 	});
 
+	it('does not accept a partial schema when the input shrinks during validation', () => {
+		const rows: unknown[] = [];
+		const first = new Proxy(field, {
+			get(target, key) {
+				rows.length = 1;
+				return Reflect.get(target, key);
+			}
+		});
+		rows.push(first, field);
+		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('copies only the workflow values that passed validation', () => {
+		let actionReads = 0;
+		const workflow = new Proxy(field.workflow, {
+			get(target, key) {
+				if (key === 'action' && ++actionReads > 1) return 'executeCode';
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([{ ...field, workflow }])).toStrictEqual({ ok: true, fields: [field] });
+		expect(actionReads).toBe(1);
+	});
+
 	it('rejects malformed rows and client-supplied scope or executable settings', () => {
 		for (const input of [
 			null, field, [null], [{}], [{ ...field, type: 'computed' }], [{ ...field, required: 'true' }],
