@@ -112,14 +112,22 @@ fn zip_error(error: ZipError) -> String {
 pub(crate) fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
     let start = bytes.len().saturating_sub(65_557);
     let mut pos = bytes.len();
+    let mut declared = None;
+    let mut fallback = None;
     while pos > start {
         pos -= 1;
         if pos + 22 <= bytes.len() && bytes[pos..pos + 4] == *b"PK\x05\x06" {
             let count = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
-            return Some(if count == 0xFFFF { usize::MAX } else { count });
+            let count = if count == 0xFFFF { usize::MAX } else { count };
+            let comment = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if bytes.len() - pos - 22 == comment {
+                // A second plausible record in the comment must never lower the bound.
+                declared = declared.max(Some(count));
+            }
+            fallback.get_or_insert(count);
         }
     }
-    None
+    declared.or(fallback)
 }
 
 pub(crate) fn validate_entry_name(name: &str) -> Result<(), OpenError> {
@@ -425,7 +433,12 @@ pub(crate) fn checked_archive<'a>(
         if !names.insert(name.clone()) {
             return Err(OpenError::DuplicateEntry(name));
         }
-        declared_total = declared_total.saturating_add(file.size());
+        declared_total = declared_total.checked_add(file.size()).ok_or(
+            OpenError::TotalUncompressedTooLarge {
+                bytes: u64::MAX,
+                limit: limits.max_total_uncompressed_bytes as u64,
+            },
+        )?;
         if declared_total > limits.max_total_uncompressed_bytes as u64 {
             return Err(OpenError::TotalUncompressedTooLarge {
                 bytes: declared_total,
@@ -567,7 +580,7 @@ pub(crate) fn inspect(
 
 // roxmltree's bare attribute lookup matches the local name in any namespace.
 // OPC binding attributes must be unqualified, even on prefixed elements.
-fn qualified_binding(node: Node<'_, '_>, names: &[&str]) -> bool {
+pub(crate) fn qualified_binding(node: Node<'_, '_>, names: &[&str]) -> bool {
     node.attributes()
         .any(|attr| attr.namespace().is_some() && names.contains(&attr.name()))
 }
@@ -1133,6 +1146,28 @@ mod tests {
             assert!(matches!(
                 Engine::default().refresh(&toc_package(FOOTER_LINK, &field)),
                 Err(Error::ReadOnly(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn zip_comments_cannot_lower_the_declared_entry_count() {
+        let mut bytes = archive(&[("a", b"x"), ("b", b"y")]);
+        let end = bytes.len();
+        let mut comment = [0u8; 23];
+        comment[..4].copy_from_slice(b"PK\x05\x06");
+        let limits = Limits {
+            max_entries: 1,
+            ..Limits::default()
+        };
+        for length in [22u16, 23] {
+            bytes.truncate(end);
+            bytes[end - 2..].copy_from_slice(&length.to_le_bytes());
+            bytes.extend_from_slice(&comment[..usize::from(length)]);
+            assert_eq!(declared_entry_count(&bytes), Some(2));
+            assert!(matches!(
+                open_archive(&bytes, &limits),
+                Err(OpenError::TooManyEntries { declared: 2, .. })
             ));
         }
     }

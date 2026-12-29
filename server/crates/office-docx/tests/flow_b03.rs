@@ -622,10 +622,43 @@ fn anchor_reflow_clears_tables_and_preserves_optional_properties() {
 }
 
 #[test]
+fn splitting_a_span_cannot_discard_cell_metadata() -> Result<(), FlowError> {
+    for tag in ["w:tcPr", "w:gridSpan"] {
+        let body = table(&row("", "A")).replace(
+            &format!("<{tag}"),
+            &format!("<{tag} xmlns:x='urn:extra' x:marker='keep'"),
+        );
+        let input = package(&body, REL);
+        let mut doc = FlowDocument::open(&input)?;
+        assert!(matches!(
+            doc.split_cell(0, 0, 0),
+            Err(FlowError::Invalid(_))
+        ));
+        assert_eq!(doc.save()?, input);
+        doc.set_cell_text(0, 0, 0, "B")?;
+        let reopened = FlowDocument::open(&doc.save()?)?;
+        assert!(reopened.xml().contains("x:marker='keep'"));
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_tables_and_adversarial_sizes_fail_closed() {
     let base = table(&row(HEAD, "x"));
     for body in [
         table(&merged(CONT, "bad")),
+        table(&(merged(START, "a") + &merged("<w:vMerge val='restart'/>", "b"))),
+        table(&format!(
+            "<w:tr>{}{}{}</w:tr>",
+            cell(1, "<w:hMerge w:val='restart'/>", "A"),
+            cell(1, "<w:hMerge/>", ""),
+            cell(1, "", "B"),
+        )),
+        base.replace(HEAD, "<w:gridBefore w:val='1'/>"),
+        base.replace(HEAD, "<w:gridAfter w:val='1'/>"),
+        base.replace("<w:trPr>", "<w:tc><w:p/></w:tc><w:trPr>")
+            .replace("w:val=\"3\"", "w:val=\"2\""),
+        base.replace("<w:tcPr>", "<w:p/><w:tcPr>"),
         table(&(merged(START, "a") + &row("", "x").replace("</w:tcPr>", "<w:vMerge/></w:tcPr>"))),
         base.replace(HEAD, "<w:tblHeader w:val=\"maybe\"/>"),
         base.replace(HEAD, "<w:tblHeader/><w:tblHeader/>"),

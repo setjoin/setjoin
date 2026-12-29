@@ -215,6 +215,9 @@ impl Parts {
         }
         let mut seen = BTreeSet::new();
         for n in root.children().filter(Node::is_element) {
+            if qualified_binding(n, &["PartName", "ContentType", "Extension"]) {
+                return Err(Error::Invalid("qualified content type attribute"));
+            }
             let mime = n
                 .attribute("ContentType")
                 .ok_or(Error::Invalid("ContentType"))?;
@@ -318,7 +321,10 @@ impl Parts {
             };
             if !valid
                 || !n.has_tag_name((PACKAGE_RELS_NS, "Relationship"))
+                || qualified_binding(n, &["Id", "Type", "Target", "TargetMode"])
                 || id.is_empty()
+                || id.contains(char::is_whitespace)
+                || (package && full == DOCUMENT_PART && targets.contains(DOCUMENT_PART))
                 || n.attribute("TargetMode").is_some_and(|v| v != "Internal")
                 || links.insert(id.to_owned(), full.clone()).is_some()
             {

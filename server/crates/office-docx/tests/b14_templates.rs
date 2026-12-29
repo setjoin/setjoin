@@ -174,6 +174,34 @@ fn three_level_restart_thresholds_clear_snapshots_before_the_next_item() {
 }
 
 #[test]
+fn template_import_rejects_ambiguous_package_bindings_atomically() {
+    let original = package(parts());
+    let mut doc = TemplateDocument::open(&original).unwrap();
+    let duplicate = format!(
+        r#"<Relationship Id="second" Type="{REL}/officeDocument" Target="/word/document.xml"/></Relationships>"#
+    );
+    for (part, from, to) in [
+        ("_rels/.rels", "</Relationships>", duplicate.as_str()),
+        ("_rels/.rels", "rId1", "main id"),
+        (
+            RELS,
+            "Target=",
+            "xmlns:x='urn:other' x:Target='styles.xml' Target=",
+        ),
+        (
+            TYPES,
+            "PartName=",
+            "xmlns:x='urn:other' x:PartName='/word/document.xml' PartName=",
+        ),
+    ] {
+        let donor = changed(part, from, to);
+        assert!(doc.apply(Change::Template(&donor)).is_err(), "{to}");
+        assert_eq!(doc.save(), original);
+        assert!(!doc.undo().unwrap());
+    }
+}
+
+#[test]
 fn every_relationship_attribute_requires_a_word_reference() {
     for (from, to) in [
         ("r:id=\"header\"", "r:id='header' r:embed='lost'"),
