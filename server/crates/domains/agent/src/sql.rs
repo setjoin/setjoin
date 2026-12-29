@@ -384,7 +384,7 @@ pub const MAIL_GET_THREAD_ATTACHMENTS: SqlContract = SqlContract {
 pub const CALENDAR_LIST_OWNED: SqlContract = SqlContract {
     id: "agent.calendar_list_owned",
     domain: "agent",
-    sql: "SELECT id::text AS id, name, description, timezone, is_default, is_shared FROM public.calendars WHERE mailbox_id = $1 AND ($2::bigint IS NULL OR id = $2) ORDER BY is_default DESC, name ASC, id ASC LIMIT 25",
+    sql: "SELECT id::text AS id, name, description, timezone, is_default, is_shared FROM public.calendars WHERE mailbox_id = $1 AND ($2::bigint IS NULL OR id = $2) ORDER BY is_default DESC, name ASC, id ASC LIMIT 26",
     params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::TEXT),

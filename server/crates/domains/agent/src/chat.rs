@@ -512,11 +512,7 @@ pub async fn chat_read_messages(
         truncated: any_truncated || has_more,
     };
 
-    while let Ok(encoded) = serde_json::to_vec(&resp) {
-        if encoded.len() <= MAX_RESPONSE_BYTES {
-            break;
-        }
-        let excess = encoded.len() - MAX_RESPONSE_BYTES;
+    crate::framing::cap_response(&mut resp, |resp, excess| {
         if let Some(last) = resp.messages.last_mut() {
             if !last.body.content.is_empty() {
                 let keep = last.body.content.len().saturating_sub(excess + 32);
@@ -524,17 +520,18 @@ pub async fn chat_read_messages(
                 last.body.content = sliced.to_owned();
                 last.body.truncated = true;
                 resp.truncated = true;
-                continue;
+                return true;
             }
         }
         if resp.messages.len() > 1 {
             resp.messages.pop();
             resp.has_more = true;
             resp.truncated = true;
+            true
         } else {
-            break;
+            false
         }
-    }
+    })?;
 
     let _ = record_agent_audit(
         tx,
