@@ -99,7 +99,7 @@ export function inspectLedger(ledger: PstLedger, measuredManifestSha256: string 
 	if (!pin || !measured) return { status: 'unverified' };
 	if (pin !== measured) return { status: 'mismatch', pin, measured };
 	if (!head || ![tenantId, mailboxId, jobId].every(id => count(id) && id > 0)
-		|| !Array.isArray(batches)) return { status: 'invalidCheckpoint' };
+		|| !matchesRunMode(ledger, false) || !Array.isArray(batches)) return { status: 'invalidCheckpoint' };
 	if (!count(sourceTotal) || !count(badItemLimit) || badItemLimit > 0xffff_ffff
 		|| checkedSum(settled, pending) !== sourceTotal) return { status: 'invalidCounts' };
 
@@ -146,6 +146,9 @@ export function inspectLedger(ledger: PstLedger, measuredManifestSha256: string 
 /** Deferred duplicate peers can make a preview smaller than the requested batch. */
 export function reviewPreview(report: PstReport, preview: PstCounts | void) {
 	if (!report.command || !preview || !matchesRunMode(preview, true)) return null;
+	// Both committed batches and their history rows satisfy PstCounts without a run marker.
+	if (!('dryRun' in preview) && 'checkpointSha256' in preview
+		&& ('previousSha256' in preview || 'batch' in preview)) return null;
 	const size = batchSize(preview);
 	const corrupt = checkedSum(report.totals.quarantinedCorrupt, preview.quarantinedCorrupt);
 	if (!size || size > report.command.batchSize || corrupt === null) return null;

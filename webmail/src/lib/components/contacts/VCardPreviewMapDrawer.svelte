@@ -101,7 +101,7 @@
 	const contactId = $derived(contact.id);
 	const vCardText = $derived(typeof rawVCardText === 'string' ? rawVCardText : '');
 	const cardKey = $derived(JSON.stringify([open, contactId, vCardText]));
-	const hasText = $derived(hasVisibleText(vCardText));
+	const hasText = $derived(hasVisibleText(vCardText) && !/\p{Cs}/u.test(vCardText));
 	let currentExport = $state.raw<{ phase: ExportPhase } | null>(null);
 	const exportPhase = $derived(currentExport?.phase);
 	const busy = $derived(exportPhase === 'copying' || exportPhase === 'downloading');

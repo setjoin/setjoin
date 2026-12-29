@@ -46,6 +46,7 @@
 			if (task.accountId !== accountId) continue;
 			if (typeof task.id !== 'string' || !task.id.trim() || items.has(task.id)
 				|| typeof task.title !== 'string') return null;
+			if (!Number.isInteger(task.priority) || task.priority < 0 || task.priority > 9) return null;
 			const due = myDayDue(task.dueAt, planner.timeZone)?.day;
 			const reasons: string[] = [];
 			if (due && due < day) reasons.push('Overdue');

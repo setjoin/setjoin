@@ -202,17 +202,22 @@
 	}
 
 
-	async function loadMailWorkList(): Promise<void> {
+	// Folder and sort changes also reload the list directly through the store.
+	const workListKey = $derived(mbxParam && store.accountOverride === mbxParam &&
+		!store.loading && store.listConfirmed && (!store.listIssue || store.listIssue === 'more') && !store.accessRevoked
+		? JSON.stringify([mbxParam, store.threadList.map(thread => thread.id)]) : null);
+	$effect(() => {
+		const key = workListKey;
+		if (key !== null) untrack(() => { void loadMailWorkList(key); });
+	});
+
+	async function loadMailWorkList(key: string): Promise<void> {
 		const epoch = ++mailWorkLoadEpoch;
 		const accountId = mbxParam;
-		if (!inSharedContext || !accountId) {
-			mailWorkByThread = {};
-			mailWorkFilter = 'all';
-			return;
-		}
+		if (!accountId) return;
 		const signal = store.workspaceSignal;
 		const current = () => mountedLogin() && !signal.aborted && !store.accessRevoked &&
-			epoch === mailWorkLoadEpoch && accountId === mbxParam && accountId === store.accountOverride;
+			epoch === mailWorkLoadEpoch && key === workListKey && accountId === mbxParam && accountId === store.accountOverride;
 		if (!current()) return;
 		const ids = store.threadList.map((thread) => thread.id);
 		const items: MailWorkItem[] = [];
@@ -438,7 +443,6 @@
 		try {
 			await store.loadEmails(reset);
 			if (!current() || store.listIssue || !store.listConfirmed) return;
-			void loadMailWorkList();
 			if (current() && reset && store.listConfirmed) {
 				tourHost?.setInboxReadiness(store.emails.length > 0 ? 'loaded-populated' : 'loaded-empty');
 				markProductReady('inbox-list-visible');

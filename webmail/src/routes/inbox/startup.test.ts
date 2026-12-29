@@ -129,7 +129,9 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 			loadSelectedEmail = route.open;
 			loadThread() {}
 			savedSearches = [];
-			threadList = [{ id: 'thread', emails: [] }];
+			rows = fromStore(writable<{ id: string; emails: Email[] }[]>([{ id: 'thread', emails: [] }]));
+			get threadList() { return this.rows.current; }
+			set threadList(value: { id: string; emails: Email[] }[]) { this.rows.current = value; }
 			listConfirmed = false;
 			busy = fromStore(writable(false));
 			get loading() { return this.busy.current; }
@@ -238,6 +240,39 @@ it('publishes shared work for all loaded threads only after the last batch arriv
 	expect(list.workByThread).toEqual({});
 	finish();
 	await vi.waitFor(() => expect(list.workByThread).toEqual({ '1': first, '257': last }));
+});
+
+it('refreshes work after a shared folder reload and discards the previous folder response', async () => {
+	route.url += '?mbx=shared';
+	let finish!: () => void;
+	route.mailWork.mockReturnValueOnce(new Promise(resolve => {
+		finish = () => resolve({ list: [{ threadId: 'thread' }] });
+	}));
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.mailWork).toHaveBeenCalledWith('shared', ['thread']));
+	const { store } = route.adapter.mock.calls[0][0];
+	const list = route.messageList.mock.lastCall?.[0];
+	const sent = { threadId: 'sent-thread' };
+	route.mailWork.mockResolvedValueOnce({ list: [sent] });
+	store.selectView = (view: string) => {
+		store.view = view;
+		store.loading = true;
+	};
+	route.sidebar.mock.lastCall?.[0].onSelectView('sent');
+	expect(store.view).toBe('sent');
+	store.threadList = [{ id: sent.threadId, emails: [] }];
+	await tick();
+	expect(route.mailWork).toHaveBeenCalledTimes(1);
+	store.loading = false;
+	await vi.waitFor(() => expect(list.workByThread).toEqual({ 'sent-thread': sent }));
+	expect(route.mailWork.mock.lastCall).toEqual(['shared', ['sent-thread']]);
+
+	finish();
+	await tick();
+	expect(list.workByThread).toEqual({ 'sent-thread': sent });
+	store.threadList = [{ id: sent.threadId, emails: [], expanded: true }];
+	await tick();
+	expect(route.mailWork).toHaveBeenCalledTimes(2);
 });
 
 it('stops a paged work lookup when the shared mailbox changes', async () => {

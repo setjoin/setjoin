@@ -210,8 +210,8 @@
 		const names: XlsxEntry[] = [];
 		let printArea = false;
 		const calc = singleChild(workbook.documentElement, 'calcPr');
-		function calcFlag(key: string, fallback = false) {
-			const raw = calc?.getAttribute(key);
+		function calcFlag(node: Element | null, key: string, fallback = false) {
+			const raw = node?.getAttribute(key);
 			if (raw == null) return fallback;
 			const value = /^[ \t\r\n]*(true|false|1|0)[ \t\r\n]*$/.exec(raw)?.[1];
 			requireValid(value);
@@ -219,10 +219,10 @@
 		}
 		const mode = calc?.getAttribute('calcMode') ?? 'auto';
 		requireValid(['manual', 'auto', 'autoNoTable'].includes(mode));
-		const iterate = calcFlag('iterate');
-		const fullCalcOnLoad = calcFlag('fullCalcOnLoad');
-		const forceFullCalc = calcFlag('forceFullCalc');
-		const completed = calcFlag('calcCompleted', true);
+		const iterate = calcFlag(calc, 'iterate');
+		const fullCalcOnLoad = calcFlag(calc, 'fullCalcOnLoad');
+		const forceFullCalc = calcFlag(calc, 'forceFullCalc');
+		const completed = calcFlag(calc, 'calcCompleted', true);
 		const calculationMode: CalculationMode = mode === 'manual' ? 'manual' : iterate ? 'iterative' : 'auto';
 		let needsRecalc = mode !== 'auto' || fullCalcOnLoad || forceFullCalc || !completed;
 		const definitions = singleChild(workbook.documentElement, 'definedNames');
@@ -258,15 +258,17 @@
 			sheetIds.add(sheetId);
 			const id = tab.getAttributeNS(relationshipNamespace, 'id');
 			const name = tab.getAttribute('name');
+			requireValid(name && /^[^\\/:?*[\]]{1,31}$/u.test(name) && !name.startsWith("'") && !name.endsWith("'"));
 			const link = ids.get(id ?? '');
 			const target = link?.getAttribute('Target')?.replace(/^\/xl\//, '');
-			requireValid(id && name && !sheetNames.has(name.toLowerCase()) && target && /^worksheets\/[^/]+\.xml$/.test(target) &&
+			requireValid(id && !sheetNames.has(name.toLowerCase()) && target && /^worksheets\/[^/]+\.xml$/.test(target) &&
 				link?.getAttribute('Type') === relationships + 'worksheet' &&
 				(link.getAttribute('TargetMode') ?? 'Internal') === 'Internal');
 			sheetNames.add(name.toLowerCase());
 			const sheet = await xml('xl/' + target, 'worksheet');
 			const data = singleChild(sheet.documentElement, 'sheetData');
 			requireValid(data);
+			if (calcFlag(singleChild(sheet.documentElement, 'sheetCalcPr'), 'fullCalcOnLoad')) needsRecalc = true;
 			if (unsupportedObjects(sheet, sheetTags)) unsupported = true;
 			const cells: XlsxSheet['cells'] = {};
 			let rowIndex = 0;
@@ -299,7 +301,7 @@
 					(type === 'inlineStr' ? !value && !formula : !inline));
 				const raw = value?.textContent ?? '';
 				const expression = formula?.textContent;
-				if (expression !== undefined && !raw) needsRecalc = true;
+				if (formula && (calcFlag(formula, 'ca') || !raw)) needsRecalc = true;
 				const cell: XlsxCell = expression ? { formula: '=' + expression } : {};
 				switch (type) {
 					case 's':

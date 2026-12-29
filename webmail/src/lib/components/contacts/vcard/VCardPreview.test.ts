@@ -199,6 +199,21 @@ describe('VCardPreview', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
+	it('keeps the same map confirmation across unrelated props and equivalent MIME types', async () => {
+		const { rerender } = show({ mapContext });
+		await fireEvent.click(button('View map'));
+		const dialog = screen.getByRole('dialog');
+		await rerender({ onCopy: vi.fn() });
+		expect(screen.getByRole('dialog')).toBe(dialog);
+		await rerender({ mimeType: 'TEXT/VCARD; charset=UTF-8' });
+		expect(screen.getByRole('dialog')).toBe(dialog);
+		expect(window.open).not.toHaveBeenCalled();
+		await fireEvent.click(button('Open map'));
+		expect(window.open).toHaveBeenCalledExactlyOnceWith(
+			'https://maps.example.test/search?q=A%26B%20%237', '_blank', 'noopener,noreferrer'
+		);
+	});
+
 	it('shares only coordinates when required and rechecks browser connectivity', async () => {
 		const template = 'https://maps.example.test/?point={lat},{lon}';
 		show({ mapContext: { ...mapContext, config: { ...config, template } } });
@@ -217,6 +232,7 @@ describe('VCardPreview', () => {
 	it.each([
 		{ location: { address: 'Another street' } },
 		{ vCardText: vCardText.replace('Lee', 'Lin') },
+		{ mimeType: 'text/html' },
 		{ mapContext: { ...mapContext, serviceAvailable: false } },
 		{ mapContext: { ...mapContext, config: { ...config, allowedHosts: [] } } },
 		{ mapContext: { ...mapContext, config: { ...config, template: 'https://maps.example.test/?q={address}' } } }
@@ -226,7 +242,7 @@ describe('VCardPreview', () => {
 		expect(button('Open map')).toBeVisible();
 		await rerender(change);
 		expect(screen.queryByRole('dialog')).toBeNull();
-		await rerender({ location, mapContext, vCardText });
+		await rerender({ location, mapContext, vCardText, mimeType: 'text/vcard' });
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(window.open).not.toHaveBeenCalled();
 	});

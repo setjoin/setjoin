@@ -113,7 +113,10 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(button('Copy vCard')).toBeEnabled();
 	});
 
-	it.each([null, { text: vCardText }, ' \u200B\r\n\u200D\u2060\uFE0F', '\u0000\r\n\u001B\u007F'])(
+	it.each([
+		null, { text: vCardText }, ' \u200B\r\n\u200D\u2060\uFE0F', '\u0000\r\n\u001B\u007F',
+		vCardText.replace('Ada', 'A\uD840da'), vCardText.replace('Ada', 'A\uDC00da'),
+	])(
 		'keeps contact details but disables exports for malformed or invisible card text %#', async (value) => {
 			const { onCopy, onDownload } = show({ vCardText: value as unknown as string });
 			expect(screen.getByRole('heading', { name: contact.displayName })).toBeVisible();
@@ -128,12 +131,13 @@ describe('VCardPreviewMapDrawer', () => {
 	);
 
 	it('copies and downloads the unmodified vCard and announces each result', async () => {
-		const { onCopy, onDownload } = show();
+		const text = vCardText.replace('Ada', '\uD840\uDC00');
+		const { onCopy, onDownload } = show({ vCardText: text });
 		await fireEvent.click(button('Copy vCard'));
-		expect(onCopy).toHaveBeenCalledWith(vCardText);
+		expect(onCopy).toHaveBeenCalledWith(text);
 		expect(screen.getByRole('status')).toHaveTextContent('vCard copied.');
 		await fireEvent.click(button('Download vCard'));
-		expect(onDownload).toHaveBeenCalledWith(vCardText);
+		expect(onDownload).toHaveBeenCalledWith(text);
 		expect(screen.getByRole('status')).toHaveTextContent('Download requested.');
 		expect(window.open).not.toHaveBeenCalled();
 	});

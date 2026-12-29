@@ -203,6 +203,27 @@ describe('My Day planner', () => {
 		expect(screen.getByText('No more open tasks.')).toBeVisible();
 	});
 
+	it.each([false, true])('withholds suggestions on malformed priority and recovers (readOnly=%s)', async readOnly => {
+		const task = tasks[2];
+		const planner = createMyDayPlanner(accountId, zone, atMs, [task]);
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks: [task], atMs, readOnly });
+		for (const priority of [undefined, '9', NaN, -1, 8.5, 10]) {
+			const malformed = { ...task };
+			Reflect.set(malformed, 'priority', priority);
+			await rerender({ tasks: [malformed] });
+			expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+			expect(screen.queryByRole('tablist')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+
+		await rerender({ tasks: [{ ...task, priority: 0 }] });
+		expect(screen.getByText('No matches. Try another filter.')).toBeVisible();
+		await rerender({ tasks: [task] });
+		expect(button('Add to My Day — Book room')).toBeVisible();
+		await fireEvent.click(tab('Important'));
+		expect(button('Add to My Day — Book room')).toBeVisible();
+	});
+
 	it('keeps floating dates on the account calendar and ignores unusable due times', async () => {
 		const dated = [
 			{ ...tasks[0], dueAt: '2026-04-10' },

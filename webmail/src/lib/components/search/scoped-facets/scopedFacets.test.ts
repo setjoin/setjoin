@@ -150,6 +150,20 @@ describe('projectScopedFacets', () => {
 		})).toStrictEqual(empty);
 	});
 
+	it('does not read a title if the hit version changes after the initial match', () => {
+		let version = file.version;
+		const hit = {
+			...file,
+			get version() {
+				const matched = version;
+				version = 'v3';
+				return matched;
+			},
+			get title(): never { throw new Error('Read stale title'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+	});
+
 	it('does not read a title if checking its version replaces the grant with a denial', () => {
 		const grants = [grant(file)];
 		const hit = {
@@ -220,6 +234,23 @@ describe('projectScopedFacets', () => {
 			};
 			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
 		}
+	});
+
+	it('discards a title-only result if reading the title changes the hit version', () => {
+		const hit = {
+			...transcript,
+			get title() { this.version = 'v2'; return 'Updated title'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+	});
+
+	it('discards rows and facets if the last preview changes an earlier hit version', () => {
+		const earlier = { ...transcript };
+		const hit = {
+			...file,
+			get snippet() { earlier.version = 'v2'; return 'Last preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [earlier, hit] }, acl)).toStrictEqual(empty);
 	});
 
 	it('discards rows and facets if the last preview revokes an earlier grant in place', () => {

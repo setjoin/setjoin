@@ -24,7 +24,10 @@
 
 	const labels = $derived(copy[$locale]);
 	const card = $derived(sanitizeVCard(vCardText, mimeType));
-	const map = $derived(card.kind === 'ready' && location ? reviewAddressMap(location, mapContext) : null);
+	const cardKey = $derived(card.kind === 'ready' ? vCardText : null);
+	const selectedLocation = $derived(location);
+	const policy = $derived(mapContext);
+	const map = $derived(cardKey !== null && selectedLocation ? reviewAddressMap(selectedLocation, policy) : null);
 	const address = $derived(map?.copyText);
 	const scalarKeys = ['jobTitle', 'company', 'department', 'photoUrl'] as const;
 	const listKeys = ['emails', 'phones', 'urls'] as const;
@@ -40,7 +43,7 @@
 	// Equivalent accepted MIME types and map policy refreshes keep the same export selection.
 	let prevKey: string | null = null;
 	$effect.pre(() => {
-		const key = card.kind === 'ready' ? vCardText : null;
+		const key = cardKey;
 		if (receipt && (key !== prevKey || (receipt.address !== undefined && receipt.address !== address))) {
 			receipt = null;
 		}

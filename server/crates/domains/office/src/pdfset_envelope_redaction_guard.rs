@@ -268,13 +268,26 @@ fn editable(bytes: &[u8]) -> bool {
 fn check_names(bytes: &[u8]) -> Option<()> {
     // P01 allows a prefix. Its bytes cannot open a string in the document.
     let header = bytes.windows(5).position(|part| part == b"%PDF-")?;
-    let (prefix, mut bytes) = bytes.split_at(header);
+    let (prefix, bytes) = bytes.split_at(header);
     for tail in prefix.split(|&b| b == b'/').skip(1) {
         if checked_name(tail)? == b"/Prev" {
             return None;
         }
     }
 
+    let lengths = scan_objects(bytes, None)?;
+    if !lengths.is_empty() {
+        // Revisit only documents with indirect lengths. This catches conflicting
+        // definitions before the first reference without indexing every object.
+        scan_objects(bytes, Some(&lengths))?;
+    }
+    Some(())
+}
+
+fn scan_objects(
+    mut bytes: &[u8],
+    confirmed: Option<&BTreeMap<ObjectId, usize>>,
+) -> Option<BTreeMap<ObjectId, usize>> {
     // Only standalone integers seen by this structural pass can confirm
     // lengths. A forward lookup supplies a tentative extent, never proof.
     let mut integers = BTreeMap::new();
@@ -296,9 +309,10 @@ fn check_names(bytes: &[u8]) -> Option<()> {
                 continue;
             }
             b"stream" => {
-                let size = match length {
-                    Length::Direct(size) => size,
-                    Length::Indirect(id) if pending.len() < MAX_LENGTHS => {
+                let size = match (length, confirmed) {
+                    (Length::Direct(size), _) => size,
+                    (Length::Indirect(id), Some(lengths)) => *lengths.get(&id)?,
+                    (Length::Indirect(id), None) if pending.len() < MAX_LENGTHS => {
                         let size = *integers.get(&id).or_else(|| {
                             forward
                                 .get_or_init(|| length_candidates(bytes))
@@ -316,21 +330,27 @@ fn check_names(bytes: &[u8]) -> Option<()> {
             // A stray /Prev has no dictionary context to establish its meaning.
             b"/Prev" | b"]" | b">>" | ENDSTREAM => return None,
             _ => {
-                if let Some((id, size)) = integer_object(token, bytes) {
-                    if integers.len() >= MAX_LENGTHS || integers.insert(id, size).is_some() {
-                        return None;
+                if let Some((id, size)) = object_definition(token, bytes) {
+                    if let Some(lengths) = confirmed {
+                        if lengths.get(&id).is_some_and(|&n| size != Some(n)) {
+                            return None;
+                        }
+                    } else if let Some(size) = size {
+                        if integers.len() >= MAX_LENGTHS || integers.insert(id, size).is_some() {
+                            return None;
+                        }
                     }
                 }
             }
         }
         length = Length::Missing;
     }
-    for (id, size) in pending {
-        if integers.get(&id) != Some(&size) {
+    for (id, size) in &pending {
+        if integers.get(id) != Some(size) {
             return None;
         }
     }
-    Some(())
+    Some(pending.into_iter().collect())
 }
 
 type ObjectId = (usize, usize);
@@ -345,13 +365,16 @@ fn integer(token: &[u8]) -> Option<usize> {
     std::str::from_utf8(token).ok()?.parse().ok()
 }
 
-fn integer_object(first: &[u8], mut rest: &[u8]) -> Option<(ObjectId, usize)> {
+fn object_definition(first: &[u8], mut rest: &[u8]) -> Option<(ObjectId, Option<usize>)> {
     let id = (integer(first)?, integer(next_token(&mut rest)?)?);
     if next_token(&mut rest)? != b"obj" {
         return None;
     }
-    let size = integer(next_token(&mut rest)?)?;
-    (next_token(&mut rest)? == b"endobj").then_some((id, size))
+    let size = match integer(next_token(&mut rest)?) {
+        Some(n) if next_token(&mut rest)? == b"endobj" => Some(n),
+        _ => None,
+    };
+    Some((id, size))
 }
 
 // Scan the remaining bytes at most once, even if thousands of streams share
@@ -475,7 +498,10 @@ fn scan_stream(bytes: &mut &[u8], size: usize) -> Option<()> {
     // Check a possible earlier closing line only after the declared extent
     // is valid. A multiline text literal can contain the entire line.
     if payload.split(|&b| matches!(b, b'\r' | b'\n')).any(|line| {
-        line.trim_ascii_start()
+        let Some(start) = line.iter().position(|&b| !whitespace(b)) else {
+            return false;
+        };
+        line[start..]
             .strip_prefix(ENDSTREAM)
             .is_some_and(|suffix| suffix.first().is_none_or(|&b| delimiter(b)))
     }) {
@@ -492,8 +518,12 @@ fn scan_stream(bytes: &mut &[u8], size: usize) -> Option<()> {
     Some(())
 }
 
+fn whitespace(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0
+}
+
 fn delimiter(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || byte == 0 || b"()<>[]{}/%".contains(&byte)
+    whitespace(byte) || b"()<>[]{}/%".contains(&byte)
 }
 
 // An empty token denotes EOF. Keep the bytes after "stream" intact.
@@ -509,7 +539,7 @@ fn next_token<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
         {
             return None;
         }
-        if byte == b'%' || byte.is_ascii_whitespace() || byte == 0 {
+        if byte == b'%' || whitespace(byte) {
             continue;
         }
         return match token.strip_prefix(b"/") {
@@ -534,7 +564,7 @@ fn scan_token(bytes: &[u8]) -> Option<&[u8]> {
             let end = rest.iter().position(|&b| b == b'>')?;
             rest[..end]
                 .iter()
-                .all(|&b| b.is_ascii_hexdigit() || b.is_ascii_whitespace() || b == 0)
+                .all(|&b| b.is_ascii_hexdigit() || whitespace(b))
                 .then_some(&rest[end + 1..])
         }
         b'>' => rest.strip_prefix(b">"),
@@ -957,6 +987,20 @@ mod tests {
     }
 
     #[test]
+    fn nul_indented_stream_boundary_is_ambiguous_only_outside_a_literal() {
+        for (payload, accepted) in [
+            ("x\n \0\tendstream\n/Sig", false),
+            ("BT (x\n \0\tendstream\ntext) Tj ET", true),
+        ] {
+            let copy = format!(
+                "%PDF-1.7\n<</Length {}>>\nstream\n{payload}\nendstream\n%%EOF",
+                payload.len()
+            );
+            assert_eq!(check_names(copy.as_bytes()).is_some(), accepted);
+        }
+    }
+
+    #[test]
     fn stream_extent_requires_an_exact_terminator_and_a_real_length_object() {
         let data = "BT (endstream) Tj ET";
         let size = data.len();
@@ -988,6 +1032,26 @@ mod tests {
             fake.len()
         );
         assert!(!editable(copy.as_bytes()));
+    }
+
+    #[test]
+    fn indirect_length_cannot_share_an_object_id_with_a_noninteger() {
+        let stream = "4 0 obj <</Length 7 2 R>>\nstream\nx\nendstream\nendobj";
+        let length = "7 2 obj 1 endobj";
+        for (other, accepted) in [
+            ("7 2 obj (one) endobj", false),
+            ("7 2 obj <</Value 1>> endobj", false),
+            ("7 1 obj (one) endobj", true),
+            ("8 2 obj (7 2 obj null endobj) endobj", true),
+        ] {
+            for body in [
+                format!("{other}\n{length}\n{stream}"),
+                format!("{stream}\n{length}\n{other}"),
+            ] {
+                let pdf = format!("%PDF-1.7\n{body}\n%%EOF");
+                assert_eq!(check_names(pdf.as_bytes()).is_some(), accepted, "{body}");
+            }
+        }
     }
 
     #[test]
@@ -1082,7 +1146,10 @@ mod tests {
             b"%PDF-1.7\n<</Length 1/L#65ngth 1>>\nstream\nx\nendstream\n%%EOF",
             b"%PDF-1.7\n<</Length 7 0 R>>\nstream\nx\nendstream\n(7 0 obj 1 endobj)\n%%EOF",
             b"%PDF-1.7\n<</Length 7 0 R>>\nstream\nx\nendstream\n7 0 obj 9 endobj\n%%EOF",
+            b"%PDF-1.7\n7 0 obj null endobj\n<</Length 7 0 R>>\nstream\nx\nendstream\n\
+                7 0 obj 1 endobj\n%%EOF",
             b"%PDF-1.7\n<</Length 16>>\nstream\nx\nendstream\n/Sig\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Length 17>>\nstream\nx\n\0endstream\n/Sig\nendstream\n%%EOF",
             b"%PDF-1.7\n<</Length 1>>\nstream\nx\nendstreamX\n%%EOF",
             b"%PDF-1.7\n<</Length 1>>\nstream\nx\nendstream\n/Type/S#69g\n%%EOF",
             b"%PDF-1.7\n<</Length 1>>\nstream\n\xff\nendstream\ntrailer <</Prev 42>>\n%%EOF",

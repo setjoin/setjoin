@@ -113,7 +113,7 @@ export function reconcile(devices: State['rows'], prior?: State, sameHandler = f
 	const rows = readDevices(devices, evidence);
 	const locks = new SvelteMap(prior?.fences);
 	let flow: Flow = { phase: 'idle' };
-	if (sameHandler && rows && (prior?.flow.phase === 'confirming' || prior?.flow.phase === 'sending')) {
+	if (sameHandler && rows && prior && prior.flow.phase !== 'idle') {
 		const target = prior.flow.device;
 		const index = rows.findIndex(row => row.enrollmentId === target.enrollmentId
 			&& row.deviceId === target.deviceId && row.partnership === target.partnership

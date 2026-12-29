@@ -146,7 +146,7 @@ export function projectScopedFacets(
 		const grantIsCurrent = () => matchesKey(decision, key) && own(decision, 'version') === grant.version
 			&& own(decision, 'canReadTitle') === true
 			&& (!readSnippet || own(decision, 'canReadSnippet') === true);
-		const rowIsCurrent = () => matchesKey(hit, key) && grantIsCurrent()
+		const rowIsCurrent = () => own(hit, 'version') === grant.version && matchesKey(hit, key) && grantIsCurrent()
 			&& snapshotIsCurrent() && own(hits, i) === hit && own(decisions, grant.index) === decision;
 		if (!rowIsCurrent()) return { rows: [], facets: [] };
 		const title = own(hit, 'title');
@@ -156,10 +156,10 @@ export function projectScopedFacets(
 		grants.delete(key);
 		let snippet: string | undefined;
 		if (readSnippet) {
-			if (own(hit, 'version') !== grant.version || !rowIsCurrent()) return { rows: [], facets: [] };
+			if (!rowIsCurrent()) return { rows: [], facets: [] };
 			snippet = own(hit, 'snippet');
 		}
-		grantChecks.push(grantIsCurrent);
+		grantChecks.push(() => own(hit, 'version') === grant.version && grantIsCurrent());
 		rows.push({
 			key, kind, title,
 			...(typeof snippet === 'string' && snippet.trim() ? { snippet } : {}),

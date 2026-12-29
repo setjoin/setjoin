@@ -153,6 +153,28 @@ describe('/office/excel', () => {
 		}
 	);
 
+	it.each([
+		['<sheetCalcPr fullCalcOnLoad=" true "/>', '0', true],
+		['', ' 1 ', true],
+		['<sheetCalcPr fullCalcOnLoad="0"/>', 'false', false]
+	] as const)('checks cached results after recalculation with %s and ca="%s"', async (settings, ca, stale) => {
+		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="${main}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				<sheets><sheet name="Updated" sheetId="1" r:id="r1"/></sheets><calcPr calcCompleted="1"/>
+			</workbook>`,
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}">
+				<sheetData><row r="1"><c r="A1"><f ca="${ca}">1+1</f><v>2</v></c></row></sheetData>${settings}
+			</worksheet>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		await screen.findByRole('grid', { name: 'Updated' });
+		expect(screen.getByText(stale ? compatibility.en.stale : compatibility.en.recalculated)).toBeVisible();
+		expect(screen.queryByText(stale ? compatibility.en.recalculated : compatibility.en.stale)).toBeNull();
+	});
+
 	it.each(['deleteProtected', 'legalHoldActive', 'wormActive', 'effectiveDeleteProtected'] as const)(
 		'blocks changes when %s is set on the pinned version', async flag => {
 			vi.mocked(listVersions).mockResolvedValue([driveVersion(24), driveVersion(23, { [flag]: true })]);
@@ -361,8 +383,23 @@ describe('/office/excel', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it('opens a 31-character worksheet name with an internal apostrophe', async () => {
+		const name = "O'Brien".padEnd(31, 'x');
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+				xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				<sheets><sheet name="${name}" sheetId="1" r:id="r1"/></sheets>
+			</workbook>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		render(Excel);
+		expect(await screen.findByRole('grid', { name })).toBeVisible();
+	});
+
 	it.each([
 		...['', '0', '1', '+001', '2e0', '4294967296'].map(sheetId => ({ sheetId, name: 'Data' })),
+		...['x'.repeat(32), "'Data", "Data'", 'Q1:Q2', 'A/B', 'A\\B', 'A?', 'A*', '[A', 'A]']
+			.map(name => ({ sheetId: '2', name })),
 		{ sheetId: '2', name: 'Grid' }, { sheetId: '2', name: 'gRID' }
 	])('refuses invalid or duplicate worksheet identity $sheetId / $name across distinct links', async ({ sheetId, name }) => {
 		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -481,6 +518,8 @@ describe('/office/excel', () => {
 		['reversed rows', '<sheetData><row r="2"><c r="A2"/></row><row r="1"><c r="A1"/></row></sheetData>'],
 		['duplicate value', '<sheetData><row r="1"><c r="A1"><v>2</v><v>3</v></c></row></sheetData>'],
 		['duplicate formula', '<sheetData><row r="1"><c r="A1"><f>1+1</f><f>1+2</f><v>2</v></c></row></sheetData>'],
+		['invalid calculate flag', '<sheetData><row r="1"><c r="A1"><f ca="yes">1+1</f><v>2</v></c></row></sheetData>'],
+		['invalid sheet calculation flag', '<sheetData/><sheetCalcPr fullCalcOnLoad="2"/>'],
 		['nested value', '<sheetData><row r="1"><c r="A1"><f><v>2</v></f></c></row></sheetData>'],
 		['duplicate text', '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>2</t><t>3</t></is></c></row></sheetData>'],
 		['nested text', '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>2<v>3</v></t></is></c></row></sheetData>'],

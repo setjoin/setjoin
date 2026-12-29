@@ -165,6 +165,28 @@ describe('ActiveSync device settings', () => {
 		expect(screen.getByRole('button', { name: /Tablet/ })).toBeEnabled();
 	});
 
+	it('keeps wipe feedback across unrelated refreshes and clears it when the grant changes', async () => {
+		const onRequestWipe = vi.fn<RequestWipe>().mockResolvedValue('rejected');
+		const { rerender } = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		await requestWipe();
+		const status = screen.getByRole('status', { name: 'Phone-7' });
+		await waitFor(() => expect(status).toHaveTextContent('server declined'));
+
+		await rerender({ devices: [tablet, { ...phone }] });
+		expect(status).toHaveTextContent('server declined');
+		expect(screen.getByRole('status', { name: 'Tablet' })).not.toHaveTextContent('server declined');
+		const dialog = await openReview();
+		expect(dialog.getByRole('textbox')).toHaveValue('');
+		await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		await rerender({ devices: [phone] });
+		expect(status).toHaveTextContent('You cancelled');
+
+		await rerender({ devices: [{ ...phone, canWipe: false }] });
+		expect(status).not.toHaveTextContent('You cancelled');
+		expect(status).toHaveTextContent('Remote wipe is unavailable');
+		expect(onRequestWipe).toHaveBeenCalledTimes(1);
+	});
+
 	it('retires the typed draft when the same device ID is enrolled again', async () => {
 		const onRequestWipe = vi.fn<RequestWipe>();
 		const { rerender } = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
