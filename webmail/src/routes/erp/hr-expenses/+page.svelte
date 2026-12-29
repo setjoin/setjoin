@@ -114,21 +114,6 @@
 		}
 		return records;
 	});
-	$effect.pre(() => {
-		if (snapshot && directoryOwner && employeeRecords &&
-			(!directoryOwners.has(snapshot.scopeKey) || directoryOwners.get(snapshot.scopeKey) === directoryOwner)) {
-			if (!directoryOwners.has(snapshot.scopeKey)) directoryOwners.set(snapshot.scopeKey, directoryOwner);
-			for (const key of employeeRecords) {
-				if (!employeeOwners.has(key)) employeeOwners.set(key, directoryOwner);
-			}
-		}
-		if (!scope || !directoryOwner) return;
-		const projectKey = projectRecords[0];
-		if (!projectKey || (projectOwners.has(projectKey) && projectOwners.get(projectKey) !== directoryOwner)) return;
-		for (const key of projectRecords) {
-			if (key && !projectOwners.has(key)) projectOwners.set(key, directoryOwner);
-		}
-	});
 	const project = $derived.by(() => {
 		if (!sourceProject || !scope || !directoryOwner || !projectRecords.length ||
 			projectRecords.some(key => !key || (projectOwners.has(key) && projectOwners.get(key) !== directoryOwner))) return null;
@@ -141,6 +126,19 @@
 			employeeRecords.some(key => employeeOwners.has(key) && employeeOwners.get(key) !== directoryOwner)) return null;
 		const owner = directoryOwners.get(snapshot.scopeKey);
 		return owner === undefined || owner === directoryOwner ? snapshot : null;
+	});
+	$effect.pre(() => {
+		if (!directoryOwner) return;
+		if (directory && employeeRecords) {
+			if (!directoryOwners.has(directory.scopeKey)) directoryOwners.set(directory.scopeKey, directoryOwner);
+			for (const key of employeeRecords) {
+				if (!employeeOwners.has(key)) employeeOwners.set(key, directoryOwner);
+			}
+		}
+		if (!project) return;
+		for (const key of projectRecords) {
+			if (key && !projectOwners.has(key)) projectOwners.set(key, directoryOwner);
+		}
 	});
 
 	// Matching keys can rotate together, so the action itself must track each key.
