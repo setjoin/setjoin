@@ -322,6 +322,59 @@ async fn concurrent_handshakes_corrupt_cooldown_and_immediate_recovery() {
     assert_eq!(resolver.served_chain(), vec![cert2_der]);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn same_size_certificate_rotation_with_preserved_mtime_reloads_once() {
+    use std::fs::{File, FileTimes};
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
+    let dir = TempDir::new("preserved-mtime");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let (first, key_pem, first_leaf, key) = gen_cert("first", None);
+    let (next, _, next_leaf, _) = gen_cert("second", Some(&key));
+    std::fs::write(&key_path, key_pem).unwrap();
+
+    let len = first.len().max(next.len());
+    let publish = |pem: String, times: FileTimes| {
+        let mut bytes = pem.into_bytes();
+        bytes.resize(len, b'\n');
+        atomic_write(&cert_path, &bytes);
+        File::options()
+            .write(true)
+            .open(&cert_path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    };
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let times = || FileTimes::new().set_modified(modified);
+    #[cfg(windows)]
+    let (initial, replacement) = (
+        times().set_created(modified),
+        times().set_created(modified + Duration::from_secs(60)),
+    );
+    #[cfg(unix)]
+    let (initial, replacement) = (times(), times());
+
+    publish(first, initial);
+    let before = std::fs::metadata(&cert_path).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+    assert_eq!(resolver.served_chain(), vec![first_leaf]);
+    publish(next, replacement);
+    let after = std::fs::metadata(&cert_path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    #[cfg(windows)]
+    assert_ne!(before.created().unwrap(), after.created().unwrap());
+    assert_eq!(resolver.served_chain(), vec![next_leaf.clone()]);
+    assert_eq!(resolver.served_chain(), vec![next_leaf]);
+    assert_eq!(resolver.reload_attempts(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_target_rotation_reloads_like_letsencrypt_live() {
