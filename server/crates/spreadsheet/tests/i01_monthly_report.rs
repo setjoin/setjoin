@@ -616,9 +616,11 @@ fn assert_june_draft(draft: &MonthlyReportDraft, approved: &MonthlyReportRequest
     assert_eq!(draft.message.recipients, approved.recipients);
     assert_eq!(draft.message.subject, "Monthly report 2024-06");
     assert_eq!(draft.as_of, "2024-06-15");
-    assert_eq!(draft.page_count, 2);
-    assert_eq!(draft.pdf_bytes.len(), draft.message.attachment_bytes.len());
-    assert_eq!(draft.pdf_bytes, draft.message.attachment_bytes);
+    assert_eq!(draft.refreshed_pivots, ["Revenue", "Unlinked"]);
+    assert_eq!(draft.refreshed_charts, ["Sales", "By region"]);
+    assert_eq!(draft.totals, approved.expected_totals);
+    assert_eq!(draft.pages, 2);
+    assert_eq!(draft.pdf_sha256, sha256_hex(&draft.pdf_bytes));
     assert!(draft.pdf_bytes.starts_with(b"%PDF-1.4"));
     let pdf = String::from_utf8_lossy(&draft.pdf_bytes);
     assert!(pdf.contains(&format!(
@@ -627,8 +629,8 @@ fn assert_june_draft(draft: &MonthlyReportDraft, approved: &MonthlyReportRequest
     )));
     assert!(pdf.contains("/Count 2"));
     assert!(pdf.contains("(2024-06-15) Tj"));
-    assert!(pdf.contains("(52.75) Tj"));
-    assert!(pdf.contains("(30.75) Tj"));
+    assert_eq!(pdf.matches("(52.75) Tj").count(), 4);
+    assert_eq!(pdf.matches("(30.75) Tj").count(), 3);
     assert!(
         !pdf.contains("(98765) Tj") && !pdf.contains("GETPIVOTDATA") && !pdf.contains("ROUND(")
     );
