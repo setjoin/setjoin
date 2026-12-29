@@ -5,7 +5,7 @@ description: Check Meet guest admission, LiveKit revocation and consent-based ca
 
 # Verify Meet lobby and recording
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `251023b16`
 
 Use the pstack `/statechart` skill for the central model check and trace review.
 Select `model/MeetLobbyRecording.tla`, `model/MeetLobbyRecording.cfg` and

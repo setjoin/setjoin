@@ -27,6 +27,7 @@ const positions = {
   writing: "owns the restore slot and can write",
   refused: "turned away",
   finished: "work ended",
+  lost: "lost direct advisory lock",
   scanning: "started and ready to search",
   ready: "found work but has no claim",
   publishing: "can publish the backup",
@@ -111,10 +112,12 @@ const work = {
   CheckRestoreSlot: "checks for an existing restore",
   CommitRestore: "records the claim and releases the lock",
   FinishRestore: "closes the restore record",
+  AcquireBackupLock: "acquires the direct advisory lock",
   StartEngine: "starts and checks for interrupted work",
   FindPendingRun: "finds the queued backup",
   ClaimBackup: "claims permission to publish",
   FinishBackup: "marks the backup complete",
+  LoseBackupLock: "loses the direct advisory lock",
 };
 
 export function step(action, from, to) {

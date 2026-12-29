@@ -134,27 +134,35 @@ Deny ==
     /\ UNCHANGED <<path, locked, revoked, eviction, ticket, lateIssue,
                    connected, consent, captions, recording>>
 
-\* Only a fresh, bound positive reply advances the request. Public poll and
-\* authenticated join both return before signing. server/crates/domains/meet/src/http/mod.rs:739-747,
-\* server/crates/domains/meet/src/http/mod.rs:898-916,1430-1472,
-\* server/crates/domains/meet/src/lib.rs:298-313,
-\* server/crates/domains/meet/src/rtc_session_policy.rs:61-63,81-114,282-286
+\* Room preparation runs outside the DB tx for authed join/breakout only.
+\* Public lobby poll (`handle_public`) holds the authority lock in one tx
+\* across in-memory minting and has no unlocked gap.
+\* http/mod.rs:895-933, 1105-1138, 1448-1464; lib.rs:549-614; sql.rs:277-293
 ReadGrant ==
-    /\ path \in MediaPaths /\ ~revoked /\ ticket = "none"
+    /\ path \in {"member", "account"} /\ ~revoked /\ ticket = "none"
     /\ decision \in {"accepted", "direct"}
     /\ ticket' = "grant"
     /\ UNCHANGED <<path, decision, locked, revoked, eviction, lateIssue,
                    connected, consent, captions, recording>>
 
-\* Successful room setup or first public mint with free window capacity.
-\* server/crates/domains/meet/src/http/mod.rs:77-85,93-131,905-916,1453-1477. MintFence holds only the
-\* local window mutex. server/crates/domains/meet/src/livekit.rs:260-293 signs the saved spec.
+\* In-memory livekit.mint runs only while holding the authority lock and
+\* after re-validating full grant authority (including users.enabled,
+\* identity_transition_admission_allowed, guest readiness, and room binding).
 IssueToken ==
-    /\ path \in MediaPaths /\ ticket = "grant"
+    /\ ~revoked
+    /\ \/ (path = "visitor" /\ decision = "accepted" /\ ticket = "none")
+       \/ (path \in {"member", "account"} /\ ticket = "grant")
     /\ ticket' = "valid"
-    /\ lateIssue' = revoked
+    /\ lateIssue' = FALSE
     /\ UNCHANGED <<path, decision, locked, revoked, eviction, connected,
                    consent, captions, recording>>
+
+\* If Revoke committed during room prep, the locked re-check refuses minting.
+RefuseLateMint ==
+    /\ path \in {"member", "account"} /\ ticket = "grant" /\ revoked
+    /\ ticket' = "none"
+    /\ UNCHANGED <<path, decision, locked, revoked, eviction, lateIssue,
+                   connected, consent, captions, recording>>
 
 \* Environment accepts the signed room grant, including possible re-entry.
 \* server/crates/domains/meet/src/livekit.rs:268-293,
@@ -318,6 +326,7 @@ Next ==
     \/ Deny
     \/ ReadGrant
     \/ IssueToken
+    \/ RefuseLateMint
     \/ Connect
     \/ ExpireToken
     \/ Revoke

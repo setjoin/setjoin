@@ -5,7 +5,7 @@ description: Check restore and backup ownership, destructive upgrade and rollbac
 
 # Backup, federation and agent verification
 
-Last confirmed sync commit: `4bb53b4d7`
+Last confirmed sync commit: `251023b16`
 
 Use the pstack `/statechart` skill to review the graph and counterexamples.
 The central verification inputs are `model/BackupClusterAgent.tla` and

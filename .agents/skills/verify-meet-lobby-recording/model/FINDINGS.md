@@ -68,3 +68,12 @@ actual withdrawal signal and any independent delivery fence. The model
 does not infer that every withdrawal invokes the stop handler. This finding
 concerns live delivery. It does not establish a flaw in the in-memory filter
 or recording edit planner.
+
+## W130 Remediation (`251023b16`)
+
+- `fvh2-p3-meet-late-mint` closes the late-mint race (`A grant can be signed after revocation`):
+  - Authed `Join` / `BreakoutJoin` run `livekit.create_room` outside the DB tx, then re-acquire the authority lock (`meeting_breakout_join` + `MINT_AUTHORITY`), re-check `users.enabled`, `identity_transition_admission_allowed`, guest readiness, and exact `spec.room` binding (allowing `BreakoutJoin` when `banned_at IS NULL` even if `left_at IS NOT NULL`), and sign `livekit.mint` in memory before commit.
+  - Public lobby poll holds the authority lock in one `AuthDb::app_only` transaction across in-memory `livekit.mint`, maps `BZ219` to HTTP `403`, and keeps HTTP `200 {"state":"expired"|"denied"}` on revoked repolls.
+- Model synced (`ReadGrant` narrowed to authed paths, `IssueToken` guarded on `~revoked`, `RefuseLateMint` added). Scratch mutation removing `~revoked` caught **`RC=12`** (`NoLateMintAfterRevoke`, 64 generated / 54 distinct states).
+- Open separate findings remain unweakened in `MeetLobbyRecording.cfg` (`NoRevokedLiveMedia` / `NoUnadmittedGuestMedia` async `RemoveParticipant` window and `asrbot` caption-stop lag).
+- Live OpenJDK 21 TLC (`LateMintOnly.cfg`: `TypeOK`, `NoLateMintAfterRevoke`): **`RC=0`**, 197 generated / 112 distinct states, 0 errors.

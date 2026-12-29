@@ -35,3 +35,13 @@ schedule for that deployment. To reproduce in an isolated regression test,
 pause the first engine just after claim commit, start the second and verify
 it cannot publish the same run. Separately confirm recovery after a real
 stop. Any ownership fix must cover object writes as well as terminal updates.
+
+## W130 Remediation (`251023b16`)
+
+- `fvh2-p5-backup-engine` adds `server/crates/backup/src/worker/publisher.rs`:
+  - Acquires `setjoin:backup:publisher` strictly on `DB_DIRECT_DSN` (bypassing PgBouncer transaction pooling) with TCP keepalives enabled (`keepalives=1`, `keepalives_idle=30`).
+  - Runs 10s-bounded `ensure_connected()` liveness probes before `drain_pending` reset, run claim, terminal updates, and every S3 metadata/pointer write (`config.json`, `backup-manifest.json`), failing closed across primary and replica tasks on loss.
+  - Handles simultaneous `stop` + `connection_lost` cleanly without returning `Err`.
+- Model synced (`backupLock`, `AcquireBackupLock`, `LoseBackupLock`). Live OpenJDK 21 TLC (`BackupClusterAgent.cfg`, `Expiry = 2`): **`RC=0`**, 429 generated / 122 distinct states, 0 errors.
+- Scratch mutation dropping the `backupLock` guards caught **`RC=12`** (`NoDualBackupPublisher`, 535 generated / 184 distinct states).
+- `BackupClusterAgent.view.mjs` passed Node 26 import + strict `/statechart` color palette (`VIEW_MISSING=0`, `BAD_COLORS=0`).
