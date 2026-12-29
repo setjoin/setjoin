@@ -9,6 +9,15 @@ pub(super) enum AccessError {
     TokenBinding,
 }
 
+pub(super) fn single_header<'a>(req: &'a Request<Body>, name: &str) -> Option<&'a str> {
+    let mut values = req.headers().get_all(name).into_iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
 pub(super) fn forwarded_proto_token(v: &str) -> Option<&'static str> {
     let trimmed = v.trim();
     if trimmed.eq_ignore_ascii_case("http") {
@@ -89,11 +98,7 @@ impl AuthServer {
         } else {
             "http"
         };
-        if let Some(proto) = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(forwarded_proto_token)
+        if let Some(proto) = single_header(req, "x-forwarded-proto").and_then(forwarded_proto_token)
         {
             scheme = proto;
         }
@@ -103,11 +108,8 @@ impl AuthServer {
             .map(|a| a.as_str())
             .or_else(|| req.headers().get("host").and_then(|v| v.to_str().ok()))
             .unwrap_or("");
-        if let Some(forwarded) = req
-            .headers()
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .and_then(sanitized_forwarded_host)
+        if let Some(forwarded) =
+            single_header(req, "x-forwarded-host").and_then(sanitized_forwarded_host)
         {
             host = forwarded;
         }
@@ -152,11 +154,7 @@ impl AuthServer {
         }
         if let Some(jkt) = session.bound_jkt() {
             let uri = Self::dpop_client_facing_uri(req);
-            let proof = req
-                .headers()
-                .get("dpop")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
+            let proof = single_header(req, "dpop").ok_or(AccessError::TokenBinding)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64());
@@ -228,6 +226,25 @@ mod tests {
             });
         }
         req
+    }
+
+    #[test]
+    fn repeated_forwarding_fields_do_not_override_the_dpop_uri() {
+        let req = req_with(
+            "/auth/me",
+            &[
+                ("host", "mail.test"),
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-proto", "http"),
+                ("x-forwarded-host", "first.test"),
+                ("x-forwarded-host", "second.test"),
+            ],
+            false,
+        );
+        assert_eq!(
+            AuthServer::dpop_client_facing_uri(&req),
+            "http://mail.test/auth/me"
+        );
     }
 
     #[test]

@@ -1559,13 +1559,14 @@ impl AuthServer {
                 .map(str::to_owned)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let mut claims = json!({"uid":session.user(),"email":context["email"],"typ":"refresh","fam":family,"iss":self.config.issuer,"sub":session.user().to_string(),"aud":["mailserver-gateway"],"nbf":now,"iat":now,"exp":refresh_exp});
-            for key in ["cnf", "device", "sif", "auth_time"] {
+            let Some(auth_time) = Self::refresh_auth_time(session.claims()) else {
+                return Self::failure(401, "invalid or revoked refresh token", &path);
+            };
+            claims["auth_time"] = json!(auth_time);
+            for key in ["cnf", "device", "sif"] {
                 if let Some(value) = session.claims().get(key).filter(|v| !v.is_null()) {
                     claims[key] = value.clone();
                 }
-            }
-            if !claims["sif"].is_null() && claims["auth_time"].is_null() {
-                claims["auth_time"] = json!(now);
             }
             let Ok(refresh_jti) = login::random_jti() else {
                 return Self::failure(401, "invalid or revoked refresh token", &path);
@@ -1615,6 +1616,15 @@ impl AuthServer {
             }
         }
         Self::failure(401, "invalid or revoked refresh token", &path)
+    }
+    fn refresh_auth_time(claims: &serde_json::Map<String, Value>) -> Option<i64> {
+        // Pin the original iat fallback before rotation advances iat for both tokens.
+        claims
+            .get("auth_time")
+            .filter(|v| !v.is_null())
+            .or_else(|| claims.get("iat"))?
+            .as_i64()
+            .filter(|&time| time > 0)
     }
     fn presented_access_token(headers: &hyper::HeaderMap) -> Option<String> {
         if let Some(token) = headers
@@ -2463,6 +2473,16 @@ mod unit_tests {
             "nbf": now,
             "exp": now + 600,
         })
+    }
+
+    #[test]
+    fn refresh_preserves_authentication_time_across_rotations() {
+        let time = |v: Value| v.as_object().and_then(AuthServer::refresh_auth_time);
+        assert_eq!(time(json!({"iat": 100})), Some(100));
+        assert_eq!(time(json!({"iat": 200, "auth_time": 100})), Some(100));
+        assert_eq!(time(json!({"iat": 200, "auth_time": 0})), None);
+        assert_eq!(time(json!({"iat": 200, "auth_time": "invalid"})), None);
+        assert_eq!(time(json!({})), None);
     }
 
     #[test]

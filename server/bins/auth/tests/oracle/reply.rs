@@ -347,6 +347,16 @@ impl Scenario<'_> {
             wanted["fam"] = json!(family.to_string());
             wanted["jti"] = json!(jti);
         }
+        if expected == Refresh {
+            let login = self
+                .presented
+                .as_deref()
+                .ok_or("missing initial access token")?;
+            let original = common::fixture_keyset()
+                .validate(login, "mailserver", now as f64)
+                .ok_or("invalid initial access token")?;
+            wanted["auth_time"] = original["iat"].clone();
+        }
         if kind == "access" && expected == Login {
             wanted["acr"] = json!("aal1");
             wanted["amr"] = json!(["pwd"]);
