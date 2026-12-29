@@ -7,9 +7,7 @@ use crate::oab_manifest_adapter::Publication;
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_http_wire::{
-    mapi_ics_sync_state::{
-        CounterRange, Delta, Error as SyncError, SyncScope, SyncState, WatermarkError,
-    },
+    mapi_ics_sync_state::{Delta, Error as SyncError, SyncScope, SyncState, WatermarkError},
     mapi_nspi::DirectoryPrincipal,
     mapi_rop::MAX_ROPS,
     oab_binpatch::{Error as BookError, Scope},
@@ -190,26 +188,10 @@ impl Admission<'_> {
         if !more && &state == page.state {
             return Ok(None);
         }
-        let delta = state.delta_to(page.state).map_err(sync_error)?;
-        // Bound expanded changes and object IDs separately, without enumerating ranges.
-        let debit = |remaining: usize, range: &CounterRange| {
-            let count = range.last.checked_sub(range.first)?.checked_add(1)?;
-            remaining.checked_sub(usize::try_from(count).ok()?)
-        };
-        delta
-            .unseen_changes
-            .ranges()
-            .iter()
-            .try_fold(MAX_ROPS, debit)
-            .ok_or(Error::InvalidWatermark)?;
-        delta
-            .added_ids
-            .ranges()
-            .iter()
-            .chain(delta.removed_ids.ranges())
-            .try_fold(MAX_ROPS, debit)
-            .ok_or(Error::InvalidWatermark)?;
-        Ok(Some(delta))
+        state
+            .download_delta_to(page.state, MAX_ROPS)
+            .map(Some)
+            .map_err(sync_error)
     }
 
     /// The target identifies the authorized directory or publication for this
@@ -279,7 +261,7 @@ impl OabFallback<'_> {
 mod tests {
     use super::*;
     use setjoin_authz::principals::DelegatePermission;
-    use setjoin_http_wire::oab_binpatch::Revision;
+    use setjoin_http_wire::{mapi_ics_sync_state::CounterRange, oab_binpatch::Revision};
     use sha2::{Digest, Sha256};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -634,6 +616,65 @@ mod tests {
             );
         }
         assert_eq!(saved.checkpoint().unwrap(), bytes);
+    }
+
+    #[test]
+    fn ics_preview_counts_read_and_unread_changes_alongside_content() {
+        // #1557 and the independent review of r2-02-01. A newer read revision
+        // can advance alone. Membership still needs a new change number.
+        let bound = binding();
+        let admission = active(&bound);
+        let preview = |saved: &SyncState, bytes: &[u8], page: &SyncState| {
+            admission.admit_ics(watermark(saved), bytes, watermark(page), false)
+        };
+        let page = |cn, last_id, revision, last_read| {
+            snapshot(&[range(1, cn)], &[range(1, last_id)], &[])
+                .with_read_state(revision, &[range(2, last_read)])
+                .unwrap()
+        };
+        let saved = snapshot(&[range(1, 1)], &[range(1, 2)], &[])
+            .with_read_state(7, &[range(1, 1)])
+            .unwrap();
+        let bytes = saved.checkpoint().unwrap();
+        let read_only = page(1, 2, 8, 2);
+        let flags = preview(&saved, &bytes, &read_only).unwrap().unwrap();
+        assert_eq!(flags.read_ids.ranges(), &[range(2, 2)]);
+        assert_eq!(flags.unread_ids.ranges(), &[range(1, 1)]);
+        assert!(flags.unseen_changes.ranges().is_empty());
+        assert!(flags.added_ids.ranges().is_empty());
+        assert!(flags.removed_ids.ranges().is_empty());
+        assert!(flags.deleted_ids.ranges().is_empty());
+
+        let mixed = page(2, 3, 8, 2);
+        let delta = preview(&saved, &bytes, &mixed).unwrap().unwrap();
+        assert_eq!(delta.unseen_changes.ranges(), &[range(2, 2)]);
+        assert_eq!(delta.added_ids.ranges(), &[range(3, 3)]);
+        assert_eq!(delta.read_ids.ranges(), &[range(2, 2)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(1, 1)]);
+        assert!(delta.removed_ids.ranges().is_empty());
+        assert!(delta.deleted_ids.ranges().is_empty());
+        for bad in [page(2, 3, 7, 2), page(2, 3, 6, 2), page(1, 3, 8, 2)] {
+            assert_eq!(preview(&saved, &bytes, &bad), Err(Error::InvalidWatermark));
+        }
+        assert_eq!(saved.checkpoint().unwrap(), bytes);
+        assert_eq!(preview(&saved, &bytes, &read_only), Ok(Some(flags)));
+
+        // 254 reads, one unread and one added message fill the 256-ID page.
+        let saved = snapshot(&[range(1, 1)], &[range(1, 256)], &[])
+            .with_read_state(7, &[range(1, 1)])
+            .unwrap();
+        let bytes = saved.checkpoint().unwrap();
+        let full = page(2, 257, 8, 255);
+        let delta = preview(&saved, &bytes, &full).unwrap().unwrap();
+        assert_eq!(delta.read_ids.ranges(), &[range(2, 255)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(1, 1)]);
+        assert_eq!(delta.added_ids.ranges(), &[range(257, 257)]);
+        assert_eq!(
+            preview(&saved, &bytes, &page(2, 257, 8, 256)),
+            Err(Error::InvalidWatermark)
+        );
+        assert_eq!(saved.checkpoint().unwrap(), bytes);
+        assert_eq!(preview(&saved, &bytes, &full), Ok(Some(delta)));
     }
 
     #[test]
