@@ -955,6 +955,31 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
                 && ok_store.contains("t2 OK STORE completed"),
             "{ok_store}"
         );
+        // Sequence 8 has no UID. Its newer MODSEQ belongs only to SEARCH.
+        assert_eq!(
+            say(&mut s, "m1 ENABLE CONDSTORE\r\n", "m1 ").await,
+            "* ENABLED CONDSTORE\r\nm1 OK ENABLE completed\r\n"
+        );
+        let before = say(&mut s, "m2 UID SEARCH 1,8 MODSEQ 1\r\n", "m2 ").await;
+        assert!(before.starts_with("* SEARCH 3 (MODSEQ "), "{before}");
+        assert_eq!(
+            say(&mut s, "m3 STORE 8 +FLAGS.SILENT (\\Seen)\r\n", "m3 ").await,
+            "m3 OK STORE completed\r\n"
+        );
+        let ordinary = say(&mut s, "m4 SEARCH 1,8 MODSEQ 1\r\n", "m4 ").await;
+        assert!(ordinary.starts_with("* SEARCH 1 8 (MODSEQ "), "{ordinary}");
+        let modseq = |reply: &str| {
+            reply
+                .split_once("(MODSEQ ")
+                .and_then(|(_, tail)| tail.split_once(')'))
+                .and_then(|(value, _)| value.parse::<i64>().ok())
+                .unwrap()
+        };
+        assert!(modseq(&ordinary) > modseq(&before));
+        assert_eq!(
+            say(&mut s, "m2 UID SEARCH 1,8 MODSEQ 1\r\n", "m2 ").await,
+            before
+        );
         let _ = say(&mut s, "z9 LOGOUT\r\n", "z9 ").await;
     });
     let outcome = client.await;

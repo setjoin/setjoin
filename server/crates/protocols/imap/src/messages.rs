@@ -619,11 +619,18 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
 
 /// Parse an IMAP SEARCH date (`[D]D-Mon-YYYY`, RFC 3501 §9) into ISO `YYYY-MM-DD`.
 fn parse_imap_date(raw: &str) -> Option<String> {
-    let mut parts = raw.trim().split('-');
+    let mut parts = raw.split('-');
     let day_s = parts.next()?;
     let mon_s = parts.next()?;
     let year_s = parts.next()?;
-    if parts.next().is_some() {
+    if parts.next().is_some()
+        || !(1..=2).contains(&day_s.len())
+        || year_s.len() != 4
+        || !day_s
+            .bytes()
+            .chain(year_s.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let day: u32 = day_s.parse().ok()?;
@@ -1540,23 +1547,13 @@ impl Session {
                 return;
             }
         };
-        let Some((matches, max_modseq)) = self.read_search_matches(&parsed, is_uid).await else {
+        let Some((nums, max_modseq)) = self.read_search_matches(&parsed, is_uid).await else {
             self.reply(tag, "NO Server error");
             return;
         };
         if parsed.has_modseq {
             self.activate_condstore().await;
         }
-        let nums: Vec<i64> = matches
-            .iter()
-            .filter_map(|&(uid, seq)| {
-                if is_uid {
-                    (uid > 0).then_some(uid)
-                } else {
-                    Some(seq)
-                }
-            })
-            .collect();
         let response = format_search_response(
             tag,
             is_uid,
@@ -1570,14 +1567,12 @@ impl Session {
         self.reply(tag, "OK SEARCH completed");
     }
 
-    /// Returns `(uid, real_mailbox_seq_num)` pairs and max MODSEQ over the
-    /// selected folder (#227: real 1-based mailbox sequence numbers, includes
-    /// `\Deleted` messages for SEARCH DELETED, tolerates NULL `imap_uid`).
+    /// Compute MODSEQ over exactly the returned UIDs or sequence numbers.
     async fn read_search_matches(
         &self,
         parsed: &ParsedSearch,
         is_uid: bool,
-    ) -> Option<(Vec<(i64, i64)>, Option<i64>)> {
+    ) -> Option<(Vec<i64>, Option<i64>)> {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
         let mailbox = read_cap.mailbox().get();
@@ -1628,6 +1623,9 @@ impl Session {
             let mut remaining = MAX_FETCH;
             for row in &rows {
                 let row_uid = row.try_get::<_, i64>(0).ok()?;
+                if is_uid && row_uid <= 0 {
+                    continue;
+                }
                 let row_seq = row.try_get::<_, i64>(1).ok()?;
                 let ms = row.try_get::<_, i64>(2).ok()?.max(1);
                 if let Some(plan) = &parsed.headers {
@@ -1638,7 +1636,7 @@ impl Session {
                         continue;
                     }
                 }
-                out.push((row_uid, row_seq));
+                out.push(if is_uid { row_uid } else { row_seq });
                 max_modseq = Some(max_modseq.map_or(ms, |cur| cur.max(ms)));
             }
             Some((out, max_modseq))
@@ -3417,7 +3415,8 @@ fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static s
             let is_mod_list = mods.first().is_some_and(|tok| {
                 tok.eq_ignore_ascii_case("CHANGEDSINCE") || tok.eq_ignore_ascii_case("VANISHED")
             });
-            if is_mod_list {
+            // A HEADER.FIELDS list closes before the enclosing FETCH list.
+            if is_mod_list && !candidate.contains(')') {
                 if open > 0 && !rest[..open].ends_with(' ') {
                     return Err("BAD Invalid FETCH modifier");
                 }
@@ -4651,6 +4650,24 @@ mod tests {
     }
 
     #[test]
+    fn search_dates_require_unsigned_day_and_four_digit_year() {
+        for date in [
+            "+1-Mar-2025",
+            "001-Mar-2025",
+            "1-Mar-+2025",
+            "1-Mar-02025",
+            " 1-Mar-2025",
+        ] {
+            let query = format!(r#"ON "{date}""#);
+            assert_eq!(
+                parse_search_query(&query, 3).unwrap_err(),
+                "BAD Invalid date in SEARCH"
+            );
+        }
+        assert!(parse_search_query(r#"SINCE 1-Mar-2025 SENTON "01-Mar-2025""#, 3).is_ok());
+    }
+
+    #[test]
     fn search_requires_unquoted_numbers_and_uid_sets() {
         for query in [
             r#"UID "1:*""#,
@@ -4934,6 +4951,19 @@ mod tests {
         }
         for args in ["1 FULL", "1 BODY[] (CHANGEDSINCE 1)", "1 (BODY[] FLAGS)"] {
             assert!(parse_fetch_args(args, true).is_ok(), "{args}");
+        }
+    }
+
+    #[test]
+    fn fetch_header_names_do_not_activate_modifiers() {
+        for field in ["VANISHED", "CHANGEDSINCE"] {
+            let args = format!("1 (UID BODY.PEEK[HEADER.FIELDS ({field} Subject)])");
+            let plain = parse_fetch_args(&args, true).unwrap();
+            assert!(!plain.vanished);
+            assert_eq!(plain.changed_since, None);
+            let changed = parse_fetch_args(&format!("{args} (CHANGEDSINCE 7)"), true).unwrap();
+            assert_eq!(changed.items, plain.items);
+            assert_eq!(changed.changed_since, Some(7));
         }
     }
 
