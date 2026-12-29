@@ -409,7 +409,10 @@ mod tests {
             LdapFilter::Present("mail".into()),
             LdapFilter::Not(Box::new(LdapFilter::Present(PROXIES.into()))),
         ] {
-            assert_eq!(attrs.matches(&filter), Err(AttributeError::UnsupportedFilter));
+            assert_eq!(
+                attrs.matches(&filter),
+                Err(AttributeError::UnsupportedFilter)
+            );
         }
         Ok(())
     }
@@ -443,8 +446,14 @@ mod tests {
     fn order_selection_and_filters_share_one_projection() -> Result<(), AttributeError> {
         let attrs =
             ProxyAttributes::scoped(Some(7), false, 7, 11, PARTS.into_iter(), Some(CURRENT))?;
-        let reversed =
-            ProxyAttributes::scoped(Some(7), false, 7, 11, PARTS.into_iter().rev(), Some(CURRENT))?;
+        let reversed = ProxyAttributes::scoped(
+            Some(7),
+            false,
+            7,
+            11,
+            PARTS.into_iter().rev(),
+            Some(CURRENT),
+        )?;
         assert_eq!(attrs, reversed);
         let all = attrs.project(&[], false)?;
         let [proxies, dn] = all.as_slice() else {

@@ -202,6 +202,9 @@ fn substring(value: &str, parts: &LdapSubstringFilter) -> bool {
 // Generated entries have no SQL row. Match their full attributes before
 // projection, preserving Undefined for unsupported assertions even under NOT.
 fn matches_static(filter: &LdapFilter, attrs: &[(&str, &[&str])]) -> Option<bool> {
+    if super::filter::contains_nul(filter) {
+        return None;
+    }
     let values = |name: &str| {
         attrs
             .iter()
@@ -329,20 +332,34 @@ fn search_views(
     }
 }
 
-fn search_limit(request: &LdapSearchRequest, controls: &[LdapControl]) -> usize {
+fn search_limit(
+    request: &LdapSearchRequest,
+    controls: &[LdapControl],
+) -> Result<usize, LdapResultCode> {
+    if request.sizelimit < 0 || request.timelimit < 0 {
+        return Err(LdapResultCode::ProtocolError);
+    }
     let mut limit = if request.sizelimit > 0 {
         request.sizelimit.min(1000) as usize
     } else {
         1000
     };
-    for control in controls {
-        if let LdapControl::SimplePagedResults { size, .. } = control {
-            if *size > 0 {
-                limit = limit.min((*size).min(1000) as usize);
-            }
+    let mut pages = controls.iter().filter_map(|control| match control {
+        LdapControl::SimplePagedResults { size, .. } => Some(*size),
+        _ => None,
+    });
+    if let Some(size) = pages.next() {
+        // RFC 4511 section 4.1.11 and RFC 2696 allow one size in 0..maxInt.
+        if pages.next().is_some() || !(0..=2_147_483_647).contains(&size) {
+            return Err(LdapResultCode::ProtocolError);
         }
+        // Zero abandons a cursor. This listener has no continuation state.
+        if size == 0 {
+            return Err(LdapResultCode::UnwillingToPerform);
+        }
+        limit = limit.min(size.min(1000) as usize);
     }
-    limit
+    Ok(limit)
 }
 
 fn finish_search(mut ops: Vec<LdapOp>, limit: usize) -> Vec<LdapOp> {
@@ -429,7 +446,26 @@ impl Server {
         request: LdapSearchRequest,
         controls: &[LdapControl],
     ) -> Vec<LdapOp> {
-        match self.search_inner(principal, &request, controls).await {
+        let limit = match search_limit(&request, controls) {
+            Ok(limit) => limit,
+            Err(code) => return vec![LdapOp::SearchResultDone(result(code))],
+        };
+        let search = self.search_inner(principal, &request, limit);
+        let outcome = if request.timelimit == 0 {
+            search.await
+        } else {
+            // One deadline covers every view. Discard buffered entries on expiry.
+            let duration = std::time::Duration::from_secs(request.timelimit as u64);
+            match tokio::time::timeout(duration, search).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return vec![LdapOp::SearchResultDone(result(
+                        LdapResultCode::TimeLimitExceeded,
+                    ))];
+                }
+            }
+        };
+        match outcome {
             Ok(ops) => ops,
             Err(()) => vec![LdapOp::SearchResultDone(result(
                 LdapResultCode::OperationsError,
@@ -440,7 +476,7 @@ impl Server {
         &self,
         principal: &BoundPrincipal,
         request: &LdapSearchRequest,
-        controls: &[LdapControl],
+        limit: usize,
     ) -> Result<Vec<LdapOp>, ()> {
         self.tx_factory.as_ref().ok_or(())?;
         let Some(target) = DirectoryDn::parse(&request.base, &self.domain) else {
@@ -448,7 +484,6 @@ impl Server {
                 LdapResultCode::NoSuchObject,
             ))]);
         };
-        let limit = search_limit(request, controls);
         let mut ops = Vec::new();
         let views = search_views(&target, request, &self.domain, &mut ops);
         let base = base(&self.domain);
@@ -627,6 +662,9 @@ impl Server {
         let Ok(value) = std::str::from_utf8(&r.val) else {
             return LdapResultCode::InvalidAttributeSyntax;
         };
+        if value.contains('\0') {
+            return LdapResultCode::InvalidAttributeSyntax;
+        }
         if view.kind != "people" {
             return self
                 .compare_other(principal, view.kind, r, &cn, value)
@@ -670,7 +708,7 @@ impl Server {
         let Some(row) = rows.first() else {
             return LdapResultCode::NoSuchAttribute;
         };
-        let name = r.atype.to_lowercase();
+        let name = r.atype.to_ascii_lowercase();
         let matched = if name == "mail" {
             let Ok(matched) = row.try_get::<_, bool>(6) else {
                 return LdapResultCode::OperationsError;
@@ -678,11 +716,12 @@ impl Server {
             matched
         } else {
             let index = match name.as_str() {
+                "cn" | "displayname" => 0,
                 "sn" => 2,
                 "givenname" => 3,
                 "telephonenumber" => 4,
                 "title" => 5,
-                _ => 0,
+                _ => return LdapResultCode::NoSuchAttribute,
             };
             let Ok(actual) = row.try_get::<_, String>(index) else {
                 return LdapResultCode::NoSuchAttribute;
@@ -753,13 +792,14 @@ impl Server {
         let Some(row) = rows.first() else {
             return LdapResultCode::NoSuchAttribute;
         };
-        let index = match r.atype.to_lowercase().as_str() {
+        let index = match r.atype.to_ascii_lowercase().as_str() {
+            "cn" | "displayname" => 0,
             "mail" => 1,
             "sn" => 2,
             "givenname" => 3,
-            "telephonenumber" => 4,
+            "o" | "company" if kind == "contacts" => 4,
             "title" => 5,
-            _ => 0,
+            _ => return LdapResultCode::NoSuchAttribute,
         };
         let Ok(actual) = row.try_get::<_, String>(index) else {
             return LdapResultCode::NoSuchAttribute;
@@ -823,6 +863,12 @@ mod tests {
         };
         let target = DirectoryDn::default();
         for assertion in [
+            Equality(" ou".into(), "People".into()),
+            Present("ou ".into()),
+            Equality("objectClass".into(), "top\0".into()),
+            Equality("ou".into(), "Pe\0ople".into()),
+            Approx("ou".into(), "Pe\0".into()),
+            Substring("ou".into(), "Pe*\0*le".into()),
             Substring("ObjectCLASS".into(), "to*".into()),
             Substring("objectClass".into(), "absent*".into()),
             Approx("objectClass".into(), "top".into()),
@@ -918,6 +964,32 @@ mod tests {
     }
 
     #[test]
+    fn search_limits_reject_invalid_bounds_and_never_restart_an_abandon() {
+        use LdapResultCode::{ProtocolError, UnwillingToPerform};
+        let mut r = request(Subtree, Present("objectClass".into()));
+        for (size, time) in [(-1, 0), (0, i32::MIN)] {
+            r.sizelimit = size;
+            r.timelimit = time;
+            assert_eq!(search_limit(&r, &[]), Err(ProtocolError));
+        }
+        r.sizelimit = i32::MAX;
+        r.timelimit = i32::MAX;
+        let page = |size, cookie| LdapControl::SimplePagedResults { size, cookie };
+        for size in [0, 1] {
+            let repeated = [page(size, vec![]), page(2, vec![1])];
+            assert_eq!(search_limit(&r, &repeated), Err(ProtocolError));
+        }
+        for cookie in [vec![], vec![1]] {
+            assert_eq!(
+                search_limit(&r, &[page(0, cookie)]),
+                Err(UnwillingToPerform)
+            );
+        }
+        assert_eq!(search_limit(&r, &[page(2_147_483_647, vec![])]), Ok(1000));
+        assert_eq!(search_limit(&r, &[page(1, vec![1])]), Ok(1));
+    }
+
+    #[test]
     fn subtree_shares_one_page_and_reports_only_actual_overflow() {
         let mut r = request(Subtree, Present("objectClass".into()));
         let controls = [LdapControl::SimplePagedResults {
@@ -929,9 +1001,9 @@ mod tests {
         let views = search_views(&target, &r, DOMAIN, &mut ops);
         assert_eq!(views.len(), 4);
         assert_eq!(ops.len(), 5);
-        assert_eq!(search_limit(&r, &[]), 1000);
+        assert_eq!(search_limit(&r, &[]), Ok(1000));
         r.sizelimit = 10;
-        let limit = search_limit(&r, &controls);
+        let limit = search_limit(&r, &controls).unwrap();
         assert_eq!(limit, 6);
         ops.push(LdapOp::SearchResultEntry(entry(
             "cn=A,ou=People,dc=example,dc=test".into(),
@@ -952,7 +1024,7 @@ mod tests {
                 if e.dn.starts_with("cn=A,") && done.code == LdapResultCode::SizeLimitExceeded
         ));
         r.sizelimit = 2;
-        assert_eq!(search_limit(&r, &controls), 2);
+        assert_eq!(search_limit(&r, &controls), Ok(2));
     }
 
     #[test]
