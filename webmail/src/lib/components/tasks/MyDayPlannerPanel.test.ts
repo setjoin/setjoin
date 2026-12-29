@@ -231,6 +231,22 @@ describe('My Day planner', () => {
 		expect(checkbox('Complete — Review brief')).toBeDisabled();
 	});
 
+	it.each([atMs, atMs - 1])('blocks a foreign status for a matching planned ID from %i', async time => {
+		const planner = plan(time, 'a');
+		const [first, ...rest] = planner.sourceTasks;
+		const foreign = { ...first, accountId: 'other', status: 'completed' as const };
+		const { rerender } = render(MyDayPlannerPanel, {
+			planner: { ...planner, sourceTasks: [foreign, ...rest] }, tasks, atMs,
+		});
+		expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+		expect(screen.queryByRole('checkbox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+
+		const local = { ...first, accountId };
+		await rerender({ planner: { ...planner, sourceTasks: [local, ...rest] } });
+		expect(checkbox('Complete — Review brief')).toBeVisible();
+	});
+
 	it('blocks rollover until every planned member has details for this account', async () => {
 		const planner = plan(atMs - 1, 'a', 'b');
 		const onChange = vi.fn<(next: MyDayPlanner) => void>();

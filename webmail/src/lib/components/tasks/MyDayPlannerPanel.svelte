@@ -64,7 +64,8 @@
 		const unmatched = new SvelteSet<string>();
 		if (readOnly && details.size !== current.sourceTasks.length) return null;
 		for (const source of current.sourceTasks) {
-			if (!source) return null;
+			if (!source || typeof source !== 'object'
+				|| ('accountId' in source && source.accountId !== accountId)) return null;
 			const { id, status } = source;
 			if (typeof id !== 'string' || !id.trim() || unmatched.has(id)) return null;
 			if (readOnly && !details.has(id)) return null;

@@ -35,15 +35,6 @@ export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], at
 		|| typeof day !== 'string' || myDayDue(day, 'UTC')?.day !== day) return null;
 	if (!Array.isArray(sourceTasks) || !Array.isArray(taskIds)) return null;
 
-	let today: MyDayPlanner;
-	try {
-		const current = myDayKey(atMs, 'UTC');
-		if (current < day) return null;
-		today = current === day ? planner : updateMyDayPlanner(planner, { accountId, atMs, type: 'carry-over' });
-	} catch {
-		return null;
-	}
-
 	const details = new SvelteMap<string, FocusTask>();
 	for (const task of tasks) {
 		if (!task || typeof task.accountId !== 'string' || !task.accountId.trim()) return null;
@@ -54,7 +45,8 @@ export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], at
 	}
 	const statuses = new SvelteMap<string, MyDaySource['status']>();
 	for (const source of sourceTasks) {
-		if (!source) return null;
+		if (!source || typeof source !== 'object'
+			|| ('accountId' in source && source.accountId !== accountId)) return null;
 		const { id, status } = source;
 		if (!details.has(id) || statuses.has(id)) return null;
 		if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
@@ -63,6 +55,15 @@ export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], at
 	if (statuses.size !== details.size || new SvelteSet(taskIds).size !== taskIds.length) return null;
 	for (const id of taskIds) {
 		if (!statuses.has(id)) return null;
+	}
+
+	let today: MyDayPlanner;
+	try {
+		const current = myDayKey(atMs, 'UTC');
+		if (current < day) return null;
+		today = current === day ? planner : updateMyDayPlanner(planner, { accountId, atMs, type: 'carry-over' });
+	} catch {
+		return null;
 	}
 
 	const rows: ReturnType<typeof focusRow>[] = [];
