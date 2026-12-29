@@ -34,13 +34,11 @@ pub async fn command<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Line
         if end.is_some() {
             // A rejected BDAT can already be followed by binary octets.
             // Even a malformed command line must not resume at that payload.
-            let bdat = line
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"BDAT "));
-            let auth = line.eq_ignore_ascii_case(b"AUTH\n")
-                || line
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"AUTH "));
+            let verb = line
+                .get(..4)
+                .filter(|_| matches!(line.get(4), Some(b' ' | b'\r' | b'\n')));
+            let bdat = verb.is_some_and(|s| s.eq_ignore_ascii_case(b"BDAT"));
+            let auth = verb.is_some_and(|s| s.eq_ignore_ascii_case(b"AUTH"));
             let invalid = if bdat {
                 Line::InvalidBdat
             } else {
@@ -592,11 +590,13 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_bdat_line_requires_closing_even_when_payload_looks_like_commands() {
-        let mut input = b"bdat 5 \xff\r\nQUIT\r\n".as_slice();
-        assert!(matches!(
-            command(&mut input).await.unwrap(),
-            Line::InvalidBdat
-        ));
+        for mut input in [
+            b"bdat 5 \xff\r\nQUIT\r\n".as_slice(),
+            b"BDAT\nQUIT\r\n",
+            b"bDaT\r\r\nQUIT\r\n",
+        ] {
+            assert!(matches!(command(&mut input).await, Ok(Line::InvalidBdat)));
+        }
     }
 
     #[tokio::test]

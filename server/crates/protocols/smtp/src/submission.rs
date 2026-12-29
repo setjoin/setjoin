@@ -1804,6 +1804,7 @@ mod tests {
             (b"aUtH PLAIN \xff\r\n".as_slice(), "Invalid command line"),
             (b"AUTH LOGIN\n".as_slice(), "Invalid command line"),
             (b"AUTH\n".as_slice(), "Invalid command line"),
+            (b"AUTH\r\r\n".as_slice(), "Invalid command line"),
             (oversized.as_bytes(), "Line too long"),
         ] {
             let (server, mut state, mut peer) = authenticated_stream();
