@@ -179,6 +179,16 @@ pub(crate) fn allocate_next_u32_id(used: &BTreeSet<u32>, kind: &str) -> Result<u
 }
 
 impl TableDef {
+    pub(crate) fn formulas(&self) -> impl Iterator<Item = &str> {
+        self.columns.iter().flat_map(|column| {
+            column
+                .calculated_column_formula
+                .iter()
+                .chain(&column.totals_row_formula)
+                .map(String::as_str)
+        })
+    }
+
     /// Number of rows occupied by the table body (excluding header and totals).
     pub fn data_row_count(&self) -> u32 {
         let total = self.end.row().saturating_sub(self.start.row()) + 1;
@@ -960,7 +970,7 @@ pub(crate) fn parse_table_xml(
                     return Err(Error::Invalid(format!("{part}: duplicate <tableColumns>")));
                 }
                 for col_node in child.children().filter(Node::is_element) {
-                    if col_node.tag_name().name() != "tableColumn" {
+                    if !col_node.has_tag_name((MAIN_NS, "tableColumn")) {
                         return Err(Error::Unsupported(format!(
                             "{part}: unexpected tableColumns child <{}>",
                             col_node.tag_name().name()
@@ -987,19 +997,27 @@ pub(crate) fn parse_table_xml(
                     let mut totals_row_formula = None;
                     let mut calculated_column_formula = None;
                     for inner in col_node.children().filter(Node::is_element) {
-                        match inner.tag_name().name() {
-                            "totalsRowFormula" => {
-                                totals_row_formula = Some(leaf_text(inner, part)?);
-                            }
-                            "calculatedColumnFormula" => {
-                                calculated_column_formula = Some(leaf_text(inner, part)?);
-                            }
+                        if inner.tag_name().namespace() != Some(MAIN_NS) {
+                            return Err(Error::Unsupported(format!(
+                                "{part}: unsupported table formula namespace"
+                            )));
+                        }
+                        let slot = match inner.tag_name().name() {
+                            "totalsRowFormula" => &mut totals_row_formula,
+                            "calculatedColumnFormula" => &mut calculated_column_formula,
                             other => {
                                 return Err(Error::Unsupported(format!(
                                     "{part}: unsupported tableColumn child <{other}>"
                                 )));
                             }
+                        };
+                        if slot.is_some() {
+                            return Err(Error::Invalid(format!(
+                                "{part}: duplicate <{}>",
+                                inner.tag_name().name()
+                            )));
                         }
+                        *slot = Some(leaf_text(inner, part)?);
                     }
                     columns.push(TableColumn {
                         id: col_id,

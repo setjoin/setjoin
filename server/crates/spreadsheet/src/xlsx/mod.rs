@@ -96,6 +96,11 @@ pub(crate) fn resolve_target(base_dir: &str, target: &str) -> crate::error::Resu
             "relationship target {target:?} uses backslashes"
         )));
     }
+    if target.contains("//") || target.contains([':', '?', '#']) {
+        return Err(crate::error::Error::Unsupported(format!(
+            "relationship target {target:?} is not an internal part path"
+        )));
+    }
     let joined = if let Some(absolute) = target.strip_prefix('/') {
         absolute.to_owned()
     } else if base_dir.is_empty() {
@@ -120,6 +125,11 @@ pub(crate) fn resolve_target(base_dir: &str, target: &str) -> crate::error::Resu
     if parts.is_empty() {
         return Err(crate::error::Error::Invalid(format!(
             "relationship target {target:?} is empty"
+        )));
+    }
+    if matches!(target.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err(crate::error::Error::Invalid(format!(
+            "relationship target {target:?} does not name a part"
         )));
     }
     Ok(parts.join("/"))
@@ -157,6 +167,29 @@ mod tests {
             Some("xl/worksheets/_rels/sheet1.xml.rels")
         );
         assert_eq!(sheet_rels_part("other/sheet1.xml"), None);
+    }
+
+    #[test]
+    fn relationship_targets_cannot_alias_parts_through_uri_or_directory_syntax() {
+        for target in [
+            "//xl/workbook.xml",
+            "xl//workbook.xml",
+            "scheme:x/../xl/workbook.xml",
+            "x?y/../xl/workbook.xml",
+            "x#y/../xl/workbook.xml",
+        ] {
+            assert!(matches!(
+                resolve_target("", target),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        for target in [
+            "xl/workbook.xml/",
+            "xl/workbook.xml/.",
+            "xl/workbook.xml/x/..",
+        ] {
+            assert!(matches!(resolve_target("", target), Err(Error::Invalid(_))));
+        }
     }
 
     #[test]

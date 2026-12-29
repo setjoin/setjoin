@@ -434,6 +434,16 @@ fn parse_root_rels(xml: &str) -> Result<RootRels> {
     Ok(RootRels { core, app })
 }
 
+fn reject_macro_content_type(content_type: &str) -> Result<()> {
+    let lower = content_type.to_ascii_lowercase();
+    if lower.contains("macroenabled") || lower.contains("vbaproject") {
+        return Err(Error::Unsupported(
+            "macro-enabled workbook content types are not supported".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Require a plain XLSX workbook and report whether sheet metadata is declared.
 fn validate_content_types(xml: &str) -> Result<bool> {
     let document = parse_xml(xml, CONTENT_TYPES_PART)?;
@@ -462,11 +472,7 @@ fn validate_content_types(xml: &str) -> Result<bool> {
                         "{CONTENT_TYPES_PART}: Override without ContentType"
                     ))
                 })?;
-                if content_type.contains("macroEnabled") || content_type.contains("vbaProject") {
-                    return Err(Error::Unsupported(
-                        "macro-enabled workbook content types are not supported".to_owned(),
-                    ));
-                }
+                reject_macro_content_type(content_type)?;
                 if part_name == "/xl/workbook.xml" {
                     if workbook_type.is_some() {
                         return Err(Error::Invalid(format!(
@@ -487,11 +493,7 @@ fn validate_content_types(xml: &str) -> Result<bool> {
                 let content_type = attr_value(child, "ContentType").ok_or_else(|| {
                     Error::Invalid(format!("{CONTENT_TYPES_PART}: Default without ContentType"))
                 })?;
-                if content_type.contains("macroEnabled") || content_type.contains("vbaProject") {
-                    return Err(Error::Unsupported(
-                        "macro-enabled workbook content types are not supported".to_owned(),
-                    ));
-                }
+                reject_macro_content_type(content_type)?;
             }
             other => {
                 return Err(Error::Unsupported(format!(
@@ -502,9 +504,6 @@ fn validate_content_types(xml: &str) -> Result<bool> {
     }
     match workbook_type.as_deref() {
         Some(CONTENT_TYPE_WORKBOOK) => Ok(metadata),
-        Some(other) if other.contains("macroEnabled") => Err(Error::Unsupported(
-            "macro-enabled workbook content types are not supported".to_owned(),
-        )),
         Some(other) => Err(Error::Unsupported(format!(
             "workbook content type {other:?} is not a plain XLSX workbook"
         ))),
@@ -1648,6 +1647,11 @@ fn parse_cell(
     }
 
     if let Some(inline_node) = inline_node {
+        if value_node.is_some() {
+            return Err(Error::Invalid(format!(
+                "{part}: cell has both <v> and <is> elements"
+            )));
+        }
         if !matches!(cell_type, None | Some("inlineStr")) {
             return Err(Error::Unsupported(format!(
                 "{part}: inline string cell has type {cell_type:?}"
@@ -1749,6 +1753,13 @@ fn parse_cell(
         ));
     }
 
+    if let Some(kind) = cell_type {
+        if !matches!(kind, "n" | "s" | "str" | "inlineStr" | "b" | "e") {
+            return Err(Error::Unsupported(format!(
+                "{part}: blank cell type t={kind:?} is outside the supported profile"
+            )));
+        }
+    }
     Ok((
         column,
         Cell {
@@ -2670,6 +2681,11 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         conditional_formats,
         undo: crate::undo::UndoHistory::default(),
     };
+    for table in &book.tables {
+        for formula in table.formulas() {
+            book.validate_formula(normalize_formula(formula))?;
+        }
+    }
     annotations::read(&mut book, &entries, &workbook_rels.annotations)?;
     crate::pivot::display::quarantine(&mut book)?;
     for def in chart_defs {
@@ -3977,6 +3993,22 @@ mod tests {
     }
 
     #[test]
+    fn macro_content_types_are_refused_regardless_of_case() {
+        for declaration in [
+            r#"<Default Extension="bin" ContentType="application/vnd.ms-office.VBAPROJECT"/>"#,
+            r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.ms-excel.sheet.macroenabled.main+xml"/>"#,
+        ] {
+            let xml = content_types(&format!(
+                r#"<Override PartName="/xl/workbook.xml" ContentType="{CONTENT_TYPE_WORKBOOK}"/>{declaration}"#
+            ));
+            assert!(matches!(
+                validate_content_types(&xml),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
     fn content_types_validation_accepts_plain_and_rejects_bad_shapes() {
         let valid = content_types(&format!(
             "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
@@ -4444,6 +4476,21 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn cell_payloads_reject_ambiguous_values_and_unsupported_blank_types() -> Result<()> {
+        for payload in ["<v>42</v><is><t>a</t></is>", "<is><t>a</t></is><v>42</v>"] {
+            let xml = worksheet_rows(&format!(r#"<row><c t="inlineStr">{payload}</c></row>"#));
+            assert!(matches!(parse_sheet_xml(&xml), Err(Error::Invalid(_))));
+        }
+        for kind in ["d", "unknown"] {
+            let xml = worksheet_rows(&format!(r#"<row><c t="{kind}"/></row>"#));
+            assert!(matches!(parse_sheet_xml(&xml), Err(Error::Unsupported(_))));
+        }
+        let (rows, _) = parse_sheet_xml(&worksheet_rows(r#"<row><c t="n"/></row>"#))?;
+        assert_eq!(rows[&1].cells[&1].value, CellValue::Empty);
+        Ok(())
     }
 
     #[test]
