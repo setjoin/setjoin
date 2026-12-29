@@ -43,15 +43,16 @@
 		class: className = ''
 	}: Props = $props();
 
-	const OVERFLOW_ENTRY_ID = '__sj_cmdbar_overflow__';
+	const OVERFLOW_ENTRY_ID = Symbol('overflow');
+	type NavId = string | symbol;
 	const MENU_TRIGGER = 'button[aria-haspopup="menu"]';
 
 	let toolbarEl = $state<HTMLDivElement | null>(null);
 	let measuredWidth = $state(0);
 	let measuredSlotWidths = $state<Record<string, number>>({});
 	let lastSlotWidths: Record<string, number> = {};
-	let active = $state<{ id: string; splitTrigger: boolean } | null>(null);
-	let slotEls = $state<Record<string, HTMLElement | null>>({});
+	let active = $state<{ id: NavId; splitTrigger: boolean } | null>(null);
+	let slotEls = $state<Record<NavId, HTMLElement | null>>({});
 
 	const resolvedOverflowLabel = $derived(overflowLabel ?? t('commandBar.moreActions'));
 	const effectiveWidth = $derived(
@@ -78,7 +79,7 @@
 	const firstEndAlignIndex = $derived(visibleItems.findIndex((item) => item.align === 'end'));
 
 	interface NavEntry {
-		id: string;
+		id: NavId;
 		kind: CommandBarItemKind;
 		disabled?: boolean;
 		splitTrigger: boolean;
@@ -190,6 +191,7 @@
 
 	function handleToolbarKeydown(e: KeyboardEvent) {
 		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
 		if (!ownsTarget(e.target)) return;
 
 		if (
@@ -208,7 +210,7 @@
 		focusSlotButton(navEntries[nextIdx]);
 	}
 
-	function recordSlotFocus(id: string, event: FocusEvent, split = false) {
+	function recordSlotFocus(id: NavId, event: FocusEvent, split = false) {
 		if (!ownsTarget(event.target)) return;
 		active = { id, splitTrigger: split && event.target.matches(MENU_TRIGGER) };
 	}

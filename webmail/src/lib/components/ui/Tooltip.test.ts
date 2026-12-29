@@ -108,6 +108,25 @@ describe('Tooltip', () => {
 		expect(screen.queryByRole('tooltip')).toBeNull();
 	});
 
+	it('keeps the tooltip description on pointer exit while the trigger has focus', async () => {
+		const { container } = render(Tooltip, { text: 'Archive conversation', children: trigger });
+		const button = screen.getByRole('button', { name: 'Archive' });
+		button.focus();
+		await tick();
+		const tip = screen.getByRole('tooltip');
+		await fireEvent.mouseEnter(wrapper(container));
+		await fireEvent.mouseLeave(wrapper(container));
+		vi.advanceTimersByTime(500);
+		await tick();
+		expect(button).toHaveFocus();
+		expect(tip).toBeInTheDocument();
+		expect(button).toHaveAttribute('aria-describedby', tip.id);
+		button.blur();
+		await tick();
+		expect(screen.queryByRole('tooltip')).toBeNull();
+		expect(button).not.toHaveAttribute('aria-describedby');
+	});
+
 	it('hides on blur', async () => {
 		const { container } = render(Tooltip, { text: 'Archive conversation', children: trigger });
 		await fireEvent.focusIn(wrapper(container));

@@ -26,6 +26,21 @@ describe('Resizer', () => {
 		expect(onStep).toHaveBeenCalledTimes(2);
 	});
 
+	it('leaves shortcuts, composition and already handled arrows alone', async () => {
+		const onStep = vi.fn();
+		render(Resizer, { label: 'Resize', onStep });
+		const sep = screen.getByRole('separator');
+		for (const init of [
+			{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }
+		]) {
+			expect(await fireEvent.keyDown(sep, { key: 'ArrowLeft', ...init })).toBe(true);
+		}
+		const handled = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+		handled.preventDefault();
+		await fireEvent(sep, handled);
+		expect(onStep).not.toHaveBeenCalled();
+	});
+
 	it('ignores other keys', async () => {
 		const onStep = vi.fn();
 		render(Resizer, { label: 'Resize', onStep });

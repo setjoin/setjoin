@@ -122,7 +122,7 @@
 			{label}
 			valueNow={split.a}
 			valueMin={limits.min}
-			valueMax={limits.max}
+			valueMax={Math.max(limits.min, limits.max)}
 			onDragStart={handleDragStart}
 			onDrag={handleDrag}
 			onDragEnd={persist}
