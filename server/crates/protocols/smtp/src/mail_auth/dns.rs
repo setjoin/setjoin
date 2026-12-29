@@ -1,5 +1,5 @@
 use futures_util::future::BoxFuture;
-use hickory_resolver::{proto::rr::RData, TokioResolver};
+use hickory_resolver::{lookup::Lookup, net::NetError, proto::rr::RData, TokioResolver};
 use std::{net::IpAddr, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnsType {
@@ -26,6 +26,8 @@ pub struct SystemDns {
     resolver: TokioResolver,
 }
 impl SystemDns {
+    pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
     pub fn from_resolver(resolver: TokioResolver) -> Self {
         Self { resolver }
     }
@@ -35,6 +37,28 @@ impl SystemDns {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { resolver })
+    }
+
+    /// Both callers supply an absolute name and enforce LOOKUP_TIMEOUT. Keep
+    /// the original negative response until SMTP routing has seen its RCODE.
+    pub(crate) async fn mx_records(&self, name: &str) -> Result<Lookup, NetError> {
+        self.resolver.mx_lookup(name).await
+    }
+
+    pub(crate) fn mx_hosts(records: Lookup) -> Vec<String> {
+        let mut mx: Vec<_> = records
+            .answers()
+            .iter()
+            .filter_map(|r| {
+                if let RData::MX(mx) = &r.data {
+                    Some((mx.preference, mx.exchange.to_utf8()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        mx.sort_by_key(|(preference, _)| *preference);
+        mx.into_iter().map(|(_, host)| host).collect()
     }
 }
 impl Dns for SystemDns {
@@ -73,21 +97,7 @@ impl Dns for SystemDns {
                         .lookup_ip(name)
                         .await
                         .map(|v| v.iter().map(|ip| ip.to_canonical().to_string()).collect()),
-                    DnsType::Mx => self.resolver.mx_lookup(name).await.map(|v| {
-                        let mut mx: Vec<_> = v
-                            .answers()
-                            .iter()
-                            .filter_map(|r| {
-                                if let RData::MX(mx) = &r.data {
-                                    Some((mx.preference, mx.exchange.to_utf8()))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        mx.sort_by_key(|(preference, _)| *preference);
-                        mx.into_iter().map(|(_, host)| host).collect()
-                    }),
+                    DnsType::Mx => self.mx_records(&name).await.map(Self::mx_hosts),
                     DnsType::Ptr => {
                         let ip: IpAddr = name
                             .trim_end_matches('.')
@@ -115,7 +125,7 @@ impl Dns for SystemDns {
                     }
                 })
             };
-            tokio::time::timeout(Duration::from_secs(5), lookup)
+            tokio::time::timeout(Self::LOOKUP_TIMEOUT, lookup)
                 .await
                 .unwrap_or(Err(DnsError::Temporary))
         })
