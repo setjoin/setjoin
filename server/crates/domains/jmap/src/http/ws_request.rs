@@ -197,24 +197,21 @@ pub(super) async fn execute(
 
 pub fn response(session: &str, calls: &[Call], id: Option<&str>) -> String {
     let mut out = format!(
-        "{{\"@type\":\"Response\",\"sessionState\":{}",
+        "{{\"@type\":\"Response\",\"sessionState\":{},\"methodResponses\":[",
         setjoin_http_wire::json_string(session)
     );
-    if !calls.is_empty() {
-        out.push_str(",\"methodResponses\":[");
-        for (index, call) in calls.iter().enumerate() {
-            if index > 0 {
-                out.push(',')
-            }
-            out.push_str(&format!(
-                "[{},{},{}]",
-                setjoin_http_wire::json_string(&call.name),
-                call.args.get(),
-                setjoin_http_wire::json_string(&call.id)
-            ));
+    for (index, call) in calls.iter().enumerate() {
+        if index > 0 {
+            out.push(',')
         }
-        out.push(']');
+        out.push_str(&format!(
+            "[{},{},{}]",
+            setjoin_http_wire::json_string(&call.name),
+            call.args.get(),
+            setjoin_http_wire::json_string(&call.id)
+        ));
     }
+    out.push(']');
     let created_ids = super::reply::collect_created_ids(calls);
     if !created_ids.is_empty() {
         out.push_str(",\"createdIds\":");
@@ -431,6 +428,9 @@ fn pointer(doc: &Value, path: &str) -> Result<Value, String> {
             setjoin_http_wire::json_string(path)
         ));
     }
+    if path.split('~').skip(1).any(|s| !s.starts_with(['0', '1'])) {
+        return Err("invalid JSON Pointer escape".into());
+    }
     tokens(doc, &path[1..].split('/').collect::<Vec<_>>())
 }
 fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
@@ -457,10 +457,10 @@ fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
             .get(&key)
             .ok_or_else(|| format!("pointer token {quoted} not found in object"))?,
         Value::Array(array) => key
-            .parse::<i64>()
+            .parse::<usize>()
             .ok()
-            .filter(|i| *i >= 0)
-            .and_then(|i| array.get(i as usize))
+            .filter(|i| i.to_string() == key)
+            .and_then(|i| array.get(i))
             .ok_or_else(|| {
                 format!(
                     "pointer token {quoted} is not a valid index into array of length {}",
@@ -655,6 +655,45 @@ mod family_tests {
             request_error_status(Some("r1"), "serverFail", 500, "internal error"),
             r#"{"@type":"RequestError","requestId":"r1","type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"internal error"}"#
         );
+    }
+
+    #[test]
+    fn empty_batch_returns_an_empty_method_responses_array() {
+        let raw = response("s", &[], Some("r"));
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["methodResponses"], serde_json::json!([]));
+        assert_eq!(reply["requestId"], "r");
+    }
+
+    #[test]
+    fn result_references_require_valid_pointer_escapes_and_array_indices() {
+        let prior: Vec<Call> = serde_json::from_str(
+            r#"[["Core/echo",{"ids":["a","b"],"01":"key","~2":"tilde","a/b":"slash"},"c"]]"#,
+        )
+        .unwrap();
+        let resolve = |path: &str| {
+            let args = serde_json::json!({"#id":{"resultOf":"c","name":"Core/echo","path":path}});
+            references(&args.to_string(), &prior)
+        };
+        for path in ["/ids/+1", "/ids/-0", "/ids/01", "/~2", "/a~"] {
+            assert_eq!(
+                resolve(path).unwrap_err().0,
+                "invalidResultReference",
+                "{path}"
+            );
+        }
+        for (path, id) in [
+            ("/ids/0", "a"),
+            ("/ids/1", "b"),
+            ("/01", "key"),
+            ("/~02", "tilde"),
+            ("/a~1b", "slash"),
+        ] {
+            assert_eq!(
+                resolve(path).unwrap(),
+                serde_json::json!({"id":id}).to_string()
+            );
+        }
     }
 
     #[test]

@@ -361,7 +361,7 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
 
     let args = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(args)) => args,
-        Ok(Value::Null) => return Ok(()),
+        Ok(Value::Null) => serde_json::Map::new(),
         _ => {
             return Err(ws_request::method_error(
                 "invalidArguments",
@@ -371,13 +371,47 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
     };
     let array_len = |key: &str| args.get(key).and_then(Value::as_array).map_or(0, Vec::len);
     match method {
-        "Email/set" | "Mailbox/set" | "EmailSubmission/set" | "Identity/set" => {
+        "Email/changes" | "Mailbox/changes" | "Thread/changes" | "Identity/changes"
+        | "Mailbox/queryChanges" => {
+            let cursor = if method == "Mailbox/queryChanges" {
+                "sinceQueryState"
+            } else {
+                "sinceState"
+            };
+            if !args.get(cursor).is_some_and(Value::is_string) {
+                return Err(ws_request::method_error(
+                    "invalidArguments",
+                    &format!("{cursor} must be a string"),
+                ));
+            }
+            if let Some(value) = args.get("maxChanges").filter(|v| !v.is_null()) {
+                // Email/changes passes the bound to the reducer as an INT4.
+                let max = if method == "Email/changes" {
+                    i32::MAX as u64
+                } else {
+                    9_007_199_254_740_991
+                };
+                if !value.as_u64().is_some_and(|n| (1..=max).contains(&n)) {
+                    return Err(ws_request::method_error(
+                        "invalidArguments",
+                        "maxChanges must be a positive integer in range",
+                    ));
+                }
+            }
+        }
+        "Email/set" | "Mailbox/set" | "EmailSubmission/set" | "Identity/set" | "Calendar/set"
+        | "CalendarEvent/set" | "AddressBook/set" | "ContactCard/set" | "ContactGroup/set"
+        | "Task/set" | "TaskList/set" | "TaskList/taskSet" => {
             let map_len = |key: &str| {
                 args.get(key)
                     .and_then(Value::as_object)
                     .map_or(0, |items| items.len())
             };
-            let count = map_len("create") + map_len("update") + array_len("destroy");
+            let count = if method == "Calendar/set" {
+                map_len("update")
+            } else {
+                map_len("create") + map_len("update") + array_len("destroy")
+            };
             if count > crate::email_set_batch_cap_guard::MAX_OBJECTS {
                 return Err(ws_request::method_error(
                     "requestTooLarge",
@@ -386,7 +420,9 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
             }
         }
         // Email/get and Mailbox/get already check after account resolution.
-        "Thread/get" | "SearchSnippet/get" | "EmailSubmission/get" | "Identity/get" => {
+        "Thread/get" | "SearchSnippet/get" | "EmailSubmission/get" | "Identity/get" | "Blob/get"
+        | "Calendar/get" | "CalendarEvent/get" | "AddressBook/get" | "ContactCard/get"
+        | "ContactGroup/get" | "Task/get" | "MailDraft/get" => {
             let key = if method == "SearchSnippet/get" {
                 "emailIds"
             } else {
@@ -402,6 +438,22 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+// Keep the legacy state field, but expose the RFC 8620 cursor before later
+// calls resolve /queryState against this response.
+fn mail_query_result(raw: &str) -> Option<String> {
+    let fields = envelope::struct_arguments(raw, &["queryState", "state"])?;
+    let token = fields.get("queryState").or_else(|| fields.get("state"))?;
+    let state = serde_json::from_str::<String>(token.get()).ok()?;
+    if !(1..=256).contains(&state.len()) || !state.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    if fields.contains_key("queryState") {
+        return Some(raw.to_owned());
+    }
+    let prefix = raw.trim_end().strip_suffix('}')?;
+    Some(format!(r#"{prefix},"queryState":{}}}"#, token.get()))
 }
 
 /// The command a single JMAP call is expressible as.
@@ -708,6 +760,15 @@ impl JmapCommands {
                         .await
                     }
                 }
+            };
+            let (name, args) = match name.as_str() {
+                "Email/query" | "Mailbox/query" | "EmailSubmission/query" => {
+                    match mail_query_result(&args) {
+                        Some(result) => (name, result),
+                        None => ("error".into(), ws_request::server_fail()),
+                    }
+                }
+                _ => (name, args),
             };
             let args = reply::compact_json(&args).unwrap_or(args);
             responses.push(ws_request::Call {
@@ -1546,6 +1607,81 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn query_state_preserves_the_issued_token_for_later_result_references() {
+        let raw = mail_query_result(r#"{"ids":[],"state":"root1-0"}"#).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["state"], "root1-0");
+        let prior = ws_request::Call {
+            name: "Mailbox/query".into(),
+            args: RawValue::from_string(raw).unwrap(),
+            id: "q".into(),
+        };
+        let args = json!({
+            "filter":{"parentId":null},
+            "#sinceQueryState":{"resultOf":"q","name":"Mailbox/query","path":"/queryState"}
+        });
+        let resolved = ws_request::references(&args.to_string(), &[prior]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&resolved).unwrap();
+        assert_eq!(args["sinceQueryState"], "root1-0");
+        assert_eq!(
+            validate_resolved_args("Mailbox/queryChanges", &resolved),
+            Ok(())
+        );
+
+        let raw = mail_query_result(r#"{"state":"7","queryState":"opaque"}"#).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["queryState"], "opaque");
+        for malformed in [
+            r#"{}"#,
+            r#"{"state":1}"#,
+            r#"{"state":""}"#,
+            r#"{"state":"7","queryState":null}"#,
+        ] {
+            assert!(mail_query_result(malformed).is_none());
+        }
+    }
+
+    #[test]
+    fn resolved_changes_reject_missing_cursors_and_invalid_bounds_before_dispatch() {
+        let invalid = |method: &str, args: serde_json::Value| {
+            let error = validate_resolved_args(method, &args.to_string()).unwrap_err();
+            let problem: serde_json::Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(problem["type"], "urn:ietf:params:jmap:error:invalidArguments");
+        };
+        for (method, cursor) in [
+            ("Email/changes", "sinceState"),
+            ("Thread/changes", "sinceState"),
+            ("Mailbox/changes", "sinceState"),
+            ("Identity/changes", "sinceState"),
+            ("Mailbox/queryChanges", "sinceQueryState"),
+        ] {
+            invalid(method, json!(null));
+            invalid(method, json!({}));
+            invalid(method, json!({(cursor):null}));
+            invalid(method, json!({(cursor):0}));
+            let args = json!({(cursor):"0"});
+            assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
+            for limit in [json!(null), json!(1), json!(i32::MAX)] {
+                let args = json!({(cursor):"0","maxChanges":limit});
+                assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
+            }
+            for limit in [
+                json!(0),
+                json!(-1),
+                json!(1.5),
+                json!("2"),
+                json!(1_u64 << 53),
+            ] {
+                invalid(method, json!({(cursor):"0","maxChanges":limit}));
+            }
+        }
+        invalid(
+            "Email/changes",
+            json!({"sinceState":"0","maxChanges":2147483648_i64}),
+        );
+    }
+
+    #[test]
     fn resolved_set_limit_counts_all_phases_before_classification() {
         let limit = Err(ws_request::method_error(
             "requestTooLarge",
@@ -1555,11 +1691,23 @@ mod tests {
             "accountId":"12", "create":{"a":{}}, "update":{"bad":{}},
             "destroy":vec!["1"; 126]
         });
-        for method in ["Email/set", "Mailbox/set", "Identity/set"] {
+        let methods = [
+            "Email/set",
+            "Mailbox/set",
+            "Identity/set",
+            "CalendarEvent/set",
+            "AddressBook/set",
+            "ContactCard/set",
+            "ContactGroup/set",
+            "Task/set",
+            "TaskList/set",
+            "TaskList/taskSet",
+        ];
+        for method in methods {
             assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
         }
         args["destroy"].as_array_mut().unwrap().push(json!("bad"));
-        for method in ["Email/set", "Mailbox/set", "Identity/set"] {
+        for method in methods {
             assert_eq!(validate_resolved_args(method, &args.to_string()), limit);
         }
         assert_eq!(
@@ -1571,7 +1719,11 @@ mod tests {
         for id in 1..=128 {
             items.insert(id.to_string(), json!({"keywords/$seen":true}));
         }
-        for (method, key) in [("Email/set", "update"), ("EmailSubmission/set", "create")] {
+        for (method, key) in [
+            ("Email/set", "update"),
+            ("EmailSubmission/set", "create"),
+            ("Calendar/set", "update"),
+        ] {
             let mut args = json!({"accountId":"12", (key):items});
             assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
             args[key]["129"] = json!({"keywords/$seen":true});
@@ -1592,6 +1744,14 @@ mod tests {
                 ("SearchSnippet/get", "#emailIds"),
                 ("EmailSubmission/get", "#ids"),
                 ("Identity/get", "#ids"),
+                ("Blob/get", "#ids"),
+                ("Calendar/get", "#ids"),
+                ("CalendarEvent/get", "#ids"),
+                ("AddressBook/get", "#ids"),
+                ("ContactCard/get", "#ids"),
+                ("ContactGroup/get", "#ids"),
+                ("Task/get", "#ids"),
+                ("MailDraft/get", "#ids"),
             ] {
                 let args = json!({(key):{"name":"Core/echo","resultOf":"a","path":"/ids"}});
                 let resolved =
