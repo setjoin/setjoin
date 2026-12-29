@@ -127,15 +127,17 @@
 		const relationships = await read('ppt/_rels/presentation.xml.rels');
 		const ppt = 'http://schemas.openxmlformats.org/presentationml/2006/main';
 		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
 		if (presentation.documentElement.namespaceURI !== ppt || presentation.documentElement.localName !== 'presentation'
-			|| relationships.documentElement.localName !== 'Relationships') throw new RangeError();
+			|| relationships.documentElement.namespaceURI !== pkg || relationships.documentElement.localName !== 'Relationships') throw new RangeError();
 		const paths: Record<string, string> = Object.create(null);
-		for (const link of relationships.getElementsByTagNameNS('*', 'Relationship')) {
+		for (const link of relationships.documentElement.children) {
+			if (link.namespaceURI !== pkg || link.localName !== 'Relationship') throw new RangeError();
 			if (link.getAttribute('Type') !== rel + '/slide') continue;
 			const key = link.getAttribute('Id');
 			const path = link.getAttribute('Target')?.replace(/^\/ppt\//, '');
 			if (!key || paths[key] || !path || !/^slides\/slide\d+\.xml$/.test(path)
-				|| link.getAttribute('TargetMode') === 'External') throw new RangeError();
+				|| (link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal') throw new RangeError();
 			paths[key] = 'ppt/' + path;
 		}
 		const list = presentation.getElementsByTagNameNS(ppt, 'sldIdLst')[0];

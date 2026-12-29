@@ -332,6 +332,17 @@ describe('/office/word', () => {
 		}
 	);
 
+	it('withdraws the replacement and retry when Drive denies the protection refresh', async () => {
+		render(WordPage);
+		await editor();
+		vi.mocked(listVersions).mockRejectedValueOnce({ status: 403 });
+		await submitReplacement(bytes);
+		expect(await screen.findByRole('alert')).toHaveTextContent('You no longer have permission');
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it('does not submit after a failed protection refresh', async () => {
 		render(WordPage);
 		await editor();
@@ -530,6 +541,27 @@ describe('/office/word', () => {
 			expect(createObjectURL).not.toHaveBeenCalled();
 			expect(downloadBlob).not.toHaveBeenCalled();
 		});
+	});
+
+	it('warns on unload from file selection through submission and stops after the save', async () => {
+		const canUnload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof saveOfficeVersion>>>();
+		vi.mocked(saveOfficeVersion).mockReturnValueOnce(pending.promise);
+		render(WordPage);
+		await editor();
+		expect(canUnload()).toBe(true);
+		const file = new File([new Uint8Array(bytes)], 'Revision.docx');
+		await fireEvent.change(screen.getByLabelText('Save a new version from a file'), { target: { files: [file] } });
+		expect(canUnload()).toBe(false);
+		await fireEvent.click(saveButton());
+		await waitFor(() => expect(saveOfficeVersion).toHaveBeenCalledOnce());
+		expect(canUnload()).toBe(false);
+		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, headVersionId: 8 }]);
+		vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, id: 8 }]);
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...opened, versionId: 8, versionToken: 'next' });
+		pending.resolve({ ...pin, baseVersionId: 7, versionId: 8, versionToken: 'next' });
+		await screen.findByText('Version saved.');
+		expect(canUnload()).toBe(true);
 	});
 
 	it('saves the selected package against its original pin and reloads the Drive head', async () => {

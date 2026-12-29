@@ -39,7 +39,7 @@ const opened = {
 	contentBase64: officeZip({
 		'ppt/presentation.xml': `<presentation xmlns="${ppt}" xmlns:r="${rel}">
 			<sldIdLst><sldId id="256" r:id="a"/></sldIdLst></presentation>`,
-		'ppt/_rels/presentation.xml.rels': `<Relationships>
+		'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 			<Relationship Id="a" Type="${rel}/slide" Target="slides/slide1.xml"/></Relationships>`,
 		'ppt/slides/slide1.xml': `<sld xmlns="${ppt}"><cSld><spTree/></cSld></sld>`
 	})

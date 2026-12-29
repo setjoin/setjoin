@@ -50,7 +50,7 @@ function slideXml(shapes: string, attrs = '', extra = '') {
 }
 
 // File order deliberately differs from presentation order.
-function deckZip(first: string, second: string, third: string) {
+function deckZip(first: string, second: string, third: string, linkAttribute = '') {
 	const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 	return officeZip({
 		'ppt/presentation.xml': `<p:presentation xmlns:p="${ppt}" xmlns:r="${r}"><p:sldIdLst>
@@ -59,7 +59,7 @@ function deckZip(first: string, second: string, third: string) {
 		'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 			<Relationship Id="a" Type="${r}/slide" Target="slides/slide1.xml"/>
 			<Relationship Id="b" Type="${r}/slide" Target="slides/slide2.xml"/>
-			<Relationship Id="c" Type="${r}/slide" Target="slides/slide3.xml"/>
+			<Relationship Id="c" Type="${r}/slide" Target="slides/slide3.xml" ${linkAttribute}/>
 		</Relationships>`,
 		'ppt/slides/slide1.xml': third,
 		'ppt/slides/slide2.xml': second,
@@ -192,6 +192,18 @@ describe('/office/powerpoint', () => {
 			render(PowerPoint);
 			expect(await screen.findByRole('alert')).toBeVisible();
 			expect(openOfficeDocument).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each(['xmlns="urn:example"', 'TargetMode="unknown"'])(
+		'withholds slide text for an invalid slide relationship with %s', async attribute => {
+			const slide = slideXml('<p:sp><p:txBody><a:p><a:r><a:t>Unlinked text</a:t></a:r></a:p></p:txBody></p:sp>');
+			const contentBase64 = deckZip(slide, slideXml(''), slideXml(''), attribute);
+			vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+			const { container } = render(PowerPoint);
+			expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
+			expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
+			expect(container).not.toHaveTextContent('Unlinked text');
 		}
 	);
 

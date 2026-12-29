@@ -22,7 +22,7 @@
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { validPart } from '../compatibility';
+	import { isDriveRevocation, validPart } from '../compatibility';
 	import {
 		inspectedParts, supportsWordPackage, versionProtection, word, wordLabels, type WordParts
 	} from './wordCompatibility';
@@ -205,8 +205,8 @@
 		workspace = undefined;
 		replacement = undefined;
 		savedVersion = undefined;
-		failure = error instanceof OfficeApiError && (error.code === 'revoked' || error.code === 'conflict')
-			? error.code : 'load';
+		failure = isDriveRevocation(error) ? 'revoked'
+			: error instanceof OfficeApiError && error.code === 'conflict' ? 'conflict' : 'load';
 	}
 
 	async function driveHead(nodeId: number, signal: AbortSignal) {
@@ -274,6 +274,16 @@
 			login.removeEventListener('abort', revoke);
 			lifetime.abort();
 		};
+	});
+
+	$effect(() => {
+		if (!replacement) return;
+		function warn(event: BeforeUnloadEvent) {
+			event.preventDefault();
+			event.returnValue = true;
+		}
+		window.addEventListener('beforeunload', warn);
+		return () => window.removeEventListener('beforeunload', warn);
 	});
 
 	function closeDialog() {

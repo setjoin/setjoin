@@ -5,15 +5,17 @@ import { OfficeApiError, type OpenVersion } from '$lib/office/nativeOfficeApi';
 export type Protection = 'protected' | 'clear' | 'unknown';
 const revokedCodes = ['BZ139', 'BZ140', 'BZ321', 'BZ323', 'BZ324', 'revoked', 'access_revoked', 'session_revoked'];
 
+export function isDriveRevocation(error: unknown) {
+	const { status, code } = (error ?? {}) as { status?: number; code?: string };
+	return status === 401 || status === 403 || status === 404 || status === 410 ||
+		(typeof code === 'string' && revokedCodes.includes(code));
+}
+
 // Drive reports retention per version. A missing field is not an explicit release.
 export async function readProtection(pin: OpenVersion, signal: AbortSignal): Promise<Protection> {
 	signal.throwIfAborted();
 	const versions = await listVersions(pin.nodeId).catch((error: unknown) => {
-		const { status, code } = (error ?? {}) as { status?: number; code?: string };
-		if (status === 401 || status === 403 || status === 404 || status === 410 ||
-			(code && revokedCodes.includes(code))) {
-			throw new OfficeApiError('revoked');
-		}
+		if (isDriveRevocation(error)) throw new OfficeApiError('revoked');
 		return [];
 	});
 	signal.throwIfAborted();

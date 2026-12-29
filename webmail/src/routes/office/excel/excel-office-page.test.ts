@@ -307,6 +307,38 @@ describe('/office/excel', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it.each(['xmlns="urn:example"', 'TargetMode="External"'])(
+		'rejects a recalculated worksheet linked through %s even when the local part exists', async attribute => {
+			const contentBase64 = printWorkbook('', {
+				'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+					<Relationship ${attribute} Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+						Target="worksheets/sheet1.xml"/>
+				</Relationships>`
+			});
+			vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+			await show();
+			await fireEvent.click(button('Refresh'));
+			expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+			expect(screen.queryByRole('grid')).toBeNull();
+			expect(saveOfficeVersion).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each([
+		{ path: '_rels/.rels', xml: `<Relationships xmlns="urn:example">
+			<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+		</Relationships>` },
+		{ path: '[Content_Types].xml', xml: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+			<Override xmlns="urn:example" PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+		</Types>` }
+	])('refuses a foreign package namespace in $path before opening the grid', async ({ path, xml }) => {
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64: printWorkbook('', { [path]: xml }) });
+		render(Excel);
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(recalculateWorkbook).not.toHaveBeenCalled();
+	});
+
 	it('rejects parseable XML with a bad ZIP checksum after recalculation', async () => {
 		const bytes = Buffer.from(printWorkbook(), 'base64');
 		bytes[bytes.indexOf('Grid!$A$1') + 8] = '2'.charCodeAt(0);
@@ -406,6 +438,14 @@ describe('/office/excel', () => {
 		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, ...overrides }]);
 		render(Excel);
 		expect(await screen.findByRole('alert')).toBeVisible();
+		expect(openOfficeDocument).not.toHaveBeenCalled();
+	});
+
+	it('withholds retry when Drive revokes metadata access before open', async () => {
+		vi.mocked(getNodesMeta).mockRejectedValueOnce({ code: 'BZ323' });
+		render(Excel);
+		expect(await screen.findByRole('alert')).toHaveTextContent('You no longer have permission');
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
 		expect(openOfficeDocument).not.toHaveBeenCalled();
 	});
 
