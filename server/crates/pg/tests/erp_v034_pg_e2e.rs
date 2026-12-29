@@ -679,6 +679,24 @@ async fn depreciation_is_sequential_and_stops_at_salvage() {
 }
 
 #[tokio::test]
+async fn payroll_requires_iso_dates_at_both_boundaries() {
+    with_fixture("payroll_iso_dates", async |f| {
+        for (start, end) in [("2026-1-01", "2026-01-31"), ("2026-01-01", "infinity")] {
+            let outcome = f
+                .admin(f.a)
+                .erp_payroll_run_prepare(start, end, 100, 10, 5, 85)
+                .await;
+            assert!(matches!(
+                outcome,
+                CommandOutcome::RolledBack(Rejection::Statement(error))
+                    if error.sqlstate.is_none() && error.message.contains("YYYY-MM-DD")
+            ));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn payroll_requires_one_independent_approval() {
     with_fixture("payroll_approval", async |f| {
         let run = committed(
