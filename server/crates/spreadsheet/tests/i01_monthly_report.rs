@@ -1,23 +1,26 @@
 //! Synthetic I01 personal draft. No mail transport or bulk merge API is involved.
 mod support;
 
+use std::collections::BTreeMap;
+
 use setjoin_spreadsheet::{
-    charts::{ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName},
+    charts::{ChartDefinition, ChartRange, ChartSeries, ChartSource, PlotValue, SeriesName},
     monthly_report::{
         MonthlyReportError as Error, MonthlyReportRequest, MonthlyReportStore, MAX_RECIPIENTS,
     },
     pivot::{PivotDefinition, PivotSource},
     print_pdf::{sha256_hex, CellRange, PrintSettings, SourceBinding},
-    CellValue::{Date, Number, Text},
-    ExcelDate,
+    CellAddr,
+    CellValue::{self, Date, Number, Text},
+    ExcelDate, RecalcMode, RecalcReport,
     TotalsRowFunction::Sum,
     Workbook,
 };
-use support::{a1, replace_part_text};
+use support::{a1, replace_part_text, xlsx_entries};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn workbook() -> TestResult<Vec<u8>> {
+fn report_book(b3_formula: &str, pivots: &[(&str, &str)]) -> TestResult<Workbook> {
     let mut book = Workbook::with_sheet_name("Data")?;
     book.add_sheet("Report")?;
     for (addr, value) in [
@@ -38,9 +41,9 @@ fn workbook() -> TestResult<Vec<u8>> {
     book.set_cell_value(1, a1("A1"), Date(day))?;
     book.set_formula(1, a1("B1"), "DAY(TODAY())")?;
     book.set_formula(1, a1("B2"), "ROUND(SUM(Data!B2:B3),2)")?;
-    book.set_formula(1, a1("B3"), r#"GETPIVOTDATA("Sales",A5)"#)?;
+    book.set_formula(1, a1("B3"), b3_formula)?;
     book.set_formula(1, a1("B4"), r#"XLOOKUP("East",Data!A2:A3,Data!B2:B3)"#)?;
-    for (name, anchor) in [("Revenue", "A5"), ("Unlinked", "A10")] {
+    for &(name, anchor) in pivots {
         let mut pivot = PivotDefinition::new(
             name,
             PivotSource::Range {
@@ -72,6 +75,14 @@ fn workbook() -> TestResult<Vec<u8>> {
         a1("D20"),
         ChartSource::Pivot("Revenue".into()),
     ))?;
+    Ok(book)
+}
+
+fn workbook() -> TestResult<Vec<u8>> {
+    let mut book = report_book(
+        r#"GETPIVOTDATA("Sales",A5)"#,
+        &[("Revenue", "A5"), ("Unlinked", "A10")],
+    )?;
     book.refresh_pivot("Unlinked")?;
     book.recalculate()?;
     Ok(book.to_bytes()?)
@@ -111,32 +122,43 @@ fn request(bytes: &[u8]) -> TestResult<MonthlyReportRequest> {
     })
 }
 
-#[test]
-fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestResult {
-    let mut bytes = workbook()?;
-    for (part, from) in [
-        ("xl/worksheets/sheet1.xml", ">30.75<"),
-        ("xl/worksheets/sheet2.xml", ">52.75<"),
-        ("xl/charts/chart1.xml", ">30.75<"),
-        ("xl/charts/chart2.xml", ">30.75<"),
-        ("xl/pivotCache/pivotCacheDefinition1.xml", "30.75"),
-    ] {
+fn cache_parts(first_east: f64, east_total: f64, total: f64) -> [(&'static str, String); 5] {
+    [
+        ("xl/worksheets/sheet1.xml", format!(">{first_east}<")),
+        ("xl/worksheets/sheet2.xml", format!(">{total}<")),
+        ("xl/charts/chart1.xml", format!(">{first_east}<")),
+        ("xl/charts/chart2.xml", format!(">{east_total}<")),
+        (
+            "xl/pivotCache/pivotCacheDefinition1.xml",
+            format!(r#"v="{first_east}""#),
+        ),
+    ]
+}
+
+fn poison_caches(mut bytes: Vec<u8>) -> Vec<u8> {
+    for (part, from) in cache_parts(30.75, 30.75, 52.75) {
         bytes = replace_part_text(&bytes, part, |xml| {
-            assert!(xml.contains(from), "{part}");
+            assert!(xml.contains(&from), "{part}");
             xml.replace("30.75", "98765").replace("52.75", "98765")
         });
     }
-    let loaded = Workbook::from_bytes(&bytes)?;
+    bytes
+}
+
+fn assert_poisoned(loaded: &Workbook) {
     assert_eq!(loaded.effective_value(0, a1("B2")), Some(&Number(98765.0)));
     assert_eq!(
         loaded.pivot("Revenue").unwrap().imported_display()[&a1("B8")],
         Number(98765.0)
     );
-    assert!(loaded
-        .charts()
-        .iter()
-        .all(|chart| chart.current().is_none()));
+    assert_eq!(loaded.charts().len(), 2);
+    assert!(loaded.charts().iter().all(|c| c.current().is_none()));
+}
 
+#[test]
+fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestResult {
+    let bytes = poison_caches(workbook()?);
+    assert_poisoned(&Workbook::from_bytes(&bytes)?);
     let original = bytes.clone();
     let approved = request(&bytes)?;
     let mut store = MonthlyReportStore::default();
@@ -165,6 +187,207 @@ fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestRes
     );
     assert!(!draft.send_allowed);
     assert_eq!(store.draft_count(), 1);
+    assert_eq!(bytes, original);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct InsertTotals {
+    first_east: f64,
+    east_total: f64,
+    total: f64,
+    cents: f64,
+}
+
+const INSERTED: InsertTotals = InsertTotals {
+    first_east: 30.75,
+    east_total: 41.75,
+    total: 63.75,
+    cents: 6375.0,
+};
+const EDITED: InsertTotals = InsertTotals {
+    first_east: 51.25,
+    east_total: 62.25,
+    total: 84.25,
+    cents: 8425.0,
+};
+
+fn assert_inserted_cells(
+    book: &Workbook,
+    expected: InsertTotals,
+    display: &BTreeMap<CellAddr, CellValue>,
+) {
+    let lookup = r#"XLOOKUP("East",Data!A2:A4,Data!B2:B4)"#;
+    for (sheet, addr, formula, amount) in [
+        (0, "B2", "C2*10.25", expected.first_east),
+        (0, "B3", "C3*5.5", 11.0),
+        (0, "B4", "C4*5.5", 22.0),
+        (1, "B1", "DAY(TODAY())", 15.0),
+        (1, "B2", "ROUND(SUM(Data!B2:B4),2)", expected.total),
+        (1, "B3", "ROUND(B2*100,0)", expected.cents),
+        (1, "B4", lookup, expected.first_east),
+    ] {
+        let cell = book.cell(sheet, a1(addr)).unwrap();
+        assert_eq!(cell.formula.as_deref(), Some(formula), "{sheet}!{addr}");
+        assert_eq!(cell.cached, Some(Number(amount)), "{sheet}!{addr}");
+    }
+    assert_eq!(
+        book.pivot("Revenue").unwrap().definition().source,
+        PivotSource::Range {
+            sheet: "Data".into(),
+            start: a1("A1"),
+            end: a1("C4"),
+        }
+    );
+    assert_eq!(display[&a1("B6")], Number(expected.east_total));
+    assert_eq!(display[&a1("B7")], Number(22.0));
+    assert_eq!(display[&a1("B8")], Number(expected.total));
+}
+
+fn assert_current_report(book: &Workbook, expected: InsertTotals) {
+    let pivot = book.pivot("Revenue").unwrap().current().unwrap();
+    assert_inserted_cells(book, expected, &pivot.display);
+    let sales = [("East", expected.first_east), ("East", 11.0), ("West", 22.0)];
+    let grouped = [("East", expected.east_total), ("West", 22.0)];
+    for (name, categories, values, points) in [
+        ("Sales", "'Data'!$A$2:$A$4", "'Data'!$B$2:$B$4", &sales[..]),
+        (
+            "By region",
+            "'Report'!$A$6:$A$7",
+            "'Report'!$B$6:$B$7",
+            &grouped[..],
+        ),
+    ] {
+        let chart = book.chart(name).unwrap().current().unwrap();
+        assert_eq!(chart.version, pivot.version, "{name}");
+        assert_eq!(chart.series.len(), 1, "{name}");
+        let series = &chart.series[0];
+        assert_eq!(series.category_formula, categories);
+        assert_eq!(series.value_formula, values);
+        assert_eq!(series.points.len(), points.len(), "{name}");
+        for (point, &(category, amount)) in series.points.iter().zip(points) {
+            assert_eq!(point.category, category, "{name}");
+            assert_eq!(point.value, PlotValue::Number(amount), "{name}");
+        }
+    }
+}
+
+fn check_saved_report(
+    book: &Workbook,
+    expected: InsertTotals,
+    recalculate: fn(&mut Workbook) -> setjoin_spreadsheet::Result<RecalcReport>,
+) -> TestResult<Vec<u8>> {
+    assert_current_report(book, expected);
+    let bytes = book.to_bytes()?;
+    let entries = xlsx_entries(&bytes);
+    let parts = cache_parts(expected.first_east, expected.east_total, expected.total);
+    for (part, value) in parts {
+        let xml = std::str::from_utf8(&entries[part])?;
+        assert!(xml.contains(&value), "{part} missing {value}");
+        assert!(!xml.contains("98765"), "{part}");
+    }
+
+    // Inspect saved caches before a calculation can repair them.
+    let mut reopened = Workbook::from_bytes(&bytes)?;
+    let pivot = reopened.pivot("Revenue").unwrap();
+    assert_inserted_cells(&reopened, expected, pivot.imported_display());
+    assert!(pivot.current().is_none());
+    for name in ["Sales", "By region"] {
+        assert!(reopened.chart(name).unwrap().current().is_none());
+    }
+    assert!(matches!(
+        reopened.to_bytes(),
+        Err(setjoin_spreadsheet::Error::Conflict(_))
+    ));
+    reopened.set_local_clock(Some(ExcelDate::from_ymd(2024, 6, 15)?));
+    assert_eq!(recalculate(&mut reopened)?.recalculated, 7);
+    assert_current_report(&reopened, expected);
+    Ok(bytes)
+}
+
+fn check_edited_draft(bytes: &[u8]) -> TestResult {
+    let original = bytes.to_vec();
+    let mut approved = request(bytes)?;
+    approved.print.area = Some(CellRange::parse("A1:B8")?);
+    approved.expected_totals = [
+        (a1("B1"), 15.0),
+        (a1("B2"), EDITED.total),
+        (a1("B3"), EDITED.cents),
+        (a1("B4"), EDITED.first_east),
+        (a1("B6"), EDITED.east_total),
+        (a1("B7"), 22.0),
+        (a1("B8"), 84.24),
+    ]
+    .into();
+    let mut store = MonthlyReportStore::default();
+    assert!(matches!(
+        store.prepare(bytes, &approved),
+        Err(Error::TotalMismatch(addr)) if addr == a1("B8")
+    ));
+    assert_eq!(store.draft_count(), 0);
+
+    approved.expected_totals.insert(a1("B8"), EDITED.total);
+    let draft = store.prepare(bytes, &approved)?;
+    assert_eq!(draft.source, approved.source);
+    assert_eq!(draft.totals, approved.expected_totals);
+    assert_eq!(draft.refreshed_pivots, ["Revenue"]);
+    assert_eq!(draft.refreshed_charts, ["Sales", "By region"]);
+    assert_eq!(draft.pages, 2);
+    assert!(!draft.send_allowed);
+    let pdf = String::from_utf8_lossy(&draft.pdf_bytes);
+    assert!(pdf.contains(&format!("setjoin-source-sha256:{}", approved.source.sha256)));
+    assert!(pdf.contains("/Count 2"));
+    assert!(pdf.contains("(2024-06-15) Tj"));
+    assert!(pdf.contains("(8425) Tj"));
+    assert_eq!(pdf.matches("(84.25) Tj").count(), 2);
+    assert!(pdf.contains("(62.25) Tj"));
+    assert!(!pdf.contains("(98765) Tj"));
+    let key = draft.idempotency_key.clone();
+    assert_eq!(store.prepare(bytes, &approved)?.idempotency_key, key);
+    assert_eq!(store.draft_count(), 1);
+    assert_eq!(bytes, original.as_slice());
+    Ok(())
+}
+
+#[test]
+fn poisoned_monthly_insert_survives_both_recalculation_paths_and_pdf() -> TestResult {
+    // Integer cents do not depend on a pivot snapshot from a previous pass.
+    let mut source = report_book("ROUND(B2*100,0)", &[("Revenue", "A5")])?;
+    source.recalculate()?;
+    let bytes = poison_caches(source.to_bytes()?);
+    let original = bytes.clone();
+    for mode in [RecalcMode::Incremental, RecalcMode::Full] {
+        let recalculate = match mode {
+            RecalcMode::Incremental => Workbook::recalculate_incremental,
+            RecalcMode::Full => Workbook::recalculate,
+        };
+        let mut book = Workbook::from_bytes(&bytes)?;
+        book.set_local_clock(Some(ExcelDate::from_ymd(2024, 6, 15)?));
+        assert_poisoned(&book);
+        let initial = recalculate(&mut book)?;
+        assert_eq!((initial.total_formulas, initial.recalculated), (6, 6));
+        assert_eq!(book.effective_value(1, a1("B2")), Some(&Number(52.75)));
+        assert_eq!(book.effective_value(1, a1("B3")), Some(&Number(5275.0)));
+
+        book.insert_rows(0, 3, 1)?;
+        book.set_cell_value(0, a1("A3"), Text("East".into()))?;
+        book.set_cell_value(0, a1("C3"), Number(2.0))?;
+        book.set_formula(0, a1("B3"), "C3*5.5")?;
+        recalculate(&mut book)?;
+        check_saved_report(&book, INSERTED, recalculate)?;
+
+        // Keep the calculated book so this edit exercises the dirty closure.
+        book.set_cell_value(0, a1("C2"), Number(5.0))?;
+        let edited = recalculate(&mut book)?;
+        // Incremental updates Data!B2, volatile Report!B1 and Report!B2:B4.
+        let count = match mode {
+            RecalcMode::Incremental => 5,
+            RecalcMode::Full => 7,
+        };
+        assert_eq!(edited.recalculated, count, "{mode:?}");
+        let saved = check_saved_report(&book, EDITED, recalculate)?;
+        check_edited_draft(&saved)?;
+    }
     assert_eq!(bytes, original);
     Ok(())
 }
