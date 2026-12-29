@@ -13,6 +13,7 @@ use sha2::{digest::CtOutput, Digest, Sha256};
 pub const MAX_TTL_SECS: i64 = 7 * 86_400;
 pub const MAX_DOMAINS_PER_LIST: usize = 256;
 pub const MAX_PENDING_PER_TENANT: usize = 4_096;
+const MAX_UTC_SECS: i64 = 253_402_300_799;
 
 /// All failures have the same public representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -281,7 +282,10 @@ impl GuestInviteExpiryGuard {
             self.retire(binding);
             return Err(Denied);
         }
-        if policy.tenant_id != self.tenant_id || now < 0 || now < self.last_seen {
+        if policy.tenant_id != self.tenant_id
+            || !(self.last_seen..=MAX_UTC_SECS).contains(&now)
+            || live.guest_expires_at.is_some_and(|end| end > MAX_UTC_SECS)
+        {
             return Err(Denied);
         }
         Ok(())
@@ -311,7 +315,7 @@ impl GuestInviteExpiryGuard {
             return Err(Denied);
         }
         let expires_at = now.checked_add(ttl_secs).ok_or(Denied)?;
-        if live.guest_expires_at.is_some_and(|end| expires_at > end) {
+        if expires_at > MAX_UTC_SECS || live.guest_expires_at.is_some_and(|end| expires_at > end) {
             return Err(Denied);
         }
         let mailbox = policy.mailbox(live.email)?;
@@ -607,6 +611,35 @@ mod tests {
             guard.issue(Inviter(BINDING), exact, &policy, MAX_TTL_SECS, &token(), 0),
             Ok(MAX_TTL_SECS)
         );
+    }
+
+    #[test]
+    fn invite_deadline_must_fit_the_redemption_utc_range() {
+        let mut guard = GuestInviteExpiryGuard::new(1, 1).unwrap();
+        let start = MAX_UTC_SECS - 60;
+        assert_eq!(
+            guard.issue(Inviter(BINDING), LIVE, &POLICY, 60, &token(), start + 1),
+            Err(Denied)
+        );
+        assert_eq!(
+            guard.issue(Inviter(BINDING), LIVE, &POLICY, 60, &token(), start),
+            Ok(MAX_UTC_SECS)
+        );
+    }
+
+    #[test]
+    fn invalid_utc_times_do_not_consume_or_expire_a_pending_invite() {
+        let mut guard = issued();
+        let invalid = LiveInvite {
+            guest_expires_at: Some(MAX_UTC_SECS + 1),
+            ..LIVE
+        };
+        assert_eq!(guard.redeem(invalid, &POLICY, &token(), 11), Err(Denied));
+        assert_eq!(
+            guard.redeem(LIVE, &POLICY, &token(), MAX_UTC_SECS + 1),
+            Err(Denied)
+        );
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 10), Ok(()));
     }
 
     #[test]
