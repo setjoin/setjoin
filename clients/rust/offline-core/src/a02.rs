@@ -1987,7 +1987,12 @@ impl A02Session {
                     };
                     let changed = tx.execute(
                         "UPDATE a02_outbox_items
-                            SET last_error = ?1, updated_at = ?2
+                            SET last_error = CASE
+                                  WHEN updated_at = ?2 AND last_error = 'receipt_integrity_mismatch'
+                                  THEN last_error
+                                  ELSE ?1
+                                END,
+                                updated_at = ?2
                           WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                             AND state IN ('unconfirmed', 'returned_to_draft') AND updated_at <= ?2",
                         params![reason, now_ms, self.owner_id, self.account_id, queue_id],

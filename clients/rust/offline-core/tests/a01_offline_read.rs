@@ -1101,6 +1101,44 @@ fn tied_sync_replay_cannot_clear_an_interrupted_or_failed_attempt() {
 }
 
 #[test]
+fn tied_sync_replay_cannot_upgrade_partial_coverage_to_a_complete_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "sync-coverage-tie");
+    let now = SYNC_AT + 5_000;
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", now);
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let mut full = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT));
+    full.last_complete_at = Some(SYNC_AT);
+    full.updated_at = SYNC_AT;
+    for (complete, days, start) in [
+        (None, 0, None),
+        (Some(SYNC_AT - 1), 0, None),
+        (Some(SYNC_AT), 30, None),
+        (Some(SYNC_AT), 0, Some(SYNC_AT - DAY_MS)),
+    ] {
+        full.updated_at += 1;
+        let mut partial = full.clone();
+        partial.last_complete_at = complete;
+        partial.window_days = days;
+        partial.window_start_at = start;
+        core.a01_set_sync_status(&partial).unwrap();
+        core.a01_set_sync_status(&full).unwrap();
+        let miss = session.search("absent", 1, 0, now).unwrap();
+        assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!(miss.coverage.last_complete_at, complete);
+        assert_eq!(miss.coverage.window_days, Some(days));
+        assert_eq!(miss.coverage.window_start_at, start);
+        full.updated_at += 1;
+        core.a01_set_sync_status(&full).unwrap();
+        assert_eq!(
+            session.search("absent", 1, 0, now).unwrap().state,
+            A01SearchState::NoLocalMatch
+        );
+    }
+}
+
+#[test]
 fn sync_success_keeps_its_own_window_and_completion_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let core = open_core(&dir, "checkpoint");

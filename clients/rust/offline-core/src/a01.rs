@@ -823,7 +823,17 @@ impl OfflineCore {
                    running = excluded.running,
                    last_error = excluded.last_error,
                    updated_at = excluded.updated_at
-                 WHERE excluded.updated_at >= a01_sync_status.updated_at",
+                 WHERE excluded.updated_at >= a01_sync_status.updated_at
+                   AND NOT (
+                     excluded.updated_at = a01_sync_status.updated_at
+                     AND excluded.last_successful_sync_at IS a01_sync_status.last_successful_sync_at
+                     AND excluded.last_successful_sync_at IS NOT NULL
+                     AND excluded.incomplete = 0 AND excluded.running = 'idle' AND excluded.last_error = ''
+                     AND COALESCE(excluded.last_complete_at, 0) >= excluded.last_successful_sync_at
+                     AND excluded.window_days = 0 AND excluded.window_start_at IS NULL
+                     AND (a01_sync_status.window_days <> 0 OR a01_sync_status.window_start_at IS NOT NULL
+                          OR COALESCE(a01_sync_status.last_complete_at, 0) < a01_sync_status.last_successful_sync_at)
+                   )",
                 params![
                     status.owner_id,
                     status.account_id,
