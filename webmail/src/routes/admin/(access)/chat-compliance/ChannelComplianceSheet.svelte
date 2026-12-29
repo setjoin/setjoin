@@ -32,7 +32,7 @@
 		canManage: boolean;
 		onClose: () => void;
 		/** Fired after any mutation — the parent reloads the channel list row. */
-		onChanged: () => void;
+		onChanged: (channelId: number) => void;
 	}
 
 	let { open, channel, canManage, onClose, onChanged }: Props = $props();
@@ -59,12 +59,13 @@
 
 	async function confirmUpgrade() {
 		if (!canManage || !channel) return;
+		const channelId = channel.id;
 		upgrading = true;
 		upgradeError = '';
 		try {
-			await adminSetChatChannelClassification(channel.id, Number(upgradeRetentionDaysStr) || 0, upgradeWormMode);
+			await adminSetChatChannelClassification(channelId, Number(upgradeRetentionDaysStr) || 0, upgradeWormMode);
 			upgradeConfirmOpen = false;
-			onChanged();
+			onChanged(channelId);
 		} catch (e) {
 			upgradeError = parseError(e).message;
 		} finally {
@@ -100,14 +101,15 @@
 	}
 
 	async function saveOverride() {
-		if (!canManage || !channel) return;
+		if (!canManage || !channel || overrideSaving) return;
+		const channelId = channel.id;
 		overrideSaving = true;
 		overrideError = '';
 		try {
 			const val = overrideStr.trim() === '' ? null : Number(overrideStr);
-			await adminSetChatChannelRetention(channel.id, val);
+			await adminSetChatChannelRetention(channelId, val);
 			overrideConfirmOpen = false;
-			onChanged();
+			onChanged(channelId);
 		} catch (e) {
 			overrideError = parseError(e).message;
 		} finally {
@@ -143,11 +145,12 @@
 
 	async function setHold() {
 		if (!canManage || !channel || holdReasonStr.trim() === '') return;
+		const channelId = channel.id;
 		holdBusy = true;
 		holdError = '';
 		try {
-			await adminSetChatChannelHold(channel.id, true, holdReasonStr.trim());
-			onChanged();
+			await adminSetChatChannelHold(channelId, true, holdReasonStr.trim());
+			onChanged(channelId);
 		} catch (e) {
 			holdError = parseError(e).message;
 		} finally {
@@ -157,12 +160,13 @@
 
 	async function confirmRelease() {
 		if (!canManage || !channel || !releaseMatches || holdBusy) return;
+		const channelId = channel.id;
 		holdBusy = true;
 		holdError = '';
 		try {
-			await adminSetChatChannelHold(channel.id, false, releaseReasonStr.trim());
+			await adminSetChatChannelHold(channelId, false, releaseReasonStr.trim());
 			releaseConfirmOpen = false;
-			onChanged();
+			onChanged(channelId);
 		} catch (e) {
 			holdError = parseError(e).message;
 		} finally {

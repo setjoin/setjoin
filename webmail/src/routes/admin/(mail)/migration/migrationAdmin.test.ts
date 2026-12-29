@@ -1265,6 +1265,41 @@ describe('T54 start command state machine', () => {
 		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ status: 200, ids: ['11'] },
+		{ status: 202, ids: ['11'] },
+		{ status: 201, ids: ['11', '12'] },
+	])('St3: keeps one target unconfirmed for HTTP $status with ids $ids', async ({ status, ids }) => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 1);
+		mocks.startMigration.mockResolvedValueOnce(response({ status: 'pending', ids }, status));
+		await admin.startMigration();
+		expect(admin.start).toMatchObject({ phase: 'unconfirmed', errorKey: 'start.receipt_invalid' });
+		expect(admin.lastAccepted).toBeNull();
+		expect(admin.targets).toHaveLength(1);
+		expect(admin.canStart).toBe(false);
+		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
+	});
+
+	it('St3: a task check started before a retry cannot reconcile that retry', async () => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 1);
+		mocks.startMigration.mockRejectedValue(statusError(503));
+		await admin.startMigration();
+		const pending = deferred<Response>();
+		mocks.readJobs.mockReturnValueOnce(pending.promise);
+		const firstCheck = admin.checkTasks();
+		admin.setRetryArmed(true);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(2);
+		pending.resolve(response([job(77)]));
+		await firstCheck;
+		expect(admin.start).toMatchObject({ phase: 'unconfirmed', checked: false, checkFailed: false, foundIds: [] });
+		mocks.readJobs.mockResolvedValueOnce(response([job(78)]));
+		await admin.checkTasks();
+		expect(admin.start).toMatchObject({ checked: true, foundIds: ['78'] });
+	});
+
 	it('St3: Check tasks reports a failed read without sending a POST, and an explicit confirmation still gates retry', async () => {
 		const { admin, mocks } = makeHarness();
 		addTargets(admin, 1);
