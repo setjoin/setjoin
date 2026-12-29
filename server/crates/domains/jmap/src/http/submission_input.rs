@@ -31,6 +31,7 @@ pub(super) struct Input {
     pub account: String,
     pub email: String,
     pub ids: Option<Vec<String>>,
+    pub properties: Option<Vec<String>>,
     pub create: Option<String>,
     pub on_success_update_email: Option<String>,
     pub filter: Option<String>,
@@ -115,6 +116,28 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
                 if let Some(v) = integer(raw, "limit")? {
                     input.limit = v;
                 }
+            }
+            "properties" if method == "EmailSubmission/get" => {
+                let properties: Option<Vec<String>> = serde_json::from_str(raw)
+                    .map_err(|_| Failure::invalid("properties must be an array of strings"))?;
+                if properties.iter().flatten().any(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "id" | "identityId"
+                            | "emailId"
+                            | "threadId"
+                            | "envelope"
+                            | "sendAt"
+                            | "undoStatus"
+                            | "deliveryStatus"
+                            | "dsnBlobIds"
+                            | "mdnBlobIds"
+                            | "undoSendBefore"
+                    )
+                }) {
+                    return Err(Failure::invalid("unknown EmailSubmission property"));
+                }
+                input.properties = properties;
             }
             "ids" if method == "EmailSubmission/get" => {
                 if raw == "null" {

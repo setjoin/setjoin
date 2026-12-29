@@ -150,6 +150,9 @@ async fn run_case(
         "submission-set" if malformed.is_some() => {
             Some("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)")
         }
+        "submission-set-database-fault" => {
+            Some("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)")
+        }
         "identity-set-database-fault" => Some("jmap_identity_set_destroy(bigint,bigint[])"),
         "mailbox-set-database-fault" => Some("jmap_mailbox_set_create(bigint,jsonb)"),
         "mailbox-get-database-fault" => Some("jmap_mailbox_get(bigint,bigint[],text[])"),
@@ -330,6 +333,8 @@ async fn execute(
         spec.case,
         "submission-set"
             | "submission-set-repeat"
+            | "submission-set-database-fault"
+            | "submission-identity-mixed"
             | "submission-attachment-deferred"
             | "submission-attachment-canonical"
             | "submission-smime-canonical"
@@ -394,7 +399,9 @@ async fn execute(
     let storage = if spec.http.is_some()
         || matches!(
             spec.case,
-            "submission-attachment-canonical" | "submission-smime-canonical"
+            "submission-attachment-canonical"
+                | "submission-smime-canonical"
+                | "submission-identity-mixed"
         ) {
         Some(storage::Storage::start().await)
     } else {
@@ -535,6 +542,16 @@ async fn execute(
                     store.clear_log();
                 }
                 let session = wire::session(owner, a.user, a.mailbox).await?;
+                let receipts = "SELECT count(*) FROM rust_operation_receipts
+                    WHERE family='jmap' AND command='submission.set'";
+                let before_receipts = match spec.case {
+                    "submission-identity-mixed"
+                    | "submission-set-db-nul"
+                    | "submission-set-database-fault" => {
+                        Some(owner.query_one(receipts, &[]).await?.try_get::<_, i64>(0)?)
+                    }
+                    _ => None,
+                };
                 let watch = scope.watch(db, owner, &channels).await?;
                 sender.ready().await?;
                 let response = sender.send_request(request()?).await?;
@@ -629,6 +646,15 @@ async fn execute(
                 };
 
                 let mut effects = watch.finish(&scope, owner).await?;
+                if let Some(before) = before_receipts {
+                    let committed = spec.case == "submission-identity-mixed"
+                        && !matches!(unknown, Some((CommitCut::BeforeCommit, _)));
+                    let after: i64 = owner.query_one(receipts, &[]).await?.try_get(0)?;
+                    assert_eq!(after - before, i64::from(committed), "{}", spec.case);
+                    if unknown.is_none() {
+                        assert!(!headers.contains_key("x-operation-id"));
+                    }
+                }
                 if malformed {
                     let body: Value = serde_json::from_slice(&bytes)?;
                     assert_eq!(body["methodResponses"][0][0], "error");

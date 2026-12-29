@@ -15,6 +15,7 @@
 
 use super::reply;
 
+use crate::jmap_email_submission_cap_guard::IdentityId;
 use crate::ports::{JmapScope, Worker};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -52,6 +53,7 @@ pub struct ProcessedSubmissions {
 
 struct CreationFlags {
     email_id: Option<i64>,
+    retired_identity: bool,
     sign_smime: bool,
     encrypt_smime: bool,
     envelope_rcpts: Vec<String>,
@@ -87,6 +89,16 @@ fn submission(raw: &str) -> Option<(CreationFlags, Box<RawValue>)> {
             | "draftLeaseEpoch"
             | "draftRevision" => {}
             _ => return None,
+        }
+    }
+    // Reject invalid selectors before processing MIME or staging an object.
+    // PostgreSQL jsonb cannot represent U+0000 even as an escaped string.
+    let mut retired_identity = false;
+    if let Some(raw) = fields.get("identityId") {
+        let id = serde_json::from_str::<String>(raw.get()).ok()?;
+        retired_identity = id.starts_with('d') && !id.contains('\0');
+        if !retired_identity && IdentityId::parse(&id).is_err() {
+            return None;
         }
     }
     let email_id = fields
@@ -128,6 +140,7 @@ fn submission(raw: &str) -> Option<(CreationFlags, Box<RawValue>)> {
     Some((
         CreationFlags {
             email_id,
+            retired_identity,
             sign_smime,
             encrypt_smime,
             envelope_rcpts,
@@ -1075,6 +1088,10 @@ pub async fn process_submissions(
             not_created.insert(cid, json!({"type":"invalidProperties"}));
             continue;
         };
+        if flags.retired_identity {
+            not_created.insert(cid, json!({"type":"forbidden"}));
+            continue;
+        }
         if flags.inline {
             if !isolated || flags.sign_smime || flags.encrypt_smime || flags.mode.is_none() {
                 not_created.insert(cid, json!({"type":"invalidProperties"}));
@@ -1241,6 +1258,31 @@ mod tests {
         assert_eq!(v["emailId"], "42");
         assert!(v.get("signSMIME").is_none());
         assert!(v.get("encryptSMIME").is_none());
+    }
+
+    #[test]
+    fn identity_syntax_is_checked_before_any_mime_work() {
+        for invalid in [
+            json!(null),
+            json!(42),
+            json!([]),
+            json!({"id":"i1"}),
+            json!(""),
+            json!("1"),
+            json!("i01"),
+            json!("d\0"),
+            json!("a1\0"),
+            json!("a9223372036854775808"),
+        ] {
+            let raw = json!({"identityId":invalid,"emailId":"4","signSMIME":true});
+            assert!(submission(&raw.to_string()).is_none(), "{raw}");
+        }
+        for id in ["i1", "a2", "d3"] {
+            let raw = json!({"identityId":id,"emailId":"4"});
+            let (flags, stripped) = submission(&raw.to_string()).unwrap();
+            assert_eq!(flags.retired_identity, id == "d3");
+            assert_eq!(serde_json::from_str::<Value>(stripped.get()).unwrap(), raw);
+        }
     }
 
     #[test]

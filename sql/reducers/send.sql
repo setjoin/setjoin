@@ -888,6 +888,15 @@ BEGIN
     'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
     'approved',v_approved,'staged_charge',0,
     'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  -- The worker pins the personal selector at submission. A future
+  -- approval reuses it even if the same address now has a new alias ID.
+  -- Keep this display metadata outside the authority compared at dispatch.
+  IF v_future AND NOT v_delegated AND NOT v_smtp
+     AND current_setting('app.webhook_origin',true) = 'jmap_submission'
+     AND p_context->'authority' = v_identity
+     AND jsonb_typeof(p_context->'jmap_identity_id') = 'string' THEN
+    v_evidence := v_evidence || jsonb_build_object('jmap_identity_id',p_context->'jmap_identity_id');
+  END IF;
   IF v_sender_alias IS NOT NULL THEN
     v_evidence := v_evidence || jsonb_build_object('sender_alias',v_sender_alias);
   END IF;

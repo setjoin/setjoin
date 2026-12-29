@@ -12,7 +12,7 @@ use setjoin_authz::principals::{
     OwnerCapability, ReadCapability, SubmitCapability, TxFactory, UserPrincipal,
 };
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_contracts::ids::{ActorId, MailboxId};
+use setjoin_contracts::ids::ActorId;
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
 use crate::jmap_email_submission_cap_guard::IdentityId;
@@ -31,27 +31,24 @@ pub async fn get(
     decode_submission_result(&rows)
 }
 
-// The reducer tests the mailbox key for both count and page. Only translate the
-// personal primary ID on an owned account. An alias cannot stand for a whole
-// mailbox, and a delegate's personal ID does not identify the shared account.
-fn translate_identity_ids(filter: &mut Value, owner: Option<ActorId>, mailbox: MailboxId) {
+// Keep the opaque Identity/get values. The reducer matches the immutable
+// selector on each action, including aliases that have since been retired.
+fn retain_identity_ids(filter: &mut Value, owner: Option<ActorId>) {
     let Some(ids) = filter.get_mut("identityIds") else {
         return;
     };
-    let matches = owner.is_some_and(|user| {
-        ids.as_array().is_some_and(|items| {
-            items.iter().all(Value::is_string)
-                && items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|id| IdentityId::parse(id) == Ok(IdentityId::Primary(user)))
-        })
-    });
-    *ids = Value::Array(if matches {
-        vec![Value::String(mailbox.decimal())]
-    } else {
-        Vec::new()
-    });
+    match (owner, ids.as_array_mut()) {
+        (Some(actor), Some(items)) if items.iter().all(Value::is_string) => {
+            items.retain(
+                |item| match item.as_str().and_then(|id| IdentityId::parse(id).ok()) {
+                    Some(IdentityId::Primary(user)) => user == actor,
+                    Some(IdentityId::Alias(_)) => true,
+                    None => false,
+                },
+            );
+        }
+        _ => *ids = Value::Array(Vec::new()),
+    }
 }
 
 pub async fn query(
@@ -67,17 +64,17 @@ pub async fn query(
         .map(|raw| setjoin_contracts::json::parse_json(raw.as_bytes()))
         .transpose()
         .map_err(|_| invalid_submission())?;
-    let translated = parsed
+    let sanitized = parsed
         .filter(|value| value.get("identityIds").is_some())
         .map(|mut value| {
-            // Only the owner of this exact account can name its primary identity.
+            // Only the owner of this exact account can name personal identities.
             let actor = owner
                 .filter(|proof| proof.mailbox() == mailbox && proof.actor() == submit.actor())
                 .map(OwnerCapability::actor);
-            translate_identity_ids(&mut value, actor, mailbox);
+            retain_identity_ids(&mut value, actor);
             value.to_string()
         });
-    let filter = translated.as_deref().or(filter);
+    let filter = sanitized.as_deref().or(filter);
     let rows = tx_factory
         .run_mailbox_read_contract(
             &submit.metadata_read(),
@@ -280,25 +277,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn primary_identity_uses_the_owned_mailbox_before_paging() {
-        let owner = ActorId::new(17).ok();
-        let mailbox = MailboxId::new(42).unwrap();
+    fn primary_and_alias_selectors_reach_the_reducer_unchanged() {
         let mut filter = json!({
-            "identityIds": ["i17", "a42", "i17"],
+            "identityIds": ["i17", "a42", "i17", "i42", "42", "a7\u{0}", "a9223372036854775807"],
             "emailIds": ["22"], "threadIds": ["t"], "undoStatus": "pending",
         });
         let mut expected = filter.clone();
-        expected["identityIds"] = json!(["42"]);
-        translate_identity_ids(&mut filter, owner, mailbox);
+        expected["identityIds"] = json!(["i17", "a42", "i17", "a9223372036854775807"]);
+        retain_identity_ids(&mut filter, ActorId::new(17).ok());
         assert_eq!(filter, expected);
     }
 
     #[test]
     fn unrelated_or_malformed_identities_never_select_the_mailbox() {
         let owner = ActorId::new(17).ok();
-        let mailbox = MailboxId::new(42).unwrap();
         for ids in [
-            json!(["42", "i42", "a42", "d42", "i017"]),
+            json!(["42", "i42", "a042", "d42", "i017", "a9223372036854775808"]),
             json!([42, null]),
             json!(["i17", null]),
             json!([]),
@@ -306,14 +300,14 @@ mod tests {
             Value::Null,
         ] {
             let mut filter = json!({"identityIds": ids});
-            translate_identity_ids(&mut filter, owner, mailbox);
+            retain_identity_ids(&mut filter, owner);
             assert_eq!(filter, json!({"identityIds": []}));
         }
-        let mut shared = json!({"identityIds": ["i17"]});
-        translate_identity_ids(&mut shared, None, mailbox);
+        let mut shared = json!({"identityIds": ["i17", "a42"]});
+        retain_identity_ids(&mut shared, None);
         assert_eq!(shared, json!({"identityIds": []}));
         let mut other = json!({"emailIds": ["22"]});
-        translate_identity_ids(&mut other, owner, mailbox);
+        retain_identity_ids(&mut other, owner);
         assert_eq!(other, json!({"emailIds": ["22"]}));
     }
 }

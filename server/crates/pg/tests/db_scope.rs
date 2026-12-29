@@ -359,15 +359,20 @@ async fn pending_submission(
 }
 
 async fn scheduled_count(env: &Env) -> i64 {
-    env.owner
+    let row = env
+        .owner
         .query_one(
-            "SELECT count(*) FROM public.scheduled_actions WHERE mailbox_id=$1
-           AND action_kind='send' AND status='pending' AND (payload->>'message_id')::bigint=$2",
-            &[&env.a.mailbox, &env.a.message],
+            "SELECT count(*), count(*) FILTER (WHERE dedup_key=id::text
+                 AND payload->>'jmap_identity_id'='i'||$3::bigint::text)
+             FROM public.scheduled_actions WHERE mailbox_id=$1
+               AND action_kind='send' AND status='pending' AND (payload->>'message_id')::bigint=$2",
+            &[&env.a.mailbox, &env.a.message, &env.a.user],
         )
         .await
-        .unwrap()
-        .get(0)
+        .unwrap();
+    let total: i64 = row.get(0);
+    assert_eq!(row.get::<_, i64>(1), total, "every action pins its sender");
+    total
 }
 
 async fn submission_uuid(env: &Env, operation: OperationId) -> String {

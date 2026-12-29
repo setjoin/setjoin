@@ -109,6 +109,11 @@ mail_case!(
     "submission-set-db-nul"
 );
 
+mail_case!(
+    submission_set_worker_failure_is_not_a_refusal,
+    "submission-set-database-fault"
+);
+
 use crate::{common::commit::CommitCut, jmap_email_oracle::run};
 use setjoin_conformance::harness::{BoxError, Db};
 
@@ -139,6 +144,20 @@ async fn submission_attachment_preprocessing_runs_natively_in_rust() -> Result<(
         .ok_or("database required")?;
     run(&db, "submission-attachment-deferred", None).await?;
     run(&db, "submission-attachment-invalid-id", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submission_identity_rejections_keep_sibling_receipt_and_commit_outcome(
+) -> Result<(), BoxError> {
+    let db = Db::for_case("submission_identity_rejections").ok_or("database required")?;
+    for cut in [
+        None,
+        Some(CommitCut::BeforeCommit),
+        Some(CommitCut::AfterCommit),
+    ] {
+        run(&db, "submission-identity-mixed", cut).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
