@@ -12,7 +12,10 @@ use setjoin_admin_adapters::{
         VerifiedProperties,
     },
     migration_runner::{
-        ews_cutover::{Error, MailboxTarget, MessageLocator, ScopedExchangeIo, Start},
+        ews_cutover::{
+            lock_ews_targets, Error, LockedFence, MailboxTarget, MessageLocator, ScopedExchangeIo,
+            Start,
+        },
         Config, Dialer, Orchestrator,
     },
 };
@@ -26,6 +29,7 @@ const DELEGATE: i64 = 12;
 
 enum Case {
     Restart,
+    RejectedRollback,
     OriginalEmpty,
     OriginalStaleAndDelegateDrift,
 }
@@ -466,6 +470,49 @@ fn assert_completed(completed: MigrationReceipt, frozen: &Frozen) {
     assert_eq!(completed.pst, frozen.step.pst);
 }
 
+async fn lock_target(db: &WorkerPool, target: &MailboxTarget<'_>) -> (WorkerTx, LockedFence) {
+    let mut tx = db.begin_read_write().await.unwrap();
+    let mut locked = lock_ews_targets(&mut tx, std::slice::from_ref(target))
+        .await
+        .unwrap();
+    (tx, locked.remove(&MAILBOX).unwrap())
+}
+
+// #1531. A rolled-back transaction cannot publish the freeze. Retrying the
+// same freeze must preserve the one accepted delivery and its journal head.
+async fn freeze_after_abort(
+    writer: &Orchestrator,
+    reader: &WorkerPool,
+    fence: &mut MailboxFence,
+    active: &MailboxTarget<'_>,
+    policy: (bool, bool),
+    before: &[u8],
+) -> FenceVersion {
+    let at = active.signed.checkpoint.cutover_at + 1;
+    let delivered = active.records[0].head;
+    let proposed = {
+        let (mut tx, mut locked) = lock_target(writer.worker(), active).await;
+        let (version, head) = locked.freeze_target_in_tx(&mut tx, at).await.unwrap();
+        assert_eq!(head, delivered);
+        assert_eq!(version.fence_epoch, active.expected.fence_epoch + 1);
+        tx.rollback().await.unwrap();
+        version
+    };
+    assert_eq!(observe(reader, fence, policy).await, before);
+    assert_eq!(writer.ews_fence_version(JOB).await, Ok(active.expected));
+
+    let (mut tx, mut locked) = lock_target(writer.worker(), active).await;
+    assert_eq!(
+        locked.freeze_target_in_tx(&mut tx, at).await,
+        Ok((proposed, delivered))
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(fence.freeze_target(active.expected, at), Ok(delivered));
+    assert_eq!(fence.version(), Ok(proposed));
+    assert_eq!(fence.check_source_commit(proposed), Err(FenceError::Frozen));
+    proposed
+}
+
 async fn exercise(worker: url::Url, clone: &str, case: Case) {
     let db = WorkerPool::from_dsn(worker.as_str(), 1).unwrap();
     let reader = WorkerPool::from_dsn(worker.as_str(), 1).unwrap();
@@ -531,7 +578,7 @@ async fn exercise(worker: url::Url, clone: &str, case: Case) {
     }
     let (evidence_sha256, bound) = migration.signing_evidence(&evidence).await.unwrap();
     let mut fence = MailboxFence::restore(frozen.fence, frozen.version, None, &[]).unwrap();
-    if !matches!(case, Case::Restart) {
+    if !matches!(case, Case::Restart | Case::RejectedRollback) {
         // Even with a complete final page and signing digest, no approval exists yet.
         assert!(fence.checkpoint().head.is_none());
         let unsigned = observe_mailbox(&reader, &fence, approved, with_delegate).await;
@@ -560,7 +607,7 @@ async fn exercise(worker: url::Url, clone: &str, case: Case) {
     };
     let published = migration.sign_off(&evidence, signed, now).await.unwrap();
     let original = match case {
-        Case::Restart => {
+        Case::Restart | Case::RejectedRollback => {
             // Lose the original handle immediately after publication.
             drop(migration);
             None
@@ -659,6 +706,88 @@ async fn exercise(worker: url::Url, clone: &str, case: Case) {
     let prefix = fence.records().to_vec();
     let first = observe(&reader, &fence, approved).await;
     let mut stale = resume(prior, prefix.as_slice()).await.unwrap();
+    if matches!(case, Case::RejectedRollback) {
+        assert_eq!(prefix.len(), 1);
+        let delivered = prefix[0].head;
+        assert_eq!(delivered.sequence, 1);
+        assert!(delivered.sequence < checkpoint.max_writes);
+        let active = MailboxTarget {
+            scope: JOB,
+            expected: prior,
+            signed,
+            records: &prefix,
+        };
+        let version =
+            freeze_after_abort(&writer, &reader, &mut fence, &active, approved, &first).await;
+        let retained = observe(&reader, &fence, approved).await;
+        assert_ne!(retained, first);
+        let restarted = orchestrator(WorkerPool::from_dsn(worker.as_str(), 1).unwrap());
+        assert_eq!(restarted.ews_fence_version(JOB).await, Ok(version));
+        let target = MailboxTarget {
+            expected: version,
+            ..active
+        };
+
+        // Always lock with the complete journal. Change only the rollback
+        // input under test. The synthetic flags do not attest any inverses.
+        let at = checkpoint.cutover_at + 2;
+        for (proof, time, reconciled, error) in [
+            (delivered, at, false, FenceError::SourceUnreconciled),
+            (head, at, true, FenceError::JournalMismatch),
+            (
+                delivered,
+                checkpoint.rollback_until,
+                true,
+                FenceError::OutsideRollbackWindow,
+            ),
+        ] {
+            let (mut tx, mut locked) = lock_target(restarted.worker(), &target).await;
+            let result = locked
+                .finish_rollback_in_tx(&mut tx, proof, time, reconciled)
+                .await;
+            tx.rollback().await.unwrap();
+            assert_eq!(result, Err(Error::Fence(error)));
+            assert_eq!(observe(&reader, &fence, approved).await, retained);
+        }
+        assert_eq!(
+            stale.confirm_mx_flip().await,
+            Err(Error::Fence(FenceError::EpochMismatch))
+        );
+        assert_eq!(observe(&reader, &fence, approved).await, retained);
+        let (engine, _) = replay_cutover(&peer, &frozen);
+        assert_eq!(
+            restarted
+                .resume_ews_cutover(engine, properties(false), &evidence, target)
+                .await
+                .err(),
+            Some(Error::Fence(FenceError::InvalidTransition))
+        );
+        assert_eq!(observe(&reader, &fence, approved).await, retained);
+
+        let id = POST_MX + 1;
+        let raw = format!("Message-ID: <{id}@journey7.test>\r\n\r\nSynthetic delivery {id}\r\n");
+        let second = TargetWrite {
+            operation_id: i128::from(1000 + id).to_be_bytes(),
+            object_id: i128::from(id).to_be_bytes(),
+            after: Some(Sha256::digest(raw.as_bytes()).into()),
+            ..prefix[0].write
+        };
+        assert_eq!(
+            restarted
+                .commit_ews_write::<MessageLocator>(
+                    JOB,
+                    version,
+                    signed,
+                    &prefix,
+                    second,
+                    async |_, _| panic!("frozen target admitted a new SMTP delivery"),
+                )
+                .await,
+            Err(Error::Fence(FenceError::Frozen))
+        );
+        assert_eq!(observe(&reader, &fence, approved).await, retained);
+        return;
+    }
     // A lost SMTP acknowledgement cannot cause a second delivery. Check
     // before the journal fills so capacity cannot mask an operation replay.
     assert_eq!(
@@ -811,4 +940,9 @@ async fn original_confirmation_rejects_an_append_and_resume_rechecks_live_delega
 #[tokio::test]
 async fn resume_and_confirm_recheck_same_epoch_arrivals_and_sent_policy() {
     in_private_clone(Case::Restart).await;
+}
+
+#[tokio::test]
+async fn restart_preserves_frozen_head_after_rejected_rollback() {
+    in_private_clone(Case::RejectedRollback).await;
 }
