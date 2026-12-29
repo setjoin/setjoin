@@ -204,6 +204,7 @@ impl Sender {
                 Ok(r) => r,
                 Err(e) => Err(FedError::other(format!("federation: read loop: {e}"))),
             },
+            _ = self.stream.closed() => Err(FedError::other("federation: stream closed")),
             result = &mut writer => result,
         };
         // An interrupted drain may already have written part of a frame.
@@ -779,7 +780,11 @@ mod tests {
             }
         }
 
-        for cancel in [true, false] {
+        for (cancel, evict, reason) in [
+            (true, false, "context canceled"),
+            (false, false, "reader failed"),
+            (false, true, "federation: stream closed"),
+        ] {
             let stream = Arc::new(PeerStream::new(
                 "peer.test",
                 wire::Hello::new("peer.test"),
@@ -800,18 +805,18 @@ mod tests {
                 receiver,
                 Logger::discard(),
             );
+            let peer_stream = stream.clone();
             let reader = tokio::spawn(async move {
                 stop.cancelled().await;
+                if evict {
+                    peer_stream.close();
+                    std::future::pending::<()>().await;
+                }
                 Err(FedError::other("reader failed"))
             });
             let result = tokio::time::timeout(Duration::from_secs(2), sender.drive(&ctx, reader))
                 .await
                 .unwrap();
-            let reason = if cancel {
-                "context canceled"
-            } else {
-                "reader failed"
-            };
             assert_eq!(result, Err(FedError::other(reason)));
             assert!(stream.is_closed());
         }
