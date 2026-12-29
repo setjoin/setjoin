@@ -4,6 +4,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Button } from '$lib/components/ui';
+	import { loadReminderRows } from './deferredViews';
 	import { t } from '$lib/i18n';
 	import { RemindersStore } from '$lib/stores/reminders.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
@@ -137,7 +138,7 @@
 {#if store.list.length > 0 && !locked}
 	<section class="reminders-window" aria-label={t('reminders.title')}>
 		{#key rowsAttempt}
-			{#await import('./ReminderRows.svelte')}
+			{#await loadReminderRows()}
 				<p aria-busy="true">{t('common.loading')}</p>
 			{:then Rows}
 				<Rows.default {store} {reminderKey} />

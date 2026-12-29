@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
 import RemindersWindow from './RemindersWindow.svelte';
+import * as deferredViews from './deferredViews';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { RemindersStore } from '$lib/stores/reminders.svelte';
 import { offline } from '$lib/offline/state.svelte';
@@ -66,16 +67,16 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 	});
 
 	afterEach(() => {
-		vi.doUnmock('./ReminderRows.svelte');
+		vi.restoreAllMocks();
 	});
 
 	it('does not publish delayed rows after lock and keeps the live region in place', async () => {
 		const waiting = Promise.withResolvers<void>();
-		const loadRows = vi.fn(async () => {
+		const loadActual = deferredViews.loadReminderRows;
+		const loadRows = vi.spyOn(deferredViews, 'loadReminderRows').mockImplementationOnce(async () => {
 			await waiting.promise;
-			return vi.importActual<typeof import('./ReminderRows.svelte')>('./ReminderRows.svelte');
+			return loadActual();
 		});
-		vi.doMock('./ReminderRows.svelte', loadRows);
 		h.reminderGet.mockResolvedValueOnce([]);
 		const { container } = render(RemindersWindow);
 		await settled();
@@ -99,19 +100,22 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 	});
 
 	it('retries row rendering without repeating a read or replacing the announcement', async () => {
-		vi.doMock('./ReminderRows.svelte', () => { throw new Error('private URL'); });
+		const load = vi.spyOn(deferredViews, 'loadReminderRows')
+			.mockRejectedValueOnce(new Error('private URL'));
 		render(RemindersWindow);
 		const retry = await screen.findByRole('button', { name: 'Retry' });
 		const live = screen.getByRole('status');
-		const announcement = live.firstChild;
+		const announcement = Array.from(live.childNodes).find(node => node.textContent?.includes(first.title));
+		expect(announcement).toBeDefined();
 		expect(live).toHaveTextContent(first.title);
 		expect(screen.getByRole('alert')).not.toHaveTextContent('private URL');
-		vi.doUnmock('./ReminderRows.svelte');
+		expect(load).toHaveBeenCalledOnce();
 		await fireEvent.click(retry);
 		expect(await screen.findByText(first.title)).toBeVisible();
+		expect(load).toHaveBeenCalledTimes(2);
 		expect(h.reminderGet).toHaveBeenCalledOnce();
 		expect(screen.getByRole('status')).toBe(live);
-		expect(live.firstChild).toBe(announcement);
+		expect(announcement?.parentNode).toBe(live);
 	});
 
 	it.each(['switch', 'sign-out'])('withdraws flagged mail and live text on %s despite a late refresh', async boundary => {

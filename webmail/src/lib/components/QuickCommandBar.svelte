@@ -11,6 +11,7 @@
 	import { QuickCommands, quickCommandAccess, type QuickCommand } from '$lib/stores/quickCommands.svelte';
 	import { Button, CommandBar, Drawer, Spinner, showToast, type CommandBarItem } from '$lib/components/ui';
 	import Icon from './Icon.svelte';
+	import { loadQuickCommandEditor } from './deferredViews';
 
 	// A delegated workspace has its own sender and grants. Never fall back to personal compose there.
 	function currentAccess() {
@@ -113,7 +114,7 @@
 	<Drawer open={editing === prefs} mode="overlay" title={t('quickCommands.edit')} onClose={() => editing = null}>
 		<div use:blockDialogShortcuts use:preserveFocus>
 			{#key editorAttempt}
-				{#await import('./QuickCommandEditor.svelte')}
+				{#await loadQuickCommandEditor()}
 					<Spinner label={t('common.loading')} />
 				{:then Editor}
 					<Editor.default {prefs} {label} isCurrent={(owner) => editing === owner && preferences === owner} />

@@ -379,6 +379,12 @@ retry and editing. The editor and the shell's loading and retry dialogs
 [block single-key inbox shortcuts](src/lib/actions/blockDialogShortcuts.ts).
 Changing accounts retires the open editor.
 
+The [view loaders](src/lib/components/deferredViews.ts) request each module
+separately. [Error recovery](src/lib/components/ErrorFallback.svelte) renders
+its heading and actions immediately. It requests the optional copy controls
+only for allowed support details. If that import fails, the disclosure
+still offers the same safe reference as selectable text.
+
 On an authenticated guest visit to exactly `/meet`, keep the requested link
 while session discovery is pending. Mount the route child only when the existing
 guest app list includes Meet. Denied or unresolved access after discovery uses

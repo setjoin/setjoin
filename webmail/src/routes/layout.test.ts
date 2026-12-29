@@ -18,6 +18,7 @@ import { authenticated, user, authInitializing, authResolution, impersonating } 
 import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
 import { registerShortcut } from '$lib/hooks/useKeyboard.svelte';
+import * as deferredViews from '$lib/components/deferredViews';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { Toast, showToast, clearToasts } from '$lib/components/ui';
@@ -1393,17 +1394,12 @@ describe('main landmark ownership (#893)', () => {
 });
 
 describe('Signed-in shell overlays', () => {
-	const loadActual = () => vi.importActual<typeof import('$lib/components/shellOverlays')>(
-		'$lib/components/shellOverlays'
-	);
-
 	afterEach(() => {
-		vi.doUnmock('$lib/components/shellOverlays');
+		vi.restoreAllMocks();
 	});
 
 	it('leaves the overlay bundle unloaded at login, then starts it once when the shell mounts', async () => {
-		const load = vi.fn(loadActual);
-		vi.doMock('$lib/components/shellOverlays', load);
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays');
 		setPathname('/');
 		setUnauthenticated();
 		const { queryByRole, getByRole } = render(Layout);
@@ -1420,13 +1416,13 @@ describe('Signed-in shell overlays', () => {
 	});
 
 	function delayOverlays() {
-		let release!: () => void;
-		const waiting = new Promise<void>(resolve => { release = resolve; });
-		vi.doMock('$lib/components/shellOverlays', async () => {
-			await waiting;
+		const loadActual = deferredViews.loadShellOverlays;
+		const waiting = Promise.withResolvers<void>();
+		vi.spyOn(deferredViews, 'loadShellOverlays').mockImplementationOnce(async () => {
+			await waiting.promise;
 			return loadActual();
 		});
-		return release;
+		return waiting.resolve;
 	}
 
 	it('keeps first-use focus, dismisses pending work and opens only the latest request', async () => {
@@ -1488,16 +1484,18 @@ describe('Signed-in shell overlays', () => {
 	});
 
 	it('offers a local retry after an import failure without losing the drawer trigger', async () => {
-		vi.doMock('$lib/components/shellOverlays', () => { throw new Error('untrusted chunk URL'); });
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays')
+			.mockRejectedValueOnce(new Error('untrusted chunk URL'));
 		setAuthenticated();
 		const { getByRole, findByRole, container } = render(Layout);
 		const trigger = getByRole('button', { name: 'Menu' });
 		await fireEvent.click(trigger);
 		const retry = await findByRole('button', { name: 'Retry' });
 		expect(container.textContent).not.toContain('untrusted chunk URL');
-		vi.doUnmock('$lib/components/shellOverlays');
+		expect(load).toHaveBeenCalledOnce();
 		await fireEvent.click(retry);
 		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
+		expect(load).toHaveBeenCalledTimes(2);
 		expect(drawer).toHaveFocus();
 		await fireEvent.keyDown(drawer, { key: 'Escape' });
 		expect(trigger).toHaveFocus();

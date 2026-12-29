@@ -41,6 +41,7 @@
   import { Toast, Button, Dialog, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
+  import { loadShellOverlays } from '$lib/components/deferredViews';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -990,7 +991,7 @@
   <!-- Start loading with the authenticated shell. Its rail, topbar and route
        paint independently. Keep first-use focus and Escape in the shared trap. -->
   {#key overlayAttempt}
-    {#await import('$lib/components/shellOverlays')}
+    {#await loadShellOverlays()}
       <Dialog open={overlayRequested} title={t('common.loading')} onClose={dismissOverlays}>
         <div use:blockDialogShortcuts={true}>
           <Spinner size={20} label={t('common.loading')} />

@@ -78,7 +78,7 @@ describe('+error.svelte', () => {
 		expect(screen.getByText('500')).toBeInTheDocument();
 		expect(container.textContent).not.toContain('SELECT * FROM');
 
-		await fireEvent.click(screen.getByText('Error details'));
+		await fireEvent.click(await screen.findByText('Error details'));
 		expect(container.textContent).toContain('req-fatal-500');
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Copy error details' }));
@@ -98,7 +98,7 @@ describe('+error.svelte', () => {
 		setLocale('zh');
 		const { container, unmount } = render(ErrorPage);
 		expect(screen.getByText('无法加载此页面')).toBeInTheDocument();
-		await fireEvent.click(screen.getByText('错误详情'));
+		await fireEvent.click(await screen.findByText('错误详情'));
 		expect(container.textContent).toContain('req-adm-503');
 		expect(container.textContent).toContain('503');
 		expect(container.textContent).toContain('BZ080');

@@ -10,6 +10,7 @@ import { composeStore } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
 import AppTopbar from './AppTopbar.svelte';
+import * as deferredViews from './deferredViews';
 
 const mail = 'urn:ietf:params:jmap:mail';
 const member: AuthUser = { email: 'alice@example.test', userId: 7, isAdmin: false, hasMailbox: true };
@@ -49,7 +50,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	vi.doUnmock('./QuickCommandEditor.svelte');
 	vi.restoreAllMocks();
 	page.url.searchParams.delete('mbx');
 	authenticated.set(false);
@@ -84,11 +84,11 @@ describe('personal quick commands in AppTopbar', () => {
 
 	it('loads the editor only on demand and drops a pending editor when the owner changes', async () => {
 		const waiting = Promise.withResolvers<void>();
-		const load = vi.fn(async () => {
+		const loadActual = deferredViews.loadQuickCommandEditor;
+		const load = vi.spyOn(deferredViews, 'loadQuickCommandEditor').mockImplementationOnce(async () => {
 			await waiting.promise;
-			return vi.importActual<typeof import('./QuickCommandEditor.svelte')>('./QuickCommandEditor.svelte');
+			return loadActual();
 		});
-		vi.doMock('./QuickCommandEditor.svelte', load);
 		mount();
 		expect(order()).toEqual(['New message', 'Calendar', edit]);
 		expect(load).not.toHaveBeenCalled();
@@ -115,7 +115,8 @@ describe('personal quick commands in AppTopbar', () => {
 	});
 
 	it('recovers a failed editor import inside the original focus trap', async () => {
-		vi.doMock('./QuickCommandEditor.svelte', () => { throw new Error('private URL'); });
+		const load = vi.spyOn(deferredViews, 'loadQuickCommandEditor')
+			.mockRejectedValueOnce(new Error('private URL'));
 		mount();
 		const trigger = button(edit);
 		trigger.focus();
@@ -123,9 +124,10 @@ describe('personal quick commands in AppTopbar', () => {
 		const dialog = screen.getByRole('dialog', { name: edit });
 		const retry = await within(dialog).findByRole('button', { name: 'Retry' });
 		expect(within(dialog).getByRole('alert')).not.toHaveTextContent('private URL');
-		vi.doUnmock('./QuickCommandEditor.svelte');
+		expect(load).toHaveBeenCalledOnce();
 		await fireEvent.click(retry);
 		await within(dialog).findByRole('button', { name: 'Pin Contacts' });
+		expect(load).toHaveBeenCalledTimes(2);
 		expect(screen.getByRole('dialog', { name: edit })).toBe(dialog);
 		await fireEvent.keyDown(dialog, { key: 'Escape' });
 		expect(trigger).toHaveFocus();
