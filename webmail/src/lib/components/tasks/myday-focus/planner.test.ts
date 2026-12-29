@@ -81,7 +81,7 @@ describe('safeTaskLink', () => {
 		'https://example.invalid/tasks', '//example.invalid/tasks', 'javascript:void(0)', 'data:text/plain,task',
 		'/tasks?next=/inbox', '/tasks#fragment', '/tasks/../inbox', '/tasks/%2e%2e', '/tasks%2f',
 		'/tasks\\other', '/tasks\n', ' /tasks', '/tasks\u200b', '/tasksmith', '/inbox', '', null, undefined,
-	])('drops unsafe or unknown destination %j', value => {
+	])('drops disallowed destinations %j', value => {
 		expect(safeTaskLink(value)).toBeNull();
 	});
 });
