@@ -7,19 +7,27 @@ use std::{
     },
 };
 
+type UserCounts = Arc<Mutex<HashMap<i64, i32>>>;
+
 #[derive(Default)]
 pub struct ConnTracker {
     max: AtomicI32,
-    users: Mutex<HashMap<i64, Arc<AtomicI32>>>,
+    users: UserCounts,
 }
 
 /// Holds one slot until dropped; dropping is the release callback.
-pub struct UserSlot(Option<Arc<AtomicI32>>);
+pub struct UserSlot(Option<(UserCounts, i64)>);
 
 impl Drop for UserSlot {
     fn drop(&mut self) {
-        if let Some(count) = self.0.take() {
-            count.fetch_sub(1, Ordering::SeqCst);
+        if let Some((users, user)) = self.0.take() {
+            let mut users = users.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = users.get_mut(&user) {
+                *count -= 1;
+                if *count == 0 {
+                    users.remove(&user);
+                }
+            }
         }
     }
 }
@@ -37,18 +45,13 @@ impl ConnTracker {
         if limit <= 0 {
             return Ok(UserSlot(None));
         }
-        let count = self
-            .users
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(user)
-            .or_default()
-            .clone();
-        if count.fetch_add(1, Ordering::SeqCst) + 1 > limit {
-            count.fetch_sub(1, Ordering::SeqCst);
+        let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+        let count = users.entry(user).or_default();
+        if *count >= limit {
             return Err(());
         }
-        Ok(UserSlot(Some(count)))
+        *count += 1;
+        Ok(UserSlot(Some((Arc::clone(&self.users), user))))
     }
 }
 
@@ -65,6 +68,33 @@ mod tests {
         assert!(tracker.try_acquire(2).is_ok(), "per-user accounting");
         drop(first);
         assert!(tracker.try_acquire(1).is_ok(), "release restores the slot");
+    }
+
+    #[test]
+    fn last_release_reclaims_only_idle_users() {
+        let tracker = ConnTracker::default();
+        tracker.set_max(2);
+        let first = tracker.try_acquire(1).unwrap();
+        let second = tracker.try_acquire(1).unwrap();
+        assert!(tracker.try_acquire(1).is_err());
+        drop(first);
+        for user in 2..=100 {
+            drop(tracker.try_acquire(user).unwrap());
+        }
+        assert_eq!(tracker.users.lock().unwrap().len(), 1);
+        let replacement = tracker.try_acquire(1).unwrap();
+        assert!(tracker.try_acquire(1).is_err());
+        drop((second, replacement));
+        assert!(tracker.users.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saturated_counter_refuses_without_incrementing() {
+        let tracker = ConnTracker::default();
+        tracker.set_max(i64::MAX);
+        tracker.users.lock().unwrap().insert(1, i32::MAX);
+        assert!(tracker.try_acquire(1).is_err());
+        assert_eq!(tracker.users.lock().unwrap()[&1], i32::MAX);
     }
 
     #[test]

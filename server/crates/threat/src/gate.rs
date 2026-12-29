@@ -921,10 +921,16 @@ fn lockout_delay(secs: f64) -> Duration {
 }
 
 pub fn mask_ip(ip: &str) -> String {
-    let ip = ip
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.to_canonical().to_string())
-        .unwrap_or_else(|_| ip.into());
+    use std::net::{IpAddr, Ipv6Addr};
+
+    let ip = match ip.parse::<IpAddr>().map(|addr| addr.to_canonical()) {
+        Ok(IpAddr::V6(addr)) => {
+            let [a, b, c, ..] = addr.segments();
+            return Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0).to_string();
+        }
+        Ok(IpAddr::V4(addr)) => addr.to_string(),
+        Err(_) => ip.to_owned(),
+    };
     let parts: Vec<_> = ip.split('.').collect();
     if parts.len() == 4 {
         return format!("{}.{}.{}.0", parts[0], parts[1], parts[2]);
@@ -1152,6 +1158,15 @@ mod tests {
         let keys = gate.keys(&m);
         assert_eq!(keys[1], format!("user:{}", bounded_name(&"ⱥ".repeat(127))));
         assert_eq!(gate.check_keys(&m), keys);
+    }
+
+    #[test]
+    fn fingerprints_mask_ipv6_segments_across_zero_compression() {
+        for ip in ["2001:db8::1", "2001:db8:0:1::2", "2001:db8:0:0:0:0:0:3"] {
+            assert_eq!(stored_fingerprint("Browser", ip), "Browser|2001:db8::");
+        }
+        assert_eq!(mask_ip("2001:db8:1::3"), "2001:db8:1::");
+        assert_eq!(mask_ip("::ffff:192.0.2.7"), "192.0.2.0");
     }
 
     #[test]
