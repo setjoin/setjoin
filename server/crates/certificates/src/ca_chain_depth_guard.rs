@@ -19,7 +19,7 @@ use x509_parser::{
     certificate::X509Certificate,
     oid_registry as ids,
     signature_algorithm::RsaSsaPssParams,
-    x509::{AlgorithmIdentifier, SubjectPublicKeyInfo},
+    x509::{AlgorithmIdentifier, SubjectPublicKeyInfo, X509Version},
 };
 
 pub const MAX_CHAIN_LEN: usize = 16;
@@ -174,10 +174,28 @@ impl CaChainDepthGuard {
     }
 }
 
+pub(crate) fn key_cert_sign(cert: &X509Certificate<'_>) -> Result<Option<bool>, Denial> {
+    let Some(ext) = cert
+        .get_extension_unique(&ids::OID_X509_EXT_KEY_USAGE)
+        .map_err(|_| Denial::InvalidCertificate)?
+    else {
+        return Ok(None);
+    };
+    let bits =
+        der::asn1::BitStringRef::from_der(ext.value).map_err(|_| Denial::InvalidCertificate)?;
+    if !(1..=9).contains(&bits.bit_len()) || !bits.bits().any(|set| set) {
+        return Err(Denial::InvalidCertificate);
+    }
+    Ok(Some(bits.bits().nth(5) == Some(true)))
+}
+
 pub(crate) fn check_constraints(
     cert: &X509Certificate<'_>,
     ca_below: Option<usize>,
 ) -> Result<(), Denial> {
+    if cert.version() != X509Version::V3 && !cert.extensions().is_empty() {
+        return Err(Denial::InvalidCertificate);
+    }
     // Decode the entire extension. A malformed constraint must never look
     // like an absent (unlimited) pathLenConstraint.
     let extension = cert
@@ -191,17 +209,14 @@ pub(crate) fn check_constraints(
             })
             .map_err(|_| Denial::InvalidCertificate)?,
     };
-    let usage = cert.key_usage().map_err(|_| Denial::InvalidCertificate)?;
+    let signing = key_cert_sign(cert)?;
     let Some(depth) = ca_below else {
-        if ca.is_some() || limit.is_some() || usage.is_some_and(|u| u.value.key_cert_sign()) {
+        if ca.is_some() || limit.is_some() || signing == Some(true) {
             return Err(Denial::InvalidLeaf);
         }
         return Ok(());
     };
-    if ca != Some(true)
-        || !extension.is_some_and(|ext| ext.critical)
-        || usage.is_some_and(|u| !u.value.key_cert_sign())
-    {
+    if ca != Some(true) || !extension.is_some_and(|ext| ext.critical) || signing == Some(false) {
         return Err(Denial::InvalidIssuer);
     }
     let depth = u32::try_from(depth).map_err(|_| Denial::PathLengthExceeded)?;
@@ -377,8 +392,12 @@ mod tests {
 
     impl Fixture {
         fn der(&self) -> Vec<u8> {
+            self.der_with_version(2)
+        }
+
+        fn der_with_version(&self, version: u8) -> Vec<u8> {
             let tbs = seq(&[
-                &explicit(0, &2u8.to_der().unwrap()),
+                &explicit(0, &version.to_der().unwrap()),
                 &self.subject.to_der().unwrap(),
                 &self.signature,
                 &name(self.issuer),
@@ -487,6 +506,53 @@ mod tests {
             let mut chain = path(2);
             chain[0].extensions = invalid;
             assert_eq!(check(&chain, START), Err(Denial::InvalidLeaf));
+        }
+    }
+
+    #[test]
+    fn legacy_extension_parsing_does_not_authorize_ca_constraints() {
+        let mut chain = path(2);
+        let leaf = chain[0].der();
+        for version in [0, 1] {
+            let root = chain[1].der_with_version(version);
+            let good = evidence(&root);
+            let mut guard = CaChainDepthGuard::new(good.anchor.clone());
+            assert_eq!(
+                guard.check(&good, &[&leaf, &root], POLICY, START),
+                Err(Denial::InvalidCertificate)
+            );
+        }
+        chain[1].extensions = ca(None).repeat(2);
+        assert!(crate::certificate::accepts_der(
+            &chain[1].der_with_version(0)
+        ));
+    }
+
+    #[test]
+    fn key_usage_requires_one_nonempty_bit_string_at_every_depth() {
+        for index in 0..3 {
+            let usage = if index == 0 {
+                [3, 2, 7, 128]
+            } else {
+                [3, 2, 2, 4]
+            };
+            let with_usage = |value: &[u8]| {
+                let mut chain = path(3);
+                chain[index]
+                    .extensions
+                    .extend(extension("2.5.29.15", value));
+                check(&chain, START)
+            };
+            assert_eq!(with_usage(&usage), Ok(()));
+            assert_eq!(
+                with_usage(&usage.repeat(2)),
+                Err(Denial::InvalidCertificate)
+            );
+            assert_eq!(with_usage(&[3, 2, 0, 0]), Err(Denial::InvalidCertificate));
+            assert_eq!(
+                with_usage(&[3, 3, 6, usage[3], 0x40]),
+                Err(Denial::InvalidCertificate)
+            );
         }
     }
 

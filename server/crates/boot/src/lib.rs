@@ -130,6 +130,12 @@ async fn run_database(
 ) -> Result<BootPosture, Refusal> {
     let encryption = database_setting("DB_ENCRYPTION_KEY")?.unwrap_or_default();
     let audit_hmac = database_setting("AUDIT_HMAC_KEY")?.unwrap_or_default();
+    if subsystems.auth || subsystems.workers {
+        // An undecodable keyring setting must not select the upgrade fallback.
+        for name in host_config::IDENTITY_SECRET_ENV_KEYS {
+            let _ = database_setting(name)?;
+        }
+    }
     let config_path = if subsystems.auth {
         std::env::var_os("CONFIG_PATH")
             .map(OsString::into_string)
@@ -139,19 +145,27 @@ async fn run_database(
         None
     };
     if subsystems.http || subsystems.auth || subsystems.protocols {
-        let configured = std::env::var("GEOIP_DB_PATH").unwrap_or_default();
+        let configured = std::env::var_os("GEOIP_DB_PATH").unwrap_or_default();
         let path = if configured.is_empty() {
-            "/var/lib/setjoin/geoip.mmdb"
+            std::path::Path::new("/var/lib/setjoin/geoip.mmdb")
         } else {
-            &configured
+            std::path::Path::new(&configured)
         };
-        let _ = geoip::ensure(
-            std::path::Path::new(path),
-            configured.is_empty(),
-            &std::env::var("GEOIP_DB_SHA256").unwrap_or_default(),
-            &std::env::var("GEO_BLOCK_COUNTRIES").unwrap_or_default(),
-        )
-        .await;
+        let pin = std::env::var_os("GEOIP_DB_SHA256").unwrap_or_default();
+        if let Some(pin) = pin.to_str() {
+            let _ = geoip::ensure(
+                path,
+                configured.is_empty(),
+                pin,
+                &std::env::var("GEO_BLOCK_COUNTRIES").unwrap_or_default(),
+            )
+            .await;
+        } else {
+            log(
+                "ERROR",
+                "geoip: invalid GEOIP_DB_SHA256 — country resolution NOT armed",
+            );
+        }
     }
     let db = AppPool::from_dsn(app, 1)
         .map_err(|_| refuse(1, "database pool failed"))?

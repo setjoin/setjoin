@@ -652,10 +652,11 @@ fn check_path(chain: &[&[u8]], anchor: &Pin, floor: &Floor, now: i64) -> Result<
             })?,
             None => (None, None),
         };
-        let usage = cert.key_usage().map_err(|_| InvalidCertificate)?;
+        let signing =
+            crate::ca_chain_depth_guard::key_cert_sign(&cert).map_err(|_| InvalidCertificate)?;
         if (leaf && (ca.is_some() || depth.is_some()))
             || (!leaf && (ca != Some(true) || !basic.is_some_and(|b| b.critical)))
-            || usage.is_some_and(|u| u.value.key_cert_sign() == leaf)
+            || signing == Some(leaf)
         {
             return Err(InvalidIssuer);
         }
@@ -1164,6 +1165,17 @@ mod tests {
         let b = binding();
         let chain: &[&[u8]] = &[&cert(3, 3, 1, &san(names)), &ca(1, 1, root)];
         guard().evaluate(live(&b), Request { binding: &b, chain }, 0, direct)
+    }
+
+    #[test]
+    fn matching_san_cannot_mask_trailing_issuer_key_usage_data() {
+        let names = [dns("mail.example.org")];
+        let usage = [3, 2, 2, 4];
+        assert_eq!(check(&names, &ext("2.5.29.15", &usage)), Ok(()));
+        assert_eq!(
+            check(&names, &ext("2.5.29.15", &usage.repeat(2))),
+            Err(InvalidCertificate)
+        );
     }
 
     #[test]

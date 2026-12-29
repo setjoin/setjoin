@@ -279,6 +279,39 @@ fn malformed_yaml_policies_cannot_silently_select_defaults() {
 }
 
 #[test]
+fn identity_keyring_yaml_requires_scalars_after_overrides() {
+    let env = [
+        ("DB_DSN".into(), APP.into()),
+        ("JWT_SECRET".into(), "x".repeat(32)),
+        ("MINIO_ACCESS_KEY".into(), "access".into()),
+        ("MINIO_SECRET_KEY".into(), "secret".into()),
+    ];
+    for (field, valid) in [
+        ("config_secret_key", "ab".repeat(32)),
+        ("config_secret_key_version", "2".to_owned()),
+        ("config_secret_retiring_keys", "{}".to_owned()),
+    ] {
+        let name = format!("IDENTITY_{}", field.to_ascii_uppercase());
+        let mut overrides = env.to_vec();
+        overrides.push((name.clone(), valid.clone()));
+        for bad in ["{value: invalid}", "[invalid]", "null"] {
+            let yaml = format!("identity:\n  {field}: {bad}\n");
+            let host = HostConfig::parse_ordered(&yaml, &env).unwrap();
+            let fixed = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
+            assert_eq!(fixed.string(&format!("identity.{field}")), valid);
+            for selection in ["auth", "workers"] {
+                let subsystems = Subsystems::parse(selection).unwrap();
+                assert_eq!(
+                    host.validate_for(subsystems),
+                    Err(format!("{name} must be a scalar"))
+                );
+                fixed.validate_for(subsystems).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn yaml_cannot_publish_a_second_value_for_a_validated_setting() {
     let settings = [
         ("DB_DSN".into(), APP.into()),
@@ -421,6 +454,77 @@ async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
         } else {
             let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
             assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn identity_keyring_rejects_non_unicode_before_io() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "identity_keyring_rejects_non_unicode_before_io";
+    const INVALID: &str = "runtime database settings must be valid UTF-8";
+    if let Ok(selection) = std::env::var(CHILD) {
+        let err = run_for_subsystems(Subsystems::parse(&selection).unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert_eq!(err.message, INVALID);
+        return;
+    }
+    for selection in ["auth", "workers"] {
+        for name in [
+            "IDENTITY_CONFIG_SECRET_KEY",
+            "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+            "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD, selection)
+                .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+                .env(name, OsString::from_vec(vec![0xff]))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{selection} {name}");
+            let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_unicode_geoip_settings_preserve_operator_authority() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "non_unicode_geoip_settings_preserve_operator_authority";
+    if std::env::var_os(CHILD).is_some() {
+        let err = run_for_subsystems(Subsystems::parse("protocols").unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "database pool failed");
+        return;
+    }
+    for name in ["GEOIP_DB_PATH", "GEOIP_DB_SHA256"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+            .env("GEOIP_DB_PATH", "operator.mmdb")
+            .env(name, OsString::from_vec(vec![0xff; 256]))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("download-cache path"));
+        if name == "GEOIP_DB_PATH" {
+            assert!(stderr.contains("operator-provided database"));
+        } else {
+            assert!(stderr.contains("invalid GEOIP_DB_SHA256 — country resolution NOT armed"));
+            assert!(!stderr.contains("without a digest pin"));
         }
     }
 }
