@@ -56,6 +56,7 @@ pub enum GuardError {
 
 const APP: &str = "setjoin_app";
 const WORKER: &str = "setjoin_worker";
+const MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// Construct once per resolved configuration, including after credential rotation.
 /// Only the dedicated listener's login varies across deployments.
@@ -146,7 +147,7 @@ impl<'a> PoolGuard<'a> {
 fn valid_direct_login(login: &str) -> bool {
     !matches!(login, APP | WORKER | "postgres" | "setjoin_owner")
         && !login.starts_with("pg_")
-        && login.len() <= 63
+        && login.len() <= MAX_IDENTIFIER_BYTES
         && login.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && login
             .bytes()
@@ -193,13 +194,15 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
 }
 
 fn valid_channel(argument: &str) -> bool {
+    // PostgreSQL truncates overlong identifiers, which can alias distinct channels.
     if let Some(channel) = argument.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return !channel.is_empty()
+        return (1..=MAX_IDENTIFIER_BYTES).contains(&channel.len())
             && channel
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b));
     }
-    argument.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    argument.len() <= MAX_IDENTIFIER_BYTES
+        && argument.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && argument
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
