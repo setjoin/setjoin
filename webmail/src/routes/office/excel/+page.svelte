@@ -1,12 +1,12 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	import { SvelteMap } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import {
 		displayCell, parseCellReference, type CalculationMode, type XlsxCell, type XlsxSheet
 	} from '$lib/office/xlsxGridStore.svelte';
 	import type { XlsxEntry } from '$lib/components/office/XlsxStructuredTablePanel.svelte';
-	import { compatibility, isDriveRevocation, overwriteBlock, readProtection, uniqueRelationshipIds, validPart } from '../compatibility';
+	import { compatibility, isDriveRevocation, overwriteBlock, readProtection, uniqueRelationshipIds, validPart, validPartHeader } from '../compatibility';
 
 	function positiveId(values: string[]) {
 		if (values.length !== 1 || !/^[1-9]\d{0,15}$/.test(values[0])) return null;
@@ -54,9 +54,8 @@
 			const nameEnd = offset + 46 + u16(offset + 28);
 			const name = decoder.decode(bytes.subarray(offset + 46, nameEnd));
 			const start = local + 30 + u16(local + 26) + u16(local + 28);
-			requireValid(u32(offset) === 0x02014b50 && u32(local) === 0x04034b50 &&
-				!(u16(offset + 8) & 1) && (method === 0 || method === 8) && method === u16(local + 8) &&
-				start + size <= directory && length <= limit && length <= remaining && !parts.has(name) &&
+			requireValid(u32(offset) === 0x02014b50 && validPartHeader(view, offset, local, start + size, directory) &&
+				(method === 0 || method === 8) && length <= limit && length <= remaining && !parts.has(name) &&
 				name === decoder.decode(bytes.subarray(local + 30, local + 30 + u16(local + 26))));
 			parts.set(name, { start, size, length, method, crc: u32(offset + 16) });
 			remaining -= length;
@@ -213,8 +212,13 @@
 		requireValid(tabs.length && tabs.length <= 32);
 		const saved = workbook.querySelector('bookViews > workbookView')?.getAttribute('activeTab');
 		const activeIndex = parseActiveTab(saved, tabs.length);
+		const sheetIds = new SvelteSet<number>();
 		for (const tab of tabs) {
 			signal.throwIfAborted();
+			const rawId = tab.getAttribute('sheetId')?.trim() ?? '';
+			const sheetId = Number(rawId);
+			requireValid(/^\+?\d+$/.test(rawId) && sheetId > 0 && sheetId <= 0xffff_ffff && !sheetIds.has(sheetId));
+			sheetIds.add(sheetId);
 			const id = tab.getAttributeNS(relationshipNamespace, 'id');
 			const name = tab.getAttribute('name');
 			const link = ids.get(id ?? '');

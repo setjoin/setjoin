@@ -120,29 +120,42 @@ describe('restore as a new version', () => {
 		const saved = { ...source, id: 12 };
 		const receipt = { versionId: 12, headVersionId, branchId: null, conflict: false, wormPending: false };
 		const main = snapshot({ headVersionId: saved.id, contentSha256: saved.sha256 }, [branch, saved, head, source]);
-		expect(restoreOutcome(main, pin, { ...receipt, replayed: true })).toBe('uncertain');
+		expect(restoreOutcome(data, main, pin, { ...receipt, replayed: true })).toBe('uncertain');
 		const branched = snapshot({}, [head, branch, { ...saved, branchId: 4 }, source]);
 		const conflict = { ...receipt, branchId: 4, conflict: true };
-		expect(restoreOutcome(branched, pin, conflict)).toBe('uncertain');
-		expect(restoreOutcome(branched, pin, { ...conflict, replayed: true })).toBe('uncertain');
+		expect(restoreOutcome(data, branched, pin, conflict)).toBe('uncertain');
+		expect(restoreOutcome(data, branched, pin, { ...conflict, replayed: true })).toBe('uncertain');
 	});
 
 	it('distinguishes verified success, replay and conflict from ambiguous receipts', () => {
 		const saved = { ...source, id: 12 };
 		const refreshed = snapshot({ headVersionId: 12, contentSha256: saved.sha256 }, [saved, head, source]);
 		const receipt = { versionId: 12, headVersionId: 12, branchId: null, wormPending: false, conflict: false };
-		expect(restoreOutcome(refreshed, pin, receipt)).toBe('restored');
-		expect(restoreOutcome(refreshed, pin, { ...receipt, replayed: true })).toBe('replayed');
+		expect(restoreOutcome(data, refreshed, pin, receipt)).toBe('restored');
+		expect(restoreOutcome(data, refreshed, pin, { ...receipt, replayed: true })).toBe('replayed');
 		const advanced = snapshot({ headVersionId: 16 }, [{ ...head, id: 16 }, saved, head, source]);
-		expect(restoreOutcome(advanced, pin, { ...receipt, replayed: true })).toBe('replayed');
+		expect(restoreOutcome(data, advanced, pin, { ...receipt, replayed: true })).toBe('replayed');
 		const branched = snapshot({}, [{ ...saved, branchId: 4 }, head, source]);
 		const conflict = { ...receipt, headVersionId: 8, branchId: 4, conflict: true };
-		expect(restoreOutcome(branched, pin, conflict)).toBe('conflict');
-		expect(restoreOutcome(branched, pin, { ...conflict, replayed: true })).toBe('conflictReplay');
-		expect(restoreOutcome(data, pin, receipt)).toBe('uncertain');
-		expect(restoreOutcome(branched, pin, receipt)).toBe('uncertain');
-		expect(restoreOutcome(refreshed, pin, { ...receipt, headVersionId: 8 })).toBe('uncertain');
-		expect(restoreOutcome(refreshed, { ...pin, digest: head.sha256 }, receipt)).toBe('uncertain');
+		expect(restoreOutcome(data, branched, pin, conflict)).toBe('conflict');
+		expect(restoreOutcome(data, branched, pin, { ...conflict, replayed: true })).toBe('conflictReplay');
+		expect(restoreOutcome(data, data, pin, receipt)).toBe('uncertain');
+		expect(restoreOutcome(data, branched, pin, receipt)).toBe('uncertain');
+		expect(restoreOutcome(data, refreshed, pin, { ...receipt, headVersionId: 8 })).toBe('uncertain');
+		expect(restoreOutcome(data, refreshed, { ...pin, digest: head.sha256 }, receipt)).toBe('uncertain');
+	});
+
+	it('requires an explicit replay for a version already listed before restore', () => {
+		const saved = { ...source, id: 5 };
+		const before = snapshot({}, [head, saved, source]);
+		const after = snapshot({ headVersionId: saved.id, contentSha256: saved.sha256 }, [head, saved, source]);
+		const receipt = { versionId: saved.id, headVersionId: saved.id, branchId: null, wormPending: false, conflict: false };
+		expect(restoreOutcome(before, after, pin, receipt)).toBe('uncertain');
+		expect(restoreOutcome(before, after, pin, { ...receipt, replayed: true })).toBe('replayed');
+		const branched = snapshot({}, [head, { ...saved, branchId: 4 }, source]);
+		const conflict = { ...receipt, headVersionId: head.id, branchId: 4, conflict: true };
+		expect(restoreOutcome(branched, branched, pin, conflict)).toBe('uncertain');
+		expect(restoreOutcome(branched, branched, pin, { ...conflict, replayed: true })).toBe('conflictReplay');
 	});
 });
 

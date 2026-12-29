@@ -22,7 +22,7 @@
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { compatibility, overwriteBlock, readProtection, uniqueRelationshipIds, validPart, type Protection } from '../compatibility';
+	import { compatibility, overwriteBlock, readProtection, uniqueRelationshipIds, validPart, validPartHeader, type Protection } from '../compatibility';
 
 	let { editEntryA11yEnabled = false }: { editEntryA11yEnabled?: boolean } = $props();
 
@@ -67,6 +67,7 @@
 		if (end < earliest || end + 22 + word(end + 20) !== bytes.length || dword(end + 4) !== 0
 			|| word(end + 8) !== word(end + 10) || word(end + 10) > 8192) throw new RangeError();
 		const directory = dword(end + 16);
+		if (directory + dword(end + 12) !== end) throw new RangeError();
 		let offset = directory;
 		for (let i = 0; i < word(end + 10); i++) {
 			if (dword(offset) !== 0x02014b50) throw new RangeError();
@@ -82,13 +83,13 @@
 		async function read(name: string) {
 			signal.throwIfAborted();
 			const entry = entries[name];
-			if (entry === undefined || (word(entry + 8) & 1) !== 0) throw new RangeError();
+			if (entry === undefined) throw new RangeError();
 			const local = dword(entry + 42);
 			const start = local + 30 + word(local + 26) + word(local + 28);
 			const size = dword(entry + 24);
 			const stop = start + dword(entry + 20);
 			const method = word(entry + 10);
-			if (dword(local) !== 0x04034b50 || word(local + 8) !== method || stop > directory
+			if (!validPartHeader(zip, entry, local, stop, directory)
 				|| utf8.decode(bytes.subarray(local + 30, local + 30 + word(local + 26))) !== name
 				|| size > remaining || stop - start > 2 * 1024 * 1024
 				|| size > 1024 * 1024 || (method !== 0 && method !== 8)) throw new RangeError();

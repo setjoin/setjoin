@@ -293,6 +293,28 @@ describe('/office/excel', () => {
 		expect(button('Refresh')).toBeEnabled();
 	});
 
+	it.each(['', '0', '1', '+001', '2e0', '4294967296'])('refuses invalid or duplicate sheetId %j across distinct worksheet links', async sheetId => {
+		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="${main}" xmlns:r="${rel}"><sheets>
+				<sheet name="Grid" sheetId="1" r:id="r1"/>
+				<sheet name="Data" sheetId="${sheetId}" r:id="r2"/>
+			</sheets></workbook>`,
+			'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+				<Relationship Id="r1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/>
+				<Relationship Id="r2" Type="${rel}/worksheet" Target="worksheets/sheet2.xml"/>
+			</Relationships>`,
+			'xl/worksheets/sheet2.xml': `<worksheet xmlns="${main}"><sheetData/></worksheet>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it('rejects a recalculated worksheet whose r:id belongs to an unrelated namespace', async () => {
 		const contentBase64 = printWorkbook('', {
 			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="urn:example">
@@ -352,6 +374,17 @@ describe('/office/excel', () => {
 		render(Excel);
 		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
 		expect(screen.queryByRole('grid')).toBeNull();
+	});
+
+	it.each([6, 14, 18, 22])('rejects a contradictory local ZIP field at offset %i after recalculation', async offset => {
+		const bytes = Buffer.from(printWorkbook(), 'base64');
+		bytes[offset] ^= 1;
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: bytes.toString('base64') });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
 	it('rejects parseable XML with a bad ZIP checksum after recalculation', async () => {
