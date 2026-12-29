@@ -79,6 +79,12 @@ describe('trace-evidence', () => {
 		expect(missing.some((row) => row.matched === true)).toBe(false);
 	});
 
+	it('preserves an explicit negative match unless the service supplies a matched policy', () => {
+		const row = { policy_id: 8, priority: 1, name: 'Audit', outcome: 'would_notify', matched: false };
+		expect(readTraceRows([row])[0].matched).toBe(false);
+		expect(readTraceRows([row], 8)[0].matched).toBe(true);
+	});
+
 	it('maps decision verbs to localized keys and tones without treating them as trace outcomes', () => {
 		expect(decisionKey('allow')).toBe('admin.conditional_access.decision.allow');
 		expect(decisionKey('block')).toBe('admin.conditional_access.decision.block');
@@ -204,6 +210,29 @@ describe('trace-evidence', () => {
 		expect(enforced?.reportOnly).toBeNull();
 		expect(enforced?.trace[0].matched).toBe(false);
 		expect(enforced?.trace[1].matched).toBe(true);
+	});
+
+	it('never derives a simulation from a truncated trace', () => {
+		const result = { matched_policy: null, decision: 'applied' };
+		const later = { policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' };
+		for (const policy_id of ['bad', 0, -1]) {
+			const first = { policy_id, name: 'First', priority: 1, outcome: 'would_allow' };
+			expect(readSimulateEvidence({ ...result, evaluated: [first] })).toBeNull();
+			expect(readSimulateEvidence({ ...result, evaluated: [first, later] })).toBeNull();
+		}
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...later, outcome: ' ' }] })).toBeNull();
+	});
+
+	it('rejects an enforced match that contradicts the evaluated outcome', () => {
+		const row = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'applied' };
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied', evaluated: [row]
+		})).toBeNull();
+		for (const outcome of ['skipped', 'excluded', 'would_block']) {
+			expect(readSimulateEvidence({
+				matched_policy: 2, decision: 'block', evaluated: [{ ...row, outcome }]
+			})).toBeNull();
+		}
 	});
 
 	it('treats contradictory matched_policy/decision evidence as incomplete', () => {

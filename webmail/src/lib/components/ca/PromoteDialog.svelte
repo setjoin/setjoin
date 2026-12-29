@@ -8,6 +8,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Spinner, Badge } from '$lib/components/ui';
 	import { Checkbox } from '$lib/components/ui';
 	import { t, formatNumber } from '$lib/i18n';
@@ -51,21 +52,39 @@
 		if (typeof v !== 'object' || v === null) return false;
 		const u = v as Record<string, unknown>;
 		return (
-			typeof u.id === 'number' && Number.isFinite(u.id) &&
-			typeof u.address === 'string' && u.address !== ''
+			typeof u.id === 'number' && Number.isSafeInteger(u.id) && u.id > 0 &&
+			typeof u.address === 'string' && u.address.trim() !== '' &&
+			typeof u.is_admin === 'boolean'
 		);
 	}
 
 	function parsePromotePreview(body: unknown): PromotePreview | null {
 		if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
 		const b = body as Record<string, unknown>;
-		const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+		const num = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 		if (!num(b.would_block_users) || !num(b.would_block_admins)) return null;
 		if (!num(b.shown) || !num(b.total)) return null;
 		if (typeof b.self_locked_out !== 'boolean') return null;
 		if (!Array.isArray(b.blocked_users) || !b.blocked_users.every(isBlockedUser)) return null;
 		if (!Array.isArray(b.admin_users) || !b.admin_users.every(isBlockedUser)) return null;
-		if (typeof b.window !== 'string' || b.window === '') return null;
+		if (typeof b.window !== 'string' || !b.window.trim()) return null;
+		if (b.shown > b.total || b.total !== b.would_block_users || b.would_block_admins > b.total) return null;
+		if (b.admin_users.length !== b.would_block_admins || b.blocked_users.length !== b.shown) return null;
+		// The sample can overlap the uncapped admin list. Neither list may
+		// duplicate a keyed row or contradict the admin warning.
+		const admins = new SvelteSet<number>();
+		for (const user of b.admin_users) {
+			if (!user.is_admin || admins.has(user.id)) return null;
+			admins.add(user.id);
+		}
+		const seen = new SvelteSet<number>();
+		let nonAdmins = 0;
+		for (const user of b.blocked_users) {
+			if (seen.has(user.id) || user.is_admin !== admins.has(user.id)) return null;
+			seen.add(user.id);
+			if (!user.is_admin) nonAdmins++;
+		}
+		if (nonAdmins + admins.size > b.total) return null;
 		return b as unknown as PromotePreview;
 	}
 
@@ -109,6 +128,7 @@
 	let ackChecked = $state(false);
 	let typeConfirm = $state('');
 	let promoting = $state(false);
+	let submitted = $state(false);
 	let promoteError = $state('');
 	let enforceAnnounce = $state('');
 
@@ -138,8 +158,8 @@
 	// Confirm enabled only when safety gates cleared
 	// ponytail: confirmBlocked covers the error case; no need to recheck loadState !== 'error' here.
 	const canConfirm = $derived(
-		loadState === 'done' &&
-		!promoting &&
+		open && loadState === 'done' &&
+		!promoting && !submitted &&
 		(isSafe
 			? true
 			: isCaution
@@ -158,7 +178,12 @@
 	// "Check impact" action; this effect just resets to a clean idle slate.
 	$effect(() => {
 		if (!open) return;
+		// A preview and its acknowledgements belong only to this target and actor.
+		void policyId;
+		void policyName;
+		void effectiveActorAddress;
 		resetToIdle();
+		return () => { previewGeneration++; };
 	});
 
 	function resetToIdle() {
@@ -167,11 +192,14 @@
 		preview = null;
 		ackChecked = false;
 		typeConfirm = '';
+		promoting = false;
+		submitted = false;
 		promoteError = '';
 		enforceAnnounce = '';
 	}
 
 	async function loadPreview() {
+		if (!open || promoting) return;
 		resetToIdle();
 		const generation = previewGeneration;
 		loadState = 'loading';
@@ -188,7 +216,7 @@
 				allowStatuses: [409],
 			});
 			if (generation !== previewGeneration) return; // superseded — never present a stale arc
-			if (res.status === 409 || res.ok) {
+			if (res.status === 409 || res.status === 200) {
 				// Distinguish a VALID structured preview (the conflict/lockout result
 				// the preview legitimately returns) from transport/validation errors:
 				// a valid 409/200 preview payload renders its content; a malformed or
@@ -201,7 +229,7 @@
 					throw new Error('promote preview returned a non-JSON body');
 				}
 				const parsed = parsePromotePreview(body);
-				if (!parsed) {
+				if (!parsed || (res.status === 409 && parsed.would_block_users === 0)) {
 					throw new Error(`promote preview body failed validation (status ${res.status})`);
 				}
 				if (generation !== previewGeneration) return; // re-check after the await
@@ -233,22 +261,31 @@
 
 	async function confirmPromote() {
 		if (!canConfirm || confirmBlocked) return;
+		const generation = previewGeneration;
 		promoting = true;
 		promoteError = '';
 
 		try {
-			await adminFetch(`/admin/conditional-access/policies/${policyId}/promote`, {
+			const res = await adminFetch(`/admin/conditional-access/policies/${policyId}/promote`, {
 				method: 'POST',
 				body: JSON.stringify({ confirm: true }),
 				onError: promoteProblemOnError,
 			});
+			if (generation !== previewGeneration) return;
+			// Do not reuse a submitted preview while the parent refreshes. A 202
+			// acknowledges the request without confirming enforcement.
+			submitted = true;
+			if (res.status !== 200 && res.status !== 204) {
+				promoteError = t('admin.ca.error.save', { status: String(res.status) });
+				return;
+			}
 			enforceAnnounce = t('admin.ca.promote.announce.enforced', { policy: policyName });
 			showToast(t('admin.ca.promoted_toast', { policy: policyName }));
 			onEnforced();
 		} catch (e) {
-			promoteError = parseError(e).message;
+			if (generation === previewGeneration) promoteError = parseError(e).message;
 		} finally {
-			promoting = false;
+			if (generation === previewGeneration) promoting = false;
 		}
 	}
 
@@ -358,7 +395,7 @@
 				</div>
 
 				<!-- Blocked user list — admins pinned to top with Badge (§c) -->
-				{#if preview.blocked_users.length > 0}
+				{#if preview.blocked_users.length > 0 || preview.admin_users.length > 0}
 					<ul class="promote-user-list" data-testid="promote-user-list">
 						{#each preview.admin_users as user (user.id)}
 							<li class="promote-user promote-user--admin" data-testid="promote-admin-user">

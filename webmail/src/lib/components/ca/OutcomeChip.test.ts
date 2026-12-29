@@ -5,6 +5,16 @@ import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';
 import OutcomeChip from './OutcomeChip.svelte';
 import OutcomeLegend from './OutcomeLegend.svelte';
+import PolicyTraceRow from './PolicyTraceRow.svelte';
+
+it('exposes the policy priority and scope alongside its outcome to screen readers', () => {
+	render(PolicyTraceRow, { props: {
+		row: { policy_id: 1, priority: 12, policy_name: 'Review', scope_type: 'group', outcome: 'applied' }
+	} });
+	for (const text of ['12', 'group']) {
+		expect(screen.getByText(text).closest('[aria-hidden="true"]')).toBeNull();
+	}
+});
 
 // ── All 6 outcomes: icon name + i18n label + role=img + non-empty aria-label ──
 

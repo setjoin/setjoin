@@ -87,13 +87,13 @@ export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): Tr
 	const matchedId = typeof matchedPolicyId === 'number' ? matchedPolicyId : null;
 	for (const item of raw) {
 		if (!isRecord(item)) continue;
-		const policyId = item.policy_id;
+		const policyId = safePositiveInt(item.policy_id);
 		const priority = item.priority;
 		const name = typeof item.name === 'string' ? item.name : item.policy_name;
 		const outcome = item.outcome;
-		if (typeof policyId !== 'number' || !Number.isSafeInteger(policyId)) continue;
+		if (policyId === undefined) continue;
 		if (typeof priority !== 'number' || !Number.isFinite(priority)) continue;
-		if (typeof name !== 'string' || typeof outcome !== 'string') continue;
+		if (typeof name !== 'string' || typeof outcome !== 'string' || !outcome.trim()) continue;
 
 		const row: TraceRow = {
 			policy_id: policyId,
@@ -124,7 +124,7 @@ export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): Tr
 	}
 	if (matchedId === null && !rows.some((row) => row.matched === true)) {
 		const deciding = rows.find((row) => row.outcome === 'applied' || row.outcome.startsWith('would_'));
-		if (deciding) deciding.matched = true;
+		if (deciding && deciding.matched === undefined) deciding.matched = true;
 	}
 	return rows;
 }
@@ -198,10 +198,8 @@ export function readReportOnlyFinding(trace: TraceRow[]): ReportOnlyFinding | nu
 	};
 }
 
-const TRACE_OUTCOMES = new Set(OUTCOME_LEGEND.map((o) => o.outcome));
-
 export function isTraceOutcome(value: string): boolean {
-	return TRACE_OUTCOMES.has(value);
+	return OUTCOME_LEGEND.some((o) => o.outcome === value);
 }
 
 /** Legacy fixtures called the record outcome blocked/allowed; map only those verbs. */
@@ -238,10 +236,15 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	// never silently reported as a no-match or a matched decision.
 	if (matchedPolicyId === null ? value.decision !== 'applied' : value.decision === 'applied') return null;
 	const trace = readTraceRows(value.evaluated, matchedPolicyId);
+	// Dropping a row can change the first would_* decision or fabricate an empty trace.
+	if (trace.length !== value.evaluated.length) return null;
+	if (trace.some((row) => row.outcome === 'applied' && row.policy_id !== matchedPolicyId)) return null;
 	const matchedRow =
 		matchedPolicyId === null
 			? undefined
 			: trace.find((row) => row.policy_id === matchedPolicyId);
+	if (matchedRow && (matchedRow.outcome === 'skipped' || matchedRow.outcome === 'excluded' ||
+		matchedRow.outcome.startsWith('would_'))) return null;
 	return {
 		matchedPolicyId,
 		decision: value.decision,
