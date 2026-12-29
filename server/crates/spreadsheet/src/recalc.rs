@@ -27,7 +27,7 @@ use crate::eval::{
 };
 use crate::grid::GridEdit;
 use crate::limits::{LimitKind, RecalcError, RecalcRun};
-use crate::model::Workbook;
+use crate::model::{Workbook, MAX_FORMULA_CHARS};
 use crate::names::parse_defined_names;
 use crate::spill::{
     check_spill_obstruction, parse_merge_ranges, remap_array_anchors_for_move, shift_array_anchors,
@@ -1247,6 +1247,39 @@ enum DirtyNodes {
     All,
 }
 
+fn collect_defined_names(
+    workbook: &Workbook,
+    run: &mut RecalcRun<'_>,
+    collector: &mut Collector,
+) -> std::result::Result<ParsedNames, RecalcError> {
+    let mut names = ParsedNames::new();
+    for entry in parse_defined_names(workbook.meta.defined_names.as_deref())? {
+        collector.charge(entry.name.len())?;
+        collector.charge(entry.formula.len())?;
+        run.graph_checkpoint(collector.work, 0, 0)?;
+        if entry.formula.chars().nth(MAX_FORMULA_CHARS).is_some() {
+            return Err(RecalcError::LimitExceeded {
+                kind: LimitKind::FormulaLength,
+                message: format!("defined name formula exceeds {MAX_FORMULA_CHARS} characters"),
+            });
+        }
+        let expression = run.parse(&entry.formula)?;
+        if let Some(expr) = &expression {
+            charge_expression_ast(expr, collector)?;
+        }
+        names.insert(
+            (entry.local_sheet_id, entry.name.to_lowercase()),
+            expression,
+        );
+    }
+    Ok(names)
+}
+
+pub(crate) fn standalone_names(workbook: &Workbook) -> Result<ParsedNames> {
+    collect_defined_names(workbook, &mut RecalcRun::default(), &mut Collector::new())
+        .map_err(Error::from)
+}
+
 impl DependencyGraph {
     fn build(
         workbook: &Workbook,
@@ -1257,14 +1290,7 @@ impl DependencyGraph {
         // before a large collection of wide formulas can exhaust memory.
         let mut collector = Collector::new();
         run.poll()?;
-        let mut names = ParsedNames::new();
-        for entry in parse_defined_names(workbook.meta.defined_names.as_deref())? {
-            run.work(entry.formula.len())?;
-            names.insert(
-                (entry.local_sheet_id, entry.name.to_lowercase()),
-                run.parse(&entry.formula)?,
-            );
-        }
+        let names = collect_defined_names(workbook, run, &mut collector)?;
 
         let mut nodes = Vec::new();
         let mut node_by_cell = BTreeMap::new();
@@ -3771,6 +3797,63 @@ mod tests {
             column_end: 5,
         };
         assert!(!region.intersects_grid_edit(1, GridEdit::InsertRows { at: 2, count: 1 }));
+    }
+
+    #[test]
+    fn stored_name_length_is_bounded_before_recalculation_and_standalone_eval() -> Result<()> {
+        let mut book = Workbook::new();
+        let literal = "é".repeat(MAX_FORMULA_CHARS - 2);
+        for suffix in ["", "x"] {
+            book.meta.defined_names = Some(format!(
+                r#"<definedNames><definedName name="Label">"{literal}{suffix}"</definedName></definedNames>"#
+            ));
+            let value = crate::eval::evaluate_formula_text(&book, 0, None, "Label");
+            if suffix.is_empty() {
+                assert_eq!(value?, CellValue::Text(literal.clone()));
+                book.recalculate()?;
+            } else {
+                assert!(matches!(value, Err(Error::LimitExceeded(_))));
+                assert!(matches!(book.recalculate(), Err(Error::LimitExceeded(_))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unused_name_ast_counts_toward_graph_work_before_cache_publication() -> Result<()> {
+        let mut book = Workbook::new();
+        let target = addr("A1");
+        book.set_formula(0, target, "B1+1")?;
+        book.recalculate()?;
+        book.set_cell_value(0, addr("B1"), CellValue::Number(2.0))?;
+        book.set_defined_name("Label", &format!(r#""{}""#, "x".repeat(800)))?;
+        let profile = crate::LimitProfile {
+            max_work_units: 1_000,
+            ..crate::LimitProfile::default()
+        };
+        let refused = book.recalculate_with_limits(
+            RecalcMode::Incremental,
+            &profile,
+            &crate::CancelToken::new(),
+        );
+        assert!(matches!(
+            refused.result,
+            Err(RecalcError::LimitExceeded {
+                kind: LimitKind::WorkUnits,
+                ..
+            })
+        ));
+        assert_eq!(refused.telemetry.evaluations, 0);
+        assert_eq!(
+            book.effective_value(0, target),
+            Some(&CellValue::Number(1.0))
+        );
+        book.recalculate_incremental()?;
+        assert_eq!(
+            book.effective_value(0, target),
+            Some(&CellValue::Number(3.0))
+        );
+        Ok(())
     }
 
     #[test]

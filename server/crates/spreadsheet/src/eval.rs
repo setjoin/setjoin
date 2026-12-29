@@ -3535,6 +3535,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
 
 /// Build the parsed defined-name table from definitions already decoded from
 /// `<definedNames>`, keyed by `(local_sheet_id, lowercased name)`.
+#[cfg(test)]
 pub(crate) fn parse_defined_name_expressions(
     definitions: &[(Option<usize>, String, String)],
 ) -> ParsedNames {
@@ -3638,12 +3639,7 @@ fn evaluate_with_bindings(
     };
     let effective = fresh_eval_workbook(workbook)?;
     let wb = effective.as_ref();
-    let defs: Vec<(Option<usize>, String, String)> =
-        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
-            .into_iter()
-            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
-            .collect();
-    let names = parse_defined_name_expressions(&defs);
+    let names = crate::recalc::standalone_names(wb)?;
     let overlay = build_effective_overlay(wb);
     let mut budget = EvalBudget::with_limits(
         EVAL_WORK_BUDGET,
@@ -3691,12 +3687,7 @@ pub(crate) fn evaluate_list_source(
     };
     let effective = fresh_eval_workbook(workbook)?;
     let wb = effective.as_ref();
-    let defs: Vec<(Option<usize>, String, String)> =
-        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
-            .into_iter()
-            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
-            .collect();
-    let names = parse_defined_name_expressions(&defs);
+    let names = crate::recalc::standalone_names(wb)?;
     let overlay = build_effective_overlay(wb);
     let mut budget = EvalBudget::with_limits(
         EVAL_WORK_BUDGET,
