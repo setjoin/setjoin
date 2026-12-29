@@ -358,6 +358,57 @@ async fn handle_extract_item(
     Ok(())
 }
 
+// A worker can be dropped at any await. Stop its watcher and signal any
+// remaining engine work even when the normal settlement path never runs.
+struct SearchLeaseMonitor {
+    work: Arc<AtomicBool>,
+    leader: Option<Arc<AtomicBool>>,
+    cancelled: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl SearchLeaseMonitor {
+    fn spawn(work: Arc<AtomicBool>, leader: Option<Arc<AtomicBool>>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(Self::lost(&work, leader.as_deref())));
+        let flag = Arc::clone(&cancelled);
+        let heartbeat = Arc::clone(&work);
+        let leadership = leader.clone();
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if Self::lost(&heartbeat, leadership.as_deref()) {
+                    flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        });
+        Self {
+            work,
+            leader,
+            cancelled,
+            handle,
+        }
+    }
+
+    fn lost(work: &AtomicBool, leader: Option<&AtomicBool>) -> bool {
+        work.load(Ordering::Acquire) || leader.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    // Settlement cannot wait for the next poll to observe demotion.
+    fn is_lost(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || Self::lost(&self.work, self.leader.as_deref())
+    }
+}
+
+impl Drop for SearchLeaseMonitor {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.handle.abort();
+    }
+}
+
 /// Durable `WorkQueue` consumer for `"search.index_batch"`.
 pub struct SearchIndexConsumer<E, S>
 where
@@ -518,44 +569,20 @@ where
             self.lease_secs,
         );
 
-        let combined_lost = Arc::new(AtomicBool::new(false));
-        let hb_flag = Arc::clone(hb.lease_lost_flag());
-        let leader_flag = self.leader_lost.clone();
-        let combined_watch = Arc::clone(&combined_lost);
-        let monitor_handle = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(50));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if hb_flag.load(Ordering::Acquire)
-                    || leader_flag
-                        .as_deref()
-                        .is_some_and(|f| f.load(Ordering::Acquire))
-                {
-                    combined_watch.store(true, Ordering::Release);
-                    return;
-                }
-            }
-        });
-        if self
-            .leader_lost
-            .as_deref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
-        {
-            combined_lost.store(true, Ordering::Release);
+        let work = Arc::clone(hb.lease_lost_flag());
+        let monitor = SearchLeaseMonitor::spawn(work, self.leader_lost.clone());
+        if monitor.is_lost() {
+            return Ok(());
         }
-
         let db = WorkerPoolSearchDb::new(queue.pool().clone());
         let batch_res = pipeline
-            .run_batch_cancellable(&payload, Some(Arc::clone(&combined_lost)))
+            .run_batch_cancellable(&payload, Some(Arc::clone(&monitor.cancelled)))
             .await;
-        monitor_handle.abort();
-        let lost_now = hb.is_lease_lost() || combined_lost.load(Ordering::Acquire);
+        if monitor.is_lost() {
+            return Ok(());
+        }
         match batch_res {
             Ok(summary) => {
-                if lost_now {
-                    return Ok(());
-                }
                 if let Some(fence) = &self.freshness {
                     for (corpus, remaining) in &summary.remaining_dirty {
                         fence.set_watermark(*corpus, summary.generation, *remaining);
@@ -576,7 +603,7 @@ where
                         )
                         .await?;
                 }
-                if hb.is_lease_lost() {
+                if monitor.is_lost() {
                     return Ok(());
                 }
                 let _ = queue
@@ -600,9 +627,6 @@ where
                 }
             }
             Err(err) => {
-                if hb.is_lease_lost() {
-                    return Ok(());
-                }
                 let delay = self.backoff.jittered_delay(item.attempts);
                 let _ = queue
                     .fail_transient(
@@ -821,37 +845,17 @@ where
             worker_id.to_owned(),
             self.lease_secs,
         );
-        let combined_lost = Arc::new(AtomicBool::new(
-            self.leader_lost
-                .as_deref()
-                .is_some_and(|f| f.load(Ordering::Acquire)),
-        ));
-        let hb_flag = Arc::clone(hb.lease_lost_flag());
-        let leader_flag = self.leader_lost.clone();
-        let watch = Arc::clone(&combined_lost);
-        let mon = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(50));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if hb_flag.load(Ordering::Acquire)
-                    || leader_flag
-                        .as_deref()
-                        .is_some_and(|f| f.load(Ordering::Acquire))
-                {
-                    watch.store(true, Ordering::Release);
-                    return;
-                }
-            }
-        });
-
+        let work = Arc::clone(hb.lease_lost_flag());
+        let monitor = SearchLeaseMonitor::spawn(work, self.leader_lost.clone());
+        if monitor.is_lost() {
+            return Ok(());
+        }
         let _ = self.engine.reload_if_disk_epoch_advanced();
         let res = self
             .engine
-            .evict_and_compact_checked(&keys, Some(Arc::clone(&combined_lost)))
+            .evict_and_compact_checked(&keys, Some(Arc::clone(&monitor.cancelled)))
             .await;
-        mon.abort();
-        if hb.is_lease_lost() || combined_lost.load(Ordering::Acquire) {
+        if monitor.is_lost() {
             return Ok(());
         }
 
@@ -1370,6 +1374,9 @@ where
                         eprintln!("search-purge-consumer: drain error: {err}");
                     }
                 }
+                if ctx.cancel.is_cancelled() || leader_lost.load(Ordering::Acquire) {
+                    break;
+                }
                 match index_consumer
                     .drain_once(&ctx.work_queue, &ctx.node_id, Some(&ctx.safe_leases))
                     .await
@@ -1429,6 +1436,7 @@ where
             }
 
             hb_handle.abort();
+            let _ = hb_handle.await;
             let was_active = !leader_lost.load(Ordering::Acquire);
             Self::mark_demoted(
                 &leader_lost,
@@ -1441,5 +1449,39 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_observes_lease_loss_before_the_next_poll() {
+        for demote in [true, false] {
+            let work = Arc::new(AtomicBool::new(false));
+            let leader = Arc::new(AtomicBool::new(false));
+            let monitor = SearchLeaseMonitor::spawn(work.clone(), Some(leader.clone()));
+            assert!(!monitor.is_lost());
+            let lost = if demote { leader } else { work };
+            lost.store(true, Ordering::Release);
+            assert!(!monitor.cancelled.load(Ordering::Acquire));
+            assert!(monitor.is_lost());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_search_worker_cancels_engine_and_stops_monitor() {
+        let work = Arc::new(AtomicBool::new(false));
+        let monitor = SearchLeaseMonitor::spawn(work.clone(), None);
+        let cancelled = Arc::clone(&monitor.cancelled);
+        let handle = monitor.handle.abort_handle();
+        tokio::task::yield_now().await;
+        assert!(!cancelled.load(Ordering::Acquire));
+        drop(monitor);
+        assert!(cancelled.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(handle.is_finished());
+        assert_eq!(Arc::strong_count(&work), 1);
     }
 }
