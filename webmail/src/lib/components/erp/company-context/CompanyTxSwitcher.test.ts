@@ -219,6 +219,33 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.queryByText('Company content')).toBeNull();
 	});
 
+	it.each([NaN, Infinity, 8.64e15 + 1])('rejects an invalid first snapshot time of %s', async (checkedAtMs) => {
+		const view = render(CompanyTxSwitcher, { props: { ...props, checkedAtMs } });
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+
+		await view.rerender({ ...props, checkedAtMs: 100 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
+	it('remembers a newer revocation received while disabled when an older grant returns', async () => {
+		const input = { ...props, checkedAtMs: 100, children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const current = { ...input, checkedAtMs: 200, memberships: [revoked, b] };
+		await view.rerender({ ...current, enabled: false });
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender(current);
+		expect(screen.queryByRole('radio', { name: 'Company A' })).toBeNull();
+		expect(company('Company B')).not.toBeChecked();
+	});
+
 	it('blocks stale grants after a downgrade and requires a fresh choice on recovery', async () => {
 		const input = { ...props, checkedAtMs: 100, children: draft };
 		const view = render(CompanyTxSwitcher, { props: input });
