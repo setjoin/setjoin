@@ -286,11 +286,17 @@ impl Submission {
                             c.reply(501, "Syntax error").await?;
                             return Ok(());
                         }
-                        Ok(framing::Line::TooLong) => {
+                        Ok(framing::Line::TooLong { auth }) => {
+                            if auth {
+                                c.clear_auth();
+                            }
                             c.reply(500, "5.5.2 Line too long").await?;
                             continue;
                         }
-                        Ok(framing::Line::Invalid) => {
+                        Ok(framing::Line::Invalid { auth }) => {
+                            if auth {
+                                c.clear_auth();
+                            }
                             c.reply(500, "5.5.2 Invalid command line").await?;
                             continue;
                         }
@@ -1401,11 +1407,11 @@ impl State {
         self.reply(334, challenge).await?;
         match tokio::time::timeout(COMMAND_TIMEOUT, framing::command(&mut self.io)).await {
             Ok(Ok(framing::Line::Command(line))) => return Ok(Some(line)),
-            Ok(Ok(framing::Line::TooLong)) => {
+            Ok(Ok(framing::Line::TooLong { .. })) => {
                 self.reply(500, "5.5.6 Authentication exchange line is too long")
                     .await?;
             }
-            Ok(Ok(framing::Line::Invalid | framing::Line::InvalidBdat)) => {
+            Ok(Ok(framing::Line::Invalid { .. } | framing::Line::InvalidBdat)) => {
                 self.reply(501, invalid).await?;
             }
             Ok(Ok(framing::Line::Eof)) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -1788,6 +1794,36 @@ mod tests {
             assert_eq!(line, expected);
             assert!(matches!(framing::command(&mut state.io).await.unwrap(),
                 framing::Line::Command(command) if command == "NOOP"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_auth_lines_clear_the_login_and_pending_chunks() {
+        let oversized = format!("AUTH PLAIN {}\r\n", "A".repeat(4096));
+        for (line, reason) in [
+            (b"aUtH PLAIN \xff\r\n".as_slice(), "Invalid command line"),
+            (b"AUTH LOGIN\n".as_slice(), "Invalid command line"),
+            (b"AUTH\n".as_slice(), "Invalid command line"),
+            (oversized.as_bytes(), "Line too long"),
+        ] {
+            let (server, mut state, mut peer) = authenticated_stream();
+            state.envelope = Envelope::mail("FROM:<a@example.test>").unwrap();
+            state.partial = Some(framing::Body::default());
+            let input = [line, b"RCPT TO:<b@example.test>\r\nNOOP\r\nQUIT\r\n"].concat();
+            let (result, sent) = tokio::join!(server.commands(&mut state), peer.write_all(&input));
+            sent.unwrap();
+            result.unwrap();
+            assert!(!state.authed && state.partial.is_none() && state.envelope.from.is_empty());
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                format!(
+                    "220 mailserver ESMTP submission ready\r\n500 5.5.2 {reason}\r\n\
+                     530 Authentication required\r\n250 OK\r\n221 Bye\r\n"
+                )
+            );
         }
     }
 

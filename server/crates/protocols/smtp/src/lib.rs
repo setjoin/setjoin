@@ -552,13 +552,13 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         io.get_mut().write_all(b"501 Syntax error\r\n").await?;
                         return Ok(false);
                     }
-                    framing::Line::TooLong => {
+                    framing::Line::TooLong { .. } => {
                         io.get_mut()
                             .write_all(b"500 5.5.2 Line too long\r\n")
                             .await?;
                         continue;
                     }
-                    framing::Line::Invalid => {
+                    framing::Line::Invalid { .. } => {
                         io.get_mut()
                             .write_all(b"500 5.5.2 Invalid command line\r\n")
                             .await?;
