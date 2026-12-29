@@ -33,6 +33,13 @@ function railButtons() {
 	return within(screen.getByRole('region', { name: 'Sample pages' })).getAllByRole('button');
 }
 
+// Dispatch synchronously so the next event can precede Svelte's DOM update.
+function dispatchRailKey(button: HTMLElement, key: string, shiftKey = false) {
+	const event = new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true });
+	button.dispatchEvent(event);
+	expect(event.defaultPrevented).toBe(true);
+}
+
 function action(name: string) {
 	return within(screen.getByRole('toolbar', { name: 'Page actions' })).getByRole('button', { name });
 }
@@ -83,6 +90,68 @@ describe('PdfSet Phase A', () => {
 		expect(second).not.toHaveTextContent('Deleted');
 		expect(second).toHaveFocus();
 		expect(screen.getByRole('status')).toHaveTextContent('Unverified');
+	});
+
+	it('applies a same-turn Delete to the moved page and undoes only that deletion', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+		await fireEvent.click(action('Undo'));
+		expect(railButtons()[1]).toBe(first);
+		expect(first).not.toHaveTextContent('Deleted');
+	});
+
+	it('navigates from the new position before a keyboard move has rendered', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		await tick();
+		expect(railButtons()[0]).toBe(second);
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(second).toHaveFocus();
+		expect(first).toHaveAttribute('tabindex', '-1');
+	});
+
+	it('does not reclaim focus after it leaves the rail during a move', async () => {
+		openShell();
+		const [first] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		rotate.focus();
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(rotate).toHaveFocus();
+	});
+
+	it('keeps a single tab stop without claiming a selection when the selected page is absent', async () => {
+		const onSelect = vi.fn();
+		const { rerender } = render(PdfSetPageRail, {
+			pages: [
+				{ id: 'a', sourceIndex: 0, rotationDeg: 0, deleted: false },
+				{ id: 'b', sourceIndex: 1, rotationDeg: 0, deleted: false }
+			],
+			selectedId: 'missing', onSelect, onCommand: vi.fn()
+		});
+		const [first, second] = railButtons();
+		expect(first).toHaveAttribute('tabindex', '0');
+		expect(second).toHaveAttribute('tabindex', '-1');
+		expect(first).not.toHaveAttribute('aria-current');
+		expect(second).not.toHaveAttribute('aria-current');
+		expect(onSelect).not.toHaveBeenCalled();
+		await rerender({ selectedId: 'b' });
+		expect(first).toHaveAttribute('tabindex', '-1');
+		expect(second).toHaveAttribute('tabindex', '0');
+		expect(second).toHaveAttribute('aria-current', 'page');
 	});
 
 	it('shares history between the toolbar and keyboard, including after moving the last page', async () => {
