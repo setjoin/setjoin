@@ -28,6 +28,13 @@ const DLQ_PURGE_SQL: &str = "SELECT public.work_queue_dlq_purge($1, $2, $3, $4)"
 const STATS_SQL: &str =
     "SELECT pending, leased, dead_letters, oldest_due_age_secs FROM public.work_queue_stats()";
 
+fn kind_filter(kind: Option<&str>) -> Result<Option<&str>, String> {
+    if kind.is_some_and(|value| value.trim().is_empty()) {
+        return Err("dead-letter kind must not be blank".into());
+    }
+    Ok(kind)
+}
+
 /// List dead-lettered items (limit clamped to `1..=500`, offset `>= 0`).
 pub async fn dlq_list(
     conn: &OperatorConnection,
@@ -38,7 +45,7 @@ pub async fn dlq_list(
 ) -> Result<Vec<DeadLetter>, String> {
     let limit = limit.clamp(1, 500);
     let offset = offset.max(0);
-    let kind_opt = kind.filter(|s| !s.is_empty());
+    let kind_opt = kind_filter(kind)?;
     let rows = conn
         .query(
             DLQ_LIST_SQL,
@@ -116,7 +123,7 @@ pub async fn dlq_replay_batch(
     force: bool,
 ) -> Result<Vec<(i64, i64)>, String> {
     let limit = limit.clamp(1, 500);
-    let kind_opt = kind.filter(|s| !s.is_empty());
+    let kind_opt = kind_filter(kind)?;
     conn.batch("BEGIN").await?;
     let ids_res = conn
         .query(
@@ -189,7 +196,7 @@ pub async fn dlq_purge(
     older_than_days: Option<i32>,
     replayed_only: bool,
 ) -> Result<i32, String> {
-    let kind_opt = kind.filter(|s| !s.is_empty());
+    let kind_opt = kind_filter(kind)?;
     let rows = conn
         .query(
             DLQ_PURGE_SQL,

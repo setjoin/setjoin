@@ -402,7 +402,12 @@ impl Service {
             self.drop_all();
             return;
         }
-        let peers = match (self.list_allow)().await {
+        let listed = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return,
+            result = (self.list_allow)() => result,
+        };
+        let peers = match listed {
             Ok(p) => p,
             Err(e) => {
                 self.log.warn(format!(
@@ -563,7 +568,12 @@ impl Service {
             }
         };
         while !ctx.is_cancelled() {
-            let endpoint = match resolve_peer(self.resolver.as_ref(), &peer).await {
+            let resolved = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return,
+                result = resolve_peer(self.resolver.as_ref(), &peer) => result,
+            };
+            let endpoint = match resolved {
                 Ok(e) => e,
                 Err(e) => {
                     self.log.warn(format!(
@@ -575,7 +585,12 @@ impl Service {
                     continue;
                 }
             };
-            let anchor = match (self.anchor_lu)(peer.clone()).await {
+            let lookup = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return,
+                result = (self.anchor_lu)(peer.clone()) => result,
+            };
+            let anchor = match lookup {
                 Ok(Some(a)) => a,
                 other => {
                     let err = other.err().map(|e| e.to_string()).unwrap_or_default();
@@ -909,6 +924,54 @@ mod tests {
             Logger::discard(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_allowlist_reconciliation() {
+        let service = pending_service();
+        let ctx = CancellationToken::new();
+        let mut reconcile = std::pin::pin!(service.reconcile_once(&ctx));
+        assert!(reconcile.as_mut().now_or_never().is_none());
+        ctx.cancel();
+        assert_eq!(reconcile.as_mut().now_or_never(), Some(()));
+    }
+
+    #[tokio::test]
+    async fn dialer_cancellation_interrupts_pending_srv_and_anchor_lookups() {
+        use crate::discover::{Srv, StaticResolver};
+
+        struct PendingResolver;
+        impl Resolver for PendingResolver {
+            fn lookup_srv<'a>(
+                &'a self,
+                _service: &'a str,
+                _proto: &'a str,
+                _name: &'a str,
+            ) -> BoxFut<'a, Result<Vec<Srv>, String>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let peer = "zz.test";
+        let resolved = StaticResolver(vec![(
+            peer.into(),
+            Srv {
+                target: "im.zz.test.".into(),
+                port: 7443,
+                priority: 0,
+                weight: 0,
+            },
+        )]);
+        let resolvers: [Arc<dyn Resolver>; 2] = [Arc::new(PendingResolver), Arc::new(resolved)];
+        for resolver in resolvers {
+            let mut service = pending_service();
+            Arc::get_mut(&mut service).unwrap().resolver = resolver;
+            let ctx = CancellationToken::new();
+            let mut dialer = std::pin::pin!(service.run_dialer(ctx.clone(), peer.into()));
+            assert!(dialer.as_mut().now_or_never().is_none());
+            ctx.cancel();
+            assert_eq!(dialer.as_mut().now_or_never(), Some(()));
+        }
     }
 
     #[tokio::test]

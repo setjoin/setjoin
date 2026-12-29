@@ -278,6 +278,13 @@ pub struct EapJobs {
     pub db: WorkerPool,
 }
 
+fn eap_applied_count(mut counts: impl Iterator<Item = Option<i32>>) -> Result<i32, Error> {
+    match (counts.next(), counts.next()) {
+        (Some(Some(count)), None) if count >= 0 => Ok(count),
+        _ => Err("eapjobs: invalid applied count".into()),
+    }
+}
+
 impl EapJobs {
     pub const INTERVAL: Duration = Duration::from_secs(3);
 
@@ -324,7 +331,7 @@ impl EapJobs {
         }
     }
 
-    async fn process_one(&self) -> Result<bool, Error> {
+    pub(crate) async fn process_one(&self) -> Result<bool, Error> {
         let mut tx = self
             .db
             .begin_read_write_bounded(Duration::from_secs(300))
@@ -407,10 +414,13 @@ impl EapJobs {
             )
             .await;
         let applied: i32 = match applied {
-            Ok(rows) => rows
-                .first()
-                .and_then(|r| r.try_get::<_, i32>(0).ok())
-                .unwrap_or(0),
+            Ok(rows) => match eap_applied_count(rows.iter().map(|row| row.try_get(0).ok())) {
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+            },
             Err(failure) => {
                 let error = format_pg_error(failure);
                 // The transaction is aborted: record the failure on a clean statement.
@@ -1209,6 +1219,17 @@ fn is_uuid(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eap_completion_requires_one_readable_applied_count() {
+        for count in [0, 7] {
+            assert_eq!(eap_applied_count([Some(count)].into_iter()), Ok(count));
+        }
+        assert!(eap_applied_count([].into_iter()).is_err());
+        assert!(eap_applied_count([None].into_iter()).is_err());
+        assert!(eap_applied_count([Some(-1)].into_iter()).is_err());
+        assert!(eap_applied_count([Some(0), Some(1)].into_iter()).is_err());
+    }
 
     #[tokio::test]
     async fn post_rollback_error_only_marks_the_still_queued_job() {

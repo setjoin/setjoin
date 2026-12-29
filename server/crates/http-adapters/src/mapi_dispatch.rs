@@ -88,13 +88,14 @@ impl MapiBinding<'_> {
         let reply = MapiDispatchService { enabled: true }
             .dispatch(request, async move |_| Some(admission), execute)
             .await;
-        let Some(candidate) = staged.owner.handles.filter(|handles| !handles.revoked()) else {
+        let candidate = staged.owner.handles;
+        if candidate.is_none() {
             session.revoke();
-            return Err(mapi::Error::InvalidStatus);
-        };
-        if !reply.status().is_success() {
-            return Err(mapi::Error::InvalidStatus);
         }
+        if !reply.status().is_success() {
+            return Ok(crate::mapi_http_handler::refusal(reply.status()));
+        }
+        let candidate = candidate.ok_or(mapi::Error::InvalidStatus)?;
         let bytes = reply
             .into_body()
             .collect()
@@ -400,9 +401,13 @@ impl MapiDispatchService {
                 Ok(reply)
             })
             .await;
-        session
-            .owner
-            .finish_dispatch(disconnected, response.status());
+        if handles.revoked() {
+            session.revoke();
+        } else {
+            session
+                .owner
+                .finish_dispatch(disconnected, response.status());
+        }
         response
     }
 }

@@ -77,12 +77,12 @@ impl LifecycleEvent {
         let Some(text) = &self.time else {
             return Some("0001-01-01T00:00:00Z".into());
         };
-        let t = text.parse::<jiff::Timestamp>().ok()?;
-        let mut out = t
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .strftime("%Y-%m-%dT%H:%M:%S")
-            .to_string();
-        let nanos = format!("{:09}", t.subsec_nanosecond());
+        let utc = text
+            .parse::<jiff::Timestamp>()
+            .ok()?
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        let mut out = utc.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        let nanos = format!("{:09}", utc.subsec_nanosecond());
         let nanos = nanos.trim_end_matches('0');
         if !nanos.is_empty() {
             out.push('.');
@@ -473,5 +473,33 @@ where
     loop {
         tokio::select! {biased; _=&mut stop=>return,_=ticks.tick()=>{}}
         tokio::select! {biased; _=&mut stop=>return,_=tick()=>{}}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_webhook_preserves_fraction_across_unix_epoch() {
+        for (time, expected) in [
+            (
+                "1970-01-01T00:59:59.125000+01:00",
+                "1969-12-31T23:59:59.125Z",
+            ),
+            (
+                "1969-12-31T23:59:59.999999999Z",
+                "1969-12-31T23:59:59.999999999Z",
+            ),
+            ("1970-01-01T00:00:00.000Z", "1970-01-01T00:00:00Z"),
+        ] {
+            let event = LifecycleEvent {
+                id: String::new(),
+                kind: String::new(),
+                time: Some(time.into()),
+                data: None,
+            };
+            assert_eq!(event.rfc3339_nano().as_deref(), Some(expected));
+        }
     }
 }

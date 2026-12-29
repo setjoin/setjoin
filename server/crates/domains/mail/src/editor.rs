@@ -239,7 +239,7 @@ impl<'a> Editor<'a> {
             }
             // Recreation evidence covers only the exact snapshot that was read.
             // A changed program needs a fresh verified read before offering undo.
-            if existing != Some(row) {
+            if existing != Some(row) || (self.draft.is_some() && existing != self.baseline) {
                 if let Item::Rule(ref mut rule) = row.item {
                     rule.restore_verified = false;
                 }

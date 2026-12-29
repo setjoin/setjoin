@@ -1539,9 +1539,13 @@ impl SharedState {
                     let Some(loaded) = snapshot_for_task.as_ref().as_ref() else {
                         return Err(SearchError::Unavailable("epoch unloaded".to_owned()));
                     };
-                    let Some(tantivy_query) =
-                        build_search_query(loaded.fields, &query_owned, zh_dict_path)
-                    else {
+                    let scope_keys = query_owned.scope_hint.tantivy_scope_keys();
+                    let Some(tantivy_query) = build_search_query(
+                        loaded.fields,
+                        &query_owned,
+                        scope_keys.as_deref(),
+                        zh_dict_path,
+                    ) else {
                         return Ok(CandidateBatch {
                             keys: Vec::new(),
                             generation,
@@ -1572,6 +1576,12 @@ impl SharedState {
                             .get_first(loaded.fields.doc_key)
                             .and_then(|v| v.as_str())
                             .and_then(DocumentKey::decode_doc_key)
+                            .filter(|key| {
+                                key.corpus() == query_owned.corpus
+                                    && scope_keys
+                                        .as_ref()
+                                        .is_none_or(|keys| keys.contains(&key.scope_key()))
+                            })
                             .ok_or_else(|| {
                                 SearchError::CorruptIndex("missing or invalid doc_key".to_owned())
                             })?;
@@ -1862,6 +1872,7 @@ fn open_loaded_epoch_with_mode(
 fn build_search_query(
     fields: SearchFields,
     query: &CandidateQuery,
+    scope_keys: Option<&[String]>,
     zh_dict_path: Option<PathBuf>,
 ) -> Option<Box<dyn Query>> {
     let mut must_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -1885,15 +1896,15 @@ fn build_search_query(
     ));
 
     // 3. Scope hint filter (coarse pre-filter; PG still re-authorizes!)
-    if let Some(scope_keys) = query.scope_hint.tantivy_scope_keys() {
+    if let Some(scope_keys) = scope_keys {
         if scope_keys.is_empty() {
             return None;
         }
         let scope_clauses: Vec<(Occur, Box<dyn Query>)> = scope_keys
-            .into_iter()
+            .iter()
             .map(|sk| {
                 let q: Box<dyn Query> = Box::new(TermQuery::new(
-                    Term::from_field_text(fields.scope_key, &sk),
+                    Term::from_field_text(fields.scope_key, sk),
                     IndexRecordOption::Basic,
                 ));
                 (Occur::Should, q)
@@ -2117,7 +2128,12 @@ mod tests {
         });
         let mut staging = engine.begin_rebuild().expect("stage");
         let writer = staging.writer.as_mut().expect("writer");
-        for raw in [None, Some("invalid")] {
+        for (term, raw) in [
+            ("invoice", None),
+            ("invoice", Some("invalid")),
+            ("foreign", Some("mail:5:10:0")),
+            ("wrongcorpus", Some("mail_attachment:4:10:0:1")),
+        ] {
             let mut doc = TantivyDocument::default();
             if let Some(key) = raw {
                 doc.add_text(staging.fields.doc_key, key);
@@ -2125,23 +2141,25 @@ mod tests {
             doc.add_text(staging.fields.corpus, "mail");
             doc.add_text(staging.fields.visibility, "live");
             doc.add_text(staging.fields.scope_key, "mail:4");
-            doc.add_text(staging.fields.identifiers, "invoice");
+            doc.add_text(staging.fields.identifiers, term);
             writer.add_document(doc).expect("add ranked hit");
         }
         engine.commit_rebuild(staging, None).expect("publish");
-        let query = CandidateQuery {
+        let query = |term: &str| CandidateQuery {
             corpus: DocCorpus::Mail,
             scope_hint: ScopeHint::Mailbox(4),
-            terms: NormalizedQuery::parse("invoice").expect("query"),
+            terms: NormalizedQuery::parse(term).expect("query"),
             visibility: SearchVisibility::Live,
             limit: 1,
             continuation: None,
             metadata_only: false,
             calculate_total: false,
         };
-        assert!(matches!(
-            engine.candidates(&query).await,
-            Err(SearchError::CorruptIndex(_))
-        ));
+        for term in ["invoice", "foreign", "wrongcorpus"] {
+            assert!(matches!(
+                engine.candidates(&query(term)).await,
+                Err(SearchError::CorruptIndex(_))
+            ));
+        }
     }
 }

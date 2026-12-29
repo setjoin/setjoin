@@ -22,6 +22,27 @@ pub enum Action<'a> {
     MarkRead,
 }
 
+fn valid_forward_parts(user: &str, domain: &str) -> bool {
+    let dot_atom = |part: &str| {
+        !part.contains(['"', '\\', '[', ']', '(', ')', '<', '>', ':'])
+            && !part.split('.').any(str::is_empty)
+    };
+    if let Some(inner) = user.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' || (c == '\\' && chars.next().is_none()) {
+                return false;
+            }
+        }
+    } else if !dot_atom(user) {
+        return false;
+    }
+    match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(inner) => !inner.is_empty() && !inner.contains(['[', ']', '\\']),
+        None => dot_atom(domain),
+    }
+}
+
 impl Action<'_> {
     fn check_size(self) -> Result<(), Error> {
         match self {
@@ -41,10 +62,7 @@ impl Action<'_> {
             Self::ForwardTo(v) => {
                 text(v, 320)?;
                 let (user, domain) = v.split_once('@').ok_or(Error::Invalid)?;
-                let quoted = user.starts_with('"') && user.ends_with('"');
-                let literal = domain.starts_with('[') && domain.ends_with(']');
-                if (!quoted && user.split('.').any(str::is_empty))
-                    || (!literal && domain.split('.').any(str::is_empty))
+                if !valid_forward_parts(user, domain)
                     || domain.contains('@')
                     || v.contains([',', ';'])
                     || v.contains(char::is_whitespace)

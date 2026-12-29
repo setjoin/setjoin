@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use serde_json::json;
 use setjoin_conformance::harness::Db;
-use setjoin_pg::{ListenEvent, ListenHub, Type, WorkerPool};
+use setjoin_pg::{operator::OperatorConnection, ListenEvent, ListenHub, Type, WorkerPool};
 use setjoin_workqueue::{
-    BackoffPolicy, ClaimSpec, FailOutcome, KindCap, ScheduledActionOutcome, WorkConsumerConfig,
-    WorkQueue, WorkQueueError, WorkRequest, WorkScheduledActionConsumer, MAX_ERROR_BYTES,
-    SYNC_WAKEUP_CHANNEL, WORK_WAKEUP_CHANNEL,
+    operator, BackoffPolicy, ClaimSpec, FailOutcome, KindCap, ScheduledActionOutcome,
+    WorkConsumerConfig, WorkQueue, WorkQueueError, WorkRequest, WorkScheduledActionConsumer,
+    MAX_ERROR_BYTES, SYNC_WAKEUP_CHANNEL, WORK_WAKEUP_CHANNEL,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -221,6 +221,9 @@ async fn undecodable_payload_is_dead_lettered_without_losing_healthy_claims() {
         return;
     };
     let owner = db.connect().await.expect("owner connect");
+    let conn = OperatorConnection::connect(&db.dsn)
+        .await
+        .expect("operator");
     let queue = WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 2).expect("worker pool"));
     let kind = "job.payload_isolation";
     let worker = "payload-worker";
@@ -256,15 +259,27 @@ async fn undecodable_payload_is_dead_lettered_without_losing_healthy_claims() {
             .complete(item.id, item.claim_generation, worker)
             .await
             .expect("healthy claim remains live"));
-        owner
+        let raw: String = owner
             .query_one(
-                "SELECT 1 FROM public.work_dead_letters \
+                "SELECT payload::text FROM public.work_dead_letters \
                  WHERE work_item_id = $1 AND kind = $2 AND attempts = 1 \
                    AND failed_by = $3 AND last_error = 'undecodable work payload'",
                 &[&poison.id, &kind, &worker],
             )
             .await
-            .expect("only the undecodable item was isolated on its first attempt");
+            .expect("only the undecodable item was isolated on its first attempt")
+            .get(0);
+        let letters = operator::dlq_list(&conn, Some(kind), false, 2, 0)
+            .await
+            .expect("list quarantined payload");
+        assert_eq!(letters.len(), 1);
+        assert_eq!(letters[0].work_item_id, poison.id);
+        assert_eq!(letters[0].payload.as_str(), Some(raw.as_str()));
+        let inspected = operator::dlq_inspect(&conn, letters[0].id)
+            .await
+            .expect("inspect quarantined payload")
+            .expect("dead letter");
+        assert_eq!(inspected, letters[0]);
         let stats = queue.stats().await.expect("queue stats");
         assert_eq!((stats.pending, stats.leased, stats.dead_letters), (0, 0, 1));
         clean_tables(&owner).await;
@@ -370,6 +385,36 @@ async fn fencing_backoff_utf8_truncation_and_poison_pill_dlq() {
     assert_eq!(stats.leased, 0);
     assert_eq!(stats.dead_letters, 1);
 
+    let conn = OperatorConnection::connect(&db.dsn)
+        .await
+        .expect("operator");
+    let letters = operator::dlq_list(&conn, Some("job.retry"), false, 2, 0)
+        .await
+        .expect("list exhausted item");
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].work_item_id, receipt.id);
+    for kind in [Some(""), Some(" ")] {
+        let error = "dead-letter kind must not be blank";
+        assert_eq!(
+            operator::dlq_list(&conn, kind, false, 1, 0).await,
+            Err(error.into())
+        );
+        assert_eq!(
+            operator::dlq_replay_batch(&conn, kind, 1, false, false).await,
+            Err(error.into())
+        );
+        assert_eq!(
+            operator::dlq_purge(&conn, Some(letters[0].id), kind, None, false).await,
+            Err(error.into())
+        );
+    }
+    assert_eq!(
+        operator::dlq_list(&conn, None, false, 2, 0)
+            .await
+            .expect("unfiltered list"),
+        letters
+    );
+
     clean_tables(&owner).await;
 }
 
@@ -406,6 +451,57 @@ async fn malformed_scheduled_action_is_dead_lettered_once_without_a_cast_error()
     }
     let stats = queue.stats().await.expect("queue stats");
     assert_eq!((stats.pending, stats.leased, stats.dead_letters), (0, 0, 2));
+    clean_tables(&owner).await;
+}
+
+#[tokio::test]
+async fn drain_does_not_count_a_rolled_back_settlement() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-drain-rollback") else {
+        return;
+    };
+    let mut owner = db.connect().await.expect("owner connect");
+    clean_tables(&owner).await;
+    let dsn = db.worker_dsn();
+    let timed = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+        let sep = if dsn.contains('?') { '&' } else { '?' };
+        format!("{dsn}{sep}options=-c%20lock_timeout%3D500ms")
+    } else {
+        format!("{dsn} options='-c lock_timeout=500ms'")
+    };
+    let queue = WorkQueue::new(WorkerPool::from_dsn(&timed, 1).expect("worker pool"));
+    let receipt = queue
+        .enqueue(&WorkRequest::new("scheduled_action.snooze", json!({})))
+        .await
+        .expect("enqueue malformed action");
+    let consumer = WorkScheduledActionConsumer::new(
+        queue.clone(),
+        WorkConsumerConfig {
+            worker_id: "drain-rollback".into(),
+            batch: 1,
+            ..WorkConsumerConfig::default()
+        },
+        None,
+    );
+
+    let tx = owner.transaction().await.expect("begin lock");
+    tx.batch_execute("LOCK TABLE public.work_dead_letters IN SHARE MODE")
+        .await
+        .expect("block dead-letter insertion");
+    let result = tokio::time::timeout(Duration::from_secs(10), consumer.drain_once())
+        .await
+        .expect("settlement must hit the worker's lock timeout");
+    tx.rollback().await.expect("release lock");
+    assert!(matches!(result, Err(WorkQueueError::Statement(_))));
+    owner
+        .query_one(
+            "SELECT 1 FROM public.work_items WHERE id = $1 AND status = 'leased' \
+             AND locked_by = 'drain-rollback' AND attempts = 1",
+            &[&receipt.id],
+        )
+        .await
+        .expect("claim survived rollback");
+    assert_eq!(queue.stats().await.expect("stats").dead_letters, 0);
     clean_tables(&owner).await;
 }
 
@@ -662,6 +758,26 @@ async fn execute_scheduled_action_and_complete_tx_same_tx_atomicity() {
         .await
         .expect("cleanup fixture");
     clean_tables(&owner).await;
+}
+
+#[tokio::test]
+async fn consumer_rejects_zero_intervals_before_starting() {
+    let Some(db) = Db::for_case("workqueue-zero-interval") else {
+        return;
+    };
+    let queue = WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 1).expect("worker pool"));
+    let second = Duration::from_secs(1);
+    for (poll_interval, reclaim_interval) in [(Duration::ZERO, second), (second, Duration::ZERO)] {
+        let config = WorkConsumerConfig {
+            poll_interval,
+            reclaim_interval,
+            ..WorkConsumerConfig::default()
+        };
+        let consumer = WorkScheduledActionConsumer::new(queue.clone(), config, None);
+        tokio::time::timeout(second, consumer.run_until(CancellationToken::new()))
+            .await
+            .expect("invalid intervals must stop the consumer before polling");
+    }
 }
 
 #[tokio::test]

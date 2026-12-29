@@ -1113,6 +1113,18 @@ async fn next_leader_renewal(
     }
 }
 
+async fn renew_before_deadline<T>(
+    deadline: tokio::time::Instant,
+    heartbeat: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    let result = tokio::time::timeout_at(deadline, heartbeat).await.ok()?;
+    // A ready heartbeat can win the timeout poll after a delayed wake-up.
+    (tokio::time::Instant::now() < deadline).then_some(result)
+}
+
 impl<E, S> SearchLeaderElector<E, S>
 where
     E: SearchEngine + SearchIndexer + Send + Sync + 'static,
@@ -1273,24 +1285,12 @@ where
                             return;
                         }
                         Some(renew_started) => {
-                            let remaining =
-                                current_deadline.saturating_duration_since(renew_started);
-                            if remaining.is_zero() {
-                                Self::mark_demoted(
-                                    &hb_lost,
-                                    hb_gate.as_deref(),
-                                    hb_freshness.as_deref(),
-                                );
-                                return;
-                            }
                             let (epoch, generation) = match hb_engine.health() {
                                 EngineHealth::Healthy { epoch, generation } => (epoch, generation),
                                 _ => (0, 0),
                             };
-                            // Bound the DB heartbeat call strictly by `remaining` so a hung
-                            // connection during network partition can NEVER block demotion past deadline.
-                            let hb_res = tokio::time::timeout(
-                                remaining,
+                            let hb_res = renew_before_deadline(
+                                current_deadline,
                                 heartbeat_search_leader(
                                     &hb_db,
                                     &hb_node,
@@ -1302,7 +1302,7 @@ where
                             )
                             .await;
                             match hb_res {
-                                Ok(Ok(true)) => {
+                                Some(Ok(true)) => {
                                     let next_deadline = renew_started + safe_lease_window;
                                     if let Ok(mut g) = hb_deadline.lock() {
                                         *g = next_deadline;
@@ -1321,7 +1321,7 @@ where
                                         gate.set_active_for(next_rem);
                                     }
                                 }
-                                Ok(Ok(false)) | Err(_) => {
+                                Some(Ok(false)) | None => {
                                     Self::mark_demoted(
                                         &hb_lost,
                                         hb_gate.as_deref(),
@@ -1329,7 +1329,7 @@ where
                                     );
                                     return;
                                 }
-                                Ok(Err(err)) => {
+                                Some(Err(err)) => {
                                     eprintln!("search-leader-elector: heartbeat error: {err}");
                                     if tokio::time::Instant::now() >= current_deadline {
                                         Self::mark_demoted(
@@ -1470,6 +1470,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn leader_renewal_cannot_outlive_the_original_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(
+            renew_before_deadline(deadline, async { true }).await,
+            Some(true)
+        );
+
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let renewal = renew_before_deadline(deadline, receive);
+        tokio::pin!(renewal);
+        assert!(futures_util::poll!(&mut renewal).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(send.send(true).is_ok());
+        assert!(renewal.await.is_none());
+
+        let mut started = false;
+        let expired = renew_before_deadline(deadline, async { started = true }).await;
+        assert!(expired.is_none());
+        assert!(!started);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_stops_renewals_but_still_signals_leader_expiry() {

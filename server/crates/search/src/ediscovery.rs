@@ -767,7 +767,8 @@ impl EdiscoverySearchExecutor {
         let date_to = parsed.date_to;
         let mailbox_ids = parsed.mailbox_ids.clone();
 
-        let where_clause = "WHERE ($1::boolean = false OR ( \
+        let sql = "SELECT m.id, count(*) OVER () FROM public.messages m \
+            WHERE ($1::boolean = false OR ( \
                 m.subject_tsv @@ websearch_to_tsquery('simple', $2) \
                 OR m.from_tsv @@ websearch_to_tsquery('simple', $2) \
                 OR (m.crypto_type IS DISTINCT FROM 'smime-encrypted' \
@@ -799,9 +800,11 @@ impl EdiscoverySearchExecutor {
             AND ($4::text IS NULL OR lower(coalesce(m.from_addr, '')) LIKE $4 ESCAPE '\\') \
             AND ($5::timestamptz IS NULL OR m.received_at >= $5) \
             AND ($6::timestamptz IS NULL OR m.received_at <= $6) \
-            AND ($7::bigint[] IS NULL OR m.mailbox_id = ANY($7::bigint[]))";
+            AND ($7::bigint[] IS NULL OR m.mailbox_id = ANY($7::bigint[])) \
+            ORDER BY m.received_at DESC, m.id DESC LIMIT $9";
 
-        let params: [Param<'_>; 8] = [
+        let limit = MAX_PERSISTED_RESULTS as i64;
+        let params: [Param<'_>; 9] = [
             (&has_kw, Type::BOOL),
             (&raw_kw, Type::TEXT),
             (&token_pats, Type::TEXT_ARRAY),
@@ -810,20 +813,11 @@ impl EdiscoverySearchExecutor {
             (&date_to, Type::TIMESTAMPTZ),
             (&mailbox_ids, Type::INT8_ARRAY),
             (&use_token_like, Type::BOOL),
+            (&limit, Type::INT8),
         ];
 
-        let count_sql = format!("SELECT count(*)::bigint FROM public.messages m {where_clause}");
-        let count_rows = self.db.query_typed(&count_sql, &params).await?;
-        let total: i64 = count_rows
-            .first()
-            .map(|r| col(r, 0))
-            .transpose()?
-            .unwrap_or(0);
-
-        let ids_sql = format!(
-            "SELECT m.id FROM public.messages m {where_clause} ORDER BY m.received_at DESC, m.id DESC LIMIT {MAX_PERSISTED_RESULTS}"
-        );
-        let id_rows = self.db.query_typed(&ids_sql, &params).await?;
+        let id_rows = self.db.query_typed(sql, &params).await?;
+        let total: i64 = id_rows.first().map(|r| col(r, 1)).transpose()?.unwrap_or(0);
         let mut ids = Vec::with_capacity(id_rows.len());
         for row in &id_rows {
             ids.push(col(row, 0)?);
@@ -1062,6 +1056,32 @@ fn col<T: for<'a> tokio_postgres::types::FromSql<'a>>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn tier1_total_and_ids_share_one_read_even_without_matches() -> Result<(), SearchError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmptyMailbox(AtomicUsize);
+        impl SearchPipelineDb for EmptyMailbox {
+            fn query_typed<'a>(
+                &'a self,
+                _sql: &'a str,
+                _params: &'a [Param<'a>],
+            ) -> crate::BoxFuture<'a, Result<Vec<Row>, SearchError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let db = Arc::new(EmptyMailbox(AtomicUsize::new(0)));
+        let executor = EdiscoverySearchExecutor::new(db.clone(), None);
+        let query = parse_ediscovery_query(&json!({"mailboxIds": [7], "keywords": "invoice"}))?;
+        let (ids, total) = executor.run_tier1_pg_search(&query).await?;
+        assert!(ids.is_empty());
+        assert_eq!(total, 0);
+        assert_eq!(db.0.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
 
     #[test]
     fn chat_purge_includes_revision_once_in_the_same_channel() -> Result<(), SearchError> {
