@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Button, Checkbox, Dialog, Select } from '$lib/components/ui';
 	import {
 		decideSharedPageCopy, previewSharedPageCopy,
@@ -43,7 +44,7 @@
 	}
 
 	const review = $derived(previewSharedPageCopy(request()));
-	const confirmed = $derived(review.kind === 'preview' && approved === review);
+	const confirmed = $derived(review.kind === 'preview' && !!approved);
 	const problems = {
 		off: 'Copying to shared notebooks is unavailable.',
 		'source-unavailable': 'You no longer have access to this note.',
@@ -53,27 +54,32 @@
 		'stale-preview': 'The preview changed. Review the page and confirm again.'
 	};
 
-	$effect.pre(() => {
-		// A replacement list can still contain the same selected notebook.
-		void destinations;
-		void review;
-		approved = undefined;
-	});
-
 	const copyKey = $derived(review.kind === 'preview' ? JSON.stringify([
 		newPageId, notebookId, sectionId, review.sourcePageId, review.sourceRevision, review.aclVersion, review.body
 	]) : null);
+	const approvalKey = $derived(review.kind === 'preview' ? JSON.stringify([
+		newPageId, notebookId, sectionId, review, selectedIds, book?.title, section?.title,
+		book?.members.map(person => [person.userId, person.displayName, person.role])
+	]) : null);
+	let prevKey: string | null = null;
+	let prevCopyKey: string | null = null;
 	let generation = 0;
 	$effect.pre(() => {
-		void copyKey;
+		if (prevKey !== approvalKey) {
+			prevKey = approvalKey;
+			approved = undefined;
+		}
+		if (prevCopyKey === copyKey) return;
+		prevCopyKey = copyKey;
+		generation += 1;
 		pending = false;
 		submitted = false;
 		failed = false;
-		return () => { generation += 1; };
 	});
+	onDestroy(() => { generation += 1; });
 
 	async function copy() {
-		if (locked || !approved || !confirmed) return;
+		if (locked || !approved || !confirmed || prevKey !== approvalKey) return;
 		const result = decideSharedPageCopy(approved, { kind: 'confirm', current: request() });
 		if (result.kind !== 'copied') {
 			approved = undefined;

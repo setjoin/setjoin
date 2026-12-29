@@ -103,6 +103,26 @@ describe('Copy to shared notebook', () => {
 		expect(props.onCopy).not.toHaveBeenCalled();
 	});
 
+	it('keeps approval across equivalent reads but requires confirmation for a changed audience', async () => {
+		const props = copyProps();
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await rerender({ source: structuredClone(source), destinations: structuredClone(props.destinations) });
+		expect(screen.getByRole('checkbox')).toBeChecked();
+		expect(button('Copy page')).toBeEnabled();
+
+		await rerender({ destinations: [{ ...book, members: [{ ...book.members[0], displayName: 'Kim' }] }] });
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		await rerender({ destinations: props.destinations });
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await rerender({ destinations: [structuredClone(book)] });
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a pending and submitted copy locked across equivalent refreshes', async () => {
 		const props = copyProps();
 		const copy = Promise.withResolvers<void>();
