@@ -110,6 +110,23 @@ describe('purchase order budget preview', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
+	it('preserves edits across equivalent policy refreshes and rechecks the current reviewer', async () => {
+		const { rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, policy, initialTotal: '20' }
+		});
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '500,01' } });
+		await rerender({ policy: { ...policy, tiers: policy.tiers.map((tier) => ({ ...tier })) } });
+		expect(screen.getByRole('textbox')).toHaveValue('500,01');
+		expect(screen.getByRole('status')).toHaveTextContent(/Lin.*749\.99/);
+
+		await rerender({
+			policy: { ...policy, tiers: [{ upToMinor: 125_000n, approverUserId: 7, approverName: 'Pat' }] }
+		});
+		expect(screen.getByRole('textbox')).toHaveValue('500,01');
+		expect(screen.getByRole('status')).toHaveTextContent('The requester cannot approve this order');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
 	it('clears edits even when a matching replacement policy arrives with the new context', async () => {
 		const { rerender } = render(PurchaseOrderBudget, {
 			props: { ...context, policy, initialTotal: '600' }

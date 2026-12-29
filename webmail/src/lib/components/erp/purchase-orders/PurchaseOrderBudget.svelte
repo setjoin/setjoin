@@ -26,12 +26,12 @@
 	);
 
 	// Seed only the original authorized draft. Never replay it when access returns.
-	let firstRender = true;
+	let prevKey: string | null | undefined;
 	$effect.pre(() => {
-		void context;
-		if (available) void policy?.currency;
-		if (!available || !firstRender) total = '';
-		firstRender = false;
+		const key = available ? JSON.stringify([activeCompanyId, authenticatedUserId, policy?.currency]) : null;
+		if (key === prevKey) return;
+		if (key === null || prevKey !== undefined) total = '';
+		prevKey = key;
 	});
 
 	const display = $derived.by(() => {
