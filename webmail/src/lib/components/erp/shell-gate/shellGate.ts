@@ -67,15 +67,18 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 	}
 
 	const roles = new SvelteMap<string, boolean>();
-	for (const binding of bindings) {
+	for (let index = 0; index < bindings.length; index++) {
+		if (!Object.hasOwn(bindings, index)) continue;
+		const binding: unknown = bindings[index];
 		if (
-			hasFields(binding, 'tenantId', 'companyId', 'subjectId', 'active', 'role') &&
+			hasFields(binding, 'tenantId', 'companyId', 'subjectId', 'role') &&
 			typeof binding.role === 'string' &&
 			binding.tenantId === session.tenantId && binding.companyId === session.companyId &&
 			binding.subjectId === session.subjectId
 		) {
 			// A conflicting grant cannot override revocation in the same snapshot.
-			roles.set(binding.role, binding.active === true && roles.get(binding.role) !== false);
+			const active = Object.hasOwn(binding, 'active') && binding.active === true;
+			roles.set(binding.role, active && roles.get(binding.role) !== false);
 		}
 	}
 
