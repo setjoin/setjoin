@@ -195,6 +195,44 @@ describe('DOCX print and PDF export', () => {
 		}
 	});
 
+	it('traps focus on dismissal controls during PDF export and restores the opener on Escape', async () => {
+		const opener = document.body.appendChild(document.createElement('button'));
+		try {
+			opener.focus();
+			const { onExportPdf, onPrint, onClose, unmount } = setup();
+			const pending = Promise.withResolvers<void>();
+			onExportPdf.mockReturnValueOnce(pending.promise);
+			await fireEvent.click(tab('Export to PDF'));
+			await activate(button('Export to PDF'), 'Enter');
+			const signal = onExportPdf.mock.calls[0][1];
+			expect(signal.aborted).toBe(false);
+			const dialog = screen.getByRole('dialog');
+			const close = button('Close');
+			const cancel = button('Cancel');
+			expect(dialog).toHaveFocus();
+			await fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+			expect(cancel).toHaveFocus();
+			await fireEvent.keyDown(cancel, { key: 'Tab' });
+			expect(close).toHaveFocus();
+			await fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+			expect(cancel).toHaveFocus();
+			expect(onClose).not.toHaveBeenCalled();
+
+			await fireEvent.keyDown(cancel, { key: 'Escape' });
+			expect(signal.aborted).toBe(true);
+			expect(onClose).toHaveBeenCalledOnce();
+			unmount();
+			expect(opener).toHaveFocus();
+			pending.resolve();
+			await pending.promise;
+			expect(onClose).toHaveBeenCalledOnce();
+			expect(onPrint).not.toHaveBeenCalled();
+			expect(opener).toHaveFocus();
+		} finally {
+			opener.remove();
+		}
+	});
+
 	it('blocks read-only output and clears sensitive choices when access is revoked', async () => {
 		const { rerender, onPrint, onExportPdf, onClose } = setup();
 		await rerender({ readOnly: true });
@@ -220,24 +258,65 @@ describe('DOCX print and PDF export', () => {
 		expect(checkbox('Comments and tracked changes')).not.toBeChecked();
 	});
 
-	it('prevents duplicate requests and offers a retry without exposing raw errors', async () => {
+	it('locks all output controls and prevents duplicate requests until a failed export can be retried', async () => {
 		const { onExportPdf, onClose } = setup();
-		let reject!: () => void;
-		onExportPdf.mockReturnValueOnce(new Promise<void>((_, fail) => {
-			reject = () => fail(new Error('private details'));
-		}));
+		const pending = Promise.withResolvers<void>();
+		onExportPdf.mockReturnValueOnce(pending.promise);
 		await fireEvent.click(tab('Export to PDF'));
+		await fireEvent.click(radio('Custom'));
+		const range = screen.getByRole('textbox', { name: 'Page range' });
+		await fireEvent.input(range, { target: { value: '2-4' } });
 		const submit = button('Export to PDF');
+		const controls = [
+			tab('Print'), tab('Export to PDF'), submit, range,
+			...screen.getAllByRole('combobox'), ...screen.getAllByRole('radio'),
+			...screen.getAllByRole('checkbox')
+		];
 		await fireEvent.click(submit);
-		expect(submit).toBeDisabled();
+		for (const control of controls) expect(control).toBeDisabled();
+		expect(submit).toHaveAttribute('aria-busy', 'true');
+		expect(button('Close')).toBeEnabled();
+		expect(button('Cancel')).toBeEnabled();
 		expect(screen.getByRole('status')).toHaveTextContent('Exporting PDF');
-		await fireEvent.submit(radio('All pages').closest('form')!);
+		await fireEvent.keyDown(tab('Export to PDF'), { key: 'Home' });
+		await fireEvent.click(tab('Print'));
+		expect(tab('Export to PDF')).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.submit(range.closest('form')!);
 		expect(onExportPdf).toHaveBeenCalledOnce();
-		reject();
+		pending.reject(new Error('private details'));
 		expect(await screen.findByRole('alert')).toHaveTextContent(/^Could not export the PDF\. Try again\.$/);
 		expect(onClose).not.toHaveBeenCalled();
+		for (const control of controls) expect(control).toBeEnabled();
+		expect(submit).toHaveAttribute('aria-busy', 'false');
+		expect(range).toHaveValue('2-4');
 		await fireEvent.click(submit);
 		expect(onExportPdf).toHaveBeenCalledTimes(2);
+		expect(onExportPdf.mock.calls[1][0].pages).toEqual([{ start: 2, end: 4 }]);
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('keeps markup selected after an export error until the user switches to a clean copy', async () => {
+		const { onExportPdf, onClose } = setup();
+		onExportPdf.mockRejectedValueOnce(new Error()).mockRejectedValueOnce(new Error());
+		await fireEvent.click(tab('Export to PDF'));
+		const markup = checkbox('Comments and tracked changes');
+		const submit = button('Export to PDF');
+		await fireEvent.click(markup);
+		for (let attempt = 1; attempt <= 2; attempt++) {
+			await fireEvent.click(submit);
+			expect(onExportPdf).toHaveBeenCalledTimes(attempt);
+			expect(onExportPdf.mock.calls[attempt - 1][0].markup).toBe('withMarkup');
+			expect(await screen.findByRole('alert')).toHaveTextContent('Could not export the PDF');
+			expect(markup).toBeChecked();
+			expect(screen.getByRole('status')).toHaveTextContent('With markup');
+			expect(onClose).not.toHaveBeenCalled();
+		}
+		await fireEvent.click(markup);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Clean copy');
+		await fireEvent.click(submit);
+		expect(onExportPdf).toHaveBeenCalledTimes(3);
+		expect(onExportPdf.mock.calls[2][0].markup).toBe('cleanCopy');
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 

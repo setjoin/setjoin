@@ -144,12 +144,15 @@
 		document.getElementById(`${uid}-tab-${destinations.indexOf(destination)}`)?.focus();
 	}
 
-	async function submit() {
+	async function submit(form: HTMLFormElement) {
 		if (!open || disabled || 'error' in selection) return;
 		const output = destination === 'Print' ? onPrint : onExportPdf;
 		const request = new AbortController();
 		pending = request;
 		failure = '';
+		// Keep focus inside the trap before the submitting control becomes disabled.
+		const dialog = form.closest<HTMLElement>('[role="dialog"]');
+		if (dialog?.contains(document.activeElement)) dialog.focus({ preventScroll: true });
 		try {
 			await output({
 				...layout, pages: selection.pages,
@@ -191,7 +194,7 @@
 			{/if}
 			<form id="{uid}-form" onsubmit={(event) => {
 				event.preventDefault();
-				void submit();
+				void submit(event.currentTarget);
 			}} oninput={() => failure = ''}>
 				<div class="summary" role="status" aria-live="polite" aria-atomic="true">
 					<svg aria-hidden="true" viewBox="0 0 {width} {height}" fill="none" stroke="currentColor" stroke-width="420">
