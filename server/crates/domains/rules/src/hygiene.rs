@@ -347,6 +347,8 @@ impl Probes {
         // The reducer selects the recent population before testing any predicate.
         let total_scanned = reports.first()?.result.total_scanned;
         let mut population = BTreeMap::new();
+        let mut protected = BTreeMap::new();
+        let mut min_protected = 0;
         let mut suggestion = None;
         for (input, report) in self.inputs.iter().zip(reports) {
             if report.mailbox != self.mailbox
@@ -358,6 +360,14 @@ impl Probes {
             {
                 return None;
             }
+            // Even unsampled protected and unprotected hits must fit in the
+            // same population. Hits of the same kind can overlap across probes.
+            for hit in &report.result.hurt_matches {
+                protected.insert((hit.message_id, &hit.received_at), hit);
+            }
+            min_protected = min_protected
+                .max(report.result.hurt_count)
+                .max(i32::try_from(protected.len()).ok()?);
             if suggestion.is_none()
                 && report.result.hurt_count == 0
                 && report.result.match_count > 0
@@ -373,23 +383,42 @@ impl Probes {
             .ok()?
             .checked_sub(population.len())?;
         let mut unseen_address = 0;
+        let mut address_protected = 0;
+        let mut address_unprotected = 0;
         for report in reports {
             let (field, value) = predicate(report.input)?;
+            let hurt = report.result.hurt_count;
+            let unprotected = report.result.match_count - hurt;
+            if min_protected + unprotected > total_scanned
+                || hurt < address_protected
+                || unprotected < address_unprotected
+            {
+                return None;
+            }
             // Protection belongs to the message in this snapshot. A sender
             // predicate also covers matching collisions beyond its sample cap.
-            if report.result.hurt_count == 0
-                && reports
-                    .iter()
-                    .flat_map(|other| &other.result.hurt_matches)
-                    .any(|hit| match field {
-                        "list_id" => report.result.sample_matches.iter().any(|row| {
-                            row.message_id == hit.message_id && row.received_at == hit.received_at
-                        }),
-                        "from_addr" => hit.from_addr == value,
-                        "sender_domain" => sender_domain(&hit.from_addr) == Some(value),
-                        _ => true,
-                    })
-            {
+            let known_protected = protected
+                .values()
+                .filter(|hit| match field {
+                    "list_id" => {
+                        let key = (hit.message_id, &hit.received_at);
+                        report
+                            .result
+                            .sample_matches
+                            .iter()
+                            .any(|row| (row.message_id, &row.received_at) == key)
+                            || report
+                                .result
+                                .hurt_matches
+                                .iter()
+                                .any(|row| (row.message_id, &row.received_at) == key)
+                    }
+                    "from_addr" => hit.from_addr == value,
+                    "sender_domain" => sender_domain(&hit.from_addr) == Some(value),
+                    _ => true,
+                })
+                .count();
+            if known_protected > usize::try_from(hurt).ok()? {
                 return None;
             }
             let known = match field {
@@ -412,6 +441,8 @@ impl Probes {
             }
             if field == "from_addr" {
                 unseen_address = unseen;
+                address_protected = hurt;
+                address_unprotected = unprotected;
             }
         }
         suggestion
