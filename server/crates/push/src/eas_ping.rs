@@ -190,7 +190,11 @@ impl Guard {
         if live.device_id <= 0 || live.enrollment_generation == 0 {
             return Err(Denial::Unauthorized);
         }
-        self.refresh(live.access)?;
+        // A committed device revocation can arrive while its owner is revoked.
+        // Keep the enrollment fence without reopening the owner's generation.
+        if !(revoking && self.revoked && live.access == self.access) {
+            self.refresh(live.access)?;
+        }
         if let Some(device) = self.devices.get_mut(&live.device_id) {
             if live.enrollment_generation < device.generation {
                 return Err(Denial::Unauthorized);
@@ -847,6 +851,41 @@ mod tests {
             guard.finish(&sibling, OTHER, now),
             Ok(Completion::BeforeDeadline)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn device_revocation_during_owner_revocation_survives_renewal() -> Result<(), Denial> {
+        let mut guard = Guard::new(OWNER)?;
+        let now = Instant::now();
+        let wait = start(&mut guard, LIVE, now)?;
+        guard.revoke(OWNER)?;
+        assert!(wait.revocation().has_changed().is_err());
+        guard.refresh_binding(LIVE, true)?;
+        guard.refresh_binding(LIVE, true)?;
+        assert_eq!(guard.refresh(OWNER), Err(Denial::Unauthorized));
+        assert_eq!(
+            start(&mut guard, OTHER, now).err(),
+            Some(Denial::Unauthorized)
+        );
+
+        let access = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        guard.refresh(access)?;
+        let revoked = Binding { access, ..LIVE };
+        assert_eq!(
+            start(&mut guard, revoked, now).err(),
+            Some(Denial::Unauthorized)
+        );
+        let sibling = start(&mut guard, Binding { access, ..OTHER }, now)?;
+        let renewed = Binding {
+            enrollment_generation: 607,
+            ..revoked
+        };
+        let _wait = start(&mut guard, renewed, now)?;
+        assert!(sibling.revocation().has_changed().is_ok());
         Ok(())
     }
 

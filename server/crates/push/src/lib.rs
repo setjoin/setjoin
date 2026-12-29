@@ -74,6 +74,12 @@ struct Token {
     value: String,
     expires: Option<u64>,
 }
+impl Token {
+    fn reusable(&self, at: u64) -> bool {
+        self.expires
+            .is_some_and(|expiry| expiry > at.saturating_add(10))
+    }
+}
 pub struct Set {
     providers: std::collections::BTreeMap<&'static str, Provider>,
 }
@@ -234,15 +240,19 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+// A 307 or 308 can replay the entire OAuth or notification body at another URL.
+fn provider_client() -> Result<reqwest::Client, reqwest::Error> {
+    setjoin_tls::install_default_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+}
 async fn hms_send(app: &str, secret: &str, device: &str, payload: &[u8]) -> Result<(), String> {
     let token = hms_oauth(app, secret).await.map_err(|e| scrub(&e))?;
     let body = serde_json::json!({"message":{"token":[device],"data":hex(payload),"android":{"urgency":"HIGH"}}});
     let endpoint = format!("https://push-api.cloud.huawei.com/v3/{app}/messages:send");
-    setjoin_tls::install_default_provider();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("hms send: {}", scrub(&e.to_string())))?;
+    let client = provider_client().map_err(|e| format!("hms send: {}", e.without_url()))?;
     let response = client
         .post(&endpoint)
         .bearer_auth(token)
@@ -251,23 +261,29 @@ async fn hms_send(app: &str, secret: &str, device: &str, payload: &[u8]) -> Resu
         .send()
         .await
         .map_err(|e| format!("hms send: {}", scrub(&e.to_string())))?;
-    let status = response.status();
-    let bytes = response.bytes().await.unwrap_or_default();
-    if status.as_u16() != 200 {
-        return Err(format!(
-            "hms: HTTP {}: {}",
-            status.as_u16(),
-            String::from_utf8_lossy(&bytes)
-        ));
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("hms: HTTP {status}"));
     }
-    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-    let code = result["code"].as_str().unwrap_or_default();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "hms: unreadable response")?;
+    hms_result(&bytes)
+}
+fn hms_result(bytes: &[u8]) -> Result<(), String> {
+    let result: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "hms: invalid response")?;
+    let code = result["code"]
+        .as_str()
+        .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("hms: invalid response")?;
     if matches!(code, "80300007" | "80100000") {
         return Err(format!(
             "hms rejected {code}: push: device token no longer registered"
         ));
     }
-    if !code.is_empty() && code != "80000000" {
+    if code != "80000000" {
         return Err(format!("hms rejected: {code}"));
     }
     Ok(())
@@ -278,10 +294,7 @@ async fn fcm_send(
     device: &str,
     payload: &[u8],
 ) -> Result<(), String> {
-    if token
-        .as_ref()
-        .is_none_or(|t| t.expires.is_some_and(|expiry| expiry <= now() + 10))
-    {
+    if token.as_ref().is_none_or(|t| !t.reusable(now())) {
         *token = Some(
             fcm_oauth(sa)
                 .await
@@ -293,18 +306,40 @@ async fn fcm_send(
         "https://fcm.googleapis.com/v1/projects/{}/messages:send",
         sa["project_id"].as_str().unwrap_or_default()
     );
-    setjoin_tls::install_default_provider();
-    let response = reqwest::Client::new()
+    let response = provider_client()
+        .map_err(|e| format!("fcm send: {}", e.without_url()))?
         .post(endpoint)
-        .bearer_auth(&token.as_ref().unwrap().value)
+        .bearer_auth(&token.as_ref().ok_or("fcm: missing token")?.value)
         .header("Content-Type", "application/json")
         .body(body.to_string())
         .send()
         .await
         .map_err(|e| format!("fcm send: {}", scrub(&e.to_string())))?;
     let status = response.status().as_u16();
+    let error = if status == 404 {
+        response.bytes().await.ok()
+    } else {
+        None
+    };
+    fcm_result(token, status, error.as_deref().unwrap_or_default())
+}
+fn fcm_result(token: &mut Option<Token>, status: u16, body: &[u8]) -> Result<(), String> {
+    if status == 401 {
+        // Refresh on the next send. Do not replay this notification here.
+        *token = None;
+    }
     if status == 404 {
-        return Err("fcm: HTTP 404: push: device token no longer registered".into());
+        // A missing project also returns 404. Only FCM can retire a device.
+        let response: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let details = response["error"]["details"].as_array();
+        if details.is_some_and(|items| {
+            items.iter().any(|detail| {
+                detail["@type"] == "type.googleapis.com/google.firebase.fcm.v1.FcmError"
+                    && detail["errorCode"] == "UNREGISTERED"
+            })
+        }) {
+            return Err("fcm: HTTP 404: push: device token no longer registered".into());
+        }
     }
     if status != 200 {
         return Err(format!("fcm: HTTP {status}"));
@@ -312,7 +347,7 @@ async fn fcm_send(
     Ok(())
 }
 // Every provider transport error removes URL capabilities before reaching CLI,
-// workers or database error sinks. Preserve provider response bodies.
+// workers or database error sinks.
 fn scrub(input: &str) -> String {
     let mut result = input.to_owned();
     let mut start = 0;
@@ -352,11 +387,7 @@ fn scrub(input: &str) -> String {
 }
 
 async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
-    setjoin_tls::install_default_provider();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("hms oauth: {e}"))?;
+    let client = provider_client().map_err(|e| format!("hms oauth: {e}"))?;
     let response = client
         .post("https://oauth-login.cloud.huawei.com/oauth2/v3/token")
         .form(&[
@@ -367,6 +398,9 @@ async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("hms oauth: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("hms oauth: HTTP {}", response.status().as_u16()));
+    }
     let bytes = response
         .bytes()
         .await
@@ -432,8 +466,8 @@ async fn fcm_oauth(sa: &serde_json::Value) -> Result<Token, String> {
     )
     .map_err(|_| "could not sign JWT")?;
     let assertion = format!("{unsigned}.{}", URL_SAFE_NO_PAD.encode(signature));
-    setjoin_tls::install_default_provider();
-    let response = reqwest::Client::new()
+    let response = provider_client()
+        .map_err(|e| format!("oauth2: cannot fetch token: {}", e.without_url()))?
         .post(endpoint)
         .form(&[
             ("assertion", assertion.as_str()),
@@ -441,33 +475,132 @@ async fn fcm_oauth(sa: &serde_json::Value) -> Result<Token, String> {
         ])
         .send()
         .await
-        .map_err(|e| format!("oauth2: cannot fetch token: {e}"))?;
+        .map_err(|e| format!("oauth2: cannot fetch token: {}", e.without_url()))?;
     let status = response.status();
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        return Err(format!(
-            "oauth2: cannot fetch token: {status}\nResponse: {}",
-            String::from_utf8_lossy(&bytes)
-        ));
+        return Err(format!("oauth2: cannot fetch token: {status}"));
     }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    fcm_token(&value, now())
+}
+fn fcm_token(value: &serde_json::Value, at: u64) -> Result<Token, String> {
     let access = value["access_token"]
         .as_str()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or("oauth2: server response missing access_token")?;
-    let seconds = value["expires_in"]
-        .as_i64()
-        .or_else(|| value["expires_in"].as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or(0);
-    let expires = if seconds == 0 {
-        None
-    } else if seconds < 0 {
-        Some(0)
-    } else {
-        Some(now().saturating_add(seconds as u64))
-    };
+    // RFC 6749 permits an omitted lifetime. Use such a token only once.
+    let expires = value
+        .get("expires_in")
+        .map(|ttl| {
+            ttl.as_u64()
+                .or_else(|| ttl.as_str()?.parse().ok())
+                .filter(|seconds| *seconds > 0)
+                .and_then(|seconds| at.checked_add(seconds))
+                .ok_or("oauth2: invalid expires_in")
+        })
+        .transpose()?;
     Ok(Token {
         value: access.into(),
         expires,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fcm_cache_requires_a_valid_lifetime_and_discards_rejected_tokens() -> Result<(), String> {
+        let mut response = json!({"access_token": "fixture"});
+        assert!(!fcm_token(&response, 100)?.reusable(100));
+        for ttl in [
+            json!(0),
+            json!(-1),
+            json!("bad"),
+            json!(null),
+            json!(u64::MAX),
+        ] {
+            response["expires_in"] = ttl;
+            assert_eq!(
+                fcm_token(&response, 100).err().as_deref(),
+                Some("oauth2: invalid expires_in")
+            );
+        }
+        for ttl in [json!(60), json!("60")] {
+            response["expires_in"] = ttl;
+            let token = fcm_token(&response, 100)?;
+            assert!(token.reusable(149));
+            assert!(!token.reusable(150));
+            let mut cache = Some(token);
+            assert_eq!(
+                fcm_result(&mut cache, 503, &[]),
+                Err("fcm: HTTP 503".into())
+            );
+            assert!(cache.is_some());
+            assert_eq!(
+                fcm_result(&mut cache, 401, &[]),
+                Err("fcm: HTTP 401".into())
+            );
+            assert!(cache.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fcm_only_retires_an_explicitly_unregistered_device() {
+        let mut cache = None;
+        for body in [
+            "",
+            r#"{"error":{"status":"NOT_FOUND"}}"#,
+            r#"{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}"#,
+        ] {
+            assert_eq!(
+                fcm_result(&mut cache, 404, body.as_bytes()),
+                Err("fcm: HTTP 404".into())
+            );
+        }
+        let body = br#"{"error":{"details":[{
+            "@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError",
+            "errorCode":"UNREGISTERED"
+        }]}}"#;
+        assert_eq!(
+            fcm_result(&mut cache, 503, body),
+            Err("fcm: HTTP 503".into())
+        );
+        assert_eq!(
+            fcm_result(&mut cache, 404, body),
+            Err("fcm: HTTP 404: push: device token no longer registered".into())
+        );
+    }
+
+    #[test]
+    fn hms_requires_positive_acknowledgement_and_omits_response_text() {
+        for body in [
+            "",
+            "{",
+            "{}",
+            r#"{"code":80000000}"#,
+            r#"{"code":""}"#,
+            r#"{"code":"private information"}"#,
+        ] {
+            assert_eq!(
+                hms_result(body.as_bytes()),
+                Err("hms: invalid response".into())
+            );
+        }
+        assert_eq!(hms_result(br#"{"code":"80000000"}"#), Ok(()));
+        assert_eq!(
+            hms_result(br#"{"code":"80200001","msg":"private information"}"#),
+            Err("hms rejected: 80200001".into())
+        );
+        assert_eq!(
+            hms_result(br#"{"code":"80300007"}"#),
+            Err("hms rejected 80300007: push: device token no longer registered".into())
+        );
+    }
 }

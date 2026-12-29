@@ -34,13 +34,13 @@ pub(crate) fn identity(path: &str, password: &str) -> Result<Vec<u8>, String> {
 fn pem_block(kind: &str, der: &[u8]) -> Vec<u8> {
     use base64::engine::general_purpose::STANDARD;
     let encoded = STANDARD.encode(der);
-    let mut text = format!("-----BEGIN {kind}-----\n");
+    let mut text = format!("-----BEGIN {kind}-----\n").into_bytes();
     for line in encoded.as_bytes().chunks(64) {
-        text.push_str(std::str::from_utf8(line).unwrap());
-        text.push('\n');
+        text.extend_from_slice(line);
+        text.push(b'\n');
     }
-    text.push_str(&format!("-----END {kind}-----\n"));
-    text.into_bytes()
+    text.extend_from_slice(format!("-----END {kind}-----\n").as_bytes());
+    text
 }
 // This APNs interface accepts PKCS#12 bundles with an outer SHA-1 MAC.
 fn mac_oid(data: &[u8]) -> Option<String> {
@@ -98,6 +98,13 @@ fn fields(mut data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     Some(out)
 }
 
+fn valid_device_segment(device: &str) -> bool {
+    !matches!(device, "" | "." | "..")
+        && device
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
 pub(crate) async fn send(
     identity: &[u8],
     cached: &mut Option<reqwest::Client>,
@@ -107,6 +114,9 @@ pub(crate) async fn send(
     payload: &[u8],
 ) -> Result<(), String> {
     use base64::engine::general_purpose::STANDARD;
+    if !valid_device_segment(device) {
+        return Err("apns2 push: invalid device token".into());
+    }
     let host = if production {
         "api.push.apple.com"
     } else {
@@ -120,6 +130,7 @@ pub(crate) async fn send(
             .identity(certificate)
             .http2_prior_knowledge()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(60));
         #[cfg(feature = "test-loopback")]
         let builder = if let Some(addr) = std::env::var("MAILCTL_TEST_APNS_ADDR")
@@ -137,7 +148,7 @@ pub(crate) async fn send(
                 .map_err(|e| format!("apns2 push: {}", scrub(&e.to_string())))?,
         );
     }
-    let client = cached.as_ref().unwrap();
+    let client = cached.as_ref().ok_or("apns2 push: missing client")?;
     let body = serde_json::json!({"aps":{"content-available":1,"mutable-content":1,"alert":{"title":"SetJoin","body":"You have a new notification"}},"data":STANDARD.encode(payload)});
     let response = client
         .post(format!("https://{host}/3/device/{device}"))
@@ -169,4 +180,19 @@ pub(crate) async fn send(
         ));
     }
     Err(format!("apns2 rejected: {reason} {id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_must_be_a_single_unchanged_path_segment() {
+        assert!(valid_device_segment("0123456789abcdef"));
+        for device in [
+            "", ".", "..", "a/b", "a\\b", "a?b", "a#b", "%2e", "a\nb", "a ",
+        ] {
+            assert!(!valid_device_segment(device));
+        }
+    }
 }

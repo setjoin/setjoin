@@ -100,6 +100,46 @@ fn reserved_destinations_hide_capabilities() {
 }
 
 #[test]
+fn invalid_endpoint_components_never_reach_transport() {
+    isolated("invalid_endpoint_components_never_reach_transport", async {
+        let (mut set, _) = build();
+        for endpoint in [
+            "ftp://example.invalid/channel",
+            "custom://example.invalid:443/channel",
+            "https://user@example.invalid/channel",
+            "https://example.invalid/channel#fragment",
+        ] {
+            assert_eq!(
+                refusal(&mut set, &subscription(endpoint), b"").await,
+                "webpush send: invalid endpoint"
+            );
+        }
+    });
+}
+
+#[test]
+fn webpush_requires_exact_authentication_secret_length() {
+    isolated(
+        "webpush_requires_exact_authentication_secret_length",
+        async {
+            let (mut set, _) = build();
+            let mut device: serde_json::Value =
+                serde_json::from_str(&subscription("urn:example:subscription")).unwrap();
+            device["keys"].as_object_mut().unwrap().remove("auth");
+            for len in [None, Some(0), Some(15), Some(17)] {
+                if let Some(len) = len {
+                    device["keys"]["auth"] = json!(URL_SAFE_NO_PAD.encode(vec![5; len]));
+                }
+                assert_eq!(
+                    refusal(&mut set, &device.to_string(), b"").await,
+                    "webpush send: invalid authentication secret"
+                );
+            }
+        },
+    );
+}
+
+#[test]
 fn malformed_subscriptions_fail_before_delivery() {
     isolated("malformed_subscriptions_fail_before_delivery", async {
         let (mut set, _) = build();
