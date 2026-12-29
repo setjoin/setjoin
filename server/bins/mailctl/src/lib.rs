@@ -145,6 +145,14 @@ fn migration_job_id(args: &[String]) -> Result<i64, String> {
         .ok_or_else(|| "job ID must be a positive decimal identifier".into())
 }
 
+fn single_target<'a>(args: &'a [String], missing: &str) -> Result<&'a str, String> {
+    match args {
+        [] => Err(missing.into()),
+        [target] if !target.trim().is_empty() => Ok(target),
+        _ => Err("expected exactly one nonempty target".into()),
+    }
+}
+
 fn execute(
     api: &Api,
     options: &Options,
@@ -166,7 +174,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "domain" && action == "add" {
-        let name = args.first().ok_or("usage: mailctl domain add <name>")?;
+        let name = single_target(args, "usage: mailctl domain add <name>")?;
         let v = api.call(
             "POST",
             "/admin/domains",
@@ -273,6 +281,9 @@ fn execute(
             &["password-stdin"],
             false,
         );
+        if !fs.positional.is_empty() {
+            return Err("user create accepts flags only".into());
+        }
         let email = fs.get("email");
         if email.is_empty() {
             return Err("--email is required".into());
@@ -291,7 +302,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "user" && action == "delete" {
-        let email = args.first().ok_or("email required")?;
+        let email = single_target(args, "email required")?;
         options.confirm(&format!("Delete user {email}"))?;
         let id = users::resolve_id(api, email)?;
         api.call("DELETE", &format!("/admin/users/{id}"), None, false)?;
@@ -305,7 +316,10 @@ fn execute(
             &["new-password-stdin"],
             true,
         );
-        let email = fs.positional.first().ok_or("usage: mailctl user password <email> (--new-password-file <path> | --new-password-stdin)")?;
+        let email = single_target(
+            &fs.positional,
+            "usage: mailctl user password <email> (--new-password-file <path> | --new-password-stdin)",
+        )?;
         let secret = flags::secret(&fs, "new-password", "new password")?;
         if secret.is_empty() {
             return Err("a new password is required: pass --new-password-file (0600) or --new-password-stdin".into());
@@ -325,7 +339,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "user" && action == "quota" {
-        if args.len() < 2 {
+        if !(2..=3).contains(&args.len()) || (args[0] == "get" && args.len() != 2) {
             return Err("usage: mailctl user quota get <email> | set <email> <bytes>".into());
         }
         let email = &args[1];
@@ -354,9 +368,7 @@ fn execute(
         Err(format!("unknown quota action: {} (try: get, set)", args[0]))?
     }
     if cmd == "user" && action == "bulk-create" {
-        let path = args
-            .first()
-            .ok_or("usage: mailctl user bulk-create <file.csv>")?;
+        let path = single_target(args, "usage: mailctl user bulk-create <file.csv>")?;
         let data = std::fs::read(path)
             .map_err(|e| format!("read {path}: open {path}: {}", flags::io_error(&e)))?;
         return users::bulk_create(api, &data, options.quiet);
@@ -383,6 +395,9 @@ fn execute(
     }
     if cmd == "webhook" && action == "create" {
         let fs = flags::parse("webhook create", args, &["url", "events"], &[], false);
+        if !fs.positional.is_empty() {
+            return Err("webhook create accepts flags only".into());
+        }
         if fs.get("url").is_empty() || fs.get("events").is_empty() {
             return Err("--url and --events are required".into());
         }
@@ -395,7 +410,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "webhook" && action == "rotate-secret" {
-        let id = args.first().ok_or("webhook ID required")?;
+        let id = single_target(args, "webhook ID required")?;
         let v = api.call(
             "POST",
             &format!("/admin/webhooks/{id}/rotate-secret"),
@@ -410,7 +425,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "webhook" && action == "delete" {
-        let id = args.first().ok_or("webhook ID required")?;
+        let id = single_target(args, "webhook ID required")?;
         options.confirm(&format!("Delete webhook {id}"))?;
         api.call("DELETE", &format!("/admin/webhooks/{id}"), None, false)?;
         return Ok(());
@@ -489,6 +504,9 @@ fn execute(
             &[],
             false,
         );
+        if !fs.positional.is_empty() {
+            return Err("tls set accepts flags only".into());
+        }
         let mut body = serde_json::Map::new();
         for (flag, key) in [
             ("challenge", "tls.autocert_challenge"),
@@ -554,7 +572,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "spam" && action == "reset" {
-        let id = args.first().ok_or("usage: mailctl spam reset <userId>")?;
+        let id = single_target(args, "usage: mailctl spam reset <userId>")?;
         options.confirm(&format!("Reset spam model for user {id}"))?;
         api.call("DELETE", &format!("/admin/spam/models/{id}"), None, false)?;
         if options.json {
@@ -563,6 +581,9 @@ fn execute(
             println!("Spam model reset for user {id}");
         }
         return Ok(());
+    }
+    if matches!(cmd, "ad" | "ldap") && action == "sync" && !args.is_empty() {
+        return Err(format!("{cmd} sync accepts no arguments"));
     }
     if cmd == "ad" && action == "sync" {
         let raw = api.call("POST", "/admin/ad/sync", None, true)?;

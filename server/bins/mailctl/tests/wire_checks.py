@@ -165,6 +165,93 @@ def check_approval_documents(binary, observe):
         )
 
 
+def check_dane_bounds(binary, observe, cases):
+    case = next(c for c in cases if c["name"] == "c-dane-spki")
+    for name, value, error in (
+        ("usage", "259", "invalid usage 259: must be 0-3 (PKIX-TA, PKIX-EE, DANE-TA, DANE-EE)"),
+        ("selector", "-255", "invalid selector -255: must be 0 (full cert) or 1 (SPKI)"),
+        ("matching", "256", "invalid matching type 256: must be 0 (exact), 1 (SHA-256), or 2 (SHA-512)"),
+    ):
+        args = [*case["args"], "--" + name, value]
+        check(observe(binary, dict(case, args=args)), code=1, err=f"Error: {error}\n")
+
+    args = case["args"].copy()
+    args[args.index("--hostname") + 1] = ".".join(["a" * 63] * 3 + ["b" * 53])
+    check(
+        observe(binary, dict(case, args=args)),
+        code=1,
+        err="Error: TLSA owner name exceeds 253 octets\n",
+    )
+
+
+def check_admin_mutations(binary, observe, cases):
+    fixtures = {case["name"]: case for case in cases}
+    for args in (
+        ["domain", "add", "one.test", "two.test"],
+        ["user", "bulk-create", "users.csv", "--dry-run"],
+        ["webhook", "rotate-secret", "7", "8"],
+        ["webhook", "delete", "--yes", "7", "8"],
+        ["spam", "reset", "--yes", "7", "8"],
+        ["spam", "reset", "--yes", " "],
+    ):
+        check(
+            observe(binary, {"args": args}),
+            code=1,
+            err="Error: expected exactly one nonempty target\n",
+        )
+    for args in (
+        ["user", "create", "--email", "ada@example.test"],
+        ["webhook", "create", "--url", "https://example.test", "--events", "mail.new"],
+        ["tls", "set", "--challenge", "dns-01"],
+    ):
+        check(
+            observe(binary, {"args": [*args, "extra"]}),
+            code=1,
+            err=f"Error: {args[0]} {args[1]} accepts flags only\n",
+        )
+    activate = fixtures["b-office-activate"]["args"].copy()
+    activate[activate.index("--scope") + 1] = "null"
+    check(
+        observe(binary, {"args": activate}),
+        code=1,
+        err="Error: --scope must be a JSON object: expected a JSON object, got null\n",
+    )
+    for directory in ("ad", "ldap"):
+        check(
+            observe(binary, {"args": [directory, "sync", "--dry-run"]}),
+            code=1,
+            err=f"Error: {directory} sync accepts no arguments\n",
+        )
+    for action in ("lock", "unlock", "wipe"):
+        args = ["device", action, "--yes", "d1", "d2"]
+        usage = f"usage: mailctl device {action} <device_id>"
+        if action == "wipe":
+            args.extend(["--level", "device"])
+            usage += " [--level account|device]"
+        check(observe(binary, {"args": args}), code=1, err=f"Error: {usage}\n")
+
+    create = fixtures["b-role-create"]["args"]
+    base = create[: create.index("--domain-scope")]
+    for tail, error in (
+        (["--domain-scope", "-1"], "--domain-scope must be zero or a positive domain ID"),
+        (["extra", "--domain-scope", "7"], "role create accepts flags only"),
+    ):
+        check(observe(binary, {"args": base + tail}), code=1, err=f"Error: {error}\n")
+    role = {
+        "description": "",
+        "name": flag(create, "name"),
+        "permissions": [p.strip() for p in flag(create, "permissions").split(",")],
+    }
+    call = admin("POST", "roles", role, headers={"x-audit-reason": flag(create, "reason")})
+    for body in ("{}", '{"id":0}', '{"id":"7"}'):
+        check(
+            observe(binary, {"args": base + ["--domain-scope", "0"], "responses": [{"body": body}]}),
+            calls=[call],
+            code=1,
+            err="Error: invalid role ID in creation response\n",
+        )
+
+
 def check_role_reconciliation(binary, observe):
     args = ["role", "apply", "-f", "-", "--reason", "operator request", "--prune"]
     headers = {"x-audit-reason": "operator request"}
@@ -633,6 +720,18 @@ def check_bulk(binary, observe):
 
 def check_user_lookup(binary, observe):
     email = "Ada+scope@example.test"
+    quota_usage = "usage: mailctl user quota get <email> | set <email> <bytes>"
+    for args, usage in (
+        (["delete", "--yes", email], "expected exactly one nonempty target"),
+        (["password", email, "--new-password-stdin"], "expected exactly one nonempty target"),
+        (["quota", "get", email], quota_usage),
+        (["quota", "set", email, "2048"], quota_usage),
+    ):
+        check(
+            observe(binary, {"args": ["user", *args, "second@example.test"]}),
+            code=1,
+            err=f"Error: {usage}\n",
+        )
     query = "users?q=Ada%2Bscope%40example.test&limit=100&offset="
     first = admin("GET", query + "0")
     next_page = admin("GET", query + "100")
@@ -720,6 +819,11 @@ def check_user_lookup(binary, observe):
 
 
 def check_wire(binary, observe, cases):
+    from exchange import check_assessment_boundaries
+
+    check_assessment_boundaries(binary, observe, cases)
+    check_dane_bounds(binary, observe, cases)
+    check_admin_mutations(binary, observe, cases)
     check_query_targets(binary, observe)
     check_migration_jobs(binary, observe)
     check_policy_apply(binary, observe)

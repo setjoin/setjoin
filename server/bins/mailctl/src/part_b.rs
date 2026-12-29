@@ -146,13 +146,17 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         return Ok(());
     }
     if action == "lock" {
-        let id = &need(args, 1, "usage: mailctl device lock <device_id>")?[0];
+        let [id] = args else {
+            return Err("usage: mailctl device lock <device_id>".into());
+        };
         o.confirm(&format!("Lock device {id}"))?;
         api.request("POST", &format!("/admin/mam/devices/{id}/lock"), None, true)?;
         return Ok(());
     }
     if action == "unlock" {
-        let id = &need(args, 1, "usage: mailctl device unlock <device_id>")?[0];
+        let [id] = args else {
+            return Err("usage: mailctl device unlock <device_id>".into());
+        };
         api.request(
             "POST",
             &format!("/admin/mam/devices/{id}/unlock"),
@@ -201,12 +205,12 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         return Ok(());
     }
     if action == "wipe" {
-        let id = &need(
-            args,
-            1,
-            "usage: mailctl device wipe <device_id> [--level account|device]",
-        )?[0];
+        let usage = "usage: mailctl device wipe <device_id> [--level account|device]";
+        let id = &need(args, 1, usage)?[0];
         let fs = crate::flags::parse("device wipe", &args[1..], &["level"], &[], false);
+        if !fs.positional.is_empty() {
+            return Err(usage.into());
+        }
         let level = if fs.set("level") {
             fs.get("level")
         } else {
@@ -2502,22 +2506,31 @@ fn role(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fai
             return Err("--permissions is required".into());
         }
         role_reason(f.get("reason"), "create")?;
+        if !f.positional.is_empty() {
+            return Err("role create accepts flags only".into());
+        }
+        let domain = flag_default(&f, "domain-scope", "0")
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id >= 0)
+            .ok_or("--domain-scope must be zero or a positive domain ID")?;
         let mut body = serde_json::json!({"name":f.get("name"),"description":f.get("desc"),"permissions":csv_value(f.get("permissions"))});
-        let domain = f.get("domain-scope").parse::<i64>().unwrap_or(0);
         if domain > 0 {
             body["domainScope"] = domain.into();
         }
         let v = role_request(api, "POST", path, Some(body), true, f.get("reason"))?;
+        let id = v["id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or("invalid role ID in creation response")?;
         if o.json {
             #[derive(serde::Serialize)]
             struct Created {
                 id: i64,
             }
-            o.typed(&Created {
-                id: number(&v, "id"),
-            });
+            o.typed(&Created { id });
         } else {
-            println!("Role created: id={}", number(&v, "id"));
+            println!("Role created: id={id}");
         }
         return Ok(());
     }
@@ -3176,8 +3189,10 @@ fn office_mutation(
 
 fn json_object(raw: &str, prefix: &str) -> Result<Value, Failure> {
     let v = json_arg(raw, prefix)?;
-    if !v.is_object() && !v.is_null() {
-        let ty = if v.is_array() {
+    if !v.is_object() {
+        let ty = if v.is_null() {
+            "null"
+        } else if v.is_array() {
             "array"
         } else if v.is_number() {
             "number"
