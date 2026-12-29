@@ -672,6 +672,7 @@ export class MirrorService {
 	}
 
 	private async confirmFullSpaceRevocation(rt: SpaceRuntime): Promise<boolean> {
+		const generation = this.tokenGeneration;
 		try {
 			await rt.selection?.refresh();
 			await rt.engine.reconcileVisibility();
@@ -681,7 +682,7 @@ export class MirrorService {
 			// and must NOT delete local mirrored files unless /spaces also returns
 			// 200 OK omitting this spaceId (#555).
 			if (err instanceof DriveApiError && err.status === 403) {
-				return true;
+				return generation === this.tokenGeneration;
 			}
 			if (!(err instanceof MissingVisibilityError || (err instanceof DriveApiError && err.status === 404))) {
 				// Transient network/5xx/401: fail safe — do NOT delete user files.
@@ -692,17 +693,17 @@ export class MirrorService {
 	}
 
 	private async membershipLost(rt: SpaceRuntime): Promise<boolean> {
-		const token = this.token;
+		const generation = this.tokenGeneration;
 		// Visibility probe returned 200 OK or ambiguous 404; check authoritative
 		// membership via GET /spaces. Only 403 or a 200 OK list omitting rt.spaceId
 		// confirms revocation.
 		try {
 			const remoteSpaces = await rt.http.spaces();
-			return !!token && token === this.token && validMembership(remoteSpaces) &&
+			return !!this.token && generation === this.tokenGeneration && validMembership(remoteSpaces) &&
 				!remoteSpaces.some((s) => s.id === rt.spaceId);
 		} catch (err) {
 			if (!rt.selection && err instanceof DriveApiError && err.status === 403) {
-				return true;
+				return generation === this.tokenGeneration;
 			}
 			return false;
 		}
@@ -812,8 +813,8 @@ export class MirrorService {
 		}
 		this.checkAccount(token);
 		const userId = this.selfUserId(token);
-		const previousToken = this.token;
-		const current = () => !this.shutdown.signal.aborted && this.token === previousToken &&
+		const generation = this.tokenGeneration;
+		const current = () => !this.shutdown.signal.aborted && this.tokenGeneration === generation &&
 			(!this.serverOrigin || this.serverOrigin === serverOrigin);
 		if (userId === null || !await this.ensureReady() || !this.index || !current()) return;
 		const members = new Set(remote.map((space) => space.id));
@@ -948,6 +949,9 @@ export class MirrorService {
 
 		const checkedToken = this.token;
 		const checkedOrigin = this.serverOrigin;
+		const generation = this.tokenGeneration;
+		const sessionCurrent = () => !this.shutdown.signal.aborted && this.tokenGeneration === generation &&
+			this.serverOrigin === checkedOrigin;
 		const probe = this.makeHttp();
 		let remote: Membership;
 		try {
@@ -955,12 +959,12 @@ export class MirrorService {
 		} catch {
 			return; // transient -- next poll/refreshToken retries
 		}
-		if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
+		if (!sessionCurrent()) return;
 		const userId = this.selfUserId();
 		const invalidWindowsList = this.deps.windowsRoots && !validMembership(remote);
 		if (this.deps.windowsRoots && !invalidWindowsList) {
 			await this.reconcileWindowsMembership(checkedOrigin, checkedToken, remote);
-			if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
+			if (!sessionCurrent()) return;
 		}
 		const remoteById = new Map<number, Membership[number] | null>();
 		if (Array.isArray(remote)) {
@@ -972,6 +976,7 @@ export class MirrorService {
 		}
 
 		for (const cfg of this.pendingSpaces) {
+			if (!sessionCurrent()) return;
 			const remoteSpace = remoteById.get(cfg.spaceId);
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
 			const aclMode = remoteSpace?.aclMode === 'acl' ? remoteSpace.aclMode : undefined;
@@ -1011,13 +1016,13 @@ export class MirrorService {
 				const selected = await this.deps.windowsRoots.select({
 					serverOrigin: checkedOrigin, accountId: userId, space: remoteSpace, http,
 					currentSpace: async () => {
-						const token = this.token;
+						const requestedAt = this.tokenGeneration;
 						const membership = await http.spaces().catch((error: unknown) => {
 							// A denied list request is not proof of space revocation.
 							if (error instanceof DriveApiError && error.status === 403) throw new Error('Drive membership unavailable');
 							throw error;
 						});
-						if (!token || token !== this.token || !validMembership(membership)) {
+						if (!this.token || requestedAt !== this.tokenGeneration || !validMembership(membership)) {
 							throw new Error('Invalid Drive membership');
 						}
 						const space = membership.find((s) => s.id === cfg.spaceId);
@@ -1030,6 +1035,7 @@ export class MirrorService {
 						this.selfUserId() === userId && this.pendingSpaces.some((s) =>
 							s.spaceId === cfg.spaceId && s.acceptUnmanagedAclRisk === true),
 				}, () => hasLegacyIndex(nativeDbLike(this.deps.native)));
+				if (!sessionCurrent()) return;
 				if (!selected) {
 					cfg.acceptUnmanagedAclRisk = false;
 					this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name, aclMode });
@@ -1039,8 +1045,7 @@ export class MirrorService {
 			}
 			const root = selection ? selection.root
 				: await this.bindMirrorRoot(checkedOrigin, cfg.spaceId, !!remoteSpace).catch(() => null);
-			const current = () => !this.shutdown.signal.aborted && this.token === checkedToken &&
-				this.serverOrigin === checkedOrigin && this.pendingSpaces.includes(cfg);
+			const current = () => sessionCurrent() && this.pendingSpaces.includes(cfg);
 			if (!current()) return;
 			if (!root) {
 				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name, aclMode });
