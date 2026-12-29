@@ -228,11 +228,17 @@ pub fn parse_rfc3339(value: &str) -> Result<GoTime, String> {
     let dt = jiff::civil::Date::new(year as i16, month as i8, day as i8)
         .map(|d| d.at(hour as i8, minute as i8, second as i8, nanos as i32))
         .map_err(|_| failure(value, "2006", value))?;
-    let utc = jiff::tz::Offset::UTC
-        .to_timestamp(dt)
-        .map_err(|_| failure(value, "2006", value))?
+    // A local clock reading can exceed Timestamp::MAX while its instant still fits.
+    let utc = dt
         .checked_sub(SignedDuration::from_secs(offset))
-        .map_err(|_| range("year"))?;
+        .and_then(|utc| jiff::tz::Offset::UTC.to_timestamp(utc))
+        .map_err(|_| {
+            if jiff::tz::Offset::UTC.to_timestamp(dt).is_err() {
+                failure(value, "2006", value)
+            } else {
+                range("year")
+            }
+        })?;
     Ok(GoTime {
         utc,
         offset_secs: offset as i32,
@@ -389,6 +395,20 @@ mod tests {
             plus24.signed_duration_since(edge),
             SignedDuration::from_hours(1)
         );
+    }
+
+    #[test]
+    fn positive_offsets_round_trip_at_the_last_representable_instant() {
+        for raw in [
+            "9999-12-30T23:00:00.999999999+01:00",
+            "9999-12-31T22:00:00.999999999+24:00",
+        ] {
+            let time = parse_rfc3339(raw).unwrap();
+            assert_eq!(time.utc(), Timestamp::MAX);
+            assert_eq!(format_rfc3339_nano(&time), raw);
+        }
+        assert!(parse_rfc3339("9999-12-30T23:00:01+01:00").is_err());
+        assert!(parse_rfc3339("9999-12-31T22:00:01+24:00").is_err());
     }
 
     #[test]

@@ -24,6 +24,9 @@ impl AuthorityKey {
         if self.scope != current.scope {
             return Err(ContractError::ScopeMismatch);
         }
+        if matches!(self.scope, ResourceScope::User(user) if user != self.actor) {
+            return Err(ContractError::ActorMismatch);
+        }
         if self.generation != current.generation {
             return Err(ContractError::StaleAuthority);
         }
