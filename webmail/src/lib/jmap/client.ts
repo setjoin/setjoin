@@ -1,4 +1,5 @@
 // JMAP HTTP client (RFC 8620)
+import { SvelteSet } from "svelte/reactivity";
 import { protectRead } from "$lib/mail/protectedMail";
 import { mailLoginGeneration, mailLoginSignal } from "$lib/offline/mailLogin";
 import { httpRequest, typedFetch } from "$lib/http";
@@ -229,12 +230,13 @@ function requireCurrent(current?: () => boolean, method?: JmapMethodCall[0]): vo
   throw new DOMException("Operation expired", "AbortError");
 }
 
-const scopedReads = new Set<string>([
+const scopedReads = new SvelteSet<string>([
   "Mailbox/get", "Mailbox/query", "Email/query", "Email/get", "Email/changes", "Email/bundles",
-  "Email/nudges", "EmailSubmission/query", "EmailSubmission/get", "Thread/get",
+  "Email/nudges", "Email/deletedQuery", "EmailSubmission/query", "EmailSubmission/get", "Thread/get", "Identity/get",
   "SearchSnippet/get", "ContactCard/get", "ContactCard/query", "ContactCard/galSearch",
   "AddressBook/get", "Calendar/get", "CalendarEvent/get", "CalendarEvent/query",
-  "Calendar/getShared", "CalendarEvent/getShared",
+  "Calendar/getShared", "CalendarEvent/getShared", "Calendar/shareGet", "Calendar/delegateList",
+  "CalendarEvent/queryFreeSlots", "CalendarEvent/queryAvailability", "ContactCard/findDuplicates",
   "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list",
   "QuickStep/get", "EmailTemplate/list", "Reminder/get", "CalendarEvent/resourceList",
   "MailWork/get", "MailComment/get", "MailWorkCollaborators/get", "MailWorkPolicy/get",
@@ -251,12 +253,13 @@ export async function jmapCall(
 
   // A late read must not trigger error handling (including 401 recovery)
   // in the next login. Leave the uncertain-result contract for writes intact.
+  const login = mailLoginSignal();
   if (methodCalls.length && methodCalls.every(([name]) => scopedReads.has(name))) {
-    const login = mailLoginSignal();
     signal = signal ? AbortSignal.any([signal, login]) : login;
-    const current = stillCurrent;
-    stillCurrent = () => !login.aborted && (current?.() ?? true);
   }
+  // Writes can also outlive their login while awaiting device proof.
+  const current = stillCurrent;
+  stillCurrent = () => !login.aborted && (current?.() ?? true);
   const checkCurrent = () => requireCurrent(stillCurrent, method);
   checkCurrent();
   const using = capabilities || usingFor(methodCalls.map((c) => c[0]));
@@ -608,6 +611,7 @@ function mailPageResponse(
     | "Email/changes"
     | "Email/get"
     | "SearchSnippet/get"
+    | "Thread/get"
     | "Email/deletedQuery"
     | "Email/recover"
     | "Email/purge",
@@ -716,9 +720,25 @@ export async function emailChanges(
   const args = { accountId: context.accountId, sinceState, maxChanges };
   const data = await jmapCall([["Email/changes", args, "0"]], undefined, signal, context.stillCurrent);
   const resp = mailPageResponse(data, "Email/changes", context);
-  // newState/hasMoreChanges are plain RFC 8620 Email/changes response fields;
-  // the shared response type does not carry them yet (unvalidated wire cast).
   const raw = resp as unknown as Record<string, unknown>;
+  // A guarded delta may advance the offline cursor. Never interpret a
+  // missing bucket as no changes or a malformed continuation as the end.
+  if (context.stillCurrent) {
+    const seen = new SvelteSet<string>();
+    if (typeof raw.newState !== "string" || !raw.newState ||
+        typeof raw.hasMoreChanges !== "boolean" ||
+        (raw.oldState !== undefined && raw.oldState !== sinceState) ||
+        (raw.hasMoreChanges && raw.newState === sinceState)) {
+      throw new Error("Unconfirmed mail response");
+    }
+    for (const ids of [raw.created, raw.updated, raw.destroyed]) {
+      if (!Array.isArray(ids) || seen.size + ids.length > maxChanges) throw new Error("Unconfirmed mail response");
+      for (const id of ids) {
+        if (typeof id !== "string" || !id.trim() || seen.has(id)) throw new Error("Unconfirmed mail response");
+        seen.add(id);
+      }
+    }
+  }
   return {
     newState: String(raw.newState ?? ""),
     hasMoreChanges: raw.hasMoreChanges === true,
@@ -1122,7 +1142,7 @@ export async function calendarEventQueryFreeSlots(params: {
   maxSlots?: number;
 }): Promise<JmapMethodResponse> {
   const data = await jmapCall([
-    ["CalendarEvent/queryFreeSlots", { accountId, ...params }, "0"],
+    ["CalendarEvent/queryFreeSlots", { ...params, accountId }, "0"],
   ]);
   return data.methodResponses[0][1] as JmapMethodResponse;
 }
@@ -1633,10 +1653,12 @@ export function putBlob(
       reject(new DOMException("Aborted", "AbortError"));
       return;
     }
+    // URL parsing normalizes dot segments even after encodeURIComponent.
+    if (!blobId || blobId === "." || blobId === "..") {
+      reject(new Error("Invalid blob ID"));
+      return;
+    }
     const xhr = new XMLHttpRequest();
-    // blobId is percent-encoded at this boundary (every in-repo producer passes
-    // a sha256 hex digest, so this is a no-op for real callers) — a malformed
-    // id can shape the URL but never escape the /api/blobs/ namespace.
     xhr.open("PUT", `/api/blobs/${encodeURIComponent(blobId)}`);
     if (file.type) xhr.setRequestHeader("Content-Type", file.type);
     xhr.upload.onprogress = (e) => {
@@ -1658,7 +1680,9 @@ export function putBlob(
 export async function uploadBlob(
   file: File,
 ): Promise<{ blobId: string; size: number }> {
+  const login = mailLoginSignal();
   const blobId = await sha256Hex(file);
+  login.throwIfAborted();
   await putBlob(blobId, file);
   return { blobId, size: file.size };
 }
@@ -2168,15 +2192,19 @@ export async function threadGet(
   options?: MailReadOptions | string | null,
   signal?: AbortSignal,
 ): Promise<{ id: string; emailIds: string[] }[]> {
-  const context = mailReadContext(options);
+  const context = mailPageContext(options, signal);
   const data = await jmapCall([
     ["Thread/get", { accountId: context.accountId, ids }, "0"],
-  ], undefined, signal);
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
-  if (resp.accountId !== undefined && resp.accountId !== context.accountId) throw new Error("Unconfirmed thread response");
+  ], undefined, signal, context.stillCurrent);
+  const resp = mailPageResponse(data, "Thread/get", context);
+  if (context.stillCurrent) {
+    validateMailRows(resp.list, ids, "id");
+    for (const row of resp.list as { emailIds: string[] }[]) {
+      if (!Array.isArray(row.emailIds) || !row.emailIds.every(id => typeof id === "string" && id.trim())) {
+        throw new Error("Unconfirmed mail response");
+      }
+    }
+  }
   return (resp.list as { id: string; emailIds: string[] }[] | undefined) ?? [];
 }
 
@@ -2264,9 +2292,14 @@ export async function reminderGet(signal = mailLoginSignal()): Promise<Reminder[
 
 /** Reminder/dismiss — dismiss one reminder, or all when no id is given. */
 export async function reminderDismiss(reminderId?: string): Promise<void> {
+  if (reminderId !== undefined && (typeof reminderId !== "string" || !reminderId.trim())) {
+    throw new Error("Invalid reminder ID");
+  }
+  const login = mailLoginSignal();
   const id = await getAccountId();
+  login.throwIfAborted();
   const args: Record<string, unknown> = { accountId: id };
-  if (reminderId) args.reminderId = reminderId;
+  if (reminderId !== undefined) args.reminderId = reminderId;
   else args.all = true;
   const data = await jmapCall([["Reminder/dismiss", args, "0"]]);
   assertOk(data.methodResponses[0][1] as JmapMethodResponse);
@@ -2277,7 +2310,9 @@ export async function reminderSnooze(
   reminderId: string,
   until: string,
 ): Promise<void> {
+  const login = mailLoginSignal();
   const id = await getAccountId();
+  login.throwIfAborted();
   const data = await jmapCall([
     ["Reminder/snooze", { accountId: id, reminderId, until }, "0"],
   ]);

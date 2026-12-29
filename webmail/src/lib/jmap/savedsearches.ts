@@ -5,6 +5,7 @@
 // call and surfaces the method-level error envelope as a thrown Error. IDs come
 // back as strings from the reducer; we re-String() defensively.
 
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { jmapCall, getAccountId } from './client';
 import type { JmapMethodResponse, SavedSearch } from '$lib/types/jmap';
 
@@ -62,7 +63,9 @@ function normalize(row: unknown): SavedSearch {
 /** List the account's saved searches, ordered by position. */
 export async function savedSearchList(stillCurrent?: () => boolean): Promise<SavedSearch[]> {
 	if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
 	if (!accountId || !accountId.trim()) {
 		throw new Error('Missing account id for saved searches');
@@ -92,7 +95,9 @@ export async function savedSearchSet(
 	stillCurrent?: () => boolean,
 ): Promise<SavedSearch> {
 	if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
 	if (!accountId || !accountId.trim()) {
 		throw new Error('Missing account id for saved searches');
@@ -125,7 +130,9 @@ export async function savedSearchDelete(
 	if (typeof id !== 'string' || !id.trim()) {
 		throw new Error('Missing saved search id');
 	}
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
 	if (!accountId || !accountId.trim()) {
 		throw new Error('Missing account id for saved searches');

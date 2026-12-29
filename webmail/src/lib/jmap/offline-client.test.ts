@@ -1272,9 +1272,13 @@ describe('personal offline mutations', () => {
 		expect(db._actionQueue).toEqual([]);
 	});
 
-	it.each(['target', 'account', 'email', 'idempotency key', 'logout'])(
-		'does not dispatch a delegated submission after a post-claim change to %s', async change => {
-			await offline.emailSubmissionSet({ send: { emailId: '671' } }, target);
+	it.each([
+		...['target', 'account', 'email', 'idempotency key', 'logout'].map(change => ({ account: target, change })),
+		{ account: null, change: 'email' },
+		{ account: null, change: 'idempotency key' },
+	])(
+		'does not dispatch a submission for $account after a post-claim change to $change', async ({ account, change }) => {
+			await offline.emailSubmissionSet({ send: { emailId: '671' } }, account);
 			const original = db._actionQueue[0];
 			const queue = (await import('$lib/offline/store')).getStore()!.personalQueue!;
 			const claim = queue.claim.bind(queue);
@@ -1413,6 +1417,9 @@ describe('personal offline mutations', () => {
 		{ id: 's', emailId: 'another-draft' },
 		{ id: 's', emailId: 'draft', heldForApproval: 'yes' },
 		{ id: '  ', emailId: 'draft' },
+		{ id: 'bad id', emailId: 'draft' },
+		{ id: '#send', emailId: 'draft' },
+		{ id: 's'.repeat(256), emailId: 'draft' },
 	])('preserves a submission with a contradictory receipt, case %#', async receipt => {
 		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
 		vi.mocked(network.isOnline).mockReturnValue(true);
@@ -1836,7 +1843,7 @@ describe('personal offline mutations', () => {
 		await offline.emailSet({ a: { subject: 'one' }, b: { subject: 'two' } }, null, null);
 		vi.mocked(network.isOnline).mockReturnValue(true);
 		vi.mocked(online.emailSet)
-			.mockResolvedValueOnce({ accountId: '71', created: { a: { id: '100' } } })
+			.mockResolvedValueOnce({ accountId: '71', created: { a: { id: 'A-_'.repeat(85) } } })
 			.mockResolvedValueOnce({ accountId: '71', created: { b: { id: '' } } });
 		await offline.replayPendingActions();
 		expect(db._actionQueue).toHaveLength(1);

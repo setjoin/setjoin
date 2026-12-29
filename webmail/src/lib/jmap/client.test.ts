@@ -22,9 +22,12 @@ import {
 	FULL_EMAIL_PROPS,
 	mailboxState,
 	searchSnippetGet,
+	threadGet,
 	type MailReadOptions,
 	emailGet,
 	calendarGet,
+	calendarEventQueryFreeSlots,
+	putBlob,
 	addressBookGet,
 	taskGet,
 	taskQuery,
@@ -80,6 +83,26 @@ describe('jmap client', () => {
 	});
 
 	describe('jmapCall', () => {
+		it.each(['', '.', '..'])('rejects blob path segment %j before creating a request', async id => {
+			const xhr = vi.fn();
+			vi.stubGlobal('XMLHttpRequest', xhr);
+			await expect(putBlob(id, new File([], 'test'))).rejects.toThrow('Invalid blob ID');
+			expect(xhr).not.toHaveBeenCalled();
+		});
+
+		it('keeps free-slot queries on the personal account when parameters carry another account', async () => {
+			const send = vi.fn()
+				.mockResolvedValueOnce(Response.json({ accounts: { '71': { isPersonal: true } } }))
+				.mockResolvedValueOnce(Response.json({ methodResponses: [['CalendarEvent/queryFreeSlots', {}, '0']] }));
+			vi.stubGlobal('fetch', send);
+			await loadSession();
+			const params = { accountId: '22', userIds: ['3'], start: '2031-03-03T09:00:00Z', end: '2031-03-03T10:00:00Z' };
+			await calendarEventQueryFreeSlots(params);
+			expect(JSON.parse(send.mock.calls[1][1].body).methodCalls).toEqual([
+				['CalendarEvent/queryFreeSlots', { ...params, accountId: '71' }, '0'],
+			]);
+		});
+
 		it('declares vendor mail alongside submission for isolated inline sends', async () => {
 			const mockFetch = vi.fn().mockResolvedValue({
 				ok: true, status: 200, json: async () => ({
@@ -394,6 +417,12 @@ describe('jmap client', () => {
 				result: messages,
 			},
 			{
+				method: 'Thread/get',
+				read: async (options: MailReadOptions) => ({ list: await threadGet(['7'], options) }),
+				args: { ids: ['7'] },
+				result: { list: [{ id: '7', emailIds: ['8'] }] },
+			},
+			{
 				method: 'SearchSnippet/get',
 				read: async (options: MailReadOptions) => ({
 					list: await searchSnippetGet({ inAllMail: true, text: 'Harbor' }, ['7'], options),
@@ -458,6 +487,23 @@ describe('jmap client', () => {
 				await expect(read({ ...live, stillCurrent: () => current })).rejects.toMatchObject({ name: 'AbortError' });
 				expect(json).toHaveBeenCalledTimes(phase === 'response' ? 0 : 1);
 			}
+		});
+
+		it.each([
+			{ id: '8', emailIds: ['9'] }, { id: '7' }, { id: '7', emailIds: [8] },
+		])('rejects an unrelated or malformed thread row %#', async row => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply([['Thread/get', { accountId: '42', list: [row] }, '0']])));
+			await expect(threadGet(['7'], live)).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it.each([
+			{ newState: {} }, { oldState: '9' }, { hasMoreChanges: 'true' },
+			{ hasMoreChanges: true, newState: '10' }, { created: undefined }, { destroyed: '7' },
+			{ updated: [7] }, { updated: [''] }, { destroyed: ['7'] }, { updated: ['7', '8', '9'] },
+		])('rejects a malformed or oversized delta before checkpointing %#', async fields => {
+			const body = { accountId: '42', ...changes, ...fields };
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply([['Email/changes', body, '0']])));
+			await expect(emailChanges('10', 2, undefined, live)).rejects.toThrow('Unconfirmed mail response');
 		});
 
 		it('preserves cannotCalculateChanges as a typed method error, never an empty page', async () => {
@@ -586,7 +632,7 @@ describe('jmap client', () => {
 			['missing total', { ids: ['7'], position: 2 }],
 			['negative total', { ids: [], total: -1, position: 2 }],
 			['fractional total', { ids: ['7'], total: 3.5, position: 2 }],
-			['unsafe total', { ids: ['7'], total: Number.MAX_SAFE_INTEGER + 1, position: 2 }],
+			['total beyond integer precision', { ids: ['7'], total: Number.MAX_SAFE_INTEGER + 1, position: 2 }],
 			['text total', { ids: ['7'], total: '3', position: 2 }],
 			['missing position', { ids: ['7'], total: 3 }],
 			['different position', { ids: ['7'], total: 3, position: 0 }],
@@ -1747,6 +1793,19 @@ describe('jmap client', () => {
 			vi.stubGlobal('fetch', fetchMock);
 			return fetchMock;
 		}
+
+		it.each(['', '   '])('never widens a blank reminder ID %j to dismiss all', async id => {
+			await expect(reminderDismiss(id)).rejects.toThrow('Invalid reminder ID');
+			expect(fetch).not.toHaveBeenCalled();
+		});
+
+		it('dismisses all reminders only when the ID is omitted', async () => {
+			const request = sessionThenEnvelope('Reminder/dismiss', { dismissed: true });
+			await reminderDismiss();
+			expect(JSON.parse(request.mock.calls[1][1].body).methodCalls).toEqual([
+				['Reminder/dismiss', { accountId: 'u1', all: true }, '0'],
+			]);
+		});
 
 		it('reminderDismiss throws on a foreign-reminder rejection envelope', async () => {
 			sessionThenEnvelope('error', { type: 'forbidden', description: 'reminder not found in this account' });

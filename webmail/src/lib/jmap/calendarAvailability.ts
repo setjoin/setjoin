@@ -371,13 +371,22 @@ function checkSlot(
   if (typeof score !== 'number' || !Number.isFinite(score)) return null;
   const contiguous = value.contiguousFreeMinutes;
   if (typeof contiguous !== 'number' || !Number.isInteger(contiguous)) return null;
-  const windowMinutes = (expectedWindow.end.epochSeconds - expectedWindow.start.epochSeconds) / 60;
-  if (contiguous < query.durationMinutes || contiguous > windowMinutes) return null;
+  if (contiguous < query.durationMinutes) return null;
+  let freeStart = expectedWindow.start;
+  let freeEnd = expectedWindow.end;
   for (const span of checkedWindow.busy) {
-    if (compareInstants(start, span.end) < 0 && compareInstants(span.start, end) < 0) {
+    if (compareInstants(span.end, start) <= 0) {
+      if (compareInstants(span.end, freeStart) > 0) freeStart = span.end;
+    } else if (compareInstants(span.start, end) >= 0) {
+      if (compareInstants(span.start, freeEnd) < 0) freeEnd = span.start;
+    } else {
       return null;
     }
   }
+  // Count only whole minutes between the nearest busy spans across all people.
+  const seconds = freeEnd.epochSeconds - freeStart.epochSeconds;
+  if (contiguous * 60 > seconds ||
+      (contiguous * 60 === seconds && freeStart.fraction > freeEnd.fraction)) return null;
   return { score, start };
 }
 
