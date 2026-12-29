@@ -528,9 +528,11 @@ pub fn validate_change_ids(previous: SyncKey, nodes: &[Node<'_>]) -> Result<(), 
         };
         let id = match (change.page, change.tag) {
             (PAGE, ADD | UPDATE) => {
-                let [id, parent, _, _] =
+                let [id, parent, name, kind] =
                     field_values(change, [SERVER_ID, PARENT_ID, DISPLAY_NAME, TYPE], None)?;
                 check_id(parent, true)?;
+                check_name(name)?;
+                type_text(decimal(kind)?)?;
                 id
             }
             (PAGE, DELETE) => field_values(change, [SERVER_ID], None)?[0],
@@ -1107,6 +1109,31 @@ mod tests {
             new.encode_success(SyncKey(8), Success::Created("b")),
             Err(Error::DuplicateId)
         );
+    }
+
+    #[test]
+    fn raw_folder_changes_validate_display_names_and_folder_types() {
+        let limit = "é".repeat(256);
+        for (key, tag) in [(SyncKey(0), ADD), (KEY, UPDATE)] {
+            let check = |name: &str, kind: &str| {
+                let fields = vec![
+                    value(SERVER_ID, "a"),
+                    value(PARENT_ID, ROOT),
+                    value(DISPLAY_NAME, name),
+                    value(TYPE, kind),
+                ];
+                let entry = Node::Element(element(tag, fields));
+                let changes = element(CHANGES, vec![value(COUNT, "1"), entry]);
+                validate_change_ids(key, &[Node::Element(changes)])
+            };
+            assert_eq!(check(&limit, "19"), Ok(()));
+            for name in [" ", "a\nb", &format!("{limit}x")] {
+                assert_eq!(check(name, "12"), Err(Error::InvalidDisplayName));
+            }
+            assert_eq!(check("a", "0"), Err(Error::InvalidType));
+            assert_eq!(check("a", "20"), Err(Error::InvalidType));
+            assert_eq!(check("a", "012"), Err(Error::Malformed));
+        }
     }
 
     #[test]

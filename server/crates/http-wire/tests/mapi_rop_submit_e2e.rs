@@ -210,6 +210,24 @@ fn malformed_counts_and_mismatched_response_slots_fail_both_readers() {
     let chain = preflight_rgb_in(&input, 256).unwrap();
     for (offset, value, typed, framed) in [
         (
+            6,
+            2,
+            CodecError::InvalidField,
+            BoundsError::Wire(RopError::InvalidPayload),
+        ),
+        (
+            7,
+            2,
+            CodecError::InvalidField,
+            BoundsError::Wire(RopError::InvalidPayload),
+        ),
+        (
+            12,
+            0x80,
+            CodecError::InvalidString,
+            BoundsError::Wire(RopError::InvalidPayload),
+        ),
+        (
             10,
             3,
             CodecError::InvalidField,
@@ -226,6 +244,32 @@ fn malformed_counts_and_mismatched_response_slots_fail_both_readers() {
         reply[offset] = value;
         assert_eq!(codec::decode_responses(&reply, &requests), Err(typed));
         assert_eq!(chain.preflight_rgb_out(&frame(&reply, &SLOTS)), Err(framed));
+    }
+}
+
+#[test]
+fn open_folder_referrals_share_server_count_and_name_limits() {
+    let requests = codec::decode_requests(OPEN).unwrap();
+    let input = frame(OPEN, &SLOTS);
+    let chain = preflight_rgb_in(&input, 8192).unwrap();
+    for (count, len, error) in [
+        (256u16, 1, None),
+        (257, 1, Some(CodecError::InvalidField)),
+        (1, 4096, None),
+        (1, 4097, Some(CodecError::StringTooLong)),
+    ] {
+        let mut reply = OPEN_REPLY[..8].to_vec();
+        reply.extend(count.to_le_bytes());
+        reply.extend([0, 0]);
+        for _ in 0..count {
+            reply.resize(reply.len() + len, b'a');
+            reply.push(0);
+        }
+        assert_eq!(codec::decode_responses(&reply, &requests).err(), error);
+        assert_eq!(
+            chain.preflight_rgb_out(&frame(&reply, &SLOTS)).err(),
+            error.map(|_| BoundsError::Wire(RopError::InvalidPayload))
+        );
     }
 }
 
