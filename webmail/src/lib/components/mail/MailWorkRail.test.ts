@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, within } from '@testing-library/svelte/svelte5';
 import { SvelteDate } from 'svelte/reactivity';
 import MailWorkRail from './MailWorkRail.svelte';
 import { endMailLogin } from '$lib/offline/personalSession';
@@ -345,6 +345,55 @@ describe('MailWorkRail', () => {
 		expect(mocks.commentSet).toHaveBeenCalledExactlyOnceWith({
 			accountId: '99', threadId: 'thread-1', expectedGeneration: '0', body: 'Different note',
 		});
+	});
+
+	it('blocks a replacement across a generation change until comments refresh successfully', async () => {
+		const work = { id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7', dueAt: null };
+		const comment = {
+			kind: 'comment', id: 'c1', authorUserId: '7', authorDisplay: 'Agent', body: 'Old note', tombstoned: false,
+		};
+		const refresh = Promise.withResolvers<unknown>();
+		mocks.get.mockResolvedValueOnce({ accountId: '99', state: '3', list: [{ ...work, generation: '2' }] })
+			.mockResolvedValue({ accountId: '99', state: '4', list: [{ ...work, generation: '3' }] });
+		mocks.commentGet.mockResolvedValue([comment]);
+		vi.useFakeTimers();
+		try {
+			const view = render(MailWorkRail, {
+				accountId: '99', threadId: 'thread-1', canCollaborate: true,
+				commentsEnabled: true, onClose: vi.fn(),
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			await fireEvent.click(view.getByText('Edit comment'));
+			const editor = view.getByLabelText('Edit comment');
+			await fireEvent.input(editor, { target: { value: 'Pending correction' } });
+			const save = within(editor.closest('section')!).getByRole('button', { name: 'Save' });
+			expect(save).toBeEnabled();
+
+			mocks.commentGet.mockReturnValueOnce(refresh.promise);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(mocks.commentGet).toHaveBeenCalledTimes(2);
+			expect(view.queryByText('Old note')).toBeNull();
+			expect(save).toBeDisabled();
+			refresh.reject(new Error('Read failed'));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(view.getByRole('alert')).toBeVisible();
+			expect(editor).toHaveValue('Pending correction');
+			expect(save).toBeDisabled();
+			await fireEvent.click(save);
+			expect(mocks.commentSet).not.toHaveBeenCalled();
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(view.queryByRole('alert')).toBeNull();
+			expect(save).toBeEnabled();
+			await fireEvent.click(save);
+			expect(mocks.commentSet).toHaveBeenCalledExactlyOnceWith({
+				accountId: '99', threadId: 'thread-1', expectedGeneration: '3',
+				replacesCommentId: 'c1', body: 'Pending correction',
+			});
+			view.unmount();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('keeps the draft but blocks replacement when a poll tombstones the edited comment', async () => {

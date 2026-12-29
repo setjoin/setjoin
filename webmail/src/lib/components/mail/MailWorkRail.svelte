@@ -37,7 +37,7 @@
 		return new SvelteDate(instant.getTime() - instant.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 	}
 	const savedDeadline = $derived(localDeadline(work?.dueAt));
-	let activity = $state<MailActivityItem[]>([]);
+	let activity = $state<MailActivityItem[] | null>(null);
 	let commentBody = $state('');
 	let preferences = $state<MailWorkNotificationPreference[]>([]);
 	let metrics = $state<MailWorkMetrics | null>(null);
@@ -55,7 +55,7 @@
 	let mentionTargets = $state<MailWorkCollaborator[]>([]);
 	let mentionSearching = $state(false);
 	let editingCommentId = $state<string | null>(null);
-	const editUnavailable = $derived(editingCommentId !== null && !activity.some(item =>
+	const editUnavailable = $derived(editingCommentId !== null && !activity?.some(item =>
 		item.kind === 'comment' && item.id === editingCommentId && !item.tombstoned && item.body
 		&& item.authorUserId === String($user?.userId ?? '')));
 	let retainedMentionIds = $state<string[]>([]);
@@ -194,7 +194,7 @@
 	}
 
 	let loadRequest = 0;
-	let loadInFlight = false;
+	let loadInFlight = $state(false);
 	async function load(background = false) {
 		if (!current()) return;
 		const request = ++loadRequest;
@@ -203,7 +203,7 @@
 		if (!background) {
 			loading = true;
 			workLoaded = false;
-			activity = [];
+			activity = null;
 			preferences = [];
 			metrics = null;
 			policy = null;
@@ -223,6 +223,8 @@
 			if (!background || work?.generation !== next?.generation || dueLocal === savedDeadline) {
 				dueLocal = localDeadline(next?.dueAt) ?? '';
 			}
+			// A replacement must never pair an old comment with a newer expected generation.
+			if (work?.generation !== next?.generation) activity = null;
 			work = next;
 			workLoaded = true;
 			if (commentsEnabled) {
@@ -375,8 +377,11 @@
 		{#if commentsEnabled}
 			<section class="activity" aria-label={t('inbox.work.activity')}>
 				<h3>{t('inbox.work.activity')}</h3>
-				{#if activity.length === 0}<p>{t('inbox.work.no_comments')}</p>{/if}
-				{#each activity as item (item.id)}
+				{#if activity === null}
+					{#if loadInFlight}<p>{t('common.loading')}</p>
+					{:else if !error}<p class="error" role="alert">{t('inbox.work.error')}</p>{/if}
+				{:else if activity.length === 0}<p>{t('inbox.work.no_comments')}</p>{/if}
+				{#each activity ?? [] as item (item.id)}
 					<div class="activity-item">
 						<div class="activity-head">
 							<strong>{item.kind === 'comment' ? item.authorDisplay : item.actorDisplay}</strong>
@@ -402,7 +407,7 @@
 						</button>
 					{/each}
 					{#if retainedMentionIds.length > 0}<p>{t('inbox.work.mentions_retained', { count: String(retainedMentionIds.length) })}</p>{/if}
-					{#if editUnavailable && !error}<p class="error" role="alert">{t('inbox.work.conflict')}</p>{/if}
+					{#if activity && editUnavailable && !error}<p class="error" role="alert">{t('inbox.work.conflict')}</p>{/if}
 					<div class="comment-actions">
 						<Button size="sm" variant="primary" disabled={pending || editUnavailable || !commentBody.trim()} onclick={addComment}>{editingCommentId ? t('common.save') : t('inbox.work.add_comment')}</Button>
 						{#if editingCommentId}<Button size="sm" variant="ghost" disabled={pending} onclick={cancelEdit}>{t('common.cancel')}</Button>{/if}
