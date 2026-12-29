@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export type StatementFormat = 'CSV' | 'OFX' | 'CAMT';
 export type StatementError = 'empty' | 'limit' | 'structure' | 'date' | 'amount' | 'currency' | 'duplicate';
 
@@ -15,7 +17,7 @@ export type StatementResult =
 	| { ok: false; error: StatementError; row?: number };
 
 const maxRows = 250;
-const currencies = new Set(Intl.supportedValuesOf('currency'));
+const currencies = new SvelteSet(Intl.supportedValuesOf('currency'));
 
 export function fractionDigits(currency: string): number {
 	return new Intl.NumberFormat(undefined, { style: 'currency', currency })
@@ -25,7 +27,7 @@ export function fractionDigits(currency: string): number {
 export function validDate(date: string): boolean {
 	if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
 	const day = Date.parse(date);
-	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === date;
+	return Number.isFinite(day) && new SvelteDate(day).toISOString().slice(0, 10) === date;
 }
 
 export function validId(id: string): boolean {
@@ -99,7 +101,7 @@ function csv(source: string) {
 	if (!header) throw new InvalidStatement('structure');
 	const names = header.map(name => name.toLowerCase());
 	const required = ['id', 'date', 'amount', 'currency'];
-	if (new Set(names).size !== names.length || required.some(key => !names.includes(key))
+	if (new SvelteSet(names).size !== names.length || required.some(key => !names.includes(key))
 		|| names.some(name => ![...required, 'reference', 'description'].includes(name))) {
 		throw new InvalidStatement('structure');
 	}
@@ -141,27 +143,49 @@ function value(parent: Element | undefined, name: string): string {
 	return node?.textContent?.trim() ?? '';
 }
 
-function ofx(source: string) {
-	// OFX 1.x uses SGML headers and omits end tags for leaf values.
-	const start = source.search(/<OFX>/i);
-	if (start >= 0 && (/^OFXHEADER:/i.test(source) || !/<\/TRNAMT>/i.test(source))) {
-		if (start && !/^OFXHEADER:/i.test(source)) throw new InvalidStatement('structure');
-		source = source.slice(start).replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
-		source = source.replace(/<([\w.]+)>([^<]+)/g,
-			(whole: string, tag: string, text: string, offset: number) => {
-				if (!text.trim() || source.startsWith('</' + tag + '>', offset + whole.length)) return whole;
-				return whole + '</' + tag + '>';
-			});
+function ofxBody(source: string): string {
+	if (/^OFXHEADER:/i.test(source)) {
+		// The first markup after the headers must be the OFX root.
+		const start = source.indexOf('<');
+		if (start < 0 || !/^<OFX>/i.test(source.slice(start))) throw new InvalidStatement('structure');
+		const headers = new SvelteMap<string, string>();
+		for (const line of source.slice(0, start).trim().split(/\r\n?|\n/)) {
+			const field = /^([A-Z]+):[ \t]*([A-Z0-9._{}-]+)$/.exec(line.trim().toUpperCase());
+			if (!field || headers.has(field[1])) throw new InvalidStatement('structure');
+			headers.set(field[1], field[2]);
+		}
+		if (headers.get('OFXHEADER') !== '100' || (headers.has('DATA') && headers.get('DATA') !== 'OFXSGML')) {
+			throw new InvalidStatement('structure');
+		}
+		source = source.slice(start);
+	} else if (!/^<OFX>/i.test(source) || /<\/(?:CURDEF|DTPOSTED|TRNAMT|FITID)\s*>/i.test(source)) {
+		// Only infer headerless SGML when all required leaves omit their closing tags.
+		return source;
 	}
-	const root = xml(source, 'OFX');
+	source = source.replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
+	return source.replace(/<([\w.]+)>([^<]+)/g,
+		(whole: string, tag: string, text: string, offset: number) => {
+			if (!text.trim() || source.startsWith('</' + tag + '>', offset + whole.length)) return whole;
+			return whole + '</' + tag + '>';
+		});
+}
+
+function ofx(source: string) {
+	// Pasted text is already decoded. Reject damaged input before using bank identifiers.
+	if (source.includes('\0') || /[\p{Cs}\uFFFD]/u.test(source)) throw new InvalidStatement('structure');
+	const root = xml(ofxBody(source), 'OFX');
+	// XML character references can also introduce a replacement character.
+	if (root.textContent?.includes('\uFFFD')) throw new InvalidStatement('structure');
 	const statements = root.getElementsByTagNameNS(root.namespaceURI, 'STMTRS');
 	if (statements.length !== 1) throw new InvalidStatement('structure');
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
 	const list = child(statement, 'BANKTRANLIST');
 	if (!list) throw new InvalidStatement('structure');
+	const count = root.getElementsByTagNameNS('*', 'STMTTRN').length;
+	if (count > maxRows) throw new InvalidStatement('limit');
 	const transactions = children(list, 'STMTTRN');
-	if (transactions.length > maxRows) throw new InvalidStatement('limit');
+	if (transactions.length !== count) throw new InvalidStatement('structure');
 	const rows = transactions.map((transaction, index) => {
 		const posted = value(transaction, 'DTPOSTED');
 		const date = /^(\d{4})(\d{2})(\d{2})(?:(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?:\.\d+)?(?:\[[^\]]+\])?)?$/.exec(posted);
@@ -227,7 +251,7 @@ export function parseStatement(format: StatementFormat, input: string): Statemen
 	try {
 		const { rows, accountId } = { CSV: csv, CAMT: camt, OFX: ofx }[format](source);
 		if (!rows.length) throw new InvalidStatement('empty');
-		const ids = new Set<string>();
+		const ids = new SvelteSet<string>();
 		const lines = rows.map(({ amount, ...line }, index) => {
 			const row = index + 1;
 			if (!validId(line.id) || line.reference.length > 256 || line.description.length > 1024) {
