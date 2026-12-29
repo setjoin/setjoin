@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 python3 -B - "$@" <<'PY'
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ def read(path):
     return Path(path).read_text(encoding="utf-8")
 
 migration = "sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql"
+predecessor = "sql/dbschema/V035__longtail_r1_consolidation_and_smtp_fence.sql"
 provision = "scripts/provision-roles.sql"
 ownership = "server/crates/pg/src/operator/schema/ownership.sql"
 worker = "server/crates/worker-adapters/src/blob_gc.rs"
@@ -28,7 +30,7 @@ preimage = "server/bins/mailctl/tests/schema_preimage.py"
 rehearsal = "server/bins/mailctl/tests/v036_upgrade.py"
 roles_test = "sql/tests/rls_role_model.pg"
 policy = "sql/reducers/trg_drive_worm_policy_fn.sql"
-inputs = {p: read(p) for p in (migration, provision, ownership, worker, transfer, manifest, upgrade,
+inputs = {p: read(p) for p in (migration, predecessor, provision, ownership, worker, transfer, manifest, upgrade,
                                loader, deployment, preimage, rehearsal, roles_test, policy)}
 source = re.compile(r"^-- Source: (sql/reducers/\w+\.sql)$", re.M)
 for path in source.findall(inputs[migration]):
@@ -137,6 +139,86 @@ def check(files):
                 require(re.search(r"\bAS\s+(\$\w*\$).*?\1[^;]*;\s*\Z", statement, re.I | re.S),
                         f"incomplete function from {path}")
                 installed.setdefault(match[2], []).append(statement.strip())
+
+    # A historical guard body is required for the history-only update.
+    # New functions run only after every legacy row has been checked.
+    previous = between(files[predecessor], "CREATE OR REPLACE FUNCTION public.eas_wipe_transition_guard()",
+                       "CREATE OR REPLACE FUNCTION public.eas_partnership_apply(")
+    prior = between(previous, "AS $$", "$$;")
+    prior_digest = hashlib.sha256(prior.encode()).hexdigest()
+    ordered(ddl, "LOCK TABLE public.eas_device_partnerships IN ACCESS EXCLUSIVE MODE",
+            "DO $eas_source$", "eas_device_partnerships_policy_status_check", prior_digest,
+            "-- V036 EAS evidence.", "-- V036 EAS enrollment.",
+            "ADD COLUMN company_id bigint", 'ADD COLUMN wire_device_id text COLLATE "C"',
+            "ADD COLUMN enrollment_generation numeric", "ADD COLUMN revocation_generation numeric",
+            "ADD COLUMN policy_version numeric", "ADD COLUMN has_been_active boolean NOT NULL DEFAULT false",
+            "DROP CONSTRAINT eas_device_partnerships_policy_status_check",
+            "CHECK (policy_status IN ('offered','active','revoked','blocked','unprovisioned'))",
+            "ADD CONSTRAINT eas_enrollment_binding", "policy_version) IN (0,5)",
+            "policy_status NOT IN ('blocked','unprovisioned') OR company_id IS NOT NULL",
+            "company_id > 0 AND wire_device_id ~ '^[A-Za-z0-9]{1,32}$'",
+            "enrollment_generation BETWEEN 1 AND 18446744073709551615",
+            "enrollment_generation = trunc(enrollment_generation)",
+            "revocation_generation BETWEEN 1 AND 18446744073709551615",
+            "revocation_generation = trunc(revocation_generation)",
+            "policy_version BETWEEN 1 AND 18446744073709551615", "policy_version = trunc(policy_version)",
+            "NOT has_been_active OR policy_key >= 2", "policy_status <> 'active' OR has_been_active",
+            "SET LOCAL ROLE setjoin_worker;", "DO $eas_history$", "WHERE e.policy_key >= 2",
+            "UPDATE public.eas_device_partnerships e SET has_been_active = true",
+            "e.tenant_id=p.tenant_id AND e.user_id=p.user_id",
+            "e.mailbox_id=p.mailbox_id AND e.device_id=p.device_id",
+            "RETURNING to_jsonb(e) = (p.evidence ||", "count(*) FILTER (WHERE preserved)",
+            "e.has_been_active IS DISTINCT FROM (e.policy_key >= 2)",
+            "SET LOCAL ROLE NONE;", "VALIDATE CONSTRAINT eas_activation_history",
+            "CREATE OR REPLACE FUNCTION public.eas_wipe_transition_guard()",
+            "CREATE OR REPLACE FUNCTION public.eas_partnership_transition(",
+            "CREATE OR REPLACE FUNCTION public.eas_partnership_apply(",
+            "CREATE OR REPLACE FUNCTION public.eas_partnership_apply_bound(")
+    require("DO $eas_history$" not in local, "grant repair cannot infer historical activations")
+    require(not re.search(r"\b(?:DISABLE TRIGGER|NO FORCE ROW LEVEL SECURITY|DISABLE ROW LEVEL SECURITY|"
+                          r"session_replication_role)\b", ddl, re.I), "EAS migration bypasses evidence protection")
+    for marker in ("EAS evidence", "EAS enrollment contract", "enrollment and retention bodies"):
+        contract = between(ddl, f"-- V036 {marker}.", f"-- End V036 {marker}.")
+        require(contract in local, f"{marker} provisioning drift")
+        proof = between(contract, "  IF NOT (\n", "\n  ) THEN")
+        require(" ".join(proof.split()) in " ".join(files[ownership].split()),
+                f"{marker} operator verification drift")
+    evidence = between(ddl, "-- V036 EAS evidence.", "-- End V036 EAS evidence.")
+    ordered(evidence, "c.relrowsecurity AND c.relforcerowsecurity",
+            "pol.polname='eas_device_partnerships_select' AND pol.polcmd='r'",
+            "pg_catalog.pg_get_expr(pol.polqual,pol.polrelid)",
+            "g.grantor<>c.relowner OR g.is_grantable", "pg_catalog.aclexplode(a.attacl)",
+            "t.tgenabled='O' AND t.tgtype=23 AND t.tgqual IS NULL",
+            "trg_eas_mailbox_owner_guard", "t.tgattr::text='2 1 3'",
+            "trg_eas_wipe_transition_guard", "t.tgattr::text=''",
+            "eas_policy_phase", "eas_wipe_evidence", "eas_delivery_evidence",
+            "pg_catalog.pg_get_constraintdef(k.oid) IS DISTINCT FROM wanted.definition")
+    ordered(installed["eas_wipe_transition_guard"][0], "Immutable EAS binding",
+            "NEW.policy_key < OLD.policy_key", "OLD.has_been_active AND NOT NEW.has_been_active",
+            "Invalid EAS policy replacement", "public.ex13_lock_mailbox(",
+            "l.access_state='active'", "Immutable EAS issuance history",
+            "NEW.wipe_state,NEW.wipe_requested_by", "Wipe delivery must be committed")
+    ordered(installed["eas_partnership_transition"][0], "public.ex13_lock_mailbox(",
+            "Stale EAS binding", "EAS grant exhausted", "Device blocked",
+            "v_row.policy_status := 'unprovisioned'", "v_row.policy_status := 'blocked'",
+            "v_row.grant_generation <= 9223372036854775805",
+            "v_row.policy_key + v_row.policy_key % 2 <= 4294967293",
+            "v_row.has_been_active := true", "e.grant_generation = p_grant_generation")
+    ordered(installed["eas_partnership_apply"][0], "p_policy_key bigint DEFAULT NULL",
+            "SECURITY DEFINER", "public.eas_partnership_transition(")
+    ordered(installed["eas_partnership_apply_bound"][0], "SECURITY DEFINER",
+            'p_wire_device_id COLLATE "C"', "Invalid EAS binding", "public.eas_partnership_transition(")
+    digest_checks = between(ddl, "-- V036 enrollment and retention bodies.",
+                            "-- End V036 enrollment and retention bodies.")
+    for name in ("chat_channel_set_classification", "ex13_lock_mailbox", "eas_wipe_transition_guard",
+                 "eas_partnership_transition", "eas_partnership_apply", "eas_partnership_apply_bound",
+                 "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy"):
+        statement = installed[name][0]
+        header, body, _ = statement.split("$$", 2)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        defaults = len(re.findall(r"\bDEFAULT\b", header, re.I))
+        require(re.search(rf"\('public\.{name}\([^']*\)',\s*'{digest}', {defaults}\)", digest_checks),
+                f"installed body or defaults do not match {name}")
 
     def acl(text):
         return between(text, "-- V036 function matrix.", "-- End V036 function matrix.")
@@ -254,14 +336,24 @@ def check(files):
             "v_where, v_order, p_limit, p_position", "USING p_mailbox_id")
     definers = re.findall(r"\('(public\.\w+\([^']*\))', (true|false), true, true, true,", values)
     definer_names = {sig.split("(")[0].removeprefix("public.") for sig, _ in definers}
-    require(definer_names == {"blob_live_catalog", "drive_bound_chunk_size_matches",
+    require(definer_names == {"blob_live_catalog", "chat_channel_set_classification",
+            "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
             "drive_member_grant", "drive_share_approval_decide", "drive_worm_pending",
             "guest_set_status", "imap_batch_copy", "meeting_join_request_create",
             "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
     require({sig for sig,app in definers if app=="false"} ==
-            {"public.blob_live_catalog()", "public.trg_drive_worm_policy_fn()"},
-            "only the live catalog and the policy trigger deny app execution among V036 definers")
+            {"public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
+             "public.trg_drive_worm_policy_fn()"}, "unexpected app grant on a V036 private definer")
+    bound_args = "bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric"
+    for signature in ("eas_wipe_transition_guard()", "ex13_lock_mailbox(bigint,bigint,boolean,boolean)",
+                      f"eas_partnership_transition({bound_args})"):
+        require(f"('public.{signature}', false, true, true, false, false, NULL)" in values,
+                f"{signature} must remain a worker-owned private invoker")
+    for signature in ("eas_partnership_apply(bigint,bigint,text,bigint,bigint)",
+                      f"eas_partnership_apply_bound({bound_args})"):
+        require(f"('public.{signature}', true, true, true, true, true, NULL)" in values,
+                f"{signature} must remain a UTC worker definer with both callers")
     for path in (roles_test, rehearsal):
         cases = between(files[path], "WITH expected(signature, app_entry) AS (VALUES", "SELECT ")
         tested = re.findall(r"\('(public\.\w+\([^']*\))', (true|false)\)", cases)
@@ -286,10 +378,26 @@ def check(files):
     ordered(installed["chat_messages_page"][0], "p_user_id::text IS DISTINCT FROM v_actor",
             "m.channel_id = p_channel_id AND m.user_id = p_user_id",
             "p_since_seq > v_high_water", "ERRCODE='BZ011'")
-    ordered(installed["drive_worm_policy"][0], "vc.stream='content'", "max(until_at)",
-            "bool_or(worm_mode='compliance')", "greatest(c.retain_until,r.until_at,",
+    ordered(installed["drive_worm_policy"][0], "v.id AS version_id,v.file_node_id",
+            "vc.stream='content'", "max(until_at)", "bool_or(worm_mode='compliance')",
+            "a.version_id=f.version_id AND a.file_node_id=f.file_node_id",
+            "m.id=a.message_id AND m.channel_id=a.channel_id", "ch.id=m.channel_id",
+            "greatest(c.retain_until,r.until_at,",
             "CASE WHEN isfinite(c.worm_applied_until) THEN c.worm_applied_until END")
-    ordered(installed["drive_file_put_version"][0], "v_saved_at+make_interval(days=>v_ret)>now()",
+    ordered(installed["chat_channel_set_classification"][0],
+            "public.rls_caller_is_privileged()", "PERFORM chat_access_audit(",
+            "a.channel_id=m.channel_id AND a.message_id=m.id",
+            "v.id=a.version_id AND v.file_node_id=a.file_node_id",
+            "ORDER BY c.scope_key,c.sha256 FOR UPDATE OF c", "FROM public.drive_worm_policy(",
+            "greatest(c.retain_until,v_until,v_drive_until", "v_worm='compliance' AND v_mode='compliance'")
+    ordered(installed["trg_drive_vc_refcount_inc_fn"][0], "NEW.stream='content'",
+            "DELETE FROM public.drive_upload_authorizations ua", "v.id=NEW.version_id",
+            "v.merged_from_version_id IS NULL", "v.author_user_id::text=current_setting('app.current_user_id',true)",
+            "ua.user_id=v.author_user_id AND ua.space_id=v.space_id AND ua.target_node_id=v.file_node_id",
+            "ua.scope_key=NEW.scope_key AND ua.sha256=NEW.chunk_sha256",
+            "ua.acl_epoch=g.epoch AND ua.expires_at>now()", "UPDATE public.drive_chunks SET ref_count=ref_count+1")
+    ordered(installed["drive_file_put_version"][0], "actor does not match authenticated context",
+            "v_saved_at+make_interval(days=>v_ret)>now()",
             "vc.version_id=v_vid AND vc.stream='content'", "GROUP BY vc.scope_key ORDER BY vc.scope_key",
             "ORDER BY m.c->>'sha256',m.ord")
     ordered(installed["drive_file_restore_source"][0], "public.drive_tree_lock(v_space)",
@@ -385,6 +493,19 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (migration, "WHERE e.policy_key >= 2", "WHERE e.policy_key >= 3"),
+        (migration, "ADD COLUMN has_been_active boolean NOT NULL DEFAULT false",
+                    "ADD COLUMN has_been_active boolean NOT NULL DEFAULT true"),
+        (migration, "policy_version) IN (0,5)", "policy_version) IN (0,1,5)"),
+        (ownership, "t.tgattr::text='2 1 3'", "t.tgattr::text='2 3'"),
+        (ownership, "k.conname=wanted.name", "k.conname<>wanted.name"),
+        (provision, "p.pronargdefaults<>wanted.defaults", "false"),
+        (migration, "a.version_id=f.version_id AND a.file_node_id=f.file_node_id", "a.file_node_id=f.file_node_id"),
+        (migration, "ua.acl_epoch=g.epoch AND ua.expires_at>now()", "ua.acl_epoch=g.epoch"),
+        (ownership, "chat_channel_set_classification(bigint,bigint,text)', false, true",
+                    "chat_channel_set_classification(bigint,bigint,text)', true, true"),
+        (provision, "eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', false, true, true, false",
+                    "eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', false, true, true, true"),
         (policy, "FROM PUBLIC, setjoin_app;", "FROM PUBLIC;"),
         (migration, "NEW.classification='gxp' AND (OLD.classification,OLD.retention_days",
                     "NEW.classification='gxp' AND (NEW.classification,OLD.retention_days"),

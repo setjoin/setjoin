@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(16);
+SELECT plan(19);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -101,10 +101,13 @@ SELECT is(
 -- V036 direct grants are distinct from inherited worker execution.
 WITH expected(signature, app_entry) AS (VALUES
   ('public.blob_live_catalog()', false),
+  ('public.chat_channel_set_classification(bigint,bigint,text)', false),
   ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
   ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
   ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
   ('public.drive_worm_pending(bigint)', true),
+  ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)', true),
+  ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', true),
   ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
   ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
   ('public.meeting_join_request_create(text,text,bigint)', true),
@@ -195,6 +198,42 @@ SELECT is(
     || ' OR (old.worm_mode IS DISTINCT FROM new.worm_mode))))'
   ],
   'Drive retention triggers use the exact event, relation, function and policy condition');
+
+-- Both policy entry points run in the worker definer. Only that worker
+-- may enter the locked transition and its mailbox and wipe helpers.
+WITH expected(signature) AS (VALUES
+  ('public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)'),
+  ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)'),
+  ('public.eas_wipe_transition_guard()')
+)
+SELECT is(
+  (SELECT count(*) FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE NOT p.prosecdef AND p.proowner='setjoin_worker'::regrole
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+      AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND (SELECT count(*)=1 AND bool_and(g.grantee=p.proowner AND g.grantor=p.proowner
+                     AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+           FROM aclexplode(p.proacl) g)),
+  (SELECT count(*) FROM expected),
+  'EAS internal transition, mailbox lock and wipe guard are private worker invokers');
+
+SELECT ok(
+  (SELECT relrowsecurity AND relforcerowsecurity
+      AND has_table_privilege('setjoin_app',oid,'SELECT')
+      AND NOT has_table_privilege('setjoin_app',oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+      AND NOT has_any_column_privilege('setjoin_app',oid,'INSERT,UPDATE,REFERENCES')
+      AND (SELECT count(*)=1 AND bool_and(polcmd='r' AND polroles=ARRAY['setjoin_app'::regrole::oid])
+             FROM pg_policy WHERE polrelid=c.oid)
+    FROM pg_class c WHERE oid='public.eas_device_partnerships'::regclass),
+  'EAS partnerships retain one application read policy and no direct write path');
+
+SELECT ok(
+  (SELECT relrowsecurity AND relforcerowsecurity
+      AND (SELECT count(*)=1 AND bool_and(polcmd='r' AND polname='drive_upload_authorizations_self')
+             FROM pg_policy WHERE polrelid=c.oid)
+    FROM pg_class c WHERE oid='public.drive_upload_authorizations'::regclass),
+  'the manifest trigger consumes proofs without introducing an app write policy');
 
 SELECT * FROM finish();
 ROLLBACK;

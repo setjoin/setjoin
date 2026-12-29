@@ -179,6 +179,7 @@ BEGIN
     ('public.calendar_subscription_refresh(bigint,bigint,jsonb)', false, true, false, false, false, NULL),
     ('public.calendar_subscription_create(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.calendar_subscription_delete(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.chat_channel_set_classification(bigint,bigint,text)', false, true, true, true, false, NULL),
     ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
@@ -193,6 +194,11 @@ BEGIN
     ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
     ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
     ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
+    ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)', false, true, true, false, false, NULL),
+    ('public.eas_wipe_transition_guard()', false, true, true, false, false, NULL),
+    ('public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', false, true, true, false, false, NULL),
+    ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)', true, true, true, true, true, NULL),
+    ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', true, true, true, true, true, NULL),
     ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
     ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
@@ -342,6 +348,84 @@ BEGIN
     END IF;
     -- End V036 queue defaults and sequence.
   END IF;
+
+  -- V036 EAS evidence. Verify before any blanket grants or column changes.
+  IF NOT (
+    EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+       WHERE c.oid=pg_catalog.to_regclass('public.eas_device_partnerships')
+         AND c.relkind='r' AND c.relpersistence='p' AND c.relrowsecurity AND c.relforcerowsecurity
+         AND c.relowner=(SELECT relowner FROM pg_catalog.pg_class
+                         WHERE oid=pg_catalog.to_regclass('public.schema_migrations'))
+         AND NOT pg_catalog.pg_has_role('setjoin_app',c.relowner,'MEMBER')
+         AND (SELECT count(*)=1 AND bool_and((
+                pol.polname='eas_device_partnerships_select' AND pol.polcmd='r'
+                AND pol.polpermissive AND pol.polroles=ARRAY['setjoin_app'::regrole::oid]
+                AND pol.polwithcheck IS NULL AND pg_catalog.regexp_replace(
+                  pg_catalog.replace(pg_catalog.pg_get_expr(pol.polqual,pol.polrelid),'public.',''),
+                  '[[:space:]]+', ' ', 'g') =
+                  '((tenant_id = ( SELECT (NULLIF(current_setting(''app.current_tenant_id''::text, true),'
+                  || ' ''''::text))::bigint AS "nullif")) AND (mailbox_id = ( SELECT'
+                  || ' (NULLIF(current_setting(''app.current_mailbox_id''::text, true), ''''::text))::bigint AS'
+                  || ' "nullif")) AND (EXISTS ( SELECT 1 FROM (mailboxes m JOIN users u ON (((u.id = m.user_id)'
+                  || ' AND u.enabled AND (u.domain_id = m.domain_id)))) WHERE ((m.id ='
+                  || ' eas_device_partnerships.mailbox_id) AND (m.domain_id = eas_device_partnerships.tenant_id)'
+                  || ' AND m.enabled AND mailbox_lifecycle_access_allowed(m.id) AND (u.id = ( SELECT'
+                  || ' (NULLIF(current_setting(''app.current_user_id''::text, true), ''''::text))::bigint AS'
+                  || ' "nullif")) AND (u.id = eas_device_partnerships.user_id)))))'
+              ) IS TRUE)
+              FROM pg_catalog.pg_policy pol WHERE pol.polrelid=c.oid)
+         AND NOT EXISTS (
+           SELECT FROM pg_catalog.aclexplode(c.relacl) g
+            WHERE g.grantor<>c.relowner OR g.is_grantable OR NOT (
+              g.grantee=c.relowner
+              OR (g.grantee='setjoin_app'::regrole AND g.privilege_type='SELECT')
+              OR (g.grantee='setjoin_worker'::regrole
+                  AND g.privilege_type IN ('SELECT','INSERT','UPDATE','DELETE'))))
+         AND NOT EXISTS (
+           SELECT FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+            WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND g.grantee<>c.relowner)
+         AND (SELECT count(*)=2 AND bool_and((
+                t.tgenabled='O' AND t.tgtype=23 AND t.tgqual IS NULL AND t.tgnargs=0
+                AND t.tgconstraint=0 AND (
+                  (t.tgname='trg_eas_mailbox_owner_guard' AND t.tgattr::text='2 1 3'
+                   AND t.tgfoid=pg_catalog.to_regprocedure('public.eas_mailbox_owner_guard()'))
+                  OR (t.tgname='trg_eas_wipe_transition_guard' AND t.tgattr::text=''
+                      AND t.tgfoid=pg_catalog.to_regprocedure('public.eas_wipe_transition_guard()'))
+                )) IS TRUE)
+              FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal)
+         AND NOT EXISTS (
+             SELECT FROM (VALUES
+               ('eas_policy_phase',
+                'CHECK ((((policy_status = ''revoked''::text) = (revoked_at IS NOT NULL)) AND ((policy_status'
+                || ' <> ''offered''::text) OR (((policy_key % (2)::bigint) = 1) AND (policy_key <'
+                || ' ''4294967295''::bigint))) AND ((policy_status <> ''active''::text) OR ((policy_key %'
+                || ' (2)::bigint) = 0))))'),
+               ('eas_wipe_evidence',
+                'CHECK ((((wipe_state <> ''none''::text) = (wipe_requested_at IS NOT NULL)) AND ((wipe_state'
+                || ' <> ''none''::text) = (wipe_requested_by IS NOT NULL)) AND ((wipe_state = ANY'
+                || ' (ARRAY[''acknowledged''::text, ''executed''::text])) = (wipe_acked_at IS NOT NULL)) AND'
+                || ' ((wipe_state = ''executed''::text) = (wipe_executed_at IS NOT NULL)) AND ((wipe_state ='
+                || ' ''none''::text) OR ((policy_status = ''revoked''::text) AND (revoked_at <='
+                || ' wipe_requested_at))) AND ((wipe_acked_at IS NULL) OR (wipe_acked_at >='
+                || ' wipe_requested_at)) AND ((wipe_executed_at IS NULL) OR (wipe_executed_at >='
+                || ' wipe_acked_at))))'),
+               ('eas_delivery_evidence',
+                'CHECK ((((wipe_delivered_at IS NULL) = (wipe_delivery_generation IS NULL)) AND'
+                || ' ((wipe_delivered_at IS NULL) OR ((wipe_state <> ''none''::text) AND (wipe_requested_at IS'
+                || ' NOT NULL) AND (wipe_delivered_at >= wipe_requested_at) AND (wipe_delivery_generation > 0)'
+                || ' AND (wipe_delivery_generation <= grant_generation) AND ((wipe_acked_at IS NULL) OR'
+                || ' (wipe_acked_at >= wipe_delivered_at))))))')
+             ) AS wanted(name,definition)
+             LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid AND k.conname=wanted.name
+             WHERE k.oid IS NULL OR k.contype <> 'c' OR NOT k.convalidated OR k.connoinherit
+                OR pg_catalog.pg_get_constraintdef(k.oid) IS DISTINCT FROM wanted.definition
+           )
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 requires intact EAS evidence, grants and isolation';
+  END IF;
+  -- End V036 EAS evidence.
 
   -- V023 created two invokers with PostgreSQL's default PUBLIC execution.
   -- Only a pristine installer can still have that first-load ACL. The
@@ -1740,6 +1824,100 @@ BEGIN
     RAISE EXCEPTION 'V036 requires cluster GRANT SET ON PARAMETER % TO setjoin_owner before schema apply or repair',
       v_missing_settings USING ERRCODE = '42501';
   END IF;
+  -- V036 enrollment and retention bodies. A grants retry cannot replace
+  -- stale executable code. Compare prosrc across LF and CRLF reloads.
+  IF NOT (
+    NOT EXISTS (
+      SELECT FROM (VALUES
+        ('public.chat_channel_set_classification(bigint,bigint,text)',
+         'ce05f5171b4a47dc92f70f64e50b8cd4c97711fb44416c90bba4541b330a1c8e', 0),
+        ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)',
+         '2ad15c4965846c31be051bd2be03bb9d6227bf0c49b0e833e996c0358ee078a0', 1),
+        ('public.eas_wipe_transition_guard()',
+         '551464ef7385f38f04320e151da9ea9d1dd2bb8d935d22f4d2e25a0ddcf9634d', 0),
+        ('public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)',
+         '2dbee49186ecf459f743fb0f0931e71b58315f1c1b1555c5f1952c403e6aead5', 0),
+        ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)',
+         '770d0e9c39ee3065d1efc89e65a1fc0b69cb53ada91198b13bae71307e371a3b', 1),
+        ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)',
+         '5f2e98d9d968ab39e029674077f736c4cd3cb8d989aeb47c018839cdc0cacb11', 0),
+        ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)',
+         '10b74b96828ce3b2cb92a9ec3adfcbb7caf89640d4e418ccad4c7d433d68b0ef', 1),
+        ('public.trg_drive_vc_refcount_inc_fn()',
+         'd72a2aeedf9b87a978dc4c2b4c6a1adc9fae3a4a945469324fd0f192f1d4568b', 0),
+        ('public.drive_worm_policy(text,text)',
+         'c0c76734b5fb5fba75305be86f35b040d52cd4181e7382a7df5a6b2e95015043', 0)
+      ) AS wanted(signature,source_sha256,defaults)
+      LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
+      WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
+         OR pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+              pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') IS DISTINCT FROM wanted.source_sha256
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 enrollment or retention definition drift';
+  END IF;
+  -- End V036 enrollment and retention bodies.
+
+  -- V036 EAS enrollment contract. A grants retry never reconstructs a binding.
+  IF NOT (
+    EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+       WHERE c.oid=pg_catalog.to_regclass('public.eas_device_partnerships')
+         AND pg_catalog.has_table_privilege('setjoin_app',c.oid,'SELECT')
+         AND NOT pg_catalog.has_table_privilege('setjoin_app',c.oid,
+                'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+         AND NOT pg_catalog.has_any_column_privilege('setjoin_app',c.oid,'INSERT,UPDATE,REFERENCES')
+         AND pg_catalog.has_table_privilege('setjoin_worker',c.oid,'SELECT')
+         AND pg_catalog.has_table_privilege('setjoin_worker',c.oid,'INSERT')
+         AND pg_catalog.has_table_privilege('setjoin_worker',c.oid,'UPDATE')
+         AND pg_catalog.has_table_privilege('setjoin_worker',c.oid,'DELETE')
+         AND NOT pg_catalog.has_table_privilege('setjoin_worker',c.oid,'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+         AND NOT EXISTS (
+           SELECT FROM (VALUES
+             ('company_id','bigint'::regtype), ('wire_device_id','text'::regtype),
+             ('enrollment_generation','numeric'::regtype), ('revocation_generation','numeric'::regtype),
+             ('policy_version','numeric'::regtype), ('has_been_active','boolean'::regtype)
+           ) AS wanted(name,kind)
+           LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attname=wanted.name
+           LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+           WHERE a.attnum IS NULL OR a.attisdropped OR a.attgenerated<>'' OR a.attidentity<>''
+              OR a.atttypid<>wanted.kind OR a.atttypmod<>-1
+              OR (wanted.name='wire_device_id' AND a.attcollation<>'pg_catalog."C"'::regcollation)
+              OR a.attnotnull<>(wanted.name='has_been_active')
+              OR pg_catalog.pg_get_expr(d.adbin,d.adrelid) IS DISTINCT FROM
+                 CASE WHEN wanted.name='has_been_active' THEN 'false' END
+         )
+         AND NOT EXISTS (
+             SELECT FROM (VALUES
+               ('eas_device_partnerships_policy_status_check',
+                'CHECK ((policy_status = ANY (ARRAY[''offered''::text, ''active''::text, ''revoked''::text,'
+                || ' ''blocked''::text, ''unprovisioned''::text])))'),
+               ('eas_enrollment_binding',
+                'CHECK (((num_nonnulls(company_id, wire_device_id, enrollment_generation,'
+                || ' revocation_generation, policy_version) = ANY (ARRAY[0, 5])) AND ((policy_status <> ALL'
+                || ' (ARRAY[''blocked''::text, ''unprovisioned''::text])) OR (company_id IS NOT NULL))))'),
+               ('eas_enrollment_limits',
+                'CHECK (((company_id > 0) AND (wire_device_id ~ ''^[A-Za-z0-9]{1,32}$''::text) AND'
+                || ' ((enrollment_generation >= (1)::numeric) AND (enrollment_generation <='
+                || ' ''18446744073709551615''::numeric)) AND (enrollment_generation ='
+                || ' trunc(enrollment_generation)) AND ((revocation_generation >= (1)::numeric) AND'
+                || ' (revocation_generation <= ''18446744073709551615''::numeric)) AND (revocation_generation ='
+                || ' trunc(revocation_generation)) AND ((policy_version >= (1)::numeric) AND (policy_version'
+                || ' <= ''18446744073709551615''::numeric)) AND (policy_version = trunc(policy_version))))'),
+               ('eas_activation_history',
+                'CHECK ((((NOT has_been_active) OR (policy_key >= 2)) AND ((policy_status <>'
+                || ' ''active''::text) OR has_been_active)))')
+             ) AS wanted(name,definition)
+             LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid AND k.conname=wanted.name
+             WHERE k.oid IS NULL OR k.contype <> 'c' OR NOT k.convalidated OR k.connoinherit
+                OR pg_catalog.pg_get_constraintdef(k.oid) IS DISTINCT FROM wanted.definition
+           )
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 requires exact EAS enrollment and activation constraints';
+  END IF;
+  -- End V036 EAS enrollment contract.
+
   -- V036 Drive trigger bindings. Check function OIDs separately from the
   -- deparsed event and predicate because the function prefix follows search_path.
   IF NOT (
