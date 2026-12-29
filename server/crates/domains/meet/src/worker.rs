@@ -1007,22 +1007,19 @@ fn overdue_egress<'a>(
     now: Instant,
     now_ns: i64,
 ) -> Vec<&'a str> {
-    // STARTING can appear without either timestamp before the start call
-    // returns its ID for binding. Give it the same grace from first sight.
+    // ListEgress falls back to updatedAt when startedAt is absent. Updates
+    // must not extend the binding grace beyond first sight of an unbound job.
     let mut pending = HashMap::new();
     let mut overdue = Vec::new();
     for (id, active, started) in live {
         if !active || known.contains(id) {
             continue;
         }
-        let due = if *started == 0 {
-            let first = untimed.get(id).copied().unwrap_or(now);
-            pending.insert(id.clone(), first);
-            now.duration_since(first) >= Duration::from_secs(REQUESTED_GRACE as u64)
-        } else {
-            now_ns - started >= REQUESTED_GRACE * 1_000_000_000
-        };
-        if due {
+        let first = untimed.get(id).copied().unwrap_or(now);
+        pending.insert(id.clone(), first);
+        if (*started > 0 && now_ns - started >= REQUESTED_GRACE * 1_000_000_000)
+            || now.duration_since(first) >= Duration::from_secs(REQUESTED_GRACE as u64)
+        {
             overdue.push(id.as_str());
         }
     }
@@ -1083,6 +1080,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refreshing_egress_timestamps_cannot_extend_binding_grace() {
+        let first = Instant::now();
+        let grace = Duration::from_secs(REQUESTED_GRACE as u64);
+        let mut pending = HashMap::new();
+        let mut known = HashSet::new();
+        for elapsed in [Duration::ZERO, grace - Duration::from_nanos(1), grace] {
+            let now_ns = 1 + elapsed.as_nanos() as i64;
+            let live = [
+                ("orphan".to_owned(), true, now_ns),
+                ("binding".to_owned(), true, now_ns),
+            ];
+            if elapsed == grace {
+                known.insert("binding".to_owned());
+            }
+            let due = overdue_egress(&live, &known, &mut pending, first + elapsed, now_ns);
+            if elapsed < grace {
+                assert!(due.is_empty());
+            } else {
+                assert_eq!(due, ["orphan"]);
+            }
+        }
+    }
+
+    #[test]
     fn untimed_egress_gets_binding_grace_and_only_persistent_orphans_are_stopped() {
         let first = Instant::now();
         let deadline = first + Duration::from_secs(REQUESTED_GRACE as u64);
@@ -1109,7 +1130,10 @@ mod tests {
             overdue_egress(&live, &known, &mut untimed, deadline, now_ns),
             ["orphan", "old"]
         );
-        assert_eq!(untimed, HashMap::from([("orphan".into(), first)]));
+        assert_eq!(
+            untimed,
+            HashMap::from([("orphan".into(), first), ("old".into(), first)])
+        );
         assert!(overdue_egress(&[], &known, &mut untimed, deadline, now_ns).is_empty());
         assert!(untimed.is_empty());
     }
