@@ -162,6 +162,42 @@ fn with_authorized_skips_callback_and_retires_on_stop_or_consolidation_write() {
 }
 
 #[test]
+fn misrouted_live_sample_cannot_mask_a_bound_consolidation_write() {
+    let delayed = LiveAuthority {
+        session: SessionScope {
+            generation: 3,
+            ..SESSION
+        },
+        ..LIVE
+    };
+    let ids = [41, 42];
+    let mut fence = bound(CompanyScope::GroupConsolidationReadOnly(ids.to_vec()));
+    for (caller, operation, remains_active) in [
+        (SESSION, Operation::Read, true),
+        (delayed.session, Operation::Write, true),
+        (SESSION, Operation::Write, false),
+    ] {
+        let result = fence.authorize(
+            caller,
+            Target::GroupConsolidation(&ids),
+            operation,
+            Some(delayed),
+            NOW,
+        );
+        assert!(matches!(result, Err(SessionError::Locked)));
+        assert_eq!(
+            check(
+                &mut fence,
+                Target::GroupConsolidation(&ids),
+                Operation::Read
+            ),
+            remains_active
+        );
+    }
+    assert!(fence.session.guard.is_none() && fence.session.offline.is_none());
+}
+
+#[test]
 fn rollback_from_bind_or_a_later_observation_is_terminal_inside_the_grant_window() {
     for high in [NOW + 1, NOW + 10] {
         let mut fence =
