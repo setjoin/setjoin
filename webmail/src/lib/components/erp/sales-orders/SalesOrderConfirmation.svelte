@@ -14,7 +14,11 @@
 
 	let { enabled = false, access, order, fulfillment, onConfirm }: Props = $props();
 	const statusId = $props.id();
-	const view = $derived(validateSalesOrder({ enabled, access, order, fulfillment }));
+	let validationRevision = $state(0);
+	const view = $derived.by(() => {
+		void validationRevision;
+		return validateSalesOrder({ enabled, access, order, fulfillment });
+	});
 	// Compare validated values so refreshing equivalent snapshots keeps the submission lock.
 	const confirmationKey = $derived.by(() => {
 		if (!view.request || !view.review || !access || !order) return null;
@@ -83,9 +87,12 @@
 	onDestroy(() => { revision++; });
 
 	async function submit() {
+		if (!canSubmit) return;
+		// Plain props can change in place without invalidating the cached review.
+		validationRevision++;
 		const request = view.request;
 		const send = onConfirm;
-		if (!request || !canSubmit) return;
+		if (!request) return;
 		// Props can change before the displayed review and button label update.
 		if (confirmationKey !== prevKey || !!send !== prevHasCallback) return;
 		if (!send) {
@@ -100,6 +107,8 @@
 			if (submittedRevision === revision) phase = 'requested';
 		} catch {
 			if (submittedRevision === revision) phase = 'failed';
+		} finally {
+			if (submittedRevision === revision) validationRevision++;
 		}
 	}
 </script>
