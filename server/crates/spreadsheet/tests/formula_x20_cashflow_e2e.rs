@@ -94,6 +94,39 @@ fn replacing_text_with_numeric_zero_adds_a_discount_period() {
 }
 
 #[test]
+fn npv_zero_periods_do_not_overflow_or_hide_input_errors() {
+    // X20 discounts the two units at periods 1 and 3, giving 2 + 8
+    // (or -2 - 8). Only a nonzero final amount needs the factor 2^1028.
+    exercise(
+        &[("A1", N(1.0))],
+        ("A1", N(0.0)),
+        5,
+        &[
+            (
+                "B1",
+                "NPV(-50%,{1,0,1},SEQUENCE(1024,1,0,0),A1)",
+                error("#NUM!"),
+                N(10.0),
+            ),
+            (
+                "B2",
+                "NPV(-150%,{1,0,1},SEQUENCE(1024,1,0,0),A1)",
+                error("#NUM!"),
+                N(-10.0),
+            ),
+            (
+                "B3",
+                "NPV(-50%,SEQUENCE(1024,1,0,0),1/A1)",
+                error("#NUM!"),
+                error("#DIV/0!"),
+            ),
+            ("B4", "NPV(-1,A1)", error("#DIV/0!"), error("#DIV/0!")),
+            ("B5", "IFERROR(B1,0)", N(0.0), N(10.0)),
+        ],
+    );
+}
+
+#[test]
 fn modified_return_uses_both_rates_and_propagates_an_input_error() {
     // The outlays cost 100 + 121/1.1^2 = 200 today. The receipts grow to
     // 50*1.2^2 + 194.2 = 266.2 in three periods, a 10% compound return.

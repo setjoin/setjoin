@@ -508,21 +508,6 @@ pub(crate) fn filter_arguments(name: &str, args: &[Expr]) -> std::ops::Range<usi
     }
 }
 
-fn hidden(tag: &str) -> bool {
-    if !tag.contains("hidden") {
-        return false;
-    }
-    let compact: String = tag.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    [
-        "hidden=\"1\"",
-        "hidden='1'",
-        "hidden=\"true\"",
-        "hidden='true'",
-    ]
-    .iter()
-    .any(|s| compact.contains(s))
-}
-
 fn filter_columns<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
     start: CellAddr,
@@ -584,7 +569,7 @@ pub(crate) fn filter_inputs(
         for (column, _) in columns {
             for (&r, row) in source.rows.range(lo..=hi) {
                 charge(row.open.len())?;
-                if hidden(&row.open) {
+                if row.hidden {
                     inputs.push(CellAddr::new(r, column)?);
                 }
             }
@@ -718,7 +703,7 @@ impl Options {
             if !ctx.charge_text(&row.open) {
                 return Err(Value::error(ERR_VALUE));
             }
-            if hidden(&row.open)
+            if row.hidden
                 && (matches!(self.rows, RowPolicy::SkipHidden) || filtered(sheet, addr.row(), ctx)?)
             {
                 return Ok(false);

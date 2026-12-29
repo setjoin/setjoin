@@ -232,3 +232,64 @@ fn wildcard_lookup_retracts_its_spill_on_a_miss_and_restores_it_on_a_hit() -> Re
     assert_eq!(book.spill_anchor_of(0, a1("H1")), Some(a1("G1")));
     Ok(())
 }
+
+#[test]
+fn reverse_wildcards_count_source_characters_and_preserve_selected_errors() -> Result<()> {
+    let mut book = Workbook::new();
+    for (addr, value) in [
+        ("A1", Text("Ipek".into())),
+        ("A2", Text("İpek".into())),
+        ("B1", Number(7.0)),
+        ("B2", Error("#N/A".into())),
+        ("C1", Text("?PEK".into())),
+        ("C2", Number(-1.0)),
+    ] {
+        book.set_cell_value(0, a1(addr), value)?;
+    }
+    book.set_formula(0, a1("D1"), "_xlfn.XMATCH(C1,A1:A2,2,C2)")?;
+    book.set_formula(0, a1("E1"), "_xlfn.XLOOKUP(C1,A1:A2,B1:B2,99,2,C2)")?;
+    assert!(!book.recalculate()?.has_cycles());
+    let reverse = [("D1", Number(2.0)), ("E1", Error("#N/A".into()))];
+    check(&book, &reverse);
+
+    book.set_cell_value(0, a1("C2"), Number(1.0))?;
+    book.recalculate_incremental()?;
+    check(&book, &[("D1", Number(1.0)), ("E1", Number(7.0))]);
+
+    book.set_cell_value(0, a1("C2"), Error("#NUM!".into()))?;
+    book.recalculate_incremental()?;
+    check(
+        &book,
+        &[("D1", Error("#NUM!".into())), ("E1", Error("#NUM!".into()))],
+    );
+
+    book.set_cell_value(0, a1("C2"), Number(-1.0))?;
+    book.recalculate_incremental()?;
+    let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+    check(&reopened, &reverse);
+    reopened.recalculate()?;
+    check(&reopened, &reverse);
+
+    // Neither a second '?' nor a literal I can split the expansion of İ.
+    let missing = [("D1", Error("#N/A".into())), ("E1", Number(99.0))];
+    for pattern in ["??PEK", "I?PEK"] {
+        reopened.set_cell_value(0, a1("C1"), Text(pattern.into()))?;
+        reopened.recalculate_incremental()?;
+        check(&reopened, &missing);
+    }
+
+    // Appending a star that matches nothing must preserve final sigma and
+    // the selected error, including after saving and recalculating.
+    reopened.set_cell_value(0, a1("A1"), Text("ΝΙΚΟΣ".into()))?;
+    reopened.set_cell_value(0, a1("A2"), Text("νικος".into()))?;
+    for pattern in ["ΝΙΚΟΣ", "ΝΙΚΟΣ*"] {
+        reopened.set_cell_value(0, a1("C1"), Text(pattern.into()))?;
+        reopened.recalculate_incremental()?;
+        check(&reopened, &reverse);
+    }
+    let mut saved = Workbook::from_bytes(&reopened.to_bytes()?)?;
+    check(&saved, &reverse);
+    saved.recalculate()?;
+    check(&saved, &reverse);
+    Ok(())
+}

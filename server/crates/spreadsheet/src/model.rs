@@ -1796,7 +1796,14 @@ impl Workbook {
             cell.cached = None;
         } else if cell.formula.is_none() {
             cell.cached = match &cell.value {
-                CellValue::Empty => None,
+                // A spill follower can have a display without a stored literal.
+                CellValue::Empty => self
+                    .calc
+                    .spill
+                    .ghost_values
+                    .get(&(sheet_index, addr))
+                    .filter(|value| !value.is_empty())
+                    .cloned(),
                 CellValue::Date(date) => Some(CellValue::Number(date.serial())),
                 value => Some(value.clone()),
             };

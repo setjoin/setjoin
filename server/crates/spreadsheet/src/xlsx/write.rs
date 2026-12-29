@@ -1011,14 +1011,10 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
             };
             arrays.refs.insert(*anchor, reference);
         }
-        // Live computed spill ranges override declared refs with their exact
-        // active extent; blocked anchors fall back to their own cell address.
-        if !drop_caches {
+        // A display can outlive the formula that produced it. For stale
+        // extents only explicit array metadata above may set t="array".
+        if !stale_extents {
             for ((_, anchor), range) in workbook.calc.spill.ranges.range(bounds.clone()) {
-                if stale_extents {
-                    arrays.refs.insert(*anchor, anchor.to_a1());
-                    continue;
-                }
                 arrays.refs.insert(*anchor, range.to_a1_ref());
                 if manual {
                     arrays.add_followers(workbook, range)?;

@@ -3562,7 +3562,11 @@ pub(crate) fn fresh_eval_workbook(
         .sheets
         .iter()
         .any(|sheet| sheet.cells().any(|(_, c)| c.formula.is_some()));
-    if !has_formulas {
+    // The last formula may have been replaced while manual mode still
+    // displays its followers. A validation or formatting probe must see
+    // neither the old reference nor a previous obstruction.
+    let spill = &workbook.calc.spill;
+    if !has_formulas && spill.ranges.is_empty() && spill.blocked.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(workbook));
     }
     let mut clone = workbook.clone_without_undo();

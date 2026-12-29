@@ -246,6 +246,68 @@ fn subtotals_weighted_averages_slicers_and_empty_selections() -> Result<()> {
 }
 
 #[test]
+fn getpivotdata_uses_displayed_measures_and_recovers_a_missing_month() -> Result<()> {
+    let (mut b, mut d) = ledger()?;
+    b.set_calc_mode(setjoin_spreadsheet::CalcMode::Manual)?;
+    let caption = |name: &str| PivotFieldFormat {
+        caption: Some(name.into()),
+        num_fmt_id: None,
+    };
+    d.values.push(("Amount".into(), Average));
+    d.pivot_fields.insert("Amount".into(), caption("Revenue"));
+    d.data_fields.insert(0, caption("Net sales"));
+    d.filters.insert(
+        "When".into(),
+        Selection::Include([item("2024-06"), item("2024-08")].into()),
+    );
+    b.set_cell_value(0, a1("F1"), text("2024-08"))?;
+    for (addr, formula) in [
+        ("G1", r#"GETPIVOTDATA("Net sales",Report!B3)"#),
+        (
+            "G2",
+            r#"GETPIVOTDATA("Average of Revenue",Report!B3,"When",F1)"#,
+        ),
+        (
+            "G3",
+            r#"GETPIVOTDATA("Net sales",Report!B3,"When","2024-07")"#,
+        ),
+        ("G4", r#"GETPIVOTDATA("Sum of Amount",Report!B3)"#),
+        ("G5", r#"GETPIVOTDATA("Amount",Report!B3)"#),
+    ] {
+        b.set_formula(0, a1(addr), formula)?;
+    }
+    b.add_pivot(d.clone())?;
+    refresh(&mut b)?;
+    b.recalculate_incremental()?;
+    assert_eq!(current(&b).display[&a1("D4")], text("Net sales"));
+    assert_eq!(current(&b).display[&a1("E4")], text("average of Revenue"));
+    let missing = Error("#REF!".into());
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&Number(23.)));
+    assert_eq!(b.effective_value(0, a1("G2")), Some(&missing));
+    assert_eq!(b.effective_value(0, a1("G3")), Some(&missing));
+    assert_eq!(b.effective_value(0, a1("G4")), Some(&Number(23.)));
+    assert_eq!(b.effective_value(0, a1("G5")), Some(&missing));
+
+    let mut b = Workbook::from_bytes(&b.to_bytes()?)?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&missing));
+    b.set_cell_value(0, a1("B3"), date(8))?;
+    b.set_cell_value(0, a1("B4"), date(8))?;
+    refresh(&mut b)?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&Number(26.)));
+    assert_eq!(b.effective_value(0, a1("G2")), Some(&Number(6.875)));
+
+    // A caption shared by two measures must not select the first one.
+    d.data_fields.insert(1, caption("NET SALES"));
+    b.update_pivot(d)?;
+    refresh(&mut b)?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&missing));
+    Ok(())
+}
+
+#[test]
 fn structured_rows_append_delete_edit_and_failed_refresh_keep_last_success() -> Result<()> {
     let (mut b, mut d) = ledger()?;
     b.add_table(0, "Ledger", a1("A1"), a1("E6"), 1, 1, true)?;

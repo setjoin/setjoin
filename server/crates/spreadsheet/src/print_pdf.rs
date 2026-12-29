@@ -2205,6 +2205,15 @@ struct Pagination {
     row_chunks: Vec<Vec<u32>>,
 }
 
+// Margin subtraction can lose precision relative to the remaining extent.
+// Bound roundoff using the longest supported paper edge, before removing
+// whole title slots. This stays below the renderer's 1e-9 pt allowance.
+pub(super) fn whole_page_slots(extent: f64, size: f64) -> usize {
+    let allowance = 4.0 * f64::EPSILON * PaperSize::A4.dimensions().1;
+    // Even a tiny item can round up only to the nearest slot.
+    ((extent + allowance.min(size * 0.5)) / size).floor() as usize
+}
+
 impl PaginationInput<'_> {
     fn column_capacity(&self, scale: f64) -> Result<usize, PrintPdfError> {
         let col_width = self.column_width * scale;
@@ -2248,9 +2257,9 @@ impl PaginationInput<'_> {
 
     fn fit_column_chunks(&self, scale: f64) -> Result<usize, PrintPdfError> {
         let col_width = self.column_width * scale;
-        let body_count = self.body_columns.len();
-        if body_count == 0 {
-            if self.repeat_visible_columns as f64 * col_width > self.content_width {
+        let slots = whole_page_slots(self.content_width, col_width);
+        if self.body_columns.is_empty() {
+            if self.repeat_visible_columns > slots {
                 return Err(PrintPdfError::Layout(
                     "repeated columns exceed the page width at this scale".to_owned(),
                 ));
@@ -2263,26 +2272,21 @@ impl PaginationInput<'_> {
                 "repeated columns occupy the full page width; no room for body columns".to_owned(),
             ));
         }
-        let raw = available / col_width;
-        if raw < 1.0 {
+        let capacity = slots.saturating_sub(self.repeat_visible_columns);
+        if capacity == 0 {
             return Err(PrintPdfError::Layout(
                 "a body column does not fit on the page at this scale".to_owned(),
             ));
         }
-        let capacity = if raw >= body_count as f64 {
-            body_count
-        } else {
-            raw.floor() as usize
-        };
         count_chunks(self.body_columns, capacity, self.column_breaks, usize::MAX)
             .ok_or_else(|| PrintPdfError::Layout("column page-chunk count overflow".to_owned()))
     }
 
     fn fit_row_chunks(&self, scale: f64) -> Result<usize, PrintPdfError> {
         let row_height = self.row_height * scale;
-        let body_count = self.body_rows.len();
-        if body_count == 0 {
-            if self.repeat_visible_rows as f64 * row_height > self.content_height {
+        let slots = whole_page_slots(self.content_height, row_height);
+        if self.body_rows.is_empty() {
+            if self.repeat_visible_rows > slots {
                 return Err(PrintPdfError::Layout(
                     "repeated rows exceed the page height at this scale".to_owned(),
                 ));
@@ -2295,17 +2299,12 @@ impl PaginationInput<'_> {
                 "repeated rows occupy the full page height; no room for body rows".to_owned(),
             ));
         }
-        let raw = available / row_height;
-        if raw < 1.0 {
+        let capacity = slots.saturating_sub(self.repeat_visible_rows);
+        if capacity == 0 {
             return Err(PrintPdfError::Layout(
                 "a body row does not fit on the page at this scale".to_owned(),
             ));
         }
-        let capacity = if raw >= body_count as f64 {
-            body_count
-        } else {
-            raw.floor() as usize
-        };
         count_chunks(self.body_rows, capacity, self.row_breaks, usize::MAX)
             .ok_or_else(|| PrintPdfError::Layout("row page-chunk count overflow".to_owned()))
     }

@@ -461,10 +461,12 @@ fn resolve_list_items(
 ) -> Result<Vec<String>> {
     let trimmed = formula1.trim();
     // Inline literal list: `"Open,Closed,Pending"`
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+    if is_inline_list_literal(trimmed) {
+        let inner = &trimmed[1..trimmed.len() - 1];
         return Ok(inner
             .split(',')
-            .map(|item| item.trim().to_owned())
+            // Embedded double quotes are doubled in a formula string literal.
+            .map(|item| item.trim().replace("\"\"", "\""))
             .collect());
     }
     // Cell range / defined name / structured reference.
@@ -1020,6 +1022,103 @@ mod tests {
             Some(&CellValue::Date(ExcelDate::from_workbook_serial(
                 0.0, true
             )?))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inserted_list_cells_match_quoted_labels_and_conditional_styles() -> Result<()> {
+        use crate::{CfRuleKind, CfStyle, ConditionalFormatRule};
+
+        let mut book = Workbook::new();
+        let choices = r#""12"" panel,B3""#;
+        let mut list = stop_rule(ValidationType::List, choices);
+        list.sqref = vec![(a1("B2"), a1("B3"))];
+        book.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                list.sqref.clone(),
+                1,
+                false,
+                CfRuleKind::Expression {
+                    formula: r#"B2="12"" panel""#.into(),
+                },
+                CfStyle {
+                    bold: Some(true),
+                    ..CfStyle::default()
+                },
+            ),
+        )?;
+        book.add_data_validation(0, list)?;
+        book.insert_rows(0, 3, 1)?;
+        book.insert_columns(0, 2, 1)?;
+
+        let mut book = Workbook::from_bytes(&book.to_bytes()?)?;
+        let target = a1("C3");
+        let label = CellValue::Text(r#"12" panel"#.into());
+        assert_eq!(
+            book.set_cell_value_validated(0, target, label.clone())?,
+            ValidationResult::Valid
+        );
+        for invalid in [CellValue::Empty, CellValue::Text(r#"12"" panel"#.into())] {
+            assert!(matches!(
+                book.set_cell_value_validated(0, target, invalid)?,
+                ValidationResult::Rejected(diag) if diag.blocked && diag.address == target
+            ));
+        }
+        // The second choice looks like a reference but remains literal.
+        assert_eq!(
+            book.set_cell_value_validated(0, a1("C4"), CellValue::Text("B3".into()))?,
+            ValidationResult::Valid
+        );
+
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let range = [(a1("C2"), a1("C4"))];
+        let list = &reopened.data_validations(0)[0];
+        assert_eq!(list.sqref, range);
+        assert_eq!(list.formula1.as_deref(), Some(choices));
+        assert_eq!(reopened.conditional_formats(0)[0].sqref, range);
+        assert_eq!(reopened.effective_value(0, target), Some(&label));
+        for (cell, bold) in [("C3", Some(true)), ("C4", None)] {
+            let format = reopened.evaluate_conditional_formatting(0, a1(cell))?;
+            assert_eq!(format.resolved_style.bold, bold, "{cell}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inserted_list_cells_exclude_labels_from_inactive_formula_branches() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_cell_value(0, a1("A1"), CellValue::Boolean(false))?;
+        let source = r#""Small,"&IF($A$1,"Medium,12"" panel,Large","Medium")&",XL""#;
+        let mut list = stop_rule(ValidationType::List, source);
+        list.sqref = vec![(a1("B2"), a1("B3"))];
+        book.add_data_validation(0, list)?;
+        book.insert_rows(0, 3, 1)?;
+
+        let target = a1("B3");
+        let previous = CellValue::Text("Small,Medium,XL".into());
+        book.set_cell_value(0, target, previous.clone())?;
+        for label in [r#"12" panel"#, r#"12"" panel"#] {
+            let input = CellValue::Text(label.into());
+            assert!(matches!(
+                book.set_cell_value_validated(0, target, input)?,
+                ValidationResult::Rejected(diag) if diag.blocked && diag.address == target
+            ));
+            assert_eq!(book.effective_value(0, target), Some(&previous));
+        }
+
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(reopened.effective_value(0, target), Some(&previous));
+        let inactive = CellValue::Text(r#"12" panel"#.into());
+        assert!(matches!(
+            reopened.validate_cell_input(0, target, &inactive)?,
+            ValidationResult::Rejected(_)
+        ));
+        // The formula produces one text value, including its commas.
+        assert_eq!(
+            reopened.validate_cell_input(0, target, &previous)?,
+            ValidationResult::Valid
         );
         Ok(())
     }

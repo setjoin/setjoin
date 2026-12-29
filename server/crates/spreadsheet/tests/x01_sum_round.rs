@@ -336,6 +336,59 @@ const POSITIVE: &str =
     r#"<customFilters><customFilter operator="greaterThan" val="0"/></customFilters>"#;
 
 #[test]
+fn imported_visibility_drives_table_totals() -> setjoin_spreadsheet::Result<()> {
+    use setjoin_spreadsheet::TotalsRowFunction;
+
+    let mut book = Workbook::new();
+    put(&mut book, "A1", CellValue::Text("Stock".into()));
+    put(&mut book, "B1", CellValue::Text("Amount".into()));
+    for (row, stock, amount) in [(2, 1., 2.), (3, 0., 4.), (4, 1., 8.)] {
+        put(&mut book, &format!("A{row}"), CellValue::Number(stock));
+        put(&mut book, &format!("B{row}"), CellValue::Number(amount));
+    }
+    book.add_table(0, "Sales", a1("A1"), a1("B5"), 1, 1, true)?;
+    book.set_table_totals_function("Sales", "Amount", TotalsRowFunction::Sum)?;
+    book.set_formula(0, a1("D1"), "SUBTOTAL(9,Sales[Amount])")?;
+    book.set_formula(0, a1("D2"), "AGGREGATE(9,5,Sales[Amount])")?;
+    book.set_formula(0, a1("D3"), "SUM(Sales[Amount])")?;
+
+    let bytes = replace_part_text(&book.to_bytes()?, TABLE, |xml| {
+        let column = format!(r#"<filterColumn colId="0">{POSITIVE}</filterColumn>"#);
+        xml.replace(
+            r#"<autoFilter ref="A1:B4"/>"#,
+            &format!(r#"<autoFilter ref="A1:B4">{column}</autoFilter>"#),
+        )
+    });
+    // Both spellings import as hidden. Only row 3 fails the saved Stock > 0 filter.
+    let bytes = replace_part_text(&bytes, SHEET, |xml| {
+        xml.replace(r#"<row r="3">"#, r#"<row r="3" hidden="on">"#)
+            .replace(r#"<row r="4">"#, r#"<row r="4" hidden="&#49;">"#)
+    });
+    let check = |book: &Workbook, visible, with_manual| {
+        assert_eq!(cached(book, a1("B5")), CellValue::Number(visible));
+        assert_eq!(cached(book, a1("D1")), CellValue::Number(with_manual));
+        assert_eq!(cached(book, a1("D2")), CellValue::Number(visible));
+        assert_eq!(cached(book, a1("D3")), CellValue::Number(14.));
+    };
+    let mut book = Workbook::from_bytes(&bytes)?;
+    book.recalculate()?;
+    check(&book, 2., 10.);
+    let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+    check(&reopened, 2., 10.);
+    reopened.recalculate()?;
+    check(&reopened, 2., 10.);
+
+    // Only SUBTOTAL(9) needs the changed filter input. Both rows stay hidden.
+    put(&mut reopened, "A3", CellValue::Number(1.));
+    assert_eq!(reopened.recalculate_incremental()?.recalculated, 1);
+    check(&reopened, 2., 14.);
+    reopened.set_row_hidden(0, 2, true)?;
+    reopened.recalculate_incremental()?;
+    check(&reopened, 0., 14.);
+    Ok(())
+}
+
+#[test]
 fn table_zero_filters_reject_blank_hidden_rows() {
     for filter in [
         r#"<filters><filter val="0"/></filters>"#,

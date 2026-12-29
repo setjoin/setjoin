@@ -142,15 +142,20 @@ impl ExcelDate {
         (self.serial - self.serial.floor()).abs() > 1e-9
     }
 
-    /// Calendar day plus rounded time-of-day for a valid serial.
+    /// Calendar time rounded to the nearest second. Both the original and
+    /// rounded days must have Gregorian representations.
     pub fn to_ymd_hms(self) -> Option<(i32, u32, u32, u32, u32, u32)> {
         let (year, month, day) = self.to_ymd()?;
-        let fraction = self.serial - self.serial.floor();
-        let fraction = if fraction < 0.0 { 0.0 } else { fraction };
-        let total_seconds = (fraction * 86_400.0).round() as u32;
-        // Rounding 23:59:59.6 lands on the next day; report it by rolling the
-        // displayed time to 00:00:00 rather than emitting second 86400.
-        let total_seconds = total_seconds % 86_400;
+        let whole = self.serial.floor();
+        let total_seconds = ((self.serial - whole) * 86_400.0).round() as u32;
+        if total_seconds == 86_400 {
+            let next = Self {
+                serial: whole + 1.0,
+                ..self
+            };
+            let (year, month, day) = next.to_ymd()?;
+            return Some((year, month, day, 0, 0, 0));
+        }
         Some((
             year,
             month,
@@ -340,6 +345,28 @@ mod tests {
             assert_eq!(date.to_ymd_hms(), Some((2026, 12, 23, 12, 30, 0)));
             assert!((date.serial() - 46_379.520_833_333_336).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn rounding_to_midnight_requires_a_real_calendar_day() -> Result<()> {
+        assert_eq!(
+            ExcelDate::from_serial(59.999_99)?.to_ymd_hms(),
+            Some((1900, 2, 28, 23, 59, 59))
+        );
+        assert_eq!(
+            ExcelDate::from_workbook_serial(59.999_999, true)?.to_ymd_hms(),
+            Some((1904, 3, 1, 0, 0, 0))
+        );
+        for (serial, date1904) in [
+            (59.999_999, false),
+            (60.999_999, false),
+            (2_958_465.999_999, false),
+            (2_957_003.999_999, true),
+        ] {
+            let date = ExcelDate::from_workbook_serial(serial, date1904)?;
+            assert_eq!(date.to_ymd_hms(), None, "{date:?}");
+        }
+        Ok(())
     }
 
     #[test]

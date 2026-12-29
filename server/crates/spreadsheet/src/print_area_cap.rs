@@ -11,8 +11,8 @@
 
 use crate::formula::parse_cell_ref_at;
 use crate::print_pdf::{
-    export_workbook_pdf, CellRange, Orientation, PageNumbering, PdfExport, PrintPdfError as Error,
-    PrintSettings, Scaling,
+    export_workbook_pdf, whole_page_slots, CellRange, Orientation, PageNumbering, PdfExport,
+    PrintPdfError as Error, PrintSettings, Scaling,
 };
 use crate::{validate_sheet_name, CellAddr, Workbook};
 
@@ -146,13 +146,12 @@ impl Axis<'_> {
         if !size.is_normal() || size <= 0.0 || self.extent <= 0.0 {
             return None;
         }
-        let available = self.extent - f64::from(repeated) * size;
-        if available < 0.0 || (body > 0 && available < size) {
+        let slots = whole_page_slots(self.extent, size);
+        let capacity = slots.checked_sub(repeated as usize)?;
+        if body > 0 && capacity == 0 {
             return None;
         }
-        // Floor without the exporter's rounding allowance for a conservative
-        // capacity. Clamp to the bounded grid before converting to an integer.
-        Some((available / size).clamp(1.0, f64::from(body.max(1))) as u32)
+        Some(capacity.clamp(1, body.max(1) as usize) as u32)
     }
 
     fn pages(&self, body: u32, capacity: u32) -> Result<u32, Error> {
@@ -352,7 +351,7 @@ pub fn export_checked_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::print_pdf::{PaperSize, SourceBinding};
+    use crate::print_pdf::{Margins, PaperSize, SourceBinding};
     use crate::CellValue;
 
     fn layout(area: &str) -> Result<PrintSettings, Error> {
@@ -561,6 +560,133 @@ mod tests {
             admit_print_area(&book, 0, &settings),
             Err(Error::LimitExceeded(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_percent_fit_counts_each_title_row_once_per_page() -> Result<(), Error> {
+        let mut book = Workbook::new();
+        for (row, text) in [(1, "Header"), (50, "Last"), (51, "Next"), (97, "End")] {
+            book.set_cell_value(0, CellAddr::new(row, 1)?, CellValue::Text(text.into()))?;
+        }
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        // Letter has 720 pt available. At 80%, 50 rows of 18 pt fit exactly,
+        // leaving 47 body rows per page after the three repeated titles.
+        let mut settings = PrintSettings {
+            row_height: 18.0,
+            repeat_rows: Some((1, 3)),
+            scaling: Scaling::Percent(80.0),
+            max_pages: 2,
+            max_printed_cells: 100,
+            ..layout("A1:A97")?
+        };
+        let budget = admit_print_area(&reopened, 0, &settings)?;
+        assert_eq!((budget.pages_down, budget.printed_cells), (2, 100));
+        let pdf = export_checked_pdf(&reopened, 0, &settings)?;
+        assert_eq!(pdf.page_count(), 2);
+        assert_eq!(pdf.diagnostics.printed_cells, 5);
+        assert!(pdf.diagnostics.overflows.is_empty());
+        let document = String::from_utf8_lossy(&pdf.bytes);
+        let (first, second) = document.split_once("(Page 1 of 2)").expect("first footer");
+        assert!(first.contains("(Header)") && first.contains("(Last)"));
+        assert!(second.contains("(Header)"));
+        assert!(second.contains("(Next)") && second.contains("(End)"));
+
+        settings.row_height = 18.001;
+        assert!(matches!(
+            admit_print_area(&reopened, 0, &settings),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_fit_at_minimum_scale_keeps_the_last_body_item() -> Result<(), Error> {
+        // A Letter page has 540 x 720 pt available. At minimum scale,
+        // 7,500 columns of 72 pt or 3,600 rows of 200 pt fit exactly.
+        for (rows, columns) in [(1, 7_500), (3_600, 1)] {
+            let mut book = Workbook::new();
+            let first = CellAddr::new(1, 1)?;
+            let last = CellAddr::new(rows, columns)?;
+            book.set_cell_value(0, first, CellValue::Text("Title".into()))?;
+            book.set_cell_value(0, last, CellValue::Text("Tail".into()))?;
+            let settings = PrintSettings {
+                area: Some(CellRange::new(first, last)),
+                paper: PaperSize::Letter,
+                row_height: 200.0,
+                repeat_rows: Some((1, 1)),
+                repeat_columns: Some((1, 1)),
+                scaling: Scaling::fit_to_pages(1, 1),
+                max_pages: 1,
+                show_grid_lines: false,
+                ..Default::default()
+            };
+            let pdf = export_checked_pdf(&book, 0, &settings)?;
+            assert_eq!(pdf.page_count(), 1);
+            assert!((pdf.diagnostics.effective_scale - 0.001).abs() < 1e-12);
+            assert!(pdf.diagnostics.overflows.is_empty());
+            let document = String::from_utf8_lossy(&pdf.bytes);
+            assert!(document.contains("(Title)") && document.contains("(Tail)"));
+
+            let larger = PrintSettings {
+                row_height: 200.001,
+                column_width: 72.001,
+                ..settings
+            };
+            assert!(matches!(
+                export_workbook_pdf(&book, &larger),
+                Err(Error::Layout(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_fit_with_a4_landscape_margins_keeps_the_last_row() -> Result<(), Error> {
+        let mut book = Workbook::new();
+        book.set_cell_value(0, CellAddr::new(1, 1)?, CellValue::Text("Title".into()))?;
+        book.set_cell_value(0, CellAddr::new(3_360, 1)?, CellValue::Text("Tail".into()))?;
+        // 595.28 - 2 * 264.04 = 67.2 pt. At 0.1% the title and 3,359
+        // body rows occupy exactly 3,360 * 0.02 pt.
+        let mut settings = PrintSettings {
+            area: Some(parse_print_area("A1:A3360")?),
+            paper: PaperSize::A4,
+            orientation: Orientation::Landscape,
+            margins: Margins {
+                top: 264.04,
+                bottom: 264.04,
+                ..Default::default()
+            },
+            repeat_rows: Some((1, 1)),
+            scaling: Scaling::fit_to_height(1),
+            max_pages: 1,
+            show_grid_lines: false,
+            ..Default::default()
+        };
+        let budget = admit_print_area(&book, 0, &settings)?;
+        assert_eq!((budget.pages, budget.printed_cells), (1, 3_360));
+        let pdf = export_checked_pdf(&book, 0, &settings)?;
+        assert_eq!(pdf.page_count(), 1);
+        assert_eq!(pdf.diagnostics.printed_cells, 2);
+        assert!(pdf.diagnostics.overflows.is_empty());
+        let document = String::from_utf8_lossy(&pdf.bytes);
+        assert!(document.contains("(Title)") && document.contains("(Tail)"));
+
+        let extra_row = PrintSettings {
+            area: Some(parse_print_area("A1:A3361")?),
+            ..settings.clone()
+        };
+        settings.margins.bottom += 1e-6;
+        for oversized in [extra_row, settings] {
+            assert!(matches!(
+                admit_print_area(&book, 0, &oversized),
+                Err(Error::Layout(_))
+            ));
+            assert!(matches!(
+                export_workbook_pdf(&book, &oversized),
+                Err(Error::Layout(_))
+            ));
+        }
         Ok(())
     }
 

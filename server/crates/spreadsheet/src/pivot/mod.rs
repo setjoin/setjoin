@@ -342,7 +342,7 @@ impl PivotDefinition {
         result
     }
 
-    fn data_caption(&self, i: usize) -> String {
+    pub(crate) fn data_caption(&self, i: usize) -> String {
         if let Some(caption) = self.data_fields.get(&i).and_then(|f| f.caption.as_ref()) {
             return caption.clone();
         }

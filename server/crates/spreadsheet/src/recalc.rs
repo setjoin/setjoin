@@ -251,6 +251,39 @@ pub(crate) fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Op
     CellAddr::new(row, column).ok()
 }
 
+/// In manual mode an intact spill moves with its anchor until the next
+/// calculation. An insertion through a spill would split its old display,
+/// so discard that rectangle instead of filling the inserted band.
+fn shift_manual_spill_displays(spill: &mut SpillState, sheet_index: usize, edit: GridEdit) {
+    let SpillState {
+        ranges,
+        mut ghost_values,
+        ..
+    } = std::mem::take(spill);
+    for ((sheet, anchor), range) in ranges {
+        let shift = |addr| {
+            if sheet == sheet_index {
+                transform_addr_for_grid_edit(addr, edit)
+            } else {
+                Some(addr)
+            }
+        };
+        let Some(moved) = shift(anchor)
+            .and_then(|start| SpillRange::new(sheet, start, range.rows, range.cols))
+            .filter(|moved| shift(range.end) == Some(moved.end))
+        else {
+            continue;
+        };
+        for (old, new) in range.ghost_cells().into_iter().zip(moved.ghost_cells()) {
+            if let Some(value) = ghost_values.remove(&(sheet, old)) {
+                spill.ghost_values.insert((sheet, new), value);
+                spill.ghost_to_anchor.insert((sheet, new), moved.anchor);
+            }
+        }
+        spill.ranges.insert((sheet, moved.anchor), moved);
+    }
+}
+
 /// Move or remove pending dirty cells in the edited sheet according to a grid
 /// edit. If a pending seed cannot be represented inside the grid, fall back to
 /// a conservative full recalculation.
@@ -260,8 +293,7 @@ pub(crate) fn transform_dirty_for_grid_edit(
     edit: GridEdit,
 ) {
     state.invalidate_conditional_cycles();
-    // Shift explicit array-anchor metadata with the grid edit and clear
-    // runtime spill coordinates (which must be recomputed after grid moves).
+    // Shift explicit array-anchor metadata separately from display caches.
     let old_anchors = std::mem::take(&mut state.array_anchors);
     for ((sheet, anchor), end_opt) in old_anchors {
         if sheet != sheet_index {
@@ -274,7 +306,16 @@ pub(crate) fn transform_dirty_for_grid_edit(
         }
     }
     if !state.spill.ranges.is_empty() || !state.spill.blocked.is_empty() {
-        state.spill.clear_all();
+        if state.mode == Some(CalcMode::Manual)
+            && matches!(
+                edit,
+                GridEdit::InsertRows { .. } | GridEdit::InsertColumns { .. }
+            )
+        {
+            shift_manual_spill_displays(&mut state.spill, sheet_index, edit);
+        } else {
+            state.spill.clear_all();
+        }
         state.dirty_all = true;
     }
 
@@ -1972,12 +2013,14 @@ pub(crate) fn stale_cells(workbook: &Workbook) -> Result<BTreeSet<CellLocation>>
         DirtyNodes::Selected(ids) => ids,
     };
     let mut cells = BTreeSet::new();
-    // Follow the last known spill footprint, including a removed anchor.
+    // An insertion can move the display of an already replaced anchor.
+    // Its last range still identifies stale followers even under dirty_all.
     let mut queue: VecDeque<_> = dirty.iter().map(|id| graph.nodes[*id].key).collect();
     queue.extend(
         state
-            .dirty_cells
-            .iter()
+            .spill
+            .ranges
+            .keys()
             .copied()
             .filter(|key| !graph.node_by_cell.contains_key(key)),
     );

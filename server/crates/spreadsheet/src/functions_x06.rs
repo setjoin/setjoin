@@ -563,9 +563,10 @@ impl<'b> Call<'_, 'b> {
             return Err(ERR_REF.into());
         }
         let def = &report.definition;
-        let mut measures = def.values.iter().enumerate().filter(|(_, (field, op))| {
+        let mut measures = def.values.iter().enumerate().filter(|(i, (field, op))| {
             measure.eq_ignore_ascii_case(field)
                 || measure.eq_ignore_ascii_case(&format!("{} of {field}", op.as_xml()))
+                || measure.eq_ignore_ascii_case(&def.data_caption(*i))
         });
         let (index, _) = measures.next().ok_or(ERR_REF)?;
         if measures.next().is_some() {
@@ -1121,6 +1122,17 @@ impl Search<'_> {
 // lengths to bound adversarial long partial matches without recursion.
 fn wildcard(pattern: &[char], text: &str, ctx: &mut EvalContext<'_>) -> Outcome<bool> {
     let chars: Vec<_> = text.to_lowercase().chars().collect();
+    // Keep whole-string lowercase for contextual forms such as final sigma.
+    // Only '?' needs source boundaries when a character expands (İ → i + dot).
+    // A zero marks a continuation where no source character starts.
+    let mut widths = Vec::new();
+    if chars.len() != text.chars().count() && pattern.contains(&'?') {
+        for c in text.chars() {
+            let width = c.to_lowercase().count();
+            widths.push(width);
+            widths.extend(std::iter::repeat_n(0, width - 1));
+        }
+    }
     let (mut p, mut t) = (0, 0);
     let mut star = None;
     while t < chars.len() {
@@ -1137,9 +1149,14 @@ fn wildcard(pattern: &[char], text: &str, ctx: &mut EvalContext<'_>) -> Outcome<
         if escaped {
             token = pattern.get(p + 1);
         }
-        if (!escaped && token == Some(&'?')) || token == Some(&chars[t]) {
+        let advance = if !escaped && token == Some(&'?') {
+            widths.get(t).copied().unwrap_or(1)
+        } else {
+            usize::from(token == Some(&chars[t]))
+        };
+        if advance != 0 {
             p += 1 + usize::from(escaped);
-            t += 1;
+            t += advance;
         } else if let Some((after, start)) = star {
             p = after;
             t = start + 1;
