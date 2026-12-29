@@ -1,6 +1,6 @@
 -- pgTAP: I2 connector lease, inbox, generation, and cursor durability.
 BEGIN;
-SELECT plan(75);
+SELECT plan(106);
 SET LOCAL app.capture_notify = 'on';
 
 INSERT INTO domains (name,is_local) VALUES ('mk.test',true)
@@ -457,35 +457,37 @@ SELECT is(
     '40','disable commits its exact remote cursor'
 );
 
-SELECT is(
-    identity_source_batch_begin(
-        (SELECT value::bigint FROM i2_fixture WHERE key='source_id'),
-        (SELECT value::bigint FROM i2_fixture WHERE key='generation'),
-        (SELECT value::uuid FROM i2_fixture WHERE key='batch_manager'),
-        '{"usn":"41"}'::jsonb,
-        jsonb_build_array(
-            jsonb_build_object(
-                'objectKey','object-manager',
-                'immutableSubject',(SELECT value FROM i2_fixture WHERE key='manager_subject'),
-                'payload',jsonb_build_object(
-                    'operation','upsert','email','i2-manager@mk.test',
-                    'displayName','I2 Manager','enabled',true,'cursorValue','41'
-                )
-            ),
-            jsonb_build_object(
-                'objectKey','object-report',
-                'immutableSubject',(SELECT value FROM i2_fixture WHERE key='report_subject'),
-                'payload',jsonb_build_object(
-                    'operation','upsert','email','i2-report@mk.test',
-                    'displayName','I2 Report','enabled',true,'cursorValue','41',
-                    'managerSubject',(SELECT value FROM i2_fixture WHERE key='manager_subject')
-                )
+-- Reuse the original page as the retry input, independently of the inbox.
+CREATE TEMP TABLE i2_page AS SELECT
+    (SELECT value::bigint FROM i2_fixture WHERE key='source_id') AS source_id,
+    (SELECT value::bigint FROM i2_fixture WHERE key='generation') AS generation,
+    (SELECT value::uuid FROM i2_fixture WHERE key='batch_manager') AS batch_id,
+    (SELECT value::uuid FROM i2_fixture WHERE key='instance_a') AS instance,
+    '{"usn":"41"}'::jsonb AS remote_cursor,
+    jsonb_build_array(
+        jsonb_build_object(
+            'objectKey','object-manager',
+            'immutableSubject',(SELECT value FROM i2_fixture WHERE key='manager_subject'),
+            'payload',jsonb_build_object(
+                'operation','upsert','email','i2-manager@mk.test',
+                'displayName','I2 Manager','enabled',true,'cursorValue','41'
             )
         ),
-        (SELECT value::uuid FROM i2_fixture WHERE key='instance_a')
-    )->>'entries',
+        jsonb_build_object(
+            'objectKey','object-report',
+            'immutableSubject',(SELECT value FROM i2_fixture WHERE key='report_subject'),
+            'payload',jsonb_build_object(
+                'operation','upsert','email','i2-report@mk.test',
+                'displayName','I2 Report','enabled',true,'cursorValue','41',
+                'managerSubject',(SELECT value FROM i2_fixture WHERE key='manager_subject')
+            )
+        )
+    ) AS entries;
+
+SELECT is(
+    identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,entries,instance)->>'entries',
     '2','manager and report are staged in one authoritative page'
-);
+) FROM i2_page;
 SELECT is(
     identity_source_entry_apply(
         (SELECT value::bigint FROM i2_fixture WHERE key='source_id'),
@@ -555,6 +557,18 @@ SELECT is(
     )->>'entries',
     '1','manager removal is staged as an explicit source page'
 );
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,entries,instance)
+        FROM i2_page$$,
+    'BZ240','identity source already has an unfinished batch',
+    'a late begin cannot displace a newer unfinished page'
+);
+SELECT ok(
+    (SELECT s.committed_cursor = p.remote_cursor AND s.pending_cursor = '{"usn":"42"}'::jsonb
+            AND s.pending_cursor_digest = digest(s.pending_cursor::text,'sha256')
+       FROM identity_sources s JOIN i2_page p ON p.source_id=s.id),
+    'a rejected begin preserves both cursor positions and the pending digest'
+);
 SELECT is(
     identity_source_entry_apply(
         (SELECT value::bigint FROM i2_fixture WHERE key='source_id'),
@@ -581,6 +595,142 @@ SELECT is(
       )),
     NULL::bigint,
     'absent manager subject clears stale source-owned reporting authority'
+);
+
+-- V158 in sql/REFERENCE.md binds the pending cursor to an unfinished page.
+-- A completed retry may report USN 41 but the source must stay at USN 42.
+CREATE TEMP VIEW i2_page_state AS
+SELECT s.committed_cursor, s.committed_cursor_digest, s.pending_cursor, s.pending_cursor_digest,
+       s.updated_at, to_jsonb(b) AS batch,
+       (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.object_key)
+          FROM identity_source_inbox i
+         WHERE i.source_id=p.source_id AND i.batch_id=p.batch_id) AS inbox,
+       (SELECT count(*) FROM identity_link_events
+         WHERE source_id=p.source_id AND action='source_cursor_committed') AS commits,
+       (SELECT count(*) FROM identity_sync_log WHERE source_id=p.source_id) AS syncs
+  FROM i2_page p
+  JOIN identity_sources s ON s.id=p.source_id AND s.generation=p.generation
+  JOIN identity_source_batches b ON b.source_id=p.source_id AND b.batch_id=p.batch_id;
+CREATE TEMP TABLE i2_page_before AS TABLE i2_page_state;
+
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,entries,
+            (SELECT value::uuid FROM i2_fixture WHERE key='instance_b')) FROM i2_page$$,
+    'BZ229','identity source discovery lease was lost',
+    'a completed begin still requires the live lease'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation+1,batch_id,remote_cursor,entries,instance)
+        FROM i2_page$$,
+    'BZ229','identity source generation is stale',
+    'a completed begin still requires the current source generation'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,'{"usn":"42"}',entries,instance)
+        FROM i2_page$$,
+    'BZ240','identity source batch id was reused with different input',
+    'a completed retry cannot substitute the latest source cursor'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,entries - 1,instance)
+        FROM i2_page$$,
+    'BZ240','identity source batch id was reused with different input',
+    'a completed retry cannot omit an entry'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,
+            jsonb_set(entries,'{1,payload,enabled}','false'),instance) FROM i2_page$$,
+    'BZ240','identity source entry key was reused with different input',
+    'a completed retry cannot change a payload'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,
+            jsonb_set(entries,'{1,immutableSubject}','"other"'),instance) FROM i2_page$$,
+    'BZ240','identity source entry key was reused with different input',
+    'a completed retry cannot change an immutable subject'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,
+            entries #- '{1,payload}',instance) FROM i2_page$$,
+    'BZ228','invalid identity source entry',
+    'a missing payload is invalid even for an existing key'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,
+            jsonb_set(entries,'{1,objectKey}','"replacement"'),instance) FROM i2_page$$,
+    'BZ240','identity source entry key was reused with different input',
+    'a completed retry cannot add a new key in place of an old one'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,
+            jsonb_build_array(entries->0,entries->0),instance) FROM i2_page$$,
+    'BZ240','identity source entry key was reused with different input',
+    'a duplicate key cannot stand in for the omitted member'
+);
+SELECT results_eq('SELECT * FROM i2_page_state','SELECT * FROM i2_page_before',
+    'failed retries leave both terminal entries, source, batch and evidence intact');
+SELECT is(
+    identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,entries,instance),
+    jsonb_build_object('sourceId',source_id::text,'batchId',batch_id,'generation',generation::text,
+                       'entries',2,'replayed',true),
+    'an identical completed begin returns its original batch identity'
+) FROM i2_page;
+SELECT ok(
+    (SELECT committed_cursor = '{"usn":"42"}'::jsonb
+        AND committed_cursor_digest = digest(committed_cursor::text,'sha256')
+        AND pending_cursor IS NULL AND pending_cursor_digest IS NULL
+       FROM i2_page_state),
+    'a late begin alone leaves the newer committed cursor and no pending cursor'
+);
+SELECT is(
+    identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,
+        jsonb_build_array(entries->1,entries->0),instance)->'replayed',
+    'true'::jsonb,'completed replay accepts the same key set in reverse order'
+) FROM i2_page;
+SELECT is(
+    identity_source_batch_finish(source_id,generation,batch_id,1,instance),
+    jsonb_build_object('state','completed','replayed',true,'cursorAdvanced',true,
+                       'cursor',remote_cursor,'applied',2,'quarantined',0),
+    'a late finish returns the historical page receipt'
+) FROM i2_page;
+SELECT is(
+    identity_source_batch_resume(source_id,generation,instance),'{"found":false}'::jsonb,
+    'the completed page is never resumable'
+) FROM i2_page;
+SELECT results_eq('SELECT * FROM i2_page_state','SELECT * FROM i2_page_before',
+    'completed replays preserve source timestamps, cursors, terminal rows and evidence');
+
+-- Simulate inconsistent historical inboxes inside the failed call so the
+-- fixture itself rolls back along with the retry.
+CREATE FUNCTION pg_temp.i2_retry_inconsistent(p_extra BOOLEAN) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF p_extra THEN
+        INSERT INTO identity_source_inbox (
+            source_id,batch_id,object_key,source_generation,remote_cursor,
+            remote_cursor_digest,immutable_subject,sanitized_payload
+        )
+        SELECT source_id,batch_id,'extra',generation,remote_cursor,
+               digest(remote_cursor::text,'sha256'),'extra','{}'::jsonb FROM i2_page;
+    ELSE
+        UPDATE identity_source_inbox i
+           SET state='pending',applied_event_id=NULL,applied_at=NULL
+          FROM i2_page p
+         WHERE i.source_id=p.source_id AND i.batch_id=p.batch_id AND i.object_key='object-report';
+    END IF;
+    PERFORM identity_source_batch_begin(source_id,generation,batch_id,remote_cursor,entries,instance)
+       FROM i2_page;
+END;
+$$;
+SELECT throws_ok(
+    $$SELECT pg_temp.i2_retry_inconsistent(true)$$,
+    'BZ240','identity source entry key was reused with different input',
+    'an extra stored pending row invalidates the completed receipt'
+);
+SELECT throws_ok(
+    $$SELECT pg_temp.i2_retry_inconsistent(false)$$,
+    'BZ240','identity source entry key was reused with different input',
+    'a stored member must itself be terminal to replay a completed page'
 );
 
 INSERT INTO identity_sources(
@@ -659,6 +809,95 @@ SELECT is(
     )->>'cursorAdvanced',
     'true','consistency-GUID batch commits its exact cursor'
 );
+
+-- Reuse both primary-source batch IDs under the second source's own lease.
+CREATE TEMP TABLE i2_peer AS SELECT
+    (SELECT value::bigint FROM i2_fixture WHERE key='consistency_source_id') AS source_id,
+    (SELECT value::uuid FROM i2_fixture WHERE key='consistency_instance') AS instance,
+    (SELECT value::uuid FROM i2_fixture WHERE key='batch_manager_clear') AS empty_id,
+    batch_id, remote_cursor, entries
+FROM i2_page;
+SELECT is(
+    identity_source_batch_begin(source_id,1,empty_id,'{"usn":"2"}','[]',instance)->'replayed',
+    'false'::jsonb,'an empty page on another source is an independent first begin'
+) FROM i2_peer;
+SELECT is(
+    identity_source_batch_finish(source_id,1,empty_id,0,instance)->'cursorAdvanced',
+    'true'::jsonb,'an empty page commits normally'
+) FROM i2_peer;
+SELECT is(
+    identity_source_batch_begin(source_id,1,empty_id,'{"usn":"2"}','[]',instance)->'replayed',
+    'true'::jsonb,'the completed empty page replays'
+) FROM i2_peer;
+SELECT ok(
+    (SELECT s.committed_cursor = '{"usn":"2"}'::jsonb
+        AND s.committed_cursor_digest = digest(s.committed_cursor::text,'sha256')
+        AND s.pending_cursor IS NULL AND s.pending_cursor_digest IS NULL
+        AND s.updated_at = b.completed_at
+        AND NOT EXISTS (SELECT 1 FROM identity_source_inbox i
+                         WHERE i.source_id=p.source_id AND i.batch_id=p.empty_id)
+        AND (SELECT count(*) FROM identity_sync_log WHERE source_id=s.id) = 2
+        AND (SELECT count(*) FROM identity_link_events
+              WHERE source_id=s.id AND action='source_cursor_committed') = 2
+       FROM i2_peer p JOIN identity_sources s ON s.id=p.source_id
+       JOIN identity_source_batches b ON b.source_id=p.source_id AND b.batch_id=p.empty_id),
+    'empty replay leaves the source at completion with no pending cursor or duplicate evidence'
+);
+SELECT throws_ok(
+    $$SELECT identity_source_batch_begin(source_id,1,batch_id,remote_cursor,
+            entries #- '{1,payload}',instance) FROM i2_peer$$,
+    'BZ228','invalid identity source entry',
+    'a malformed second entry rolls back staging after a valid first entry'
+);
+SELECT ok(
+    (SELECT s.committed_cursor = '{"usn":"2"}'::jsonb
+        AND s.pending_cursor IS NULL AND s.pending_cursor_digest IS NULL
+        AND NOT EXISTS (SELECT 1 FROM identity_source_batches b
+                         WHERE b.source_id=p.source_id AND b.batch_id=p.batch_id)
+        AND NOT EXISTS (SELECT 1 FROM identity_source_inbox i
+                         WHERE i.source_id=p.source_id AND i.batch_id=p.batch_id)
+       FROM i2_peer p JOIN identity_sources s ON s.id=p.source_id),
+    'no batch, first inbox member or pending cursor survives the error'
+);
+
+-- statement_timestamp() is identical for both calls. Retry identity must
+-- come from the batch insertion even when the two calls share a timestamp.
+CREATE FUNCTION pg_temp.i2_begin_twice() RETURNS JSONB
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_first JSONB;
+    v_retry JSONB;
+BEGIN
+    SELECT identity_source_batch_begin(source_id,1,batch_id,remote_cursor,entries,instance)
+      INTO v_first FROM i2_peer;
+    SELECT identity_source_batch_begin(source_id,1,batch_id,remote_cursor,entries,instance)
+      INTO v_retry FROM i2_peer;
+    RETURN jsonb_build_array(v_first->'replayed',v_retry->'replayed');
+END;
+$$;
+SELECT is(pg_temp.i2_begin_twice(),'[false,true]'::jsonb,
+    'the rolled-back ID stages afresh and immediately replays in the same statement');
+SELECT ok(
+    (SELECT s.committed_cursor = '{"usn":"2"}'::jsonb AND s.pending_cursor = p.remote_cursor
+        AND s.pending_cursor_digest = digest(p.remote_cursor::text,'sha256')
+       FROM i2_peer p JOIN identity_sources s ON s.id=p.source_id),
+    'the second source keeps its own committed and pending positions after the retry'
+);
+SELECT is(
+    (SELECT jsonb_agg(jsonb_build_array(i.object_key,i.state,i.attempt_count) ORDER BY i.object_key)
+       FROM i2_peer p JOIN identity_source_inbox i
+         ON i.source_id=p.source_id AND i.batch_id=p.batch_id),
+    '[["object-manager","pending",0],["object-report","pending",0]]'::jsonb,
+    'an open retry leaves precisely the two original members with no apply attempts'
+);
+SELECT is(
+    identity_source_batch_resume(source_id,1,instance),
+    jsonb_build_object('found',true,'batchId',batch_id,'generation','1','entryCount',2,
+                       'objectKeys','["object-manager","object-report"]'::jsonb),
+    'the second source recovers only its own pending members'
+) FROM i2_peer;
+SELECT results_eq('SELECT * FROM i2_page_state','SELECT * FROM i2_page_before',
+    'foreign staging and retry with the same batch IDs preserve the original source');
 
 SELECT is(
     identity_source_batch_begin(
