@@ -87,7 +87,8 @@ export function previewDocument(
 		previous.issuedThrough < 0 ||
 		previous.issuedThrough > lastNumber ||
 		!Number.isSafeInteger(previous.number) ||
-		previous.number <= previous.issuedThrough
+		previous.number <= previous.issuedThrough ||
+		previous.documentId !== `${series}-${previous.number}`
 	)) {
 		return { ok: false, error: 'stale' };
 	}

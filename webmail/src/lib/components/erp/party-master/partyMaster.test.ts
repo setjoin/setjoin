@@ -57,6 +57,18 @@ describe('document sequence preview', () => {
 		expect(sequence.lastNumber).toBe(0);
 	});
 
+	it('rejects a rolled-back preview counter that would repeat the previous document ID', () => {
+		const first = previewDocument('north', party, sequence);
+		if (!first.ok) throw new Error(first.error);
+		const second = previewDocument('north', party, sequence, first);
+		if (!second.ok) throw new Error(second.error);
+		expect(second.documentId).toBe('INV-2');
+		expect(previewDocument('north', party, sequence, { ...second, number: first.number }))
+			.toEqual({ ok: false, error: 'stale' });
+		expect(previewDocument('north', party, sequence, second))
+			.toMatchObject({ ok: true, documentId: 'INV-3' });
+	});
+
 	it('follows a newer counter and rejects a rollback or a different series', () => {
 		const first = previewDocument('north', party, sequence);
 		if (!first.ok) throw new Error(first.error);
