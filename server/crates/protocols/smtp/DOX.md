@@ -93,11 +93,20 @@ after the header separator. RSET releases buffered chunks and permits.
 After a complete DATA or BDAT LAST, a 550 line rejection discards the
 envelope and retains the greeting so a new MAIL can start immediately.
 
-Check both header bytes and decoded text metadata. Invalid UTF-8, NUL or a
-malformed supported encoded word in indexed metadata returns 554 5.6.0 before
-storage. Opaque body bytes remain intact. Text that cannot be decoded supplies
+Reject invalid UTF-8 or NUL in the headers or decoded metadata with
+`554 5.6.0` before storage. The same reply applies when an indexed field
+consists of one recognized encoded word with a malformed payload.
+Opaque body bytes remain intact. Body text that cannot be decoded supplies
 no index value. The raw reference hash and byte count derive from the actual
 stored message, including any authorized rewrites.
+
+For Subject, [MIME decoding](../../mime/DOX.md#message-fields) joins adjacent
+RFC 2047 words across spaces, tabs and folds only when the entire run passes
+validation and size limits. Keep the entire unfolded value literal for mixed
+text, unsupported charsets, malformed words within a run or a run exceeding
+those limits. Inbound subject scoring and indexing use that result.
+Submission passes the same value to Sent, outbound transport rules and DLP.
+Decoding alone leaves the wire Subject intact.
 
 ## Exchange accepted domains (EX13-17 Stage B, #1565)
 
@@ -295,11 +304,16 @@ Run `cargo nextest run --locked --profile lane -p setjoin-smtp` with the
 assigned disposable PostgreSQL roles and pinned `setjoin-interop-smtp:local`
 image. [Inputs](oracle/) hold peer scripts, SQL and synthetic credentials.
 [Session tests](tests/session.rs) check commands, actual stored bytes, rows,
-audit and notifications. [Submission tests](tests/support/submission_contract.rs)
-cover all 42 scripts, counters, policy, queues, mailbox effects, repeated
-Message-IDs, receipt failures and both COMMIT cuts. The
-[interop test](tests/interop.rs) launches disposable CPython and Postfix
-clients. Verify plaintext and CA-checked TLS, capabilities, relay refusal,
+audit and notifications. [Inbound DATA](tests/support/inbound/mail.rs) checks
+that session byte counts accumulate across envelopes, including CRLF and
+original dots but excluding transparency dots and the terminator.
+[Submission tests](tests/support/submission_contract.rs) cover counters,
+policy, queues, mailbox effects, repeated Message-IDs, receipt failures and
+both COMMIT cuts. `international_subjects_and_recipients_round_trip_through_sent`
+checks folded encoded words and native SMTPUTF8 on one connection, including
+Sent subjects, recipient names and addresses, local delivery, queued recipients
+and stored bytes. The [interop test](tests/interop.rs) launches disposable
+CPython and Postfix clients. Verify plaintext and CA-checked TLS, capabilities, relay refusal,
 dot transparency, authentication results and raw object references for four
 deliveries. Tests remove their own clients and retain the shared image.
 Run [SMTP reservation pgTAP](../../../../sql/tests/smtp_submission_reservation.pg)
