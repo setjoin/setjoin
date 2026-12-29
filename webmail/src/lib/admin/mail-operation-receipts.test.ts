@@ -301,6 +301,23 @@ describe("user quota requests", () => {
     await expect(adminUserQuota(5, liveRequest)).rejects.toThrow("Unconfirmed administration response");
   });
 
+  it.each([
+    {}, { quotaBytes: NaN }, { quotaBytes: 0 }, { quotaBytes: Number.MAX_SAFE_INTEGER + 1 },
+    { sendingQuotaDay: 1.5 }, { sendingQuotaDay: -1 }, { quotaBytes: 1, sendingQuotaDay: 2147483648 },
+  ])("rejects invalid quota changes before dispatch %j", async (patch) => {
+    const fetchMock = stubFetch(new Response(null, { status: 204 }));
+    await expect(adminUserSetQuota(5, patch, liveRequest)).rejects.toThrow("Unconfirmed administration response");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends only writable limits at their inclusive maxima", async () => {
+    const fetchMock = stubFetch(new Response(null, { status: 204 }));
+    const limits = { quotaBytes: Number.MAX_SAFE_INTEGER, sendingQuotaDay: 2147483647 };
+    await adminUserSetQuota(5, { ...quota, ...limits }, liveRequest);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(jsonBody(fetchMock.mock.calls[0]?.[1])).toEqual(limits);
+  });
+
   it("requires a 204 response to confirm the exact quota update", async () => {
     const fetchMock = stubFetch(wire({}));
     const patch = { quotaBytes: 4096, sendingQuotaDay: 25 };

@@ -321,7 +321,7 @@ function parseCsvRows(input: string): string[][] {
 	}
 
 	if (inQuotes) throw new ThreatDataError('invalid_csv');
-	if (field.length > 0 || row.length > 0) {
+	if (quoteClosed || field.length > 0 || row.length > 0) {
 		row.push(field);
 		rows.push(row);
 	}

@@ -33,8 +33,7 @@ const EVENT_KEYS: Record<string, string> = {
 
 /** Localize known trace events; unknown machine values stay visible verbatim. */
 export function traceEventLabel(event: string): string {
-	const key = EVENT_KEYS[event];
-	return key ? t(key) : event;
+	return Object.hasOwn(EVENT_KEYS, event) ? t(EVENT_KEYS[event]) : event;
 }
 
 export type TraceEventVariant = 'success' | 'info' | 'danger' | 'warning' | 'neutral';

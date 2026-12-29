@@ -63,6 +63,22 @@ describe('admin transport kernel', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
+	it('preserves explicit media types and caller headers across header representations', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(response());
+		vi.stubGlobal('fetch', fetchMock);
+		const fields = { 'content-type': 'text/plain', 'X-Import': 'one' };
+		const pairs: [string, string][] = Object.entries(fields);
+		for (const headers of [fields, new Headers(fields), pairs]) {
+			await adminFetch('/admin/import', { method: 'POST', body: 'raw', headers });
+		}
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		for (const [, init] of fetchMock.mock.calls) {
+			const sent = new Headers((init as RequestInit).headers);
+			expect(sent.get('content-type')).toBe('text/plain');
+			expect(sent.get('x-import')).toBe('one');
+		}
+	});
+
 	it('preserves login redirect and forbidden classification', async () => {
 		vi.stubGlobal('window', { location: { href: '/admin' } });
 		const fetchMock = vi.fn()
