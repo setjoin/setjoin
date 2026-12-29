@@ -109,6 +109,22 @@ describe('reconciliation preview', () => {
 		expect(validateSelection(rows, ['', 'L2'])).toBeNull();
 	});
 
+	it.each([
+		[{ date: 'invalid' }, 'date'],
+		[{ date: '2026-01-01T00:00:00Z' }, 'date'],
+		[{ amountMinor: '-1250' }, 'amount'],
+		[{ amountMinor: -1250 }, 'amount'],
+		[{ amountMinor: 0n }, 'amount'],
+		[{ currency: ['USD'] }, 'currency'],
+		[{ id: '' }, 'structure'],
+		[{ reference: null }, 'structure']
+	] satisfies [object, string][])('rejects malformed statement data before ranking movement two %#', (change, error) => {
+		const parsed = statement('\nS2,2026-01-01,-12.50,USD,r8');
+		const second = { ...parsed.lines[1], ...change };
+		const malformed = { ...parsed, lines: [parsed.lines[0], second] } as unknown as typeof parsed;
+		expect(reconcile(scope, malformed, [ledger])).toStrictEqual({ ok: false, error, row: 2 });
+	});
+
 	it('fails closed on duplicate or invalid in-scope ledger records', () => {
 		for (const entries of [[ledger, ledger], [{ ...ledger, date: '2026-11-31' }]]) {
 			expect(reconcile(scope, statement(), entries)).toEqual({ ok: false, error: 'ledger' });

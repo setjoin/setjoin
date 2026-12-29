@@ -143,12 +143,16 @@ function xml(source: string, root: string): Element {
 	return doc.documentElement;
 }
 
-function children(parent: Element, name: string): Element[] {
+function checkContainer(parent: Element) {
 	// Text outside a field must not silently truncate an amount or identifier.
 	for (const node of parent.childNodes) {
 		if ((node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE)
 			&& node.textContent?.trim()) throw new InvalidStatement('structure');
 	}
+}
+
+function children(parent: Element, name: string): Element[] {
+	checkContainer(parent);
 	const found = Array.from(parent.children).filter(el => el.localName === name);
 	if (found.some(el => el.namespaceURI !== parent.namespaceURI)) throw new InvalidStatement('structure');
 	return found;
@@ -162,9 +166,13 @@ function child(parent: Element, name: string): Element | undefined {
 
 function statementAccount(statement: Element, name: 'BANKACCTFROM' | 'Acct') {
 	for (let parent = statement.parentElement; parent; parent = parent.parentElement) {
-		if (child(parent, name)) throw new InvalidStatement('structure');
+		checkContainer(parent);
 	}
-	return child(statement, name);
+	const account = child(statement, name);
+	if (statement.ownerDocument.getElementsByTagNameNS('*', name).length !== (account ? 1 : 0)) {
+		throw new InvalidStatement('structure');
+	}
+	return account;
 }
 
 function optionalValue(parent: Element | undefined, name: string): string | undefined {
