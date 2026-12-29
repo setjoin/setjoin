@@ -425,19 +425,32 @@ async fn search_reply_headers_checks_verified_originals_and_retries_as_one_resul
                 client.expect(query, expected).await;
                 client.expect(query, "q OK SEARCH completed").await;
             }
+            // session-seed.sql flags only UID 5 of this pair. Setup made
+            // both unread. SEARCH and BODY.PEEK[] must preserve both flags.
+            let originals = [(1, 3, "", INBOUND), (2, 5, r"\Flagged", UPLOAD)];
             client.send("p UID FETCH 3,5 (FLAGS BODY.PEEK[])\r\n").await;
-            for (seq, uid, literal) in [(1, 3, INBOUND), (2, 5, UPLOAD)] {
+            for (seq, uid, flags, literal) in originals {
                 client
                     .expect(
                         "intact original",
                         &format!(
-                            "* {seq} FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{literal})",
+                            "* {seq} FETCH (UID {uid} FLAGS ({flags}) BODY[] {{{}}}\r\n{literal})",
                             literal.len()
                         ),
                     )
                     .await;
             }
             client.expect("peek", "p OK FETCH completed").await;
+            client.send("v UID FETCH 3,5 FLAGS\r\n").await;
+            for (seq, uid, flags, _) in originals {
+                client
+                    .expect(
+                        "flags after peek",
+                        &format!("* {seq} FETCH (UID {uid} FLAGS ({flags}))"),
+                    )
+                    .await;
+            }
+            client.expect("flags", "v OK FETCH completed").await;
 
             let prior = reads.load(Ordering::SeqCst);
             for bad in ["inbound/not-a-digest", "blobs/not-a-digest"] {
