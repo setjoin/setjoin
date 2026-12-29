@@ -1,4 +1,5 @@
 import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeLiveSnapshot } from '$lib/stores/compose';
+import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import type { EncryptionMode } from '$lib/mail/protectedMail';
 import { isAdvisoryLabel, type SensitivityChoice } from '$lib/mail/sensitivity';
 
@@ -15,6 +16,8 @@ export interface RecoveredDraft {
 	accountId?: string;
 	delegateMode?: ComposeLiveSnapshot['delegateMode'];
 	replyToAddr?: string;
+	replyTo?: string;
+	replyAccountId?: string;
 	subject?: string;
 	body?: string;
 	priority?: 'high' | 'normal' | 'low';
@@ -45,6 +48,7 @@ export interface DraftRecoveryAuthContext {
 	ownerIdentity: string | null;
 	impersonating: boolean;
 	isGuestSession: boolean;
+	primaryAccountId?: string | null;
 }
 
 let authContextProvider: (() => DraftRecoveryAuthContext) | null = null;
@@ -96,7 +100,16 @@ function utf8ByteLength(value: string): number {
 	return value.length;
 }
 
-function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
+// A numeric local Email ID is meaningful only in its original mailbox.
+// Never reinterpret a header or an incomplete shared scope as a personal reply.
+function keepReply(draft: RecoveredDraft, parent: unknown, account: unknown) {
+	if (!isPositiveBigIntId(parent) || parent === draft.draftId || !isPositiveBigIntId(account) ||
+		(draft.accountId !== undefined && draft.accountId !== account)) return;
+	draft.replyTo = parent;
+	draft.replyAccountId = account;
+}
+
+function toRecoveredDraft(live: ComposeLiveSnapshot, primary?: string | null): RecoveredDraft | null {
 	const cleanedBody = stripBlobUrlsFromHtml(live.body ?? '');
 	const hasRecipients = Boolean(live.to.trim() || live.cc.trim() || live.bcc.trim());
 	const hasSubject = Boolean(live.subject.trim());
@@ -129,6 +142,7 @@ function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 		if (live.voteResponse) draft.voteResponse = live.voteResponse;
 	}
 	if (live.editingDraftId) draft.draftId = live.editingDraftId;
+	keepReply(draft, live.replyTo, live.replyAccountId ?? live.accountId ?? primary);
 	return draft;
 }
 
@@ -180,6 +194,7 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 	}
 	if (typeof item.voteResponse === 'string' && item.voteResponse) draft.voteResponse = item.voteResponse;
 	if (typeof item.draftId === 'string' && item.draftId) draft.draftId = item.draftId;
+	if (item.accountId === draft.accountId) keepReply(draft, item.replyTo, item.replyAccountId);
 	return draft;
 }
 
@@ -248,7 +263,7 @@ export function captureDraftSnapshotBeforeRedirect(now = Date.now()): boolean {
 		const maxSessions = typeof MAX_COMPOSE_SESSIONS === 'number' && MAX_COMPOSE_SESSIONS > 0 ? MAX_COMPOSE_SESSIONS : 3;
 		const live = composeStore.collectLiveSnapshots();
 		const drafts = live
-			.map((entry) => toRecoveredDraft(entry))
+			.map((entry) => toRecoveredDraft(entry, ctx.primaryAccountId))
 			.filter((d): d is RecoveredDraft => d !== null)
 			.slice(0, maxSessions);
 

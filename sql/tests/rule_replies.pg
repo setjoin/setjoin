@@ -1,6 +1,6 @@
 -- #767. Exact reply identity across creation, submission and deferred handoff.
 BEGIN;
-SELECT plan(53);
+SELECT plan(73);
 SELECT mk_account('reply-owner') AS mb, mk_account('reply-other') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id=:mb \gset
 
@@ -35,6 +35,43 @@ SELECT results_eq(
             FROM messages WHERE mailbox_id=%s AND id=%s', :mb, :rule_id, :mb, :draft),
     format('VALUES (%L::text, %s::bigint, true, 0::bigint)', '<ambiguous@shop.test>', :parent),
     'quick reply records the exact local parent on the draft and waits for a successful submission');
+
+-- #767. A Webmail replacement carries the exact local ID through a personal reopen.
+SELECT jmap_email_get(:mb, ARRAY[:draft]::bigint[], ARRAY['replyParentId']) AS reopened \gset
+SELECT is(:'reopened'::jsonb->'list',
+    jsonb_build_array(jsonb_build_object('id', :'draft'::text, 'replyParentId', :'parent'::text)),
+    'the owner recovers the requested parent as a string despite a duplicate Message-ID');
+SELECT ok(NOT ((jmap_email_get(:mb, ARRAY[:draft]::bigint[], NULL)#>'{list,0}') ? 'replyParentId')
+    AND jmap_email_get(:mb, ARRAY[:draft]::bigint[], ARRAY['id'])#>'{list,0}' = jsonb_build_object('id', :'draft'::text),
+    'legacy and narrow reads do not include the local parent');
+SELECT pg_temp.draft(:mb, :'addr', :'reopened'::jsonb#>'{list,0,replyParentId}') AS reopened_draft \gset
+SELECT ok((SELECT reply_parent_id = :parent AND reply_parent_received_at = now()
+              AND in_reply_to = '<ambiguous@shop.test>' FROM messages WHERE mailbox_id = :mb AND id = :reopened_draft),
+    'saving the projected local ID again keeps the original tuple and header');
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>>'{list,0,replyParentId}',
+    :'parent', 'the replacement can reopen as a reply too');
+SET LOCAL app.current_user_id = '';
+SELECT is(jmap_email_get(:mb, ARRAY[:draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'draft'::text), 'mailbox scope alone supplies no owner reply information');
+SET LOCAL app.current_user_id = :'actor';
+RESET ROLE;
+
+-- An exact tuple still cannot round-trip when two live rows share its numeric ID.
+SAVEPOINT duplicate_local_id;
+INSERT INTO messages(id, mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref, received_at)
+VALUES (:parent, :mb, get_tag_id('Inbox', :mb), '<collision@shop.test>', 'customer@shop.test',
+        'collision', 'raw collision', now() + interval '1 microsecond');
+SET LOCAL ROLE setjoin_app;
+SELECT jmap_email_get(:mb, ARRAY[:draft]::bigint[], ARRAY['replyParentId']) AS collision \gset
+ROLLBACK TO duplicate_local_id;
+RELEASE SAVEPOINT duplicate_local_id;
+SELECT is(:'collision'::jsonb#>'{list,0}', jsonb_build_object('id', :'draft'::text),
+    'a numeric collision suppresses the parent without hiding the draft');
+SET LOCAL ROLE setjoin_app;
+SELECT jmap_email_get(:mb, ARRAY[:draft]::bigint[], ARRAY['replyParentId']) AS retry_read \gset
+SELECT is(:'retry_read'::jsonb->'list', :'reopened'::jsonb->'list', 'a retry after rollback recovers the same parent');
+SELECT is(jmap_email_get(:mb, ARRAY[:draft]::bigint[], ARRAY['replyParentId']), :'retry_read'::jsonb,
+    'reading again changes neither the reply projection nor the email state');
 RESET ROLE;
 
 CREATE FUNCTION pg_temp.submit(p_mb bigint, p_actor bigint, p_draft bigint, p_options jsonb DEFAULT '{}')
@@ -259,6 +296,8 @@ SET LOCAL ROLE setjoin_app;
 SELECT pg_temp.draft(:mb, :'addr', '["ambiguous@shop.test"]') AS ambiguous_draft \gset
 SELECT is((SELECT reply_parent_id FROM messages WHERE mailbox_id=:mb AND id=:ambiguous_draft),
     NULL::bigint, 'an ambiguous RFC Message-ID never picks an arbitrary parent');
+SELECT is(jmap_email_get(:mb, ARRAY[:ambiguous_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'ambiguous_draft'::text), 'an unresolved reply stays detached on reopen');
 SELECT jmap_email_set_update(:mb, jsonb_build_object(:'duplicate', '{"keywords/$answered":true}'::jsonb));
 SELECT ok((SELECT is_answered FROM messages WHERE mailbox_id=:mb AND id=:duplicate)
     AND NOT rule_was_rescued(:mb,:duplicate,now(),NULL), 'an imported answered flag has no submission');
@@ -278,6 +317,10 @@ SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'duplicate'::text)) AS wrong_draft 
 RESET ROLE;
 UPDATE messages SET reply_parent_received_at=now()-interval '1 microsecond'
  WHERE mailbox_id=:mb AND id=:wrong_draft;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:wrong_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'wrong_draft'::text), 'a mismatched parent timestamp cannot round-trip');
+RESET ROLE;
 SET LOCAL ROLE setjoin_worker;
 SELECT ok(pg_temp.submit(:mb,:actor,:wrong_draft)->'created' ? 'sub', 'stale reference still sends');
 SELECT is(rule_was_rescued(:mb,:duplicate,now(),NULL),false,
@@ -358,6 +401,10 @@ SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_draft \
 SET LOCAL ROLE setjoin_worker;
 UPDATE messages SET reply_parent_id=:old_parent, in_reply_to='<new@shop.test>'
  WHERE mailbox_id=:mb AND id=:stale_draft;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:stale_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'stale_draft'::text), 'a mismatched parent header cannot round-trip');
+SET LOCAL ROLE setjoin_worker;
 SELECT pg_temp.submit(:mb,:actor,:stale_draft) AS stale_submission \gset
 SELECT ok(:'stale_submission'::jsonb->'created' ? 'sub' AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
     'a draft header that differs from the exact local parent still sends without a false rescue');
@@ -383,6 +430,67 @@ SELECT drain_outbound_queue(true);
 SELECT ok(EXISTS (SELECT 1 FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:stale_sent AND status='pending')
     AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
     'undo-window release also verifies the parent against the submitted reference');
+RESET ROLE;
+
+-- The valid parent is private to the owner even when a delegate can read the draft.
+SELECT user_id AS reader FROM account_scope(:other_mb) \gset
+SELECT mk_shared_mailbox('reply-team') AS shared_mb \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref)
+VALUES (:shared_mb, get_tag_id('Inbox', :shared_mb), '<team@shop.test>', 'customer@shop.test', 'team', 'team')
+RETURNING id AS team_parent \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref, is_draft,
+                     in_reply_to, reply_parent_id, reply_parent_received_at)
+VALUES (:shared_mb, get_tag_id('Drafts', :shared_mb), '<team-draft@shop.test>', :'addr', 'team', 'team-draft',
+        true, '<team@shop.test>', :team_parent, now()) RETURNING id AS team_draft \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'reader';
+SELECT throws_ok(format('SELECT jmap_email_get(%s, ARRAY[%s]::bigint[], ARRAY[''replyParentId''])', :mb, :reopened_draft),
+    'BZ006', NULL, 'an unrelated actor cannot read the draft');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id, user_id, permission, granted_by)
+VALUES (:mb, :reader, 'read', :actor), (:shared_mb, :reader, 'full_access', :actor);
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'reopened_draft'::text), 'read delegation retains draft access without the owner parent');
+SET LOCAL app.current_mailbox_id = :'shared_mb';
+SELECT is(jmap_email_get(:shared_mb, ARRAY[:team_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'team_draft'::text), 'a shared draft cannot supply an owner parent');
+RESET ROLE;
+DELETE FROM mailbox_delegates WHERE mailbox_id = :mb AND user_id = :reader AND permission = 'read';
+INSERT INTO mailbox_delegates(mailbox_id, user_id, permission, granted_by)
+VALUES (:mb, :reader, 'full_access', :actor);
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'reopened_draft'::text), 'full access still does not make the delegate the owner');
+SET LOCAL app.current_user_id = :'actor';
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>>'{list,0,replyParentId}',
+    :'parent', 'the same draft still has a verified parent for its owner');
+RESET ROLE;
+UPDATE messages SET is_draft = false WHERE mailbox_id = :mb AND id = :reopened_draft;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'reopened_draft'::text), 'ordinary messages never expose this draft-only property');
+RESET ROLE;
+UPDATE messages SET is_draft = true, reply_parent_id = id, reply_parent_received_at = received_at,
+    in_reply_to = message_id WHERE mailbox_id = :mb AND id = :reopened_draft;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'reopened_draft'::text), 'a draft cannot become its own parent');
+RESET ROLE;
+UPDATE messages SET reply_parent_id = :foreign_parent, reply_parent_received_at = now(),
+    in_reply_to = '<foreign@shop.test>' WHERE mailbox_id = :mb AND id = :reopened_draft;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'reopened_draft'::text), 'a foreign tuple cannot supply a local reply parent');
+RESET ROLE;
+UPDATE messages SET reply_parent_id = :parent, reply_parent_received_at = now(),
+    in_reply_to = '<ambiguous@shop.test>' WHERE mailbox_id = :mb AND id = :reopened_draft;
+UPDATE messages SET is_deleted = true, deleted_at = now() WHERE mailbox_id = :mb AND id = :parent;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
+    jsonb_build_object('id', :'reopened_draft'::text), 'a deleted parent is never replaced by another header match');
 RESET ROLE;
 
 SELECT * FROM finish();

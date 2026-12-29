@@ -11,6 +11,7 @@ import {
 } from '$lib/offline/personalQueue';
 import { validDelegatedEmailId } from '$lib/offline/personalQueueRecords';
 import { classifyReceipt, rejected } from './offline-receipt';
+import { isPositiveBigIntId } from './calendarAvailability';
 import { isOnline, onNetworkChange } from '$lib/offline/network';
 import { offline } from '$lib/offline/state.svelte';
 import {
@@ -32,12 +33,21 @@ export type MailWriteResult =
 	| { kind: 'unknown' };
 
 interface WriteOptions {
+	/** Pin the online destination while retaining the personal queue's null override. */
+	personalAccountId?: string;
 	onlineOnly?: boolean;
 	current?: () => boolean;
 }
 
 function unavailable(): never {
 	throw new Error('Mail operation unavailable for this account');
+}
+
+function onlineTarget(acct: string | null | undefined, options: WriteOptions) {
+	const pin = options.personalAccountId;
+	if (pin === undefined) return acct;
+	if (acct != null || !isPositiveBigIntId(pin)) unavailable();
+	return pin;
 }
 
 function canSend(): boolean {
@@ -74,7 +84,7 @@ let displayRevision = 0;
 
 async function queue(
 	commands: QueuedMail[], acct: string | null | undefined, current: () => boolean,
-	operation: 'edit' | 'create' | 'submission',
+	operation: 'edit' | 'create' | 'submission', personalAccountId?: string,
 ): Promise<MailWriteResult> {
 	const revision = displayRevision;
 	const allowed = () => current() && revision === displayRevision && !isDisplayOnlySession(get(jmapSession));
@@ -86,7 +96,7 @@ async function queue(
 	}
 	if (!commands.length) unavailable();
 	const lease = get(personalLease);
-	if (!lease || !store.personalQueue) unavailable();
+	if (!lease || !store.personalQueue || (personalAccountId !== undefined && lease.mailboxId !== personalAccountId)) unavailable();
 	const finish = beginPersonalOperation(lease);
 	if (!finish) unavailable();
 	try {
@@ -117,10 +127,11 @@ export async function emailSet(
 ): Promise<MailWriteResult> {
 	const online = canSend();
 	const current = loginGuard(options, online);
+	const target = onlineTarget(acct, options);
 	if (online) {
 		return onlineWrite(current, () => onlineEmailSet(
 			create as Record<string, Partial<Email>> | null,
-			update as Record<string, Partial<Email>> | null, destroy, acct, current,
+			update as Record<string, Partial<Email>> | null, destroy, target, current,
 		));
 	}
 	if (options.onlineOnly || !current()) unavailable();
@@ -136,7 +147,7 @@ export async function emailSet(
 	for (const [key, msg] of Object.entries(create ?? {})) {
 		actions.push({ type: 'emailSetCreate', payload: { key, msg, acct: acct ?? null } });
 	}
-	return queue(actions, acct, current, create ? 'create' : 'edit');
+	return queue(actions, acct, current, create ? 'create' : 'edit', options.personalAccountId);
 }
 
 export async function emailSubmissionSet(
@@ -146,14 +157,15 @@ export async function emailSubmissionSet(
 ): Promise<MailWriteResult> {
 	const online = canSend();
 	const current = loginGuard(options, online);
-	if (online) return onlineWrite(current, () => onlineEmailSubmissionSet(create, acct, current));
+	const target = onlineTarget(acct, options);
+	if (online) return onlineWrite(current, () => onlineEmailSubmissionSet(create, target, current));
 	if (options.onlineOnly || !current()) unavailable();
 	assertQueueInput(create);
 	const commands = Object.entries(create).map(([key, sub]) => ({
 		type: 'emailSubmissionSet',
 		payload: { key, sub, idempotencyKey: newIdempotencyKey(), acct: acct ?? null }
 	}));
-	return queue(commands, acct, current, 'submission');
+	return queue(commands, acct, current, 'submission', options.personalAccountId);
 }
 
 // A destination in historical data proves nothing about the initiating

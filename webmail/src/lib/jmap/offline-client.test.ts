@@ -638,6 +638,40 @@ describe('personal offline mutations', () => {
 		vi.mocked(online.loadSession).mockResolvedValue(discovery());
 	});
 
+	it('pins restored personal reply writes without changing their queued owner or delegated destination', async () => {
+		const options = { personalAccountId: owner.mailboxId };
+		const create = { draft: { subject: 'Saved reply', inReplyTo: '47' } };
+		const send = { send: { emailId: '81' } };
+		const other = { personalAccountId: '82' };
+		await expect(offline.emailSet(create, null, null, null, other)).rejects.toThrow('unavailable');
+		await expect(offline.emailSubmissionSet(send, null, other)).rejects.toThrow('unavailable');
+		await expect(offline.emailSet(create, null, null, target, options)).rejects.toThrow('unavailable');
+		await expect(offline.emailSubmissionSet(send, null, { personalAccountId: '01' })).rejects.toThrow('unavailable');
+		expect(db._actionQueue).toHaveLength(0);
+		await expect(offline.emailSet(create, null, null, null, options)).resolves.toMatchObject({ kind: 'queued' });
+		await expect(offline.emailSubmissionSet(send, null, options)).resolves.toMatchObject({ kind: 'queued' });
+		expect(db._actionQueue.map(row => JSON.parse(row.payload))).toEqual([
+			expect.objectContaining({ acct: null, msg: create.draft, _sjOwner: expect.objectContaining({ v: 1, mailboxId: '71' }) }),
+			expect.objectContaining({ acct: null, sub: send.send, _sjOwner: expect.objectContaining({ v: 1, mailboxId: '71' }) }),
+		]);
+	});
+
+	it('sends a pinned personal reply to its explicit online mailbox through both stages', async () => {
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValueOnce({ accountId: '71', created: { draft: { id: '81' } } });
+		vi.mocked(online.emailSubmissionSet).mockResolvedValueOnce({ accountId: '71', created: { send: { id: '82' } } });
+		const options = { personalAccountId: '71' };
+		const create = { draft: { inReplyTo: '47' } };
+		const send = { send: { emailId: '81' } };
+		await expect(offline.emailSet(create, null, null, null, options)).resolves.toMatchObject({ kind: 'online' });
+		await expect(offline.emailSubmissionSet(send, null, options)).resolves.toMatchObject({ kind: 'online' });
+		expect(online.emailSet).toHaveBeenCalledWith(create, null, null, '71', expect.any(Function));
+		expect(online.emailSubmissionSet).toHaveBeenCalledWith(send, '71', expect.any(Function));
+		await expect(offline.emailSubmissionSet(send, target, options)).rejects.toThrow('unavailable');
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
 	it('refuses a native personal gesture without a verified registration and never downgrades a lost admission', async () => {
 		admission.set(null);
 		await expect(offline.emailSet(null, { one: {} }, null)).rejects.toThrow();

@@ -37,6 +37,53 @@ describe('draftRecovery store', () => {
 		sessionStorage.clear();
 	});
 
+	// #697 and #767. Both initial options and the live editor can be the
+	// source when a 401 arrives. Only the local ID names the parent.
+	it('round-trips separately scoped parents through capture, read and a second pre-mount 401', () => {
+		setAuthCtx({ primaryAccountId: '71' });
+		composeStore.open({ subject: 'Personal', replyTo: '9223372036854775807', replyToAddr: 'reply@example.test' });
+		composeStore.open({ subject: 'Team', accountId: '22', replyTo: '51' });
+		const now = 1_700_000_000_000;
+		expect(captureDraftSnapshotBeforeRedirect(now)).toBe(true);
+		const expected = [
+			{ subject: 'Personal', replyTo: '9223372036854775807', replyAccountId: '71', replyToAddr: 'reply@example.test' },
+			{ subject: 'Team', accountId: '22', replyTo: '51', replyAccountId: '22' },
+		];
+		const stored = readValidDraftSnapshotForOwner('user:10', now)!;
+		expect(stored.drafts).toEqual(expected);
+		composeStore.reset();
+		setAuthCtx({ primaryAccountId: '82' });
+		for (const draft of stored.drafts) composeStore.open({ ...draft, isRecoveredSnapshot: true, restored: true });
+		expect(captureDraftSnapshotBeforeRedirect(now + 1)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', now + 1)?.drafts).toEqual(expected);
+		expect(readValidDraftSnapshotForOwner('user:20', now + 1)).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+	});
+
+	it('keeps the draft text when the personal mailbox is not known at capture', () => {
+		composeStore.open({ subject: 'Keep', replyTo: '15', replyToAddr: 'reply@example.test' });
+		expect(captureDraftSnapshotBeforeRedirect(1000)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', 1000)?.drafts).toEqual([
+			{ subject: 'Keep', replyToAddr: 'reply@example.test' },
+		]);
+	});
+
+	it.each([
+		{ replyTo: '0' }, { replyTo: '015' }, { replyTo: 15 }, { replyTo: '<15@sender.test>' },
+		{ replyTo: '9223372036854775808' }, { replyTo: '83' }, { replyAccountId: undefined },
+		{ replyAccountId: ' 71' }, { accountId: '22' }, { accountId: null },
+	])('drops malformed or mismatched reply metadata without dropping the rest, case %#', bad => {
+		const expected = { subject: 'Keep', draftId: '83', replyToAddr: 'reply@example.test' };
+		sessionStorage.setItem(DRAFT_RECOVERY_STORAGE_KEY, JSON.stringify({
+			version: 1, ownerIdentity: 'user:10', expiresAt: 2000,
+			drafts: [{ ...expected, replyTo: '15', replyAccountId: '71', ...bad }],
+		}));
+		const draft = readValidDraftSnapshotForOwner('user:10', 1000)?.drafts[0];
+		expect(draft).toMatchObject(expected);
+		expect(draft).not.toHaveProperty('replyTo');
+		expect(draft).not.toHaveProperty('replyAccountId');
+	});
+
 	it('keeps a refused restriction separate from another editor’s advisory label on recovery', () => {
 		const now = Date.parse('2024-06-15');
 		composeStore.open({ subject: 'First', sensitivity: 'restricted' });
@@ -67,6 +114,7 @@ describe('draftRecovery store', () => {
 			accountId: '42',
 			delegateMode: 'send_on_behalf',
 			replyToAddr: 'reply@example.com',
+			replyTo: '52',
 			subject: 'Quarterly plan',
 			body: '<p>Draft body</p><img src="blob:https://mail.example/dead-uuid" alt="inline">',
 			priority: 'high',
@@ -92,6 +140,9 @@ describe('draftRecovery store', () => {
 		expect(parsed.expiresAt).toBe(now + DRAFT_RECOVERY_TTL_MS);
 		expect(parsed.drafts).toHaveLength(1);
 		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts[0].delegateMode).toBe('send_on_behalf');
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts[0]).toMatchObject({
+			replyTo: '52', replyAccountId: '42', replyToAddr: 'reply@example.com',
+		});
 		expect(parsed.drafts[0]).toEqual({
 			accountId: '42',
 			delegateMode: 'send_on_behalf',
@@ -99,6 +150,8 @@ describe('draftRecovery store', () => {
 			cc: 'carol@example.com',
 			from: 'alice@example.com',
 			replyToAddr: 'reply@example.com',
+			replyTo: '52',
+			replyAccountId: '42',
 			subject: 'Quarterly plan',
 			body: '<p>Draft body</p>',
 			priority: 'high',

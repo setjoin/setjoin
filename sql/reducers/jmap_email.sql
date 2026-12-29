@@ -82,6 +82,14 @@ DECLARE
   -- message_to_jmap_email(p_row messages) — a RECORD can't cast to a named type.
   v_row       messages%ROWTYPE;
   v_state     BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  -- Opt in only for an authenticated owner's selected mailbox. A read
+  -- grant or a mailbox-only call cannot recover a personal reply target.
+  v_reply_parent BOOLEAN := 'replyParentId' = ANY(p_properties)
+    AND p_mailbox_id = NULLIF(current_setting('app.current_mailbox_id', true), '')::bigint
+    AND EXISTS (
+      SELECT 1 FROM public.account_scope(p_mailbox_id) AS owner_scope
+      WHERE owner_scope.user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint
+    );
   v_obj       JSONB;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
@@ -139,6 +147,19 @@ BEGIN
         ELSE NULL
       END
     );
+    -- A replacement draft will be created with this local Email ID.
+    -- Require the stored tuple and the unambiguous create-time lookup
+    -- to select the same live message, even with duplicate wire headers.
+    IF v_reply_parent AND v_row.is_draft AND v_row.reply_parent_id > 0
+       AND v_row.reply_parent_id <> v_row.id AND NULLIF(v_row.in_reply_to, '') IS NOT NULL THEN
+      v_obj := v_obj || COALESCE((
+        SELECT jsonb_build_object('replyParentId', parent.id::text)
+        FROM public.verified_reply_parent(p_mailbox_id, v_row.reply_parent_id,
+          v_row.reply_parent_received_at, v_row.in_reply_to) AS parent
+        JOIN public.resolve_reply_parent(p_mailbox_id, to_jsonb(v_row.reply_parent_id::text)) AS resolved
+          ON (resolved.id, resolved.received_at) = (parent.id, parent.received_at)
+      ), '{}'::jsonb);
+    END IF;
     -- Property projection: when p_properties is given, keep only requested keys
     -- (id is always retained as the object identity). NULL => full object (legacy).
     -- ponytail: jsonb_each filter; upgrade to a jsonb_path_exists index if hotpath.

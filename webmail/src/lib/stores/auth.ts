@@ -5,7 +5,7 @@ import { ProblemError, problemFromPayload, problemFromResponse } from '$lib/http
 import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 import { loadSessionStore, jmapSession } from '$lib/stores/session';
 import {
-	beginMailTeardown, captureMailLogin, captureMailRequest, endMailLogin, mailLoginSignal, mailTeardownPending,
+	beginMailTeardown, captureMailLogin, captureMailRequest, endMailLogin, mailLoginSignal, mailTeardownPending, personalPrimary,
 	rotateMailCredentials, startFreshMailLogin, updateMailIdentity
 } from '$lib/offline/personalSession';
 import type { ConsoleId } from '$lib/admin/consoles';
@@ -164,12 +164,14 @@ export function authIdentity(value: Pick<AuthUser, 'email' | 'userId'>): string 
 
 registerDraftRecoveryAuthContext(() => {
 	const currentUser = get(user);
+	const discovery = get(jmapSession);
 	return {
 		authenticated: get(authenticated),
 		user: currentUser,
 		ownerIdentity: currentUser ? authIdentity(currentUser) : null,
 		impersonating: get(impersonating),
-		isGuestSession: get(jmapSession)?.isGuest === true
+		isGuestSession: discovery?.isGuest === true,
+		primaryAccountId: discovery && discovery.username === currentUser?.email ? personalPrimary(discovery) : null
 	};
 });
 

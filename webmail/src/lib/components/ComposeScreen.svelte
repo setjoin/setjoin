@@ -7,7 +7,8 @@
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
 	import { replyRecipients } from '$lib/stores/inboxModel';
-	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginSignal, personalPrimary } from '$lib/offline/personalSession';
+	import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeLiveSnapshot, ComposeOpts, ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
@@ -91,7 +92,7 @@
 	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	let cancelTicket = $state.raw<{
-		id: string; account: string | null; from: string; parent: string; deadline: number;
+		id: string; account: string | null; from: string; parent: string; replyAccountId: string | null; deadline: number;
 		mode: ComposeOpts['delegateMode']; encryptionMode: EncryptionMode; current: Current;
 	} | null>(null);
 	// Keep the window identity stable through edits. Server IDs are scoped to
@@ -124,7 +125,9 @@
 	let handingOff = $state(false);
 	let originalReceivedAt = $state('');
 	const directFiling = $derived(compose.sentCopy.custom || compose.sendTags.length > 0);
-	const writeBlocked = $derived(!!compose.provisionalDraftId || acquiringLease || handingOff ||
+	// Repeated 401s can occur before discovery. Keep the original scope until confirmed.
+	let pendingReply = $state.raw<{ id: string; account: string } | null>(null);
+	const writeBlocked = $derived(!!compose.provisionalDraftId || !!pendingReply || acquiringLease || handingOff ||
 		sending || compose.draftSaving || !!writeState || !!filing || pendingInline);
 	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
 	const encryptionRequested = $derived(compose.encryptionMode !== 'standard');
@@ -525,7 +528,15 @@
 		showCc = Boolean(compose.cc);
 		showBcc = Boolean(compose.bcc);
 		compose.replyTo = opts.replyToAddr ?? '';
-		compose.inReplyTo = opts.replyTo ?? '';
+		if (opts.isRecoveredSnapshot) {
+			if (isPositiveBigIntId(opts.replyTo) && opts.replyTo !== opts.draftId && isPositiveBigIntId(opts.replyAccountId) &&
+				(!sharedId || sharedId === opts.replyAccountId)) {
+				pendingReply = { id: opts.replyTo, account: opts.replyAccountId };
+			}
+		} else {
+			compose.inReplyTo = opts.replyTo ?? '';
+			if (opts.restored && opts.replyTo && !sharedId) compose.replyAccountId = opts.replyAccountId ?? null;
+		}
 		compose.subject = opts.subject ?? '';
 		compose.priority = opts.priority ?? 'normal';
 		compose.sensitivity = opts.sensitivity ?? 'normal';
@@ -618,7 +629,7 @@
 		}
 	});
 
-	function readSnapshot(): (ComposeLiveSnapshot & Pick<ComposeOpts, 'replyTo'>) | null {
+	function readSnapshot(): ComposeLiveSnapshot | null {
 		if (pendingInline) return null;
 		// Navigation needs the mailbox even when recovery must skip the draft.
 		// An empty snapshot is discarded by draftRecovery. A submission ticket
@@ -632,6 +643,8 @@
 				readReceipt: false, useVoting: false, voteOptions: [], voteResponse: ''
 			};
 		}
+		const parent = pendingReply?.id ?? compose.inReplyTo;
+		const replyAccountId = pendingReply?.account ?? compose.replyAccountId ?? compose.sharedAccountId ?? (compose.primaryId || undefined);
 		return {
 			to: compose.to,
 			cc: compose.cc,
@@ -640,7 +653,7 @@
 			delegateMode: compose.sharedAccountId && activeSender ? delegateMode(activeSender.kind) : recoveredMode,
 			accountId: compose.sharedAccountId,
 			replyToAddr: compose.replyTo,
-			...(compose.inReplyTo ? { replyTo: compose.inReplyTo } : {}),
+			...(parent ? { replyTo: parent, replyAccountId } : {}),
 			subject: compose.subject,
 			body: editorRef?.getHTML() || compose.bodyHtml,
 			priority: compose.priority,
@@ -749,6 +762,7 @@
 			compose.bcc,
 			compose.replyTo,
 			compose.inReplyTo,
+			compose.replyAccountId,
 			compose.subject,
 			editorRef?.getHTML() ?? compose.bodyHtml,
 			compose.bodyText,
@@ -1011,9 +1025,17 @@
 		mailboxError = '';
 		try {
 			if (!foldersOnly) {
-				const discovery = await loadSession({ signal, fresh: senderSelection !== 'default' });
+				const discovery = await loadSession({ signal, fresh: !!pendingReply || senderSelection !== 'default' });
 				if (!current()) return;
 				compose.primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
+				if (pendingReply) {
+					const confirmed = account === null ? personalPrimary(discovery) === pendingReply.account :
+						account === pendingReply.account && discovery.accounts?.[account]?.isPersonal === false;
+					if (!confirmed) throw new MailWriteIssue('unavailable');
+					compose.inReplyTo = pendingReply.id;
+					if (account === null) compose.replyAccountId = pendingReply.account;
+					pendingReply = null;
+				}
 				// Use the same discovery as the primary ID. A folder error
 				// must not suppress the session's authorized From choices.
 				const senders = loadSenders(discovery, current);
@@ -1250,18 +1272,26 @@
 		// The store's hydration fingerprint excludes attachment rows.
 		const initialAttachments = compose.attachments;
 		try {
-			await loadSession({ signal });
+			const source = await loadSession({ signal });
 			if (signal.aborted || !mountedLogin()) return;
-			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, signal, compose.sharedAccountId);
+			const primary = compose.sharedAccountId === null ? personalPrimary(source) : null;
+			if (compose.replyAccountId && compose.replyAccountId !== primary) throw new MailWriteIssue('stale');
+			const stillCurrent = () => !closed && !signal.aborted && mountedLogin() && compose.sharedAccountId === null &&
+				compose.provisionalDraftId === draftId && (!compose.primaryId || compose.primaryId === primary);
+			const [email] = await emailGet([draftId], primary ? [...FULL_EMAIL_PROPS, 'replyParentId'] : FULL_EMAIL_PROPS,
+				signal, primary ? { accountId: primary, stillCurrent } : compose.sharedAccountId);
 			if (signal.aborted || !mountedLogin()) return;
 			if (compose.attachments !== initialAttachments || !compose.canApplyHydration(hydration)) return;
 			if (!email || email.id !== draftId || (email.hasAttachment && !email.attachments?.length)) {
 				throw new MailWriteIssue('unavailable');
 			}
-			if (compose.sharedAccountId) {
+			if (compose.sharedAccountId || primary) {
 				await discovery;
 				if (signal.aborted || !mountedLogin()) return;
-				if (!email.receivedAt || !sharedAccount?.grants.includes('full_access') || sharedAccount.isReadOnly !== false) {
+				if (compose.attachments !== initialAttachments || compose.provisionalDraftId !== draftId) return;
+				if (primary && primary !== compose.primaryId) throw new MailWriteIssue('stale');
+				if (compose.sharedAccountId &&
+					(!email.receivedAt || !sharedAccount?.grants.includes('full_access') || sharedAccount.isReadOnly !== false)) {
 					throw new MailWriteIssue('rejected');
 				}
 			}
@@ -1289,6 +1319,12 @@
 				showCc = Boolean(compose.cc);
 				showBcc = Boolean(compose.bcc);
 				compose.replyTo = email.replyTo?.[0]?.email || '';
+				// Undo already carries an exact parent. Never use a wire header or a thread as a local ID.
+				if (primary && !compose.inReplyTo && email.keywords?.['$draft'] === true &&
+					isPositiveBigIntId(email.replyParentId) && email.replyParentId !== draftId) {
+					compose.inReplyTo = email.replyParentId;
+					compose.replyAccountId = primary;
+				}
 				compose.subject = email.subject || '';
 				compose.priority = email.priority === 1 ? 'high' : email.priority === -1 ? 'low' : 'normal';
 				compose.sensitivity = composeSensitivity(email);
@@ -1467,6 +1503,7 @@
 		const mode = account && sender ? delegateMode(sender.kind) : undefined;
 		const encryptionMode = compose.encryptionMode;
 		const parent = compose.inReplyTo;
+		const replyAccountId = compose.replyAccountId;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
 		if (draftTimer) clearTimeout(draftTimer);
@@ -1507,7 +1544,7 @@
 			const afterReset = captureEditor();
 			const grant = sharedAccounts.find((entry) => entry.id === account);
 			const valid = () => afterReset() && (!account || (!!grant && sharedAccounts.includes(grant)));
-			const ticket = { id: emailId, account, from, mode, parent, deadline, encryptionMode, current: valid } as const;
+			const ticket = { id: emailId, account, from, mode, parent, replyAccountId, deadline, encryptionMode, current: valid } as const;
 			if (filing) {
 				cancelTicket = ticket;
 				void fileSentCopy();
@@ -1635,7 +1672,14 @@
 		undoSendEmailId = null;
 		try {
 			cancellingInline = pendingInline;
-			const result = await emailSubmissionCancel(ticket.id, ticket.account);
+			if (ticket.replyAccountId) {
+				const discovery = await loadSession({ signal: mailLoginSignal(), fresh: true });
+				if (!ticket.current()) return;
+				if (personalPrimary(discovery) !== ticket.replyAccountId || Date.now() >= ticket.deadline) {
+					throw new MailWriteIssue('stale');
+				}
+			}
+			const result = await emailSubmissionCancel(ticket.id, ticket.account ?? ticket.replyAccountId);
 			if (!ticket.current()) return;
 			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
 			if (pendingInline) {
@@ -1646,6 +1690,7 @@
 			composeStore.open({
 				draftId: ticket.id, restored: true,
 				...(ticket.parent ? { replyTo: ticket.parent } : {}),
+				...(ticket.replyAccountId ? { replyAccountId: ticket.replyAccountId } : {}),
 				...(ticket.account ? { accountId: ticket.account, from: ticket.from, delegateMode: ticket.mode } : {}),
 				...(ticket.encryptionMode !== 'standard' ? { encryptionMode: ticket.encryptionMode } : {}),
 			});
@@ -1673,6 +1718,7 @@
 		localSaveError = false;
 		const wasShared = compose.sharedAccountId !== null;
 		compose.resetOwnedState();
+		pendingReply = null;
 		if (wasShared) {
 			// The accepted Sent copy still needs the original mailbox signal for retries.
 			compose.mailboxes = [];

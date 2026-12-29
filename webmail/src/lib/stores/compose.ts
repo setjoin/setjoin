@@ -26,6 +26,8 @@ export interface ComposeOpts {
 	subject?: string;
 	body?: string;
 	replyTo?: string;
+	/** Original mailbox for a restored reply. A personal ID does not select a delegate. */
+	replyAccountId?: string;
 	/** Preserve the source restriction even if a fresh reply fetch lacks metadata. */
 	omitReplyQuote?: boolean;
 	expanded?: boolean;
@@ -56,6 +58,8 @@ export interface ComposeLiveSnapshot {
 	delegateMode?: ComposeOpts['delegateMode'];
 	accountId: string | null;
 	replyToAddr: string;
+	replyTo?: string;
+	replyAccountId?: string;
 	subject: string;
 	body: string;
 	priority: 'high' | 'normal' | 'low';
@@ -114,6 +118,7 @@ function createComposeStore() {
 			delegateMode: opts.delegateMode,
 			accountId: opts.accountId ?? null,
 			replyToAddr: opts.replyToAddr ?? '',
+			...(opts.replyTo ? { replyTo: opts.replyTo, replyAccountId: opts.replyAccountId } : {}),
 			subject: opts.subject ?? '',
 			body: opts.body ?? '',
 			priority: opts.priority ?? 'normal',

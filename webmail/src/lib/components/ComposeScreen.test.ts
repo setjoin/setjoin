@@ -7,12 +7,13 @@ import type { emailSubmissionSet, MailWriteResult } from '$lib/jmap/offline-clie
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { JmapMethodResponse, JmapResponse } from '$lib/types/jmap';
+import type { Email, JmapMethodResponse, JmapResponse, JmapSession } from '$lib/types/jmap';
 import { composeStore } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
-import { user } from '$lib/stores/auth';
+import { authenticated, user } from '$lib/stores/auth';
+import { captureDraftSnapshotBeforeRedirect, purgeDraftSnapshot, readValidDraftSnapshotForOwner } from '$lib/stores/draftRecovery';
 import { getSendCount, recordSend, suggestRecipients } from '$lib/utils/contactRanking';
-import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, mailboxGet, putBlob, sha256Hex } from '$lib/jmap/client';
+import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, loadSession, mailboxGet, putBlob, sha256Hex } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import { MailWriteIssue } from '$lib/stores/mailWrite';
@@ -123,6 +124,15 @@ function deferred<T>() {
 	let reject!: (reason?: unknown) => void;
 	const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
 	return { promise, resolve, reject };
+}
+
+function replyDiscovery(primary = '71'): JmapSession {
+	const name = 'alice@test.local';
+	return {
+		apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: 'fixture', username: name,
+		capabilities: {}, primaryAccounts: { 'urn:ietf:params:jmap:mail': primary },
+		accounts: { [primary]: { name, isPersonal: true, accountCapabilities: {} } },
+	};
 }
 
 function draftEmail(id: string, subject: string, bodyText: string, to = 'loaded@example.test') {
@@ -892,9 +902,12 @@ describe('ComposeScreen', () => {
 			await screen.findByText(t('compose.mailtip.no_send_as', { address: team }));
 			const lease = sharedLease('no-from', team, '2030-01-01T00:00:00Z');
 			vi.mocked(jmapCall).mockImplementationOnce(async ([[method, , id]]): Promise<JmapResponse> => ({ methodResponses: [[method, lease, id]] }));
-			pending.resolve([{ id: 'no-from', subject: 'Shared subject', receivedAt: '2030-01-01T00:00:00Z', mailboxIds: {} }]);
+			pending.resolve([{ id: 'no-from', subject: 'Shared subject', receivedAt: '2030-01-01T00:00:00Z', mailboxIds: {},
+				keywords: { $draft: true }, replyParentId: '52' }]);
 			await waitFor(() => expect(screen.getByLabelText('Subject')).toHaveValue('Shared subject'));
 			await waitFor(() => expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ accountId: '9200', from: team, editingDraftId: 'no-from' }));
+			expect(composeStore.collectLiveSnapshots()[0]).not.toHaveProperty('replyTo');
+			expect(vi.mocked(emailGet).mock.calls.at(-1)?.[1]).not.toContain('replyParentId');
 			expect(screen.queryByRole('combobox', { name: t('compose.sentCopyFolder') })).toBeNull();
 			expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
 		});
@@ -1069,6 +1082,202 @@ describe('ComposeScreen', () => {
 			await waitFor(() => expect(screen.queryByTestId('compose-screen')).toBeNull());
 			expect(emailSetMock).toHaveBeenCalledTimes(2);
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+	});
+
+	// #767 local reply identity, #989 mailbox isolation and #697 401 recovery.
+	describe('reopened personal replies', () => {
+		const originalLoad = vi.mocked(loadSession).getMockImplementation()!;
+		const originalFolders = vi.mocked(mailboxGet).getMockImplementation()!;
+		const originalCreate = emailSetMock.getMockImplementation()!;
+		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;
+		const saved: Email = {
+			id: '81', threadId: '200', mailboxIds: { 'drafts-mb': true }, keywords: { $draft: true },
+			replyParentId: '52', replyTo: [{ email: 'reply@example.test' }],
+			to: [{ email: 'recipient@example.test' }], subject: 'Saved reply', bodyText: 'Only my edited text',
+		};
+
+		beforeEach(() => {
+			clearToasts();
+			vi.mocked(loadSession).mockResolvedValue(replyDiscovery());
+			vi.mocked(mailboxGet).mockResolvedValue([{ id: 'drafts-mb', name: 'Drafts', accountId: '71', role: 'drafts' }]);
+			vi.mocked(emailGet).mockReset().mockResolvedValue([]);
+			vi.mocked(emailSubmissionCancel).mockClear();
+			emailSetMock.mockReset().mockImplementation(async (create, _update, destroy) => {
+				if (destroy) return { accountId: '71', destroyed: destroy };
+				const key = create?.['draft-1'] ? 'draft-1' : 'email-1';
+				return { accountId: '71', created: { [key]: { id: '83' } } };
+			});
+			emailSubmissionSetMock.mockReset().mockResolvedValue({
+				accountId: '71', created: { 'sub-1': { id: '84' } },
+			});
+		});
+
+		afterEach(() => {
+			clearToasts();
+			authenticated.set(false);
+			purgeDraftSnapshot();
+			vi.mocked(loadSession).mockReset().mockImplementation(originalLoad);
+			vi.mocked(mailboxGet).mockReset().mockImplementation(originalFolders);
+			emailSetMock.mockReset().mockImplementation(originalCreate);
+			emailSubmissionSetMock.mockReset().mockImplementation(originalSubmit);
+		});
+
+		async function reopen(row = saved, opts = {}) {
+			vi.mocked(emailGet).mockResolvedValueOnce([row]);
+			openCompose({ draftId: row.id, ...opts });
+			const view = render(ComposeScreen);
+			await waitFor(() => expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(row.id));
+			expect(emailGet).toHaveBeenCalledTimes(1);
+			expect(emailGet).toHaveBeenCalledWith([row.id], expect.arrayContaining(['replyParentId', 'replyTo', 'keywords', 'bodyText']),
+				expect.any(AbortSignal), { accountId: '71', stillCurrent: expect.any(Function) });
+			return view;
+		}
+
+		it.each(['Save', 'Send'])('preserves the verified parent and edited content on %s after a draftId-only open', async action => {
+			await reopen();
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({
+				replyTo: '52', replyAccountId: '71', replyToAddr: 'reply@example.test', accountId: null, editingDraftId: '81',
+			});
+			await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'Edited subject' } });
+			if (action === 'Save') {
+				await fireEvent.click(screen.getByLabelText('Close'));
+				await fireEvent.click(await screen.findByRole('button', { name: 'Save and close' }));
+			} else {
+				await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+			}
+			await waitFor(() => expect(get(composeStore).sessions).toHaveLength(0));
+			expect(emailSetMock.mock.calls[0][0]?.[action === 'Save' ? 'draft-1' : 'email-1']).toMatchObject({
+				inReplyTo: '52', replyTo: [{ email: 'reply@example.test' }], subject: 'Edited subject',
+				to: [{ email: 'recipient@example.test' }], bodyValues: { text: { value: 'Only my edited text' } },
+			});
+			expect(emailSetMock.mock.calls[1].slice(0, 4)).toEqual([null, null, ['81'], '71']);
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(action === 'Save' ? 0 : 1);
+			expect(emailGet).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([
+			{ replyParentId: undefined }, { replyParentId: '81' }, { replyParentId: '052' },
+			{ replyParentId: '<52@sender.test>' }, { keywords: { $draft: false } },
+		])('does not infer a parent from incomplete or malformed data, case %#', async extra => {
+			await reopen({ ...saved, ...extra });
+			expect(composeStore.collectLiveSnapshots()[0]).not.toHaveProperty('replyTo');
+			expect(composeStore.collectLiveSnapshots()[0].replyToAddr).toBe('reply@example.test');
+			expect(screen.getByLabelText('Subject')).toHaveValue('Saved reply');
+		});
+
+		it('keeps an existing Undo parent when the saved projection differs', async () => {
+			await reopen(saved, { replyTo: '50', replyAccountId: '71', restored: true });
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ replyTo: '50', replyAccountId: '71' });
+		});
+
+		it('ignores late parent metadata after a local edit', async () => {
+			const pending = deferred<Email[]>();
+			vi.mocked(emailGet).mockReturnValueOnce(pending.promise);
+			openCompose({ draftId: '81' });
+			render(ComposeScreen);
+			await waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+			await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'Keep this edit' } });
+			pending.resolve([saved]);
+			await waitFor(() => expect(screen.getByText(t('compose.exit_blocked'))).toBeInTheDocument());
+			expect(screen.getByLabelText('Subject')).toHaveValue('Keep this edit');
+			expect(composeStore.collectLiveSnapshots()[0]).not.toHaveProperty('replyTo');
+			expect(emailSetMock).not.toHaveBeenCalled();
+		});
+
+		it.each(['same', 'changed', 'missing'])('checks a %s primary for Undo of a reopened reply', async condition => {
+			await reopen();
+			emailSubmissionSetMock.mockImplementationOnce(async create => {
+				const { sendAt } = create['sub-1'] as { sendAt: string };
+				return { accountId: '71', created: { 'sub-1': pendingReceipt('83', sendAt) } };
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+			const cancel = await screen.findByRole('button', { name: 'Undo' });
+			if (condition !== 'same') vi.mocked(loadSession).mockResolvedValueOnce(
+				condition === 'changed' ? replyDiscovery('72') : { ...replyDiscovery(), primaryAccounts: {} },
+			);
+			await fireEvent.click(cancel);
+			if (condition === 'same') {
+				await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
+				expect(emailSubmissionCancel).toHaveBeenCalledWith('83', '71');
+				expect(get(composeStore).sessions[1].opts).toEqual({
+					draftId: '83', restored: true, replyTo: '52', replyAccountId: '71',
+				});
+			} else {
+				await screen.findByText(t('mail.cancel_failed'));
+				expect(emailSubmissionCancel).not.toHaveBeenCalled();
+				expect(get(composeStore).sessions).toHaveLength(1);
+			}
+		});
+
+		it('captures and restores the mounted reply through a second 401 without fetching or replacing the old draft', async () => {
+			authenticated.set(true);
+			jmapSession.set(replyDiscovery());
+			const original = await reopen();
+			await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'Unsaved edits' } });
+			expect(captureDraftSnapshotBeforeRedirect(1000)).toBe(true);
+			original.unmount();
+			closeCompose();
+			const restored = readValidDraftSnapshotForOwner('email:alice@test.local', 1000)!.drafts[0];
+			expect(restored).toMatchObject({ draftId: '81', replyAccountId: '71', replyTo: '52', replyToAddr: 'reply@example.test' });
+			vi.mocked(emailGet).mockClear();
+			const discovery = deferred<JmapSession>();
+			vi.mocked(loadSession).mockReturnValueOnce(discovery.promise);
+			openCompose({ ...restored, restored: true, isRecoveredSnapshot: true });
+			render(ComposeScreen);
+			await waitFor(() => expect(screen.getByLabelText('Subject')).toHaveValue('Unsaved edits'));
+			expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+			jmapSession.set(replyDiscovery('72'));
+			expect(captureDraftSnapshotBeforeRedirect(1001)).toBe(true);
+			expect(readValidDraftSnapshotForOwner('email:alice@test.local', 1001)!.drafts[0]).toMatchObject({
+				replyAccountId: '71', replyTo: '52', subject: 'Unsaved edits',
+			});
+			discovery.resolve(replyDiscovery());
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled());
+			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBeNull();
+			await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledOnce());
+			expect(emailGet).not.toHaveBeenCalled();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(lastEmailCreatePayload()).toMatchObject({
+				inReplyTo: '52', replyTo: [{ email: 'reply@example.test' }], subject: 'Unsaved edits',
+			});
+		});
+
+		it('keeps a recovered shared parent in its own mailbox and blocks submit-only delivery', async () => {
+			const discovery = replyDiscovery();
+			discovery.accounts['9200'] = { name: 'team@example.test', isPersonal: false, accountCapabilities: {} };
+			vi.mocked(loadSession).mockResolvedValue(discovery);
+			getDelegatedAccountsMock.mockResolvedValue([{
+				id: '9200', name: 'team@example.test', grants: ['send_as'], isReadOnly: true, sendAsAliases: [],
+			}]);
+			openCompose({ subject: 'Team reply', to: 'recipient@example.test', from: 'team@example.test',
+				delegateMode: 'send_as', accountId: '9200', replyTo: '52', replyAccountId: '9200', isRecoveredSnapshot: true });
+			render(ComposeScreen);
+			await screen.findByText(t('compose.replyContextUnavailable'));
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({
+				accountId: '9200', replyTo: '52', replyAccountId: '9200', subject: 'Team reply',
+			});
+			expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+			await fireEvent.keyDown(screen.getByLabelText('Subject'), { key: 'Enter', ctrlKey: true });
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+
+		it('blocks a restored reply in a different primary mailbox without losing the text', async () => {
+			const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+			try {
+				openCompose({ subject: 'Do not lose', body: '<p>My words</p>', to: 'recipient@example.test',
+					replyTo: '52', replyAccountId: '72', isRecoveredSnapshot: true });
+				render(ComposeScreen);
+				await screen.findByText(t('compose.mailboxLoadError'));
+				expect(screen.getByLabelText('Subject')).toHaveValue('Do not lose');
+				expect(document.querySelector('.tiptap-editor')).toHaveTextContent('My words');
+				expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+				await fireEvent.keyDown(screen.getByLabelText('Subject'), { key: 'Enter', ctrlKey: true });
+				expect(emailSetMock).not.toHaveBeenCalled();
+				expect(emailGet).not.toHaveBeenCalled();
+			} finally { log.mockRestore(); }
 		});
 	});
 
@@ -4216,13 +4425,15 @@ describe('ComposeScreen — 401 draft recovery capture & restore fidelity (A5 #6
 			['/jmap', { methodResponses: [] }],
 		]);
 
+		vi.mocked(loadSession).mockResolvedValueOnce(replyDiscovery());
 		composeStore.open({
 			to: 'to@example.test',
 			cc: 'cc@example.test',
 			bcc: 'bcc@example.test',
 			replyToAddr: 'replyto@example.test',
-			replyTo: 'msg-should-not-fetch',
-			draftId: 'draft-should-not-fetch',
+			replyTo: '52',
+			replyAccountId: '71',
+			draftId: '81',
 			subject: 'Recovered subject',
 			body: '<p>Recovered body</p><p>Best,<br>Alice</p><img src="blob:https://mail.example/ephemeral" alt="tmp"><script>alert(1)</script>',
 			restored: true,
@@ -4254,7 +4465,7 @@ describe('ComposeScreen — 401 draft recovery capture & restore fidelity (A5 #6
 		// Preserve both reply fields. A snapshot has no authority to replace the original draft.
 		const live = composeStore.collectLiveSnapshots();
 		expect(live[0]).toMatchObject({
-			replyToAddr: 'replyto@example.test', replyTo: 'msg-should-not-fetch', editingDraftId: null
+			replyToAddr: 'replyto@example.test', replyTo: '52', replyAccountId: '71', editingDraftId: null
 		});
 	});
 

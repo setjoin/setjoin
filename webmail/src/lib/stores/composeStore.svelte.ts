@@ -46,7 +46,7 @@ import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib
 import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
-import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
+import { captureMailLogin, mailLoginSignal, personalPrimary } from '$lib/offline/personalSession';
 import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
 import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
@@ -67,7 +67,7 @@ import {
 } from '$lib/utils/contactRanking';
 import type { RecipientCacheSource, RecipientSuggestion } from '$lib/utils/contactRanking';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
-import type { Mailbox, EmailAddress, ContactCard, ContactGroup } from '$lib/types/jmap';
+import type { Mailbox, EmailAddress, ContactCard, ContactGroup, JmapMethodResponse } from '$lib/types/jmap';
 
 import { INLINE_IMAGE_TYPES, MAX_ATTACH_BYTES } from '$lib/mail/attachmentLimits';
 export { INLINE_IMAGE_TYPES, MAX_ATTACH_BYTES };
@@ -101,6 +101,11 @@ export type RecipientVisibility = 'local' | 'org' | 'members';
 
 type RecipientField = 'to' | 'cc' | 'bcc' | 'replyTo';
 type RecipientEdit = { target: RecipientField; value: string; start: number; end: number };
+
+function checkWriteAccount(response: JmapMethodResponse, account: string | null, replyAccountId: string | null) {
+	checkAccount(response, account);
+	if (replyAccountId !== null && response.accountId !== replyAccountId) throw new MailWriteIssue('unknown');
+}
 
 function singleAddress(email: string): boolean {
 	return typeof email === 'string' && !/[,;<>]/.test(email) && !!emailDomain(email);
@@ -282,6 +287,7 @@ export class ComposeStore {
 		this.#mailbox = new AbortController();
 		this.sharedAccountId = account;
 		this.inReplyTo = '';
+		this.replyAccountId = null;
 		// A restriction follows the retained text until explicit reselection.
 		if (!this.sensitivityRefusal) this.sensitivity = 'normal';
 		this.mailboxes = [];
@@ -300,6 +306,8 @@ export class ComposeStore {
 	replyTo = $state('');
 	// Mailbox-scoped source message ID, independent of the Reply-To address.
 	inReplyTo = $state('');
+	// A restored personal reply pins its original mailbox across discovery refreshes.
+	replyAccountId = $state<string | null>(null);
 	subject = $state('');
 	bodyHtml = $state('');
 	bodyText = $state('');
@@ -646,6 +654,8 @@ export class ComposeStore {
 		const login = captureMailLogin();
 		const account = this.sharedAccountId;
 		const folder = this.getDraftsId();
+		const replyAccountId = this.replyAccountId;
+		const primary = this.primaryId;
 		const fingerprint = () => JSON.stringify([
 			this.#hydrationGeneration, this.#hydrationFingerprint(),
 			this.fromEmail, this.sendTags, this.plainTextOnly, this.smimeSign,
@@ -662,6 +672,7 @@ export class ComposeStore {
 		const ownsDraft = () => !this.#closed && login() && allowed() && !this.sharedDraftReadOnly &&
 			!this.provisionalDraftId && this.#hydrationGeneration === generation && this.fromEmail === sender &&
 			this.sharedAccountId === account && (!folder || this.getDraftsId() === folder) &&
+			(replyAccountId === null || this.primaryId === primary) &&
 			this.editingDraftId === draft && this.sharedDraftSession === shared &&
 			(!shared || (shared.leaseEpoch === epoch && shared.contentRevision === baseRevision)) &&
 			(!account || !draft || shared?.messageId === draft);
@@ -695,19 +706,26 @@ export class ComposeStore {
 				throw error;
 			}
 		};
+		const verifySession = (discovery: Awaited<ReturnType<typeof loadSession>>) => {
+			requireCurrent(current);
+			if (replyAccountId !== null && (account !== null || !this.inReplyTo ||
+				primary !== replyAccountId || personalPrimary(discovery) !== replyAccountId)) {
+				throw new MailWriteIssue('stale');
+			}
+		};
 		this.#activeWrite = ticket;
-		return { current, ownsDraft, account, draft, shared, ticket, setDraft, replace };
+		return { current, ownsDraft, account, draft, shared, ticket, setDraft, replace, replyAccountId, verifySession };
 	}
 
 	// Cleanup is best effort and strictly online. A lost first receipt must
 	// never turn a later retry into an unexpected permanent deletion.
-	async #cleanup(id: string, account: string | null, current: Current, steps: 1 | 2) {
+	async #cleanup(id: string, account: string | null, current: Current, steps: 1 | 2, replyAccountId: string | null) {
 		try {
 			for (let step = 0; step < steps && current(); step++) {
-				const result = await emailSet(null, null, [id], account, { onlineOnly: true, current });
+				const result = await emailSet(null, null, [id], account ?? replyAccountId, { onlineOnly: true, current });
 				if (result.kind !== 'online' || result.response.notDestroyed?.[id] ||
 					!result.response.destroyed?.includes(id)) return;
-				checkAccount(result.response, account);
+				checkWriteAccount(result.response, account, replyAccountId);
 			}
 		} catch {
 			/* Preserve the original submission outcome. */
@@ -733,16 +751,19 @@ export class ComposeStore {
 			copy.invalid || (filing && scheduleMode !== 'now'))) {
 			throw new SentCopyUnavailable();
 		}
-		const { ticket, current, account: sender, draft, shared, replace } = this.#captureWrite(
+		const { ticket, current, account: sender, draft, shared, replace, replyAccountId, verifySession } = this.#captureWrite(
 			() => !this.expandingGroup && allowed()
 		);
 		const account = copy?.accountId ?? sender;
 		const inline = delegation?.submitOnly;
-		const options = inline || copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
+		const options = {
+			current,
+			...(inline || copy || this.encryptionMode !== 'standard' ? { onlineOnly: true } : {}),
+			...(replyAccountId && account === null ? { personalAccountId: replyAccountId } : {}),
+		};
 		let staged: string | null = null;
 		try {
-			await loadSession();
-			requireCurrent(current);
+			verifySession(await loadSession());
 			if (delegation && (!sender || sender !== account || !this.fromEmail)) throw new MailWriteIssue('stale');
 			if (!inline && !this.getDraftsId()) throw new Error('Drafts folder not found');
 			const msg = this.buildMsg(editor, userEmail);
@@ -765,7 +786,7 @@ export class ComposeStore {
 				}
 				if (!created.kind) throw new MailWriteIssue('unavailable');
 				if (created.kind !== 'online') throw new MailWriteIssue('unknown');
-				checkAccount(created.response, account);
+				checkWriteAccount(created.response, account, replyAccountId);
 				emailId = createdItem(created.response, 'email-1', 'Failed to create email').id;
 				if (emailId === draft) throw new MailWriteIssue('unknown');
 				requireCurrent(current);
@@ -806,7 +827,7 @@ export class ComposeStore {
 				}
 				if (!sent.kind) throw new MailWriteIssue('unavailable');
 				if (sent.kind !== 'online') throw new MailWriteIssue('unknown');
-				checkAccount(sent.response, account);
+				checkWriteAccount(sent.response, account, replyAccountId);
 				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission',
 					entry => new SubmissionMarkerError(entry.type, entry.addresses));
 				if (inline) {
@@ -834,12 +855,12 @@ export class ComposeStore {
 				}
 			} catch (error) {
 				if (staged && current() && (error instanceof SentCopyUnavailable || error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
-					await this.#cleanup(staged, account, current, 2);
+					await this.#cleanup(staged, account, current, 2, replyAccountId);
 				}
 				throw error;
 			}
 
-			if (draft && !shared) await this.#cleanup(draft, account, current, 1);
+			if (draft && !shared) await this.#cleanup(draft, account, current, 1, replyAccountId);
 			requireCurrent(current);
 			this.editingDraftId = null;
 			this.sharedDraftSession = null;
@@ -1550,6 +1571,7 @@ export class ComposeStore {
 		this.bcc = '';
 		this.replyTo = '';
 		this.inReplyTo = '';
+		this.replyAccountId = null;
 		this.subject = '';
 		this.bodyHtml = '';
 		this.bodyText = '';
@@ -1651,6 +1673,7 @@ export class ComposeStore {
 			this.bcc,
 			this.replyTo,
 			this.inReplyTo,
+			this.replyAccountId,
 			this.subject,
 			this.bodyHtml,
 			this.bodyText,
@@ -1704,13 +1727,13 @@ export class ComposeStore {
 		if (this.provisionalDraftId || this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
 			(this.sharedAccountId && this.editingDraftId && this.sharedDraftSession?.messageId !== this.editingDraftId) ||
 			this.sharedDraftReadOnly || !allowed()) return 'skipped';
-		const { current, ownsDraft, account, ticket, draft, shared, setDraft, replace } = this.#captureWrite(allowed);
+		const { current, ownsDraft, account, ticket, draft, shared, setDraft, replace, replyAccountId, verifySession } =
+			this.#captureWrite(allowed);
 		this.draftSaving = true;
 		this.draftSaved = false;
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
-			await loadSession();
-			requireCurrent(current);
+			verifySession(await loadSession());
 			if (!this.getDraftsId()) throw new MailWriteIssue('unavailable');
 			const msg = this.buildMsg(editor, userEmail);
 			if (account && shared) {
@@ -1719,10 +1742,12 @@ export class ComposeStore {
 			} else {
 				// Never queue a destroy-before-create replacement. Only a proven
 				// replacement may trigger separate cleanup of the captured old ID.
-				const result = await emailSet({ 'draft-1': msg }, null, null, account, { onlineOnly: true, current });
+				const result = await emailSet({ 'draft-1': msg }, null, null, account, {
+					onlineOnly: true, current, ...(replyAccountId ? { personalAccountId: replyAccountId } : {}),
+				});
 				if (result.kind === 'unknown') throw new MailWriteIssue('unknown');
 				if (result.kind !== 'online') throw new MailWriteIssue('unavailable');
-				checkAccount(result.response, account);
+				checkWriteAccount(result.response, account, replyAccountId);
 				const id = createdItem(result.response, 'draft-1', 'Failed to save draft').id;
 				requireCurrent(account && this.sharedDraftsEnabled ? ownsDraft : current);
 				trackDraft?.(id);
@@ -1734,7 +1759,7 @@ export class ComposeStore {
 					session = await this.openSharedDraft(id, created.receivedAt, this.fromEmail, ownsDraft, actor);
 				}
 				setDraft(id, session);
-				if (draft && draft !== id) await this.#cleanup(draft, account, current, 1);
+				if (draft && draft !== id) await this.#cleanup(draft, account, current, 1, replyAccountId);
 			}
 			if (!current()) return 'skipped';
 			this.draftSaveError = false;

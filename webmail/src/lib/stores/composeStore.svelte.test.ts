@@ -1291,11 +1291,101 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		vi.mocked(recordSend).mockReset();
 	});
 
+	// #767. A primary refresh may change the default while the editor and
+	// login are still live. Keep the original saved draft until confirmed.
+	function restoredReply() {
+		const c = new ComposeStore();
+		c.primaryId = '71';
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: '71' }));
+		c.editingDraftId = '81';
+		c.subject = 'Edited reply';
+		c.bodyText = 'Keep this text';
+		c.inReplyTo = '52';
+		c.replyAccountId = '71';
+		c.replyTo = 'replies@example.test';
+		c.to = 'recipient@example.test';
+		return c;
+	}
+
+	function personalDiscovery(primary: string): Awaited<ReturnType<typeof loadSession>> {
+		const name = 'owner@example.test';
+		return {
+			apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: 'fixture', username: name,
+			capabilities: {}, primaryAccounts: { 'urn:ietf:params:jmap:mail': primary },
+			accounts: { [primary]: { name, isPersonal: true, accountCapabilities: {} } },
+		};
+	}
+
+	it.each(['changed', 'missing'] as const)('refuses a %s primary at Save and Send and retries only in the original mailbox', async reason => {
+		const c = restoredReply();
+		vi.mocked(loadSession).mockResolvedValue(reason === 'changed' ? personalDiscovery('72') :
+			{ ...personalDiscovery('71'), primaryAccounts: {} });
+		await expect(c.saveDraft(null)).resolves.toBe('failed');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		expect(c.bodyText).toBe('Keep this text');
+		expect(c.inReplyTo).toBe('52');
+
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'draft-1': { id: '82' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', destroyed: ['81'] } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'email-1': { id: '83' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', destroyed: ['82'] } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: '71', created: { 'sub-1': { id: '84' } } },
+		});
+		const expected = expect.objectContaining({
+			inReplyTo: '52', replyTo: [{ email: 'replies@example.test' }],
+			bodyValues: expect.objectContaining({ text: { value: 'Keep this text', partId: 'text' } }),
+		});
+		await expect(c.saveDraft(null)).resolves.toBe('saved');
+		expect(c.editingDraftId).toBe('82');
+		expect(emailSet).toHaveBeenNthCalledWith(1, { 'draft-1': expected }, null, null, null,
+			{ ...guarded, personalAccountId: '71' });
+		expect(emailSet).toHaveBeenNthCalledWith(2, null, null, ['81'], '71', guarded);
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).resolves.toMatchObject({ emailId: '83' });
+		const options = { current: expect.any(Function), personalAccountId: '71' };
+		expect(emailSet).toHaveBeenNthCalledWith(3, { 'email-1': expected }, null, null, null, options);
+		expect(emailSubmissionSet).toHaveBeenCalledWith({ 'sub-1': expect.objectContaining({ emailId: '83' }) }, null, options);
+		expect(emailSet).toHaveBeenNthCalledWith(4, null, null, ['82'], '71', guarded);
+		c.resetOwnedState();
+		expect(c.replyAccountId).toBeNull();
+		c.teardown();
+	});
+
+	it.each(['save', 'stage', 'submit'] as const)('retains the original draft on an unconfirmed %s receipt', async phase => {
+		const c = restoredReply();
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		if (phase === 'save') {
+			vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: '82' } } } });
+			await expect(c.saveDraft(null)).resolves.toBe('unknown');
+		} else {
+			vi.mocked(emailSet).mockResolvedValueOnce({
+				kind: 'online', response: { accountId: phase === 'stage' ? '72' : '71', created: { 'email-1': { id: '82' } } },
+			});
+			if (phase === 'submit') vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+				kind: 'online', response: { accountId: '72', created: { 'sub-1': { id: '83' } } },
+			});
+			await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'unknown' });
+		}
+		expect(emailSet).toHaveBeenCalledTimes(1);
+		expect(emailSubmissionSet).toHaveBeenCalledTimes(phase === 'submit' ? 1 : 0);
+		expect(c.editingDraftId).toBe('81');
+		expect(c.inReplyTo).toBe('52');
+		expect(c.pendingDelivery).toBe('unknown');
+		c.teardown();
+	});
+
 	it('clears the parent on a mailbox switch and rejects unsupported submit-only replies', async () => {
 		const c = new ComposeStore();
 		c.inReplyTo = 'original';
+		c.replyAccountId = '71';
 		expect(c.buildMsg(null).inReplyTo).toBe('original');
 		c.switchSenderMailbox('42');
+		expect(c.replyAccountId).toBeNull();
 		expect(c.buildMsg(null).inReplyTo).toBeUndefined();
 		c.inReplyTo = 'shared-parent';
 		c.fromEmail = 'team@example.test';

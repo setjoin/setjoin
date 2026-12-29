@@ -311,6 +311,8 @@ export interface Email {
   cc?: EmailAddress[];
   bcc?: EmailAddress[];
   replyTo?: EmailAddress[];
+  /** Opt-in local Email ID for a verified reply in the owner's saved draft. */
+  replyParentId?: string;
   subject?: string;
   receivedAt?: string;
   hasAttachment?: boolean;
