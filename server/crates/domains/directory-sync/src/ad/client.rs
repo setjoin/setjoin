@@ -287,6 +287,9 @@ impl AdClient {
         } else {
             vec![override_host.to_owned()]
         };
+        if hosts.iter().any(|host| host.trim().is_empty()) {
+            return Err("AD endpoint is invalid".into());
+        }
         Ok(Self {
             base_dn: domain_to_base_dn(domain),
             bind_dn: bind_dn.into(),

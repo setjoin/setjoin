@@ -184,6 +184,9 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
         if c == ')' {
             break;
         }
+        if matches!(c, '(' | '\0') || (c == '*' && !matches!(kind, Some(Kind::Eq))) {
+            return None;
+        }
         match state {
             State::Attr => {
                 if c == ':' && rest.starts_with(":dn:=") {
@@ -208,7 +211,10 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
                 }
             }
             State::Rule => {
-                if c == ':' && rest.starts_with(":=") {
+                if c == ':' {
+                    if rule.is_empty() || !rest.starts_with(":=") {
+                        return None;
+                    }
                     (state, pos) = (State::Condition, pos + 2);
                 } else {
                     rule.push(c);
@@ -222,7 +228,8 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
             }
         }
     }
-    if pos == filter.len() {
+    if pos == filter.len() || state != State::Condition || (attribute.is_empty() && rule.is_empty())
+    {
         return None;
     }
     let kind = kind?;
@@ -323,6 +330,37 @@ mod tests {
             "(=)x",
         ] {
             assert!(compile(f).is_none(), "{f}");
+        }
+    }
+
+    #[test]
+    fn filter_leaves_require_a_complete_assertion() {
+        for invalid in [
+            "(cn:caseExactMatch)",
+            "(cn:dn:)",
+            "(cn::=x)",
+            "(cn:rule:other:=x)",
+            "(:=x)",
+            "(:dn:=x)",
+            "(=*)",
+            "(cn=a(b)",
+            "(cn=a\0b)",
+            "(cn:caseExactMatch:=*)",
+            "(cn>=*)",
+        ] {
+            assert!(crate::ldap::admit_filter(invalid).is_err(), "{invalid:?}");
+            assert_eq!(compile(invalid), None, "{invalid:?}");
+        }
+        for valid in [
+            "(cn=)",
+            "(cn:dn:=)",
+            "(:caseExactMatch:=x)",
+            "(userAccountControl:1.2.840.113556.1.4.803:=2)",
+            r"(cn>=\2a)",
+            r"(cn=a\28\00b)",
+        ] {
+            assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
+            assert!(compile(valid).is_some(), "{valid}");
         }
     }
 
