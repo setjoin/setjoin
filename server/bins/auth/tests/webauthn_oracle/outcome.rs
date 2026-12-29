@@ -78,7 +78,7 @@ impl Ceremony<'_> {
                     "created_at":"2026-10-01T02:03:04Z","uv_capable":!foreign}]}),
                 )
             }
-            ("name", "invalid-input") => problem(400, self.path, "invalid JSON"),
+            ("name", "invalid-input" | "over-limit") => problem(400, self.path, "invalid JSON"),
             ("name", "fault-write") => problem(400, self.path, "failed: database error"),
             ("name", "cross-tenant" | "success" | "repeat" | "escaped-id" | "noncanonical-id") => {
                 if self.kind != "cross-tenant" {

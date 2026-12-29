@@ -244,6 +244,7 @@ authorize_case!(authorize_prompt_none, "prompt-none");
 authorize_case!(authorize_max_age_invalid, "max-age-invalid");
 authorize_case!(authorize_invalid_hint, "invalid-hint");
 authorize_case!(authorize_request_object, "request-object");
+authorize_case!(authorize_request_uri, "request-uri");
 authorize_case!(authorize_loopback, "loopback");
 
 consumer_case!(userinfo_legacy, "userinfo", "legacy");

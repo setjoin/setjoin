@@ -384,9 +384,14 @@ impl AuthServer {
         }
         let raw = match Limited::new(incoming, ACS_BODY).collect().await {
             Ok(v) => v.to_bytes(),
-            Err(_) => {
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
                 return self
                     .acs_refuse(&reg, 413, "oversize", "form too large", &path, &ip, None)
+                    .await
+            }
+            Err(_) => {
+                return self
+                    .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
                     .await
             }
         };

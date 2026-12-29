@@ -1,13 +1,16 @@
 //! Browser credential lifecycle and sign-in against the mounted auth service.
-#[path="webauthn_oracle/outcome.rs"]
+#[path = "webauthn_oracle/outcome.rs"]
 mod outcome;
-use common::{factors,listener::{auth_server,gateway}};
 use crate::common;
 use crate::revoke;
+use common::{
+    factors,
+    listener::{auth_server, gateway},
+};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, check, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use std::sync::Arc;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Err = Box<dyn std::error::Error + Send + Sync>;
@@ -36,10 +39,10 @@ async fn request(
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    common::http::receive(resp,method).await
+    common::http::receive(resp, method).await
 }
 
-async fn run(route:&str,kind:&str)->Result<(),Err>{
+async fn run(route: &str, kind: &str) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDMFA2").expect("assigned DB required");
     let c = db.connect().await?;
@@ -134,10 +137,15 @@ async fn run(route:&str,kind:&str)->Result<(),Err>{
             cfg.vapid_private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
         }
     }
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
-    let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
-    let gw=gateway(auth.addr,route=="subtree").await;
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
+    let auth = auth_server(Arc::new(
+        AuthServer::load(exec, cfg)
+            .await?
+            .with_threat_gate(db.worker_dsn())
+            .await?,
+    ))
+    .await;
+    let gw = gateway(auth.addr, route == "subtree").await;
     let fault = if kind.starts_with("fault-") {
         Some(match kind {
             "fault-audit" => (
@@ -317,6 +325,11 @@ async fn run(route:&str,kind:&str)->Result<(),Err>{
             _=>unreachable!()
         };
         if matches!(route,"name"|"login-finish"|"register-finish")&&kind=="invalid-input"{payload="{";}
+        let padded;
+        if route == "name" && kind == "over-limit" {
+            padded = payload.to_owned() + &" ".repeat((1 << 20) + 1 - payload.len());
+            payload = &padded;
+        }
         let oversized="x".repeat((64<<10)+1);
         if kind.starts_with("oversized"){payload=&oversized;}
         let reauth=if route=="register-begin"&&kind=="invalid-input"||matches!(kind,"body-proof"|"missing-proof"){""}else{"idmfa2-proof"};
@@ -408,6 +421,10 @@ async fn name_cross_tenant() {
 #[tokio::test]
 async fn name_invalid_input() {
     run("name", "invalid-input").await.unwrap();
+}
+#[tokio::test]
+async fn name_over_limit_preserves_credential() -> Result<(), Err> {
+    run("name", "over-limit").await
 }
 #[tokio::test]
 async fn name_repeat() {
@@ -638,7 +655,6 @@ register_finish_case!(
     edge_register_finish_cbor_duplicate_key,
     "cbor-duplicate-key"
 );
-
 
 finish_case!(login_finish_pending_push, "pending-push");
 finish_case!(login_finish_pending_push_only, "pending-push-only");

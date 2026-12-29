@@ -45,8 +45,7 @@ impl AuthServer {
                 )),
             );
         }
-        let Some(fields) = req
-            .into_body()
+        let Some(fields) = Limited::new(req.into_body(), body_cap())
             .collect()
             .await
             .ok()
