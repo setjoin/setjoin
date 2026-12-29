@@ -195,6 +195,27 @@ describe('PST import batch ledger', () => {
 		expect(onBatch).toHaveBeenCalledTimes(3);
 	});
 
+	it.each(['requested', 'uncertain'] as const)('rejects a cached pre-write snapshot as confirmation of a %s batch', async phase => {
+		const cached = Object.assign(Object.create(null) as object, ledger);
+		const pending = Promise.withResolvers<void>();
+		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise);
+		const { rerender } = render(PstBatchLedger, { ...props, ledger: cached, onBatch });
+		await rerender({ ledger: { ...ledger } });
+		await fireEvent.click(button(en.preview));
+		await fireEvent.click(await screen.findByRole('button', { name: en.resume }));
+		if (phase === 'requested') await act(pending.resolve);
+		else await act(() => pending.reject(new Error('unconfirmed')));
+
+		await rerender({ ledger: cached });
+		expect(screen.getByText(en[phase])).toBeVisible();
+		expect(button(en.preview)).toBeDisabled();
+		await fireEvent.click(button(en.preview));
+		expect(onBatch).toHaveBeenCalledTimes(2);
+		await rerender({ ledger: { ...ledger } });
+		expect(button(en.preview)).toBeEnabled();
+		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
+	});
+
 	it.each(['requested', 'uncertain'] as const)('keeps a cached mid-write refresh locked when the result is %s on another job', async phase => {
 		const cached = Object.assign(Object.create(null) as object, ledger);
 		const pending = Promise.withResolvers<void>();

@@ -176,6 +176,28 @@ describe('MigrationBatchConsole', () => {
 		expect(button('Retry failed External')).toBeDisabled();
 	});
 
+	it.each([
+		{ preflight: { blockers: {}, warnings: [] } },
+		{ preflight: { blockers: [], warnings: [null] } },
+		{ preflight: { blockers: [], warnings: ['   '] } },
+		{ silentNotifications: null },
+		{ status: 'unknown' }
+	])('drops an open confirmation on malformed batch data %j', async change => {
+		const onAction = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(tab('Ready 1'));
+		await fireEvent.click(button('Freeze Finance'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		await rerender({ batches: [{ ...copying, ...change } as unknown as MigrationBatch] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Cannot load batches.');
+		await rerender({ batches: [copying] });
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
 	it('rejects duplicate batch IDs even when a risk filter hides the conflicting blocker', async () => {
 		const onAction = vi.fn();
 		const onReload = vi.fn();
