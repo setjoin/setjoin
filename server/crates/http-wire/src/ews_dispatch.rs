@@ -308,7 +308,7 @@ impl<'body> Dispatch<'body, '_> {
                     includes_last,
                 },
             ) => {
-                if !includes_last && *previous == Some(sync_state) {
+                if *previous == Some(sync_state) && (!includes_last || !changes.is_empty()) {
                     return Err(Error::InvalidReadResponse);
                 }
                 read::sync_items(*max_changes_returned, changes, sync_state, includes_last)
@@ -321,16 +321,22 @@ impl<'body> Dispatch<'body, '_> {
                 },
             ) => read::resolve_names(mailboxes, includes_last),
             (
-                Request::Hierarchy(hierarchy::Request::SyncFolderHierarchy { shape, .. }),
+                Request::Hierarchy(hierarchy::Request::SyncFolderHierarchy {
+                    shape, sync_state, ..
+                }),
                 Response::SyncFolderHierarchy {
                     changes,
                     cursor,
                     includes_last,
                 },
-            ) => self
-                .hierarchy
-                .sync_folder_hierarchy_response(*shape, changes, cursor, includes_last)
-                .map_err(Error::Hierarchy),
+            ) => {
+                if *sync_state == Some(cursor) && (!includes_last || !changes.is_empty()) {
+                    return Err(Error::Hierarchy(hierarchy::Error::InvalidPage));
+                }
+                self.hierarchy
+                    .sync_folder_hierarchy_response(*shape, changes, cursor, includes_last)
+                    .map_err(Error::Hierarchy)
+            }
             (
                 Request::Hierarchy(hierarchy::Request::FindFolder(find)),
                 Response::FindFolder { folders, total },
@@ -1171,6 +1177,53 @@ mod tests {
             );
             assert_eq!(response(alias), Err(Error::InvalidReadResponse));
         }
+    }
+
+    #[test]
+    fn only_empty_final_sync_pages_can_repeat_the_request_state() {
+        let item_xml = envelope("", SYNC);
+        let items = route(&item_xml).unwrap();
+        let token = hierarchy::HierarchyCodec::new(42, KEY)
+            .unwrap()
+            .encode_sync_state(17)
+            .unwrap();
+        let folder_xml = envelope(
+            "",
+            &format!(
+                "<m:SyncFolderHierarchy>{SHAPE}\
+                 <m:SyncState>{token}</m:SyncState></m:SyncFolderHierarchy>"
+            ),
+        );
+        let folders = route(&folder_xml).unwrap();
+        let id = item_id("item");
+        let item_changes = [ItemChange::Delete(&id)];
+        let folder_changes = [hierarchy::Change::Delete("folder")];
+        for (count, includes_last) in [(0, false), (1, false), (1, true), (0, true)] {
+            let item_page = items.encode_response(Response::SyncFolderItems {
+                changes: &item_changes[..count],
+                sync_state: "YWJj",
+                includes_last,
+            });
+            let folder_page = folders.encode_response(Response::SyncFolderHierarchy {
+                changes: &folder_changes[..count],
+                cursor: 17,
+                includes_last,
+            });
+            if count == 0 && includes_last {
+                assert!(item_page.is_ok());
+                assert!(folder_page.is_ok());
+            } else {
+                assert_eq!(item_page, Err(Error::InvalidReadResponse));
+                assert_eq!(folder_page, Err(Error::Hierarchy(hierarchy::Error::InvalidPage)));
+            }
+        }
+        assert!(folders
+            .encode_response(Response::SyncFolderHierarchy {
+                changes: &folder_changes,
+                cursor: 18,
+                includes_last: false,
+            })
+            .is_ok());
     }
 
     #[test]

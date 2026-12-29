@@ -1165,7 +1165,10 @@ struct Pending {
 impl Pending {
     fn check_resolution(self, body: &Response<'_>) -> Result<(), Error> {
         if let Response::ResolveNames {
-            minimal_ids, rows, ..
+            error_code,
+            minimal_ids,
+            rows,
+            ..
         } = body
         {
             // Only resolved MIDs consume a row, in input order. Unresolved
@@ -1173,6 +1176,9 @@ impl Pending {
             let ids = minimal_ids.as_deref().unwrap_or_default();
             if ids.len() > self.limit {
                 return Err(Error::LimitExceeded);
+            }
+            if *error_code == 0 && minimal_ids.is_some() && ids.len() != self.limit {
+                return Err(Error::InvalidRow);
             }
             if ids.iter().filter(|&&id| id > 1).count()
                 != rows.as_ref().map_or(0, |set| set.rows.len())
@@ -1996,6 +2002,32 @@ mod tests {
                 .unwrap(),
             QUERY_REPLY
         );
+    }
+
+    #[test]
+    fn partial_resolution_lists_leave_both_sides_pending() -> Result<(), Error> {
+        let ctx = context();
+        let mut server = bound();
+        let mut client = bound();
+        let request = server.parse_request(ctx, ResolveNames, RESOLVE)?;
+        client.encode_request(ctx, &request)?;
+        let partial = frame(Response::ResolveNames {
+            error_code: 0,
+            code_page: 1252,
+            minimal_ids: Some(vec![0]),
+            rows: None,
+        });
+        assert_eq!(
+            server.encode_response(ctx, &partial),
+            Err(Error::InvalidRow)
+        );
+        let mut short = RESOLVE_REPLY.to_vec();
+        short[13] = 1;
+        short.drain(21..25);
+        assert_eq!(client.parse_response(ctx, &short), Err(Error::InvalidRow));
+        let complete = client.parse_response(ctx, RESOLVE_REPLY)?;
+        assert_eq!(server.encode_response(ctx, &complete)?, RESOLVE_REPLY);
+        Ok(())
     }
 
     #[test]
