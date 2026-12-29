@@ -1322,7 +1322,7 @@ fn existing_event_act_reason(
             }
         }
     }
-    if !organizer.eq_ignore_ascii_case(actor) {
+    if actor.is_empty() || !organizer.eq_ignore_ascii_case(actor) {
         return Ok(Some("attendees_forbidden"));
     }
     Ok(None)
@@ -1944,6 +1944,27 @@ mod tests {
             );
             assert_eq!(
                 existing_event_act_reason(Some(&raw), "Owner@example.test"),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn organizer_fallback_requires_a_nonblank_actor() {
+        for event in [
+            json!({}),
+            json!({"organizer": null, "attendees": []}),
+            json!({"organizer": {"email": " "}}),
+        ] {
+            let raw = json!({"isOwner": true, "event": event}).to_string();
+            for actor in ["", "  "] {
+                assert_eq!(
+                    existing_event_act_reason(Some(&raw), actor),
+                    Ok(Some("attendees_forbidden"))
+                );
+            }
+            assert_eq!(
+                existing_event_act_reason(Some(&raw), "owner@example.test"),
                 Ok(None)
             );
         }

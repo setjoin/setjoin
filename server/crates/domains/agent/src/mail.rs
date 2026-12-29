@@ -1067,6 +1067,17 @@ fn summarize_recipients(to: &[Value], cc: &[Value], bcc: &[Value]) -> String {
     }
 }
 
+fn stage_subject(payload: &mut Map<String, Value>, subject: String) -> Result<String, AgentError> {
+    if subject.contains('\r') || subject.contains('\n') {
+        return Err(AgentError::InvalidArgument(
+            "subject must not contain line breaks".into(),
+        ));
+    }
+    let preview = sanitize_plain_text(&subject);
+    payload.insert("subject".into(), Value::String(subject));
+    Ok(preview)
+}
+
 fn send_draft_id(req: &AgentMailSendRequest) -> Result<Option<i64>, AgentError> {
     let Some(raw) = req.draft_id.as_deref() else {
         return Ok(None);
@@ -1190,12 +1201,12 @@ pub async fn mail_send(
                 "draft must contain at least one recipient".into(),
             ));
         }
-        let subject =
-            sanitize_plain_text(snap.get("subject").and_then(Value::as_str).unwrap_or(""));
-        let rcpt_summary = summarize_recipients(&to_arr, &cc_arr, &bcc_arr);
-        let summary = format!("Send draft \"{subject}\" to {rcpt_summary}");
-
         let mut obj = Map::new();
+        let subject = snap.get("subject").and_then(Value::as_str).unwrap_or("");
+        let clean_subject = stage_subject(&mut obj, subject.to_owned())?;
+        let rcpt_summary = summarize_recipients(&to_arr, &cc_arr, &bcc_arr);
+        let summary = format!("Send draft \"{clean_subject}\" to {rcpt_summary}");
+
         obj.insert("mailboxId".into(), Value::Number(mb_id.into()));
         obj.insert("draftId".into(), Value::String(draft_id.to_string()));
         obj.insert(
@@ -1213,7 +1224,6 @@ pub async fn mail_send(
         obj.insert("to".into(), Value::Array(to_arr));
         obj.insert("cc".into(), Value::Array(cc_arr));
         obj.insert("bcc".into(), Value::Array(bcc_arr));
-        obj.insert("subject".into(), Value::String(subject));
         obj.insert(
             "bodyText".into(),
             snap.get("bodyText")
@@ -1242,12 +1252,8 @@ pub async fn mail_send(
             ));
         }
 
-        let subject = req.subject.unwrap_or_default();
-        if subject.contains('\r') || subject.contains('\n') {
-            return Err(AgentError::InvalidArgument(
-                "subject must not contain line breaks".into(),
-            ));
-        }
+        let mut obj = Map::new();
+        let clean_subject = stage_subject(&mut obj, req.subject.unwrap_or_default())?;
         let body_text = req.body_text.unwrap_or_default();
         if let Some(from_email) = non_empty_opt(req.from_email.as_deref()) {
             if from_email.contains('\r') || from_email.contains('\n') || !from_email.contains('@') {
@@ -1256,11 +1262,9 @@ pub async fn mail_send(
                 ));
             }
         }
-        let clean_subject = sanitize_plain_text(&subject);
         let rcpt_summary = summarize_recipients(to, cc, bcc);
         let summary = format!("Send email \"{clean_subject}\" to {rcpt_summary}");
 
-        let mut obj = Map::new();
         obj.insert("mailboxId".into(), Value::Number(mb_id.into()));
         if let Some(from_email) = non_empty_opt(req.from_email.as_deref()) {
             obj.insert("fromAddr".into(), Value::String(from_email));
@@ -1268,7 +1272,6 @@ pub async fn mail_send(
         obj.insert("to".into(), to_val);
         obj.insert("cc".into(), cc_val);
         obj.insert("bcc".into(), bcc_val);
-        obj.insert("subject".into(), Value::String(subject));
         obj.insert("bodyText".into(), Value::String(body_text));
         if let Some(in_reply_to) = non_empty_opt(req.in_reply_to.as_deref()) {
             if in_reply_to.contains('\r') || in_reply_to.contains('\n') {
@@ -1460,6 +1463,22 @@ mod tests {
             "cc@example.test (+1 more)"
         );
         assert_eq!(summarize_recipients(&[], &[], &bcc), "bcc@example.test");
+    }
+
+    #[test]
+    fn send_preserves_the_exact_subject_but_sanitizes_the_preview() {
+        let mut payload = Map::new();
+        let raw = "  A &amp; B <b>review</b>  ";
+        let preview = stage_subject(&mut payload, raw.into());
+        assert_eq!(preview, Ok("A & B review".into()));
+        assert_eq!(payload["subject"], raw);
+        for invalid in ["one\rtwo", "one\ntwo"] {
+            assert!(matches!(
+                stage_subject(&mut payload, invalid.into()),
+                Err(AgentError::InvalidArgument(_))
+            ));
+            assert_eq!(payload["subject"], raw);
+        }
     }
 
     #[test]
