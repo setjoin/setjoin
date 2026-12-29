@@ -119,6 +119,35 @@ describe('validateConsolidationPreview', () => {
 	});
 
 	it.each([
+		{ tenantId: 'tenant-b', currency: balance.currency },
+		{ tenantId: balance.tenantId, currency: 'JPY' }
+	])('withholds mixed balances when the projection changes to %o between rows', change => {
+		const grant = { ...scope };
+		const second = { ...balance, reference: 'IC-102', ...change };
+		const report = { ...snapshot, balances: [balance, second] };
+		Object.defineProperty(report.balances, 1, {
+			get() {
+				grant.tenantId = second.tenantId;
+				report.currency = second.currency;
+				return second;
+			}
+		});
+		expect(validateConsolidationPreview(true, grant, report)).toEqual({ status: 'unavailable' });
+	});
+
+	it('withholds the total if the reporting currency changes while reading the last amount', () => {
+		const report = { ...snapshot, balances: [balance] };
+		report.balances[0] = {
+			...balance,
+			get payableMinor() {
+				report.currency = 'JPY';
+				return balance.payableMinor;
+			}
+		};
+		expect(validateConsolidationPreview(true, scope, report)).toEqual({ status: 'unavailable' });
+	});
+
+	it.each([
 		{ tenantId: 'tenant-b' },
 		{ creditorId: 'East' },
 		{ debtorId: 'East' },

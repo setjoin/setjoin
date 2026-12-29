@@ -80,8 +80,11 @@ export function validateConsolidationPreview(
 	snapshot: ConsolidationSnapshot | null
 ): ConsolidationPreview {
 	if (enabled !== true) return { status: 'off' };
-	if (scope?.role !== 'group_consolidation' || scope.readOnly !== true ||
-		!validId(scope.scopeKey) || !validId(scope.tenantId) || !validId(scope.activeCompanyId) ||
+	if (scope?.role !== 'group_consolidation' || scope.readOnly !== true) {
+		return { status: 'unavailable' };
+	}
+	const tenantId = scope.tenantId;
+	if (!validId(scope.scopeKey) || !validId(tenantId) || !validId(scope.activeCompanyId) ||
 		!Array.isArray(scope.companyIds) || scope.companyIds.length < 2) {
 		return { status: 'unavailable' };
 	}
@@ -93,17 +96,20 @@ export function validateConsolidationPreview(
 	if (companyKeys.size !== scope.companyIds.length) return { status: 'unavailable' };
 	const companies = new SvelteSet<string>(scope.companyIds);
 	if (!companies.has(scope.activeCompanyId) || !snapshot || snapshot.scopeKey !== scope.scopeKey ||
-		snapshot.tenantId !== scope.tenantId || snapshot.activeCompanyId !== scope.activeCompanyId ||
-		!validDay(snapshot.asOf) || !Intl.supportedValuesOf?.('currency').includes(snapshot.currency) ||
-		noMinorUnit.includes(snapshot.currency) || !Array.isArray(snapshot.balances)) {
+		snapshot.tenantId !== tenantId || snapshot.activeCompanyId !== scope.activeCompanyId) {
+		return { status: 'unavailable' };
+	}
+	const { asOf, currency, balances } = snapshot;
+	if (!validDay(asOf) || !Intl.supportedValuesOf?.('currency').includes(currency) ||
+		noMinorUnit.includes(currency) || !Array.isArray(balances)) {
 		return { status: 'unavailable' };
 	}
 
 	const rows: PreviewRow[] = [];
 	let reviewCount = 0;
 	let totalMinor = BigInt(0);
-	for (const balance of snapshot.balances) {
-		if (!balance || balance.tenantId !== scope.tenantId || balance.currency !== snapshot.currency) {
+	for (const balance of balances) {
+		if (!balance || balance.tenantId !== tenantId || balance.currency !== currency) {
 			return { status: 'unavailable' };
 		}
 		const { reference, creditorId, debtorId, receivableMinor, payableMinor } = balance;
@@ -120,12 +126,15 @@ export function validateConsolidationPreview(
 		else totalMinor += BigInt(eliminationMinor);
 		rows.push({ reference, creditorId, debtorId, receivableMinor, payableMinor, eliminationMinor });
 	}
+	if (scope.tenantId !== tenantId || snapshot.tenantId !== tenantId || snapshot.currency !== currency) {
+		return { status: 'unavailable' };
+	}
 	const references = new SvelteSet(rows.map(row => displayKey(row.reference)));
 	if (references.size !== rows.length) return { status: 'unavailable' };
 	return {
 		status: rows.length === 0 ? 'empty' : reviewCount > 0 ? 'review' : 'matched',
-		asOf: snapshot.asOf,
-		currency: snapshot.currency,
+		asOf,
+		currency,
 		rows,
 		reviewCount,
 		totalMinor
