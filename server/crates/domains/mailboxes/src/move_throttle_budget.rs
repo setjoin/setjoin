@@ -775,7 +775,7 @@ mod tests {
             Err(Move(MoveError::SyncIncomplete))
         );
         let chunk2 = budget.reserve_bytes(cp, 1, 1_000)?;
-        let cp = budget.record_progress(chunk2, 6, 1_001)?;
+        let cp = budget.record_progress(chunk2, 6, 0)?;
         let held = budget.hold_for_completion(cp, synced(6))?;
         assert_eq!(budget.resume(held), Err(InvalidTransition));
         let other = start(&mut budget, 2, &b, 20)?;
