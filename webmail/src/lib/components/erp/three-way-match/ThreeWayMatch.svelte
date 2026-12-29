@@ -24,14 +24,22 @@
 	const details = $derived(check?.rows.length && match?.revoked === false ? match : null);
 	let requestStatus = $state<'requested' | 'unconfirmed' | null>(null);
 	let renderedCheck: typeof check = null;
-	let renderedRelease: typeof onRequestRelease;
+	let prevKey: { snapshot: typeof match; send: typeof onRequestRelease } | null = null;
+	let hasOfferedRelease = false;
 	let releaseKey = $state(Symbol());
 
 	$effect.pre(() => {
 		// Each enabled snapshot, company and release callback owns its own request state.
-		if (renderedCheck?.canRelease && check?.canRelease) releaseKey = Symbol();
 		renderedCheck = check;
-		renderedRelease = onRequestRelease;
+		const snapshot = check?.canRelease ? match : null;
+		const send = onRequestRelease;
+		if (prevKey && prevKey.snapshot === snapshot && prevKey.send === send) return;
+		if (snapshot && typeof send === 'function') {
+			// Retire the previous clickable button even after an intervening blocked render.
+			if (hasOfferedRelease) releaseKey = Symbol();
+			hasOfferedRelease = true;
+		}
+		prevKey = { snapshot, send };
 		requestStatus = null;
 	});
 
@@ -65,7 +73,8 @@
 		const billId = details?.vendorBill.id;
 		const assessment = check;
 		const send = onRequestRelease;
-		if (assessment !== renderedCheck || send !== renderedRelease) return;
+		const key = prevKey;
+		if (!key || assessment !== renderedCheck || send !== key.send || match !== key.snapshot) return;
 		if (!assessment?.canRelease || !billId || requestStatus || typeof send !== 'function') return;
 		// A throw can happen after the host accepted the intent. Never replay it here.
 		requestStatus = 'unconfirmed';
@@ -74,7 +83,9 @@
 		} catch {
 			return;
 		}
-		if (check === assessment && onRequestRelease === send) requestStatus = 'requested';
+		if (prevKey === key && check?.canRelease && match === key.snapshot && onRequestRelease === send) {
+			requestStatus = 'requested';
+		}
 	}
 </script>
 

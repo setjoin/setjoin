@@ -126,6 +126,62 @@ describe('ThreeWayMatch', () => {
 		expect(onRequestRelease).toHaveBeenCalledTimes(2);
 	});
 
+	it('keeps the request locked when host updates return the same snapshot and callback', async () => {
+		const onRequestRelease = vi.fn();
+		const host = { match: documents(), onRequestRelease };
+		const state = new SvelteMap([['current', host]]);
+		const component = mount(ThreeWayMatch, {
+			target: document.body,
+			props: {
+				...active,
+				get match() { return state.get('current')?.match ?? null; },
+				get onRequestRelease() { return state.get('current')?.onRequestRelease; }
+			}
+		});
+		try {
+			flushSync();
+			const request = screen.getByRole('button');
+			onRequestRelease.mockImplementationOnce(() => {
+				state.set('current', { ...host });
+				flushSync();
+			});
+			await fireEvent.click(request);
+			expect(screen.getByRole('status')).toHaveTextContent('Payment release requested');
+			state.set('current', { ...host });
+			await tick();
+			expect(screen.getByRole('button')).toBe(request);
+			expect(request).toBeDisabled();
+			await fireEvent.click(request);
+			expect(onRequestRelease.mock.calls).toEqual([['B-37']]);
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('does not confirm an earlier request after its callback is withdrawn and restored during handoff', async () => {
+		const onRequestRelease = vi.fn();
+		const actions = new SvelteMap([['release', onRequestRelease]]);
+		const component = mount(ThreeWayMatch, {
+			target: document.body,
+			props: { ...active, match: documents(), get onRequestRelease() { return actions.get('release'); } }
+		});
+		try {
+			flushSync();
+			onRequestRelease.mockImplementationOnce(() => {
+				actions.delete('release');
+				flushSync();
+				actions.set('release', onRequestRelease);
+				flushSync();
+			});
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onRequestRelease.mock.calls).toEqual([['B-37']]);
+			expect(screen.getByRole('status')).toHaveTextContent('All lines match');
+			expect(screen.getByRole('button')).toBeEnabled();
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('keeps a throwing release callback unconfirmed and prevents replay until reassessment', async () => {
 		const onRequestRelease = vi.fn();
 		const { rerender } = render(ThreeWayMatch, {
@@ -157,7 +213,7 @@ describe('ThreeWayMatch', () => {
 		expect(onRequestRelease.mock.calls).toEqual([['B-37'], ['B-37']]);
 	});
 
-	it.each(['deferred', 'synchronous'])('does not redirect a click during a %s bill replacement', async timing => {
+	it.each(['deferred', 'synchronous', 'blocked then matched'])('does not redirect a click during a %s bill replacement', async timing => {
 		const onRequestRelease = vi.fn();
 		const snapshots = new SvelteMap([['current', documents()]]);
 		const next = documents();
@@ -171,8 +227,17 @@ describe('ThreeWayMatch', () => {
 			const request = screen.getByRole('button');
 			expect(screen.getByRole('region', { name: 'Three-way match' })).toHaveTextContent('B-37');
 			request.addEventListener('click', () => {
+				if (timing === 'blocked then matched') {
+					const partial = documents();
+					partial.receipt.lines[0].quantity = 11;
+					partial.vendorBill.lines[0].quantity = 11;
+					snapshots.set('current', partial);
+					flushSync();
+					expect(screen.getByRole('status')).toHaveTextContent('reconcile');
+					expect(request).toBeDisabled();
+				}
 				snapshots.set('current', next);
-				if (timing === 'synchronous') flushSync();
+				if (timing !== 'deferred') flushSync();
 			}, { capture: true, once: true });
 			request.click();
 			await tick();
