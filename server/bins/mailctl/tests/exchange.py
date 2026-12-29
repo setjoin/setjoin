@@ -151,11 +151,13 @@ def upload(case, got, raw, doc):
 
 def verify_report_landmarks(page, locale):
     assert f'<html lang="{locale}">' in page
-    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
+    assert (
+        '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
+    )
     assert page.count("<main>") == page.count("</main>") == 1
     main = page.split("<main>")[1].split("</main>")[0]
     assert main.count("<h1>") == main.count("<table>") == 1
-    region = re.search(r'<div\b([^>]*)>\s*<table>', main)
+    region = re.search(r"<div\b([^>]*)>\s*<table>", main)
     assert region is not None
     assert 'role="region"' in region[1] and 'tabindex="0"' in region[1]
     assert re.search(r'aria-label="[^"]+"', region[1])
@@ -169,8 +171,7 @@ def verify_v1_html(raw, digest, rows, inventory_digest=None):
     # all cells and document boundaries independently of its layout.
     before, rest = raw.split("<style>")
     assert (
-        before
-        == '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        before == '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         "<title>Exchange replacement assessment</title>"
     )

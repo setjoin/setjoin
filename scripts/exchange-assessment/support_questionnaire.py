@@ -201,9 +201,12 @@ def inconsistencies(values):
             yield "pilot_mailboxes.total"
     size = values.get("total_mailbox_bytes")
     largest = values.get("largest_mailbox_bytes")
-    if size is not None and largest is not None:
-        if largest > size or (total is not None and largest * total < size):
-            yield "total_mailbox_bytes.capacity"
+    if (
+        size is not None
+        and largest is not None
+        and (largest > size or (total is not None and largest * total < size))
+    ):
+        yield "total_mailbox_bytes.capacity"
     if "maintenance_start" in values and "maintenance_end" in values:
         start = parse_instant(values["maintenance_start"])
         end = parse_instant(values["maintenance_end"])

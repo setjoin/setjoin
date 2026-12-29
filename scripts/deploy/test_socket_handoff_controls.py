@@ -192,9 +192,11 @@ class HandoffControls(unittest.TestCase):
 
         # No clock race. The dial returns only after cancellation starts cleanup.
         self.guest.accept = self.guest.released
-        with patch.object(handoff, "wait", expire):
-            with self.assertRaisesRegex(TimeoutError, "did not connect"):
-                self.exercise()
+        with (
+            patch.object(handoff, "wait", expire),
+            self.assertRaisesRegex(TimeoutError, "did not connect"),
+        ):
+            self.exercise()
         self.assertFalse(self.guest.finished)
         self.assertFalse(self.guest.connected_before_release)
         self.assertEqual(self.guest.posts, [])
