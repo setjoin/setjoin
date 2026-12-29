@@ -43,10 +43,12 @@ struct LiveSession {
     close: CloseSession,
 }
 
+type RevocationIndex = HashMap<(i64, String, String), Vec<SessionRevocation>>;
+
 #[derive(Default)]
 struct DenylistState {
     rows: Vec<SessionRevocation>,
-    protocol_rows: HashMap<(i64, String, String), SessionRevocation>,
+    protocol_rows: RevocationIndex,
     loaded: bool,
     listening: bool,
     generation: u64,
@@ -76,9 +78,11 @@ impl SessionDenylist {
     /// Attach a protocol session registry (IMAP, SMTP submission, LDAP).
     pub fn attach_protocol(&self, registry: Arc<dyn ProtocolSessionSink>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_protocol_rows(&mut state, utc_nanos(Timestamp::now()));
         let rows = state
             .protocol_rows
             .values()
+            .flatten()
             .filter_map(protocol_row)
             .collect::<Vec<_>>();
         state.protocol_registry = Some(registry.clone());
@@ -101,12 +105,12 @@ impl SessionDenylist {
     }
 
     pub fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: Timestamp) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rows
-            .iter()
-            .any(|row| matches_session(row, user_id, utc_nanos(issued_at), jti, family))
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = utc_nanos(Timestamp::now());
+        state.rows.iter().any(|row| {
+            row.expires_at_nanos.is_none_or(|expires| expires > now)
+                && matches_session(row, user_id, utc_nanos(issued_at), jti, family)
+        })
     }
 
     /// A registration stays active until its handle is dropped or revoked.
@@ -129,6 +133,7 @@ impl SessionDenylist {
         if state
             .protocol_rows
             .values()
+            .flatten()
             .any(|row| matches_session(row, user_id, utc_nanos(issued_at), jti, family))
         {
             drop(state);
@@ -174,7 +179,7 @@ impl SessionDenylist {
         let now = utc_nanos(Timestamp::now());
         prune_protocol_rows(&mut state, now);
         for row in &rows {
-            apply_protocol_row(&mut state, row.clone(), now);
+            insert_revocation(&mut state.protocol_rows, row.clone(), now);
         }
         if state.generation != generation {
             rows.extend(state.rows.clone());
@@ -185,6 +190,7 @@ impl SessionDenylist {
             let rows = state
                 .protocol_rows
                 .values()
+                .flatten()
                 .filter_map(protocol_row)
                 .collect::<Vec<_>>();
             (registry.clone(), rows)
@@ -235,9 +241,13 @@ impl SessionDenylist {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = utc_nanos(Timestamp::now());
         prune_protocol_rows(&mut state, now);
-        apply_protocol_row(&mut state, row.clone(), now);
+        let inserted = insert_revocation(&mut state.protocol_rows, row.clone(), now);
+        let event = if inserted {
+            state.protocol_registry.clone().zip(protocol_row(&row))
+        } else {
+            None
+        };
         let mut rows = std::mem::take(&mut state.rows);
-        let event = state.protocol_registry.clone().zip(protocol_row(&row));
         rows.push(row);
         state.rows = compact_rows(rows, now);
         state.generation = state.generation.wrapping_add(1);
@@ -418,38 +428,44 @@ fn utc_nanos(time: Timestamp) -> i128 {
 const GO_ZERO_TIME: i128 = -62_135_596_800_i128 * 1_000_000_000;
 
 fn prune_protocol_rows(state: &mut DenylistState, now: i128) {
-    state
-        .protocol_rows
-        .retain(|_, row| row.expires_at_nanos.is_none_or(|expires| expires > now));
+    state.protocol_rows.retain(|_, rows| {
+        rows.retain(|row| row.expires_at_nanos.is_none_or(|expires| expires > now));
+        !rows.is_empty()
+    });
 }
 
-fn apply_protocol_row(state: &mut DenylistState, mut row: SessionRevocation, now: i128) {
+fn dominates(a: &SessionRevocation, b: &SessionRevocation) -> bool {
+    // Only account-wide revocations depend on issue time. A later cutoff
+    // cannot replace an earlier one that will remain active for longer.
+    a.expires_at_nanos >= b.expires_at_nanos
+        && (a.scope != "all" || a.not_before_nanos >= b.not_before_nanos)
+}
+
+fn insert_revocation(index: &mut RevocationIndex, mut row: SessionRevocation, now: i128) -> bool {
     if row.user_id <= 0
         || row.not_before_nanos == GO_ZERO_TIME
         || row.expires_at_nanos.is_some_and(|expires| expires <= now)
     {
-        return;
+        return false;
     }
     let key_part = match row.scope.as_str() {
         "all" => "",
         "jti" if !row.jti.is_empty() => &row.jti,
         "family" if !row.family.is_empty() => &row.family,
-        _ => return,
+        _ => return false,
     };
     let key = (row.user_id, row.scope.clone(), key_part.to_owned());
-    if row.scope == "all"
-        && state
-            .protocol_rows
-            .get(&key)
-            .is_some_and(|old| old.not_before_nanos >= row.not_before_nanos)
-    {
-        return;
-    }
     // Go's protocol registry keeps pre-expires_at notifications for 31 days.
     if row.expires_at_nanos.is_none() {
         row.expires_at_nanos = Some(now + 31_i128 * 24 * 60 * 60 * 1_000_000_000);
     }
-    state.protocol_rows.insert(key, row);
+    let rows = index.entry(key).or_default();
+    if rows.iter().any(|old| dominates(old, &row)) {
+        return false;
+    }
+    rows.retain(|old| !dominates(&row, old));
+    rows.push(row);
+    true
 }
 
 fn matches_session(
@@ -469,29 +485,11 @@ fn matches_session(
 }
 
 fn compact_rows(rows: Vec<SessionRevocation>, now: i128) -> Vec<SessionRevocation> {
-    let mut compact: HashMap<(i64, String, String), SessionRevocation> = HashMap::new();
+    let mut compact = RevocationIndex::new();
     for row in rows {
-        if row.user_id <= 0
-            || row.not_before_nanos == GO_ZERO_TIME
-            || row.expires_at_nanos.is_some_and(|expires| expires <= now)
-        {
-            continue;
-        }
-        let key_part = match row.scope.as_str() {
-            "all" => "",
-            "jti" if !row.jti.is_empty() => &row.jti,
-            "family" if !row.family.is_empty() => &row.family,
-            _ => continue,
-        };
-        let key = (row.user_id, row.scope.clone(), key_part.to_owned());
-        if compact
-            .get(&key)
-            .is_none_or(|old| row.not_before_nanos > old.not_before_nanos)
-        {
-            compact.insert(key, row);
-        }
+        insert_revocation(&mut compact, row, now);
     }
-    compact.into_values().collect()
+    compact.into_values().flatten().collect()
 }
 
 fn take_revoked_sessions(state: &mut DenylistState) -> Vec<CloseSession> {
@@ -502,6 +500,7 @@ fn take_revoked_sessions(state: &mut DenylistState) -> Vec<CloseSession> {
             state
                 .protocol_rows
                 .values()
+                .flatten()
                 .any(|row| {
                     matches_session(
                         row,
@@ -555,10 +554,102 @@ mod tests {
         }
     }
 
+    fn test_denylist() -> SessionDenylist {
+        SessionDenylist::new(AdminWorkerPool::from_dsn("postgres://localhost:1/db", 1).unwrap())
+    }
+
+    #[test]
+    fn inverted_all_revocations_survive_either_order_until_their_own_expiry() {
+        let later = Timestamp::now();
+        let earlier = later.checked_sub(jiff::Span::new().seconds(1)).unwrap();
+        let short = later.checked_add(jiff::Span::new().hours(1)).unwrap();
+        let long = later.checked_add(jiff::Span::new().hours(2)).unwrap();
+        let notification = |cutoff: Timestamp, expiry: Timestamp| {
+            serde_json::json!({
+                "user_id": 42,
+                "scope": "all",
+                "not_before": cutoff.to_string(),
+                "expires_at": expiry.to_string(),
+            })
+            .to_string()
+        };
+        let newer = notification(later, short);
+        let older = notification(earlier, long);
+        for (first, second) in [(&newer, &older), (&older, &newer)] {
+            let denylist = test_denylist();
+            let sink = Arc::new(MockSink {
+                reconciled: AtomicUsize::new(0),
+                applied: AtomicUsize::new(0),
+            });
+            denylist.attach_protocol(sink.clone());
+            denylist.apply_notification(first).unwrap();
+            denylist.apply_notification(second).unwrap();
+            denylist.apply_notification(first).unwrap();
+            assert_eq!(sink.applied.load(Ordering::SeqCst), 2);
+            denylist.attach_protocol(sink.clone());
+            assert_eq!(sink.reconciled.load(Ordering::SeqCst), 2);
+            assert!(denylist.is_revoked(42, "", "", later));
+
+            // Advance both mirrors to the exact expiry of the later cutoff.
+            {
+                let mut state = denylist.state.lock().unwrap();
+                prune_protocol_rows(&mut state, utc_nanos(short));
+                state.rows = compact_rows(std::mem::take(&mut state.rows), utc_nanos(short));
+            }
+            assert!(denylist.is_revoked(42, "", "", earlier));
+            assert!(!denylist.is_revoked(42, "", "", later));
+            assert!(!denylist.is_revoked(43, "", "", earlier));
+            denylist.attach_protocol(sink.clone());
+            assert_eq!(sink.reconciled.load(Ordering::SeqCst), 1);
+            let closed = Arc::new(AtomicUsize::new(0));
+            for issued in [earlier, later] {
+                let count = closed.clone();
+                let _session = denylist.register_session(
+                    42,
+                    issued,
+                    "",
+                    "",
+                    Arc::new(move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+                assert_eq!(closed.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_preserves_longer_expiry_for_equal_cutoffs_and_exact_scopes() {
+        let denylist = test_denylist();
+        for scope in ["all", "jti", "family"] {
+            let long = SessionRevocation {
+                user_id: 42,
+                scope: scope.into(),
+                jti: "j1".into(),
+                family: "f1".into(),
+                not_before_nanos: 10,
+                expires_at_nanos: Some(40),
+            };
+            let short = SessionRevocation {
+                not_before_nanos: if scope == "all" { 10 } else { 15 },
+                expires_at_nanos: Some(30),
+                ..long.clone()
+            };
+            for rows in [vec![short.clone(), long.clone()], vec![long, short]] {
+                let compacted = compact_rows(rows, 20);
+                assert_eq!(compacted.len(), 1);
+                assert_eq!(compacted[0].expires_at_nanos, Some(40));
+                // The snapshot can outlive its rows between refreshes.
+                denylist.state.lock().unwrap().rows = compacted.clone();
+                assert!(!denylist.is_revoked(42, "j1", "f1", Timestamp::UNIX_EPOCH));
+                assert!(compact_rows(compacted, 40).is_empty());
+            }
+        }
+    }
+
     #[test]
     fn compaction_protocol_rows_and_notification_cover_scopes() {
-        let pool = AdminWorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap();
-        let denylist = SessionDenylist::new(pool);
+        let denylist = test_denylist();
         let sink = Arc::new(MockSink {
             reconciled: AtomicUsize::new(0),
             applied: AtomicUsize::new(0),
@@ -607,8 +698,8 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 2);
 
         // Duplicate older `all` and invalid/expired/unknown scopes are ignored cleanly.
-        let mut st = DenylistState::default();
-        apply_protocol_row(
+        let mut st = RevocationIndex::new();
+        insert_revocation(
             &mut st,
             SessionRevocation {
                 user_id: 0,
@@ -620,7 +711,7 @@ mod tests {
             },
             now,
         );
-        apply_protocol_row(
+        insert_revocation(
             &mut st,
             SessionRevocation {
                 user_id: 7,
@@ -632,7 +723,7 @@ mod tests {
             },
             now,
         );
-        apply_protocol_row(
+        insert_revocation(
             &mut st,
             SessionRevocation {
                 user_id: 7,
@@ -644,7 +735,7 @@ mod tests {
             },
             now,
         );
-        apply_protocol_row(
+        insert_revocation(
             &mut st,
             SessionRevocation {
                 user_id: 7,
@@ -656,7 +747,7 @@ mod tests {
             },
             now,
         );
-        assert_eq!(st.protocol_rows.len(), 1);
+        assert_eq!(st.values().flatten().count(), 1);
 
         let compacted = compact_rows(
             vec![
