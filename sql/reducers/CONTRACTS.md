@@ -21,37 +21,83 @@ lock. Reject a changed plan or unreserved write. Approval replay defers on
 contention because it may already hold a decision row. The immediate queue
 and Sent effects commit together, including any protected journal writes.
 
-Only a checked reverse path can authorize an automatic reply. A legacy
-delivery without a suppression verdict or envelope cannot generate one.
-The worker sends inline MIME and returns its digest and surviving locators.
-The responder initializes `app.smtp_vacation_creates` to an empty array on
-entry. The held-group wrapper sets `app.smtp_moderation_replay` for nested
-delivery. Both settings unwind on return, including a failed replay.
+Inbound SMTP passes a verified reverse path only when `p_suppress_vacation`
+is JSON false. Local submission uses the authorized envelope sender.
+Condemned mail and legacy holds without a verdict cannot trigger a reply.
+The [vacation responder](mail_vacation_reply.sql) checks schedule and
+audience under the mailbox lock and allows one reply per lowercased
+reverse path per rolling 24 hours. The claim and inline MIME handoff
+commit together. The worker receives the digest and surviving locators.
+The local settings `app.smtp_vacation_creates=[]` on the responder and
+`app.smtp_moderation_replay=true` on held-group replay unwind on return
+or failure.
 
-COPY accepts up to 4,096 aligned source locators. It rechecks the actor,
-tenant, mailbox, grant and selected memberships before allocating independent
-IDs, destination UIDs and attachment rows. Only immutable blob content is
-shared. Check quota for the batch and publish one created change per copy.
-Repeated and same-folder COPY consume additional quota. A failed batch
-leaves no new rows, audit or notifications. Only the application role may
-execute STORE. It preserves memberships and UIDs until EXPUNGE. A deletion mark releases live
-quota and leaves `deleted_at` null. Only the separate JMAP soft-delete
-path starts the retention clock.
+Startup and periodic workers call [smtp_outbound_recover](smtp_outbound_recover.sql)
+with four NULLs. Each sweep locks up to 32 candidates and skips live
+leases after rechecking them. A matching expired claim with no accepted
+or in-flight recipient returns to `pending` without spending an attempt.
+[Settlement](smtp_outbound_settle.sql) records confirmed recipients by
+position with the trace and receipt. Only unaccepted positions remain
+on partial delivery. An unresolved DATA transfer, a missing or mismatched
+claim on a sending row, or evidence of a legacy crash reset or failed
+acceptance write puts the row in `uncertain` for manual reconciliation.
+The jobs console counts it as `dead`. Shutdown can release a live claim
+only with the matching queue, mailbox, attempt and token.
 
-IMAP STORE retains memberships and UIDs while removing marked messages
-from live quota. Startup recovery counts each retained label, including
-secondary labels, using the exact mailbox, message ID and receipt time.
-JMAP tombstones have no memberships. Email/recover keeps an existing
-Inbox UID. Email/purge removes the labels while the message still supplies
-size and read state. A refused parent delete rolls back the item's labels,
-UID retirements and orphan hint. Only BZ015 with the registered hold hint
-returns `notPurged[id].type = litigation_hold`. [IMAP](../../server/crates/protocols/imap/DOX.md#messages-and-folders)
-rejects a partial batch on any other refusal. See [STORE lifecycle](../tests/imap_store_deleted.pg).
+[IMAP COPY](imap_batch_copy.sql) and [STORE](imap_store_deleted.sql)
+require an owner or `full_access` delegate and a primary membership in
+the selected, IMAP-exposed tag at the exact message ID and receipt time.
+COPY accepts app or worker calls with authenticated tenant and mailbox
+scope. It rechecks the grant and up to 4,096 aligned live source locators
+against the effective UID (membership UID when ready, message UID
+otherwise). Even same-folder and repeated copies get fresh IDs, UIDs and
+attachment rows. Copies share immutable content and retain the original
+receipt time and stronger hold or retention protection. The quota charge,
+ordered mappings, one batch audit and one created change per copy
+succeed or fail together.
+
+Only the app can call STORE with 1–10,000 IDs. A missing, ambiguous or
+duplicate target rejects the batch. Setting `\Deleted` releases live quota
+and publishes `destroyed`. Clearing it checks and restores quota and
+publishes `created`. Replays leave state unchanged. Marks retain all
+memberships and UIDs with a null `deleted_at`. Only JMAP soft deletion
+detaches the labels and starts the deleted-items retention clock.
+
+Email/recover keeps an existing Inbox UID. EXPUNGE and CLOSE call
+Email/purge with notifications enabled. Purge removes labels while the
+message still supplies size and read state. A refused parent delete rolls
+back the item's labels, UID retirements and orphan hint. Only BZ015 with
+the registered hold hint returns `notPurged[id].type = litigation_hold`.
+[IMAP](../../server/crates/protocols/imap/DOX.md#messages-and-folders)
+rejects a partial batch on any other refusal. See the [STORE lifecycle](../tests/imap_store_deleted.pg).
 
 The three [GC readers](blob_gc.sql) count exact canonical references in
 pending and approved external sends, including owner requests without
 delegation evidence. The [orphan worker](../../server/crates/worker-adapters/src/blob_gc.rs)
 rechecks full object keys under the publication and queue locks.
+
+### ActiveSync policy and wipe
+
+The app calls [eas_partnership_apply_bound](ex13_09_11_ics_eas.sql) or
+legacy `eas_partnership_apply`. Both use the private worker-owned
+`eas_partnership_transition`. A negative ACK from the owner's authenticated
+device uses `block_policy` with the outstanding offer's generation, key,
+company, case-sensitive wire ID, enrollment and revocation generations
+and policy version. A match consumes the offer and commits `blocked`,
+preserving the key floor, activation history and wipe evidence. Further
+offers, positive ACKs and sync fail. The legacy writer cannot negotiate
+a bound device or issue a denial or replacement.
+
+Only an unrestricted `mam.write` administrator outside a device session
+can use `replace_policy` with the current generation and key and a newer
+policy on the same live enrollment. Revocation or wipe prevents
+replacement. A successful replacement resets policy to `unprovisioned`
+and preserves the key floor and activation history. The next offer
+requires room for an odd key, its even partner and both grant increments.
+Denial and replacement each advance the grant generation once, audit
+the actor and publish `partnership_changed` on `eas:{mailbox_id}`.
+See [Provision and remote wipe](../DOX.md#provision-and-remote-wipe)
+and [denial and replacement cases](../tests/eas_bound_policy.pg).
 
 ### Exchange proxy addresses V026
 
@@ -270,7 +316,7 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 |----------|------|---------|----------------|----------------------|
 | `deliver` | deliver_group_vacation.sql | Deliver inbound message to mailbox: alias resolution, group expansion, spam check, quota enforcement and attachment transfer. Only the V036 transport path can supply an eligible vacation reverse path. Copies `message_attachments` rows from p_source_message_id/p_source_received_at (DEFAULT NULL — set on send()'s local-delivery fan-out so the delivered copy's Email/get shows attachments/inlineImages; NULL for SMTP inbound/system sends) | p_raw_ref, p_message_id, p_from_addr, p_rcpt_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_size_bytes, p_spam_score, p_source_message_id, p_source_received_at | `notify_state_change(mailbox_id, folder_tag_id, message_id, 'created')` |
 | `deliver_json`, `deliver_json_internal`, `deliver_internal` | deliver_json.sql, deliver_json_internal.sql, deliver_internal.sql | Map legacy stored arguments without enabling automatic replies. Ordinary group delivery returns NULL. The V036 moderation path uses the stored envelope and requires a surviving copy for a member of the authorized group. V014 passes `'[]'` for `bcc_addrs` on group fan-out and recipient `INSERT`. | p_params, held group and expected member from reducer context | same as `deliver` |
-| `mail_external_approval_decide` | mail_external_approval_decide.sql | Enforce decision authority, then replay the original submission with its approved request id scoped to this function | request id, actor, decision, comment | approval audit and notifications, denial NDR or send and publication on release |
+| `mail_external_approval_decide` | mail_external_approval_decide.sql | Worker validates the decision and scopes replay to the approved request. Reserve SMTP targets before sending. Contention rolls back the decision. | request id, actor, decision, comment | Approval audit and notifications, denial NDR, `apply_failed` on lost sending authority or send and publication on release |
 | `dlp_check` | dlp_check.sql | Canonical outbound & draft DLP evaluator over `dlp_policies` (regex, keyword confidence, attachment type/size) under a cooperative 500ms `clock_timestamp()` budget checked between and after operations raising `57014` without altering `statement_timeout` | p_mailbox_id, p_domain_id, p_subject, p_body_text, p_body_html, p_attachments | none (read-only) |
 | `dlp_check_outbound` | dlp_check_outbound.sql | Calls `dlp_check()`, logs `dlp_violations` when `p_message_id IS NOT NULL`, and raises `BZ005` on blocking verdicts (`dlp_blocked` structured `HINT`) | p_mailbox_id, p_domain_id, p_subject, p_body_text, p_body_html, p_attachments, p_message_id | Inserts into `dlp_violations` when matched & `p_message_id` set |
 | `send` | send.sql | Send outbound message: NULL-safe ownership/delegation authorization with exact grant semantics (`send_as` may use the selected shared primary or aliases; `send_on_behalf` may use only the delegate's own canonical address or an alias on their enabled primary mailbox), pre-approval blocking DLP (`BZ005` via `dlp_check_outbound` before external-send hold with zero side effects), owner post-Sent current-policy DLP (preserving `[]`/`NULL` parity with `dlp_evaluate_draft`), local delivery + SMTP queue, identity rules (signature, auto-BCC), the submitted copy’s handoff outcome and exact parent rescue on accepted owner replies. V014 strips `p_bcc_addrs` to `'[]'` on every `deliver()` recipient copy (Sent copy retains Bcc). | p_user_id, p_mailbox_id, p_raw_ref, p_from_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_send_at, p_source_message_id/p_source_received_at (DEFAULT NULL: draft to copy message_attachments from — threaded to deliver() for local recipients; carried alongside snapshotted `dlp_attachments` in the T7 approval replay payload; SMTP supplies `app.smtp_dlp_attachments`) | `notify_state_change(mailbox_id, Sent_tag_id, sent_id, 'created')` |
@@ -308,7 +354,9 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `message_to_jmap_email` | message_to_jmap_email.sql | **Single-source JMAP Email projection** (RFC 8621 §4) for one `messages` row. Builds every row-derived field (id, keywords, size, receivedAt, from/to/cc/bcc, subject, preview, bodyText/bodyHTML, hasAttachment, pinnedAt, isExternal/senderDisplayName/isNameSpoof/isFirstTime, flagDueAt/flagReminderAt, S/MIME verdict, …). Both full-Email emitters — `jmap_email_get` and `jmap_email_query_deleted` — call it so they can't re-drift; request-/cross-table-dependent fields (mailboxIds, inlineImages, attachments, deletedAt) stay in each caller and are `\|\|`-merged on top. `LANGUAGE sql STABLE`, no table read. Fixed a real drift where the deleted projection had dropped 7 badge keys. | `p_row messages` | none — STABLE, pure projection |
-| `jmap_email_read_state` | jmap_email.sql | Check live Email, Thread and snippet read access. A delegated actor needs read or full access. | p_mailbox_id | Returns jmap_email_state or BZ006 |
+| `jmap_email_read_state` | jmap_email.sql | Check live Email, Thread and snippet read access. A delegated actor needs `read` or `full_access`. | p_mailbox_id | Returns jmap_email_state or BZ006 |
+| `mail_attachment_readable` | mail_attachment_readable.sql | Worker checks an enabled actor, live mailbox and exact attachment of an undeleted message. Only the owner or a delegate with `read` or `full_access` qualifies. | p_sha, p_user_id, p_mailbox_id | Read-only boolean |
+| `jmap_email_set_seen` | [jmap_email_set_seen.sql](jmap_email_set_seen.sql) | App invoker only. Match actor, mailbox and nonzero 32-digit lowercase hex operation ID to transaction settings. Under the mailbox lock recheck the enabled actor, active mailbox and ownership or `read`/`full_access` grant. Compare optional `ifInState` exactly (BZ304). Build only `keywords/$seen` patches. | Mailbox, actor, operation, 1–128 distinct positive IDs, aligned booleans, optional state | One `jmap_email_set_update` call and one `email_set` audit even for a successful no-op. Foreign IDs return `notFound`. Only changes affect unread counters, journal, state and push. |
 | `jmap_email_set_snooze` | jmap_email.sql | Isolate a snooze item. Only BZ030 message_not_found and BZ031 snooze_past return item errors. A missing system tag aborts the batch. | p_mailbox_id, p_message_id, p_until | Successful items use message_snooze in the caller's transaction |
 | `jmap_email_get` | jmap_email.sql | Return Email objects by ID with full body, keywords, tags (row fields via `message_to_jmap_email`; adds request-guarded mailboxIds/inlineImages/attachments) | p_mailbox_id, p_ids, p_properties | Reads jmap_email_state |
 | `jmap_email_query` | jmap_email.sql | Search/filter emails (inMailbox, **inAllMail** (boolean-only; true selects live mailbox mail including tagless archived and multi-label rows once; excludes deleted mail, system Trash/Spam/Quarantined tags, quarantine-group tags and unreleased quarantine records; narrows before count/sort/page; false/absent leaves the query unchanged; non-boolean values including null raise BZ040), **inArchive** (A2 — no location-group tag), text, from, to, cc, bcc, subject, body, hasAttachment, hasKeyword, before, after, minSize, maxSize) with sort/pagination; total order (#223): every sort ends with `m.id` in the sort key's direction (default `received_at DESC, id DESC`), matching the Rust inbox-list read, so position paging never repeats or skips equal-key messages (`tests/jmap_email_query_tiebreak.pg`) | p_mailbox_id, p_filter, p_sort, p_position, p_limit | Reads jmap_email_state |
@@ -317,9 +365,9 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 | `jmap_email_set_create` | jmap_email.sql | Create new email messages (drafts / composed messages) with full RFC 5322 raw message generation and exact local reply parent metadata, initially unsent | p_mailbox_id, p_creates | batch-collapsed `bump_email_state` + precise `created` journal rows + `app_notify`/`emit_wakeup_bell` (#554) |
 | `jmap_email_set_update` | jmap_email.sql | Update emails: keywords ($seen, $flagged, etc.), mailboxIds (tag-based multi-label assignment), and **flagDueAt/flagReminderAt** (A2 follow-up flag; clearing $flagged nulls both) | p_mailbox_id, p_updates | record a rescue on a real return to Inbox and bump_tag_mailbox_state in-loop on a real mailboxIds change; one post-loop `bump_email_state` + `updated` journal rows + one push on `tag:{mailbox_id}`, only for messages whose fields/labels actually changed (#219: no-op, no effect) |
 | `jmap_email_set_destroy` | jmap_email.sql | Move to Trash (if not already) or soft-delete (if already in Trash) | p_mailbox_id, p_ids | batch-collapsed `bump_email_state` + precise `destroyed` journal rows (capturing `collection_id`/`imap_uid`) + `app_notify`/`emit_wakeup_bell` (#554) |
-| `jmap_email_query_deleted` | jmap_email.sql | List soft-deleted emails for recovery/review with pagination; embeds full Email objects inline in `list` (row fields via `message_to_jmap_email` + deletedAt + detached mailboxIds `{}`) so a trash-view client needs no Email/get round-trip | p_mailbox_id, p_limit, p_position | Reads messages where is_deleted |
+| `jmap_email_query_deleted` | jmap_email.sql | Page deleted messages, including IMAP marks. Project full Email objects with `mailboxIds: {}` and a nullable `deletedAt`, even when IMAP retains memberships. | p_mailbox_id, p_limit, p_position | Checks Email read state |
 | `jmap_email_recover` | jmap_email.sql | Restore soft-deleted emails to Inbox with pre-mutation quota check and record an eligible Inbox return | p_mailbox_id, p_ids | batch-collapsed `bump_email_state` + precise `created` journal rows + `app_notify`/`emit_wakeup_bell` (#554) |
-| `jmap_email_purge` | jmap_email.sql | Permanently delete soft-deleted emails (dedup-safe: orphans blob if no other message shares raw_ref) | p_mailbox_id, p_ids, p_notify | conditional batch-collapsed `bump_email_state` + precise `destroyed` journal rows (capturing `collection_id`/`imap_uid`) + `app_notify`/`emit_wakeup_bell` (#554) |
+| `jmap_email_purge` | jmap_email.sql | [Purge](#mail-integrity-v036) one unambiguous deleted message per ID. Queue an orphan hint for a last mailbox reference, excluding inline MIME. The worker checks global references. | p_mailbox_id, p_ids, p_notify | With notifications enabled, one Email state bump, `destroyed` journal entries with collection and UID, tag push and sync wakeup for successful deletions |
 | `effective_deleted_purge_days` | [effective_deleted_purge_days.sql](effective_deleted_purge_days.sql) | Resolve the mailbox override or unencrypted global integer. Zero disables scheduled removal. NULL means unknown. | p_mailbox_days, p_global_value, p_encrypted | Pure value, available to discovery and the worker |
 | `deleted_message_purge_due` | [deleted_message_purge_due.sql](deleted_message_purge_due.sql) | Check finite timestamps against a positive interval in elapsed 24-hour days, including exact expiry. | p_deleted_at, p_as_of, p_days | Worker predicate, no writes |
 | `purge_deleted_messages` | [jmap_email.sql](jmap_email.sql) | [Scheduled deleted-items retention](../DOX.md#deleted-items-retention-v007). Recheck protection and eligibility under lock for up to 1,000 candidates. Return the actual deletion count. | _none_ | Worker transaction. Queue last-reference hints for GC. Soft deletion already accounted for quota and sync. |
@@ -336,7 +384,7 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_mailbox_get` | jmap_mailbox.sql | Return one object per tag with combined actor rights and label color. Only readers see counts. Only ownership or an explicit mail sending grant enables `maySubmit`. | p_mailbox_id, p_ids, p_properties | Reads jmap_mailbox_state |
+| `jmap_mailbox_get` | jmap_mailbox.sql | Return one object per tag with combined actor rights and label color. Readers get counts and `maySetSeen`. Only ownership or an explicit mail sending grant enables `maySubmit`. | p_mailbox_id, p_ids, p_properties | Reads jmap_mailbox_state |
 | `jmap_mailbox_changes` | jmap_mailbox.sql | Return mailbox IDs changed since state token | p_mailbox_id, p_since_state | Reads jmap_mailbox_state |
 | `normalize_tag_color` | jmap_mailbox.sql | IMMUTABLE whitelist for user-label colors: returns the hue iff it is one of the 8 TAG_COLORS (`blue`/`teal`/`green`/`amber`/`orange`/`rose`/`purple`/`gray`), else NULL. Shared by Mailbox/set create + update so a client can never store arbitrary color text | p_color | none |
 | `jmap_mailbox_set_create` | jmap_mailbox.sql | Create user mailboxes (tags): insert a `tag_type='user'`, `imap_expose=TRUE` tag per create-key with an optional whitelisted `color` (via `normalize_tag_color`; out-of-set → NULL); rejects system-named / duplicate / nameless / foreign-parentId as notCreated; returns `created.{key}.id` | p_mailbox_id, p_creates | bump jmap_mailbox_state + push on `tag:{mailbox_id}` (via bump_mailbox_set_state) when any tag created |
@@ -377,7 +425,7 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 | `jmap_calendar_event_set_update` | jmap_calendar.sql | Validate the supplied time zone before updating event properties (title, time, location, `color` [V081], status, `freeBusyStatus` [patch-present guard → `transp`], `privacy` [patch-present guard → `classification` V082], `valarm` [patch-present guard; the client recomputes the absolute trigger every edit so a start-time change moves the reminder], recurrence) with etag regeneration. Supplied `rdate` and `attendees` replace their respective lists. Task patches can update due, completion, priority and progress fields. | p_mailbox_id, p_updates | `notify_calendar_state(p_mailbox_id, …, 'event_updated')` (calendar seam) |
 | `jmap_calendar_event_set_destroy` | jmap_calendar.sql | Delete events with ownership verification through calendar join | p_mailbox_id, p_ids | `notify_calendar_state(p_mailbox_id, …, 'event_destroyed')` (calendar seam) |
 | `calendar_import_ics` | calendar_import_ics.sql | **ICS FILE import** (parsed JSON array). Verifies target calendar ownership before any insert, snapshots existing UID groups (master + overrides) once per UID for `overwrite`, and routes through `jmap_calendar_event_set_create_with_replace` so failed overwrites preserve originals and all-failed overwrites emit no resync sentinel (successful overwrites and non-overwrite imports emit one `journal_resync`). Conflict strategy per UID: `skip` / `overwrite` (atomic per-item replace) / `rename`. BZ113 = calendar not owned / bad strategy / malformed. Returns `{imported, skipped, errors}` | p_mailbox_id, p_actor_id, p_actor_email, p_calendar_id, p_events, p_strategy | via `jmap_calendar_event_set_create_with_replace` → `notify_calendar_state(…, 'event_created')` per created event |
-| `calendar_subscription_refresh` | calendar_subscription_refresh.sql | **WEBCAL/ICS SUBSCRIBE refresh** (WAVE-5 #10; V092 `calendar_subscriptions`). The `internal/calendarsync` worker fetches the external feed, parses it with `migration.SplitAndParseICS`, and hands the events in as a JSON array. **Diff-by-uid**, NOT `calendar_import_ics`'s delete-recreate `overwrite`: a surviving uid keeps its row id and gets UPDATEd; a new uid is INSERTed; a uid no longer in the feed is DELETEd — a raw churn-free diff (deliberately not routed through `jmap_calendar_event_set_create/update/destroy`, which would bump state once per event). Verifies `p_calendar_id` is the calendar the subscription (`p_subscription_id`) actually owns **before any write**. BZ118 = subscription not found / calendar_id foreign to it / `p_events` not an array. Returns `{calendarId, added, updated, deleted}` | p_subscription_id, p_calendar_id, p_events | `notify_calendar_state(mailbox_id, NULL, calendar_id, 'events_synced')` — ONCE per call, regardless of event count |
+| `calendar_subscription_refresh` | calendar_subscription_refresh.sql | Worker locks the mailbox, calendar and subscription and rechecks their common owner. Reconcile a complete Webcal snapshot by UID and recurrence slot. Preserve surviving IDs and rotate the master ETag even for a detached edit. A missing or mismatched subscription or invalid snapshot raises BZ118. | p_subscription_id, p_calendar_id, p_events | Return `{calendarId, added, updated, deleted}` with counts by UID. Only changes emit `events_synced` and CalendarEvent `journal_resync`, once each. |
 
 ### JMAP Calendar — A3 sharing, shared reads, occurrence edit, resources
 
@@ -609,14 +657,14 @@ These functions share [the SQL ownership and verification contract](../DOX.md#au
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `startup_recovery` | startup_recovery.sql | Recover bounded SMTP claims and hold uncertain transfers. Count every retained tag membership including IMAP deletion marks, and recompute mailbox quota once per live message | Worker only | Returns a JSONB summary and records repairs in crash_events |
+| `startup_recovery` | startup_recovery.sql | Worker runs [SMTP recovery](#mail-integrity-v036), recounts primary and secondary memberships by mailbox, message ID and receipt time including IMAP deletion marks, and charges each live message once. | _none_ | Returns a JSONB summary and writes `crash_events` for outbound recoveries or repaired tag counters |
 
 ### Retention
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `tag_retention` | retention.sql | Tag message with governing retention policy (domain-specific preferred over global default) | p_message_id, p_received_at, p_mailbox_id | Inserts message_retention_tags |
-| `enforce_retention` | retention.sql | Cron: delete messages whose retention tag has expired (skips litigation-held messages) | p_batch_size | trace() per deleted message; release quota only for messages still counted, advance JMAP state and queue unreferenced `inbound/` and `blobs/` object keys after the batch; tag counters via the message_tags cascade trigger |
+| `enforce_retention` | retention.sql | Delete expired messages under a delete policy, skipping message and mailbox holds. | p_batch_size | Trace each deletion, release quota only for live mail, advance Mailbox and Email state and journal `destroyed` with tag and UID. Queue unreferenced `inbound/` and `blobs/` keys after the batch. |
 
 ### Cron retention sweeps (med-shard3-010)
 
@@ -823,14 +871,14 @@ truth, loaded by `reload-reducers.sh`'s fixed-point iteration — no per-reducer
 | `drive_space_set_classification` | drive_space_set_classification.sql | Upgrade-only classification/retention/worm_mode change (BZ140 role gate; BZ142 no-downgrade via the V114 trigger) | p_user_id, p_space_id, p_classification, p_retention_days, p_worm_mode | `drive_notify_change` |
 | `drive_space_set_policy` | drive_space_set_policy.sql | Manager-only policy knobs (export_policy, upload limits, audit_reads, share mode) | p_user_id, p_space_id, p_policy | `drive_notify_change` |
 | `drive_space_set_quota` | drive_space_set_quota.sql | `drive.manage` admin-only quota_bytes change | p_user_id, p_space_id, p_quota_bytes | `drive_notify_change` |
-| `drive_member_grant` | drive_member_grant.sql | Manager-only membership grant or role change. Approval-routed shares create a pending request for `drive_share_approval_decide`. | p_user_id, p_space_id, p_target_user_id, p_role | `drive_notify_change` |
+| `drive_member_grant` | drive_member_grant.sql | Require `manage_acl` at the space root. Reject pending GXP locks (BZ145) before granting membership or requesting approval. | p_user_id, p_space_id, p_grantee, p_role | Audit the grant or request. A direct grant calls `drive_notify_change` |
 | `drive_member_revoke` | drive_member_revoke.sql | Manager-only revoke, or self-revoke (leave) | p_user_id, p_space_id, p_target_user_id | `drive_notify_change` |
 | `drive_node_create` | drive_node_create.sql | Create folder/file node (editor+); BZ147 duplicate live name, BZ143 cross-space parent | p_user_id, p_space_id, p_parent_id, p_kind, p_name | `drive_notify_change` |
 | `drive_node_rename` | drive_node_rename.sql | Rename in place (BZ147 duplicate) | p_user_id, p_node_id, p_new_name | `drive_notify_change` |
 | `drive_node_move` | drive_node_move.sql | Move within a space (BZ143 cross-space, BZ147 duplicate, cycle guard — I-3) | p_user_id, p_node_id, p_new_parent_id | `drive_notify_change` |
 | `drive_node_trash` / `drive_node_restore` / `drive_node_destroy` | drive_node_trash.sql / drive_node_restore.sql / drive_node_destroy.sql | Recursive tier-1 trash lifecycle; destroy decrements quota + nulls `drive_files.head_version_id` before the version DELETE (FK order) | p_user_id, p_node_id | `drive_notify_change` |
 | `drive_chunk_register` | drive_chunk_register.sql | Register a staged chunk inside the same transaction as canonical promote: recompute/lock scope, take the shared per-chunk advisory lock, upsert chunk+claim, and invalidate a stale zero-ref GC queue verdict | p_user_id, p_space_id, p_sha256, p_size_bytes | — |
-| `drive_file_put_version` | drive_file_put_version.sql | Require a base from the same file when specified (BZ141), prove each chunk (BZ144, I-4) and check its registered length (BZ141), apply [checkout rules](../DOX.md#drive-version-checkouts), charge quota atomically (R2) and preserve conflicting work on a branch (I-9) | p_user_id, p_file_node_id, p_manifest | `drive_notify_change` |
+| `drive_file_put_version` | drive_file_put_version.sql | Bind the app actor and require `modify_content`. Reject a foreign base (BZ141) and check [chunk proofs](#drive-chunk-proofs) before charging logical bytes. | p_user_id, p_file_node_id, p_manifest | New saves call `drive_notify_change` |
 | `drive_watch_set` / `drive_watch_remove` | drive_watch_set.sql / drive_watch_remove.sql | Per-user per-node watch subscription CRUD | p_user_id, p_node_id | — |
 | `drive_version_prune` | drive_version_prune.sql | Worker keeps newest N per file, heads, protected and referenced versions. | p_space_id, p_keep | Credit deleted bytes |
 | `drive_node_destroy_hard` | drive_node_destroy_hard.sql | Worker deletes eligible tier-two versions, preserving protected files and returning false while any versions remain. | p_node_id | Release deleted chunk references and quota |
@@ -850,17 +898,40 @@ truth, loaded by `reload-reducers.sh`'s fixed-point iteration — no per-reducer
 | `drive_access_audit` / `verify_drive_audit_chain` | drive_access_audit.sql | Per-space HMAC-chained audit row writer (SECURITY DEFINER, I-8) + chain verifier | p_user_id, p_space_id, p_action, p_target_id | — |
 | `drive_notify_change` | drive_notify_change.sql | Before the final audit, bumps `change_seq`, journals a `drive_changes` row, `app_notify('drive', …)` | p_space_id, p_node_id, p_action | `app_notify('drive', …)` |
 
+#### Drive chunk proofs
+
+For a new save, prove every digest in the destination scope before
+checking registered lengths. Accept a reference in a downloadable
+version or the saving actor's upload proof. Outside ACL mode this is
+a claim on the key. ACL mode requires a live authorization for the
+space, file, current epoch and key. Missing proof raises BZ144.
+Check each occurrence, including repeated digests (BZ141 on mismatch).
+If RLS hides an ACL chunk, use [drive_bound_chunk_size_matches](drive_bound_chunk_size_matches.sql).
+It returns a boolean after checking the authenticated non-guest editor,
+live file, current epoch, authorization and classification-derived scope.
+A visible mismatch is final.
+
+A new save consumes matching upload claims before inserting the manifest.
+The [manifest trigger](trg_drive_vc_refcount_inc_fn.sql) consumes only a
+matching live ACL authorization for the authenticated author's unmerged
+content. A worker saving without app identity consumes that authorization
+in the save itself. Preview writes and replays spend no authorization.
+Stale and expired bindings survive. A failed save rolls back both proofs
+with quota, references, audit and changes.
+See [length checks](../tests/drive_bound_chunk_size_matches.pg) and
+[restore and save cases](../tests/drive_restore_scopes.pg).
+
 #### setjoin Drive P4 (versioning: branches, locks, labels, folder admins; V115, `feature.drive` DEFAULT OFF)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `drive_file_lock` / `drive_file_unlock` / `drive_lock_list` | drive_file_lock.sql / drive_file_unlock.sql / drive_lock_list.sql | Soft/hard checkout + heartbeat (mode may only escalate on re-acquire), TTL 5–1440min, audited break (LR-4: manager ∨ subtree folder-admin ∨ `drive.manage`); unlock/list are `SECURITY DEFINER` (LR-12 — break/admin-read must cross the own-row-only RLS) | p_user_id, p_node_id, p_mode, p_branch_id | `drive_access_audit` (`lock.acquire/release/break`) + `app_notify('drive', …)` (not journaled — presence, not a tree change) |
 | `drive_branch_create` / `drive_branch_rename` / `drive_branch_set_status` | drive_branch_create.sql / drive_branch_rename.sql / drive_branch_set_status.sql | Named movable ref forked from a version; case-insensitive per-file name uniqueness (BZ150); `set_status` only flips open↔review (merge/discard are `drive_branch_resolve`-only) | p_user_id, p_file_node_id/p_branch_id, p_name/p_status | `drive_access_audit` (`branch.create/rename/review`) + `drive_notify_change` |
-| `drive_branch_resolve` | drive_branch_resolve.sql | The four verbs (ff/adopt/keep_both/discard) — pointer moves + parentage only, never synthesized bytes (I-13); authorization = manager ∨ subtree folder-admin ∨ (creator when no folder admin is set) | p_user_id, p_branch_id, p_verb, p_new_name | `drive_access_audit` (`branch.merge/discard`) + `drive_notify_change` |
+| `drive_branch_resolve` | drive_branch_resolve.sql | Manager, subtree folder admin or creator when no folder admin is set. `ff` advances main and `discard` closes the branch. `adopt` and `keep_both` copy the manifest in key order, preserving ordinals and actual scopes. | p_user_id, p_branch_id, p_verb, p_new_name | New GXP versions start retention per content scope. Audit and notify the resolution. |
 | `drive_file_versions_list` | drive_file_versions_list.sql | Invoker read by descending version ID with real branches, sorted labels, UTC timestamps and nullable author names. BZ139 hides unavailable files. | p_user_id, p_file_node_id | — |
 | `drive_file_history_query` | drive_file_history_query.sql | Invoker read of a bounded event page with live metadata and Chat checks, audit redaction and same-file Office author attribution. | p_user_id, p_file_node_id, limit and cursor | — |
 | `drive_node_actor_label` | drive_node_actor_label.sql | Worker-owned lookup of a visible file participant's user or primary mailbox display name. Returns NULL for unrelated actors or absent names. | p_viewer_user_id, p_file_node_id, p_target_user_id | — |
-| `drive_file_put_version` (V330, V332, V016) | drive_file_put_version.sql | Wait for checkout changes and read the same-ref lock as the saving actor. Another editor's live hard lock raises BZ149 with holderId before any charge. A soft lock or stale same-file base creates a branch. Reject foreign bases and mismatched registered chunk lengths before charging quota. Replay the same author’s save by source ref, base and content without a second charge. Return `replayed` for saves and restores alongside the main head and conflict branch. | p_user_id, p_file_node_id, p_manifest, p_base_version_id, p_branch_id | Accepted saves call `drive_access_audit` and `drive_notify_change`. Conflicts also call `drive_notify_event('branch.conflict', …)`. |
+| `drive_file_put_version` (V330, V332, V016) | drive_file_put_version.sql | Apply [checkout rules](../DOX.md#drive-version-checkouts) under the ref lock. Another editor’s hard lock raises BZ149 with holderId. A soft lock or stale same-file base creates a branch. Replay by author, source ref, base and content returns the saved version without a second charge. | p_user_id, p_file_node_id, p_manifest, p_base_version_id, p_branch_id | Saves and restores return `replayed`, the main head and conflict branch. New saves audit the version and notify conflicts. Replay repairs only an active GXP window from the stored manifest and original creation time. |
 | `drive_folder_admin_grant` / `drive_folder_admin_revoke` | drive_folder_admin_grant.sql / drive_folder_admin_revoke.sql | Manager-only delegation of a subtree admin (§5.5 v1-lite) | p_user_id, p_folder_node_id, p_grantee | `drive_access_audit` (`folderadmin.grant/revoke`) + `drive_notify_change` |
 | `drive_folder_member_grant` / `drive_folder_member_revoke` | drive_folder_member_grant.sql / drive_folder_member_revoke.sql | The delegated half: a folder admin adds/removes editor/viewer membership within their own subtree — never manager. `SECURITY DEFINER` (re-checks `drive_subtree_admin` itself; crosses the manager-only `drive_space_members` write policy) | p_user_id, p_space_id, p_folder_node_id, p_grantee, p_role | `drive_access_audit` (`member.grant/revoke`, notes=`folder-admin`) + `drive_notify_change` |
 | `drive_version_label_set` / `drive_version_label_remove` | drive_version_label_set.sql / drive_version_label_remove.sql | Idempotent tag on a version (LR-11: space resolved through `drive_file_versions`, the table has no `space_id` of its own) | p_user_id, p_version_id, p_label | `drive_access_audit` (`label.set/remove`) + `drive_notify_change` |
@@ -869,13 +940,38 @@ truth, loaded by `reload-reducers.sh`'s fixed-point iteration — no per-reducer
 
 **P5 (compliance-worm; V116, `feature.drive_compliance` DEFAULT OFF):**
 
+The worker resolves [drive_worm_policy](drive_worm_policy.sql) after
+locking the physical key and rechecks mode and deadline before recording
+the storage acknowledgement. Global Object Lock requires a GXP Drive
+content reference. A new GXP reference refreshes that obligation. A
+[space upgrade](trg_drive_worm_policy_fn.sql) to compliance invalidates
+weaker evidence on retained content.
+
+The worker calls `rust_chat_classify_channel` with a verified actor.
+It locks the `chat.compliance_manage` grant and invokes
+[chat_channel_set_classification](chat_channel_set_classification.sql)
+for a non-federated regular channel with Chat compliance enabled.
+Only the exact message and channel, attached file, version and global
+content key contribute to the upgrade. This includes historical
+attachments in unbound regular spaces. Previews, unrelated revisions
+and the same digest in another scope are excluded.
+
+Stamp each attached global key once in digest order. Keep the latest
+of the stored deadline, finite prior acknowledgement, GXP Drive version
+windows and new Chat window. Compliance takes precedence over governance.
+A Chat compliance upgrade clears the acknowledgement on a mixed key
+even when its window is shorter. Chat-only keys receive metadata
+retention without granting Drive worker authority. The channel change,
+audit and [retention updates](../tests/chat_mixed_worm.pg) commit together.
+
 | Reducer | File | Purpose | Params | Side effects |
 |---|---|---|---|---|
 | `drive_export_request` | drive_export_request.sql | §9.2 export/print request: `allow`→mint grant directly (`{status:granted}`), `approval`→`approval_request_create('drive.export', …)` (`{status:pending}`). Handler mints the 256-bit token, passes only its sha256 hex | p_user_id, p_version_id, p_action, p_token_hash, p_ttl_minutes | `drive_export_grants` insert (allow path) + `drive_access_audit` (`export.request`) |
 | `drive_export_approval_decide` | drive_export_approval_decide.sql | `drive.export` consumer wrapper — shared `approval_decide`, on approve mints the grant with **decide-time TTL (G2)** `expires_at = now()+ttl`, grantee = original requester. `SECURITY DEFINER` (non-member approver crosses FORCE-RLS) | p_request_id, p_actor, p_decision, p_comment | `drive_export_grants` insert + `drive_access_audit` (`export.approve/deny`) |
 | `drive_export_consume` | drive_export_consume.sql | Single-use burn (I-7): match unconsumed+unexpired grant with `grantee = p_user_id` (every failure → **BZ146**, indistinguishable), flip `consumed_at`, audit in the same txn | p_user_id, p_token_hash | `drive_export_grants` update + `drive_access_audit` (`export.download/print`) |
-| `drive_share_approval_decide` | drive_share_approval_decide.sql | `drive.share` consumer wrapper — on approve routes the held `drive_member_grant`. `SECURITY DEFINER` (approver isn't a space member; the member INSERT would fail the manager WITH CHECK) | p_request_id, p_actor, p_decision, p_comment | `drive_space_members` insert + `drive_access_audit` (`share.approved/denied`) |
-| `drive_worm_pending` | drive_worm_pending.sql | `drive.view`-gated (BZ140) admin read: per-space count of gxp chunks whose Object-Lock apply is outstanding (`drive_chunks.worm_pending`, a STORED generated column — V118). `SECURITY DEFINER` (I-4 anti-oracle policy would return `[]` to a non-member otherwise) | p_user_id | — (read-only jsonb `[{spaceId,pending,oldest}]`) |
+| `drive_share_approval_decide` | drive_share_approval_decide.sql | Worker-owned definer reserves the reviewed space before validating the approver and decision. On approval recheck `drive_space_worm_pending`. BZ145 rolls the decision back for retry. | p_request_id, p_actor, p_decision, p_comment | Audit approval or denial. Approval applies membership and publishes a member change. |
+| `drive_space_worm_pending` | drive_space_worm_pending.sql | Worker checks a GXP space for pending local keys or pending global keys referenced by content. | p_space_id | Read-only boolean |
+| `drive_worm_pending` | drive_worm_pending.sql | Worker-owned definer requires the authenticated administrator’s `drive.view` permission (BZ140). Count each pending physical key once per affected space, including global GXP content. | p_user_id | Read-only JSON `[{spaceId,pending,oldest}]` |
 
 **Drive architecture-hardening (branch `drive-arch-hardening`; reducer-rail collapse of P6 alarm/catalog Go-side duplication — C2/C6, no new toggle):**
 
@@ -945,11 +1041,11 @@ See `docs/reducer-error-codes.md#BZ139` for the BZ139–BZ150 registry.
 | `meeting_presentation_annotation_commit` | meeting_presentation.sql | M4 reservation failing closed: every durable annotation commit refuses BZ277 until M4 admission | user, meeting, presentation, snapshot ref | none (raises) |
 | `meeting_presentation_checkpoint` | meeting_presentation.sql | The authorized `meeting_attendee_role`-scoped checkpoint read (fields + full event rail) the client's coalesced refresh converges on; non-attendee/unknown = BZ272 | user, meeting, presentation | none |
 
-Extensions: `meeting_control.sql`'s `meeting_end` cancels a live session in
-the SAME transaction (pushed before the left_at mass-stamp); `meeting_read.sql`'s
-`meeting_get` gains `presentationEnabled` + the participant-scoped `presentation`
-summary (NULL anti-oracle otherwise); `notify_meet_state` gains the
-`presentation_state` event (header vocabulary only).
+The [shared end transition](meeting_control.sql) serializes host commands,
+worker room-finished events and [stale cleanup](../DOX.md#meet-reconciliation)
+with meeting activity. It cancels live presentations and pushes the result
+before marking participants as departed. `meeting_get` returns
+`presentationEnabled` and a participant-scoped `presentation` summary.
 
 ### Meet M4 slice 1 — semantic recording (V266; flag stays OFF in V264)
 
@@ -969,12 +1065,10 @@ summary (NULL anti-oracle otherwise); `notify_meet_state` gains the
 | `meeting_semantic_package_read` | meeting_semantic_recording.sql | The `meeting_attendee_role`-scoped package projection (segments, children, exports, lifecycle state); non-attendee = BZ278 | user, meeting, recording | none |
 | `meeting_recording_active` (extended) | meeting_recording.sql | M4: also counts LIVE semantic rows — one recording-active truth for the banner, guest-admit arm 2, and B2 start's BZ200 arm | meeting | none |
 
-Extensions: `meeting_control.sql`'s `meeting_end` flips live semantic rows
-stopped in the SAME transaction (the recording arm's shape, pushed before the
-left_at mass-stamp); the V266 `meeting_semantic_segments_no_overlap` trigger
-belt refuses overlapping VERIFIED segments (BZ279) even for a reducer-
-bypassing writer. BZ278–BZ281 registered in `reducererr.codeClass` +
-`meet/errors.go`.
+`meeting_end_transition` also stops live semantic recordings and pushes
+their state before stamping departures. The V266
+`meeting_semantic_segments_no_overlap` trigger rejects overlapping
+verified segments (BZ279).
 
 ### Meet guest lobby — durable admitted re-mint fence (V270; occ_bcdf321's reducer half)
 
@@ -1079,7 +1173,9 @@ fallbacks can also specify `skip`. A top-level skip is invalid.
 | --- | --- | --- | --- | --- |
 | `drive_access_audit_view` | drive_access_audit.sql | Canonical content-view dedup + audit transaction after download admission (#144); sealed actor must match current-user GUC | p_actor, p_space_id, p_version_id | `drive_access_audit` (`view`); no state bump/notify |
 | `rust_drive_content_meta` | rust_drive_content_meta.sql | Frozen content metadata admission followed by a fresh manifest statement; VOLATILE preserves concurrent revocation visibility | p_actor, p_version_id | Read only |
-| `drive_file_restore_version_with_manifest` | drive_file_restore_version.sql | Canonical restore plus fresh source-manifest SELECT in one transaction (#144); source-read failure rolls back the save | p_actor, p_node_id, p_body | Canonical restore audit/state/notify |
+| `drive_file_restore_source` | drive_file_restore_source.sql | Under the tree lock and, in ACL mode, the generation lock, require `download` and `modify_content` on the same file. Validate content ordinals, lengths and canonical storage keys in the global or current scope. | actor, file, source version | Ordered manifest with original scopes and current destination scope and epoch |
+| `drive_file_restore_prepare` | drive_file_restore_prepare.sql | Bind the authenticated actor and lock cross-scope destination keys in digest order. Only a cross-scope restore can recover from BZ144 by materializing the missing destination content. | p_actor, p_node_id, p_body | Returns `saved` and, for a new cross-scope restore, `source`. A replay needs no promotion. |
+| `drive_file_restore_version` / `drive_file_restore_version_with_manifest` | drive_file_restore_version.sql | Restore through the canonical save with independent destination proof. The wrapper binds the actor and rereads the source manifest. | actor, file, source and save options | A failure rolls back the save and any tree restore. New versions carry the normal audit, state and notifications. |
 
 ### Rust Guests transaction wrappers (#272)
 
@@ -1089,8 +1185,8 @@ fallbacks can also specify `skip`. A top-level skip is invalid.
 | `rust_guest_status` | rust_guest_status.sql | Frozen-Go authority fence + scoped target prelock + canonical lifecycle call; false requests rollback before a receipt. | authenticated actor, guest, action, expiry | canonical lifecycle audits and session revoke |
 | `rust_guest_invite_disclosure` | rust_guest_invite_disclosure.sql | Frozen-Go guest-invite GET (#342): token+guest-bound live read, conditional `v1` stamp, org/locality/addendum/channel projection; `reject` rolls back before the caller's constant delay. | token-discovered guest, SHA-256 token hash | disclosure stamp only; no audit/notify/receipt |
 | `rust_guest_invite_accept_read` / `rust_guest_invite_accept_finish` | rust_guest_invite_accept.sql | Frozen-Go guest-invite POST (#342): guest→user→invite locks, token-bound `expired` settlement, too-long and invalid-text flags (only ≤72-byte, NUL-free passwords are ever bound) and `validate_password`; finish consumes the token-bound invite, activates satellite and local identity with the Rust hash and audits in one commit. | guest, token hash, password or too-long flag; hash, client IP | invite/guest/user rows + `guest.invite_accept` audit; no notify (frozen Go emits none) |
-| `calendar_subscription_create` | calendar_subscriptions.sql | Webcal subscribe transaction (#205, folded from `rust_calendar_subscribe`): mirrored calendar then subscription row (`last_fetch_at = now`, `status = pending`). | caller mailbox, user, name, url | calendar and subscription rows |
-| `calendar_subscription_delete` | calendar_subscriptions.sql | Webcal unsubscribe transaction (#205, folded from `rust_calendar_unsubscribe`): locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
+| `calendar_subscription_create` | calendar_subscriptions.sql | Lock the user and verify the mailbox belongs to that user before creating the mirrored calendar and pending subscription. | caller mailbox, user, name, url | Sets `last_fetch_at` to reserve the first fetch |
+| `calendar_subscription_delete` | calendar_subscriptions.sql | Resolve mailbox zero through the subscription owner's calendar. Otherwise require the selected mailbox. Recheck ownership at deletion after locking the mailbox and calendar. | caller mailbox or zero, user, subscription id | Deletes the calendar with its subscription and events, or returns zero on a mismatch |
 | `rust_contacts_import_write` | rust_contacts_import_write.sql | Contacts import row (17-arg legacy + 18-arg atomic mode overload, `SECURITY INVOKER`, no defaults, `PUBLIC` revoked, `setjoin_app`/`setjoin_worker` granted; `#297`, `#864`): owner-mailbox book check in WHERE; rejects `NULL` mode flags or `p_upsert AND p_replace` (`BZ040`); `p_replace` executes `rust_contacts_import_remove` + 17-arg insert atomically in one transaction (raises `BZ010` if a deleted row is not replaced by 1 inserted row). Returns RowsAffected. | owner mailbox, book, vCard fields, upsert flag [, replace flag] | contacts row (triggers journal/cascade) |
 | `rust_contacts_import_remove` | rust_contacts_import_remove.sql | Frozen-Go vCard overwrite delete (`contactStore.remove`) with the owner-mailbox join in its WHERE. Returns RowsAffected. | owner mailbox, book, vCard UID | contacts row |
 
@@ -1368,7 +1464,7 @@ the worker credential and grant no additional permissions.
 | `rust_identity_saml_link_finish` | rust_identity_saml_link_finish.sql | Authorized SAML link, mappings and normalized grants in one transaction (#546) | sealed flow, exact live session and verified (IdP entity, NameID) | link/events/identity_link notify, grants, consumed elevation |
 | `rust_identity_unlink` | rust_identity_unlink.sql | Unlink the verified session owner in one transaction | verified fresh AAL2 principal | detach; grants/session/token revocation; existing audit/notify |
 
-| `rust_smtp_inbound_security` | rust_smtp_inbound_security.sql | SMTP6 worker-only transaction wrapper matching frozen Go: group moderation, `smtp_inbound_deliver`, and atomic quarantine of every new copy; ownership derives from envelope resolution | deliver params, envelope, moderation flag, condemnation | publication subject + delivered/held/rejected/deferred outcome |
+| `rust_smtp_inbound_security` | rust_smtp_inbound_security.sql | Worker resolves the envelope recipient and checks moderation. Suppress vacation replies before delivering condemned mail through `smtp_inbound_deliver_v2` and quarantine each new copy atomically. | delivery parameters, envelope, moderation flag, condemnation | Publication subject and delivered, held, rejected or deferred outcome |
 
 | `rust_smtp_imip_request_gate(jsonb,text)`, `rust_smtp_imip_request_apply`, `rust_smtp_imip_cancel_occurrence` | rust_smtp_imip.sql | Worker-only inbound calendar transactions; recipient-derived rate gate (attendee must own the delivered envelope recipient's mailbox, #544) commits independently, import revalidates primary ownership, occurrence cancellation re-proves organizer+mailbox under lock | verified transport context + parsed calendar | original JMAP calendar effects; pgTAP `rust_smtp_imip.pg` |
 
