@@ -244,7 +244,13 @@ pub fn audit_deck(pptx: &[u8]) -> Result<AuditReport> {
             ids: BTreeSet::new(),
             title: None,
         };
-        state.walk(tree, MAX_GROUP_DEPTH)?;
+        let root_hidden = match optional(tree, PM_NS, "nvGrpSpPr")? {
+            Some(nv) => flag(required(nv, PM_NS, "cNvPr")?.attribute("hidden"))?,
+            None => false,
+        };
+        if !root_hidden {
+            state.walk(tree, MAX_GROUP_DEPTH)?;
+        }
         state.finish()?;
     }
     if ids.is_empty() || used.len() != slides.len() {
@@ -930,6 +936,24 @@ mod tests {
             r#"<p:pic><p:nvPicPr><p:cNvPr id="{id}" {attrs}>{marker}</p:cNvPr></p:nvPicPr>
             <p:spPr><a:xfrm><a:off x="0" y="{y}"/></a:xfrm></p:spPr></p:pic>"#
         )
+    }
+
+    #[test]
+    fn hidden_root_group_excludes_titles_and_pictures() {
+        let objects = |hidden: &str| {
+            format!(
+                r#"<p:nvGrpSpPr><p:cNvPr id="1" hidden="{hidden}"/></p:nvGrpSpPr>
+                <p:grpSpPr/>{}{}"#,
+                title("First").replace(r#"id="2""#, r#"id="2" hidden="false""#),
+                picture(3, "", "", 20)
+            )
+        };
+        assert_eq!(issues(&objects("1")), [(None, Issue::MissingTitle)]);
+        assert_eq!(
+            issues(&objects("0")),
+            [(Some(ObjectId(3)), Issue::MissingAltText)]
+        );
+        assert_eq!(audit_deck(&deck(&objects("bad")).bytes()), Err(INVALID));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use roxmltree::Node;
 
 use super::{MediaError, SourceDuration, Start, MAX_MEDIA_ITEMS, MAX_TRIM_MS};
-use crate::ooxml::{child, has_non_whitespace_text, is_el, P14_NS, PM_NS};
+use crate::ooxml::{has_non_whitespace_text, is_el, P14_NS, PM_NS};
 use crate::ObjectId;
 
 type Result<T> = std::result::Result<T, MediaError>;
@@ -34,14 +34,26 @@ fn flag(node: Node<'_, '_>, attr: &str) -> Result<bool> {
     }
 }
 
-fn target(node: Node<'_, '_>) -> Result<ObjectId> {
-    child(node, PM_NS, "tgtEl")
-        .and_then(|t| child(t, PM_NS, "spTgt"))
-        .and_then(|s| s.attribute("spid"))
+fn target(node: Node<'_, '_>) -> Result<Option<ObjectId>> {
+    let container = unique_timing_child(node, "tgtEl")?.ok_or(MediaError::InvalidTiming)?;
+    let choice = container
+        .first_element_child()
+        .ok_or(MediaError::InvalidTiming)?;
+    if choice.next_sibling_element().is_some() {
+        return Err(MediaError::InvalidTiming);
+    }
+    if is_el(choice, PM_NS, "sldTgt") {
+        return Ok(None);
+    }
+    if !is_el(choice, PM_NS, "spTgt") {
+        return Err(MediaError::InvalidTiming);
+    }
+    let id = choice
+        .attribute("spid")
         .and_then(|v| v.parse().ok())
         .filter(|id| *id != 0)
-        .map(ObjectId)
-        .ok_or(MediaError::InvalidTiming)
+        .ok_or(MediaError::InvalidTiming)?;
+    Ok(Some(ObjectId(id)))
 }
 
 pub(super) fn collect<'a, 'i>(root: Node<'a, 'i>) -> Result<BTreeMap<ObjectId, Node<'a, 'i>>> {
@@ -54,7 +66,7 @@ pub(super) fn collect<'a, 'i>(root: Node<'a, 'i>) -> Result<BTreeMap<ObjectId, N
             if by_object.len() >= MAX_MEDIA_ITEMS {
                 return Err(MediaError::TooManyItems);
             }
-            let object = target(node)?;
+            let object = target(node)?.ok_or(MediaError::InvalidTiming)?;
             if by_object.insert(object, node).is_some() {
                 return Err(MediaError::InvalidTiming);
             }
@@ -88,8 +100,10 @@ fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<(Start, u32)>
         cond.attribute("evt"),
         cond.attribute("delay").unwrap_or("0"),
     ) {
-        (None, "indefinite") => Ok((Start::OnClick(Some(object)), 0)),
-        (None, delay) if !cond.children().any(|c| c.is_element()) => {
+        (None, "indefinite") if cond.first_element_child().is_none() => {
+            Ok((Start::OnClick(Some(object)), 0))
+        }
+        (None, delay) if cond.first_element_child().is_none() => {
             let delay_ms = delay.parse().map_err(|_| MediaError::InvalidTiming)?;
             // Keep the existing immediate-start gate strict.
             if delay.starts_with('+') || (delay_ms == 0 && delay != "0") {
@@ -98,9 +112,11 @@ fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<(Start, u32)>
             Ok((Start::OnEnter, delay_ms))
         }
         (Some("onClick"), "0") => {
-            let on_slide =
-                child(cond, PM_NS, "tgtEl").is_none_or(|el| child(el, PM_NS, "sldTgt").is_some());
-            let trigger = if on_slide { None } else { Some(target(cond)?) };
+            let trigger = match cond.first_element_child() {
+                None => None,
+                Some(first) if first.next_sibling_element().is_none() => target(cond)?,
+                Some(_) => return Err(MediaError::InvalidTiming),
+            };
             Ok((Start::OnClick(trigger), 0))
         }
         _ => Err(MediaError::InvalidTiming),
@@ -163,7 +179,8 @@ pub(super) fn trim(media: Node<'_, '_>, duration: SourceDuration) -> Result<(u64
         return window(0, None, duration);
     };
     // Never interpret a misspelled or qualified bound as an omitted endpoint.
-    if !is_el(trim, P14_NS, "trim")
+    if !is_el(media, P14_NS, "media")
+        || !is_el(trim, P14_NS, "trim")
         || trim.parent_element() != Some(media)
         || trims.next().is_some()
         || trim.children().any(|n| n.is_element())
@@ -200,7 +217,7 @@ pub(super) fn window(start: u64, end: Option<u64>, duration: SourceDuration) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ooxml::parse_xml;
+    use crate::ooxml::{child, parse_xml};
 
     fn audio(attrs: &str, condition: &str) -> String {
         format!(
