@@ -295,6 +295,49 @@ fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> 
 }
 
 #[test]
+fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Error> {
+    for address in [
+        "@example.test",
+        "team@",
+        ".team@example.test",
+        "te..am@example.test",
+        "team.@example.test",
+        "team@.example.test",
+        "team@example..test",
+        "team@example.test.",
+    ] {
+        let actions = [Action::ForwardTo(address)];
+        let draft = Row {
+            item: Item::Step {
+                position: 1,
+                icon: "Forward",
+                actions: &actions,
+            },
+            ..STEP
+        };
+        let mut e = loaded(STEP)?;
+        e.edit(AUTH, draft)?;
+        assert_eq!(e.save(AUTH), Err(Error::Invalid));
+        let load = e.load(SCOPE)?;
+        assert_eq!(e.loaded(load, Some(&[draft])), Err(Error::Invalid));
+        assert_eq!(e.rows(), &[STEP]);
+        assert_eq!(e.draft(), Some(draft));
+    }
+    loaded(Row {
+        item: Item::Step {
+            position: 1,
+            icon: "Forward",
+            actions: &[
+                Action::ForwardTo("team.mail@example.test"),
+                Action::ForwardTo("\"team..mail\"@example.test"),
+            ],
+        },
+        ..STEP
+    })?;
+    Ok(())
+}
+
+#[test]
 fn lossless_restore_is_independent_of_flat_editability() -> Result<(), Error> {
     let mut e = loaded(RULE)?;
     let controls = RULE.controls(AUTH)?;
@@ -679,6 +722,26 @@ fn bad_selections_permissions_and_oversized_expansions_never_redirect() -> Resul
     let w = Welcome::new(AUTH, &large, Locale::De)?;
     let value = "x".repeat(512);
     assert_eq!(w.preview(AUTH, [value.as_str(); 5]), Err(Error::Limit));
+    Ok(())
+}
+
+#[test]
+fn welcome_preview_bounds_expanded_subject_separately_from_body() -> Result<(), Error> {
+    let mut original = config();
+    original.en.subject = "{{Username}}{{Username}}".into();
+    original.en.plain = "{{Username}}".repeat(3);
+    let value = "é".repeat(256);
+    let samples = [value.as_str(); 5];
+    let w = Welcome::new(AUTH, &original, Locale::En)?;
+    let preview = w.preview(AUTH, samples)?;
+    assert_eq!(preview.subject, value.repeat(2));
+    assert_eq!(preview.plain, value.repeat(3));
+    for subject in ["{{Username}}{{Username}}!", "!{{Username}}{{Username}}"] {
+        original.en.subject = subject.into();
+        let w = Welcome::new(AUTH, &original, Locale::En)?;
+        assert_eq!(w.preview(AUTH, samples), Err(Error::Limit));
+        assert_eq!(w.current(AUTH)?, &original.en);
+    }
     Ok(())
 }
 
