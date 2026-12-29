@@ -230,7 +230,7 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 		if (id === undefined) return null;
 		matchedPolicyId = id;
 	}
-	if (typeof value.decision !== 'string' || !value.decision.trim()) return null;
+	if (typeof value.decision !== 'string' || !value.decision || value.decision !== value.decision.trim()) return null;
 	if (!Array.isArray(value.evaluated)) return null;
 	// Contract: simulate_json emits "applied" when matched_policy is null and
 	// the enforced decision otherwise. Contradictory evidence is incomplete,
@@ -239,6 +239,7 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	const trace = readTraceRows(value.evaluated, matchedPolicyId);
 	// Dropping a row can change the first would_* decision or fabricate an empty trace.
 	if (trace.length !== value.evaluated.length) return null;
+	if (trace.some((row) => row.outcome !== row.outcome.trim())) return null;
 	if (trace.some((row) => row.outcome === 'applied' && row.policy_id !== matchedPolicyId)) return null;
 	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;
 	const matchedRow = trace.find((row) => row.policy_id === matchedPolicyId);

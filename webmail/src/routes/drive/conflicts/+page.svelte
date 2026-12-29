@@ -56,20 +56,27 @@
 	} : null);
 	let snapshot = $state.raw<DriveConflictSnapshot | null>(null);
 	let reviewing = $state(false);
+	let resolved = $state(false);
 	let revoked = $state(false);
 
 	$effect.pre(() => {
 		snapshot = null;
 		reviewing = false;
+		resolved = false;
 		const login = session?.login;
 		revoked = !!login?.aborted;
 		if (!login || login.aborted) return;
 
 		const signal = getAbortSignal();
+		let prevKey: DriveConflictSnapshot['current'] | undefined;
 		const unsubscribe = untrack(() => queue?.subscribe(value => {
 			if (login.aborted || signal.aborted) return;
 			snapshot = value;
+			const next = untrack(() => current);
+			if (next === prevKey) return;
+			prevKey = next;
 			reviewing = false;
+			resolved = false;
 		}));
 		function revoke() {
 			revoked = true;
@@ -107,7 +114,7 @@
 				<p role="status">{current === null ? copy.empty : copy.unavailable}</p>
 			{:else}
 				{#key current}
-					<Button aria-haspopup="dialog" onclick={() => reviewing = true}>{copy.review}</Button>
+					<Button aria-haspopup="dialog" disabled={resolved} onclick={() => reviewing = true}>{copy.review}</Button>
 					{#if reviewing}
 						{@const shown = current}
 						<DriveSyncConflictDialog
@@ -115,11 +122,13 @@
 							kind={shown.kind}
 							fileName={shown.fileName}
 							copyName={shown.copyName}
-							onResolve={(resolution, cancel) => {
-								if (!session || shown !== current || !reviewing) return;
+							onResolve={async (resolution, cancel) => {
+								const head = shown;
+								if (!session || head !== current || !reviewing || resolved) return;
 								const signal = AbortSignal.any([session.login, cancel]);
 								signal.throwIfAborted();
-								return shown.onResolve(resolution, signal);
+								await head.onResolve(resolution, signal);
+								if (!signal.aborted && head === current) resolved = true;
 							}}
 							onClose={() => reviewing = false}
 						/>

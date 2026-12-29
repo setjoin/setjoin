@@ -39,7 +39,7 @@
 			params: { query: { ids: String(id) } }, signal
 		});
 		signal.throwIfAborted();
-		if (!meta.response.ok || !Array.isArray(meta.data)) return 'failed' as const;
+		if (meta.response.status !== 200 || !Array.isArray(meta.data)) return 'failed' as const;
 		const [file] = meta.data;
 		if (meta.data.length !== 1 || file.nodeId !== id || file.kind !== 'file'
 			|| file.deletedAt !== null || file.traverseOnly !== false
@@ -53,8 +53,8 @@
 			edgeClient.GET('/api/drive/files/{id}/branches', { params: { path, query: { all: '1' } }, signal })
 		]);
 		signal.throwIfAborted();
-		if (!versions.response.ok || !Array.isArray(versions.data)
-			|| !branches.response.ok || !Array.isArray(branches.data)) return 'failed' as const;
+		if (versions.response.status !== 200 || !Array.isArray(versions.data)
+			|| branches.response.status !== 200 || !Array.isArray(branches.data)) return 'failed' as const;
 
 		// A branch can be newer than main. Only the file metadata identifies the main head.
 		const { headVersionId } = file;

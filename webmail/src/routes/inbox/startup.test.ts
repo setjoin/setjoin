@@ -1,21 +1,24 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
+import type { Email } from '$lib/types/jmap';
 import Inbox from './+page.svelte';
 
 const route = vi.hoisted(() => ({
 	url: 'https://example.test/inbox',
 	navigate: vi.fn(),
+	replaceState: vi.fn(),
 	discover: vi.fn(),
 	folders: vi.fn(),
 	list: vi.fn(),
 	adapter: vi.fn(),
 	messageList: vi.fn(),
+	readingPane: vi.fn(),
 	tabs: vi.fn(),
 	mailWork: vi.fn(),
 	bundle: vi.fn(),
 	loadBundles: vi.fn(),
-	unsubscribe: vi.fn(),
+	httpRequest: vi.fn(),
 	emailGet: vi.fn(),
 	open: vi.fn(),
 	goto: vi.fn(),
@@ -24,7 +27,7 @@ const route = vi.hoisted(() => ({
 	tagRequest: vi.fn(),
 }));
 
-vi.mock('$app/navigation', () => ({ goto: route.goto, replaceState: vi.fn() }));
+vi.mock('$app/navigation', () => ({ goto: route.goto, replaceState: route.replaceState }));
 vi.mock('$app/stores', async () => {
 	const { readable } = await import('svelte/store');
 	return { page: readable<{ url: URL }>(undefined, set => {
@@ -62,7 +65,7 @@ vi.mock('$lib/stores/vipSenders.svelte', () => ({ vipSenders: { senders: [], loa
 vi.mock('$lib/jmap/quicksteps', () => ({ listQuickSteps: async () => [] }));
 vi.mock('$lib/http', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/http')>(),
-	httpRequest: route.unsubscribe,
+	httpRequest: route.httpRequest,
 	typedFetch: (path: string, options: RequestInit) => path === '/jmap' ? route.tagRequest(options) : Promise.resolve({}),
 }));
 vi.mock('$lib/components/ui', async importOriginal => ({
@@ -82,6 +85,9 @@ vi.mock('$lib/components/mail/MailSidebar.svelte', () => ({
 vi.mock('$lib/components/mail/MessageList.svelte', () => ({
 	default: (_anchor: unknown, props: unknown) => { route.messageList(props); return {}; },
 }));
+vi.mock('$lib/components/mail/ReadingPane.svelte', () => ({
+	default: (_anchor: unknown, props: unknown) => { route.readingPane(props); return {}; },
+}));
 vi.mock('$lib/stores/inboxStore.svelte', async () => {
 	const { fromStore, writable } = await import('svelte/store');
 	return {
@@ -95,6 +101,9 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 			mailboxes = [];
 			bundles = [{ listId: 'news@example.test', latestEmailId: 'first' }, { latestEmailId: 'second' }];
 			emails = [];
+			selection = fromStore(writable<Email | null>(null));
+			get selectedEmail() { return this.selection.current; }
+			set selectedEmail(value: Email | null) { this.selection.current = value; }
 			loadSelectedEmail = route.open;
 			loadThread() {}
 			savedSearches = [];
@@ -115,6 +124,8 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 				this.loading = false;
 			}
 			loadBundles = route.loadBundles;
+			selectView() {}
+			selectTag() {}
 			loadSavedSearches() {}
 			resetSavedSearches() {}
 			teardown() {}
@@ -250,16 +261,45 @@ it('rejects missing, mismatched and ambiguous newsletter rows before navigation'
 	expect(route.goto).not.toHaveBeenCalled();
 });
 
+it('binds receipt consent to the opened message and retires the request on a mailbox switch', async () => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const { onOpen } = route.messageList.mock.calls[0][0].actions;
+	await onOpen({ id: 'first', mailboxIds: {} });
+	await tick();
+	const first = route.readingPane.mock.lastCall?.[0].actions.onReadReceipt;
+	await onOpen({ id: 'second', mailboxIds: {} });
+	await tick();
+	await first(true);
+	expect(route.httpRequest).not.toHaveBeenCalled();
+
+	let finish!: () => void;
+	route.httpRequest.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+	const pending = route.readingPane.mock.lastCall?.[0].actions.onReadReceipt(false);
+	expect(route.httpRequest).toHaveBeenCalledWith('/auth/me/read-receipt', expect.objectContaining({
+		method: 'POST', signal: store.workspaceSignal,
+		body: JSON.stringify({ messageId: 'second', consent: false }),
+	}));
+	const { stillCurrent } = route.httpRequest.mock.calls[0][1];
+	expect(stillCurrent()).toBe(true);
+	route.navigate('https://example.test/inbox?mbx=shared');
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(2));
+	expect(stillCurrent()).toBe(false);
+	finish();
+	await pending;
+});
+
 it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mailboxes', async outcome => {
 	inbox = mount(Inbox, { target });
 	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
 	let finish!: () => void;
-	route.unsubscribe.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+	route.httpRequest.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
 		finish = () => outcome === 'success' ? resolve() : reject(new Error('unavailable'));
 	}));
 	const pending = route.bundle.mock.calls[0][0].onunsubscribe({ senderAddr: 'news@example.test' });
-	expect(route.unsubscribe).toHaveBeenCalledWith('/api/messages/first/unsubscribe', expect.objectContaining({ method: 'POST' }));
-	const { stillCurrent } = route.unsubscribe.mock.calls[0][1];
+	expect(route.httpRequest).toHaveBeenCalledWith('/api/messages/first/unsubscribe', expect.objectContaining({ method: 'POST' }));
+	const { stillCurrent } = route.httpRequest.mock.calls[0][1];
 	expect(stillCurrent()).toBe(true);
 	route.navigate('https://example.test/inbox?mbx=shared');
 	await vi.waitFor(() => expect(route.list.mock.calls.map(([account]) => account)).toEqual([null, 'shared']));
@@ -268,6 +308,45 @@ it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mai
 	await pending;
 	expect(route.toast).not.toHaveBeenCalled();
 	expect(route.loadBundles).toHaveBeenCalledTimes(1);
+});
+
+it.each(['search', 'view mode', 'folder', 'tag'])('does not reopen a thread on push after changing %s', async change => {
+	if (change === 'view mode') route.url += '?mbx=shared';
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const email = { id: 'first', threadId: 'thread', mailboxIds: {} };
+	store.emails = [email];
+	store.threadList = [{ id: 'thread', emails: [email] }];
+	await route.messageList.mock.calls[0][0].actions.onOpen(email);
+	const url = new URL(route.url);
+	url.searchParams.set('t', 'thread');
+	url.hash = 'list';
+	route.navigate(url.href);
+	await tick();
+	expect(store.selectedEmail?.id).toBe('first');
+
+	if (change === 'search') {
+		const chip = target.querySelector<HTMLButtonElement>('.sj-inbox__chip');
+		if (!chip) throw new Error('Missing quick filter');
+		chip.click();
+	} else if (change === 'view mode') {
+		route.tabs.mock.calls[0][0].onChange('flat');
+	} else if (change === 'folder') {
+		route.sidebar.mock.calls[0][0].onSelectView('sent');
+	} else {
+		route.sidebar.mock.calls[0][0].onSelectTag('finance');
+	}
+	await tick();
+	const replacement = route.replaceState.mock.lastCall?.[0];
+	expect(replacement.href).toBe(route.url + '#list');
+	expect(store.selectedEmail).toBeNull();
+	store.onAfterPushReload();
+	expect(store.selectedEmail).toBeNull();
+	route.navigate(replacement.href);
+	await tick();
+	store.onAfterPushReload();
+	expect(store.selectedEmail).toBeNull();
 });
 
 it('keeps the opened thread member on push until it leaves the refreshed thread', async () => {

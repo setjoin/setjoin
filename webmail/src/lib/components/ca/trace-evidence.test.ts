@@ -223,6 +223,23 @@ describe('trace-evidence', () => {
 		expect(readSimulateEvidence({ ...result, evaluated: [{ ...later, outcome: ' ' }] })).toBeNull();
 	});
 
+	it.each([' would_allow', 'would_block ', 'applied\t'])('rejects padded simulation outcome %j before selecting a finding', (outcome) => {
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [
+				{ policy_id: 1, name: 'First', priority: 1, outcome },
+				{ policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' }
+			]
+		})).toBeNull();
+	});
+
+	it('rejects a padded applied decision on an enforced match', () => {
+		expect(readSimulateEvidence({
+			matched_policy: 1, decision: 'applied ',
+			evaluated: [{ policy_id: 1, name: 'Policy', priority: 1, outcome: 'applied' }]
+		})).toBeNull();
+	});
+
 	it('rejects conflicting report-only outcomes for the same policy before choosing the first', () => {
 		const first = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'would_allow' };
 		expect(readSimulateEvidence({

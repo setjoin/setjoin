@@ -91,7 +91,8 @@
 	});
 
 	const active = $derived.by(() => {
-		if (!owner || !view || view.deck?.revoked || !view.deck?.presentation?.enabled) return null;
+		if (!owner || !view || view.deck?.presentation?.enabled !== true ||
+			(view.deck.revoked !== undefined && view.deck.revoked !== false)) return null;
 		const status = view.deck.presentation.checkpoint?.status;
 		if (status !== 'ACTIVE' && status !== 'DEGRADED') return null;
 		const player = view.timeline;

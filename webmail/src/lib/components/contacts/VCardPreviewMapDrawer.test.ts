@@ -189,6 +189,7 @@ describe('VCardPreviewMapDrawer', () => {
 		'javascript:void(0)', 'data:text/plain,map', 'https:maps.example.org', 'https:///maps.example.org',
 		'https://', 'https://bad host', 'https://user@maps.example.org', 'https://maps.example.org:bad',
 		'https://@maps.example.org', 'https://maps.example.org/find\u0000', 'https://maps.example.org/\uD800',
+		'https://maps.example.org/find%ZZ?lang=en', 'https://maps.example.org/find#view%',
 		'https://maps.example.org/find?region=%ZZ', 'https://maps.example.org/find?region=%C3',
 	])('disables maps for an absent or invalid provider (%s)', async (endpoint) => {
 		show({ mapProviderUrl: endpoint });
@@ -201,11 +202,11 @@ describe('VCardPreviewMapDrawer', () => {
 	});
 
 	it('preserves encoded provider values when replacing the address query', async () => {
-		show({ mapProviderUrl: 'https://maps.example.org/find?region=Z%C3%BCrich%26West&q=old' });
+		show({ mapProviderUrl: 'https://maps.example.org/find%20place?region=Z%C3%BCrich%26West&q=old' });
 		await fireEvent.click(button(/View map — 1 Oak Road/));
 		await fireEvent.click(button('Open map'));
 		expect(window.open).toHaveBeenCalledExactlyOnceWith(
-			'https://maps.example.org/find?region=Z%C3%BCrich%26West&q=1+Oak+Road', '_blank', 'noopener,noreferrer',
+			'https://maps.example.org/find%20place?region=Z%C3%BCrich%26West&q=1+Oak+Road', '_blank', 'noopener,noreferrer',
 		);
 	});
 

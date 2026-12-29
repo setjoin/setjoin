@@ -59,7 +59,7 @@ describe('Drive DPV badge mount', () => {
 	});
 
 	it('shows the main head only on opt-in after the versions graph loads', async () => {
-		const response = { ok: true };
+		const response = { ok: true, status: 200 };
 		get.mockResolvedValueOnce({ response, data: [{
 			nodeId: 42, name: 'Minutes', kind: 'file', deletedAt: null, traverseOnly: false,
 			capabilities: ['read_metadata'], headVersionId: 3
