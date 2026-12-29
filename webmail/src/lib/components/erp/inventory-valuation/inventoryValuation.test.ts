@@ -109,6 +109,9 @@ describe('input validation', () => {
 	);
 
 	it('requires movements, positive quantities and the relevant costs', () => {
+		const malformed = { length: 1 } as unknown as Movement[];
+		expect(validateInventoryValuation({ method: 'fifo', movements: malformed }))
+			.toEqual({ ok: false, error: 'empty' });
 		expect(validateInventoryValuation({ method: 'fifo', movements: [] }))
 			.toEqual({ ok: false, error: 'empty' });
 		expect(validateInventoryValuation({ method: 'fifo', movements: [receipt('0', '2')] }))
@@ -118,6 +121,19 @@ describe('input validation', () => {
 		expect(validateInventoryValuation({ method: 'fifo', movements: [{ date, kind: 'receipt', quantity: '2' }] }))
 			.toEqual({ ok: false, error: 'invalidCost', index: 0 });
 		expect(calculate('avco', [receipt('1', '1')], 'invalid').valueMinor).toBe(1n);
+	});
+
+	it('rejects a missing movement at its original index without returning a partial valuation', () => {
+		const movements = [receipt('2', '5')];
+		movements[2] = issue('1');
+		expect(validateInventoryValuation({ method: 'fifo', movements }))
+			.toEqual({ ok: false, error: 'invalidKind', index: 1 });
+	});
+
+	it('rejects a non-string date even when it coerces to a calendar date', () => {
+		const move = { ...receipt('1', '5'), date: [date] } as unknown as Movement;
+		expect(validateInventoryValuation({ method: 'fifo', movements: [move] }))
+			.toEqual({ ok: false, error: 'invalidDate', index: 0 });
 	});
 
 	it('rejects invalid dates and prevents a future receipt from covering a shortfall', () => {
@@ -151,7 +167,34 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('does not count an unknown side as credit or return partial totals', () => {
+		const malformed = entry(5n, 5n);
+		Object.assign(malformed.lines[1], { side: 'other' });
+		expect(checkPostingBalance([entry(2n, 2n), malformed])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
+	it('rejects matching string amounts before they can concatenate into equal totals', () => {
+		const malformed = entry(5n, 5n);
+		for (const line of malformed.lines) Object.assign(line, { amountMinor: '5' });
+		expect(checkPostingBalance([malformed])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
+	it('rejects sparse journals and missing posting lines', () => {
+		const entries: JournalEntry[] = [];
+		entries[1] = entry(1n, 1n);
+		expect(checkPostingBalance(entries).balanced).toBe(false);
+		const lines = [...entries[1].lines];
+		lines.length++;
+		expect(checkPostingBalance([{ ...entries[1], lines }]).balanced).toBe(false);
+	});
+
 	it('rejects empty, one-sided and negative postings', () => {
+		const malformed = { length: 1 } as unknown as JournalEntry[];
+		expect(checkPostingBalance(malformed).balanced).toBe(false);
 		expect(checkPostingBalance([]).balanced).toBe(false);
 		expect(checkPostingBalance([{ ...entry(0n, 0n), lines: [] }]).balanced).toBe(false);
 		expect(checkPostingBalance([{ ...entry(0n, 0n), lines: [entry(0n, 0n).lines[0]] }]).balanced).toBe(false);
