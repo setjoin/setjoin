@@ -549,6 +549,164 @@ async fn check_get_item(
     Ok(projected)
 }
 
+// #1548 US1. Use a new synthetic inbox message and check the observed SOAP
+// content independently of the parser. This does not exercise a Mac client.
+async fn check_text_body(
+    client: &Client,
+    base: &str,
+    token: &str,
+    owner: &Pg,
+    own: &Account,
+    foreign: &Account,
+) -> Result<String, BoxError> {
+    const TEXT: &str = "<t:BodyType>Text</t:BodyType>\
+        <t:AdditionalProperties><t:FieldURI FieldURI='item:Body'/></t:AdditionalProperties>";
+    let id = fixture::message(owner, own.mailbox, own.inbox, &[own.inbox], false).await?;
+    let body = "body-canary 中文\r\n\t<&>\"' </t:Body><t:Subject>literal";
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE messages SET body_text = $3, body_html = '<p>html-canary</p>',
+                    crypto_type = 'none' WHERE mailbox_id = $1 AND id = $2",
+                &[&own.mailbox, &id, &body],
+            )
+            .await?,
+        1
+    );
+    let before = fixture::snapshot(owner, own.mailbox).await?;
+    let other = fixture::snapshot(owner, foreign.mailbox).await?;
+    let revision = before.email_state;
+    let item = format!("<t:ItemId Id='{id}'/>");
+    let keyed = format!(r#"<t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/>"#);
+    let request = get_item(&item, TEXT);
+    let post = |xml: &str| ews_post(client, base, token, xml);
+    let mut audits = get_audits(owner, own).await?;
+    let unsupported = (StatusCode::NOT_IMPLEMENTED, "ErrorUnsupported");
+    for (xml, (status, code)) in [
+        (request.replace("Text", "HTML"), unsupported),
+        (request.replace("Text", "Best"), unsupported),
+        (request.replace("item:Body", "item:TextBody"), unsupported),
+        (request.replace("item:Body", "item:Subject"), unsupported),
+        (
+            request.replace(
+                "</t:AdditionalProperties>",
+                "<t:FieldURI FieldURI='item:Subject'/></t:AdditionalProperties>",
+            ),
+            unsupported,
+        ),
+        (
+            get_item(&item.repeat(2), TEXT),
+            (StatusCode::BAD_REQUEST, "ErrorSchemaValidation"),
+        ),
+        (
+            format!("{request}trailing"),
+            (StatusCode::BAD_REQUEST, "ErrorInvalidRequest"),
+        ),
+    ] {
+        let fault = ews_reply(post(&xml), status).await?;
+        assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        assert!(!fault.contains("<t:Body") && !fault.contains("body-canary"));
+        assert_eq!(get_audits(owner, own).await?, audits);
+    }
+
+    for xml in [&request, &get_item(&keyed, TEXT), &request] {
+        let reply = ews_reply(post(xml), StatusCode::OK).await?;
+        let expected = format!(
+            "<m:GetItemResponseMessage ResponseClass=\"Success\">\
+             <m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>{keyed}\
+             <t:Body BodyType=\"Text\">body-canary 中文&#xD;&#xA;&#x9;&lt;&amp;&gt;&#34;&#39; \
+             &lt;/t:Body&gt;&lt;t:Subject&gt;literal</t:Body></t:Message></m:Items>\
+             </m:GetItemResponseMessage>"
+        );
+        assert!(reply.contains(&expected));
+        assert_eq!(reply.matches("<m:GetItemResponseMessage ").count(), 1);
+        assert_eq!(reply.matches("<t:").count(), 3);
+        assert!(!reply.contains("html-canary") && !reply.contains("cryptoType"));
+        audits += 1;
+        assert_eq!(get_audits(owner, own).await?, audits);
+    }
+    for extra in ["", SUBJECT] {
+        let reply = ews_reply(post(&get_item(&item, extra)), StatusCode::OK).await?;
+        assert!(reply.contains(&keyed));
+        assert!(!reply.contains("<t:Body") && !reply.contains("body-canary"));
+        assert!(!reply.contains("html-canary"));
+        audits += 1;
+        assert_eq!(get_audits(owner, own).await?, audits);
+    }
+    for (selector, code) in [
+        (
+            format!("<t:ItemId Id='{id}' ChangeKey='{id}-{}'/>", revision + 1),
+            "ErrorInvalidChangeKey",
+        ),
+        (
+            format!("<t:ItemId Id='{}'/>", foreign.two_labels),
+            "ErrorItemNotFound",
+        ),
+        (
+            "<t:ItemId Id='9223372036854775807'/>".to_owned(),
+            "ErrorItemNotFound",
+        ),
+    ] {
+        let reply = ews_reply(post(&get_item(&selector, TEXT)), StatusCode::OK).await?;
+        assert!(reply.contains(&format!("<m:ResponseCode>{code}</m:ResponseCode>")));
+        assert!(!reply.contains("<m:Items>") && !reply.contains("body-canary"));
+        assert!(!reply.contains("<t:Body") && !reply.contains("html-canary"));
+        audits += 1;
+        assert_eq!(get_audits(owner, own).await?, audits);
+    }
+    assert_eq!(fixture::snapshot(owner, own.mailbox).await?, before);
+
+    // Even a committed read with unusable stored data must withhold the
+    // entire response. The audit still counts once per attempt.
+    let other_id = fixture::message(owner, own.mailbox, own.inbox, &[own.inbox], false).await?;
+    let invalid = get_item(&format!("<t:ItemId Id='{other_id}'/>"), TEXT);
+    let oversized = "x".repeat(131_073);
+    for (text, marker) in [
+        (None, None),
+        (Some(""), Some("none")),
+        (Some("private-body"), Some("smime-encrypted")),
+        (Some(oversized.as_str()), None),
+    ] {
+        assert_eq!(
+            owner
+                .execute(
+                    "UPDATE messages SET body_text = $3, body_html = '<p>html-canary</p>',
+                         crypto_type = $4 WHERE mailbox_id = $1 AND id = $2",
+                    &[&own.mailbox, &other_id, &text, &marker],
+                )
+                .await?,
+            1
+        );
+        let unchanged = fixture::snapshot(owner, own.mailbox).await?;
+        let fault = ews_reply(post(&invalid), StatusCode::SERVICE_UNAVAILABLE).await?;
+        assert!(fault.contains("<e:ResponseCode>ErrorInternalServerError</e:ResponseCode>"));
+        assert!(!fault.contains("<t:Body") && !fault.contains("html-canary"));
+        assert!(!fault.contains("<m:Items>") && !fault.contains("xxxxxxxx"));
+        audits += 1;
+        assert_eq!(get_audits(owner, own).await?, audits);
+        assert_eq!(fixture::snapshot(owner, own.mailbox).await?, unchanged);
+    }
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE messages SET body_text = 'private-body', is_deleted = true, deleted_at = now()
+                  WHERE mailbox_id = $1 AND id = $2",
+                &[&own.mailbox, &other_id],
+            )
+            .await?,
+        1
+    );
+    let unchanged = fixture::snapshot(owner, own.mailbox).await?;
+    let deleted = ews_reply(post(&invalid), StatusCode::OK).await?;
+    assert!(deleted.contains("<m:ResponseCode>ErrorItemNotFound</m:ResponseCode>"));
+    assert!(!deleted.contains("<m:Items>") && !deleted.contains("<t:Body"));
+    assert_eq!(get_audits(owner, own).await?, audits + 1);
+    assert_eq!(get_audits(owner, foreign).await?, 0);
+    assert_eq!(fixture::snapshot(owner, own.mailbox).await?, unchanged);
+    assert_eq!(fixture::snapshot(owner, foreign.mailbox).await?, other);
+    Ok(request)
+}
+
 async fn unsent_draft(owner: &Pg, own: &Account, recipient: &str) -> Result<i64, BoxError> {
     let row = owner
         .query_one(
@@ -857,11 +1015,13 @@ async fn exercise(
     check_discovery(client, &disabled, &token, &address, &other, false).await?;
     check_discovery(client, base, &token, &address, &other, true).await?;
     let projected = check_get_item(client, base, &token, owner, own, foreign).await?;
+    let text_request = check_text_body(client, base, &token, owner, own, foreign).await?;
     check_oof_headers(client, base, &token, owner, own, &address).await?;
     let (send_item, draft_id) =
         check_save_only_and_send_item(client, base, &token, owner, own, foreign).await?;
     let submit = || ews_post(client, base, &token, &send_item);
     let read_subject = || ews_post(client, base, &token, &projected);
+    let read_text = || ews_post(client, base, &token, &text_request);
     let audits = get_audits(owner, own).await?;
     // The disabled mount is handled by the gateway's plain 404 before
     // Exchange admission. It must reveal neither SOAP data nor a challenge.
@@ -878,6 +1038,16 @@ async fn exercise(
     assert!(!hidden.headers().contains_key("www-authenticate"));
     assert!(!hidden.headers().contains_key("allow"));
     assert_eq!(hidden.bytes().await?.as_ref(), b"404 page not found\n");
+    let hidden_body = ews_post(client, &disabled, &token, &text_request)
+        .send()
+        .await?;
+    assert_eq!(hidden_body.status(), StatusCode::NOT_FOUND);
+    assert_eq!(hidden_body.bytes().await?.as_ref(), b"404 page not found\n");
+    denied(
+        read_text().header("x-anchormailbox", &other),
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
     assert_eq!(get_audits(owner, own).await?, audits);
     denied(
         read_subject().header("x-anchormailbox", &other),
@@ -1103,6 +1273,7 @@ async fn exercise(
             assert_eq!(authorized().send().await?.status(), StatusCode::OK);
         } else {
             denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+            denied(read_text(), StatusCode::UNAUTHORIZED).await?;
             denied_session(client, base, &token).await?;
         }
     }
@@ -1120,6 +1291,7 @@ async fn exercise(
             assert_eq!(authorized().send().await?.status(), StatusCode::OK);
         } else {
             denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+            denied(read_text(), StatusCode::UNAUTHORIZED).await?;
             denied(connect(own), StatusCode::UNAUTHORIZED).await?;
         }
     }
@@ -1132,6 +1304,7 @@ async fn exercise(
         .await?;
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
     denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+    denied(read_text(), StatusCode::UNAUTHORIZED).await?;
     denied(submit(), StatusCode::UNAUTHORIZED).await?;
     owner
         .execute(
@@ -1152,10 +1325,15 @@ async fn exercise(
             )
             .await
         };
-        let row = if scope == "family" {
+        let row = if matches!(scope, "family" | "jti") {
+            let upload = if scope == "family" {
+                &projected
+            } else {
+                &text_request
+            };
             tokio::time::timeout(
                 Duration::from_secs(20),
-                revoke_during_request(addr, cert, &token, EWS_PATH, &projected, revoke),
+                revoke_during_request(addr, cert, &token, EWS_PATH, upload, revoke),
             )
             .await??
         } else {
@@ -1164,7 +1342,9 @@ async fn exercise(
         let id: i64 = row.try_get(0)?;
         denied(authorized(), StatusCode::UNAUTHORIZED).await?;
         denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+        denied(read_text(), StatusCode::UNAUTHORIZED).await?;
         denied(submit(), StatusCode::UNAUTHORIZED).await?;
+        assert_eq!(get_audits(owner, own).await?, audits);
         assert_eq!(
             owner
                 .execute(
@@ -1212,6 +1392,7 @@ async fn exercise(
     assert_eq!(revoked, 1);
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
     denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+    denied(read_text(), StatusCode::UNAUTHORIZED).await?;
     denied(submit(), StatusCode::UNAUTHORIZED).await?;
     assert_eq!(unsent_draft(owner, own, &other).await?, draft_id);
     assert_eq!(get_audits(owner, own).await?, audits);

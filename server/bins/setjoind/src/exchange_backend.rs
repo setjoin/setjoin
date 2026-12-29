@@ -1931,6 +1931,7 @@ impl AccountHost {
 enum GetItemShape {
     IdOnly,
     IdAndSubject,
+    IdAndTextBody,
 }
 
 enum ItemRead {
@@ -1973,8 +1974,8 @@ fn location(id: &str) -> Option<&'static str> {
     })
 }
 
-// Only singleton GetItem may add item:Subject to IdOnly. Never silently
-// downgrade a request for more fields or carry a projection into paging.
+// Only singleton GetItem may add a field. Never silently downgrade a
+// request for more fields or carry a projection into paging.
 fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
     use ews_soap::Operation::*;
     const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -2002,6 +2003,7 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
             .any(|n| {
                 !n.parent().is_some_and(|p| {
                     p.has_tag_name((T, "BaseShape"))
+                        || (op == GetItem && p.has_tag_name((T, "BodyType")))
                         || p.has_tag_name((M, "SyncState"))
                         || p.has_tag_name((M, "MaxChangesReturned"))
                 })
@@ -2025,7 +2027,24 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
     if op == GetItem {
         let shape = match base.next_sibling_element() {
             None => GetItemShape::IdOnly,
-            Some(extra) => {
+            Some(next) => {
+                // [MS-OXWSCDATA] §2.2.4.42 places BodyType before AdditionalProperties.
+                // Never infer Text from item:Body or request an HTML conversion.
+                let (extra, projection, uri) = if next.has_tag_name((T, "BodyType")) {
+                    if next.attributes().next().is_some()
+                        || next.first_element_child().is_some()
+                        || next.text()? != "Text"
+                    {
+                        return None;
+                    }
+                    (
+                        next.next_sibling_element()?,
+                        GetItemShape::IdAndTextBody,
+                        "item:Body",
+                    )
+                } else {
+                    (next, GetItemShape::IdAndSubject, "item:Subject")
+                };
                 let field = extra.first_element_child()?;
                 if !extra.has_tag_name((T, "AdditionalProperties"))
                     || extra.attributes().next().is_some()
@@ -2033,16 +2052,14 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
                     || !field.has_tag_name((T, "FieldURI"))
                     || field.attributes().len() != 1
                     || field.attributes().any(|a| {
-                        a.namespace().is_some()
-                            || a.name() != "FieldURI"
-                            || a.value() != "item:Subject"
+                        a.namespace().is_some() || a.name() != "FieldURI" || a.value() != uri
                     })
                     || field.first_child().is_some()
                     || field.next_sibling_element().is_some()
                 {
                     return None;
                 }
-                GetItemShape::IdAndSubject
+                projection
             }
         };
         if !target.has_tag_name((M, "ItemIds"))
@@ -2069,7 +2086,7 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
             ids.push((positive_id(item.attribute("Id")?)?, key.map(str::to_owned)));
         }
         if !(1..=items::MAX_BATCH_ITEMS).contains(&ids.len())
-            || (shape == GetItemShape::IdAndSubject && ids.len() != 1)
+            || (shape != GetItemShape::IdOnly && ids.len() != 1)
         {
             return None;
         }
@@ -2146,12 +2163,21 @@ fn email_revision(data: &Value) -> Option<i64> {
     data["state"].as_str()?.parse().ok().filter(|&n| n >= 0)
 }
 
-fn message_xml(id: i64, revision: i64, subject: Option<&str>) -> String {
+enum MessageField<'a> {
+    Subject(&'a str),
+    TextBody(&'a str),
+}
+
+fn message_xml(id: i64, revision: i64, field: Option<MessageField<'_>>) -> String {
     let mut xml = format!(r#"<t:Message><t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/>"#);
-    if let Some(value) = subject {
-        xml.push_str("<t:Subject>");
+    if let Some(field) = field {
+        let (open, value, close) = match field {
+            MessageField::Subject(s) => ("<t:Subject>", s, "</t:Subject>"),
+            MessageField::TextBody(s) => (r#"<t:Body BodyType="Text">"#, s, "</t:Body>"),
+        };
+        xml.push_str(open);
         xml.push_str(&xml_escape(value));
-        xml.push_str("</t:Subject>");
+        xml.push_str(close);
     }
     xml.push_str("</t:Message>");
     xml
@@ -2162,13 +2188,48 @@ impl GetItemShape {
         match self {
             Self::IdOnly => vec!["id".to_owned()],
             Self::IdAndSubject => vec!["id".to_owned(), "subject".to_owned()],
+            Self::IdAndTextBody => vec![
+                "id".to_owned(),
+                "bodyText".to_owned(),
+                "cryptoType".to_owned(),
+            ],
         }
     }
 
-    fn subject(self, row: &Value) -> Result<Option<&str>, StatusCode> {
-        if self == Self::IdOnly {
-            return Ok(None);
+    fn field(self, row: &Value) -> Result<Option<MessageField<'_>>, StatusCode> {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        match self {
+            Self::IdOnly => Ok(None),
+            Self::IdAndSubject => Self::subject(row).map(|s| s.map(MessageField::Subject)),
+            Self::IdAndTextBody => {
+                // Stay below the reducer's 1 MiB truncation point even with
+                // multibyte text. Worst-case XML escaping takes five bytes per byte.
+                const MAX_TEXT_BYTES: usize = 128 * 1024;
+                // SMTP stores "none" for ordinary mail. Local copies can store
+                // null. A missing marker cannot establish either case.
+                let plain = matches!(row.get("cryptoType"), Some(Value::Null))
+                    || row.get("cryptoType").and_then(Value::as_str) == Some("none");
+                let text = row
+                    .get("bodyText")
+                    .and_then(Value::as_str)
+                    .ok_or(unavailable)?;
+                if row.as_object().ok_or(unavailable)?.len() != 3
+                    || !plain
+                    || text.is_empty()
+                    || text.len() > MAX_TEXT_BYTES
+                    || text.chars().any(|c| {
+                        (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                            || matches!(c, '\u{fffe}' | '\u{ffff}')
+                    })
+                {
+                    return Err(unavailable);
+                }
+                Ok(Some(MessageField::TextBody(text)))
+            }
         }
+    }
+
+    fn subject(row: &Value) -> Result<Option<&str>, StatusCode> {
         // Match the EWS Subject line limit. Null denotes an absent header.
         // Missing, malformed or unexpectedly broad projections fail closed.
         const MAX_SUBJECT_BYTES: usize = 998;
@@ -2201,18 +2262,26 @@ impl GetItemShape {
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         let fault =
             |code| ews_soap::response_envelope(GetItem, code, None).map_err(|_| unavailable);
-        // Either 100 decimal IDs or one JSON-escaped subject plus the envelope.
-        if text.len() > 8192
+        // Bound host decoding after the audited read. The smaller limit still
+        // covers 100 decimal IDs or one JSON-escaped subject plus framing.
+        let limit = match self {
+            Self::IdAndTextBody => ews_soap::MAX_BODY_BYTES,
+            Self::IdOnly | Self::IdAndSubject => 8192,
+        };
+        if text.len() > limit
             || !(1..=items::MAX_BATCH_ITEMS).contains(&items.len())
-            || (self == Self::IdAndSubject && items.len() != 1)
+            || (self != Self::IdOnly && items.len() != 1)
         {
             return Err(unavailable);
         }
-        let data: Value = serde_json::from_str(text).map_err(|_| unavailable)?;
-        if data["accountId"] != mailbox.to_string() {
+        let data: Value = input::parse_json(text.as_bytes()).map_err(|_| unavailable)?;
+        let revision = email_revision(&data).ok_or(unavailable)?;
+        if data.as_object().ok_or(unavailable)?.len() != 4
+            || data["accountId"] != mailbox.to_string()
+            || data["state"] != revision.to_string()
+        {
             return Err(unavailable);
         }
-        let revision = email_revision(&data).ok_or(unavailable)?;
         let mut found = BTreeMap::new();
         for row in data["list"].as_array().ok_or(unavailable)? {
             let id = row["id"]
@@ -2250,7 +2319,7 @@ impl GetItemShape {
                     "ErrorInvalidChangeKey"
                 }
                 Some(row) => {
-                    let message = message_xml(*id, revision, self.subject(row)?);
+                    let message = message_xml(*id, revision, self.field(row)?);
                     messages.push_str(&format!(
                         r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{message}</m:Items></m:GetItemResponseMessage>"#
                     ));
@@ -2320,7 +2389,7 @@ impl AccountHost {
             let ItemRead::Get { items, shape } = request else {
                 return Err(unavailable);
             };
-            if shape == GetItemShape::IdAndSubject {
+            if shape != GetItemShape::IdOnly {
                 self.principal
                     .require_owner()
                     .map_err(|_| StatusCode::FORBIDDEN)?;
@@ -2921,7 +2990,7 @@ mod tests {
     }
 
     #[test]
-    fn get_item_subject_is_the_only_singleton_expansion() {
+    fn get_item_subject_is_the_only_singleton_expansion_without_body_type() {
         use ews_soap::Operation::*;
         let field = "<t:FieldURI FieldURI='item:Subject'/>";
         let extra = format!("<t:AdditionalProperties>{field}</t:AdditionalProperties>");
@@ -2973,6 +3042,213 @@ mod tests {
         let sync = soap(&format!("<m:SyncFolderItems>{shape}<m:SyncFolderId><t:FolderId Id='1'/></m:SyncFolderId><m:MaxChangesReturned>5</m:MaxChangesReturned></m:SyncFolderItems>"));
         assert!(item_read(FindItem, find.as_bytes()).is_none());
         assert!(item_read(SyncFolderItems, sync.as_bytes()).is_none());
+    }
+
+    // [MS-OXWSCDATA] §2.2.4.42 and the EWS FieldURI and Body references.
+    // This host implements only the explicit text subset documented in DOX.md.
+    #[test]
+    fn get_item_text_body_requires_explicit_ordered_singleton_shape() {
+        use ews_soap::Operation::*;
+        let kind = "<t:BodyType>Text</t:BodyType>";
+        let field = "<t:FieldURI FieldURI='item:Body'/>";
+        let extra = format!("<t:AdditionalProperties>{field}</t:AdditionalProperties>");
+        let shape =
+            format!("<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>{kind}{extra}</m:ItemShape>");
+        let item = "<t:ItemId Id='13' ChangeKey='13-7'/>";
+        let get = soap(&format!(
+            "<m:GetItem>{shape}<m:ItemIds>{item}</m:ItemIds></m:GetItem>"
+        ));
+        assert!(matches!(
+            item_read(GetItem, get.as_bytes()),
+            Some(ItemRead::Get { items, shape: GetItemShape::IdAndTextBody })
+                if items == [(13, Some("13-7".to_owned()))]
+        ));
+        assert_eq!(
+            GetItemShape::IdAndTextBody.properties(),
+            ["id", "bodyText", "cryptoType"]
+        );
+        for invalid in [
+            get.replace("IdOnly", "AllProperties"),
+            get.replace(kind, ""),
+            get.replace(kind, &kind.repeat(2)),
+            get.replace("Text", "HTML"),
+            get.replace("Text", "Best"),
+            get.replace("Text", "text"),
+            get.replace("Text", "Text "),
+            get.replace("Text", "Text<t:X/>"),
+            get.replace("t:BodyType", "m:BodyType"),
+            get.replace("<t:BodyType>", "<t:BodyType Other='x'>"),
+            get.replace("<t:BodyType>", "<t:BodyType t:Other='x'>"),
+            get.replace(
+                kind,
+                &format!("<t:IncludeMimeContent>true</t:IncludeMimeContent>{kind}"),
+            ),
+            get.replace(&format!("{kind}{extra}"), &format!("{extra}{kind}")),
+            get.replace(&extra, ""),
+            get.replace(&extra, &extra.repeat(2)),
+            get.replace("item:Body", "item:TextBody"),
+            get.replace("item:Body", "item:Subject"),
+            get.replace("t:AdditionalProperties", "m:AdditionalProperties"),
+            get.replace("t:FieldURI", "m:FieldURI"),
+            get.replace(" FieldURI=", " t:FieldURI="),
+            get.replace(" FieldURI=", " Other='x' FieldURI="),
+            get.replace(field, &field.repeat(2)),
+            get.replace(
+                field,
+                &format!("{field}<t:FieldURI FieldURI='item:Subject'/>"),
+            ),
+            get.replace(
+                field,
+                "<t:FieldURI FieldURI='item:Body'><t:X/></t:FieldURI>",
+            ),
+            get.replace("13-7", "a b"),
+            get.replace("Id='13'", "Id='013'"),
+            get.replace(item, &item.repeat(2)),
+            get.replace("</m:ItemIds>", "</m:ItemIds><m:X/>"),
+            format!("{get}trailing"),
+        ] {
+            assert!(
+                item_read(GetItem, invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
+        let folder = "<t:FolderId Id='1'/>";
+        let find = soap(&format!(
+            "<m:FindItem>{shape}<m:ParentFolderIds>{folder}</m:ParentFolderIds></m:FindItem>"
+        ));
+        let sync = soap(&format!(
+            "<m:SyncFolderItems>{shape}<m:SyncFolderId>{folder}</m:SyncFolderId>\
+             <m:MaxChangesReturned>5</m:MaxChangesReturned></m:SyncFolderItems>"
+        ));
+        assert!(item_read(FindItem, find.as_bytes()).is_none());
+        assert!(item_read(SyncFolderItems, sync.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn get_item_text_body_requires_exact_stored_projection() {
+        let shape = GetItemShape::IdAndTextBody;
+        let items = [(13, None)];
+        let render = |data: &Value| shape.response(3, &items, &data.to_string());
+        let row = json!({"id":"13", "bodyText":"正文\r\n\t<&>\"'", "cryptoType":null});
+        let valid = json!({"accountId":"3", "state":"7", "list":[row], "notFound":null});
+        let xml = render(&valid).unwrap();
+        ews_soap::validate_response(xml.as_bytes(), ews_soap::Operation::GetItem).unwrap();
+        assert!(xml.contains(concat!(
+            r#"<t:Message><t:ItemId Id="13" ChangeKey="13-7"/>"#,
+            r#"<t:Body BodyType="Text">正文&#xD;&#xA;&#x9;&lt;&amp;&gt;&#34;&#39;</t:Body></t:Message>"#
+        )));
+        let mut smtp = valid.clone();
+        smtp["list"][0]["cryptoType"] = json!("none");
+        assert_eq!(render(&smtp).unwrap(), xml);
+
+        let refused = Err(StatusCode::SERVICE_UNAVAILABLE);
+        for (key, value) in [
+            ("accountId", json!("4")),
+            ("state", json!("007")),
+            ("state", json!(-1)),
+            ("extra", json!("hidden")),
+            ("list", json!([])),
+            ("list", json!([row, row])),
+            (
+                "list",
+                json!([{"id":"12","bodyText":"x","cryptoType":null}]),
+            ),
+            ("list", json!([{"id":"13","bodyText":"x"}])),
+            ("list", json!([{"id":"13","bodyText":"x","other":null}])),
+            (
+                "list",
+                json!([{"id":"13","bodyHTML":"hidden","cryptoType":null}]),
+            ),
+            ("notFound", json!(["13"])),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert_eq!(render(&bad), refused);
+        }
+        for marker in [
+            json!(true),
+            json!(0),
+            json!(""),
+            json!("None"),
+            json!("none "),
+            json!("smime-signed"),
+            json!("smime-encrypted"),
+            json!("pgp-signed"),
+            json!("pgp-encrypted"),
+            json!("unknown"),
+        ] {
+            let mut bad = valid.clone();
+            bad["list"][0]["cryptoType"] = marker;
+            assert_eq!(render(&bad), refused);
+        }
+        let mut bad = valid.clone();
+        bad["list"][0]["subject"] = json!("hidden");
+        assert_eq!(render(&bad), refused);
+        for text in [
+            json!(null),
+            json!(false),
+            json!(""),
+            json!("x\0"),
+            json!("\u{1f}"),
+            json!("\u{7f}"),
+            json!("\u{85}"),
+            json!("\u{fffe}"),
+            json!("\u{ffff}"),
+        ] {
+            let mut bad = valid.clone();
+            bad["list"][0]["bodyText"] = text;
+            assert_eq!(render(&bad), refused);
+        }
+        let duplicate = valid.to_string().replace(
+            r#""cryptoType":null"#,
+            r#""cryptoType":"smime-encrypted","cryptoType":null"#,
+        );
+        assert_eq!(shape.response(3, &items, &duplicate), refused);
+        assert_eq!(
+            shape.response(3, &[(13, None), (13, None)], &valid.to_string()),
+            refused
+        );
+    }
+
+    #[test]
+    fn get_item_text_body_has_separate_utf8_and_json_limits() {
+        let items = [(13, None)];
+        let shape = GetItemShape::IdAndTextBody;
+        let payload = |row: Value| {
+            json!({"accountId":"3","state":"7","list":[row],"notFound":null}).to_string()
+        };
+        let body = |s: &str| payload(json!({"id":"13","bodyText":s,"cryptoType":null}));
+        let refused = Err(StatusCode::SERVICE_UNAVAILABLE);
+        // Host limits in DOX.md. Exercise the decoded UTF-8 boundary and
+        // the largest possible expansion independently of the JSON budget.
+        for exact in ["é".repeat(65_536), "&".repeat(131_072)] {
+            let xml = shape.response(3, &items, &body(&exact)).unwrap();
+            ews_soap::validate_response(xml.as_bytes(), ews_soap::Operation::GetItem).unwrap();
+            let stored = xml.split_once(r#"<t:Body BodyType="Text">"#).unwrap().1;
+            let stored = stored.strip_suffix(concat!(
+                "</t:Body></t:Message></m:Items></m:GetItemResponseMessage>",
+                "</m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"
+            ));
+            assert_eq!(stored, Some(exact.replace('&', "&amp;").as_str()));
+            assert_eq!(
+                shape.response(3, &items, &body(&format!("{exact}x"))),
+                refused
+            );
+        }
+        for (shape, mut text, limit) in [
+            (shape, body("ok"), 1024 * 1024),
+            (GetItemShape::IdOnly, payload(json!({"id":"13"})), 8192),
+            (
+                GetItemShape::IdAndSubject,
+                payload(json!({"id":"13","subject":"ok"})),
+                8192,
+            ),
+        ] {
+            text.push_str(&" ".repeat(limit - text.len()));
+            assert!(shape.response(3, &items, &text).is_ok());
+            text.push(' ');
+            assert_eq!(shape.response(3, &items, &text), refused);
+        }
     }
 
     #[test]

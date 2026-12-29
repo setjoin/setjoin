@@ -121,11 +121,28 @@ missing IDs receive `ErrorItemNotFound` and stale keys `ErrorInvalidChangeKey`.
 An invalid request suffix prevents the item read and its audit. An invalid
 stored result withholds the reply even when the read was already audited.
 
-Only an owner requesting one item may expand `IdOnly` with one
-`t:AdditionalProperties` child containing `<t:FieldURI FieldURI="item:Subject"/>`.
-The attribute must be unqualified. Escape the Subject, omit a null value and
-reject unsafe text or more than 998 UTF-8 bytes. Batches, FindItem and
-SyncFolderItems retain `IdOnly`. Verify with [`exchange_prod_backend_e2e`](tests/exchange_prod_backend_e2e.rs).
+Only an owner requesting one item may expand `IdOnly`. Require one
+`t:AdditionalProperties` child containing a single empty `t:FieldURI` with an
+unqualified [FieldURI](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/fielduri)
+attribute. Batches, FindItem and SyncFolderItems retain `IdOnly`.
+
+- For `item:Subject`, omit `BodyType`. Escape the subject, omit a null value
+  and reject unsafe text or more than 998 UTF-8 bytes.
+- For `item:Body`, require `<t:BodyType>Text</t:BodyType>` between `BaseShape`
+  and `AdditionalProperties` in [MS-OXWSCDATA §2.2.4.42](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwscdata/dc0b60cf-fc6f-4e4d-9e98-b9c369f536d6)
+  order. Return only the ID, ChangeKey and escaped [Body](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/body)
+  with `BodyType="Text"`. The stored `bodyText` may contain literal markup.
+  Its MIME origin is unspecified. Never render HTML, convert, decrypt or
+  fetch a raw message, attachment or retained version for this projection.
+
+For Body, project `id`, `bodyText` and `cryptoType` from the same audited read.
+Require an explicit null or `"none"` crypto marker and 1–131,072 UTF-8 bytes
+of text. Allow tab, CR and LF. Reject other controls and invalid XML characters.
+The host accepts up to 1 MiB of reducer JSON for Body and 8192 bytes for
+other shapes. These limits apply after the database read. An unavailable or
+invalid body yields HTTP 503 without item data. A bare `item:Body` request
+remains unsupported before the read. Verify with
+[`exchange_prod_backend_e2e`](tests/exchange_prod_backend_e2e.rs).
 
 EWS `SyncFolderItems` binds the signed page offset to the mailbox, folder and
 full 64-bit email revision. A revision change or server restart requires a fresh sync.
