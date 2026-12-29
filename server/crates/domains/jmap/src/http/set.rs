@@ -7,8 +7,9 @@
 //!   attachments undergo an R1-scoped `owned_blob_set` ownership gate before
 //!   the main transaction.
 //! - `update`: standalone `snoozeUntil` patches run via `jmap_email_set_snooze`.
-//!   Other patches run via `jmap_email_set_update`. A snooze cannot be
-//!   combined with other changes to the same message.
+//!   Other patches run via `jmap_email_set_update`. Keys outside the reducer's
+//!   bigint range or syntax become per-item `notUpdated` errors after the state
+//!   check. A snooze cannot be combined with other changes to the same message.
 //! - `destroy`: non-empty string array of any length (`[]` / `null` / absent
 //!   skips `jmap_email_set_destroy`; non-empty arrays pass valid `i64`s to the
 //!   reducer and fold malformed IDs into `notDestroyed`).
@@ -33,6 +34,8 @@ use super::reply::{self, marshal_sorted};
 // Each snooze is a separate database statement under the mailbox lock.
 // Bound those round trips by the session's advertised maxObjectsInSet.
 const MAX_SNOOZE_UPDATES: usize = 128;
+const INVALID_MESSAGE_ID: &str =
+    r#"{"description":"invalid message id","type":"invalidArguments"}"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetArgs {
@@ -54,6 +57,8 @@ pub enum SetArgs {
 pub struct SetRequest {
     pub client_id: String,
     pub if_in_state: Option<String>,
+    /// Ordinary update keys that cannot be cast by the reducer's bigint sort.
+    pub bad_update_ids: Vec<String>,
     pub args: SetArgs,
 }
 
@@ -81,6 +86,29 @@ pub(super) fn parse_if_in_state(raw: Option<&RawValue>) -> Result<Option<String>
     }
 }
 
+// The reducer orders keys by bigint before entering its per-item exception
+// block. Preserve castable keys verbatim, including zero and negative IDs
+// (normally notFound), signed/zero-padded decimals and PostgreSQL radix forms.
+fn ordinary_id_fits_bigint(key: &str) -> bool {
+    let key = key.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    if key.parse::<i64>().is_ok() {
+        return true;
+    }
+    let digits = key.strip_prefix(['+', '-']).unwrap_or(key);
+    let (radix, digits) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &digits[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &digits[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &digits[2..]),
+        _ if digits.contains('_') && !digits.starts_with('_') => (10, digits),
+        _ => return false,
+    };
+    if digits.ends_with('_') || digits.contains("__") || digits.contains(['+', '-']) {
+        return false;
+    }
+    u64::from_str_radix(&digits.replace('_', ""), radix)
+        .is_ok_and(|n| n <= i64::MAX as u64 + u64::from(key.starts_with('-')))
+}
+
 pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
     let fields = struct_arguments(
         raw_args,
@@ -90,6 +118,7 @@ pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetReques
         Some(SetRequest {
             client_id: client_id.to_owned(),
             if_in_state: None,
+            bad_update_ids: Vec::new(),
             args: SetArgs::Invalid(detail),
         })
     };
@@ -128,6 +157,7 @@ pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetReques
         Some(raw) => Some(raw.get().to_owned()),
     };
     let mut snooze_updates = Vec::new();
+    let mut bad_update_ids = Vec::new();
     let mut ordinary_update = match fields.get("update") {
         None => None,
         Some(raw) if raw.get().trim() == "null" || !json_is_object(raw.get()) => None,
@@ -166,9 +196,13 @@ pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetReques
                         }
                     }
                 }
-                ordinary.insert(id, patch);
+                if ordinary_id_fits_bigint(&id) {
+                    ordinary.insert(id, patch);
+                } else {
+                    bad_update_ids.push(id);
+                }
             }
-            if ordinary.is_empty() {
+            if ordinary.is_empty() && bad_update_ids.is_empty() {
                 None
             } else {
                 Some(marshal_sorted(&ordinary)?)
@@ -184,6 +218,7 @@ pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetReques
     Some(SetRequest {
         client_id: client_id.to_owned(),
         if_in_state,
+        bad_update_ids,
         args: SetArgs::Valid {
             raw_account_id,
             create,
@@ -387,6 +422,7 @@ pub(super) async fn resolve_mutation<C>(
 impl SetRequest {
     pub fn requires_locked_execution(&self) -> bool {
         self.if_in_state.is_some()
+            || !self.bad_update_ids.is_empty()
             || matches!(
                 &self.args,
                 SetArgs::Valid { snooze_updates, .. } if !snooze_updates.is_empty()
@@ -467,6 +503,7 @@ impl SetRequest {
                 destroy: destroy.as_ref().map(|(ids, _)| ids.as_slice()),
             },
             snooze_updates,
+            bad_update_ids: self.bad_update_ids,
             denied_created: &denied,
             bad_destroy: destroy.as_ref().map_or(&[][..], |(_, bad)| bad.as_slice()),
         };
@@ -478,6 +515,7 @@ struct LockedBatch<'a> {
     if_in_state: Option<String>,
     batch: SetBatch<'a>,
     snooze_updates: Vec<(String, String)>,
+    bad_update_ids: Vec<String>,
     denied_created: &'a BTreeMap<String, String>,
     bad_destroy: &'a [String],
 }
@@ -515,14 +553,14 @@ async fn run_locked_batch(
             check_state(input.if_in_state.as_deref(), &initial)?;
 
             let mut updated = Vec::new();
-            let mut failed = Vec::new();
+            let mut failed: Vec<_> = input
+                .bad_update_ids
+                .into_iter()
+                .map(|id| (id, INVALID_MESSAGE_ID.to_owned()))
+                .collect();
             for (id, until) in input.snooze_updates {
                 let Some(message) = parse_id(&id) else {
-                    failed.push((
-                        id,
-                        r#"{"description":"invalid message id","type":"invalidArguments"}"#
-                            .to_owned(),
-                    ));
+                    failed.push((id, INVALID_MESSAGE_ID.to_owned()));
                     continue;
                 };
                 let rows = tx
@@ -669,7 +707,7 @@ fn merge_phases(
     bad_destroy: &[String],
     had_ordinary_update: bool,
     snooze_updated: &[String],
-    snooze_not_updated: &[(String, String)],
+    update_errors: &[(String, String)],
     snapshot: Option<(i64, &str)>,
 ) -> Option<String> {
     if parts.is_empty() {
@@ -757,13 +795,11 @@ fn merge_phases(
             RawValue::from_string(marshal_sorted(&updated_map)?).ok()?,
         );
     }
-    if !snooze_not_updated.is_empty() {
+    if !update_errors.is_empty() {
         merge_error_map(
             &mut root,
             "notUpdated",
-            snooze_not_updated
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
+            update_errors.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         )?;
     }
     marshal_sorted(&root)
@@ -893,6 +929,92 @@ mod tests {
                 ..
             } if ids.len() == 300
         ));
+    }
+
+    #[test]
+    fn ordinary_update_rejects_only_keys_outside_bigint_syntax_or_range() {
+        for id in [
+            "+20",
+            "003",
+            "0",
+            "-0",
+            "-1",
+            "\t-9223372036854775808 ",
+            "9_223_372_036_854_775_807",
+            "0x_Ff",
+            "-0X8000000000000000",
+            "0o17",
+            "0b10_01",
+        ] {
+            assert!(ordinary_id_fits_bigint(id), "{id}");
+        }
+        for id in [
+            "",
+            "local",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "0x8000000000000000",
+            "-0x8000000000000001",
+            "0b02",
+            "0o8",
+            "0x+1",
+            "_5",
+            "5__0",
+            "5_",
+        ] {
+            assert!(!ordinary_id_fits_bigint(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn ordinary_key_errors_keep_raw_ids_and_require_the_locked_adapter() {
+        let raw = r#"{"accountId":"12","update":{
+            "local-id":{},"003":{},"+20":{},"-1":{},"0":{},"9223372036854775808":{}
+        }}"#;
+        assert!(classify_call(raw, "mixed").is_none());
+        let request = classify_locked_call(raw, "mixed").unwrap();
+        assert!(request.requires_locked_execution());
+        assert_eq!(request.bad_update_ids, ["9223372036854775808", "local-id"]);
+        let SetArgs::Valid {
+            ordinary_update: Some(update),
+            ..
+        } = request.args
+        else {
+            panic!("expected an ordinary update");
+        };
+        assert_eq!(update, r#"{"+20":{},"-1":{},"0":{},"003":{}}"#);
+
+        let part = r#"{"accountId":"12","oldState":"3","newState":"4","updated":{"20":null},"notUpdated":{"90":{"type":"notFound"}}}"#;
+        let errors = request
+            .bad_update_ids
+            .into_iter()
+            .map(|id| (id, INVALID_MESSAGE_ID.to_owned()))
+            .collect::<Vec<_>>();
+        let result = merge_response(&[part.into()], &BTreeMap::new(), &[], true, &[], &errors);
+        assert_eq!(
+            result.unwrap(),
+            concat!(
+                r#"{"accountId":"12","newState":"4","notUpdated":{"90":{"type":"notFound"},"#,
+                r#""9223372036854775808":{"description":"invalid message id","type":"invalidArguments"},"#,
+                r#""local-id":{"description":"invalid message id","type":"invalidArguments"}},"#,
+                r#""oldState":"3","updated":{"20":null}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_update_ids_do_not_hide_method_level_date_errors() {
+        for field in ["flagDueAt", "flagReminderAt", "snoozeUntil"] {
+            let raw = serde_json::json!({
+                "accountId":"12",
+                "update":{"local-id":{(field):"2030-03-04T01:00:00"}}
+            });
+            let request = classify_locked_call(&raw.to_string(), "bad-date").unwrap();
+            assert_eq!(
+                request.args,
+                SetArgs::Invalid(format!("{field} must be RFC 3339"))
+            );
+        }
     }
 
     #[test]

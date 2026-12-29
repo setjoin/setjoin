@@ -424,6 +424,9 @@ macro_rules! wave1_case {
     };
 }
 
+#[path = "jmap_batch_delegate/result_references.rs"]
+mod result_references;
+
 wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
     // 1. Auth-first: unauthenticated or unsupported JWTs answer native 401 before body parsing,
     // while Basic credentials still forward untouched (#355).
@@ -1259,6 +1262,9 @@ wave1_case!(all_mail_delegation_requires_a_live_read_grant, |e| {
     }
 });
 
+#[path = "jmap_batch_delegate/mailbox_tree.rs"]
+mod mailbox_tree;
+
 async fn mailbox_state(e: &Env, mailbox: i64) -> String {
     e.owner
         .query_one(
@@ -1283,6 +1289,9 @@ async fn snoozes(e: &Env, mailbox: i64) -> Vec<(i64, String)> {
         .map(|r| (r.get(0), r.get(1)))
         .collect()
 }
+
+#[path = "jmap_batch_delegate/email_set.rs"]
+mod email_set;
 
 wave1_case!(conditional_sets_lock_and_isolate_snooze_errors, |e| {
     let account = e.a.mailbox.to_string();

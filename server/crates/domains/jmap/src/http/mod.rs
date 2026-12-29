@@ -858,10 +858,7 @@ impl JmapCommands {
                         reply::jmap_error_json("requestTooLarge", 400, "too many ids requested"),
                     );
                 }
-                if read
-                    .since_state()
-                    .is_some_and(|s| !changes::since_state_is_well_formed(s))
-                {
+                if !other::valid_since_state(&read) {
                     return (
                         "error".into(),
                         reply::jmap_error_json(

@@ -549,7 +549,7 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_query(
   p_limit      INT   DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
-  v_state     BIGINT;
+  v_state     TEXT;
   v_total     BIGINT;
   v_ids       JSONB;
   v_where     TEXT := '';
@@ -561,7 +561,7 @@ BEGIN
   IF v_limit < 1 THEN v_limit := 1; END IF;
   IF v_limit > 256 THEN v_limit := 256; END IF;
 
-  SELECT jmap_mailbox_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
+  SELECT jmap_mailbox_state::TEXT INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
   IF v_state IS NULL THEN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
@@ -570,7 +570,12 @@ BEGIN
   v_where := format('t.mailbox_id = %s', p_mailbox_id);
 
   IF p_filter IS NOT NULL THEN
-    IF p_filter ? 'parentId' AND p_filter->>'parentId' IS NOT NULL THEN
+    -- RFC 8621 §2.3: an explicit null selects roots. Omission allows all levels.
+    IF p_filter->'parentId' = 'null'::JSONB THEN
+      v_where := v_where || ' AND t.parent_id IS NULL';
+      -- Older versions returned descendants at this same mailbox counter.
+      v_state := 'root1-' || v_state;
+    ELSIF p_filter ? 'parentId' AND p_filter->>'parentId' IS NOT NULL THEN
       v_where := v_where || format(' AND t.parent_id = %s', (p_filter->>'parentId')::BIGINT);
     END IF;
     IF p_filter ? 'name' AND p_filter->>'name' IS NOT NULL THEN
@@ -616,7 +621,7 @@ BEGIN
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
-    'state', v_state::TEXT,
+    'state', v_state,
     'canCalculateChanges', true,
     'position', p_position,
     'total', v_total,
@@ -635,8 +640,12 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_query_changes(
 DECLARE
   v_current_state BIGINT;
   v_since_state   BIGINT;
+  v_roots BOOLEAN := COALESCE(p_filter->'parentId' = 'null'::JSONB, FALSE);
+  v_query_state TEXT;
 BEGIN
-  v_since_state := p_since_query_state::BIGINT;
+  IF NOT v_roots THEN
+    v_since_state := p_since_query_state::BIGINT;
+  END IF;
 
   SELECT jmap_mailbox_state INTO v_current_state FROM mailboxes WHERE id = p_mailbox_id;
   IF v_current_state IS NULL THEN
@@ -644,13 +653,12 @@ BEGIN
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
   END IF;
 
-  -- BZ011 on any state mismatch: jmap_mailbox_set_destroy hard-DELETEs the tag
-  -- row with no tombstone, so a "removed" folder can never be enumerated once
-  -- state has advanced past it — the naive '[]' removed was always wrong for a
-  -- destroy. Byte-follow jmap_mailbox_changes' guard: equal state (no changes)
-  -- is the only case answerable correctly; any diff forces the client to
-  -- re-query from scratch instead of silently keeping a destroyed folder.
-  IF v_since_state != v_current_state THEN
+  -- No tombstones are available for a delta. Only the exact versioned
+  -- token proves a root listing used the corrected filter. Preserve numeric
+  -- comparison for every other query, including unfiltered mailbox scope.
+  v_query_state := CASE WHEN v_roots THEN 'root1-' ELSE '' END || v_current_state::TEXT;
+  IF (v_roots AND p_since_query_state IS DISTINCT FROM v_query_state)
+     OR (NOT v_roots AND v_since_state != v_current_state) THEN
     RAISE EXCEPTION 'Cannot calculate changes'
       USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
   END IF;
@@ -658,7 +666,7 @@ BEGIN
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
     'oldQueryState', p_since_query_state,
-    'newQueryState', v_current_state::TEXT,
+    'newQueryState', v_query_state,
     'removed', '[]'::JSONB,
     'added', '[]'::JSONB
   );

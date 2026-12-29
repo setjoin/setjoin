@@ -524,6 +524,177 @@ async fn query_changes_charge_moves_twice_and_rotate_only_on_success() -> Result
 }
 
 #[tokio::test]
+async fn query_changes_keep_tied_messages_in_absolute_index_order() -> Result<(), BoxError> {
+    with_owners(async |client, tx, owner, _| {
+        use delta::Denial;
+        let a = &owner.account;
+        let mailbox = owner.mailbox.mailbox().get();
+        // The fixture's Inbox-only message is newer. Give its older sibling a
+        // second message at exactly the same instant, independent of the clock.
+        let twin: i64 = client
+            .query_typed_one(
+                "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, \
+                 size_bytes, thread_id, raw_ref, received_at) \
+                 SELECT $1, $2, '<' || u || '@oracle.test>', 'oracle', 'oracle@example.test', \
+                        10, 'thr-' || u, 'raw-' || u, m.received_at \
+                 FROM messages m CROSS JOIN (SELECT gen_random_uuid()::text AS u) g \
+                 WHERE m.mailbox_id = $1 AND m.id = $3 RETURNING id",
+                &[
+                    (&mailbox, Type::INT8),
+                    (&a.inbox, Type::INT8),
+                    (&a.two_labels, Type::INT8),
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let query = json!({
+            "filter": {"subject":"oracle", "hasKeyword":"$seen"},
+            "sort": [{"property":"receivedAt", "isAscending":false}],
+            "collapseThreads": false
+        });
+        let filter = query["filter"].to_string();
+        let sort = query["sort"].to_string();
+        let read = owner.mailbox.require_read().unwrap();
+        let fetch = async |position, limit| {
+            let raw = query_email(tx, &read, Some(&filter), Some(&sort), position, limit)
+                .await
+                .unwrap();
+            let result: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(result["accountId"], mailbox.to_string());
+            assert_eq!(result["position"], position);
+            assert_eq!(result["canCalculateChanges"], false);
+            result
+        };
+        assert_eq!(fetch(0, 1).await["ids"], json!([]));
+        owner.mark_seen(tx, a.inbox_only).await;
+        let before = fetch(0, 1).await;
+        assert_eq!(before["ids"], json!([a.inbox_only.to_string()]));
+        assert_eq!(before["total"], 1);
+
+        // Commit in the opposite order from #223's receivedAt DESC, id DESC.
+        let low = twin.min(a.two_labels);
+        let high = twin.max(a.two_labels);
+        owner.mark_seen(tx, low).await;
+        let (_, head) = owner.mark_seen(tx, high).await;
+        let (low, high) = (low.to_string(), high.to_string());
+        let fresh = fetch(0, 3).await;
+        assert_eq!(fresh["ids"], json!([a.inbox_only.to_string(), high, low]));
+        for (position, ids) in [
+            (0, json!([a.inbox_only.to_string()])),
+            (1, json!([high])),
+            (2, json!([low])),
+            (3, json!([])),
+        ] {
+            let result = fetch(position, 1).await;
+            assert_eq!(result["total"], 3);
+            assert_eq!(result["state"], head.to_string());
+            assert_eq!(result["ids"], ids);
+        }
+
+        // Only a synthetic change-capable cursor can publish a delta. The SQL
+        // reads above provide an independent comparison for the cached IDs.
+        let binding = delta::Binding {
+            tenant_id: a.domain,
+            account_id: owner.mailbox.mailbox(),
+            user_id: owner.user.user(),
+            generation: owner.user.generation(),
+        };
+        let proof = delta::Proof::new(owner.session.context(), &owner.user, &owner.mailbox, None);
+        let cursor = delta::Cursor {
+            state_sha256: Sha256::digest(b"q1").into(),
+            query_sha256: Sha256::digest(query.to_string().as_bytes()).into(),
+            anchor_sha256: None,
+            expires_at: 30,
+        };
+        let mut guard = delta::Guard::new(binding, cursor).unwrap();
+        let live = delta::Live {
+            binding,
+            status: delta::Status::default(),
+            policy: Some(delta::Policy {
+                tenant_id: a.domain,
+                max_changes: 4,
+            }),
+            can_calculate_changes: true,
+        };
+        let request = delta::Request {
+            binding,
+            query: delta::Query {
+                query_sha256: cursor.query_sha256,
+                up_to_id: None,
+            },
+            since_query_state: "q1",
+            max_changes: Some(4),
+        };
+        let added = [
+            delta::Added {
+                email: delta::Change { binding, id: &high },
+                index: 1,
+            },
+            delta::Added {
+                email: delta::Change { binding, id: &low },
+                index: 2,
+            },
+        ];
+        // $seen is mutable. RFC 8620 §5.6 reinserts both changed IDs even
+        // if the old cache did not contain them. Each side uses two slots.
+        let removed = [added[1].email, added[0].email];
+        let page = delta::Page {
+            binding,
+            query: request.query,
+            complete: true,
+            old_query_state: "q1",
+            new_query_state: "q2",
+            expires_at: 40,
+            removed: &removed,
+            added: &added,
+        };
+        // Retry both errors on the same cursor. Only the added indexes need
+        // to increase, independent of the order in which the flags changed.
+        let reversed = [added[1], added[0]];
+        for (limit, rows, outcome) in [
+            (3, &added, Err(Denial::TooManyChanges)),
+            (4, &reversed, Err(Denial::InvalidPage)),
+            (4, &added, Ok(())),
+        ] {
+            let retry = delta::Request {
+                max_changes: Some(limit),
+                ..request
+            };
+            let prepared = guard.prepare(&proof, live, retry, 1).unwrap();
+            let response = delta::Page {
+                added: rows,
+                ..page
+            };
+            assert_eq!(guard.accept(&proof, live, prepared, &response, 1), outcome);
+        }
+        let mut cached: Vec<String> = serde_json::from_value(before["ids"].clone()).unwrap();
+        cached.retain(|id| !page.removed.iter().any(|item| item.id == id.as_str()));
+        for item in page.added {
+            cached.insert(item.index as usize, item.email.id.to_owned());
+        }
+        assert_eq!(json!(cached), fresh["ids"]);
+        assert_eq!(
+            guard.prepare(&proof, live, request, 2).err(),
+            Some(Denial::CannotCalculateChanges)
+        );
+        let next = delta::Request {
+            since_query_state: "q2",
+            ..request
+        };
+        let prepared = guard.prepare(&proof, live, next, 2).unwrap();
+        let unchanged = delta::Page {
+            old_query_state: "q2",
+            removed: &[],
+            added: &[],
+            ..page
+        };
+        guard.accept(&proof, live, prepared, &unchanged, 2).unwrap();
+    })
+    .await
+}
+
+#[tokio::test]
 async fn thread_changes_share_one_budget_and_recheck_access() -> Result<(), BoxError> {
     with_owners(async |_, _, owner, peer| {
         use thread::Denial;

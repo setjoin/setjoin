@@ -1,0 +1,107 @@
+-- RFC 8621 §2.3 distinguishes an omitted parentId from an explicit null.
+BEGIN;
+SELECT plan(32);
+SELECT mk_account('tree-query') AS mb, mk_shared_mailbox('tree-shared') AS shared,
+       mk_account('tree-other') AS other \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :mb \gset
+INSERT INTO mailbox_delegates(mailbox_id, user_id, permission, granted_by)
+SELECT :shared, :actor, 'read', user_id FROM mailboxes WHERE id = :other;
+INSERT INTO tags(mailbox_id, name) VALUES (:shared, 'Tree Shared'), (:other, 'Tree Other');
+INSERT INTO tags(mailbox_id, name, sort_order)
+VALUES (:mb, 'Tree North', 10) RETURNING id AS north \gset
+INSERT INTO tags(mailbox_id, name, sort_order)
+VALUES (:mb, 'Tree South', 30) RETURNING id AS south \gset
+INSERT INTO tags(mailbox_id, name, parent_id, sort_order)
+VALUES (:mb, 'Tree Branch', :north, 20) RETURNING id AS branch \gset
+INSERT INTO tags(mailbox_id, name, parent_id, sort_order)
+VALUES (:mb, 'Tree Peer', :north, 20) RETURNING id AS peer \gset
+INSERT INTO tags(mailbox_id, name, parent_id, sort_order)
+VALUES (:mb, 'Tree Leaf', :branch, 5) RETURNING id AS leaf \gset
+
+-- Exercise the default legacy token at zero before any Mailbox/set operation.
+UPDATE mailboxes SET jmap_mailbox_state = 0 WHERE id = :mb AND user_id = :actor;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'actor', TRUE), set_config('app.current_mailbox_id', :'mb', TRUE);
+SELECT jmap_mailbox_state AS initial FROM mailboxes WHERE id = :mb \gset
+SELECT is(jmap_mailbox_query(:mb, 'null'::jsonb), jmap_mailbox_query(:mb),
+  'a null filter still behaves like an omitted filter');
+SELECT is(jmap_mailbox_query(:mb, '{}'), jmap_mailbox_query(:mb),
+  'an empty filter still includes every level');
+SELECT is(jmap_mailbox_query(:mb, '{"parentId":null}') -> 'ids',
+  (SELECT jsonb_agg(id::text ORDER BY sort_order, name) FROM tags
+    WHERE mailbox_id = :mb AND parent_id IS NULL),
+  'only the selected account roots appear, even with a delegated mailbox');
+SELECT is(jmap_mailbox_query(:mb, '{"name":"Tree"}') -> 'ids',
+  jsonb_build_array(:'leaf', :'north', :'branch', :'peer', :'south'),
+  'omitting parentId keeps all matching descendants in sort order');
+SELECT '{"name":"Tree","parentId":null}'::jsonb AS roots \gset
+SELECT jmap_mailbox_query(:mb, :'roots') AS result \gset
+SELECT :'result'::jsonb ->> 'state' AS root_state \gset
+SELECT is(:'result'::jsonb -> 'ids', jsonb_build_array(:'north', :'south'),
+  'name and null parent filters both apply');
+-- The old query included the descendants at exactly this mailbox counter.
+SELECT is(:'root_state'::text, 'root1-0', 'root tokens distinguish the corrected query even at zero');
+SELECT is(jmap_mailbox_query(:mb, :'roots', NULL, 1, 1) ->> 'state', :'root_state',
+  'the token stays stable across pages without a write');
+SELECT throws_ok(format('SELECT jmap_mailbox_query_changes(%s, %L, NULL, %L)',
+  :mb, :'roots', :'initial'), 'BZ011', NULL, 'the legacy root listing must be refreshed');
+SELECT throws_ok(format('SELECT jmap_mailbox_query_changes(%s, %L)', :mb, :'roots'),
+  'BZ011', NULL, 'an omitted token is stale even at zero');
+SELECT throws_ok(format('SELECT jmap_mailbox_query_changes(%s, %L, NULL, %L)',
+  :mb, :'roots', token), 'BZ011', NULL, 'reject a root token with ' || reason)
+FROM (VALUES ('SQL null', NULL), ('empty text', ''), ('a plus sign', 'root1-+0'),
+             ('an extra zero', 'root1-00'), ('a minus sign', 'root1--0'),
+             ('an overflow', 'root1-9223372036854775808')) bad(reason, token);
+SELECT is(jmap_mailbox_query_changes(:mb, :'roots', NULL, :'root_state'),
+  jsonb_build_object('accountId', :'mb', 'oldQueryState', :'root_state',
+    'newQueryState', :'root_state', 'removed', '[]'::jsonb, 'added', '[]'::jsonb),
+  'the corrected root token returns a stable empty delta');
+SELECT is(jmap_mailbox_query_changes(:mb, NULL, NULL, :'initial') ->> 'newQueryState',
+  :'initial', 'unfiltered changes retain the original counter');
+SELECT is(jmap_mailbox_query_changes(:mb, 'null'::jsonb, NULL, '+0') ->> 'newQueryState',
+  :'initial', 'a null filter retains numeric state comparison');
+SELECT is(jmap_mailbox_query_changes(:mb, '{}', NULL, '0000') ->> 'newQueryState',
+  :'initial', 'an empty filter retains numeric state comparison');
+SELECT is(jmap_mailbox_query_changes(:mb, jsonb_build_object('parentId', :'north'),
+  NULL, :'initial') ->> 'newQueryState', :'initial', 'concrete parents retain the original counter');
+SELECT is(jmap_mailbox_query(:mb, jsonb_build_object('parentId', :'north')) -> 'ids',
+  jsonb_build_array(:'branch', :'peer'), 'a concrete parent returns just its sorted children');
+SELECT is(jmap_mailbox_query(:mb, jsonb_build_object('parentId', :'south')) -> 'ids',
+  '[]'::jsonb, 'an empty parent has no matches');
+SELECT is(jmap_mailbox_query(:mb, jsonb_build_object('parentId', :'branch')) -> 'ids',
+  jsonb_build_array(:'leaf'), 'a nested branch can be queried independently');
+SELECT is((SELECT jmap_mailbox_state FROM mailboxes WHERE id = :mb), :initial::bigint,
+  'reading the tree does not change mailbox state');
+
+SELECT jmap_mailbox_set_batch(:mb, NULL, jsonb_build_object(:'branch',
+  '{"name":"Tree Renamed","parentId":null}'::jsonb)) AS edit \gset
+SELECT is(:'edit'::jsonb -> 'updated', jsonb_build_array(:branch::bigint),
+  'a rename and detach succeeds as one update');
+SELECT is(jmap_mailbox_get(:mb, ARRAY[:branch, :leaf]::bigint[], ARRAY['name','parentId']) -> 'list',
+  jsonb_build_array(
+    jsonb_build_object('id', :'leaf', 'name', 'Tree Leaf', 'parentId', :'branch'),
+    jsonb_build_object('id', :'branch', 'name', 'Tree Renamed', 'parentId', NULL)),
+  'Mailbox/get keeps the leaf attached to the renamed root');
+SELECT is(jmap_mailbox_query(:mb, '{"name":"Tree","parentId":null}',
+  '[{"property":"sortOrder"},{"property":"name"}]', 1, 1),
+  jsonb_build_object('accountId', :'mb', 'state', 'root1-' || (:initial + 1)::text,
+    'position', 1, 'total', 3, 'canCalculateChanges', true, 'ids', jsonb_build_array(:'branch')),
+  'page the updated root list after filtering and count all three roots');
+SELECT throws_ok(format('SELECT jmap_mailbox_query_changes(%s, %L, NULL, %L)',
+  :mb, :'roots', :'root_state'), 'BZ011', NULL, 'a later move invalidates the prior root token');
+SELECT throws_ok(format('SELECT jmap_mailbox_query_changes(%s, %L, NULL, %L)',
+  :mb, :'roots', 'root2-' || (:initial + 1)::text), 'BZ011', NULL,
+  'a different query version cannot establish equality at the new counter');
+SELECT is((SELECT jmap_mailbox_state FROM mailboxes WHERE id = :mb), (:initial + 1)::bigint,
+  'only the accepted edit changed state');
+RESET ROLE;
+-- Token construction must not increment or otherwise overload the counter.
+UPDATE mailboxes SET jmap_mailbox_state = 9223372036854775807 WHERE id = :mb AND user_id = :actor;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_mailbox_query(:mb, :'roots') ->> 'state', 'root1-9223372036854775807',
+  'a root query represents the maximum mailbox counter');
+SELECT is(jmap_mailbox_query_changes(:mb, :'roots', NULL, 'root1-9223372036854775807')
+  ->> 'newQueryState', 'root1-9223372036854775807', 'the maximum root token round trips');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

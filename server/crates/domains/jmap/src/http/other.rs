@@ -207,8 +207,91 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
     })
 }
 
+/// A root listing has a versioned state specific to Mailbox/queryChanges.
+/// Leave the token intact so the reducer can compare it with the live state.
+pub(super) fn valid_since_state(read: &Read) -> bool {
+    let Some(since) = read.since_state() else {
+        return true;
+    };
+    if super::changes::since_state_is_well_formed(since) {
+        return true;
+    }
+    let Read::QueryChanges {
+        filter: Some(filter),
+        ..
+    } = read
+    else {
+        return false;
+    };
+    let Some(counter) = since.strip_prefix("root1-") else {
+        return false;
+    };
+    if counter != "0" && super::envelope::canonical_id(counter).is_none() {
+        return false;
+    }
+    struct_arguments(filter, &["parentId"])
+        .and_then(|mut fields| fields.remove("parentId"))
+        .is_some_and(|parent| parent.get().trim() == "null")
+}
+
 fn raw_json(value: Option<&RawValue>) -> Option<String> {
     value
         .filter(|v| v.get().trim() != "null")
         .map(|v| v.get().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn accepted(method: &str, args: Value) -> bool {
+        let request = classify_call(method, &args.to_string(), "t").unwrap();
+        let OtherArgs::Valid { read, .. } = request.args else {
+            panic!("unexpected argument error");
+        };
+        valid_since_state(&read)
+    }
+
+    #[test]
+    fn versioned_state_is_specific_to_root_mailbox_query_changes() {
+        let root = |since: &str| {
+            accepted(
+                "Mailbox/queryChanges",
+                json!({"filter":{"parentId":null,"name":"Tree"},"sinceQueryState":since}),
+            )
+        };
+        assert!(root("root1-0"));
+        assert!(root("root1-9223372036854775807"));
+        for invalid in [
+            "root1-",
+            "root1-+1",
+            "root1-01",
+            "root1--1",
+            "root1-9223372036854775808",
+            "root2-1",
+        ] {
+            assert!(!root(invalid), "{invalid}");
+        }
+
+        let token = "root1-1";
+        let mut args = json!({"sinceQueryState":token});
+        assert!(!accepted("Mailbox/queryChanges", args.clone()));
+        for filter in [
+            json!(null),
+            json!({}),
+            json!({"parentId":"7"}),
+            json!({"parentId":"null"}),
+            json!({"parentID":null}),
+        ] {
+            args["filter"] = filter;
+            assert!(!accepted("Mailbox/queryChanges", args.clone()));
+        }
+        for method in ["Mailbox/changes", "Thread/changes"] {
+            assert!(!accepted(method, json!({"sinceState":token})));
+            assert!(accepted(method, json!({"sinceState":"0007"})));
+        }
+        let legacy = json!({"sinceQueryState":"+5"});
+        assert!(accepted("Mailbox/queryChanges", legacy));
+    }
 }

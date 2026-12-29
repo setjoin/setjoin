@@ -270,46 +270,19 @@ pub fn method_error(kind: &str, detail: &str) -> String {
     out
 }
 
-#[derive(Default)]
+// RFC 8620 §§3.2, 3.7. An empty call ID and a root pointer are valid
+// strings, but neither can stand in for an absent or null property.
+#[derive(serde::Deserialize)]
 struct ResultReference {
+    #[serde(rename = "resultOf")]
     result_of: String,
     name: String,
     path: String,
 }
-impl<'de> serde::Deserialize<'de> for ResultReference {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = ResultReference;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("ResultReference")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(ResultReference::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-                let mut reference = ResultReference::default();
-                while let Some(key) = m.next_key::<String>()? {
-                    let target = match key.as_str() {
-                        "resultOf" => &mut reference.result_of,
-                        "name" => &mut reference.name,
-                        "path" => &mut reference.path,
-                        _ => {
-                            m.next_value::<serde::de::IgnoredAny>()?;
-                            continue;
-                        }
-                    };
-                    if let Some(value) = m.next_value::<Option<String>>()? {
-                        *target = value;
-                    }
-                }
-                Ok(reference)
-            }
-        }
-        d.deserialize_any(Fields)
-    }
-}
+
 pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static str, String)> {
+    use setjoin_http_wire::input::Object;
+
     // Decode only the referenced values.
     // Preserve every ordinary nested object's order and numeric spelling.
     let Ok(mut args) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(raw) else {
@@ -336,9 +309,10 @@ pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static 
         }
         let value = args.remove(&key).expect("reference key");
         let error = |detail: String| ("invalidResultReference", format!("{key}: {detail}"));
-        let reference = serde_json::from_str::<ResultReference>(value.get())
+        let reference = serde_json::from_str::<Object<ResultReference>>(value.get())
             .ok()
-            .filter(|r| !r.result_of.is_empty() && !r.name.is_empty())
+            .map(|Object(reference)| reference)
+            .filter(|r| !r.name.is_empty())
             .ok_or_else(|| {
                 (
                     "invalidResultReference",
@@ -680,6 +654,28 @@ mod family_tests {
         assert_eq!(
             request_error_status(Some("r1"), "serverFail", 500, "internal error"),
             r#"{"@type":"RequestError","requestId":"r1","type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"internal error"}"#
+        );
+    }
+
+    #[test]
+    fn empty_call_id_selects_the_first_response_before_checking_its_name() {
+        // RFC 8620 §3.7 steps 1 and 2. Multiple responses may share a call ID.
+        let prior: Vec<Call> = serde_json::from_str(
+            r#"[["Core/echo",{"label":"first"},""],["Email/query",{"ids":["42"]},""]]"#,
+        )
+        .unwrap();
+        let first = r##"{"#copy":{"resultOf":"","name":"Core/echo","path":""}}"##;
+        assert_eq!(
+            references(first, &prior).unwrap(),
+            r#"{"copy":{"label":"first"}}"#
+        );
+
+        let later = r##"{"#ids":{"resultOf":"","name":"Email/query","path":"/ids"}}"##;
+        let (kind, detail) = references(later, &prior).unwrap_err();
+        assert_eq!(kind, "invalidResultReference");
+        assert_eq!(
+            detail,
+            r#"#ids: response name "Core/echo" does not match referenced name "Email/query""#
         );
     }
 
