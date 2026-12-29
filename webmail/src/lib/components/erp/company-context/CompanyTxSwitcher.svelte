@@ -25,7 +25,12 @@
 	let { enabled = false, userId, memberships, checkedAtMs, children }: Props = $props();
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
-	const context = $derived({ enabled, userId, memberships });
+	const snapshotMs = $derived(
+		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15 ? checkedAtMs : null
+	);
+	let latestCheck = $state<number | null>(null);
+	const stale = $derived(latestCheck !== null && (snapshotMs === null || snapshotMs < latestCheck));
+	const context = $derived({ enabled: enabled === true && !stale, userId, memberships });
 	const companies = $derived(companyMatrix(context));
 	const showCompanyIds = $derived.by(() => {
 		const names = companies.map(({ companyName }) => companyName.trim().replace(/\s+/g, ' ').normalize());
@@ -51,7 +56,11 @@
 	let previousUserId: string | undefined;
 	$effect.pre(() => {
 		if (enabled !== true || userId !== previousUserId) selection = null;
+		if (userId !== previousUserId) latestCheck = null;
 		previousUserId = userId;
+		if (enabled === true && snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck)) {
+			latestCheck = snapshotMs;
+		}
 		if (selection && selection !== 'denied' && !tx) {
 			// Drop revoked IDs so a refreshed grant still requires an explicit choice.
 			selection = 'denied';
@@ -72,13 +81,13 @@
 	}
 
 	const checked = $derived(
-		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15
+		snapshotMs !== null && !stale
 			? `${copy.checked} ${new Intl.DateTimeFormat(localeCode(), {
 					timeZone: 'UTC',
 					dateStyle: 'medium',
 					timeStyle: 'short',
 					hourCycle: 'h23',
-				}).format(checkedAtMs)} UTC`
+				}).format(snapshotMs)} UTC`
 			: null
 	);
 </script>
@@ -132,6 +141,8 @@
 							{copy.consolidating(companyLabel(active), companyLabel(target))}
 						{/if}
 						{#if tx.readOnly}<strong>{copy.readOnly}</strong>{/if}
+					{:else if stale}
+						{copy.stale}
 					{:else if !companies.length}
 						{copy.unavailable}
 					{:else if selection}
