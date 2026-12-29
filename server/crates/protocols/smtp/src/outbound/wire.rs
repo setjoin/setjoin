@@ -1213,8 +1213,7 @@ mod tests {
         srv.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn starttls_reports_post_tls_ehlo_failure_when_peer_drops_after_handshake() {
+    fn loopback_tls() -> (tokio_rustls::TlsAcceptor, Arc<dane::Trust>) {
         use tokio_rustls::rustls::pki_types::{pem::PemObject, PrivateKeyDer};
 
         let key = rcgen::KeyPair::generate().unwrap();
@@ -1230,6 +1229,109 @@ mod tests {
         .with_single_cert(vec![cert.der().clone()], key_der)
         .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let trust = Arc::new(dane::Trust::new(vec![cert.der().clone()]));
+        (acceptor, trust)
+    }
+
+    // RFC 3207 section 4.2 and RFC 3030 section 3. After STARTTLS both
+    // binary transfer extensions must be present in the encrypted EHLO reply.
+    #[tokio::test]
+    async fn declared_binary_requires_both_extensions_after_starttls() {
+        const RAW: &[u8] = b"Content-Type: application/octet-stream\r\n\r\nleft\nright";
+        const EHLO: &[u8] = b"EHLO mail.example.test\r\n";
+
+        async fn exchange(io: &mut impl Stream, command: &[u8], reply: &[u8]) {
+            let mut received = vec![0; command.len()];
+            io.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, command);
+            io.write_all(reply).await.unwrap();
+            io.flush().await.unwrap();
+        }
+
+        let (acceptor, trust) = loopback_tls();
+        for (extensions, allowed) in [
+            ("250-mx\r\n250 CHUNKING\r\n", false),
+            ("250-mx\r\n250 BINARYMIME\r\n", false),
+            ("250-mx\r\n250-CHUNKING\r\n250 BINARYMIME\r\n", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = async {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                tcp.write_all(b"220 ready\r\n").await.unwrap();
+                exchange(
+                    &mut tcp,
+                    EHLO,
+                    b"250-mx\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250 STARTTLS\r\n",
+                )
+                .await;
+                exchange(&mut tcp, b"STARTTLS\r\n", b"220 begin TLS\r\n").await;
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                exchange(&mut tls, EHLO, extensions.as_bytes()).await;
+                if allowed {
+                    exchange(
+                        &mut tls,
+                        b"MAIL FROM:<> BODY=BINARYMIME\r\n",
+                        b"250 sender\r\n",
+                    )
+                    .await;
+                    exchange(&mut tls, b"RCPT TO:<b@mx.test>\r\n", b"250 recipient\r\n").await;
+                    let mut frame = format!("BDAT {} LAST\r\n", RAW.len()).into_bytes();
+                    frame.extend_from_slice(RAW);
+                    exchange(&mut tls, &frame, b"250 queued\r\n").await;
+                }
+                // Immediately after EHLO on refusal, or after the last BDAT
+                // octet on success. This also detects any extra DATA delimiter.
+                exchange(&mut tls, b"NOOP\r\n", b"250 clean\r\n").await;
+            };
+            let client = async {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut session = Session::new(tcp, Timeouts::default());
+                assert_eq!(session.line().await.unwrap(), "220 ready");
+                assert!(session.ehlo("mail.example.test").await.unwrap());
+                assert!(session.extensions.chunking && session.extensions.binary_mime);
+                let mut session = session
+                    .upgrade(
+                        "mx.posttls.test",
+                        "mail.example.test",
+                        trust.clone(),
+                        None,
+                        setjoin_tls::client_provider_with_pqc(true),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.into_failure().error)
+                    .unwrap();
+                let body = session.envelope("", "b@mx.test", RAW, true).await;
+                if allowed {
+                    let body = body.map_err(|e| e.error).unwrap();
+                    let reply = session.transfer(body).await.map_err(|e| e.error).unwrap();
+                    assert!(reply.tls);
+                    assert_eq!(reply.code, 250);
+                    assert_eq!(reply.text, "250 queued");
+                } else {
+                    let Err(failure) = body else {
+                        panic!("binary envelope admitted after capability loss");
+                    };
+                    assert_eq!(failure.code, 0);
+                    assert_eq!(
+                        failure.error,
+                        "mail from: binary transfer requires CHUNKING and BINARYMIME"
+                    );
+                }
+                assert_eq!(session.command("NOOP").await.unwrap(), "250 clean");
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(peer, client);
+            })
+            .await
+            .expect("bounded STARTTLS loopback exchange");
+        }
+    }
+
+    #[tokio::test]
+    async fn starttls_reports_post_tls_ehlo_failure_when_peer_drops_after_handshake() {
+        let (acceptor, trust) = loopback_tls();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1243,7 +1345,6 @@ mod tests {
         });
 
         let provider = setjoin_tls::client_provider_with_pqc(true);
-        let trust = Arc::new(dane::Trust::new(vec![cert.der().clone()]));
         let tcp = TcpStream::connect(addr).await.unwrap();
         let sess = Session::new(tcp, Timeouts::default());
         let err = match sess
