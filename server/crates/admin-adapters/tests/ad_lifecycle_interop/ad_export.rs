@@ -252,8 +252,14 @@ async fn observe(reader: &WorkerPool, source: &Source, domain: i64, step: usize)
     assert_eq!(row.get::<_, i64>(9), 2 * count);
     let revocation: Option<i64> = row.get(6);
     assert_eq!(revocation.is_some(), step > 0);
+    let user_id: i64 = row.get(0);
+    let mailbox_id: i64 = row.get(1);
+    assert_ne!(
+        user_id, mailbox_id,
+        "AD fixture must distinguish account scopes"
+    );
     Receipt {
-        identity: (row.get(0), row.get(1), row.get(2)),
+        identity: (user_id, mailbox_id, row.get(2)),
         batch: row.get(3),
         events: (row.get(4), row.get(5)),
         revocation,
@@ -338,7 +344,13 @@ async fn replay_disable(source: &Source, disabled: &Receipt) {
     tx.commit().await.unwrap();
 }
 
-async fn check_source_conflict(reader: &WorkerPool, mut other: Source, user: i64) {
+async fn check_source_conflict(
+    reader: &WorkerPool,
+    mut other: Source,
+    source: &Source,
+    domain: i64,
+    active: &Receipt,
+) {
     // Even an identical GUID and address belong to a different namespace
     // here. The second instance gets no export: it must resume the first batch.
     let mut blocked = None;
@@ -366,7 +378,7 @@ async fn check_source_conflict(reader: &WorkerPool, mut other: Source, user: i64
                AND NOT EXISTS (SELECT FROM user_identity_links WHERE source_id=s.id)
                AND NOT EXISTS (SELECT FROM identity_link_events WHERE source_id=s.id
                       AND action IN ('source_entry_applied','source_cursor_committed'))",
-            &[(&other.id, Type::INT8), (&GUID, Type::TEXT), (&user, Type::INT8),
+            &[(&other.id, Type::INT8), (&GUID, Type::TEXT), (&active.identity.0, Type::INT8),
               (&SNAPSHOTS[0].usn.to_string(), Type::TEXT)]).await;
         tx.commit().await.unwrap();
         assert_eq!(row.get::<_, i32>(2), attempt);
@@ -374,6 +386,7 @@ async fn check_source_conflict(reader: &WorkerPool, mut other: Source, user: i64
         if let Some(first) = blocked.replace(ids.clone()) {
             assert_eq!(ids, first);
         }
+        assert_eq!(observe(reader, source, domain, 2).await, *active);
         other.worker.instance = new_uuid();
     }
 }
@@ -398,6 +411,20 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
     )
     .await
     .get::<_, i64>(0);
+    // ARCH-003 and the conformance fixture contract require divergent IDs.
+    // Both sequences increment by one in this private clone. Compare their
+    // positions before provision_account allocates the real pair, including
+    // on templates built without the lane's sequence offsets.
+    let aligned = one(
+        &mut tx,
+        "SELECT nextval('public.users_id_seq') = nextval('public.mailboxes_id_seq')",
+        &[],
+    )
+    .await
+    .get::<_, bool>(0);
+    if aligned {
+        one(&mut tx, "SELECT nextval('public.mailboxes_id_seq')", &[]).await;
+    }
     let source = Source::seed(&mut tx, &writer).await;
     let other = Source::seed(&mut tx, &writer).await;
     tx.commit().await.unwrap();
@@ -453,6 +480,5 @@ pub(super) async fn exercise(worker: url::Url, clone: String, domain: &'static s
         previous = snapshot.usn;
         receipts.push(receipt);
     }
-    check_source_conflict(&reader, other, receipts[0].identity.0).await;
-    assert_eq!(observe(&reader, &source, domain, 2).await, receipts[2]);
+    check_source_conflict(&reader, other, &source, domain, &receipts[2]).await;
 }
