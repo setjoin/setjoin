@@ -1991,12 +1991,10 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
         .find(|n| n.has_tag_name((SOAP, "Body")))?;
     let operation = body.first_element_child()?;
     if !operation.has_tag_name((M, op.name()))
-        || operation.attributes().any(|a| {
-            op != FindItem
-                || a.namespace().is_some()
-                || a.name() != "Traversal"
-                || a.value() != "Shallow"
-        })
+        || (op == FindItem && operation.attribute("Traversal") != Some("Shallow"))
+        || operation
+            .attributes()
+            .any(|a| op != FindItem || a.namespace().is_some() || a.name() != "Traversal")
         || operation
             .descendants()
             .filter(|n| n.is_text() && !n.text().unwrap_or("").trim().is_empty())
@@ -2147,7 +2145,11 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
         {
             return None;
         }
-        limit = count.text()?.parse::<i32>().ok()?.min(100);
+        let requested = count.text()?.parse::<i32>().ok()?;
+        if !(1..=512).contains(&requested) {
+            return None;
+        }
+        limit = requested.min(100);
     }
     (fields.next().is_none() && offset >= 0 && (1..=100).contains(&limit)).then_some(
         ItemRead::Page {
@@ -2309,7 +2311,7 @@ impl GetItemShape {
         for (id, key) in items {
             // The reducer returns one row per found ID, in storage order.
             // Resolve each input separately against that single revision.
-            let error = match found.get(id) {
+            let error = match found.get(id).map(|row| self.field(row)).transpose()? {
                 None => "ErrorItemNotFound",
                 Some(_)
                     if key
@@ -2318,8 +2320,8 @@ impl GetItemShape {
                 {
                     "ErrorInvalidChangeKey"
                 }
-                Some(row) => {
-                    let message = message_xml(*id, revision, self.field(row)?);
+                Some(field) => {
+                    let message = message_xml(*id, revision, field);
                     messages.push_str(&format!(
                         r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{message}</m:Items></m:GetItemResponseMessage>"#
                     ));
@@ -2975,6 +2977,8 @@ mod tests {
             item_read(FindItem, find.as_bytes()),
             Some(ItemRead::Page { offset: 0, .. })
         ));
+        let missing = find.replace(" Traversal='Shallow'", "");
+        assert!(item_read(FindItem, missing.as_bytes()).is_none());
         let delegated = find.replace("/>", "><t:Mailbox/></t:DistinguishedFolderId>");
         assert!(item_read(FindItem, delegated.as_bytes()).is_none());
         let sync = soap(&format!("<m:SyncFolderItems>{shape}<m:SyncFolderId>{inbox}</m:SyncFolderId><m:MaxChangesReturned>30</m:MaxChangesReturned></m:SyncFolderItems>"));
@@ -2982,6 +2986,15 @@ mod tests {
             item_read(SyncFolderItems, sync.as_bytes()),
             Some(ItemRead::Page { limit: 30, .. })
         ));
+        let maximum = sync.replace(">30<", ">512<");
+        assert!(matches!(
+            item_read(SyncFolderItems, maximum.as_bytes()),
+            Some(ItemRead::Page { limit: 100, .. })
+        ));
+        for value in [0, 513, i32::MAX] {
+            let invalid = sync.replace(">30<", &format!(">{value}<"));
+            assert!(item_read(SyncFolderItems, invalid.as_bytes()).is_none());
+        }
         for op in [GetItem, FindItem, SyncFolderItems] {
             let response = item_response(op, &message_xml(13, 7, None));
             assert!(ews_soap::validate_response(response.as_bytes(), op).is_ok());
@@ -3038,7 +3051,7 @@ mod tests {
         let batch = get.replace(&extra, "").replace(item, &item.repeat(2));
         assert!(matches!(item_read(GetItem, batch.as_bytes()),
             Some(ItemRead::Get { items, shape: GetItemShape::IdOnly }) if items.len() == 2));
-        let find = soap(&format!("<m:FindItem>{shape}<m:ParentFolderIds><t:FolderId Id='1'/></m:ParentFolderIds></m:FindItem>"));
+        let find = soap(&format!("<m:FindItem Traversal='Shallow'>{shape}<m:ParentFolderIds><t:FolderId Id='1'/></m:ParentFolderIds></m:FindItem>"));
         let sync = soap(&format!("<m:SyncFolderItems>{shape}<m:SyncFolderId><t:FolderId Id='1'/></m:SyncFolderId><m:MaxChangesReturned>5</m:MaxChangesReturned></m:SyncFolderItems>"));
         assert!(item_read(FindItem, find.as_bytes()).is_none());
         assert!(item_read(SyncFolderItems, sync.as_bytes()).is_none());
@@ -3114,7 +3127,7 @@ mod tests {
         }
         let folder = "<t:FolderId Id='1'/>";
         let find = soap(&format!(
-            "<m:FindItem>{shape}<m:ParentFolderIds>{folder}</m:ParentFolderIds></m:FindItem>"
+            "<m:FindItem Traversal='Shallow'>{shape}<m:ParentFolderIds>{folder}</m:ParentFolderIds></m:FindItem>"
         ));
         let sync = soap(&format!(
             "<m:SyncFolderItems>{shape}<m:SyncFolderId>{folder}</m:SyncFolderId>\
@@ -3122,6 +3135,32 @@ mod tests {
         ));
         assert!(item_read(FindItem, find.as_bytes()).is_none());
         assert!(item_read(SyncFolderItems, sync.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn get_item_stale_key_does_not_mask_invalid_stored_fields() {
+        let items = [(13, Some("13-6".to_owned()))];
+        for (shape, valid, invalid) in [
+            (
+                GetItemShape::IdAndSubject,
+                json!({"id":"13","subject":"ok"}),
+                json!({"id":"13","subject":false}),
+            ),
+            (
+                GetItemShape::IdAndTextBody,
+                json!({"id":"13","bodyText":"ok","cryptoType":null}),
+                json!({"id":"13","bodyText":"ok"}),
+            ),
+        ] {
+            let render = |row: Value| {
+                let data = json!({"accountId":"3","state":"7","list":[row],"notFound":null});
+                shape.response(3, &items, &data.to_string())
+            };
+            let fault = render(valid).unwrap();
+            assert!(fault.contains("ErrorInvalidChangeKey"));
+            assert!(!fault.contains("<m:Items>"));
+            assert_eq!(render(invalid), Err(StatusCode::SERVICE_UNAVAILABLE));
+        }
     }
 
     #[test]
