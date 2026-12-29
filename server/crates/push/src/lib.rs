@@ -231,8 +231,15 @@ pub async fn doctor() -> Vec<Status> {
     }
     statuses
 }
-fn hex(payload: &[u8]) -> String {
-    payload.iter().map(|b| format!("{b:02x}")).collect()
+const HMS_DATA_BYTES: usize = 4096;
+// FCM counts both keys and values in the data map for a single device.
+const FCM_DATA_VALUE_BYTES: usize = 4096 - "data".len();
+
+fn hex(payload: &[u8], max_bytes: usize) -> Option<String> {
+    if payload.len() > max_bytes / 2 {
+        return None;
+    }
+    Some(payload.iter().map(|b| format!("{b:02x}")).collect())
 }
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -249,8 +256,10 @@ fn provider_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 async fn hms_send(app: &str, secret: &str, device: &str, payload: &[u8]) -> Result<(), String> {
+    let data = hex(payload, HMS_DATA_BYTES).ok_or("hms: payload too large")?;
     let token = hms_oauth(app, secret).await.map_err(|e| scrub(&e))?;
-    let body = serde_json::json!({"message":{"token":[device],"data":hex(payload),"android":{"urgency":"HIGH"}}});
+    let body =
+        serde_json::json!({"message":{"token":[device],"data":data,"android":{"urgency":"HIGH"}}});
     let endpoint = format!("https://push-api.cloud.huawei.com/v3/{app}/messages:send");
     let client = provider_client().map_err(|e| format!("hms send: {}", e.without_url()))?;
     let response = client
@@ -294,6 +303,7 @@ async fn fcm_send(
     device: &str,
     payload: &[u8],
 ) -> Result<(), String> {
+    let data = hex(payload, FCM_DATA_VALUE_BYTES).ok_or("fcm: payload too large")?;
     if token.as_ref().is_none_or(|t| !t.reusable(now())) {
         *token = Some(
             fcm_oauth(sa)
@@ -301,7 +311,7 @@ async fn fcm_send(
                 .map_err(|e| format!("fcm token: {}", scrub(&e)))?,
         );
     }
-    let body = serde_json::json!({"message":{"token":device,"data":{"data":hex(payload)},"android":{"priority":"high"}}});
+    let body = serde_json::json!({"message":{"token":device,"data":{"data":data},"android":{"priority":"high"}}});
     let endpoint = format!(
         "https://fcm.googleapis.com/v1/projects/{}/messages:send",
         sa["project_id"].as_str().unwrap_or_default()
@@ -513,6 +523,14 @@ fn fcm_token(value: &serde_json::Value, at: u64) -> Result<Token, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hex_payload_limits_count_encoded_values_and_fcm_key() {
+        for (limit, size) in [(FCM_DATA_VALUE_BYTES, 2046), (HMS_DATA_BYTES, 2048)] {
+            assert_eq!(hex(&vec![0xab; size], limit), Some("ab".repeat(size)));
+            assert_eq!(hex(&vec![0xab; size + 1], limit), None);
+        }
+    }
 
     #[test]
     fn fcm_cache_requires_a_valid_lifetime_and_discards_rejected_tokens() -> Result<(), String> {

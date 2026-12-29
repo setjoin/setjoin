@@ -140,6 +140,35 @@ fn webpush_requires_exact_authentication_secret_length() {
 }
 
 #[test]
+fn webpush_rejects_malformed_key_encodings() {
+    isolated("webpush_rejects_malformed_key_encodings", async {
+        let (mut set, _) = build();
+        let mut sub: serde_json::Value =
+            serde_json::from_str(&subscription("urn:example:subscription")).unwrap();
+        for (field, padding, error) in [
+            ("auth", "==", "webpush send: invalid authentication secret"),
+            ("p256dh", "=", "webpush send: invalid public key"),
+        ] {
+            let raw = sub["keys"][field].as_str().unwrap().to_owned();
+            for invalid in [format!("{raw}{padding}="), format!("\r\n{raw}")] {
+                sub["keys"][field] = json!(invalid);
+                assert_eq!(refusal(&mut set, &sub.to_string(), b"").await, error);
+            }
+            sub["keys"][field] = json!(format!("{raw}{padding}"));
+        }
+        assert_eq!(
+            refusal(&mut set, &sub.to_string(), b"").await,
+            "webpush send: missing endpoint host"
+        );
+        sub["keys"]["auth"] = json!(format!("{}B", "A".repeat(21)));
+        assert_eq!(
+            refusal(&mut set, &sub.to_string(), b"").await,
+            "webpush send: invalid authentication secret"
+        );
+    });
+}
+
+#[test]
 fn malformed_subscriptions_fail_before_delivery() {
     isolated("malformed_subscriptions_fail_before_delivery", async {
         let (mut set, _) = build();
@@ -234,7 +263,7 @@ fn transient_failures_return_to_worker_without_transport_backoff() {
     isolated(
         "transient_failures_return_to_worker_without_transport_backoff",
         async {
-            for status in [429, 503] {
+            for status in [101, 429, 503] {
                 assert_eq!(
                     deliver_once(status, b"private notification").await,
                     Err(format!("webpush: HTTP {status}"))

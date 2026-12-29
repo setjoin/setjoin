@@ -105,6 +105,20 @@ fn valid_device_segment(device: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
+fn alert_body(payload: &[u8]) -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    const LIMIT: usize = 4096;
+    const TOO_LARGE: &str = "apns2 push: payload too large";
+    if payload.len() > LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    let body = serde_json::json!({"aps":{"content-available":1,"mutable-content":1,"alert":{"title":"SetJoin","body":"You have a new notification"}},"data":STANDARD.encode(payload)}).to_string();
+    if body.len() > LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(body)
+}
+
 pub(crate) async fn send(
     identity: &[u8],
     cached: &mut Option<reqwest::Client>,
@@ -113,10 +127,10 @@ pub(crate) async fn send(
     device: &str,
     payload: &[u8],
 ) -> Result<(), String> {
-    use base64::engine::general_purpose::STANDARD;
     if !valid_device_segment(device) {
         return Err("apns2 push: invalid device token".into());
     }
+    let body = alert_body(payload)?;
     let host = if production {
         "api.push.apple.com"
     } else {
@@ -149,14 +163,13 @@ pub(crate) async fn send(
         );
     }
     let client = cached.as_ref().ok_or("apns2 push: missing client")?;
-    let body = serde_json::json!({"aps":{"content-available":1,"mutable-content":1,"alert":{"title":"SetJoin","body":"You have a new notification"}},"data":STANDARD.encode(payload)});
     let response = client
         .post(format!("https://{host}/3/device/{device}"))
         .header("apns-topic", bundle)
         .header("apns-push-type", "alert")
         .header("apns-priority", "10")
         .header("content-type", "application/json; charset=utf-8")
-        .body(body.to_string())
+        .body(body)
         .send()
         .await
         .map_err(|e| format!("apns2 push: {}", scrub(&e.to_string())))?;
@@ -174,17 +187,45 @@ pub(crate) async fn send(
     let body: serde_json::Value =
         serde_json::from_slice(&response.bytes().await.unwrap_or_default()).unwrap_or_default();
     let reason = body["reason"].as_str().unwrap_or_default();
-    if status == 410 || matches!(reason, "Unregistered" | "BadDeviceToken") {
-        return Err(format!(
-            "apns2 rejected {reason}: push: device token no longer registered"
-        ));
+    Err(rejection(status, reason, &id))
+}
+
+fn rejection(status: u16, reason: &str, id: &str) -> String {
+    if status == 410 || (status == 400 && reason == "BadDeviceToken") {
+        return format!("apns2 rejected {reason}: push: device token no longer registered");
     }
-    Err(format!("apns2 rejected: {reason} {id}"))
+    format!("apns2 rejected: {reason} {id}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_limit_includes_json_and_base64_padding() -> Result<(), String> {
+        assert_eq!(alert_body(&[0; 2976])?.len(), 4094);
+        assert_eq!(
+            alert_body(&[0; 2977]),
+            Err("apns2 push: payload too large".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retryable_status_cannot_retire_a_device() {
+        for (status, reason) in [(400, "BadDeviceToken"), (410, "Unregistered")] {
+            assert_eq!(
+                rejection(status, reason, "id"),
+                format!("apns2 rejected {reason}: push: device token no longer registered")
+            );
+            for retry in [429, 500, 503] {
+                assert_eq!(
+                    rejection(retry, reason, "id"),
+                    format!("apns2 rejected: {reason} id")
+                );
+            }
+        }
+    }
 
     #[test]
     fn device_must_be_a_single_unchanged_path_segment() {

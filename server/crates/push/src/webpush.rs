@@ -18,6 +18,18 @@ fn extract(salt: &[u8], key: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+fn subscription_key<const N: usize>(value: &serde_json::Value) -> Option<[u8; N]> {
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+    let encoded = value.as_str()?;
+    let decoder = if encoded.ends_with('=') {
+        URL_SAFE
+    } else {
+        URL_SAFE_NO_PAD
+    };
+    let mut key = [0; N];
+    (decoder.decode_slice(encoded, &mut key).ok()? == N).then_some(key)
+}
+
 pub(crate) async fn send(
     private: &[u8],
     subject: &str,
@@ -27,24 +39,11 @@ pub(crate) async fn send(
     let sub: serde_json::Value =
         serde_json::from_str(device).map_err(|e| format!("webpush subscription: {e}"))?;
     let endpoint = sub["endpoint"].as_str().unwrap_or_default();
-    let peer = raw_url_decode(
-        sub["keys"]["p256dh"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches('='),
-    )
-    .map_err(|e| format!("webpush send: {e}"))?;
-    let auth = raw_url_decode(
-        sub["keys"]["auth"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches('='),
-    )
-    .map_err(|e| format!("webpush send: {e}"))?;
     // RFC 8291 section 3.2 requires a 16-octet authentication secret.
-    if auth.len() != 16 {
-        return Err("webpush send: invalid authentication secret".into());
-    }
+    let auth = subscription_key::<16>(&sub["keys"]["auth"])
+        .ok_or("webpush send: invalid authentication secret")?;
+    let peer =
+        subscription_key::<65>(&sub["keys"]["p256dh"]).ok_or("webpush send: invalid public key")?;
     let rng = SystemRandom::new();
     let sender = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng)
         .map_err(|_| "webpush send: could not generate key")?;
@@ -53,7 +52,7 @@ pub(crate) async fn send(
         .map_err(|_| "webpush send: could not generate key")?;
     let secret = agreement::agree_ephemeral(
         sender,
-        &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &peer),
+        &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer.as_slice()),
         |key| key.to_vec(),
     )
     .map_err(|_| "webpush send: invalid public key")?;
@@ -175,7 +174,7 @@ pub(crate) async fn send(
             "webpush gone {status}: push: device token no longer registered"
         ));
     }
-    if status >= 300 {
+    if !response.status().is_success() {
         return Err(format!("webpush: HTTP {status}"));
     }
     Ok(())
