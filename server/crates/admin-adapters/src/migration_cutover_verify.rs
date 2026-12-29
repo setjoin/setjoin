@@ -510,8 +510,10 @@ pub enum RecoveryFailure {
     Reconciliation(Ledger),
 }
 
-/// Verify cutover first, then require exactly one authoritative delivery per
-/// original and newly accepted identity, in the target naming scheme.
+/// Verify one mailbox's cutover, then require exactly one authoritative delivery
+/// per original and newly accepted identity in the target naming scheme.
+/// The originals must establish one exact logical owner for the new delivery.
+/// This checks consistency of offline evidence and grants no authority.
 pub fn verify_recovery(
     source: &Snapshot,
     target_at_cutover: &Snapshot,
@@ -544,7 +546,7 @@ pub fn verify_recovery(
             target: drill.target_pending,
         });
     }
-    let ledger = reconcile(
+    let mut ledger = reconcile(
         target_at_cutover,
         Some(drill.new_mail),
         Side::Accepted,
@@ -552,6 +554,15 @@ pub fn verify_recovery(
         Side::Recovered,
         &Mapping::default(),
     );
+    // Acceptance and recovery can agree on the wrong mailbox. Only the verified
+    // originals establish the baseline, and aliases cannot substitute for it.
+    let originals = &source.messages;
+    if originals.is_empty() || originals.iter().any(|m| m.owner != drill.new_mail.owner) {
+        let differences = ledger.by_id.entry(drill.new_mail.id.clone()).or_default();
+        if let Err(index) = differences.binary_search(&Difference::Owner) {
+            differences.insert(index, Difference::Owner);
+        }
+    }
     if ledger.allows_cutover() {
         Ok(())
     } else {

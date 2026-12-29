@@ -219,6 +219,133 @@ fn batches_with_identical_delivery_ids_and_bytes_cannot_exchange_owners() {
 }
 
 #[test]
+fn recovery_checks_the_accepted_owner_even_when_both_new_records_agree() {
+    // Exchange-first T09 (#20) uses the same mailbox as the original migration.
+    // Both independent samples intentionally reuse delivery IDs and MIME bytes.
+    for action in [RecoveryAction::Replay, RecoveryAction::RestoreAndReconcile] {
+        for (owner, foreign) in [(ALPHA, BETA), (BETA, ALPHA)] {
+            let baseline = batch(owner, &["old", "other"]);
+            let check = |accepted: &Message, recovered: &Snapshot| {
+                verify_recovery(
+                    &baseline,
+                    &baseline,
+                    &Mapping::default(),
+                    &RecoveryDrill {
+                        action,
+                        ..replay(accepted, recovered)
+                    },
+                )
+            };
+            let local = delivery("new", owner);
+            let mut recovered = batch(owner, &["new", "other", "old"]);
+            assert_eq!(check(&local, &recovered), Ok(()));
+            for other in [
+                foreign,
+                "inbox+alias@alpha.example.org",
+                "INBOX@alpha.example.org",
+            ] {
+                let accepted = delivery("new", other);
+                recovered.messages[0].owner = other.into();
+                assert_eq!(
+                    check(&accepted, &recovered),
+                    Err(RecoveryFailure::Reconciliation(discrepancy(
+                        "new",
+                        vec![Difference::Owner]
+                    )))
+                );
+            }
+
+            // Preserve the loss and changed bytes even if the owner is also wrong.
+            let accepted = delivery("new", foreign);
+            assert_eq!(
+                check(&accepted, &baseline),
+                Err(RecoveryFailure::Reconciliation(discrepancy(
+                    "new",
+                    vec![Difference::Missing, Difference::Owner]
+                )))
+            );
+            recovered.messages[0].content_sha256[0] ^= 1;
+            for restored_owner in [foreign, owner] {
+                recovered.messages[0].owner = restored_owner.into();
+                assert_eq!(
+                    check(&accepted, &recovered),
+                    Err(RecoveryFailure::Reconciliation(discrepancy(
+                        "new",
+                        vec![Difference::Owner, Difference::ContentSha256]
+                    )))
+                );
+            }
+            assert_eq!(
+                check(&delivery("old", foreign), &recovered),
+                Err(RecoveryFailure::NotNewMail)
+            );
+            recovered.messages[0] = delivery("new", owner);
+            assert_eq!(check(&local, &recovered), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn single_mailbox_recovery_needs_one_distinct_owner_even_when_batch_fidelity_passes() {
+    let mut mixed = batch(ALPHA, &["first", "second"]);
+    mixed.messages[1].owner = BETA.into();
+    let mut reversed = mixed.clone();
+    reversed.messages.reverse();
+    let mapping = Mapping::default();
+    for baseline in [Snapshot::default(), mixed, reversed] {
+        assert!(verify_fidelity(&baseline, &baseline, &mapping).allows_cutover());
+        let accepted = delivery("new", ALPHA);
+        let mut recovered = baseline.clone();
+        recovered.messages.push(delivery("new", ALPHA));
+        for action in [RecoveryAction::Replay, RecoveryAction::RestoreAndReconcile] {
+            let drill = RecoveryDrill {
+                action,
+                ..replay(&accepted, &recovered)
+            };
+            assert_eq!(
+                verify_recovery(&baseline, &baseline, &mapping, &drill),
+                Err(RecoveryFailure::Reconciliation(discrepancy(
+                    "new",
+                    vec![Difference::Owner]
+                )))
+            );
+        }
+    }
+}
+
+#[test]
+fn blank_owners_keep_their_evidence_side_and_block_at_the_first_invalid_stage() {
+    let mapping = Mapping::default();
+    let invalid = batch(" ", &["old"]);
+    let accepted = delivery("new", " ");
+    let mut recovered = batch(ALPHA, &["old"]);
+    recovered.messages.push(delivery("new", " "));
+    let drill = replay(&accepted, &recovered);
+    assert_eq!(
+        verify_recovery(&invalid, &invalid, &mapping, &drill),
+        Err(RecoveryFailure::CutoverBlocked(discrepancy(
+            "old",
+            vec![
+                Difference::InvalidIdentity(Side::Source),
+                Difference::InvalidIdentity(Side::Target),
+            ]
+        )))
+    );
+    let valid = batch(ALPHA, &["old"]);
+    assert_eq!(
+        verify_recovery(&valid, &valid, &mapping, &drill),
+        Err(RecoveryFailure::Reconciliation(discrepancy(
+            "new",
+            vec![
+                Difference::InvalidIdentity(Side::Accepted),
+                Difference::InvalidIdentity(Side::Recovered),
+                Difference::Owner,
+            ]
+        )))
+    );
+}
+
+#[test]
 fn restore_reconciles_new_delivery_owner_and_attachment_after_folder_mapping() {
     use setjoin_admin_adapters::migration_cutover_verify::{
         verify_recovery, Attachment, Difference, Ledger, Mapping, Message, RecoveryAction,
