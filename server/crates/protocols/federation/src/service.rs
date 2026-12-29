@@ -19,7 +19,7 @@ use crate::{
         encode_ephemeral, encode_ephemeral_dm, Sender, TokenBucket, EPHEMERAL_BUCKET,
         EPHEMERAL_REFILL,
     },
-    stream::{dial, listen, AnchorLookup, Bounds, PeerStream},
+    stream::{authorize_peer, dial, listen, AnchorLookup, Bounds, PeerStream},
     trust::{Anchor, Identity},
     wire::Hello,
 };
@@ -407,6 +407,10 @@ impl Service {
             _ = ctx.cancelled() => return,
             result = (self.list_allow)() => result,
         };
+        if !self.flags.federation_enabled() {
+            self.drop_all();
+            return;
+        }
         let peers = match listed {
             Ok(p) => p,
             Err(e) => {
@@ -604,7 +608,7 @@ impl Service {
                 }
             };
             let hello = Hello::new(&self.cfg.local_domain);
-            let stream = match dial(
+            let dialed = match dial(
                 &ctx,
                 self.flags.as_ref(),
                 &endpoint,
@@ -615,7 +619,11 @@ impl Service {
             )
             .await
             {
-                Ok(s) => s,
+                Ok(s) => self.admit_dialed(&ctx, s).await,
+                Err(e) => Err(e),
+            };
+            let stream = match dialed {
+                Ok(stream) => stream,
                 Err(e) => {
                     self.log.warn(format!(
                         "federation: dial failed peer={peer} target={} port={} error={e}",
@@ -642,6 +650,29 @@ impl Service {
                 return;
             }
         }
+    }
+
+    // Anchor lookup includes disabled rows. Check local policy after the
+    // handshake, before exposing a sender or resetting retry backoff.
+    async fn admit_dialed(
+        &self,
+        ctx: &CancellationToken,
+        stream: PeerStream,
+    ) -> Result<PeerStream, FedError> {
+        let authorization = tokio::time::timeout(
+            self.cfg.bounds.lookup_authorize_timeout,
+            authorize_peer(self.db.as_ref(), &stream.domain, "dm"),
+        );
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return Err(FedError::other("context canceled")),
+            result = authorization => result,
+        };
+        result.map_err(|_| FedError::other("federation: outbound authorization timed out"))??;
+        if !self.flags.federation_enabled() {
+            return Err(FedError::Disabled);
+        }
+        Ok(stream)
     }
 
     fn register_stream(&self, peer: &str, stream: &Arc<PeerStream>) {
@@ -924,6 +955,76 @@ mod tests {
             Logger::discard(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn disable_during_allowlist_read_evicts_even_on_lookup_error() {
+        for failed in [false, true] {
+            let mut service = pending_service();
+            let peer = "alpha.test";
+            let enabled = Arc::new(AtomicBool::new(true));
+            let inner = Arc::get_mut(&mut service).unwrap();
+            inner.flags = enabled.clone();
+            inner.list_allow = Arc::new(move || {
+                let enabled = enabled.clone();
+                Box::pin(async move {
+                    enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+                    if failed {
+                        return Err(FedError::other("allow-list unavailable"));
+                    }
+                    Ok(vec![AllowlistPeer {
+                        domain: peer.into(),
+                        scope: "dm".into(),
+                    }])
+                })
+            });
+            let stream = Arc::new(PeerStream::new(
+                peer,
+                Hello::new(peer),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ));
+            service.register_stream(peer, &stream);
+            service.reconcile_once(&CancellationToken::new()).await;
+            assert!(stream.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_admission_refuses_withdrawn_peer_and_cancels_pending_check() {
+        struct Withdrawn;
+        impl FedDb for Withdrawn {
+            fn query<'a>(
+                &'a self,
+                sql: &'a str,
+                _params: &'a [setjoin_pg::Param<'a>],
+            ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+                assert_eq!(sql, "SELECT federation_peer_authorize($1,$2)");
+                Box::pin(async { Err("refused (SQLSTATE BZ203)".into()) })
+            }
+        }
+
+        let stream = || {
+            PeerStream::new(
+                "zz.test",
+                Hello::new("zz.test"),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            )
+        };
+        let mut service = pending_service();
+        let ctx = CancellationToken::new();
+        {
+            let mut check = std::pin::pin!(service.admit_dialed(&ctx, stream()));
+            assert!(check.as_mut().now_or_never().is_none());
+            ctx.cancel();
+            assert!(matches!(check.now_or_never(), Some(Err(_))));
+        }
+        Arc::get_mut(&mut service).unwrap().db = Arc::new(Withdrawn);
+        assert!(matches!(
+            service.admit_dialed(&CancellationToken::new(), stream()).await,
+            Err(FedError::NotAuthorized(peer)) if peer == "zz.test (scope dm)"
+        ));
     }
 
     #[tokio::test]

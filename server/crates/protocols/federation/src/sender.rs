@@ -248,6 +248,9 @@ impl Sender {
     /// in-flight window, halting on the first write failure.
     async fn drain(&self) -> Result<(), FedError> {
         loop {
+            if !self.flags.federation_enabled() {
+                return Ok(());
+            }
             let (low, limit) = {
                 let c = self
                     .cursors
@@ -332,6 +335,9 @@ impl Sender {
         let f = Frame::new(KIND_MSG, stanza, Some(env.encode()));
         // A queued frame cannot be acknowledged while an earlier write owns the stream.
         let writer = self.stream.reserve_writer().await;
+        if !self.flags.federation_enabled() {
+            return Err(FedError::Disabled);
+        }
         let prev_sent = {
             let mut c = self
                 .cursors
@@ -508,6 +514,9 @@ impl Sender {
     /// the stream is busy. A stalled write also closes the stream to preserve
     /// frame boundaries on reconnect.
     pub async fn send_ephemeral(&self, payload: Vec<u8>) -> Result<(), FedError> {
+        if !self.flags.federation_enabled() {
+            return Ok(());
+        }
         let f = Frame::new(KIND_EPHEMERAL, "", Some(payload));
         self.stream
             .try_write_frame(&f, EPHEMERAL_WRITE_TIMEOUT)
@@ -820,6 +829,53 @@ mod tests {
             assert_eq!(result, Err(FedError::other(reason)));
             assert!(stream.is_closed());
         }
+    }
+
+    #[tokio::test]
+    async fn disable_while_waiting_for_writer_preserves_cursor_and_sends_nothing() {
+        use futures_util::FutureExt;
+        use tokio::io::AsyncReadExt;
+
+        let (writer, mut peer) = tokio::io::duplex(1024);
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            writer,
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(
+            db,
+            flags.clone(),
+            "peer.test",
+            stream.clone(),
+            receiver,
+            Logger::discard(),
+        );
+        let reserved = stream.reserve_writer().await;
+        let mut expected = 0;
+        let mut queued = std::pin::pin!(sender.send_outbox_row(
+            1,
+            "s1",
+            "text/plain",
+            None,
+            "opaque".into(),
+            &mut expected,
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        flags.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(reserved);
+        assert_eq!(queued.await, Err(FedError::Disabled));
+        sender
+            .send_ephemeral(encode_ephemeral("typing", "room"))
+            .await
+            .unwrap();
+        assert!(peer.read_u8().now_or_never().is_none());
+        let cursors = sender.cursors.lock().unwrap();
+        assert_eq!((cursors.sent, cursors.acked), (0, 0));
+        assert!(cursors.pending.is_empty());
     }
 
     #[tokio::test]
