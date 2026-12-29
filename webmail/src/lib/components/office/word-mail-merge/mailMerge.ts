@@ -63,9 +63,10 @@ export function validateMailMerge(batch: MergeSnapshot, controls: MergeControls)
 	if (controls.readOnly) return block('readOnly');
 	if (!Number.isSafeInteger(recipientCount) || recipientCount < 1) return block('invalidCount');
 	if (recipientCount > RECIPIENT_CAP) return block('overCap');
-	if (!/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(revision) || revision < 1 ||
-		!validSender(batch.sender)) return block('invalidSnapshot');
-	if (batch.policy !== 'selfConfirm' && !(batch.policy === 'dualReview' && batch.reviewer?.trim())) {
+	if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(revision) || revision < 1 ||
+		typeof batch.sender !== 'string' || !validSender(batch.sender)) return block('invalidSnapshot');
+	if (batch.policy !== 'selfConfirm' && !(batch.policy === 'dualReview' &&
+		typeof batch.reviewer === 'string' && batch.reviewer.trim())) {
 		return block('invalidPolicy');
 	}
 	if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > recipientCount ||
@@ -82,7 +83,7 @@ export function validateMailMerge(batch: MergeSnapshot, controls: MergeControls)
 
 	if (delivery === 'unconfirmed') {
 		if (controls.draftOnly !== false) return stage('drafts');
-		if (!controls.reviewed) return block('review');
+		if (controls.reviewed !== true) return block('review');
 		return stage(approval === 'approved' ? 'delivery' : 'confirm');
 	}
 
@@ -95,6 +96,6 @@ export function validateMailMerge(batch: MergeSnapshot, controls: MergeControls)
 		return block('stalePosition');
 	}
 	if (controls.draftOnly !== false) return block('draftOnly');
-	if (!controls.reviewed) return block('review');
+	if (controls.reviewed !== true) return block('review');
 	return stage('resume');
 }

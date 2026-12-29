@@ -64,6 +64,7 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Dialog, Input, Radio, Select } from '$lib/components/ui';
 
 	let {
@@ -104,7 +105,9 @@
 		};
 	}
 
-	const source = $derived(value !== 'unknown' && Object.hasOwn(effects, value.effect)
+	const validSlide = $derived(typeof slideId === 'string' ? !!slideId && slideId === slideId.trim()
+		: Number.isSafeInteger(slideId) && slideId > 0);
+	const source = $derived(validSlide && value !== 'unknown' && Object.hasOwn(effects, value.effect)
 		&& Object.hasOwn(effects[value.effect].variants, value.variant) ? value : null);
 	const incoming = $derived(revoked || !source ? null : $state.snapshot(source));
 
@@ -124,8 +127,9 @@
 	}
 
 	let editor = $state(createEditor());
+	let prevKey = untrack(() => slideId);
 	$effect.pre(() => {
-		if (editor.id === slideId && editor.locked === readOnly && editor.revoked === revoked) {
+		if (Object.is(prevKey, slideId) && editor.locked === readOnly && editor.revoked === revoked) {
 			if (sameTransition(incoming, editor.incoming)) return;
 			// A controlled parent can echo the transition before or after onSave resolves.
 			if (incoming && editor.incoming &&
@@ -135,6 +139,7 @@
 			}
 		}
 		// A different slide, access mode or external transition owns its own async result.
+		prevKey = slideId;
 		editor = createEditor();
 	});
 

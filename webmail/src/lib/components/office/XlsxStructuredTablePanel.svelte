@@ -67,7 +67,8 @@
 			return 'Start with = and enter a formula, for example =A1>0.';
 		}
 		if (value.length > 8193) return 'Use at most 8,192 characters after =.';
-		const expression = value.slice(1).replace(/"(?:[^"]|"")*"/g, 'x');
+		const expression = value.slice(1).replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g,
+			token => token.startsWith('"') ? 'x' : token);
 		if (/[[\]]|#REF!/i.test(expression)) return 'Use valid A1 references in this workbook.';
 		const body = expression.replace(/'(?:[^']|'')*'/g, 'x');
 		if (/["']/.test(body)) return 'Close the quotation marks in the formula.';

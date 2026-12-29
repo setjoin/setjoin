@@ -327,6 +327,7 @@ describe('DOCX mail merge', () => {
 	});
 
 	it.each<Partial<MergeBatch>>([
+		{ sender: null as unknown as string }, { policy: 'dualReview', reviewer: 1 as unknown as string },
 		{ policy: 'unknown' }, { policy: 'dualReview' }, { approval: 'revoked' },
 		{ approval: 'invalidated' }, { approval: 'rejected' }
 	])('blocks dispatch under an unavailable policy or decision %o', async change => {
@@ -431,8 +432,11 @@ describe('DOCX mail merge', () => {
 
 	it('rejects an invalid digest and lets the operator retry preparation', async () => {
 		const { onPrepare, onDispatch } = setup();
-		onPrepare.mockReturnValueOnce('invalid');
+		onPrepare.mockReturnValueOnce('invalid').mockReturnValueOnce([digest] as unknown as string);
 		await click('Preview recipients');
+		await click('Prepare batch');
+		expect(screen.getByRole('alert')).toHaveTextContent('missing or invalid');
+		expect(tab('Approval')).toBeDisabled();
 		await click('Prepare batch');
 		expect(screen.getByRole('alert')).toHaveTextContent('missing or invalid');
 		expect(tab('Approval')).toBeDisabled();

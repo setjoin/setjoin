@@ -16,6 +16,7 @@
 	const MAX_TEXT = 16_384;
 	const MAX_AUTHOR = 512;
 	const MAX_DEPTH = 3;
+	const MAX_THREAD_DEPTH = 32;
 	const invalidXml = /[^\t\n\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
 	const clean = (text: string) => text.replace(/\p{Bidi_Control}/gu, '');
 	const validId = (id: number) => Number.isInteger(id) && id >= 0 && id <= 0xffff_ffff;
@@ -35,7 +36,7 @@
 	}
 
 	function readMessage({ id, author, body, timestampUtc }: Message): Message | null {
-		if (!validId(id) || typeof author !== 'string' || author.length > MAX_AUTHOR ||
+		if (typeof author !== 'string' || author.length > MAX_AUTHOR ||
 			/[\t\n]/.test(author) || invalidXml.test(author) ||
 			typeof body !== 'string' || body.length > MAX_TEXT || invalidXml.test(body) ||
 			!validTimestamp(timestampUtc)) return null;
@@ -45,15 +46,17 @@
 		return { id, author: name, body: text, timestampUtc };
 	}
 
-	function readThreads(threads: readonly DocxCommentThread[] | null) {
+	function readThreads(threads: readonly DocxCommentThread[] | null, mode: 'display' | 'targets') {
 		if (!isList(threads) || threads.length > MAX_COMMENTS) return null;
 		const ids = new SvelteSet<number>();
+		const replyTargets = new SvelteSet<number>();
 		const groups: Thread[] = [];
 		for (const root of threads) {
-			if (!root || typeof root.resolved !== 'boolean' || !isList(root.replies) ||
-				ids.size + 1 + root.replies.length > MAX_COMMENTS || 'parentId' in root) return null;
+			if (!root || typeof root.resolved !== 'boolean' || !isList(root.replies) || 'parentId' in root) return null;
+			const expected = ids.size + 1 + root.replies.length;
+			if (expected > MAX_COMMENTS) return null;
 			const { anchorText: anchor = '' } = root;
-			if (typeof anchor !== 'string' || anchor.length > MAX_TEXT || invalidXml.test(anchor)) return null;
+			if (mode === 'display' && (typeof anchor !== 'string' || anchor.length > MAX_TEXT || invalidXml.test(anchor))) return null;
 
 			const children = new SvelteMap<number, Message[]>();
 			for (const reply of root.replies) {
@@ -66,25 +69,34 @@
 			// Iterative preorder keeps siblings stable even when a child precedes its parent.
 			const rows: Row[] = [];
 			const stack: { message: Message; depth: number; parentAuthor?: string }[] = [
-				{ message: root, depth: 0 }
+				{ message: root, depth: 1 }
 			];
 			while (stack.length) {
 				const entry = stack.pop();
 				if (!entry) break;
-				const message = readMessage(entry.message);
-				if (!message || ids.has(message.id)) return null;
+				const message = mode === 'display' ? readMessage(entry.message) : entry.message;
+				if (!message || !validId(message.id) || ids.has(message.id) || entry.depth > MAX_THREAD_DEPTH) return null;
 				ids.add(message.id);
-				rows.push({ ...message, depth: entry.depth, parentAuthor: entry.parentAuthor });
-				const depth = Math.min(entry.depth + 1, MAX_DEPTH);
+				if (entry.depth < MAX_THREAD_DEPTH) replyTargets.add(message.id);
+				if (mode === 'display') {
+					rows.push({ ...message, depth: Math.min(entry.depth - 1, MAX_DEPTH), parentAuthor: entry.parentAuthor });
+				}
+				const depth = entry.depth + 1;
 				for (const child of children.get(message.id)?.reverse() ?? []) {
 					stack.push({ message: child, depth, parentAuthor: message.author });
 				}
 			}
 			// Orphans, cross-thread links and disconnected cycles never reach the root.
-			if (rows.length !== root.replies.length + 1) return null;
-			groups.push({ id: root.id, resolved: root.resolved, anchor: clean(anchor), rows });
+			if (ids.size !== expected) return null;
+			if (mode === 'display') groups.push({ id: root.id, resolved: root.resolved, anchor: clean(anchor), rows });
 		}
-		return { groups, full: ids.size === MAX_COMMENTS };
+		const full = ids.size === MAX_COMMENTS;
+		if (full) replyTargets.clear();
+		return { groups, full, replyTargets };
+	}
+
+	export function commentReplyTargets(threads: readonly DocxCommentThread[]) {
+		return readThreads(threads, 'targets')?.replyTargets;
 	}
 
 	const en = {
@@ -131,7 +143,7 @@
 
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	const snapshot = $derived(readThreads(threads));
+	const snapshot = $derived(readThreads(threads, 'display'));
 	const writable = $derived(canReview === true && typeof onReview === 'function' && snapshot !== null);
 
 	// A replacement snapshot or a permission change invalidates drafts and late completions.
@@ -152,7 +164,7 @@
 	});
 
 	async function edit(parentId: number, open: boolean) {
-		if (!editor.canReply || saving || (open && locked)) return;
+		if (!editor.canReply || saving || (open && (locked || !snapshot?.replyTargets.has(parentId)))) return;
 		editor.parentId = open ? parentId : null;
 		editor.text = '';
 		editor.invalid = editor.failed = false;
@@ -224,7 +236,7 @@
 							<p class="body"><bdi dir="auto">{row.body}</bdi></p>
 							<div class="actions">
 								{#if editor.parentId !== row.id}
-									<Button variant="ghost" id="{uid}-reply-{row.id}" disabled={locked || !editor.canReply}
+									<Button variant="ghost" id="{uid}-reply-{row.id}" disabled={locked || !snapshot.replyTargets.has(row.id)}
 										aria-label="{labels.replyTo} {row.author}" onclick={() => void edit(row.id, true)}>
 										{labels.reply}
 									</Button>

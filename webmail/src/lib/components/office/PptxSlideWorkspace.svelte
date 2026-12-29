@@ -63,6 +63,7 @@
 	function railKey(event: KeyboardEvent, index: number) {
 		if (event.isComposing) return;
 		const key = event.key;
+		if (event.shiftKey && (event.altKey || !(event.ctrlKey || event.metaKey) || key.toLowerCase() !== 'z')) return;
 		if (event.altKey) {
 			if (event.ctrlKey || event.metaKey) return;
 			if (key === 'ArrowUp') editor.apply('up');
@@ -92,7 +93,7 @@
 	}
 
 	function showKey(event: KeyboardEvent) {
-		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		switch (event.key) {
 			case 'ArrowRight':
 			case 'ArrowDown': editor.select(editor.index + 1); break;

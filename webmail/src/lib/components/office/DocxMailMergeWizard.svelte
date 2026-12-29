@@ -193,8 +193,9 @@
 	// The host may republish equivalent source objects when an approval or receipt arrives.
 	const planKey = $derived(JSON.stringify(plan && [plan, ready]));
 	const current = $derived(batch && batch.sha256 === (dispatched?.digest ?? review?.digest) ? batch : undefined);
-	const validPolicy = $derived(current && validEmail(current.sender) && (current.policy === 'selfConfirm' ||
-		(current.policy === 'dualReview' && !!current.reviewer?.trim())));
+	const validPolicy = $derived(current && typeof current.sender === 'string' && validEmail(current.sender) &&
+		(current.policy === 'selfConfirm' || (current.policy === 'dualReview' &&
+			typeof current.reviewer === 'string' && !!current.reviewer.trim())));
 	const canApprove = $derived(!locked && step === 2 && review?.planKey === planKey && !!plan &&
 		validPolicy && current?.delivery === 'unconfirmed');
 	const approved = $derived(canApprove && current?.approval === 'approved');
@@ -302,7 +303,7 @@
 		void run(async isCurrent => {
 			const digest = await onPrepare(requested);
 			if (!isCurrent() || planKey !== key) return;
-			if (!/^[a-f0-9]{64}$/.test(digest)) {
+			if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) {
 				problem = 'The batch digest is missing or invalid. Prepare the batch again.';
 				return;
 			}

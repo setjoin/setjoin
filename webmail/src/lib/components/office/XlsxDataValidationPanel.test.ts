@@ -256,12 +256,23 @@ describe('validation rule editor', () => {
 		}]);
 	});
 
+	it('distinguishes a quote in a local sheet name from literal bracketed text', async () => {
+		const { onChange } = setup();
+		await edit();
+		await choose('Rule type', 'Custom');
+		const formula1 = `='A"'!A1="[Other]"`;
+		await input('Formula', formula1);
+		await save();
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ kind: 'Custom', formula1 })]);
+	});
+
 	it('checks custom formula shape without evaluating quoted text or accepting external references', async () => {
 		const { onChange } = setup();
 		await edit();
 		await choose('Rule type', 'Custom');
 		for (const value of [
 			'A2', '=', '==A2', '=A2>', '=AND(A2', '="x', '=[Other]Sheet!A1',
+			`='A"'!A1+'[Other.xlsx]Data'!B2+'B"'!C3`, `='A"'!A1+SUM('B"'!C3`,
 			"='[Other]Sheet'!A1", '=#REF!', '=' + 'x'.repeat(8193)
 		]) {
 			await input('Formula', value);

@@ -247,6 +247,22 @@ describe('PptxTransitionInspector', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('withholds transition edits for invalid slide IDs and recovers on a valid slide', async () => {
+		const onSave = vi.fn();
+		const { rerender } = render(PptxTransitionInspector, { slideId: 3, value: fade, onSave });
+		await fireEvent.click(button('Apply to all'));
+		for (const slideId of [NaN, Infinity, 1.5, 0, '', ' intro ']) {
+			await rerender({ slideId });
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Apply to all' })).toBeNull();
+		}
+		expect(onSave).not.toHaveBeenCalled();
+		await rerender({ slideId: 'intro' });
+		await fireEvent.click(button('Save'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith({ slideId: 'intro', scope: 'slide', transition: fade });
+	});
+
 	it('keeps unknown transitions intact and requires a valid sound selection', async () => {
 		const onSave = vi.fn();
 		const { rerender } = render(PptxTransitionInspector, { slideId: 3, value: 'unknown', onSave });

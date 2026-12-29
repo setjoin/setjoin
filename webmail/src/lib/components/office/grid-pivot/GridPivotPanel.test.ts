@@ -188,6 +188,25 @@ describe('GridPivotPanel', () => {
 		expect(action()).toBeDisabled();
 	});
 
+	it('preserves edits and the apply lock across equivalent configuration snapshots', async () => {
+		const { onApply, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onApply.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(range('Chart values'), { target: { value: 'Report!C2:C6' } });
+		await rerender({ config: { ...config } });
+		expect(range('Chart values')).toHaveValue('Report!C2:C6');
+		await fireEvent.click(action());
+		const { chartValues, ...rest } = config;
+		await rerender({ config: { chartValues, ...rest } });
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onApply).toHaveBeenCalledExactlyOnceWith({ ...config, chartValues: 'Report!C2:C6' });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Settings applied.');
+	});
+
 	it('ignores a late completion after the host replaces the configuration', async () => {
 		const { onApply, rerender } = setup();
 		let finish!: () => void;

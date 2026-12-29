@@ -31,6 +31,16 @@
 	function validTime(value: number, field: typeof timing[number]) {
 		return Number.isInteger(value) && value >= field.min && value <= field.max;
 	}
+
+	function readTime(input: HTMLInputElement) {
+		const value = input.valueAsNumber;
+		if (!Number.isInteger(value)) return value;
+		// A fractional millisecond can round to an integer during number conversion.
+		const [mantissa, exponent = '0'] = input.value.split(/e/i);
+		const [whole, fraction = ''] = mantissa.split('.');
+		const places = fraction.length - Number(exponent);
+		return places > 0 && /[1-9]/.test((whole + fraction).slice(-places)) ? NaN : value;
+	}
 </script>
 
 <script lang="ts">
@@ -316,7 +326,7 @@
 									min={field.min} max={field.max} step="1" required
 									value={Number.isNaN(current[field.key]) ? '' : current[field.key]}
 									aria-invalid={error} aria-describedby={error ? `${uid}-${field.key}-error` : undefined}
-									oninput={event => edit({ [field.key]: event.currentTarget.valueAsNumber })} />
+									oninput={event => edit({ [field.key]: readTime(event.currentTarget) })} />
 							</label>
 							{#if error}
 								<span class="error" id="{uid}-{field.key}-error" role="alert">
