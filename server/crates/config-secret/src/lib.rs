@@ -292,14 +292,22 @@ pub fn is_config_secret_envelope(value: &[u8]) -> bool {
 
     // Delimit each value before decoding it. A number outside the range of
     // f64 must not abort the scan before a later matching discriminator.
-    fn field(input: &[u8]) -> Option<(String, &[u8], &[u8])> {
-        let mut names = serde_json::Deserializer::from_slice(input).into_iter::<String>();
-        let name = names.next()?.ok()?;
-        let input = skip_space(&input[names.byte_offset()..]).strip_prefix(b":")?;
+    fn split_value(input: &[u8]) -> Option<(&[u8], &[u8])> {
         let mut values = serde_json::Deserializer::from_slice(input).into_iter::<IgnoredAny>();
         values.next()?.ok()?;
         let (raw, rest) = input.split_at(values.byte_offset());
-        Some((name, raw, skip_space(rest)))
+        Some((raw, skip_space(rest)))
+    }
+
+    fn field(input: &[u8]) -> Option<(&str, &[u8], &[u8])> {
+        // An unpaired surrogate escape in an unrelated name must not stop routing.
+        let input = skip_space(input);
+        if input.first() != Some(&b'"') {
+            return None;
+        }
+        let (name, rest) = split_value(input)?;
+        let (raw, rest) = split_value(rest.strip_prefix(b":")?)?;
+        Some((std::str::from_utf8(name).ok()?, raw, rest))
     }
 
     let Some(mut input) = skip_space(value).strip_prefix(b"{") else {
@@ -308,11 +316,11 @@ pub fn is_config_secret_envelope(value: &[u8]) -> bool {
     let mut format = false;
     let mut version = false;
     while let Some((name, raw, rest)) = field(input) {
-        match name.as_str() {
-            "format" if !format => {
+        match serde_json::from_str::<String>(name).as_deref() {
+            Ok("format") if !format => {
                 format = serde_json::from_slice::<String>(raw).is_ok_and(|s| s == ENVELOPE_FORMAT);
             }
-            "version" if !version => {
+            Ok("version") if !version => {
                 version = serde_json::from_slice::<i64>(raw).is_ok_and(|n| n == ENVELOPE_VERSION);
             }
             _ => {}

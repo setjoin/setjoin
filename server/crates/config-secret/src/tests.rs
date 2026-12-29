@@ -371,6 +371,27 @@ fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
 }
 
 #[test]
+fn unpaired_surrogates_in_field_names_cannot_hide_an_envelope() -> Result<(), ConfigSecretError> {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let stored = c.encrypt("tls_key", b"1")?;
+    let record = std::str::from_utf8(&stored).unwrap();
+    let fields = &record[1..record.len() - 1];
+    for extra in [r#""\ud800":0"#, r#""other\udfff":0"#] {
+        for raw in [
+            format!("{{{extra},{fields}}}"),
+            format!("{{{fields},{extra}}}"),
+        ] {
+            assert!(is_config_secret_envelope(raw.as_bytes()));
+            assert!(matches!(
+                c.decrypt("tls_key", raw.as_bytes()),
+                Err(ConfigSecretError::NotEnvelope { .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn discriminator_scan_requires_one_complete_object() {
     let fields = r#""\u0066ormat" : "setjoin-config-\u0073ecret" , "\u0076ersion" : 1"#;
     let record = format!(" \n{{\t{fields}\r}}\n");
@@ -380,6 +401,8 @@ fn discriminator_scan_requires_one_complete_object() {
         format!("{{{fields},}}"),
         format!("{{{fields} \"extra\":0}}"),
         format!("{{{fields},\"extra\" 0}}"),
+        format!("{{{fields},true:0}}"),
+        format!(r#"{{{fields},"\uZZZZ":0}}"#),
         format!("{{{fields}}}\x0c"),
     ] {
         assert!(!is_config_secret_envelope(invalid.as_bytes()));
