@@ -1,10 +1,14 @@
 //! Drive branches, versions, exports and Office launch at the mounted gateway.
+//! Protected saves and scope upgrades require an idle, loaded LANE_TEMPLATE_DB.
+//! Their wrapper owns the whole database, including retained versions and faults.
 #![forbid(unsafe_code)]
 use crate::drive_checks::{clock, notices, patch, push, rows, uuid, Window};
 use crate::drive_effects::{id, new_id, one, problem, same_rows, utc, Effects};
 use setjoin_conformance::check;
 #[path = "common/drive_b_checks.rs"]
 mod expect;
+#[path = "common/drive_b_isolation.rs"]
+mod isolation;
 use crate::common;
 use crate::drive_wire;
 use crate::fixture;
@@ -1169,7 +1173,15 @@ async fn create_branch_trailing_document() -> Result<(), BoxError> {
 }
 async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let db = Db::for_case("drive3-http").ok_or("Drive test database required")?;
+    let protected = case.starts_with("worm_") || case.starts_with("scope_");
+    let db = if protected {
+        match isolation::dispatch()? {
+            isolation::Execution::Here(db) => db,
+            isolation::Execution::Reaped => return Ok(()),
+        }
+    } else {
+        Db::for_case("drive3-http").ok_or("Drive test database required")?
+    };
     let original = db.connect().await?;
     let toggles = original
         .query(
@@ -2433,6 +2445,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         let _ = task.await;
         ledger("Reaped Drive failed COMMIT proxy")?;
     }
+    if protected {
+        // Let the wrapper reap the clone after the process exits. A row cascade
+        // would violate retention and could hide the original test failure.
+        return result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
     if let Some(schema) = private_schema {
         c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
@@ -2448,13 +2465,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         &[&s.space],
     )
     .await?;
-    if case.starts_with("worm_") || case.starts_with("scope_") {
-        c.batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica; UPDATE drive_spaces SET classification='regular' WHERE owner_user_id={}; COMMIT;",
-            s.account.user
-        ))
-        .await?;
-    }
     fixture::cleanup(&c, &s).await?;
     setjoin_conformance::fixture::remove(&c, &foreign).await?;
     for toggle in toggles {
