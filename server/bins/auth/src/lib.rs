@@ -242,11 +242,7 @@ pub struct AuthServer {
 }
 impl AuthServer {
     fn oidc_cors(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
-        let origin = req
-            .headers()
-            .get("origin")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
+        let origin = dpop::single_header(req, "origin").unwrap_or("");
         let allowed = !origin.is_empty()
             && (origin.eq_ignore_ascii_case(&format!("https://{}", self.config.oidc_hostname))
                 || self
@@ -2444,6 +2440,51 @@ mod unit_tests {
         let mut s = AuthServer::new(pool);
         s.config = config;
         s
+    }
+
+    #[tokio::test]
+    async fn oidc_cors_requires_one_origin() -> Result<(), Error> {
+        let mut config = Config::for_secret(String::new());
+        config.oidc_enabled = true;
+        let origin = "https://client.example";
+        config.oidc_origins = origin.into();
+        let server = test_server(config);
+        for extra in [None, Some(origin), Some("https://other.example")] {
+            let mut get = Request::builder()
+                .uri("/.well-known/openid-configuration")
+                .header("origin", origin);
+            let mut preflight = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/oauth/token")
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "content-type");
+            if let Some(value) = extra {
+                get = get.header("origin", value);
+                preflight = preflight.header("origin", value);
+            }
+            let get = server.handle(get.body(body(""))?).await;
+            let preflight = server.handle(preflight.body(body(""))?).await;
+            assert_eq!(get.status(), 200);
+            assert_eq!(preflight.status(), 204);
+            assert_eq!(get.headers()["vary"], "Origin");
+            assert_eq!(
+                preflight.headers()["vary"],
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+            );
+            if extra.is_none() {
+                assert_eq!(get.headers()["access-control-allow-origin"], origin);
+                assert_eq!(preflight.headers()["access-control-allow-origin"], origin);
+            } else {
+                assert!(!get.headers().contains_key("access-control-allow-origin"));
+                assert!(!get.headers().contains_key("access-control-expose-headers"));
+                let headers = preflight.headers();
+                assert!(!headers.contains_key("access-control-allow-origin"));
+                assert!(!headers.contains_key("access-control-allow-methods"));
+                assert!(!headers.contains_key("access-control-allow-headers"));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
