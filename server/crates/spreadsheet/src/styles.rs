@@ -370,18 +370,28 @@ impl StyleTable {
             }
             Ok(id)
         };
-        let mut style_xf_count = 0usize;
-        for xf in element_children(style_xfs_node) {
-            if xf.tag_name().name() == "xf" {
-                xf_number_format(xf)?;
-                style_xf_count += 1;
-            }
-        }
-        if fonts.is_empty() || fills.is_empty() || border_count == 0 || style_xf_count == 0 {
+        let mut style_xfs = style_xfs_node
+            .children()
+            .filter(|node| node.has_tag_name((MAIN_NS, "xf")))
+            .peekable();
+        if fonts.is_empty() || fills.is_empty() || border_count == 0 || style_xfs.peek().is_none() {
             return Err(Error::Invalid(
                 "xl/styles.xml must define at least one font, fill, border and cellStyleXf"
                     .to_owned(),
             ));
+        }
+        let mut style_xf_count = 0usize;
+        for xf in style_xfs {
+            xf_number_format(xf)?;
+            if u32_attr(xf, "fontId")?.unwrap_or(0) as usize >= fonts.len()
+                || u32_attr(xf, "fillId")?.unwrap_or(0) as usize >= fills.len()
+                || u32_attr(xf, "borderId")?.unwrap_or(0) as usize >= border_count
+            {
+                return Err(Error::Invalid(
+                    "xl/styles.xml cellStyleXf references a missing font, fill or border".into(),
+                ));
+            }
+            style_xf_count += 1;
         }
 
         let mut xfs = Vec::new();
@@ -1358,6 +1368,21 @@ mod tests {
             error.to_string(),
             "invalid spreadsheet package: xl/styles.xml cellXf references a missing font, fill, border or style xf"
         );
+    }
+
+    #[test]
+    fn cell_style_xfs_reject_missing_style_components() {
+        for (attribute, index) in [("fontId", 1), ("fillId", 2), ("borderId", 1)] {
+            let dangling = STYLE_XFS_ONE.replace(
+                &format!(r#"{attribute}="0""#),
+                &format!(r#"{attribute}="{index}""#),
+            );
+            let body = base_style_body().replace(STYLE_XFS_ONE, &dangling);
+            assert!(matches!(
+                StyleTable::parse(Some(&style_sheet(&body))),
+                Err(Error::Invalid(message)) if message.contains("cellStyleXf references a missing")
+            ));
+        }
     }
 
     #[test]

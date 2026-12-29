@@ -2468,8 +2468,9 @@ impl Workbook {
                 .automatic_edit(|book| Ok(book.remove_table(name)))
                 .unwrap_or(false);
         }
-        let removed = self.tables.remove(pos);
-        self.calc.mark_table(&removed.name);
+        self.tables.remove(pos);
+        // The rebuilt graph loses implicit table edges for [@Column] and filtered SUBTOTALs.
+        self.calc.dirty_all = true;
         self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
@@ -2527,6 +2528,8 @@ impl Workbook {
                     self.set_cell_value(sheet_index, addr, CellValue::Empty)?;
                 }
             }
+        } else if let Some(text) = &formula {
+            self.validate_formula(text)?;
         }
         let table = &mut self.tables[pos];
         table.columns[col_offset].totals_row_function = function;
@@ -3675,6 +3678,22 @@ mod tests {
         let before = book.tables()[0].clone();
         assert!(matches!(book.insert_rows(0, 1, 1), Err(Error::Conflict(_))));
         assert_eq!(book.tables()[0], before);
+        Ok(())
+    }
+
+    #[test]
+    fn totals_formula_without_a_totals_row_is_validated_before_mutation() -> Result<()> {
+        let mut book = Workbook::new();
+        let header = "Q".repeat(MAX_FORMULA_CHARS);
+        book.set_cell_value(0, addr("A1"), CellValue::Text(header.clone()))?;
+        book.add_table(0, "Lines", addr("A1"), addr("A2"), 1, 0, false)?;
+        let before = book.to_bytes()?;
+        assert!(matches!(
+            book.set_table_totals_function("Lines", &header, TotalsRowFunction::Sum),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(book.to_bytes()?, before);
+        Workbook::from_bytes(&before)?;
         Ok(())
     }
 

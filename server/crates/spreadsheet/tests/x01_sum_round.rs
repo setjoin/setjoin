@@ -727,6 +727,10 @@ fn filter_inputs_in_another_column_participate_in_incremental_recalculation() {
     assert_eq!(cached(&reopened, a1("C1")), CellValue::Number(11.));
     assert_eq!(cached(&reopened, a1("C2")), CellValue::Number(15.));
     assert_eq!(cached(&reopened, a1("C3")), CellValue::Number(9.));
+    assert!(reopened.remove_table("Sales"));
+    reopened.recalculate_incremental().unwrap();
+    assert_eq!(cached(&reopened, a1("C1")), CellValue::Number(15.));
+    assert_eq!(cached(&reopened, a1("C3")), CellValue::Number(9.));
 }
 
 #[test]
