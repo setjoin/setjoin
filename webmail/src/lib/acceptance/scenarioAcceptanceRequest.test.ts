@@ -38,6 +38,8 @@ function run(layer: EvidenceLayer): ScenarioEvidence {
 		rawResultRef: `result-${layer}`,
 		observedOn: '2024-06-10',
 		validThrough: asOf,
+		withdrawn: false,
+		retried: false,
 		expected: '12 paragraphs',
 		actual: '12 paragraphs',
 		thresholdMet: true
@@ -61,6 +63,7 @@ function withOwner(request: ScenarioAcceptanceRequest) {
 		signerRole: scope.ownerRole,
 		signedOn: '2024-06-12',
 		decision: 'signed',
+		withdrawn: false,
 		target: ownerTarget
 	};
 	return { ...request, ownerSignOff };
@@ -76,6 +79,7 @@ function reviewed(request = draft()) {
 		signerRole: scope.reviewerRole,
 		signedOn: asOf,
 		decision: 'signed',
+		withdrawn: false,
 		target: reviewTarget
 	};
 	return { ...signed, independentReview };
@@ -87,6 +91,7 @@ function expectPending(request: ScenarioAcceptanceRequest, blocker: string, day 
 	expect(result).toMatchObject({
 		status: 'pending', approved: false, canSwitch: false, canPublish: false
 	});
+	return result;
 }
 
 describe('per-scenario controlled acceptance', () => {
@@ -107,6 +112,35 @@ describe('per-scenario controlled acceptance', () => {
 		expectPending({ scope, evidence: [device, representative] }, 'synthetic:missing');
 		expectPending({ scope, evidence: [...draft().evidence, device] }, 'controlled-device:duplicate');
 		expectPending(draft({ rawResultRef: synthetic.rawResultRef }), 'reused-result');
+	});
+
+	// #960 testing decision 6 and #1056 require current, repeatable evidence at every layer.
+	it.each([synthetic, device, representative])('rejects a withdrawn or retried $layer run after review', ({ layer }) => {
+		const request = reviewed();
+		const ready = evaluate(request, asOf);
+		expect(ready.status).toBe('ready-to-request');
+		expect(ready.ownerTarget).toContain('"withdrawn":false');
+		expect(ready.ownerTarget).toContain('"retried":false');
+		for (const flag of ['withdrawn', 'retried'] as const) {
+			const evidence = request.evidence.map((row) => row.layer === layer ? { ...row, [flag]: true } : row);
+			const changed = { ...request, evidence };
+			const result = expectPending(changed, `${layer}:${flag}`);
+			expect(result).toMatchObject({ ownerTarget: null, reviewTarget: null });
+			expect(result.evidence.find((row) => row.layer === layer)?.[flag]).toBe(true);
+			expect(evaluate(changed, asOf)).toEqual(result);
+		}
+		expect(evaluate(request, asOf)).toEqual(ready);
+	});
+
+	it('holds signed requests when run status is missing or malformed', () => {
+		const request = reviewed();
+		for (const flag of ['withdrawn', 'retried'] as const) {
+			for (const value of [undefined, null, 0, 'false']) {
+				const evidence = [synthetic, { ...device, [flag]: value }, representative];
+				const result = expectPending({ ...request, evidence }, 'controlled-device:unknown-run-status');
+				expect(result).toMatchObject({ ownerTarget: null, reviewTarget: null });
+			}
+		}
 	});
 
 	it('rejects substitutes for runs and missing observation details', () => {
@@ -183,6 +217,19 @@ describe('per-scenario controlled acceptance', () => {
 		expectPending({ ...request, ...draft({ rawResultRef: 'rerun' }) }, 'owner-sign-off-required');
 		const ownerSignOff = { ...request.ownerSignOff, receiptRef: 'reissued' };
 		expectPending({ ...request, ownerSignOff }, 'independent-review-required');
+	});
+
+	it('requires current withdrawal status for both signed receipts', () => {
+		const request = reviewed();
+		for (const withdrawn of [true, undefined]) {
+			const ownerSignOff = { ...request.ownerSignOff, withdrawn };
+			const independentReview = { ...request.independentReview, withdrawn };
+			const owner = expectPending({ ...request, ownerSignOff }, 'owner-sign-off-required');
+			expect(owner.reviewTarget).toBeNull();
+			expect(owner.ownerSignOff?.withdrawn).toBe(withdrawn);
+			const reviewer = expectPending({ ...request, independentReview }, 'independent-review-required');
+			expect(reviewer.independentReview?.withdrawn).toBe(withdrawn);
+		}
 	});
 
 	it('returns a detached frozen snapshot, with no approval or rollout even when ready', () => {

@@ -19,6 +19,9 @@ export type ScenarioEvidence = Readonly<{
 	rawResultRef: string;
 	observedOn: string;
 	validThrough: string;
+	// Older records can be inspected, but readiness requires both flags explicitly false.
+	withdrawn?: boolean;
+	retried?: boolean;
 	expected: string;
 	actual: string;
 	differenceExplanation?: string;
@@ -31,6 +34,7 @@ export type ScenarioReceipt = Readonly<{
 	signerRole: string;
 	signedOn: string;
 	decision: 'signed' | 'declined';
+	withdrawn?: boolean;
 	target: string;
 }>;
 
@@ -55,6 +59,10 @@ function identity(value: string): string {
 	return value.normalize('NFKC').trim().toLowerCase();
 }
 
+function statusFlag(value: unknown): boolean | undefined {
+	return typeof value === 'boolean' ? value : undefined;
+}
+
 // Project fields in a fixed order so equivalent objects have the same review target.
 function snapshotScope(scope: Partial<ScenarioScope>): ScenarioScope {
 	return Object.freeze(
@@ -72,6 +80,8 @@ function snapshotEvidence(row: ScenarioEvidence): ScenarioEvidence {
 		rawResultRef: row.rawResultRef,
 		observedOn: row.observedOn,
 		validThrough: row.validThrough,
+		withdrawn: statusFlag(row.withdrawn),
+		retried: statusFlag(row.retried),
 		expected: row.expected,
 		actual: row.actual,
 		differenceExplanation: row.differenceExplanation ?? '',
@@ -82,7 +92,9 @@ function snapshotEvidence(row: ScenarioEvidence): ScenarioEvidence {
 function snapshotReceipt(receipt?: ScenarioReceipt): ScenarioReceipt | null {
 	if (!receipt) return null;
 	const { receiptRef, signerId, signerRole, signedOn, decision, target } = receipt;
-	return Object.freeze({ receiptRef, signerId, signerRole, signedOn, decision, target });
+	return Object.freeze({
+		receiptRef, signerId, signerRole, signedOn, decision, withdrawn: statusFlag(receipt.withdrawn), target
+	});
 }
 
 function evidenceProblems(row: ScenarioEvidence, scope: ScenarioScope, asOf: string): readonly string[] {
@@ -97,6 +109,9 @@ function evidenceProblems(row: ScenarioEvidence, scope: ScenarioScope, asOf: str
 	} else if (row.observedOn > asOf || asOf > row.validThrough) {
 		problems.push('outside-window');
 	}
+	if (row.withdrawn === undefined || row.retried === undefined) problems.push('unknown-run-status');
+	if (row.withdrawn) problems.push('withdrawn');
+	if (row.retried) problems.push('retried');
 	if (!present(row.expected) || !present(row.actual)) {
 		problems.push('missing-outcome');
 	} else if (row.expected !== row.actual && !present(row.differenceExplanation)) {
@@ -115,7 +130,7 @@ function signed(
 	asOf: string
 ): boolean {
 	return target !== null && receipt.target === target &&
-		receipt.decision === 'signed' && present(receipt.receiptRef) &&
+		receipt.decision === 'signed' && receipt.withdrawn === false && present(receipt.receiptRef) &&
 		receipt.signerId === id && receipt.signerRole === role &&
 		calendarDay(receipt.signedOn) && earliest <= receipt.signedOn && receipt.signedOn <= asOf;
 }
