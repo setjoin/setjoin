@@ -2420,6 +2420,7 @@ fn relationship_active_kind(suffix: &str) -> Option<ActiveContentKind> {
 
 fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>) -> Result<(), ()> {
     let mut root_seen = false;
+    let mut ids = HashSet::new();
     walk_elements(xml, |local, element| {
         if !root_seen {
             if local != b"Relationships" {
@@ -2431,7 +2432,17 @@ fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>)
             return Ok(());
         }
         let attrs = attributes(element)?;
-        let relationship_type = attr(&attrs, "type").unwrap_or("").trim();
+        let id = attr(&attrs, "id").ok_or(())?.trim();
+        let relationship_type = attr(&attrs, "type").ok_or(())?.trim();
+        let mode = attr(&attrs, "targetmode").unwrap_or("Internal");
+        if id.is_empty()
+            || !ids.insert(id.to_owned())
+            || relationship_type.is_empty()
+            || attr(&attrs, "target").ok_or(())?.trim().is_empty()
+            || !matches!(mode, "Internal" | "External")
+        {
+            return Err(());
+        }
         let suffix = relationship_type
             .rsplit('/')
             .next()
@@ -2444,8 +2455,7 @@ fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>)
             });
             return Ok(());
         }
-        let mode = attr(&attrs, "targetmode").unwrap_or("");
-        if !mode.trim().eq_ignore_ascii_case("external") {
+        if mode == "Internal" {
             return Ok(());
         }
         if matches!(
