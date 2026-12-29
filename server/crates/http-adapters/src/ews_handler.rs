@@ -47,13 +47,7 @@ impl EwsHandler {
             return response::empty_response(StatusCode::NOT_FOUND, ctx.identity.proto, request_id);
         }
         let Some(principal) = principal else {
-            let mut reply =
-                response::empty_response(StatusCode::UNAUTHORIZED, ctx.identity.proto, request_id);
-            reply.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
-            );
-            return reply;
+            return unauthorized(ctx, request_id, []);
         };
         let authority = principal.authority();
         // A sender may submit without a content grant. The selected operation
@@ -73,6 +67,28 @@ impl EwsHandler {
         )
         .await
     }
+}
+
+fn unauthorized<'a>(
+    ctx: &RequestContext,
+    request_id: &str,
+    challenges: impl IntoIterator<Item = &'a HeaderValue>,
+) -> Response<Body> {
+    let mut reply =
+        response::empty_response(StatusCode::UNAUTHORIZED, ctx.identity.proto, request_id);
+    let headers = reply.headers_mut();
+    for challenge in challenges {
+        if !challenge.as_bytes().trim_ascii().is_empty() {
+            headers.append(header::WWW_AUTHENTICATE, challenge.clone());
+        }
+    }
+    if !headers.contains_key(header::WWW_AUTHENTICATE) {
+        headers.insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+        );
+    }
+    reply
 }
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -632,7 +648,10 @@ pub(super) async fn finish(
     };
     match status {
         StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED => return reply,
+        StatusCode::UNAUTHORIZED => {
+            let challenges = reply.headers().get_all(header::WWW_AUTHENTICATE);
+            return unauthorized(ctx, request_id, challenges.iter());
+        }
         StatusCode::FORBIDDEN => return fallback(),
         // Expired, revoked and foreign subscriptions must be indistinguishable.
         StatusCode::NOT_FOUND if operation == Operation::GetStreamingEvents => return fallback(),
@@ -661,6 +680,12 @@ pub(super) async fn finish(
         {
             return fallback();
         }
+        // Full contains exactly the validated XML bytes, with no codings or trailers.
+        let headers = reply.headers_mut();
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(header::TRAILER);
+        headers.remove(header::CONTENT_ENCODING);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
         *reply.body_mut() = Full::new(bytes).map_err(|never| match never {}).boxed();
     }
     reply.headers_mut().insert(
@@ -839,6 +864,44 @@ pub(super) mod tests {
                 status == StatusCode::UNAUTHORIZED
             );
         }
+    }
+
+    #[tokio::test]
+    async fn late_401_returns_only_the_challenges_and_an_empty_body() -> Result<(), BoxError> {
+        let default: &[&str] = &["Negotiate, Bearer realm=\"mailserver\""];
+        let supplied: &[&str] = &["Negotiate", "Bearer realm=\"ews\""];
+        for (values, expected) in [
+            (supplied, supplied),
+            (&[][..], default),
+            (&[" "][..], default),
+        ] {
+            let mut reply = success(Operation::GetItem);
+            *reply.status_mut() = StatusCode::UNAUTHORIZED;
+            let headers = reply.headers_mut();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("123"));
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+            for &value in values {
+                headers.append(header::WWW_AUTHENTICATE, HeaderValue::from_static(value));
+            }
+            for _ in 0..2 {
+                reply = finish(Operation::GetItem, reply, &context(), REQUEST_ID).await;
+                assert_status(&reply, StatusCode::UNAUTHORIZED);
+                let headers = reply.headers();
+                let challenges = headers
+                    .get_all(header::WWW_AUTHENTICATE)
+                    .iter()
+                    .map(HeaderValue::to_str)
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(challenges, expected);
+                assert_eq!(headers["x-request-id"], REQUEST_ID);
+                assert!(!headers.contains_key(header::RETRY_AFTER));
+                if let Some(length) = headers.get(header::CONTENT_LENGTH) {
+                    assert_eq!(length, "0");
+                }
+            }
+            assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1436,6 +1499,46 @@ pub(super) mod tests {
                 assert_status(&reply, expected);
             }
             assert_fault(reply, code).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_soap_framing_matches_the_validated_bytes() -> Result<(), BoxError> {
+        let op = Operation::GetItem;
+        for (status, code) in [
+            (StatusCode::OK, "NoError"),
+            (StatusCode::SERVICE_UNAVAILABLE, "ErrorServerBusy"),
+        ] {
+            let xml = ews_soap::response_envelope(op, code, None).map_err(|_| "bad fixture")?;
+            let mut reply = response::plain_response(xml.clone(), status, "https", REQUEST_ID);
+            let headers = reply.headers_mut();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1"));
+            headers.append(header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+            headers.insert(header::TRAILER, HeaderValue::from_static("Digest"));
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+            }
+            for _ in 0..2 {
+                reply = finish(op, reply, &context(), REQUEST_ID).await;
+                assert_status(&reply, status);
+                let headers = reply.headers();
+                assert_eq!(headers.get_all(header::CONTENT_LENGTH).iter().count(), 1);
+                assert_eq!(headers[header::CONTENT_LENGTH], xml.len().to_string());
+                assert!(!headers.contains_key(header::TRANSFER_ENCODING));
+                assert!(!headers.contains_key(header::TRAILER));
+                assert!(!headers.contains_key(header::CONTENT_ENCODING));
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_eq!(headers[header::RETRY_AFTER], "3");
+                }
+            }
+            let bytes = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(bytes, xml.as_bytes());
         }
         Ok(())
     }
