@@ -344,7 +344,7 @@
 			if (!current()) return;
 			const lines = raw
 				.split('\n')
-				.map((l) => l.replace(/^[\s\-*\d.)"']+/, '').replace(/["']+$/, '').trim())
+				.map((l) => l.trim().replace(/^(?:[-*]|\d+[.)])\s+/, '').replace(/^(["'])(.*)\1$/, '$2').trim())
 				.filter(Boolean);
 			const parsed = [...new SvelteSet(lines)].slice(0, 3);
 			suggestionCache.set(key, parsed);

@@ -208,6 +208,8 @@ describe('security settings — v7 §3.1 method-aware reauth handoff', () => {
 		await fireEvent.click(screen.getByText('Verify & enable'));
 		// The confirm's stale-proof refusal reopens the handoff…
 		await waitFor(() => expect(screen.getByTestId('mfa-reauth-form')).toBeInTheDocument());
+		expect(screen.queryByText('SECRET')).toBeNull();
+		expect(code).not.toBeInTheDocument();
 		await fireEvent.input(screen.getByLabelText('Account password'), { target: { value: 'pw' } });
 		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
 		// …and the fresh proof RESTARTS SETUP (never a re-confirm of the dead
@@ -240,11 +242,13 @@ describe('security settings — v7 §3.1 method-aware reauth handoff', () => {
 		await fireEvent.input(screen.getByLabelText('Account password'), { target: { value: 'pw' } });
 		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
 		await waitFor(() => expect(screen.getByText('SECRET')).toBeInTheDocument());
+		expect(screen.getByTestId('recovery-regenerate')).toBeDisabled();
 		await fireEvent.input(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
 		await fireEvent.click(screen.getByText('Verify & enable'));
 		await waitFor(() =>
 			expect(mocks.confirmTOTP).toHaveBeenCalledWith('123456', { reauthToken: 'tok-1', enrollmentId: 'e-uuid-1' })
 		);
+		await waitFor(() => expect(screen.getByTestId('recovery-regenerate')).toBeEnabled());
 	});
 
 	it('RECOVERY regeneration: gated for every account; handoff then displays the new codes once', async () => {
@@ -265,6 +269,26 @@ describe('security settings — v7 §3.1 method-aware reauth handoff', () => {
 		const codes = await waitFor(() => screen.getByTestId('recovery-codes'));
 		expect(codes.textContent).toContain('aaa11111');
 		expect(codes.textContent).toContain('jjj00000');
+	});
+
+	it('keeps a failed recovery grant out of authenticator setup', async () => {
+		installFetch();
+		const pending = Promise.withResolvers<string[]>();
+		mocks.generateBackupCodes.mockRejectedValueOnce(new ReauthRequiredError()).mockReturnValueOnce(pending.promise);
+		mocks.beginMFAReauth.mockResolvedValueOnce({ reauthToken: 'recovery-fixture', expiresIn: 300 });
+		mocks.setupTOTP.mockRejectedValueOnce(new ReauthRequiredError());
+		render(Page, { props: { ...BASE } });
+		await screen.findByText(/saved automatically when you receive signed mail/);
+		const setup = screen.getByRole('button', { name: 'Set up authenticator' });
+		await fireEvent.click(screen.getByTestId('recovery-regenerate'));
+		await fireEvent.input(await screen.findByLabelText('Account password'), { target: { value: 'fixture' } });
+		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
+		await waitFor(() => expect(mocks.generateBackupCodes).toHaveBeenCalledTimes(2));
+		expect(setup).toBeDisabled();
+		pending.reject(new Error('unavailable'));
+		await waitFor(() => expect(setup).toBeEnabled());
+		await fireEvent.click(setup);
+		expect(mocks.setupTOTP).toHaveBeenCalledWith(undefined);
 	});
 
 	it('wrong password: recoverable error inside the handoff form; the gated call is not retried', async () => {

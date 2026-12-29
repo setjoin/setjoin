@@ -8,7 +8,7 @@
 	import { Button, Checkbox, Drawer, Input, ListSkeleton, Select } from '$lib/components/ui';
 	import { formatDateTime, locale, t } from '$lib/i18n';
 	import { authGeneration } from '$lib/stores/auth';
-	import { snippet } from './messagePreview';
+	import { snippet, validateSearchPage } from './messagePreview';
 
 	let {
 		open = true, channels, senders, onClose, onJump, onCreateFollowUpTask,
@@ -116,6 +116,7 @@
 		try {
 			const messages = await searchMessages(request.query, filters);
 			if (owner !== session || submitted !== request) return;
+			validateSearchPage(messages, filters);
 			hits = messages;
 			searchPhase = 'ready';
 		} catch {

@@ -1,12 +1,19 @@
 import type { RuleConditionGroup, RuleConditionNode, RuleConditionProgram, RuleReplayResult } from '$lib/api/rules';
 
+export function groupOperator(node: RuleConditionGroup): string | null {
+	const op = node.operator ?? 'AND';
+	if (typeof op !== 'string') return null;
+	const normalized = op.toUpperCase();
+	return ['AND', 'OR', 'NOT'].includes(normalized) ? normalized : null;
+}
+
 // Check every branch, including ones the matcher could short-circuit. Whitespace
 // inside a nonblank string (especially a regex) must reach the server unchanged.
 export function completeOperands(program: RuleConditionProgram | null): boolean {
 	function complete(node: RuleConditionNode, depth: number): boolean {
 		if (!node || typeof node !== 'object') return false;
 		if ('conditions' in node) {
-			return depth <= 8 && Array.isArray(node.conditions)
+			return depth <= 8 && groupOperator(node) !== null && Array.isArray(node.conditions)
 				&& node.conditions.every(child => complete(child, depth + 1));
 		}
 		if (node.op === 'is_true') return true;

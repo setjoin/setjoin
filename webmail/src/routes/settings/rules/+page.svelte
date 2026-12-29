@@ -24,7 +24,7 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import RulePreview from './RulePreview.svelte';
-	import { completeOperands, exceptionOf, fitsConditions, isException, withException } from './program';
+	import { completeOperands, exceptionOf, fitsConditions, groupOperator, isException, withException } from './program';
 	import { reviewDecision, ruleReview, type RuleReviewSource, type Selection } from './hygiene';
 	import { reviewCopy } from './hygieneCopy';
 
@@ -647,7 +647,13 @@
 		applyBusy = true;
 		applyMsg = t('rules.applyQueued');
 		try {
-			const { actionId } = await applyRuleRetro(r.id, applyWindow, signal);
+			const receipt = await applyRuleRetro(r.id, applyWindow, signal);
+			if (signal.aborted) return;
+			const actionId = receipt?.actionId;
+			if (typeof actionId !== 'string' || !actionId.trim()) {
+				applyMsg = t('rules.applyFailed');
+				return;
+			}
 			while (!signal.aborted) {
 				const st = await getApplyStatus(actionId, signal);
 				if (signal.aborted) return;
@@ -694,9 +700,9 @@
 		if (!node || typeof node !== 'object') return '';
 		if (isException(node)) return t('rules.preview.exclude');
 		if ('conditions' in node && Array.isArray(node.conditions)) {
+			const operator = groupOperator(node);
+			if (!operator || !node.conditions.length) return JSON.stringify(node);
 			const children = node.conditions.map(summarizeCondition);
-			const operator = (node.operator ?? 'AND').toUpperCase();
-			if (children.length === 0) return JSON.stringify(node);
 			if (operator === 'NOT') return children.map(child => 'NOT (' + child + ')').join(' ' + t('rules.and') + ' ');
 			return '(' + children.join(operator === 'OR' ? ' OR ' : ' ' + t('rules.and') + ' ') + ')';
 		}

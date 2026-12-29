@@ -147,7 +147,8 @@
 		if (methods.length === 0 && passkeyState === 'ready' && totpEnabled === false) methods.push('password');
 		return methods;
 	});
-	const canAddPasskey = $derived(passkeyState === 'ready' && !addingPasskey && reauthMethods.length > 0 && !reauthOpen);
+	const canEnroll = $derived(!addingPasskey && !totpLoading && !totpSetup.secret && !reauthOpen && reauthMethods.length > 0);
+	const canAddPasskey = $derived(passkeyState === 'ready' && canEnroll);
 
 	// MFA de-enrollment step-up form: password + code (TOTP or recovery) and a
 	// typed confirmation before the server will remove the factor.
@@ -451,7 +452,7 @@
 	}
 
 	async function handleSetupTOTP() {
-		if (totpEnabled !== false || totpLoading || reauthOpen || !reauthMethods.length) return;
+		if (totpEnabled !== false || !canEnroll) return;
 		// Setup is only offered while no authenticator is enabled on this page,
 		// so the gated arm is a first enrollment (§1.3 totp.enroll).
 		heldReauthToken = '';
@@ -476,6 +477,7 @@
 				reauthOpen = true;
 				return;
 			}
+			heldReauthToken = '';
 			totpError = 'settings.authenticator.setup_failed';
 		} finally {
 			if (gen === mfaGeneration) totpLoading = false;
@@ -784,7 +786,7 @@
 					{t('settings.authenticator.review')}
 				</Button>
 				{#if totpEnabled === false && !totpSetup.secret}
-					<Button variant="secondary" size="sm" onclick={handleSetupTOTP} disabled={totpLoading || reauthOpen || !reauthMethods.length}>
+					<Button variant="secondary" size="sm" onclick={handleSetupTOTP} disabled={!canEnroll}>
 						{totpLoading ? t('mfa.enroll_setting_up') : t('settings.authenticator.setup')}
 					</Button>
 				{:else if totpEnabled}

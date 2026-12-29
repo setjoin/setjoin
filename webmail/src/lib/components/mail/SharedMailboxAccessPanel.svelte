@@ -139,7 +139,8 @@
 		SendAs: $locale === 'zh' ? '以此邮箱身份发送' : t('sharing.perm.send_as'),
 		SendOnBehalf: $locale === 'zh' ? '代表此邮箱发送' : t('sharing.perm.send_on_behalf')
 	});
-	const current = $derived(!loading && !error && validMailbox(mailbox) ? mailbox : null);
+	let available = $derived(!loading && !error && validMailbox(mailbox));
+	const current = $derived(available ? mailbox : null);
 	const mailboxId = $derived(current?.id);
 	const editable = $derived(!!current && readOnly === false && !!onChange);
 	const confirmedMode = $derived(
@@ -189,7 +190,11 @@
 
 	async function save(change: MailboxAccessChange) {
 		const context = draft;
-		if (disabled || !onChange || change.mailboxId !== context.target) return;
+		if (disabled || !onChange) return;
+		if (change.mailboxId !== context.target || !validMailbox(current)) {
+			available = false;
+			return;
+		}
 		context.status = 'busy';
 		context.revoke = null;
 		try {

@@ -31,6 +31,20 @@ describe('validateThreeWayMatch', () => {
 		expect(validateThreeWayMatch(input, companyId)).toEqual(unavailable);
 	});
 
+	it.each(['revoked', 'companyId'] as const)('rejects inherited %s before reading documents', field => {
+		const input = {
+			...documents(),
+			get purchaseOrder(): never {
+				throw new Error('Protected document accessed');
+			}
+		};
+		Object.setPrototypeOf(input, { [field]: input[field] });
+		Reflect.deleteProperty(input, field);
+		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+			result: 'unavailable', canRelease: false, rows: []
+		});
+	});
+
 	it('joins by PO line, preserves PO order and leaves the input untouched', () => {
 		const input = documents();
 		input.receipt.lines.reverse();

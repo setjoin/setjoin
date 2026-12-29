@@ -90,7 +90,8 @@ export function validateThreeWayMatch(
 	activeCompanyId?: string | null
 ): ThreeWayMatchResult {
 	if (!activeCompanyId || !identifier(activeCompanyId) ||
-		input?.revoked !== false || input.companyId !== activeCompanyId) return blocked('unavailable');
+		!input || !Object.hasOwn(input, 'revoked') || input.revoked !== false ||
+		!Object.hasOwn(input, 'companyId') || input.companyId !== activeCompanyId) return blocked('unavailable');
 
 	const { purchaseOrder: order, receipt, vendorBill: bill, toleranceBps } = input;
 	if (!order || !receipt || !bill ||

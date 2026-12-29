@@ -169,6 +169,26 @@ describe('booking availability and save feedback (#897)', () => {
 		expect(upsertBookingPage).toHaveBeenCalledWith(expect.objectContaining({ availability: [] }));
 	});
 
+	it('keeps questions added in the same clock tick independently removable', async () => {
+		await edit();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(1800000000000);
+		try {
+			await fireEvent.click(button(t('booking.settings.addQuestion')));
+			await fireEvent.click(button(t('booking.settings.addQuestion')));
+		} finally {
+			clock.mockRestore();
+		}
+		const labels = screen.getAllByLabelText(t('booking.settings.questionLabel'));
+		expect(labels).toHaveLength(2);
+		await fireEvent.input(labels[1], { target: { value: 'Topic' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: t('common.remove') })[0]);
+		expect(screen.getByLabelText(t('booking.settings.questionLabel'))).toHaveValue('Topic');
+		await fireEvent.click(button('Save'));
+		expect(upsertBookingPage).toHaveBeenCalledWith(expect.objectContaining({
+			questions: [expect.objectContaining({ label: 'Topic' })]
+		}));
+	});
+
 	it('keeps every existing window of the same weekday in an unchanged schedule', async () => {
 		const availability = [
 			{ dow: 1, start: '09:00', end: '11:00' },

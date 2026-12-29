@@ -502,6 +502,7 @@
 		pollDialogOpen = false;
 		scheduleMenuOpen = false;
 		customScheduleOpen = false;
+		queueOpen = false;
 		void tick().then(() => taEl?.focus());
 	});
 

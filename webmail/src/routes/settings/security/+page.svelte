@@ -687,7 +687,7 @@
 	async function handleSetupTOTP() {
 		// Generation fencing: a response landing after an account identity
 		// change (or unmount) must not assign the pending secret (§3.1).
-		if (!admitted || totpEnabled === null || totpLoading || reauthOpen || !reauthMethods.length) return;
+		if (!admitted || totpEnabled === null || totpLoading || recoveryBusy || reauthOpen || !reauthMethods.length) return;
 		const gen = mfaGeneration;
 		totpLoading = true;
 		totpError = '';
@@ -705,6 +705,7 @@
 				openReauth({ kind: 'setup', operation: totpEnabled ? 'totp.replace' : 'totp.enroll' });
 				return;
 			}
+			heldReauthToken = '';
 			totpError = 'settings.authenticator.setup_failed';
 		} finally {
 			if (gen === mfaGeneration) totpLoading = false;
@@ -733,6 +734,8 @@
 				// fresh grant is unbound, so the stale (grant, enrollment)
 				// pairing can never confirm.
 				totpLoading = false;
+				totpSetup = { secret: '', provisioningUri: '' };
+				totpConfirmCode = '';
 				openReauth({ kind: 'confirm', operation: totpEnabled ? 'totp.replace' : 'totp.enroll' });
 				return;
 			}
@@ -743,7 +746,7 @@
 	}
 
 	async function handleRegenerateRecovery() {
-		if (!admitted || recoveryBusy || reauthOpen || totpRemoveOpen || !reauthMethods.length) return;
+		if (!admitted || recoveryBusy || reauthOpen || totpLoading || totpSetup.secret || totpRemoveOpen || !reauthMethods.length) return;
 		const gen = mfaGeneration;
 		recoveryBusy = true;
 		recoveryError = '';
@@ -762,6 +765,7 @@
 				openReauth({ kind: 'recovery', operation: 'recovery.regenerate' });
 				return;
 			}
+			heldReauthToken = '';
 			recoveryError = 'security.recovery.error';
 		} finally {
 			if (gen === mfaGeneration) recoveryBusy = false;
@@ -1193,7 +1197,7 @@
 						<div class="sj-totp-status">
 						<Badge variant="success" dot label={t('security.authenticator.active')} />
 						<Button variant="secondary" size="sm" onclick={handleSetupTOTP}
-							disabled={totpLoading || reauthOpen || totpRemoveOpen}>{t('security.authenticator.replace')}</Button>
+							disabled={totpLoading || recoveryBusy || reauthOpen || totpRemoveOpen}>{t('security.authenticator.replace')}</Button>
 						<Button variant="secondary" size="sm" onclick={handleRemoveTOTP}
 							disabled={totpLoading || reauthOpen || totpRemoveOpen || recoveryBusy}>{t('security.authenticator.remove')}</Button>
 						</div>
@@ -1222,7 +1226,7 @@
 					{:else}
 					<p class="sj-card-desc">{t('security.authenticator.inactive')}</p>
 					<Button variant="secondary" size="sm" onclick={handleSetupTOTP}
-						disabled={totpLoading || reauthOpen || !reauthMethods.length}>
+						disabled={totpLoading || recoveryBusy || reauthOpen || !reauthMethods.length}>
 						{totpLoading ? t('mfa.enroll_setting_up') : t('settings.authenticator.setup')}
 						</Button>
 					{/if}
@@ -1255,7 +1259,7 @@
 							size="sm"
 							data-testid="recovery-regenerate"
 							onclick={handleRegenerateRecovery}
-							disabled={recoveryBusy || reauthOpen || totpRemoveOpen || !reauthMethods.length}
+							disabled={recoveryBusy || reauthOpen || totpLoading || !!totpSetup.secret || totpRemoveOpen || !reauthMethods.length}
 						>
 							{recoveryBusy ? t('security.recovery.regenerating') : t('security.recovery.regenerate')}
 						</Button>

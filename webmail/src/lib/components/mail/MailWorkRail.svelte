@@ -78,7 +78,7 @@
 		void load();
 		if (integrationsEnabled && canCollaborate) void loadIntegrationTargets();
 		const timer = window.setInterval(() => {
-			if (current() && !loading && !pending && document.visibilityState === 'visible') void load(workLoaded);
+			if (current() && !loadInFlight && !pending && document.visibilityState === 'visible') void load(workLoaded);
 		}, 10_000);
 		return () => {
 			closed = true;
@@ -191,9 +191,11 @@
 	}
 
 	let loadRequest = 0;
+	let loadInFlight = false;
 	async function load(background = false) {
 		if (!current()) return;
 		const request = ++loadRequest;
+		loadInFlight = true;
 		const live = () => current() && request === loadRequest;
 		if (!background) {
 			loading = true;
@@ -241,17 +243,25 @@
 			if (!background) {
 				const result = await mailWorkPolicyGet(accountId);
 				if (!current()) return;
-				if (result.accountId !== accountId) throw new Error();
+				const calendar = result.policy;
+				if (result.accountId !== accountId || typeof calendar?.timezone !== 'string'
+					|| typeof calendar.workdayStart !== 'string' || typeof calendar.workdayEnd !== 'string'
+					|| !Number.isInteger(calendar.weekdayMask) || calendar.weekdayMask < 1 || calendar.weekdayMask > 127
+					|| !Number.isInteger(calendar.slaMinutes) || !Array.isArray(calendar.holidays)
+					|| Array.from(calendar.holidays).some(day => typeof day !== 'string' || !day.trim())) throw new Error();
+				policyTimezone = calendar.timezone;
+				policyWeekdayMask = calendar.weekdayMask;
+				policyStart = calendar.workdayStart.slice(0, 5);
+				policyEnd = calendar.workdayEnd.slice(0, 5);
+				policyHolidays = calendar.holidays.join(', ');
+				policySlaMinutes = calendar.slaMinutes;
 				policy = result;
-				policyTimezone = policy.policy.timezone;
-				policyWeekdayMask = policy.policy.weekdayMask;
-				policyStart = policy.policy.workdayStart.slice(0, 5);
-				policyEnd = policy.policy.workdayEnd.slice(0, 5);
-				policyHolidays = policy.policy.holidays.join(', ');
-				policySlaMinutes = policy.policy.slaMinutes;
 			}
 		} catch { if (current() && !background) error = t('inbox.work.error'); }
-		finally { if (current() && !background) loading = false; }
+		finally {
+			if (request === loadRequest) loadInFlight = false;
+			if (current() && !background) loading = false;
+		}
 	}
 
 	function togglePolicyWeekday(bit: number) {

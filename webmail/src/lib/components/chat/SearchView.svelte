@@ -13,7 +13,7 @@
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
-	import { snippet } from './messagePreview';
+	import { snippet, validateSearchPage } from './messagePreview';
 	import type { ChatMessage } from '$lib/chat/api';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Input, Checkbox, Button, showToast } from '$lib/components/ui';
@@ -72,6 +72,7 @@
 			if (before != null) filters.before = before;
 			const page = await chatApi.searchMessages(submitted, filters);
 			if (id !== request) return;
+			validateSearchPage(page, filters);
 			rows = before != null ? [...rows, ...page] : page;
 			hasMore = page.length >= PAGE_LIMIT;
 			hasSearched = true;

@@ -115,6 +115,33 @@ describe('SearchView', () => {
 		expect(screen.getByText('new hit')).toBeTruthy();
 	});
 
+	it.each([
+		{ messageId: 2, channelId: 6 },
+		{ messageId: 1, channelId: 5 },
+		{ messageId: 2, channelId: 5, seq: 1.5 },
+	])('rejects the entire scoped page on a mismatched or ambiguous hit %o', async (hit) => {
+		searchMessages.mockResolvedValueOnce([msg(), msg({ ...hit, body: 'invalid hit' })]);
+		render(SearchView, { initialQuery: 'deploy', initialChannelId: 5, onJump: noop });
+		expect(await screen.findByText('Search failed')).toBeTruthy();
+		expect(screen.queryByText('invalid hit')).toBeNull();
+		expect(screen.queryByText('deploy the change')).toBeNull();
+	});
+
+	it('retains the previous page and cursor when a later page overlaps it', async () => {
+		const page = Array.from({ length: 50 }, (_, i) => msg({ messageId: 52 - i, body: `hit ${i}` }));
+		searchMessages.mockResolvedValueOnce(page)
+			.mockResolvedValueOnce([msg({ messageId: 3, body: 'repeated' }), msg({ messageId: 2, body: 'older' })])
+			.mockResolvedValueOnce([msg({ messageId: 2, body: 'older' })]);
+		render(SearchView, { initialQuery: 'deploy', onJump: noop });
+		await fireEvent.click(await screen.findByText('Load more'));
+		await waitFor(() => expect(toasts.at(-1)?.message).toBe('Search failed'));
+		expect(screen.getByText('hit 49')).toBeTruthy();
+		expect(screen.queryByText('older')).toBeNull();
+		await fireEvent.click(screen.getByText('Load more'));
+		expect(searchMessages).toHaveBeenNthCalledWith(3, 'deploy', { before: 3 });
+		expect(await screen.findByText('older')).toBeTruthy();
+	});
+
 	it('shows a prompt before any search has run', () => {
 		render(SearchView, { onJump: noop });
 		expect(screen.getByText('Search across your channels and direct messages')).toBeTruthy();

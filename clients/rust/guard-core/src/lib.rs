@@ -706,33 +706,49 @@ impl GuardCore {
     /// force-quit + relaunch cannot resurrect access — `new()` reads it back and
     /// `is_wiped()` stays true until `clear_wiped()` on a successful re-enrolment.
     pub fn mark_wiped(&self) -> Result<(), GuardError> {
-        {
+        self.wipe(None)
+    }
+
+    fn wipe(&self, store: Option<&dyn SecureStore>) -> Result<(), GuardError> {
+        let (alias, result) = {
             let conn = self
                 .conn
                 .lock()
                 .map_err(|_| GuardError::Database("lock".into()))?;
             let tx = conn.unchecked_transaction()?;
             self.check_vault_key(&tx)?;
+            let alias = store
+                .and_then(|_| Self::meta_text(&tx, "vault_id").ok().flatten())
+                .filter(|id| Self::valid_alias(id));
             Self::purge(&tx)?;
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key,value) VALUES ('wiped','1')",
                 [],
             )?;
             tx.commit()?;
-            // The logical wipe is durable even if physical cleanup fails.
-            self.state
-                .lock()
-                .map_err(|_| GuardError::Database("lock".into()))?
-                .wipe_requested = true;
-            // secure_delete (set at open) zeroed the freed rows; VACUUM rebuilds the
-            // file so no stale ciphertext lingers on the free list, and the WAL
-            // checkpoint(TRUNCATE) drops the -wal frames that held the deletes — so
-            // the ciphertext is gone from disk, not just logically deleted.
-            conn.execute_batch("VACUUM")?;
-            let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-            if busy != 0 {
-                return Err(GuardError::Database("wipe checkpoint busy".into()));
-            }
+            (alias, self.finish_wipe(&conn))
+        };
+        // Commit removed the alias, so a retry cannot clear it after a cleanup error.
+        if let (Some(store), Some(alias)) = (store, alias) {
+            let _ = store.clear(&alias);
+        }
+        result
+    }
+
+    fn finish_wipe(&self, conn: &Connection) -> Result<(), GuardError> {
+        // The logical wipe is durable even if physical cleanup fails.
+        self.state
+            .lock()
+            .map_err(|_| GuardError::Database("lock".into()))?
+            .wipe_requested = true;
+        // secure_delete (set at open) zeroed the freed rows; VACUUM rebuilds the
+        // file so no stale ciphertext lingers on the free list, and the WAL
+        // checkpoint(TRUNCATE) drops the -wal frames that held the deletes — so
+        // the ciphertext is gone from disk, not just logically deleted.
+        conn.execute_batch("VACUUM")?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(GuardError::Database("wipe checkpoint busy".into()));
         }
         Ok(())
     }
@@ -748,12 +764,7 @@ impl GuardCore {
     /// mark_wiped + best-effort clear of the hardware KEK. The meta-wipe (which
     /// deletes kek_wrapped/kek_tier) is authoritative and runs first; clear is best-effort.
     pub fn mark_wiped_with_store(&self, store: &dyn SecureStore) -> Result<(), GuardError> {
-        let alias = self.vault_alias().ok();
-        self.mark_wiped()?; // authoritative: deletes all meta except kdf_params + sets latch
-        if let Some(a) = alias {
-            let _ = store.clear(&a);
-        }
-        Ok(())
+        self.wipe(Some(store))
     }
 
     /// Recovery for a wiped or domain-orphaned vault: clear the latch, drop stale
@@ -1261,6 +1272,68 @@ mod tests {
             GuardCore::new_with_keystore(db, &store, "x"),
             Err(GuardError::Wiped)
         ));
+    }
+
+    fn assert_wipe_rollback(conn: &Connection, vault: &GuardCore, store: &dyn SecureStore) {
+        conn.execute_batch(
+            "CREATE TRIGGER reject_latch BEFORE INSERT ON meta WHEN NEW.key='wiped'
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            vault.mark_wiped_with_store(store),
+            Err(GuardError::Database(_))
+        ));
+        conn.execute_batch("DROP TRIGGER reject_latch").unwrap();
+    }
+
+    #[test]
+    fn failed_wipe_does_not_create_an_alias_in_an_empty_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("guard.db").to_string_lossy().into_owned();
+        let store = crate::securestore::fake::FakeSecureStore::new();
+        let vault = GuardCore::new_with_key(db.clone(), rand::random()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        assert_wipe_rollback(&conn, &vault, &store);
+        assert!(GuardCore::meta_text(&conn, "vault_id").unwrap().is_none());
+        GuardCore::new_with_keystore(db, &store, "create").unwrap();
+    }
+
+    #[test]
+    fn wipe_clears_provider_only_after_commit_even_when_checkpoint_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("guard.db").to_string_lossy().into_owned();
+        let store = crate::securestore::fake::FakeSecureStore::new();
+        let vault = GuardCore::new_with_keystore(db.clone(), &store, "open").unwrap();
+        let alias = vault.vault_alias().unwrap();
+        let reader = Connection::open(&db).unwrap();
+        assert_wipe_rollback(&reader, &vault, &store);
+        GuardCore::new_with_keystore(db, &store, "reopen").unwrap();
+
+        vault
+            .conn
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let snapshot = reader.unchecked_transaction().unwrap();
+        let wrapped = GuardCore::meta_text(&snapshot, "kek_wrapped").unwrap();
+        let blob = GuardCore::recovery_wrap(wrapped.as_deref()).unwrap();
+        assert!(matches!(
+            vault.mark_wiped_with_store(&store),
+            Err(GuardError::Database(message)) if message == "wipe checkpoint busy"
+        ));
+        assert!(vault.is_wiped());
+        assert!(matches!(
+            store.unwrap(&alias, &blob, KeyTier::DeviceUnlock, "reopen"),
+            Err(SecureStoreError::Invalidated)
+        ));
+        drop(snapshot);
+        assert!(matches!(
+            GuardCore::check_wipe(&reader),
+            Err(GuardError::Wiped)
+        ));
+        vault.mark_wiped_with_store(&store).unwrap();
     }
 
     #[test]

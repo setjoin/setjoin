@@ -149,6 +149,17 @@ describe('ChatSearchBookmarkDrawer', () => {
 		expect(searchMessages).toHaveBeenLastCalledWith('Review', {});
 	});
 
+	it.each([{ channelId: 8 }, { authorId: 5 }])('withholds actions on hits outside the submitted filters %o', async (mismatch) => {
+		vi.mocked(searchMessages).mockResolvedValueOnce([{ ...message, ...mismatch }]);
+		mount();
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Channel' }), { target: { value: '7' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Sender' }), { target: { value: '4' } });
+		await searchFor('Review');
+		expect(await screen.findByRole('alert')).toHaveTextContent('Search failed');
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Create follow-up task/ })).toBeNull();
+	});
+
 	it('highlights repeated literal matches deep in plain text without parsing tags', async () => {
 		const tail = '<img src=x> [a+b] and [A+B] <script>note</script>';
 		vi.mocked(searchMessages).mockResolvedValue([{ ...message, body: 'prefix '.repeat(60) + tail }]);

@@ -206,6 +206,20 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		expect(screen.queryByText(/Retired laptop/)).toBeNull();
 	});
 
+	it('blocks authenticator setup until a pending passkey registration settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		mocks.enrollPasskey.mockReturnValueOnce(pending.promise);
+		render(Page);
+		const add = await screen.findByRole('button', { name: 'Add passkey' });
+		await waitFor(() => expect(add).toBeEnabled());
+		await fireEvent.click(add);
+		const setup = screen.getByRole('button', { name: 'Set up authenticator' });
+		expect(setup).toBeDisabled();
+		pending.resolve();
+		await waitFor(() => expect(setup).toBeEnabled());
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+	});
+
 	it('PASSKEY REGISTRATION: a gated begin opens the handoff, and the fresh proof retries with the token', async () => {
 		mocks.enrollPasskey
 			.mockRejectedValueOnce(new ReauthRequiredError())
@@ -249,11 +263,13 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		await fireEvent.input(screen.getByLabelText('Account password'), { target: { value: 'pw' } });
 		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
 		await waitFor(() => expect(screen.getByText('SECRET')).toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Add passkey' })).toBeDisabled();
 		await fireEvent.input(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
 		await fireEvent.click(screen.getByText('Verify & enable'));
 		await waitFor(() =>
 			expect(mocks.confirmTOTP).toHaveBeenCalledWith('123456', { reauthToken: 'tok-1', enrollmentId: 'e-uuid-7' })
 		);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Add passkey' })).toBeEnabled());
 	});
 
 	it('requires a new code for the new enrollment after confirmation loses its proof', async () => {

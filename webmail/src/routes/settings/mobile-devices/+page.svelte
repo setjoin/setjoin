@@ -64,7 +64,7 @@
 	} satisfies Record<Locale, typeof en>;
 	const text = $derived(copy[$locale]);
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const allowed = $derived($authenticated && !$authInitializing && !$impersonating && $sessionResolved
+	const allowed = $derived($authenticated && !$impersonating
 		&& $user?.accountType === 'member' && !$isGuestSession
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& $effectiveCaps.enabledApps.includes('mail'));
@@ -77,7 +77,7 @@
 
 	// A login can end before the session stores publish a replacement.
 	let endedLogin = $state.raw<AbortSignal>();
-	const active = $derived(!!owner && !owner.login.aborted && owner.login !== endedLogin);
+	const active = $derived(!checking && !!owner && !owner.login.aborted && owner.login !== endedLogin);
 	$effect.pre(() => {
 		const login = owner?.login;
 		if (!login || login.aborted) return;
@@ -85,10 +85,10 @@
 	});
 
 	const snapshot = $derived(data?.eas);
-	const rows = $derived(active ? readPartnerships(snapshot, owner, $jmapSession) : null);
+	const rows = $derived(owner ? readPartnerships(snapshot, owner, $jmapSession) : null);
 	type Selection = { row: PartnershipRow; action: Action };
 	let selection = $state.raw<Selection | null>(null);
-	const selected = $derived(selection && rows?.includes(selection.row) ? selection : null);
+	const selected = $derived(active && selection && rows?.includes(selection.row) ? selection : null);
 	$effect.pre(() => {
 		if (selection && !selected) {
 			void focusDevice(selection.row.deviceId);
@@ -112,7 +112,7 @@
 	}
 
 	function review(row: PartnershipRow, action: Action) {
-		if (!selection && rows?.includes(row) && row[action] && !requestStatus(row)) {
+		if (active && !selection && rows?.includes(row) && row[action] && !requestStatus(row)) {
 			selection = { row, action };
 		}
 	}

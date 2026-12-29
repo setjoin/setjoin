@@ -8,6 +8,7 @@ import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
 import { addressBooks } from '$lib/stores/contacts';
+import { protectRead } from '$lib/mail/protectedMail';
 import { imageTrust } from '$lib/stores/imageTrust.svelte';
 import { endMailLogin } from '$lib/offline/personalSession';
 import { showToast } from '$lib/components/ui';
@@ -438,7 +439,7 @@ describe('MessageCard vCard attachment import', () => {
 		});
 	});
 
-	it.each(['logout', 'unmount', 'download revocation and restoration'] as const)('does not post a late vCard after %s', async (retire) => {
+	it.each(['logout', 'unmount', 'download revocation and restoration', 'temporary encryption'] as const)('does not post a late vCard after %s', async (retire) => {
 		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
 		const body = Promise.withResolvers<Blob>();
 		const response = new Response();
@@ -459,7 +460,14 @@ describe('MessageCard vCard attachment import', () => {
 		if (retire === 'logout') endMailLogin();
 		else if (retire === 'unmount') view.unmount();
 		else {
-			await view.rerender({ email: { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } } });
+			if (retire === 'temporary encryption') {
+				await view.rerender({ email: protectRead({
+					...email, cryptoType: 'smime-encrypted', decryptState: 'decrypted', bodyText: 'Contact',
+				}, 'acc-1', new AbortController().signal) });
+				expect(screen.getByRole('link', { name: 'Download alice.vcf' })).toBeVisible();
+			} else {
+				await view.rerender({ email: { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } } });
+			}
 			expect(screen.queryByRole('button', { name: /add to contacts/i })).toBeNull();
 			await view.rerender({ email });
 			expect(screen.getByRole('button', { name: /add to contacts/i })).toBeEnabled();

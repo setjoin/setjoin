@@ -248,6 +248,20 @@ describe('SharedMailboxAccessPanel', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
+	it.each(['tag', 'sent copy'])('withdraws the %s write when a grant becomes invalid in place', async action => {
+		const grants = mailbox.grants.map(grant => ({ ...grant }));
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		if (action === 'sent copy') {
+			await fireEvent.click(screen.getByRole('radio', { name: 'Shared mailbox only' }));
+		}
+		grants[1].userId = 0;
+		await fireEvent.click(action === 'tag' ? screen.getByRole('switch') : save());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('switch')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it('rejects incomplete mailbox identities and ambiguous grant rows', async () => {
 		const { rerender, props, onChange } = mountPanel({ ...mailbox, id: ' ' });
 		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');

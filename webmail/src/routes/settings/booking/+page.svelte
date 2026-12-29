@@ -186,7 +186,9 @@
 
 	function addQuestion() {
 		if (!editing) return;
-		editing.questions = [...editing.questions, { id: `q${Date.now()}`, label: '', required: false }];
+		let next = Date.now();
+		while (editing.questions.some((q) => q.id === `q${next}`)) next++;
+		editing.questions = [...editing.questions, { id: `q${next}`, label: '', required: false }];
 	}
 
 	function removeQuestion(id: string) {

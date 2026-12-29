@@ -202,9 +202,9 @@ describe('DeliveryPanel', () => {
 		expect(screen.getByRole('tab', { name: /Flow/ })).toBeInTheDocument();
 	});
 
-	it('shows trace failures, accepts non-Error failures, and retries successfully', async () => {
+	it.each([new Error('trace offline'), new Error()])('shows trace failure %s and retries through a non-Error failure', async failure => {
 		mockTrace
-			.mockRejectedValueOnce(new Error('trace offline'))
+			.mockRejectedValueOnce(failure)
 			.mockRejectedValueOnce('opaque failure')
 			.mockResolvedValueOnce(inboundTrace);
 		render(DeliveryPanel, { emailId: 'failure', rawUrl: '/raw', open: true, onClose: vi.fn() });
@@ -249,6 +249,7 @@ describe('DeliveryPanel', () => {
 
 	it.each([
 		[new Error('raw offline'), 'raw offline'],
+		[new Error(), 'Unknown error'],
 		['opaque failure', 'Unknown error'],
 	])('shows bounded raw and header failures for %s', async (failure, expected) => {
 		http.request.mockRejectedValue(failure);

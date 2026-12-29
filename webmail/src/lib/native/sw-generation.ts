@@ -72,6 +72,10 @@ export function normalizePublicPath(input: string, origin = 'https://setjoin.inv
 	}
 }
 
+function isBuildId(id: unknown): id is string {
+	return typeof id === 'string' && id.length > 0;
+}
+
 export function validateCriticalShellManifest(
 	value: unknown,
 	expectedBuildId: string,
@@ -82,6 +86,7 @@ export function validateCriticalShellManifest(
 	if (
 		candidate.schemaVersion !== 1 ||
 		candidate.protocolVersion !== SHELL_PROTOCOL_VERSION ||
+		!isBuildId(candidate.buildId) ||
 		candidate.buildId !== expectedBuildId ||
 		!Array.isArray(candidate.members) ||
 		candidate.members.length === 0
@@ -107,8 +112,8 @@ export function validateCriticalShellManifest(
 	return { schemaVersion: 1, protocolVersion: 1, buildId: expectedBuildId, members };
 }
 
-function retainedIds(state: ShellGenerationState): Set<string> {
-	return new Set([state.currentBuildId, state.previousBuildId, state.candidateBuildId].filter((id): id is string => Boolean(id)));
+function retainedIds(state: ShellGenerationState): string[] {
+	return [state.currentBuildId, state.previousBuildId, state.candidateBuildId].filter(isBuildId);
 }
 
 function hasMemberList(members: unknown): members is string[] {
@@ -129,6 +134,7 @@ export function reduceShellGenerationState(
 			.filter(([, generation]) => hasMemberList(generation?.members))
 			.map(([id, generation]) => [id, { ...generation, members: [...generation.members] }])),
 	};
+	if (!isBuildId(event.buildId)) return state;
 	if (event.type === 'installed') {
 		if (!hasMemberList(event.members)) return state;
 		const retained = state.generations[event.buildId];
@@ -140,10 +146,13 @@ export function reduceShellGenerationState(
 		state.candidateBuildId = event.buildId;
 		state.candidateActivatedAtMs = null;
 		state.failedBuildId = state.failedBuildId === event.buildId ? null : state.failedBuildId;
-		state.generations[event.buildId] = {
-			buildId: event.buildId,
-			members,
-			acknowledged: retained?.acknowledged === true,
+		state.generations = {
+			...state.generations,
+			[event.buildId]: {
+				buildId: event.buildId,
+				members,
+				acknowledged: retained?.acknowledged === true,
+			},
 		};
 	} else if (
 		event.type === 'activated' &&
@@ -161,7 +170,7 @@ export function reduceShellGenerationState(
 		Number.isFinite(state.candidateActivatedAtMs)
 	) {
 		state.previousBuildId = [state.currentBuildId, state.previousBuildId].find((id) => {
-			if (!id || id === event.buildId) return false;
+			if (!isBuildId(id) || id === event.buildId) return false;
 			const generation = state.generations[id];
 			return generation?.buildId === id && generation.acknowledged === true && hasPublicMembers(generation);
 		}) ?? null;
@@ -176,7 +185,7 @@ export function reduceShellGenerationState(
 		state.failedBuildId = event.buildId;
 	}
 	const keep = retainedIds(state);
-	state.generations = Object.fromEntries(Object.entries(state.generations).filter(([id]) => keep.has(id)));
+	state.generations = Object.fromEntries(Object.entries(state.generations).filter(([id]) => keep.includes(id)));
 	return state;
 }
 
@@ -193,7 +202,7 @@ export function retainedMemberBuilds(state: ShellGenerationState, path: string):
 	const normalized = normalizePublicPath(path);
 	if (!normalized || normalized !== path || isSensitivePath(normalized)) return [];
 	return [state.candidateBuildId, state.currentBuildId, state.previousBuildId]
-		.filter((id): id is string => Boolean(id))
+		.filter(isBuildId)
 		.filter((id, index, ids) => ids.indexOf(id) === index)
 		.filter((id) => {
 			const generation = state.generations[id];
