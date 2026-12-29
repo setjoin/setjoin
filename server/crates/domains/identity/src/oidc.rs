@@ -353,7 +353,7 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
     const CUSTOM:&str="This client's redirect_uri is using a custom schema and is not allowed. If you have any questions, you may contact the administrator of the application.";
     fn loopback(uri: &str) -> Option<url::Url> {
         let u = url::Url::parse(uri).ok()?;
-        if !matches!(u.scheme(), "http" | "https") {
+        if u.fragment().is_some() || !matches!(u.scheme(), "http" | "https") {
             return None;
         }
         let host = u.host_str()?.trim_matches(['[', ']']);
@@ -362,6 +362,9 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback()))
         .then_some(u)
+    }
+    if uri.contains('#') {
+        return Some("The requested redirect_uri must not contain a fragment.");
     }
     let registered = client.redirects.iter().any(|s| s == uri);
     if client.public {
@@ -401,6 +404,32 @@ mod tests {
     use super::{completion_auth_time, decode_client};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn redirect_uris_reject_fragments_even_on_exact_and_loopback_matches() {
+        use super::{redirect_error, Client};
+
+        let registered = |public, uri: &str| Client {
+            id: "client".into(),
+            redirects: vec![uri.into()],
+            scopes: vec![],
+            grants: vec![],
+            public,
+        };
+        for public in [false, true] {
+            for suffix in ["#", "#section"] {
+                let uri = format!("https://rp.example/cb{suffix}");
+                assert!(redirect_error(&registered(public, &uri), &uri, "code").is_some());
+            }
+        }
+
+        let callback = "http://localhost:3456/cb?tag=%23";
+        let client = registered(true, "http://localhost/cb?tag=%23");
+        assert_eq!(redirect_error(&client, callback, "code"), None);
+        assert!(redirect_error(&client, &format!("{callback}#section"), "code").is_some());
+        let client = registered(true, "http://localhost/cb?tag=%23#section");
+        assert!(redirect_error(&client, callback, "code").is_some());
+    }
 
     #[test]
     fn code_exchange_and_revocation_preserve_client_lookup_errors() {
