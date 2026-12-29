@@ -116,7 +116,7 @@ function signingOrder(signers: readonly Signer[]) {
 	}
 	if (positions !== length) return null;
 	// Svelte can retain the descriptor of a removed index after the array shrinks.
-	if (length < maxArrayLength && Object.hasOwn(signers, length) && length in signers) return null;
+	if (length < maxArrayLength && (length in signers || signers[length] !== undefined)) return null;
 	const seen = new SvelteSet<string>();
 	const steps: Step[] = [];
 	let signedCount = 0;
