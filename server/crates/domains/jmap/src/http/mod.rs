@@ -359,9 +359,10 @@ impl<'a> Batch<'a> {
 fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
     use serde_json::Value;
 
+    let other_read = other::METHODS.contains(&method);
     let args = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(args)) => args,
-        Ok(Value::Null) => return Ok(()),
+        Ok(Value::Null) if method != "Core/echo" && !other_read => return Ok(()),
         _ => {
             return Err(ws_request::method_error(
                 "invalidArguments",
@@ -369,6 +370,23 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
             ))
         }
     };
+    if other_read {
+        match args.get("accountId") {
+            None | Some(Value::Null) => {
+                return Err(ws_request::method_error(
+                    "accountNotFound",
+                    "accountId is required",
+                ))
+            }
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err(ws_request::method_error(
+                    "invalidArguments",
+                    "invalid string argument",
+                ))
+            }
+        }
+    }
     let array_len = |key: &str| args.get(key).and_then(Value::as_array).map_or(0, Vec::len);
     match method {
         "Email/set" | "Mailbox/set" | "EmailSubmission/set" | "Identity/set" => {
@@ -465,13 +483,7 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
         "Blob/get" | "Blob/copy" | "Blob/lookup" => {
             blob::classify_call(name, raw_args, client_id).map(Claimed::Blob)
         }
-        "Mailbox/get"
-        | "Mailbox/query"
-        | "Mailbox/changes"
-        | "Mailbox/queryChanges"
-        | "Thread/get"
-        | "Thread/changes"
-        | "SearchSnippet/get" => {
+        name if other::METHODS.contains(&name) => {
             other::classify_call(name, raw_args, client_id).map(Claimed::Other)
         }
         _ => family::classify_call(name, raw_args, client_id).map(Claimed::Family),
@@ -1546,6 +1558,63 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn other_reads_check_account_type_and_presence_before_arguments() {
+        let missing = Err(ws_request::method_error(
+            "accountNotFound",
+            "accountId is required",
+        ));
+        let invalid = Err(ws_request::method_error(
+            "invalidArguments",
+            "invalid string argument",
+        ));
+        for (method, mut args) in [
+            ("Mailbox/get", json!({"ids":false})),
+            ("Mailbox/query", json!({"position":true})),
+            ("Mailbox/changes", json!({"maxChanges":0})),
+            ("Mailbox/queryChanges", json!({"sinceQueryState":[]})),
+            ("Thread/get", json!({"ids":vec!["1"; 257]})),
+            ("Thread/changes", json!({"sinceState":false})),
+            ("SearchSnippet/get", json!({"emailIds":vec!["1"; 257]})),
+        ] {
+            let check =
+                |args: &serde_json::Value| validate_resolved_args(method, &args.to_string());
+            assert_eq!(
+                check(&json!(null)),
+                Err(ws_request::method_error(
+                    "invalidArguments",
+                    "args must be a JSON object"
+                ))
+            );
+            assert_eq!(check(&args), missing, "{method}");
+            args["accountId"] = json!(null);
+            assert_eq!(check(&args), missing, "{method}");
+            for account in [json!(123), json!(false), json!([]), json!({})] {
+                assert_eq!(check(&json!({"accountId":account})), invalid, "{method}");
+                args["accountId"] = account;
+                assert_eq!(check(&args), invalid, "{method}");
+            }
+            assert_eq!(check(&json!({"accountId":"12"})), Ok(()), "{method}");
+        }
+    }
+
+    #[test]
+    fn echo_requires_an_object_but_does_not_validate_its_fields() {
+        for raw in ["null", "[]", "123", "false", r#""text""#] {
+            assert_eq!(
+                validate_resolved_args("Core/echo", raw),
+                Err(ws_request::method_error(
+                    "invalidArguments",
+                    "args must be a JSON object"
+                ))
+            );
+        }
+        assert_eq!(
+            validate_resolved_args("Core/echo", r#"{"accountId":null,"ids":[false]}"#),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn resolved_set_limit_counts_all_phases_before_classification() {
         let limit = Err(ws_request::method_error(
             "requestTooLarge",
@@ -1593,7 +1662,9 @@ mod tests {
                 ("EmailSubmission/get", "#ids"),
                 ("Identity/get", "#ids"),
             ] {
-                let args = json!({(key):{"name":"Core/echo","resultOf":"a","path":"/ids"}});
+                let args = json!({
+                    "accountId":"12", (key):{"name":"Core/echo","resultOf":"a","path":"/ids"}
+                });
                 let resolved =
                     ws_request::references(&args.to_string(), std::slice::from_ref(&prior))
                         .unwrap();

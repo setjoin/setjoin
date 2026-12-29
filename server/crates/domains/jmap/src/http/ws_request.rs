@@ -431,6 +431,13 @@ fn pointer(doc: &Value, path: &str) -> Result<Value, String> {
             setjoin_http_wire::json_string(path)
         ));
     }
+    if path
+        .split('~')
+        .skip(1)
+        .any(|part| !part.starts_with(['0', '1']))
+    {
+        return Err("invalid JSON Pointer escape".into());
+    }
     tokens(doc, &path[1..].split('/').collect::<Vec<_>>())
 }
 fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
@@ -457,10 +464,10 @@ fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
             .get(&key)
             .ok_or_else(|| format!("pointer token {quoted} not found in object"))?,
         Value::Array(array) => key
-            .parse::<i64>()
+            .parse::<usize>()
             .ok()
-            .filter(|i| *i >= 0)
-            .and_then(|i| array.get(i as usize))
+            .filter(|i| i.to_string() == key)
+            .and_then(|i| array.get(i))
             .ok_or_else(|| {
                 format!(
                     "pointer token {quoted} is not a valid index into array of length {}",
@@ -614,6 +621,14 @@ mod family_tests {
     use super::*;
 
     #[test]
+    fn empty_response_omits_method_responses() {
+        assert_eq!(
+            response("s", &[], Some("r")),
+            r#"{"@type":"Response","sessionState":"s","requestId":"r"}"#
+        );
+    }
+
+    #[test]
     fn mail_gate_covers_the_method_catalog_on_both_transports() {
         let catalog = include_str!("../../../../../bins/setjoind/data/jmap_methods.tsv");
         for row in catalog.lines() {
@@ -677,6 +692,31 @@ mod family_tests {
             detail,
             r#"#ids: response name "Core/echo" does not match referenced name "Email/query""#
         );
+    }
+
+    #[test]
+    fn references_require_valid_pointer_escapes_and_canonical_array_indices() {
+        let prior: Vec<Call> = serde_json::from_str(
+            r#"[["Core/echo",{"ids":["a","b"],"01":"key","~2":1,"~":2,"a/b":3},"q"]]"#,
+        )
+        .unwrap();
+        let resolve = |path: &str| {
+            let args = serde_json::json!({
+                "#copy":{"resultOf":"q","name":"Core/echo","path":path}
+            });
+            references(&args.to_string(), &prior)
+        };
+        for path in ["/ids/+0", "/ids/-0", "/ids/01", "/~2", "/~"] {
+            assert_eq!(
+                resolve(path).unwrap_err().0,
+                "invalidResultReference",
+                "{path}"
+            );
+        }
+        assert_eq!(resolve("/ids/0").unwrap(), r#"{"copy":"a"}"#);
+        assert_eq!(resolve("/01").unwrap(), r#"{"copy":"key"}"#);
+        assert_eq!(resolve("/~02").unwrap(), r#"{"copy":1}"#);
+        assert_eq!(resolve("/a~1b").unwrap(), r#"{"copy":3}"#);
     }
 
     #[test]

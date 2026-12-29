@@ -22,16 +22,18 @@ pub struct OtherRequest {
     pub args: OtherArgs,
 }
 
+pub(super) const METHODS: [&str; 7] = [
+    "Mailbox/get",
+    "Mailbox/query",
+    "Mailbox/changes",
+    "Mailbox/queryChanges",
+    "Thread/get",
+    "Thread/changes",
+    "SearchSnippet/get",
+];
+
 pub fn classify(body: &[u8]) -> Option<OtherRequest> {
-    for method in [
-        "Mailbox/get",
-        "Mailbox/query",
-        "Mailbox/changes",
-        "Mailbox/queryChanges",
-        "Thread/get",
-        "Thread/changes",
-        "SearchSnippet/get",
-    ] {
+    for method in METHODS {
         if let Some(call) = single_call(body, method) {
             return classify_call(method, &call.raw_args, &call.client_id);
         }
@@ -40,16 +42,7 @@ pub fn classify(body: &[u8]) -> Option<OtherRequest> {
 }
 
 pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<OtherRequest> {
-    let method: &'static str = match method {
-        "Mailbox/get" => "Mailbox/get",
-        "Mailbox/query" => "Mailbox/query",
-        "Mailbox/changes" => "Mailbox/changes",
-        "Mailbox/queryChanges" => "Mailbox/queryChanges",
-        "Thread/get" => "Thread/get",
-        "Thread/changes" => "Thread/changes",
-        "SearchSnippet/get" => "SearchSnippet/get",
-        _ => return None,
-    };
+    let method = METHODS.into_iter().find(|&name| name == method)?;
     let fields = struct_arguments(
         raw_args,
         &[
