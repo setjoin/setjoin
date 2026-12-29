@@ -4,7 +4,7 @@ import type {
 	IdentityV2Event, IdentityV2Source
 } from '../admin/client';
 import { hasMissingEntry } from './evidenceBounds';
-import { compareInstants } from './evidenceTime';
+import { compareInstants, instant } from './evidenceTime';
 
 export const identityStage0 = Object.freeze({
 	masterEnabled: false, normalizedReadsEnabled: false, transitionsEnabled: false
@@ -168,7 +168,7 @@ export function auditScope(
 ) {
 	const localAction = action.trim();
 	const localPerson = userId.trim();
-	const incomplete = hasMissingEntry(events);
+	const incomplete = hasMissingEntry(events) || events.some(event => !Number.isFinite(instant(event.occurredAt)));
 	const rows = (incomplete ? [] : events).filter(event => (!localPerson || event.userId === localPerson) &&
 		normalized(event.action).includes(normalized(localAction))
 	).map(({ id, action, userId, occurredAt, result }) => Object.freeze({

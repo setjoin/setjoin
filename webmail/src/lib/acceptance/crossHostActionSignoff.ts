@@ -1,3 +1,5 @@
+import { hasMissingEntry } from './evidenceBounds';
+
 const hosts = ['Word', 'Excel', 'Outlook'] as const;
 const scopes = ['local', 'server', 'second-device', 'peripheral', 'license'] as const;
 const checks = ['action', 'interruption', 'revocation', 'uninstall', 'return-to-host'] as const;
@@ -216,8 +218,9 @@ function assess(plan: CrossHostPlan | null, scope: Scope, reviews: readonly Cros
 /** Assess supplied records only. A scope verdict never certifies a live comparison or enables a host. */
 export function buildCrossHostActionSignoff(input: CrossHostPlan, reviews: readonly CrossHostReview[] = []) {
 	const plan = snapshot(input);
-	const rows = scopes.map(scope => assess(plan, scope, reviews));
-	const nativeAlternatives = reviews.filter(review => plan && review.candidate?.source === 'native' &&
+	const completeReviews = hasMissingEntry(reviews) ? [] : reviews;
+	const rows = scopes.map(scope => assess(plan, scope, completeReviews));
+	const nativeAlternatives = completeReviews.filter(review => plan && review.candidate?.source === 'native' &&
 		review.authorizationId === plan.authorizationId && review.reviewerId === plan.reviewerId &&
 		review.redacted === true && present(review.evidenceId) &&
 		bindingFields.every(key => review.candidate.binding?.[key] === plan.binding[key])

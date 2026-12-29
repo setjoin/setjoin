@@ -89,6 +89,16 @@ describe('cross-host original package sign-off', () => {
 		expect(buildCrossHostActionSignoff(plan, [sample, sample]).rows[0].gaps).toEqual(['duplicate-review']);
 	});
 
+	it('withholds original and native evidence when a missing review could hide a duplicate', () => {
+		const reviews: CrossHostReview[] = [
+			sample, { ...sample, evidenceId: 'rewrite', candidate: { ...sample.candidate, source: 'native' } }
+		];
+		reviews.length += 1;
+		const result = buildCrossHostActionSignoff(plan, reviews);
+		expect(result.rows[0]).toMatchObject({ verdict: 'pending', evidenceId: null, checks: [], gaps: ['missing-review'] });
+		expect(result.nativeAlternatives).toEqual([]);
+	});
+
 	it('rejects all-zero package or sample digests even when both runs match the plan', () => {
 		for (const key of ['packageDigest', 'sampleDigest'] as const) {
 			const target = { ...binding, [key]: '0'.repeat(64) };

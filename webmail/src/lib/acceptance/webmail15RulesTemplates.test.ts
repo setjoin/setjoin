@@ -104,11 +104,19 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 		const rows = [template];
 		rows.length = 2;
 		const request = { operation: 'delete', id: template.id, decision: 'confirm' } as const;
-		for (const items of [rows, rows.slice().reverse()]) {
+		for (const items of [rows, rows.slice().reverse(), [template, { ...template, name: 'Other' }]]) {
 			const current = { ...editor(template), rows: items };
 			expect(simulateChange(current, request, { ...request, kind: 'template', ok: true }))
 				.toMatchObject({ result: 'blocked', editor: current });
 		}
+	});
+
+	it('blocks a rule deletion when distinct numeric IDs round to the same value', () => {
+		const id = Number('9007199254740992');
+		const current = editor({ ...rule, id });
+		const request = { operation: 'delete', id, decision: 'confirm' } as const;
+		const receipt = { operation: 'delete', kind: 'rule', id: Number('9007199254740993'), ok: true } as const;
+		expect(simulateChange(current, request, receipt)).toMatchObject({ result: 'blocked', editor: current });
 	});
 
 	it('sorts copies by position or name, breaks ties by ID and blocks a name collision', () => {

@@ -187,6 +187,17 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(bulkReview('directory', changes)).toMatchObject({ affected: null, rows: [] });
 	});
 
+	it('requires valid instants for the whole audit read before filtering or exporting', () => {
+		const valid = { id: 'e1', action: 'link', userId: alex.userId, occurredAt: '2024-02-29T08:00:00.123456+02:00' };
+		expect(auditScope([valid], '', '', '', '').exportIds).toEqual(['e1']);
+		for (const occurredAt of ['2024-02-30T08:00:00Z', '2024-02-29T08:00:00']) {
+			const events = [valid, { ...valid, id: 'e2', userId: bo.userId, occurredAt }];
+			expect(auditScope(events, '', '', '', alex.userId)).toMatchObject({
+				needsQuery: true, loaded: null, rows: [], exportIds: []
+			});
+		}
+	});
+
 	it('exports only local matches within the applied query and never infers a result from an action', () => {
 		const occurredAt = '2024-06-15T08:00:00Z';
 		const events = [

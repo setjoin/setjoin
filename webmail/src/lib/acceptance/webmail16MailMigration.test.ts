@@ -373,6 +373,12 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		}
 	});
 
+	it('refuses to append CSV pairs when the existing target list has a gap', () => {
+		const targets = [...existing];
+		targets.length += 1;
+		expect(migrationCsv(csv, context, targets, context)).toEqual({ ok: false, error: 'incomplete_targets' });
+	});
+
 	it('requires passwords only for applicable sources and rejects malformed files without echoing input', () => {
 		const text = 'source_email,target_email\na@example.test,b@example.test';
 		for (const source of ['imap', 'ews'] as const) {
