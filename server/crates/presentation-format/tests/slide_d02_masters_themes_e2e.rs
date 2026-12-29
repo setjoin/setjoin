@@ -116,6 +116,18 @@ fn editable(bytes: Vec<u8>) -> PresentationDocument {
 }
 
 #[test]
+fn distinct_master_targets_cannot_share_a_numeric_id() {
+    let mut deck = two_masters();
+    deck.replace(PRESENTATION_PART, "2147483650", "02147483648");
+    let bytes = deck.bytes();
+    let refused = open(bytes.clone())
+        .into_read_only()
+        .expect("duplicate master id");
+    assert!(refused.has_code(setjoin_presentation_format::ReadOnlyCode::InconsistentPresentation));
+    assert_eq!(refused.original_bytes(), bytes);
+}
+
+#[test]
 fn edits_follow_the_selected_master_and_preserve_local_and_sibling_styles() {
     let mut package = two_masters();
     package.replace(

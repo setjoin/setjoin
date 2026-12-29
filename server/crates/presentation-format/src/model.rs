@@ -978,14 +978,23 @@ fn validate_part_root<'a>(
     Ok(doc)
 }
 
-fn validate_master_or_layout_id(entry: Node<'_, '_>) -> Result<(), ReadOnlyReason> {
-    if entry
-        .attribute("id")
-        .is_some_and(|raw| !matches!(raw.trim_ascii().parse::<u32>(), Ok(2_147_483_648..)))
-    {
+fn validate_master_or_layout_id(
+    entry: Node<'_, '_>,
+    ids: &mut BTreeSet<u32>,
+) -> Result<(), ReadOnlyReason> {
+    let Some(raw) = entry.attribute("id") else {
+        return Ok(());
+    };
+    let Ok(id @ 2_147_483_648..) = raw.trim_ascii().parse::<u32>() else {
         return Err(ro(
             ReadOnlyCode::UnsupportedPresentation,
             format!("{} has an invalid numeric id", element_label(entry)),
+        ));
+    };
+    if !ids.insert(id) {
+        return Err(ro(
+            ReadOnlyCode::InconsistentPresentation,
+            format!("duplicate {} id {id}", element_label(entry)),
         ));
     }
     Ok(())
@@ -1008,6 +1017,7 @@ fn validate_master_layouts(
     }
 
     let mut seen = BTreeSet::new();
+    let mut layout_ids = BTreeSet::new();
     for entry in element_children(list) {
         if !is_el(entry, PM_NS, "sldLayoutId") || has_non_whitespace_text(entry) {
             return Err(ro(
@@ -1018,7 +1028,7 @@ fn validate_master_layouts(
                 ),
             ));
         }
-        validate_master_or_layout_id(entry)?;
+        validate_master_or_layout_id(entry, &mut layout_ids)?;
         let rid = entry
             .attribute((R_NS, "id"))
             .filter(|id| !id.trim().is_empty())
@@ -1501,6 +1511,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
         ));
     }
     let mut master_rids: BTreeSet<String> = BTreeSet::new();
+    let mut master_ids = BTreeSet::new();
     for candidate in element_children(master_id_list) {
         if !is_el(candidate, PM_NS, "sldMasterId") || !element_children(candidate).is_empty() {
             return Err(ro(
@@ -1511,7 +1522,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                 ),
             ));
         }
-        validate_master_or_layout_id(candidate)?;
+        validate_master_or_layout_id(candidate, &mut master_ids)?;
         let rid = candidate.attribute((R_NS, "id")).ok_or_else(|| {
             ro(
                 ReadOnlyCode::UnsupportedPresentation,

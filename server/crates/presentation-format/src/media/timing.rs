@@ -58,7 +58,7 @@ fn target(node: Node<'_, '_>) -> Result<Option<ObjectId>> {
 
 pub(super) fn collect<'a, 'i>(root: Node<'a, 'i>) -> Result<BTreeMap<ObjectId, Node<'a, 'i>>> {
     let mut by_object = BTreeMap::new();
-    for timing in root.children().filter(|n| is_el(*n, PM_NS, "timing")) {
+    if let Some(timing) = unique_timing_child(root, "timing")? {
         for node in timing
             .descendants()
             .filter(|n| is_el(*n, PM_NS, "cMediaNode"))
