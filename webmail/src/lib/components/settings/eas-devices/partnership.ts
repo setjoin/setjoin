@@ -1,3 +1,6 @@
+import { untrack } from 'svelte';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 const partnerships = [
 	'unprovisioned', 'provisionPending', 'active', 'quarantined', 'blocked',
 	'wipePending', 'wipeAcknowledged', 'wiped'
@@ -37,18 +40,23 @@ const fields = [
 function readDevices(devices: readonly EasDevice[] | null): readonly EasDevice[] | null {
 	try {
 		if (!Array.isArray(devices)) return null;
-		const enrollments = new Set<string>();
-		const ids = new Set<string>();
+		const enrollments = new SvelteSet<string>();
+		const ids = new SvelteSet<string>();
 		const rows: EasDevice[] = [];
-		for (const row of devices as readonly EasDevice[]) {
+		const count = devices.length;
+		for (let i = 0; i < count; i++) {
+			if (!Object.hasOwn(devices, i)) return null;
+			const row = (devices as readonly EasDevice[])[i];
 			if (!row || typeof row !== 'object' || Array.isArray(row)
 				|| !fields.every(field => Object.hasOwn(row, field))) return null;
 			const { enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe } = row;
-			if (typeof enrollmentId !== 'string' || !enrollmentId.trim() || enrollments.has(enrollmentId)
-				|| typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId) || ids.has(deviceId)
+			if (typeof enrollmentId !== 'string' || !enrollmentId.trim()
+				|| typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId)
 				|| !partnerships.includes(partnership) || !policies.includes(policyKey)
 				|| typeof previouslyActive !== 'boolean' || typeof revoked !== 'boolean'
 				|| typeof canWipe !== 'boolean') return null;
+			// Keep temporary lookups out of the panel's reactive dependencies.
+			if (untrack(() => enrollments.has(enrollmentId) || ids.has(deviceId))) return null;
 			enrollments.add(enrollmentId);
 			ids.add(deviceId);
 			rows.push({ enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe });
@@ -76,13 +84,13 @@ export interface State {
 
 export function reconcile(devices: State['rows'], prior?: State): State {
 	const rows = readDevices(devices);
-	const locks = new Map(prior?.fences);
+	const locks = new SvelteMap(prior?.fences);
 	// Losing the request context cannot establish that the command failed.
 	if (prior?.flow.phase === 'sending') locks.set(prior.flow.device.enrollmentId, 'uncertain');
 	for (const row of rows ?? []) {
 		const next = row.revoked ? 'revoked' : row.partnership;
 		if (next !== 'revoked' && next !== 'wipePending' && next !== 'wipeAcknowledged' && next !== 'wiped') continue;
-		const known = locks.get(row.enrollmentId);
+		const known = untrack(() => locks.get(row.enrollmentId));
 		if (!known || fences.indexOf(next) > fences.indexOf(known)) locks.set(row.enrollmentId, next);
 	}
 	return { rows, fences: locks, flow: { phase: 'idle' } };
@@ -139,7 +147,7 @@ export function transition(state: State, event: Event): State {
 		case 'result': {
 			if (flow.phase !== 'sending' || flow !== event.request) return state;
 			if (event.result === 'rejected') return { ...state, flow: { phase: 'rejected', device: flow.device } };
-			const locks = new Map(state.fences);
+			const locks = new SvelteMap(state.fences);
 			const result = event.result === 'accepted' || event.result === 'revoked' ? event.result : 'uncertain';
 			locks.set(flow.device.enrollmentId, result);
 			return { ...state, fences: locks, flow: { phase: 'idle' } };

@@ -17,6 +17,7 @@
 	} = $props();
 
 	const uid = $props.id();
+	const confirmationId = `${uid}-confirmation`;
 	const copy = $derived(messages[$locale]);
 	const source = $derived({ devices, request: onRequestWipe });
 	let model = $state.raw(untrack(() => reconcile(source.devices)));
@@ -52,6 +53,9 @@
 	async function submit() {
 		const send = source.request;
 		if (typeof send !== 'function' || !canSubmit(model)) return;
+		// A reset can change the field without dispatching an input event.
+		const field = document.getElementById(confirmationId);
+		model = transition(model, { type: 'input', value: field instanceof HTMLInputElement ? field.value : '' });
 		model = transition(model, { type: 'submit' });
 		const request = model.flow;
 		if (request.phase !== 'sending') return;
@@ -128,7 +132,7 @@
 			{#snippet children()}
 				<!-- The reducer must receive the actual input and recheck it at submit time. -->
 				<p class="warning" id="{uid}-warning">{copy.warning(draft.device.deviceId)}</p>
-				<Input mono label={copy.instruction(confirmationWord(draft.device))}
+				<Input id={confirmationId} mono label={copy.instruction(confirmationWord(draft.device))}
 					aria-describedby="{uid}-warning" autocomplete="off" autocapitalize="off" spellcheck={false}
 					value={draft.typed}
 					oninput={(event) => {
