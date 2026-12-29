@@ -168,6 +168,25 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
 	});
 
+	it('rejects a missing employee even when the array inherits a matching row', () => {
+		const employees = [basic];
+		employees.length = 2;
+		Object.setPrototypeOf(employees, [basic, insured]);
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('withholds the batch if a row is removed without changing the array length', () => {
+		const employees = [basic];
+		employees.push({
+			...insured,
+			get grossFen() {
+				Reflect.deleteProperty(employees, 0);
+				return insured.grossFen;
+			}
+		});
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
 	it('checks the run and every row against the same active company', () => {
 		const active = { ...scope };
 		const batch = {
