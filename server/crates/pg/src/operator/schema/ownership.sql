@@ -342,6 +342,12 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                     '10b74b96828ce3b2cb92a9ec3adfcbb7caf89640d4e418ccad4c7d433d68b0ef', 1),
                    ('public.trg_drive_vc_refcount_inc_fn()',
                     'd72a2aeedf9b87a978dc4c2b4c6a1adc9fae3a4a945469324fd0f192f1d4568b', 0),
+                   ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)',
+                    'f4702f8854986ecb784cc0ed88458951dd275d13253be906ae17e2af8f2e2cac', 1),
+                   ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)',
+                    'f9e5317565c5925343804134dee53d21c5269167d6e782d00f3a7beea5b44452', 4),
+                   ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)',
+                    '198b7e13b5c8cfb86b4d4f3a91959505bd466be0e592735c21b6463db27b6bde', 3),
                    ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])',
                     '0afef42fe31640eaefb831303631a05d228b79a412c077200b931c9dcb74e052', 2),
                    ('public.jmap_email_recover(bigint,bigint[])',
@@ -351,6 +357,13 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                  ) AS wanted(signature,source_sha256,defaults)
                  LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
                  WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
+                    OR (p.proname IN ('identity_source_batch_begin','jmap_mailbox_query','jmap_mailbox_query_changes')
+                        AND (p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype
+                             OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname
+                               WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'
+                               WHEN 'jmap_mailbox_query' THEN 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'
+                               WHEN 'jmap_mailbox_query_changes' THEN 'NULL::jsonb, NULL::jsonb, ''0''::text'
+                             END))
                     OR pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
                          pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') IS DISTINCT FROM wanted.source_sha256
                )
@@ -528,6 +541,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
     ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
+    ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false, true, true, true, false, NULL),
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
     ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true, false, false, false, NULL),
@@ -547,6 +561,8 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_create(bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_update(bigint,jsonb)', true, true, false, false, false, NULL),

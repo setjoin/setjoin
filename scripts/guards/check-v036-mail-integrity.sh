@@ -315,6 +315,7 @@ def check(files):
     for name in ("chat_channel_set_classification", "ex13_lock_mailbox", "eas_wipe_transition_guard",
                  "eas_partnership_transition", "eas_partnership_apply", "eas_partnership_apply_bound",
                  "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy",
+                 "identity_source_batch_begin", "jmap_mailbox_query", "jmap_mailbox_query_changes",
                  "imap_vanished_uids_since", "jmap_email_recover", "erp_bank_statement_import",
                  "erp_migration_batch_guard", "erp_migration_mapping_guard", "erp_intercompany_elimination_post",
                  "smtp_submission_plan", "smtp_submission_send", "smtp_submit_resolved", "send"):
@@ -328,6 +329,13 @@ def check(files):
         defaults = len(re.findall(r"\bDEFAULT\b", header, re.I))
         require(re.search(rf"\('public\.{name}\([^']*\)',\s*'{digest}', {defaults}\)", digest_checks),
                 f"installed body or defaults do not match {name}")
+
+    ordered(digest_checks, "p.pronargdefaults<>wanted.defaults",
+            "p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype",
+            "pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname",
+            "WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'",
+            "WHEN 'jmap_mailbox_query' THEN 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'",
+            "WHEN 'jmap_mailbox_query_changes' THEN 'NULL::jsonb, NULL::jsonb, ''0''::text'")
 
     def acl(text):
         return between(text, "-- V036 function matrix.", "-- End V036 function matrix.")
@@ -433,6 +441,8 @@ def check(files):
     require(Counter(names) == Counter({n: len(fns) for n, fns in installed.items()}),
             "reducer and ACL counts differ")
     for signature in ("jmap_mailbox_parent_valid(bigint,bigint,bigint)",
+                      "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)",
+                      "jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)",
                       "jmap_mailbox_set_create(bigint,jsonb)", "jmap_mailbox_set_update(bigint,jsonb)",
                       "jmap_mailbox_set_destroy(bigint,bigint[])",
                       "jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)",
@@ -449,12 +459,32 @@ def check(files):
             "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
             "drive_member_grant", "drive_share_approval_decide", "drive_worm_pending",
             "erp_bank_statement_import", "erp_intercompany_elimination_post",
-            "guest_set_status", "imap_batch_copy", "meeting_join_request_create",
+            "guest_set_status", "identity_source_batch_begin", "imap_batch_copy", "meeting_join_request_create",
             "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
     require({sig for sig,app in definers if app=="false"} ==
             {"public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
+             "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)",
              "public.trg_drive_worm_policy_fn()"}, "unexpected app grant on a V036 private definer")
+    batch = "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)"
+    require(f"('{batch}', false, true, true, true, false, NULL)" in values,
+            "direct batch staging requires a private worker definer")
+    ordered(files["sql/reducers/identity_source_batch_begin.sql"], "DO $batch_owner$",
+            f"PERFORM public.apply_worker_ownership('{batch}'::regprocedure);",
+            f"REVOKE ALL ON FUNCTION {batch} FROM PUBLIC, setjoin_app;",
+            f"ALTER FUNCTION {batch}", "SET search_path = pg_catalog, public, pg_temp;", "$batch_owner$;")
+    ordered(installed["identity_source_batch_begin"][0], "p_process_instance_id UUID DEFAULT NULL",
+            "SECURITY DEFINER", "octet_length(p_remote_cursor::text) > 4096", "v_count > 500",
+            "WHERE id = p_source_id", "FOR UPDATE;", "v_generation <> p_expected_generation",
+            "l.process_instance_id = p_process_instance_id", "l.lease_until > statement_timestamp()",
+            "state <> 'completed'", "RETURNING * INTO v_batch;", "v_replayed := NOT FOUND;",
+            "v_batch.remote_cursor_digest <> v_cursor_digest", "v_existing.state NOT IN ('applied','quarantined')",
+            "v_existing.sanitized_payload <> v_entry->'payload'", "CONTINUE WHEN v_batch.state = 'completed';",
+            "INSERT INTO identity_source_inbox", "IF v_batch.state = 'completed' THEN",
+            "count(DISTINCT value->>'objectKey')", "count(*) FROM identity_source_inbox",
+            "ELSE", "UPDATE identity_sources", "SET pending_cursor = p_remote_cursor",
+            "WHERE id = p_source_id AND generation = p_expected_generation;", "END IF;",
+            "'replayed',v_replayed")
     for signature in ("erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)",
                       "erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)"):
         require(f"('public.{signature}', true, true, true, true, true, NULL)" in values,
@@ -554,6 +584,32 @@ def check(files):
             "j.collection_id IN (p_tag_id, public.get_tag_id('Inbox', p_mailbox_id))",
             "array_agg(DISTINCT cand.uid ORDER BY cand.uid)", "cand.uid = ANY(p_known_uids)",
             "m.mailbox_id = p_mailbox_id", "mt.tag_id = p_tag_id", "mt.is_primary = TRUE")
+    ordered(installed["jmap_mailbox_query"][0], "p_position   INT   DEFAULT 0", "p_limit      INT   DEFAULT NULL",
+            "jmap_mailbox_state::TEXT INTO v_state FROM mailboxes WHERE id = p_mailbox_id",
+            "t.mailbox_id = %s", "IF p_filter->'parentId' = 'null'::JSONB THEN", "AND t.parent_id IS NULL",
+            "v_state := 'root1-' || v_state;", "ELSIF p_filter ? 'parentId'", "AND t.parent_id = %s",
+            "'state', v_state,")
+    ordered(installed["jmap_mailbox_query_changes"][0], "p_since_query_state  TEXT DEFAULT '0'",
+            "v_roots BOOLEAN := COALESCE(p_filter->'parentId' = 'null'::JSONB, FALSE);",
+            "IF NOT v_roots THEN", "v_since_state := p_since_query_state::BIGINT;",
+            "FROM mailboxes WHERE id = p_mailbox_id", "ERRCODE = 'BZ006'",
+            "CASE WHEN v_roots THEN 'root1-' ELSE '' END || v_current_state::TEXT",
+            "v_roots AND p_since_query_state IS DISTINCT FROM v_query_state",
+            "NOT v_roots AND v_since_state != v_current_state", "ERRCODE = 'BZ011'", "'newQueryState', v_query_state")
+    ordered(files[rehearsal], "load_owned_catalog(dsn, CATALOG[:35])", "sql(dsn, SEED)",
+            "old_token = cached_root_query(app)", "history = seed_ad_history(worker)",
+            "OR ({MAILBOX_INVOKERS}) IS NOT TRUE", "OR ({DEFINERS}) IS NOT TRUE",
+            'run(failure="V036 fixture ledger fault (SQLSTATE P0001)")',
+            "cached_root_query(app) == old_token", "ad_evidence(worker) == history",
+            "output, late = apply_while_acknowledging(dsn, worker, run)",
+            "exercise_root_query(app, old_token)", "exercise_ad_retry(worker, history)",
+            "exercise_batch_limits(worker, history)", "exercise_replay_drift(dsn, owner, run)",
+            "for _ in range(2):", 'run("provision-roles")', "exercise_root_query(app, old_token)",
+            "exercise_ad_retry(worker, history)", "for _ in range(2):",
+            'for reducer in ("identity_source_batch_begin.sql", "jmap_mailbox.sql"):',
+            '(ROOT / "sql/reducers" / reducer).read_text("utf-8")', 'sql(owner, DEFINERS) == "t"',
+            'run("provision-roles")', "inspect_target(owner, True)", "exercise_root_query(app, old_token)",
+            "exercise_ad_retry(worker, history)")
     ordered(installed["jmap_mailbox_parent_valid"][0], "STABLE SECURITY INVOKER",
             "v_max_depth CONSTANT INT := 64", "t.id <> ALL(a.visited)",
             "FROM ancestors WHERE parent_id IS NULL", "FROM subtree WHERE depth > v_max_depth")
@@ -736,6 +792,24 @@ if sys.argv[1:]:
         (ownership, "app.smtp_moderation_replay=true", "app.smtp_moderation_replay=false"),
         (ownership, "jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true",
                     "jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, false"),
+        (migration, "CONTINUE WHEN v_batch.state = 'completed';", "CONTINUE WHEN FALSE;"),
+        (migration, "v_state := 'root1-' || v_state;", "v_state := v_state;"),
+        (migration, "p_since_query_state IS DISTINCT FROM v_query_state", "p_since_query_state <> v_query_state"),
+        (migration, "p_since_query_state  TEXT DEFAULT '0'", "p_since_query_state  TEXT DEFAULT '1'"),
+        (provision, "WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'", "WHEN 'identity_source_batch_begin' THEN NULL"),
+        (provision, "NULL::jsonb, NULL::jsonb, 0, NULL::integer", "NULL::jsonb, NULL::jsonb, 1, NULL::integer"),
+        (ownership, "NULL::jsonb, NULL::jsonb, ''0''::text", "NULL::jsonb, NULL::jsonb, ''1''::text"),
+        (ownership, "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true",
+                    "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, false"),
+        (provision, "jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', true, true",
+                    "jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', false, true"),
+        (migration, "identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false, true",
+                    "identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', true, true"),
+        ("sql/reducers/identity_source_batch_begin.sql", "FROM PUBLIC, setjoin_app;", "FROM PUBLIC;"),
+        (roles_test, "identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false",
+                     "identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', true"),
+        (rehearsal, "old_token = cached_root_query(app)", "old_token = '37'"),
+        (rehearsal, "(ROOT / \"sql/reducers\" / reducer)", "(root / \"sql/reducers\" / reducer)"),
         (migration, "FROM subtree WHERE depth > v_max_depth", "FROM subtree WHERE depth >= v_max_depth"),
         (migration, "h.calendar_id = c.id AND h.uid = ce.uid", "h.uid = ce.uid"),
         (migration, "THEN v_patch->>'color' ELSE ce.color END", "THEN ce.color ELSE ce.color END"),

@@ -187,6 +187,13 @@ BEGIN
 END;
 $$;
 
-SELECT apply_worker_ownership(
-    'identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)'::regprocedure
-);
+-- Direct staging belongs to the discovery worker. SCIM enters through
+-- its worker-owned definer. Never publish the helper's default app grant.
+DO $batch_owner$
+BEGIN
+    PERFORM public.apply_worker_ownership('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)'::regprocedure);
+    REVOKE ALL ON FUNCTION public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid) FROM PUBLIC, setjoin_app;
+    ALTER FUNCTION public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)
+        SET search_path = pg_catalog, public, pg_temp;
+END;
+$batch_owner$;

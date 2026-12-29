@@ -34,6 +34,9 @@ RECOVER = "public.jmap_email_recover(bigint,bigint[])"
 VANISHED = "public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])"
 RESERVE = "public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)"
 CONTACT = "public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)"
+BATCH = "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)"
+MAILBOX_QUERY = "public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)"
+MAILBOX_DELTA = "public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)"
 LIVE = "public.blob_live_catalog()"
 LOBBY = "public.meeting_join_request_create(text,text,bigint)"
 POLICY = "public.trg_drive_worm_policy_fn()"
@@ -140,6 +143,14 @@ INSERT INTO public.users (id,username,domain_id,email,display_name,enabled) VALU
 INSERT INTO public.mailboxes (id,user_id,domain_id,email,display_name,type,is_primary)
 SELECT id+10,id,domain_id,email,display_name,'personal',true FROM public.users
 WHERE domain_id=73600 AND id IN (73601,73602,73603);
+
+-- Direct fixture IDs give independent expectations for cached root, child
+-- and foreign matches. Keep the historical state away from the default 0.
+INSERT INTO public.tags(id,mailbox_id,name,parent_id,sort_order) VALUES
+    (74601,73611,'V036 tree root',NULL,1),
+    (74602,73611,'V036 tree child',74601,2),
+    (74603,73612,'V036 tree foreign',NULL,3);
+UPDATE public.mailboxes SET jmap_mailbox_state=37 WHERE id=73611 AND user_id=73601;
 
 -- RFC 7162 applies to the disappearing location independently of JMAP's
 -- creation. A V035 recovery recorded Inbox at state 2 (MODSEQ 3). Later
@@ -389,6 +400,283 @@ UPDATE public.migration_jobs j SET progress=jsonb_build_object('ewsFenceV2',
                                         'authority_epoch',1,'head',NULL)))
 FROM binding b WHERE j.id=b.run_id AND j.user_id=73602 AND j.target_mailbox_id=73612;
 """
+
+
+MAILBOX_SCOPE = """
+    SET LOCAL app.current_user_id='73601';
+    SET LOCAL app.current_mailbox_id='73611';
+    SET LOCAL app.current_tenant_id='73600';
+"""
+ROOT_FILTER = """'{"name":"V036 tree","parentId":null}'::jsonb"""
+
+
+def cached_root_query(app):
+    # Keep the actual V035 token, including its wire type. A recomputed
+    # counter alone would miss a preimage that already filters descendants.
+    result = sql(
+        app,
+        f"""
+        BEGIN;
+        {MAILBOX_SCOPE}
+        SELECT jsonb_build_array(m.jmap_mailbox_state, public.jmap_mailbox_query(m.id,{ROOT_FILTER}))
+          FROM public.mailboxes m WHERE m.id=73611 AND m.user_id=73601;
+        ROLLBACK;
+        """,
+    )
+    counter, page = json.loads(result.splitlines()[-2])
+    require(
+        counter == 37
+        and page["accountId"] == "73611"
+        and page["state"] == str(counter)
+        and page["ids"] == ["74601", "74602"]
+        and page["total"] == 2,
+        "expected a populated V035 root query containing the child",
+    )
+    return page["state"]
+
+
+def exercise_root_query(app, old_token):
+    sql(
+        app,
+        f"""
+        BEGIN;
+        {MAILBOX_SCOPE}
+        DO $root$
+        DECLARE
+            legacy text := '{int(old_token)}';
+            roots jsonb := {ROOT_FILTER};
+            page jsonb := public.jmap_mailbox_query(73611,roots);
+            token text := page->>'state';
+            other jsonb;
+        BEGIN
+            IF token IS DISTINCT FROM 'root1-' || legacy
+               OR token = legacy
+               OR page IS DISTINCT FROM jsonb_build_object(
+                    'accountId','73611','state',token,'canCalculateChanges',true,
+                    'position',0,'total',1,'ids',jsonb_build_array('74601'))
+               OR public.jmap_mailbox_query(73611,roots) IS DISTINCT FROM page THEN
+                RAISE EXCEPTION 'unstable or incorrect root mailbox query';
+            END IF;
+            BEGIN
+                PERFORM public.jmap_mailbox_query_changes(73611,roots,NULL,legacy);
+                RAISE EXCEPTION 'old query retained a cached child';
+            EXCEPTION WHEN SQLSTATE 'BZ011' THEN NULL;
+            END;
+            IF public.jmap_mailbox_query_changes(73611,roots,NULL,token)
+               IS DISTINCT FROM jsonb_build_object('accountId','73611','oldQueryState',token,
+                      'newQueryState',token,'added','[]'::jsonb,'removed','[]'::jsonb) THEN
+                RAISE EXCEPTION 'a fresh root token must give an empty delta';
+            END IF;
+            FOR other IN SELECT * FROM (VALUES (roots-'parentId'),
+                       (roots || jsonb_build_object('parentId','74601'))) AS filters(f)
+            LOOP
+                page := public.jmap_mailbox_query(73611,other);
+                IF page->>'state' IS DISTINCT FROM legacy
+                   OR page->'ids' IS DISTINCT FROM (CASE WHEN other ? 'parentId'
+                      THEN jsonb_build_array('74602') ELSE jsonb_build_array('74601','74602') END)
+                   OR public.jmap_mailbox_query_changes(73611,other,NULL,legacy)->>'newQueryState'
+                      IS DISTINCT FROM legacy THEN
+                    RAISE EXCEPTION 'ordinary mailbox query changed after upgrade';
+                END IF;
+            END LOOP;
+            IF (SELECT m.jmap_mailbox_state::text FROM public.mailboxes m
+                 WHERE m.id=73611 AND m.user_id=73601) IS DISTINCT FROM legacy THEN
+                RAISE EXCEPTION 'root filter upgrade advanced the mailbox state';
+            END IF;
+        END $root$;
+        ROLLBACK;
+        """,
+    )
+    # A fresh app connection starts with no scope. The second target
+    # belongs to another owner without any delegation to the first.
+    sql(
+        app,
+        """
+        BEGIN;
+        DO $denied$
+        DECLARE target bigint;
+        BEGIN
+            FOREACH target IN ARRAY ARRAY[73611,73612] LOOP
+                IF target=73612 THEN
+                    PERFORM set_config('app.current_user_id','73601',true),
+                            set_config('app.current_mailbox_id','73611',true),
+                            set_config('app.current_tenant_id','73600',true);
+                END IF;
+                BEGIN
+                    PERFORM public.jmap_mailbox_query(target,'{"parentId":null}');
+                    RAISE EXCEPTION 'unscoped mailbox query granted';
+                EXCEPTION WHEN SQLSTATE 'BZ006' THEN NULL;
+                END;
+                BEGIN
+                    PERFORM public.jmap_mailbox_query_changes(target,'{"parentId":null}');
+                    RAISE EXCEPTION 'unscoped mailbox delta granted';
+                EXCEPTION WHEN SQLSTATE 'BZ006' THEN NULL;
+                END;
+            END LOOP;
+            BEGIN
+                PERFORM public.identity_source_batch_begin(4,1,gen_random_uuid(),'{}','[]');
+                RAISE EXCEPTION 'app staged an identity batch';
+            EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+            END;
+        END $denied$;
+        ROLLBACK;
+        """,
+    )
+
+
+# Reuse the original input, never reconstruct a retry from the upgraded inbox.
+# Reacquire the lease on every attempt so long rehearsals remain deterministic.
+AD_BEGIN = """
+    DO $ad$
+    DECLARE
+        src bigint;
+        gen bigint;
+        instance uuid := '00000000-0000-4000-8000-000000000036';
+        older uuid := '00000000-0000-4000-8000-000000000041';
+        newer uuid := '00000000-0000-4000-8000-000000000042';
+        cursor_41 jsonb := '{"usn":"41"}';
+        entries jsonb := '[{"objectKey":"ad-41","immutableSubject":"e73ff49b-947a-41d5-857d-c1ab9fa96736",
+            "payload":{"operation":"upsert","email":"ad-41@v036.invalid","displayName":"Historical AD",
+                       "enabled":true,"cursorValue":"41"}}]';
+        receipt jsonb;
+    BEGIN
+        SELECT id,generation INTO STRICT src,gen FROM public.identity_sources
+         WHERE source_key='legacy:ad' AND kind='ad' AND state='active';
+        IF public.identity_source_lease_acquire(src,gen,instance,60) IS NOT TRUE THEN
+            RAISE EXCEPTION 'could not reacquire the AD fixture lease';
+        END IF;
+"""
+
+
+def ad_evidence(worker):
+    # Include full receipts, terminal entries, timestamps and both digests.
+    return sql(
+        worker,
+        """
+        SELECT jsonb_build_array(
+            s.committed_cursor,s.committed_cursor_digest,s.pending_cursor,s.pending_cursor_digest,
+            s.updated_at,s.last_success_at,
+            (SELECT jsonb_agg(b ORDER BY b.batch_id) FROM public.identity_source_batches b
+              WHERE b.source_id=s.id),
+            (SELECT jsonb_agg(i ORDER BY i.batch_id,i.object_key) FROM public.identity_source_inbox i
+              WHERE i.source_id=s.id),
+            (SELECT jsonb_agg(e ORDER BY e.id) FROM public.identity_link_events e WHERE e.source_id=s.id),
+            (SELECT jsonb_agg(l ORDER BY l.id) FROM public.identity_sync_log l WHERE l.source_id=s.id))
+          FROM public.identity_sources s
+         WHERE s.source_key='legacy:ad' AND s.kind='ad' AND s.state='active'
+           AND s.committed_cursor='{"usn":"42"}' AND s.pending_cursor IS NULL
+           AND s.pending_cursor_digest IS NULL AND s.committed_cursor_digest=digest(s.committed_cursor::text,'sha256')
+        """,
+    )
+
+
+def seed_ad_history(worker):
+    sql(
+        worker,
+        AD_BEGIN
+        + """
+            PERFORM public.identity_source_batch_begin(src,gen,older,cursor_41,entries,instance);
+            receipt := public.identity_source_entry_apply(src,gen,older,'ad-41');
+            IF receipt->>'state' IS DISTINCT FROM 'applied' THEN
+                RAISE EXCEPTION 'V035 AD object did not apply';
+            END IF;
+            receipt := public.identity_source_batch_finish(src,gen,older,1,instance);
+            IF receipt->'cursor' IS DISTINCT FROM cursor_41 THEN
+                RAISE EXCEPTION 'V035 AD cursor 41 did not commit';
+            END IF;
+            PERFORM public.identity_source_batch_begin(src,gen,newer,'{"usn":"42"}','[]',instance);
+            receipt := public.identity_source_batch_finish(src,gen,newer,0,instance);
+            IF receipt->'cursor' IS DISTINCT FROM '{"usn":"42"}'::jsonb THEN
+                RAISE EXCEPTION 'V035 AD cursor 42 did not commit';
+            END IF;
+        END $ad$;
+        """,
+    )
+    evidence = ad_evidence(worker)
+    batches, inbox, events, syncs = json.loads(evidence)[6:]
+    require(
+        [row["state"] for row in batches] == ["completed", "completed"]
+        and [row["state"] for row in inbox] == ["applied"]
+        and sum(e["action"] == "source_cursor_committed" for e in events) == 2
+        and len(syncs) == 2,
+        "missing V035 AD history",
+    )
+    return evidence
+
+
+def exercise_ad_retry(worker, evidence):
+    require(ad_evidence(worker) == evidence, "V035 AD evidence changed before replay")
+    sql(
+        worker,
+        AD_BEGIN
+        + """
+            receipt := public.identity_source_batch_begin(src,gen,older,cursor_41,entries,instance);
+            IF receipt IS DISTINCT FROM jsonb_build_object(
+                'sourceId',src::text,'batchId',older,'generation',gen::text,'entries',1,'replayed',true)
+               OR public.identity_source_batch_resume(src,gen,instance) IS DISTINCT FROM '{"found":false}'::jsonb THEN
+                RAISE EXCEPTION 'completed AD page was staged again';
+            END IF;
+        END $ad$;
+        """,
+    )
+    require(ad_evidence(worker) == evidence, "AD retry republished a stale cursor")
+    sql(
+        worker,
+        AD_BEGIN
+        + """
+            BEGIN
+                PERFORM public.identity_source_batch_begin(src,gen,older,cursor_41,
+                    jsonb_set(entries,'{0,objectKey}','"replacement"'),instance);
+                RAISE EXCEPTION 'completed AD page accepted a replacement key';
+            EXCEPTION WHEN SQLSTATE 'BZ240' THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.identity_source_batch_begin(src,gen+1,older,cursor_41,entries,instance);
+                RAISE EXCEPTION 'completed AD page accepted stale generation';
+            EXCEPTION WHEN SQLSTATE 'BZ229' THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.identity_source_batch_begin(src,gen,older,cursor_41,entries,gen_random_uuid());
+                RAISE EXCEPTION 'completed AD page accepted another process';
+            EXCEPTION WHEN SQLSTATE 'BZ229' THEN NULL;
+            END;
+        END $ad$;
+        """,
+    )
+    require(ad_evidence(worker) == evidence, "rejected AD retry changed history")
+
+
+def exercise_batch_limits(worker, evidence):
+    sql(
+        worker,
+        "BEGIN;"
+        + AD_BEGIN
+        + """
+            SELECT jsonb_agg(jsonb_build_object('objectKey',n::text,'immutableSubject',n::text,'payload','{}'::jsonb)
+                       ORDER BY n) INTO entries FROM generate_series(1,501) n;
+            BEGIN
+                PERFORM public.identity_source_batch_begin(src,gen,gen_random_uuid(),'{"usn":"43"}',entries,instance);
+                RAISE EXCEPTION 'AD worker staged an oversized batch';
+            EXCEPTION WHEN SQLSTATE 'BZ228' THEN NULL;
+            END;
+            receipt := public.identity_source_batch_begin(src,gen,gen_random_uuid(),'{"usn":"43"}',entries-500,instance);
+            IF receipt->>'entries' IS DISTINCT FROM '500' OR
+               (SELECT count(*) FROM public.identity_source_inbox i
+                 WHERE i.source_id=src AND i.batch_id=(receipt->>'batchId')::uuid)<>500 THEN
+                RAISE EXCEPTION 'AD worker did not stage all 500 entries';
+            END IF;
+            -- The SCIM worker definer still calls begin with five arguments.
+            SELECT public.identity_source_scim_apply(s.id,s.generation,gen_random_uuid(),'scim-36',
+                '{"operation":"upsert","email":"scim-36@v036.invalid","enabled":true}') INTO STRICT receipt
+              FROM public.identity_sources s WHERE s.source_key='legacy:scim' AND s.kind='scim' AND s.state='active';
+            IF receipt->>'state' IS DISTINCT FROM 'applied' OR receipt->>'cursorAdvanced' IS DISTINCT FROM 'true' THEN
+                RAISE EXCEPTION 'worker SCIM entry point lost its default argument';
+            END IF;
+        END $ad$;
+        ROLLBACK;
+        """,
+    )
+    require(ad_evidence(worker) == evidence, "batch boundary probe leaked staged rows")
 
 
 def deliver_legacy_wipes(worker):
@@ -670,6 +958,7 @@ def check_state(dsn, worker, *, upgraded):
         sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
+    require(sql(dsn, MAILBOX_INVOKERS) == "t", "mailbox queries lost caller authority")
     require(
         sql(
             dsn,
@@ -701,6 +990,7 @@ DEFINERS = """
         ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)', true),
         ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true),
         ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
+        ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false),
         ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
         ('public.meeting_join_request_create(text,text,bigint)', true),
         ('public.meeting_join_request_poll(text,bigint,text)', true),
@@ -712,6 +1002,9 @@ DEFINERS = """
     SELECT count(*)=(SELECT count(*) FROM expected) AND bool_and(
         p.proowner='setjoin_worker'::regrole AND p.prosecdef
         AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+        AND (p.proname<>'identity_source_batch_begin' OR (
+            p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+            AND pg_get_expr(p.proargdefaults,0)='NULL::uuid') IS TRUE)
         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
         AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=r.app_entry
         AND (SELECT count(*)=2+r.app_entry::integer
@@ -722,6 +1015,22 @@ DEFINERS = """
                  AND count(*) FILTER (WHERE g.grantee='setjoin_app'::regrole)=r.app_entry::integer
                FROM aclexplode(p.proacl) g) IS TRUE)
     FROM expected r JOIN pg_proc p ON p.oid=to_regprocedure(r.signature)
+"""
+
+
+MAILBOX_INVOKERS = f"""
+    SELECT count(*)=2 AND bool_and((
+        NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
+        AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+        AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+        AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+        AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+        AND (SELECT array_agg(g.grantee::regrole::text ORDER BY g.grantee::regrole::text)
+                    = ARRAY['setjoin_app','setjoin_owner','setjoin_worker']
+               AND bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+               FROM aclexplode(p.proacl) g)
+    ) IS TRUE)
+    FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure)
 """
 
 
@@ -1327,11 +1636,39 @@ def exercise_eas_contract(app, worker):
     )
 
 
+def exercise_replay_drift(dsn, owner, run):
+    # A default can change without changing either pronargdefaults or prosrc.
+    for signature, default, changed in (
+        (BATCH, "DEFAULT NULL::uuid", "DEFAULT gen_random_uuid()"),
+        (MAILBOX_QUERY, "DEFAULT 0", "DEFAULT 1"),
+        (MAILBOX_DELTA, "DEFAULT '0'::text", "DEFAULT '1'::text"),
+    ):
+        saved = sql(owner, f"SELECT pg_get_functiondef('{signature}'::regprocedure)")
+        for old, new in (
+            (default, changed),
+            ("BEGIN", "BEGIN\n  -- previous implementation"),
+        ):
+            stale = saved.replace(old, new, 1)
+            require(stale != saved, f"missing definition control for {signature}")
+            reject_drift(
+                dsn,
+                owner,
+                run,
+                stale,
+                saved,
+                "V036 enrollment or retention definition drift",
+                upgraded=True,
+            )
+
+
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
+        (BATCH, "PUBLIC", False),
+        (MAILBOX_QUERY, "pg_monitor", False),
+        (MAILBOX_DELTA, "setjoin_worker", True),
         (RECOVER, "pg_monitor", False),
         (VANISHED, "setjoin_app", True),
         (CONTACT, "PUBLIC", False),
@@ -2075,6 +2412,8 @@ def rehearse(binary, dsn, owner, app, worker):
     check_parameter_bootstrap(dsn, owner)
     load_owned_catalog(dsn, CATALOG[:35])
     sql(dsn, SEED)
+    old_token = cached_root_query(app)
+    history = seed_ad_history(worker)
     deliver_legacy_wipes(worker)
     before = snapshot(dsn)
     before_drive = drive_state(dsn)
@@ -2147,6 +2486,7 @@ def rehearse(binary, dsn, owner, app, worker):
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE
+               OR ({MAILBOX_INVOKERS}) IS NOT TRUE
                OR ({DEFINERS}) IS NOT TRUE OR NOT EXISTS (
                 SELECT FROM pg_class WHERE oid='public.outbound_queue_hot'::regclass
                   AND relkind='r' AND relpersistence='p'
@@ -2164,6 +2504,8 @@ def rehearse(binary, dsn, owner, app, worker):
         "ledger rejection left catalog, definition or grant changes behind",
     )
     require(snapshot(dsn) == before, "ledger rejection left data changes behind")
+    require(cached_root_query(app) == old_token, "ledger rejection changed V035 query")
+    require(ad_evidence(worker) == history, "ledger rejection changed AD history")
     check_state(dsn, worker, upgraded=False)
     sql(
         owner,
@@ -2175,6 +2517,10 @@ def rehearse(binary, dsn, owner, app, worker):
 
     require(drive_state(dsn) == before_drive, "failed upgrade changed a Drive receipt")
     output, late = apply_while_acknowledging(dsn, worker, run)
+    # Test the embedded migration before any separate provisioning or replay.
+    exercise_root_query(app, old_token)
+    exercise_ad_retry(worker, history)
+    exercise_batch_limits(worker, history)
     require(
         f"  applied {CATALOG[35][1]}\n" in output,
         "mailctl did not report the expected V036 apply",
@@ -2214,6 +2560,7 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_eas_drift(dsn, owner, run, upgraded=True)
     exercise_drive_drift(dsn, owner, run, upgraded=True)
     exercise_authority_drift(dsn, owner, run)
+    exercise_replay_drift(dsn, owner, run)
     require(
         snapshot(dsn) == installed_snapshot,
         "post-upgrade drift tests changed protected rows",
@@ -2227,7 +2574,7 @@ def rehearse(binary, dsn, owner, app, worker):
         live_claim(worker) == checkpoint, "grant refusal changed a delivery checkpoint"
     )
     # Effective owner access through membership must not hide missing direct grants.
-    for function in (LIVE, COPY, POLICY, REFCOUNT, CHAT, EAS_APPLY, EAS_BOUND):
+    for function in (LIVE, COPY, POLICY, REFCOUNT, CHAT, EAS_APPLY, EAS_BOUND, BATCH):
         sql(owner, f"REVOKE EXECUTE ON FUNCTION {function} FROM setjoin_owner")
         require(
             sql(
@@ -2248,6 +2595,8 @@ def rehearse(binary, dsn, owner, app, worker):
         owner,
         f"""
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION {BATCH} TO setjoin_app;
         GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY}, {CHAT}, {EAS_TRANSITION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EAS_BOUND}, {BANK_IMPORT} FROM setjoin_app;
         GRANT EXECUTE ON FUNCTION public.erp_migration_batch_guard() TO setjoin_app;
@@ -2268,6 +2617,8 @@ def rehearse(binary, dsn, owner, app, worker):
         run("provision-roles")
         check_state(dsn, worker, upgraded=True)
         inspect_target(owner, True)
+        exercise_root_query(app, old_token)
+        exercise_ad_retry(worker, history)
         require(
             live_claim(worker) == checkpoint,
             "provisioning changed the live delivery checkpoint",
@@ -2295,6 +2646,23 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
+    # Replay the two candidate source files, never the predecessor in
+    # REDUCERS_ROOT. Examine the private footer before repair can hide drift.
+    for _ in range(2):
+        for reducer in ("identity_source_batch_begin.sql", "jmap_mailbox.sql"):
+            standalone(
+                owner, source=(ROOT / "sql/reducers" / reducer).read_text("utf-8")
+            )
+        require(sql(owner, DEFINERS) == "t", "reload exposed the AD staging definer")
+        run("provision-roles")
+        inspect_target(owner, True)
+        check_state(dsn, worker, upgraded=True)
+        exercise_root_query(app, old_token)
+        exercise_ad_retry(worker, history)
+        require(sql(dsn, stamps) == installed, "reducer reload changed the ledger")
+        require(snapshot(dsn) == with_claim, "reducer reload changed protected rows")
+        require(live_claim(worker) == checkpoint, "reducer reload changed a live claim")
+    exercise_batch_limits(worker, history)
     check_parameter_bootstrap(dsn, owner)
 
 

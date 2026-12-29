@@ -132,6 +132,7 @@ BEGIN
     ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
     ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
+    ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false, true, true, true, false, NULL),
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
     ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true, false, false, false, NULL),
@@ -151,6 +152,8 @@ BEGIN
     ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_create(bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
@@ -3579,6 +3582,195 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/identity_source_batch_begin.sql
+
+CREATE OR REPLACE FUNCTION identity_source_batch_begin(
+    p_source_id BIGINT,
+    p_expected_generation BIGINT,
+    p_batch_id UUID,
+    p_remote_cursor JSONB,
+    p_entries JSONB,
+    p_process_instance_id UUID DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_generation BIGINT;
+    v_state TEXT;
+    v_kind TEXT;
+    v_cursor_digest BYTEA;
+    v_count INTEGER;
+    v_entry JSONB;
+    v_batch identity_source_batches%ROWTYPE;
+    v_replayed BOOLEAN;
+    v_existing identity_source_inbox%ROWTYPE;
+BEGIN
+    IF p_source_id IS NULL OR p_expected_generation IS NULL
+       OR p_batch_id IS NULL OR p_remote_cursor IS NULL
+       OR p_entries IS NULL OR jsonb_typeof(p_entries) <> 'array' THEN
+        RAISE EXCEPTION 'invalid identity source batch'
+            USING ERRCODE = 'BZ228',
+                  HINT = '{"type":"identity_source_invalid","field":"batch"}';
+    END IF;
+    -- The cursor is directory-derived input persisted up to ~502 times per
+    -- page (batch row, one inbox row per entry, pending/committed source
+    -- columns), so it carries the same bounds discipline as every other
+    -- connector field. Mirrors MaxCursorBytes in identitysource/pipeline.go
+    -- and the V236 CHECK constraints.
+    IF octet_length(p_remote_cursor::text) > 4096 THEN
+        RAISE EXCEPTION 'identity source cursor exceeds 4096 bytes'
+            USING ERRCODE = 'BZ228',
+                  HINT = '{"type":"identity_source_invalid","field":"cursor","limit":4096}';
+    END IF;
+
+    v_count := jsonb_array_length(p_entries);
+    IF v_count > 500 THEN
+        RAISE EXCEPTION 'identity source batch exceeds 500 entries'
+            USING ERRCODE = 'BZ228',
+                  HINT = '{"type":"identity_source_invalid","field":"entries","limit":500}';
+    END IF;
+    v_cursor_digest := digest(p_remote_cursor::text, 'sha256');
+
+    SELECT generation, state, kind INTO v_generation, v_state, v_kind
+    FROM identity_sources
+    WHERE id = p_source_id
+    FOR UPDATE;
+    IF NOT FOUND OR v_generation <> p_expected_generation THEN
+        RAISE EXCEPTION 'identity source generation is stale'
+            USING ERRCODE = 'BZ229',
+                  HINT = '{"type":"identity_generation_stale"}';
+    END IF;
+    IF v_state <> 'active' THEN
+        RAISE EXCEPTION 'identity source is not active'
+            USING ERRCODE = 'BZ228',
+                  HINT = jsonb_build_object(
+                      'type','identity_source_invalid','state',v_state,
+                      'remediation','activate the source before discovery'
+                  )::text;
+    END IF;
+    IF v_kind IN ('ad','ldap') AND NOT EXISTS (
+        SELECT 1
+          FROM identity_source_leases l
+         WHERE l.source_id = p_source_id
+           AND l.source_generation = p_expected_generation
+           AND l.process_instance_id = p_process_instance_id
+           AND l.lease_until > statement_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'identity source discovery lease was lost'
+            USING ERRCODE = 'BZ229',
+                  HINT = '{"type":"identity_lease_lost","remediation":"discard the fetched page, reacquire the source lease, and rediscover"}';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM identity_source_batches
+        WHERE source_id = p_source_id
+          AND state <> 'completed'
+          AND batch_id <> p_batch_id
+    ) THEN
+        RAISE EXCEPTION 'identity source already has an unfinished batch'
+            USING ERRCODE = 'BZ240',
+                  HINT = '{"type":"identity_idempotency_conflict","remediation":"drain or resolve the existing batch before discovering another page"}';
+    END IF;
+
+    INSERT INTO identity_source_batches (
+        source_id, batch_id, source_generation, remote_cursor,
+        remote_cursor_digest, entry_count
+    ) VALUES (
+        p_source_id, p_batch_id, p_expected_generation, p_remote_cursor,
+        v_cursor_digest, v_count
+    )
+    ON CONFLICT (source_id, batch_id) DO NOTHING
+    RETURNING * INTO v_batch;
+    v_replayed := NOT FOUND;
+
+    IF v_replayed THEN
+        SELECT * INTO v_batch
+        FROM identity_source_batches
+        WHERE source_id = p_source_id AND batch_id = p_batch_id;
+        IF NOT FOUND OR v_batch.source_generation <> p_expected_generation
+           OR v_batch.remote_cursor_digest <> v_cursor_digest
+           OR v_batch.entry_count <> v_count THEN
+            RAISE EXCEPTION 'identity source batch id was reused with different input'
+                USING ERRCODE = 'BZ240',
+                      HINT = '{"type":"identity_idempotency_conflict","field":"batchId"}';
+        END IF;
+    END IF;
+
+    FOR v_entry IN SELECT value FROM jsonb_array_elements(p_entries)
+    LOOP
+        IF jsonb_typeof(v_entry) <> 'object'
+           OR NULLIF(btrim(v_entry->>'objectKey'), '') IS NULL
+           OR NULLIF(btrim(v_entry->>'immutableSubject'), '') IS NULL
+           OR jsonb_typeof(v_entry->'payload') IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'invalid identity source entry'
+                USING ERRCODE = 'BZ228',
+                      HINT = '{"type":"identity_source_invalid","field":"entries"}';
+        END IF;
+
+        SELECT * INTO v_existing
+        FROM identity_source_inbox
+        WHERE source_id = p_source_id
+          AND batch_id = p_batch_id
+          AND object_key = v_entry->>'objectKey';
+
+        IF (v_batch.state = 'completed'
+            AND (NOT FOUND OR v_existing.state NOT IN ('applied','quarantined')))
+           OR (FOUND AND (
+               v_existing.source_generation <> p_expected_generation
+               OR v_existing.remote_cursor_digest <> v_cursor_digest
+               OR v_existing.immutable_subject <> v_entry->>'immutableSubject'
+               OR v_existing.sanitized_payload <> v_entry->'payload'
+           )) THEN
+            RAISE EXCEPTION 'identity source entry key was reused with different input'
+                USING ERRCODE = 'BZ240',
+                      HINT = '{"type":"identity_idempotency_conflict","field":"objectKey"}';
+        END IF;
+
+        CONTINUE WHEN v_batch.state = 'completed';
+
+        INSERT INTO identity_source_inbox (
+            source_id, batch_id, object_key, source_generation,
+            remote_cursor, remote_cursor_digest, immutable_subject,
+            sanitized_payload
+        ) VALUES (
+            p_source_id, p_batch_id, v_entry->>'objectKey',
+            p_expected_generation, p_remote_cursor, v_cursor_digest,
+            v_entry->>'immutableSubject', v_entry->'payload'
+        )
+        ON CONFLICT (source_id, batch_id, object_key) DO NOTHING;
+    END LOOP;
+
+    IF v_batch.state = 'completed' THEN
+        -- Every supplied key matched a terminal row. Check for omitted keys
+        -- and extra stored rows before returning the historical receipt.
+        IF (SELECT count(DISTINCT value->>'objectKey')
+              FROM jsonb_array_elements(p_entries)) <> v_count
+           OR (SELECT count(*) FROM identity_source_inbox
+               WHERE source_id = p_source_id AND batch_id = p_batch_id) <> v_count THEN
+            RAISE EXCEPTION 'identity source entry key was reused with different input'
+                USING ERRCODE = 'BZ240',
+                      HINT = '{"type":"identity_idempotency_conflict","field":"objectKey"}';
+        END IF;
+    ELSE
+        UPDATE identity_sources
+           SET pending_cursor = p_remote_cursor,
+               pending_cursor_digest = v_cursor_digest,
+               updated_at = statement_timestamp()
+         WHERE id = p_source_id AND generation = p_expected_generation;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'sourceId',p_source_id::text,
+        'batchId',p_batch_id,
+        'generation',p_expected_generation::text,
+        'entries',v_count,
+        'replayed',v_replayed
+    );
+END;
+$$;
+
 -- Source: sql/reducers/imap_batch_copy.sql
 
 CREATE OR REPLACE FUNCTION public.imap_batch_copy(
@@ -6152,6 +6344,137 @@ BEGIN
   );
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION jmap_mailbox_query(
+  p_mailbox_id BIGINT,
+  p_filter     JSONB DEFAULT NULL,
+  p_sort       JSONB DEFAULT NULL,
+  p_position   INT   DEFAULT 0,
+  p_limit      INT   DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_state     TEXT;
+  v_total     BIGINT;
+  v_ids       JSONB;
+  v_where     TEXT := '';
+  v_order     TEXT := 'ORDER BY t.sort_order, t.name';
+  v_limit     INT  := COALESCE(p_limit, 50);
+  v_filter_name TEXT;
+  v_filter_role TEXT;
+BEGIN
+  IF v_limit < 1 THEN v_limit := 1; END IF;
+  IF v_limit > 256 THEN v_limit := 256; END IF;
+
+  SELECT jmap_mailbox_state::TEXT INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
+  IF v_state IS NULL THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+
+  v_where := format('t.mailbox_id = %s', p_mailbox_id);
+
+  IF p_filter IS NOT NULL THEN
+    -- RFC 8621 §2.3: an explicit null selects roots. Omission allows all levels.
+    IF p_filter->'parentId' = 'null'::JSONB THEN
+      v_where := v_where || ' AND t.parent_id IS NULL';
+      -- Older versions returned descendants at this same mailbox counter.
+      v_state := 'root1-' || v_state;
+    ELSIF p_filter ? 'parentId' AND p_filter->>'parentId' IS NOT NULL THEN
+      v_where := v_where || format(' AND t.parent_id = %s', (p_filter->>'parentId')::BIGINT);
+    END IF;
+    IF p_filter ? 'name' AND p_filter->>'name' IS NOT NULL THEN
+      v_filter_name := p_filter->>'name';
+      v_filter_name := '%' || v_filter_name || '%';
+      v_where := v_where || format(' AND t.name ILIKE %L', v_filter_name);
+    END IF;
+    IF p_filter ? 'role' AND p_filter->>'role' IS NOT NULL THEN
+      v_filter_role := p_filter->>'role';
+      v_where := v_where || format(' AND LOWER(t.name) = LOWER(%L)', v_filter_role);
+    END IF;
+    IF p_filter ? 'hasAnyRole' AND (p_filter->>'hasAnyRole')::BOOL THEN
+      v_where := v_where || ' AND LOWER(t.name) IN (''inbox'',''sent'',''drafts'',''trash'',''spam'',''archive'',''templates'')';
+    END IF;
+    IF p_filter ? 'isSubscribed' THEN
+      v_where := v_where || format(' AND t.imap_expose = %L', (p_filter->>'isSubscribed')::BOOL);
+    END IF;
+  END IF;
+
+  IF p_sort IS NOT NULL AND jsonb_array_length(p_sort) > 0 THEN
+    v_order := 'ORDER BY ';
+    FOR i IN 0..jsonb_array_length(p_sort)-1 LOOP
+      DECLARE
+        v_sort_obj JSONB := p_sort->i;
+        v_prop     TEXT := v_sort_obj->>'property';
+        v_asc      BOOL := COALESCE(v_sort_obj->>'isAscending', 'true') = 'true';
+      BEGIN
+        IF i > 0 THEN v_order := v_order || ', '; END IF;
+        IF v_prop = 'sortOrder' THEN
+          v_order := v_order || 't.sort_order ' || CASE WHEN v_asc THEN 'ASC' ELSE 'DESC' END;
+        ELSIF v_prop = 'name' THEN
+          v_order := v_order || 't.name ' || CASE WHEN v_asc THEN 'ASC' ELSE 'DESC' END;
+        ELSE
+          v_order := v_order || 't.sort_order ASC';
+        END IF;
+      END;
+    END LOOP;
+  END IF;
+
+  EXECUTE 'SELECT COUNT(*) FROM tags t WHERE ' || v_where INTO v_total;
+  EXECUTE 'SELECT COALESCE(to_jsonb(array_agg(id::TEXT)), ''[]''::JSONB) FROM (SELECT id FROM tags t WHERE ' || v_where || ' ' || v_order || ' LIMIT ' || v_limit || ' OFFSET ' || p_position || ') sub'
+    INTO v_ids;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'state', v_state,
+    'canCalculateChanges', true,
+    'position', p_position,
+    'total', v_total,
+    'ids', COALESCE(v_ids, '[]'::JSONB)
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_mailbox_query_changes(
+  p_mailbox_id         BIGINT,
+  p_filter             JSONB DEFAULT NULL,
+  p_sort               JSONB DEFAULT NULL,
+  p_since_query_state  TEXT DEFAULT '0'
+) RETURNS JSONB AS $$
+DECLARE
+  v_current_state BIGINT;
+  v_since_state   BIGINT;
+  v_roots BOOLEAN := COALESCE(p_filter->'parentId' = 'null'::JSONB, FALSE);
+  v_query_state TEXT;
+BEGIN
+  IF NOT v_roots THEN
+    v_since_state := p_since_query_state::BIGINT;
+  END IF;
+
+  SELECT jmap_mailbox_state INTO v_current_state FROM mailboxes WHERE id = p_mailbox_id;
+  IF v_current_state IS NULL THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+
+  -- No tombstones are available for a delta. Only the exact versioned
+  -- token proves a root listing used the corrected filter. Preserve numeric
+  -- comparison for every other query, including unfiltered mailbox scope.
+  v_query_state := CASE WHEN v_roots THEN 'root1-' ELSE '' END || v_current_state::TEXT;
+  IF (v_roots AND p_since_query_state IS DISTINCT FROM v_query_state)
+     OR (NOT v_roots AND v_since_state != v_current_state) THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldQueryState', p_since_query_state,
+    'newQueryState', v_query_state,
+    'removed', '[]'::JSONB,
+    'added', '[]'::JSONB
+  );
+END;
+$$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION jmap_mailbox_set_create(
   p_mailbox_id BIGINT,
@@ -13480,6 +13803,12 @@ BEGIN
          '10b74b96828ce3b2cb92a9ec3adfcbb7caf89640d4e418ccad4c7d433d68b0ef', 1),
         ('public.trg_drive_vc_refcount_inc_fn()',
          'd72a2aeedf9b87a978dc4c2b4c6a1adc9fae3a4a945469324fd0f192f1d4568b', 0),
+        ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)',
+         'f4702f8854986ecb784cc0ed88458951dd275d13253be906ae17e2af8f2e2cac', 1),
+        ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)',
+         'f9e5317565c5925343804134dee53d21c5269167d6e782d00f3a7beea5b44452', 4),
+        ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)',
+         '198b7e13b5c8cfb86b4d4f3a91959505bd466be0e592735c21b6463db27b6bde', 3),
         ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])',
          '0afef42fe31640eaefb831303631a05d228b79a412c077200b931c9dcb74e052', 2),
         ('public.jmap_email_recover(bigint,bigint[])',
@@ -13489,6 +13818,13 @@ BEGIN
       ) AS wanted(signature,source_sha256,defaults)
       LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
+         OR (p.proname IN ('identity_source_batch_begin','jmap_mailbox_query','jmap_mailbox_query_changes')
+             AND (p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype
+                  OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname
+                    WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'
+                    WHEN 'jmap_mailbox_query' THEN 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'
+                    WHEN 'jmap_mailbox_query_changes' THEN 'NULL::jsonb, NULL::jsonb, ''0''::text'
+                  END))
          OR pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
               pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') IS DISTINCT FROM wanted.source_sha256
     )
