@@ -119,6 +119,89 @@ fn first_edit_and_followup_preserve_language_boundaries_and_untouched_parts() {
 }
 
 #[test]
+fn paragraph_replacement_respects_run_local_property_namespaces() {
+    // The same property bytes mean Word language in one run and an opaque
+    // extension in the other. Neither contributes to the RunStyle summary.
+    let properties = r#"<w:rPr><w:b/><x:lang w:val="zh-CN"/></w:rPr>"#;
+    let body = format!(
+        "<w:p><w:r xmlns:x='{WML}'>{properties}<w:t>甲</w:t></w:r>\
+         <w:r w:rsidR='00AA0001' xmlns:x='urn:extra'>{properties}<w:t>B</w:t></w:r></w:p>"
+    );
+    let input = package_with_body(&body);
+    let mut doc = open_clean(&input);
+    let runs = doc.paragraphs().expect("editable")[0].runs();
+    assert_eq!(runs[0].style(), runs[1].style());
+    assert_eq!(
+        doc.set_paragraph_text(0, "合并"),
+        Err(EditError::MixedRunStyles { paragraph: 0 })
+    );
+    assert!(!doc.is_modified());
+    assert_eq!(doc.save().expect("unchanged"), input);
+
+    doc.set_run_text(0, 1, "乙").expect("edit extension run");
+    let saved = doc.save().expect("independent copy");
+    let expected = wrap_document(&body).replace("<w:t>B", r#"<w:t xml:space="preserve">乙"#);
+    assert_copy(&input, &saved, &expected);
+    let reopened = open_clean(&saved);
+    assert_eq!(paragraph_texts(&reopened), ["甲乙"]);
+    assert_eq!(reopened.paragraphs().expect("body")[0].runs().len(), 2);
+
+    // Different revision identifiers alone do not change the formatting.
+    let matching = body.replace("urn:extra", WML);
+    let mut doc = open_clean(&package_with_body(&matching));
+    doc.set_paragraph_text(0, "甲乙")
+        .expect("matching bindings");
+    let reopened = open_clean(&doc.save().expect("collapsed copy"));
+    let runs = reopened.paragraphs().expect("body")[0].runs();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].style().bold);
+    assert_eq!(runs[0].text(), "甲乙");
+}
+
+#[test]
+fn empty_styled_paragraph_preserves_unicode_and_opaque_parts_on_reedit() {
+    let ppr = r#"<w:pPr><w:pStyle w:val="ContractBody"/><w:keepNext/></w:pPr>"#;
+    let body = format!("<w:p>{ppr}</w:p><w:p/>");
+    let settings = format!(
+        "<w:webSettings xmlns:w='{WML}' xmlns:x='urn:extra'>\
+         <x:data>原文 &amp; 文書</x:data></w:webSettings>"
+    );
+    let input = package_with_parts(&body, &[("word/webSettings.xml", settings.as_bytes())]);
+    let mut doc = open_clean(&input);
+    assert!(doc.paragraphs().expect("body")[0].runs().is_empty());
+    let text = "\u{3000}𠮷野家 e\u{301} 👩\u{200d}💻\u{a0}";
+    doc.set_paragraph_text(0, text)
+        .expect("fill empty paragraph");
+    let first = doc.save().expect("first edit");
+    let expected = wrap_document(&format!(
+        r#"<w:p>{ppr}<w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p><w:p/>"#
+    ));
+    assert_copy(&input, &first, &expected);
+    let mut reopened = open_clean(&first);
+    assert_eq!(paragraph_texts(&reopened), [text, ""]);
+    let paragraph = &reopened.paragraphs().expect("body")[0];
+    assert_eq!(paragraph.style_id(), Some("ContractBody"));
+    assert_eq!(paragraph.runs().len(), 1);
+
+    reopened.set_run_text(0, 0, "").expect("clear run");
+    let cleared = reopened.save().expect("empty run copy");
+    assert_eq!(
+        reopened.set_paragraph_text(0, "新\0文"),
+        Err(EditError::InvalidXmlCharacter { character: '\0' })
+    );
+    assert!(reopened.is_modified());
+    assert_eq!(reopened.save().expect("prior edit intact"), cleared);
+    let expected = wrap_document(&format!("<w:p>{ppr}<w:r></w:r></w:p><w:p/>"));
+    assert_copy(&first, &cleared, &expected);
+    let cleared = open_clean(&cleared);
+    let paragraphs = cleared.paragraphs().expect("body");
+    assert_eq!(paragraphs[0].style_id(), Some("ContractBody"));
+    assert_eq!(paragraphs[0].runs().len(), 1);
+    assert_eq!(paragraphs[0].runs()[0].text(), "");
+    assert!(paragraphs[1].runs().is_empty());
+}
+
+#[test]
 fn escaped_xml_over_budget_leaves_no_file_and_can_be_retried_at_the_limit() {
     let body = r#"<w:p><w:r><w:t xml:space="preserve">draft</w:t></w:r></w:p>"#;
     let limit = wrap_document(body).len();

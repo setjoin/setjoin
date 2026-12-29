@@ -109,7 +109,7 @@ pub(crate) fn parse_document_xml(
     let mut body_node: Option<Node<'_, '_>> = None;
     for child in root.children() {
         if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+            if !child.text().unwrap_or("").chars().all(is_xml_ws) {
                 push_reason(
                     &mut reasons,
                     ReadOnlyReason::UnsupportedStructure(
@@ -214,7 +214,7 @@ fn parse_body(
 
     for child in body.children() {
         if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+            if !child.text().unwrap_or("").chars().all(is_xml_ws) {
                 push_reason(
                     reasons,
                     ReadOnlyReason::UnsupportedStructure(
@@ -320,7 +320,7 @@ fn parse_paragraph(
 
     for child in paragraph.children() {
         if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+            if !child.text().unwrap_or("").chars().all(is_xml_ws) {
                 push_reason(
                     reasons,
                     ReadOnlyReason::UnsupportedStructure(format!(
@@ -433,7 +433,7 @@ fn parse_run(
 
     for child in run.children() {
         if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+            if !child.text().unwrap_or("").chars().all(is_xml_ws) {
                 push_reason(
                     reasons,
                     ReadOnlyReason::UnsupportedStructure(format!(
@@ -742,7 +742,7 @@ fn on_off_property(node: Node<'_, '_>) -> bool {
 fn inspect_rpr(xml: &str, rpr: Node<'_, '_>, location: &str, reasons: &mut Vec<ReadOnlyReason>) {
     for child in rpr.children() {
         if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+            if !child.text().unwrap_or("").chars().all(is_xml_ws) {
                 push_reason(
                     reasons,
                     ReadOnlyReason::UnsupportedStructure(format!(
@@ -782,7 +782,7 @@ fn inspect_ppr(
     let location = format!("{paragraph_location}/w:pPr");
     for child in ppr.children() {
         if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+            if !child.text().unwrap_or("").chars().all(is_xml_ws) {
                 push_reason(
                     reasons,
                     ReadOnlyReason::UnsupportedStructure(format!(

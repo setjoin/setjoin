@@ -221,6 +221,16 @@ fn unsupported_body_content_is_read_only_before_modification() {
             "non-whitespace text",
         ),
         (
+            "<w:p>\u{3000}<w:r><w:t>甲</w:t></w:r></w:p>",
+            "unsupported_structure",
+            "not inside w:r/w:t",
+        ),
+        (
+            "<w:p><w:r><w:t>乙</w:t>&#xA0;</w:r></w:p>",
+            "unsupported_structure",
+            "directly inside w:r",
+        ),
+        (
             r#"<w:p><!--not allowed--><w:r><w:t>x</w:t></w:r></w:p>"#,
             "unsupported_structure",
             "comments",
@@ -347,10 +357,14 @@ fn unsupported_package_content_marks_read_only() {
         "unsupported_part",
         "customXml/item1.xml",
     );
-    assert_read_only(
-        &package_with_parts(contract, &[("word/unknown.xml", b"<root/>")]),
-        "unsupported_part",
-        "word/unknown.xml",
+    let unknown = "word/unknown.xml";
+    let input = package_with_parts(contract, &[(unknown, b"<root/>")]);
+    let doc = assert_read_only(&input, "unsupported_part", unknown);
+    assert_eq!(
+        doc.save(),
+        Err(SaveError::ReadOnly {
+            reasons: vec![ReadOnlyReason::UnsupportedPart(unknown.into())],
+        })
     );
     assert_read_only(
         &package_with_parts(contract, &[("word/vbaProject.bin", b"macro bytes")]),

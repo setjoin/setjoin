@@ -249,6 +249,22 @@ impl Run {
         })
     }
 
+    /// Siblings share paragraph bindings, but identical raw properties can
+    /// use different run-local namespaces, even for properties absent from RunStyle.
+    pub(crate) fn can_collapse_with(&self, other: &Self) -> Result<bool, EditError> {
+        if self.rpr_raw != other.rpr_raw || self.hidden != other.hidden {
+            return Ok(false);
+        }
+        if self.rpr_raw.is_none() || self.open_tag == other.open_tag {
+            return Ok(true);
+        }
+        let mut left = String::new();
+        let mut right = String::new();
+        self.push_namespace_declarations(&mut left)?;
+        other.push_namespace_declarations(&mut right)?;
+        Ok(left == right)
+    }
+
     /// The copied properties inherit the same paragraph bindings, but may
     /// also depend on declarations on this run. Skip unrelated attributes
     /// such as w:rsidR, consuming whole quoted values in the validated tag.
