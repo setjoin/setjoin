@@ -146,6 +146,7 @@ pub struct LiveCaptionPolicy {
     state: State,
     seats: BTreeMap<Identity, Seat>,
     recent: VecDeque<(u64, Identity)>,
+    last_ms: u64,
 }
 
 impl LiveCaptionPolicy {
@@ -225,6 +226,7 @@ impl LiveCaptionPolicy {
             state: State::AwaitingConsent,
             seats,
             recent: VecDeque::new(),
+            last_ms: 0,
         })
     }
 
@@ -311,7 +313,7 @@ impl LiveCaptionPolicy {
             }
         };
         if text.len() > MAX_LINE_BYTES
-            || text.trim().is_empty()
+            || !crate::has_visible_text(text)
             || text.chars().any(|c| {
                 c.is_control()
                     || matches!(
@@ -339,9 +341,10 @@ impl LiveCaptionPolicy {
     }
 
     fn charge(&mut self, speaker: Identity, now_ms: u64) -> Result<(), Refusal> {
-        if self.recent.back().is_some_and(|&(last, _)| now_ms < last) {
+        if now_ms < self.last_ms {
             return Err(Refusal::ClockRegression);
         }
+        self.last_ms = now_ms;
         while self
             .recent
             .front()
@@ -819,6 +822,7 @@ mod tests {
             "",
             " ",
             "\0",
+            "\u{fe0f}",
             "a\nb",
             "a\rb",
             "a\u{2028}b",
@@ -863,6 +867,25 @@ mod tests {
                 .err(),
             Some(Refusal::InvalidLine)
         );
+    }
+
+    #[test]
+    fn rate_limited_line_cannot_reopen_another_speakers_expired_window() {
+        let mut policy = live(BOTH, &ROSTER);
+        for (speaker, at) in [(HOST, 0), (MEMBER, 1)] {
+            for _ in 0..MAX_LINES_PER_SPEAKER_PER_SECOND {
+                assert_eq!(emit(&mut policy, speaker, Kind::Final, at), Ok(()));
+            }
+        }
+        assert_eq!(
+            emit(&mut policy, MEMBER, Kind::Final, 1000),
+            Err(Refusal::RateLimited)
+        );
+        assert_eq!(
+            emit(&mut policy, HOST, Kind::Final, 999),
+            Err(Refusal::ClockRegression)
+        );
+        assert_eq!(emit(&mut policy, HOST, Kind::Final, 1000), Ok(()));
     }
 
     #[test]

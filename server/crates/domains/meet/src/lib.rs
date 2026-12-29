@@ -56,6 +56,12 @@ use setjoin_pg::{CommandOutcome, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
 use sha2::{Digest as _, Sha256};
 
+fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|ch| {
+        !ch.is_whitespace() && !ch.is_control() && !breakout_broadcast_guard::invisible(ch)
+    })
+}
+
 fn deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(30)
 }
