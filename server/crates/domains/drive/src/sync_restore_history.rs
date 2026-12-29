@@ -60,6 +60,9 @@ impl Protection {
         sha256: BlobDigest,
         now_secs: u64,
     ) -> Result<bool, RestoreError> {
+        if self.worm_until_secs == Some(0) {
+            return Err(RestoreError::InvalidSource);
+        }
         let protected = self.delete_protected
             || self.legal_hold
             || self.worm_until_secs.is_some_and(|end| now_secs < end);
@@ -413,6 +416,20 @@ mod tests {
             ..TRASH
         };
         assert_eq!(plan(invalid, DELETED), Err(InvalidSource));
+    }
+
+    #[test]
+    fn zero_worm_deadline_cannot_be_treated_as_expired_on_restore() {
+        let newer = FileHead {
+            generation: 8,
+            ..LIVE
+        };
+        for (mut source, head) in [(TRASH, DELETED), (HISTORY, LIVE), (HISTORY, newer)] {
+            source.protection.worm_until_secs = Some(0);
+            assert_eq!(plan(source, head), Err(InvalidSource));
+            source.protection.strong_reference = Some(source.sha256);
+            assert_eq!(plan(source, head), Err(InvalidSource));
+        }
     }
 
     #[test]

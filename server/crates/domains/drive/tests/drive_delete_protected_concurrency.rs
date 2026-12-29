@@ -526,6 +526,26 @@ async fn file_fixture(a: &Client, owner: i64) -> File {
     }
 }
 
+async fn lock_watch_requires_the_nodes_space(a: &Client, b: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let other = id(
+        a,
+        "SELECT drive_space_create($1,gen_random_uuid()::text,'regular')",
+        &[owner],
+    )
+    .await;
+    let ops: Option<Vec<String>> = None;
+    checked(
+        a.query(setjoin_drive::sql::WATCH_PUT.sql, &[&owner, &f.node, &ops])
+            .await,
+    );
+    let lookup = setjoin_drive::sql::WATCH_MATCHING_USERS.sql;
+    let wrong = checked(b.query(lookup, &[&f.node, &"lock", &other]).await);
+    assert!(wrong.is_empty());
+    let watcher = checked(b.query_one(lookup, &[&f.node, &"lock", &f.space]).await);
+    assert_eq!(watcher.get::<_, i64>(0), owner);
+}
+
 async fn age_sibling(a: &Client, owner: i64, space: i64) -> i64 {
     let sibling = id(
         a,
@@ -1555,6 +1575,7 @@ async fn exercise(config: Config) {
     hold_races(&a, &b, owner, case_id).await;
     restore_and_worm_races(&a, &b, owner, member).await;
     mixed_chat_worm_races(&a, &b, owner).await;
+    lock_watch_requires_the_nodes_space(&a, &b, owner).await;
 }
 
 #[tokio::test]

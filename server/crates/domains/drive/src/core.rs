@@ -337,6 +337,21 @@ pub async fn allow_name_mutation(
     .await
 }
 
+fn parent_id(value: &Value) -> Result<Option<i64>, StatementFailure> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_i64()
+        .filter(|id| *id > 0)
+        .map(Some)
+        .ok_or_else(|| StatementFailure {
+            sqlstate: Some("BZ252".into()),
+            hint: None,
+            message: "invalid Drive parent ID".into(),
+        })
+}
+
 pub async fn create_node(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -345,7 +360,10 @@ pub async fn create_node(
 ) -> CommandOutcome<Value, StatementFailure> {
     let actor = user.user().get();
     let space = body["spaceId"].as_i64().unwrap_or(0);
-    let parent = body["parentId"].as_i64();
+    let parent = match parent_id(&body["parentId"]) {
+        Ok(parent) => parent,
+        Err(error) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error)),
+    };
     let kind = body["kind"].as_str().unwrap_or("");
     let name = body["name"].as_str().unwrap_or("");
     let content = body["contentType"].as_str();
@@ -371,7 +389,10 @@ pub async fn patch_node(
     let rename = fields.get("newName").is_some();
     let name = fields["newName"].as_str().unwrap_or("");
     let moving = fields.get("newParentId").is_some();
-    let parent = fields["newParentId"].as_i64();
+    let parent = match parent_id(&fields["newParentId"]) {
+        Ok(parent) => parent,
+        Err(error) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error)),
+    };
     write_void(
         factory,
         user,
@@ -459,6 +480,17 @@ pub async fn head_chunk(
     .await
 }
 
+fn upload_binding(
+    target: Option<i64>,
+    epoch: Option<i64>,
+) -> Result<Option<(i64, i64)>, StatementFailure> {
+    match (target, epoch) {
+        (None, None) => Ok(None),
+        (Some(node), Some(epoch)) => Ok(Some((node, epoch))),
+        _ => Err(upload_binding_conflict()),
+    }
+}
+
 pub async fn upload_authority(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -468,7 +500,11 @@ pub async fn upload_authority(
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
     let actor = user.user().get();
-    if let (Some(target), Some(epoch)) = (target, epoch) {
+    let binding = match upload_binding(target, epoch) {
+        Ok(binding) => binding,
+        Err(error) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error)),
+    };
+    if let Some((target, epoch)) = binding {
         write_json(
             factory,
             user,
@@ -553,7 +589,8 @@ where
     let env = user_envelope(user.user(), user.generation(), operation, sha.as_bytes());
     factory
         .run_user_effect_write(user, &env, deadline(), async move |tx| {
-            let rows = if let (Some(target), Some(epoch)) = (target, epoch) {
+            let binding = upload_binding(target, epoch)?;
+            let rows = if let Some((target, epoch)) = binding {
                 if tx
                     .query_contract(
                         &sql::CHUNK_BOUND_TREE_LOCK,
@@ -585,7 +622,7 @@ where
             tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
                 .await?;
             promote(format!("drive/{scope}/{sha}")).await?;
-            if let (Some(target), Some(epoch)) = (target, epoch) {
+            if let Some((target, epoch)) = binding {
                 let registered = tx
                     .query_contract(
                         &sql::CHUNK_REGISTER_BOUND,
@@ -818,6 +855,37 @@ pub async fn preview_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_parent_ids_cannot_select_the_space_root() {
+        assert!(matches!(parent_id(&json!({})["parentId"]), Ok(None)));
+        assert!(matches!(parent_id(&Value::Null), Ok(None)));
+        assert!(matches!(parent_id(&json!(42)), Ok(Some(42))));
+        for bad in [
+            json!("42"),
+            json!(false),
+            json!(1.5),
+            json!(u64::MAX),
+            json!(0),
+            json!(-1),
+        ] {
+            let error = parent_id(&bad).unwrap_err();
+            assert_eq!(error.sqlstate.as_deref(), Some("BZ252"));
+        }
+    }
+
+    #[test]
+    fn partial_acl_binding_never_selects_unbound_upload() {
+        assert!(matches!(upload_binding(None, None), Ok(None)));
+        assert!(matches!(
+            upload_binding(Some(42), Some(0)),
+            Ok(Some((42, 0)))
+        ));
+        for (target, epoch) in [(Some(42), None), (None, Some(9))] {
+            let error = upload_binding(target, epoch).unwrap_err();
+            assert_eq!(error.sqlstate.as_deref(), Some("BZ254"));
+        }
+    }
 
     #[tokio::test]
     async fn bound_upload_uses_classification_committed_during_tree_lock_wait() {

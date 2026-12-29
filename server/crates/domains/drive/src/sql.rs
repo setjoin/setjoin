@@ -1675,9 +1675,9 @@ pub const WATCH_MATCHING_USERS: SqlContract = SqlContract {
     sql: "SELECT DISTINCT wa.user_id FROM drive_nodes n \
           JOIN drive_node_closure c ON c.space_id = n.space_id AND c.descendant_id = n.id \
           JOIN drive_watches wa ON wa.node_id = c.ancestor_id \
-          WHERE n.id = $1 AND (wa.ops IS NULL OR $2 = ANY(wa.ops)) \
+          WHERE n.id = $1 AND n.space_id = $3 AND (wa.ops IS NULL OR $2 = ANY(wa.ops)) \
           AND public.drive_runtime_has_node_capability(wa.user_id, n.id, 'read_metadata')",
-    params: &[Type::INT8, Type::TEXT],
+    params: &[Type::INT8, Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::named("user_id", Type::INT8)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
