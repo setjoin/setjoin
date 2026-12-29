@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { localeCode, setLocale } from '$lib/i18n';
 import ThreeWayMatch from './ThreeWayMatch.svelte';
 import { companyId, documents } from './fixture';
@@ -154,6 +155,31 @@ describe('ThreeWayMatch', () => {
 		await fireEvent.click(screen.getByRole('button'));
 		expect(screen.getByRole('status')).toHaveTextContent('Payment release requested');
 		expect(onRequestRelease.mock.calls).toEqual([['B-37'], ['B-37']]);
+	});
+
+	it('does not redirect a click to a replacement bill before it renders', async () => {
+		const onRequestRelease = vi.fn();
+		const snapshots = new SvelteMap([['current', documents()]]);
+		const next = documents();
+		next.vendorBill.id = 'B-38';
+		const component = mount(ThreeWayMatch, {
+			target: document.body,
+			props: { ...active, get match() { return snapshots.get('current') ?? null; }, onRequestRelease }
+		});
+		try {
+			flushSync();
+			const request = screen.getByRole('button');
+			expect(screen.getByRole('region', { name: 'Three-way match' })).toHaveTextContent('B-37');
+			request.addEventListener('click', () => snapshots.set('current', next), { capture: true, once: true });
+			request.click();
+			await tick();
+			expect(onRequestRelease).not.toHaveBeenCalled();
+			expect(screen.getByRole('region', { name: 'Three-way match' })).toHaveTextContent('B-38');
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onRequestRelease.mock.calls).toEqual([['B-38']]);
+		} finally {
+			await unmount(component);
+		}
 	});
 
 	it('resets the request on bill replacement and feature reactivation', async () => {
