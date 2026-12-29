@@ -1,6 +1,6 @@
 -- V036. Exercise the worker-owned entry with transaction-local caller scope.
 BEGIN;
-SELECT plan(65);
+SELECT plan(66);
 
 SELECT 'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure::oid AS fn \gset
 SELECT ok(prosecdef AND proowner = 'setjoin_worker'::regrole
@@ -334,6 +334,39 @@ SELECT ok(:wire_copy<>:wire_id AND
           'complete inbound multipart MIME copies without detached rows and charges the exact wire size');
 SELECT ok(:wire_copy_uid=4294967294 AND (SELECT imap_uid_next=4294967295 FROM tags WHERE mailbox_id=:mb AND id=:dst),
           'the last allocation that preserves a valid UIDNEXT succeeds');
+
+-- Two APPENDs carry the same literal. Only the new row has the IMAP
+-- projection. COPY must neither infer it from legacy bytes nor use it as the
+-- internal ID, and each ordinal must keep its own source's value.
+SELECT get_tag_id('Drafts',:mb) AS mid_src, get_tag_id('Trash',:mb) AS mid_dst,
+       E'From: author@example.test\r\nMessage-ID: <Case.42@Example.test>\r\n\r\nbody' AS mid_wire \gset
+SELECT format('append-%s-%s-',:mb,:mid_src) AS mid_prefix \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,
+                     from_addr,raw_ref,size_bytes,body_text,imap_append_message_id)
+VALUES (:mb,:mid_src,1,:'stamp','<append-1@setjoin.local>',:'mid_prefix'||'1','',
+        :'mid_prefix'||'1',octet_length(:'mid_wire'::text),:'mid_wire','<Case.42@Example.test>')
+RETURNING id AS mid_current \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,
+                     from_addr,raw_ref,size_bytes,body_text)
+VALUES (:mb,:mid_src,3,:'stamp','<append-3@setjoin.local>',:'mid_prefix'||'3','',
+        :'mid_prefix'||'3',octet_length(:'mid_wire'::text),:'mid_wire')
+RETURNING id AS mid_legacy \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+VALUES (:mid_current,:'stamp',:mid_src,true,2),(:mid_legacy,:'stamp',:mid_src,true,4);
+UPDATE mailboxes SET used_bytes=used_bytes+2*octet_length(:'mid_wire'::text) WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:mb,:mid_src,:mid_dst,
+    ARRAY[:mid_current,:mid_legacy]::bigint[],ARRAY[:'stamp',:'stamp']::timestamptz[],ARRAY[2,4]::bigint[]);
+RESET ROLE;
+SELECT is((SELECT count(*) FROM copied c JOIN messages m
+             ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+            WHERE m.mailbox_id=:mb AND m.folder_id=:mid_dst AND m.body_text=:'mid_wire'
+              AND m.thread_id=m.raw_ref AND m.id<>c.source_id
+              AND ((c.ordinal=1 AND c.source_id=:mid_current AND m.raw_ref=:'mid_prefix'||'1'
+                    AND m.message_id='<append-1@setjoin.local>' AND m.imap_append_message_id='<Case.42@Example.test>')
+                OR (c.ordinal=2 AND c.source_id=:mid_legacy AND m.raw_ref=:'mid_prefix'||'3'
+                    AND m.message_id='<append-3@setjoin.local>' AND m.imap_append_message_id IS NULL))),
+          2::bigint,'COPY preserves the per-source IMAP Message-ID projection, internal ID and legacy NULL');
 
 -- Shared mailboxes have a live lifecycle row but no owner user ID.
 SELECT mk_shared_mailbox('copy-shared') AS shared_mb \gset

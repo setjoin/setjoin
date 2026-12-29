@@ -3,7 +3,7 @@ use crate::{
     hierarchy::{quoted_name, Folder, Tree, COUNTS_SQL},
     session::{canonical_mailbox, Session},
 };
-use setjoin_mime::header_folding_abuse_guard::validate_unfolded_value;
+use setjoin_mime::header_folding_abuse_guard::{validate_headers, validate_unfolded_value};
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,49 @@ fn append_options(mut options: &str) -> Result<[bool; 4], &'static str> {
         crate::multiappend_batch_plan::validate_internal_date(date).map_err(|_| BAD_ARGS)?;
     }
     Ok(flags)
+}
+
+/// Preserve one outer Message-ID for IMAP display and search only. Match
+/// the MIME journal's 512-byte ceiling, including the enclosing brackets.
+fn append_message_id(body: &str) -> Option<String> {
+    let wire = body.as_bytes();
+    let headers = &wire[..crate::messages::header_end(wire).ok()?];
+    // Establish CRLF framing, singleton uniqueness and field bounds before
+    // using the first-match unfolded value. Never scan a body or subpart.
+    validate_headers(headers).ok()?;
+    let value = setjoin_mime::header_value(headers, "Message-ID");
+
+    // Locate the first non-CFWS byte. A display name, group, or an ID
+    // appearing only inside a comment cannot supply the required token.
+    let mut bytes = value.iter().copied().enumerate();
+    let mut depth = 0usize;
+    let start = loop {
+        let (offset, byte) = bytes.next()?;
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b'\\' if depth > 0 => {
+                bytes.next()?;
+            }
+            b' ' | b'\t' => {}
+            _ if depth > 0 => {}
+            b'<' => break offset,
+            _ => return None,
+        }
+    };
+    let candidate = &value[start..];
+    // The shared parser consumes exactly one address and trailing CFWS.
+    // Require byte equality so neither internal folds nor syntax repaired
+    // by the address parser can change the spelling of the stored ID.
+    let parsed = setjoin_mime::parse_address(candidate).ok()?;
+    if !parsed.address.is_ascii() || parsed.address.len() > 510 {
+        return None;
+    }
+    let token = candidate.get(..parsed.address.len() + 2)?;
+    if token.strip_prefix(b"<")?.strip_suffix(b">")? != parsed.address.as_slice() {
+        return None;
+    }
+    String::from_utf8(token.to_vec()).ok()
 }
 
 /// Index the top-level Subject without rewriting the literal in body_text.
@@ -257,7 +300,12 @@ impl Session {
         args: &str,
         body: Option<String>,
     ) -> Result<(i64, i64), Abort> {
-        let subject = body.as_deref().and_then(append_subject);
+        let body = body
+            .as_deref()
+            .filter(|raw| !raw.as_bytes().contains(&0))
+            .ok_or(Abort::Failed)?;
+        let imap_append_message_id = append_message_id(body);
+        let subject = append_subject(body);
         let subject = subject.as_deref().unwrap_or("(appended)");
         let tx_factory = self.tx_factory().ok_or(Abort::Failed)?;
         let (mutate_cap, envelope) = self
@@ -303,7 +351,8 @@ impl Session {
                         .first()
                         .and_then(|r| r.try_get::<_, Option<i64>>(0).ok().flatten())
                         .ok_or(Abort::Failed)?;
-                    let body = body.as_deref().ok_or(Abort::Failed)?;
+                    // DSN deduplication and other server-side lookups must
+                    // never trust the external ID from the APPEND literal.
                     let message_id = format!("<append-{next}@setjoin.local>");
                     // Scope raw_ref and thread_id by (mailbox_id, tag_id, uid) so
                     // APPENDed rows never collide across mailboxes or folders and
@@ -313,8 +362,8 @@ impl Session {
                         .query(
                             "INSERT INTO messages (mailbox_id, folder_id, imap_uid, message_id, subject, \
                              from_addr, to_addrs, thread_id, raw_ref, \
-                             is_read, is_flagged, is_answered, is_draft, body_text, size_bytes, received_at) \
-                             VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, NOW()) \
+                             is_read, is_flagged, is_answered, is_draft, body_text, size_bytes, received_at, imap_append_message_id) \
+                             VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), $15) \
                              RETURNING id, received_at::text",
                             &[
                                 (&dest.mailbox, Type::INT8),
@@ -331,6 +380,7 @@ impl Session {
                                 (&flags[3], Type::BOOL),
                                 (&body, Type::TEXT),
                                 (&size, Type::INT8),
+                                (&imap_append_message_id, Type::TEXT),
                             ],
                         )
                         .await?;
@@ -401,7 +451,83 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_mailbox, append_options, append_subject};
+    use super::{append_mailbox, append_message_id, append_options, append_subject};
+
+    #[test]
+    fn append_message_id_keeps_one_exact_token_and_ignores_exterior_comments() {
+        for field in [
+            "Message-ID: <Case.1+tag@EXAMPLE.test>",
+            "mEsSaGe-iD:\r\n\t<Case.1+tag@EXAMPLE.test>\t ",
+            "Message-ID: (nested (left) \\) <decoy@else.test>)\r\n <Case.1+tag@EXAMPLE.test>\r\n\t(right \\( continued)",
+            "Message-ID: (a)(b)<Case.1+tag@EXAMPLE.test>(c)(d)",
+        ] {
+            let raw = format!("Subject: example\r\n{field}\r\n\r\nMessage-ID: <body@else.test>");
+            assert_eq!(append_message_id(&raw).as_deref(), Some("<Case.1+tag@EXAMPLE.test>"));
+        }
+        let max = format!("<{}@t>", "a".repeat(508));
+        assert_eq!(max.len(), 512);
+        assert_eq!(
+            append_message_id(&format!("Message-ID: {max}\r\n\r\n")),
+            Some(max)
+        );
+    }
+
+    #[test]
+    fn append_message_id_never_repairs_or_searches_for_an_embedded_token() {
+        for value in [
+            "",
+            "id@example.test",
+            "<no-domain>",
+            "<@example.test>",
+            "<a@>",
+            "<a..b@example.test>",
+            "<id@example..test>",
+            "<id@@example.test>",
+            "<id@ example.test>",
+            "< id@example.test>",
+            "<id@\r\n example.test>",
+            "<id@example.test> extra",
+            "name <id@example.test>",
+            "\"\" <id@example.test>",
+            "<id@example.test> <two@example.test>",
+            "(<comment@example.test>)",
+            "(unclosed <id@example.test>",
+            "odd) <id@example.test>",
+            "<id@example.test> (unclosed",
+            "<id@example.test> (unclosed\\)",
+            "<id@example.test> (ok) garbage",
+            "<café@example.test>",
+            "=?UTF-8?Q?<id@example.test>?=",
+            "<bad\0id@example.test>",
+        ] {
+            assert_eq!(
+                append_message_id(&format!("Message-ID: {value}\r\n\r\nbody")),
+                None,
+                "{value:?}"
+            );
+        }
+        for raw in [
+            "Message-ID: <id@example.test>\r\nMESSAGE-id: <id@example.test>\r\n\r\n",
+            "Message-ID: \r\nMessage-ID: <id@example.test>\r\n\r\n",
+            "Message-ID: <id@example.test>\r\n Message-ID: <two@example.test>\r\n\r\n",
+            "Message-ID: <id@example.test>\r\nMessage-ID : <two@example.test>\r\n\r\n",
+            "Message-ID: <id@example.test>\n\n",
+            "Message-ID: <id@example.test>\r\n",
+            "Subject: hello\r\n\r\nMessage-ID: <body@example.test>\r\n",
+            "Content-Type: message/rfc822\r\n\r\nMessage-ID: <nested@example.test>\r\n\r\n",
+        ] {
+            assert_eq!(append_message_id(raw), None, "{raw:?}");
+        }
+        assert_eq!(
+            append_message_id(&format!("Message-ID: <{}@t>\r\n\r\n", "a".repeat(509))),
+            None
+        );
+        let oversized = format!(
+            "Message-ID: <id@example.test>\r\n{}\r\n",
+            format!("X: {}\r\n", "a".repeat(900)).repeat(74)
+        );
+        assert_eq!(append_message_id(&oversized), None);
+    }
 
     #[test]
     fn append_indexes_only_safe_top_level_subjects() {

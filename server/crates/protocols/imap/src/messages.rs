@@ -1554,7 +1554,8 @@ impl Session {
             "SELECT m.effective_uid, m.seq_num, COALESCE(m.imap_modseq, 1)::bigint \
              FROM ( \
                SELECT m.id, m.mailbox_id, m.received_at, m.sent_at, m.subject, m.from_addr, \
-                      m.to_addrs, m.cc_addrs, m.bcc_addrs, m.message_id, m.in_reply_to, \
+                      m.to_addrs, m.cc_addrs, m.bcc_addrs, \
+                      COALESCE(m.imap_append_message_id, m.message_id) AS message_id, m.in_reply_to, \
                       m.references_hdr, m.reply_to, m.body_text, m.body_html, m.size_bytes, \
                       m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
                       m.imap_modseq, \
@@ -1853,7 +1854,7 @@ const FETCH_BODIES_SQL: &str = "\
       SELECT m.id, m.received_at, \
              octet_length(m.from_addr)::bigint + COALESCE(octet_length(m.sender_addr),0) \
                + COALESCE(octet_length(m.subject),0) + octet_length(m.to_addrs::text) \
-               + octet_length(m.cc_addrs::text) + octet_length(m.message_id) \
+               + octet_length(m.cc_addrs::text) + octet_length(COALESCE(m.imap_append_message_id, m.message_id)) \
                + COALESCE(octet_length(m.references_hdr),0) + COALESCE(octet_length(m.in_reply_to),0) \
                + COALESCE(octet_length(m.reply_to),0) AS headers, \
              CASE WHEN $4 THEN octet_length(m.raw_ref)::bigint \
@@ -1873,7 +1874,7 @@ const FETCH_BODIES_SQL: &str = "\
            m.sender_addr, \
            to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
            to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
-           m.message_id, m.in_reply_to, m.references_hdr, m.reply_to, \
+           COALESCE(m.imap_append_message_id, m.message_id), m.in_reply_to, m.references_hdr, m.reply_to, \
            COALESCE(m.crypto_type, 'none') IN ('smime-signed', 'pgp-signed'), m.size_bytes, \
            s.headers + s.sources \
     FROM sizes s JOIN messages m ON (m.id,m.received_at) = (s.id,s.received_at) \
@@ -3747,6 +3748,20 @@ mod tests {
                 .unwrap()
                 .is_none());
         }
+    }
+
+    #[test]
+    fn append_message_id_is_shared_by_synthetic_headers_and_envelope() {
+        let mut row = FetchRow {
+            message_id: "<Exact.Case@Example.test>".into(),
+            ..FetchRow::default()
+        };
+        row.prepare_wire(Some("bare text"), None, "append-1-2-3", false, 0, MAX_WIRE)
+            .unwrap();
+        assert!(row
+            .wire
+            .starts_with(b"Message-ID: <Exact.Case@Example.test>\r\n"));
+        assert!(fetch_item(&row, FetchItem::Envelope).ends_with("\"<Exact.Case@Example.test>\")"));
     }
 
     #[test]

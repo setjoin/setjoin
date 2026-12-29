@@ -13,7 +13,7 @@
 --   * a non-local / unresolvable sender → `permanent_fail` (was a silent swallow).
 -- Divergent ids (user_id != mailbox_id) via mk_account per the ADR-003 invariant.
 BEGIN;
-SELECT plan(15);
+SELECT plan(16);
 
 -- ── Fixtures: a local sender mailbox (divergent ids) + an external recipient ──
 SELECT mk_account('dsnsender') AS sender_mb \gset
@@ -49,6 +49,20 @@ SELECT is(
      AND message_id = '<dsn-770001@mailserver.local>'),
   0::BIGINT, 'no DSN delivered synchronously — only enqueued');
 
+-- An APPEND in this very mailbox may legitimately present the same
+-- external Message-ID as the pending report. It is not a delivery marker.
+SELECT get_tag_id('Drafts',:sender_mb) AS append_tag,
+       E'From: author@example.test\r\nMessage-ID: <dsn-770001@mailserver.local>\r\n\r\ntest' AS append_wire \gset
+SELECT format('append-%s-%s-1',:sender_mb,:append_tag) AS append_ref \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,message_id,thread_id,from_addr,raw_ref,
+                     body_text,size_bytes,imap_append_message_id)
+VALUES (:sender_mb,:append_tag,1,'<append-1@setjoin.local>',:'append_ref','',:'append_ref',
+        :'append_wire',octet_length(:'append_wire'::text),'<dsn-770001@mailserver.local>')
+RETURNING id AS appended_id, received_at AS appended_at \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,added_by,imap_uid)
+VALUES (:appended_id,:'appended_at',:append_tag,true,'imap',2);
+UPDATE mailboxes SET used_bytes=used_bytes+octet_length(:'append_wire'::text) WHERE id=:sender_mb;
+
 -- ── 2. The handler delivers the DSN to the original sender's mailbox ──
 SELECT is(
   (SELECT scheduled_action_dsn(sa)->>'status' FROM scheduled_actions sa
@@ -62,6 +76,16 @@ SELECT is(
   (SELECT from_addr FROM messages WHERE mailbox_id = :sender_mb
      AND message_id = '<dsn-770001@mailserver.local>'),
   'mailer-daemon@mailserver.local', 'DSN is from the mailer-daemon');
+
+SELECT ok(EXISTS (
+    SELECT 1 FROM messages a JOIN messages report ON report.mailbox_id=a.mailbox_id
+     WHERE a.mailbox_id=:sender_mb AND a.id=:appended_id AND a.received_at=:'appended_at'
+       AND a.message_id='<append-1@setjoin.local>' AND a.body_text=:'append_wire'
+       AND a.imap_append_message_id='<dsn-770001@mailserver.local>'
+       AND report.id<>a.id AND report.message_id=a.imap_append_message_id
+       AND report.imap_append_message_id IS NULL AND report.from_addr='mailer-daemon@mailserver.local'
+       AND report.raw_ref='dsn/<orig-770001@mk.test>/770001'
+), 'matching external APPEND Message-ID never suppresses or replaces the actual DSN');
 
 -- ── 3. Idempotency on reclaim: a second run is a no-op (no double-bounce) ──
 SELECT is(
