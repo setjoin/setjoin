@@ -33,9 +33,11 @@ export type ErpShellView =
 	| { state: 'off' | 'unavailable' | 'denied' }
 	| { state: 'ready'; companyName: string; asOf: string; modules: readonly ErpModule[] };
 
-function hasFields(value: unknown, ...fields: string[]): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value) &&
-		fields.every(field => Object.hasOwn(value, field));
+function ownField(value: unknown, field: string): unknown {
+	if (typeof value !== 'object' || value === null || Array.isArray(value) || !Object.hasOwn(value, field)) {
+		return undefined;
+	}
+	return Reflect.get(value, field);
 }
 
 function identifier(value: unknown): value is string {
@@ -52,17 +54,25 @@ function utcInstant(value: unknown): value is string {
 }
 
 export function validateErpShell(snapshot: unknown): ErpShellView {
-	if (!hasFields(snapshot, 'enabled') || snapshot.enabled !== true) return { state: 'off' };
-	if (!hasFields(snapshot, 'session', 'bindings', 'asOf')) return { state: 'unavailable' };
-
-	const { session, bindings, asOf } = snapshot;
-	if (
-		!hasFields(session, 'tenantId', 'companyId', 'subjectId', 'guest', 'companyName') ||
-		session.guest !== false
-	) {
+	try {
+		return readSnapshot(snapshot);
+	} catch {
+		// An unreadable binding may revoke a grant we already saw.
 		return { state: 'unavailable' };
 	}
-	const { tenantId, companyId, subjectId, companyName } = session;
+}
+
+function readSnapshot(snapshot: unknown): ErpShellView {
+	if (ownField(snapshot, 'enabled') !== true) return { state: 'off' };
+	const session = ownField(snapshot, 'session');
+	if (ownField(session, 'guest') !== false) return { state: 'unavailable' };
+
+	const tenantId = ownField(session, 'tenantId');
+	const companyId = ownField(session, 'companyId');
+	const subjectId = ownField(session, 'subjectId');
+	const companyName = ownField(session, 'companyName');
+	const asOf = ownField(snapshot, 'asOf');
+	const bindings = ownField(snapshot, 'bindings');
 	if (
 		!identifier(tenantId) || !identifier(companyId) || !identifier(subjectId) ||
 		typeof companyName !== 'string' || !companyName.trim() ||
@@ -76,13 +86,14 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 		if (!Object.hasOwn(bindings, index)) continue;
 		const binding: unknown = bindings[index];
 		if (
-			hasFields(binding, 'tenantId', 'companyId', 'subjectId', 'role') &&
-			binding.tenantId === tenantId && binding.companyId === companyId && binding.subjectId === subjectId
+			ownField(binding, 'tenantId') === tenantId &&
+			ownField(binding, 'companyId') === companyId &&
+			ownField(binding, 'subjectId') === subjectId
 		) {
-			const role = binding.role;
+			const role = ownField(binding, 'role');
 			if (typeof role !== 'string') continue;
 			// A conflicting grant cannot override revocation in the same snapshot.
-			const active = Object.hasOwn(binding, 'active') && binding.active === true;
+			const active = ownField(binding, 'active') === true;
 			roles.set(role, active && roles.get(role) !== false);
 		}
 	}
