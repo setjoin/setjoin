@@ -45,7 +45,7 @@
 		if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
 		const { id, name: rawName, resourceType, bookingPolicy, capacity } = value as Record<string, unknown>;
 		const name = typeof rawName === 'string' ? rawName.replace(/\p{Bidi_Control}/gu, '').trim() : '';
-		if (!isPositiveBigIntId(id) || !/[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(name)
+		if (!isPositiveBigIntId(id) || !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(name)
 			|| (resourceType !== 'room' && resourceType !== 'equipment')
 			|| (bookingPolicy !== 'manual' && bookingPolicy !== 'auto-accept' && bookingPolicy !== 'decline-conflict')
 			|| (capacity != null && (typeof capacity !== 'number' || !Number.isSafeInteger(capacity) || capacity < 0))) {
