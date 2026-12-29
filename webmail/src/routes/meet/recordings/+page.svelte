@@ -25,6 +25,7 @@
 
 <script lang="ts">
 	import { getAbortSignal, getContext, untrack } from 'svelte';
+	import { derived as deriveStore } from 'svelte/store';
 	import { EmptyState } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
@@ -53,13 +54,17 @@
 	}[$locale]);
 
 	const host = getContext<MeetRecordingsHost | undefined>(MEET_RECORDINGS);
-	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const allowed = $derived(!checking && $authenticated && $sessionResolved
-		&& !!$user && $user.accountType !== 'guest'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet'));
-	const owner = $derived(allowed && $user
+	// Even a recheck completed between renders must retire the previous publisher.
+	const access = deriveStore([authInitializing, authenticated, sessionResolved], ([initializing, signedIn, resolved]) => ({
+		checking: initializing || (signedIn && !resolved),
+		ready: !initializing && signedIn && resolved
+	}));
+	const checking = $derived($access.checking);
+	const owner = $derived($access.ready && $user && $user.accountType !== 'guest'
+		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet')
 		? { user: $user, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision }
 		: null);
+	const allowed = $derived(owner !== null);
 	// Undefined until the host publishes. A published null withdraws access.
 	let view = $state.raw<RecordingView | null>();
 	let playbackKey = $state(Symbol());
