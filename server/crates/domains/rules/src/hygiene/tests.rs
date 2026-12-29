@@ -484,6 +484,102 @@ fn conflicting_protection_vetoes_both_a_safe_prefix_and_a_fallback() {
 }
 
 #[test]
+fn unsampled_list_hits_must_leave_room_for_protected_mail() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut sender = result(true);
+    sender.total_scanned = 26;
+    let mut list = result(false);
+    list.total_scanned = 26;
+    list.match_count = 25;
+    list.sample_matches = (10..35)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            from_addr: "editor@example.net".into(),
+            ..list.sample_matches[0].clone()
+        })
+        .collect();
+    let address = report(&inputs[1], &sender);
+    let domain = report(&inputs[2], &sender);
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &list), address, domain]),
+        Some(&inputs[0])
+    );
+    list.match_count = 26;
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &list), address, domain]),
+        None
+    );
+}
+
+#[test]
+fn domain_must_include_each_protected_sender_hit_before_offering_a_safe_list() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    list.sample_matches[0].message_id = 11;
+    list.sample_matches[0].from_addr = "editor@example.net".into();
+    let sender = result(true);
+    let mut domain = sender.clone();
+    domain.match_count = 2;
+    domain.sample_matches.push(RuleReplayMatch {
+        message_id: 10,
+        from_addr: "other@example.org".into(),
+        ..sender.sample_matches[0].clone()
+    });
+    let first = report(&inputs[0], &list);
+    let address = report(&inputs[1], &sender);
+    assert_eq!(
+        probes.suggestion(&[first, address, report(&inputs[2], &domain)]),
+        Some(&inputs[0])
+    );
+    domain.hurt_matches[0].message_id = 10;
+    domain.hurt_matches[0].from_addr = "other@example.org".into();
+    assert_eq!(
+        probes.suggestion(&[first, address, report(&inputs[2], &domain)]),
+        None
+    );
+}
+
+#[test]
+fn domain_counts_must_cover_unsampled_sender_hits_by_protection_status() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    list.sample_matches[0].from_addr = "editor@example.net".into();
+    let first = report(&inputs[0], &list);
+    let mut sender = result(true);
+    sender.match_count = 26;
+    sender.hurt_count = 25;
+    sender.sample_matches = (10..35)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..sender.sample_matches[0].clone()
+        })
+        .collect();
+    sender.hurt_matches = (10..35)
+        .map(|message_id| ProtectedRuleMatch {
+            message_id,
+            ..sender.hurt_matches[0].clone()
+        })
+        .collect();
+    let all_protected = RuleReplayResult {
+        hurt_count: 26,
+        ..sender.clone()
+    };
+    let check = |address: &RuleReplayResult, domain: &RuleReplayResult| {
+        probes.suggestion(&[
+            first,
+            report(&inputs[1], address),
+            report(&inputs[2], domain),
+        ])
+    };
+    assert_eq!(check(&sender, &sender), Some(&inputs[0]));
+    assert_eq!(check(&sender, &all_protected), None);
+    assert_eq!(check(&all_protected, &sender), None);
+}
+
+#[test]
 fn protected_sender_hit_cannot_hide_beyond_the_domain_sample_cap() {
     let probes = worklist();
     let inputs = probes.inputs();

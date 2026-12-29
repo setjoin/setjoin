@@ -66,16 +66,19 @@ const ITEMS: [&str; 5] = [
 ];
 pub const MAX_STATUS_ITEMS: usize = ITEMS.len();
 
+pub(crate) fn canonical_status_item(item: &str) -> Option<&'static str> {
+    ITEMS
+        .into_iter()
+        .find(|atom| atom.eq_ignore_ascii_case(item))
+}
+
 fn status_items(items: &[&str]) -> Result<Vec<&'static str>, Error> {
     if !(1..=MAX_STATUS_ITEMS).contains(&items.len()) {
         return Err(Error::InvalidItems);
     }
     let mut result = Vec::with_capacity(items.len());
     for item in items {
-        let canonical = ITEMS
-            .into_iter()
-            .find(|atom| atom.eq_ignore_ascii_case(item))
-            .ok_or(Error::InvalidItems)?;
+        let canonical = canonical_status_item(item).ok_or(Error::InvalidItems)?;
         if result.contains(&canonical) {
             return Err(Error::InvalidItems);
         }

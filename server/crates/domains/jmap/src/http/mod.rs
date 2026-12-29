@@ -371,13 +371,27 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
     };
     let array_len = |key: &str| args.get(key).and_then(Value::as_array).map_or(0, Vec::len);
     match method {
-        "Email/set" | "Mailbox/set" | "EmailSubmission/set" | "Identity/set" => {
+        "Email/set"
+        | "Mailbox/set"
+        | "EmailSubmission/set"
+        | "Identity/set"
+        | "AddressBook/set"
+        | "ContactCard/set"
+        | "ContactGroup/set"
+        | "Calendar/set"
+        | "CalendarEvent/set"
+        | "Task/set"
+        | "TaskList/set" => {
             let map_len = |key: &str| {
                 args.get(key)
                     .and_then(Value::as_object)
                     .map_or(0, |items| items.len())
             };
-            let count = map_len("create") + map_len("update") + array_len("destroy");
+            let count = if method == "Calendar/set" {
+                map_len("update")
+            } else {
+                map_len("create") + map_len("update") + array_len("destroy")
+            };
             if count > crate::email_set_batch_cap_guard::MAX_OBJECTS {
                 return Err(ws_request::method_error(
                     "requestTooLarge",
@@ -386,7 +400,17 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
             }
         }
         // Email/get and Mailbox/get already check after account resolution.
-        "Thread/get" | "SearchSnippet/get" | "EmailSubmission/get" | "Identity/get" => {
+        "Thread/get"
+        | "SearchSnippet/get"
+        | "EmailSubmission/get"
+        | "Identity/get"
+        | "Blob/get"
+        | "AddressBook/get"
+        | "ContactCard/get"
+        | "ContactGroup/get"
+        | "Calendar/get"
+        | "CalendarEvent/get"
+        | "Task/get" => {
             let key = if method == "SearchSnippet/get" {
                 "emailIds"
             } else {
@@ -1555,15 +1579,30 @@ mod tests {
             "accountId":"12", "create":{"a":{}}, "update":{"bad":{}},
             "destroy":vec!["1"; 126]
         });
-        for method in ["Email/set", "Mailbox/set", "Identity/set"] {
+        let methods = [
+            "Email/set",
+            "Mailbox/set",
+            "Identity/set",
+            "AddressBook/set",
+            "ContactCard/set",
+            "ContactGroup/set",
+            "CalendarEvent/set",
+            "Task/set",
+            "TaskList/set",
+        ];
+        for method in methods {
             assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
         }
         args["destroy"].as_array_mut().unwrap().push(json!("bad"));
-        for method in ["Email/set", "Mailbox/set", "Identity/set"] {
+        for method in methods {
             assert_eq!(validate_resolved_args(method, &args.to_string()), limit);
         }
         assert_eq!(
             validate_resolved_args("Core/echo", &args.to_string()),
+            Ok(())
+        );
+        assert_eq!(
+            validate_resolved_args("Calendar/set", &args.to_string()),
             Ok(())
         );
 
@@ -1571,7 +1610,11 @@ mod tests {
         for id in 1..=128 {
             items.insert(id.to_string(), json!({"keywords/$seen":true}));
         }
-        for (method, key) in [("Email/set", "update"), ("EmailSubmission/set", "create")] {
+        for (method, key) in [
+            ("Email/set", "update"),
+            ("EmailSubmission/set", "create"),
+            ("Calendar/set", "update"),
+        ] {
             let mut args = json!({"accountId":"12", (key):items});
             assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
             args[key]["129"] = json!({"keywords/$seen":true});
@@ -1592,6 +1635,13 @@ mod tests {
                 ("SearchSnippet/get", "#emailIds"),
                 ("EmailSubmission/get", "#ids"),
                 ("Identity/get", "#ids"),
+                ("Blob/get", "#ids"),
+                ("AddressBook/get", "#ids"),
+                ("ContactCard/get", "#ids"),
+                ("ContactGroup/get", "#ids"),
+                ("Calendar/get", "#ids"),
+                ("CalendarEvent/get", "#ids"),
+                ("Task/get", "#ids"),
             ] {
                 let args = json!({(key):{"name":"Core/echo","resultOf":"a","path":"/ids"}});
                 let resolved =

@@ -351,7 +351,6 @@ impl Room {
         envelope: Envelope,
     ) -> Result<Accepted<'a>, Denial> {
         self.check_scope(policy.scope)?;
-        self.check_scope(envelope.scope)?;
         let scope = self.scope;
         let origin = envelope.origin;
         if peer.tenant_id != scope.tenant_id || peer.local_org != scope.local_org {
@@ -376,6 +375,7 @@ impl Room {
                 ..envelope.recipient
             },
         );
+        self.check_scope(envelope.scope)?;
         if envelope.recipient.org_id != scope.local_org {
             return Err(Denial::WrongRecipient);
         }
@@ -849,6 +849,20 @@ mod tests {
         assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
         c.denied(Denial::Revoked);
         c.room.invite(live, next).unwrap();
+    }
+
+    #[test]
+    fn stale_envelope_scope_preserves_live_withdrawals_without_consuming_sequence() {
+        for (local, affected, index) in [(HUB, EAST, 0), (WEST, WEST, 2)] {
+            let mut c = Case::new(local, EAST);
+            let removed = c.grants.remove(index);
+            c.message.scope.generation = Generation(1);
+            c.denied(Denial::InvalidBinding);
+            assert_eq!(c.room.state(c.scope, affected), Ok(State::Revoked));
+            c.grants.push(removed);
+            c.message.scope = c.scope;
+            c.denied(Denial::Revoked);
+        }
     }
 
     #[test]

@@ -768,7 +768,7 @@ impl Service {
     /// Send one federated typing signal. OFF is a silent no-op; every send is
     /// throttled per peer first; no database writes, ever.
     pub async fn send_typing(&self, ctx: &CancellationToken, ch: &TypingChannel) {
-        if !self.flags.federation_enabled() {
+        if ctx.is_cancelled() || !self.flags.federation_enabled() {
             return;
         }
         if ch.room_id.is_empty() {
@@ -803,22 +803,22 @@ impl Service {
     /// never `federation_enqueue`; ephemeral bypasses the outbox rail.
     async fn fanout_ephemeral(
         &self,
-        _ctx: &CancellationToken,
+        ctx: &CancellationToken,
         room_id: &str,
         exclude: &str,
         payload: &[u8],
     ) {
-        let rows = match self
-            .db
-            .query(
+        let rows = match ctx
+            .run_until_cancelled(self.db.query(
                 "SELECT member_domain FROM federation_room_members
 		  WHERE room_id=$1 AND left_at IS NULL AND parked_at IS NULL AND member_domain <> $2",
                 &[(&room_id, Type::TEXT), (&exclude, Type::TEXT)],
-            )
+            ))
             .await
         {
-            Ok(r) => r,
-            Err(e) => {
+            None => return,
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
                 self.log.warn(format!(
                     "federation: ephemeral roster read failed error={e}"
                 ));
@@ -838,6 +838,9 @@ impl Service {
             }
         }
         for m in members {
+            if ctx.is_cancelled() {
+                return;
+            }
             self.send_ephemeral_to(&m, payload.to_vec()).await;
         }
     }
@@ -1025,6 +1028,49 @@ mod tests {
             service.admit_dialed(&CancellationToken::new(), stream()).await,
             Err(FedError::NotAuthorized(peer)) if peer == "zz.test (scope dm)"
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_typing_skips_direct_and_spoke_writes() {
+        use crate::wire::{read_frame, KIND_EPHEMERAL};
+        use tokio::io::AsyncReadExt;
+
+        let service = pending_service();
+        let peer = "alpha.test";
+        let (writer, mut reader) = tokio::io::duplex(1024);
+        let stream = PeerStream::new(peer, Hello::new(peer), tokio::io::empty(), writer);
+        let live = CancellationToken::new();
+        let mut run = std::pin::pin!(service.wire_and_run(&live, stream));
+        assert!(run.as_mut().now_or_never().is_none());
+        let cancelled = live.child_token();
+        cancelled.cancel();
+        for room_id in ["", "room"] {
+            let channel = TypingChannel {
+                peer_domain: peer.into(),
+                remote_id: "bob@alpha.test".into(),
+                local_user_email: "alice@zulu.test".into(),
+                room_id: room_id.into(),
+                ..Default::default()
+            };
+            service.send_typing(&cancelled, &channel).await;
+            assert!(reader.read_u8().now_or_never().is_none());
+            service.send_typing(&live, &channel).await;
+            let frame = read_frame(&mut reader).now_or_never().unwrap().unwrap();
+            assert_eq!(frame.kind, KIND_EPHEMERAL);
+        }
+        live.cancel();
+        assert!(run.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_pending_typing_roster_read() {
+        let service = pending_service();
+        let ctx = CancellationToken::new();
+        let payload = encode_ephemeral("typing", "room");
+        let mut relay = std::pin::pin!(service.relay_room_ephemeral(&ctx, "alpha.test", &payload));
+        assert!(relay.as_mut().now_or_never().is_none());
+        ctx.cancel();
+        assert_eq!(relay.now_or_never(), Some(()));
     }
 
     #[tokio::test]
