@@ -117,6 +117,12 @@ case "$url" in
     fi;;
   *) exit 94;;
 esac
+# curl can emit an expected body or status before detecting a short transfer.
+case "${FAIL_AT:-}:$url" in
+  http-transfer:http://*/_gateway/healthz|ready-transfer:*/ready|tls-transfer:https://*/_gateway/healthz)
+    touch "$S/once"
+    exit 18;;
+esac
 SH
 chmod +x "$B"/* "$I/current/mailctl" "$I/current/setjoind"
 cat >"$C/config.env" <<EOF

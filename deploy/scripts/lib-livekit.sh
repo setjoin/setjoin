@@ -1467,7 +1467,7 @@ CONF
 }
 
 # Native TLS front door (#413). Read literal EnvironmentFile assignments; never source secrets.
-tls_front_value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1 || true; }
+tls_front_value() { config_env_value "$1" "$2"; }
 tls_front_edge_proxy() {
   [ -f "$1" ] || return 1
   local val
@@ -1749,7 +1749,7 @@ tls_front_preserve_settings() {
 imap_front_listen() {
   local config="$1" key="$2" fallback="$3"
   if [ "${!key+x}" = x ]; then printf '%s' "${!key}"
-  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then sed -n "s/^$key=//p" "$config" | tail -1
+  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then config_env_value "$config" "$key"
   else printf '%s' "$fallback"; fi
 }
 imap_front_enabled() {
@@ -1761,7 +1761,7 @@ imap_front_enabled() {
 smtp_front_listen() {
   local config="$1" key="$2" fallback="$3"
   if [ "${!key+x}" = x ]; then printf '%s' "${!key}"
-  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then sed -n "s/^$key=//p" "$config" | tail -1
+  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then config_env_value "$config" "$key"
   else printf '%s' "$fallback"; fi
 }
 smtp_front_enabled() {
@@ -1778,14 +1778,17 @@ configure_smtp_front() {
 # Require real HTTP dispatch, auth readiness and a bounded public key set.
 # Probe native TLS only when this host owns that listener.
 verify_setjoind_readiness() {
-  local config="$1" base="http://$2" tls_url
+  local config="$1" base="http://$2" tls_url response
   local -a probe=(curl --noproxy '*' --fail --silent --show-error --max-time 5 --max-filesize 65536)
-  [ "$("${probe[@]}" "$base/_gateway/healthz")" = ok ] || return 1
-  [ "$("${probe[@]}" -o /dev/null -w '%{http_code}' "$base/ready")" = 200 ] || return 1
+  response=$("${probe[@]}" "$base/_gateway/healthz") || return 1
+  [ "$response" = ok ] || return 1
+  response=$("${probe[@]}" -o /dev/null -w '%{http_code}' "$base/ready") || return 1
+  [ "$response" = 200 ] || return 1
   "${probe[@]}" "$base/.well-known/jwks.json" |
     python3 -c 'import json, sys; keys=json.load(sys.stdin).get("keys"); sys.exit(0 if isinstance(keys,list) and keys else 1)' || return 1
   if tls_front_enabled "$config"; then
     tls_url=$(tls_front_probe_url "$config") || return 1
-    [ "$("${probe[@]}" -k "$tls_url")" = ok ] || return 1
+    response=$("${probe[@]}" -k "$tls_url") || return 1
+    [ "$response" = ok ] || return 1
   fi
 }

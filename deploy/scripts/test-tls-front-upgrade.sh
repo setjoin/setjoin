@@ -37,7 +37,7 @@ expect_prior
 [ ! -e "$FX/autocert" ]
 mkdir -m 0751 "$FX/autocert"
 cache_identity=$(stat -c '%u:%g %d:%i' "$FX/autocert")
-for error in 'enable setjoin-https.socket' 'daemon-reload' jwks; do
+for error in 'enable setjoin-https.socket' 'daemon-reload' jwks tls-transfer; do
   : > "$A"
   FAIL_AT="$error" refuse refresh-setjoind-env
   [ -f "$S/once" ]
@@ -76,4 +76,21 @@ grep -Fxq 'stop setjoin-https.socket' "$A"
 [ ! -f "$U/setjoin-https.socket" ]
 if grep -Eq 'cert-monitor|http-tls' "$C/setjoind.env"; then exit 1; fi
 [ -f "$U/setjoin-imaps.socket" ]
+# Quoted empty addresses disable sockets just like bare empty assignments.
+cat >> "$C/config.env" <<'EOF'
+TLS_EDGE_PROXY=false
+GATEWAY_HTTPS_LISTEN=":18443"
+IMAP_ADDR=':1143'
+IMAP_TLS_ADDR=""
+SMTP_INBOUND_ADDR=":9025"
+SMTP_SUBMISSION_ADDR=''
+EOF
+: > "$A"
+refresh
+grep -Fxq 'ListenStream=18443' "$U/setjoin-https.socket"
+grep -Fxq 'GET https://127.0.0.1:18443/_gateway/healthz' "$A"
+grep -Fxq 'ListenStream=1143' "$U/setjoin-imap.socket"
+grep -Fxq 'ListenStream=9025' "$U/setjoin-smtp.socket"
+[ ! -e "$U/setjoin-imaps.socket" ]
+[ ! -e "$U/setjoin-submission.socket" ]
 echo 'Unified TLS refresh, cache ownership, recovery and edge exclusion: PASS'

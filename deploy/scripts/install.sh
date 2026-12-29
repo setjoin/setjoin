@@ -281,45 +281,43 @@ ensure_db_credentials_namespace() {
 #   unprivileged hermetic lane.
 migrate_privileged_dsn_split() {
   local config_env="$1" cred_dir="$2" cred_file="$3" rerender="$4"
-  local key have_cfg=0 tmp stripped backup
-  if [ -f "$config_env" ]; then
-    for key in DB_WORKER_DSN DB_OWNER_DSN DB_DIRECT_OWNER_DSN; do
-      if grep -Eq "^$key=" "$config_env" 2>/dev/null; then have_cfg=1; fi
-    done
-  fi
-  if [ -e "$cred_file" ] && [ "$have_cfg" = "1" ]; then
+  local pattern='^(DB_WORKER_DSN|DB_OWNER_DSN|DB_DIRECT_OWNER_DSN)=' tmp stripped backup
+  [ -f "$config_env" ] || return 0
+  grep -E "$pattern" "$config_env" >/dev/null || {
+    [ "$?" = 1 ] && return 0
+    return 1
+  }
+  if [ -e "$cred_file" ]; then
     echo "partial privileged-DSN split state: $cred_file exists AND one of DB_WORKER_DSN/DB_OWNER_DSN/DB_DIRECT_OWNER_DSN is still present in $config_env" >&2
     echo "repair (pick one):" >&2
     echo "  (a) confirm $cred_file carries the values from the newest $cred_dir/config.env.pre-dsn-split.* backup, then strip the three lines: sed '/^DB_WORKER_DSN=/d;/^DB_OWNER_DSN=/d;/^DB_DIRECT_OWNER_DSN=/d' $config_env > ${config_env}.repaired && cat ${config_env}.repaired > $config_env && rm ${config_env}.repaired" >&2
     echo "  (b) or restore $config_env from that backup, remove $cred_file, and re-run install.sh to redo the migration" >&2
     return 1
   fi
-  [ "$have_cfg" = "1" ] || return 0
   mkdir -p "$cred_dir" || return 1
   chgrp "$5" "$cred_dir" || return 1
   chmod 0750 "$cred_dir" || return 1
-  # Only an installed configuration needs a rollback copy. Never archive
-  # the temporary administrator supplied for a pristine bootstrap.
-  if [ -L "$INSTALL_DIR/current" ]; then
-    backup="$cred_dir/config.env.pre-dsn-split.$(date -u +%Y%m%dT%H%M%SZ)"
-    ( umask 077; cat "$config_env" > "$backup" )
-    chmod 0600 "$backup"
-  fi
-  tmp="$(mktemp "${TMPDIR:-/tmp}/setjoin-dsn-split.XXXXXX")"
-  {
-    printf '# setjoin privileged DB credential tier — migrated verbatim from %s by deploy/scripts/install.sh.\n' "$config_env"
-    printf '# 0600 root:root below the root-owned credential directory; never merged back into config.env.\n'
-    grep -E '^DB_WORKER_DSN=|^DB_OWNER_DSN=|^DB_DIRECT_OWNER_DSN=' "$config_env"
-  } > "$tmp"
-  chmod 0600 "$tmp"
-  ( umask 077; cat "$tmp" > "$cred_file" )
-  rm -f "$tmp"
-  chmod 0600 "$cred_file"
-  # Strip exactly the three lines; every other byte of config.env is preserved.
-  stripped="$(mktemp "${TMPDIR:-/tmp}/setjoin-dsn-strip.XXXXXX")"
-  grep -vE '^DB_WORKER_DSN=|^DB_OWNER_DSN=|^DB_DIRECT_OWNER_DSN=' "$config_env" > "$stripped" || true
-  cat "$stripped" > "$config_env"
-  rm -f "$stripped"
+  # The caller tests our status, so errexit is suppressed. Stage both files
+  # beside their targets and publish credentials before removing any keys.
+  (
+    umask 077
+    tmp=$(mktemp "${cred_file}.XXXXXX") || exit 1
+    stripped=
+    trap 'rm -f -- "$tmp" "$stripped"' EXIT
+    stripped=$(mktemp "${config_env}.XXXXXX") || exit 1
+    printf '# setjoin privileged DB credential tier — migrated verbatim from %s by deploy/scripts/install.sh.\n' "$config_env" > "$tmp" || exit 1
+    grep -E "$pattern" "$config_env" >> "$tmp" || exit 1
+    sed -E "/$pattern/d" "$config_env" > "$stripped" || exit 1
+    chmod 0600 "$tmp" "$stripped" || exit 1
+    # Never archive the temporary administrator supplied for a pristine bootstrap.
+    if [ -L "$INSTALL_DIR/current" ]; then
+      backup="$cred_dir/config.env.pre-dsn-split.$(date -u +%Y%m%dT%H%M%SZ)" || exit 1
+      backup=$(mktemp "$backup.XXXXXX") || exit 1
+      cat "$config_env" > "$backup" && chmod 0600 "$backup" || { rm -f -- "$backup"; exit 1; }
+    fi
+    mv -fT "$tmp" "$cred_file" || exit 1
+    mv -fT "$stripped" "$config_env" || exit 1
+  ) || return 1
   # A fresh preseed has no installed consumers. Publishing a service
   # before first adoption would make an interrupted install unrepeatable.
   if [ -L "$INSTALL_DIR/current" ]; then
@@ -736,7 +734,7 @@ fi
 # ── 3. Generate + persist secrets (idempotent: never clobber without --force) ─
 say "Secrets"
 gen_or_keep() { # gen_or_keep VAR generator-cmd
-  local var="$1" gen="$2" existing
+  local var="$1" gen="$2" existing generated
   if [ "$var" = APPROVAL_LINK_SECRET ]; then
     # Only canonical hex is rendered, so a quoted key can be kept verbatim
     # after parsing its EnvironmentFile value.
@@ -758,11 +756,16 @@ gen_or_keep() { # gen_or_keep VAR generator-cmd
       printf -v "$var" '%s' "$existing"; info "$var: kept (non-interactive --force won't rotate silently)"
     else
       read -r -p "  Rotate $var? Existing data may become unreadable. (yes/no) [no]: " yn
-      if [ "$yn" = "yes" ]; then printf -v "$var" '%s' "$(eval "$gen")"; info "$var: ROTATED"
+      if [ "$yn" = "yes" ]; then
+        generated=$(eval "$gen") && [ -n "$generated" ] || die "$var generation failed"
+        printf -v "$var" '%s' "$generated"
+        info "$var: ROTATED"
       else printf -v "$var" '%s' "$existing"; info "$var: kept"; fi
     fi
   else
-    printf -v "$var" '%s' "$(eval "$gen")"; info "$var: generated"
+    generated=$(eval "$gen") && [ -n "$generated" ] || die "$var generation failed"
+    printf -v "$var" '%s' "$generated"
+    info "$var: generated"
   fi
 }
 gen_or_keep DB_ENCRYPTION_KEY "openssl rand -hex 16"     # 32 hex = 16 bytes (standard profile)
@@ -789,9 +792,15 @@ gen_or_keep S3_ACCESS_KEY     "openssl rand -hex 16"
 gen_or_keep S3_SECRET_KEY     "openssl rand -hex 24"
 mkdir -p "$CONFIG_DIR"
 if [ ! -f "$BACKUP_SIGNING_KEY_FILE" ]; then
-  ( umask 077; openssl rand -hex 32 > "$BACKUP_SIGNING_KEY_FILE" )
+  ( umask 077; key_tmp=$(mktemp "${BACKUP_SIGNING_KEY_FILE}.XXXXXX") || exit 1
+    trap 'rm -f -- "$key_tmp"' EXIT
+    openssl rand -hex 32 > "$key_tmp" || exit 1
+    [ -s "$key_tmp" ] || exit 1
+    mv -fT "$key_tmp" "$BACKUP_SIGNING_KEY_FILE" || exit 1
+  ) || die "backup signing key generation failed"
   info "backup signing key: generated"
 else
+  [ -s "$BACKUP_SIGNING_KEY_FILE" ] || die "existing backup signing key is empty"
   info "backup signing key: kept existing"
 fi
 chmod 600 "$BACKUP_SIGNING_KEY_FILE"
@@ -809,8 +818,10 @@ persist_db_credentials() {
   fi
   [ -n "${RUNTIME_WORKER_DSN:-}" ] || die "RUNTIME_WORKER_DSN missing — refusing to render the privileged DB credential file."
   ( umask 077
-    install -d -o root -g setjoin -m 0750 "$DB_CRED_DIR"
-    cat > "$DB_CRED_FILE" <<ENV
+    install -d -o root -g setjoin -m 0750 "$DB_CRED_DIR" || exit 1
+    cred_tmp=$(mktemp "${DB_CRED_FILE}.XXXXXX") || exit 1
+    trap 'rm -f -- "$cred_tmp"' EXIT
+    cat > "$cred_tmp" <<ENV || exit 1
 # setjoin privileged DB credential tier — generated $(date -u +%Y-%m-%dT%H:%M:%SZ) by deploy/scripts/install.sh.
 # Mode 0600 root:root below the root-owned $DB_CRED_DIR — NEVER merged back
 # into config.env. Renderers copy only the worker DSN into the runtime
@@ -820,8 +831,9 @@ DB_WORKER_DSN=$RUNTIME_WORKER_DSN
 DB_OWNER_DSN=$DB_DSN
 DB_DIRECT_OWNER_DSN=$DB_DIRECT_DSN
 ENV
-  )
-  chmod 600 "$DB_CRED_FILE"
+    chmod 600 "$cred_tmp" || exit 1
+    mv -fT "$cred_tmp" "$DB_CRED_FILE" || exit 1
+  ) || die "failed to publish privileged DB credentials"
   chmod 0750 "$DB_CRED_DIR"
   info "Privileged DB tiers written to $DB_CRED_FILE (0600 root:root) — config.env no longer carries them."
 }
@@ -1545,7 +1557,7 @@ case "$USE_EXTERNAL_IP" in
 esac
 
 # The federation reaper and local setup control socket run independently of peering.
-RUST_WORKERS_ON="${RUST_WORKERS_ON:-$(get_env RUST_WORKERS_ON)}"
+RUST_WORKERS_ON="${RUST_WORKERS_ON:-$(config_env_value "$CONFIG_ENV" RUST_WORKERS_ON)}"
 case ",$RUST_WORKERS_ON," in
   *,federation-residue-reap,*) ;;
   *) RUST_WORKERS_ON="${RUST_WORKERS_ON:+$RUST_WORKERS_ON,}federation-residue-reap" ;;
@@ -1556,13 +1568,13 @@ case ",$RUST_WORKERS_ON," in
 esac
 
 # Preserve configured loopback and trusted-proxy settings on reinstall.
-GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(get_env GATEWAY_LISTEN)}"
-GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(get_env_from "$SETJOIND_ENV" GATEWAY_LISTEN)}"
+GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(config_env_value "$CONFIG_ENV" GATEWAY_LISTEN)}"
+GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(config_env_value "$SETJOIND_ENV" GATEWAY_LISTEN)}"
 GATEWAY_LISTEN="${GATEWAY_LISTEN:-127.0.0.1:8090}"
 GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-$(get_env GATEWAY_TRUSTED_PROXIES)}"
 GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-$(get_env_from "$SETJOIND_ENV" GATEWAY_TRUSTED_PROXIES)}"
 GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-127.0.0.1}"
-GATEWAY_HTTPS_LISTEN="${GATEWAY_HTTPS_LISTEN:-$(get_env GATEWAY_HTTPS_LISTEN)}"
+GATEWAY_HTTPS_LISTEN="${GATEWAY_HTTPS_LISTEN:-$(config_env_value "$CONFIG_ENV" GATEWAY_HTTPS_LISTEN)}"
 GATEWAY_HTTPS_LISTEN="${GATEWAY_HTTPS_LISTEN:-$LISTEN_ADDR}"
 _TLS_PRESERVED=$(tls_front_preserve_settings "$CONFIG_ENV") || die "invalid managed TLS setting"
 _INSTALL_UMASK="$(umask)"
