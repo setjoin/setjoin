@@ -215,28 +215,15 @@ impl Policy<'_> {
     }
 
     fn recipient(&self, invitee: Invitee<'_>) -> Result<Recipient, Denial> {
-        let Invitee {
-            tenant_id,
-            email,
-            token_digest,
-        } = invitee;
-        if email.len() > 254 {
-            return Err(Forbidden);
-        }
-        let (local, domain) = email.split_once('@').ok_or(Forbidden)?;
-        if local.len() > 64
-            || local.split('.').any(|part| {
-                part.is_empty()
-                    || !part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
-            })
-            || !valid_domain(domain)
-            || domain.eq_ignore_ascii_case(self.home_domain)
-        {
-            return Err(Forbidden);
-        }
+        let (recipient, domain) = invitee.pin()?;
+        self.check_domain(domain)?;
+        Ok(recipient)
+    }
 
+    fn check_domain(&self, domain: &str) -> Result<(), Denial> {
+        if domain.eq_ignore_ascii_case(self.home_domain) {
+            return Err(Forbidden);
+        }
         // A policy match denies just this destination. Only committed
         // lifecycle evidence can permanently close an inviter generation.
         let mut suffix = domain;
@@ -260,16 +247,43 @@ impl Policy<'_> {
         {
             return Err(Forbidden);
         }
+        Ok(())
+    }
+}
+
+impl<'a> Invitee<'a> {
+    fn pin(self) -> Result<(Recipient, &'a str), Denial> {
+        let Invitee {
+            tenant_id,
+            email,
+            token_digest,
+        } = self;
+        if email.len() > 254 {
+            return Err(Forbidden);
+        }
+        let (local, domain) = email.split_once('@').ok_or(Forbidden)?;
+        if local.len() > 64
+            || local.split('.').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
+            })
+            || !valid_domain(domain)
+        {
+            return Err(Forbidden);
+        }
 
         let mut hash = Sha256::new();
         for byte in email.bytes() {
             hash.update([byte.to_ascii_lowercase()]);
         }
-        Ok(Recipient {
+        let recipient = Recipient {
             tenant_id,
             mailbox: nonzero(hash.finalize().into())?,
             token: nonzero(token_digest)?,
-        })
+        };
+        Ok((recipient, domain))
     }
 }
 
@@ -463,7 +477,8 @@ impl GuestCrossTenantInviteGuard {
         now: i64,
     ) -> Result<(), Denial> {
         let policy = self.check(ledger, live, invitee.tenant_id, now)?;
-        let recipient = policy.recipient(invitee)?;
+        let (recipient, domain) = invitee.pin()?;
+        let permitted = policy.check_domain(domain);
         let mut matched = None;
         for entry in &mut ledger.entries {
             let matches = (entry.recipient.token == recipient.token)
@@ -475,9 +490,13 @@ impl GuestCrossTenantInviteGuard {
             }
         }
         // A mismatched or replayed credential cannot move the tenant clock.
-        let entry = matched.filter(|e| !e.spent).ok_or(Forbidden)?;
-        entry.spent = true;
+        let Some(entry) = matched.filter(|e| !e.spent) else {
+            permitted?;
+            return Err(Forbidden);
+        };
         let expired = now >= entry.expires_at || entry.ttl_secs > policy.max_ttl_secs;
+        entry.spent = expired || permitted.is_ok();
+        permitted?;
         ledger.advance(now);
         if expired {
             return Err(Denial::Expired);
@@ -828,6 +847,7 @@ mod tests {
             g.redeem(&mut ledger, blocked, REQUEST.invitee, 3),
             Err(Denial::DomainBlocked)
         );
+        assert_eq!(g.redeem(&mut ledger, current, REQUEST.invitee, 4), Ok(()));
     }
 
     #[test]
@@ -1084,6 +1104,42 @@ mod tests {
             g.redeem(&mut ledger, current, request(2).invitee, 59),
             Err(Denial::InvalidTime)
         );
+    }
+
+    #[test]
+    fn domain_denial_preserves_expiry_and_tightening_only_for_the_matching_pin() {
+        let current = live(1, 2);
+        for (max_ttl_secs, now) in [(59, 1), (60, 60)] {
+            let mut g = guard(current);
+            let mut ledger = ledger();
+            for key in [1, 2] {
+                assert_eq!(
+                    g.issue_with(&mut ledger, current, request(key), 0, allowed),
+                    Ok(60)
+                );
+            }
+            let blocked = Live {
+                policy: Some(Policy {
+                    blocked_domains: &["partner.example"],
+                    max_ttl_secs,
+                    ..POLICY
+                }),
+                ..current
+            };
+            assert_eq!(
+                g.redeem(&mut ledger, blocked, REQUEST.invitee, now),
+                Err(Denial::DomainBlocked)
+            );
+            assert_eq!(ledger.last_now, 0);
+            assert_eq!(
+                g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.redeem(&mut ledger, current, request(2).invitee, 59),
+                Ok(())
+            );
+        }
     }
 
     #[test]

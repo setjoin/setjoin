@@ -139,12 +139,28 @@ fn valid_domain(name: &str) -> bool {
 type Hash = CtOutput<Sha256>;
 
 impl TenantPolicy<'_> {
-    fn mailbox(&self, email: &str) -> Result<Hash, Denied> {
+    fn validate(&self) -> Result<(), Denied> {
         if !(1..=MAX_TTL_SECS).contains(&self.max_ttl_secs)
             || !(1..=MAX_DOMAINS_PER_LIST).contains(&self.allowed_domains.len())
             || self.blocked_domains.len() > MAX_DOMAINS_PER_LIST
-            || email.len() > 254
+            || !self
+                .allowed_domains
+                .iter()
+                .chain(self.blocked_domains)
+                .all(|d| valid_domain(d))
         {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+
+    fn mailbox(&self, email: &str) -> Result<Hash, Denied> {
+        self.validate()?;
+        self.allowed_mailbox(email)
+    }
+
+    fn allowed_mailbox(&self, email: &str) -> Result<Hash, Denied> {
+        if email.len() > 254 {
             return Err(Denied);
         }
         let (local, domain) = email.split_once('@').ok_or(Denied)?;
@@ -156,11 +172,6 @@ impl TenantPolicy<'_> {
                         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
             })
             || !valid_domain(domain)
-            || !self
-                .allowed_domains
-                .iter()
-                .chain(self.blocked_domains)
-                .all(|d| valid_domain(d))
             || !self
                 .allowed_domains
                 .iter()
@@ -343,9 +354,10 @@ impl GuestInviteExpiryGuard {
         now: i64,
     ) -> Result<(), Denied> {
         self.check_live(live, policy, now)?;
-        let mailbox = policy.mailbox(live.email)?;
+        policy.validate()?;
+        let mailbox = policy.allowed_mailbox(live.email);
         let token = token_hash(token);
-        if token.is_ok() {
+        if mailbox.is_ok() && token.is_ok() {
             self.advance(now);
         }
         let mut redeemed = false;
@@ -354,8 +366,10 @@ impl GuestInviteExpiryGuard {
         self.pending.retain(|entry| {
             let bound = entry.binding == live.binding;
             let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
-            let credentials = token_matches & (entry.mailbox == mailbox);
-            let within_limits = entry.ttl_secs <= policy.max_ttl_secs
+            let mailbox_matches = mailbox.as_ref().is_ok_and(|hash| entry.mailbox == *hash);
+            let credentials = token_matches & mailbox_matches;
+            let within_limits = now < entry.expires_at
+                && entry.ttl_secs <= policy.max_ttl_secs
                 && live
                     .guest_expires_at
                     .is_none_or(|end| entry.expires_at <= end);
@@ -705,6 +719,38 @@ mod tests {
             assert_eq!(guard.last_seen, 10);
             assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
         }
+    }
+
+    #[test]
+    fn domain_denial_cannot_hide_a_shorter_ceiling() {
+        let blocked = TenantPolicy {
+            blocked_domains: &["partner.example"],
+            ..POLICY
+        };
+        let stricter = TenantPolicy {
+            max_ttl_secs: 59,
+            ..blocked
+        };
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        for (live, policy) in [(shortened, blocked), (LIVE, stricter)] {
+            let mut guard = issued();
+            assert_eq!(guard.redeem(live, &policy, &token(), 11), Err(Denied));
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
+        }
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &blocked, &token(), 11), Err(Denied));
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
+    }
+
+    #[test]
+    fn malformed_token_at_expiry_cannot_reopen_the_invite_on_clock_rollback() {
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &POLICY, "", 70), Err(Denied));
+        assert_eq!(guard.last_seen, 10);
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
     }
 
     #[test]
