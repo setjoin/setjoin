@@ -15,6 +15,12 @@ const OPTIONAL_JWT_SECRETS: [(&str, &str); 3] = [
     ),
 ];
 
+pub(super) const IDENTITY_SECRET_ENV_KEYS: [&str; 3] = [
+    "IDENTITY_CONFIG_SECRET_KEY",
+    "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+    "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+];
+
 const SCOPED_SECRET_ENV_KEYS: [&str; 6] = [
     "MAIL_ATTACHMENT_TOKEN_SECRET",
     "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
@@ -627,6 +633,7 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
         ]
         .contains(&name.as_str())
             || OPTIONAL_JWT_SECRETS.iter().any(|(env, _)| *env == name)
+            || IDENTITY_SECRET_ENV_KEYS.contains(&name.as_str())
             || SCOPED_SECRET_ENV_KEYS.contains(&name.as_str())
         {
             out.insert(prefix.into(), value.clone());
@@ -768,6 +775,11 @@ impl HostConfig {
         let profile = get("crypto.algorithm_profile");
         if get("tls.cert").is_empty() != get("tls.key").is_empty() {
             return Err("TLS_CERT and TLS_KEY must both be set or both empty".into());
+        }
+        if subsystems.auth || subsystems.workers {
+            for name in IDENTITY_SECRET_ENV_KEYS {
+                self.policy_scalar(&transform(name))?;
+            }
         }
         if subsystems.http || subsystems.workers {
             self.approval_link_root()?;
