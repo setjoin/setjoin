@@ -28,9 +28,9 @@ pub fn verify(expected: Number, observed: f64, precision: Precision) -> Result<b
                     .evaluate(&[n, 2.0])
                     .map_err(MathError::as_str)
             };
-            // Distinct values a cent or more apart cannot round to the same cent.
+            // Leave headroom at the one-cent boundary and compare rounded amounts.
             expected == observed
-                || ((expected - observed).abs() < 0.01 && cents(expected)? == cents(observed)?)
+                || ((expected - observed).abs() < 0.02 && cents(expected)? == cents(observed)?)
         }
         Precision::Full => (expected - observed).abs() <= 1e-10_f64.max(expected.abs() * 1e-12),
     })
@@ -401,6 +401,22 @@ mod tests {
             assert_eq!(verify(Ok(sign), tie, Cents), Ok(false));
             assert_eq!(verify(Ok(below), sign, Cents), Ok(true));
             assert_eq!(verify(Ok(tie), below, Cents), Ok(false));
+        }
+    }
+
+    #[test]
+    fn cents_compare_both_edges_of_the_same_rounding_interval() {
+        use Precision::Cents;
+        for sign in [-1.0, 1.0] {
+            let lower = sign * 0.005;
+            let upper = sign * 0.015_f64.next_down();
+            assert_eq!(verify(Ok(lower), upper, Cents), Ok(true));
+            assert_eq!(verify(Ok(upper), lower, Cents), Ok(true));
+            assert_eq!(verify(Ok(lower), sign * 0.015, Cents), Ok(false));
+            assert_eq!(
+                verify(Ok(lower), sign * 0.015_f64.next_up(), Cents),
+                Ok(false)
+            );
         }
     }
 

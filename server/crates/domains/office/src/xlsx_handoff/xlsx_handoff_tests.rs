@@ -367,6 +367,11 @@ fn authentic_projection_must_match_pin_and_exact_original_bytes() {
             Refusal::SourceMismatch,
         ),
         ("name", json!("bad.xlsm"), Refusal::WrongFormat),
+        ("name", json!(".xlsx"), Refusal::WrongFormat),
+        ("name", json!(" .xlsx"), Refusal::WrongFormat),
+        ("name", json!("../book.xlsx"), Refusal::WrongFormat),
+        ("name", json!(r"sub\book.xlsx"), Refusal::WrongFormat),
+        ("name", json!("book\0.xlsx"), Refusal::WrongFormat),
         (
             "contentType",
             json!("application/octet-stream"),
