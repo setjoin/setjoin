@@ -64,6 +64,7 @@ struct Deadlines {
 struct State {
     next_id: u64,
     first_http1_bytes: bool,
+    timed_out: bool,
     requests: std::collections::BTreeMap<u64, Deadlines>,
     idle_since: Instant,
     header: Option<Instant>,
@@ -83,6 +84,7 @@ impl Activity {
             state: watch::channel(State {
                 next_id: 0,
                 first_http1_bytes: false,
+                timed_out: false,
                 requests: Default::default(),
                 idle_since: Instant::now(),
                 header: Some(deadline(Instant::now(), limits.read)),
@@ -180,13 +182,16 @@ impl Activity {
 
     fn write_flushed(&self) {
         self.state.send_if_modified(|state| {
-            let pending = state.pending_write.take().is_some();
+            let pending = state.pending_write.take();
+            let unflushed = state.unflushed_write.take();
+            let now = Instant::now();
+            state.timed_out |=
+                pending.is_some_and(|at| at <= now) || unflushed.is_some_and(|at| at <= now);
             // Control frames (including PING ACKs) must never refresh idle.
-            if state.unflushed_write.take().is_some() && state.requests.is_empty() {
-                state.idle_since = Instant::now();
-                return true;
+            if unflushed.is_some() && state.requests.is_empty() {
+                state.idle_since = now;
             }
-            pending
+            pending.is_some() || unflushed.is_some()
         });
     }
 
@@ -196,6 +201,10 @@ impl Activity {
             let deadline =
                 {
                     let state = receiver.borrow_and_update();
+                    // An HTTP/2 stream can finish on another task before the timer is polled.
+                    if state.timed_out {
+                        return;
+                    }
                     state
                         .header
                         .into_iter()
@@ -241,9 +250,11 @@ impl ActiveRequest {
     /// survive past the 120 s per-write budget while stalled writers still abort (#390).
     pub(crate) fn refresh_write(&self) {
         self.activity.state.send_modify(|state| {
-            let next = deadline(Instant::now(), self.activity.limits.write);
+            let now = Instant::now();
             if let Some(request) = state.requests.get_mut(&self.id) {
-                request.write = next;
+                if now < request.write {
+                    request.write = deadline(now, self.activity.limits.write);
+                }
             }
         });
     }
@@ -253,6 +264,7 @@ impl Drop for ActiveRequest {
         self.activity.state.send_modify(|state| {
             // Multiple HTTP/2 responses can finish before a single socket flush.
             if let Some(request) = state.requests.remove(&self.id) {
+                state.timed_out |= request.read.is_some_and(|at| at <= Instant::now());
                 state.unflushed_write = Some(
                     state
                         .unflushed_write
@@ -272,7 +284,7 @@ impl Drop for Reading {
     fn drop(&mut self) {
         self.activity.state.send_modify(|state| {
             if let Some(request) = state.requests.get_mut(&self.id) {
-                request.read = None;
+                state.timed_out |= request.read.take().is_some_and(|at| at <= Instant::now());
             }
         });
     }
@@ -532,6 +544,46 @@ mod tests {
         let activity = Activity::new(limits);
         activity.expired().await;
         assert_eq!(Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_h2_body_completion_cannot_clear_an_expired_read() {
+        let limits = HttpLimits::default();
+        for response_first in [false, true] {
+            let activity = Activity::new(limits);
+            activity.input(true);
+            let (request, reading) = activity.start(false);
+            tokio::time::advance(limits.read).await;
+            let now = Instant::now();
+            if response_first {
+                drop(request);
+            } else {
+                drop(reading);
+            }
+            activity.expired().await;
+            assert_eq!(Instant::now(), now);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_refresh_and_flush_cannot_revive_an_expired_write() {
+        let limits = HttpLimits::default();
+        let activity = Activity::new(limits);
+        activity.input(true);
+        let (request, _) = activity.start(true);
+        tokio::time::advance(limits.write / 2).await;
+        request.refresh_write();
+        let renewed = Instant::now() + limits.write;
+        assert_eq!(activity.state.borrow().requests[&request.id].write, renewed);
+        tokio::time::advance(limits.write).await;
+        request.refresh_write();
+        activity.expired().await;
+        assert_eq!(Instant::now(), renewed);
+        drop(request);
+        activity.write_started();
+        activity.write_flushed();
+        activity.expired().await;
+        assert_eq!(Instant::now(), renewed);
     }
 
     #[tokio::test(start_paused = true)]

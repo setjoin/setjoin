@@ -236,6 +236,21 @@ describe('Meet recordings route', () => {
 		}
 	});
 
+	it.each(['deck revocation', 'player failure'])('rechecks a republished view after %s', async (reason) => {
+		const { host } = mountHost();
+		const [, , publish] = host.mock.calls[0];
+		const view: RecordingView = recording();
+		publish(view);
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		if (reason === 'deck revocation') view.deck = { ...view.deck, revoked: true };
+		else view.timeline = { ...view.timeline, durationUs: 0 };
+		publish(view);
+		await tick();
+		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+	});
+
 	it.each(['enabled', 'revoked'])('withdraws the deck and timeline on a malformed %s flag', async (flag) => {
 		const { host } = mountHost();
 		const [, , publish] = host.mock.calls[0];

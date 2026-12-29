@@ -55,7 +55,8 @@
 		const session = scope;
 		filter = 'shared';
 		ended = false;
-		if (attemptScope && (accountId !== attemptScope.accountId || $authGeneration !== attemptScope.authGeneration
+		if (attemptScope && ((accountId !== null && accountId !== attemptScope.accountId)
+			|| $authGeneration !== attemptScope.authGeneration
 			|| attemptScope.login.aborted || (session && session.login !== attemptScope.login))) {
 			attempts.clear();
 			attemptScope = null;

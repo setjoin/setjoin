@@ -195,6 +195,13 @@ describe('/drive/conflicts', () => {
 		expect(button('Review conflict')).toBeDisabled();
 		expect(onResolve).toHaveBeenCalledOnce();
 
+		queue.set(null);
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+		queue.set({ ...scope, current });
+		await tick();
+		expect(button('Review conflict')).toBeDisabled();
+
 		queue.set({ ...scope, current: { ...current } });
 		await tick();
 		expect(button('Review conflict')).toBeEnabled();

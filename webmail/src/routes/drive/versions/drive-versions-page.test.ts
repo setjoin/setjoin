@@ -226,6 +226,18 @@ describe('/drive/versions', () => {
 		expect(screen.queryByText('Minutes')).toBeNull();
 	});
 
+	it.each([
+		{ id: 9, parentVersionId: 9 },
+		{ id: 1, parentVersionId: 3 }
+	])('withholds the graph and protection for a parent cycle through version $id', async change => {
+		const history = versions.map(v => v.id === change.id ? { ...v, ...change } : v);
+		request.mockResolvedValueOnce(Response.json([file])).mockResolvedValueOnce(Response.json(history));
+		render(VersionsPage, { props: { data: { dpvEnabled: true } } });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.queryByRole('group', { name: 'Version protection' })).toBeNull();
+		expect(screen.queryByText('Minutes')).toBeNull();
+	});
+
 	it.each(['metadata', 'versions', 'branches'])('withholds the graph and protection for partial %s', async partial => {
 		request.mockResolvedValueOnce(Response.json([file], { status: partial === 'metadata' ? 206 : 200 }))
 			.mockResolvedValueOnce(Response.json(versions, { status: partial === 'versions' ? 206 : 200 }))

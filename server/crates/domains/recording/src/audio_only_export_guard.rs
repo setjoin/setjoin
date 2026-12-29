@@ -112,6 +112,7 @@ pub struct AuditDescriptor {
 
 pub struct AudioOnlyExportGuard {
     scope: ExportScope,
+    last_now_secs: i64,
     revoked: bool,
 }
 
@@ -123,6 +124,7 @@ impl AudioOnlyExportGuard {
         }
         Ok(Self {
             scope,
+            last_now_secs: 0,
             revoked: false,
         })
     }
@@ -146,7 +148,11 @@ impl AudioOnlyExportGuard {
         if !access.may_export || access.consent == Consent::Withdrawn {
             self.revoked = true;
         }
-        if !access.may_export || now_secs < 0 || now_secs >= access.expires_at_secs {
+        if !access.may_export || now_secs < self.last_now_secs {
+            return Err(ExportError::Denied);
+        }
+        self.last_now_secs = now_secs;
+        if now_secs >= access.expires_at_secs {
             return Err(ExportError::Denied);
         }
         let decision = if self.revoked
@@ -355,7 +361,7 @@ mod tests {
                 },
             ] {
                 assert_eq!(
-                    guard.approve(facts, 1, |_| unreachable!(), |_| unreachable!()),
+                    guard.approve(facts, 99, |_| unreachable!(), |_| unreachable!()),
                     Err(ExportError::Denied)
                 );
             }
@@ -369,6 +375,7 @@ mod tests {
             );
         }
         for now in [-1, 100, i64::MAX] {
+            let mut guard = AudioOnlyExportGuard::new(original).unwrap();
             assert_eq!(
                 guard.approve(access(), now, |_| unreachable!(), |_| unreachable!()),
                 Err(ExportError::Denied)
@@ -386,6 +393,22 @@ mod tests {
             guard.approve(denied, 1, |_| unreachable!(), |_| unreachable!()),
             Err(ExportError::Denied)
         );
+    }
+
+    #[test]
+    fn expired_export_cannot_reopen_on_clock_rollback() {
+        let mut guard = AudioOnlyExportGuard::new(scope()).unwrap();
+        let mut live = access();
+        for now in [100, 99] {
+            assert_eq!(
+                guard.approve(live, now, |_| unreachable!(), |_| unreachable!()),
+                Err(ExportError::Denied)
+            );
+        }
+        live.expires_at_secs = 101;
+        assert!(guard
+            .approve(live, 100, |_| Some(review()), |_| true)
+            .is_ok());
     }
 
     #[test]
@@ -407,8 +430,12 @@ mod tests {
                 assert!(guard
                     .approve(revoked, now, |_| unreachable!(), |_| false)
                     .is_err());
+                let renewed = ExportAccess {
+                    expires_at_secs: 101,
+                    ..access()
+                };
                 assert_eq!(
-                    guard.approve(access(), 2, |_| unreachable!(), |_| true),
+                    guard.approve(renewed, 100, |_| unreachable!(), |_| true),
                     Err(ExportError::Denied)
                 );
             }
