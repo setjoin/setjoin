@@ -247,6 +247,25 @@ describe('DOCX mail merge', () => {
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
+	it.each([{ format: 'unknown' }, { format: 'xlsx' }, { format: 'xlsx', sheet: ' ' }])(
+		'cannot reuse CSV approval or prepare a batch with an invalid source %o', async change => {
+			const { rerender, onPrepare, onDispatch } = setup();
+			await prepare();
+			await fireEvent.click(check());
+			expect(button('Dispatch batch')).toBeEnabled();
+			await rerender({ sources: [{ ...csv, ...change } as MergeSource] });
+			expect(button('Dispatch batch')).toBeDisabled();
+			await click('Dispatch batch');
+			expect(onDispatch).not.toHaveBeenCalled();
+			await click('Back');
+			expect(button('Prepare batch')).toBeDisabled();
+			await click('Back');
+			expect(button('Preview recipients')).toBeDisabled();
+			expect(screen.getByRole('alert')).toHaveTextContent('Choose a CSV file or an XLSX worksheet');
+			expect(onPrepare).toHaveBeenCalledOnce();
+		}
+	);
+
 	it('requires new consent when the sender or reviewer changes under the same digest', async () => {
 		const { rerender, onDispatch } = setup();
 		await prepare();
