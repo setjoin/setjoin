@@ -4,26 +4,24 @@
 //! matching logic so it is unit-testable with no Electron; `ipc.ts` is the thin
 //! wrapper that reads the real event and calls in here.
 
-/**
- * True when `url` belongs to an allowed app origin.
- *  - `file://` origins (prod: the bundled index.html URL) match by prefix so
- *    hash/query on the SPA route still passes, but a different file path fails.
- *  - http(s) origins (dev server) match by parsed origin, so `localhost:5173`
- *    does not accidentally match `localhost:51735`.
- * Anything else (no url, off-origin, opaque scheme) is rejected.
- */
-export function isSenderAllowed(url: string | undefined | null, origins: string[]): boolean {
-	if (!url) return false;
-	for (const origin of origins) {
-		if (origin.startsWith('file://')) {
-			if (url === origin || url.startsWith(origin)) return true;
-		} else {
-			try {
-				if (new URL(url).origin === origin) return true;
-			} catch {
-				// not a parseable absolute URL — no match
-			}
+export const APP_ORIGIN_ARGUMENT = '--setjoin-app-origin=';
+
+/** The bundled document may change only its query or fragment. A hosted
+ * document must itself use HTTP(S), even when a blob inherits its origin. */
+export function isSenderAllowed(url: unknown, origins: readonly string[]): boolean {
+	if (typeof url !== 'string' || /[\s\p{Cc}\\]/u.test(url)) return false;
+	try {
+		const parsed = new URL(url);
+		if (parsed.username || parsed.password) return false;
+		if (parsed.protocol === 'file:') {
+			const entry = url.split(/[?#]/, 1)[0];
+			return entry.startsWith('file:///') && origins.includes(entry);
 		}
+		if (!/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(url)) return false;
+		const local = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+		return (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && local)) &&
+			origins.includes(parsed.origin);
+	} catch {
+		return false;
 	}
-	return false;
 }

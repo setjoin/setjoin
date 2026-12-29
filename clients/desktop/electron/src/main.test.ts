@@ -5,7 +5,8 @@ import { buildBridge } from "./bridge";
 import type { DriveMirrorSpaceStatus } from "../../../../webmail/src/lib/native/types.js";
 import type { MirrorServiceDeps } from "./drive/service";
 import type { DriveTokenOwner } from "./handlers/drive";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // C6 (2026-07-11 codebase review): main.ts re-registered every IPC handler on
 // every createWindow() call. macOS re-runs createWindow() from the 'activate'
@@ -21,6 +22,16 @@ import { fileURLToPath } from "node:url";
 // process; ipc.ts is deliberately left real since it is what the bug lives in.
 
 const loadedFile = vi.hoisted(() => vi.fn());
+let activeWindow: {
+  webContents: { mainFrame: { url: string; detached: boolean } };
+  options: Electron.BrowserWindowConstructorOptions;
+  close: () => void;
+};
+function senderEvent(url: string): Electron.IpcMainInvokeEvent {
+  const sender = activeWindow.webContents;
+  sender.mainFrame.url = url;
+  return { sender, senderFrame: sender.mainFrame } as Electron.IpcMainInvokeEvent;
+}
 const tray = vi.hoisted(() => ({
   setToolTip: vi.fn(),
   setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
@@ -50,7 +61,15 @@ const nativeBindingMock = vi.hoisted(() => ({
 
 vi.mock("electron", () => {
   class BrowserWindowMock {
-    webContents = {};
+    webContents = {
+      mainFrame: { url: "", detached: false },
+      isDestroyed: () => false,
+      getURL: (): string => this.webContents.mainFrame.url,
+      on: vi.fn(),
+    };
+    close = vi.fn();
+    once(_event: "closed", listener: () => void) { this.close.mockImplementation(listener); }
+    constructor(readonly options: Electron.BrowserWindowConstructorOptions) { activeWindow = this; }
     loadFile = loadedFile;
     loadURL = vi.fn();
     static getAllWindows = vi.fn(() => [] as unknown[]);
@@ -87,28 +106,28 @@ vi.mock("electron", () => {
       },
     },
     shell: { openPath: vi.fn(), openExternal: vi.fn(async () => {}) },
-    ipcMain: { handle: vi.fn() },
+    ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
   };
 });
 
 vi.mock("./native", () => ({ loadNativeBinding: () => nativeBindingMock }));
 vi.mock("./handlers/vault", () => ({
-  makeVaultHandlers: () => ({ "vault:unlock": () => {} }),
+  makeVaultHandlers: () => ({ vault_open: () => {} }),
 }));
 vi.mock("./handlers/securestore", () => ({
-  makeSecureStoreHandlers: () => ({ "secure-store:get": () => {} }),
+  makeSecureStoreHandlers: () => ({ secure_store_get: () => {} }),
 }));
 vi.mock("./handlers/db", () => ({
-  makeDbHandlers: () => ({ "db:open": () => {} }),
+  makeDbHandlers: () => ({ db_open: () => {} }),
 }));
 vi.mock("./handlers/drive", () => ({
   makeDriveHandlers: (_native: unknown, _policy: unknown, owner: DriveTokenOwner) => {
     chunkOwner = owner;
-    return { "drive:import": () => {} };
+    return { drive_import_file: () => {} };
   },
 }));
 vi.mock("./handlers/os", () => ({
-  makeOsHandlers: () => ({ "os:notify": () => {} }),
+  makeOsHandlers: () => ({ notify: () => {} }),
 }));
 vi.mock("./mamLifecycleOwner", () => ({
   DEFAULT_MAM_ROLLOUT_MODE: "off",
@@ -120,7 +139,7 @@ vi.mock("./mamLifecycleOwner", () => ({
   },
 }));
 vi.mock("./security/session-lockdown", () => ({
-  applySessionLockdown: () => {},
+  applySessionLockdown: () => vi.fn(),
 }));
 // Keep the real tray strings and locale selection without loading a native watcher.
 vi.mock("@parcel/watcher", () => ({}));
@@ -136,9 +155,10 @@ vi.mock("./drive/service", async (importOriginal) => ({
       return Promise.resolve();
     }
     setPaused(): void {}
+    setWakeupConnected(): void {}
   },
   makeDriveMirrorHandlers: () => ({
-    "drive-mirror:status": () => {},
+    drive_mirror_status: () => {},
     drive_mirror_configure: async () => {},
     drive_mirror_refresh_token: handoff,
   }),
@@ -159,7 +179,7 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     await import("./main");
     await flushMicrotasks();
 
-    const { app, BrowserWindow } = await import("electron");
+    const { app, BrowserWindow, ipcMain } = await import("electron");
     const activateCb = (appListeners.activate ?? [])[0];
     expect(activateCb).toBeTypeOf("function");
     expect(app.on).toHaveBeenCalled();
@@ -168,11 +188,14 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     // the dock icon — activate fires with getAllWindows() === [].
     (BrowserWindow.getAllWindows as unknown as Mock).mockReturnValue([]);
 
-    // Pre-fix this threw "duplicate IPC channel registration: vault:unlock"
+    const registrations = vi.mocked(ipcMain.handle).mock.calls.length;
+    activeWindow.close();
+    // Pre-fix this threw "duplicate IPC channel registration: vault_open"
     // on the very first reactivation; assert it survives two.
     expect(() => activateCb()).not.toThrow();
     expect(() => activateCb()).not.toThrow();
     expect(mamOwner.start).toHaveBeenCalledTimes(1);
+    expect(ipcMain.handle).toHaveBeenCalledTimes(registrations);
 
     (appListeners["browser-window-blur"] ?? [])[0]?.();
     (appListeners["browser-window-focus"] ?? [])[0]?.();
@@ -191,6 +214,8 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     beforeQuit(ready);
     expect(ready.preventDefault).not.toHaveBeenCalled();
     expect(mamOwner.stop).toHaveBeenCalledTimes(1);
+    appListeners["will-quit"][0]();
+    expect(ipcMain.removeHandler).toHaveBeenCalledTimes(registrations);
   });
 });
 
@@ -216,10 +241,12 @@ describe("main.ts drive confinement composition (Astra r2 item 1)", () => {
       const invoke = (channel: string, ...args: unknown[]) => {
         const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)?.[1];
         if (!handler) throw new Error("missing IPC handler " + channel);
-        return handler({ senderFrame: { url: origin } } as Electron.IpcMainInvokeEvent, ...args);
+        return handler(senderEvent(origin), ...args);
       };
       const bridge = buildBridge(invoke).driveMirror;
       mirrorDeps.onTokenChange?.(origin, "unbound");
+      await expect(bridge.configure({ serverOrigin: "https://other.example", spaces: [] }))
+        .rejects.toThrow(/Untrusted Drive origin/);
       await bridge.configure({ serverOrigin: origin, spaces: [] });
       expect(await chunkOwner.getBearer()).toBeNull();
 
@@ -280,24 +307,31 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
   const resources = Object.getOwnPropertyDescriptor(process, "resourcesPath");
   Object.defineProperty(process, "resourcesPath", { configurable: true, value: "/packaged/resources" });
   vi.spyOn(app, "isPackaged", "get").mockReturnValue(true);
-  vi.stubEnv("ELECTRON_DEV_SERVER_URL", "");
+  vi.stubEnv("ELECTRON_DEV_SERVER_URL", "https://ignored.example");
   vi.mocked(ipcMain.handle).mockClear();
   enrollment.clear();
   try {
     await import("./main");
     await flushMicrotasks();
-    const entry = "/packaged/resources/webmail/index.html";
+    const entry = join(process.resourcesPath, "webmail", "index.html");
+    const entryUrl = pathToFileURL(entry).href;
     expect(loadedFile).toHaveBeenCalledWith(entry);
+    expect(activeWindow.options.webPreferences).toMatchObject({
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      additionalArguments: ["--setjoin-app-origin=" + entryUrl],
+    });
     const dispatch = (sender: string, channel: string, ...args: unknown[]) => {
       const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)?.[1];
       if (!handler) throw new Error("missing IPC handler " + channel);
-      return handler({ senderFrame: { url: sender } } as Electron.IpcMainInvokeEvent, ...args);
+      return handler(senderEvent(sender), ...args);
     };
-    const invoke = (channel: string, ...args: unknown[]) => dispatch("file://" + entry, channel, ...args);
+    const invoke = (channel: string, ...args: unknown[]) => dispatch(entryUrl, channel, ...args);
     for (const operation of ["write_begin","write_chunk","write_commit","write_abort","read_open","read_chunk","read_close","ref","unref"]) {
       expect(() => invoke("recovery_blob_" + operation)).toThrow(/missing IPC handler/);
     }
     const transfer = buildBridge(invoke).attachmentTransfer;
+    await expect(dispatch(entryUrl + ".other", "attachment_transfer_context")).rejects.toThrow(/sender origin/);
+    await expect(dispatch("https://ignored.example", "attachment_transfer_context")).rejects.toThrow(/sender origin/);
     await expect(transfer.context()).rejects.toThrow(/enrollment/);
     const origin = "https://gateway.example:9443";
     await invoke("mam_enroll", origin, 5, "fixture-secret");
@@ -373,6 +407,16 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     await transfer.cancel(id);
     await expect(cancelled).rejects.toThrow();
     expect(running.aborted).toBe(true);
+
+    wire.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      running = init!.signal!;
+      running.addEventListener("abort", () => reject(running.reason));
+    }));
+    const closing = transfer.read(id, origin, range);
+    activeWindow.close();
+    expect(running.aborted).toBe(true);
+    await expect(closing).rejects.toThrow();
+    await expect(transfer.context()).rejects.toThrow(/sender origin/);
   } finally {
     if (resources) Object.defineProperty(process, "resourcesPath", resources);
     else Reflect.deleteProperty(process, "resourcesPath");

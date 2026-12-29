@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
 vi.mock("electron", () => ({
   ipcMain: {
+    removeHandler: (channel: string) => ipcHandlers.delete(channel),
     handle: (channel: string, handler: (...args: unknown[]) => unknown) =>
       ipcHandlers.set(channel, handler),
   },
@@ -12,8 +13,8 @@ vi.mock("electron", () => ({
 
 import { buildBridge } from "./bridge";
 import {
-  _resetForTest,
-  configureAllowedOrigins,
+  disposeIpc,
+  ipcSenderSignal,
   registerHandlers,
   registeredChannelList,
 } from "./ipc";
@@ -81,7 +82,7 @@ function registerProductionHandlerMaps(): Set<string> {
   registerHandlers(makeVaultHandlers(native, "/tmp/setjoin-contract"));
   registerHandlers(makeSecureStoreHandlers(native));
   registerHandlers(makeDbHandlers(native, "/tmp/setjoin-contract"));
-  registerHandlers(makeAttachmentTransferHandlers(native, {} as Session));
+  registerHandlers(makeAttachmentTransferHandlers(native, {} as Session, ipcSenderSignal));
   registerHandlers(makeDriveHandlers(native));
   registerHandlers(
     makeOsHandlers({
@@ -164,8 +165,7 @@ async function exerciseProjectedMethods(
 
 beforeEach(() => {
   ipcHandlers.clear();
-  _resetForTest();
-  configureAllowedOrigins(["file:///setjoin/index.html"]);
+  disposeIpc();
 });
 
 describe("generated native contract against Electron production seams", () => {

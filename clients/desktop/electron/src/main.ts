@@ -23,7 +23,8 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { DriveMirrorStatus } from "../../../../webmail/src/lib/native/types.js";
 import { SqlMirrorIndex } from "../../../../webmail/src/lib/drive/sync/schema.js";
-import { configureAllowedOrigins, registerHandlers } from "./ipc";
+import { bindIpcSender, disposeIpc, ipcSenderSignal, registerHandlers } from "./ipc";
+import { APP_ORIGIN_ARGUMENT, isSenderAllowed } from "./security/ipc-origin";
 import { WindowsRoots } from "./drive/windowsRoot";
 import { rootDialogs, spacePickerLabel } from "./drive/rootDialogs";
 import { packagedDriveChoices } from "./drive/packagedDrive";
@@ -354,11 +355,12 @@ function nativeModuleDir(): string | undefined {
 }
 
 function createWindow(): void {
-	const devServerUrl = process.env.ELECTRON_DEV_SERVER_URL;
+	const devServerUrl = app.isPackaged ? undefined : process.env.ELECTRON_DEV_SERVER_URL;
 	const indexPath = webmailIndexPath();
 
-	const appOrigins = devServerUrl ? [new URL(devServerUrl).origin] : [pathToFileURL(indexPath).href];
-	configureAllowedOrigins(appOrigins);
+	const origin = devServerUrl ? new URL(devServerUrl).origin : pathToFileURL(indexPath).href;
+	if (devServerUrl && !isSenderAllowed(devServerUrl, [origin])) throw new Error("Invalid dev server");
+	const appOrigins = [origin];
 
 	const win = new BrowserWindow({
 		width: 1280,
@@ -368,23 +370,28 @@ function createWindow(): void {
 			sandbox: true,
 			nodeIntegration: false,
 			preload: path.join(__dirname, "preload.js"),
+			additionalArguments: [APP_ORIGIN_ARGUMENT + origin],
 		},
 	});
 	currentWindow = win;
-	if (typeof win.on === "function") {
-		win.on("closed", () => {
-			if (currentWindow === win) currentWindow = undefined;
-			// Window-closed resilience (#555): restore main-process polling loop immediately
-			// when the renderer wakeup channel closes so mirror sync/revocations never stall.
-			mirrorService?.setWakeupConnected(false);
-		});
-	}
-	if (typeof win.webContents?.on === "function") {
-		win.webContents.on("render-process-gone", () => {
-			// Renderer crash resilience (#555): restore main-process polling loop immediately.
-			mirrorService?.setWakeupConnected(false);
-		});
-	}
+	const releasePermissions = applySessionLockdown(session.defaultSession, win.webContents, appOrigins);
+	let retire = bindIpcSender(win.webContents, origin);
+	win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+		if (currentWindow === win && isMainFrame && !isSameDocument) {
+			retire = bindIpcSender(win.webContents, origin);
+		}
+	});
+	win.once("closed", () => {
+		retire();
+		if (currentWindow !== win) return;
+		releasePermissions();
+		currentWindow = undefined;
+		mirrorService?.setWakeupConnected(false);
+	});
+	win.webContents.on("render-process-gone", () => {
+		retire();
+		if (currentWindow === win) mirrorService?.setWakeupConnected(false);
+	});
 
 	// ── Native binding + handlers (all through the origin-gated wrapper) ──
 	const native = loadNativeBinding(nativeModuleDir());
@@ -398,7 +405,7 @@ function createWindow(): void {
 		registerHandlers(makeVaultHandlers(native, userDataDir));
 		registerHandlers(makeSecureStoreHandlers(native));
 		registerHandlers(makeDbHandlers(native, userDataDir));
-		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession));
+		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession, ipcSenderSignal));
 		// Trusted wiring (Astra item 3): the confinement provider is consulted per
 		// call — production is NOT permanently empty; it widens when the mirror
 		// service is constructed below and when drive_mirror_configure arrives.
@@ -410,9 +417,11 @@ function createWindow(): void {
 				showNotification: (title, body) => new Notification({ title, body }).show(),
 				pickFilePath: async () => {
 					if (!currentWindow) return null;
+					const signal = ipcSenderSignal();
 					const r = await dialog.showOpenDialog(currentWindow, {
 						properties: ["openFile"],
 					});
+					signal.throwIfAborted();
 					return r.canceled || r.filePaths.length === 0 ? null : r.filePaths[0];
 				},
 				openExternalUrl: (url) => shell.openExternal(url),
@@ -530,13 +539,10 @@ function createWindow(): void {
 		const mirrorHandlersWithOwner: HandlerMap = {
 			...mirrorHandlers,
 			drive_mirror_configure: async (cfg: unknown) => {
-				// Underlying service FIRST: a configure the mirror layer rejects must
-				// never widen the policy (sync throws and promise rejections both skip
-				// admission); only an accepted configuration is validated + admitted.
-				if (process.platform === "win32") {
-					const origin = parseTrustedServerOrigin((cfg as { serverOrigin?: unknown })?.serverOrigin);
-					if (!origin || origin !== (cfg as { serverOrigin: string }).serverOrigin || !appOrigins.includes(origin)) throw new Error("Untrusted Drive origin");
-				}
+				// Validate before changing mirror state. Only publish accepted configurations.
+				const server = (cfg as { serverOrigin: string }).serverOrigin;
+				if (parseTrustedServerOrigin(server) !== server || (devServerUrl && server !== origin) ||
+					(process.platform === "win32" && !devServerUrl)) throw new Error("Untrusted Drive origin");
 				const result = await mirrorHandlers.drive_mirror_configure(cfg);
 				admitConfiguredDriveOrigin(native, userDataDir, cfg);
 				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
@@ -555,9 +561,6 @@ function createWindow(): void {
 		renderTrayMenu({ running: false, paused: false, perSpace: [], issues: [] });
 	}
 
-	// ── Session lockdown (ADR-013 invariant 4) ──
-	applySessionLockdown(session.defaultSession, win.webContents, appOrigins);
-
 	if (devServerUrl) {
 		void win.loadURL(devServerUrl);
 	} else {
@@ -573,6 +576,7 @@ app.whenReady().then(() => {
 });
 
 app.on("browser-window-blur", () => mamLifecycleOwner?.pause());
+app.on("will-quit", disposeIpc);
 app.on("browser-window-focus", () => mamLifecycleOwner?.resume());
 
 app.on("window-all-closed", () => {
