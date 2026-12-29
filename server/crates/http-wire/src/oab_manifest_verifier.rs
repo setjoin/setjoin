@@ -193,13 +193,7 @@ impl VerifiedManifest {
     ) -> Result<(Revision, Vec<u8>), Error> {
         use Error::FallbackToFullOab;
 
-        let plan = self
-            .plan(principal, Some(cache))
-            .map_err(|error| match error {
-                Error::InvalidManifest(oab_binpatch::Error::InvalidSequence) => FallbackToFullOab,
-                other => other,
-            })?;
-        let Plan::Incremental(files) = plan else {
+        let Plan::Incremental(files) = self.plan(principal, Some(cache))? else {
             return Err(FallbackToFullOab);
         };
         if patches.len() != files.len() {
@@ -211,7 +205,7 @@ impl VerifiedManifest {
             let prefix = format!("/OAB/{}/{}/", self.scope.tenant_id, self.scope.abp_id);
             let mut digest = hashes.sha256(cache.bytes).ok_or(FallbackToFullOab)?;
             for (file, patch) in files.iter().zip(patches) {
-                if !patch.url.starts_with(&prefix) {
+                if patch.url.strip_prefix(&prefix) != Some(file.filename) {
                     return Err(oab_binpatch::Error::WrongScope.into());
                 }
                 if patch.base_seq != revision.seq

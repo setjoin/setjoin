@@ -1165,7 +1165,10 @@ struct Pending {
 impl Pending {
     fn check_resolution(self, body: &Response<'_>) -> Result<(), Error> {
         if let Response::ResolveNames {
-            minimal_ids, rows, ..
+            error_code,
+            minimal_ids,
+            rows,
+            ..
         } = body
         {
             // Only resolved MIDs consume a row, in input order. Unresolved
@@ -1173,6 +1176,9 @@ impl Pending {
             let ids = minimal_ids.as_deref().unwrap_or_default();
             if ids.len() > self.limit {
                 return Err(Error::LimitExceeded);
+            }
+            if *error_code == 0 && minimal_ids.is_some() && ids.len() != self.limit {
+                return Err(Error::InvalidRow);
             }
             if ids.iter().filter(|&&id| id > 1).count()
                 != rows.as_ref().map_or(0, |set| set.rows.len())
@@ -1715,6 +1721,10 @@ mod tests {
         let bytes = server
             .encode_resolve_names(ctx, columns.clone(), groups, 1252)
             .unwrap();
+        assert_eq!(
+            client.parse_response(ctx, RESOLVE_REPLY),
+            Err(Error::InvalidRow)
+        );
         let mut extra_row = bytes.clone();
         // Replace the resolved MID with MID_AMBIGUOUS, retaining its row.
         extra_row[25] = 1;
@@ -2004,6 +2014,16 @@ mod tests {
         handle
             .parse_request(context(), ResolveNames, RESOLVE)
             .unwrap();
+        let short = frame(Response::ResolveNames {
+            error_code: 0,
+            code_page: 1252,
+            minimal_ids: Some(vec![0]),
+            rows: None,
+        });
+        assert_eq!(
+            handle.encode_response(context(), &short),
+            Err(Error::InvalidRow)
+        );
         let only_ids = frame(Response::ResolveNames {
             error_code: 0,
             code_page: 1252,

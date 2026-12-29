@@ -223,6 +223,11 @@ impl<'a> RopChain<'a> {
                 return Err(Error::ResponseMismatch);
             }
             if reply.return_value == 0 {
+                if request.opcode == RopCode::Logon
+                    && live.iter().flatten().any(|o| o.logon == request.logon_id)
+                {
+                    return Err(Error::DuplicateLogonId);
+                }
                 // A failed producer cannot supply a later successful input.
                 if matches!(input, Some(Slot::Exact(EMPTY_HANDLE))) {
                     return Err(Error::HandleMismatch);
@@ -508,6 +513,38 @@ mod tests {
         assert!(preflight_rgb_in(&pair(&second), LIMIT).is_ok());
         second[2] = 0;
         rejected(&pair(&second), Error::DuplicateLogonSlot);
+    }
+
+    #[test]
+    fn retained_logon_id_can_only_be_reused_after_release() {
+        let store = RetainedHandle {
+            handle: 42,
+            logon: 7,
+            root: true,
+        };
+        let next = RetainedHandle {
+            handle: 43,
+            ..store
+        };
+        let mut success = vec![0xfe, 0, 0, 0, 0, 0, 1];
+        success.extend([0; 13 * 8 + 55]);
+        let output = frame(&success, &[next.handle]);
+        let input = frame(LOGON, &[EMPTY_HANDLE]);
+        let chain = preflight_rgb_in(&input, LIMIT).unwrap();
+        assert_eq!(
+            chain.preflight_retained_rgb_out(&output, &[store], &[store, next]),
+            Err(Error::DuplicateLogonId)
+        );
+        let failure = frame(&[0xfe, 0, 1, 0, 0, 0], &[EMPTY_HANDLE]);
+        assert!(chain
+            .preflight_retained_rgb_out(&failure, &[store], &[store])
+            .is_ok());
+
+        let input = frame(&[&[1, 7, 0][..], LOGON].concat(), &[store.handle]);
+        let chain = preflight_rgb_in(&input, LIMIT).unwrap();
+        assert!(chain
+            .preflight_retained_rgb_out(&output, &[store], &[next])
+            .is_ok());
     }
 
     #[test]

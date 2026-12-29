@@ -731,6 +731,10 @@ fn manifest_rejects_ambiguous_downloads_and_broken_history() {
         manifest.plan(ACTIVE, Some(ahead)),
         Err(PatchError::InvalidSequence.into())
     );
+    assert_eq!(
+        manifest.verify_incremental(ACTIVE, ahead, &[], &Hashes(vec![]), decode),
+        Err(PatchError::InvalidSequence.into())
+    );
 }
 
 #[test]
@@ -760,6 +764,14 @@ fn failed_second_patch_never_returns_a_partial_book() {
         (
             BinPatch {
                 url: "/OAB/17/10/3&x.binpatch",
+                ..end
+            },
+            DENIED,
+            1,
+        ),
+        (
+            BinPatch {
+                url: "/OAB/17/9/2.binpatch",
                 ..end
             },
             DENIED,
