@@ -158,6 +158,34 @@ describe('PreJoin', () => {
 		expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ blurEnabled: true }));
 	});
 
+	it('detaches each camera preview and stops capture even when the final detach fails', async () => {
+		isBlurAvailable.mockReturnValue(true);
+		const stream = fakeStream();
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: async () => stream } });
+		const { unmount } = render(PreJoin, { onJoin: vi.fn() });
+		const blur = await screen.findByRole('button', { name: 'Background blur off' });
+		await vi.waitFor(() => expect(blur).toBeEnabled());
+		setBlur.mockClear();
+		await fireEvent.click(blur);
+		const track = setBlur.mock.calls[0][0] as InstanceType<typeof FakeLocalVideoTrack>;
+		const preview = screen.getByTestId('prejoin-preview');
+		await fireEvent.click(screen.getByRole('button', { name: 'Start video' }));
+		const first = preview.querySelector('video')!;
+		expect(track.attach).toHaveBeenCalledExactlyOnceWith(first);
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop video' }));
+		expect(track.detach).toHaveBeenCalledExactlyOnceWith(first);
+		for (const raw of stream.getTracks()) expect(raw.stop).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Start video' }));
+		const second = preview.querySelector('video')!;
+		expect(second).not.toBe(first);
+		expect(track.attach).toHaveBeenLastCalledWith(second);
+		track.detach.mockImplementationOnce(() => { throw new Error('SDK unavailable'); });
+		unmount();
+		expect(track.detach).toHaveBeenLastCalledWith(second);
+		for (const raw of stream.getTracks()) expect(raw.stop).toHaveBeenCalledOnce();
+	});
+
 	it.each(['returns false', 'rejects'])('serializes preview blur changes and rolls back when start %s', async (failure) => {
 		isBlurAvailable.mockReturnValue(true);
 		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: async () => fakeStream() } });

@@ -9,6 +9,7 @@
 	// Design #12: keyboard shortcuts `m` (mute) and Ctrl/Cmd+E (camera) —
 	// ignored while focus is inside a text input/textarea so typing an "m" in
 	// chat doesn't mute the call.
+	import { onDestroy } from 'svelte';
 	import type { MeetRoom } from '$lib/meet/room.svelte';
 	import type { MeetingRole } from '$lib/meet/api';
 	import { saveBlurPref } from '$lib/meet/blur';
@@ -249,12 +250,22 @@
 		}
 	}
 
+	let pendingBlur = $state.raw<MeetRoom | null>(null);
+	onDestroy(() => { pendingBlur = null; });
+
 	/** Task 16b: mid-meeting blur toggle. room.toggleBlur only flips
 	 *  room.blurEnabled on a SUCCESSFUL attach/detach, so the preference is
 	 *  persisted from the post-toggle state, never the intended one. */
 	async function toggleBlur(): Promise<void> {
-		await room.toggleBlur(!room.blurEnabled);
-		saveBlurPref(room.blurEnabled);
+		const target = room;
+		if (pendingBlur === target) return;
+		pendingBlur = target;
+		try {
+			await target.toggleBlur(!target.blurEnabled);
+			if (pendingBlur === target && room === target) saveBlurPref(target.blurEnabled);
+		} finally {
+			if (pendingBlur === target) pendingBlur = null;
+		}
 	}
 </script>
 
@@ -320,6 +331,7 @@
 				label={room.blurEnabled ? t('meet.controls.blurOff') : t('meet.controls.blurOn')}
 				active={room.blurEnabled}
 				aria-pressed={room.blurEnabled}
+				disabled={pendingBlur === room}
 				onclick={toggleBlur}
 			>
 				<Icon name="Sparkles" size={18} />

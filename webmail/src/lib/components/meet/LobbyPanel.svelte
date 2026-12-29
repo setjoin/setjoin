@@ -7,6 +7,7 @@
 	// settings route; affects FUTURE knocks only, never evicts anyone
 	// already in). Calls $lib/meet/api directly and hides each decided
 	// request optimistically until the host queue catches up.
+	import { onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type PendingJoinRequest } from '$lib/meet/api';
@@ -16,11 +17,13 @@
 
 	let {
 		meetingId,
+		open = true,
 		pendingRequests,
 		guestAllowed,
 		onClose,
 	}: {
 		meetingId: number;
+		open?: boolean;
 		pendingRequests: PendingJoinRequest[];
 		guestAllowed: boolean;
 		/** UX #9: LobbyPanel joined the `.meet-app__side` exclusive slot (was
@@ -32,14 +35,9 @@
 
 	// Keep the latest queue authoritative. A rejection can only reveal its
 	// own request, and only if that request is still pending in this meeting.
-	let decisionsMeetingId = $state(meetingId);
+	let prevKey: number | undefined;
+	let generation = 0;
 	const hiddenDecisions = new SvelteSet<number>();
-	$effect(() => {
-		if (decisionsMeetingId !== meetingId) {
-			decisionsMeetingId = meetingId;
-			hiddenDecisions.clear();
-		}
-	});
 	const rows = $derived(pendingRequests.filter((r) => !hiddenDecisions.has(r.requestId)));
 
 	const access = $derived({ meetingId, guestAllowed });
@@ -47,14 +45,23 @@
 	let toggle = $state.raw<typeof access | null>(null);
 	const togglingGuestAccess = $derived(toggle?.meetingId === meetingId);
 
+	$effect.pre(() => {
+		if (prevKey === meetingId) return;
+		prevKey = meetingId;
+		generation++;
+		hiddenDecisions.clear();
+		toggle = null;
+	});
+	onDestroy(() => { generation++; });
+
 	async function decide(requestId: number, action: 'admit' | 'deny'): Promise<void> {
-		const targetMeetingId = meetingId;
+		const current = generation;
 		if (hiddenDecisions.has(requestId)) return;
 		hiddenDecisions.add(requestId);
 		try {
-			await meetApi.decideRequest(targetMeetingId, requestId, action);
+			await meetApi.decideRequest(meetingId, requestId, action);
 		} catch (err) {
-			if (decisionsMeetingId !== targetMeetingId) return;
+			if (current !== generation) return;
 			hiddenDecisions.delete(requestId);
 			// D-3: BZ199 (guest admit blocked while recording) gets its own
 			// toast so the host learns WHY the admit bounced — every other
@@ -67,6 +74,7 @@
 
 	async function toggleGuestAllowed(): Promise<void> {
 		if (togglingGuestAccess) return;
+		const current = generation;
 		const before = access;
 		const next = !guestAllowedState;
 		guestAllowedState = next;
@@ -74,13 +82,14 @@
 		try {
 			await meetApi.setGuestAllowed(before.meetingId, next);
 		} catch {
-			if (access === before) guestAllowedState = !next;
+			if (current === generation && access === before) guestAllowedState = !next;
 		} finally {
 			if (toggle === before) toggle = null;
 		}
 	}
 </script>
 
+{#if open}
 <div class="lobby-panel">
 	<div class="lobby-panel__header">
 		<h3 class="lobby-panel__title">{t('meet.lobby.title')}</h3>
@@ -126,6 +135,7 @@
 		{/if}
 	</div>
 </div>
+{/if}
 
 <style>
 	.lobby-panel {

@@ -804,9 +804,11 @@
 					}
 				/>
 			</div>
-			{#if store.sidePanel === 'lobby' && (store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost')}
-				<div class="meet-app__side">
+			{#if store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost'}
+				{@const lobbyOpen = store.sidePanel === 'lobby'}
+				<div class:meet-app__side={lobbyOpen} hidden={!lobbyOpen}>
 					<LobbyPanel
+						open={lobbyOpen}
 						meetingId={store.meeting.meetingId}
 						pendingRequests={store.meeting.pendingJoinRequests}
 						guestAllowed={store.meeting.guestAllowed}
