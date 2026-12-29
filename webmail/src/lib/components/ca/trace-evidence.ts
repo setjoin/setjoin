@@ -236,12 +236,20 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	// the enforced decision otherwise. Contradictory evidence is incomplete,
 	// never silently reported as a no-match or a matched decision.
 	if (matchedPolicyId === null ? value.decision !== 'applied' : value.decision === 'applied') return null;
+	// The display parser drops malformed flags and failure fields before inferring a match.
+	for (const row of value.evaluated) {
+		if (!isRecord(row)) return null;
+		if (row.matched != null && typeof row.matched !== 'boolean') return null;
+		for (const field of [row.first_failed, row.first_failed_key, row.first_failed_detail]) {
+			if (field != null && typeof field !== 'string') return null;
+		}
+	}
 	const trace = readTraceRows(value.evaluated, matchedPolicyId);
 	// Dropping a row can change the first would_* decision or fabricate an empty trace.
 	if (trace.length !== value.evaluated.length) return null;
 	if (trace.some((row) => row.outcome !== row.outcome.trim())) return null;
 	if (trace.some((row) => row.outcome === 'applied' && row.policy_id !== matchedPolicyId)) return null;
-	if (trace.some((row) => row.first_failed_key &&
+	if (trace.some((row) => (row.first_failed_key || row.first_failed_detail?.trim()) &&
 		(row.policy_id === matchedPolicyId || row.outcome.startsWith('would_')))) return null;
 	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;
 	if (matchedPolicyId === null) {

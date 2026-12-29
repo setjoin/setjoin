@@ -29,11 +29,12 @@
 	const ariaKey = $derived(
 		`${meta.key}.aria` in _ARIA_KEYS ? `${meta.key}.aria` : meta.tip
 	);
-	const ariaLabel = $derived(
-		count !== undefined
-			? t(ariaKey, { count: String(count) })
-			: t(ariaKey)
-	);
+	const ariaLabel = $derived.by(() => {
+		if (!known && typeof outcome === 'string' && outcome.trim()) {
+			return count === undefined ? outcome : `${outcome} · ${count}`;
+		}
+		return count !== undefined ? t(ariaKey, { count: String(count) }) : t(ariaKey);
+	});
 
 	// Display count as mono suffix when set.
 	const countSuffix = $derived(count !== undefined ? `· ${count}` : '');

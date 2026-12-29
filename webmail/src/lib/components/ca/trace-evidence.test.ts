@@ -268,6 +268,20 @@ describe('trace-evidence', () => {
 		})).toBeNull();
 	});
 
+	it.each([
+		{ matched: 'false' }, { matched: 0 }, { first_failed: ['country_in'] },
+		{ first_failed_key: true }, { first_failed_detail: { scope: 'group' } },
+		{ first_failed_detail: 'RU ∉ {US, CA}' }
+	])('rejects simulation hits with malformed or contradictory evidence %j', (fields) => {
+		const row = { policy_id: 2, name: 'Policy', priority: 1, ...fields };
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied', evaluated: [{ ...row, outcome: 'would_block' }]
+		})).toBeNull();
+		expect(readSimulateEvidence({
+			matched_policy: 2, decision: 'block', evaluated: [{ ...row, outcome: 'applied' }]
+		})).toBeNull();
+	});
+
 	it('rejects enforced and report-only hits that failed a scope or condition check', () => {
 		const row = { policy_id: 2, name: 'Policy', priority: 1 };
 		expect(readSimulateEvidence({
