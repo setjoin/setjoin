@@ -93,6 +93,16 @@ fn scope_is_redacted_and_every_identifier_must_be_positive() {
             ));
             assert_denied(&mut session, scope);
             assert!(session.guard.is_none() && session.offline.is_none());
+            if scope.generation > 0 {
+                assert!(matches!(
+                    session.open_keystore(":memory:".into(), &FakeSecureStore::new(), "open"),
+                    Err(SessionError::Locked)
+                ));
+                assert!(matches!(
+                    open(&mut session, FIRST),
+                    Err(SessionError::Locked)
+                ));
+            }
         }
     }
 }
@@ -226,6 +236,30 @@ fn switching_then_returning_does_not_resurrect_old_work() {
     assert_denied(&mut session, FIRST);
     assert_denied(&mut session, other);
     assert!(session.scoped_guard(back).is_ok());
+}
+
+#[test]
+fn malformed_switch_retires_cached_cores_and_consumes_the_generation() {
+    let mut session = CapabilitySession::default();
+    let old = cached(&mut session);
+    let malformed = SessionScope {
+        owner_id: 0,
+        ..NEXT
+    };
+    let result = session.install(malformed, i64::MAX, now_ms, || unreachable!());
+    assert!(matches!(result, Err(SessionError::Locked)));
+    assert_retired(old);
+    assert_denied(&mut session, FIRST);
+    assert!(matches!(
+        open(&mut session, NEXT),
+        Err(SessionError::Locked)
+    ));
+    let fresh = SessionScope {
+        generation: 3,
+        ..NEXT
+    };
+    open(&mut session, fresh).unwrap();
+    assert!(session.scoped_guard(fresh).is_ok());
 }
 
 #[test]

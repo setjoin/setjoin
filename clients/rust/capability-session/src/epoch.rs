@@ -82,14 +82,14 @@ impl CapabilitySession {
             return Err(SessionError::Locked);
         }
         self.retire();
-        if scope.tenant_id <= 0
-            || scope.owner_id <= 0
-            || scope.token_id <= 0
-            || scope.generation <= 0
-        {
+        if scope.generation <= 0 {
             return Err(SessionError::Locked);
         }
+        // Even a malformed identity consumes a new generation.
         self.fence.last_generation = scope.generation;
+        if scope.tenant_id <= 0 || scope.owner_id <= 0 || scope.token_id <= 0 {
+            return Err(SessionError::Locked);
+        }
         if now.ok_or(SessionError::Locked)? >= expires_at_ms {
             return Err(SessionError::Locked);
         }
