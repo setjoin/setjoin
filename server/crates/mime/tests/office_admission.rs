@@ -624,9 +624,29 @@ fn custom_properties_require_one_well_formed_xml_document() {
         "<Properties/><Properties/>",
         "<Properties/><?xml version='1.0'?>",
         "<Properties/>trailing",
+        "<Properties/>\x0c",
         "<?xml?><Properties/>",
     ] {
         let bytes = docx_with(&[("docProps/custom.xml", xml.as_bytes())]);
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn invalid_xml_characters_cannot_clear_mark_as_final() {
+    for value in [
+        b"tr\xffue".as_slice(),
+        b"<![CDATA[tr\xffue]]>",
+        b"tr\0ue",
+        "tr\u{ffff}ue".as_bytes(),
+    ] {
+        let xml = [
+            br#"<Properties><property name="_MarkAsFinal"><bool>"#.as_slice(),
+            value,
+            b"</bool></property></Properties>",
+        ]
+        .concat();
+        let bytes = docx_with(&[("docProps/custom.xml", &xml)]);
         assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
     }
 }

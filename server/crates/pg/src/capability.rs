@@ -1003,6 +1003,7 @@ impl MailboxTx<ReadWrite> {
     /// collections/items (`messages`, `calendars`, `tasks`, `rules`).
     pub async fn prelock_mailbox_hierarchy(&mut self) -> Result<(), StatementFailure> {
         let mailbox_id = self.principal.mailbox.get();
+        // A delegate can lock the mailbox even when RLS hides its owner.
         let _ = self
             .run_rw_stmt(
                 "SELECT u.id FROM public.users u \
@@ -1011,12 +1012,16 @@ impl MailboxTx<ReadWrite> {
                 &[(&mailbox_id, Type::INT8)],
             )
             .await?;
-        let _ = self
+        let (locked, _) = self
             .run_rw_stmt(
                 "SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE",
                 &[(&mailbox_id, Type::INT8)],
             )
             .await?;
+        if locked.len() != 1 {
+            let failure = StatementFailure::refused("mailbox lock unavailable");
+            return Err(self.rw_failure(InteractiveStmtError::Local(failure)));
+        }
         Ok(())
     }
 

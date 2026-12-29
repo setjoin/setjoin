@@ -1704,6 +1704,12 @@ fn validate_declaration(decl: &BytesDecl<'_>) -> Result<(), ()> {
 }
 
 fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> Result<(), ()> {
+    let source = std::str::from_utf8(xml).map_err(|_| ())?;
+    if source.chars().any(|ch| {
+        (ch < ' ' && !matches!(ch, '\t' | '\r' | '\n')) || matches!(ch, '\u{fffe}' | '\u{ffff}')
+    }) {
+        return Err(());
+    }
     let mut reader = XmlReader::from_reader(xml);
     let mut depth: usize = 0;
     let mut saw_root = false;

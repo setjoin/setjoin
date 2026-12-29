@@ -207,6 +207,9 @@ pub fn parse_list(
             }
         }
     }
+    if filter.contains('\0') {
+        return Err(refuse(400, "invalid identity list filter"));
+    }
     if !source.is_empty() && !valid_source_key(&source) {
         return Err(refuse(400, "invalid identity source filter"));
     }
@@ -257,7 +260,7 @@ pub fn parse_list(
         "conflicts" | "transitions" => cursor.time.is_empty() || cursor.id.is_empty(),
         _ => false,
     };
-    if missing_position {
+    if missing_position || cursor.text.contains('\0') {
         return Err(bad_cursor());
     }
     opts.cursor = cursor;
@@ -348,7 +351,7 @@ pub fn parse_rfc3339(text: &str) -> Option<String> {
         2 => 28 + i64::from(leap),
         _ => return None,
     };
-    if day < 1 || day > days || hour > 23 || minute > 59 || second > 59 {
+    if year == 0 || day < 1 || day > days || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let mut at = 19;
@@ -372,7 +375,7 @@ pub fn parse_rfc3339(text: &str) -> Option<String> {
             && zone.as_bytes()[3] == b':'
             && zone[1..3].bytes().all(|c| c.is_ascii_digit())
             && zone[4..6].bytes().all(|c| c.is_ascii_digit())
-            && zone[1..3].parse::<i64>().ok()? <= 23
+            && zone[1..3].parse::<i64>().ok()? <= 15
             && zone[4..6].parse::<i64>().ok()? <= 59);
     if !valid_zone {
         return None;
@@ -831,6 +834,39 @@ pub async fn conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_filters_and_source_cursors_reject_embedded_nul() {
+        let list = |query: &str| parse_list(query, &SOURCES, 7, 11, 1000).map_err(|e| e.status);
+        assert_eq!(list("filter=ab%00cd").err(), Some(400));
+        let first = list("").unwrap();
+        for (key, expected) in [("ad:sync", None), ("ad:\0sync", Some(400))] {
+            let position = Cursor {
+                text: key.into(),
+                ..Cursor::default()
+            };
+            let token = encode_cursor(SOURCES.resource, &first.binding, 1000, &position);
+            assert_eq!(list(&format!("cursor={token}")).err(), expected);
+        }
+    }
+
+    #[test]
+    fn cursor_times_must_fit_postgres_timestamptz() {
+        for time in [
+            "0000-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+16:00",
+            "2026-01-01T00:00:00-16:00",
+        ] {
+            assert_eq!(parse_rfc3339(time), None);
+        }
+        for time in [
+            "0001-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+15:59",
+            "2026-01-01T00:00:00-15:59",
+        ] {
+            assert_eq!(parse_rfc3339(time).as_deref(), Some(time));
+        }
+    }
 
     #[test]
     fn cursor_lifetime_is_bounded_and_expiry_is_exclusive() {

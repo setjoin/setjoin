@@ -260,7 +260,20 @@ mod fuzz_regressions {
     #[test]
     fn encoded_words_cannot_supply_mailboxes() {
         let word = "=?UTF-8?Q?ghost=40example.test?=";
-        for name in ["fRoM", "Sender", "Reply-To", "To", "Cc", "Bcc"] {
+        for name in [
+            "fRoM",
+            "Sender",
+            "Reply-To",
+            "To",
+            "Cc",
+            "Bcc",
+            "rEsEnT-fRoM",
+            "Resent-Sender",
+            "Resent-To",
+            "Resent-Cc",
+            "Resent-Bcc",
+            "Resent-Reply-To",
+        ] {
             let wire = format!("{name}: {word}\r\n\r\n");
             assert_eq!(extract_header(wire.as_bytes(), name), word.as_bytes());
             assert_eq!(

@@ -95,7 +95,7 @@ impl ProtocolSessionRegistry {
             .is_some_and(|marks| marks.iter().any(|w| authenticated_at <= w.not_before))
         {
             drop(inner);
-            let _ = conn.send(true);
+            conn.send_replace(true);
             return none;
         }
         inner.next += 1;
@@ -155,7 +155,7 @@ impl ProtocolSessionRegistry {
             }
         }
         for conn in close {
-            let _ = conn.send(true);
+            conn.send_replace(true);
         }
     }
 
@@ -182,7 +182,7 @@ impl ProtocolSessionRegistry {
             }
         }
         for conn in close {
-            let _ = conn.send(true);
+            conn.send_replace(true);
         }
     }
 }
@@ -228,6 +228,25 @@ mod tests {
         assert!(*old_rx.borrow());
         assert!(!*new_rx.borrow(), "later authentication survives");
         assert!(!*other_rx.borrow(), "other users are untouched");
+    }
+
+    #[test]
+    fn close_survives_a_gap_before_the_session_subscribes() {
+        let registry = Arc::new(ProtocolSessionRegistry::default());
+        let now = SystemTime::now();
+        let (active, _) = closer();
+        let (late, _) = closer();
+        let (other, _) = closer();
+        let _a = registry.register(7, now, active.clone());
+        let _b = registry.register(8, now, other.clone());
+        registry.apply(&row(7, now));
+        let _c = registry.register(7, now, late.clone());
+
+        assert!(*active.subscribe().borrow());
+        assert!(*late.subscribe().borrow());
+        assert!(!*other.subscribe().borrow());
+        registry.evict_all();
+        assert!(*other.subscribe().borrow());
     }
 
     #[test]
