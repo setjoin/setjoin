@@ -297,6 +297,9 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             continue;
         }
         if let Some(event) = current.as_mut() {
+            if !marker.is_empty() {
+                return Err("invalid component nesting");
+            }
             component_line(event, raw)?;
         }
     }
@@ -462,7 +465,7 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
     } else if property == "ATTENDEE" {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid ATTENDEE")?;
         let email = calendar_address(value);
-        let (mut cn, mut role, mut status, mut rsvp) = ("", None, "needs-action".to_owned(), true);
+        let (mut cn, mut role, mut status, mut rsvp) = ("", None, None, None);
         for param in name.split(unquoted(';')).skip(1) {
             let (key, value) = param.split_once('=').ok_or("invalid ATTENDEE parameter")?;
             match key.trim().to_ascii_uppercase().as_str() {
@@ -479,14 +482,33 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
                         _ => return Err("invalid ATTENDEE role"),
                     });
                 }
-                "PARTSTAT" => status = value.to_ascii_lowercase(),
-                "RSVP" => rsvp = value.eq_ignore_ascii_case("TRUE"),
+                "PARTSTAT" => {
+                    let value = unquote(value);
+                    if status.is_some()
+                        || value.is_empty()
+                        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return Err("invalid ATTENDEE PARTSTAT");
+                    }
+                    status = Some(value);
+                }
+                "RSVP" => {
+                    if rsvp.is_some() {
+                        return Err("duplicate ATTENDEE RSVP");
+                    }
+                    rsvp = Some(match unquote(value).to_ascii_uppercase().as_str() {
+                        "TRUE" => true,
+                        "FALSE" => false,
+                        _ => return Err("invalid ATTENDEE RSVP"),
+                    });
+                }
                 _ => {}
             }
         }
         ev.attendees.push(serde_json::json!({
             "email": email, "name": common_name(cn), "role": role.unwrap_or("required"),
-            "participationStatus": status, "expectReply": rsvp
+            "participationStatus": status.unwrap_or("needs-action").to_ascii_lowercase(),
+            "expectReply": rsvp.unwrap_or(false)
         }));
     } else if is("ORGANIZER:") || is("ORGANIZER;") {
         if let Some((name, value)) = line.split_once(unquoted(':')) {
@@ -1407,6 +1429,49 @@ mod tests {
     }
 
     #[test]
+    fn attendee_reply_defaults_and_explicit_values_survive_itip() {
+        let body = "BEGIN:VEVENT\nUID:u\nATTENDEE:mailto:a@example.test\n\
+            ATTENDEE;rsvp=TrUe;PARTSTAT=TENTATIVE:mailto:b@example.test\n\
+            ATTENDEE;RSVP=FALSE;PARTSTAT=X-WAITING:mailto:c@example.test\nEND:VEVENT";
+        let (_, event) = parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap();
+        assert_eq!(event.attendees, parse_component(body).unwrap().attendees);
+        assert_eq!(event.attendees.len(), 3);
+        for (attendee, (reply, status)) in event.attendees.iter().zip([
+            (false, "needs-action"),
+            (true, "tentative"),
+            (false, "x-waiting"),
+        ]) {
+            assert_eq!(attendee["expectReply"], reply);
+            assert_eq!(attendee["participationStatus"], status);
+        }
+    }
+
+    #[test]
+    fn attendee_reply_rejects_ambiguous_or_malformed_parameters() {
+        for params in [
+            "RSVP=",
+            "RSVP=YES",
+            "RSVP=FALSE;rsvp=TRUE",
+            "PARTSTAT=",
+            "PARTSTAT=ACCEPTED,DECLINED",
+            "PARTSTAT=DECLINED;part\r\n stat=ACCEPTED",
+        ] {
+            let body = format!(
+                "BEGIN:VEVENT\nUID:u\nATTENDEE;{params}:mailto:guest@example.test\nEND:VEVENT"
+            );
+            assert!(
+                parse_itip(&format!("METHOD:REPLY\n{body}")).is_err(),
+                "{params}"
+            );
+            assert!(parse_objects(&body).is_err(), "{params}");
+            assert!(parse_component(&body).is_err(), "{params}");
+            let (feed, errors) = split_and_parse(body.as_bytes());
+            assert!(feed.is_empty(), "{params}");
+            assert_eq!(errors, 1, "{params}");
+        }
+    }
+
+    #[test]
     fn attendee_roles_reject_invalid_or_ambiguous_values() {
         for params in [
             "ROLE",
@@ -1613,6 +1678,19 @@ mod tests {
         assert_eq!(rows[0]["recurrenceId"], "2026-03-02T09:00:00Z");
         assert_eq!(rows[0]["start"], "2026-03-02T13:00:00Z");
         assert!(rows[0].get("detached").is_none());
+    }
+
+    #[test]
+    fn nested_components_cannot_supply_event_identity() {
+        let body = "BEGIN:VEVENT\nBEGIN:VFREEBUSY\nUID:inner\nEND:VFREEBUSY\nEND:VEVENT\n";
+        assert!(parse_component(body).is_err());
+        assert!(parse_objects(body).is_err());
+        let (events, errors) = split_and_parse(body.as_bytes());
+        assert!(events.is_empty());
+        assert_eq!(errors, 1);
+
+        let alarm = "BEGIN:VEVENT\nUID:outer\nBEGIN:VALARM\nUID:inner\nEND:VALARM\nEND:VEVENT";
+        assert_eq!(parse_component(alarm).unwrap().uid, "outer");
     }
 
     #[test]
