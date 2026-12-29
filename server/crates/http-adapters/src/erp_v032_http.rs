@@ -331,11 +331,7 @@ fn problem(error: Problem) -> Response<Bytes> {
         "application/problem+json",
         error.body().into(),
     );
-    if error.status() == StatusCode::METHOD_NOT_ALLOWED {
-        reply
-            .headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("POST"));
-    }
+    crate::erp_company_context_adapter::problem_headers(&mut reply);
     reply
 }
 
@@ -483,11 +479,16 @@ mod tests {
                 .handle_v032(&req, CONFIRM, auth, current, now, unexpected)
                 .await;
             assert_problem(&reply, 401);
+            assert_eq!(
+                reply.headers()[header::WWW_AUTHENTICATE],
+                "Negotiate, Bearer realm=\"mailserver\""
+            );
         }
         req.headers_mut()
             .insert("x-company-id", HeaderValue::from_static("23"));
         let reply = refused(&req).await;
         assert_problem(&reply, 403);
+        assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
         req.headers_mut()
             .append("x-company-id", HeaderValue::from_static("22"));
         let reply = refused(&req).await;

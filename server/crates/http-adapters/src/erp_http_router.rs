@@ -12,7 +12,7 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{header, Method, Request, Response, StatusCode};
+use hyper::{header, Method, Request, Response};
 use setjoin_contracts::{authority::AuthorityKey, erp_contracts::CompanyTxScope, ids::OperationId};
 use setjoin_edge_contract::erp_api_contract::{
     GroupConsolidationTotalsRequest, ReducerContract, ReducerRequest, ERP_API_CONTRACTS,
@@ -125,11 +125,7 @@ impl ErpHttpRouter {
             if head {
                 *reply.body_mut() = Body::default();
             }
-            if problem.status() == StatusCode::METHOD_NOT_ALLOWED {
-                reply
-                    .headers_mut()
-                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            }
+            crate::erp_company_context_adapter::problem_headers(&mut reply);
             reply
         };
         if !self.erp_enabled {
@@ -410,7 +406,7 @@ mod tests {
     use super::*;
     use crate::response_projection::{assert_problem, context, REQUEST_ID};
     use http_body_util::StreamBody;
-    use hyper::body::Frame;
+    use hyper::{body::Frame, StatusCode};
     use serde_json::json;
     use setjoin_contracts::{authority::ResourceScope, ids::Generation};
     use setjoin_edge_contract::erp_sidecar_gate::{CompanyScope, ErpSession};
@@ -597,12 +593,17 @@ mod tests {
             let request = || unread(Method::POST, &path);
             if !matches!(handler, Handler::V032) {
                 let reply = rejected_trade(request(), Some(user(false)), Some(AUTH), live()).await;
+                assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
                 assert_problem(reply, 403, "forbidden", "", None, json!({})).await;
             }
             let cases = match handler {
                 Handler::V030 => continue,
                 Handler::V032 => {
                     let reply = rejected_trade(request(), None, Some(AUTH), live()).await;
+                    assert_eq!(
+                        reply.headers()[header::WWW_AUTHENTICATE],
+                        "Negotiate, Bearer realm=\"mailserver\""
+                    );
                     assert_problem(reply, 401, "unauthorized", "", None, json!({})).await;
                     vec![(company, Some(user(false)))]
                 }
