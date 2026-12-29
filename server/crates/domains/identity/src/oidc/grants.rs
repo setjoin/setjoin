@@ -201,6 +201,16 @@ fn matches_s256(verifier: &str, challenge: &str) -> bool {
     bool::from(expected.as_bytes().ct_eq(challenge.as_bytes()))
 }
 
+fn check_token_client_assertion_type(assertion_type: &str) -> Result<(), OAuthError> {
+    if assertion_type == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
+        return Err(OAuthError::new(
+            "invalid_client",
+            "auth_method private_key_jwt not supported",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn code_exchange(
     exec: &AuthDb,
     key: &SigningKey,
@@ -211,12 +221,7 @@ pub async fn code_exchange(
     if get("code").is_empty() {
         return Err(OAuthError::new("invalid_request", "code missing"));
     }
-    if get("client_assertion_type") == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
-        return Err(OAuthError::new(
-            "invalid_client",
-            "auth_method private_key_jwt not supported",
-        ));
-    }
+    check_token_client_assertion_type(get("client_assertion_type"))?;
     // Owner-approved security fix 2026-11-05 (#523): authenticate the client
     // BEFORE the single-use code is consumed, so a code holder who cannot
     // authenticate cannot burn it (frozen Go consumes first).
@@ -443,15 +448,10 @@ pub async fn refresh_exchange(
     if get("refresh_token").is_empty() {
         return Err(OAuthError::new("invalid_request", "refresh_token missing"));
     }
-    if get("client_assertion_type") == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
-        return Err(OAuthError::new(
-            "server_error",
-            "auth_method private_key_jwt not supported",
-        ));
-    }
-    let client = client(exec, get("client_id"))
+    check_token_client_assertion_type(get("client_assertion_type"))?;
+    let client = lookup_client(exec, get("client_id"))
         .await
-        .map_err(|e| OAuthError::new("server_error", e))?;
+        .map_err(ClientLookupError::token_error)?;
     if !client.grants.iter().any(|s| s == "refresh_token") {
         return Err(OAuthError::new("unauthorized_client", ""));
     }
@@ -579,6 +579,17 @@ pub async fn refresh_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_jwt_client_auth_is_a_client_error_for_token_grants() {
+        assert!(check_token_client_assertion_type("").is_ok());
+        let error = check_token_client_assertion_type(
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        )
+        .unwrap_err();
+        assert_eq!(error.status(), 401);
+        assert_eq!(error.kind, "invalid_client");
+    }
 
     #[test]
     fn s256_requires_both_verifier_grammar_and_a_matching_challenge() {

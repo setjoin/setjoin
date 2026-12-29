@@ -53,17 +53,47 @@ pub struct Client {
     pub grants: Vec<String>,
     pub public: bool,
 }
+
+enum ClientLookupError {
+    Rejected(String),
+    Failed(&'static str),
+}
+
+impl ClientLookupError {
+    fn token_error(self) -> OAuthError {
+        match self {
+            Self::Rejected(_) => OAuthError::new("invalid_client", ""),
+            Self::Failed(message) => OAuthError::new("server_error", message),
+        }
+    }
+}
+
 pub async fn client(exec: &AuthDb, id: &str) -> Result<Client, String> {
+    lookup_client(exec, id).await.map_err(|error| match error {
+        ClientLookupError::Rejected(detail) => detail,
+        ClientLookupError::Failed(message) => message.into(),
+    })
+}
+
+async fn lookup_client(exec: &AuthDb, id: &str) -> Result<Client, ClientLookupError> {
     let rows = exec
         .read_contract(&crate::sql::OIDC_L68, &[(&id, Type::TEXT)])
-        .await
-        .map_err(|e| e.message)?;
+        .await;
+    decode_client(id, rows.as_deref())
+}
+
+fn decode_client(
+    id: &str,
+    rows: Result<&[setjoin_pg::Row], &setjoin_pg::StatementFailure>,
+) -> Result<Client, ClientLookupError> {
+    use ClientLookupError::{Failed, Rejected};
     let r = rows
+        .map_err(|_| Failed("client lookup failed"))?
         .first()
-        .ok_or_else(|| format!("client not found: {id}"))?;
-    let invalid = |_| "invalid client row".to_owned();
+        .ok_or_else(|| Rejected(format!("client not found: {id}")))?;
+    let invalid = |_| Failed("invalid client row");
     if !r.try_get::<_, bool>(5).map_err(invalid)? {
-        return Err(format!("client disabled: {id}"));
+        return Err(Rejected(format!("client disabled: {id}")));
     }
     let mut grants: Vec<String> = r.try_get(3).map_err(invalid)?;
     grants.retain(|g| matches!(g.as_str(), "authorization_code" | "refresh_token"));
@@ -368,9 +398,35 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::completion_auth_time;
+    use super::{completion_auth_time, decode_client};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn token_client_rejection_is_distinct_from_lookup_failure() -> Result<(), &'static str> {
+        let missing = decode_client("example", Ok(&[]))
+            .err()
+            .ok_or("missing client accepted")?
+            .token_error();
+        assert_eq!(missing.status(), 401);
+        assert_eq!(missing.wire(), "{\"error\":\"invalid_client\"}\n");
+
+        let failure = setjoin_pg::StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "database diagnostic".into(),
+        };
+        let error = decode_client("example", Err(&failure))
+            .err()
+            .ok_or("failed lookup accepted")?
+            .token_error();
+        assert_eq!(error.status(), 500);
+        assert_eq!(
+            error.wire(),
+            "{\"error\":\"server_error\",\"error_description\":\"client lookup failed\"}\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn completion_only_defaults_absent_auth_time() {

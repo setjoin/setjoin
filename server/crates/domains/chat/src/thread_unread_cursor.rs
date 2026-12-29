@@ -177,13 +177,13 @@ impl UnreadCursor {
         if row.seq <= self.read_through {
             return Ok(false);
         }
-        if let Some(old) = self.pending.get(&row.message_id) {
+        if let Some(old) = self.pending.get_mut(&row.message_id) {
             // A visible reply can lose its parent projection. Keep any known
             // parent ID so a later refresh cannot move it to another thread.
             if row.parent != old.parent {
                 match (old.parent, row.parent) {
                     (Parent::ReplyTo(_), Parent::Unavailable) => row.parent = old.parent,
-                    (Parent::Unavailable, Parent::ReplyTo(_)) => {}
+                    (Parent::Unavailable, Parent::ReplyTo(_)) => old.parent = row.parent,
                     _ => return Err(CursorError::InvalidMessage),
                 }
             }
@@ -358,6 +358,44 @@ mod tests {
             );
         }
         assert_eq!(counts(&mut cursor, auth)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn late_parent_ids_prevent_reparenting_in_both_orders() -> Result<(), CursorError> {
+        let auth = access(CHANNEL);
+        let reply = Message {
+            parent: Parent::ReplyTo(10),
+            ..message(CHANNEL, 11, 8)
+        };
+        for (seq, deleted) in [(8, false), (8, true), (9, true)] {
+            let detached = Message {
+                parent: Parent::Unavailable,
+                seq,
+                deleted,
+                ..reply
+            };
+            for pair in [[reply, detached], [detached, reply]] {
+                let mut cursor = UnreadCursor::new(CHANNEL, auth, 0)?;
+                for row in pair {
+                    cursor.reconcile(auth, row)?;
+                }
+                let expected = (0, usize::from(!deleted));
+                assert_eq!(counts(&mut cursor, auth)?, expected);
+                let moved = Message {
+                    parent: Parent::ReplyTo(12),
+                    seq: 10,
+                    ..reply
+                };
+                assert_eq!(
+                    cursor.reconcile(auth, moved),
+                    Err(CursorError::InvalidMessage)
+                );
+                assert_eq!(counts(&mut cursor, auth)?, expected);
+                assert!(cursor.reconcile(auth, Message { seq: 10, ..reply })?);
+                assert_eq!(counts(&mut cursor, auth)?, (0, 1));
+            }
+        }
         Ok(())
     }
 

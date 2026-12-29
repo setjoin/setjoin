@@ -486,6 +486,14 @@ struct AuditItem {
     expires_at: String,
 }
 
+fn audit_domain_param(domain: Option<i64>) -> Result<i64, StatementFailure> {
+    match domain {
+        None => Ok(0),
+        Some(id) if id > 0 => Ok(id),
+        Some(_) => Err(invalid()),
+    }
+}
+
 pub async fn audit_requests(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -494,7 +502,7 @@ pub async fn audit_requests(
     offset: i64,
 ) -> Result<String, StatementFailure> {
     let uid = user.user().get();
-    let domain = domain.unwrap_or(0);
+    let domain = audit_domain_param(domain)?;
     let rows = tx_factory
         .run_user_read_contract(
             user,
@@ -575,7 +583,18 @@ pub async fn decide_drive_access(
 
 #[cfg(test)]
 mod tests {
-    use super::signed_admin_authority;
+    use super::{audit_domain_param, signed_admin_authority};
+
+    #[test]
+    fn only_absent_audit_scope_disables_the_domain_filter() {
+        assert_eq!(audit_domain_param(None).ok(), Some(0));
+        for id in [1, i64::MAX] {
+            assert_eq!(audit_domain_param(Some(id)).ok(), Some(id));
+        }
+        for id in [i64::MIN, -1, 0] {
+            assert!(audit_domain_param(Some(id)).is_err());
+        }
+    }
 
     #[test]
     fn non_admin_authority_reads_signed_permissions_and_domain_scope() {
