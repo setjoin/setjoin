@@ -331,7 +331,14 @@ receipts. Restore the live reducer even after an assertion fails.
 
 [Submission tests](tests/support/submission_contract.rs) cover counters,
 policy, queues, mailbox effects, repeated Message-IDs, receipt failures and
-both COMMIT cuts. `international_subjects_and_recipients_round_trip_through_sent`
+both COMMIT cuts. [Fixture cleanup](oracle/submission-cleanup.sql) uses replica
+mode only for append-only audit rows. Simulate expiry only for the seeded
+accounts' original 30-day default delete tags. Holds and changed future
+deadlines must still block deletion and roll back the simulated expiry.
+Commit message deletion before removing aliases, mailboxes, users and the
+domain together. Check that both sender and recipient lose their retention
+tags and membership UIDs through normal foreign key cascades.
+`international_subjects_and_recipients_round_trip_through_sent`
 checks folded encoded words and native SMTPUTF8 on one connection, including
 Sent subjects, recipient names and addresses, local delivery, queued recipients
 and stored bytes. The [interop test](tests/interop.rs) launches disposable

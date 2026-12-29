@@ -498,6 +498,68 @@ async fn identical_submission_data_gets_a_distinct_receipt_each_time() {
 }
 
 #[tokio::test]
+async fn local_submission_cleanup_removes_sender_and_recipient_uid_ledgers() {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("smtp-submission").expect("requires test database");
+    let owner = db.connect().await.unwrap();
+    run_with_post_locked(
+        &owner,
+        &db,
+        &scripts()["send-local"],
+        session(&[AUTH, OK, OK, SUBMIT, Delivered(Local)]),
+        |owner| {
+            Box::pin(async move {
+                // V001 cascades UIDs through tags and retention through messages.
+                // Keep the actual keys so a deleted parent cannot hide an orphan.
+                owner
+                    .batch_execute(
+                        "CREATE TEMP TABLE smtp5_uid_keys AS
+                         SELECT DISTINCT t.mailbox_id, t.id AS tag_id, l.message_id, l.received_at
+                         FROM tags t JOIN imap_membership_uid_ledger l ON l.tag_id=t.id
+                         JOIN messages m ON (m.id,m.received_at)=(l.message_id,l.received_at)
+                             AND m.mailbox_id=t.mailbox_id
+                         JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+                         WHERE t.mailbox_id IN (9501021,9501022) AND m.message_id='<1@smtp5.test>'
+                           AND r.policy_id=1 AND r.expires_at=m.received_at+interval '30 days'
+                           AND r.expires_at>now()",
+                    )
+                    .await
+                    .unwrap();
+            })
+        },
+    )
+    .await;
+
+    let remaining = owner
+        .query_one(
+            "SELECT ARRAY(SELECT DISTINCT mailbox_id FROM pg_temp.smtp5_uid_keys ORDER BY mailbox_id),
+                    (SELECT count(*) FROM tags WHERE id IN (SELECT tag_id FROM pg_temp.smtp5_uid_keys)),
+                    (SELECT count(*) FROM imap_membership_uid_ledger
+                      WHERE tag_id IN (SELECT tag_id FROM pg_temp.smtp5_uid_keys)),
+                    (SELECT count(*) FROM message_retention_tags
+                      WHERE (message_id,received_at) IN
+                            (SELECT message_id,received_at FROM pg_temp.smtp5_uid_keys)),
+                    (SELECT count(*) FROM push_intents WHERE mailbox_id IN (9501021,9501022))",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(remaining.get::<_, Vec<i64>>(0), [9501021, 9501022]);
+    assert_eq!(remaining.get::<_, i64>(1), 0, "fixture tags survived");
+    assert_eq!(remaining.get::<_, i64>(2), 0, "orphaned membership UIDs");
+    assert_eq!(remaining.get::<_, i64>(3), 0, "orphaned retention tags");
+    assert_eq!(
+        remaining.get::<_, i64>(4),
+        0,
+        "fixture push intents survived"
+    );
+    owner
+        .batch_execute(include_str!("../../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn lost_submission_commit_never_acknowledges_or_resubmits() {
     for (cut, binary) in [
         (CommitCut::BeforeCommit, false),
