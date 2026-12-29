@@ -99,11 +99,12 @@ export async function renderWorkerTile(
 	host: ReturnType<typeof createWasmHostAdapter>,
 	{ input, extent, createWorker }: WasmQualification
 ) {
-	let context!: WasmRenderContext;
-	const { tile } = await host.render(input, extent, job => {
-		context = job;
+	let channelSignal!: AbortSignal;
+	const { pixels } = await host.render(input, extent, job => {
+		channelSignal = job.channelSignal;
 		return dispatch(job, createWorker);
-	});
-	if (context.channelSignal.aborted) throw context.channelSignal.reason;
-	return new Uint8ClampedArray(context.memory.buffer, 0, tile.width * tile.height * 4).slice();
+	}, { copyPixels: true });
+	if (channelSignal.aborted) throw channelSignal.reason;
+	if (!pixels) throw new Error('InvalidTile');
+	return pixels;
 }

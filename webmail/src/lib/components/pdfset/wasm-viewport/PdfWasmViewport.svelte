@@ -60,7 +60,9 @@
 	</div>
 	<section aria-label={labels.page}>
 		<div class="tile">
-			<canvas aria-hidden="true" width={view.tile.width} height={view.tile.height} {@attach paint}></canvas>
+			{#key `${view.tile.width}x${view.tile.height}`}
+				<canvas aria-hidden="true" width={view.tile.width} height={view.tile.height} {@attach paint}></canvas>
+			{/key}
 			{#each view.textLayer as run, index (index)}
 				<span
 					dir="auto"

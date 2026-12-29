@@ -153,6 +153,31 @@ describe('PdfWasmViewport', () => {
 		expect(onPaintError).toHaveBeenCalledOnce();
 	});
 
+	it('revalidates and repaints unchanged pixels when only the tile dimensions change', async () => {
+		const pixels = new Uint8ClampedArray(8);
+		const context = {
+			createImageData: vi.fn((width: number, height: number) => ({
+				data: new Uint8ClampedArray(width * height * 4)
+			})),
+			putImageData: vi.fn(),
+			clearRect: vi.fn()
+		};
+		vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+			.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+		const onPaintError = vi.fn();
+		const props = { ...ready, textLayer: [], tile: { width: 2, height: 1 }, pixels, onPaintError };
+		const { rerender } = render(PdfWasmViewport, { props });
+		expect(context.createImageData).toHaveBeenCalledWith(2, 1);
+		await rerender({ tile: { width: 1, height: 2 } });
+		expect(context.createImageData).toHaveBeenLastCalledWith(1, 2);
+		expect(context.putImageData).toHaveBeenCalledTimes(2);
+		expect(onPaintError).not.toHaveBeenCalled();
+
+		await rerender({ tile: { width: 2, height: 2 } });
+		expect(onPaintError).toHaveBeenCalledOnce();
+		expect(context.putImageData).toHaveBeenCalledTimes(2);
+	});
+
 	it('mirrors bounded text in reading order and treats markup as plain text', () => {
 		const first = { x: 0, y: 0, width: 200, height: 20, text: '<img src="/x">' };
 		const props = { ...ready, textLayer: [first, run] };
