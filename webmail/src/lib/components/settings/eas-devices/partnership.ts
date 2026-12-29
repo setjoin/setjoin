@@ -66,7 +66,7 @@ function readDevices(devices: readonly EasDevice[] | null): readonly EasDevice[]
 			ids.add(deviceId);
 			rows.push({ enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe });
 		}
-		return rows;
+		return devices.length === count ? rows : null;
 	} catch {
 		return null;
 	}
