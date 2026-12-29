@@ -60,6 +60,7 @@ pub fn open<'a>(
     if expected_base_version_id <= 0
         || launch["versionId"] != expected_base_version_id
         || launch["canWrite"] != true
+        || launch.chunk_acl().is_none()
         || launch["contentType"] != CONTENT_TYPE
         || launch["size"] != bytes.len()
         || source_sha != token_hash_bytes(bytes)
@@ -306,7 +307,8 @@ impl PreparedSave<'_> {
             None => return Err(invalid()),
         };
         let class = if conflict { "branched" } else { "accepted" };
-        if !replayed && result["responseClass"] != class {
+        let check_class = !replayed || result.get("responseClass").is_some();
+        if check_class && result["responseClass"] != class {
             return Err(invalid());
         }
         Ok(Receipt {
@@ -330,8 +332,7 @@ impl PreparedSave<'_> {
         let actor = self.actor.get();
         let space = self.launch["spaceId"].as_i64().ok_or_else(invalid)?;
         let node = self.launch["fileNodeId"].as_i64().ok_or_else(invalid)?;
-        let epoch = self.launch["aclEpoch"].as_i64().ok_or_else(invalid)?;
-        let acl = self.launch["aclMode"] == "acl";
+        let (acl, epoch) = self.launch.chunk_acl().ok_or_else(invalid)?;
         let rows = if acl {
             tx.query_contract(&sql::CHUNK_SCOPE_ACL, &[&actor, &space, &node, &epoch])
                 .await?

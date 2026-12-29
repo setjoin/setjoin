@@ -115,6 +115,12 @@ fn two_sessions_reopen_current_size_and_version_and_replay_without_rewinding() {
         replayed: true,
         ..saved
     };
+    let reopened = relay.open(live(1, &fresh)).expect("reopen");
+    assert_eq!(reopened.base(), v3);
+    assert_eq!(
+        relay.verify_save(live(1, &fresh), &reopened, "key", b"A", Some(replay)),
+        Err(Error::ReplayMismatch)
+    );
     assert_eq!(
         relay.verify_save(live(1, &fresh), &first, "key", b"A", Some(replay)),
         Ok(saved.receipt)

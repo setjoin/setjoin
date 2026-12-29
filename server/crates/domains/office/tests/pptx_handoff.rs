@@ -12,9 +12,9 @@ use pg::*;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_office::{
-    lock,
+    commit_chunk, lock,
     pptx_handoff::{open, Opened, PreparedSave, Receipt, SaveRequest, CONTENT_TYPE},
-    projection, sql, token_hash, token_hash_bytes, Launch,
+    projection, save, sql, token_hash, token_hash_bytes, Launch, Save,
 };
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 use setjoin_presentation_format::{self as pptx, ObjectId, SlideId};
@@ -239,6 +239,54 @@ async fn pinned_peers_replay_conflict_and_atomic_refusals() {
     let main = edited(&a, base, &original, "Main");
     let stale = edited(&b, base, &original, "Peer");
     let initial = json!([base, size, 1, 0, 0]);
+    assert_eq!(file.state().await, initial);
+
+    // Even a peer with write access to this file cannot supply the transaction
+    // principal for another actor's WOPI launch.
+    assert!(matches!(
+        lock(&app, &bob, &a, &owner_token, "LOCK", "peer", None, [18; 16]).await,
+        CommandOutcome::RolledBack(Rejection::Body(_))
+    ));
+    let manifest = json!([{"sha256": sha, "size": size}]).to_string();
+    let peer_save = Save {
+        token: &owner_token,
+        key: "peer",
+        sha: &sha,
+        size,
+        manifest: &manifest,
+        lock: None,
+    };
+    assert!(matches!(
+        save(&app, &bob, &a, peer_save, [19; 16]).await,
+        CommandOutcome::RolledBack(Rejection::Body(_))
+    ));
+    let malformed = "g".repeat(64);
+    let original_path = format!("drive/g/{sha}");
+    for (principal, digest, length, expected_path) in [
+        (&bob, sha.as_str(), size as i32, None),
+        (&alice, malformed.as_str(), size as i32, None),
+        (&alice, &sha[..63], size as i32, None),
+        (&alice, sha.as_str(), 0, None),
+        (&alice, sha.as_str(), (4 << 20) + 1, None),
+        (&alice, sha.as_str(), size as i32, Some(original_path)),
+    ] {
+        // Only the valid control reaches storage. Force rollback there too.
+        let mut attempted = None;
+        let promote = |path| {
+            attempted = Some(path);
+            std::future::ready(Err(StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "store unavailable".into(),
+            }))
+        };
+        let result = commit_chunk(&app, principal, &a, digest, length, [20; 16], promote).await;
+        assert_eq!(attempted, expected_path);
+        assert!(matches!(
+            result,
+            CommandOutcome::RolledBack(Rejection::Body(_))
+        ));
+    }
     assert_eq!(file.state().await, initial);
 
     refused(

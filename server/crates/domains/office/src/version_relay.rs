@@ -350,6 +350,7 @@ impl VersionRelay {
         // an existing result, never a second write or a move back to that head.
         if let Some(record) = prior {
             if record.writer != writer
+                || record.receipt.base != edit.base.id
                 || !confirmed.replayed
                 || confirmed.main_after != self.main
                 || receipt != record.receipt
