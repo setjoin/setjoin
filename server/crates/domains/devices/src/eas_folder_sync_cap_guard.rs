@@ -225,7 +225,7 @@ fn forbidden(c: char) -> bool {
         )
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (1..=MAX_ID_BYTES).contains(&id.len())
         && !id.contains(char::is_whitespace)
         && !id.contains(forbidden)
@@ -241,15 +241,15 @@ enum Node<'a> {
     Resolved { depth: usize, deleted: bool },
 }
 
-impl Policy {
-    fn valid_name(self, name: &str) -> bool {
-        !name.is_empty()
-            && name.len() <= self.max_display_name_bytes
-            && name.trim() == name
-            && name.chars().count() <= MAX_NAME_CHARS
-            && !name.contains(forbidden)
-    }
+pub(crate) fn valid_name(name: &str, max_bytes: usize) -> bool {
+    !name.is_empty()
+        && name.len() <= max_bytes
+        && name.trim() == name
+        && name.chars().count() <= MAX_NAME_CHARS
+        && !name.contains(forbidden)
+}
 
+impl Policy {
     fn check_hierarchy(self, command: Command<'_>, folders: &[Folder<'_>]) -> Result<(), Denial> {
         if folders.len() > self.max_folders {
             return Err(Denial::TooManyFolders);
@@ -265,7 +265,7 @@ impl Policy {
                     return Err(Denial::TooManyFolders);
                 }
                 if !valid_id(parent_id)
-                    || !self.valid_name(display_name)
+                    || !valid_name(display_name, self.max_display_name_bytes)
                     || !mutable_type(folder_type)
                 {
                     return Err(Denial::InvalidFolder);
@@ -289,7 +289,7 @@ impl Policy {
             if f.server_id == ROOT
                 || !valid_id(f.server_id)
                 || !valid_id(f.parent_id)
-                || !self.valid_name(f.display_name)
+                || !valid_name(f.display_name, self.max_display_name_bytes)
                 || !(1..=19).contains(&f.folder_type)
             {
                 return Err(Denial::InvalidFolder);

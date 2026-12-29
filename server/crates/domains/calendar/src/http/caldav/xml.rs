@@ -116,6 +116,12 @@ pub struct Input {
     pub children: Vec<Input>,
 }
 impl Input {
+    pub(in crate::http) fn dav_hrefs(&self) -> impl Iterator<Item = &str> {
+        self.children
+            .iter()
+            .filter(|c| c.ns == "DAV:" && c.name == "href" && c.children.is_empty())
+            .map(|c| c.text.as_str())
+    }
     pub fn child(&self, name: &str) -> Option<&Input> {
         self.children.iter().find(|c| c.name == name)
     }
@@ -330,6 +336,25 @@ mod tests {
         let parsed = parse(body.as_bytes()).unwrap();
         assert_eq!(parsed.text, "海 & < > \" '\t\n\r\u{fffd} <extra> ★");
         assert_eq!(parsed.ns, "");
+    }
+
+    #[test]
+    fn multiget_selects_only_direct_text_only_dav_hrefs() {
+        let root = parse(
+            br#"<c:calendar-multiget xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+                <d:href>/42/one.ics</d:href>
+                <c:href>/42/foreign.ics</c:href>
+                <href>/42/unqualified.ics</href>
+                <d:href>/42/t<c:other/>wo.ics</d:href>
+                <d:prop><d:href>/42/nested.ics</d:href></d:prop>
+                <href xmlns="DAV:">/42/a&amp;b.ics</href>
+            </c:calendar-multiget>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            root.dav_hrefs().collect::<Vec<_>>(),
+            ["/42/one.ics", "/42/a&b.ics"]
+        );
     }
 
     #[test]

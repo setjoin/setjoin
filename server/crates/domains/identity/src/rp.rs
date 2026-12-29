@@ -539,6 +539,16 @@ pub struct Registry {
     transport: Transport,
     providers: Cache<Provider>,
 }
+
+fn valid_redirect_url(raw: &str) -> bool {
+    raw.is_empty()
+        || url::Url::parse(raw).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.fragment().is_none()
+        })
+}
+
 impl Registry {
     pub async fn load(exec: AuthDb, master: &[u8], http: Arc<dyn Http>) -> Arc<Self> {
         let registry = Arc::new(Self {
@@ -610,11 +620,7 @@ impl Registry {
                 if issuer.scheme() != "https" || issuer.host_str().is_none() {
                     return Err("OIDC discovery requires https".into());
                 }
-                if !config.redirect_url.is_empty()
-                    && !url::Url::parse(&config.redirect_url).is_ok_and(|u| {
-                        matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
-                    })
-                {
+                if !valid_redirect_url(&config.redirect_url) {
                     return Err("invalid OIDC redirect URL".into());
                 }
                 let request = http::Request::builder()
@@ -1289,6 +1295,14 @@ mod wave5b_tests {
             keys: tokio::sync::Mutex::new(Vec::new()),
             auth_style: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    #[test]
+    fn configured_redirect_url_rejects_even_empty_fragments() {
+        assert!(valid_redirect_url(""));
+        assert!(valid_redirect_url("https://sp.example/cb?tag=%23"));
+        assert!(!valid_redirect_url("https://sp.example/cb#"));
+        assert!(!valid_redirect_url("https://sp.example/cb#section"));
     }
 
     #[test]

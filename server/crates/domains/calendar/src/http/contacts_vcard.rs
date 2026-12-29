@@ -109,8 +109,18 @@ fn unfold(data: &str) -> Vec<String> {
     out
 }
 
+fn unquoted(delimiter: char) -> impl FnMut(char) -> bool {
+    let mut quoted = false;
+    move |ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && ch == delimiter
+    }
+}
+
 fn param_type(prop: &str) -> String {
-    for part in prop.split(';') {
+    for part in prop.split(unquoted(';')) {
         if upper(part).starts_with("TYPE=") {
             if let Some((_, val)) = part.split_once('=') {
                 return val.to_lowercase();
@@ -120,20 +130,22 @@ fn param_type(prop: &str) -> String {
     String::new()
 }
 
-fn param_value(line: &str) -> Option<Value> {
-    let end = line.find(':')?;
-    let mut kind = param_type(&line[..end]);
+fn param_value(line: &str) -> Result<Value, String> {
+    let (property, value) = line
+        .split_once(unquoted(':'))
+        .ok_or("missing property value")?;
+    let mut kind = param_type(property);
     if kind.is_empty() {
         kind = "other".into();
     }
-    Some(Value {
+    Ok(Value {
         kind,
-        value: unescape(&line[end + 1..]),
+        value: unescape(value),
     })
 }
 
 fn address(line: &str) -> Result<Address, String> {
-    let (property, value) = line.split_once(':').ok_or("missing ADR value")?;
+    let (property, value) = line.split_once(unquoted(':')).ok_or("missing ADR value")?;
     let mut kind = param_type(property);
     if kind.is_empty() {
         kind = "other".into();
@@ -278,26 +290,20 @@ fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Resu
             || up.starts_with("PRODID:")
         {
         } else if matches!(property, "X-IMPP" | "IMPP") {
-            if let Some(v) = param_value(line) {
-                vc.impps.push(v);
-            }
+            vc.impps.push(param_value(line)?);
         } else if property == "EMAIL" {
-            if let Some(v) = param_value(line) {
-                vc.emails.push(v);
-            }
+            vc.emails.push(param_value(line)?);
         } else if property == "TEL" {
-            if let Some(v) = param_value(line) {
-                vc.phones.push(v);
-            }
+            vc.phones.push(param_value(line)?);
         } else if up.starts_with("ADR:") || up.starts_with("ADR;") {
             vc.addresses.push(address(line)?);
         } else if property == "URL" {
-            if let Some(v) = param_value(line) {
-                vc.urls.push(v);
-            }
+            vc.urls.push(param_value(line)?);
         }
         if up.starts_with("CATEGORIES:") || up.starts_with("CATEGORIES;") {
-            let (_, value) = line.split_once(':').ok_or("missing CATEGORIES value")?;
+            let (_, value) = line
+                .split_once(unquoted(':'))
+                .ok_or("missing CATEGORIES value")?;
             vc.categories.extend(components(value, ','));
         } else if property == "PHOTO" && line.contains("/blobs/") {
             let parts = line.split("/blobs/").collect::<Vec<_>>();
@@ -694,6 +700,25 @@ mod tests {
         );
         assert_eq!(out.matches("ROLE:").count(), 1, "ROLE duplicated: {out}");
         assert_eq!(out.matches("NOTE:").count(), 1, "NOTE duplicated: {out}");
+    }
+
+    #[test]
+    fn quoted_parameters_do_not_split_contact_values_or_supply_types() {
+        let body = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Lee\r\nN:Lee;;;;\r\n",
+            "ADR;X-LABEL=\"Office: west; desk\";TYPE=WORK:;;Main;Paris;;75001;FR\r\n",
+            "EMAIL;X-LABEL=\"Main;TYPE=home: west\";TYPE=WORK:lee@example.test\r\n",
+            "CATEGORIES;X-LABEL=\"Tags: a,b\":Blue,Red\r\nEND:VCARD\r\n"
+        );
+        let card = parse_resource(body).unwrap();
+        assert_eq!(card.addresses[0].kind, "work");
+        assert_eq!(card.addresses[0].street, "Main");
+        assert_eq!(card.emails[0].kind, "work");
+        assert_eq!(card.emails[0].value, "lee@example.test");
+        assert_eq!(card.categories, ["Blue", "Red"]);
+        assert!(parse_resource(&body.replace("75001;FR", "75001;FR;extra")).is_err());
+        let unclosed = body.replace("home: west\"", "home: west");
+        assert!(parse_resource(&unclosed).is_err());
     }
 
     #[test]

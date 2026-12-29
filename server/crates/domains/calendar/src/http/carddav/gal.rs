@@ -308,8 +308,8 @@ pub(super) async fn report(
     let req = xml::requested(Some(&root));
     let mut selected = vec![];
     if name == "addressbook-multiget" {
-        for href in root.children.iter().filter(|h| h.name == "href") {
-            let value = href.text.trim().trim_matches('/');
+        for href in root.dav_hrefs() {
+            let value = href.trim().trim_matches('/');
             let value = value.strip_prefix("carddav/").unwrap_or(value);
             let value = value.strip_prefix("gal/").unwrap_or(value);
             if let Some(member_id) = member(value) {

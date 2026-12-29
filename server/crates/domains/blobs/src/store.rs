@@ -1678,27 +1678,24 @@ fn single_strong_s3_etag(headers: &reqwest::header::HeaderMap) -> Option<&str> {
 }
 
 fn matches_content_range(headers: &reqwest::header::HeaderMap, start: u64, end: u64) -> bool {
+    content_range(headers) == Some((start, end))
+}
+
+fn content_range(headers: &reqwest::header::HeaderMap) -> Option<(u64, u64)> {
     let mut ranges = headers.get_all("content-range").into_iter();
-    let Some(value) = ranges.next().and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
+    let value = ranges.next()?.to_str().ok()?;
     if ranges.next().is_some() {
-        return false;
+        return None;
     }
-    let Some((unit, range)) = value.split_once(' ') else {
-        return false;
-    };
-    let Some((span, total)) = range.split_once('/') else {
-        return false;
-    };
-    let Some((first, last)) = span.split_once('-') else {
-        return false;
-    };
+    let (unit, range) = value.split_once(' ')?;
+    let (span, total) = range.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
     let number = |s: &str| s.parse::<u64>().ok().filter(|_| !s.starts_with('+'));
-    unit.eq_ignore_ascii_case("bytes")
-        && number(first) == Some(start)
-        && number(last) == Some(end)
-        && (total == "*" || number(total).is_some_and(|n| n > end))
+    let (start, end) = (number(first)?, number(last)?);
+    (unit.eq_ignore_ascii_case("bytes")
+        && start <= end
+        && (total == "*" || number(total).is_some_and(|n| n > end)))
+    .then_some((start, end))
 }
 
 fn is_non_worm_auth_403_code(code: &str) -> bool {
@@ -2307,21 +2304,32 @@ impl S3Store {
     /// Office's CopyN boundary: read at most the manifest length and ignore
     /// trailing object bytes, as frozen Go does when it closes that chunk.
     pub async fn read_prefix(&self, key: &str, length: usize) -> Result<Vec<u8>, String> {
-        use futures_util::StreamExt;
+        use s3::request::{tokio_backend::ReqwestRequest, Request};
         let bucket = self.bucket().await?;
-        let mut response = bucket
-            .get_object_stream(key)
+        let mut response = ReqwestRequest::new(&bucket, key, s3::command::Command::GetObject)
+            .await
+            .map_err(|e| e.to_string())?
+            .response()
             .await
             .map_err(|e| e.to_string())?;
-        if !matches!(response.status_code, 200 | 206) {
-            return Err(format!("S3 get returned HTTP {}", response.status_code));
+        match response.status().as_u16() {
+            200 => {}
+            206 => {
+                let last = (length as u64).saturating_sub(1);
+                if !matches!(content_range(response.headers()), Some((0, end)) if end >= last) {
+                    return Err("S3 range did not cover requested prefix".into());
+                }
+            }
+            status => return Err(format!("S3 get returned HTTP {status}")),
         }
         let mut bytes = Vec::with_capacity(length.min(4 << 20));
         while bytes.len() < length {
-            let Some(chunk) = response.bytes.next().await else {
+            let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? else {
+                if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err("S3 range did not cover requested prefix".into());
+                }
                 break;
             };
-            let chunk = chunk.map_err(|e| e.to_string())?;
             bytes.extend_from_slice(&chunk[..chunk.len().min(length - bytes.len())]);
         }
         Ok(bytes)
@@ -2486,7 +2494,7 @@ impl S3Store {
             .list_page(
                 prefix.to_owned(),
                 None,
-                token,
+                token.clone(),
                 start_after.filter(|s| !s.is_empty()).map(str::to_owned),
                 max_keys,
             )
@@ -2495,6 +2503,15 @@ impl S3Store {
         if status != 200 {
             return Err(format!("S3 list returned HTTP {status}"));
         }
+        let next = if page.is_truncated {
+            Some(
+                page.next_continuation_token
+                    .filter(|next| !next.trim().is_empty() && Some(next) != token.as_ref())
+                    .ok_or("truncated S3 listing missing a new continuation token")?,
+            )
+        } else {
+            None
+        };
         let objects = page
             .contents
             .into_iter()
@@ -2503,10 +2520,7 @@ impl S3Store {
                 key: o.key,
             })
             .collect();
-        Ok((
-            objects,
-            page.next_continuation_token.filter(|_| page.is_truncated),
-        ))
+        Ok((objects, next))
     }
 }
 
@@ -3642,6 +3656,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_object_listing_requires_a_new_continuation_token() {
+        use std::net::Ipv4Addr;
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = S3Store::new(&endpoint, "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        for (truncated, marker, expected) in [
+            (true, None, None),
+            (true, Some(""), None),
+            (true, Some("current"), None),
+            (true, Some("next"), Some(Some("next"))),
+            (false, None, Some(None)),
+        ] {
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(|req| {
+                    assert_eq!(req.method(), hyper::Method::GET);
+                    let token = marker
+                        .map(|v| format!("<NextContinuationToken>{v}</NextContinuationToken>"))
+                        .unwrap_or_default();
+                    let xml = format!(
+                        "<ListBucketResult><Name>mailblobs</Name><Prefix>tmp/</Prefix>\
+                         <KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
+                         <IsTruncated>{truncated}</IsTruncated>{token}</ListBucketResult>"
+                    );
+                    let response = Response::new(Full::new(Bytes::from(xml)));
+                    std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            };
+            let listing = store.list_page("tmp/", None, Some("current".into()), Some(1));
+            let ((), result) = tokio::time::timeout(super::DEFAULT_S3_HTTP_TIMEOUT, async {
+                tokio::join!(peer, listing)
+            })
+            .await
+            .unwrap();
+            match expected {
+                Some(next) => assert_eq!(result.unwrap().1.as_deref(), next),
+                None => assert!(result.is_err(), "{marker:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn continuation_failure_never_downgrades_a_versioned_listing() {
         use std::net::Ipv4Addr;
 
@@ -4389,6 +4455,17 @@ mod tests {
                                 .header("Last-Modified", "Mon, 02 Nov 2026 00:00:00 GMT")
                                 .body(Full::new(Bytes::from_static(b"0123456789")))
                                 .unwrap()
+                        } else if path.ends_with("/shifted") || path.ends_with("/short") {
+                            let span = if path.ends_with("/shifted") {
+                                "bytes 5-9/20"
+                            } else {
+                                "bytes 0-9/20"
+                            };
+                            Response::builder()
+                                .status(206)
+                                .header("Content-Range", span)
+                                .body(Full::new(Bytes::from_static(b"56789")))
+                                .unwrap()
                         } else if path.ends_with("/legacy-date") {
                             Response::builder()
                                 .status(200)
@@ -4422,6 +4499,13 @@ mod tests {
         // #320 item 3: read_prefix accepts 206 and truncates to requested prefix length.
         let prefix = store.read_prefix("partial", 5).await.expect("206 accepted");
         assert_eq!(prefix, b"01234");
+        for (key, length) in [("shifted", 5), ("partial", 11), ("short", 10)] {
+            assert_eq!(
+                store.read_prefix(key, length).await,
+                Err("S3 range did not cover requested prefix".into())
+            );
+        }
+        assert_eq!(store.read_prefix("legacy-date", 4).await.unwrap(), b"From");
         assert!(store.read_prefix("other", 5).await.is_err());
         assert!(store.blob_object("partial").await.is_err());
         assert!(store.blob_object("other").await.is_err());

@@ -374,8 +374,8 @@ async fn multiget_events(
     let req = xml::requested(Some(root));
     let mut seen = HashSet::new();
     let mut responses = vec![];
-    for href in root.children.iter().filter(|n| n.name == "href") {
-        let Some((href_cal, uid)) = parse_event_href(&href.text) else {
+    for href in root.dav_hrefs() {
+        let Some((href_cal, uid)) = parse_event_href(href) else {
             continue;
         };
         if calendar > 0 && href_cal != calendar {
