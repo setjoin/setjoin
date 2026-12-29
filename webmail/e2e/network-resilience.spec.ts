@@ -325,6 +325,9 @@ test.describe('Network resilience @user-parallel', () => {
       await expect(card).toHaveCount(1, { timeout: 10000 });
       expect(sawBoardQuery).toBe(true);
       await expect(card).toHaveAttribute('data-task-id', createdId);
+      // A push can start another refresh while the previous cards remain visible.
+      const board = page.locator('.kanban[aria-busy="false"]');
+      await expect(board.locator(`.task-card[data-task-id="${createdId}"]`)).toHaveCount(1);
       await expect(card).toBeVisible();
       expect(postCount).toBe(1);
     } finally {
