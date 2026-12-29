@@ -115,6 +115,28 @@ describe('parseSearch', () => {
 		expect(parseSearch('size:2G', mboxes)).toEqual({ minSize: 2 * 1024 ** 3 });
 	});
 
+	// Inbox workflows (#902) allow binary sizes through 1 TiB. Quick filters
+	// and saved searches can reach the query parser before Enter runs the preview.
+	it('keeps raw terabyte bounds when a quick filter is added', () => {
+		expect(parseSearch('larger:0.5t smaller:1TB is:flagged', mboxes)).toEqual({
+			minSize: 549_755_813_888,
+			maxSize: 1_099_511_627_776,
+			hasKeyword: '$flagged',
+		});
+	});
+
+	it('rounds a fractional terabyte in the raw size alias to the nearest byte', () => {
+		expect(parseSearch('size:0.1tB', mboxes)).toEqual({ minSize: 109_951_162_778 });
+		expect(parseSearch('larger:1TB', mboxes)).toEqual({ minSize: 1_099_511_627_776 });
+	});
+
+	it('keeps over-limit terabyte terms as text alongside valid filters', () => {
+		expect(parseSearch('larger:1.5T is:flagged smaller:2TB', mboxes)).toEqual({
+			text: 'larger:1.5T smaller:2TB',
+			hasKeyword: '$flagged',
+		});
+	});
+
 	it('in:/label: are aliases of tag:', () => {
 		expect(parseSearch('in:finance', mboxes)).toEqual({ inMailbox: 'mb9' });
 		expect(parseSearch('label:Projects', mboxes)).toEqual({ inMailbox: 'mb10' });

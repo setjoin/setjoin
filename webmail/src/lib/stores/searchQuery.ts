@@ -63,13 +63,14 @@ function parseDate(value: string): string | null {
 	return value || null;
 }
 
-// Parse a size like `5M`/`500K`/`2G` (optional leading `<`/`>`) into bytes.
-// ponytail: 1024-based; flip to 1000 if we ever mirror Gmail's suffix convention exactly.
-function parseSize(value: string): number | null {
-	const m = value.replace(/^[<>]/, '').match(/^(\d+(?:\.\d+)?)([kmg])?b?$/i);
+// Raw saved searches and quick filters bypass the typed preview's unit conversion.
+function parseSize(value: string): number | null | 'out-of-range' {
+	const m = value.replace(/^[<>]/, '').match(/^(\d+(?:\.\d+)?)([kmgt])?b?$/i);
 	if (!m) return null;
-	const mult = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[(m[2] || '').toLowerCase()] ?? 1;
-	return Math.round(parseFloat(m[1]) * mult);
+	const unit = (m[2] ?? '').toLowerCase();
+	const mult = { k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[unit] ?? 1;
+	const bytes = Math.round(parseFloat(m[1]) * mult);
+	return unit === 't' && bytes > 1024 ** 4 ? 'out-of-range' : bytes;
 }
 
 /**
@@ -124,12 +125,10 @@ export function parseSearch(raw: string, mailboxes: Mailbox[]): SearchFilter {
 		} else if (key === 'after' || key === 'newer' || key === 'newer_than') {
 			const d = parseDate(value);
 			if (d) filter.after = d;
-		} else if (key === 'larger' || key === 'size') {
+		} else if (key === 'larger' || key === 'size' || key === 'smaller') {
 			const b = parseSize(value);
-			if (b !== null) filter.minSize = b;
-		} else if (key === 'smaller') {
-			const b = parseSize(value);
-			if (b !== null) filter.maxSize = b;
+			if (b === 'out-of-range') bareWords.push(token);
+			else if (b !== null) filter[key === 'smaller' ? 'maxSize' : 'minSize'] = b;
 		} else {
 			// Unknown operator — keep the raw token as text rather than dropping it.
 			bareWords.push(token);
