@@ -51,14 +51,18 @@ function zeroEgress(policy: string | undefined): boolean {
 	return seen.includes('default-src') && seen.includes('connect-src');
 }
 
+function requireRendererPolicy(options: WasmHostOptions) {
+	if (Object.getOwnPropertyDescriptor(options, 'enabled')?.value !== true) throw new Error('Disabled');
+	if (!zeroEgress(options.rendererCsp)) throw new Error('InvalidCsp');
+}
+
 /**
  * Offline qualification only. The trusted dispatcher must bind this memory as
  * the module's sole linear memory and listen for channelSignal until close.
  * Close on grant, version or policy changes. No worker or asset is loaded here.
  */
 export function createWasmHostAdapter(options: WasmHostOptions = { enabled: false }) {
-	if (Object.getOwnPropertyDescriptor(options, 'enabled')?.value !== true) throw new Error('Disabled');
-	if (!zeroEgress(options.rendererCsp)) throw new Error('InvalidCsp');
+	requireRendererPolicy(options);
 	const { document, budget, wasmPath, integrity, tile, textLayer } = options;
 	const { admission } = pdfAdmissionState(document);
 	if (!document || admission === 'Rejected') throw new Error('Rejected');
@@ -66,7 +70,13 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	if (view.status !== 'ready' || !wasmPath || !integrity) throw new Error('InvalidViewport');
 	if (!budget) throw new Error('InvalidBudget');
 	const { memoryPages, timeoutMs } = budget;
-	const bridge = openWasmViewport({ ...document, admission }, { memoryPages, timeoutMs }, 'wasmQualification');
+	const version = { ...document, admission };
+	// Reading viewport inputs and copying the version can synchronously change policy or grants.
+	requireRendererPolicy(options);
+	if (options.document !== document || pdfAdmissionState(document).admission !== admission) {
+		throw new Error('Rejected');
+	}
+	const bridge = openWasmViewport(version, { memoryPages, timeoutMs }, 'wasmQualification');
 	const size = Object.freeze(view.tile);
 	const initial = Math.ceil(size.width * size.height * 4 / PAGE_BYTES);
 	if (initial > memoryPages) throw new Error('OutOfMemory');
