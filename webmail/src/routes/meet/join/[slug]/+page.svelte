@@ -113,7 +113,8 @@
 	}
 
 	function errText(e: unknown): string {
-		return e instanceof MeetError ? e.detail : t('common.error');
+		return e instanceof MeetError && typeof e.detail === 'string' && e.detail.trim()
+			? e.detail : t('common.error');
 	}
 
 	async function requestEntry(name: string) {
@@ -201,6 +202,10 @@
 				view = 'reconnecting';
 				closeOpeningRoom();
 			} else if (room === r && view === 'in-room') {
+				attempt++;
+				room = null;
+				view = 'reconnecting';
+				r.disconnect();
 				void handlePostDisconnect();
 			}
 		});
@@ -251,10 +256,8 @@
 		if (!current()) return;
 		reconciling = false;
 		if (outcome.kind === 'removed') {
-			room = null;
 			view = 'removed';
 		} else if (outcome.kind === 'ended') {
-			room = null;
 			view = 'ended';
 		} else if (outcome.kind === 'admitted') {
 			// med-shard3-021 (CWE-359): route the reconnect through the SAME
