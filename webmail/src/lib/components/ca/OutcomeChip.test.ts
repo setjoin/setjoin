@@ -79,13 +79,13 @@ describe('OutcomeChip', () => {
 		expect(screen.getByText('312', { exact: false })).toBeTruthy();
 	});
 
-	it('unknown/forward-compat outcome: renders HelpCircle + raw value + ca.outcome.unknown.tip (never crash)', () => {
-		const { container } = render(OutcomeChip, { props: { outcome: 'frobnicate' } });
+	it.each(['frobnicate', 'constructor', '__proto__'])('renders unknown outcome %s with its raw label', (outcome) => {
+		const { container } = render(OutcomeChip, { props: { outcome } });
 		// chip must exist and not throw
 		const chip = container.querySelector('[role="img"]');
 		expect(chip).not.toBeNull();
 		// raw value visible as label
-		expect(screen.getByText('frobnicate')).toBeTruthy();
+		expect(screen.getByText(outcome)).toBeTruthy();
 	});
 
 	it('chip has no CSS transition/animation on mount (chips appear with their row — §1)', () => {
