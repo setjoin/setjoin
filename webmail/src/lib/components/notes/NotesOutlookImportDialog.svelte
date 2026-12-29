@@ -62,13 +62,16 @@
 		? items.filter(item => item.state === 'missing_identity' || item.state === 'invalid_record')
 			.sort((a, b) => a.ordinal - b.ordinal) : []);
 	const identitiesValid = $derived.by(() => {
-		if (!Number.isSafeInteger(batch.totalItems) || batch.totalItems < 1) return false;
+		if (!readableItems) return false;
 		const ids = new SvelteSet<string>();
-		const ordinals = new SvelteSet<number>();
-		for (const { itemId, ordinal } of [...conflicts, ...invalid]) {
-			if (typeof itemId !== 'string' || !itemId || itemId.trim() !== itemId || ids.has(itemId)
-				|| !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > batch.totalItems || ordinals.has(ordinal)) return false;
+		for (const item of items) {
+			const itemId = item?.itemId;
+			if (typeof itemId !== 'string' || !itemId || itemId.trim() !== itemId || ids.has(itemId)) return false;
 			ids.add(itemId);
+		}
+		const ordinals = new SvelteSet<number>();
+		for (const { ordinal } of [...conflicts, ...invalid]) {
+			if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > batch.totalItems || ordinals.has(ordinal)) return false;
 			ordinals.add(ordinal);
 		}
 		return true;

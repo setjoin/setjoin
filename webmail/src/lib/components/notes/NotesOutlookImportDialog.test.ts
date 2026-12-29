@@ -167,6 +167,13 @@ describe('Outlook invalid note correction', () => {
 	};
 	const field = (name: string) => screen.getByRole('textbox', { name });
 
+	it('withholds a correction when an imported row claims the same item ID', () => {
+		setup({ items: [invalid, { ...invalid, state: 'imported', ordinal: 4 }] });
+		expect(screen.getByRole('dialog')).toHaveTextContent('incomplete or out of date');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save correction' })).toBeNull();
+	});
+
 	it.each([
 		{ itemId: missing.itemId }, { ordinal: missing.ordinal }, { itemId: ' ' }, { ordinal: 3 }
 	])('withholds corrections for ambiguous or invalid item coordinates %o', patch => {
@@ -436,6 +443,7 @@ describe('Outlook conflict review', () => {
 		{ batch: { ...batch, revision: 0 } },
 		{ batch: { ...batch, status: 'unexpected' } },
 		{ items: [conflict, null] as unknown as Props['items'] },
+		{ items: [conflict, second, { ...conflict, state: 'duplicate', ordinal: 5 }] },
 		{ items: [{ ...conflict, revision: 0 }, second] },
 		{ items: [{ ...conflict, pageRevision: null }, second] }
 	])('preserves an in-flight update through an invalid refresh %#', async refresh => {
