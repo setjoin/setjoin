@@ -9,6 +9,11 @@ describe('device-lockdown helpers', () => {
 		expect(enrollBadge('unenrolled').variant).toBe('neutral');
 	});
 
+	it.each(['constructor', 'toString', '__proto__'])('uses the neutral fallback for inherited key %s', (state) => {
+		expect(enrollBadge(state)).toEqual(enrollBadge('unenrolled'));
+		expect(actionsFor(state)).toEqual([]);
+	});
+
 	it('offers approve for a waiting device, revoke for approved, nothing for revoked', () => {
 		expect(actionsFor('enrolled')).toEqual(['approve', 'revoke']);
 		expect(actionsFor('approved')).toEqual(['revoke']);

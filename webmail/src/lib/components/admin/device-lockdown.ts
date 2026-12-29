@@ -22,7 +22,7 @@ const BADGE: Record<EnrollState, BadgeDef> = {
 };
 
 export function enrollBadge(state: string): BadgeDef {
-	return BADGE[state as EnrollState] ?? BADGE.unenrolled;
+	return typeof state === 'string' && Object.hasOwn(BADGE, state) ? BADGE[state as EnrollState] : BADGE.unenrolled;
 }
 
 // Which lifecycle actions are legal from a given state.

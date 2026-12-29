@@ -182,14 +182,16 @@
 		closeBusy = true;
 		try {
 			await closeAccessReview(id);
+			closeOpen = false;
+			await load();
+			if (detail?.campaign.id !== id || detail.campaign.status !== 'closed') return;
+			const applied = detail.items.filter((item) => item.decision === 'revoke' && item.appliedAt != null).length;
 			showToast(
 				t('admin.access_reviews.close_done', {
 					revoked: String(revoked),
-					applied: String(revoked)
+					applied: String(applied)
 				})
 			);
-			closeOpen = false;
-			await load();
 		} catch (e) {
 			const msg = parseError(e).message;
 			if (msg.includes('409') || msg.toLowerCase().includes('closed')) {

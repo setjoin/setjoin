@@ -41,5 +41,9 @@ describe('signin-trace helpers', () => {
 		expect(decisionVariant('block')).toBe('danger');
 		expect(decisionVariant('allow')).toBe('success');
 		expect(decisionVariant('step_up')).toBe('warning');
+		expect(decisionVariant('notify')).toBe('info');
+	});
+	it.each(['', 'allow ', 'unknown'])('keeps unrecognized decision "%s" neutral', (decision) => {
+		expect(decisionVariant(decision)).toBe('neutral');
 	});
 });

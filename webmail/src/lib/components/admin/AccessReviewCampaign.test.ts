@@ -350,6 +350,45 @@ describe('AccessReviewCampaign (behavioral)', () => {
 		expect(container.querySelector('.sj-arc-toggle')).toBeNull();
 	});
 
+	it('reports only revocations confirmed applied by the closed campaign', async () => {
+		const { showToast } = await import('$lib/components/ui');
+		const items = ITEMS.map((item) => ({ ...item, decision: item.isSso ? 'keep' : 'revoke' }));
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, items);
+		const panel = within(container);
+		const pending = Promise.withResolvers<{ campaign: CampaignLike; items: ItemLike[] }>();
+		mockGetAccessReview.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(panel.getByRole('button', { name: 'Close review' }));
+		const dialog = within(await panel.findByRole('dialog'));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Close review' }));
+		await waitFor(() => expect(mockGetAccessReview).toHaveBeenCalledTimes(2));
+		expect(showToast).not.toHaveBeenCalled();
+
+		pending.resolve({
+			campaign: { ...CLOSED_CAMPAIGN, id: OPEN_CAMPAIGN.id },
+			items: [
+				{ ...items[0], appliedAt: CLOSED_CAMPAIGN.closedAt },
+				{ ...items[1], appliedAt: CLOSED_CAMPAIGN.closedAt },
+				items[2]
+			]
+		});
+		await waitFor(() => expect(showToast).toHaveBeenCalledExactlyOnceWith(
+			t('admin.access_reviews.close_done', { revoked: '2', applied: '1' })
+		));
+	});
+
+	it('withholds the closure summary when the campaign cannot be refreshed', async () => {
+		const { showToast } = await import('$lib/components/ui');
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		const panel = within(container);
+		mockGetAccessReview.mockRejectedValueOnce(new Error('Refresh failed'));
+		await fireEvent.click(panel.getByRole('button', { name: 'Close review' }));
+		const dialog = within(await panel.findByRole('dialog'));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Close review' }));
+		expect(await panel.findByRole('alert')).toBeVisible();
+		expect(mockCloseAccessReview).toHaveBeenCalledExactlyOnceWith(OPEN_CAMPAIGN.id);
+		expect(showToast).not.toHaveBeenCalled();
+	});
+
 	// (d) Close confirm dialog shows revoked/kept/not-reviewed breakdown
 	it('(d) Close dialog shows revoked/kept/not-reviewed counts', async () => {
 		const mixedItems: ItemLike[] = [

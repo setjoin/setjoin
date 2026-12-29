@@ -36,7 +36,9 @@ export function decisionVariant(decision: string): Variant {
 			return 'warning';
 		case 'notify':
 			return 'info';
-		default:
+		case 'allow':
 			return 'success';
+		default:
+			return 'neutral';
 	}
 }

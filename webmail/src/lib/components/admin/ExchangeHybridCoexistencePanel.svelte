@@ -152,26 +152,30 @@
 	const mailFlow = $derived(health(plan?.mailFlow));
 	const freeBusy = $derived(health(plan?.freeBusy));
 	const healthy = $derived(mailFlow === 'healthy' && freeBusy === 'healthy');
+	const planRevision = $derived.by(() => {
+		if (!plan) return;
+		const { domain, revision } = plan;
+		if (validDomain(domain) && Number.isSafeInteger(revision) && revision >= 0) return { domain, revision };
+	});
 	const checkpoint = $derived.by(() => {
-		if (!plan || typeof waves === 'string') return;
-		const { domain, revision, mxFlipAfter, mxTarget } = plan;
-		if (!validDomain(domain) || !Number.isSafeInteger(revision) || revision < 0 ||
-			!Number.isSafeInteger(mxFlipAfter) || mxFlipAfter < 0 || mxFlipAfter > waves.rows.length) return;
+		if (!plan || !planRevision || typeof waves === 'string') return;
+		const { mxFlipAfter, mxTarget } = plan;
+		if (!Number.isSafeInteger(mxFlipAfter) || mxFlipAfter < 0 || mxFlipAfter > waves.rows.length) return;
 		if (mxTarget === 'exchange') {
 			if (waves.completed > mxFlipAfter || (waves.completed === mxFlipAfter && waves.next?.phase === 'migrating')) return;
 		} else if (mxTarget !== 'setjoin' || waves.completed < mxFlipAfter) return;
-		return { domain, revision, mxFlipAfter, mxTarget };
+		return { ...planRevision, mxFlipAfter, mxTarget };
 	});
 
 	type Result = 'pending' | 'sent' | 'failed';
 	const operations = new SvelteMap<string, { revision: number; batchId?: string; result: Result }>();
 	const operation = $derived(checkpoint && operations.get(checkpoint.domain.toLowerCase()));
 	const revisions = new SvelteMap<string, number>();
-	const latest = $derived(checkpoint ? revisions.get(checkpoint.domain.toLowerCase()) ?? -1 : -1);
+	const latest = $derived(planRevision ? revisions.get(planRevision.domain.toLowerCase()) ?? -1 : -1);
 	$effect.pre(() => {
-		// Progress can precede the first request from this panel.
-		if (checkpoint && checkpoint.revision > latest) {
-			revisions.set(checkpoint.domain.toLowerCase(), checkpoint.revision);
+		// A newer plan supersedes older actions even while its batches are unavailable.
+		if (planRevision && planRevision.revision > latest) {
+			revisions.set(planRevision.domain.toLowerCase(), planRevision.revision);
 		}
 	});
 	const result = $derived.by(() => {
@@ -230,7 +234,7 @@
 		} catch {
 			// A refresh received before the failure cannot reconcile an uncertain request.
 			const revision = Math.max(current.revision, revisions.get(key) ?? 0,
-				checkpoint?.domain.toLowerCase() === key ? checkpoint.revision : 0);
+				planRevision?.domain.toLowerCase() === key ? planRevision.revision : 0);
 			operations.set(key, { revision, batchId, result: 'failed' });
 		}
 	}

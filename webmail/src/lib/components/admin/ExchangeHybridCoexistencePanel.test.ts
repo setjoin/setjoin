@@ -283,6 +283,27 @@ describe('Irreversible MX cutover', () => {
 		expect(button('Start wave 2')).toBeEnabled();
 	});
 
+	it('retires older MX and wave actions when a newer plan arrives without batches', async () => {
+		const { rerender, onStartBatch, onMxCutover } = setup();
+		const switched = { ...plan, mxTarget: 'setjoin' as const, revision: 9 };
+		await rerender({ plan: switched, batches: null });
+		expect(screen.queryByRole('button')).toBeNull();
+
+		await rerender({ plan, batches });
+		expect(review()).toBeDisabled();
+		await fireEvent.click(review());
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await rerender({ plan: { ...switched, revision: 8 } });
+		const start = button('Start wave 2');
+		expect(start).toBeDisabled();
+		await fireEvent.click(start);
+		expect(onStartBatch).not.toHaveBeenCalled();
+		expect(onMxCutover).not.toHaveBeenCalled();
+
+		await rerender({ plan: switched });
+		expect(start).toBeEnabled();
+	});
+
 	it('does not restart a migrating wave from a delayed post-cutover revision', async () => {
 		const { onMxCutover, onStartBatch, rerender } = setup();
 		let resolve!: () => void;
@@ -356,6 +377,25 @@ describe('Irreversible MX cutover', () => {
 		expect(await screen.findByText(/Request unconfirmed/)).toHaveFocus();
 		expect(screen.queryByText(/private detail/)).toBeNull();
 		await rerender({ plan: { ...plan, revision: 8 } });
+		expect(review()).toBeDisabled();
+		await rerender({ plan: { ...plan, revision: 9 } });
+		expect(review()).toBeEnabled();
+		expect(onMxCutover).toHaveBeenCalledTimes(1);
+	});
+
+	it('requires a newer revision after a pending MX poll with unavailable batches and a failed request', async () => {
+		const { onMxCutover, rerender } = setup();
+		let reject!: () => void;
+		onMxCutover.mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail; }));
+		await fireEvent.click(review());
+		await typeDomain();
+		await fireEvent.click(button('Confirm MX cutover'));
+		await rerender({ plan: { ...plan, revision: 8 }, batches: null });
+		reject();
+		await tick();
+
+		await rerender({ batches });
+		expect(screen.getByRole('status')).toHaveTextContent('Request unconfirmed');
 		expect(review()).toBeDisabled();
 		await rerender({ plan: { ...plan, revision: 9 } });
 		expect(review()).toBeEnabled();
