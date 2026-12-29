@@ -25,7 +25,12 @@
 		const ids = pages.map((page) => page.id);
 		if (ids.length === prevKey.length && ids.every((id, i) => id === prevKey[i])) return;
 		prevKey = ids;
-		if (pendingFocus) pendingFocus.reordering = true;
+		const request = pendingFocus;
+		if (!request) return;
+		request.reordering = true;
+		$effect(() => {
+			if (prevKey === ids) request.reordering = false;
+		});
 	});
 
 	function handleBlur(event: FocusEvent) {
