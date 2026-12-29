@@ -90,19 +90,60 @@ impl GuardCore {
     }
 
     fn check_vault_key(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
-        let valid = match Self::meta_text(tx, "kek_check")? {
-            Some(ct) => matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")),
-            None => !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN
-                 ('kek_tier','kek_wrapped','kek_bio_wrapped','kek_domain_wrapped'))",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?,
-        };
-        if !valid {
-            return Err(GuardError::Crypto("keystore key mismatch".into()));
+        if let Some(ct) = Self::meta_text(tx, "kek_check")? {
+            if matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")) {
+                return Ok(());
+            }
+        } else if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN
+             ('kek_tier','kek_wrapped','kek_bio_wrapped','kek_domain_wrapped'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return self.check_raw_key(tx);
+        }
+        Err(GuardError::Crypto("keystore key mismatch".into()))
+    }
+
+    // Older raw-key handles could write under different roots, so one
+    // matching record cannot authorize a wipe of a vault without a sentinel.
+    fn check_raw_key(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
+        let mut stmt = tx.prepare(
+            "SELECT label, 1 FROM totp_accounts
+             UNION ALL SELECT value, 1 FROM meta WHERE key GLOB 'ss:*'
+             UNION ALL SELECT value, 0 FROM meta WHERE key='ecdh_sk_enc'
+             UNION ALL SELECT data_enc, 0 FROM vault_items",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, bool>(1)? {
+                let encoded: String = row.get(0)?;
+                let _value = Zeroizing::new(db::store::dec_text(&self.key, &encoded)?);
+            } else {
+                let encrypted: Vec<u8> = row.get(0)?;
+                let _value = Zeroizing::new(db::store::decrypt(&self.key, &encrypted)?);
+            }
         }
         Ok(())
+    }
+
+    // Pin the root with the first encrypted write so subsequent operations
+    // need only authenticate the sentinel, even before keystore enrollment.
+    fn encrypted_write<'a>(
+        &self,
+        conn: &'a Connection,
+    ) -> Result<rusqlite::Transaction<'a>, GuardError> {
+        let tx = self.active_transaction(conn)?;
+        if Self::meta_text(&tx, "kek_check")?.is_none() {
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key,value) VALUES ('vault_id',?1), ('kek_check',?2)",
+                rusqlite::params![
+                    hex::encode(rand::random::<[u8; 16]>()),
+                    db::store::enc_text(&self.key, "ok")?
+                ],
+            )?;
+        }
+        Ok(tx)
     }
 
     fn meta_text(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -118,7 +159,7 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let tx = self.active_transaction(&conn)?;
+        let tx = self.encrypted_write(&conn)?;
         db::store::insert_totp(
             &tx,
             &self.key,
@@ -170,7 +211,7 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let tx = self.active_transaction(&conn)?;
+        let tx = self.encrypted_write(&conn)?;
         if let Some(enc_sk) = tx
             .query_row("SELECT value FROM meta WHERE key='ecdh_sk_enc'", [], |r| {
                 r.get::<_, Vec<u8>>(0)
@@ -287,7 +328,7 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let tx = self.active_transaction(&conn)?;
+        let tx = self.encrypted_write(&conn)?;
         db::store::meta_set(&tx, &self.key, &key, &value)?;
         tx.commit()?;
         Ok(())
