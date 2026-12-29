@@ -6,7 +6,6 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import PdfSetPageRail from '$lib/components/pdf/PdfSetPageRail.svelte';
 	import PdfSetToolbar from '$lib/components/pdf/PdfSetToolbar.svelte';
-	import type { EnvelopeEvidence } from '$lib/components/pdfset/envelope-status/envelopeModel';
 	import PdfEnvelopeStatus from '$lib/components/pdfset/envelope-status/PdfEnvelopeStatus.svelte';
 	import PdfRedactionAuditGate from '$lib/components/pdfset/redaction-audit/PdfRedactionAuditGate.svelte';
 	import type { RedactionAudit } from '$lib/components/pdfset/redaction-audit/redactionAuditModel';
@@ -28,7 +27,6 @@
 		pdfPhaseAEnabled?: boolean;
 		pdfWasmEnabled?: boolean;
 		pdf?: PdfPageContext & {
-			envelopeEvidence?: EnvelopeEvidence;
 			wasm?: Omit<WasmHostOptions, 'enabled' | 'document'> & {
 				pageCount: number;
 				qualification?: WasmQualification;
@@ -176,9 +174,17 @@
 	const labels = $derived(pdfLabels[$locale]);
 
 	function run(command: PdfCommand, target = index) {
-		if (!hasAppGrant || data?.pdf) return;
-		selectedId = history.present[target].id;
-		history = applyCommand(history, command, target);
+		if (!hasAppGrant || data?.pdf || !Number.isSafeInteger(target)) return;
+		const page = history.present[target];
+		if (!page) return;
+		try {
+			history = applyCommand(history, command, target);
+		} catch (error) {
+			// A queued move can reach the boundary before the toolbar disables it.
+			if (error instanceof RangeError) return;
+			throw error;
+		}
+		selectedId = page.id;
 	}
 </script>
 
@@ -229,7 +235,7 @@
 							{#if phaseAEnabled}
 								{#if viewer.signed}
 									<PdfEnvelopeStatus featureEnabled={phaseAEnabled}
-										evidence={data.pdf.envelopeEvidence} />
+										evidence={viewer.envelopeEvidence} />
 								{/if}
 								<fieldset disabled={savingCopy} aria-label={copy.commitCopy}>
 									{#key currentRevision}

@@ -129,6 +129,31 @@ describe('PdfSet Phase A', () => {
 		expect(onSelect).not.toHaveBeenCalled();
 	});
 
+	it('keeps selection and redo when a second toolbar event arrives before the DOM updates', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		await fireEvent.click(action('Move later'));
+		expect(railButtons()[1]).toBe(first);
+		const earlier = action('Move earlier');
+		expect(earlier).toBeEnabled();
+		// Undo returns the selected page to the first position in the same turn.
+		action('Undo').click();
+		earlier.click();
+		await tick();
+		expect(railButtons()[0]).toBe(first);
+		expect(railButtons()[1]).toBe(second);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(action('Move earlier')).toBeDisabled();
+		expect(action('Undo')).toBeDisabled();
+		expect(action('Redo')).toBeEnabled();
+		await fireEvent.click(action('Redo'));
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		await fireEvent.keyDown(first, { key: 'r' });
+		expect(first).toHaveTextContent('90°');
+		expect(second).toHaveAccessibleName(/Source page 2\s+0°/);
+	});
+
 	it('leaves IME and canceled arrow keys out of thumbnail selection and history', async () => {
 		openShell();
 		const [first, second, third] = railButtons();

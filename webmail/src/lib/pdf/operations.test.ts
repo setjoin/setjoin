@@ -42,12 +42,25 @@ describe('PDF page references', () => {
 		expect(deleted[1].deleted).toBe(true);
 	});
 
-	it.each([-1, 3, 99, 0.5, NaN, Infinity, -Infinity])('rejects invalid index %s', (index) => {
+	it.each([
+		-1, 3, 99, 0.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '1' as never
+	])('rejects invalid index %s', (index) => {
 		expect(() => reorderPages(pages, index, 0)).toThrow(RangeError);
 		expect(() => reorderPages(pages, 0, index)).toThrow(RangeError);
 		expect(() => reorderPages(pages, index, index)).toThrow(RangeError);
 		expect(() => rotatePage(pages, index)).toThrow(RangeError);
 		expect(() => toggleDeletePage(pages, index)).toThrow(RangeError);
+	});
+
+	it('rejects missing slots even for a same-position move and refuses array-like input', () => {
+		const sparse = pages.slice();
+		Reflect.deleteProperty(sparse, 1);
+		expect(() => createHistory(sparse)).toThrow(TypeError);
+		expect(() => createHistory({ 0: pages[0], length: 1 } as never)).toThrow(TypeError);
+		expect(() => reorderPages(sparse, 1, 1)).toThrow(RangeError);
+		expect(() => reorderPages(sparse, 0, 1)).toThrow(RangeError);
+		expect(() => rotatePage(sparse, 1)).toThrow(RangeError);
+		expect(() => toggleDeletePage(sparse, 1)).toThrow(RangeError);
 	});
 
 	it('rejects page commands on an empty list and moves past either end', () => {
@@ -72,6 +85,44 @@ describe('PDF page references', () => {
 });
 
 describe('PDF command history', () => {
+	it('keeps only page metadata in history and leaves the source buffer untouched', () => {
+		const bytes = Uint8Array.of(0x25, 0x50, 0x44, 0x46, 0x0d, 0x0a, 0xff);
+		const original = bytes.slice();
+		const source = { ...pages[0], bytes };
+		const initial = createHistory([source, pages[1]]);
+		const moved = applyCommand(initial, 'moveLater', 0);
+		const rotated = applyCommand(moved, 'rotate', 1);
+		const deleted = applyCommand(rotated, 'toggleDelete', 1);
+		expect(initial.present).toStrictEqual([pages[0], pages[1]]);
+		expect(deleted.present[1]).toStrictEqual({ ...pages[0], rotationDeg: 90, deleted: true });
+		expect(undo(undo(undo(deleted))).present).toBe(initial.present);
+		expect(source.bytes).toStrictEqual(original);
+	});
+
+	it('preserves both history stacks on rejected commands and accepts a retry', () => {
+		const initial = createHistory(pages);
+		const moved = applyCommand(initial, 'moveLater', 0);
+		const rotated = applyCommand(moved, 'rotate', 1);
+		const current = undo(rotated);
+		const before = structuredClone(current);
+		for (const [command, index] of [
+			['moveEarlier', 0], ['moveLater', 2], ['rotate', NaN], ['toggleDelete', 3]
+		] as const) {
+			expect(() => applyCommand(current, command, index)).toThrow(RangeError);
+			expect(current).toStrictEqual(before);
+		}
+		for (const unsupported of ['extract', 'merge']) {
+			expect(() => applyCommand(current, unsupported as never, 1)).toThrow('Unknown PDF command');
+			expect(current).toStrictEqual(before);
+		}
+		expect(undo(current).present).toBe(initial.present);
+		expect(redo(current).present).toBe(rotated.present);
+		const retry = applyCommand(current, 'toggleDelete', 1);
+		expect(retry.present[1]).toEqual({ ...pages[0], deleted: true });
+		expect(retry.future).toEqual([]);
+		expect(current).toStrictEqual(before);
+	});
+
 	it('isolates the initial snapshot from the caller', () => {
 		const input = [{ ...pages[0] }];
 		const initial = createHistory(input);

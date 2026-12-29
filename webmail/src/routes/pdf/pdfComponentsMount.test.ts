@@ -178,6 +178,78 @@ describe('PDF page component opt-ins', () => {
 		expect(screen.queryByText(/Export blocked/)).toBeNull();
 	});
 
+	it('withdraws signed-byte verification when the envelope or restored payload disagrees', async () => {
+		const pdf = verifiedContext();
+		pdf.request = { ...pdf.request, overwrite: vi.fn(), deleteVersion: vi.fn() };
+		const digest = 'b'.repeat(64);
+		const opened = {
+			result: 'unwrapped', truncated: false, signatureVerified: true,
+			signedSha256: digest, unwrappedSha256: digest, signedByteLength: 2048, unwrappedByteLength: 2048
+		} as const;
+		const intact = { encrypted: true, signatureBytesPreserved: true };
+		function data(outerEnvelope?: typeof intact, evidence: PdfPageContext['envelopeEvidence'] = opened) {
+			const version = { ...pdf.version, signed: true, outerEnvelope };
+			return { pdfPhaseAEnabled: true, pdf: { ...pdf, version, envelopeEvidence: evidence } };
+		}
+		const { container, rerender } = render(Page, { data: data(intact) });
+		const status = () => container.querySelector('[data-envelope-status]');
+		expect(status()).toHaveAttribute('data-envelope-status', 'unwrapped_verified');
+		expect(screen.getByText(/Signature bytes preserved verbatim/)).toBeVisible();
+		for (const [change, expected] of [
+			[data(), 'signature_unverified'],
+			[data({ ...intact, encrypted: false }), 'signature_unverified'],
+			[data({ ...intact, signatureBytesPreserved: false }), 'signature_unverified'],
+			[data(intact, { ...opened, unwrappedSha256: 'c'.repeat(64) }), 'tampered'],
+			[data(intact, { ...opened, unwrappedByteLength: 2047 }), 'tampered'],
+			[data(undefined, { ...opened, truncated: true }), 'tampered'],
+			[data(undefined, { ...opened, result: 'wrong_key' }), 'wrong_key']
+		] as const) {
+			await rerender({ data: change });
+			expect(screen.getByText(/signature preservation are unverified/)).toBeVisible();
+			expect(status()).toHaveAttribute('data-envelope-status', expected);
+			expect(screen.queryByText('Signature verified')).toBeNull();
+			expect(screen.queryByRole('toolbar')).toBeNull();
+			for (const action of screen.getAllByRole('button')) expect(action).toBeDisabled();
+		}
+		await rerender({ data: data(intact) });
+		expect(status()).toHaveAttribute('data-envelope-status', 'unwrapped_verified');
+		for (const action of screen.getAllByRole('button')) expect(action).toBeDisabled();
+		// An unsigned claim cannot unlock an original that still carries signed envelope facts.
+		const version = { ...pdf.version, signed: false, outerEnvelope: intact };
+		await rerender({ data: { pdfPhaseAEnabled: true, pdf: { ...pdf, version } } });
+		expect(screen.getByText(/This PDF is unavailable/)).toBeVisible();
+		expect(screen.queryByRole('button')).toBeNull();
+		for (const handler of Object.values(pdf.request)) expect(handler).not.toHaveBeenCalled();
+	});
+
+	it('keeps the original locked until the last independent retention guard clears', async () => {
+		const pdf = verifiedContext();
+		const overwrite = vi.fn();
+		const deleteVersion = vi.fn();
+		function data(deleteProtected: boolean, legalHoldActive: boolean, wormActive: boolean) {
+			const protection = { ...pdf.version.protection, deleteProtected, legalHoldActive, wormActive };
+			const version = { ...pdf.version, protection };
+			return { pdf: { ...pdf, version, request: { overwrite, deleteVersion } } };
+		}
+		const { rerender } = render(Page, { data: data(false, false, false) });
+		const replace = screen.getByRole('button', { name: 'Overwrite original' });
+		const remove = screen.getByRole('button', { name: 'Delete version' });
+		expect(replace).toBeEnabled();
+		expect(remove).toBeEnabled();
+		for (const protectedData of [data(true, true, true), data(false, true, true), data(false, false, true)]) {
+			await rerender({ data: protectedData });
+			expect(replace).toBeDisabled();
+			expect(remove).toBeDisabled();
+			await fireEvent.click(replace);
+			await fireEvent.click(remove);
+		}
+		expect(overwrite).not.toHaveBeenCalled();
+		expect(deleteVersion).not.toHaveBeenCalled();
+		await rerender({ data: data(false, false, false) });
+		expect(replace).toBeEnabled();
+		expect(remove).toBeEnabled();
+	});
+
 	it('mounts the real status, blocked gate and offline viewport only for the current version', async () => {
 		const pdf = context();
 		pdf.version.signed = true;
