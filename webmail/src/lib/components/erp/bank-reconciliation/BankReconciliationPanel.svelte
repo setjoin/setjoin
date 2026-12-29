@@ -56,8 +56,16 @@
 		return parsed.ok ? reconcile(active, parsed, ledger) : parsed;
 	});
 	const rows = $derived(result?.ok ? result.rows : []);
+	let reviewKey: string | null = null;
 	// A fresh selection also detaches any outstanding preview from the next review.
 	$effect.pre(() => {
+		const key = rows.length ? JSON.stringify([
+			scopeKey, format, source,
+			rows.map(row => row.candidates.map(({ entry, confidence }) =>
+				[entry.id, entry.date, entry.reference, confidence]))
+		]) : null;
+		if (key === reviewKey) return;
+		reviewKey = key;
 		review = {
 			selected: rows.map(row => row.kind === 'suggested' ? row.candidates[0].entry.id : '')
 		};

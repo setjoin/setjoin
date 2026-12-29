@@ -82,6 +82,15 @@ describe('reconciliation preview', () => {
 		expect(validateSelection(rows, ['', 'L1'])).toEqual([{ statementId: 'S2', ledgerId: 'L1', confidence: 90 }]);
 	});
 
+	it('rejects overlapping statement rows even when they claim distinct ledger entries', () => {
+		const other = { ...ledger, id: 'L2' };
+		const rows = [...rank([ledger]), ...rank([other])];
+		const combined = { ...statement(), lines: rows.map(row => row.line) };
+		expect(reconcile(scope, combined, [ledger, other])).toStrictEqual({ ok: false, error: 'duplicate', row: 2 });
+		expect(validateSelection(rows, ['L1', 'L2'])).toBeNull();
+		expect(validateSelection(rows, ['', 'L2'])).toBeNull();
+	});
+
 	it('fails closed on duplicate or invalid in-scope ledger records', () => {
 		for (const entries of [[ledger, ledger], [{ ...ledger, date: '2026-11-31' }]]) {
 			expect(reconcile(scope, statement(), entries)).toEqual({ ok: false, error: 'ledger' });

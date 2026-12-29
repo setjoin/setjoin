@@ -219,6 +219,35 @@ describe('bank reconciliation preview', () => {
 		expect(button).toBeDisabled();
 	});
 
+	it('preserves a partial preview across equivalent refreshes and repeated matching', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onPreview = vi.fn(() => pending);
+		const second = { ...entry, id: 'L2', amountMinor: 750n, reference: 'R9' };
+		const { rerender } = render(Panel, { props: { ...props, ledger: [entry, second], onPreview } });
+		await parse(csv + '\nS2,2026-01-01,7.50,USD,R9');
+		const skip = screen.getByRole('combobox', { name: 'Ledger entry for S2' });
+		await fireEvent.change(skip, { target: { value: '' } });
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+
+		await rerender({ ledger: [{ ...second }, { ...entry }] });
+		expect(screen.getByRole('status')).toHaveTextContent('Transactions 2 · Selected 1 · No match 0 · Preparing preview');
+		expect(skip).toHaveValue('');
+		expect(button).toBeDisabled();
+		finish();
+		await pending;
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Find matches' }));
+		expect(button).toBeDisabled();
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1/);
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+
+		await rerender({ ledger: [] });
+		expect(screen.queryByRole('list', { name: 'Selected' })).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent(/^Transactions 2 · Selected 0 · No match 2$/);
+	});
+
 	it('allows retry after failure and isolates late completions across company changes', async () => {
 		let finish!: () => void;
 		const pending = new Promise<void>(resolve => { finish = resolve; });
