@@ -46,7 +46,12 @@ type Decision =
 	| { tx: null; denial: 'disabled' | 'unavailable' | 'groupRequired' | 'readOnly' };
 
 function validId(id: unknown): id is string {
-	return typeof id === 'string' && id.length > 0 && id.trim() === id;
+	return typeof id === 'string' && id.length > 0 && id.trim() === id &&
+		!/\p{Default_Ignorable_Code_Point}/u.test(id);
+}
+
+export function companyNameKey(name: string): string {
+	return name.replace(/\p{Default_Ignorable_Code_Point}/gu, '').trim().replace(/\s+/g, ' ').normalize();
 }
 
 function validRoles(roles: unknown): roles is readonly CompanyRole[] {
@@ -71,7 +76,7 @@ export function companyMatrix({ enabled, userId, memberships }: CompanyContext):
 			!rows.has(row.companyId) &&
 			row.status === 'active' &&
 			typeof row.companyName === 'string' &&
-			row.companyName.trim().length > 0 &&
+			companyNameKey(row.companyName).length > 0 &&
 			validRoles(row.roles);
 		rows.set(row.companyId, usable ? row : null);
 	}

@@ -99,6 +99,18 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
+	it('qualifies companies that differ only by a zero-width space in the picker and reports', async () => {
+		const first = { ...group, companyName: 'Linden' };
+		const second = { ...b, companyName: 'Lin\u200bden' };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second] } });
+		await fireEvent.click(company('Linden (a)'));
+		expect(company('Lin\u200bden (b)')).not.toBeChecked();
+		const report = screen.getByRole('combobox');
+		expect(within(report).getByRole('option', { name: 'Lin\u200bden (b)' })).toHaveValue('b');
+		await fireEvent.change(report, { target: { value: 'b' } });
+		expect(screen.getByRole('status')).toHaveTextContent('viewing Lin\u200bden (b) from Linden (a)');
+	});
+
 	it('updates ambiguous labels on refresh without discarding a draft in the same company', async () => {
 		const first = { ...group, companyName: 'Linden Works' };
 		const input = { ...props, memberships: [first, b], children: draft };
