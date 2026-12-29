@@ -173,8 +173,12 @@ pub(crate) async fn send(
         .send()
         .await
         .map_err(|e| format!("apns2 push: {}", scrub(&e.to_string())))?;
+    apns_result(response).await
+}
+
+async fn apns_result(response: reqwest::Response) -> Result<(), String> {
     if response.status().as_u16() == 200 {
-        let _ = response.bytes().await;
+        let _ = provider_body(response).await;
         return Ok(());
     }
     let status = response.status().as_u16();
@@ -184,8 +188,8 @@ pub(crate) async fn send(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body: serde_json::Value =
-        serde_json::from_slice(&response.bytes().await.unwrap_or_default()).unwrap_or_default();
+    let bytes = provider_body(response).await.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
     let reason = body["reason"].as_str().unwrap_or_default();
     Err(rejection(status, reason, &id))
 }
@@ -206,6 +210,53 @@ fn rejection(status: u16, reason: &str, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-loopback")]
+    #[test]
+    fn success_drains_data_but_stops_at_the_provider_limit() {
+        use std::future::Future;
+        use std::net::Ipv4Addr;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let case = async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            setjoin_tls::install_default_provider();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let request = tokio::spawn(client.get(url).send());
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(peer.read_line(&mut headers).await.unwrap(), 0);
+            }
+            peer.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let mut result = Box::pin(apns_result(request.await.unwrap().unwrap()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(result.as_mut().poll(&mut cx).is_pending());
+
+            // Withhold the terminating chunk. Only the byte limit should end the drain.
+            let drain = tokio::spawn(result);
+            let size = PROVIDER_BODY_LIMIT + 1;
+            let chunk = format!("{size:x}\r\n{}\r\n", "x".repeat(size));
+            peer.write_all(chunk.as_bytes()).await.unwrap();
+            assert_eq!(drain.await.unwrap(), Ok(()));
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), case)
+                    .await
+                    .unwrap();
+            });
+    }
 
     #[test]
     fn alert_limit_includes_json_and_base64_padding() -> Result<(), String> {

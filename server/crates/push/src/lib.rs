@@ -260,6 +260,25 @@ fn provider_client() -> Result<reqwest::Client, reqwest::Error> {
         .timeout(std::time::Duration::from_secs(10))
         .build()
 }
+
+const PROVIDER_BODY_LIMIT: usize = 64 * 1024;
+
+fn append_provider_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), &'static str> {
+    if chunk.len() > PROVIDER_BODY_LIMIT.saturating_sub(body.len()) {
+        return Err("response too large");
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn provider_body(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "unreadable response")? {
+        append_provider_chunk(&mut body, &chunk)?;
+    }
+    Ok(body)
+}
+
 async fn hms_send(app: &str, secret: &str, device: &str, payload: &[u8]) -> Result<(), String> {
     let data = hex(payload, HMS_DATA_BYTES).ok_or("hms: payload too large")?;
     let token = hms_oauth(app, secret).await.map_err(|e| scrub(&e))?;
@@ -279,10 +298,9 @@ async fn hms_send(app: &str, secret: &str, device: &str, payload: &[u8]) -> Resu
     if status != 200 {
         return Err(format!("hms: HTTP {status}"));
     }
-    let bytes = response
-        .bytes()
+    let bytes = provider_body(response)
         .await
-        .map_err(|_| "hms: unreadable response")?;
+        .map_err(|e| format!("hms: {e}"))?;
     hms_result(&bytes)
 }
 fn hms_result(bytes: &[u8]) -> Result<(), String> {
@@ -332,7 +350,7 @@ async fn fcm_send(
         .map_err(|e| format!("fcm send: {}", scrub(&e.to_string())))?;
     let status = response.status().as_u16();
     let error = if status == 404 {
-        response.bytes().await.ok()
+        provider_body(response).await.ok()
     } else {
         None
     };
@@ -442,8 +460,7 @@ async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
     if !response.status().is_success() {
         return Err(format!("hms oauth: HTTP {}", response.status().as_u16()));
     }
-    let bytes = response
-        .bytes()
+    let bytes = provider_body(response)
         .await
         .map_err(|e| format!("hms oauth decode: {e}"))?;
     let value: serde_json::Value =
@@ -518,10 +535,9 @@ async fn fcm_oauth(sa: &serde_json::Value) -> Result<Token, String> {
     if !status.is_success() {
         return Err(format!("oauth2: cannot fetch token: {status}"));
     }
-    let bytes = response
-        .bytes()
+    let bytes = provider_body(response)
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(|e| format!("oauth2: {e}"))?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     fcm_token(&value, now())
 }
@@ -553,6 +569,30 @@ fn fcm_token(value: &serde_json::Value, at: u64) -> Result<Token, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn provider_body_limit_applies_before_appending_each_chunk() -> Result<(), &'static str> {
+        let mut body = Vec::new();
+        assert_eq!(
+            append_provider_chunk(&mut body, &vec![0; PROVIDER_BODY_LIMIT + 1]),
+            Err("response too large")
+        );
+        assert!(body.is_empty());
+        append_provider_chunk(&mut body, &vec![0; PROVIDER_BODY_LIMIT - 1])?;
+        assert_eq!(
+            append_provider_chunk(&mut body, b"ab"),
+            Err("response too large")
+        );
+        assert_eq!(body.len(), PROVIDER_BODY_LIMIT - 1);
+        append_provider_chunk(&mut body, b"a")?;
+        assert_eq!(body.len(), PROVIDER_BODY_LIMIT);
+        assert_eq!(
+            append_provider_chunk(&mut body, b"b"),
+            Err("response too large")
+        );
+        assert_eq!(body.last(), Some(&b'a'));
+        Ok(())
+    }
 
     #[test]
     fn hex_payload_limits_count_encoded_values_and_fcm_key() {
