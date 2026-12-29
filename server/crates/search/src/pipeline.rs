@@ -1091,15 +1091,7 @@ where
             SearchVisibility::Live
         };
 
-        let mut headers = Vec::new();
-        if !from_addr.is_empty() {
-            headers.push(from_addr.clone());
-        }
-        if !from_name.is_empty() {
-            headers.push(from_name);
-        }
-        headers.extend(extract_json_address_strings(&to_json));
-        headers.extend(extract_json_address_strings(&cc_json));
+        let mut headers = mail_envelope_headers(&from_addr, from_name, &to_json, &cc_json);
 
         let mut identifiers = Vec::new();
         if !message_id.is_empty() {
@@ -1134,7 +1126,13 @@ where
             }
         }
 
-        let envelope_header_count = headers.len();
+        let mut attachment_headers = Vec::new();
+        if !crypto_sealed && !att_rows.is_empty() {
+            attachment_headers.clone_from(&headers);
+            if !subject.is_empty() {
+                attachment_headers.push(subject.clone());
+            }
+        }
         for arow in att_rows {
             let att_id: i64 = col(&arow, 0)?;
             let blob_sha: String = col(&arow, 1)?;
@@ -1211,11 +1209,7 @@ where
                         filename.clone()
                     },
                     body: indexable_text,
-                    headers: if crypto_sealed {
-                        Vec::new()
-                    } else {
-                        headers[..envelope_header_count].to_vec()
-                    },
+                    headers: attachment_headers.clone(),
                     identifiers: att_identifiers,
                     sort_i64: received_at.as_microsecond(),
                     sort_name: if crypto_sealed {
@@ -1267,7 +1261,8 @@ where
                         m.from_addr, m.is_deleted, m.held, \
                         coalesce(m.crypto_type = 'smime-encrypted', false), \
                         ma.id, ma.blob_sha256, coalesce(ma.filename, ''), ma.content_type, \
-                        et.extraction_status, et.extracted_text \
+                        et.extraction_status, et.extracted_text, \
+                        coalesce(m.from_name, ''), m.to_addrs::text, m.cc_addrs::text \
                    FROM public.message_attachments ma \
                    JOIN public.messages m \
                      ON m.id = ma.message_id AND m.received_at = ma.received_at \
@@ -1355,12 +1350,12 @@ where
                 .and(text_opt)
         };
 
-        let mut headers = Vec::new();
+        let from_name: String = col(row, 14)?;
+        let to_json: String = col(row, 15)?;
+        let cc_json: String = col(row, 16)?;
+        let mut headers = mail_envelope_headers(&from_addr, from_name, &to_json, &cc_json);
         if !subject.is_empty() {
             headers.push(subject);
-        }
-        if !from_addr.is_empty() {
-            headers.push(from_addr);
         }
         let identifiers = if crypto_sealed || filename.is_empty() {
             Vec::new()
@@ -2801,6 +2796,24 @@ async fn count_remaining_unindexed(
         None => (0, 0),
     };
     Ok((outbox_count.max(0) as u64, dirty_count.max(0) as u64))
+}
+
+fn mail_envelope_headers(
+    from_addr: &str,
+    from_name: String,
+    to_json: &str,
+    cc_json: &str,
+) -> Vec<String> {
+    let mut headers = Vec::new();
+    if !from_addr.is_empty() {
+        headers.push(from_addr.to_owned());
+    }
+    if !from_name.is_empty() {
+        headers.push(from_name);
+    }
+    headers.extend(extract_json_address_strings(to_json));
+    headers.extend(extract_json_address_strings(cc_json));
+    headers
 }
 
 fn extract_json_address_strings(raw_json: &str) -> Vec<String> {

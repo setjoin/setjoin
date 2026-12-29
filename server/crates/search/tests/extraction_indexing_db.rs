@@ -563,6 +563,14 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         None,
     )
     .await;
+    owner
+        .execute(
+            "UPDATE public.messages SET from_name = 'EnvelopeSender' \
+              WHERE mailbox_id = $1 AND id = $2 AND received_at = $3",
+            &[&mailbox_id, &msg_id, &ts],
+        )
+        .await
+        .expect("set distinct sender name");
 
     // 1. Encrypted ZIP
     let mut enc_zip = b"PK\x03\x04\x14\x00\x01\x00".to_vec();
@@ -730,6 +738,49 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         .await
         .expect("search valid docx content");
     assert_eq!(ok_hits.keys.len(), 1);
+
+    let envelope_query = CandidateQuery {
+        corpus: DocCorpus::MailAttachment,
+        scope_hint: ScopeHint::Mailbox(mailbox_id),
+        terms: NormalizedQuery::parse("Subject EnvelopeSender").expect("envelope query"),
+        visibility: SearchVisibility::Live,
+        limit: 10,
+        continuation: None,
+        metadata_only: false,
+        calculate_total: false,
+    };
+    let before = engine
+        .candidates(&envelope_query)
+        .await
+        .expect("parent index");
+    assert_eq!(before.keys.len(), 5);
+    assert!(before.keys.contains(&attachment_key(valid_id)));
+    enqueue_outbox(
+        worker.as_ref(),
+        DocCorpus::MailAttachment,
+        "upsert",
+        mailbox_id,
+        msg_id,
+        valid_id,
+        Some(ts),
+        None,
+    )
+    .await
+    .expect("enqueue attachment alone");
+    let reindexed = pipeline
+        .run_batch(&SearchIndexBatchPayload {
+            corpus: Some(DocCorpus::MailAttachment),
+            batch_limit: Some(50),
+        })
+        .await
+        .expect("attachment-only reindex");
+    assert_eq!(reindexed.upserted_docs, 1);
+    let after = engine
+        .candidates(&envelope_query)
+        .await
+        .expect("attachment index");
+    assert_eq!(after.keys.len(), 5);
+    assert!(after.keys.contains(&attachment_key(valid_id)));
 
     let updated = owner
         .execute(
