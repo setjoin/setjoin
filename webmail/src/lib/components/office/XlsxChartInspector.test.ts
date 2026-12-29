@@ -69,6 +69,25 @@ describe('XlsxChartInspector', () => {
 		}
 	);
 
+	it('withholds range reads and save when series visibility is not a boolean', async () => {
+		const series = { label: 'Online', range: 'Data!B2:B4', visible: 'false' as unknown as boolean };
+		const { chart, readRange, rerender } = setup({ series: [series] });
+		expect(screen.getByRole('status')).toHaveTextContent('Invalid chart series');
+		expect(screen.queryByRole('img')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save chart' })).toBeNull();
+		expect(readRange).not.toHaveBeenCalled();
+		await rerender({ chart: { ...chart, series: [{ ...series, visible: true }] } });
+		expect(readRange).toHaveBeenCalledWith(series.range);
+		expect(button('Save chart')).toBeEnabled();
+	});
+
+	it('keeps finite axis endpoints when rounding would overflow', () => {
+		setup({ axis: { min: -Number.MAX_VALUE, max: Number.MAX_VALUE } });
+		const ticks = screen.getByRole('img').querySelectorAll('text');
+		expect(ticks[0]).toHaveTextContent(String(-Number.MAX_VALUE));
+		expect(ticks[1]).toHaveTextContent(String(Number.MAX_VALUE));
+	});
+
 	it('updates chart geometry, titles and legend without mutating the supplied chart', async () => {
 		const { chart, onSave } = setup();
 		const svg = screen.getByRole('img');

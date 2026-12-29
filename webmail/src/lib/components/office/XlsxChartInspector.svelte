@@ -69,7 +69,10 @@
 	const palette = ['var(--accent)', 'var(--tag-teal-fg)', 'var(--tag-orange-fg)',
 		'var(--tag-rose-fg)', 'var(--tag-purple-fg)', 'var(--tag-blue-fg)'];
 	const color = (i: number) => palette[i % palette.length];
-	const tickLabel = (value: number) => Number(value.toPrecision(4)).toString();
+	function tickLabel(value: number) {
+		const rounded = Number(value.toPrecision(4));
+		return String(Number.isFinite(rounded) ? rounded : value);
+	}
 </script>
 
 <script lang="ts">
@@ -122,7 +125,16 @@
 		});
 		return copy;
 	}
-	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend)));
+	const invalidSeries = $derived.by(() => {
+		if (revoked) return false;
+		if (!Array.isArray(chart.series)) return true;
+		for (const series of chart.series) {
+			if (typeof series?.visible !== 'boolean' || typeof series.label !== 'string' ||
+				typeof series.range !== 'string' || (series.categories !== undefined && typeof series.categories !== 'string')) return true;
+		}
+		return false;
+	});
+	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend) || invalidSeries));
 	let draft = $derived(createDraft(revoked || unsupported ? undefined : chart, readOnly || revoked || unsupported));
 	let disabled = $derived(draft.locked || draft.saving);
 	let pie = $derived(draft.type === 'pie');
@@ -413,7 +425,8 @@
 			</div>
 		{/if}
 		<p role="status" aria-live="polite" aria-atomic="true" class:problem={!!error && !draft.locked}>
-			{revoked ? 'Access to this chart was revoked.' : unsupported ? 'Unsupported chart type or legend position.'
+			{revoked ? 'Access to this chart was revoked.' : invalidSeries ? 'Invalid chart series.'
+				: unsupported ? 'Unsupported chart type or legend position.'
 				: readOnly ? 'Read-only chart.' : draft.saving ? 'Saving chart…'
 				: error || `${visible.length} of ${draft.series.length} series visible.`}
 		</p>

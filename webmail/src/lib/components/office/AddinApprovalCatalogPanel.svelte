@@ -38,7 +38,10 @@
 	function actionFor(entry: AddinCatalogEntry): AddinAction | null {
 		if (entry.status === 'approved') return 'revoke';
 		if (entry.status !== 'pending' && entry.status !== 'revoked') return null;
-		if (!entry.hosts.length || !entry.hosts.every(supportedHost)) return null;
+		if (!entry.hosts.length) return null;
+		for (const host of entry.hosts) {
+			if (!supportedHost(host)) return null;
+		}
 		return 'approve';
 	}
 </script>
@@ -67,13 +70,13 @@
 	let notice = $state('');
 	let error = $state('');
 
-	const canManage = $derived(isAdmin && !!onDecision);
+	const canManage = $derived(isAdmin === true && typeof onDecision === 'function');
 	const term = $derived(query.trim().toLowerCase());
 	const visible = $derived(addins.filter(entry => {
 		if (statusFilter !== 'all' && entry.status !== statusFilter) return false;
 		return !term || [entry.name, entry.id, ...entry.scopes, ...entry.hosts,
-			...entry.hosts.map(host => supportedHost(host) ? hostNames[host] : hostNames.unsupported)]
-			.some(value => value.toLowerCase().includes(term));
+			...Array.from(entry.hosts, host => supportedHost(host) ? hostNames[host] : hostNames.unsupported)]
+			.some(value => typeof value === 'string' && value.toLowerCase().includes(term));
 	}));
 
 	function clearFilters() {
@@ -136,7 +139,7 @@
 			saving = false;
 		}
 		if (feedbackFor !== entry) return;
-		if (accepted) {
+		if (accepted === true) {
 			notice = action === 'approve' ? `Approved ${entry.name}.` : `Revoked access for ${entry.name}.`;
 		} else {
 			notice = '';
@@ -150,7 +153,7 @@
 	<div class="details">
 		<div class="line">
 			<span>Hosts</span>
-			{#each entry.hosts as host (host)}
+			{#each entry.hosts as host, index (index)}
 				{@const supported = supportedHost(host)}
 				<Badge label={supported ? hostNames[host] : hostNames.unsupported} variant={supported ? 'info' : 'danger'} />
 			{:else}

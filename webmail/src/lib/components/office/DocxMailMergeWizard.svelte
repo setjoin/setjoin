@@ -110,6 +110,7 @@
 	const validHeaders = $derived.by(() => {
 		const names = new SvelteSet<string>();
 		for (const header of source?.headers ?? []) {
+			if (typeof header !== 'string') return false;
 			const name = header.toLowerCase();
 			if (!name.trim() || names.has(name)) return false;
 			names.add(name);
@@ -120,15 +121,20 @@
 		...(validHeaders ? source?.headers ?? [] : []).map(value => ({ value, label: value }))]);
 
 	function matchColumn(name: string) {
+		if (!validHeaders) return '';
 		return source?.headers.find(header => header.toLowerCase() === name.toLowerCase()) ?? '';
 	}
 
 	// Preserve edits across host refreshes, but never apply them to a different sheet or schema.
 	const sheet = $derived(source?.format === 'xlsx' ? source.sheet : undefined);
+	const validFields = $derived(Array.isArray(placeholders) &&
+		uniqueBindings(placeholders, field => field?.name).length === placeholders.length &&
+		placeholders.every(field => typeof field.required === 'boolean'));
+	const mergeFields = $derived(validFields ? placeholders : []);
 	const schema = $derived(JSON.stringify([source?.id, source?.version, sheet, source?.headers, placeholders]));
 	let selection = $state.raw<{ schema: string; email: string; fields: string[] }>();
 	const recipientColumn = $derived(selection?.schema === schema ? selection.email : matchColumn('email'));
-	const mapping = $derived(selection?.schema === schema ? selection.fields : placeholders.map(field => matchColumn(field.name)));
+	const mapping = $derived(selection?.schema === schema ? selection.fields : mergeFields.map(field => matchColumn(field.name)));
 	const validRowIndices = $derived.by(() => {
 		const indices = new SvelteSet<number>();
 		for (const { rowIndex } of source?.rows ?? []) {
@@ -137,10 +143,11 @@
 		}
 		return true;
 	});
-	const mapped = $derived(!!source?.rows.length && supported(source) && validHeaders && validRowIndices && !!recipientColumn && mapping.every(Boolean));
+	const mapped = $derived(!!source?.rows.length && supported(source) && validHeaders && validFields &&
+		validRowIndices && !!recipientColumn && mapping.every(Boolean));
 
 	function setColumn(value: string, index?: number) {
-		if (locked || step !== 0) return;
+		if (locked || step !== 0 || !validFields) return;
 		const fields = [...mapping];
 		if (index !== undefined) fields[index] = value;
 		selection = { schema, email: index === undefined ? value : recipientColumn, fields };
@@ -387,9 +394,9 @@
 				<Select label="Data source" value={source.id} {options} disabled={locked}
 					onchange={e => { if (!locked) sourceId = e.currentTarget.value; }} />
 				<div class="fields">
-					<Select label="Recipient email" value={recipientColumn} options={columns} disabled={locked}
+					<Select label="Recipient email" value={recipientColumn} options={columns} disabled={locked || !validFields}
 						onchange={e => setColumn(e.currentTarget.value)} />
-					{#each placeholders as field, i (field.name)}
+					{#each mergeFields as field, i (field.name)}
 						<Select label={`«${field.name}»${field.required ? ' (required)' : ''}`}
 							value={mapping[i]} options={columns} disabled={locked}
 							onchange={e => setColumn(e.currentTarget.value, i)} />
@@ -398,6 +405,7 @@
 				{#if !supported(source)}<p role="alert">Choose a CSV file or an XLSX worksheet.</p>
 				{:else if !source.rows.length}<p role="alert">This source has no recipients.</p>
 				{:else if !validHeaders}<p role="alert">This source has blank or duplicate column names.</p>
+				{:else if !validFields}<p role="alert">This document has invalid or duplicate merge fields.</p>
 				{:else if !validRowIndices}<p role="alert">This source has invalid or duplicate row numbers.</p>
 				{:else if !mapped}<p>Choose a column for each field. Optional values may be blank.</p>{/if}
 			{/if}
@@ -417,7 +425,7 @@
 						{:else if column.key === 'values'}
 							{#if row.warnings.length}—
 							{:else}
-								{#each placeholders as field, i (field.name)}
+								{#each mergeFields as field, i (field.name)}
 									<div><strong>{field.name}</strong> {row.values[i] || '—'}</div>
 								{/each}
 							{/if}

@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** Word inspection uses document-wide paragraph indexes and section-relative page numbers. */
 export interface Heading {
 	paragraph: number;
@@ -50,7 +52,7 @@ export function validateToc(
 	headings: readonly Heading[],
 	entries: readonly TocEntry[],
 ): 'current' | 'stale' | 'broken' {
-	const targets = new Set<string>();
+	const targets = new SvelteSet<string>();
 	for (const { bookmark } of headings) {
 		if (!bookmark || !/^_Toc[A-Za-z0-9_]{0,36}$/.test(bookmark) || targets.has(bookmark)) {
 			return 'broken';
@@ -99,9 +101,10 @@ type Check =
 	| { state: 'broken'; reason: 'missing' | 'ambiguous' | 'mismatch' };
 
 function checkReference(ref: CrossReference, caption: Caption | null | undefined): Check {
-	if (!ref.target.trim() || caption === undefined) return { state: 'broken', reason: 'missing' };
+	if (typeof ref.target !== 'string' || !ref.target.trim() || caption === undefined) return { state: 'broken', reason: 'missing' };
 	if (!caption) return { state: 'broken', reason: 'ambiguous' };
-	if (caption.label !== ref.label ||
+	if ((ref.label !== 'Figure' && ref.label !== 'Table') || caption.label !== ref.label ||
+		(ref.kind !== 'pageNumber' && ref.kind !== 'object' && ref.kind !== 'text') ||
 		(ref.observedTarget !== undefined && ref.observedTarget !== ref.target)) {
 		return { state: 'broken', reason: 'mismatch' };
 	}
@@ -112,13 +115,14 @@ function checkReference(ref: CrossReference, caption: Caption | null | undefined
 		expected = String(caption.page);
 	} else {
 		expected = caption[ref.kind];
+		if (typeof expected !== 'string') return { state: 'broken', reason: 'mismatch' };
 	}
 	return { state: ref.cached === expected ? 'current' : 'stale', expected };
 }
 
 /** Preserve field order and repeated references. Duplicate targets cannot be disambiguated by text. */
 export function validateReferences(captions: readonly Caption[], references: readonly CrossReference[]) {
-	const targets = new Map<string, Caption | null>();
+	const targets = new SvelteMap<string, Caption | null>();
 	for (const caption of captions) {
 		targets.set(caption.target, targets.has(caption.target) ? null : caption);
 	}

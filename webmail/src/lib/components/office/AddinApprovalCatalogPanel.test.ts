@@ -90,6 +90,32 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(onDecision).not.toHaveBeenCalled();
 	});
 
+	it('requires explicit admin and decision booleans', async () => {
+		const onDecision = vi.fn(() => 'false' as unknown as boolean);
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins: [pending], isAdmin: 'false' as unknown as boolean, onDecision
+		});
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ isAdmin: true });
+		await fireEvent.click(button('Approve Brief writer'));
+		await fireEvent.click(button('Confirm approval'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not save');
+		expect(screen.queryByText('Approved Brief writer.')).toBeNull();
+	});
+
+	it('blocks approval when a host is missing and keeps revocation available during search', async () => {
+		const hosts = [...pending.hosts];
+		Reflect.deleteProperty(hosts, 1);
+		hosts.length = 3;
+		render(AddinApprovalCatalogPanel, {
+			addins: [{ ...pending, hosts }, { ...approved, hosts }], isAdmin: true, onDecision: () => true
+		});
+		expect(row(pending.name).queryByRole('button')).toBeNull();
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'unsupported' } });
+		expect(row(pending.name).getAllByText('Unsupported')).toHaveLength(2);
+		expect(button('Revoke Ledger sync')).toBeEnabled();
+	});
+
 	it('blocks unsupported approvals and policy blocks while allowing withdrawal of existing access', () => {
 		const oldGrant: AddinCatalogEntry = { ...approved, hosts: ['unsupported'] };
 		render(AddinApprovalCatalogPanel, {

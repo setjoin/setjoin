@@ -13,17 +13,20 @@
 	}
 
 	function readScan(scan: DocxMacroScan | null) {
-		if (!scan || typeof scan.safePreviewAvailable !== 'boolean') return null;
-		const { documentName, findings } = scan;
+		if (!scan || typeof scan !== 'object' || Array.isArray(scan) || !Object.hasOwn(scan, 'documentName') ||
+			!Object.hasOwn(scan, 'findings') || !Object.hasOwn(scan, 'safePreviewAvailable')) return null;
+		const { documentName, findings, safePreviewAvailable } = scan;
+		if (typeof safePreviewAvailable !== 'boolean') return null;
 		// Bound the display label before processing it. Never display paths or relationship targets.
 		if (typeof documentName !== 'string' || documentName.length > 512) return null;
 		const name = documentName.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').trim();
 		if (!name || /[\\/:]/.test(name)) return null;
 		if (!Array.isArray(findings) || !findings.length || findings.length > kinds.length) return null;
+		for (let i = 0; i < findings.length; i++) if (!Object.hasOwn(findings, i)) return null;
 		const blocked = kinds.filter(kind => findings.includes(kind));
 		// Unknown, duplicate or missing entries invalidate the entire report.
 		if (blocked.length !== findings.length) return null;
-		return { name, blocked, safePreviewAvailable: scan.safePreviewAvailable };
+		return { name, blocked, safePreviewAvailable };
 	}
 
 	const en = {
