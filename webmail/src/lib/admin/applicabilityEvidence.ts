@@ -45,7 +45,7 @@ export interface ApplicabilityEvidence {
 
 export interface ApplicabilityTarget {
 	readonly current: ApplicabilityScope;
-	/** Current receipts only. Competing receipts for a column require reconciliation. */
+	/** Current receipts only. Each column takes one receipt and each ID occurs once per report. */
 	readonly evidence: readonly ApplicabilityEvidence[];
 }
 
@@ -128,23 +128,33 @@ function decide(current: ApplicabilityScope, receipt: ApplicabilityEvidence, now
 	return { state: 'available', reason: 'verified' };
 }
 
-function evaluateTarget({ current, evidence }: ApplicabilityTarget, now: number): ApplicabilityRow {
+function scopedTarget({ current, evidence }: ApplicabilityTarget): ApplicabilityTarget {
 	// Version and binding changes must surface as stale. Unrelated scopes disclose nothing.
 	const receipts = evidence.filter(({ scope }) =>
 		scope.tenantId === current.tenantId && scope.appId === current.appId
 		&& scope.featureId === current.featureId && scope.platform === current.platform
 		&& scope.workflow === current.workflow
 	);
+	return { current, evidence: receipts };
+}
+
+function evaluateTarget(
+	{ current, evidence }: ApplicabilityTarget,
+	now: number,
+	receiptCounts: ReadonlyMap<number, number>
+): ApplicabilityRow {
 	const empty = { evidenceId: null, expected: null, actual: null };
+	const ambiguous = Object.freeze({ ...empty, state: 'pending', reason: 'ambiguous' } as const);
 	function cell(column: EvidenceColumn): EvidenceCell {
 		if (!validBinding(current)) return Object.freeze({ ...empty, state: 'unknown', reason: 'invalid_scope' });
-		const matches = receipts.filter((receipt) => receipt.column === column);
+		const matches = evidence.filter((receipt) => receipt.column === column);
 		if (!matches.length) return Object.freeze({ ...empty, state: 'unknown', reason: 'missing' });
-		if (matches.length > 1) return Object.freeze({ ...empty, state: 'pending', reason: 'ambiguous' });
+		if (matches.length > 1) return ambiguous;
 		const receipt = matches[0];
 		if (!Number.isSafeInteger(receipt.evidenceId) || receipt.evidenceId <= 0) {
 			return Object.freeze({ ...empty, state: 'unknown', reason: 'invalid_receipt' });
 		}
+		if (receiptCounts.get(receipt.evidenceId) !== 1) return ambiguous;
 		return Object.freeze({
 			...decide(current, receipt, now),
 			evidenceId: receipt.evidenceId,
@@ -175,9 +185,18 @@ export function evaluateApplicabilityEvidence(
 ): readonly ApplicabilityRow[] {
 	if (viewer.canReadEvidence !== true || !identifier(viewer.tenantId)) return Object.freeze([]);
 	const now = instant(asOf);
-	return Object.freeze(targets
+	const scoped = targets
 		.filter(({ current }) => current.tenantId === viewer.tenantId
 			&& [current.appId, current.featureId, current.platform, current.workflow, current.version]
 				.every(identifier))
-		.map((target) => evaluateTarget(target, now)));
+		.map(scopedTarget);
+
+	// Count before projecting so the first use of a shared receipt also requires review.
+	const receiptCounts = new Map<number, number>();
+	for (const { evidence } of scoped) {
+		for (const { evidenceId } of evidence) {
+			receiptCounts.set(evidenceId, (receiptCounts.get(evidenceId) ?? 0) + 1);
+		}
+	}
+	return Object.freeze(scoped.map((target) => evaluateTarget(target, now, receiptCounts)));
 }
