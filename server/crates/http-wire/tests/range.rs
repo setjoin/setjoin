@@ -93,6 +93,67 @@ fn conditional_tags_require_complete_lists_across_header_lines() {
 }
 
 #[test]
+fn matching_if_none_match_uses_method_and_discards_stream_framing() {
+    use hyper::body::Body as _;
+
+    for (method, status) in [
+        ("GET", StatusCode::NOT_MODIFIED),
+        ("HEAD", StatusCode::NOT_MODIFIED),
+        ("PUT", StatusCode::PRECONDITION_FAILED),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .header("if-none-match", "W/\"current\"")
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
+        let mut response = Response::builder()
+            .header("etag", "\"current\"")
+            .header("transfer-encoding", "chunked")
+            .header("trailer", "x-checksum")
+            .body(Full::new(Bytes::from_static(b"data")).boxed())
+            .unwrap();
+        assert_eq!(preconditions(&request, &mut response), None);
+        assert_eq!(response.status(), status);
+        assert!(response.body().is_end_stream());
+        assert!(!response.headers().contains_key("transfer-encoding"));
+        assert!(!response.headers().contains_key("trailer"));
+    }
+}
+
+#[test]
+fn dates_and_ranges_require_applicable_methods_and_unambiguous_fields() {
+    const DATE: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+    const EARLIER: &str = "Sun, 06 Nov 1994 08:49:36 GMT";
+    let check = |method: &str, fields: &[(&str, &str)]| {
+        let mut request = Request::builder().method(method);
+        for &(name, value) in fields {
+            request = request.header(name, value);
+        }
+        let request = request.body(Full::new(Bytes::new()).boxed()).unwrap();
+        let mut response = Response::builder()
+            .header("last-modified", DATE)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
+        let range = preconditions(&request, &mut response);
+        (response.status(), range)
+    };
+    let since = ("if-modified-since", DATE);
+    let before = ("if-unmodified-since", EARLIER);
+    let range = ("range", "bytes=0-1");
+    let full = (StatusCode::OK, Some(String::new()));
+    assert_eq!(check("HEAD", &[since]), (StatusCode::NOT_MODIFIED, None));
+    assert_eq!(
+        check("PUT", &[before]),
+        (StatusCode::PRECONDITION_FAILED, None)
+    );
+    assert_eq!(check("PUT", &[since, range]), full);
+    assert_eq!(check("HEAD", &[range]), full);
+    assert_eq!(check("GET", &[since, since]), full);
+    assert_eq!(check("PUT", &[before, before]), full);
+    assert_eq!(check("GET", &[range, ("range", "bytes=2-3")]), full);
+}
+
+#[test]
 fn validators_precede_ranges_and_require_a_strong_if_range_match() {
     let mut request = Request::builder()
         .header("range", "bytes=3-")

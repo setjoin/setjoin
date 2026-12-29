@@ -303,7 +303,7 @@ pub fn is_v2_path(path: &str) -> bool {
         || path.rsplit_once('/').is_some_and(|(base, raw)| {
             base.eq_ignore_ascii_case("/autodiscover/autodiscover.json/v1.0")
                 && !matches!(raw, "" | "." | "..")
-                && !raw.contains('\\')
+                && !raw.contains(['\\', '?', '#'])
                 && raw.split('%').skip(1).all(|part| {
                     part.starts_with("40") || part.starts_with("2B") || part.starts_with("2b")
                 })
@@ -324,7 +324,10 @@ pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol
 /// address is untrusted until matched to a verified mailbox or live alias.
 pub fn parse_v2_target(path: &str, query: &str) -> Result<(String, Protocol), Error> {
     // Include the '?' separating path and query in the request target.
-    if path.len().saturating_add(query.len()) >= MAX_URL_BYTES || !is_v2_path(path) {
+    if path.len().saturating_add(query.len()) >= MAX_URL_BYTES
+        || !is_v2_path(path)
+        || query.contains('#')
+    {
         return Err(InvalidUrl);
     }
     let mut address = None;
@@ -885,6 +888,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v2_distinguishes_uri_delimiters_from_mailbox_data() {
+        for delimiter in ['?', '#'] {
+            let path = format!("{JSON}/v1.0/Sam{delimiter}tag@example.org");
+            assert_eq!(parse_v2_target(&path, "Protocol=EWS"), Err(InvalidUrl));
+        }
+        assert_eq!(
+            parse_v2_target(JSON, "Email=Sam#tag@example.org&Protocol=EWS"),
+            Err(InvalidUrl)
+        );
+        assert_eq!(
+            parse_v2_request(
+                JSON,
+                "Email=Sam%23tag@example.org&Protocol=EWS",
+                "Sam#tag@example.org"
+            ),
+            Ok(Protocol::Ews)
+        );
     }
 
     #[test]

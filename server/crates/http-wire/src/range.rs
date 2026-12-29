@@ -1,17 +1,8 @@
 //! Go `net/http` byte-range and conditional precondition helpers.
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::{Request, Response, StatusCode};
-
-fn empty_body<E>() -> BoxBody<Bytes, E>
-where
-    E: Send + Sync + 'static,
-{
-    Full::new(Bytes::new())
-        .map_err(|never| match never {})
-        .boxed()
-}
+use http_body_util::combinators::BoxBody;
+use hyper::{Method, Request, Response, StatusCode};
 
 /// Same signed-64-bit grammar as Go `net/http`; the error distinguishes a valid
 /// but disjoint set (`Content-Range: bytes */size`, `Err(true)`) from a malformed
@@ -71,12 +62,12 @@ pub fn preconditions<E>(
 where
     E: Send + Sync + 'static,
 {
-    let get = |name: &str| {
-        req.headers()
-            .get(name)
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .unwrap_or_default()
+    let single = |name: &str| {
+        let mut values = req.headers().get_all(name).iter();
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
     };
+    let date = |name: &str| http_timestamp(single(name)?.to_str().ok()?);
     let get_tags = |name: &str| {
         let mut values = req.headers().get_all(name).iter();
         let mut tags = String::from_utf8_lossy(values.next()?.as_bytes()).into_owned();
@@ -101,38 +92,46 @@ where
         !etag_matches(&im, &etag, false)
     } else {
         modified
-            .zip(http_timestamp(&get("if-unmodified-since")))
+            .zip(date("if-unmodified-since"))
             .is_some_and(|(modified, since)| modified > since)
     };
-    if failed {
+    let retrieval = matches!(*req.method(), Method::GET | Method::HEAD);
+    let not_modified = if failed {
+        false
+    } else if let Some(inm) = get_tags("if-none-match") {
+        etag_matches(&inm, &etag, true)
+    } else {
+        retrieval
+            && modified
+                .zip(date("if-modified-since"))
+                .is_some_and(|(modified, since)| modified <= since)
+    };
+    if failed || (not_modified && !retrieval) {
         *response.status_mut() = StatusCode::PRECONDITION_FAILED;
-        response.headers_mut().remove("content-length");
         response.headers_mut().insert(
             "cache-control",
             hyper::header::HeaderValue::from_static("no-store"),
         );
-        *response.body_mut() = empty_body();
+        crate::problem::set_body(response, String::new());
         return None;
     }
-    let not_modified = if let Some(inm) = get_tags("if-none-match") {
-        etag_matches(&inm, &etag, true)
-    } else {
-        modified
-            .zip(http_timestamp(&get("if-modified-since")))
-            .is_some_and(|(modified, since)| modified <= since)
-    };
     if not_modified {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        for name in ["content-type", "content-length", "content-encoding"] {
+        for name in ["content-type", "content-encoding"] {
             response.headers_mut().remove(name);
         }
         if !etag.is_empty() {
             response.headers_mut().remove("last-modified");
         }
-        *response.body_mut() = empty_body();
+        crate::problem::set_body(response, String::new());
         return None;
     }
-    let range = get("range");
+    if req.method() != Method::GET {
+        return Some(String::new());
+    }
+    let range = single("range")
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .unwrap_or_default();
     let mut validators = req.headers().get_all("if-range").iter();
     let Some(value) = validators.next() else {
         return Some(range);
