@@ -9,11 +9,13 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
-use setjoin_pg::Type;
+use setjoin_contracts::command::CommitObservation;
+use setjoin_pg::{commit_failure_observation, StatementFailure, Type};
 use setjoin_workqueue::{
     ScheduleCredential, ScheduleOutcome, ScheduleRow, ScheduleSpec, ScheduleStore,
 };
@@ -454,14 +456,10 @@ impl ScheduleRunner {
             if let Some(task) = self.tasks.get(&row.task_name).cloned() {
                 let ctx_clone = ctx.clone();
                 let lease_secs = self.config.lease_secs;
-                set.spawn(async move {
-                    run_claimed_task(ctx_clone, task, row, lease_secs).await;
-                });
+                set.spawn(run_claimed_task(ctx_clone, task, row, lease_secs));
             }
         }
-        let mut result = Ok(());
-        join_schedules(&mut set, &mut result).await;
-        result.map(|()| count)
+        finish_tick(set, count).await
     }
 
     /// Run continuously until `ctx.cancel` fires, draining in-flight tasks cleanly
@@ -474,20 +472,20 @@ impl ScheduleRunner {
             return Ok(());
         }
 
-        let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut in_flight = JoinSet::new();
         let mut result = Ok(());
         let mut ticker = tokio::time::interval(self.config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             while let Some(res) = in_flight.try_join_next() {
-                record_schedule_exit(res, &mut result);
+                record_schedule_exit(res, &mut result, RunMode::Continuous);
             }
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => break,
                 Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    record_schedule_exit(res, &mut result);
+                    record_schedule_exit(res, &mut result, RunMode::Continuous);
                 }
                 _ = ticker.tick() => {
                     if ctx.cancel.is_cancelled() {
@@ -508,9 +506,9 @@ impl ScheduleRunner {
                                 if let Some(task) = self.tasks.get(&row.task_name).cloned() {
                                     let ctx_clone = ctx.clone();
                                     let lease_secs = self.config.lease_secs;
-                                    in_flight.spawn(async move {
-                                        run_claimed_task(ctx_clone, task, row, lease_secs).await;
-                                    });
+                                    in_flight.spawn(run_claimed_task(
+                                        ctx_clone, task, row, lease_secs,
+                                    ));
                                 }
                             }
                         }
@@ -527,30 +525,88 @@ impl ScheduleRunner {
         // lease release can hand them off immediately.
         tokio::select! {
             biased;
-            _ = join_schedules(&mut in_flight, &mut result) => {}
+            _ = join_schedules(&mut in_flight, &mut result, RunMode::Continuous) => {}
             _ = ctx.abort_inflight.cancelled() => {
                 in_flight.abort_all();
-                join_schedules(&mut in_flight, &mut result).await;
+                join_schedules(&mut in_flight, &mut result, RunMode::Continuous).await;
             }
         }
         result
     }
 }
 
-async fn join_schedules(tasks: &mut JoinSet<()>, result: &mut Result<(), String>) {
+#[derive(Clone, Copy)]
+enum RunMode {
+    Once,
+    Continuous,
+}
+
+async fn finish_tick(
+    mut tasks: JoinSet<Result<(), String>>,
+    claimed: usize,
+) -> Result<usize, String> {
+    let mut result = Ok(());
+    join_schedules(&mut tasks, &mut result, RunMode::Once).await;
+    result.map(|()| claimed)
+}
+
+async fn join_schedules(
+    tasks: &mut JoinSet<Result<(), String>>,
+    result: &mut Result<(), String>,
+    mode: RunMode,
+) {
     while let Some(joined) = tasks.join_next().await {
-        record_schedule_exit(joined, result);
+        record_schedule_exit(joined, result, mode);
     }
 }
 
 fn record_schedule_exit(
-    joined: Result<(), tokio::task::JoinError>,
+    joined: Result<Result<(), String>, tokio::task::JoinError>,
     result: &mut Result<(), String>,
+    mode: RunMode,
 ) {
-    let Err(error) = joined else { return };
-    if error.is_panic() {
-        eprintln!("worker_schedules task {} failed to join", error.id());
-        *result = Err("scheduled task failed to join".into());
+    match joined {
+        Ok(Err(error)) => {
+            eprintln!("worker_schedules: {error}");
+            if matches!(mode, RunMode::Once) && result.is_ok() {
+                *result = Err(error);
+            }
+        }
+        Err(error) if error.is_panic() => {
+            eprintln!("worker_schedules task {} failed to join", error.id());
+            *result = Err("scheduled task failed to join".into());
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Default)]
+struct LeaseCancellation {
+    token: CancellationToken,
+    committing: Arc<AtomicBool>,
+}
+
+impl LeaseCancellation {
+    fn lease_lost(&self) {
+        if !self.committing.load(Ordering::SeqCst) {
+            self.token.cancel();
+        }
+    }
+
+    async fn commit(
+        &self,
+        commit: impl Future<Output = Result<(), StatementFailure>>,
+    ) -> Result<(), StatementFailure> {
+        // complete_tx holds the row lock. A heartbeat can observe the cleared
+        // lease before the client receives the COMMIT acknowledgement.
+        self.committing.store(true, Ordering::SeqCst);
+        let result = commit.await;
+        if result.as_ref().is_err_and(|err| {
+            commit_failure_observation(err.sqlstate.as_deref()) == CommitObservation::RolledBack
+        }) {
+            self.committing.store(false, Ordering::SeqCst);
+        }
+        result
     }
 }
 
@@ -566,7 +622,7 @@ impl HeartbeatGuard {
         token: i64,
         owner: String,
         lease_secs: i32,
-        local_cancel: CancellationToken,
+        cancellation: LeaseCancellation,
         abort_inflight: CancellationToken,
     ) -> Self {
         let hb_interval = Duration::from_millis(((lease_secs.max(1) as u64) * 1000 / 3).max(100));
@@ -585,8 +641,10 @@ impl HeartbeatGuard {
                         match store.heartbeat(&name, token, &owner, lease_secs).await {
                             Ok(true) => {}
                             Ok(false) => {
-                                local_cancel.cancel();
-                                return;
+                                cancellation.lease_lost();
+                                if cancellation.token.is_cancelled() {
+                                    return;
+                                }
                             }
                             Err(err) => {
                                 eprintln!("worker_schedules heartbeat error task={name}: {err}");
@@ -625,10 +683,16 @@ enum AtomicSqlOutcome {
     AdvisoryBusy,
 }
 
-async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, lease_secs: i32) {
+async fn run_claimed_task(
+    ctx: TaskCtx,
+    task: ScheduledTask,
+    row: ScheduleRow,
+    lease_secs: i32,
+) -> Result<(), String> {
     let started = Instant::now();
     let timeout = Duration::from_secs(row.timeout_secs.clamp(1, 600) as u64);
-    let local_cancel = CancellationToken::new();
+    let cancellation = LeaseCancellation::default();
+    let local_cancel = &cancellation.token;
 
     // Track safe-to-release schedule lease for SQL tasks and safe callbacks.
     let safe_release = match &task.handler {
@@ -650,7 +714,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
         row.fencing_token,
         ctx.node_id.clone(),
         lease_secs,
-        local_cancel.clone(),
+        cancellation.clone(),
         ctx.abort_inflight.clone(),
     );
 
@@ -663,15 +727,16 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             // with non-blocking lease check, Release N advisory lock, and
             // atomic fenced completion at tx end (never holding FOR UPDATE
             // across long SQL so heartbeats renew freely!).
+            let worker_sql = run_worker_sql_atomic(&ctx, &row, sql, started, &cancellation);
             let exec_res = tokio::select! {
                 biased;
-                _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
+                _ = local_cancel.cancelled() => Ok(AtomicSqlOutcome::LeaseLost),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
                     // Keep lease_guard armed for supervisor shutdown release.
-                    return;
+                    return Ok(());
                 }
-                res = tokio::time::timeout(timeout, run_worker_sql_atomic(&ctx, &row, sql, started)) => {
+                res = tokio::time::timeout(timeout, worker_sql) => {
                     match res {
                         Ok(Ok(outcome)) => Ok(outcome),
                         Ok(Err(msg)) => Err((ScheduleOutcome::Error, msg)),
@@ -685,7 +750,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     if let Some(guard) = lease_guard {
                         guard.disarm();
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
                 Err(pair) => Some(pair),
@@ -697,21 +762,23 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
         } => {
             let Some(owner_pool) = &ctx.owner_pool else {
                 hb_guard.stop().await;
-                let _ = ctx
+                let released = ctx
                     .schedule_store
                     .release(&row.task_name, row.fencing_token, &ctx.node_id)
                     .await;
                 if let Some(guard) = lease_guard {
                     guard.disarm();
                 }
-                return;
+                return released
+                    .map(|_| ())
+                    .map_err(|_| format!("release schedule {} failed", row.task_name));
             };
             let exec_res = tokio::select! {
                 biased;
-                _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
+                _ = local_cancel.cancelled() => Ok(AtomicSqlOutcome::LeaseLost),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, async {
                     let mut tx = owner_pool
@@ -747,9 +814,13 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                         .await
                     {
                         Ok(true) => {}
-                        _ => {
+                        Ok(false) => {
                             let _ = tx.rollback().await;
                             return Ok(AtomicSqlOutcome::LeaseLost);
+                        }
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            return Err(err.to_string());
                         }
                     }
                     if let Err(err) = tx.execute(sql, &[]).await {
@@ -763,9 +834,13 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                         .await
                     {
                         Ok(true) => {}
-                        _ => {
+                        Ok(false) => {
                             let _ = tx.rollback().await;
                             return Ok(AtomicSqlOutcome::LeaseLost);
+                        }
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            return Err(err.to_string());
                         }
                     }
                     tx.commit().await.map_err(|e| e.message)?;
@@ -785,7 +860,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     if let Some(guard) = lease_guard {
                         guard.disarm();
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
                 Err(pair) => Some(pair),
@@ -798,7 +873,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, fut) => {
                     match res {
@@ -818,36 +893,55 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
 
     hb_guard.stop().await;
 
-    let Some((outcome, err_msg)) = finish_via_complete else {
-        if let Err(error) = ctx
+    let result = match finish_via_complete {
+        _ if local_cancel.is_cancelled() => Ok(()),
+        None => ctx
             .schedule_store
             .release(&row.task_name, row.fencing_token, &ctx.node_id)
             .await
-        {
-            eprintln!("release busy schedule {}: {error}", row.task_name);
+            .map(|_| ())
+            .map_err(|_| format!("release schedule {} failed", row.task_name)),
+        // A missing commit reply or timeout after complete_tx is not evidence
+        // of a handover. Leave the fenced row for reconciliation or expiry.
+        _ if cancellation.committing.load(Ordering::SeqCst) => {
+            Err(format!("schedule {} commit unconfirmed", row.task_name))
         }
-        if let Some(guard) = lease_guard {
-            guard.disarm();
+        Some((outcome, err_msg)) => {
+            let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+            let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec).await;
+            let err_opt = (!err_msg.is_empty()).then_some(err_msg.as_str());
+            let failed = !matches!(outcome, ScheduleOutcome::Ok);
+            let completed = ctx
+                .schedule_store
+                .complete(
+                    &row.task_name,
+                    row.fencing_token,
+                    &ctx.node_id,
+                    outcome,
+                    duration_ms,
+                    err_opt,
+                    &next_due,
+                )
+                .await;
+            completion_result(&row.task_name, failed, completed)
         }
-        return;
     };
-    let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
-    let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec).await;
-    let err_opt = (!err_msg.is_empty()).then_some(err_msg.as_str());
-    let _ = ctx
-        .schedule_store
-        .complete(
-            &row.task_name,
-            row.fencing_token,
-            &ctx.node_id,
-            outcome,
-            duration_ms,
-            err_opt,
-            &next_due,
-        )
-        .await;
     if let Some(guard) = lease_guard {
         guard.disarm();
+    }
+    result
+}
+
+fn completion_result<E>(
+    name: &str,
+    failed: bool,
+    completed: Result<bool, E>,
+) -> Result<(), String> {
+    match completed {
+        Err(_) => Err(format!("complete schedule {name} failed")),
+        Ok(false) => Ok(()),
+        Ok(true) if failed => Err(format!("scheduled task {name} failed")),
+        Ok(true) => Ok(()),
     }
 }
 
@@ -856,11 +950,12 @@ async fn run_worker_sql_atomic(
     row: &ScheduleRow,
     sql: &str,
     started: Instant,
+    cancellation: &LeaseCancellation,
 ) -> Result<AtomicSqlOutcome, String> {
     let purge = row.task_name == "chat-purge-expired";
     // Every attempt rechecks the lease, takes the transaction advisory lock,
     // executes the reducer and fences completion under the original timeout.
-    let attempt = || run_worker_sql_attempt(ctx, row, sql, started, purge);
+    let attempt = || run_worker_sql_attempt(ctx, row, sql, started, purge, cancellation);
     let result = if purge {
         crate::retry_cleanup(attempt).await
     } else {
@@ -875,6 +970,7 @@ async fn run_worker_sql_attempt(
     sql: &str,
     started: Instant,
     purge: bool,
+    cancellation: &LeaseCancellation,
 ) -> Result<AtomicSqlOutcome, setjoin_pg::StatementFailure> {
     let timeout = Duration::from_secs(row.timeout_secs.clamp(1, 600) as u64);
     let mut tx = if purge {
@@ -969,7 +1065,7 @@ async fn run_worker_sql_attempt(
     };
 
     if completed {
-        tx.commit().await?;
+        cancellation.commit(tx.commit()).await?;
         Ok(AtomicSqlOutcome::Completed)
     } else {
         let _ = tx.rollback().await;
@@ -1000,24 +1096,98 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn post_commit_heartbeat_cannot_cancel_worker_completion() {
+        let cancellation = LeaseCancellation::default();
+        let heartbeat = cancellation.clone();
+        let commit = cancellation.commit(async move {
+            heartbeat.lease_lost();
+            tokio::task::yield_now().await;
+            Ok(())
+        });
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.token.cancelled() => false,
+            result = commit => result.is_ok(),
+        };
+        assert!(result);
+        cancellation.lease_lost();
+        assert!(!cancellation.token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn lease_loss_cancels_before_commit_and_after_a_retryable_abort() {
+        let first = LeaseCancellation::default();
+        first.lease_lost();
+        assert!(first.token.is_cancelled());
+
+        let retry = LeaseCancellation::default();
+        let abort = StatementFailure {
+            sqlstate: Some("40001".into()),
+            message: String::new(),
+            hint: None,
+        };
+        assert!(retry.commit(std::future::ready(Err(abort))).await.is_err());
+        retry.lease_lost();
+        assert!(retry.token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn missing_commit_reply_is_not_a_lease_handover() {
+        let cancellation = LeaseCancellation::default();
+        let lost_reply = StatementFailure {
+            sqlstate: None,
+            message: String::new(),
+            hint: None,
+        };
+        let result = cancellation
+            .commit(std::future::ready(Err(lost_reply)))
+            .await;
+        cancellation.lease_lost();
+        assert!(result.is_err());
+        assert!(!cancellation.token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn tick_counts_lost_fences_and_only_continuous_tolerates_task_errors() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async { completion_result("lost", false, Ok::<_, ()>(false)) });
+        tasks.spawn(async { completion_result("done", false, Ok::<_, ()>(true)) });
+        assert_eq!(finish_tick(tasks, 2).await, Ok(2));
+
+        for failure in [
+            completion_result("failed", true, Ok::<_, ()>(true)),
+            completion_result("unconfirmed", false, Err(())),
+        ] {
+            assert!(failure.is_err());
+            let mut once = Ok(());
+            record_schedule_exit(Ok(failure.clone()), &mut once, RunMode::Once);
+            assert_eq!(once, failure);
+            let mut continuous = Ok(());
+            record_schedule_exit(Ok(failure), &mut continuous, RunMode::Continuous);
+            assert_eq!(continuous, Ok(()));
+        }
+    }
+
+    #[tokio::test]
     async fn schedule_join_reports_panics_and_drains_siblings() {
-        let mut tasks = JoinSet::<()>::new();
+        let mut tasks = JoinSet::<Result<(), String>>::new();
         tasks.spawn(async { panic!("failed schedule") });
         let finished = CancellationToken::new();
         let sibling = finished.clone();
         tasks.spawn(async move {
             tokio::task::yield_now().await;
             sibling.cancel();
+            Ok(())
         });
         let mut result = Ok(());
-        join_schedules(&mut tasks, &mut result).await;
+        join_schedules(&mut tasks, &mut result, RunMode::Once).await;
         assert_eq!(result, Err("scheduled task failed to join".into()));
         assert!(finished.is_cancelled());
 
         tasks.spawn(std::future::pending());
         tasks.abort_all();
         let mut aborted = Ok(());
-        join_schedules(&mut tasks, &mut aborted).await;
+        join_schedules(&mut tasks, &mut aborted, RunMode::Once).await;
         assert_eq!(aborted, Ok(()));
     }
 
