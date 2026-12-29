@@ -49,18 +49,37 @@ impl DriveWatch {
         }
     }
 
-    fn should_send(&self, user: i64, node: i64, op: &str) -> bool {
-        let now = Instant::now();
-        let mut recent = self.recent.lock().unwrap();
-        let key = (user, node, op.to_owned());
-        if recent
-            .get(&key)
-            .is_some_and(|t| now.duration_since(*t) < WINDOW)
-        {
-            return false;
+    async fn notify_once(
+        &self,
+        user: i64,
+        node: i64,
+        op: &str,
+        send: impl Future<Output = Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let cache = || self.recent.lock().map_err(|_| "drive watch cache poisoned");
+        let reserved_at = {
+            let mut recent = cache()?;
+            let now = Instant::now();
+            let key = (user, node, op.to_owned());
+            if recent
+                .get(&key)
+                .is_some_and(|t| now.duration_since(*t) < WINDOW)
+            {
+                return Ok(());
+            }
+            recent.insert(key, now);
+            now
+        };
+        if let Err(error) = send.await {
+            // A later window may already have replaced this reservation.
+            let mut recent = cache()?;
+            let key = (user, node, op.to_owned());
+            if recent.get(&key) == Some(&reserved_at) {
+                recent.remove(&key);
+            }
+            return Err(error);
         }
-        recent.insert(key, now);
-        true
+        Ok(())
     }
 
     /// Ignore unrecognized events and deliver recognized events to current watchers.
@@ -96,20 +115,24 @@ impl DriveWatch {
                 "{{\"nodeId\":{node},\"op\":{},\"spaceId\":{space}}}",
                 serde_json::to_string(&op)?
             );
+            let mut result = Ok(());
             for row in users {
                 let user: i64 = row.get(0);
-                if !self.should_send(user, node, &op) {
-                    continue;
+                let send = async {
+                    let channel = format!("drive-watch:{user}");
+                    client
+                        .query_typed(
+                            sql::WATCH_PG_NOTIFY.sql,
+                            &[(&channel, Type::TEXT), (&out, Type::TEXT)],
+                        )
+                        .await?;
+                    Ok(())
+                };
+                if let Err(error) = self.notify_once(user, node, &op, send).await {
+                    result = Err(error);
                 }
-                let channel = format!("drive-watch:{user}");
-                let _ = client
-                    .query_typed(
-                        sql::WATCH_PG_NOTIFY.sql,
-                        &[(&channel, Type::TEXT), (&out, Type::TEXT)],
-                    )
-                    .await;
             }
-            Ok(())
+            result
         }
         .await;
         drop(client);
@@ -163,5 +186,29 @@ impl DriveWatch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_lock_notification_does_not_suppress_the_next_event() -> Result<(), Error> {
+        let watch = DriveWatch::new(String::new());
+        let failed = async { Err("delivery failed".into()) };
+        assert!(watch.notify_once(1, 2, "lock", failed).await.is_err());
+
+        let mut delivered = 0;
+        for _ in 0..2 {
+            watch
+                .notify_once(1, 2, "lock", async {
+                    delivered += 1;
+                    Ok(())
+                })
+                .await?;
+        }
+        assert_eq!(delivered, 1);
+        Ok(())
     }
 }
