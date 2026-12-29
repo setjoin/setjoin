@@ -93,7 +93,12 @@ fn require_direct_user(
     impersonator: Option<ActorId>,
     agent_grant: Option<&str>,
 ) -> Result<(), Error> {
-    if guest || impersonator.is_some() || agent_grant.is_some() || user != admin {
+    if guest
+        || impersonator.is_some()
+        || agent_grant.is_some()
+        || user != admin
+        || user.1 == Generation(0)
+    {
         return Err(Error::Forbidden);
     }
     Ok(())
@@ -362,6 +367,11 @@ mod tests {
         assert_eq!(
             require_direct_user(session, session, false, None, None),
             Ok(())
+        );
+        let zero = (actor, Generation(0));
+        assert_eq!(
+            require_direct_user(zero, zero, false, None, None),
+            Err(Error::Forbidden)
         );
         for (admin, guest, impersonator, grant) in [
             (session, true, None, None),
