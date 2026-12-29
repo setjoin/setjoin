@@ -89,6 +89,12 @@ fn telemetry_requires_canonical_fields_and_enforces_per_device_quota() {
     assert!(!limiter.admitted(42));
 }
 
+#[test]
+fn telemetry_denies_an_unrepresentable_quota_window() {
+    let limiter = TelemetryRateLimiter::new(1, Duration::MAX);
+    assert!(!limiter.admitted(42));
+}
+
 #[derive(Default)]
 struct MockSecEventStore {
     current_generation: Option<i32>,
@@ -203,6 +209,36 @@ async fn secevents_runner_settles_done_and_retry_over_store_seam() {
     assert_eq!(store.settled_retry.lock().unwrap().len(), 1);
     assert_eq!(store.settled_retry.lock().unwrap()[0].0, 2);
     assert_eq!(store.settled_retry.lock().unwrap()[0].1, 11);
+}
+
+#[tokio::test]
+async fn secevents_cancellation_settles_only_the_current_claim() {
+    struct StopOnDelivery(tokio::sync::watch::Sender<bool>);
+    impl Sink for StopOnDelivery {
+        fn deliver(&self, _: Event) -> SinkFuture<'_> {
+            Box::pin(async move {
+                self.0.send_replace(true);
+                Ok(())
+            })
+        }
+    }
+
+    let event = |id| Event {
+        id,
+        event_type: "changed".into(),
+        payload: "{}".into(),
+        attempts: 1,
+    };
+    let store = MockSecEventStore {
+        claimed: Mutex::new(vec![(event(1), 10), (event(2), 11)]),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let runner = SecurityEventRunner::new(store, Some(Arc::new(StopOnDelivery(tx))));
+    runner.tick(&rx).await;
+    let store = runner.store();
+    assert_eq!(*store.settled_done.lock().unwrap(), [(1, 10)]);
+    assert_eq!(*store.claimed.lock().unwrap(), [(event(2), 11)]);
 }
 
 #[tokio::test]

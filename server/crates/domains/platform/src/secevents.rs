@@ -163,6 +163,9 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
         }
         let mut broken = false;
         for _ in 0..self.drain_batch {
+            if *cancelled.borrow() {
+                return;
+            }
             match self.process_one(cancelled).await {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -175,7 +178,7 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
                 }
             }
         }
-        if !broken {
+        if !broken && !*cancelled.borrow() {
             broken = self.terminalize_exhausted(cancelled).await;
         }
         if !broken {
