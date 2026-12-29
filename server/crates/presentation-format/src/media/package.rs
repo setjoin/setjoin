@@ -218,9 +218,15 @@ impl Reader<'_> {
         // PowerPoint commonly pairs p14:media with an a:*File compatibility
         // link. It may corroborate the embed but cannot supply one itself.
         for link in properties
-            .children()
-            .filter(|n| is_el(*n, A_NS, "audioFile") || is_el(*n, A_NS, "videoFile"))
+            .descendants()
+            .filter(|n| *n != media && is_media(*n))
         {
+            if is_el(link, A_NS, "quickTimeFile") {
+                return Err(MediaError::ExternalOrLinked);
+            }
+            if link.parent_element() != Some(properties) || link.has_attribute((R_NS, "embed")) {
+                return Err(MediaError::InvalidRelationship);
+            }
             let other = link
                 .attribute((R_NS, "link"))
                 .and_then(|s| rels.get(s))
@@ -260,6 +266,7 @@ fn is_media(n: Node<'_, '_>) -> bool {
         || is_el(n, A_NS, "wavAudioFile")
         || is_el(n, A_NS, "audioFile")
         || is_el(n, A_NS, "videoFile")
+        || is_el(n, A_NS, "quickTimeFile")
 }
 
 fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
@@ -474,6 +481,32 @@ mod tests {
         assert!(slide.contains(r#"<p:cTn repeatCount="indefinite"/>"#));
         package.entries.remove(SLIDE);
         assert_eq!(entries, package.entries);
+    }
+
+    #[test]
+    fn inserted_media_must_fit_drawingml_transform_ranges() {
+        let original = Fixture::standard().bytes();
+        let deck = inspect(&original);
+        let source = mp3_package();
+        let audio = &source.entries[PART];
+        let min = -27_273_042_329_600;
+        let max = 27_273_042_316_900;
+        for bounds in [
+            Bounds { x: min - 1, ..BOX },
+            Bounds { y: max + 1, ..BOX },
+            Bounds { w: max + 1, ..BOX },
+            Bounds { h: max + 1, ..BOX },
+        ] {
+            assert_eq!(
+                deck.insert_media(CUE, bounds, "audio/mpeg", audio, 0, None),
+                Err(MediaError::InvalidPresentation)
+            );
+        }
+        let bounds = Bounds::new(min, max, max, 1).unwrap();
+        let copy = deck
+            .insert_media(CUE, bounds, "audio/mpeg", audio, 0, None)
+            .unwrap();
+        assert_eq!(inspect(&copy).payload(CUE), Some(audio.as_slice()));
     }
 
     #[test]
@@ -830,6 +863,39 @@ mod tests {
                 }]
             );
             assert!(deck.payload(CUE).is_none());
+        }
+    }
+
+    #[test]
+    fn compatibility_links_cannot_hide_unresolved_media_references() {
+        for (link, error) in [
+            (
+                r#"<a:quickTimeFile r:link="missing"/>"#,
+                MediaError::ExternalOrLinked,
+            ),
+            (
+                r#"<p:extLst><p:ext uri="test"><a:audioFile r:link="missing"/></p:ext></p:extLst>"#,
+                MediaError::InvalidRelationship,
+            ),
+            (
+                r#"<a:audioFile r:link="audio" r:embed="missing"/>"#,
+                MediaError::InvalidRelationship,
+            ),
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, r#"<a:audioFile r:link="audio"/>"#, link);
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(deck.to_bytes(), Err(error.clone()));
+            assert_eq!(
+                deck.diagnostics(),
+                &[MediaDiagnostic {
+                    id: Some(CUE),
+                    error
+                }]
+            );
+            assert!(deck.payload(CUE).is_none());
+            assert_eq!(deck.original_bytes(), bytes);
         }
     }
 

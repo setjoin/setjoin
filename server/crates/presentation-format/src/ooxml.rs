@@ -23,6 +23,15 @@ pub(crate) const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_XML_NODES: u32 = 250_000;
 pub(crate) const MAX_XML_DEPTH: usize = 64;
 
+pub(crate) fn valid_drawing_transform(x: i64, y: i64, cx: i64, cy: i64) -> bool {
+    let coordinate = -27_273_042_329_600..=27_273_042_316_900;
+    let extent = 0..=27_273_042_316_900;
+    coordinate.contains(&x)
+        && coordinate.contains(&y)
+        && extent.contains(&cx)
+        && extent.contains(&cy)
+}
+
 /// Read a required part's raw bytes.
 pub(crate) fn part_bytes<'a>(entries: &'a Entries, part: &str) -> Result<&'a [u8], ReadOnlyReason> {
     entries.get(part).map(Vec::as_slice).ok_or_else(|| {

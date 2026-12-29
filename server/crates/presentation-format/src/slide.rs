@@ -139,6 +139,12 @@ pub(crate) fn parse_slide_with_number(
     let mut transition: Option<SlideTransition> = None;
     let mut timing = None;
     for candidate in element_children(root) {
+        if timing.is_some() && !is_el(candidate, PM_NS, "timing") {
+            return Err(slide_reason(format!(
+                "{part}: {} follows p:timing",
+                element_label(candidate)
+            )));
+        }
         if is_el(candidate, PM_NS, "cSld") {
             if c_sld.replace(candidate).is_some() {
                 return Err(slide_reason(format!("{part}: duplicate p:cSld")));

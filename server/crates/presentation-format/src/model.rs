@@ -885,12 +885,15 @@ fn parse_relationship_part(
                 format!("{part}: Relationship element has children"),
             ));
         }
-        let id = candidate.attribute("Id").ok_or_else(|| {
-            ro(
-                ReadOnlyCode::InconsistentPresentation,
-                format!("{part}: Relationship has no Id"),
-            )
-        })?;
+        let id = candidate
+            .attribute("Id")
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ro(
+                    ReadOnlyCode::InconsistentPresentation,
+                    format!("{part}: Relationship has no Id"),
+                )
+            })?;
         let kind = candidate.attribute("Type").ok_or_else(|| {
             ro(
                 ReadOnlyCode::InconsistentPresentation,
@@ -975,6 +978,19 @@ fn validate_part_root<'a>(
     Ok(doc)
 }
 
+fn validate_master_or_layout_id(entry: Node<'_, '_>) -> Result<(), ReadOnlyReason> {
+    if entry
+        .attribute("id")
+        .is_some_and(|raw| !matches!(raw.trim_ascii().parse::<u32>(), Ok(2_147_483_648..)))
+    {
+        return Err(ro(
+            ReadOnlyCode::UnsupportedPresentation,
+            format!("{} has an invalid numeric id", element_label(entry)),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_master_layouts(
     part: &str,
     root: Node<'_, '_>,
@@ -1002,6 +1018,7 @@ fn validate_master_layouts(
                 ),
             ));
         }
+        validate_master_or_layout_id(entry)?;
         let rid = entry
             .attribute((R_NS, "id"))
             .filter(|id| !id.trim().is_empty())
@@ -1494,6 +1511,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                 ),
             ));
         }
+        validate_master_or_layout_id(candidate)?;
         let rid = candidate.attribute((R_NS, "id")).ok_or_else(|| {
             ro(
                 ReadOnlyCode::UnsupportedPresentation,
@@ -1527,7 +1545,12 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                 ),
             ));
         }
-        master_parts.insert(rel.resolved.clone());
+        if !master_parts.insert(rel.resolved.clone()) {
+            return Err(ro(
+                ReadOnlyCode::InconsistentPresentation,
+                format!("duplicate slide master part {}", rel.resolved),
+            ));
+        }
     }
     for rid in &master_rids {
         let rel = presentation_rels
@@ -2128,7 +2151,8 @@ pub(crate) fn section_id_list_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::fixture::{Fixture, MASTER_PART, PRESENTATION_PART};
+    use crate::ooxml::MC_NS;
+    use crate::tests::fixture::{Fixture, MASTER_PART, PRESENTATION_PART, PRESENTATION_RELS_PART};
     use crate::tests::{editable, unzip};
     use crate::{
         AnimationEffect, AnimationStartMode, AnimationStep, AnimationTimeline, FocusTarget,
@@ -2200,6 +2224,64 @@ mod tests {
     }
 
     #[test]
+    fn slide_layout_relationship_requires_a_nonblank_id() {
+        for id in ["", "  "] {
+            let mut fixture = Fixture::standard();
+            fixture.replace(
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"Id="rId1""#,
+                &format!(r#"Id="{id}""#),
+            );
+            let bytes = fixture.bytes();
+            let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+            assert!(refused.has_code(ReadOnlyCode::InconsistentPresentation));
+            assert_eq!(refused.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn master_and_layout_ids_use_the_upper_unsigned_range() {
+        for (part, old) in [
+            (PRESENTATION_PART, "2147483648"),
+            (MASTER_PART, "2147483649"),
+        ] {
+            for id in ["2147483647", "4294967296", "bad", "4294967295"] {
+                let mut fixture = Fixture::standard();
+                fixture.replace(part, old, id);
+                let bytes = fixture.bytes();
+                if id == "4294967295" {
+                    assert!(crate::open(bytes).is_editable());
+                } else {
+                    let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+                    assert!(refused.has_code(ReadOnlyCode::UnsupportedPresentation));
+                    assert_eq!(refused.original_bytes(), bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_master_relationships_cannot_alias_one_part() {
+        let mut fixture = Fixture::standard();
+        fixture.replace(
+            PRESENTATION_PART,
+            "</p:sldMasterIdLst>",
+            r#"<p:sldMasterId id="2147483650" r:id="rId9"/></p:sldMasterIdLst>"#,
+        );
+        fixture.replace(
+            PRESENTATION_RELS_PART,
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="rId9" Type="{RT_SLIDE_MASTER}" Target="/{MASTER_PART}"/></Relationships>"#
+            ),
+        );
+        let bytes = fixture.bytes();
+        let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+        assert!(refused.has_code(ReadOnlyCode::InconsistentPresentation));
+        assert_eq!(refused.original_bytes(), bytes);
+    }
+
+    #[test]
     fn master_layout_entries_require_distinct_layout_relationships() {
         // The master already lists rId1 (layout). Its rId2 targets the theme.
         for (attribute, code) in [
@@ -2250,6 +2332,35 @@ mod tests {
             ),
         );
         (fixture, timeline)
+    }
+
+    #[test]
+    fn slide_transitions_must_precede_animation_timing() {
+        let (_, timeline) = timed_fixture("");
+        let timing = timeline.to_xml();
+        for transition in [
+            "<p:transition/>".to_owned(),
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="{MC_NS}" xmlns:p14="{P14_NS}"><mc:Choice Requires="p14"><p:transition/></mc:Choice><mc:Fallback><p:transition/></mc:Fallback></mc:AlternateContent>"#
+            ),
+        ] {
+            let mut fixture = Fixture::standard();
+            fixture.replace(
+                FIRST_SLIDE,
+                "</p:sld>",
+                &format!("{transition}{timing}</p:sld>"),
+            );
+            assert!(crate::open(fixture.bytes()).is_editable());
+            fixture.replace(
+                FIRST_SLIDE,
+                &format!("{transition}{timing}"),
+                &format!("{timing}{transition}"),
+            );
+            let bytes = fixture.bytes();
+            let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+            assert!(refused.has_code(ReadOnlyCode::UnsupportedSlide));
+            assert_eq!(refused.original_bytes(), bytes);
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::model::{
 };
 use crate::ooxml::{
     append_child_markup, child, element_children, insert_attr, is_el, parse_xml, part_text,
-    replace_element_inner, splice, xml_escape_attr, A_NS, PKG_REL_NS, PM_NS,
+    replace_element_inner, splice, valid_drawing_transform, xml_escape_attr, A_NS, PKG_REL_NS, PM_NS,
 };
 use crate::slide;
 
@@ -1804,14 +1804,17 @@ fn namespace_decl(parent: Node<'_, '_>, prefix: &str, uri: &str) -> String {
     }
 }
 
-fn xfrm_children(ns: &str, geometry: Geometry) -> (String, String) {
-    (
+fn xfrm_children(ns: &str, geometry: Geometry) -> Result<(String, String), EditError> {
+    if !valid_drawing_transform(geometry.x, geometry.y, geometry.width, geometry.height) {
+        return Err(invalid_edit("placeholder exceeds DrawingML limits"));
+    }
+    Ok((
         format!(r#"<a:off{ns} x="{}" y="{}"/>"#, geometry.x, geometry.y),
         format!(
             r#"<a:ext{ns} cx="{}" cy="{}"/>"#,
             geometry.width, geometry.height
         ),
-    )
+    ))
 }
 
 /// Persist one layout or master placeholder geometry override.
@@ -1838,7 +1841,7 @@ pub(crate) fn set_placeholder_geometry(
     let updated = if let Some(xfrm) =
         child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm"))
     {
-        let (off, ext) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry);
+        let (off, ext) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry)?;
         replace_element_inner(&xml, xfrm.range(), &format!("{off}{ext}"))
             .ok_or_else(|| invalid_edit(format!("{part}: could not rewrite a:xfrm")))?
     } else {
@@ -1949,7 +1952,7 @@ fn insert_shape_transform(
 ) -> Result<String, EditError> {
     let props = child(shape, PM_NS, "spPr");
     let ns = namespace_decl(props.unwrap_or(shape), "a", A_NS);
-    let (off, ext) = xfrm_children("", geometry);
+    let (off, ext) = xfrm_children("", geometry)?;
     let xfrm = format!("<a:xfrm{ns}>{off}{ext}</a:xfrm>");
     if let Some(sp_pr) = props {
         // CT_ShapeProperties puts xfrm before any existing children.
@@ -1996,7 +1999,7 @@ fn complete_xfrm_inner(
         raw.get(open_end + 1..close)
             .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm range")))?
     };
-    let (off_markup, ext_markup) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry);
+    let (off_markup, ext_markup) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry)?;
     let inner_start = xfrm_range
         .start
         .checked_add(open_end)
@@ -2646,6 +2649,32 @@ mod tests {
             );
             assert!(deck.text(part).contains(&first));
         }
+    }
+
+    #[test]
+    fn out_of_range_placeholder_transforms_leave_history_unchanged() {
+        let mut deck = Fixture::standard();
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+        let mut doc = editable(deck.bytes());
+        let selector = PlaceholderRef::by_idx(7);
+        let before = doc.to_bytes().unwrap();
+        let min = -27_273_042_329_600;
+        let max = 27_273_042_316_900;
+        for geometry in [
+            Geometry::new(min - 1, 0, 1, 1),
+            Geometry::new(0, max + 1, 1, 1),
+            Geometry::new(0, 0, max + 1, 1),
+            Geometry::new(0, 0, 1, max + 1),
+        ] {
+            assert!(matches!(
+                doc.set_placeholder_geometry(LAYOUT_PART, selector, geometry),
+                Err(EditError::InvalidEdit(_))
+            ));
+        }
+        assert!(!doc.can_undo());
+        assert_eq!(doc.to_bytes().unwrap(), before);
+        doc.set_placeholder_geometry(LAYOUT_PART, selector, Geometry::new(min, max, 0, max))
+            .unwrap();
     }
 
     #[test]
