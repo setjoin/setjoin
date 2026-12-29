@@ -931,12 +931,13 @@ impl OutboundWorker {
                 skip_tls,
                 pqc_enabled: policy_pqc_enabled,
             };
+            let mut recipient_error = String::new();
             for host in hosts {
                 final_host = host;
                 if mta_enforce && mta_policy.as_ref().is_some_and(|p| !p.matches(&final_host)) {
-                    last_error =
+                    recipient_error =
                         format!("MTA-STS enforce: MX {final_host} not in policy for {domain}");
-                    final_result = Err(last_error.clone().into());
+                    final_result = Err(recipient_error.clone().into());
                     continue;
                 }
                 final_result = match self
@@ -961,12 +962,15 @@ impl OutboundWorker {
                 match &final_result {
                     Ok(_) => break,
                     Err(e) => {
-                        last_error = format!("delivery to {address} failed: {}", e.error);
+                        recipient_error = format!("delivery to {address} failed: {}", e.error);
                         if e.disposition == Disposition::Uncertain {
                             break;
                         }
                     }
                 }
+            }
+            if final_result.is_err() {
+                last_error = recipient_error;
             }
             let uncertain =
                 matches!(&final_result, Err(e) if e.disposition == Disposition::Uncertain);

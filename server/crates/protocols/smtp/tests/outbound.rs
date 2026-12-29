@@ -23,6 +23,15 @@ async fn partial_delivery_names_the_accepted_recipient() {
 }
 
 #[tokio::test]
+async fn successful_mx_fallback_preserves_the_failed_recipient_diagnostic() {
+    let mut cases: serde_json::Value =
+        serde_json::from_str(include_str!("../oracle/outbound-partial-requests.json")).unwrap();
+    cases[0]["mx"]["dest.test"] = serde_json::json!(["first.dest.test.", "mx.dest.test."]);
+    cases[0]["replies"]["first.dest.test."] = serde_json::json!("450 unavailable");
+    replay(&cases.to_string(), "partial-first-rejected").await;
+}
+
+#[tokio::test]
 async fn failed_recipients_retry_and_bounce_on_schedule() {
     let corpus = include_str!("../oracle/outbound-retry-requests.json");
     for case in support::cases(corpus, 7) {
