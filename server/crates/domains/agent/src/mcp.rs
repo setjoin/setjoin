@@ -28,6 +28,18 @@ pub enum McpDispatch {
     Accepted,
 }
 
+fn request_id(req: &Value) -> Result<Option<Value>, McpDispatch> {
+    match req.get("id") {
+        None => Ok(None),
+        Some(id) if id.is_string() || id.is_i64() || id.is_u64() => Ok(Some(id.clone())),
+        Some(_) => Err(McpDispatch::JsonResponse(rpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request",
+        ))),
+    }
+}
+
 pub fn agent_me(agent: &AgentPrincipal) -> AgentMeResponse {
     AgentMeResponse {
         user_id: agent.user().get(),
@@ -65,24 +77,27 @@ pub async fn handle_jsonrpc(
         return McpDispatch::JsonResponse(rpc_error(Value::Null, -32700, "Parse error"));
     };
 
+    let id = match request_id(&req) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
     if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return McpDispatch::JsonResponse(rpc_error(
-            req.get("id").cloned().unwrap_or(Value::Null),
+            id.unwrap_or(Value::Null),
             -32600,
             "Invalid Request",
         ));
     }
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return McpDispatch::JsonResponse(rpc_error(
-            req.get("id").cloned().unwrap_or(Value::Null),
+            id.unwrap_or(Value::Null),
             -32600,
             "Invalid Request",
         ));
     };
-    let id = req.get("id").cloned();
 
     // JSON-RPC notifications omit `id`.
-    if id.is_none() || id == Some(Value::Null) && method.starts_with("notifications/") {
+    let Some(rpc_id) = id else {
         if method == "notifications/initialized" {
             let _ = record_agent_audit(
                 tx,
@@ -97,8 +112,7 @@ pub async fn handle_jsonrpc(
             .await;
         }
         return McpDispatch::Accepted;
-    }
-    let rpc_id = id.unwrap_or(Value::Null);
+    };
     let params = req.get("params").cloned().unwrap_or(Value::Null);
 
     match method {
@@ -1298,6 +1312,27 @@ mod tests {
             panic!("expected a test object")
         };
         parse_tool_call(name, fields)
+    }
+
+    #[test]
+    fn invalid_mcp_request_ids_are_rejected_before_tool_dispatch() {
+        let mut req = json!({"jsonrpc": "2.0", "method": "tools/call"});
+        assert_eq!(request_id(&req), Ok(None));
+        for id in [json!("r1"), json!(0), json!(-1), json!(u64::MAX)] {
+            req["id"] = id.clone();
+            assert_eq!(request_id(&req), Ok(Some(id)));
+        }
+        for id in [Value::Null, json!(false), json!(1.5), json!([]), json!({})] {
+            req["id"] = id;
+            assert_eq!(
+                request_id(&req),
+                Err(McpDispatch::JsonResponse(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request"
+                )))
+            );
+        }
     }
 
     #[test]

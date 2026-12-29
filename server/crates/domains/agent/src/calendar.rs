@@ -146,6 +146,36 @@ fn cap_calendar_list(resp: &mut AgentCalendarListResponse) -> Result<(), AgentEr
     Ok(())
 }
 
+fn shared_event_title(
+    event: &Value,
+    may_details: bool,
+    needle: Option<&str>,
+) -> Option<(String, bool)> {
+    let raw = event["title"].as_str().unwrap_or("");
+    let description = event["description"].as_str();
+    let redacted = !may_details
+        || (raw == "Busy"
+            && description.is_none()
+            && event["location"].as_str().is_none()
+            && event["recurrenceRule"].as_str().is_none());
+    let title = if redacted {
+        "Busy".to_owned()
+    } else {
+        sanitize_plain_text(raw)
+    };
+    if let Some(q) = needle {
+        let title_match = title.to_ascii_lowercase().contains(q);
+        let desc_match = !redacted
+            && description
+                .map(sanitize_plain_text)
+                .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+        if !title_match && !desc_match {
+            return None;
+        }
+    }
+    Some((title, redacted))
+}
+
 async fn shared_calendar_list(
     tx: &TxFactory,
     agent: &AgentPrincipal,
@@ -231,29 +261,12 @@ async fn shared_calendar_list(
                     continue;
                 }
             }
-            let title_raw = ev.get("title").and_then(Value::as_str).unwrap_or("");
-            let desc_raw = ev.get("description").and_then(Value::as_str);
-            let loc_raw = ev.get("location").and_then(Value::as_str);
-            let rrule_raw = ev.get("recurrenceRule").and_then(Value::as_str);
             let may_details = may_read_details_by_cal.get(&cid).copied().unwrap_or(false);
-            let redacted = !may_details
-                || (title_raw == "Busy"
-                    && desc_raw.is_none()
-                    && loc_raw.is_none()
-                    && rrule_raw.is_none());
-
-            let clean_title = sanitize_plain_text(title_raw);
-            if let Some(ref q) = needle {
-                // Only match against non-redacted visible fields; never probe hidden CONFIDENTIAL content.
-                let title_match = clean_title.to_ascii_lowercase().contains(q);
-                let desc_match = !redacted
-                    && desc_raw
-                        .map(sanitize_plain_text)
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(q));
-                if !title_match && !desc_match {
-                    continue;
-                }
-            }
+            let Some((clean_title, redacted)) =
+                shared_event_title(ev, may_details, needle.as_deref())
+            else {
+                continue;
+            };
 
             filtered.push(AgentCalendarEventSummary {
                 id: ev
@@ -894,6 +907,20 @@ pub async fn calendar_get(
     Ok(resp)
 }
 
+fn calendar_time_order(start: &str, end: &str) -> Result<std::cmp::Ordering, AgentError> {
+    fn instant<'a>(raw: &'a str, field: &str) -> Result<(i64, &'a str), AgentError> {
+        let seconds = parse_strict_utc_secs(raw)
+            .ok_or_else(|| AgentError::InvalidArgument(format!("invalid {field} timestamp")))?;
+        // Fractional digits compare lexically once equivalent trailing zeros are removed.
+        let fraction = raw
+            .split_once('.')
+            .and_then(|(_, tail)| tail.split(['Z', 'z', '+', '-']).next())
+            .unwrap_or("");
+        Ok((seconds, fraction.trim_end_matches('0')))
+    }
+    Ok(instant(start, "start")?.cmp(&instant(end, "end")?))
+}
+
 pub async fn calendar_freebusy(
     tx: &TxFactory,
     admission: &GateAdmission,
@@ -917,11 +944,7 @@ pub async fn calendar_freebusy(
         .ok_or_else(|| AgentError::InvalidArgument("start is required".into()))?;
     let end = validate_rfc3339_arg(Some(req.end.as_str()), "end")?
         .ok_or_else(|| AgentError::InvalidArgument("end is required".into()))?;
-    let start_secs = parse_strict_utc_secs(&start)
-        .ok_or_else(|| AgentError::InvalidArgument("invalid start timestamp".into()))?;
-    let end_secs = parse_strict_utc_secs(&end)
-        .ok_or_else(|| AgentError::InvalidArgument("invalid end timestamp".into()))?;
-    if end_secs <= start_secs {
+    if !calendar_time_order(&start, &end)?.is_lt() {
         return Err(AgentError::InvalidArgument(
             "end must be strictly after start".into(),
         ));
@@ -1151,12 +1174,18 @@ fn known_intervals(item: &Value) -> Option<Vec<AgentCalendarBusyInterval>> {
         .collect()
 }
 
+fn cancels_event(action: &str, status: Option<&str>) -> bool {
+    action.trim().eq_ignore_ascii_case("cancel")
+        || (action.trim().eq_ignore_ascii_case("update")
+            && status.is_some_and(|s| s.trim().eq_ignore_ascii_case("cancelled")))
+}
+
 fn precheck_calendar_mutate_request(
     req: &AgentCalendarMutateRequest,
-    own_mailbox_id: i64,
+    own_mailbox_id: Option<i64>,
 ) -> Result<(), (AgentError, &'static str)> {
     if let Some(req_mb) = req.mailbox_id {
-        if req_mb != own_mailbox_id {
+        if Some(req_mb) != own_mailbox_id {
             return Err((
                 AgentError::Forbidden(
                     "mutating shared or delegated calendars requires calendar:act confirmation"
@@ -1188,7 +1217,7 @@ fn precheck_calendar_mutate_request(
         ));
     }
     if req.action.trim().eq_ignore_ascii_case("delete")
-        || req.action.trim().eq_ignore_ascii_case("cancel")
+        || cancels_event(&req.action, req.status.as_deref())
     {
         return Err((
             AgentError::Forbidden(
@@ -1252,17 +1281,17 @@ fn existing_event_act_reason(
     if !owner {
         return Ok(Some("shared_calendar_forbidden"));
     }
-    let organizer = event
-        .get("organizer")
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("email"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let e = actor_email.trim();
-            (!e.is_empty()).then_some(e)
-        });
+    let actor = actor_email.trim();
+    let organizer = match event.get("organizer") {
+        None | Some(Value::Null) => actor,
+        Some(Value::Object(org)) => match org.get("email") {
+            None | Some(Value::Null) => actor,
+            Some(Value::String(s)) if s.trim().is_empty() => actor,
+            Some(Value::String(s)) => s.trim(),
+            _ => return Err(invalid()),
+        },
+        _ => return Err(invalid()),
+    };
     if let Some(attendees) = event.get("attendees").filter(|v| !v.is_null()) {
         for attendee in attendees.as_array().ok_or_else(invalid)? {
             let email = attendee["email"]
@@ -1270,7 +1299,7 @@ fn existing_event_act_reason(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(invalid)?;
-            if !organizer.is_some_and(|org| org.eq_ignore_ascii_case(email)) {
+            if !organizer.eq_ignore_ascii_case(email) || !actor.eq_ignore_ascii_case(email) {
                 return Ok(Some("attendees_forbidden"));
             }
         }
@@ -1355,10 +1384,7 @@ pub async fn calendar_propose_mutate(
         }
     };
     let mb_id = target_mb_id.mailbox().get();
-    let own_primary_mb = admission
-        .primary_mailbox()
-        .map(MailboxId::get)
-        .unwrap_or(mb_id);
+    let own_primary_mb = admission.primary_mailbox().map(MailboxId::get);
 
     let action = req.action.trim().to_ascii_lowercase();
     if !matches!(action.as_str(), "create" | "update" | "delete" | "cancel") {
@@ -1406,11 +1432,9 @@ pub async fn calendar_propose_mutate(
         .err()
         .map(|(_, r)| r);
 
-    // If an update targets an existing event with non-organizer attendees or a shared
-    // calendar and caller holds calendar:act, stage it for confirmation rather than
-    // failing the write_local reducer guard.
+    // Only the actor's own organizer entry is exempt from attendee confirmation.
     let uid = agent.user().get();
-    if requires_act_reason.is_none() && has_act {
+    if requires_act_reason.is_none() {
         if let Some(ev_id) = event_id_opt {
             let rows = tx
                 .run_calendar_read_contract(
@@ -1427,7 +1451,7 @@ pub async fn calendar_propose_mutate(
             let raw: Option<String> = row.try_get(0).map_err(|_| invalid())?;
             requires_act_reason = existing_event_act_reason(raw.as_deref(), admission.email())?;
         }
-        if requires_act_reason.is_none() {
+        if requires_act_reason.is_none() && has_act {
             if let Some(cid) = cal_id_opt {
                 let rows = tx
                     .run_calendar_read_contract(
@@ -1494,11 +1518,7 @@ pub async fn calendar_propose_mutate(
         ));
     }
     if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
-        let s_secs = parse_strict_utc_secs(s)
-            .ok_or_else(|| AgentError::InvalidArgument("invalid start timestamp".into()))?;
-        let e_secs = parse_strict_utc_secs(e)
-            .ok_or_else(|| AgentError::InvalidArgument("invalid end timestamp".into()))?;
-        if e_secs < s_secs {
+        if calendar_time_order(s, e)?.is_gt() {
             return Err(AgentError::InvalidArgument(
                 "end must not precede start".into(),
             ));
@@ -1566,12 +1586,12 @@ pub async fn calendar_propose_mutate(
                 "Create calendar event \"{}\" ({att_count} attendee(s))",
                 clean_title.unwrap_or_default()
             ),
-            "update" => format!(
-                "Update calendar event #{} ({att_count} attendee(s))",
+            _ if cancels_event(&action, req.status.as_deref()) => format!(
+                "Cancel calendar event #{}",
                 event_id_opt.unwrap_or_default()
             ),
-            "cancel" => format!(
-                "Cancel calendar event #{}",
+            "update" => format!(
+                "Update calendar event #{} ({att_count} attendee(s))",
                 event_id_opt.unwrap_or_default()
             ),
             "delete" => format!(
@@ -1597,7 +1617,7 @@ pub async fn calendar_propose_mutate(
     }
 
     let payload_json = Value::Object(payload).to_string();
-    let actor_email = "";
+    let actor_email = admission.email();
     let env = mailbox_envelope(
         agent.user(),
         target_mb_id.mailbox(),
@@ -1759,12 +1779,48 @@ mod tests {
     use setjoin_edge_contract::generated::AgentCalendarAttendeeInput;
 
     #[test]
+    fn calendar_time_order_preserves_fractions_across_offsets() {
+        use std::cmp::Ordering;
+
+        let early = "2026-01-01T00:00:00.1Z";
+        let late = "2026-01-01T05:30:00.101+05:30";
+        assert_eq!(calendar_time_order(early, late), Ok(Ordering::Less));
+        assert_eq!(calendar_time_order(late, early), Ok(Ordering::Greater));
+        assert_eq!(
+            calendar_time_order(early, "2025-12-31T19:00:00.100-05:00"),
+            Ok(Ordering::Equal)
+        );
+        assert_eq!(
+            calendar_time_order("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000Z"),
+            Ok(Ordering::Equal)
+        );
+    }
+
+    #[test]
     fn only_known_availability_can_have_an_empty_interval_list() {
         assert!(known_intervals(&json!({"state":"unknown","intervals":null})).is_none());
         assert!(known_intervals(&json!({"state":"unknown","intervals":[]})).is_none());
         assert!(known_intervals(&json!({"state":"known","intervals":[]}))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn shared_event_search_uses_only_visible_details() {
+        let event = json!({"title": "Budget review", "description": "Forecast"});
+        for query in [None, Some("busy")] {
+            assert_eq!(
+                shared_event_title(&event, false, query),
+                Some(("Busy".into(), true))
+            );
+        }
+        for query in ["budget", "forecast"] {
+            assert_eq!(shared_event_title(&event, false, Some(query)), None);
+            assert_eq!(
+                shared_event_title(&event, true, Some(query)),
+                Some(("Budget review".into(), false))
+            );
+        }
     }
 
     #[test]
@@ -1835,6 +1891,19 @@ mod tests {
             existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
             Ok(None)
         );
+        for actor in ["other@example.test", ""] {
+            assert_eq!(
+                existing_event_act_reason(Some(&wrapper.to_string()), actor),
+                Ok(Some("attendees_forbidden"))
+            );
+        }
+        for organizer in [json!("owner@example.test"), json!({"email": false})] {
+            wrapper["event"]["organizer"] = organizer;
+            assert!(matches!(
+                existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
         // Empty organizer falls back to caller email (matches agent_calendar_propose_mutate.sql).
         wrapper["event"]["organizer"] = json!({"email": "  "});
         assert_eq!(
@@ -1897,7 +1966,7 @@ mod tests {
             role: None,
         }]);
         assert_eq!(
-            precheck_calendar_mutate_request(&with_attendees, 42)
+            precheck_calendar_mutate_request(&with_attendees, Some(42))
                 .unwrap_err()
                 .1,
             "attendees_forbidden"
@@ -1905,20 +1974,34 @@ mod tests {
 
         let mut cross_mbox = base.clone();
         cross_mbox.mailbox_id = Some(99);
-        assert_eq!(
-            precheck_calendar_mutate_request(&cross_mbox, 42)
-                .unwrap_err()
-                .1,
-            "shared_calendar_forbidden"
-        );
+        for primary in [None, Some(42)] {
+            assert_eq!(
+                precheck_calendar_mutate_request(&cross_mbox, primary)
+                    .unwrap_err()
+                    .1,
+                "shared_calendar_forbidden"
+            );
+        }
+        assert!(precheck_calendar_mutate_request(&cross_mbox, Some(99)).is_ok());
 
-        let mut delete_req = base;
-        delete_req.action = "delete".into();
-        assert_eq!(
-            precheck_calendar_mutate_request(&delete_req, 42)
-                .unwrap_err()
-                .1,
-            "delete_requires_act"
-        );
+        let mut mutation = base;
+        mutation.event_id = Some("7".into());
+        mutation.action = "update".into();
+        mutation.status = Some("confirmed".into());
+        assert!(precheck_calendar_mutate_request(&mutation, Some(42)).is_ok());
+        for (action, status) in [
+            ("delete", None),
+            ("cancel", None),
+            ("update", Some(" CANCELLED ")),
+        ] {
+            mutation.action = action.into();
+            mutation.status = status.map(str::to_owned);
+            assert_eq!(
+                precheck_calendar_mutate_request(&mutation, Some(42))
+                    .unwrap_err()
+                    .1,
+                "delete_requires_act"
+            );
+        }
     }
 }

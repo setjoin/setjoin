@@ -607,21 +607,11 @@ fn validate_drive_draft_input(
         ));
     }
 
-    let node_id_opt = match req
-        .node_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let node_id_opt = match req.node_id.as_deref() {
         Some(raw) => Some(crate::parse_positive_id_str(raw, "nodeId")?),
         None => None,
     };
-    let base_version_opt = match req
-        .base_version_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let base_version_opt = match req.base_version_id.as_deref() {
         Some(raw) => Some(crate::parse_positive_id_str(raw, "baseVersionId")?),
         None => None,
     };
@@ -994,8 +984,8 @@ fn validate_drive_share_input(
             "spaceId must be a positive integer".into(),
         ));
     }
-    let folder_id_opt = match non_empty_opt(req.folder_node_id.as_deref()) {
-        Some(raw) => Some(crate::parse_positive_id_str(&raw, "folderNodeId")?),
+    let folder_id_opt = match req.folder_node_id.as_deref() {
+        Some(raw) => Some(crate::parse_positive_id_str(raw, "folderNodeId")?),
         None => None,
     };
     let role = req.role.trim().to_ascii_lowercase();
@@ -1539,6 +1529,19 @@ mod tests {
         };
         assert!(validate_drive_draft_input(&valid).is_ok());
 
+        let mut update = valid.clone();
+        update.node_id = Some(" ".into());
+        assert!(matches!(
+            validate_drive_draft_input(&update),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        update.node_id = Some("7".into());
+        update.base_version_id = Some(String::new());
+        assert!(matches!(
+            validate_drive_draft_input(&update),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
         let mut too_big = valid.clone();
         too_big.content = "x".repeat(MAX_DRIVE_DRAFT_BYTES + 1);
         assert!(matches!(
@@ -1577,6 +1580,20 @@ mod tests {
         assert_eq!(role, "editor");
         assert_eq!(email.as_deref(), Some("bob@example.com"));
         assert_eq!(uid, None);
+
+        let mut folder_share = ok_share;
+        for blank in ["", "  "] {
+            folder_share.folder_node_id = Some(blank.into());
+            assert!(matches!(
+                validate_drive_share_input(&folder_share),
+                Err(AgentError::InvalidArgument(_))
+            ));
+        }
+        folder_share.folder_node_id = Some("99".into());
+        assert_eq!(
+            validate_drive_share_input(&folder_share).unwrap().0,
+            Some(99)
+        );
 
         let folder_mgr = AgentDriveShareRequest {
             space_id: 42,
