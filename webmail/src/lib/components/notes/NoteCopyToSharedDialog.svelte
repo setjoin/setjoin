@@ -129,7 +129,9 @@
 				<Select label="Section" bind:value={sectionId} disabled={locked || !book?.canEdit || !sections.length}
 					options={[{ value: '', label: 'Choose a section' },
 						...sections.map(item => ({ value: item.id, label: item.title }))]}/>
-				{#if !books.length}
+				{#if !books.length && destinations.some(item => item.isShared)}
+					<p role="alert">All shared notebook IDs are duplicated. Refresh the notebook list before copying.</p>
+				{:else if !books.length}
 					<p>No shared notebooks are available.</p>
 				{:else if book && !book.canEdit}
 					<p role="alert">This notebook is read-only. Choose another notebook.</p>

@@ -143,6 +143,32 @@ describe('Copy to shared notebook', () => {
 		expect(button('Copy page')).toBeDisabled();
 	});
 
+	it('distinguishes missing shared notebooks from duplicate IDs and recovers on refresh', async () => {
+		const privateBook = { ...book, notebookId: 'private', isShared: false };
+		const duplicates = [book, { ...book, title: 'Other team' }];
+		const { rerender } = render(NoteCopyToSharedDialog, { ...copyProps(), destinations: [] });
+		const picker = screen.getByRole('combobox', { name: 'Shared notebook' });
+		const empty = 'No shared notebooks are available.';
+		expect(screen.getByText(empty)).toBeVisible();
+		await rerender({ destinations: [privateBook] });
+		expect(screen.getByText(empty)).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
+
+		await rerender({ destinations: [privateBook, ...duplicates] });
+		expect(screen.queryByText(empty)).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('All shared notebook IDs are duplicated');
+		expect(picker).toBeDisabled();
+		expect(button('Copy page')).toBeDisabled();
+
+		await rerender({ destinations: [...duplicates, { ...book, notebookId: 'new', title: 'New' }] });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(picker).toBeEnabled();
+		expect(within(picker).queryByRole('option', { name: /team/i })).toBeNull();
+		await select('Shared notebook', 'new');
+		await select('Section', 'minutes');
+		expect(screen.getByRole('checkbox', { name: /New.*Minutes/ })).not.toBeChecked();
+	});
+
 	it('explains when duplicate IDs leave no selectable section and recovers on refresh', async () => {
 		const duplicates = [book.sections[0], { id: 'minutes', title: 'Other minutes' }];
 		const { rerender } = render(NoteCopyToSharedDialog, {
