@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
@@ -156,7 +157,22 @@
 			if (!tree) throw new RangeError();
 			const paragraphs = tree.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'p');
 			if (paragraphs.length > 1024) throw new RangeError();
-			const lines = Array.from(paragraphs, p =>
+			// cNvPr belongs to the shape or group enclosing its non-visual properties.
+			// Only explicit false values are safe to show when hidden is present.
+			const hidden = new SvelteSet<Element>();
+			for (const props of tree.getElementsByTagNameNS(ppt, 'cNvPr')) {
+				const flag = props.getAttribute('hidden');
+				if (flag === null || ['0', 'false', 'off'].includes(flag)) continue;
+				const owner = props.parentElement?.parentElement;
+				if (!owner || !tree.contains(owner)) throw new RangeError();
+				hidden.add(owner);
+			}
+			const lines = Array.from(paragraphs).filter(p => {
+				for (let ancestor = p.parentElement; ancestor; ancestor = ancestor.parentElement) {
+					if (hidden.has(ancestor)) return false;
+				}
+				return true;
+			}).map(p =>
 				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't'), run => run.textContent).join('')
 			).filter(line => line.trim());
 			const has = (tag: string) => slide.getElementsByTagNameNS('*', tag).length > 0;

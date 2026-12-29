@@ -268,6 +268,18 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     };
                     let remediation = "Complete the required authorization, approval, or recovery step before retrying.";
                     let (status, class, remediation) = match e.sqlstate.as_deref() {
+                        // A hold can include a message ID in the database error.
+                        Some("BZ015") if what == Action::Delete => {
+                            return reducer(
+                                403,
+                                "BZ015",
+                                "mail retention or a hold prevents user deletion",
+                                remediation,
+                                go_path,
+                                c,
+                                id,
+                            )
+                        }
                         Some("BZ064") => (
                             409,
                             "BZ064",

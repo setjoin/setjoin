@@ -52,6 +52,7 @@ case!(update_outbox, "update", "outbox");
 case!(update_repeat, "update", "repeat");
 
 case!(delete_success, "delete", "success");
+case!(delete_retained_welcome, "create", "delete-retained");
 case!(delete_bad_id, "delete", "bad-id");
 case!(delete_missing, "delete", "missing");
 case!(delete_foreign, "delete", "foreign");

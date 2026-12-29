@@ -523,7 +523,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                        "non-local" => json_body(json!({"email":"admin6-new@nowhere.example","password":PASSWORD})),
                        "scoped-foreign" => json_body(json!({"email":new_email("foreign",&domain_b),"password":PASSWORD})),
                        "duplicate" => json_body(json!({"email":format!("admin6-peer@{a_domain}"),"password":PASSWORD})),
-                       "derived-name" => json_body(json!({"email":new_email("derived",a_domain),"password":PASSWORD})),
+                       "derived-name" | "delete-retained" => json_body(json!({"email":new_email("derived",a_domain),"password":PASSWORD})),
                        "folded" => same(format!("{{\"EMAIL\":\"{}\",\"Password\":\"{PASSWORD}\",\"DISPLAYNAME\":null,\"extra\":[1]}} trailing", new_email("folded", a_domain))),
                        "quoted" => json_body(json!({"email":format!("Admin6-Quoted <admin6-quoted@{a_domain}>"),"password":PASSWORD,"displayName":"  Quoted  "})),
     "oversize"=>                        format!("{{\"email\":\"admin6-big@{a_domain}\",\"password\":\"{}\"}}", "x".repeat(1 << 20)),
@@ -598,7 +598,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             _ => ("application/json", String::new()),
         };
         let caller = a.user;
-        let send = |content_type: &'static str, body: String| {
+        let send = |method: &'static str, path: &str, content_type: &'static str, body: String| {
             let uri = format!("/api{path}");
             let token = admin_token(caller);
             let body = if label.starts_with("invalid-utf8-") {
@@ -633,7 +633,8 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 .await?
                 .get::<_, i64>(0);
             let window = admin::Window::open(&db, &owner).await?;
-            let reply = admin::Reply::read(send(content_type, body.clone()).await?).await?;
+            let response = send(method, &path, content_type, body.clone()).await?;
+            let reply = admin::Reply::read(response).await?;
             let window = window.collect().await?;
             let mut audits = Vec::new();
             let mut alerts = Vec::new();
@@ -654,7 +655,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             } else {
                 match action {
                     "create" => provision.push(match label {
-                        "derived-name" => "derived",
+                        "derived-name" | "delete-retained" => "derived",
                         "quoted" => "quoted",
                         _ => "new",
                     }),
@@ -802,6 +803,28 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
+                    if label == "delete-retained" {
+                        // Exercise the real asynchronous welcome delivery. The account
+                        // snapshot below also rejects any committed user.deleted event.
+                        let retained = "SELECT t::text FROM messages m
+                            JOIN message_retention_tags t
+                              ON (t.message_id,t.received_at)=(m.id,m.received_at)
+                            WHERE m.mailbox_id=$1 AND m.raw_ref=$2 AND t.expires_at > now()";
+                        let before: String = owner.query_one(retained, &[&mb, &raw]).await?.get(0);
+                        let path = format!("/admin/users/{id}");
+                        let response =
+                            send("DELETE", &path, "application/json", String::new()).await?;
+                        admin::Reply::read(response).await?.problem(&admin::reducer(
+                            403,
+                            &path,
+                            "BZ015",
+                            "mail retention or a hold prevents user deletion",
+                        ))?;
+                        let after: String = owner.query_one(retained, &[&mb, &raw]).await?.get(0);
+                        if before != after {
+                            return Err("retained welcome message changed during delete".into());
+                        }
+                    }
                 }
             }
             for _ in 0..50 {
@@ -902,6 +925,16 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .map(|r| r.get(0))
         .collect();
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM mailbox_audit_log WHERE mailbox_id=ANY(ARRAY[{}]::bigint[]); COMMIT;", mailboxes.iter().map(i64::to_string).collect::<Vec<_>>().join(","))).await?;
+    // Release only this fixture's welcome tags after the rollback assertions.
+    owner
+        .execute(
+            "DELETE FROM message_retention_tags t USING messages m, mailboxes mb
+             WHERE (t.message_id,t.received_at)=(m.id,m.received_at)
+               AND m.mailbox_id=mb.id AND mb.id=ANY($1) AND mb.domain_id=$2
+               AND m.raw_ref='system:welcome:' || mb.user_id::text",
+            &[&mailboxes, &a.domain],
+        )
+        .await?;
     owner
         .execute(
             "DELETE FROM messages WHERE mailbox_id=ANY($1)",

@@ -185,6 +185,7 @@ BEGIN
     ('public.drain_outbound_hot()', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
     ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)', true, true, false, false, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
     ('public.drive_file_restore_prepare(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.drive_file_restore_source(bigint,bigint,bigint)', true, true, false, false, false, NULL),
@@ -211,6 +212,7 @@ BEGIN
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
     ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true, false, false, false, NULL),
+    ('public.import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
     ('public.jmap_calendar_event_get(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
@@ -279,6 +281,8 @@ BEGIN
     ('public.meeting_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)', true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)', false, true, true, true, false, NULL),
+    ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)', false, true, true, true, false, NULL),
     ('public.get_queue_summary(text)', true, true, false, false, false, NULL),
     ('public.list_queue(text,text,integer,integer)', true, true, false, false, false, NULL),
     ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
@@ -531,7 +535,7 @@ BEGIN
   END IF;
   -- End V036 EAS evidence.
 
-  -- V023 created two invokers with PostgreSQL's default PUBLIC execution.
+  -- V023 created three invokers with PostgreSQL's default PUBLIC execution.
   -- Only a pristine installer can still have that first-load ACL. The
   -- application and worker grants are repaired separately after replacement.
   IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36)
@@ -741,6 +745,9 @@ BEGIN
         ('public.push_lockout_count_locked(bigint)'),
         ('public.recovery_budget_acquire(bigint)'),
         ('public.recovery_budget_record(bigint,int,timestamptz)'),
+        -- A reducer replay can precede the V036 ledger entry.
+        ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)'),
+        ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)'),
         -- #536: the Microsoft migration auxiliary-object reducers take a
         -- caller-chosen job id (SECURITY DEFINER, worker-owned); their own
         -- worker-only footers must survive this pass's broad grant too.
@@ -1994,7 +2001,9 @@ BEGIN
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.
   IF NOT (
-    NOT EXISTS (
+    (SELECT count(*) FROM pg_catalog.pg_proc
+      WHERE pronamespace='public'::regnamespace AND proname='import_message') = 1
+    AND NOT EXISTS (
       SELECT FROM (VALUES
         ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)',
          '424e879850aba8895e6c944d56279022f8415e8aa8882845d000305aa949f69b', 1),
@@ -2042,6 +2051,14 @@ BEGIN
          '770d0e9c39ee3065d1efc89e65a1fc0b69cb53ada91198b13bae71307e371a3b', 1),
         ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)',
          '5f2e98d9d968ab39e029674077f736c4cd3cb8d989aeb47c018839cdc0cacb11', 0),
+        ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)',
+         '5b3cd99443b24d3eeee153aacbaab9c14f50b742c6eed8c96d07a112ad77db09', 5),
+        ('public.import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)',
+         'c40c17774ef937eedf96c4ebfb77e48a10a5c318d1570c8335f8b4d3eeb7fe7a', 5),
+        ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)',
+         '5be6286141c57615e123f475bbf2b632cf2106b64793dd9c1fddfc44e131125e', 0),
+        ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)',
+         '83ee56fd16fa7c02a579a53c628750e4c6620668b0b126d046c7c681f26dff9c', 0),
         ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)',
          '10b74b96828ce3b2cb92a9ec3adfcbb7caf89640d4e418ccad4c7d433d68b0ef', 1),
         ('public.trg_drive_vc_refcount_inc_fn()',
@@ -2067,7 +2084,8 @@ BEGIN
       ) AS wanted(signature,source_sha256,defaults)
       LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
-         OR (p.proname IN ('drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
+         OR (p.proname IN ('drive_file_lock','import_message','migration_apply_mail_object_v2','migration_apply_mail_object',
+                           'drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
                            'jmap_email_submission_get','jmap_email_submission_query','mail_external_approval_decide',
                            'rule_apply_action','send','smtp_submission_reserve','smtp_submission_send','smtp_submit_resolved')
              AND (p.proisstrict OR p.provolatile<>'v'
@@ -2076,11 +2094,14 @@ BEGIN
                     WHEN p.proname='drain_outbound_hot' THEN 'void'
                     WHEN p.proname='mail_external_approval_decide' THEN 'text'
                     WHEN p.proname='rule_apply_action' THEN 'boolean'
-                    WHEN p.proname='send' THEN 'bigint'
+                    WHEN p.proname IN ('send','import_message') THEN 'bigint'
                     WHEN p.proname IN ('smtp_submission_send','smtp_submit_resolved')
                       THEN 'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)'
                     ELSE 'jsonb' END
                   OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE
+                    WHEN p.proname='drive_file_lock' THEN '''soft''::text, NULL::bigint, NULL::bigint, NULL::text, 480'
+                    WHEN p.proname='import_message'
+                      THEN 'NULL::bigint, NULL::text, NULL::bigint, NULL::bigint, NULL::timestamp with time zone'
                     WHEN p.proname='jmap_email_get' THEN 'NULL::text[]'
                     WHEN p.proname='jmap_email_submission_set' THEN 'NULL::jsonb, NULL::jsonb'
                     WHEN p.proname='jmap_email_submission_get' THEN 'NULL::bigint[]'

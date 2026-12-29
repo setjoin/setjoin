@@ -1,5 +1,5 @@
 //! AD planning and the PostgreSQL reducers used by the normalized directory worker.
-//! Reducer cases roll back their fixtures. The normalized export case commits
+//! Reducer cases roll back their fixtures. Each normalized export case commits
 //! through the worker in a dedicated clone of the idle lane template.
 #![forbid(unsafe_code)]
 
@@ -138,6 +138,34 @@ async fn normalized_ad_export_replay() {
 }
 
 #[tokio::test]
+async fn normalized_ad_mailbox_insert_failure_resumes_once() {
+    let db = Db::for_case("normalized_ad_mailbox_insert_failure_resumes_once")
+        .expect("requires a disposable PG lane");
+    let owner = url::Url::parse(&db.dsn).expect("fixture database URL");
+    let (clone, result) = in_export_clone(&db, move |worker, clone| {
+        ad_export::mailbox_recovery(worker, clone, owner)
+    })
+    .await;
+    assert_clone_removed(&db, &clone).await;
+    result.expect("AD mailbox recovery failed");
+}
+
+async fn assert_clone_removed(db: &Db, clone: &str) {
+    let observer = db.connect().await.expect("fresh lane observer");
+    assert!(
+        observer
+            .query_opt(
+                "SELECT 1 FROM pg_database WHERE datname::text=$1",
+                &[&clone]
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "AD export clone left behind"
+    );
+}
+
+#[tokio::test]
 async fn normalized_ad_export_clone_cleanup_after_setup_failure() {
     let db = Db::for_case("normalized_ad_export_clone_cleanup_after_setup_failure")
         .expect("requires a disposable PG lane");
@@ -153,18 +181,7 @@ async fn normalized_ad_export_clone_cleanup_after_setup_failure() {
         panic!("injected AD export setup failure");
     })
     .await;
-    let observer = db.connect().await.expect("fresh lane observer");
-    assert!(
-        observer
-            .query_opt(
-                "SELECT 1 FROM pg_database WHERE datname::text=$1",
-                &[&clone]
-            )
-            .await
-            .unwrap()
-            .is_none(),
-        "failed setup left the AD export clone behind"
-    );
+    assert_clone_removed(&db, &clone).await;
     let panic = result
         .expect_err("setup failure must propagate")
         .into_panic();

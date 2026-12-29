@@ -1,8 +1,14 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { fireEvent, render } from '@testing-library/svelte/svelte5';
+import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import type { NativeBatchStatement, OfflineDbBridge } from '$lib/native/types';
+import { MAIL_MIGRATION_MANIFEST, MAIL_SCHEMA_VERSION } from '$lib/offline/migrations';
+import { makeNativeStore } from '$lib/offline/store-native';
 
 // Mock isOfflineAvailable so the offline singleton's readonly nativeAvailable = true
 // without needing window.setjoinNative (which would require vi.hoisted + module reset).
@@ -23,7 +29,7 @@ import OfflineStatus from './OfflineStatus.svelte';
 import { offline } from '$lib/offline/state.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
 import { requestSync } from '$lib/offline/sync';
-import { issue, openMailbox } from './SyncIssuesInspector.test-utils';
+import { issue, openMailbox, openMailboxWithStore } from './SyncIssuesInspector.test-utils';
 import {
 	endMailLogin, notifyIssueChange, personalLease, revokeMailPolicy, setPersonalIssueView
 } from '$lib/offline/personalSession';
@@ -51,6 +57,55 @@ function requireResolution() {
 		freshness: 'stale', cached: true, blockingIssue: 'actionRequired',
 		blockingReason: 'unknown', networkCost: 'unmetered'
 	});
+}
+
+// #756-09. Use the registered offline-core transfers as the independent fixture.
+function applyBatch(sqlite: DatabaseSync, statements: readonly NativeBatchStatement[], interrupt = false) {
+	sqlite.exec('BEGIN IMMEDIATE');
+	try {
+		let changed = 0;
+		for (const { sql, params } of statements) {
+			changed += Number(sqlite.prepare(sql).run(...(params ?? []) as SQLInputValue[]).changes);
+			if (interrupt && changed === 1 && sql.startsWith('INSERT INTO action_queue ')) {
+				throw new Error('Interrupted after queue insert');
+			}
+		}
+		sqlite.exec('COMMIT');
+		return changed;
+	} catch (error) {
+		sqlite.exec('ROLLBACK');
+		throw error;
+	}
+}
+
+async function openRetryMailbox(sqlite: DatabaseSync, interruptFirstBatch?: Promise<void>) {
+	const transactionBatch = vi.fn(async (app: string, statements: readonly NativeBatchStatement[]) => {
+		expect(app).toBe('mail');
+		const gate = interruptFirstBatch;
+		interruptFirstBatch = undefined;
+		if (gate) await gate;
+		return applyBatch(sqlite, statements, !!gate);
+	});
+	const unexpected = async () => { throw new Error('Unexpected mail store operation'); };
+	const db: OfflineDbBridge = {
+		open: unexpected, wipe: unexpected, exec: unexpected, migrateStore: unexpected,
+		isOpen: async app => app === 'mail' && sqlite.isOpen,
+		async query<T>(app: string, sql: string, params: unknown[] = []) {
+			expect(app).toBe('mail');
+			return sqlite.prepare(sql).all(...params as SQLInputValue[]) as T[];
+		},
+		transactionBatch
+	};
+	const { lease } = await openMailboxWithStore(7, '11', makeNativeStore(db), db);
+	return { transactionBatch, lease };
+}
+
+async function selectRetry() {
+	await fireEvent.click(await screen.findByTestId('sync-issues-badge'));
+	const dialog = within(await screen.findByRole('dialog', { name: 'Sync issues' }));
+	const row = within(await dialog.findByRole('listitem'));
+	expect(row.getByTestId('issue-subject-1').textContent).toBe('项目 🚲');
+	return { dialog, row, retry: row.getByRole('button', { name: 'Retry' }) };
 }
 
 describe('OfflineStatus', () => {
@@ -121,6 +176,107 @@ describe('OfflineStatus', () => {
 		expect(inspector.contains(await findByText('First draft'))).toBe(true);
 		expect(inspector.contains(await findByText('Second draft'))).toBe(true);
 		expect(store.listSyncIssues).not.toHaveBeenCalled();
+	});
+
+	it('Retry rolls back an interrupted transfer and queues the issue exactly once after reopen', async () => {
+		const { batches } = JSON.parse(readFileSync(
+			'../clients/rust/offline-core/tests/fixtures/personal_queue.json', 'utf8'
+		)) as { batches: Record<string, NativeBatchStatement[]> };
+		const dir = mkdtempSync(join(tmpdir(), 'setjoin-offline-retry-'));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const path = join(dir, 'mail.db');
+		let sqlite = new DatabaseSync(path);
+		onTestFinished(() => { if (sqlite.isOpen) sqlite.close(); });
+		function reopen() {
+			endMailLogin();
+			sqlite.close();
+			sqlite = new DatabaseSync(path);
+		}
+		const issues = () => sqlite.prepare('SELECT *, hex(payload) AS bytes FROM sync_issues').all();
+		const pending = () => sqlite.prepare('SELECT *, hex(payload) AS bytes FROM action_queue').all();
+		for (const step of MAIL_MIGRATION_MANIFEST.steps) {
+			for (const sql of step.statements) sqlite.exec(sql);
+		}
+		sqlite.prepare("INSERT INTO meta_mail (key, value) VALUES ('schema_version', ?)").run(String(MAIL_SCHEMA_VERSION));
+		for (const batch of [batches.enqueue, batches.claim, batches.failure]) {
+			expect(applyBatch(sqlite, batch)).toBe(batch.length);
+		}
+		const original = issues();
+		expect(original).toMatchObject([{ id: 1, kind: 'stale', action_type: 'emailSetUpdate', error: 'stateMismatch' }]);
+		expect(pending()).toEqual([]);
+
+		const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'));
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
+		offline.setWorkOffline(true);
+		onTestFinished(() => {
+			offline.setWorkOffline(false);
+			clock.mockRestore();
+			fetch.mockRestore();
+		});
+		const gate = Promise.withResolvers<void>();
+		const first = await openRetryMailbox(sqlite, gate.promise);
+		const interrupted = render(OfflineStatus);
+		try {
+			const { dialog, row, retry } = await selectRetry();
+			// Re-enter before Svelte replaces the button with its busy indicator.
+			retry.click();
+			retry.click();
+			await waitFor(() => expect(first.transactionBatch).toHaveBeenCalledOnce());
+			expect(row.getByRole('status', { name: 'Retry' })).toBeTruthy();
+			expect(row.queryByRole('button', { name: 'Retry' })).toBeNull();
+			expect(interrupted.getByTestId('offline-live')).toHaveTextContent(/waiting in sync issues/i);
+			expect(first.transactionBatch.mock.calls[0][1]).toEqual(batches.retry);
+			gate.resolve();
+			await expect(first.transactionBatch.mock.results[0].value).rejects.toThrow('Interrupted after queue insert');
+			expect(sqlite.isTransaction).toBe(false);
+			expect(await dialog.findByRole('alert')).toHaveTextContent(/result could not be confirmed/i);
+			expect(dialog.getByTestId('issue-subject-1')).toBeTruthy();
+			expect(interrupted.getByTestId('sync-issues-badge')).toBeTruthy();
+			expect(interrupted.getByTestId('offline-live')).toHaveTextContent(/waiting in sync issues/i);
+			expect(dialog.queryByText(/queued|delivered|in sync|synced/i)).toBeNull();
+			expect(first.transactionBatch).toHaveBeenCalledOnce();
+		} finally {
+			gate.resolve();
+			interrupted.unmount();
+		}
+
+		reopen();
+		expect(issues()).toEqual(original);
+		expect(pending()).toEqual([]);
+		const second = await openRetryMailbox(sqlite);
+		const remounted = render(OfflineStatus);
+		try {
+			const { dialog, retry } = await selectRetry();
+			await fireEvent.click(retry);
+			expect(await dialog.findByText('Change queued for the next sync.')).toBeVisible();
+			expect(remounted.getByTestId('offline-live')).toHaveTextContent('Change queued for the next sync.');
+			expect(dialog.queryByRole('listitem')).toBeNull();
+			expect(dialog.queryByRole('alert')).toBeNull();
+			expect(dialog.queryByText(/delivered|in sync|synced/i)).toBeNull();
+			await waitFor(() => expect(remounted.queryByTestId('sync-issues-badge')).toBeNull());
+			expect(offline.issueScan).toBe('ready');
+			expect(second.transactionBatch).toHaveBeenCalledOnce();
+			expect(second.transactionBatch.mock.calls[0][1]).toEqual(batches.retry);
+			await expect(second.transactionBatch.mock.results[0].value).resolves.toBe(2);
+		} finally {
+			remounted.unmount();
+		}
+
+		reopen();
+		expect(issues()).toEqual([]);
+		const queued = pending();
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({
+			type: original[0].action_type, bytes: original[0].bytes, status: 'pending', attempts: 0, last_error: ''
+		});
+		const final = await openRetryMailbox(sqlite);
+		await offline.refreshIssueCount(final.lease, () => true);
+		expect(offline.issueScan).toBe('ready');
+		expect(offline.syncIssueCount).toBe(0);
+		expect(final.transactionBatch).not.toHaveBeenCalled();
+		expect(pending()).toEqual(queued);
+		expect(requestSync).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalled();
 	});
 
 	it('never exposes a pre-existing count without a current personal registration', () => {

@@ -42,18 +42,18 @@ vi.mock('$lib/office/nativeOfficeApi', async importOriginal => ({
 }));
 vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: vi.fn() }));
 
-// Minimal ZIP with both stored and deflated XML. File order deliberately differs
-// from presentation order, and the hidden page must never enter the slideshow.
-function fixture(effects = '<p:transition/><p:timing/><p:media/>') {
-	const p = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+const ppt = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+
+function slideXml(shapes: string, attrs = '', extra = '') {
 	const a = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+	return `<p:sld xmlns:p="${ppt}" xmlns:a="${a}" ${attrs}><p:cSld><p:spTree>${shapes}</p:spTree></p:cSld>${extra}</p:sld>`;
+}
+
+// File order deliberately differs from presentation order.
+function deckZip(first: string, second: string, third: string) {
 	const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-	const slide = (text: string, attrs = '', extra = '') =>
-		`<p:sld xmlns:p="${p}" xmlns:a="${a}" ${attrs}><p:cSld><p:spTree><p:sp><p:txBody>
-			<a:p><a:r><a:t>${text}</a:t></a:r></a:p><a:p><a:r><a:t>Q2 &amp; Q3</a:t></a:r></a:p>
-		</p:txBody></p:sp></p:spTree></p:cSld>${extra}</p:sld>`;
-	const parts = {
-		'ppt/presentation.xml': `<p:presentation xmlns:p="${p}" xmlns:r="${r}"><p:sldIdLst>
+	return officeZip({
+		'ppt/presentation.xml': `<p:presentation xmlns:p="${ppt}" xmlns:r="${r}"><p:sldIdLst>
 			<p:sldId id="258" r:id="c"/><p:sldId id="257" r:id="b"/><p:sldId id="256" r:id="a"/>
 		</p:sldIdLst></p:presentation>`,
 		'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -61,11 +61,18 @@ function fixture(effects = '<p:transition/><p:timing/><p:media/>') {
 			<Relationship Id="b" Type="${r}/slide" Target="slides/slide2.xml"/>
 			<Relationship Id="c" Type="${r}/slide" Target="slides/slide3.xml"/>
 		</Relationships>`,
-		'ppt/slides/slide1.xml': slide('Forecast', '', effects),
-		'ppt/slides/slide2.xml': slide('Hidden content', 'show="0"'),
-		'ppt/slides/slide3.xml': slide('Overview')
-	};
-	return officeZip(parts);
+		'ppt/slides/slide1.xml': third,
+		'ppt/slides/slide2.xml': second,
+		'ppt/slides/slide3.xml': first
+	});
+}
+
+function fixture(effects = '<p:transition/><p:timing/><p:media/>') {
+	const slide = (text: string, attrs = '', extra = '') =>
+		slideXml(`<p:sp><p:txBody>
+			<a:p><a:r><a:t>${text}</a:t></a:r></a:p><a:p><a:r><a:t>Q2 &amp; Q3</a:t></a:r></a:p>
+		</p:txBody></p:sp>`, attrs, extra);
+	return deckZip(slide('Overview'), slide('Hidden content', 'show="0"'), slide('Forecast', '', effects));
 }
 
 const file: DriveNodeMeta = {
@@ -219,6 +226,64 @@ describe('/office/powerpoint', () => {
 		await fireEvent.click(toolbarExport());
 		expect(exportOfficePdf).toHaveBeenCalledWith(pin, signal);
 		expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }), 'Review.pdf');
+	});
+
+	it('omits hidden shape and root group text across slideshow navigation and restart', async () => {
+		const shape = (id: number, text: string, hidden?: string) =>
+			`<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Shape ${id}"${hidden ? ` hidden="${hidden}"` : ''}/></p:nvSpPr>
+				<p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+		const slide = (shapes: string, hidden = false) =>
+			slideXml(`<p:nvGrpSpPr><p:cNvPr id="1" name="Root"${hidden ? ' hidden="true"' : ''}/></p:nvGrpSpPr>
+				<p:grpSpPr/>${shapes}`);
+		const source = { ...pin, contentBase64: deckZip(
+			slide(shape(2, 'DraftHeading', '1') + shape(3, 'Overview')
+				+ shape(4, 'DraftBody', 'true') + shape(5, 'VisibleBody')),
+			slide(shape(2, 'GroupDraft', 'false'), true),
+			slide(shape(2, 'Forecast', '0'))
+		) };
+		const original = Buffer.from(source.contentBase64, 'base64');
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce(source);
+		const { container, unmount } = render(PowerPoint);
+		const rail = await screen.findByRole('tablist', { name: 'Slides' });
+		const tabs = within(rail).getAllByRole('tab');
+		expect(tabs).toHaveLength(3);
+		const drafts = /DraftHeading|DraftBody|GroupDraft/;
+		expect(container).not.toHaveTextContent(drafts);
+		const start = screen.getByRole('button', { name: 'Start slideshow' });
+		const expectFrame = (title: string, body: string[] = []) => {
+			const dialog = screen.getByRole('dialog', { name: 'Slideshow' });
+			const preview = within(dialog).getByRole('article', { name: 'Slide preview' });
+			expect(within(preview).getByRole('heading').textContent).toBe(title);
+			expect(Array.from(preview.querySelectorAll('p'), p => p.textContent)).toEqual(body);
+			expect(dialog).not.toHaveTextContent(drafts);
+			return dialog;
+		};
+		const exit = async (dialog: HTMLElement) => {
+			await fireEvent.keyDown(dialog, { key: 'Escape' });
+			await tick();
+			expect(screen.queryByRole('dialog', { name: 'Slideshow' })).toBeNull();
+			expect(start).toHaveFocus();
+			expect(within(rail).getByRole('tab', { selected: true })).toBe(tabs[0]);
+		};
+
+		await fireEvent.click(start);
+		const dialog = expectFrame('Overview', ['VisibleBody']);
+		await fireEvent.keyDown(dialog, { key: 'ArrowRight' });
+		expectFrame('Untitled slide');
+		await fireEvent.keyDown(dialog, { key: 'ArrowRight' });
+		expectFrame('Forecast');
+		expect(within(dialog).getByRole('button', { name: 'Next slide' })).toBeDisabled();
+		await fireEvent.keyDown(dialog, { key: 'Home' });
+		expectFrame('Overview', ['VisibleBody']);
+		await exit(dialog);
+		await fireEvent.click(start);
+		await exit(expectFrame('Overview', ['VisibleBody']));
+
+		expectReadOnly();
+		expect(Buffer.from(source.contentBase64, 'base64')).toEqual(original);
+		expect(exportOfficePdf).not.toHaveBeenCalled();
+		expect(downloadBlob).not.toHaveBeenCalled();
+		unmount();
 	});
 
 	it('retries a failed open with the explicit pin and never exposes diagnostics or fabricated slides', async () => {

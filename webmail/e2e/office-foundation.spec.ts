@@ -248,13 +248,31 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		expect((await lock(staleLaunch, staleLock)).status()).toBe(200);
 		const staleBytes = Buffer.from(`office stale branch ${ts}`);
 		const staleResponse = await save(staleLaunch, staleLock, 'e2e-stale-save', staleBytes);
-		expect(staleResponse.status(), 'stale save').toBe(200);
-		const stale = (await staleResponse.json()) as { versionId: number; branchId: number; conflict: boolean };
-		expect(stale.conflict).toBe(true);
+		// A committed branch returns 409 with a receipt. GetFile stays on the cohort base.
+		expect(staleResponse.status(), 'stale save').toBe(409);
+		expect(staleResponse.headers()['x-wopi-itemversion']).toBeUndefined();
+		const stale = (await staleResponse.json()) as { versionId: number; branchId: number };
+		expect(stale).toMatchObject({
+			responseClass: 'branched',
+			conflict: true,
+			replayed: false,
+			headVersionId: accepted.versionId,
+		});
 		expect(stale.branchId).toBeGreaterThan(0);
 		expect(stale.versionId).toBeGreaterThan(0);
 		expect(stale.versionId).not.toBe(accepted.versionId);
 		expect(stale.versionId).not.toBe(baseVersionId);
+		expectFileState(accepted.versionId, 3, 2);
+
+		const staleReplay = await save(staleLaunch, staleLock, 'e2e-stale-save', staleBytes);
+		expect(staleReplay.status(), 'stale save replay').toBe(409);
+		expect(staleReplay.headers()['x-wopi-itemversion']).toBeUndefined();
+		expect(await staleReplay.json()).toMatchObject({
+			versionId: stale.versionId,
+			branchId: stale.branchId,
+			conflict: true,
+			replayed: true,
+		});
 		expectFileState(accepted.versionId, 3, 2);
 
 		const historyResponse = await page.request.get(`/api/drive/files/${fileId}/history?limit=2`);

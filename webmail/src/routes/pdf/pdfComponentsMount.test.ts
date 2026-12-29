@@ -268,6 +268,46 @@ describe('PdfSet offline worker qualification (#1521, ARCH-048)', () => {
 		vi.useRealTimers();
 	});
 
+	it('disables only Phase B during a held render', async () => {
+		const paint = capturePaint();
+		const held = heldWorker();
+		const pdf = verifiedContext();
+		const data = { ...qualified(held, 1, pdf), pdfPhaseAEnabled: true };
+		const { container, rerender, unmount } = render(Page, { data });
+		expect(held.worker.postMessage).toHaveBeenCalledOnce();
+		expect(held.worker.terminate).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(1);
+		expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+		expect(screen.getByRole('button', { name: 'Save redacted copy' })).toBeEnabled();
+		new Uint8Array(held.job.memory.buffer).set(fresh);
+		const late = held.queuedReply();
+
+		function expectRolledBack() {
+			held.expectRetired();
+			expect(vi.getTimerCount()).toBe(0);
+			expect(held.createWorker).toHaveBeenCalledOnce();
+			expect(held.worker.postMessage).toHaveBeenCalledOnce();
+			expect(paint).not.toHaveBeenCalled();
+			expect(container.querySelector('[aria-busy="true"], canvas')).toBeNull();
+			expect(screen.queryByText('Preview page 1')).toBeNull();
+			expect(screen.queryByText(/PDF preview unavailable/)).toBeNull();
+			expect(screen.getByRole('button', { name: 'Save redacted copy' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Export copy' })).toBeEnabled();
+			expect(pdf.request?.commitCopy).not.toHaveBeenCalled();
+			expect(pdf.request?.exportCopy).not.toHaveBeenCalled();
+		}
+
+		await rerender({ data: { ...data, pdfWasmEnabled: false } });
+		expectRolledBack();
+		late();
+		await vi.advanceTimersByTimeAsync(wasm.budget.timeoutMs + 1);
+		await tick();
+		expectRolledBack();
+		await unmount();
+		held.expectRetired();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('replaces a held page with isolated memory and paints only the new sequence 1', async () => {
 		const paint = capturePaint();
 		const old = heldWorker();

@@ -307,21 +307,44 @@ fn conflict<T>(outcome: CommandOutcome<T, StatementFailure>) {
     assert_eq!(error.sqlstate.as_deref(), Some("23505"));
 }
 
+async fn seed_migration_parties(f: &Fixture) {
+    f.owner
+        .execute(
+            "INSERT INTO public.erp_parties
+               (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+             VALUES ($1,$2,1,'P','Alpha One',true,false,'CNY'),
+                    ($1,$2,2,'Q','Alpha Two',true,false,'CNY'),
+                    ($1,$3,$4,'P','Beta One',true,false,'CNY')",
+            &[&f.tenant, &f.a, &f.b, &OTHER_COMPANY_PARTY],
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_migration_audit(f: &Fixture, expected: &[(&str, i64, Option<&str>)]) {
+    let audit = f
+        .owner
+        .query(
+            "SELECT action, target_id, after_state->>'state' FROM public.admin_audit_log
+             WHERE user_id=$1 AND after_state->>'tenant_id'=$2::bigint::text
+               AND after_state->>'company_id'=$3::bigint::text AND action LIKE 'erp.%'
+             ORDER BY id",
+            &[&f.admin.actor().get(), &f.tenant, &f.a],
+        )
+        .await
+        .unwrap();
+    let events: Vec<(&str, i64, Option<&str>)> = audit
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(events, expected);
+}
+
 #[tokio::test]
 async fn migration_write_fence_preserves_staged_mappings() {
     with_fixture("migration_write_fence", async |f| {
         // Q is a valid local target, so denying it later proves the write fence.
-        f.owner
-            .execute(
-                "INSERT INTO public.erp_parties
-                   (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
-                 VALUES ($1,$2,1,'P','Alpha One',true,false,'CNY'),
-                        ($1,$2,2,'Q','Alpha Two',true,false,'CNY'),
-                        ($1,$3,$4,'P','Beta One',true,false,'CNY')",
-                &[&f.tenant, &f.a, &f.b, &OTHER_COMPANY_PARTY],
-            )
-            .await
-            .unwrap();
+        seed_migration_parties(f).await;
         let batch = committed(f.admin(f.a).erp_migration_batch_create("import").await);
         conflict(f.admin(f.a).erp_migration_batch_create("import").await);
         denied(
@@ -383,31 +406,140 @@ async fn migration_write_fence_preserves_staged_mappings() {
                 .await,
         );
         // The denied attempts and duplicate requests must add no success audit.
-        let audit = f
-            .owner
-            .query(
-                "SELECT action, target_id, after_state->>'state' FROM public.admin_audit_log
-                 WHERE user_id=$1 AND after_state->>'tenant_id'=$2::bigint::text
-                   AND after_state->>'company_id'=$3::bigint::text AND action LIKE 'erp.%'
-                 ORDER BY id",
-                &[&f.admin.actor().get(), &f.tenant, &f.a],
-            )
-            .await
-            .unwrap();
-        let events: Vec<(&str, i64, Option<&str>)> = audit
-            .iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2)))
-            .collect();
-        assert_eq!(
-            events,
-            [
+        assert_migration_audit(
+            f,
+            &[
                 ("erp.migration_batch.create", batch, Some("staging")),
                 ("erp.migration_mapping.add", mapping, None),
                 ("erp.migration_batch.transition", batch, Some("frozen")),
                 ("erp.migration_batch.transition", batch, Some("cutover")),
                 ("erp.migration_batch.transition", batch, Some("rolled_back")),
-            ]
+            ],
+        )
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migration_preserves_opaque_party_pairs_on_retry_and_rollback() {
+    // #1992: leading zeros are part of the legacy ID. A count cannot detect swapped targets.
+    const PAIRS: [(&str, &str, i64); 2] = [("party", "0007", 1), ("party", "7", 2)];
+
+    async fn assert_batch(f: &Fixture, batch: i64, state: &str, mapping_ids: &[i64]) {
+        const BATCH: &str = "SELECT b.company_id, b.source_ref, b.state, b.write_fenced,
+                                    m.entity_kind, m.legacy_id, m.target_id, m.mapping_id
+                             FROM public.erp_migration_batches b
+                             LEFT JOIN public.erp_migration_mappings m
+                               USING (tenant_id, company_id, batch_id)
+                             WHERE b.tenant_id=$1 AND b.batch_id=$2
+                             ORDER BY m.legacy_id COLLATE \"C\"";
+        let rows = f.read(f.a, BATCH, batch).await;
+        // The left join must still return the new batch before its first mapping.
+        assert_eq!(rows.len(), mapping_ids.len().max(1));
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.get::<_, i64>(0), f.a);
+            assert_eq!(row.get::<_, &str>(1), "pair-import");
+            assert_eq!(row.get::<_, &str>(2), state);
+            assert_eq!(row.get::<_, bool>(3), state != "staging");
+            if mapping_ids.is_empty() {
+                assert_eq!(row.get::<_, Option<i64>>(7), None);
+            } else {
+                let pair: (&str, &str, i64) = (row.get(4), row.get(5), row.get(6));
+                assert_eq!(pair, PAIRS[i]);
+                assert_eq!(row.get::<_, i64>(7), mapping_ids[i]);
+            }
+        }
+        assert!(f.read(f.b, BATCH, batch).await.is_empty());
+    }
+
+    with_fixture("migration_preserves_opaque_party_pairs", async |f| {
+        seed_migration_parties(f).await;
+        let batch = committed(f.admin(f.a).erp_migration_batch_create("pair-import").await);
+        assert_batch(f, batch, "staging", &[]).await;
+        let first = committed(
+            f.admin(f.a)
+                .erp_migration_mapping_add(batch, "party", "0007", 1)
+                .await,
         );
+        assert_batch(f, batch, "staging", &[first]).await;
+        for (legacy, target) in [("0007", 1), ("0007", 2), ("7", 1)] {
+            conflict(
+                f.admin(f.a)
+                    .erp_migration_mapping_add(batch, "party", legacy, target)
+                    .await,
+            );
+            assert_batch(f, batch, "staging", &[first]).await;
+        }
+        let second = committed(
+            f.admin(f.a)
+                .erp_migration_mapping_add(batch, "party", "7", 2)
+                .await,
+        );
+        assert_ne!(first, second);
+        let ids = [first, second];
+        assert_batch(f, batch, "staging", &ids).await;
+        for state in ["frozen", "cutover", "rolled_back"] {
+            committed(
+                f.admin(f.a)
+                    .erp_migration_batch_transition(batch, state)
+                    .await,
+            );
+            assert_batch(f, batch, state, &ids).await;
+        }
+        denied(
+            f.admin(f.a)
+                .erp_migration_batch_transition(batch, "staging")
+                .await,
+        );
+        assert_batch(f, batch, "rolled_back", &ids).await;
+        denied(
+            f.admin(f.a)
+                .erp_migration_mapping_add(batch, "party", "0007", 1)
+                .await,
+        );
+        assert_batch(f, batch, "rolled_back", &ids).await;
+        conflict(f.admin(f.a).erp_migration_batch_create("pair-import").await);
+        assert_batch(f, batch, "rolled_back", &ids).await;
+
+        let parties = f
+            .read(
+                f.a,
+                "SELECT party_id, code, legal_name FROM public.erp_parties
+                 WHERE tenant_id=$1 AND company_id=$2 ORDER BY party_id",
+                f.a,
+            )
+            .await;
+        let targets: Vec<(i64, &str, &str)> = parties
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        assert_eq!(targets, [(1, "P", "Alpha One"), (2, "Q", "Alpha Two")]);
+
+        let events = [
+            ("erp.migration_batch.create", batch, Some("staging")),
+            ("erp.migration_mapping.add", first, None),
+            ("erp.migration_mapping.add", second, None),
+            ("erp.migration_batch.transition", batch, Some("frozen")),
+            ("erp.migration_batch.transition", batch, Some("cutover")),
+            ("erp.migration_batch.transition", batch, Some("rolled_back")),
+        ];
+        assert_migration_audit(f, &events).await;
+        let intents = f
+            .owner
+            .query(
+                "SELECT 'erp.' || (payload::jsonb->>'event'), (payload::jsonb->>'id')::bigint
+                 FROM public.notify_intents WHERE channel=$1",
+                &[&format!("erp:{}:{}", f.tenant, f.a)],
+            )
+            .await
+            .unwrap();
+        let mut notices: Vec<(&str, i64)> =
+            intents.iter().map(|row| (row.get(0), row.get(1))).collect();
+        let mut expected = events.map(|(event, id, _)| (event, id));
+        notices.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(notices, expected);
     })
     .await;
 }
