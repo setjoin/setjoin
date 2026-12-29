@@ -69,6 +69,14 @@ describe('document sequence preview', () => {
 			.toEqual({ ok: false, error: 'stale' });
 	});
 
+	it.each([NaN, -Infinity, -1, 1.5])('rejects an invalid highest issued counter %s', (highestIssued) => {
+		const current = { ...sequence, lastNumber: 2 };
+		expect(previewDocument('north', party, current, null, highestIssued))
+			.toEqual({ ok: false, error: 'stale' });
+		expect(previewDocument('north', party, current, null, 2))
+			.toMatchObject({ ok: true, documentId: 'INV-3' });
+	});
+
 	it('checks all three company references before returning a document number', () => {
 		const first = previewDocument('north', party, sequence);
 		if (!first.ok) throw new Error(first.error);

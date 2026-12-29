@@ -152,6 +152,27 @@ describe('PartyMaster', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('INV-43');
 	});
 
+	it('rejects a malformed counter after a preview without coercing it or advancing', async () => {
+		const { container, rerender } = render(PartyMaster, props);
+		const button = screen.getByRole('button');
+		const status = screen.getByRole('status');
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-42');
+
+		const malformed = { ...sequence };
+		Reflect.set(malformed, 'lastNumber', { toString: null });
+		await rerender({ ...props, sequence: malformed });
+		expect(status).toHaveTextContent('The document sequence is invalid.');
+		expect(container).not.toHaveTextContent(/INV|UTC/);
+		expect(button).toBeDisabled();
+		await fireEvent.click(button);
+
+		await rerender(props);
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-43');
+	});
+
 	it('remembers an unpreviewed counter across invalid and unrelated series', async () => {
 		const { container, rerender } = render(PartyMaster, props);
 		await rerender({ ...props, sequence: { ...sequence, lastNumber: 70 } });
