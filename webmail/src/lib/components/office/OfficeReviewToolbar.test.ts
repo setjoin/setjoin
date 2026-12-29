@@ -181,6 +181,20 @@ describe('OfficeReviewToolbar', () => {
 		expect(onReview).toHaveBeenCalledTimes(2);
 	});
 
+	it.each(['presentation', 'constructor'])('withholds spreadsheet review for unsupported family %s', async family => {
+		const { onReview, rerender } = setup({ family: 'sheet', auditWarnings: [] });
+		expect(button('Formula audit')).toBeEnabled();
+		await rerender({ family: family as Props['family'] });
+		expect(screen.getByRole('alert')).toHaveTextContent('Review unavailable');
+		expect(screen.queryByRole('toolbar')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByText('No formula warnings')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ family: 'word' });
+		expect(button('Accept change')).toBeEnabled();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('summarizes Excel findings by category and distinguishes an empty audit from missing results', async () => {
 		const { onReview, rerender } = setup({ family: 'sheet' });
 		expect(screen.getByRole('toolbar', { name: 'Excel review' })).toBeVisible();

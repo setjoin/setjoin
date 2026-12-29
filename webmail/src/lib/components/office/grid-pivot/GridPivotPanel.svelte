@@ -6,7 +6,7 @@
 	import { copy } from './copy';
 	import {
 		aggregations, validateGridPivot,
-		type GridPivotConfig, type PivotWorkbook, type ValidationResult
+		type GridPivotConfig, type PivotWorkbook
 	} from './validator';
 
 	let { workbook, config, onApply }: {
@@ -26,15 +26,17 @@
 	$effect.pre(() => {
 		if (config === lastConfig) return;
 		lastConfig = config;
+		submission = null;
 		draft = { ...config };
 	});
 	const result = $derived(validateGridPivot(workbook, draft));
+	const binding = $derived(result.ok ? JSON.stringify(result.config) : null);
 	let submission = $state.raw<{
-		result: ValidationResult;
+		binding: string;
 		phase: 'applying' | 'applied' | 'failed';
 	} | null>(null);
-	const phase = $derived(submission?.result === result ? submission.phase : null);
-	const pending = $derived(phase === 'applying');
+	const pending = $derived(submission?.phase === 'applying');
+	const phase = $derived(submission && (pending || submission.binding === binding) ? submission.phase : null);
 	const sources = $derived(workbook.sources.map(item => item.range));
 
 	// Keep an orphaned selection visible until the user explicitly replaces it.
@@ -53,13 +55,14 @@
 
 	async function apply() {
 		const checked = result;
-		if (!checked.ok || pending || phase === 'applied') return;
-		submission = { result: checked, phase: 'applying' };
+		if (!checked.ok || !binding || pending || phase === 'applied') return;
+		const request = { binding, phase: 'applying' as const };
+		submission = request;
 		try {
 			await onApply({ ...checked.config });
-			if (result === checked) submission = { result: checked, phase: 'applied' };
+			if (submission === request) submission = { ...request, phase: 'applied' };
 		} catch {
-			if (result === checked) submission = { result: checked, phase: 'failed' };
+			if (submission === request) submission = { ...request, phase: 'failed' };
 		}
 	}
 </script>

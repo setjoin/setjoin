@@ -247,6 +247,32 @@ describe('DOCX mail merge', () => {
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
+	it('invalidates approval when an excluded row shares a prepared row number', async () => {
+		const { rerender, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		const excluded = { rowIndex: 2, cells: ['', 'Other', ''] };
+		await rerender({ sources: [{ ...csv, rows: [...csv.rows, excluded] }] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate row numbers');
+		expect(onPrepare).toHaveBeenCalledOnce();
+	});
+
+	it.each([3, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+		'blocks ambiguous or invalid source row number %s', rowIndex => {
+			setup(approved, [{ ...csv, rows: [{ ...csv.rows[0], rowIndex }, csv.rows[1]] }]);
+			expect(button('Preview recipients')).toBeDisabled();
+			expect(tab('Recipients')).toBeDisabled();
+			expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate row numbers');
+		}
+	);
+
 	it.each([{ format: 'unknown' }, { format: 'xlsx' }, { format: 'xlsx', sheet: ' ' }])(
 		'cannot reuse CSV approval or prepare a batch with an invalid source %o', async change => {
 			const { rerender, onPrepare, onDispatch } = setup();

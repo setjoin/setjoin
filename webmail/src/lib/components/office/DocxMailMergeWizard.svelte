@@ -118,7 +118,15 @@
 	let selection = $state.raw<{ schema: string; email: string; fields: string[] }>();
 	const recipientColumn = $derived(selection?.schema === schema ? selection.email : matchColumn('email'));
 	const mapping = $derived(selection?.schema === schema ? selection.fields : placeholders.map(field => matchColumn(field.name)));
-	const mapped = $derived(!!source?.rows.length && supported(source) && !!recipientColumn && mapping.every(Boolean));
+	const validRowIndices = $derived.by(() => {
+		const indices = new SvelteSet<number>();
+		for (const { rowIndex } of source?.rows ?? []) {
+			if (!Number.isSafeInteger(rowIndex) || rowIndex < 0 || indices.has(rowIndex)) return false;
+			indices.add(rowIndex);
+		}
+		return true;
+	});
+	const mapped = $derived(!!source?.rows.length && supported(source) && validRowIndices && !!recipientColumn && mapping.every(Boolean));
 
 	function setColumn(value: string, index?: number) {
 		if (locked || step !== 0) return;
@@ -377,6 +385,7 @@
 				</div>
 				{#if !supported(source)}<p role="alert">Choose a CSV file or an XLSX worksheet.</p>
 				{:else if !source.rows.length}<p role="alert">This source has no recipients.</p>
+				{:else if !validRowIndices}<p role="alert">This source has invalid or duplicate row numbers.</p>
 				{:else if !mapped}<p>Choose a column for each field. Optional values may be blank.</p>{/if}
 			{/if}
 		</div>
