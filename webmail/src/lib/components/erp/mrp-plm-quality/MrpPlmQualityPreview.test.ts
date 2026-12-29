@@ -107,6 +107,18 @@ describe('MrpPlmQualityPreview', () => {
 		expect(screen.getByRole('button', { name: copy.en.action })).toBeDisabled();
 	});
 
+	it('shows the millisecond separating the planned start from a valid maintenance deadline', async () => {
+		const order = {
+			...sampleOrder,
+			equipment: { ...sampleOrder.equipment, maintenanceDueAt: sampleOrder.startAt + 1 }
+		};
+		render(MrpPlmQualityPreview, { props: { enabled: true, context: sampleContext, order } });
+		await clearChecks();
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.ready);
+		expect(screen.getByText(/00:15:00\.000/)).toBeVisible();
+		expect(screen.getByText(/00:15:00\.001/)).toBeVisible();
+	});
+
 	it('requires a fresh review when the work order changes in the same company', async () => {
 		const onPreview = vi.fn();
 		const { rerender } = render(MrpPlmQualityPreview, { enabled: true, order: sampleOrder, onPreview });
@@ -244,6 +256,28 @@ describe('MrpPlmQualityPreview', () => {
 		await rerender({ context: sampleContext, order: sampleOrder });
 		expectFreshReview();
 		expect(onPreview).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['context', 'order'] as const)('withholds the preview when %s is explicitly cleared', async key => {
+		const onPreview = vi.fn();
+		const snapshots = { context: sampleContext, order: sampleOrder };
+		const { container, rerender } = render(MrpPlmQualityPreview, {
+			props: { enabled: true, ...snapshots, onPreview }
+		});
+		await clearChecks();
+		const action = screen.getByRole('button', { name: copy.en.action });
+		expect(action).toBeEnabled();
+
+		await rerender({ [key]: undefined });
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.unavailable);
+		expect(container.innerHTML).not.toMatch(/WO-204|QC-53|ECO-18|MX-07/);
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		action.click();
+		expect(onPreview).not.toHaveBeenCalled();
+
+		await rerender(snapshots);
+		expectFreshReview();
 	});
 
 	it('removes all record details on access loss and never reuses the previous approval', async () => {
