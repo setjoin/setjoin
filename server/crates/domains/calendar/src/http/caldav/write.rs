@@ -196,20 +196,106 @@ fn prepare_rdates(event: &mut Event, lines: &[(&str, &str)]) -> Option<()> {
     Some(())
 }
 
-// The feed parser recognizes only uppercase component boundaries. Normalize
-// unfolded delimiters for it without changing case-sensitive property values.
-fn parse_objects(text: &str) -> Result<Vec<Event>, &'static str> {
+fn unquoted(delimiter: char) -> impl FnMut(char) -> bool {
+    let mut quoted = false;
+    move |ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && ch == delimiter
+    }
+}
+
+// The shared parser recognizes one parameter on VEVENT endpoints. Project
+// the first VALUE and TZID into that form before parsing the wall clock.
+fn normalize_endpoint(line: &mut String) -> Option<()> {
+    let Some((key, rest)) = line.trim().split_once(';') else {
+        return Some(());
+    };
+    let property = if key.eq_ignore_ascii_case("DTSTART") {
+        "DTSTART"
+    } else if key.eq_ignore_ascii_case("DTEND") {
+        "DTEND"
+    } else {
+        return Some(());
+    };
+    let (parameters, value) = rest.split_once(unquoted(':'))?;
+    let (mut form, mut zone) = (None, None);
+    for parameter in parameters.split(unquoted(';')) {
+        let (name, raw) = parameter.split_once('=')?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let raw = raw.trim();
+        let raw = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw);
+        if name.eq_ignore_ascii_case("VALUE") && form.is_none() {
+            form = Some(raw);
+        } else if name.eq_ignore_ascii_case("TZID") && zone.is_none() {
+            if raw.contains(['"', ':', ';', ',']) || raw.contains(char::is_control) {
+                return None;
+            }
+            zone = Some(raw);
+        }
+    }
+    let form = form.unwrap_or("DATE-TIME");
+    *line = if form.eq_ignore_ascii_case("DATE") && zone.is_none() {
+        format!("{property};VALUE=DATE:{value}")
+    } else if form.eq_ignore_ascii_case("DATE-TIME") && value.as_bytes().get(8) == Some(&b'T') {
+        match zone {
+            Some(zone) => format!("{property};TZID={zone}:{value}"),
+            None => format!("{property}:{value}"),
+        }
+    } else {
+        return None;
+    };
+    Some(())
+}
+
+enum ParseError {
+    Invalid,
+    Unsupported,
+}
+
+// Parse and validate the same unfolded properties. The original request
+// text still binds the command, including case-sensitive property values.
+fn parse_objects(text: &str) -> Result<Vec<Event>, ParseError> {
     let mut input = String::with_capacity(text.len());
+    let (mut event, mut alarm, mut zone) = (false, false, false);
     for mut line in setjoin_calendar_format::unfold(text) {
         if line.trim().split_once(':').is_some_and(|(key, _)| {
             key.eq_ignore_ascii_case("BEGIN") || key.eq_ignore_ascii_case("END")
         }) {
             line.make_ascii_uppercase();
+            match line.trim() {
+                "BEGIN:VTIMEZONE" => zone = true,
+                "END:VTIMEZONE" => zone = false,
+                _ if zone => {}
+                "BEGIN:VEVENT" => event = true,
+                "END:VEVENT" => event = false,
+                "BEGIN:VALARM" => alarm = true,
+                "END:VALARM" => alarm = false,
+                _ => {}
+            }
+        } else if event && !alarm {
+            normalize_endpoint(&mut line).ok_or(ParseError::Invalid)?;
         }
         input.push_str(&line);
         input.push('\n');
     }
-    setjoin_calendar_format::parse_objects(&input)
+    let mut objects =
+        setjoin_calendar_format::parse_objects(&input).map_err(|_| ParseError::Invalid)?;
+    if objects
+        .iter()
+        .any(|event| !matches!(event.component.as_str(), "VEVENT" | "VTODO"))
+    {
+        return Err(ParseError::Unsupported);
+    }
+    prepare(&input, &mut objects).ok_or(ParseError::Invalid)?;
+    Ok(objects)
 }
 
 // The shared feed parser tolerates malformed start/end dates, ignores TRANSP and
@@ -622,25 +708,19 @@ pub(super) async fn put(
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return reply(400, String::new(), None, c.scheme, id);
     };
-    let mut objects = match parse_objects(text) {
+    let objects = match parse_objects(text) {
         Ok(events) => events,
-        Err(_) => return reply(400, String::new(), None, c.scheme, id),
+        Err(ParseError::Invalid) => return reply(400, String::new(), None, c.scheme, id),
+        Err(ParseError::Unsupported) => {
+            return dav_xml_error(
+                403,
+                "supported-calendar-component",
+                "unsupported calendar component",
+                &c,
+                id,
+            );
+        }
     };
-    if objects
-        .iter()
-        .any(|event| !matches!(event.component.as_str(), "VEVENT" | "VTODO"))
-    {
-        return dav_xml_error(
-            403,
-            "supported-calendar-component",
-            "unsupported calendar component",
-            &c,
-            id,
-        );
-    }
-    if prepare(text, &mut objects).is_none() {
-        return reply(400, String::new(), None, c.scheme, id);
-    }
     let Some(event) = objects.iter().find(|event| event.recurrence_id.is_none()) else {
         return reply(400, String::new(), None, c.scheme, id);
     };
@@ -1103,9 +1183,7 @@ mod tests {
     use super::*;
 
     fn prepared(text: &str) -> Option<Vec<Event>> {
-        let mut events = parse_objects(text).ok()?;
-        prepare(text, &mut events)?;
-        Some(events)
+        parse_objects(text).ok()
     }
 
     fn appointment(fields: &str) -> Option<Value> {
@@ -1259,6 +1337,97 @@ mod tests {
             assert_eq!(patch["start"], start);
             assert_eq!(patch["end"], end);
             assert_eq!(patch["isAllDay"], false);
+        }
+    }
+
+    // RFC 5545 section 3.3.5. The first New York 01:30 is EDT, the
+    // second is EST. Lord Howe repeats only thirty minutes in April.
+    #[test]
+    fn repeated_end_times_preserve_the_instant_and_start_zone() {
+        for (zone, start, end, expected) in [
+            (
+                "America/New_York",
+                "2026-11-01T04:30:00Z",
+                "2026-11-01T05:30:00Z",
+                "DTEND;TZID=America/New_York:20261101T013000",
+            ),
+            (
+                "America/New_York",
+                "2026-11-01T04:30:00Z",
+                "2026-11-01T06:30:00Z",
+                "DTEND:20261101T063000Z",
+            ),
+            (
+                "America/New_York",
+                "2026-11-01T04:30:00Z",
+                "2026-11-01T07:30:00Z",
+                "DTEND;TZID=America/New_York:20261101T023000",
+            ),
+            (
+                "Australia/Lord_Howe",
+                "2026-04-04T14:00:00Z",
+                "2026-04-04T15:15:00Z",
+                "DTEND:20260404T151500Z",
+            ),
+        ] {
+            let row = json!({"uid":"one", "timezone":zone, "start_at":start, "end_at":end});
+            let ics = render(&row, &[], &[]);
+            assert_eq!(ics.lines().find(|l| l.starts_with("DTEND")), Some(expected));
+            let event = object(&prepared(&ics).unwrap()[0]);
+            assert_eq!(event["timeZone"], zone);
+            assert_eq!(event["start"], start);
+            assert_eq!(event["end"], end);
+        }
+    }
+
+    // RFC 5545 sections 3.1 and 3.2. Quoted delimiters are parameter data.
+    #[test]
+    fn endpoint_parameters_respect_quotes_order_and_first_values() {
+        let event = appointment(
+            "dtstart;X-P=\"a:;b\";tzid=\"GMT Standard Time\";TZID=UTC;\n \
+             value=date-time;VALUE=DATE:20260702T110000\n\
+             DTEND;VALUE=DATE-TIME;TZID=Europe/London:20260702T120000",
+        )
+        .unwrap();
+        assert_eq!(event["timeZone"], "Europe/London");
+        assert_eq!(event["start"], "2026-07-02T10:00:00Z");
+        assert_eq!(event["end"], "2026-07-02T11:00:00Z");
+        assert_eq!(event["isAllDay"], false);
+
+        let day = appointment(
+            "DTSTART;X-P=\"a:;b\";VALUE=\"DATE\";VALUE=DATE-TIME:20261202\n\
+             DTEND;VALUE=DATE:20261203",
+        )
+        .unwrap();
+        assert_eq!(day["start"], "2026-12-02T00:00:00Z");
+        assert_eq!(day["end"], "2026-12-03T00:00:00Z");
+        assert_eq!(day["isAllDay"], true);
+
+        let events = prepared(
+            "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nBEGIN:STANDARD\n\
+             DTSTART;X-BROKEN:ignored\nEND:STANDARD\nEND:VTIMEZONE\n\
+             BEGIN:VEVENT\nUID:one\nDTSTART;VALUE=DATE-TIME:20261202T110000Z\n\
+             BEGIN:VALARM\nDTEND;VALUE=PERIOD:ignored\nEND:VALARM\n\
+             DTEND;TZID=;VALUE=DATE-TIME:20261202T120000\nEND:VEVENT\nEND:VCALENDAR",
+        )
+        .unwrap();
+        assert_eq!(object(&events[0])["start"], "2026-12-02T11:00:00Z");
+        assert_eq!(object(&events[0])["end"], "2026-12-02T12:00:00Z");
+    }
+
+    #[test]
+    fn invalid_endpoint_parameters_reject_the_component() {
+        for invalid in [
+            "DTSTART;VALUE=DATE-TIME:20261202",
+            "DTSTART;VALUE=PERIOD:20261202T110000",
+            "DTSTART;=DATE-TIME:20261202T110000",
+            "DTSTART;TZID=Europe/London;VALUE:20261202T110000",
+            "DTSTART;TZID=\"Europe/London;VALUE=DATE-TIME:20261202T110000",
+            "DTSTART;TZID=\"Europe/London;VALUE=DATE-TIME\":20261202T110000",
+            "DTSTART;TZID=Europe/London;VALUE=DATE:20261202",
+            "DTSTART:20261202T110000Z\nDTEND;VALUE=DATE-TIME;TZID:20261202T120000",
+        ] {
+            assert!(appointment(invalid).is_none(), "{invalid}");
         }
     }
 

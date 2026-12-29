@@ -127,7 +127,14 @@ impl Call<'_> {
     ) -> Result<(u16, String), BoxError> {
         let updating = matches!(self.label, "update" | "repeat" | "client-update");
         let client = self.label.starts_with("client");
-        let uid = if client { "cal4-client" } else { "cal4-write" };
+        let timed = super::roundtrip::timed_move(self.label);
+        let uid = if timed.is_some() {
+            "roundtrip"
+        } else if client {
+            "cal4-client"
+        } else {
+            "cal4-write"
+        };
         let title = match self.label {
             "client-create" => "Real client round trip",
             "client-update" => "Real client updated",
@@ -155,7 +162,8 @@ impl Call<'_> {
         let id = new_id(new, 9942700)?;
         let tag = etag(new)?;
         let stamp = self.window.stamp(&new["created_at"])?;
-        let recurring = matches!(self.label, "recurring" | "recurrence-parameters");
+        let recurring =
+            timed.is_some() || matches!(self.label, "recurring" | "recurrence-parameters");
         let todo = matches!(self.label, "todo" | "todo-date");
         let mut event = json!({
             "id":id,"calendar_id":CAL,"uid":uid,"title":title,"component_type":if todo {"VTODO"} else {"VEVENT"},
@@ -202,7 +210,14 @@ impl Call<'_> {
             }
         }
         if recurring {
-            let instant = "2100-01-03T10:00:00+00:00";
+            let instant = if let Some(case) = &timed {
+                event["start_at"] = json!(format!("{}T09:00:00+00:00", case.first));
+                event["end_at"] = json!(format!("{}T10:00:00+00:00", case.first));
+                event["rrule"] = json!("FREQ=DAILY;COUNT=2");
+                format!("{}T09:00:00+00:00", case.day)
+            } else {
+                "2100-01-03T10:00:00+00:00".to_owned()
+            };
             let patch = row(
                 &self.after["events"],
                 "recurrence_override",
@@ -220,8 +235,14 @@ impl Call<'_> {
             exception["updated_at"] = created;
             exception["parent_event_uid"] = json!(uid);
             exception["recurrence_override"] = json!(instant);
-            exception["start_at"] = json!("2100-01-03T12:00:00+00:00");
-            exception["end_at"] = json!("2100-01-03T13:00:00+00:00");
+            if let Some(case) = timed {
+                exception["start_at"] = json!(case.start);
+                exception["end_at"] = json!(case.end);
+                exception["timezone"] = json!(case.zone);
+            } else {
+                exception["start_at"] = json!("2100-01-03T12:00:00+00:00");
+                exception["end_at"] = json!("2100-01-03T13:00:00+00:00");
+            }
             exception["title"] = json!("Changed occurrence");
             exception["etag"] = json!(ex_tag);
             exception["rrule"] = Value::Null;

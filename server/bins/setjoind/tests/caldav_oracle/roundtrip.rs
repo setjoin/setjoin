@@ -14,6 +14,150 @@ const EXDATE: &str = "EXDATE:20261202T090000Z\r\n";
 const RULE: &str = "RRULE:FREQ=DAILY;COUNT=4\r\n";
 const RDATE: &str = "RDATE:20261202T090000Z\r\n";
 
+// RFC 5545 sections 3.2.19 and 3.3.5. Keep the literal client time fields
+// separate from the expected wire projection and UTC database instants.
+pub(super) struct TimedMove {
+    pub(super) first: &'static str,
+    pub(super) day: &'static str,
+    pub(super) zone: &'static str,
+    pub(super) start: &'static str,
+    pub(super) end: &'static str,
+    request: &'static str,
+    projected: &'static str,
+}
+
+pub(super) fn timed_move(label: &str) -> Option<TimedMove> {
+    Some(match label {
+        "new-york-fold" => TimedMove {
+            first: "2026-10-31",
+            day: "2026-11-01",
+            zone: "America/New_York",
+            start: "2026-11-01T04:30:00+00:00",
+            end: "2026-11-01T06:30:00+00:00",
+            request: "DTSTART;TZID=America/New_York:20261101T003000\r\nDTEND:20261101T063000Z",
+            projected: "DTSTART;TZID=America/New_York:20261101T003000\r\nDTEND:20261101T063000Z",
+        },
+        "london-winter" => TimedMove {
+            first: "2026-12-01",
+            day: "2026-12-02",
+            zone: "Europe/London",
+            start: "2026-12-02T11:00:00+00:00",
+            end: "2026-12-02T12:00:00+00:00",
+            request: "DTSTART;TZID=Europe/London;VALUE=DATE-TIME:20261202T110000\r\n\
+                      DTEND:20261202T120000Z",
+            projected: "DTSTART;TZID=Europe/London:20261202T110000\r\n\
+                        DTEND;TZID=Europe/London:20261202T120000",
+        },
+        "london-summer" => TimedMove {
+            first: "2026-07-01",
+            day: "2026-07-02",
+            zone: "Europe/London",
+            start: "2026-07-02T10:00:00+00:00",
+            end: "2026-07-02T11:00:00+00:00",
+            request: "DTSTART;VALUE=DATE-TIME;TZID=Europe/London:20260702T110000\r\n\
+                      DTEND;TZID=Europe/London;VALUE=DATE-TIME:20260702T120000",
+            projected: "DTSTART;TZID=Europe/London:20260702T110000\r\n\
+                        DTEND;TZID=Europe/London:20260702T120000",
+        },
+        _ => return None,
+    })
+}
+
+impl TimedMove {
+    fn input(&self) -> String {
+        let first = self.first.replace('-', "");
+        let day = self.day.replace('-', "");
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:roundtrip\r\n\
+             SUMMARY:CAL4 write\r\nDTSTART:{first}T090000Z\r\nDTEND:{first}T100000Z\r\n\
+             RRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:roundtrip\r\n\
+             SUMMARY:Changed occurrence\r\nRECURRENCE-ID:{day}T090000Z\r\n{}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n",
+            self.request
+        )
+    }
+
+    pub(super) fn calendar(&self, master_stamp: &str, move_stamp: &str) -> String {
+        let first = self.first.replace('-', "");
+        let day = self.day.replace('-', "");
+        // Annual US and UK rules projected onto the reference year 1970.
+        let rules = match self.zone {
+            "America/New_York" => {
+                "BEGIN:STANDARD\r\nDTSTART:19701101T020000\r\n\
+                 RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n\
+                 TZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nTZNAME:EST\r\nEND:STANDARD\r\n\
+                 BEGIN:DAYLIGHT\r\nDTSTART:19700308T020000\r\n\
+                 RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\n\
+                 TZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nTZNAME:EDT\r\nEND:DAYLIGHT\r\n"
+            }
+            _ => {
+                "BEGIN:STANDARD\r\nDTSTART:19701025T020000\r\n\
+                 RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n\
+                 TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\nTZNAME:GMT\r\nEND:STANDARD\r\n\
+                 BEGIN:DAYLIGHT\r\nDTSTART:19700329T010000\r\n\
+                 RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
+                 TZOFFSETFROM:+0000\r\nTZOFFSETTO:+0100\r\nTZNAME:BST\r\nEND:DAYLIGHT\r\n"
+            }
+        };
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mailserver//CalDAV//EN\r\n\
+             BEGIN:VTIMEZONE\r\nTZID:{}\r\n{rules}END:VTIMEZONE\r\n\
+             BEGIN:VEVENT\r\nDTSTAMP:{master_stamp}\r\nSEQUENCE:0\r\nUID:roundtrip\r\n\
+             SUMMARY:CAL4 write\r\nDTSTART:{first}T090000Z\r\nDTEND:{first}T100000Z\r\n\
+             STATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\nRRULE:FREQ=DAILY;COUNT=2\r\n\
+             EXDATE:{day}T090000Z\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nDTSTAMP:{move_stamp}\r\nSEQUENCE:1\r\nUID:roundtrip\r\n\
+             SUMMARY:Changed occurrence\r\n{}\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\n\
+             RECURRENCE-ID:{day}T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            self.zone, self.projected
+        )
+    }
+
+    async fn drive(&self, driver: &Driver<'_>, label: &str) -> Result<(), BoxError> {
+        let path = format!("/caldav/{CAL}/roundtrip.ics");
+        let headers = [("content-type", "text/calendar".to_owned())];
+        let put = RequestData::new("PUT", &path, &self.input(), &headers)?;
+        let created = driver.exchange(&put, "put", label, None).await?;
+        let get = RequestData::new("GET", &path, "", &[])?;
+        let reply = driver.exchange(&get, "get", label, None).await?;
+        let body = std::str::from_utf8(&reply.body)?;
+        let tag = reply
+            .headers
+            .get("etag")
+            .ok_or("missing GET ETag")?
+            .to_str()?;
+        check::header(&created.headers, "etag", Some(tag))?;
+        let query = super::inputs::spec("query", "success");
+        let report = RequestData::new(query.method, &query.path, &query.body, &query.headers)?;
+        driver.exchange(&report, "query", label, None).await?;
+
+        let user = driver.a.user;
+        let start = format!("DTSTART;TZID={}", self.zone);
+        for suffix in [";VALUE", ";VALUE=PERIOD"] {
+            let invalid = body.replace(&start, &format!("{start}{suffix}"));
+            driver
+                .put_master(user, Some(tag), &invalid, Put::Rejected(400))
+                .await?;
+        }
+        driver
+            .put_master(user, Some(tag), body, Put::Unchanged)
+            .await?;
+        driver.exchange(&get, "get", label, None).await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn new_york_later_fold_end_survives_get_report_and_put() -> Result<(), BoxError> {
+    super::run("roundtrip", "new-york-fold", None).await
+}
+
+#[tokio::test]
+async fn london_endpoint_parameters_survive_get_report_and_put() -> Result<(), BoxError> {
+    super::run("roundtrip", "london-winter", None).await?;
+    super::run("roundtrip", "london-summer", None).await
+}
+
 #[tokio::test]
 async fn task_exclusions_without_duration_survive_get_put() -> Result<(), BoxError> {
     super::run("roundtrip", "task-rule", None).await?;
@@ -237,6 +381,9 @@ impl Driver<'_> {
 }
 
 pub(super) async fn drive(driver: &Driver<'_>, label: &str) -> Result<(), BoxError> {
+    if let Some(case) = timed_move(label) {
+        return case.drive(driver, label).await;
+    }
     seed(driver, label).await?;
     let (body, initial) = driver.get_master().await?;
     let user = driver.a.user;

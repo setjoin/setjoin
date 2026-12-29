@@ -29,17 +29,47 @@ fn formatted(value: &str, layout: &str) -> String {
         .unwrap_or_else(|_| "00010101T000000Z".into())
 }
 
-fn formatted_in_zone(value: &str, tz: &str, layout: &str) -> String {
-    value
-        .parse::<Timestamp>()
-        .ok()
-        .and_then(|t| {
-            let offset = zone_offset(tz, t.as_second())?;
-            jiff::tz::Offset::from_seconds(offset)
-                .ok()
-                .map(|off| t.to_zoned(off.to_time_zone()).strftime(layout).to_string())
-        })
-        .unwrap_or_else(|| formatted(value, layout))
+fn formatted_in_zone(property: &str, value: &str, name: &str) -> Option<String> {
+    if name == "UTC" || !valid_tzid_syntax(name) {
+        return None;
+    }
+    let instant = value.parse::<Timestamp>().ok()?;
+    let offset = match setjoin_calendar_format::load_location(name) {
+        setjoin_calendar_format::Zone::Utc if name == "Local" => 0,
+        setjoin_calendar_format::Zone::Utc => return None,
+        setjoin_calendar_format::Zone::Tz(zone) => {
+            let unix = instant.as_second();
+            let offset = zone.find_local_time_type(unix).ok()?.ut_offset();
+            // RFC 5545 section 3.3.5 assigns a repeated local time to its
+            // first instant. A later DTEND needs UTC to preserve the interval.
+            if property == "DTEND" {
+                let wall = unix.checked_add(i64::from(offset))?;
+                let dt = tz::UtcDateTime::from_timespec(wall, 0).ok()?;
+                let matches = tz::DateTime::find(
+                    dt.year(),
+                    dt.month(),
+                    dt.month_day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second(),
+                    0,
+                    zone.as_ref().as_ref(),
+                )
+                .ok()?;
+                if matches.earliest()?.local_time_type().ut_offset() != offset {
+                    return None;
+                }
+            }
+            offset
+        }
+    };
+    let offset = jiff::tz::Offset::from_seconds(offset).ok()?;
+    Some(
+        instant
+            .to_zoned(offset.to_time_zone())
+            .strftime("%Y%m%dT%H%M%S")
+            .to_string(),
+    )
 }
 
 fn date(event: &Value, key: &str, layout: &str) -> String {
@@ -343,12 +373,8 @@ fn write_dt(out: &mut String, property: &str, raw: &str, is_all_day: bool, timez
             "{property};VALUE=DATE:{}\r\n",
             formatted(raw, "%Y%m%d")
         ));
-    } else if use_tzid(timezone) {
-        // Convert UTC instant into the event's local timezone wall clock (#302).
-        out.push_str(&format!(
-            "{property};TZID={timezone}:{}\r\n",
-            formatted_in_zone(raw, timezone, "%Y%m%dT%H%M%S")
-        ));
+    } else if let Some(local) = formatted_in_zone(property, raw, timezone) {
+        out.push_str(&format!("{property};TZID={timezone}:{local}\r\n"));
     } else {
         out.push_str(&format!(
             "{property}:{}\r\n",

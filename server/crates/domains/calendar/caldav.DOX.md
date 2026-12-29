@@ -15,6 +15,10 @@ GET selects the owned master. Detached occurrences share its URI.
 all-day values, timezone data and folded UTF-8. Both VEVENT and VTODO
 include stored RDATE and EXDATE values. Only a VEVENT with an RRULE
 projects detached occurrences. A timed zero-length event omits DTEND.
+A moved event keeps its DTSTART zone and original RECURRENCE-ID. When an
+end falls in the second occurrence of a repeated local time, GET and REPORT
+write DTEND in UTC. An unchanged PUT then preserves the full interval
+under the first-occurrence rule in RFC 5545 section 3.3.5.
 The projection includes organizer, attendees with explicit RSVP preferences,
 resource roles as NON-PARTICIPANT and VTODO priority, completion and due
 fields when present. REPORT accepts calendar-query and
@@ -56,8 +60,10 @@ The [shared parser](../../calendar-format/DOX.md) accepts one master with
 RRULE or RDATE when exceptions are present. PUT returns 400 for ambiguous
 masters, repeated or malformed RECURRENCE-ID, duplicate original instants
 after offset conversion, incomplete date lists or invalid attendee roles.
-It takes the first VALUE/TZID parameter. A missing ROLE means required and
-NON-PARTICIPANT means resource. A date-only VTODO uses the all-day projection.
+It takes the first VALUE and TZID in either order, including on VEVENT
+DTSTART and DTEND. Quoted delimiters remain part of the parameter value.
+A missing ROLE means required and NON-PARTICIPANT means resource.
+A date-only VTODO uses the all-day projection.
 
 PUT and DELETE use the canonical `jmap_calendar_event_set_*` reducers.
 The publication statement checks collection ownership. The transaction uses
