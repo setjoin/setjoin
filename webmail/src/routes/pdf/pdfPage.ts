@@ -11,6 +11,7 @@ type CopyEvidence = RedactionEvidence & {
 };
 
 export type PdfAction = 'deleteVersion' | 'overwrite' | 'exportCopy' | 'commitCopy';
+type PdfRequests = Partial<Record<PdfAction, () => void | Promise<void>>>;
 
 // Optional SPA host projection. Capture the authenticated tenant and session
 // before requesting the version, independently of the returned Drive facts.
@@ -34,7 +35,7 @@ export interface PdfPageContext {
 	};
 	// Requests open the host workflow. Authority and exact bytes must be
 	// rechecked by the server before any operation.
-	request?: Partial<Record<PdfAction, () => void>>;
+	request?: PdfRequests;
 }
 
 interface SessionScope {
@@ -77,7 +78,7 @@ export function pdfPageState(
 	// Keep failure details, but never show a positive badge without both outer proofs.
 	const envelopeEvidence = checks.envelope === 'preserved' || status === 'tampered' || status === 'wrong_key'
 		? evidence : undefined;
-	const requests: Partial<Record<PdfAction, () => void>> = {};
+	const requests: PdfRequests = {};
 	if (!readOnly && !protectedVersion) {
 		requests.deleteVersion = context.request?.deleteVersion;
 		requests.overwrite = verifiedCopy ? context.request?.overwrite : undefined;

@@ -57,6 +57,13 @@ function verifiedContext() {
 	return pdf;
 }
 
+function heldRequest() {
+	let reject: (error: Error) => void;
+	const result = new Promise<void>((_, fail) => { reject = fail; });
+	const handler = vi.fn<() => Promise<void>>().mockReturnValueOnce(result).mockResolvedValue(undefined);
+	return { handler, fail: () => reject(new Error('Host failure')) };
+}
+
 function expectNoExtras(container: HTMLElement) {
 	expect(container.querySelector('[data-envelope-status], canvas, iframe, object, embed')).toBeNull();
 	expect(screen.queryByRole('button', { name: 'Save redacted copy' })).toBeNull();
@@ -168,6 +175,17 @@ describe('PDF page component opt-ins', () => {
 		expect(screen.getByText('Version details')).toBeVisible();
 		expect(screen.getAllByRole('button')).toHaveLength(4);
 		expectNoExtras(container);
+	});
+
+	it('withdraws Phase A without evaluating a throwing host flag getter', async () => {
+		const pdf = verifiedContext();
+		const { container, rerender } = render(Page, { data: { pdf, pdfPhaseAEnabled: true } });
+		expect(screen.getByRole('button', { name: 'Save redacted copy' })).toBeEnabled();
+		const read = vi.fn(() => { throw new Error('Unexpected flag read'); });
+		await rerender({ data: Object.defineProperty({ pdf }, 'pdfPhaseAEnabled', { get: read }) });
+		expect(read).not.toHaveBeenCalled();
+		expectNoExtras(container);
+		expect(screen.getByRole('button', { name: 'Save new copy' })).toBeEnabled();
 	});
 
 	it('shows the audit gate without signature warnings for an unsigned PDF', () => {
@@ -287,6 +305,75 @@ describe('PDF page component opt-ins', () => {
 		const version = { ...pdf.version, copySha256: 'b'.repeat(64) };
 		await rerender({ data: { ...data, pdf: { ...pdf, version } } });
 		expect(save).toBeDisabled();
+	});
+
+	it.each(['version', 'tenant', 'discovery'])('isolates saves of identical bytes across a %s change', async change => {
+		const first = heldRequest();
+		const second = heldRequest();
+		const pdf = verifiedContext();
+		pdf.request = { commitCopy: first.handler };
+		const { rerender } = render(Page, { data: { pdf, pdfPhaseAEnabled: true } });
+		const save = () => screen.getByRole('button', { name: 'Save new copy' });
+		const audited = () => screen.getByRole('button', { name: 'Save redacted copy' });
+		const failure = 'Could not save the copy. Try again.';
+		save().click();
+		audited().click();
+		await tick();
+		expect(first.handler).toHaveBeenCalledOnce();
+		expect(save()).toBeDisabled();
+		expect(audited()).toBeDisabled();
+
+		if (change === 'discovery') jmapSession.set(session());
+		const next = verifiedContext();
+		if (change === 'version') {
+			next.versionId = 12;
+			next.version.protection = { ...next.version.protection, versionId: 12 };
+		} else if (change === 'tenant') {
+			next.tenantId = 5;
+			next.version.tenantId = 5;
+		}
+		next.request = { commitCopy: second.handler };
+		await rerender({ data: { pdf: next, pdfPhaseAEnabled: true } });
+		expect(save()).toBeEnabled();
+		expect(audited()).toBeEnabled();
+		await fireEvent.click(save());
+		first.fail();
+		await tick();
+		expect(screen.queryByText(failure)).toBeNull();
+		expect(save()).toBeDisabled();
+		expect(audited()).toBeDisabled();
+		second.fail();
+		await tick();
+		expect(screen.getByText(failure)).toBeVisible();
+		expect(audited()).toBeEnabled();
+		await fireEvent.click(audited());
+		expect(second.handler).toHaveBeenCalledTimes(2);
+		expect(screen.queryByText(failure)).toBeNull();
+	});
+
+	it.each([
+		['exportCopy', 'Export copy'], ['overwrite', 'Overwrite original'], ['deleteVersion', 'Delete version']
+	] as const)('handles duplicate submissions and host failures for %s', async (action, name) => {
+		const pdf = verifiedContext();
+		const held = heldRequest();
+		pdf.request = { ...pdf.request, [action]: held.handler };
+		render(Page, { data: { pdf } });
+		const button = screen.getByRole('button', { name });
+		const failure = `${name} — The request failed.`;
+		button.click();
+		button.click();
+		await tick();
+		expect(held.handler).toHaveBeenCalledOnce();
+		expect(button).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Save new copy' })).toBeEnabled();
+		held.fail();
+		await tick();
+		expect(screen.getByText(failure)).toBeVisible();
+		expect(screen.queryByText(/Host failure/)).toBeNull();
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(held.handler).toHaveBeenCalledTimes(2);
+		expect(screen.queryByText(failure)).toBeNull();
 	});
 
 	it('reports only preview failure when an audited copy can still be exported', async () => {

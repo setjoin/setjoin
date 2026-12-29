@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/components/Icon.svelte';
 	import PdfSetPageRail from '$lib/components/pdf/PdfSetPageRail.svelte';
@@ -35,13 +35,13 @@
 	}
 
 	let { data }: { data?: PdfPageData } = $props();
-	const phaseAEnabled = $derived(data != null && Object.hasOwn(data, 'pdfPhaseAEnabled') &&
-		data.pdfPhaseAEnabled === true);
-	const wasmEnabled = $derived.by(() => {
+	function hostEnabled(key: 'pdfPhaseAEnabled' | 'pdfWasmEnabled') {
 		if (!data) return false;
-		const flag = Object.getOwnPropertyDescriptor(data, 'pdfWasmEnabled');
-		return !!flag && 'value' in flag && data.pdfWasmEnabled === true;
-	});
+		const flag = Object.getOwnPropertyDescriptor(data, key);
+		return !!flag && 'value' in flag && data[key] === true;
+	}
+	const phaseAEnabled = $derived(hostEnabled('pdfPhaseAEnabled'));
+	const wasmEnabled = $derived(hostEnabled('pdfWasmEnabled'));
 	const copy = $derived(pageLabels[$locale]);
 	const actions: PdfAction[] = ['exportCopy', 'commitCopy', 'overwrite', 'deleteVersion'];
 
@@ -55,35 +55,45 @@
 	}, data?.pdf));
 
 	const currentRevision = $derived(viewer.kind === 'document' ? data?.pdf?.version.copySha256 ?? '' : '');
-	const pendingCopies = new SvelteSet<string>();
-	const savingCopy = $derived(pendingCopies.has(currentRevision));
-	let failedRevision = $state<string>();
+	// Identical copies can belong to different Drive versions or sessions.
+	const versionKey = $derived.by(() => {
+		if (viewer.kind !== 'document' || !data?.pdf) return '';
+		const { userId, authGeneration, discoveryRevision, tenantId, versionId } = data.pdf;
+		return [userId, authGeneration, discoveryRevision, tenantId, versionId].join(':');
+	});
+	function requestKey(action: PdfAction) {
+		return [action, versionKey, action === 'deleteVersion' ? '' : currentRevision].join(':');
+	}
+	const pending = new SvelteSet<string>();
+	const failures = new SvelteMap<PdfAction, string>();
+	const savingCopy = $derived(pending.has(requestKey('commitCopy')));
 	const saveFailed = $derived({
 		en: 'Could not save the copy. Try again.',
 		zh: '无法保存副本，请重试。',
 		de: 'Die Kopie konnte nicht gespeichert werden. Versuchen Sie es erneut.'
 	}[$locale]);
+	const requestFailed = $derived({
+		en: 'The request failed.',
+		zh: '请求失败。',
+		de: 'Die Anfrage ist fehlgeschlagen.'
+	}[$locale]);
 
-	async function commitCopy(revision: string) {
-		if (!revision || revision !== currentRevision || pendingCopies.has(revision) ||
-			viewer.kind !== 'document' || typeof viewer.requests.commitCopy !== 'function') return;
-		// Both buttons can fire before the disabled state reaches the DOM.
-		pendingCopies.add(revision);
-		failedRevision = undefined;
-		try {
-			await viewer.requests.commitCopy();
-		} catch {
-			if (revision === currentRevision) failedRevision = revision;
-		} finally {
-			pendingCopies.delete(revision);
-		}
-	}
-
-	function request(action: PdfAction) {
-		if (viewer.kind !== 'document') return;
-		if (action === 'commitCopy') return void commitCopy(currentRevision);
+	async function request(action: PdfAction, revision = currentRevision) {
+		if (viewer.kind !== 'document' ||
+			(action === 'commitCopy' && (!revision || revision !== currentRevision))) return;
 		const handler = viewer.requests[action];
-		if (typeof handler === 'function') handler();
+		const key = requestKey(action);
+		if (typeof handler !== 'function' || pending.has(key)) return;
+		// Both buttons can fire before the disabled state reaches the DOM.
+		pending.add(key);
+		failures.delete(action);
+		try {
+			await handler();
+		} catch {
+			if (key === requestKey(action)) failures.set(action, key);
+		} finally {
+			pending.delete(key);
+		}
 	}
 
 	// The gate enables its button on a passing receipt. Only forward one for an admitted save.
@@ -98,7 +108,7 @@
 	}
 
 	function saveRedactedCopy(revision: string) {
-		if (phaseAEnabled) return commitCopy(revision);
+		if (phaseAEnabled) return request('commitCopy', revision);
 	}
 
 	const previewUnavailable = $derived({
@@ -227,13 +237,15 @@
 					<div class="actions">
 						{#each actions as action (action)}
 							<Button variant="secondary"
-								disabled={typeof viewer.requests[action] !== 'function' || (action === 'commitCopy' && savingCopy)}
-								onclick={() => request(action)}>{copy[action]}</Button>
+								disabled={typeof viewer.requests[action] !== 'function' || pending.has(requestKey(action))}
+								onclick={() => void request(action)}>{copy[action]}</Button>
 						{/each}
 					</div>
-					{#if failedRevision === currentRevision && typeof viewer.requests.commitCopy === 'function'}
-						{@render notice(saveFailed)}
-					{/if}
+					{#each actions as action (action)}
+						{#if failures.get(action) === requestKey(action) && typeof viewer.requests[action] === 'function'}
+							{@render notice(action === 'commitCopy' ? saveFailed : `${copy[action]} — ${requestFailed}`)}
+						{/if}
+					{/each}
 					{#if phaseAEnabled || wasmEnabled}
 						<div class="pdf-tools">
 							{#if phaseAEnabled}
@@ -242,7 +254,7 @@
 										evidence={viewer.envelopeEvidence} />
 								{/if}
 								<fieldset disabled={savingCopy} aria-label={copy.commitCopy}>
-									{#key currentRevision}
+									{#key requestKey('commitCopy')}
 										<PdfRedactionAuditGate
 											{currentRevision}
 											audit={saveAudit(data.pdf.version)}
