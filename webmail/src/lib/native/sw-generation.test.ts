@@ -49,6 +49,28 @@ describe('critical shell manifest validation', () => {
 });
 
 describe('shell generation state', () => {
+	it('rejects an empty build ID before it can displace a waiting candidate', () => {
+		const members = ['/index.html'];
+		const state = reduceShellGenerationState(emptyShellGenerationState(), { type: 'installed', buildId: 'b1', members });
+		expect(validateCriticalShellManifest({
+			schemaVersion: 1, protocolVersion: 1, buildId: '',
+			members: [{ path: '/index.html', identityBytes: 10, sha256: hash }],
+		}, '', 'https://mail.example.com')).toBeNull();
+		expect(reduceShellGenerationState(state, { type: 'installed', buildId: '', members })).toEqual(state);
+	});
+
+	it('retains a build ID named __proto__ as an ordinary generation across restart', () => {
+		const buildId = '__proto__';
+		const installed = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId, members: ['/index.html'],
+		});
+		const restarted = JSON.parse(JSON.stringify(installed)) as typeof installed;
+		const active = reduceShellGenerationState(restarted, { type: 'activated', buildId, activatedAtMs: 10 });
+		const mounted = reduceShellGenerationState(active, { type: 'mounted', buildId });
+		expect(mounted.currentBuildId).toBe(buildId);
+		expect(retainedMemberBuilds(mounted, '/index.html')).toEqual([buildId]);
+	});
+
 	it('requires an exact public member of the named retained generation', () => {
 		const state = reduceShellGenerationState(emptyShellGenerationState(), {
 			type: 'installed', buildId: 'b1', members: ['/index.html', '/api/me', '/service-worker.js'],
@@ -94,7 +116,7 @@ describe('shell generation state', () => {
 		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b2', 'b1']);
 	});
 
-	it.each(['missing', 'mismatched', 'unacknowledged', 'empty', 'noncanonical'])('keeps the last acknowledged rollback when the current generation is %s', (defect) => {
+	it.each(['missing', 'mismatched', 'unacknowledged', 'empty', 'noncanonical', 'numeric'])('keeps the last acknowledged rollback when the current generation is %s', (defect) => {
 		let state = emptyShellGenerationState();
 		for (const buildId of ['b1', 'b2']) {
 			state = reduceShellGenerationState(state, { type: 'installed', buildId, members: ['/index.html'] });
@@ -108,6 +130,14 @@ describe('shell generation state', () => {
 		if (defect === 'unacknowledged') state.generations.b2.acknowledged = false;
 		if (defect === 'empty') state.generations.b2.members = [];
 		if (defect === 'noncanonical') state.generations.b2.members = ['/old/../index.html'];
+		if (defect === 'numeric') {
+			const id = 2 as unknown as string;
+			state.currentBuildId = id;
+			state.generations[id] = { ...state.generations.b2, buildId: id };
+			delete state.generations.b2;
+			expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b3', 'b1']);
+			expect([...retainedCacheNames(state)]).not.toContain('setjoin-shell-v1-2');
+		}
 
 		const next = reduceShellGenerationState(state, { type: 'mounted', buildId: 'b3' });
 		expect(next.currentBuildId).toBe('b3');

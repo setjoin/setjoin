@@ -13,7 +13,7 @@ interface CandidateEnvelope {
 function focusedWorkIsUnsafe(): boolean {
 	let active = document.activeElement;
 	while (active) {
-		if (active.closest('input, textarea, select, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [aria-busy="true"]')) return true;
+		if (active.closest('input, textarea, select, iframe, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [aria-busy="true"]')) return true;
 		active = active.shadowRoot?.activeElement ?? null;
 	}
 	return false;

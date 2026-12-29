@@ -263,7 +263,11 @@ describe('service worker generation coordinator', () => {
 		}
 	});
 
-	it.each(['', 'plaintext-only'])('waits for focus to leave editable work before reloading (contenteditable=%j)', async (mode) => {
+	it.each([
+		['div', ''],
+		['div', 'plaintext-only'],
+		['iframe', null],
+	] as const)('waits for focus to leave editable work before reloading (%s, contenteditable=%j)', async (tag, mode) => {
 		const waiting = worker();
 		const page = setupPage(null, waiting);
 		const reload = vi.fn();
@@ -275,8 +279,8 @@ describe('service worker generation coordinator', () => {
 			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
 			page.paintFrame();
 			page.paintFrame();
-			const editor = document.createElement('div');
-			editor.setAttribute('contenteditable', mode);
+			const editor = document.createElement(tag);
+			if (mode !== null) editor.setAttribute('contenteditable', mode);
 			const focus = vi.spyOn(document, 'activeElement', 'get').mockReturnValue(editor);
 			page.claim(waiting);
 			expect(reload).not.toHaveBeenCalled();
