@@ -1,6 +1,6 @@
 //! Drive branches, versions, exports and Office launch at the mounted gateway.
-//! Protected saves and scope upgrades require an idle, loaded LANE_TEMPLATE_DB.
-//! Their wrapper owns the whole database, including retained versions and faults.
+//! Every case seeds a version. Use an idle, loaded LANE_TEMPLATE_DB so the
+//! wrapper can reap each clone with all versions and their parents intact.
 #![forbid(unsafe_code)]
 use crate::drive_checks::{clock, notices, patch, push, rows, uuid, Window};
 use crate::drive_effects::{id, new_id, one, problem, same_rows, utc, Effects};
@@ -1173,22 +1173,10 @@ async fn create_branch_trailing_document() -> Result<(), BoxError> {
 }
 async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let protected = case.starts_with("worm_") || case.starts_with("scope_");
-    let db = if protected {
-        match isolation::dispatch()? {
-            isolation::Execution::Here(db) => db,
-            isolation::Execution::Reaped => return Ok(()),
-        }
-    } else {
-        Db::for_case("drive3-http").ok_or("Drive test database required")?
+    let db = match isolation::dispatch()? {
+        isolation::Execution::Here(db) => db,
+        isolation::Execution::Reaped => return Ok(()),
     };
-    let original = db.connect().await?;
-    let toggles = original
-        .query(
-            "SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.drive_compliance','feature.office_editing','feature.office_local_open')",
-            &[],
-        )
-        .await?;
     let (c, mut s) = fixture::seed(&db).await?;
     c.execute(
         "UPDATE feature_toggles SET enabled=false WHERE key='feature.office_local_open'",
@@ -1205,7 +1193,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let foreign = setjoin_conformance::fixture::account(&c, "drive3-foreign").await?;
     assert_ne!(foreign.user, s.account.user);
     assert_ne!(foreign.mailbox, s.account.mailbox);
-    let mut private_schema = None;
     let mut commit_wire = None;
     let mut partial_wire = None;
     let mut partial_injected = None;
@@ -2137,7 +2124,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         ) {
             let (schema, dsn) =
                 plant_private(&c, &request_dsn, s.account.user, route, case).await?;
-            private_schema = Some(schema);
+            c.batch_execute(&format!("UPDATE {schema}.control SET armed=true"))
+                .await?;
             request_dsn = dsn;
         }
         if matches!(case, "commit_before" | "commit_after") {
@@ -2158,22 +2146,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             partial_wire = Some(task);
             partial_injected = Some(injected);
         }
-        if let Some(schema) = private_schema.as_ref() {
-            if matches!(
-                case,
-                "fault"
-                    | "metadata_fault"
-                    | "audit_fault"
-                    | "worm_bookkeeping"
-                    | "worm_lookup"
-                    | "worm_zero_ack"
-                    | "revoked"
-            ) {
-                c.batch_execute(&format!("UPDATE {schema}.control SET armed=true"))
-                    .await?;
-            }
-        }
-
         io.lock().unwrap().clear();
         let adapter = {
             let __tx_app = common::patient_exec(&request_dsn, 2)?
@@ -2356,8 +2328,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 task.await??;
                 ledger("Reaped Drive metadata revocation barrier")?;
             }
-            if let Some(task) = commit_wire.take() {
-                let cut = tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
+            if let Some(task) = commit_wire.as_mut() {
+                // Keep the handle for teardown if the timeout fires.
+                let cut = tokio::time::timeout(std::time::Duration::from_secs(5), task).await?;
+                drop(commit_wire.take());
+                let cut = cut??;
                 let committed = case == "commit_after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, committed);
                 assert!(!response.headers.contains_key("x-operation-id"));
@@ -2435,47 +2410,21 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         task.abort();
         let _ = task.await;
     }
+    let mut cleanup = Ok(());
     if let Some(task) = partial_wire {
         task.abort();
         let _ = task.await;
-        ledger("Reaped Drive partial-row DB proxy")?;
+        cleanup = ledger("Reaped Drive partial-row DB proxy");
     }
     if let Some(task) = commit_wire {
         task.abort();
         let _ = task.await;
-        ledger("Reaped Drive failed COMMIT proxy")?;
+        cleanup = cleanup.and(ledger("Reaped Drive failed COMMIT proxy"));
     }
-    if protected {
-        // Let the wrapper reap the clone after the process exits. A row cascade
-        // would violate retention and could hide the original test failure.
-        return result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    }
-    if let Some(schema) = private_schema {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        ledger(&format!("Removed owned {schema}"))?;
-    }
-    c.execute(
-        "DELETE FROM drive_audit_alarms WHERE space_id=$1 OR created_by=$2",
-        &[&s.space, &s.account.user],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_export_grants WHERE space_id=$1",
-        &[&s.space],
-    )
-    .await?;
-    fixture::cleanup(&c, &s).await?;
-    setjoin_conformance::fixture::remove(&c, &foreign).await?;
-    for toggle in toggles {
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&toggle.get::<_, String>(0), &toggle.get::<_, bool>(1)],
-        )
-        .await?;
-    }
+    // The version guard requires a live parent even for ordinary files.
+    // The wrapper drops all fixture state after the child process exits.
     match result {
-        Ok(r) => r,
+        Ok(r) => r.and(cleanup),
         Err(p) => std::panic::resume_unwind(p),
     }
 }
@@ -2671,11 +2620,7 @@ async fn plant_private(
         Ok::<_, BoxError>(())
     }
     .await;
-    if let Err(e) = result {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        return Err(e);
-    }
+    result?;
     let dsn = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
         format!(
             "{dsn}{}options=-csearch_path%3D{schema}%2Cpublic",

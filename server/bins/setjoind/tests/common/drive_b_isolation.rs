@@ -1,4 +1,4 @@
-//! Run one retained-version test per disposable database. The lane wrapper
+//! Run one recorded Drive B test per disposable database. The lane wrapper
 //! creates it before the test executable starts and drops it after exit, even
 //! when fixture setup fails or the test panics. Never clone the busy parent.
 
@@ -129,9 +129,9 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
             || name != env::var("PGDATABASE")?
             || child.is_some_and(|case| case != test)
         {
-            return Err("Drive protected case did not receive its fresh database".into());
+            return Err("Drive B case did not receive its fresh database".into());
         }
-        super::ledger(&format!("Assigned protected Drive clone {name}"))?;
+        super::ledger(&format!("Assigned Drive B clone {name}"))?;
         let db = Db::for_case("drive3-http").ok_or("Drive test database required")?;
         return Ok(Execution::Here(db));
     }
@@ -158,9 +158,7 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
             command.env(key, value);
         }
     }
-    super::ledger(&format!(
-        "Plan protected Drive clone {prefix}<24 hex> for {test}"
-    ))?;
+    super::ledger(&format!("Plan Drive B clone {prefix}<24 hex> for {test}"))?;
     let output = command
         .arg(wrapper)
         .arg(env::current_exe()?)
@@ -186,7 +184,7 @@ pub(super) fn dispatch() -> Result<Execution, BoxError> {
     {
         return Err(format!("{test} failed ({})\n{stdout}\n{stderr}", output.status).into());
     }
-    super::ledger(&format!("Wrapper reaped protected Drive clone for {test}"))?;
+    super::ledger(&format!("Wrapper reaped Drive B clone for {test}"))?;
     Ok(Execution::Reaped)
 }
 
