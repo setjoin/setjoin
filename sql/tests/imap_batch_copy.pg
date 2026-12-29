@@ -1,6 +1,6 @@
 -- V036. Exercise the worker-owned entry with transaction-local caller scope.
 BEGIN;
-SELECT plan(66);
+SELECT plan(77);
 
 SELECT 'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure::oid AS fn \gset
 SELECT ok(prosecdef AND proowner = 'setjoin_worker'::regrole
@@ -118,11 +118,48 @@ VALUES (:'sha','purging',now(),now());
 SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','purging content cannot be republished');
 UPDATE messages SET raw_ref='inbound/'||:'sha' WHERE mailbox_id=:mb AND id=:first_id;
 SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','an inbound key cannot excuse a missing detached blob');
-UPDATE messages SET raw_ref='copy-raw' WHERE mailbox_id=:mb AND id=:first_id;
+UPDATE messages SET raw_ref='blobs/'||:'sha' WHERE mailbox_id=:mb AND id=:first_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','a submission key cannot excuse a purging detached blob');
 DELETE FROM blob_gc_state WHERE blob_sha256=:'sha';
+UPDATE message_attachments a SET size_bytes=10 FROM messages m
+ WHERE m.mailbox_id=:mb AND m.id=:first_id AND m.received_at=:'stamp'
+   AND (a.message_id,a.received_at)=(m.id,m.received_at) AND a.id=:part_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','a submission key cannot excuse a detached size mismatch');
+UPDATE message_attachments a SET size_bytes=9 FROM messages m
+ WHERE m.mailbox_id=:mb AND m.id=:first_id AND m.received_at=:'stamp'
+   AND (a.message_id,a.received_at)=(m.id,m.received_at) AND a.id=:part_id;
+UPDATE messages SET raw_ref='copy-raw' WHERE mailbox_id=:mb AND id=:first_id;
+
+-- Even with no room for a copy, the invalid second ordinal must be detected
+-- before the first charge. A bare object hash is not an SMTP wire key.
+UPDATE mailboxes SET quota_bytes=60 WHERE id=:mb;
 UPDATE messages SET raw_ref='inbound/'||:'sha'||'/extra' WHERE mailbox_id=:mb AND id=:second_id;
 SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','a malformed inbound key cannot stand in for detached parts');
-UPDATE messages SET raw_ref='other-raw',has_attachments=false WHERE mailbox_id=:mb AND id=:second_id;
+UPDATE messages SET raw_ref=:'sha' WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','a bare digest cannot stand in for detached parts');
+UPDATE messages SET raw_ref='blobs/'||repeat('A',64) WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','submission digest must be lowercase');
+UPDATE messages SET raw_ref='blobs/'||left(:'sha',63) WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','truncated submission digest rejected');
+UPDATE messages SET raw_ref='blobs/'||:'sha'||'/extra' WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','submission key cannot contain an extra path');
+UPDATE messages SET raw_ref='blobs/'||:'sha',size_bytes=0 WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','empty submission cannot contain attachment bytes');
+UPDATE messages SET raw_ref='other-raw',size_bytes=20,has_attachments=false WHERE mailbox_id=:mb AND id=:second_id;
+UPDATE mailboxes SET quota_bytes=119 WHERE id=:mb;
+
+-- A valid preflight cannot replace checking what the INSERT published.
+CREATE FUNCTION pg_temp.skip_copy_part() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER skip_copy_part BEFORE INSERT ON public.message_attachments
+FOR EACH ROW WHEN (NEW.blob_sha256=:'sha' AND NEW.message_id<>:first_id)
+EXECUTE FUNCTION pg_temp.skip_copy_part();
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','a suppressed detached insert aborts the copy');
+DROP TRIGGER skip_copy_part ON public.message_attachments;
+
 UPDATE tags SET imap_uid_next=4294967294 WHERE mailbox_id=:mb AND id=:dst;
 SELECT throws_ok(:'copy_two','BZ040','IMAP COPY UID exhausted','the batch must leave a representable UIDNEXT');
 UPDATE tags SET imap_uid_next=4294967295 WHERE mailbox_id=:mb AND id=:dst;
@@ -131,7 +168,6 @@ SELECT ok((SELECT imap_uid_next=4294967295 AND total_count=0 FROM tags WHERE mai
           AND NOT EXISTS (SELECT 1 FROM imap_membership_uid_ledger WHERE tag_id=:dst),
           'exhaustion never advances the destination or consumes a UID');
 UPDATE tags SET imap_uid_next=:base_uid WHERE mailbox_id=:mb AND id=:dst;
-UPDATE mailboxes SET quota_bytes=119 WHERE id=:mb;
 SELECT throws_ok(:'copy_two','BZ001','IMAP COPY exceeds mailbox quota','aggregate charge exceeds capacity');
 UPDATE mailboxes SET quota_bytes=9223372036854775807 WHERE id=:mb;
 UPDATE messages SET size_bytes=9223372036854775807 WHERE mailbox_id=:mb AND id=:second_id;
@@ -367,6 +403,55 @@ SELECT is((SELECT count(*) FROM copied c JOIN messages m
                 OR (c.ordinal=2 AND c.source_id=:mid_legacy AND m.raw_ref=:'mid_prefix'||'3'
                     AND m.message_id='<append-3@setjoin.local>' AND m.imap_append_message_id IS NULL))),
           2::bigint,'COPY preserves the per-source IMAP Message-ID projection, internal ID and legacy NULL');
+
+-- RFC 3501 §6.4.7. Exercise the actual SMTP Sent writer and its local
+-- delivery. The two mailboxes share a MIME key, never a message identity.
+SELECT email AS sender, get_tag_id('Sent',:peer) AS sent_tag FROM mailboxes
+ WHERE id=:peer AND user_id=:delegate_id \gset
+SELECT email AS recipient FROM mailboxes WHERE id=:mb AND user_id=:actor \gset
+SELECT format(E'From: %s\r\nTo: %s\r\nMessage-ID: <submitted@mk.test>\r\nSubject: submitted\r\n%s',
+              :'sender',:'recipient',:'wire') AS sent_wire \gset
+SELECT 'blobs/'||encode(sha256(convert_to(:'sent_wire','UTF8')),'hex') AS sent_ref,
+       octet_length(:'sent_wire'::text) AS sent_size \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT set_config('app.current_user_id',:delegate_id::text,true),set_config('app.current_mailbox_id',:peer::text,true),
+       set_config('app.smtp_dlp_attachments','[{"filename":"part.txt","size_bytes":4}]',true);
+SELECT message_id AS sent_id FROM public.smtp_submission_send(
+    :delegate_id,:peer,:'sent_ref','<submitted@mk.test>',:'sender',
+    jsonb_build_array(jsonb_build_object('email',:'recipient')),'[]','[]','submitted',
+    NULL,NULL,'body',NULL,:sent_size,true,NULL,jsonb_build_array(:'recipient')) \gset
+RESET ROLE;
+SELECT m.received_at AS sent_stamp, mt.imap_uid AS sent_uid
+  FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+ WHERE m.mailbox_id=:peer AND m.id=:sent_id AND mt.tag_id=:sent_tag AND mt.is_primary \gset
+SELECT ok((SELECT count(*)=2 AND count(DISTINCT m.mailbox_id)=2 FROM messages m
+           WHERE m.mailbox_id IN (:mb,:peer) AND m.raw_ref=:'sent_ref' AND m.size_bytes=:sent_size
+             AND m.has_attachments AND NOT EXISTS (SELECT FROM message_attachments a
+               WHERE (a.message_id,a.received_at)=(m.id,m.received_at))),
+          'SMTP Sent and local delivery both carry an embedded attachment without detached rows');
+SELECT imap_uid_next AS sent_next FROM tags WHERE mailbox_id=:peer AND id=:foreign_tag \gset
+SELECT used_bytes AS sent_base FROM mailboxes WHERE id=:peer \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true),set_config('app.current_mailbox_id',:mb::text,true);
+SELECT throws_ok(format($$SELECT * FROM public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],
+    ARRAY[%L]::timestamptz[],ARRAY[%s]::bigint[])$$,:mb,:src,:mid_dst,:sent_id,:'sent_stamp',:sent_uid),
+    'BZ021','IMAP COPY source unavailable','a recipient sharing the wire key cannot copy the sender row');
+SELECT set_config('app.current_user_id',:delegate_id::text,true),set_config('app.current_mailbox_id',:peer::text,true);
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:peer,:sent_tag,:foreign_tag,
+    ARRAY[:sent_id]::bigint[],ARRAY[:'sent_stamp']::timestamptz[],ARRAY[:sent_uid]::bigint[]);
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:peer,:sent_tag,:foreign_tag,
+    ARRAY[:sent_id]::bigint[],ARRAY[:'sent_stamp']::timestamptz[],ARRAY[:sent_uid]::bigint[]);
+RESET ROLE;
+SELECT ok((SELECT count(DISTINCT m.id)=2 AND min(c.destination_uid)=:sent_next
+                  AND max(c.destination_uid)=:sent_next+1
+             FROM copied c JOIN messages m ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+            WHERE m.mailbox_id=:peer AND m.folder_id=:foreign_tag AND c.source_id=:sent_id
+              AND m.id<>:sent_id AND m.received_at=:'sent_stamp' AND m.raw_ref=:'sent_ref'
+              AND m.size_bytes=:sent_size AND m.has_attachments AND m.is_read
+              AND NOT EXISTS (SELECT FROM message_attachments a
+                WHERE (a.message_id,a.received_at)=(m.id,m.received_at)))
+          AND (SELECT used_bytes=:sent_base+2*:sent_size FROM mailboxes WHERE id=:peer),
+          'repeated Sent COPY retains the original object, charges twice and allocates fresh IDs and UIDs');
 
 -- Shared mailboxes have a live lifecycle row but no owner user ID.
 SELECT mk_shared_mailbox('copy-shared') AS shared_mb \gset

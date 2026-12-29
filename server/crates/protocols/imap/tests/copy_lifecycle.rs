@@ -403,6 +403,119 @@ async fn copy_and_fetch_preserve_complete_inbound_multipart_mime() {
 }
 
 #[tokio::test]
+async fn copied_submission_fetches_verified_mime_after_sent_purge() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // RFC 3501 §§6.4.5, 6.4.7. The attachment only exists in the SMTP
+    // submission object. The text projection cannot reproduce these bytes.
+    const WIRE: &str = concat!(
+        "From: alice@imap3.test\r\nTo: bob@example.org\r\n",
+        "Message-ID: <sent@imap3.test>\r\nSubject: Sent file\r\nMIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=sent\r\n\r\n",
+        "--sent\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+        "--sent\r\nContent-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=\"part.bin\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAP+A\r\n--sent--\r\n",
+    );
+    let key = format!("blobs/{:x}", Sha256::digest(WIRE.as_bytes()));
+    let expected = key.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let reads = attempts.clone();
+    let configure = |server: Server| {
+        server.with_blob_reader(move |requested, limit| {
+            assert_eq!(requested, expected);
+            assert!(limit >= WIRE.len());
+            let attempt = reads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match attempt {
+                    0 => Err("missing original".into()),
+                    1 => Ok(WIRE.replace("AP+A", "AP+B").into_bytes()),
+                    _ => Ok(WIRE.as_bytes().to_vec()),
+                }
+            })
+        })
+    };
+    run_with_server("imap-copy-submission", configure, async |owner, client, _| {
+        let size = WIRE.len() as i64;
+        let source: i64 = owner
+            .query_one(
+                "INSERT INTO messages(mailbox_id,folder_id,imap_uid,message_id,thread_id,
+                     from_addr,subject,body_text,raw_ref,size_bytes,has_attachments,is_read,sent_at)
+                 SELECT mailbox_id,id,7,'<sent@imap3.test>','sent','alice@imap3.test',
+                        'Sent file','body',$1,$2,true,true,now()
+                   FROM tags WHERE mailbox_id=9345021 AND name='Sent' RETURNING id",
+                &[&key, &size],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        owner
+            .execute(
+                "INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+                 SELECT id,received_at,folder_id,true,imap_uid FROM messages
+                  WHERE mailbox_id=9345021 AND id=$1",
+                &[&source],
+            )
+            .await
+            .unwrap();
+        owner
+            .execute("UPDATE mailboxes SET used_bytes=$1 WHERE id=9345021", &[&size])
+            .await
+            .unwrap();
+        client.send("s SELECT Sent\r\n").await;
+        client
+            .expect_all("Sent", peer::selected("s", false, 1, 1000, 8))
+            .await;
+        copy(client, "COPY 1 Empty", "6666 7 1").await;
+        copy(client, "UID COPY 7 Empty", "6666 7 2").await;
+        client.send("d UID STORE 7 +FLAGS.SILENT (\\Deleted)\r\n").await;
+        client.expect("mark Sent", "d OK STORE completed").await;
+        client.send("x EXPUNGE\r\n").await;
+        client.expect("Sent", "* 1 EXPUNGE").await;
+        client.expect("purge", "x OK EXPUNGE completed").await;
+        let retained: bool = owner
+            .query_one(
+                "SELECT used_bytes=2*$2::bigint
+                    AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=9345021 AND id=$3)
+                    AND NOT EXISTS (SELECT FROM orphaned_message_blobs WHERE raw_ref=$1)
+                    AND (SELECT count(DISTINCT m.id)=2 FROM messages m
+                         WHERE m.mailbox_id=9345021 AND m.raw_ref=$1 AND m.size_bytes=$2
+                           AND m.has_attachments AND NOT EXISTS (SELECT FROM message_attachments a
+                             WHERE (a.message_id,a.received_at)=(m.id,m.received_at)))
+                   FROM mailboxes WHERE id=9345021",
+                &[&key, &size, &source],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(retained);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        client.send("e SELECT Empty\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client
+            .expect_all("copies", peer::selected("e", false, 2, 6666, 3))
+            .await;
+        client.send("u UID STORE 1 -FLAGS.SILENT (\\Seen)\r\n").await;
+        client.expect("mark unread", "u OK STORE completed").await;
+        for fault in ["missing object", "same-size corruption"] {
+            client.send("f UID FETCH 1 BODY[]\r\n").await;
+            client.expect(fault, "f NO Server error").await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        client
+            .send("r UID FETCH 1:2 (FLAGS BODY.PEEK[] BODY.PEEK[2] RFC822.SIZE)\r\n")
+            .await;
+        for (uid, flags) in [(1, ""), (2, r"\Seen")] {
+            client.expect("exact MIME, attachment and unchanged flags", &format!(
+                "* {uid} FETCH (UID {uid} FLAGS ({flags}) BODY[] {{{size}}}\r\n{WIRE} BODY[2] {{4}}\r\nAP+A RFC822.SIZE {size})"
+            )).await;
+        }
+        client.expect("retry", "r OK FETCH completed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn deleted_rows_keep_their_positions_and_star_before_copy_filtering() {
     run_case("imap-copy-sequences", async |owner, client, _| {
         inbox(client).await;
