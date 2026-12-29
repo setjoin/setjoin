@@ -301,7 +301,7 @@ fn rfc3339nano(text: &str) -> Result<String, ()> {
         2 => 28 + u32::from(leap),
         _ => return Err(()),
     };
-    if day < 1 || day > days {
+    if year == 0 || day < 1 || day > days {
         return Err(());
     }
     let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
@@ -326,7 +326,7 @@ fn rfc3339nano(text: &str) -> Result<String, ()> {
     let zone = match &text[at..] {
         "Z" => "Z".to_owned(),
         z if z.len() == 6 && matches!(z.as_bytes()[0], b'+' | b'-') && z.as_bytes()[3] == b':' => {
-            if digits(at + 1, 2)? > 23 || digits(at + 4, 2)? > 59 {
+            if digits(at + 1, 2)? > 15 || digits(at + 4, 2)? > 59 {
                 return Err(());
             }
             z.to_owned()
@@ -680,6 +680,27 @@ mod tests {
         for zone in ["+24:00", "-00:60", "+00:+1"] {
             let token = sync_token(7, &format!("2026-10-01T12:00:00{zone}"));
             assert_eq!(decode_sync_token(&token, 7), Err(()), "{zone}");
+        }
+    }
+
+    #[test]
+    fn sync_token_timestamps_must_fit_postgres_timestamptz_input() {
+        for stamp in [
+            "0000-01-01T00:00:00Z",
+            "2026-10-01T12:00:00+16:00",
+            "2026-10-01T12:00:00-16:00",
+        ] {
+            assert_eq!(
+                decode_sync_token(&sync_token(7, stamp), 7),
+                Err(()),
+                "{stamp}"
+            );
+        }
+        for stamp in ["0001-01-01T00:00:00Z", "2026-10-01T12:00:00+15:59"] {
+            assert_eq!(
+                decode_sync_token(&sync_token(7, stamp), 7),
+                Ok(stamp.into())
+            );
         }
     }
 
