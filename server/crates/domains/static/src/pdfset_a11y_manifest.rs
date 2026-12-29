@@ -185,7 +185,7 @@ impl Labels {
                 || !label.chars().any(char::is_alphanumeric)
                 || label.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '<' | '>' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+                        || matches!(c, '<' | '>' | '\u{034f}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
                             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
                             // Hangul fillers are alphabetic but render as blank space.
                             | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
@@ -563,6 +563,7 @@ mod tests {
             "Join\nnow",
             "<b>Join</b>",
             "J\u{202e}oin",
+            "Mu\u{034f}te",
             "\u{200b}",
             "\u{115f}",
             "\u{1160}",
