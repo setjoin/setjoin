@@ -239,6 +239,7 @@ impl Call<'_> {
                 exception["start_at"] = json!(case.start);
                 exception["end_at"] = json!(case.end);
                 exception["timezone"] = json!(case.zone);
+                exception["transp"] = json!(case.transp);
             } else {
                 exception["start_at"] = json!("2100-01-03T12:00:00+00:00");
                 exception["end_at"] = json!("2100-01-03T13:00:00+00:00");

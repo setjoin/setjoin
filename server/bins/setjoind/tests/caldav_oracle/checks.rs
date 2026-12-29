@@ -58,10 +58,13 @@ impl Call<'_> {
             changes.blocked(self.a.user, "calendar");
             return forbidden(reply, path);
         }
-        if self.fault == Some("malformed-destroy") && reply.headers.contains_key("x-operation-id") {
-            return Err("rolled-back DELETE exposed an operation handle".into());
-        }
-        if matches!(self.fault, Some("missing-etag" | "malformed-destroy")) {
+        if matches!(
+            self.fault,
+            Some("missing-etag" | "malformed-destroy" | "wrong-transparency")
+        ) {
+            if reply.headers.contains_key("x-operation-id") {
+                return Err("rolled-back DAV write exposed an operation handle".into());
+            }
             return reply.json(
                 REQUEST_ID,
                 500,

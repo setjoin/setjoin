@@ -2,7 +2,7 @@
 -- constrained application role. No fixture writes survive this transaction.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(106);
+SELECT plan(126);
 
 SELECT has_function('public', 'calendar_query_availability',
   ARRAY['bigint','bigint','bigint[]','jsonb','integer','text'],
@@ -670,6 +670,102 @@ SET LOCAL ROLE setjoin_app;
 SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102]), 1),
           ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
           'revocation with a surviving organization default preserves known coverage');
+RESET ROLE;
+
+-- RFC 5545 sections 3.8.2.7 and 3.8.4.4. The original 09–10 slot
+-- disappears when the occurrence moves to 10–11. Both scheduling readers
+-- must use the move's own transparency at its actual time.
+CREATE FUNCTION pg_temp.move923(day_text text, expected tstzrange[])
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER AS $$
+  WITH bounds AS (
+    SELECT day_text || 'T09:00:00Z' AS a, day_text || 'T10:00:00Z' AS b,
+           day_text || 'T11:00:00Z' AS c
+  ), probe AS MATERIALIZED (
+    SELECT a, b, c, pg_temp.av923(windows => pg_temp.win923(a,b) || pg_temp.win923(b,c)) AS doc
+    FROM bounds
+  )
+  SELECT pg_temp.busy923(doc, 0, 0) = ARRAY[]::tstzrange[]
+     AND pg_temp.busy923(doc, 0, 1) = expected
+     AND pg_temp.spans923(public.calendar_busy_intervals(923201, 923301, a::timestamptz, b::timestamptz))
+           = ARRAY[]::tstzrange[]
+     AND pg_temp.spans923(public.calendar_busy_intervals(923201, 923301, b::timestamptz, c::timestamptz))
+           = expected
+    FROM probe
+$$;
+
+INSERT INTO public.calendar_events(calendar_id, uid, title, start_at, end_at, timezone, rrule, status, transp)
+SELECT id, 'move-opaque', 'Busy series', '2026-07-01 09:00Z', '2026-07-01 10:00Z',
+       'UTC', 'FREQ=DAILY;COUNT=2', 'confirmed', 'OPAQUE'
+  FROM public.calendars WHERE id = 923301 AND mailbox_id = 923201
+RETURNING id AS opaque_master \gset
+INSERT INTO public.calendar_events(calendar_id, uid, title, start_at, end_at, timezone, rrule, status, transp)
+SELECT id, 'move-free', 'Free series', '2026-07-08 09:00Z', '2026-07-08 10:00Z',
+       'UTC', 'FREQ=DAILY;COUNT=2', 'confirmed', 'TRANSPARENT'
+  FROM public.calendars WHERE id = 923301 AND mailbox_id = 923201
+RETURNING id AS free_master \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT is(pg_temp.busy923(pg_temp.av923(windows =>
+    pg_temp.win923('2026-07-02T09:00:00Z','2026-07-02T11:00:00Z')), 0),
+    ARRAY[tstzrange('2026-07-02 09:00Z','2026-07-02 10:00Z')],
+    'the opaque series blocks the original second slot before the move');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :opaque_master, '2026-07-02 09:00Z', 'this',
+    '{"start":"2026-07-02T10:00:00Z","end":"2026-07-02T11:00:00Z","freeBusyStatus":"free"}')->>'ok',
+    'true', 'the confirmed move explicitly requests free time');
+SELECT ok(pg_temp.move923('2026-07-02', ARRAY[]::tstzrange[])
+    AND (SELECT transp = 'OPAQUE' AND exdate = ARRAY['2026-07-02 09:00Z'::timestamptz]
+         FROM public.calendar_events WHERE calendar_id = 923301 AND id = :opaque_master),
+    'the transparent move frees both slots and keeps the opaque master');
+
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :opaque_master, '2026-07-02 09:00Z', 'this',
+    '{"title":"Moved again"}')->>'ok', 'true', 'a later title edit omits freeBusyStatus');
+SELECT ok(pg_temp.move923('2026-07-02', ARRAY[]::tstzrange[])
+    AND (SELECT title = 'Moved again' AND transp = 'TRANSPARENT'
+         FROM public.calendar_events WHERE calendar_id = 923301 AND uid = 'move-opaque'
+          AND recurrence_override = '2026-07-02 09:00Z'),
+    'omission preserves the existing transparent move');
+
+SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) AS move_snapshot
+  FROM public.calendar_events e WHERE calendar_id = 923301 AND uid = 'move-opaque' \gset
+SELECT jmap_state AS move_state FROM public.calendars WHERE id = 923301 AND mailbox_id = 923201 \gset
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :opaque_master, '2026-07-02 09:00Z', 'this',
+    '{"freeBusyStatus":null}')->>'ok', 'true', 'null does not replace the stored transparency');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :opaque_master, '2026-07-02 09:00Z', 'this',
+    '{"freeBusyStatus":"unsupported"}')->>'ok', 'true', 'unknown values retain the old patch behavior');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :opaque_master, '2026-07-02 09:00Z', 'this',
+    '{"freeBusyStatus":"free"}')->>'ok', 'true', 'the same explicit value can be replayed');
+SELECT is((SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id)
+    FROM public.calendar_events e WHERE calendar_id = 923301 AND uid = 'move-opaque'),
+    :'move_snapshot'::jsonb, 'unchanged transparency preserves complete master and override rows');
+SELECT is((SELECT jmap_state FROM public.calendars WHERE id = 923301 AND mailbox_id = 923201),
+    :move_state::bigint, 'unchanged transparency does not advance calendar state');
+
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :opaque_master, '2026-07-02 09:00Z', 'this',
+    '{"freeBusyStatus":"busy"}')->>'ok', 'true', 'a transparency-only edit updates the existing move');
+SELECT ok(pg_temp.move923('2026-07-02', ARRAY[tstzrange('2026-07-02 10:00Z','2026-07-02 11:00Z')]),
+    'both readers now block exactly the actual interval');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :free_master, '2026-07-09 09:00Z', 'this',
+    '{"start":"2026-07-09T10:00:00Z","end":"2026-07-09T11:00:00Z"}')->>'ok',
+    'true', 'a new move can omit freeBusyStatus');
+SELECT ok(pg_temp.move923('2026-07-09', ARRAY[]::tstzrange[])
+    AND (SELECT transp = 'TRANSPARENT' FROM public.calendar_events
+          WHERE calendar_id = 923301 AND uid = 'move-free' AND recurrence_override = '2026-07-09 09:00Z'),
+    'a new move inherits the transparent master');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :free_master, '2026-07-09 09:00Z', 'this',
+    '{"freeBusyStatus":"busy"}')->>'ok', 'true', 'a transparent series can have an opaque move');
+SELECT ok(pg_temp.move923('2026-07-09', ARRAY[tstzrange('2026-07-09 10:00Z','2026-07-09 11:00Z')])
+    AND (SELECT transp = 'TRANSPARENT' FROM public.calendar_events WHERE calendar_id = 923301 AND id = :free_master),
+    'only the opaque override blocks its actual time in a free series');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :free_master, '2026-07-09 09:00Z', 'this',
+    '{"status":"tentative","freeBusyStatus":"free"}')->>'ok', 'true', 'a tentative move accepts transparency');
+SELECT ok(pg_temp.move923('2026-07-09', ARRAY[tstzrange('2026-07-09 10:00Z','2026-07-09 11:00Z')])
+    AND public.calendar_busy_intervals(923201, 923301, '2026-07-09 10:00Z', '2026-07-09 11:00Z')
+        #>> '{0,status}' = 'tentative',
+    'tentative status still takes precedence over free time');
+SELECT is(public.jmap_calendar_event_set_occurrence(923201, :free_master, '2026-07-09 09:00Z', 'this',
+    '{"excluded":true}')->>'ok', 'true', 'the detached move can still be cancelled');
+SELECT ok(pg_temp.move923('2026-07-09', ARRAY[]::tstzrange[]),
+    'the cancelled move leaves neither interval busy');
 RESET ROLE;
 
 SELECT * FROM finish();

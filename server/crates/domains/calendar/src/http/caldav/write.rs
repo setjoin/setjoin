@@ -391,9 +391,11 @@ fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
                 _ => return None,
             });
             jiff::Timestamp::from_second(event.end?).ok()?;
-            event
-                .migration
-                .insert("free_busy_status".into(), json!(busy.unwrap_or("busy")));
+            if let Some(status) = busy {
+                event
+                    .migration
+                    .insert("free_busy_status".into(), json!(status));
+            }
         } else if let Some(value) = duration {
             if event.migration.contains_key("due_at") || event.end.is_some() {
                 return None;
@@ -412,6 +414,10 @@ fn event_zone(event: &Event) -> &str {
     } else {
         &event.timezone
     }
+}
+
+fn free_busy_status(event: &Event) -> Option<&str> {
+    event.migration.get("free_busy_status")?.as_str()
 }
 
 fn object(event: &Event) -> Value {
@@ -433,7 +439,7 @@ fn object(event: &Event) -> Value {
             obj[key] = event.migration.get(field).cloned().unwrap_or(Value::Null);
         }
     } else {
-        obj["freeBusyStatus"] = json!(event.migration.get("free_busy_status"));
+        obj["freeBusyStatus"] = json!(free_busy_status(event).unwrap_or("busy"));
     }
     if let Some(org_email) = event
         .migration
@@ -468,16 +474,23 @@ impl Occurrence<'_> {
     fn patch(&self) -> Value {
         match self {
             Self::Exdate | Self::Cancel => json!({"excluded": true}),
-            Self::Move(event) => json!({
-                "title": event.title,
-                "description": event.description,
-                "location": event.location,
-                "start": event.start.and_then(timestamp),
-                "end": event.end.and_then(timestamp),
-                "status": event.status,
-                "isAllDay": event.all_day,
-                "timeZone": event_zone(event),
-            }),
+            Self::Move(event) => {
+                let mut patch = json!({
+                    "title": event.title,
+                    "description": event.description,
+                    "location": event.location,
+                    "start": event.start.and_then(timestamp),
+                    "end": event.end.and_then(timestamp),
+                    "status": event.status,
+                    "isAllDay": event.all_day,
+                    "timeZone": event_zone(event),
+                });
+                // An omitted TRANSP keeps the existing move or inherits the master.
+                if let Some(status) = free_busy_status(event) {
+                    patch["freeBusyStatus"] = json!(status);
+                }
+                patch
+            }
         }
     }
 }
@@ -532,7 +545,8 @@ fn exdates(master: &Value) -> Result<BTreeSet<i64>, WriteError> {
 #[derive(Default)]
 struct Exceptions {
     exdates: BTreeSet<i64>,
-    overrides: BTreeSet<i64>,
+    // Stored free/busy value by original slot, independent of tentative status.
+    overrides: BTreeMap<i64, &'static str>,
 }
 
 impl Exceptions {
@@ -546,10 +560,16 @@ impl Exceptions {
         let rows = tx
             .query_contract(&crate::sql::DAV_OVERRIDES, &[&calendar, &uid, &actor])
             .await?;
-        let mut overrides = BTreeSet::new();
+        let mut overrides = BTreeMap::new();
         for row in &rows {
-            let instant = crate::dav::decode_override(row)?.recurrence_id;
-            if !overrides.insert(whole_second(instant)?) {
+            let detached = crate::dav::decode_override(row)?;
+            let slot = whole_second(detached.recurrence_id)?;
+            let status = match detached.event["transp"].as_str() {
+                Some("TRANSPARENT") => "free",
+                Some("OPAQUE") => "busy",
+                _ => return Err(WriteError::Invalid),
+            };
+            if overrides.insert(slot, status).is_some() {
                 return Err(WriteError::Invalid);
             }
         }
@@ -564,7 +584,7 @@ impl Exceptions {
     fn preserved(&self, slot: &i64, patch: &Occurrence<'_>) -> bool {
         !matches!(patch, Occurrence::Move(_))
             && self.exdates.contains(slot)
-            && !self.overrides.contains(slot)
+            && !self.overrides.contains_key(slot)
     }
 
     fn validate(
@@ -588,7 +608,7 @@ impl Exceptions {
         if self.exdates.iter().any(|slot| !patches.contains_key(slot))
             || self
                 .overrides
-                .iter()
+                .keys()
                 .any(|slot| matches!(patches.get(slot), None | Some(Occurrence::Exdate)))
         {
             return Err(WriteError::Incomplete);
@@ -602,7 +622,7 @@ impl Exceptions {
             let supported = match patch {
                 Occurrence::Move(_) => visible,
                 _ => {
-                    self.overrides.contains(slot)
+                    self.overrides.contains_key(slot)
                         || matches!((event.start, event.end), (Some(start), Some(end)) if end > start)
                 }
             };
@@ -622,16 +642,21 @@ impl Exceptions {
             && saved.exdates.iter().all(|slot| patches.contains_key(slot))
             && saved
                 .overrides
-                .iter()
+                .keys()
                 .all(|slot| patches.contains_key(slot))
             && patches.iter().all(|(slot, patch)| match patch {
                 // An imported detached row can already suppress its original
                 // slot without an EXDATE. An unchanged move can be a no-op.
-                Occurrence::Move(_) => {
-                    saved.overrides.contains(slot)
-                        && (saved.exdates.contains(slot) || self.overrides.contains(slot))
+                Occurrence::Move(moved) => {
+                    let prior = self.overrides.get(slot).copied();
+                    let expected = free_busy_status(moved)
+                        .or(prior)
+                        .or_else(|| free_busy_status(event))
+                        .unwrap_or("busy");
+                    saved.overrides.get(slot).copied() == Some(expected)
+                        && (saved.exdates.contains(slot) || prior.is_some())
                 }
-                _ => saved.exdates.contains(slot) && !saved.overrides.contains(slot),
+                _ => saved.exdates.contains(slot) && !saved.overrides.contains_key(slot),
             })
     }
 }
@@ -1444,7 +1469,7 @@ mod tests {
             .as_second();
         let before = Exceptions {
             exdates: BTreeSet::from([slot]),
-            overrides: BTreeSet::from([slot]),
+            overrides: BTreeMap::from([(slot, "busy")]),
         };
         for zone in ["Asia/Kathmandu", "UTC", "", "Unknown/Zone"] {
             let moved = json!({
@@ -1643,6 +1668,47 @@ mod tests {
     }
 
     #[test]
+    fn detached_transparency_preserves_omission_and_checks_the_saved_slot() {
+        // RFC 5545 section 3.8.2.7. A detached VEVENT may have its own TRANSP.
+        for (master, field, prior, sent, expected) in [
+            ("OPAQUE", "TRANSP:TRANSPARENT", None, Some("free"), "free"),
+            (
+                "TRANSPARENT",
+                "TRANSP:OPAQUE",
+                Some("free"),
+                Some("busy"),
+                "busy",
+            ),
+            ("TRANSPARENT", "", None, None, "free"),
+            ("OPAQUE", "", Some("free"), None, "free"),
+        ] {
+            let events = prepared(&format!(
+                "BEGIN:VEVENT\nUID:one\nDTSTART:20260701T090000Z\nDURATION:PT1H\n\
+                 TRANSP:{master}\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT\n\
+                 BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20260702T090000Z\n\
+                 DTSTART:20260702T100000Z\nDURATION:PT1H\n{field}\nEND:VEVENT"
+            ))
+            .unwrap();
+            let slot = events[1].recurrence_id.unwrap();
+            let patches = occurrence_patches(&events[0], &events);
+            let patch = patches[&slot].patch();
+            assert_eq!(patch.get("freeBusyStatus"), sent.map(|v| json!(v)).as_ref());
+            let mut before = Exceptions::default();
+            if let Some(status) = prior {
+                before.overrides.insert(slot, status);
+            }
+            let mut saved = Exceptions {
+                exdates: BTreeSet::from([slot]),
+                overrides: BTreeMap::from([(slot, expected)]),
+            };
+            assert!(before.matches_saved(&saved, &events[0], &patches));
+            let wrong = if expected == "free" { "busy" } else { "free" };
+            saved.overrides.insert(slot, wrong);
+            assert!(!before.matches_saved(&saved, &events[0], &patches));
+        }
+    }
+
+    #[test]
     fn cancelled_detached_instances_never_replace_exclusions_with_moves() {
         let events = prepared(
             "BEGIN:VEVENT\nUID:one\nDTSTART:20261201T090000Z\nDURATION:PT1H\n\
@@ -1752,7 +1818,7 @@ mod tests {
                             "exdate": ["1970-01-08T01:00:00+01:00"]});
         let mut before = Exceptions {
             exdates: exdates(&stored).unwrap(),
-            overrides: BTreeSet::new(),
+            overrides: BTreeMap::new(),
         };
         let replacement = occurrence_patches(&master, &[]);
         assert!(replacement.is_empty());
@@ -1769,7 +1835,7 @@ mod tests {
             before.validate(Some(&stored), &master, &cancellation),
             Ok(())
         );
-        before.overrides.insert(second);
+        before.overrides.insert(second, "busy");
         assert!(!before.preserved(&second, &cancellation[&second]));
         assert_eq!(
             before.validate(Some(&stored), &master, &cancellation),
@@ -1826,7 +1892,7 @@ mod tests {
         }
         saved.exdates = BTreeSet::from([86_400, 172_800]);
         assert!(before.matches_saved(&saved, &master, &patches));
-        saved.overrides.insert(86_400);
+        saved.overrides.insert(86_400, "busy");
         assert!(!before.matches_saved(&saved, &master, &patches));
     }
 

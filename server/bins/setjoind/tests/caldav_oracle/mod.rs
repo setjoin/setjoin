@@ -115,6 +115,11 @@ impl Driver<'_> {
 }
 
 #[tokio::test]
+async fn wrong_detached_transparency_rolls_back_put() -> Result<(), BoxError> {
+    run("put", "recurring", Some("wrong-transparency")).await
+}
+
+#[tokio::test]
 async fn malformed_destroy_evidence_rolls_back_delete_state_and_notifications(
 ) -> Result<(), BoxError> {
     run("delete", "success", Some("malformed-destroy")).await
@@ -222,6 +227,12 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             crate::dav_checks::read_fault(&owner, &mut db, &mut restore, "vt_timezone", "standard", "standard").await?;
         }
         if fault == Some("malformed-destroy") {
+            s.wanted = 500;
+        } else if fault == Some("wrong-transparency") {
+            s.body = s.body.replace(
+                "SUMMARY:Changed occurrence",
+                "SUMMARY:Changed occurrence\r\nTRANSP:TRANSPARENT",
+            );
             s.wanted = 500;
         } else if fault == Some("read-delta") {
             crate::dav_checks::incomplete_sync(&owner, false, &mut restore).await?;
@@ -357,6 +368,14 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             driver.exchange(&request, route, "success", None).await?;
         }
         let reply = driver.exchange(&request, route, label, fault).await?;
+        if fault == Some("wrong-transparency") {
+            let reached: bool = owner.query_one(
+                "SELECT is_called FROM public.caldav_transp_witness", &[]
+            ).await?.try_get(0)?;
+            if !reached {
+                return Err("the transparent move never reached storage".into());
+            }
+        }
         if fault == Some("malformed-destroy") {
             let reached: bool = owner.query_one(
                 "SELECT is_called FROM caldav_destroy_witness", &[]
@@ -525,6 +544,34 @@ async fn install_fault(
         c.batch_execute(&injected).await?;
         restore.push("DROP SEQUENCE caldav_destroy_witness".into());
         restore.push(original);
+    }
+    if fault == Some("wrong-transparency") {
+        // Simulate storage ignoring the requested value after a real master
+        // write. The sequence proves the detached insert ran before rollback.
+        c.batch_execute(&format!(
+            r#"
+            CREATE SEQUENCE public.caldav_transp_witness;
+            GRANT USAGE ON SEQUENCE public.caldav_transp_witness TO setjoin_worker;
+            CREATE FUNCTION public.caldav_test_opaque() RETURNS trigger LANGUAGE plpgsql AS $f$
+            BEGIN
+                PERFORM nextval('public.caldav_transp_witness');
+                NEW.transp := 'OPAQUE';
+                RETURN NEW;
+            END;
+            $f$;
+            CREATE TRIGGER caldav_test_opaque BEFORE INSERT ON public.calendar_events
+            FOR EACH ROW WHEN (NEW.calendar_id = {CAL} AND NEW.uid = 'cal4-write'
+                AND NEW.recurrence_override = '2100-01-03 10:00Z'::timestamptz
+                AND NEW.transp = 'TRANSPARENT')
+            EXECUTE FUNCTION public.caldav_test_opaque();"#
+        ))
+        .await?;
+        restore.push(
+            "DROP TRIGGER caldav_test_opaque ON public.calendar_events;
+             DROP FUNCTION public.caldav_test_opaque();
+             DROP SEQUENCE public.caldav_transp_witness"
+                .into(),
+        );
     }
     if fault == Some("reject-item") {
         c.batch_execute("CREATE FUNCTION caldav_test_reject() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'event unavailable'; END $f$; CREATE TRIGGER caldav_test_reject BEFORE INSERT OR UPDATE OR DELETE ON calendar_events FOR EACH ROW EXECUTE FUNCTION caldav_test_reject()").await?;

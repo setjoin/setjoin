@@ -22,6 +22,7 @@ pub(super) struct TimedMove {
     pub(super) zone: &'static str,
     pub(super) start: &'static str,
     pub(super) end: &'static str,
+    pub(super) transp: &'static str,
     request: &'static str,
     projected: &'static str,
 }
@@ -34,6 +35,7 @@ pub(super) fn timed_move(label: &str) -> Option<TimedMove> {
             zone: "America/New_York",
             start: "2026-11-01T04:30:00+00:00",
             end: "2026-11-01T06:30:00+00:00",
+            transp: "OPAQUE",
             request: "DTSTART;TZID=America/New_York:20261101T003000\r\nDTEND:20261101T063000Z",
             projected: "DTSTART;TZID=America/New_York:20261101T003000\r\nDTEND:20261101T063000Z",
         },
@@ -43,6 +45,7 @@ pub(super) fn timed_move(label: &str) -> Option<TimedMove> {
             zone: "Europe/London",
             start: "2026-12-02T11:00:00+00:00",
             end: "2026-12-02T12:00:00+00:00",
+            transp: "OPAQUE",
             request: "DTSTART;TZID=Europe/London;VALUE=DATE-TIME:20261202T110000\r\n\
                       DTEND:20261202T120000Z",
             projected: "DTSTART;TZID=Europe/London:20261202T110000\r\n\
@@ -54,8 +57,10 @@ pub(super) fn timed_move(label: &str) -> Option<TimedMove> {
             zone: "Europe/London",
             start: "2026-07-02T10:00:00+00:00",
             end: "2026-07-02T11:00:00+00:00",
+            transp: "TRANSPARENT",
             request: "DTSTART;VALUE=DATE-TIME;TZID=Europe/London:20260702T110000\r\n\
-                      DTEND;TZID=Europe/London;VALUE=DATE-TIME:20260702T120000",
+                      DTEND;TZID=Europe/London;VALUE=DATE-TIME:20260702T120000\r\n\
+                      TRANSP:TRANSPARENT",
             projected: "DTSTART;TZID=Europe/London:20260702T110000\r\n\
                         DTEND;TZID=Europe/London:20260702T120000",
         },
@@ -107,9 +112,9 @@ impl TimedMove {
              STATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\nRRULE:FREQ=DAILY;COUNT=2\r\n\
              EXDATE:{day}T090000Z\r\nEND:VEVENT\r\n\
              BEGIN:VEVENT\r\nDTSTAMP:{move_stamp}\r\nSEQUENCE:1\r\nUID:roundtrip\r\n\
-             SUMMARY:Changed occurrence\r\n{}\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\n\
+             SUMMARY:Changed occurrence\r\n{}\r\nSTATUS:CONFIRMED\r\nTRANSP:{}\r\n\
              RECURRENCE-ID:{day}T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-            self.zone, self.projected
+            self.zone, self.projected, self.transp
         )
     }
 
@@ -132,6 +137,14 @@ impl TimedMove {
         driver.exchange(&report, "query", label, None).await?;
 
         let user = driver.a.user;
+        if self.transp == "TRANSPARENT" {
+            for invalid in ["TRANSP:UNKNOWN", "TRANSP:TRANSPARENT\r\nTRANSP:OPAQUE"] {
+                let invalid = body.replace("TRANSP:TRANSPARENT", invalid);
+                driver
+                    .put_master(user, Some(tag), &invalid, Put::Rejected(400))
+                    .await?;
+            }
+        }
         let start = format!("DTSTART;TZID={}", self.zone);
         for suffix in [";VALUE", ";VALUE=PERIOD"] {
             let invalid = body.replace(&start, &format!("{start}{suffix}"));
@@ -142,7 +155,19 @@ impl TimedMove {
         driver
             .put_master(user, Some(tag), body, Put::Unchanged)
             .await?;
-        driver.exchange(&get, "get", label, None).await?;
+        let fresh = driver.exchange(&get, "get", label, None).await?;
+        if self.transp == "TRANSPARENT" {
+            let tag = fresh
+                .headers
+                .get("etag")
+                .ok_or("missing GET ETag")?
+                .to_str()?;
+            let omitted = body.replace("TRANSP:TRANSPARENT\r\n", "");
+            driver
+                .put_master(user, Some(tag), &omitted, Put::Unchanged)
+                .await?;
+            driver.exchange(&get, "get", label, None).await?;
+        }
         Ok(())
     }
 }
