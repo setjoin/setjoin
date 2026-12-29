@@ -1,5 +1,6 @@
 //! ARCH-048 Journey 7 (#1531, refs #1526). Synthetic [MS-OXWSCORE] peer and MX,
-//! real in-memory engine, fence and evidence gates. No DB, DNS or live client.
+//! real engine, fence and evidence gates. Only durable_worker needs PostgreSQL.
+//! No DNS or live Exchange client.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +45,9 @@ use setjoin_mailboxes::write_fence::{
     TargetWrite, WriteFence, WriteKind,
 };
 use sha2::{Digest, Sha256};
+
+#[path = "exchange_ga_journey_7_e2e/durable_worker.rs"]
+mod durable_worker;
 
 const FOLDER: &str = "Inbox";
 const SCOPE: Scope<'static> = Scope {
@@ -594,12 +598,12 @@ fn replay_page(
     Ok(())
 }
 
-fn replay_freeze(
+fn replay_to_freeze(
     peer: &Peer,
     frozen: &Frozen,
     budget: &mut ThrottleBudget,
 ) -> Result<ExchangeMigrationEngine<'static>, EngineError> {
-    use Phase::{FinalSync, Freeze, IncrementalDelta, InitialSync};
+    use Phase::{Freeze, IncrementalDelta, InitialSync};
     use Step::AdvanceTo;
 
     let [initial, delta, ..] = peer.published.as_slice() else {
@@ -615,9 +619,19 @@ fn replay_freeze(
     }
     engine.apply(engine.current(), AdvanceTo(Freeze))?;
     protected_checkpoint(&engine, &frozen.checkpoint)?;
-    if !peer.source_frozen
-        || engine.apply(frozen.step.cutover.key, AdvanceTo(FinalSync))? != frozen.step
-    {
+    if !peer.source_frozen {
+        return Err(EngineError::Cutover(CutoverError::ReceiptConflict));
+    }
+    Ok(engine)
+}
+
+fn replay_freeze(
+    peer: &Peer,
+    frozen: &Frozen,
+    budget: &mut ThrottleBudget,
+) -> Result<ExchangeMigrationEngine<'static>, EngineError> {
+    let mut engine = replay_to_freeze(peer, frozen, budget)?;
+    if engine.apply(frozen.step.cutover.key, Step::AdvanceTo(Phase::FinalSync))? != frozen.step {
         return Err(EngineError::Cutover(CutoverError::ReceiptConflict));
     }
     Ok(engine)
