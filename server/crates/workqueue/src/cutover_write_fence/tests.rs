@@ -213,6 +213,41 @@ fn crash_expiry_reclaims_original_short_page_and_fences_old_worker() {
 }
 
 #[test]
+fn clock_rollback_cannot_revive_an_expired_cutover_claim() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = start(&mut db, 1);
+    let first = f.claim(&mut db, 100)?;
+    let before = db.row.clone();
+    assert_eq!(
+        f.checkpoint(&mut db, first, &[entry(1)], 110),
+        Err(Error::LeaseLost)
+    );
+    assert_eq!(
+        f.checkpoint(&mut db, first, &[entry(1)], 109),
+        Err(Error::ClockRegression)
+    );
+    assert_eq!(f.retry(&mut db, first, 109), Err(Error::ClockRegression));
+    assert_eq!(db.row, before);
+    assert!(db.applied.is_empty());
+
+    let second = f.claim(&mut db, 110)?;
+    assert_eq!(f.retry(&mut db, second, 120), Err(Error::LeaseLost));
+    assert_eq!(f.retry(&mut db, second, 119), Err(Error::ClockRegression));
+    let third = f.claim(&mut db, 120)?;
+    assert_eq!(f.schedule(130)?, Schedule::Ready(first.batch));
+    assert_eq!(f.retry(&mut db, third, 129), Err(Error::ClockRegression));
+    let fresh = f.claim(&mut db, 130)?;
+    assert_eq!(fresh.batch, first.batch);
+    assert!(fresh.generation > third.generation);
+    assert_eq!(
+        f.checkpoint(&mut db, fresh, &[entry(1)], 131)?,
+        Outcome::Advanced
+    );
+    assert_eq!(db.applied, [first.batch]);
+    Ok(())
+}
+
+#[test]
 fn bad_evidence_never_moves_the_cursor_or_releases_the_claim() {
     let mut db = Journal::default();
     let mut f = start(&mut db, 3);
