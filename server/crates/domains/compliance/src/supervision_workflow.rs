@@ -365,7 +365,7 @@ impl Entry {
         if matches!(to, State::Dispositioned(_) | State::Closed(_))
             && controls
                 .holds
-                .active_for_mailbox(self.key.mailbox_id)
+                .unreleased_for_mailbox_at(self.key.mailbox_id, occurred_at_us / 1_000_000)
                 .next()
                 .is_some()
         {
@@ -1003,6 +1003,34 @@ mod tests {
             State::Closed(Disposition::Violation)
         );
         assert_eq!(fixture.holds.active_for_mailbox(99).count(), 1);
+    }
+
+    #[test]
+    fn disposition_and_close_wait_for_the_recorded_hold_release() {
+        let mut fixture = Fixture::default();
+        let mut queue = assigned();
+        let key = INPUT.key();
+        assert!(queue
+            .apply(key, PRIMARY, Step::Start, 0, &fixture.controls())
+            .is_ok());
+        for (hold_id, step) in [(1, DISPOSE), (2, Step::Close)] {
+            fixture.place(hold_id, INPUT.mailbox_id, None);
+            let approvals = [10, 11].map(|approver_id| ReleaseApproval {
+                hold_id,
+                request_id: 12,
+                approver_id,
+                approved_at_unix_seconds: 0,
+            });
+            fixture.holds.release(hold_id, &approvals, hold_id).unwrap();
+            let release_us = hold_id * 1_000_000;
+            assert_eq!(
+                queue.apply(key, PRIMARY, step, release_us - 1, &fixture.controls()),
+                Err(Error::LegalHold)
+            );
+            assert!(queue
+                .apply(key, PRIMARY, step, release_us, &fixture.controls())
+                .is_ok());
+        }
     }
 
     #[test]
