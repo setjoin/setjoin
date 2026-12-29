@@ -160,17 +160,49 @@ company_request!(FiscalPeriodTransitionRequest {
 });
 
 /// JSONB keys must match the columns read by jsonb_to_recordset in erp_book_entry.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JournalLine {
     #[serde(with = "decimal_id")]
     pub account_id: i64,
-    #[serde(default, with = "optional_id", skip_serializing_if = "Option::is_none")]
+    #[serde(with = "optional_id", skip_serializing_if = "Option::is_none")]
     pub party_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debit_minor: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit_minor: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for JournalLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+        struct LineVisitor;
+
+        impl<'de> Visitor<'de> for LineVisitor {
+            type Value = JournalLine;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a journal line object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<JournalLine, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(remote = "JournalLine", deny_unknown_fields)]
+                struct Fields {
+                    #[serde(with = "decimal_id")]
+                    account_id: i64,
+                    #[serde(default, with = "optional_id")]
+                    party_id: Option<i64>,
+                    debit_minor: Option<i64>,
+                    credit_minor: Option<i64>,
+                }
+
+                Fields::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer.deserialize_map(LineVisitor)
+    }
 }
 
 company_request!(JournalEntryPostRequest {
@@ -648,6 +680,23 @@ mod tests {
         }))
         .is_err());
         Ok(())
+    }
+
+    #[test]
+    fn journal_lines_require_named_recordset_fields() {
+        for line in [
+            r#"["5",null,125,null]"#,
+            r#"{"account_id":"5","account_id":"6","debit_minor":125}"#,
+            r#"{"account_id":"5","debitMinor":125}"#,
+        ] {
+            assert!(serde_json::from_str::<JournalLine>(line).is_err(), "{line}");
+        }
+        let post = json!({
+            "tenantId":"1", "companyId":"2", "journalId":"3", "periodId":"4",
+            "postingDate":"2026-01-15", "currencyCode":"CNY",
+            "lines":[["5", null, 125, null], {"account_id":"6", "credit_minor":125}]
+        });
+        assert!(serde_json::from_value::<JournalEntryPostRequest>(post).is_err());
     }
 
     #[test]
