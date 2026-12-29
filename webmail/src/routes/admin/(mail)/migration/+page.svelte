@@ -69,10 +69,9 @@
         onCredentialsCleared: () => {
             newPassword = '';
             resetCsvDraft();
-            testSeq += 1;
-            testingConnection = false;
-            connectionResult = null;
+            resetConnectionTest();
         },
+        onEwsCredentialsChanged: resetConnectionTest,
         onAcceptedAll: () => {
             resetCsvDraft();
         },
@@ -198,6 +197,12 @@
 
     function connectM365() {
         window.location.href = getM365ConnectUrl(admin.forms.m365.cloud);
+    }
+
+    function resetConnectionTest() {
+        testSeq += 1;
+        testingConnection = false;
+        connectionResult = null;
     }
 
     async function testConnection() {

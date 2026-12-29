@@ -120,19 +120,26 @@
 		// variant): capture the case the request was issued for and drop the
 		// response if the selection moved on.
 		const requestCaseId = selectedCaseId;
+		const requestChannels = channelIds;
 		searchBusy = true;
 		searchError = '';
 		try {
 			const res = await adminChatEDiscoverySearch({
 				caseId: requestCaseId,
 				terms: terms.trim(),
-				channelIds,
+				channelIds: requestChannels,
 				authorId,
 				dateFrom: dateFrom || undefined,
 				dateTo: dateTo || undefined,
 				beforeId,
 			});
 			if (generation !== searchGeneration || selectedCaseId !== requestCaseId) return;
+			for (const hit of [...res.hits, ...res.scheduledHits]) {
+				if (!Number.isSafeInteger(hit.channelId) || hit.channelId <= 0 ||
+					(requestChannels && !requestChannels.includes(hit.channelId))) {
+					throw new Error(t('errors.request_failed'));
+				}
+			}
 			if (beforeId == null) {
 				hits = res.hits;
 				scheduledHits = res.scheduledHits;
@@ -190,6 +197,10 @@
 		try {
 			const res = await adminChatEDiscoveryMessages(channelId, requestCaseId, { beforeId });
 			if (generation !== readerGeneration || selectedCaseId !== requestCaseId || readerChannelId !== channelId) return;
+			if (res.channelId !== channelId || res.messages.some(message => message.channelId !== channelId) ||
+				res.scheduledRows.some(row => 'channelId' in row && row.channelId !== channelId)) {
+				throw new Error(t('errors.request_failed'));
+			}
 			reader = append ? { ...res, messages: [...(reader?.messages ?? []), ...res.messages] } : res;
 			readerHasMore = res.messages.length >= READ_PAGE_LIMIT;
 		} catch (e) {

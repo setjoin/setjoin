@@ -1376,6 +1376,54 @@ describe('T54 start command state machine', () => {
 		expect(mocks.onAcceptedAll).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ kind: 'returned', gate: 'partial' },
+		{ kind: 'thrown', gate: 'partial' },
+		{ kind: 'thrown', gate: 'unconfirmed' },
+	])('requires fresh confirmation after a $kind rejection of a $gate retry', async ({ kind, gate }) => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 2);
+		mocks.startMigration.mockResolvedValueOnce(response({ status: 'pending', ids: ['11'] }, gate === 'partial' ? 201 : 202));
+		await admin.startMigration();
+		expect(admin.retryGate).toBe(gate);
+		admin.setRetryArmed(true);
+		if (kind === 'returned') mocks.startMigration.mockResolvedValueOnce(response({}, 409));
+		else mocks.startMigration.mockRejectedValueOnce(statusError(409));
+		await admin.startMigration();
+
+		expect(admin.start.phase).toBe('rejected');
+		expect(admin.lastAccepted).toEqual(gate === 'partial' ? { ids: ['11'], expected: 2, partial: true } : null);
+		expect(admin.retryGate).toBe(gate);
+		expect(admin.retryArmed).toBe(false);
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ status: 202, ids: ['11', '12'] },
+		{ status: 201, ids: ['11', '11'] },
+		{ status: 201, ids: ['11'] },
+	])('blocks replay after a target edit and late HTTP $status with ids $ids', async ({ status, ids }) => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 2);
+		const pending = deferred<Response>();
+		mocks.startMigration.mockReturnValueOnce(pending.promise);
+		const run = admin.startMigration();
+		admin.removeTarget(1);
+		pending.resolve(response({ status: 'pending', ids }, status));
+		await run;
+
+		expect(admin.start).toMatchObject({ phase: 'unconfirmed', expected: 2 });
+		expect(admin.lastAccepted).toBeNull();
+		expect(admin.targets).toHaveLength(1);
+		expect(admin.retryGate).toBe('unconfirmed');
+		expect(admin.canStart).toBe(false);
+		expect(mocks.readJobs).toHaveBeenCalledOnce();
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledOnce();
+	});
+
 	it('St5: editing the target list while Start waits discards the late 201 receipt and keeps the new list', async () => {
 		const { admin, mocks } = makeHarness();
 		addTargets(admin, 2);

@@ -140,6 +140,7 @@ export interface MigrationAdminDeps {
 	readJobs(request: { signal: AbortSignal; allowStatuses: number[] }): Promise<Response>;
 	startMigration(payload: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
 	onCredentialsCleared?: () => void;
+	onEwsCredentialsChanged?: () => void;
 	onAcceptedAll?: () => void;
 	now?: () => number;
 }
@@ -260,10 +261,10 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	let sourceEpoch = 0;
 	// Intercept both form writes and config reloads synchronously, before a
 	// caller can submit or confirm a CSV against the changed endpoint.
-	function endpointDraft<T extends object>(draft: T, fields: (keyof T)[], reset: () => void): T {
+	function endpointDraft<T extends object>(draft: T, fields: (keyof T)[], reset: (field: keyof T) => void): T {
 		return new Proxy(draft, {
 			set(target, field, value) {
-				if (fields.includes(field as keyof T) && target[field as keyof T] !== value) reset();
+				if (fields.includes(field as keyof T) && target[field as keyof T] !== value) reset(field as keyof T);
 				return Reflect.set(target, field, value);
 			},
 		});
@@ -278,7 +279,11 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	const forms = {
 		get authMode() { return authMode; },
 		imap: endpointDraft(imap, ['host', 'port', 'tlsMode'], clearCredentials),
-		ews: endpointDraft(ews, ['url'], () => {
+		ews: endpointDraft(ews, ['url', 'domain', 'user', 'password'], (field) => {
+			if (field !== 'url') {
+				deps.onEwsCredentialsChanged?.();
+				return;
+			}
 			ews.password = '';
 			clearCredentials();
 		}),
@@ -837,9 +842,9 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		});
 	}
 
-	function discardLateStart() {
+	function discardLateStart(gate: RetryGate) {
 		start = idleStart();
-		retryGate = lastAccepted?.partial ? 'partial' : 'none';
+		retryGate = gate;
 		retryArmed = false;
 	}
 
@@ -855,7 +860,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				status: null,
 				errorKey: 'start.imap_tls_mode_unsupported',
 			};
-			retryGate = 'none';
 			retryArmed = false;
 			return;
 		}
@@ -867,6 +871,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		const own = new AbortController();
 		startController = own;
 		startKnownIds = jobs.map((job) => String(job.id));
+		const previousGate = retryGate;
 		retryGate = 'none';
 		retryArmed = false;
 		start = { ...idleStart(), phase: 'submitting', expected: snapshot.length };
@@ -885,7 +890,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				const definiteReject = isDefiniteRejectStatus(status);
 				if (!contextStillMatches()) {
 					if (definiteReject) {
-						discardLateStart();
+						discardLateStart(previousGate);
 					} else {
 						start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
 						retryGate = 'unconfirmed';
@@ -896,7 +901,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				}
 				if (definiteReject) {
 					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status, errorKey: 'start.rejected' };
-					retryGate = 'none';
+					retryGate = previousGate;
 					retryArmed = false;
 				} else {
 					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
@@ -906,44 +911,35 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				return;
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
-			const handleContextMismatch = () => {
-				if (res.ok) {
-					refreshAfter = true;
-					discardLateStart();
-					return;
-				}
-				const definiteReject = isDefiniteRejectStatus(res.status);
-				if (definiteReject) {
-					discardLateStart();
-					return;
-				}
-				start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
-				retryGate = 'unconfirmed';
-				retryArmed = false;
-				refreshAfter = true;
-			};
-			if (!contextStillMatches()) {
-				handleContextMismatch();
-				if (refreshAfter) await refreshJobs();
-				return;
-			}
+			const matchedAtResponse = contextStillMatches();
 			let body: unknown = undefined;
 			try {
-				body = await res.json();
+				if (matchedAtResponse || res.status === 201) body = await res.json();
 			} catch {
 				body = undefined;
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
-			if (!contextStillMatches()) {
-				handleContextMismatch();
-				if (refreshAfter) await refreshJobs();
+			const receipt = res.status === 201 ? parseStartReceipt(body) : null;
+			if (!matchedAtResponse || !contextStillMatches()) {
+				if (isDefiniteRejectStatus(res.status)) {
+					discardLateStart(previousGate);
+					return;
+				}
+				if (receipt?.ids.length === snapshot.length) {
+					discardLateStart(previousGate);
+				} else {
+					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
+					retryGate = 'unconfirmed';
+					retryArmed = false;
+				}
+				await refreshJobs();
 				return;
 			}
 			if (!res.ok) {
 				const definiteReject = isDefiniteRejectStatus(res.status);
 				if (definiteReject) {
 					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status: res.status, errorKey: 'start.rejected' };
-					retryGate = 'none';
+					retryGate = previousGate;
 					retryArmed = false;
 				} else {
 					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
@@ -952,7 +948,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				}
 				return;
 			}
-			const receipt = res.status === 201 ? parseStartReceipt(body) : null;
 			if (receipt && receipt.ids.length <= snapshot.length) {
 				const partial = receipt.ids.length < snapshot.length;
 				lastAccepted = { ids: receipt.ids, expected: snapshot.length, partial };

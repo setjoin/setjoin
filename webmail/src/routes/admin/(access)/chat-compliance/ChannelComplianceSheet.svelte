@@ -182,40 +182,51 @@
 	let verifyState = $state<'idle' | 'verifying' | 'done' | 'error'>('idle');
 	let verifyResult = $state<ChatAuditVerifyResult | null>(null);
 	let verifyError = $state('');
+	let prevKey: number | null = null;
+	let auditRevision = 0;
 
 	$effect(() => {
+		const key = open && channel ? channel.id : null;
+		if (key === prevKey) return;
+		prevKey = key;
+		auditRevision++;
 		acts = [];
+		actsLoading = false;
 		actsError = '';
 		verifyState = 'idle';
 		verifyResult = null;
 		verifyError = '';
-		if (channel) void loadAudit(channel.id);
+		if (key !== null) void loadAudit(key, auditRevision);
 	});
 
-	async function loadAudit(channelId: number) {
+	async function loadAudit(channelId: number, revision: number) {
 		actsLoading = true;
 		actsError = '';
 		try {
-			acts = await adminGetChatChannelAudit(channelId, { limit: 20 });
+			const rows = await adminGetChatChannelAudit(channelId, { limit: 20 });
+			if (revision === auditRevision) acts = rows;
 		} catch (e) {
-			actsError = parseError(e).message;
+			if (revision === auditRevision) actsError = parseError(e).message;
 		} finally {
-			actsLoading = false;
+			if (revision === auditRevision) actsLoading = false;
 		}
 	}
 
 	async function runVerify() {
-		if (!channel || verifyState === 'verifying') return;
+		if (!open || !channel || verifyState === 'verifying') return;
+		const revision = auditRevision;
 		const channelId = channel.id;
 		verifyState = 'verifying';
 		verifyResult = null;
 		verifyError = '';
 		try {
 			const result = await adminVerifyChatChannelAudit(channelId);
+			if (revision !== auditRevision) return;
 			if (result?.channelId !== channelId) throw new Error(t('errors.request_failed'));
 			verifyResult = result;
 			verifyState = 'done';
 		} catch (e) {
+			if (revision !== auditRevision) return;
 			verifyError = parseError(e).message;
 			verifyState = 'error';
 		}
