@@ -6,9 +6,10 @@
 // directly and by CalendarActionStore through its `CalendarActionHost` seam
 // (mirroring how InboxStore backs EmailActionStore's ActionHost).
 
-import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { parseEditableRrule, WEEKDAYS } from '$lib/calendar/rrule';
+import { originalSlot, type CalendarOccurrence } from '$lib/calendar/occurrence';
 import { getAccountId, jmapCall, JmapMethodError, loadSession } from '$lib/jmap/client';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
@@ -58,12 +59,12 @@ function eventTime(value: unknown): number {
 	return instant;
 }
 
-function checkedEvents(body: JmapMethodResponse): CalendarEvent[] {
+function checkedEvents(body: JmapMethodResponse): CalendarOccurrence[] {
 	const missing = 'notFound' in body ? body.notFound : null;
 	if (!Array.isArray(body.list) || (missing != null && (!Array.isArray(missing) || missing.length))) {
 		throw new Error('Incomplete calendar result');
 	}
-	const events = body.list as CalendarEvent[];
+	const events = body.list as CalendarOccurrence[];
 	for (const event of events) {
 		if (!event || !validId(event.id) || !validId(event.calendarId) ||
 			(event.recurrenceRule != null && typeof event.recurrenceRule !== 'string') ||
@@ -135,8 +136,7 @@ function seriesClock(timeZone?: string) {
 	return { wall, instant };
 }
 
-function projectEvent(event: CalendarEvent, after: number, before: number): CalendarEvent[] {
-	if (event.status === 'cancelled') return [];
+function projectEvent(event: CalendarEvent, after: number, before: number, clock: SeriesClock): CalendarEvent[] {
 	const start = Date.parse(event.start);
 	const duration = event.end ? Date.parse(event.end) - start : 0;
 	const overlaps = (at: number) => at < before && (duration ? at + duration > after : at >= after);
@@ -157,7 +157,6 @@ function projectEvent(event: CalendarEvent, after: number, before: number): Cale
 	const count = rule.end.type === 'count' ? rule.end.count : Infinity;
 	if (until + duration < after || count < 1) return [];
 
-	const clock = seriesClock(event.timeZone);
 	const anchor = new SvelteDate(clock.wall(start));
 	const mondayIndex = (anchor.getUTCDay() + 6) % 7;
 	const offsets = rule.byDay
@@ -189,18 +188,94 @@ function projectEvent(event: CalendarEvent, after: number, before: number): Cale
 			const at = local === anchor.getTime() ? start : clock.instant(local);
 			if (at >= before || at > until) return events;
 			if (!overlaps(at)) continue;
-			// The master indexes both EXDATEs and detached rows by the original
-			// local time. The latter are fetched at their actual (possibly moved) start.
-			if (event.recurrenceOverrides) {
-				const key = new SvelteDate(clock.wall(at)).toISOString().slice(0, 19);
-				if (Object.hasOwn(event.recurrenceOverrides, key)) continue;
-			}
 			events.push(at === start ? event : {
 				...event, start: new SvelteDate(at).toISOString(), end: new SvelteDate(at + duration).toISOString()
 			});
 		}
 	}
 	return events;
+}
+
+type SeriesClock = ReturnType<typeof seriesClock>;
+
+// The SQL getter keys exceptions in the local clock of the row being read.
+// The first slot retains DTSTART's exact instant, even in the later DST fold.
+function slotInstant(first: string, key: string, clock: SeriesClock): string {
+	if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(key)) throw new Error('Invalid occurrence key');
+	const local = eventTime(key + 'Z');
+	const anchor = clock.wall(Date.parse(first));
+	const fraction = new SvelteDate(anchor).getUTCMilliseconds();
+	if (local === anchor - fraction) return first;
+	return new SvelteDate(clock.instant(local + fraction)).toISOString();
+}
+
+function movedEvent(
+	event: CalendarEvent, original: string, value: unknown, after: number, before: number
+): CalendarOccurrence | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid occurrence');
+	const patch = value as Record<string, unknown>;
+	if (patch.excluded === true || patch.status === 'cancelled') return;
+	if (patch.excluded !== undefined && patch.excluded !== false) throw new Error('Invalid occurrence exclusion');
+	const offset = /(?:Z|[+-]\d\d:\d\d)$/;
+	if (typeof patch.start !== 'string' || !offset.test(patch.start)) throw new Error('Invalid occurrence start');
+	const start = eventTime(patch.start);
+	// A legacy entry lacking both UID and end describes only a suppressed
+	// original slot. Its independently returned row supplies the actual event.
+	if (!event.uid && patch.end === undefined) return;
+	if (typeof patch.end !== 'string' || !offset.test(patch.end)) throw new Error('Invalid occurrence end');
+	const end = eventTime(patch.end);
+	if (end < start) throw new Error('Invalid occurrence interval');
+	if (start >= before || (start === end ? start < after : end <= after)) return;
+
+	const moved: CalendarOccurrence = { ...event, start: patch.start, end: patch.end, [originalSlot]: original };
+	for (const key of ['title', 'description', 'location', 'status', 'freeBusyStatus'] as const) {
+		const field = patch[key];
+		if (field === undefined) continue;
+		if (typeof field !== 'string') throw new Error('Invalid occurrence field');
+		moved[key] = field;
+	}
+	return moved;
+}
+
+function projectPersonalEvents(rows: CalendarOccurrence[], after: number, before: number): CalendarEvent[] {
+	// Older servers can return detached rows independently, including on a
+	// different page. Do not confuse unrelated appointments at the same time.
+	const seriesKey = (event: CalendarEvent) => JSON.stringify([event.calendarId, event.uid]);
+	const detached = new SvelteMap<string, { key: string; zone?: string }[]>();
+	for (const row of rows) {
+		if (!row.uid || !row.recurrenceId) continue;
+		const key = seriesKey(row);
+		const group = detached.get(key) ?? [];
+		group.push({ key: row.recurrenceId, zone: row.timeZone });
+		detached.set(key, group);
+	}
+
+	const utc = seriesClock();
+	return rows.flatMap((event) => {
+		if (event.status === 'cancelled') return [];
+		if (!event.recurrenceRule) return projectEvent(event, after, before, utc);
+		const clock = seriesClock(event.timeZone);
+		const generated = projectEvent(event, after, before, clock);
+		const independent = detached.get(seriesKey(event));
+		if (!independent && !event.recurrenceOverrides) return generated;
+		const represented = new SvelteSet(independent?.map(({ key, zone }) =>
+			Date.parse(slotInstant(event.start, key, seriesClock(zone)))));
+		const overrides = event.recurrenceOverrides ?? {};
+		const shown = generated.filter((slot) => {
+			const at = Date.parse(slot.start);
+			const key = new SvelteDate(clock.wall(at)).toISOString().slice(0, 19);
+			return !represented.has(at) && !Object.hasOwn(overrides, key);
+		});
+		// An exception can move into this window from before or after it,
+		// including when the master itself has not started yet.
+		for (const [key, patch] of Object.entries(overrides)) {
+			const original = slotInstant(event.start, key, clock);
+			if (represented.has(Date.parse(original))) continue;
+			const moved = movedEvent(event, original, patch, after, before);
+			if (moved) shown.push(moved);
+		}
+		return shown.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+	});
 }
 
 async function readPersonalEvents(
@@ -233,7 +308,9 @@ async function readPersonalEvents(
 				throw new Error('Inconsistent calendar master');
 			}
 			if (end <= after && rule) masters.push(event.id);
-			if (end < after && !rule) continue;
+			// A legacy detached row moved into the past still replaces its
+			// original slot in this window. Keep it until projection.
+			if (end < after && !rule && !event.recurrenceId) continue;
 			events.push(event);
 		}
 	};
@@ -389,7 +466,7 @@ export class CalendarEventsStore {
 			if (!result || !isCurrent()) return;
 			const after = Date.parse(filter.after);
 			const before = Date.parse(filter.before);
-			this.events = result.events.flatMap((event) => projectEvent(event, after, before));
+			this.events = projectPersonalEvents(result.events, after, before);
 			this.#seriesIndex = result.index;
 			this.#loadedAccount = accountId;
 			this.#loadedRangeKey = rangeKey;

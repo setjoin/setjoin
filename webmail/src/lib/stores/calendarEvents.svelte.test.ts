@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import type { CalendarEvent, JmapSession } from '$lib/types/jmap';
 
 const calendarEventQuery = vi.fn();
@@ -6,6 +7,11 @@ const calendarEventGet = vi.fn();
 const getAccountId = vi.fn();
 const loadSession = vi.fn();
 const jmapCall = vi.fn();
+const updateOccurrence = vi.fn();
+
+vi.mock('$lib/stores/calendar', () => ({
+	updateOccurrence: (...args: unknown[]) => updateOccurrence(...args)
+}));
 
 vi.mock('$lib/jmap/client', async (importOriginal) => ({
 	...(await importOriginal<typeof import('$lib/jmap/client')>()),
@@ -19,6 +25,7 @@ vi.mock('./auth', async () => ({ user: (await import('svelte/store')).writable(n
 import { user } from './auth';
 import { jmapSession } from './session';
 import { CalendarEventsStore } from './calendarEvents.svelte';
+import { CalendarActionStore } from './calendarActionStore.svelte';
 
 function ev(id: string, overrides: Partial<CalendarEvent> = {}): CalendarEvent {
 	return { id, calendarId: 'cal1', title: id, start: '2026-07-06T09:00:00.000Z', ...overrides };
@@ -42,6 +49,7 @@ function reply(method: 'query' | 'get' | 'getShared', body: Record<string, unkno
 beforeEach(() => {
 	user.set(null);
 	jmapSession.set(null);
+	updateOccurrence.mockReset().mockResolvedValue({});
 	getAccountId.mockReset().mockResolvedValue('71');
 	loadSession.mockReset().mockResolvedValue(session());
 	jmapCall.mockReset().mockImplementation(async ([[method, args]]) => {
@@ -608,6 +616,202 @@ describe('CalendarEventsStore personal windows', () => {
 		]);
 		expect(store.events).toEqual([ordinary]);
 		expect(store.dataVersion).toBe(2);
+	});
+
+	// sql/tests/jmap_calendar.pg 770–802 and 918–937. The bounded query
+	// returns the master alone and the getter embeds the actual interval.
+	const moved = {
+		title: 'Moved', location: 'West', description: 'Review', status: 'tentative', freeBusyStatus: 'tentative',
+		start: '2026-03-09T12:00:00+00:00', end: '2026-03-09T13:00:00+00:00'
+	};
+	const later = ev('59322', {
+		calendarId: '59301', uid: 'later', title: 'From later', timeZone: 'UTC',
+		start: '2026-03-10T12:00:00Z', end: '2026-03-10T13:00:00Z', recurrenceRule: 'FREQ=WEEKLY;COUNT=2',
+		recurrenceOverrides: { '2026-03-10T12:00:00': moved }
+	});
+
+	it('renders a moved occurrence from a master-only bounded query and suppresses the original date', async () => {
+		const store = new CalendarEventsStore();
+		rows([later]);
+		await store.load(new SvelteDate('2026-03-09'), new SvelteDate('2026-03-10'));
+		expect(store.events).toMatchObject([{ ...moved, id: later.id, calendarId: later.calendarId }]);
+		expect(jmapCall.mock.calls[1][0][0]).toEqual(getCall('59322'));
+		rows([later]);
+		await store.load(new SvelteDate('2026-03-10'), new SvelteDate('2026-03-11'));
+		expect(store.events).toEqual([]);
+	});
+
+	it('resolves a moved later slot with its own DST offset and keeps the original instant local to the store', async () => {
+		const store = new CalendarEventsStore();
+		const master = ev('spring', {
+			uid: 'spring', timeZone: 'America/New_York', recurrenceRule: 'FREQ=WEEKLY;COUNT=2',
+			start: '2026-03-02T14:00:00Z', end: '2026-03-02T15:00:00Z',
+			recurrenceOverrides: { '2026-03-09T09:00:00': moved }
+		});
+		rows([master]);
+		await store.load(new SvelteDate('2026-03-09'), new SvelteDate('2026-03-10'));
+		expect(store.events).toHaveLength(1);
+		expect(JSON.parse(JSON.stringify(store.events[0]))).toEqual({ ...master, ...moved });
+		const actions = new CalendarActionStore({ reload: vi.fn(), patchEventTimes: vi.fn() });
+		actions.requestScope(store.events[0]);
+		await actions.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({ title: 'Revised' }) });
+		expect(updateOccurrence).toHaveBeenCalledWith('spring', '2026-03-09T13:00:00.000Z', 'this', { title: 'Revised' });
+	});
+
+	it('matches a legacy detached row on a different page by calendar, UID and zoned original slot', async () => {
+		const store = new CalendarEventsStore();
+		const interval = { start: '2026-07-07T11:00:00Z', end: '2026-07-07T12:00:00Z' };
+		const master = { ...weekly, uid: 'same', recurrenceOverrides: { '2026-07-06T09:00:00': interval } };
+		const other = { ...master, id: 'other', calendarId: 'cal2' };
+		const ordinary = ev('ordinary', interval);
+		const page = [master, other, ordinary, ...first.slice(3).map(id => ev(id, { start: weekly.start }))];
+		const detached = {
+			...ev('legacy', { ...interval, uid: 'same', timeZone: 'America/New_York' }),
+			recurrenceId: '2026-07-06T05:00:00'
+		};
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 257, ids: page.map(event => event.id) }))
+			.mockResolvedValueOnce(reply('get', { list: page }))
+			.mockResolvedValueOnce(reply('query', { position: 256, total: 257, ids: [detached.id] }))
+			.mockResolvedValueOnce(reply('get', { list: [detached] }));
+		await store.load(RANGE.start, july8);
+		expect(store.events.map(event => [event.id, event.start])).toEqual([
+			['other', interval.start], ['ordinary', interval.start], ['legacy', interval.start]
+		]);
+	});
+
+	it('suppresses a slot when its only detached row moved before the window', async () => {
+		const store = new CalendarEventsStore();
+		const master = { ...weekly, uid: 'moved-earlier' };
+		const detached = {
+			...ev('legacy', { uid: master.uid, start: '2026-06-30T11:00:00Z', end: '2026-06-30T12:00:00Z' }),
+			recurrenceId: '2026-07-06T09:00:00'
+		};
+		rows([detached, master]);
+		await store.load(RANGE.start, july15);
+		expect(store.events.map(event => event.start)).toEqual([nextStart]);
+	});
+
+	it('keeps an overnight move once on reload, fallback and adjoining windows with the same state', async () => {
+		const store = new CalendarEventsStore();
+		const night = { start: '2026-07-07T23:30:00Z', end: '2026-07-08T00:30:00Z' };
+		const edge = { start: '2026-07-08T00:00:00Z', end: '2026-07-08T01:00:00Z' };
+		const master = {
+			...weekly, uid: 'exceptions', start: '2026-06-01T09:00:00Z', end: '2026-06-01T10:00:00Z',
+			recurrenceRule: 'FREQ=WEEKLY;UNTIL=20260630T000000Z',
+			recurrenceOverrides: {
+				'2026-06-01T09:00:00': { start: '2026-06-30T23:30:00Z', end: '2026-07-01T00:00:00Z' },
+				'2026-06-08T09:00:00': night,
+				'2026-06-15T09:00:00': edge,
+				'2026-06-22T09:00:00': { excluded: true },
+				'2026-06-29T09:00:00': { ...night, status: 'cancelled' }
+			}
+		};
+		rows([master]);
+		await store.load(RANGE.start, july8);
+		expect(store.events).toMatchObject([night]);
+		for (const matched of [true, false]) {
+			indexedReply(master, matched);
+			await store.reload();
+			expect(store.events).toMatchObject([night]);
+		}
+		indexedReply(master, true);
+		await store.load(july8, july15);
+		expect(store.events).toMatchObject([night, edge]);
+		const confirmed = store.events;
+		let active = true;
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 1, ids: [master.id] }))
+			.mockImplementationOnce(async () => {
+				active = false;
+				return reply('get', { list: [{ ...master, recurrenceOverrides: {} }] });
+			});
+		await store.load(july8, july15, { isActive: () => active });
+		expect(store.events).toBe(confirmed);
+		expect(store.dataVersion).toBe(4);
+	});
+
+	it('keeps explicit changes to an unsupported rule without inventing its other slots', async () => {
+		const store = new CalendarEventsStore();
+		const actual = { start: '2026-07-09T12:00:00Z', end: '2026-07-09T13:00:00Z' };
+		rows([ev('advanced', {
+			recurrenceRule: 'FREQ=WEEKLY;BYMONTH=7', recurrenceOverrides: { '2026-07-06T09:00:00': actual }
+		})]);
+		await store.load(RANGE.start, RANGE.end);
+		expect(store.events).toMatchObject([actual]);
+	});
+
+	it.each([
+		['invalid date', '2026-02-30T12:00:00', moved],
+		['bad key', '2026-03-10', moved],
+		['null override', '2026-03-10T12:00:00', null],
+		['invalid exclusion', '2026-03-10T12:00:00', { excluded: 'no' }],
+		['unqualified start', '2026-03-10T12:00:00', { ...moved, start: '2026-03-09T12:00:00' }],
+		['missing end', '2026-03-10T12:00:00', { start: moved.start }],
+		['backwards interval', '2026-03-10T12:00:00', { ...moved, end: '2026-03-09T11:59:00Z' }],
+		['invalid title', '2026-03-10T12:00:00', { ...moved, title: 42 }]
+	] as const)('retains the confirmed window on a malformed move with %s', async (_, key, value) => {
+		const store = new CalendarEventsStore();
+		rows([later]);
+		await store.load(new SvelteDate('2026-03-09'), new SvelteDate('2026-03-10'));
+		const confirmed = store.events;
+		rows([{ ...later, recurrenceOverrides: { [key]: value } }]);
+		await expect(store.reload()).rejects.toThrow();
+		expect(store.events).toBe(confirmed);
+		expect(store.dataVersion).toBe(1);
+		expect(store.loading).toBe(false);
+	});
+
+	it.each(['this', 'following'] as const)('uses the exact later-fold first slot for a moved %s edit', async (scope) => {
+		const original = scope === 'this' ? '2026-11-01T06:30:00Z' : '2026-11-01T06:30:00.125Z';
+		const store = new CalendarEventsStore();
+		rows([ev('fold', {
+			uid: 'fall', timeZone: 'America/New_York', start: original, end: '2026-11-01T07:30:00Z',
+			recurrenceRule: 'FREQ=WEEKLY;COUNT=1',
+			recurrenceOverrides: {
+				'2026-11-01T01:30:00': { start: '2026-11-02T14:00:00Z', end: '2026-11-02T15:00:00Z' }
+			}
+		})]);
+		await store.load(new SvelteDate('2026-11-02'), new SvelteDate('2026-11-03'));
+		expect(store.events).toHaveLength(1);
+		const actions = new CalendarActionStore({ reload: vi.fn(), patchEventTimes: vi.fn() });
+		actions.requestScope(store.events[0]);
+		await actions.dispatch({ type: 'applyScope', scope, eventData: () => ({ title: 'Edited' }) });
+		expect(updateOccurrence).toHaveBeenCalledWith('fold', original, scope, { title: 'Edited' });
+	});
+
+	it('targets the original slot after a second drag and rolls back to the actual pre-drag display', async () => {
+		const store = new CalendarEventsStore();
+		const master = {
+			...weekly, uid: 'repeat', timeZone: 'America/New_York', recurrenceRule: 'FREQ=WEEKLY;COUNT=2',
+			recurrenceOverrides: {
+				'2026-07-06T05:00:00': { start: '2026-07-07T11:00:00Z', end: '2026-07-07T12:00:00Z' }
+			}
+		};
+		rows([master]);
+		await store.load(RANGE.start, july8);
+		const shown = store.events[0];
+		expect(shown.start).toBe('2026-07-07T11:00:00Z');
+		const guard = { expectedVersion: store.dataVersion, occurrenceToken: store.occurrenceToken(shown) };
+		const patch = { start: '2026-07-07T14:00:00Z', end: '2026-07-07T15:00:00Z' };
+		expect(store.patchEventTimes(shown.id, patch.start, patch.end, guard)).toBe(true);
+		const actions = new CalendarActionStore(store);
+		await actions.dispatch({
+			type: 'dragCommit', event: store.events[0], patch,
+			snapshot: { ...guard, id: shown.id, start: shown.start, end: shown.end!,
+				expectedStart: patch.start, expectedEnd: patch.end }
+		});
+		updateOccurrence.mockRejectedValueOnce(new Error('rejected'));
+		await expect(actions.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) }))
+			.rejects.toThrow('rejected');
+		expect(updateOccurrence).toHaveBeenCalledWith(master.id, firstStart, 'this', patch);
+		expect(store.events).toEqual([shown]);
+		expect(store.occurrenceToken(store.events[0])).toBe(guard.occurrenceToken);
+		expect(store.dataVersion).toBe(1);
+		await actions.dispatch({ type: 'delete', event: store.events[0] });
+		const empty = reply('query', { position: 0, total: 0, ids: [], state: 's2' });
+		jmapCall.mockResolvedValueOnce(empty).mockResolvedValueOnce(empty);
+		await actions.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) });
+		expect(updateOccurrence).toHaveBeenLastCalledWith(master.id, firstStart, 'this', { excluded: true });
+		expect(store.events).toEqual([]);
 	});
 
 	it('projects an earlier weekly master with distinct starts and respects moved and excluded slots', async () => {

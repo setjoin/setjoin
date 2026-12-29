@@ -1,4 +1,5 @@
 import { derived, get, writable } from 'svelte/store';
+import { SvelteSet } from 'svelte/reactivity';
 import { localeCode, t } from '$lib/i18n';
 import { jmapCall, JmapMethodError, taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
@@ -6,7 +7,7 @@ import { personalPrimary } from '$lib/offline/personalSession';
 import { myDayPreview, myDayScope } from '$lib/tasks/myDayPreview';
 import type { Task, JmapSession } from '$lib/types/jmap';
 import { authenticated, authGeneration, authInitializing, impersonating, user } from './auth';
-import { jmapSession, sessionResolved } from './session';
+import { discoveryRevision, jmapSession, sessionResolved } from './session';
 
 export const tasks = writable<Task[]>([]);
 export const viewMode = writable<'kanban' | 'list'>('kanban');
@@ -70,42 +71,37 @@ export function reset() {
 // resolving last overwrites fresh results with stale ones.
 let tasksLoadSeq = 0;
 
-/**
- * Fetch tasks for an arbitrary filter (e.g. Calendar due-date range) without
- * writing the Tasks view's shared `tasks` store. When `isCurrent` is supplied
- * and returns false after any await, the fetch aborts before issuing `Task/get`
- * or returning stale results.
- */
 export interface LoadTasksOptions {
 	isCurrent?: () => boolean;
 	signal?: AbortSignal;
 	acceptSession?: (session: JmapSession) => boolean;
 }
 
-export async function fetchTasks(
-	filter?: Record<string, unknown>,
-	isCurrent?: () => boolean,
-	acceptSession?: LoadTasksOptions['acceptSession']
-): Promise<Task[]> {
-	const batch = await readTaskBatch('standalone', filter, isCurrent, acceptSession);
-	return !batch || (isCurrent && !isCurrent()) ? [] : batch.list;
-}
-
 // Task/query resets larger limits to 50. Task/get accepts at most 256 IDs.
 const TASK_PAGE_SIZE = 256;
 
-// taskQuery returns only IDs and has no position argument. Keep the same
-// account, login and verified response checks when continuing a full page.
+// The array-only helpers drop the state and pagination metadata. Keep the
+// captured account on every request, including Task/get after rediscovery.
+async function taskPageResponse(
+	method: 'Task/query' | 'Task/get', args: { accountId: string } & Record<string, unknown>,
+	login: AbortSignal, sameSession: () => boolean
+) {
+	const { methodResponses } = await jmapCall([[method, args, '0']], undefined, login, sameSession);
+	if (methodResponses.length !== 1 || methodResponses[0][2] !== '0') throw new Error('Unexpected task reply');
+	const [name, body] = methodResponses[0];
+	if (typeof body.type === 'string') throw new JmapMethodError(body.type, body.description);
+	if (name !== method || 'type' in body || body.accountId !== args.accountId) throw new Error('Invalid task page');
+	return body;
+}
+
 async function nextTaskPage(
-	accountId: string, filter: Record<string, unknown>, position: number, login: AbortSignal
+	accountId: string, filter: Record<string, unknown>, position: number, login: AbortSignal,
+	sameSession = () => !login.aborted
 ) {
 	const args = { accountId, filter, position, limit: TASK_PAGE_SIZE };
-	const { methodResponses } = await jmapCall([['Task/query', args, '0']], undefined, login, () => !login.aborted);
-	if (methodResponses.length !== 1 || methodResponses[0][2] !== '0') throw new Error('Unexpected task reply');
-	const [name, page] = methodResponses[0];
-	if (typeof page.type === 'string') throw new JmapMethodError(page.type, page.description);
+	const page = await taskPageResponse('Task/query', args, login, sameSession);
 	const { ids, total } = page;
-	if (name !== 'Task/query' || page.accountId !== accountId || page.position !== position ||
+	if (page.position !== position ||
 		typeof total !== 'number' || !Number.isSafeInteger(total) || total < position ||
 		!Array.isArray(ids) || ids.length !== Math.min(TASK_PAGE_SIZE, total - position)) {
 		throw new Error('Invalid task page');
@@ -113,8 +109,79 @@ async function nextTaskPage(
 	return { ids, total, state: page.state };
 }
 
+function personalTaskAccount(session: JmapSession) {
+	const accountId = personalPrimary(session);
+	const taskAccount = session?.primaryAccounts?.['urn:ietf:params:jmap:tasks'];
+	if (!accountId || session.isGuest || typeof session.username !== 'string' || !session.username.trim() ||
+		(taskAccount !== undefined && taskAccount !== accountId)) return null;
+	return accountId;
+}
+
+/** Read one complete Calendar range without publishing to the Tasks board or My Day. */
+export async function fetchTasks(
+	filter?: Record<string, unknown>,
+	isCurrent?: () => boolean,
+	acceptSession?: LoadTasksOptions['acceptSession']
+): Promise<Task[]> {
+	const login = mailLoginSignal();
+	const revision = resetRevision;
+	const discovery = get(discoveryRevision);
+	const published = get(jmapSession);
+	const userId = get(user)?.userId;
+	const email = get(user)?.email;
+	// A denial on a superseded range can still revoke this login's deadlines.
+	// Only the session fence belongs on the transport.
+	const sameSession = () => !login.aborted && login === mailLoginSignal() && revision === resetRevision &&
+		discovery === get(discoveryRevision) && userId === get(user)?.userId && email === get(user)?.email;
+	const current = () => sameSession() && (!isCurrent || isCurrent());
+	if (!current()) return [];
+	const range = { ...filter };
+	try {
+		const session = await loadSession({ fresh: true, signal: login, stillCurrent: sameSession });
+		if (!current()) return [];
+		if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
+		const accountId = personalTaskAccount(session);
+		if (!accountId || (email !== undefined && session.username !== email) ||
+			(published && (personalTaskAccount(published) !== accountId || published.username !== session.username))) {
+			throw new Error('Missing personal task account');
+		}
+
+		const list: Task[] = [];
+		const seen = new SvelteSet<string>();
+		let snapshot: { total: number; state: string } | undefined;
+		do {
+			const { ids, total, state } = await nextTaskPage(accountId, range, seen.size, login, sameSession);
+			if (!current()) return [];
+			// jmap_task_query returns an int32 total even on an empty page.
+			if (total > 2_147_483_647 || typeof state !== 'string' || !state.trim()) throw new Error('Invalid task page');
+			snapshot ??= { total, state };
+			if (total !== snapshot.total || state !== snapshot.state) throw new Error('Task query changed');
+			for (const id of ids) {
+				if (typeof id !== 'string' || !id || id.trim() !== id || seen.has(id)) throw new Error('Invalid task IDs');
+				seen.add(id);
+			}
+			if (!ids.length) break;
+
+			const result = await taskPageResponse('Task/get', { accountId, ids }, login, sameSession);
+			if (!current()) return [];
+			const missing = 'notFound' in result ? result.notFound : null;
+			if (result.state !== state || !Array.isArray(result.list) || result.list.length !== ids.length ||
+				(missing != null && (!Array.isArray(missing) || missing.length))) throw new Error('Incomplete task result');
+			const requested = new SvelteSet(ids);
+			for (const row of result.list as Task[]) {
+				if (!row || !requested.delete(row.id)) throw new Error('Unexpected task result');
+				list.push(row);
+			}
+		} while (seen.size < snapshot.total);
+		return list;
+	} catch (error) {
+		if (!sameSession()) return [];
+		throw error;
+	}
+}
+
 async function readTaskBatch(
-	source: 'board' | 'standalone' | 'order',
+	source: 'board' | 'order',
 	filter?: Record<string, unknown>,
 	isCurrent?: () => boolean,
 	acceptSession?: LoadTasksOptions['acceptSession']
@@ -127,14 +194,13 @@ async function readTaskBatch(
 	if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
 	const f = { ...filter };
 	// The order lookup needs the total and state from page zero as well.
-	// Keep ordinary board and standalone Calendar requests unchanged.
 	const ids: string[] = [];
-	if (source !== 'order') {
-		const first = await taskQuery(f, source === 'board' ? TASK_PAGE_SIZE : 500, { verify: true });
+	if (source === 'board') {
+		const first = await taskQuery(f, TASK_PAGE_SIZE, { verify: true });
 		if (!current()) return null;
 		ids.push(...first);
 	}
-	if (source === 'order' || (source === 'board' && ids.length === TASK_PAGE_SIZE)) {
+	if (source === 'order' || ids.length === TASK_PAGE_SIZE) {
 		const accountId = personalPrimary(session);
 		if (!accountId) throw new Error('Missing personal task account');
 		let previous: { total: number; state?: string } | undefined;
