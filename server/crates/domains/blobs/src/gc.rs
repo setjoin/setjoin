@@ -768,18 +768,22 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let mut swept = 0u64;
         let mut deferred = 0u64;
 
-        for (key, modified_unix) in entries {
+        let mut excluded: HashSet<&str> = entries
+            .iter()
+            .filter(|(_, modified)| *modified <= 0 || *modified > cutoff)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        for (key, _) in &entries {
             if self.should_stop(started) {
                 break;
             }
-            if !key.starts_with(BLOB_STAGING_PREFIX) || modified_unix <= 0 || modified_unix > cutoff
-            {
+            if !key.starts_with(BLOB_STAGING_PREFIX) || !excluded.insert(key.as_str()) {
                 continue;
             }
-            let deletion = match self.db.has_active_staging_intent(&key).await {
+            let deletion = match self.db.has_active_staging_intent(key).await {
                 Ok(true) => continue,
                 Ok(false) if self.should_stop(started) => break,
-                Ok(false) => self.db.delete_staging(self.deletion(&key)).await,
+                Ok(false) => self.db.delete_staging(self.deletion(key)).await,
                 Err(error) => Err(error),
             };
             match deletion {

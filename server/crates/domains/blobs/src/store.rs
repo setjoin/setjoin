@@ -1,4 +1,5 @@
 //! Shared S3 object storage for blobs, mail and retention workers.
+use futures_util::stream::BoxStream;
 use std::{future::Future, pin::Pin};
 
 /// Current S3 Object Lock retention metadata returned by `GetObjectRetention`.
@@ -237,7 +238,7 @@ pub enum BlobDownload {
 /// Sync boundary without a producer task or unbounded buffering. Dropping the
 /// response drops the storage stream. Never emit beyond the stat'ed size.
 struct BlobStream {
-    stream: std::sync::Mutex<s3::request::DataStream>,
+    stream: std::sync::Mutex<BoxStream<'static, reqwest::Result<bytes::Bytes>>>,
     remaining: u64,
 }
 
@@ -556,11 +557,15 @@ impl S3Store {
         range: Option<(u64, u64)>,
     ) -> Result<Body, BlobReadError> {
         use http_body_util::BodyExt;
+        use s3::request::{tokio_backend::ReqwestRequest, Request};
         let mut bucket = self
             .bucket()
             .await
             .map_err(|_| BlobReadError::Unavailable)?;
         if let Some((start, end)) = range {
+            if end.checked_sub(start).and_then(|n| n.checked_add(1)) != Some(size) {
+                return Err(BlobReadError::Incomplete);
+            }
             bucket.extra_headers.insert(
                 "range",
                 format!("bytes={start}-{end}")
@@ -568,15 +573,23 @@ impl S3Store {
                     .map_err(|_| BlobReadError::Incomplete)?,
             );
         }
-        let response = bucket
-            .get_object_stream(key)
+        let response = ReqwestRequest::new(&bucket, key, s3::command::Command::GetObject)
+            .await
+            .map_err(|_| BlobReadError::Incomplete)?
+            .response()
             .await
             .map_err(|_| BlobReadError::Incomplete)?;
-        if response.status_code != if range.is_some() { 206 } else { 200 } {
+        if let Some((start, end)) = range {
+            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                || !matches_content_range(response.headers(), start, end)
+            {
+                return Err(BlobReadError::Incomplete);
+            }
+        } else if response.status() != reqwest::StatusCode::OK {
             return Err(BlobReadError::Incomplete);
         }
         Ok(BlobStream {
-            stream: std::sync::Mutex::new(response.bytes),
+            stream: std::sync::Mutex::new(Box::pin(response.bytes_stream())),
             remaining: size,
         }
         .boxed())
@@ -1645,7 +1658,14 @@ fn single_strong_s3_etag(headers: &reqwest::header::HeaderMap) -> Option<&str> {
     (tags.next().is_none() && is_strong_s3_etag(tag)).then_some(tag)
 }
 
-fn matches_content_range(value: &str, start: u64, end: u64) -> bool {
+fn matches_content_range(headers: &reqwest::header::HeaderMap, start: u64, end: u64) -> bool {
+    let mut ranges = headers.get_all("content-range").into_iter();
+    let Some(value) = ranges.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if ranges.next().is_some() {
+        return false;
+    }
     let Some((unit, range)) = value.split_once(' ') else {
         return false;
     };
@@ -2356,9 +2376,7 @@ impl S3Store {
         if status != 206 {
             return Err(format!("S3 range returned HTTP {status}"));
         }
-        let mut ranges = response.headers().get_all("content-range").into_iter();
-        let range = ranges.next().and_then(|v| v.to_str().ok());
-        if !range.is_some_and(|v| matches_content_range(v, start, end)) || ranges.next().is_some() {
+        if !matches_content_range(response.headers(), start, end) {
             return Err("S3 range did not match requested offsets".into());
         }
         let len = len as usize;
@@ -3913,15 +3931,21 @@ mod tests {
 
         const START: &[u8] = b"<InitiateMultipartUploadResult><Bucket>mailblobs</Bucket>\
             <Key>chunk</Key><UploadId>partid</UploadId></InitiateMultipartUploadResult>";
-        const CASES: &[(&[&str], bool)] = &[
-            (&[], false),
-            (&["W/\"weak\""], false),
-            (&["\"\"extra\"\""], false),
-            (&["\"a\", \"b\""], false),
-            (&["\"a\"", "\"b\""], false),
-            (&["\"a,b\""], true),
+        type PartCase = (&'static [&'static str], Option<&'static [u8]>, bool);
+        const CASES: &[PartCase] = &[
+            (&[], None, false),
+            (&["W/\"weak\""], None, false),
+            (&["\"\"extra\"\""], None, false),
+            (&["\"a\", \"b\""], None, false),
+            (&["\"a\"", "\"b\""], None, false),
+            (
+                &["\"a,b\""],
+                Some(b"<CompleteMultipartUploadResult/>"),
+                true,
+            ),
+            (&["\"part\""], Some(b""), false),
         ];
-        for &(tags, valid) in CASES {
+        for &(tags, completion, valid) in CASES {
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
@@ -3930,8 +3954,14 @@ mod tests {
                 .unwrap()
                 .with_region("us-east-1".into());
             let peer = async {
-                let finish = if valid { Method::POST } else { Method::DELETE };
-                for method in [Method::POST, Method::PUT, finish] {
+                let mut methods = vec![Method::POST, Method::PUT];
+                if completion.is_some() {
+                    methods.push(Method::POST);
+                }
+                if !valid {
+                    methods.push(Method::DELETE);
+                }
+                for method in methods {
                     let (stream, _) = listener.accept().await.unwrap();
                     let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| {
                         assert_eq!(req.method(), &method, "{tags:?}");
@@ -3939,6 +3969,9 @@ mod tests {
                         let query = req.uri().query().unwrap();
                         let body = if query.contains("uploads") {
                             Bytes::from_static(START)
+                        } else if method == Method::POST {
+                            assert!(query.contains("uploadId=partid"));
+                            Bytes::from_static(completion.unwrap())
                         } else {
                             assert!(query.contains("uploadId=partid"));
                             if method == Method::PUT {
@@ -3970,7 +4003,7 @@ mod tests {
             .await
             .unwrap();
             let expected = if valid { Ok(vec![1]) } else { Err(500) };
-            assert_eq!(result, expected, "{tags:?}");
+            assert_eq!(result, expected, "{tags:?} {completion:?}");
         }
     }
 
@@ -4226,7 +4259,7 @@ mod tests {
     #[tokio::test]
     async fn read_prefix_accepts_http_206_and_smtp_raw_accepts_legacy_dates() {
         use bytes::Bytes;
-        use http_body_util::Full;
+        use http_body_util::{BodyExt, Full};
         use hyper::{body::Incoming, service::service_fn, Request, Response};
         use hyper_util::rt::TokioIo;
 
@@ -4297,6 +4330,19 @@ mod tests {
         assert!(store.blob_object("partial").await.is_err());
         assert!(store.blob_object("other").await.is_err());
         assert!(store.blob_object("legacy-date").await.is_ok());
+
+        let body = store
+            .stream_blob("partial", 10, Some((0, 9)))
+            .await
+            .map_err(|_| "matching range rejected")
+            .unwrap();
+        assert_eq!(body.collect().await.unwrap().to_bytes(), &b"0123456789"[..]);
+        for (start, end) in [(1, 10), (0, 8)] {
+            assert!(matches!(
+                store.stream_blob("partial", 10, Some((start, end))).await,
+                Err(super::BlobReadError::Incomplete)
+            ));
+        }
 
         // Recording ingestion needs an exact range. An ignored Range header,
         // truncated part or overlong reply must never advance the manifest.
