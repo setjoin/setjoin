@@ -204,8 +204,8 @@ pub fn run_cli() -> ExitCode {
     // A Unix executable name need not be UTF-8. Non-UTF-8 arguments cannot
     // match any valid selector and still produce the usual usage diagnostic.
     let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
-    let env_subsystems =
-        std::env::var_os("SETJOIND_SUBSYSTEMS").map(|value| value.to_string_lossy().into_owned());
+    // Leave malformed bytes for the startup environment check below.
+    let env_subsystems = std::env::var("SETJOIND_SUBSYSTEMS").ok();
     let subsystems = match parse_cli(args, env_subsystems.as_deref()) {
         Ok(CliAction::Version) => {
             println!("setjoind {}", setjoin_schema::BUILD_VERSION);

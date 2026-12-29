@@ -1555,7 +1555,8 @@ pub async fn run_with_options(
             },
         );
     };
-    tokio::pin!(serving);
+    // The cooperative drain must own and drop the connection sets on timeout.
+    let mut serving = Box::pin(serving);
     let mut serving_done = false;
     let mut tls_failure = None;
     tokio::select! {
@@ -1611,7 +1612,7 @@ pub async fn run_with_options(
     });
 
     if let Some(err) = settle_drain(
-        async {
+        async move {
             if !serving_done {
                 serving.await;
             }
@@ -1666,7 +1667,7 @@ fn tls_abort_reap_budget(now: std::time::Instant, hard_deadline: std::time::Inst
 
 #[allow(clippy::too_many_arguments)]
 async fn settle_drain(
-    http_drain: impl std::future::Future<Output = ()>,
+    http_drain: impl std::future::Future<Output = ()> + 'static,
     bg_tasks: &mut tokio::task::JoinSet<(&'static str, Result<(), String>)>,
     storage_drain: impl std::future::Future<Output = ()>,
     tls_shutdown: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -1989,15 +1990,25 @@ mod tests {
         let start = tokio::time::Instant::now();
         let budget = Duration::from_secs(30);
         let cooperative = Duration::from_secs(25);
+        let http_stopped = CancellationToken::new();
+        let on_drop = http_stopped.clone().drop_guard();
         tokio::time::advance(Duration::from_secs(6)).await;
         let error = settle_drain(
-            std::future::pending(),
+            async move {
+                let _guard = on_drop;
+                std::future::pending::<()>().await;
+            },
             &mut bg_tasks,
             std::future::ready(()),
             std::future::ready(Ok(())),
             std::future::ready(()),
             None,
-            Some(Box::pin(std::future::ready(()))),
+            Some(Box::pin(async move {
+                assert!(
+                    http_stopped.is_cancelled(),
+                    "HTTP still owned during hub shutdown"
+                );
+            })),
             budget,
             cooperative,
             (start + budget).into_std(),
