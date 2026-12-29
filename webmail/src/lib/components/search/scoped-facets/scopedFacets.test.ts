@@ -109,6 +109,34 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it('fails closed when a permission getter replaces a denial in either direction', () => {
+		const deny = { ...grant(file), canReadTitle: false };
+		const other = { ...grant(file), id: 'other' };
+		for (const [before, after] of [[deny, other], [other, deny]] as const) {
+			const grants: SearchGrant[] = [
+				{ ...grant(file), get canReadTitle() { grants[1] = after; return true; } },
+				before,
+			];
+			expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		}
+	});
+
+	it('fails closed when reading an identity removes or adds a denial', () => {
+		const deny = { ...grant(file), canReadTitle: false };
+		for (const hasDenial of [true, false]) {
+			const grants: SearchGrant[] = [{
+				...grant(file),
+				get id() {
+					if (hasDenial) grants.pop();
+					else grants.push(deny);
+					return file.id;
+				},
+			}];
+			if (hasDenial) grants.push(deny);
+			expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		}
+	});
+
 	it('cannot match a stale hit by rereading the grant version', () => {
 		let reads = 0;
 		const current = {
