@@ -223,6 +223,7 @@ BEGIN
     ('public.jmap_email_recover(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
+    ('public.jmap_email_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
@@ -1999,7 +2000,9 @@ BEGIN
         ('public.trg_drive_vc_refcount_inc_fn()',
          'd72a2aeedf9b87a978dc4c2b4c6a1adc9fae3a4a945469324fd0f192f1d4568b', 0),
         ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)',
-         'f4702f8854986ecb784cc0ed88458951dd275d13253be906ae17e2af8f2e2cac', 1),
+         'c03fa35802192ee47b765dea47395f6c63bab95315c887cc6b40cfc716460ba7', 1),
+        ('public.jmap_email_set_update(bigint,jsonb)',
+         'ec30491d263dce4c3ed34b4907eb3d86d8a5d1b810b1330d9cd556fed4d705df', 0),
         ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)',
          'f9e5317565c5925343804134dee53d21c5269167d6e782d00f3a7beea5b44452', 4),
         ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)',
@@ -2013,10 +2016,12 @@ BEGIN
       ) AS wanted(signature,source_sha256,defaults)
       LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
-         OR (p.proname IN ('identity_source_batch_begin','jmap_mailbox_query','jmap_mailbox_query_changes')
+         OR (p.proname IN ('identity_source_batch_begin','jmap_email_set_update',
+                           'jmap_mailbox_query','jmap_mailbox_query_changes')
              AND (p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype
                   OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname
                     WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'
+                    WHEN 'jmap_email_set_update' THEN NULL::text
                     WHEN 'jmap_mailbox_query' THEN 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'
                     WHEN 'jmap_mailbox_query_changes' THEN 'NULL::jsonb, NULL::jsonb, ''0''::text'
                   END))

@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(23);
+SELECT plan(24);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -110,6 +110,12 @@ SELECT is(
       AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']),
   3::bigint, 'batch staging and mailbox query defaults and paths survive installation');
 
+SELECT ok(
+  (SELECT p.pronargdefaults=0 AND p.proargdefaults IS NULL AND NOT p.proisstrict
+      AND p.prorettype='jsonb'::regtype AND NOT p.proretset
+     FROM pg_proc p WHERE p.oid='public.jmap_email_set_update(bigint,jsonb)'::regprocedure),
+  'Email/set still requires an authenticated mailbox and an explicit update map');
+
 -- V036 direct grants are distinct from inherited worker execution.
 WITH expected(signature, app_entry) AS (VALUES
   ('public.blob_live_catalog()', false),
@@ -181,6 +187,7 @@ WITH expected(signature,app_entry,worker_entry) AS (VALUES
   ('public.drive_worm_policy(text,text)', false, true),
   ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true),
   ('public.jmap_email_recover(bigint,bigint[])', true, true),
+  ('public.jmap_email_set_update(bigint,jsonb)', true, true),
   ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false),
   ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true),
   ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', true, true)

@@ -41,6 +41,7 @@ LIVE = "public.blob_live_catalog()"
 LOBBY = "public.meeting_join_request_create(text,text,bigint)"
 POLICY = "public.trg_drive_worm_policy_fn()"
 REFCOUNT = "public.trg_drive_vc_refcount_inc_fn()"
+EMAIL_UPDATE = "public.jmap_email_set_update(bigint,jsonb)"
 SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
 CHAT = "public.chat_channel_set_classification(bigint,bigint,text)"
 EAS_ARGS = "(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)"
@@ -154,6 +155,22 @@ INSERT INTO public.tags(id,mailbox_id,name,parent_id,sort_order) VALUES
     (74601,73611,'V036 tree root',NULL,1),
     (74602,73611,'V036 tree child',74601,2),
     (74603,73612,'V036 tree foreign',NULL,3);
+-- Keep an ordinary labelled Inbox message, an independently archived
+-- whole-map message and a foreign control on the old schema.
+INSERT INTO public.tags(id,mailbox_id,name) VALUES
+    (74611,73611,'Retained'),(74612,73611,'Retired'),(74613,73611,'Recent');
+INSERT INTO public.messages(id,mailbox_id,folder_id,imap_uid,message_id,from_addr,thread_id,raw_ref,size_bytes)
+SELECT k,mb,public.get_tag_id('Inbox',mb),uid,'archive-'||k,'outside@v036.invalid',
+       'archive-'||k,'archive-'||k,10
+  FROM (VALUES (74701,73611,91),(74702,73611,92),(74703,73612,93)) AS fixture(k,mb,uid);
+INSERT INTO public.message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+SELECT id,received_at,folder_id,true,imap_uid FROM public.messages
+ WHERE (mailbox_id,id) IN ((73611,74701),(73611,74702),(73612,74703));
+INSERT INTO public.message_tags(message_id,received_at,tag_id,is_primary)
+SELECT m.id,m.received_at,t.id,false FROM public.messages m
+  JOIN public.tags t ON t.mailbox_id=m.mailbox_id AND t.id IN (74611,74612)
+ WHERE m.mailbox_id=73611 AND m.id=74701;
+
 UPDATE public.mailboxes SET jmap_mailbox_state=37 WHERE id=73611 AND user_id=73601;
 
 -- RFC 7162 applies to the disappearing location independently of JMAP's
@@ -683,6 +700,232 @@ def exercise_batch_limits(worker, evidence):
     require(ad_evidence(worker) == evidence, "batch boundary probe leaked staged rows")
 
 
+def archive_history(worker):
+    return sql(
+        worker,
+        """
+        SELECT jsonb_build_array(
+            (SELECT jsonb_agg(jsonb_build_array(m.id,m.folder_id,mt.tag_id,mt.is_primary,mt.imap_uid)
+                              ORDER BY m.id,mt.tag_id)
+               FROM public.messages m JOIN public.message_tags mt
+                 ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+              WHERE (m.mailbox_id,m.id) IN ((73611,74701),(73611,74702),(73612,74703))),
+            (SELECT jsonb_agg(jsonb_build_array(id,jmap_email_state,jmap_tag_state,used_bytes) ORDER BY id)
+               FROM public.mailboxes WHERE (id,user_id) IN ((73611,73601),(73612,73602))),
+            (SELECT jsonb_agg(j ORDER BY j.state_seq,j.entity_id) FROM public.jmap_changes_journal j
+              WHERE j.datatype='email' AND j.mailbox_id=73611 AND j.entity_id IN (74701,74702)),
+            (SELECT jsonb_agg(n ORDER BY n.id) FROM public.notify_intents n WHERE n.channel='tag:73611'))
+        """,
+    )
+
+
+def seed_archive_history(app, worker):
+    # Use the actual legacy reducer to produce a label without any primary.
+    sql(
+        app,
+        "BEGIN;"
+        + MAILBOX_SCOPE
+        + """
+        SELECT public.jmap_email_set_update(73611,'{"74702":{"mailboxIds":{"74611":true}}}');
+        COMMIT;
+        """,
+    )
+    history = archive_history(worker)
+    rows = json.loads(history)[0]
+    require(
+        [row[0] for row in rows] == [74701, 74701, 74701, 74702, 74703]
+        and rows[3][2:4] == [74611, False]
+        and rows[3][4] > 0,
+        "V035 whole-map Archive must preserve a label without a primary",
+    )
+    return history
+
+
+def exercise_archive(app, worker, history):
+    require(archive_history(worker) == history, "Archive history changed during upgrade")
+    sql(
+        app,
+        "BEGIN;"
+        + MAILBOX_SCOPE
+        + """
+        DO $archive$
+        DECLARE
+            inbox bigint := public.get_tag_id('Inbox',73611);
+            remove_inbox jsonb := jsonb_build_object('mailboxIds/'||inbox,NULL);
+            add_inbox jsonb := jsonb_build_object('mailboxIds/'||inbox,true);
+            step record;
+            result jsonb;
+            old_uids jsonb;
+            memberships record;
+            before_mb record;
+            after_mb record;
+        BEGIN
+            -- The current owner cannot use another mailbox's tag or message.
+            BEGIN
+                PERFORM public.jmap_email_set_update(73611,'{"74701":{"mailboxIds/74603":true}}');
+                RAISE EXCEPTION 'Archive admitted a foreign tag';
+            EXCEPTION WHEN SQLSTATE 'BZ002' THEN NULL;
+            END;
+            result := public.jmap_email_set_update(73611,jsonb_build_object('74703',remove_inbox));
+            IF result->'notUpdated' IS DISTINCT FROM '{"74703":{"type":"notFound"}}'::jsonb
+               OR result->>'newState' IS DISTINCT FROM result->>'oldState' THEN
+                RAISE EXCEPTION 'Archive admitted a foreign message';
+            END IF;
+            FOR step IN SELECT * FROM (VALUES
+                (1,74702,remove_inbox,ARRAY[74611]::bigint[],NULL::bigint,0),
+                (2,74701,remove_inbox,ARRAY[74611,74612],74611,1),
+                (3,74701,remove_inbox,ARRAY[74611,74612],74611,0),
+                (4,74701,'{"mailboxIds/74612":null,"mailboxIds/74613":true}'::jsonb,ARRAY[74611,74613],74611,1),
+                (5,74701,add_inbox,ARRAY[inbox,74611,74613],inbox,1),
+                (6,74701,add_inbox,ARRAY[inbox,74611,74613],inbox,0)
+            ) AS cases(ordinal,msg,patch,labels,primary_tag,delta) ORDER BY ordinal
+            LOOP
+                SELECT jmap_email_state,jmap_tag_state,used_bytes INTO STRICT before_mb
+                  FROM public.mailboxes WHERE id=73611 AND user_id=73601;
+                SELECT jsonb_agg(jsonb_build_array(mt.tag_id,mt.imap_uid) ORDER BY mt.tag_id) INTO old_uids
+                  FROM public.messages m JOIN public.message_tags mt
+                    ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+                 WHERE m.mailbox_id=73611 AND m.id=step.msg;
+                result := public.jmap_email_set_update(73611,jsonb_build_object(step.msg::text,step.patch));
+                SELECT jmap_email_state,jmap_tag_state,used_bytes INTO STRICT after_mb
+                  FROM public.mailboxes WHERE id=73611 AND user_id=73601;
+                SELECT m.folder_id,array_agg(mt.tag_id ORDER BY mt.tag_id) AS labels,
+                       count(*) FILTER (WHERE mt.is_primary) AS primaries,
+                       max(mt.tag_id) FILTER (WHERE mt.is_primary) AS primary_tag,
+                       jsonb_agg(jsonb_build_array(mt.tag_id,mt.imap_uid) ORDER BY mt.tag_id) AS uids
+                  INTO STRICT memberships FROM public.messages m JOIN public.message_tags mt
+                    ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+                 WHERE m.mailbox_id=73611 AND m.id=step.msg GROUP BY m.folder_id;
+                IF result IS DISTINCT FROM jsonb_build_object('accountId','73611',
+                      'oldState',before_mb.jmap_email_state::text,'newState',after_mb.jmap_email_state::text,
+                      'updated',jsonb_build_object(step.msg::text,NULL),'notUpdated','{}'::jsonb)
+                   OR after_mb.jmap_email_state<>before_mb.jmap_email_state+step.delta
+                   OR after_mb.jmap_tag_state<>before_mb.jmap_tag_state+step.delta
+                   OR after_mb.used_bytes<>before_mb.used_bytes
+                   OR memberships.labels IS DISTINCT FROM step.labels
+                   OR memberships.primaries<>(step.primary_tag IS NOT NULL)::integer
+                   OR memberships.primary_tag IS DISTINCT FROM step.primary_tag
+                   OR (step.primary_tag IS NOT NULL AND memberships.folder_id IS DISTINCT FROM step.primary_tag)
+                   OR (step.delta=0 AND memberships.uids IS DISTINCT FROM old_uids)
+                   OR (SELECT count(*) FROM public.jmap_changes_journal j WHERE j.mailbox_id=73611
+                         AND j.datatype='email' AND j.entity_id=step.msg AND j.op='updated'
+                         AND j.state_seq>before_mb.jmap_email_state)<>step.delta THEN
+                    RAISE EXCEPTION 'wrong Archive/Undo state or IMAP membership at step %',step.ordinal;
+                END IF;
+            END LOOP;
+        END $archive$;
+        ROLLBACK;
+        """,
+    )
+    require(archive_history(worker) == history, "Archive probe left durable side effects")
+
+
+# Another source accepts the same batch UUID as the completed page. One
+# object is applied before the upgrade, while the other still needs a worker.
+OPEN_PAGE = """
+    DO $page$
+    DECLARE
+        src bigint;
+        gen bigint;
+        instance uuid := '00000000-0000-4000-8000-000000000046';
+        batch uuid := '00000000-0000-4000-8000-000000000041';
+        remote jsonb := '{"usn":"71"}';
+        entries jsonb := '[
+            {"objectKey":"first","immutableSubject":"d4f80518-b071-4c09-b63d-05321fb74c21",
+             "payload":{"operation":"upsert","email":"ad-open@v036.invalid","enabled":true,"cursorValue":"71"}},
+            {"objectKey":"second","immutableSubject":"d4f80518-b071-4c09-b63d-05321fb74c22",
+             "payload":{"operation":"upsert","email":"ad-pending@v036.invalid","enabled":true,"cursorValue":"71"}}
+        ]';
+        receipt jsonb;
+    BEGIN
+        SELECT id,generation INTO STRICT src,gen FROM public.identity_sources
+         WHERE source_key='v036:open' AND kind='ad' AND state='active';
+        IF public.identity_source_lease_acquire(src,gen,instance,60) IS NOT TRUE THEN
+            RAISE EXCEPTION 'missing open AD page lease';
+        END IF;
+"""
+
+
+def open_page_history(worker):
+    # The heartbeat may change. No cursor, attempt or audit row may change.
+    return sql(
+        worker,
+        """
+        SELECT jsonb_build_array(
+            s.generation,s.pending_cursor,s.pending_cursor_digest,s.updated_at,
+            (SELECT jsonb_agg(b ORDER BY b.batch_id) FROM public.identity_source_batches b WHERE b.source_id=s.id),
+            (SELECT jsonb_agg(i ORDER BY i.object_key) FROM public.identity_source_inbox i WHERE i.source_id=s.id),
+            (SELECT jsonb_agg(e ORDER BY e.id) FROM public.identity_link_events e WHERE e.source_id=s.id),
+            (SELECT jsonb_agg(l ORDER BY l.id) FROM public.identity_sync_log l WHERE l.source_id=s.id))
+          FROM public.identity_sources s WHERE s.source_key='v036:open' AND s.state='active'
+           AND s.pending_cursor='{"usn":"71"}' AND s.pending_cursor_digest=digest(s.pending_cursor::text,'sha256')
+           AND s.committed_cursor IS NULL AND s.committed_cursor_digest IS NULL
+        """,
+    )
+
+
+def seed_open_page(worker):
+    sql(
+        worker,
+        """
+        INSERT INTO public.identity_sources(id,source_key,display_name,kind,capabilities,state)
+        SELECT 74661,'v036:open','V035 partial page',kind,capabilities,'active'
+          FROM public.identity_sources WHERE source_key='legacy:ad';
+        """
+        + OPEN_PAGE
+        + """
+            PERFORM public.identity_source_batch_begin(src,gen,batch,remote,entries,instance);
+            receipt := public.identity_source_entry_apply(src,gen,batch,'first');
+            IF receipt->>'state' IS DISTINCT FROM 'applied' THEN
+                RAISE EXCEPTION 'first AD entry did not apply before upgrade';
+            END IF;
+        END $page$;
+        """,
+    )
+    history = open_page_history(worker)
+    batches, inbox = json.loads(history)[4:6]
+    require(
+        len(batches) == 1
+        and batches[0]["state"] == "draining"
+        and batches[0]["entry_count"] == 2
+        and [(r["object_key"], r["state"]) for r in inbox]
+        == [("first", "applied"), ("second", "pending")],
+        "missing V035 partial AD page",
+    )
+    return history
+
+
+def exercise_open_page(worker, history):
+    require(open_page_history(worker) == history, "upgrade changed the open AD page")
+    sql(
+        worker,
+        OPEN_PAGE
+        + """
+            BEGIN
+                PERFORM public.identity_source_batch_begin(src,gen,batch,remote,
+                    jsonb_set(entries,'{1,objectKey}','"substitute"'),instance);
+                RAISE EXCEPTION 'open AD page accepted a substitute';
+            EXCEPTION WHEN SQLSTATE 'BZ240' THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.identity_source_batch_begin(src,gen,batch,remote,
+                    jsonb_build_array(entries->0,entries->0),instance);
+                RAISE EXCEPTION 'open AD page accepted a duplicate';
+            EXCEPTION WHEN SQLSTATE 'BZ240' THEN NULL;
+            END;
+            receipt := public.identity_source_batch_begin(src,gen,batch,remote,
+                jsonb_build_array(entries->1,entries->0),instance);
+            IF receipt IS DISTINCT FROM jsonb_build_object(
+                 'sourceId',src::text,'batchId',batch,'generation',gen::text,'entries',2,'replayed',true)
+               OR public.identity_source_batch_resume(src,gen,instance) IS DISTINCT FROM jsonb_build_object(
+                 'found',true,'batchId',batch,'generation',gen::text,'entryCount',2,'objectKeys','["second"]'::jsonb)
+            THEN RAISE EXCEPTION 'open AD replay changed the pending work list'; END IF;
+        END $page$;
+        """,
+    )
+    require(open_page_history(worker) == history, "retry changed AD page membership")
+
+
 def deliver_legacy_wipes(worker):
     # The V035 guard checks device identity and rejects acknowledgement
     # in the same transaction as delivery. Preserve the actual commit cut.
@@ -962,7 +1205,7 @@ def check_state(dsn, worker, *, upgraded):
         sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
-    require(sql(dsn, MAILBOX_INVOKERS) == "t", "mailbox queries lost caller authority")
+    require(sql(dsn, MAILBOX_INVOKERS) == "t", "mailbox and email invokers lost caller authority")
     require(
         sql(
             dsn,
@@ -1023,8 +1266,10 @@ DEFINERS = """
 
 
 MAILBOX_INVOKERS = f"""
-    SELECT count(*)=2 AND bool_and((
+    SELECT count(*)=3 AND bool_and((
         NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
+        AND (p.oid<>'{EMAIL_UPDATE}'::regprocedure OR
+             (p.pronargdefaults=0 AND p.proargdefaults IS NULL AND NOT p.proisstrict))
         AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
         AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
@@ -1034,7 +1279,8 @@ MAILBOX_INVOKERS = f"""
                AND bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
                FROM aclexplode(p.proacl) g)
     ) IS TRUE)
-    FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure)
+    FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure,
+                                   '{EMAIL_UPDATE}'::regprocedure)
 """
 
 
@@ -1664,6 +1910,21 @@ def exercise_replay_drift(dsn, owner, run):
                 upgraded=True,
             )
 
+    saved = sql(owner, f"SELECT pg_get_functiondef('{EMAIL_UPDATE}'::regprocedure)")
+    stale = saved.replace(
+        "COALESCE(v_added_location, v_old_folder)", "v_old_folder", 1
+    )
+    require(stale != saved, "missing Archive Undo implementation")
+    reject_drift(
+        dsn,
+        owner,
+        run,
+        stale,
+        saved,
+        "V036 enrollment or retention definition drift",
+        upgraded=True,
+    )
+
 
 def exercise_batch_preflight(dsn, owner, run):
     # A pending apply checks every definer before entering the migration.
@@ -1687,6 +1948,8 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
         (BATCH, "pg_monitor", False),
+        (EMAIL_UPDATE, "PUBLIC", False),
+        (EMAIL_UPDATE, "setjoin_app", True),
         (MAILBOX_QUERY, "pg_monitor", False),
         (MAILBOX_DELTA, "setjoin_worker", True),
         (RECOVER, "pg_monitor", False),
@@ -2440,8 +2703,10 @@ def rehearse(binary, dsn, owner, app, worker):
     check_parameter_bootstrap(dsn, owner)
     load_owned_catalog(dsn, CATALOG[:35])
     sql(dsn, SEED)
+    archived = seed_archive_history(app, worker)
     old_token = cached_root_query(app)
     history = seed_ad_history(worker)
+    pending = seed_open_page(worker)
     deliver_legacy_wipes(worker)
     before = snapshot(dsn)
     before_drive = drive_state(dsn)
@@ -2534,6 +2799,8 @@ def rehearse(binary, dsn, owner, app, worker):
     require(snapshot(dsn) == before, "ledger rejection left data changes behind")
     require(cached_root_query(app) == old_token, "ledger rejection changed V035 query")
     require(ad_evidence(worker) == history, "ledger rejection changed AD history")
+    require(open_page_history(worker) == pending, "ledger rejection changed AD work")
+    require(archive_history(worker) == archived, "ledger rejection changed Archive")
     check_state(dsn, worker, upgraded=False)
     sql(
         owner,
@@ -2548,6 +2815,8 @@ def rehearse(binary, dsn, owner, app, worker):
     # Test the embedded migration before any separate provisioning or replay.
     exercise_root_query(app, old_token)
     exercise_ad_retry(worker, history)
+    exercise_open_page(worker, pending)
+    exercise_archive(app, worker, archived)
     exercise_batch_limits(worker, history)
     require(
         f"  applied {CATALOG[35][1]}\n" in output,
@@ -2624,6 +2893,7 @@ def rehearse(binary, dsn, owner, app, worker):
         f"""
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {EMAIL_UPDATE} FROM setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION {BATCH} TO setjoin_app;
         GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY}, {CHAT}, {EAS_TRANSITION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EAS_BOUND}, {BANK_IMPORT} FROM setjoin_app;
@@ -2647,6 +2917,8 @@ def rehearse(binary, dsn, owner, app, worker):
         inspect_target(owner, True)
         exercise_root_query(app, old_token)
         exercise_ad_retry(worker, history)
+        exercise_open_page(worker, pending)
+        exercise_archive(app, worker, archived)
         require(
             live_claim(worker) == checkpoint,
             "provisioning changed the live delivery checkpoint",
@@ -2674,10 +2946,14 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
-    # Replay the two candidate source files, never the predecessor in
+    # Replay the three candidate source files, never the predecessor in
     # REDUCERS_ROOT. Examine the private footer before repair can hide drift.
     for _ in range(2):
-        for reducer in ("identity_source_batch_begin.sql", "jmap_mailbox.sql"):
+        for reducer in (
+            "identity_source_batch_begin.sql",
+            "jmap_mailbox.sql",
+            "jmap_email.sql",
+        ):
             standalone(
                 owner, source=(ROOT / "sql/reducers" / reducer).read_text("utf-8")
             )
@@ -2687,6 +2963,8 @@ def rehearse(binary, dsn, owner, app, worker):
         check_state(dsn, worker, upgraded=True)
         exercise_root_query(app, old_token)
         exercise_ad_retry(worker, history)
+        exercise_open_page(worker, pending)
+        exercise_archive(app, worker, archived)
         require(sql(dsn, stamps) == installed, "reducer reload changed the ledger")
         require(snapshot(dsn) == with_claim, "reducer reload changed protected rows")
         require(live_claim(worker) == checkpoint, "reducer reload changed a live claim")

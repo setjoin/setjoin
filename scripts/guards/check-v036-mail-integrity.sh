@@ -315,7 +315,7 @@ def check(files):
     for name in ("chat_channel_set_classification", "ex13_lock_mailbox", "eas_wipe_transition_guard",
                  "eas_partnership_transition", "eas_partnership_apply", "eas_partnership_apply_bound",
                  "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy",
-                 "identity_source_batch_begin", "jmap_mailbox_query", "jmap_mailbox_query_changes",
+                 "identity_source_batch_begin", "jmap_email_set_update", "jmap_mailbox_query", "jmap_mailbox_query_changes",
                  "imap_vanished_uids_since", "jmap_email_recover", "erp_bank_statement_import",
                  "erp_migration_batch_guard", "erp_migration_mapping_guard", "erp_intercompany_elimination_post",
                  "smtp_submission_plan", "smtp_submission_send", "smtp_submit_resolved", "send"):
@@ -334,6 +334,7 @@ def check(files):
             "p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype",
             "pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname",
             "WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'",
+            "WHEN 'jmap_email_set_update' THEN NULL::text",
             "WHEN 'jmap_mailbox_query' THEN 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'",
             "WHEN 'jmap_mailbox_query_changes' THEN 'NULL::jsonb, NULL::jsonb, ''0''::text'")
 
@@ -441,6 +442,7 @@ def check(files):
     require(Counter(names) == Counter({n: len(fns) for n, fns in installed.items()}),
             "reducer and ACL counts differ")
     for signature in ("jmap_mailbox_parent_valid(bigint,bigint,bigint)",
+                      "jmap_email_set_update(bigint,jsonb)",
                       "jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)",
                       "jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)",
                       "jmap_mailbox_set_create(bigint,jsonb)", "jmap_mailbox_set_update(bigint,jsonb)",
@@ -478,11 +480,17 @@ def check(files):
             "WHERE id = p_source_id", "FOR UPDATE;", "v_generation <> p_expected_generation",
             "l.process_instance_id = p_process_instance_id", "l.lease_until > statement_timestamp()",
             "state <> 'completed'", "RETURNING * INTO v_batch;", "v_replayed := NOT FOUND;",
-            "v_batch.remote_cursor_digest <> v_cursor_digest", "v_existing.state NOT IN ('applied','quarantined')",
-            "v_existing.sanitized_payload <> v_entry->'payload'", "CONTINUE WHEN v_batch.state = 'completed';",
-            "INSERT INTO identity_source_inbox", "IF v_batch.state = 'completed' THEN",
-            "count(DISTINCT value->>'objectKey')", "count(*) FROM identity_source_inbox",
-            "ELSE", "UPDATE identity_sources", "SET pending_cursor = p_remote_cursor",
+            "v_batch.remote_cursor_digest <> v_cursor_digest", "v_batch.entry_count <> v_count",
+            "IF v_replayed THEN", "PERFORM 1 FROM identity_source_inbox", "WHERE source_id = p_source_id",
+            "AND batch_id = p_batch_id", "AND object_key = v_entry->>'objectKey'",
+            "AND source_generation = p_expected_generation", "AND remote_cursor_digest = v_cursor_digest",
+            "AND immutable_subject = v_entry->>'immutableSubject'", "AND sanitized_payload = v_entry->'payload'",
+            "AND (v_batch.state <> 'completed' OR state IN ('applied','quarantined'));",
+            "ELSE", "INSERT INTO identity_source_inbox", "ON CONFLICT (source_id, batch_id, object_key) DO NOTHING;",
+            "END IF;", "IF NOT FOUND THEN", "ERRCODE = 'BZ240'", "END LOOP;",
+            "count(*) FROM identity_source_inbox", "WHERE source_id = p_source_id AND batch_id = p_batch_id) <> v_count",
+            "OR (v_replayed AND (SELECT count(DISTINCT value->>'objectKey')", "FROM jsonb_array_elements(p_entries)) <> v_count)",
+            "ERRCODE = 'BZ240'", "IF NOT v_replayed THEN", "UPDATE identity_sources", "SET pending_cursor = p_remote_cursor",
             "WHERE id = p_source_id AND generation = p_expected_generation;", "END IF;",
             "'replayed',v_replayed")
     for signature in ("erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)",
@@ -519,6 +527,24 @@ def check(files):
                 f"{signature} must remain a worker-only invoker")
     require("('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, "
             "false, false, false, NULL)" in values, "Seen must remain an app-only invoker")
+    update = installed["jmap_email_set_update"][0]
+    require("DEFAULT" not in update.split("$$", 1)[0], "Email/set update requires an explicit patch")
+    ordered(update, "SECURITY INVOKER", "FROM public.mailboxes WHERE id = p_mailbox_id FOR UPDATE",
+            "FROM public.messages WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE",
+            "WHERE id = v_tag_id_chk AND mailbox_id = p_mailbox_id", "ERRCODE = 'BZ002'",
+            "v_initial_tags := v_want_tags;", "IF NOT (v_tag_id = ANY(v_want_tags)) THEN",
+            "IF v_add_group = 'location' THEN", "v_added_location := v_tag_id;",
+            "v_new_primary := COALESCE(v_added_location, v_old_folder);",
+            "ELSIF v_patch ? 'mailboxIds' THEN", "COALESCE(v_inbox_id, v_old_folder, v_want_tags[1])",
+            "v_old_folder IS NULL AND v_initial_tags @> v_want_tags AND v_initial_tags <@ v_want_tags",
+            "v_new_primary := NULL;", "SELECT * FROM cur EXCEPT SELECT * FROM want",
+            "DELETE FROM public.message_tags", "AND m.mailbox_id = p_mailbox_id",
+            "INSERT INTO public.message_tags", "PERFORM public.rule_rescue(",
+            "public.bump_tag_mailbox_state(p_mailbox_id)", "IF v_changed THEN",
+            "public.bump_email_state(p_mailbox_id)", "PERFORM public.append_email_change(",
+            "PERFORM public.app_notify(")
+    require("('public.jmap_email_set_update(bigint,jsonb)', true, true)" in files[roles_test],
+            "Email/set invoker roles missing from the catalog test")
     ordered(installed["jmap_email_set_seen"][0], "v_actor IS DISTINCT FROM p_actor_user_id",
             "p_mailbox_id FOR UPDATE", "public.rls_mailbox_delegate_for_current_user(",
             "jsonb_build_object('keywords/$seen'", "public.jmap_email_set_update(")
@@ -596,20 +622,26 @@ def check(files):
             "CASE WHEN v_roots THEN 'root1-' ELSE '' END || v_current_state::TEXT",
             "v_roots AND p_since_query_state IS DISTINCT FROM v_query_state",
             "NOT v_roots AND v_since_state != v_current_state", "ERRCODE = 'BZ011'", "'newQueryState', v_query_state")
-    ordered(files[rehearsal], "load_owned_catalog(dsn, CATALOG[:35])", "sql(dsn, SEED)",
+    ordered(" ".join(files[rehearsal].split()), "load_owned_catalog(dsn, CATALOG[:35])", "sql(dsn, SEED)",
+            "archived = seed_archive_history(app, worker)",
             "old_token = cached_root_query(app)", "history = seed_ad_history(worker)",
+            "pending = seed_open_page(worker)",
             "OR ({MAILBOX_INVOKERS}) IS NOT TRUE", "OR ({DEFINERS}) IS NOT TRUE",
             'run(failure="V036 fixture ledger fault (SQLSTATE P0001)")',
             "cached_root_query(app) == old_token", "ad_evidence(worker) == history",
+            "open_page_history(worker) == pending", "archive_history(worker) == archived",
             "output, late = apply_while_acknowledging(dsn, worker, run)",
             "exercise_root_query(app, old_token)", "exercise_ad_retry(worker, history)",
+            "exercise_open_page(worker, pending)", "exercise_archive(app, worker, archived)",
             "exercise_batch_limits(worker, history)", "exercise_replay_drift(dsn, owner, run)",
             "for _ in range(2):", 'run("provision-roles")', "exercise_root_query(app, old_token)",
-            "exercise_ad_retry(worker, history)", "for _ in range(2):",
-            'for reducer in ("identity_source_batch_begin.sql", "jmap_mailbox.sql"):',
+            "exercise_ad_retry(worker, history)", "exercise_open_page(worker, pending)",
+            "exercise_archive(app, worker, archived)", "for _ in range(2):",
+            "for reducer in (", '"identity_source_batch_begin.sql"', '"jmap_mailbox.sql"', '"jmap_email.sql"',
             '(ROOT / "sql/reducers" / reducer).read_text("utf-8")', 'sql(owner, DEFINERS) == "t"',
             'run("provision-roles")', "inspect_target(owner, True)", "exercise_root_query(app, old_token)",
-            "exercise_ad_retry(worker, history)")
+            "exercise_ad_retry(worker, history)", "exercise_open_page(worker, pending)",
+            "exercise_archive(app, worker, archived)")
     ordered(installed["jmap_mailbox_parent_valid"][0], "STABLE SECURITY INVOKER",
             "v_max_depth CONSTANT INT := 64", "t.id <> ALL(a.visited)",
             "FROM ancestors WHERE parent_id IS NULL", "FROM subtree WHERE depth > v_max_depth")
@@ -792,7 +824,16 @@ if sys.argv[1:]:
         (ownership, "app.smtp_moderation_replay=true", "app.smtp_moderation_replay=false"),
         (ownership, "jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true",
                     "jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, false"),
-        (migration, "CONTINUE WHEN v_batch.state = 'completed';", "CONTINUE WHEN FALSE;"),
+        (migration, "v_batch.state <> 'completed' OR state IN ('applied','quarantined')", "true"),
+        (migration, "OR (v_replayed AND (SELECT count(DISTINCT value->>'objectKey')", "OR (false AND (SELECT count(*)"),
+        (migration, "IF NOT v_replayed THEN", "IF true THEN"),
+        (migration, "v_new_primary := COALESCE(v_added_location, v_old_folder);", "v_new_primary := v_old_folder;"),
+        (migration, "v_initial_tags @> v_want_tags AND v_initial_tags <@ v_want_tags", "false"),
+        (provision, "WHEN 'jmap_email_set_update' THEN NULL::text", "WHEN 'jmap_email_set_update' THEN 'NULL::jsonb'"),
+        (ownership, "jmap_email_set_update(bigint,jsonb)', true, true", "jmap_email_set_update(bigint,jsonb)', false, true"),
+        (roles_test, "jmap_email_set_update(bigint,jsonb)', true, true", "jmap_email_set_update(bigint,jsonb)', true, false"),
+        (rehearsal, "exercise_open_page(worker, pending)", "pass"),
+        (rehearsal, "exercise_archive(app, worker, archived)", "pass"),
         (migration, "v_state := 'root1-' || v_state;", "v_state := v_state;"),
         (migration, "p_since_query_state IS DISTINCT FROM v_query_state", "p_since_query_state <> v_query_state"),
         (migration, "p_since_query_state  TEXT DEFAULT '0'", "p_since_query_state  TEXT DEFAULT '1'"),
