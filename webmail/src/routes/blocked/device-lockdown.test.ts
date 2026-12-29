@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { page } from '$app/state';
 import { blockedCopy } from '$lib/blocked';
 import { jmapSession } from '$lib/stores/session';
 
@@ -32,6 +33,7 @@ function approvalFixture() {
 describe('device-lockdown recovery workflows', () => {
 	beforeEach(() => {
 		nav.goto.mockReset();
+		page.url.searchParams.set('ref', 'ref-123');
 		jmapSession.set(null);
 	});
 
@@ -68,6 +70,14 @@ describe('device-lockdown recovery workflows', () => {
 		expect(await screen.findByText(/copied/i)).toBeVisible();
 		expect(screen.queryByTestId('blocked-contact-link')).toBeNull();
 		expect(screen.getByText(/contact.*administrator/i)).toBeVisible();
+	});
+
+	it.each(['   ', 'first\r\nsecond', 'first\u200bsecond'])('omits an unusable device reference %j', (ref) => {
+		page.url.searchParams.set('ref', ref);
+		render(Page);
+		expect(screen.getByTestId('blocked-title')).toBeVisible();
+		expect(screen.queryByTestId('blocked-ref-row')).toBeNull();
+		expect(screen.queryByTestId('blocked-copy-ref')).toBeNull();
 	});
 
 	it('recovers from a manifest read failure and explains an empty platform list', async () => {
@@ -178,6 +188,34 @@ describe('device-lockdown recovery workflows', () => {
 		await waitFor(() => expect(nav.goto).toHaveBeenCalledWith('/inbox', { replaceState: true }));
 	});
 
+	it('keeps Check again pending through navigation and allows retry after navigation fails', async () => {
+		approvalFixture();
+		const navigation = Promise.withResolvers<void>();
+		nav.goto.mockReturnValueOnce(navigation.promise).mockResolvedValueOnce(undefined);
+		const read = vi.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(Response.json({}))
+			.mockResolvedValueOnce(Response.json({}));
+		vi.stubGlobal('fetch', read);
+		render(Page);
+		await fireEvent.click(screen.getByTestId('blocked-request-btn'));
+		const check = await screen.findByTestId('blocked-check-again');
+		await fireEvent.click(check);
+		await waitFor(() => expect(nav.goto).toHaveBeenCalledExactlyOnceWith('/inbox', { replaceState: true }));
+		expect(check).toBeDisabled();
+		check.click();
+		expect(read).toHaveBeenCalledTimes(2);
+
+		navigation.reject(new Error('offline'));
+		expect(await screen.findByText(/could not check/i)).toBeVisible();
+		expect(screen.getByTestId('blocked-requested-badge')).toBeVisible();
+		expect(check).toBeEnabled();
+		await fireEvent.click(check);
+		await waitFor(() => expect(nav.goto).toHaveBeenCalledTimes(2));
+		expect(screen.queryByText(/could not check/i)).toBeNull();
+		expect(read).toHaveBeenCalledTimes(3);
+	});
+
 	it('surfaces both HTTP and network enrollment failures and permits retry', async () => {
 		approvalFixture();
 		const fetchMock = vi.fn()
@@ -231,6 +269,26 @@ describe('device-lockdown recovery workflows', () => {
 		}
 		expect(read.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
 		expect(read).toHaveBeenCalledTimes(4);
+	});
+
+	it('prevents duplicate verification and offers help and retry if navigation fails', async () => {
+		const navigation = Promise.withResolvers<void>();
+		nav.goto.mockReturnValueOnce(navigation.promise).mockResolvedValueOnce(undefined);
+		const block = { decision: 'block', mode: 'step_up', reason: 'Policy', correlation_id: 'first', remediation: '' };
+		render(Page, { props: { block } });
+		const verify = screen.getByRole('button', { name: /verify/i });
+		verify.click();
+		verify.click();
+		await tick();
+		expect(nav.goto).toHaveBeenCalledExactlyOnceWith('/inbox');
+		expect(verify).toBeDisabled();
+
+		navigation.reject(new Error('offline'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/contact.*administrator/i);
+		expect(verify).toBeEnabled();
+		await fireEvent.click(verify);
+		expect(nav.goto).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('discards a late clipboard acknowledgement when the policy reference changes', async () => {
