@@ -179,14 +179,23 @@ impl Progress {
             .through
             .checked_sub(batch.after)
             .ok_or(Error::InvalidCheckpoint)?;
+        let claimed_utc = claim
+            .expires_utc
+            .checked_sub(i64::from(state.policy.lease_secs))
+            .ok_or(Error::InvalidCheckpoint)?;
         if batch.scope != state.scope
             || batch.side != side
             || batch.through > self.head
             || !(1..=u64::from(state.policy.batch_size)).contains(&count)
             || !(2..state.revision).contains(&claim.generation)
-            || claim.expires_utc <= 0
+            || !(1..=state.updated_utc).contains(&claimed_utc)
             || receipt.sha256 == [0; 32]
         {
+            return Err(Error::InvalidCheckpoint);
+        }
+        // Only the revision immediately after a claim is known to be its
+        // checkpoint. Later updates may legitimately outlive the lease.
+        if claim.generation == state.revision - 1 && claim.expires_utc <= state.updated_utc {
             return Err(Error::InvalidCheckpoint);
         }
         Ok(())

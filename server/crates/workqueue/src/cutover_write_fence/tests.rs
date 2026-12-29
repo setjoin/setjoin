@@ -251,6 +251,46 @@ fn resume_rejects_impossible_cutover_lease_deadlines() -> Result<(), Error> {
 }
 
 #[test]
+fn resume_rejects_impossible_receipt_deadlines_but_allows_late_replay() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = start(&mut db, 1);
+    let claim = f.claim(&mut db, 100)?;
+    let page = [entry(1)];
+    assert_eq!(f.checkpoint(&mut db, claim, &page, 101)?, Outcome::Advanced);
+    let completed = f.state;
+    f.write(&mut db, 7, Side::Source, entry(2), 110)?;
+
+    // Expired at completion, issued after completion, or issued at Unix second zero.
+    for (mut state, expires_utc) in [(completed, 101), (completed, 112), (f.state, 10)] {
+        let receipt = state.source.last.as_mut().ok_or(Error::Incomplete)?;
+        receipt.claim.expires_utc = expires_utc;
+        let bytes = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
+        let version = Version {
+            revision: state.revision,
+            sha256: hash(&bytes),
+            ..f.version()
+        };
+        let mut invalid = Journal {
+            row: Some((version, bytes)),
+            ..Journal::default()
+        };
+        assert!(matches!(
+            Fence::resume(&mut invalid, SCOPE),
+            Err(Error::InvalidCheckpoint)
+        ));
+    }
+
+    let mut resumed = Fence::resume(&mut db, SCOPE)?;
+    assert_eq!(
+        resumed.checkpoint(&mut db, claim, &page, 111)?,
+        Outcome::AlreadyCommitted
+    );
+    assert_eq!(db.applied, [claim.batch]);
+    assert_eq!(resumed.progress(Side::Source), (1, 2));
+    Ok(())
+}
+
+#[test]
 fn clock_rollback_cannot_revive_an_expired_cutover_claim() -> Result<(), Error> {
     let mut db = Journal::default();
     let mut f = start(&mut db, 1);
