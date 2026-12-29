@@ -172,6 +172,27 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('rejects doubled postings even when the matching issue leaves closing inventory unchanged', () => {
+		const { entries } = calculate('fifo', [receipt('1', '5'), issue('1')]);
+		const doubled = entries.map((move) => ({ ...move, lines: [...move.lines, ...move.lines] }));
+		expect(checkPostingBalance(doubled)).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+		expect(checkPostingBalance([...entries, ...entries])).toEqual({
+			balanced: true, debitMinor: 20n, creditMinor: 20n, inventoryMinor: 0n
+		});
+	});
+
+	it.each([0, 1, 2])('rejects a repeated standard receipt posting at index %i despite equal totals', (index) => {
+		const { entries } = calculate('standard', [receipt('1', '120')], '100');
+		const lines = [...entries[0].lines];
+		const half = { ...lines[index], amountMinor: lines[index].amountMinor / 2n };
+		lines.splice(index, 1, half, { ...half });
+		expect(checkPostingBalance([{ ...entries[0], lines }])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
 	it.each(['2024-02-28', '2024-02-30'])('rejects a backdated or impossible issue date %s without partial totals', (issueDate) => {
 		const { entries } = calculate('fifo', [receipt('1', '5'), issue('1')]);
 		expect(checkPostingBalance([entries[0], { ...entries[1], date: issueDate }])).toEqual({

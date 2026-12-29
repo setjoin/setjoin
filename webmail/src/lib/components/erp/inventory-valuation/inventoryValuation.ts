@@ -68,17 +68,15 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 		let credits = 0n;
 		let hasDebit = false;
 		let hasCredit = false;
-		let varianceSide: Posting['side'] | undefined;
+		let hasVariance = false;
 		for (const line of entry.lines) {
 			if (typeof line?.amountMinor !== 'bigint') return invalid;
 			const { side, account, amountMinor } = line;
 			if (side !== 'debit' && side !== 'credit') return invalid;
-			if (side === 'debit' && account === debitAccount) hasDebit = true;
-			else if (side === 'credit' && account === creditAccount) hasCredit = true;
-			else if (entry.kind === 'receipt' && account === 'priceVariance') {
-				if (varianceSide !== undefined && varianceSide !== side) return invalid;
-				varianceSide = side;
-			} else return invalid;
+			if (side === 'debit' && account === debitAccount && !hasDebit) hasDebit = true;
+			else if (side === 'credit' && account === creditAccount && !hasCredit) hasCredit = true;
+			else if (entry.kind === 'receipt' && account === 'priceVariance' && !hasVariance) hasVariance = true;
+			else return invalid;
 			if (amountMinor < 0n) balanced = false;
 			if (side === 'debit') {
 				debits += amountMinor;
