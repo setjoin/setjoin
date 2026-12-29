@@ -54,6 +54,17 @@ describe('Stage-0 rule tools', () => {
 		}
 	});
 
+	it('denies malformed scope lists and missing grant identity even on pending approval', () => {
+		const { pending } = stage();
+		for (const patch of [{ scopes: 'mail:read-only mail:act-other' }, { scopes: null }, { key: null }]) {
+			const malformed = { ...access, ...patch } as unknown as RuleAccess;
+			for (const request of [list, preview, propose]) {
+				expect(runRuleTool(malformed, request)).toEqual({ status: 'denied' });
+			}
+			expect(decideRuleProposal(pending, malformed, approve)).toBeNull();
+		}
+	});
+
 	it('lists only metadata and caps the page without silently truncating', () => {
 		const result = runRuleTool({ ...access, scopes: ['mail:read'] }, list);
 		if (result.status !== 'listed') throw new Error('Expected a rule list');
@@ -78,13 +89,35 @@ describe('Stage-0 rule tools', () => {
 		});
 	});
 
-	it('fails closed on ambiguous programs, duplicate or future matches and unsafe confirmation paths', () => {
+	it('limits the serialized conditions to 16 KiB including UTF-8 and JSON overhead', () => {
+		const term = { ...replay.rule.conditions[0], value: 'é' };
+		const size = new TextEncoder().encode(JSON.stringify([term])).length;
+		const atLimit = term.value + 'x'.repeat(16 * 1024 - size);
+		const draft = (value: string) => ({
+			...replay, rule: { ...replay.rule, conditions: [{ ...term, value }] }
+		});
+		expect(stage(draft(atLimit)).pending.diff.after.rule).toEqual(draft(atLimit).rule);
+		for (const request of [preview, propose]) {
+			expect(runRuleTool(access, { ...request, replay: draft(atLimit + 'x') })).toEqual({ status: 'invalid' });
+		}
+	});
+
+	it('refuses malformed match collections and reason lists instead of staging a clear replay', () => {
+		for (const matches of ['', null, [null], [{ ...replay.matches[3], hurtReasons: null }]]) {
+			const malformed = { ...replay, matches } as unknown as RuleReplay;
+			for (const request of [preview, propose]) {
+				expect(runRuleTool(access, { ...request, replay: malformed })).toEqual({ status: 'invalid' });
+			}
+		}
+	});
+
+	it('fails closed on ambiguous programs, duplicate or future matches and invalid confirmation paths', () => {
 		const rule = replay.rule;
 		const extra = { ...rule, enabled: true };
 		const row = replay.matches[0];
 		const invalid: readonly RuleReplay[] = [
 			{ ...replay, rule: extra }, { ...replay, rule: { ...rule, actions: [] } },
-			{ ...replay, rule: { ...rule, name: 'unsafe\nname' } },
+			{ ...replay, rule: { ...rule, name: 'invalid\nname' } },
 			{ rule, matches: [row, row] }, { rule, matches: [{ ...row, receivedAt: now + 1 }] }
 		];
 		for (const input of invalid) {
@@ -146,6 +179,21 @@ describe('Stage-0 rule tools', () => {
 			expect(decideRuleProposal({ ...pending, ...patch }, access, approve)).toBeNull();
 		}
 		expect(decideRuleProposal({ ...pending, expiresAt: now + 1 }, access, approve)?.status).toBe('approved');
+	});
+
+	it('rechecks the creation program and overlapping HURT counts before approval', () => {
+		const { pending } = stage();
+		const { after } = pending.diff;
+		for (const patch of [
+			{ rule: { ...after.rule, actions: [] } },
+			{ windowDays: 89 }, { matchCount: 1001 }, { matchCount: 1 }, { hurtCount: 1.5 },
+			{ hurtWarning: false }, { hurtBreakdown: { ...after.hurtBreakdown, replied: 3 } },
+			{ hurtBreakdown: { replied: 1, marked: 0, trusted: 0, rescued: 0 } }
+		]) {
+			const current = { ...pending, diff: { before: null, after: { ...after, ...patch } } };
+			expect(decideRuleProposal(current, access, approve)).toBeNull();
+		}
+		expect(decideRuleProposal(pending, access, approve)).toEqual({ status: 'approved', actionId });
 	});
 
 	it('validates pending identity and tool even when the review and access match', () => {

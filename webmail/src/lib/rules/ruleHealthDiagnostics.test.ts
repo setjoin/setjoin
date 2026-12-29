@@ -80,6 +80,19 @@ describe('rule health evidence', () => {
 });
 
 describe('synthetic delivery order', () => {
+	it('rejects non-boolean delivery flags before reporting or confirming a shadow', () => {
+		const stop = rule(1, { stopProcessing: true });
+		const next = rule(2);
+		const finding = soleFinding(snapshot(stop, next));
+		for (const flag of ['enabled', 'stopProcessing'] as const) {
+			const malformed = { ...stop, [flag]: 'false' };
+			const input = snapshot(malformed, next);
+			expect(diagnoseRuleHealth(input)).toEqual([]);
+			expect(diagnoseRuleHealth(input, 'review')).toEqual([]);
+			expect(confirmRuleHealthAction(input, { finding, action: 'merge', confirmed: true })).toBeNull();
+		}
+	});
+
 	it('uses ascending priority and ID, skips disabled stops and preserves input order', () => {
 		const input = snapshot(
 			rule(2, { priority: 10 }),

@@ -101,7 +101,8 @@ export function diagnoseRuleHealth(
 	const ids = new SvelteSet<number>();
 	for (const rule of rules) {
 		if (!Number.isSafeInteger(rule.id) || rule.id <= 0 || ids.has(rule.id) ||
-			!Number.isSafeInteger(rule.priority)) return Object.freeze([]);
+			!Number.isSafeInteger(rule.priority) || typeof rule.enabled !== 'boolean' ||
+			typeof rule.stopProcessing !== 'boolean') return Object.freeze([]);
 		ids.add(rule.id);
 	}
 	rules.sort((a, b) => a.priority - b.priority || a.id - b.id);
