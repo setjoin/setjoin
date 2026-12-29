@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // Stage 0 only. Inputs describe synthetic personal delivery in one mailbox.
 export interface RuleHealthScope {
 	readonly tenantId: string;
@@ -37,7 +39,6 @@ type Cleanup = (typeof recommendations)[Kind][number];
 export interface RuleHealthDismissal {
 	readonly scope: RuleHealthScope;
 	readonly ruleId: number;
-	readonly kind: Kind;
 }
 
 export interface RuleHealthSnapshot {
@@ -50,6 +51,7 @@ export interface RuleHealthSnapshot {
 }
 
 export interface RuleHealthFinding extends RuleHealthDismissal {
+	readonly kind: Kind;
 	readonly revision: string;
 	readonly relatedRuleIds: readonly number[];
 	readonly recommendations: readonly Cleanup[];
@@ -66,10 +68,10 @@ function isCount(value: number): boolean {
 // Each rule has at most one synthetic transition. Only the repeated suffix of
 // a walk forms a cycle. A rule leading into a loop is not itself looping.
 function cycleMembers(next: ReadonlyMap<number, number>): ReadonlySet<number> {
-	const visited = new Set<number>();
-	const members = new Set<number>();
+	const visited = new SvelteSet<number>();
+	const members = new SvelteSet<number>();
 	for (const start of next.keys()) {
-		const path = new Set<number>();
+		const path = new SvelteSet<number>();
 		let id: number | undefined = start;
 		while (id !== undefined && !visited.has(id)) {
 			visited.add(id);
@@ -85,7 +87,10 @@ function cycleMembers(next: ReadonlyMap<number, number>): ReadonlySet<number> {
 }
 
 /** Pure, opt-in preview. No message matching, storage or rule writes. */
-export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleHealthFinding[] {
+export function diagnoseRuleHealth(
+	snapshot: RuleHealthSnapshot,
+	purpose: 'delivery' | 'review' = 'delivery'
+): readonly RuleHealthFinding[] {
 	const { tenantId, userId, mailboxId } = snapshot.scope;
 	const { revision } = snapshot;
 	if (snapshot.diagnosticsEnabled !== true || !revision.trim() ||
@@ -93,7 +98,7 @@ export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleH
 
 	const scope = Object.freeze({ tenantId, userId, mailboxId });
 	const rules = snapshot.rules.filter(rule => sameScope(scope, rule.scope));
-	const ids = new Set<number>();
+	const ids = new SvelteSet<number>();
 	for (const rule of rules) {
 		if (!Number.isSafeInteger(rule.id) || rule.id <= 0 || ids.has(rule.id) ||
 			!Number.isSafeInteger(rule.priority)) return Object.freeze([]);
@@ -103,8 +108,7 @@ export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleH
 
 	const findings: RuleHealthFinding[] = [];
 	function report(ruleId: number, kind: Kind, related: Iterable<number> = []): void {
-		if (snapshot.dismissals?.some(d => sameScope(scope, d.scope) &&
-			d.ruleId === ruleId && d.kind === kind)) return;
+		if (snapshot.dismissals?.some(d => sameScope(scope, d.scope) && d.ruleId === ruleId)) return;
 		findings.push(Object.freeze({
 			scope, revision, ruleId, kind,
 			relatedRuleIds: Object.freeze([...related].sort((a, b) => a - b)),
@@ -112,9 +116,9 @@ export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleH
 		}));
 	}
 
-	const stoppedBy = new Map<string, number>();
-	const locations = new Map<string, { readonly key: string; readonly ruleId: number }>();
-	const next = new Map<number, number>();
+	const stoppedBy = new SvelteMap<string, RuleHealthRule>();
+	const locations = new SvelteMap<string, { readonly key: string; readonly ruleId: number }>();
+	const next = new SvelteMap<number, number>();
 	for (const rule of rules) {
 		if (!rule.enabled) continue;
 		const { id, history, attribution } = rule;
@@ -130,10 +134,10 @@ export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleH
 			report(id, 'dead');
 		}
 
-		const classes = new Set(rule.matchClasses);
+		const classes = new SvelteSet(rule.matchClasses);
 		if (!classes.size || rule.matchClasses.some(key => !key.trim())) continue;
-		const blockers = new Set<number>();
-		const conflicts = new Set<number>();
+		const blockers = new SvelteSet<RuleHealthRule>();
+		const conflicts = new SvelteSet<number>();
 		let reachable = false;
 		for (const key of classes) {
 			const blocker = stoppedBy.get(key);
@@ -147,10 +151,14 @@ export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleH
 				if (previous && previous.key !== rule.locationKey) conflicts.add(previous.ruleId);
 				locations.set(key, { key: rule.locationKey, ruleId: id });
 			}
-			if (rule.stopProcessing) stoppedBy.set(key, id);
+			if (rule.stopProcessing) stoppedBy.set(key, rule);
 		}
 		if (!reachable) {
-			report(id, 'shadowed', blockers);
+			// ID breaks delivery ties. Review requires strictly higher priority for every class.
+			const stops = [...blockers];
+			if (purpose === 'delivery' || stops.every(stop => stop.priority < rule.priority)) {
+				report(id, 'shadowed', stops.map(stop => stop.id));
+			}
 			continue;
 		}
 		if (conflicts.size) report(id, 'conflicting', conflicts);
@@ -175,13 +183,13 @@ export function confirmRuleHealthAction(
 	const { finding, action, confirmed } = selection;
 	if (confirmed !== true || !sameScope(snapshot.scope, finding.scope) ||
 		snapshot.revision !== finding.revision) return null;
-	const current = diagnoseRuleHealth(snapshot).find(item =>
+	const current = diagnoseRuleHealth(snapshot, 'review').find(item =>
 		item.ruleId === finding.ruleId && item.kind === finding.kind);
 	if (!current || current.relatedRuleIds.length !== finding.relatedRuleIds.length ||
 		current.relatedRuleIds.some((id, index) => id !== finding.relatedRuleIds[index])) return null;
 	if (action === 'dismiss') {
-		const { scope, ruleId, kind } = current;
-		return Object.freeze({ action, dismissal: Object.freeze({ scope, ruleId, kind }) });
+		const { scope, ruleId } = current;
+		return Object.freeze({ action, dismissal: Object.freeze({ scope, ruleId }) });
 	}
 	if (!current.recommendations.includes(action)) return null;
 	return Object.freeze({ action, finding: current });

@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import type { UserRule } from '$lib/api/rules';
 import {
 	diagnoseRuleHealth, type RuleHealthRule, type RuleHealthScope, type RuleHealthSnapshot
@@ -64,8 +65,8 @@ function suggestionRows(input: TriageNoiseInput, targets?: readonly Target[]) {
 
 function healthRows(snapshot: RuleHealthSnapshot, stored: readonly UserRule[]) {
 	if (snapshot.diagnosticsEnabled !== true) return [];
-	const current = new Map(stored.map(rule => [rule.id, rule]));
-	const evidence = new Map<number, RuleHealthRule>();
+	const current = new SvelteMap(stored.map(rule => [rule.id, rule] as const));
+	const evidence = new SvelteMap<number, RuleHealthRule>();
 	for (const row of snapshot.rules) {
 		const rule = current.get(row.id);
 		if (!rule || rule.runOn === 'client' ||
@@ -75,7 +76,7 @@ function healthRows(snapshot: RuleHealthSnapshot, stored: readonly UserRule[]) {
 	}
 	// An enabled rule added since the snapshot can change which rules run.
 	if (stored.some(rule => rule.enabled && rule.runOn !== 'client' && !evidence.has(rule.id))) return [];
-	return diagnoseRuleHealth(snapshot).flatMap(finding => {
+	return diagnoseRuleHealth(snapshot, 'review').flatMap(finding => {
 		const { ruleId, kind, relatedRuleIds } = finding;
 		if (kind !== 'high-regret' && kind !== 'dead' && kind !== 'shadowed') return [];
 		const row = evidence.get(ruleId);
