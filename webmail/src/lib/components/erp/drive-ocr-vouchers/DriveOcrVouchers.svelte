@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Card, Checkbox, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
@@ -35,11 +36,16 @@
 
 	// Each validation produces a fresh object. Consent follows that exact review,
 	// including its policy and source, and survives display-only locale changes.
-	type Phase = 'confirmed' | 'preparing' | 'prepared' | 'failed';
+	type Phase = 'confirmed' | 'prepared' | 'failed';
 	let decision = $state.raw<{ review: VoucherReview; phase: Phase } | null>(null);
 	const phase = $derived(decision?.review === review ? decision.phase : null);
-	const confirmed = $derived(phase === 'confirmed' || phase === 'preparing' || phase === 'prepared');
+	const confirmed = $derived(phase === 'confirmed' || phase === 'prepared');
 	const draft = $derived(confirmed ? validateVoucher(selected, activeScope, minimumBps, true).draft : null);
+
+	// Replacing a review clears consent but cannot cancel an outstanding host callback.
+	const pending = new SvelteSet<string>();
+	const previewKey = $derived(selected && JSON.stringify([activeScope, selected.extractionId]));
+	const preparing = $derived(previewKey !== undefined && pending.has(previewKey));
 
 	$effect.pre(() => {
 		// Forget a lost selection even if the host later restores the same ID and scope.
@@ -76,13 +82,16 @@
 	async function preview(): Promise<void> {
 		const payload = draft;
 		const current = review;
-		if (!payload || phase !== 'confirmed') return;
-		decision = { review: current, phase: 'preparing' };
+		const key = previewKey;
+		if (!payload || phase !== 'confirmed' || key === undefined || pending.has(key)) return;
+		pending.add(key);
 		try {
 			await onDraft?.(payload);
 			if (review === current) decision = { review: current, phase: 'prepared' };
 		} catch {
 			if (review === current) decision = { review: current, phase: 'failed' };
+		} finally {
+			pending.delete(key);
 		}
 	}
 </script>
@@ -99,7 +108,7 @@
 							...available.map((item) => ({ value: item.extractionId, label: item.fileName })),
 						]}
 						value={selected?.extractionId ?? ''}
-						disabled={phase === 'preparing'}
+						disabled={preparing && confirmed}
 						onchange={(event) => {
 							selection = { scope: activeScope, id: event.currentTarget.value };
 						}}
@@ -129,7 +138,7 @@
 					<Checkbox
 						label={labels.confirm}
 						checked={confirmed}
-						disabled={review.status !== 'unconfirmed' || phase === 'preparing' || phase === 'prepared'}
+						disabled={review.status !== 'unconfirmed' || preparing || phase === 'prepared'}
 						onchange={(event) => {
 							decision = event.currentTarget.checked ? { review, phase: 'confirmed' } : null;
 						}}
@@ -141,17 +150,19 @@
 						{labels.empty}
 					{:else if !selected}
 						{labels.choose}
-					{:else if phase}
-						{labels[phase]}
 					{:else if review.status === 'invalid' || review.status === 'low'}
 						{labels[review.status]}
+					{:else if preparing}
+						{labels.preparing}
+					{:else if phase}
+						{labels[phase]}
 					{:else}
 						{labels.unconfirmed}
 					{/if}
 				</p>
 				{#if selected}
 					<div>
-						<Button disabled={!draft || phase !== 'confirmed'} onclick={() => void preview()}>
+						<Button disabled={!draft || preparing || phase !== 'confirmed'} onclick={() => void preview()}>
 							{labels.preview}
 						</Button>
 					</div>

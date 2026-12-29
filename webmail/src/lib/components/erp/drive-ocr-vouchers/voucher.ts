@@ -1,3 +1,6 @@
+import { untrack } from 'svelte';
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+
 // Preview policy only. CompanyTx, Drive authorization and ledger rules remain server-owned.
 export const DEFAULT_MIN_CONFIDENCE_BPS = 9000;
 export const voucherFields = ['supplier', 'reference', 'date', 'currency', 'total'] as const;
@@ -46,11 +49,13 @@ export function reviewableVouchers(
 	activeScope: string,
 ): ReadableVoucher[] {
 	// A null tombstone suppresses every copy of a revoked or ambiguous ID in this scope.
-	const unique = new Map<string, ReadableVoucher | null>();
+	const unique = new SvelteMap<string, ReadableVoucher | null>();
 	for (const item of vouchers) {
 		if (item.scopeKey !== activeScope) continue;
 		const id = item.extractionId;
-		unique.set(id, !unique.has(id) && canReview(item, activeScope) ? item : null);
+		const readable = canReview(item, activeScope) ? item : null;
+		// Track the host fields above, keeping local map writes outside the caller's derivation.
+		untrack(() => unique.set(id, unique.has(id) ? null : readable));
 	}
 	return [...unique.values()].filter((item) => item !== null);
 }
@@ -58,11 +63,11 @@ export function reviewableVouchers(
 function validDate(value: string): boolean {
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
 	const day = Date.parse(value + 'T00:00:00Z');
-	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === value;
+	return Number.isFinite(day) && new SvelteDate(day).toISOString().slice(0, 10) === value;
 }
 
 // ISO 4217 minor units for preview. Never assume two decimals for an unknown code.
-const currencyScales = new Map<string, number>();
+const currencyScales = new SvelteMap<string, number>();
 for (const [scale, codes] of [
 	[0, 'BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF'],
 	[2, `AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BMD BND BOB BOV BRL BSD BTN BWP BYN BZD
