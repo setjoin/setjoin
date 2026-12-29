@@ -974,6 +974,7 @@ async fn put_version_retries_soft_checkout_on_original_ref() -> Result<(), BoxEr
 /// before that transaction commits. Release it only when the save is waiting.
 async fn during_checkout(
     db: &Db,
+    observer: &tokio_postgres::Client,
     holder: i64,
     file: i64,
     branch: i64,
@@ -981,14 +982,15 @@ async fn during_checkout(
 ) -> Result<Reply, BoxError> {
     let mut editor = db.connect_command().await?;
     let tx = editor.transaction().await?;
-    let role: String = tx
+    let session = tx
         .query_one(
-            "SELECT current_user::text, set_config('app.current_user_id',$1::bigint::text,true)",
+            "SELECT current_user::text, pg_backend_pid(),
+                    set_config('app.current_user_id',$1::bigint::text,true)",
             &[&holder],
         )
-        .await?
-        .get(0);
-    assert_eq!(role, "setjoin_app");
+        .await?;
+    assert_eq!(session.try_get::<_, &str>(0)?, "setjoin_app");
+    let editor_pid: i32 = session.try_get(1)?;
     let mode: String = tx
         .query_one(
             "SELECT drive_file_lock($1,$2,'hard',$3)->>'mode'",
@@ -997,30 +999,45 @@ async fn during_checkout(
         .await?
         .get(0);
     assert_eq!(mode, "hard");
-    let release = async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: bool = tx
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
-                            AND transactionid = pg_current_xact_id()::xid)",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                if waiting {
-                    return Ok::<_, BoxError>(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    // Both reducers take the tree advisory lock before locking drive_files.
+    // Poll outside the editor transaction for a fresh activity snapshot.
+    // The ASCII contract may be clipped to the activity buffer minus its NUL.
+    let blocked = async {
+        loop {
+            let waiter = observer
+                .query_opt(
+                    "SELECT pid FROM pg_catalog.pg_stat_activity
+                      WHERE datname=current_database() AND usename='setjoin_app'
+                        AND state='active' AND wait_event_type='Lock'
+                        AND query=left($2,pg_size_bytes(current_setting('track_activity_query_size'))::int-1)
+                        AND $1=ANY(pg_catalog.pg_blocking_pids(pid))",
+                    &[&editor_pid, &setjoin_drive::sql::PUT_VERSION.sql],
+                )
+                .await?;
+            if waiter.is_some() {
+                return Ok::<_, BoxError>(());
             }
-        })
-        .await
-        .map_err(|_| "save did not wait for the editor's checkout")??;
-        tx.commit().await?;
-        Ok::<_, BoxError>(())
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     };
-    let (response, ()) = tokio::try_join!(save, release)?;
-    Ok(response)
+    tokio::pin!(save);
+    let proof = tokio::select! {
+        biased;
+        early = &mut save => early.and_then(|reply| {
+            Err(format!("save returned HTTP {} before waiting for checkout", reply.status).into())
+        }),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), blocked) => {
+            result.unwrap_or_else(|_| Err("save did not wait for the editor's checkout".into()))
+        }
+    };
+    if let Err(error) = proof {
+        tx.rollback()
+            .await
+            .map_err(|rollback| format!("{error}, checkout rollback failed: {rollback}"))?;
+        return Err(error);
+    }
+    tx.commit().await?;
+    save.await
 }
 
 #[tokio::test]
@@ -2314,7 +2331,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             let request = capture(addr, method, &target, &credential, &wire, &headers);
             let escalation = checkout_branch.filter(|_| case == "branch_checkout");
             let response = if let Some(branch) = escalation {
-                during_checkout(&db, foreign.user, s.node, branch, request).await?
+                during_checkout(&db, &c, foreign.user, s.node, branch, request).await?
             } else {
                 request.await?
             };
