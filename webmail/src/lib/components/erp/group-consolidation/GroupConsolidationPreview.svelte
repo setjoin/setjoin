@@ -27,16 +27,28 @@
 		{ key: 'elimination', label: words.elimination }
 	]);
 
+	// ISO 4217 minor units can differ from Intl display defaults (e.g. IQD).
+	function minorDigits(currency: string): number {
+		if ([
+			'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW',
+			'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'
+		].includes(currency)) return 0;
+		if (['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'].includes(currency)) return 3;
+		if (currency === 'CLF' || currency === 'UYW') return 4;
+		return 2;
+	}
+
 	const report = $derived.by(() => {
 		if (!('rows' in preview)) return null;
 		void $locale;
 		const date = new Intl.DateTimeFormat(localeCode(), {
 			timeZone: 'UTC', dateStyle: 'long'
 		}).format(Date.parse(preview.asOf));
+		const digits = minorDigits(preview.currency);
 		const money = new Intl.NumberFormat(localeCode(), {
-			style: 'currency', currency: preview.currency, currencyDisplay: 'code'
+			style: 'currency', currency: preview.currency, currencyDisplay: 'code',
+			minimumFractionDigits: digits, maximumFractionDigits: digits
 		});
-		const digits = money.resolvedOptions().maximumFractionDigits ?? 0;
 		const scale = BigInt(10) ** BigInt(digits);
 		// Dividing large minor-unit values as floats can lose the last cent.
 		function amount(minor: number | bigint): string {
