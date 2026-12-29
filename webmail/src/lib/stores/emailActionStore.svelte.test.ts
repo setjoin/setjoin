@@ -106,6 +106,23 @@ beforeEach(() => {
 	setMessageFocus.mockReset().mockResolvedValue(undefined);
 });
 
+it('keeps shared message IDs out of personal focus and recall requests', async () => {
+	const target = inboxMember('e1');
+	const host = makeHost({ accountOverride: 'shared-1', selectedEmail: target });
+	const store = new EmailActionStore(host as never);
+	const fetchMock = vi.fn();
+	vi.stubGlobal('fetch', fetchMock);
+	onTestFinished(() => { vi.unstubAllGlobals(); });
+	await expect(store.dispatch({ type: 'focus', email: target, focused: false }))
+		.rejects.toMatchObject({ reason: 'unavailable' });
+	await expect(store.dispatch({ type: 'recall', email: target }))
+		.rejects.toMatchObject({ reason: 'unavailable' });
+	expect(target.mailboxIds).toEqual({ 'mb-inbox': true });
+	expect(setMessageFocus).not.toHaveBeenCalled();
+	expect(fetchMock).not.toHaveBeenCalled();
+	expect(host.loadEmails).not.toHaveBeenCalled();
+});
+
 describe('EmailActionStore.dispatch — focus (Focused/Other split, V078)', () => {
 	it('move to Other: adds the Other tag optimistically, POSTs focused=false, reloads', async () => {
 		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });

@@ -109,9 +109,10 @@ describe('fetchTasks and loadTasks isolation', () => {
 		});
 	});
 
-	it('retires pending personal writes, including restore, during discovery on reset', async () => {
+	it.each(['reset', 'logout'])('retires pending personal writes, including restore, during discovery on %s', async reason => {
 		const pending = [createTask(mkTask('copy')), updateTask('11', { status: 'completed' }), deleteTask('11')];
-		reset();
+		if (reason === 'logout') endMailLogin();
+		else reset();
 		for (const operation of pending) await expect(operation).rejects.toMatchObject({ name: 'AbortError' });
 		expect(taskSet).not.toHaveBeenCalled();
 	});
@@ -407,6 +408,17 @@ describe('fetchTasks and loadTasks isolation', () => {
 		expect(get(tasks)).toEqual([]);
 	});
 
+	it('does not let an already cancelled task load supersede a live board read', async () => {
+		const controller = new AbortController();
+		controller.abort();
+		taskQuery.mockResolvedValueOnce(['fresh']);
+		taskGet.mockResolvedValueOnce([mkTask('fresh')]);
+		const live = loadTasks();
+		await expect(loadTasks({}, { signal: controller.signal })).resolves.toBe(false);
+		await expect(live).resolves.toBe(true);
+		expect(get(tasks)).toEqual([mkTask('fresh')]);
+	});
+
 	it('loadTasks aborts before Task/get and skips store mutation when signal aborts or isCurrent becomes false', async () => {
 		let releaseBySignal!: (ids: string[]) => void;
 		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseBySignal = res; }));
@@ -491,12 +503,15 @@ describe('fetchTasks and loadTasks isolation', () => {
 		expect(get(tasks)).toEqual([]);
 	});
 
-	it('ignores a delayed denial from before a reset', async () => {
+	it.each(['reset', 'logout'])('ignores a delayed denial from before %s', async reason => {
 		let deny!: (error: unknown) => void;
 		taskQuery.mockReturnValueOnce(new Promise((_, reject) => { deny = reject; }));
+		tasks.set([mkTask('previous')]);
 		const prior = loadTasks();
 		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledOnce());
-		reset();
+		if (reason === 'logout') endMailLogin();
+		else reset();
+		expect(get(tasks)).toEqual([]);
 		tasks.set([mkTask('replacement')]);
 		deny({ jmapType: 'forbidden' });
 		await expect(prior).resolves.toBe(false);

@@ -1,5 +1,6 @@
 // Directory store — department tree and member browsing for HAB-style directory
 import { getAccountId, jmapCall } from '$lib/jmap/client';
+import { mailLoginGeneration } from '$lib/offline/mailLogin';
 import type { DirectoryAddress } from '$lib/types/jmap';
 import type { LocalPresence } from '$lib/components/ui';
 
@@ -7,9 +8,19 @@ import type { LocalPresence } from '$lib/components/ui';
 // the method name via the c4 capability table (client.ts usingFor).
 
 let _accountId = '-1';
+let directoryScope = new AbortController();
+
+function replaceDirectoryScope(id: string) {
+	const previous = directoryScope;
+	directoryScope = new AbortController();
+	_accountId = id;
+	previous.abort();
+}
+
+mailLoginGeneration.subscribe(() => replaceDirectoryScope('-1'));
 
 export function setDirectoryAccountId(id: string) {
-	_accountId = id;
+	if (id !== _accountId) replaceDirectoryScope(id);
 }
 
 async function resolvedDirectoryAccountId(): Promise<string> {
@@ -20,26 +31,35 @@ async function resolvedDirectoryAccountId(): Promise<string> {
 }
 
 export async function directoryTree() {
+	const { signal } = directoryScope;
 	const accountId = await resolvedDirectoryAccountId();
-	const res = await jmapCall([['ContactCard/directoryTree', { accountId }, 't']]);
+	signal.throwIfAborted();
+	const res = await jmapCall([['ContactCard/directoryTree', { accountId }, 't']], undefined, signal);
+	signal.throwIfAborted();
 	const r = res.methodResponses[0];
 	if (r[0] !== 'ContactCard/directoryTree') throw new Error((r[1] as any)?.description || 'Failed to load directory');
 	return (r[1] as any).list as DirectoryNode[];
 }
 
 export async function directoryMembers(departmentId: number, offset = 0, limit = 50) {
+	const { signal } = directoryScope;
 	const accountId = await resolvedDirectoryAccountId();
+	signal.throwIfAborted();
 	const res = await jmapCall([['ContactCard/directoryMembers',
-		{ accountId, departmentId, offset, limit }, 'm']]);
+		{ accountId, departmentId, offset, limit }, 'm']], undefined, signal);
+	signal.throwIfAborted();
 	const r = res.methodResponses[0];
 	if (r[0] !== 'ContactCard/directoryMembers') throw new Error((r[1] as any)?.description || 'Failed to load members');
 	return r[1] as DirectoryMembersResponse;
 }
 
 export async function directorySearch(query: string, limit = 50) {
+	const { signal } = directoryScope;
 	const accountId = await resolvedDirectoryAccountId();
+	signal.throwIfAborted();
 	const res = await jmapCall([['ContactCard/directorySearch',
-		{ accountId, query, limit }, 's']]);
+		{ accountId, query, limit }, 's']], undefined, signal);
+	signal.throwIfAborted();
 	const r = res.methodResponses[0];
 	if (r[0] !== 'ContactCard/directorySearch') throw new Error((r[1] as any)?.description || 'Search failed');
 	return (r[1] as any).list as DirectoryMember[];

@@ -516,6 +516,7 @@ export class EmailActionStore {
 	 * reloads. Reverts the optimistic patch if the POST fails.
 	 */
 	private async focus(scope: Scope, email: Email, focused: boolean): Promise<null> {
+		if (scope.account !== null) throw new MailWriteIssue('unavailable');
 		const otherTagId = this.host.otherTagId;
 		if (!otherTagId) return null;
 		const prev = { ...(email.mailboxIds ?? {}) };
@@ -713,6 +714,7 @@ export class EmailActionStore {
 	}
 
 	private async recall(scope: Scope, email: Email): Promise<RecallResult> {
+		if (scope.account !== null) throw new MailWriteIssue('unavailable');
 		// Routes through httpRequest for the shared timeout/abort, but recall NEVER
 		// throws on non-ok — it returns {ok,status,recalledCount} for every status
 		// (the page maps verdict→status). httpRequest throws on non-ok, so onError

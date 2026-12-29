@@ -370,8 +370,11 @@ async function dpopJwkForLogin(): Promise<JsonWebKey | undefined> {
 
 export async function login(email: string, password: string, rememberDevice: boolean = false): Promise<Record<string, unknown>> {
 	logger.log('login: start', { rememberDevice });
+	const signal = mailLoginSignal();
 	const dpop_jwk = await dpopJwkForLogin();
+	signal.throwIfAborted();
 	const { error, response: res } = await authRawEdge.POST('/auth/login', {
+		signal,
 		credentials: 'include',
 		parseAs: 'stream',
 		body: {
@@ -383,6 +386,7 @@ export async function login(email: string, password: string, rememberDevice: boo
 	});
 	logger.log('login: /auth/login response', { status: res.status, ok: res.ok });
 	const data = await parseLoginResponse(res, error);
+	signal.throwIfAborted();
 	rememberSessionToken(data);
 	bumpAuthGeneration();
 	logger.log('login: success, calling checkAuth');
@@ -509,8 +513,11 @@ export async function loginWithCaptcha(
 	rememberDevice: boolean
 ): Promise<Record<string, unknown>> {
 	logger.log('loginWithCaptcha: start');
+	const signal = mailLoginSignal();
 	const dpop_jwk = await dpopJwkForLogin();
+	signal.throwIfAborted();
 	const { error, response: res } = await authRawEdge.POST('/auth/login', {
+		signal,
 		credentials: 'include',
 		parseAs: 'stream',
 		params: {
@@ -528,6 +535,7 @@ export async function loginWithCaptcha(
 	});
 	logger.log('loginWithCaptcha: /auth/login response', { status: res.status, ok: res.ok });
 	const data = await parseLoginResponse(res, error);
+	signal.throwIfAborted();
 	rememberSessionToken(data);
 	bumpAuthGeneration();
 	logger.log('loginWithCaptcha: success, calling checkAuth');
@@ -562,12 +570,14 @@ function decodeCredentialDescriptors(
 
 export async function startWebAuthnLogin(email: string): Promise<void> {
 	logger.log('startWebAuthnLogin: begin');
+	const signal = mailLoginSignal();
 
 	const { data: beginData } = await runAuthCall(
-		() => authEdge.GET('/auth/webauthn/login/begin', { params: { query: { email } } }),
+		() => authEdge.GET('/auth/webauthn/login/begin', { params: { query: { email } }, signal }),
 		'Passkey login unavailable',
 		{ forceFallback: true }
 	);
+	signal.throwIfAborted();
 	if (!beginData?.publicKey) {
 		throw new Error('Passkey login unavailable');
 	}
@@ -582,16 +592,19 @@ export async function startWebAuthnLogin(email: string): Promise<void> {
 
 	let assertion: PublicKeyCredential | null;
 	try {
-		assertion = await navigator.credentials.get({ publicKey }) as PublicKeyCredential | null;
+		assertion = await navigator.credentials.get({ publicKey, signal }) as PublicKeyCredential | null;
 	} catch {
+		signal.throwIfAborted();
 		throw new Error('Passkey authentication cancelled');
 	}
+	signal.throwIfAborted();
 	if (!assertion) {
 		throw new Error('Passkey authentication cancelled');
 	}
 
 	const response = assertion.response as AuthenticatorAssertionResponse;
 	const dpop_jwk = await dpopJwkForLogin();
+	signal.throwIfAborted();
 	const serialized = {
 		id: assertion.id,
 		rawId: bufferToBase64url(assertion.rawId),
@@ -606,10 +619,11 @@ export async function startWebAuthnLogin(email: string): Promise<void> {
 	};
 
 	const { data: finishPayload } = await runAuthCall(
-		() => authEdge.POST('/auth/webauthn/login/finish', { body: serialized }),
+		() => authEdge.POST('/auth/webauthn/login/finish', { body: serialized, signal }),
 		'Passkey authentication failed',
 		{ forceFallback: true }
 	);
+	signal.throwIfAborted();
 	const finishData = (finishPayload ?? {}) as Record<string, unknown>;
 
 	if (finishData.status === 'mfa_required' || finishData.mfa_required) {
@@ -632,10 +646,13 @@ export async function startWebAuthnLogin(email: string): Promise<void> {
 }
 
 export async function verifyTOTP(code: string, mfaToken: string): Promise<Record<string, unknown>> {
+	const signal = mailLoginSignal();
 	const dpop_jwk = await dpopJwkForLogin();
+	signal.throwIfAborted();
 	const { data } = await runAuthCall(
 		() =>
 			authEdge.POST('/auth/totp/verify', {
+				signal,
 				body: {
 					code,
 					mfa_token: mfaToken,
@@ -644,6 +661,7 @@ export async function verifyTOTP(code: string, mfaToken: string): Promise<Record
 			}),
 		'TOTP verification failed'
 	);
+	signal.throwIfAborted();
 	if (data === undefined) throw new Error('TOTP verification failed');
 	const payload = data as Record<string, unknown>;
 	rememberSessionToken(payload);
@@ -655,11 +673,14 @@ export async function verifyTOTP(code: string, mfaToken: string): Promise<Record
 export async function verifyPush(nonce: string, mfaToken: string): Promise<Record<string, unknown>> {
 	const POLL_INTERVAL_MS = 2000;
 	const deadline = Date.now() + 130_000;
+	const signal = mailLoginSignal();
 	const dpop_jwk = await dpopJwkForLogin();
 	for (;;) {
+		signal.throwIfAborted();
 		const { data } = await runAuthCall(
 			() =>
 				authEdge.POST('/auth/push/status', {
+					signal,
 					body: {
 						nonce,
 						mfa_token: mfaToken,
@@ -668,6 +689,7 @@ export async function verifyPush(nonce: string, mfaToken: string): Promise<Recor
 				}),
 			'Push verification failed'
 		);
+		signal.throwIfAborted();
 		if (data === undefined) throw new Error('Push verification failed');
 		const payload = data as Record<string, unknown>;
 		if (payload.approved !== false) {
@@ -800,14 +822,16 @@ export async function provePossessionWebAuthn(
 	operation: MFAReauthOperation,
 	opts: PossessionWebAuthnOptions = {}
 ): Promise<PossessionProof> {
+	const signal = mailLoginSignal();
 	const beginBody: { operation: MFAReauthOperation; mfa_token?: string; target_ref?: string } = { operation };
 	if (opts.mfaToken) beginBody.mfa_token = opts.mfaToken;
 	if (operation === 'webauthn.revoke' && opts.targetRef) beginBody.target_ref = opts.targetRef;
 
 	const { data: beginData } = await runAuthCall(
-		() => authEdge.POST('/auth/mfa/possession/webauthn/begin', { body: beginBody }),
+		() => authEdge.POST('/auth/mfa/possession/webauthn/begin', { body: beginBody, signal }),
 		'Passkey verification unavailable'
 	);
+	signal.throwIfAborted();
 	if (!beginData?.publicKey) {
 		throw new Error('Passkey verification unavailable');
 	}
@@ -822,10 +846,12 @@ export async function provePossessionWebAuthn(
 
 	let assertion: PublicKeyCredential | null;
 	try {
-		assertion = await navigator.credentials.get({ publicKey }) as PublicKeyCredential | null;
+		assertion = await navigator.credentials.get({ publicKey, signal }) as PublicKeyCredential | null;
 	} catch {
+		signal.throwIfAborted();
 		throw new Error('Passkey verification cancelled');
 	}
+	signal.throwIfAborted();
 	if (!assertion) throw new Error('Passkey verification cancelled');
 
 	const response = assertion.response as AuthenticatorAssertionResponse;
@@ -858,9 +884,10 @@ export async function provePossessionWebAuthn(
 	if (operation === 'webauthn.revoke' && opts.targetRef) finishBody.target_ref = opts.targetRef;
 
 	const { data } = await runAuthCall(
-		() => authEdge.POST('/auth/mfa/possession/webauthn/finish', { body: finishBody }),
+		() => authEdge.POST('/auth/mfa/possession/webauthn/finish', { body: finishBody, signal }),
 		'Passkey verification failed'
 	);
+	signal.throwIfAborted();
 	if (data?.granted === true) return { scope: 'mfa_pending', granted: true };
 	if (!data?.reauth_token) throw new Error('Passkey verification failed');
 	return { scope: 'session', reauthToken: data.reauth_token, expiresIn: data.expires_in ?? 0 };
@@ -1034,7 +1061,9 @@ export async function confirmTOTPEnrollment(
 	mfaToken: string,
 	enrollmentId?: string
 ): Promise<Record<string, unknown>> {
+	const signal = mailLoginSignal();
 	const dpop_jwk = await dpopJwkForLogin();
+	signal.throwIfAborted();
 	const body: { code: string; mfa_token: string; dpop_jwk?: Record<string, unknown>; enrollment_id?: string } = {
 		code,
 		mfa_token: mfaToken,
@@ -1042,9 +1071,10 @@ export async function confirmTOTPEnrollment(
 	};
 	if (enrollmentId) body.enrollment_id = enrollmentId;
 	const { data } = await runAuthCall(
-		() => authEdge.POST('/auth/totp/enroll/confirm', { body }),
+		() => authEdge.POST('/auth/totp/enroll/confirm', { body, signal }),
 		'MFA enrollment confirmation failed'
 	);
+	signal.throwIfAborted();
 	if (data === undefined) throw new Error('MFA enrollment confirmation failed');
 	const payload = data as Record<string, unknown>;
 	rememberSessionToken(payload);
@@ -1141,13 +1171,16 @@ export function clearLocalAuthSession(): void {
 }
 
 export async function impersonateUser(userId: number): Promise<string> {
+	const signal = mailLoginSignal();
 	const { data } = await runAuthCall(
 		() =>
 			authEdge.POST('/auth/admin/users/{id}/impersonate', {
+				signal,
 				params: { path: { id: userId } }
 			}),
 		'Impersonation failed'
 	);
+	signal.throwIfAborted();
 	if (data === undefined) throw new Error('Impersonation failed');
 	beginForegroundLogin();
 	purgeDraftSnapshot();

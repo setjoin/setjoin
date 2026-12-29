@@ -144,6 +144,39 @@ describe('imageTrust store', () => {
 		expect(imageTrust.senders).toEqual([sender('alice@example.test')]);
 	});
 
+	it('never restores an optimistic sender when both the add and removal fail', async () => {
+		const alice = 'alice@example.test';
+		imageTrust.loaded = true;
+		const post = Promise.withResolvers<Response>();
+		const deletion = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(post.promise).mockReturnValueOnce(deletion.promise)
+			.mockResolvedValueOnce(response({ senders: [] })));
+		const adding = imageTrust.add(alice);
+		const removing = imageTrust.remove(alice.toUpperCase());
+		post.resolve(response({}, false, 400));
+		await expect(adding).rejects.toThrow();
+		deletion.resolve(response({}, false, 400));
+		await expect(removing).rejects.toThrow();
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.loaded).toBe(false);
+		await imageTrust.ensureLoaded();
+		expect(imageTrust.loaded).toBe(true);
+		expect(imageTrust.has(alice)).toBe(false);
+	});
+
+	it.each([true, false])('keeps a confirmed add despite an older failure (intervening removal %s)', async remove => {
+		const alice = 'alice@example.test';
+		imageTrust.loaded = true;
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(response({})));
+		const pending = imageTrust.add(alice);
+		if (remove) await imageTrust.remove(alice);
+		await imageTrust.add(alice);
+		first.resolve(response({}, false, 400));
+		await expect(pending).rejects.toThrow();
+		expect(imageTrust.has(alice)).toBe(true);
+	});
+
 	it('does not restore a sender after a newer removal of the same address succeeded', async () => {
 		const alice = 'alice@example.test';
 		imageTrust.loaded = true;

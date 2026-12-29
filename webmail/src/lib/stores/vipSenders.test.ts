@@ -18,6 +18,27 @@ describe('VIP sender edits', () => {
 		http.typedFetch.mockReset();
 	});
 
+	it.each(['before', 'after'])('uses the first server snapshot when an edit fails %s it arrives', async order => {
+		const snapshot = Promise.withResolvers<{ senders: string[] }>();
+		const failure = Promise.withResolvers<void>();
+		http.typedFetch.mockReturnValueOnce(snapshot.promise);
+		http.httpRequest.mockReturnValueOnce(failure.promise);
+		const loading = vipSenders.load();
+		const editing = vipSenders.set(alice, true);
+		if (order === 'after') {
+			snapshot.resolve({ senders: [alice] });
+			await loading;
+		}
+		failure.reject(new Error('denied'));
+		await expect(editing).rejects.toThrow('denied');
+		if (order === 'before') {
+			snapshot.resolve({ senders: [alice] });
+			await loading;
+		}
+		expect(vipSenders.loaded).toBe(true);
+		expect(vipSenders.senders).toEqual([alice]);
+	});
+
 	it('rolls back only the failed sender while retaining unrelated reads and writes', async () => {
 		const failure = Promise.withResolvers<void>();
 		const snapshot = Promise.withResolvers<{ senders: string[] }>();

@@ -38,6 +38,7 @@ export function reset() {
 	addressBooksLoadSeq += 1;
 	addressBooksCommittedSeq = addressBooksLoadSeq;
 	contactsLoadSeq += 1;
+	contactsLoadBook = null;
 	galSearchSeq += 1;
 	addressBooks.set([]);
 	contacts.set([]);
@@ -67,6 +68,7 @@ export async function loadAddressBooks(opts?: { isActive?: () => boolean }): Pro
 // Monotonic load tokens — see CalendarEventsStore.load (stores/calendarEvents.svelte.ts): only the
 // newest of concurrently racing loads/searches may write the store.
 let contactsLoadSeq = 0;
+let contactsLoadBook: string | null = null;
 let galSearchSeq = 0;
 
 // Compose and sender cards can load the store before the contacts route.
@@ -77,9 +79,10 @@ mailLoginGeneration.subscribe(reset);
 const CONTACT_PAGE_SIZE = 100;
 
 export async function loadContacts(abId: string | null, text = '', signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return;
 	const seq = ++contactsLoadSeq;
+	contactsLoadBook = abId;
 	const current = () => seq === contactsLoadSeq && !signal?.aborted;
-	if (!current()) return;
 	if (!abId) {
 		contacts.set([]);
 		return;
@@ -126,8 +129,8 @@ export async function loadContacts(abId: string | null, text = '', signal?: Abor
 }
 
 export async function searchGAL(text: string, signal?: AbortSignal): Promise<void> {
-	const seq = ++galSearchSeq;
 	if (signal?.aborted) return;
+	const seq = ++galSearchSeq;
 	if (!text.trim()) {
 		galResults.set([]);
 		return;
@@ -276,9 +279,15 @@ export async function merge(keepId: string, dropId: string): Promise<void | { re
 	const owner = ownerRevision;
 	const book = get(selectedAddressBookId);
 	const query = get(searchText);
+	const pair = get(duplicateContacts);
 	await contactMerge(keepId, dropId);
 	if (owner !== ownerRevision) return;
-	contactsLoadSeq++;
+	// Preserve a different book's read only when both merged cards are known to be elsewhere.
+	const reading = contactsLoadBook;
+	if (!reading || reading !== get(selectedAddressBookId) || reading === book ||
+		![keepId, dropId].every(id => pair[id]?.addressbookId && pair[id].addressbookId !== reading)) {
+		contactsLoadSeq++;
+	}
 	clearDuplicates();
 	contacts.update((list) => list.filter((card) => card.id !== dropId));
 	if (get(selectedAddressBookId) !== book || get(searchText) !== query) return;
