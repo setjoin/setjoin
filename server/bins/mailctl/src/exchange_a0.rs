@@ -148,7 +148,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
                 "organization, actor, or purpose contains invalid or excessive text".into(),
             );
         }
-        let days = f.get("retention-days").parse::<i64>().unwrap_or(0);
+        let days = f
+            .get("retention-days")
+            .parse::<i64>()
+            .map_err(|_| "--retention-days is required")?;
         if !crate::offline::utc_second(f.get("issued-at")) || !(0..=3650).contains(&days) {
             return Err(
                 "issued-at must be canonical UTC RFC3339 and retention-days must be 0..3650".into(),
@@ -561,7 +564,7 @@ fn write_report(output: &str, locale: &str, r: &Report, pdf: bool) -> Result<(),
     Ok(())
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Receipt {
     schema_version: String,
     receipt_kind: String,
