@@ -480,6 +480,21 @@ async fn pinned_peers_replay_conflict_and_atomic_refusals() {
             ..branch
         }
     );
+    let mut promoted = false;
+    let duplicate = stale
+        .save(
+            &app,
+            &bob,
+            request(&peer_token, "second-key", 21),
+            async |_, _| {
+                promoted = true;
+                Ok(())
+            },
+        )
+        .await;
+    assert!(matches!(duplicate, Outcome::RolledBack(Rejection::Body(_))));
+    assert!(!promoted);
+    assert_eq!(file.state().await, both);
     // Race independent transactions from the same newly opened base. Neither
     // actor is guaranteed to win. Both versions must remain recoverable.
     file.db.query(&ACL, &[&owner, &space]).await;

@@ -5,17 +5,28 @@ import Inbox from './+page.svelte';
 
 const route = vi.hoisted(() => ({
 	url: 'https://example.test/inbox',
+	navigate: vi.fn(),
 	discover: vi.fn(),
 	folders: vi.fn(),
 	list: vi.fn(),
 	messageList: vi.fn(),
+	mailWork: vi.fn(),
+	bundle: vi.fn(),
+	emailGet: vi.fn(),
+	open: vi.fn(),
+	goto: vi.fn(),
+	toast: vi.fn(),
 	sidebar: vi.fn(),
 	tagRequest: vi.fn(),
 }));
 
+vi.mock('$app/navigation', () => ({ goto: route.goto, replaceState: vi.fn() }));
 vi.mock('$app/stores', async () => {
 	const { readable } = await import('svelte/store');
-	return { page: readable<{ url: URL }>(undefined, set => { set({ url: new URL(route.url) }); }) };
+	return { page: readable<{ url: URL }>(undefined, set => {
+		route.navigate.mockImplementation((url: string) => set({ url: new URL(url) }));
+		set({ url: new URL(route.url) });
+	}) };
 });
 vi.mock('$lib/stores/auth', async importOriginal => {
 	const { readable } = await import('svelte/store');
@@ -32,17 +43,29 @@ vi.mock('$lib/offline/personalSession', async importOriginal => ({
 vi.mock('$lib/jmap/client', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/jmap/client')>(),
 	loadSession: route.discover,
+	emailGet: route.emailGet,
 	getDelegatedAccounts: () => [],
 }));
 vi.mock('$lib/sync/webmail/runtime.svelte', () => ({
 	getWebmailSyncCoordinator: () => ({ register: () => () => {} }),
 }));
 vi.mock('$lib/sync/webmail/adapters/jmapOnline', () => ({ createInboxSyncAdapter: vi.fn() }));
+vi.mock('$lib/mail/mailWork', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/mail/mailWork')>(),
+	mailWorkGet: route.mailWork,
+}));
 vi.mock('$lib/stores/vipSenders.svelte', () => ({ vipSenders: { senders: [], load: async () => {} } }));
 vi.mock('$lib/jmap/quicksteps', () => ({ listQuickSteps: async () => [] }));
 vi.mock('$lib/http', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/http')>(),
 	typedFetch: (path: string, options: RequestInit) => path === '/jmap' ? route.tagRequest(options) : Promise.resolve({}),
+}));
+vi.mock('$lib/components/ui', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/components/ui')>(),
+	showToast: route.toast,
+}));
+vi.mock('$lib/components/NewsletterBundle.svelte', () => ({
+	default: (_anchor: unknown, props: unknown) => { route.bundle(props); return {}; },
 }));
 vi.mock('$lib/components/NudgeBanner.svelte', () => ({ default: () => ({}) }));
 vi.mock('$lib/components/OfflineStatus.svelte', () => ({ default: () => ({}) }));
@@ -62,16 +85,27 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 			rawSearch = '';
 			accountOverride: string | null = null;
 			mailboxes = [];
-			bundles = [];
+			bundles = [{ latestEmailId: 'first' }, { latestEmailId: 'second' }];
+			emails = [];
+			loadSelectedEmail = route.open;
+			loadThread() {}
 			savedSearches = [];
-			threadList = [];
+			threadList = [{ id: 'thread', emails: [] }];
+			listConfirmed = false;
+			busy = fromStore(writable(false));
+			get loading() { return this.busy.current; }
+			set loading(value: boolean) { this.busy.current = value; }
 			threads = new SvelteMap([['thread', { expanded: false }]]);
 			workspaceSignal = new AbortController().signal;
 			issue = fromStore(writable<string | null>(null));
 			get listIssue() { return this.issue.current; }
 			set listIssue(value: string | null) { this.issue.current = value; }
 			refreshMailboxes() { return route.folders(this.accountOverride); }
-			loadEmails() { return route.list(this.accountOverride, this.threads); }
+			async loadEmails() {
+				await route.list(this.accountOverride, this.threads);
+				this.listConfirmed = true;
+				this.loading = false;
+			}
 			loadBundles() {}
 			loadSavedSearches() {}
 			resetSavedSearches() {}
@@ -88,6 +122,7 @@ beforeEach(() => {
 	target = document.createElement('div');
 	document.body.append(target);
 	route.discover.mockResolvedValue({ primaryAccounts: { 'urn:ietf:params:jmap:mail': 'primary' } });
+	route.mailWork.mockResolvedValue({ list: [] });
 });
 afterEach(async () => {
 	if (inbox) await unmount(inbox);
@@ -117,6 +152,62 @@ it.each([null, 'shared'])('retries discovery before querying the requested mailb
 	expect(route.discover.mock.invocationCallOrder[1]).toBeLessThan(route.folders.mock.invocationCallOrder[0]);
 	expect(route.folders.mock.invocationCallOrder[0]).toBeLessThan(route.list.mock.invocationCallOrder[0]);
 	expect(retry()).toBeNull();
+});
+
+it('releases the personal list while the initial shared mailbox work lookup is still pending', async () => {
+	route.url += '?mbx=shared';
+	let finish!: () => void;
+	route.mailWork.mockReturnValueOnce(new Promise(resolve => {
+		finish = () => resolve({ list: [] });
+	}));
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.mailWork).toHaveBeenCalledWith('shared', ['thread']));
+	route.navigate('https://example.test/inbox');
+	await vi.waitFor(() => expect(route.list.mock.calls.map(([account]) => account)).toEqual(['shared', null]));
+	await tick();
+	expect(route.messageList.mock.lastCall?.[0].loading).toBe(false);
+	finish();
+	await tick();
+	expect(route.messageList.mock.lastCall?.[0].loading).toBe(false);
+});
+
+it.each(['bundle', 'row', 'failed bundle'])('respects a newer %s selection when a newsletter lookup resolves late', async source => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { onselect } = route.bundle.mock.calls[0][0];
+	const second = { id: 'second', threadId: 'newer', mailboxIds: {} };
+	let finish!: () => void;
+	route.emailGet.mockReturnValueOnce(new Promise(resolve => {
+		finish = () => resolve([{ id: 'first', threadId: 'older', mailboxIds: {} }]);
+	}));
+	const pending = onselect({ messageId: 'first' });
+	expect(route.emailGet.mock.calls[0][0]).toEqual(['first']);
+	if (source === 'row') {
+		await route.messageList.mock.calls[0][0].actions.onOpen(second);
+	} else {
+		if (source === 'failed bundle') route.emailGet.mockRejectedValueOnce(new Error('unavailable'));
+		else route.emailGet.mockResolvedValueOnce([second]);
+		await onselect({ messageId: 'second' });
+	}
+	finish();
+	await pending;
+	const failed = source === 'failed bundle';
+	expect(route.open.mock.calls.map(([email]) => email.id)).toEqual(failed ? [] : ['second']);
+	expect(route.goto.mock.calls.map(([url]) => url)).toEqual(failed ? [] : ['/inbox?t=newer']);
+	expect(route.toast).toHaveBeenCalledTimes(failed ? 1 : 0);
+});
+
+it('rejects missing, mismatched and ambiguous newsletter rows before navigation', async () => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { onselect } = route.bundle.mock.calls[0][0];
+	for (const rows of [[], [{ id: 'other' }], [{ id: 'first' }, { id: 'other' }]]) {
+		route.emailGet.mockResolvedValueOnce(rows);
+		await onselect({ messageId: 'first' });
+	}
+	expect(route.toast).toHaveBeenCalledTimes(3);
+	expect(route.open).not.toHaveBeenCalled();
+	expect(route.goto).not.toHaveBeenCalled();
 });
 
 it('keeps the thread map reactive through expansion and collapse', async () => {

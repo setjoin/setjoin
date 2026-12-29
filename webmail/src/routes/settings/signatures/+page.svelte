@@ -6,6 +6,8 @@
 	import { t } from '$lib/i18n';
 	import { createSettingsResource } from '$lib/composables/settings-resource.svelte';
 	import { authedBootstrap } from '$lib/composables/authed-bootstrap.svelte';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	type Role = 'new' | 'reply' | 'both' | 'none';
 	type Sig = {
@@ -36,6 +38,8 @@
 	let pendingDraft = $state<DraftIntent | null>(null);
 	let draftTrigger: HTMLElement | null = null;
 	let disposed = false;
+	const unsavedGuard = useUnsavedGuard(isDirty);
+	const canSave = $derived(proven && !loading && !sigsRes.error && !sigsRes.saving);
 
 	async function load(signal?: AbortSignal) {
 		if (disposed) return;
@@ -163,7 +167,7 @@
 	}
 
 	async function save() {
-		if (!editing || !proven || sigsRes.saving) return;
+		if (!editing || !canSave) return;
 		const alias = editing.alias_email.trim();
 		if (!alias) {
 			editError = t('settings.signatures.aliasRequired');
@@ -385,7 +389,7 @@
 					{/if}
 					<div class="sj-sig-editor-actions">
 						<Button size="sm" variant="ghost" disabled={sigsRes.saving} onclick={cancelEdit}>{t('common.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="sig-save-btn" disabled={sigsRes.saving} onclick={save}>{t('common.save')}</Button>
+						<Button size="sm" variant="primary" data-testid="sig-save-btn" disabled={!canSave} onclick={save}>{t('common.save')}</Button>
 					</div>
 				</div>
 			{/if}
@@ -425,6 +429,8 @@
 		{/snippet}
 	</Dialog>
 </div>
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-sig-page { max-width: 720px; margin: 0 auto; padding: var(--space-6) clamp(var(--space-3), 3vw, var(--space-6)); }

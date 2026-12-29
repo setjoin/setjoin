@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { user, checkAuth, authIdentity, authGeneration } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -52,9 +52,11 @@
 
 	// ── Profile state ──
 	let displayName = $state('');
-	let profileSaving = $state(false);
+	let profileSave = $state<AbortController | null>(null);
 	let profileError = $state('');
-	const savedDisplayName = $derived($user?.displayName || ($user?.email?.split('@')[0] ?? ''));
+	let savedDisplayName = $state('');
+	let profileOwner: string | null = null;
+	onDestroy(() => profileSave?.abort());
 
 	// ── Appearance & language state ──
 	let theme = $state('light');
@@ -283,8 +285,17 @@
 			snoozeMorning = localStorage.getItem('sj-snooze-morning') || '8:00';
 			keyboardShortcuts = localStorage.getItem('sj-keyboard-shortcuts') !== 'false';
 
-			// Prefer the saved display name from the server; fall back to the email local-part.
-			displayName = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
+			const name = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
+			if (profileOwner !== accountIdentity) {
+				untrack(() => profileSave?.abort());
+				profileSave = null;
+				profileError = '';
+				profileOwner = accountIdentity;
+				displayName = name;
+			} else if (untrack(() => !profileSave && displayName === savedDisplayName)) {
+				displayName = name;
+			}
+			savedDisplayName = name;
 		}
 		// Sync TOTP status from auth store (server-enforced state)
 		totpEnabled = typeof $user?.totp_enabled === 'boolean' ? $user.totp_enabled : null;
@@ -332,11 +343,14 @@
 
 	// ── Profile ──
 	async function saveProfile() {
-		profileSaving = true;
+		if (profileSave) return;
+		const request = new AbortController();
+		profileSave = request;
 		profileError = '';
 		try {
 			await httpRequest('/api/user/profile', {
 				method: 'POST',
+				signal: request.signal,
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ display_name: displayName }),
 				onError: async (res) => {
@@ -344,13 +358,16 @@
 					return d.error || 'Failed to save profile';
 				}
 			});
+			if (request.signal.aborted) return;
 			await checkAuth(); // refresh $user so the new display name shows immediately
+			if (request.signal.aborted) return;
 			showToast(t('settings.profile_saved'));
 		} catch (err) {
+			if (request.signal.aborted) return;
 			profileError = parseError(err).message;
 			logger.error('settings: profile save failed', err);
 		} finally {
-			profileSaving = false;
+			if (profileSave === request) profileSave = null;
 		}
 	}
 
@@ -602,8 +619,8 @@
 					<Input label={t('settings.display_name')} bind:value={displayName} />
 					<Input label={t('login.email')} value={userEmail} mono disabled hint={t('settings.email_disabled_hint')} />
 					<div class="sj-span-all">
-						<Button variant="secondary" size="sm" onclick={saveProfile} disabled={profileSaving}>
-							{profileSaving ? 'Saving…' : t('settings.save_profile')}
+						<Button variant="secondary" size="sm" onclick={saveProfile} disabled={!!profileSave}>
+							{profileSave ? 'Saving…' : t('settings.save_profile')}
 						</Button>
 						{#if profileError}
 							<p class="sj-settings-error" role="alert">{profileError}</p>

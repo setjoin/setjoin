@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
-use super::{deadline, invalid, sql, token_hash, token_hash_bytes, user_envelope, Launch};
+use super::{
+    change_seq, deadline, finish_save, invalid, sql, token_hash, token_hash_bytes, user_envelope,
+    Launch,
+};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, VersionId};
@@ -355,7 +358,7 @@ impl DocxReceipt {
         let conflict = value["conflict"].as_bool().ok_or_else(invalid)?;
         let response_class = if conflict { "branched" } else { "accepted" };
         // V013 omits responseClass on a replay, but always returns conflict.
-        if (conflict && branch_id.is_none())
+        if conflict != branch_id.is_some()
             || ((!replayed || value.get("responseClass").is_some())
                 && value["responseClass"] != response_class)
         {
@@ -458,7 +461,7 @@ impl DocxSave<'_> {
                 Ok(receipt)
             })
             .await;
-        finish_save(outcome, replay)
+        finish_save(outcome, replay.filter(|receipt| receipt.replayed))
     }
 
     async fn register(
@@ -490,34 +493,6 @@ impl DocxSave<'_> {
             .try_get(0)
             .map_err(|_| invalid())
     }
-}
-
-// Only an acknowledged, explicitly requested rollback can reveal the
-// earlier commit. A lost connection while rolling back stays Unknown.
-fn finish_save(
-    outcome: CommandOutcome<DocxReceipt, StatementFailure>,
-    replay: Option<DocxReceipt>,
-) -> CommandOutcome<DocxReceipt, StatementFailure> {
-    match (outcome, replay) {
-        (CommandOutcome::RolledBack(Rejection::Body(_)), Some(receipt)) if receipt.replayed => {
-            CommandOutcome::Committed(receipt)
-        }
-        (other, _) => other,
-    }
-}
-
-async fn change_seq(
-    tx: &mut UserTx<ReadWrite>,
-    actor: ActorId,
-    launch: &str,
-) -> Result<i64, StatementFailure> {
-    let rows = tx
-        .query_contract(&sql::DOCX_CHANGE_SEQ, &[&actor.get(), &launch])
-        .await?;
-    rows.first()
-        .ok_or_else(invalid)?
-        .try_get(0)
-        .map_err(|_| invalid())
 }
 
 // Preserve stream order and multiplicity in the manifest while registering

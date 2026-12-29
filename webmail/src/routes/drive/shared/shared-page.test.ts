@@ -156,6 +156,24 @@ describe('/drive/shared', () => {
 		expect(screen.queryByText(copy.en.sent)).toBeNull();
 	});
 
+	it('keeps a failed resend blocked across unrelated capability updates', async () => {
+		const { resend } = mount();
+		resend.mockRejectedValueOnce(new Error('Delivery interrupted'));
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+		expect(await screen.findByText(copy.en.unknown)).toBeVisible();
+		stores.effectiveCaps.set({ enabledApps: ['drive', 'mail'] });
+		await tick();
+		expect(button(copy.en.shares)).toHaveAttribute('aria-pressed', 'true');
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+		stores.effectiveCaps.set({ enabledApps: [] });
+		await tick();
+		expect(screen.queryByText('Report')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent(copy.en.denied);
+	});
+
 	it('checks the receipt against the reviewed link even if the host rewrites its request', async () => {
 		const { resend } = mount();
 		resend.mockImplementationOnce(async request => {

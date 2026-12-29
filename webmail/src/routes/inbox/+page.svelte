@@ -342,6 +342,7 @@
 		untrack(() => {
 			if (!mbxInitialized || !mountedLogin()) return;
 			if (mbx !== store.accountOverride) {
+				initialLoad = false;
 				void switchContext(mbx);
 			} else if (folder && foldersReady && !store.accessRevoked) {
 				const view = consumeFolderParam();
@@ -522,7 +523,7 @@
 	// ── B5 Newsletter bundles ──
 	// #13: bundles/Focused-Other are personal-only features — hidden in shared context.
 	let showBundles = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
+		!localInbox && !inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
 	);
 
 	// #13 nudges: personal Inbox only (no tag/search) — the same personal-context gate as bundles.
@@ -566,32 +567,39 @@
 		}
 	}
 
+	let bundleEpoch = 0;
+
 	async function handleBundleSelect(messageId: string) {
 		const signal = store.workspaceSignal;
-		const current = routeCurrent();
-		if (!current() || signal.aborted || inSharedContext) return;
+		const route = routeCurrent();
+		const pane = paneEpoch;
+		const request = ++bundleEpoch;
+		const current = () => route() && !signal.aborted && showBundles && pane === paneEpoch && request === bundleEpoch;
+		if (!current() || !accountIdVal) return;
 		// Try the in-memory emails first (fast path).
 		let email = store.emails.find((e) => e.id === messageId);
 		if (!email) {
 			// The bundle's latestEmailId may not be in the current page;
 			// fetch it explicitly so the click does not silently fail.
 			try {
-				const fetched = await emailGet([messageId], undefined, signal);
-				if (!current() || signal.aborted) return;
-				email = fetched[0] ?? null;
+				const fetched = await emailGet([messageId], undefined, signal, {
+					accountId: accountIdVal, errorPolicy: 'throw', stillCurrent: current,
+				});
+				if (!current()) return;
+				if (fetched.length === 1 && fetched[0]?.id === messageId) email = fetched[0];
 			} catch {
-				if (!current() || signal.aborted) return;
-				showToast('Could not open this newsletter email.');
-				return;
+				if (!current()) return;
 			}
 		}
-		if (email) openEmail(email);
+		if (email) await openEmail(email);
+		else showToast('Could not open this newsletter email.');
 	}
 
 	let detailRead: { epoch: number; read: Promise<void> } | undefined;
 
 	async function openEmail(email: Email) {
 		if (cacheUnavailable || !mountedLogin() || store.accessRevoked || store.accountOverride !== mbxParam) return;
+		bundleEpoch++;
 		// A search or tag can override the sidebar view. Check the row itself.
 		const isDraft = email.keywords?.['$draft'] === true || store.mailboxes.some(
 			(mailbox) => mailbox.role === 'drafts' && email.mailboxIds?.[mailbox.id] === true,

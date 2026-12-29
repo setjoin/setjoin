@@ -168,6 +168,26 @@ afterEach(() => {
 });
 
 describe('/meet/join/[slug] (guest lobby page)', () => {
+	it.each([true, false])('waits for authentication before choosing the join flow (signed in: %s)', async (signedIn) => {
+		authInitializing.set(true);
+		render(GuestJoinPage);
+		expect(screen.getByRole('status')).toHaveTextContent(t('common.loading'));
+		expect(screen.queryByLabelText('Your name')).toBeNull();
+		expect(gotoMock).not.toHaveBeenCalled();
+
+		authenticated.set(signedIn);
+		authInitializing.set(false);
+		await flushUI();
+		if (signedIn) {
+			expect(gotoMock).toHaveBeenCalledExactlyOnceWith('/meet?slug=meet-slug-1', { replaceState: true });
+			expect(screen.queryByLabelText('Your name')).toBeNull();
+		} else {
+			expect(screen.getByLabelText('Your name')).toBeEnabled();
+			expect(gotoMock).not.toHaveBeenCalled();
+		}
+		expect(guestJoinRequest).not.toHaveBeenCalled();
+	});
+
 	it('an authenticated visitor is redirected into the app instead of seeing the guest form', async () => {
 		authenticated.set(true);
 		render(GuestJoinPage);
@@ -650,6 +670,37 @@ describe('guest waiting controls (#897)', () => {
 		expectGuestCapture(roomState.lastRoom!);
 		expect(guestJoinRequest).toHaveBeenCalledOnce();
 		expect(guestPoll).toHaveBeenCalledTimes(2);
+	});
+
+	it('retires a room disconnected during camera startup before retrying admission', async () => {
+		const waiting = await submitGuestPreview();
+		const camera = Promise.withResolvers<undefined>();
+		roomState.onCreate = ({ localParticipant }) => {
+			localParticipant.setCameraEnabled.mockReturnValueOnce(camera.promise);
+		};
+		waiting.resolve(admission);
+		await vi.waitFor(() => expect(roomState.lastRoom?.localParticipant.setCameraEnabled).toHaveBeenCalledOnce());
+		const original = roomState.lastRoom!;
+		original.emit('disconnected', 'SERVER_SHUTDOWN');
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(original.disconnect).toHaveBeenCalledOnce();
+		expect(screen.queryByTestId('leave')).toBeNull();
+		expect(guestPoll).toHaveBeenCalledOnce();
+
+		roomState.onCreate = undefined;
+		guestPoll.mockResolvedValueOnce(admission);
+		await fireEvent.click(retry);
+		await screen.findByTestId('leave');
+		const replacement = roomState.lastRoom!;
+		expect(replacement).not.toBe(original);
+		expectGuestCapture(replacement);
+		camera.resolve(undefined);
+		await camera.promise;
+		await flushUI();
+		expect(guestPoll).toHaveBeenCalledTimes(2);
+		expect(replacement.disconnect).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByTestId('leave'));
+		expect(replacement.disconnect).toHaveBeenCalledOnce();
 	});
 
 	it.each(['leave', 'link change'])('retires a pending guest device selection after %s', async (exitKind) => {

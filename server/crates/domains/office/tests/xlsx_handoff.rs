@@ -250,6 +250,18 @@ async fn exercise(
         assert_eq!(replay.version_id, receipt.version_id);
         assert_eq!(replay.branch_id, receipt.branch_id);
         assert_eq!(replay.conflict, receipt.conflict);
+        let mut promoted = false;
+        let request = author.request("second-key", 15);
+        let duplicate = author
+            .save
+            .save(&factory, &author.user, request, |_, _| {
+                promoted = true;
+                std::future::ready(Ok(()))
+            })
+            .await;
+        assert!(matches!(duplicate, Outcome::RolledBack(Rejection::Body(_))));
+        assert!(!promoted);
+        assert_eq!(state(&c, node, owner).await, after);
     }
     a.reject(&factory, a.request("peer", 8), "BZ326").await;
     assert_eq!(state(&c, node, owner).await, after);
@@ -288,6 +300,26 @@ async fn exercise(
         .await;
     assert_eq!(state(&c, node, owner).await, final_state);
     assert_eq!(store.lock().unwrap()[&format!("drive/g/{sha}")], bytes);
+
+    // The revoked member now has only a node grant. Its original receipt
+    // may be invisible to the upload precheck but visible to the reducer.
+    run(&c, &NODE_EDITOR, &[&owner, &node, &peer, &space]).await?;
+    let editor = Author::open(&factory, node, next.version_id, b.token, &saved, 31.0).await;
+    let first = editor.publish(&factory, "node-edit", 16, &store).await;
+    assert!(!first.replayed);
+    let before_retry = state(&c, node, owner).await;
+    let retry = editor.publish(&factory, "node-edit", 17, &store).await;
+    assert_eq!(
+        retry,
+        Receipt {
+            replayed: true,
+            ..first
+        }
+    );
+    assert_eq!(state(&c, node, owner).await, before_retry);
+    let uploads = run(&c, &UPLOADS, &[&owner, &node, &peer]).await?;
+    assert_eq!(uploads[0].get::<_, i64>(0), 0);
+    assert_eq!(uploads[0].get::<_, i64>(1), 0);
     Ok(())
 }
 

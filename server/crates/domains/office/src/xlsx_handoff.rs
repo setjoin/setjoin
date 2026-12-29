@@ -461,8 +461,8 @@ impl Prepared {
         let replayed = result["replayed"].as_bool().ok_or_else(invalid)?;
         let branch_id = match result.get("branchId") {
             Some(Value::Null) if !conflict => None,
-            Some(id) => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
-            None => return Err(invalid()),
+            Some(id) if conflict => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
+            _ => return Err(invalid()),
         };
         // V013 omits responseClass on replay.
         let class = if conflict { "branched" } else { "accepted" };
@@ -549,8 +549,9 @@ impl Prepared {
         let hash = token_hash(request.token);
         let lock = request.lock.map(token_hash);
         let env = user_envelope(user.user(), user.generation(), request.operation);
-        factory
-            .run_user_effect_write(user, &env, deadline(), async move |tx| {
+        let mut replay = None;
+        let outcome = factory
+            .run_user_effect_write(user, &env, deadline(), async |tx| {
                 tx.query_contract(&sql::HANDOFF_SPACE_LOCK, &[&pin.space])
                     .await?;
                 let rows = tx
@@ -564,8 +565,10 @@ impl Prepared {
                     .ok_or_else(invalid)?
                     .try_get(0)
                     .map_err(|_| invalid())?;
-                let path = if upload {
-                    Some(self.register(tx).await?)
+                let staged = if upload {
+                    let path = self.register(tx).await?;
+                    let before = crate::change_seq(tx, user.user(), &pin.launch_id).await?;
+                    Some((path, before))
                 } else {
                     None
                 };
@@ -594,12 +597,22 @@ impl Prepared {
                     return Err(invalid());
                 }
                 let receipt = self.receipt(decode(&rows)?)?;
-                if !receipt.replayed {
-                    promote(path.ok_or_else(invalid)?, &self.bytes).await?;
+                if receipt.replayed {
+                    if staged.is_some() {
+                        replay = Some(receipt);
+                        return Err(invalid());
+                    }
+                    return Ok(receipt);
                 }
+                let (path, before) = staged.ok_or_else(invalid)?;
+                if crate::change_seq(tx, user.user(), &pin.launch_id).await? <= before {
+                    return Err(invalid());
+                }
+                promote(path, &self.bytes).await?;
                 Ok(receipt)
             })
-            .await
+            .await;
+        crate::finish_save(outcome, replay)
     }
 }
 

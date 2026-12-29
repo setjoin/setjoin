@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/svelte/svelte5';
+import { beforeNavigate } from '$app/navigation';
 import { toasts, clearToasts } from '$lib/components/ui';
 import { t } from '$lib/i18n';
 import SignaturesPage from './+page.svelte';
@@ -32,6 +33,65 @@ describe('Signatures settings card (Task 3)', () => {
 		render(SignaturesPage);
 		await waitFor(() => expect(screen.getByText('me@corp.test')).toBeInTheDocument());
 		expect(screen.getByText('sales@corp.test')).toBeInTheDocument();
+	});
+
+	it('protects signature edits on section navigation and unload until saved', async () => {
+		vi.mocked(beforeNavigate).mockClear();
+		render(SignaturesPage);
+		await screen.findByTestId('sig-default-new-1');
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		const unload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+		expect(unload()).toBe(true);
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Draft text' } });
+		expect(unload()).toBe(false);
+
+		const navigate = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0] as
+			(nav: { cancel: () => void; to: { url: URL } | null; type: string }) => void;
+		const cancel = vi.fn();
+		navigate({ cancel, to: { url: new URL('/settings', window.location.origin) }, type: 'link' });
+		expect(cancel).toHaveBeenCalledTimes(1);
+		const dialog = await screen.findByRole('dialog', { name: t('common.unsaved_title') });
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('common.unsaved_stay') }));
+		expect(screen.getByLabelText('Signature')).toHaveValue('Draft text');
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() => expect(screen.queryByLabelText('Signature')).toBeNull());
+		expect(unload()).toBe(true);
+	});
+
+	it('waits for confirmed defaults before saving an open draft after a failed refresh', async () => {
+		const refresh = Promise.withResolvers<Response>();
+		let reads = 0;
+		const writes: string[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/settings/signatures-list') {
+				reads++;
+				if (reads === 2) return refresh.promise;
+				return Response.json(reads === 1 ? SIGS : [{ ...SIGS[0], default_for: 'both' }, SIGS[1]]);
+			}
+			if (init?.method === 'PUT') writes.push(String(init.body));
+			return Response.json({});
+		}));
+		render(SignaturesPage);
+		await screen.findByTestId('sig-default-new-1');
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'New text' } });
+		await fireEvent.click(screen.getByTestId('sig-default-reply-1'));
+		await waitFor(() => expect(reads).toBe(2));
+		const save = screen.getByTestId('sig-save-btn');
+		expect(save).toBeDisabled();
+		refresh.resolve(new Response(null, { status: 503 }));
+		const retry = await screen.findByTestId('sig-retry-btn');
+		expect(save).toBeDisabled();
+		save.removeAttribute('disabled');
+		await fireEvent.click(save);
+		expect(writes).toHaveLength(1);
+		save.setAttribute('disabled', '');
+		await fireEvent.click(retry);
+		await screen.findByTestId('sig-default-reply-1');
+		await waitFor(() => expect(save).toBeEnabled());
+		await fireEvent.click(save);
+		await waitFor(() => expect(writes).toHaveLength(2));
+		expect(JSON.parse(writes[1])).toMatchObject({ default_for: 'both', signature_text: 'New text' });
 	});
 
 	it('marks the new-mail default', async () => {

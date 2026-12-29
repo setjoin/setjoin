@@ -122,7 +122,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, Row, StatementFailure, UserTx};
 use sha2::{Digest as _, Sha256};
 
 pub fn token_hash(token: &str) -> String {
@@ -194,6 +194,36 @@ fn decode(rows: &[Row]) -> Result<Value, StatementFailure> {
     let [row] = rows else { return Err(invalid()) };
     let raw: &str = row.try_get(0).map_err(|_| invalid())?;
     serde_json::from_str(raw).map_err(|_| invalid())
+}
+
+// Registration holds the space row FOR SHARE. A Drive-level duplicate
+// neither advances this sequence nor consumes the staged upload claims.
+async fn change_seq(
+    tx: &mut UserTx<ReadWrite>,
+    actor: ActorId,
+    launch: &str,
+) -> Result<i64, StatementFailure> {
+    let rows = tx
+        .query_contract(&sql::DOCX_CHANGE_SEQ, &[&actor.get(), &launch])
+        .await?;
+    rows.first()
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())
+}
+
+// Only an acknowledged, explicitly requested rollback can reveal the
+// earlier commit. A lost connection while rolling back stays Unknown.
+fn finish_save<T>(
+    outcome: CommandOutcome<T, StatementFailure>,
+    replay: Option<T>,
+) -> CommandOutcome<T, StatementFailure> {
+    match (outcome, replay) {
+        (CommandOutcome::RolledBack(Rejection::Body(_)), Some(receipt)) => {
+            CommandOutcome::Committed(receipt)
+        }
+        (other, _) => other,
+    }
 }
 
 pub async fn wopi_enabled(factory: &TxFactory) -> Result<bool, StatementFailure> {

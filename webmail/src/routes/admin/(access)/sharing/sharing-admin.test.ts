@@ -94,6 +94,24 @@ describe('admin sharing console', () => {
 		expect(screen.getByText(/More specific rules override this/)).toBeTruthy();
 	});
 
+	it('withholds empty and writable defaults after a refused read and retries only the list', async () => {
+		const wire = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json({ status: 403, code: 'BZ002' }, { status: 403 }))
+			.mockResolvedValueOnce(Response.json(DEFAULTS));
+		vi.stubGlobal('fetch', wire);
+		setSharingPerms();
+		render(SharingPage);
+		await screen.findByRole('alert');
+		expect(screen.queryByText('No sharing defaults')).toBeNull();
+		expect(screen.queryByText('Add default')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByLabelText('Delete default')).toBeEnabled();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(wire.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
+			['/api/admin/sharing/defaults', 'GET'], ['/api/admin/sharing/defaults', 'GET']
+		]);
+	});
+
 	it('shows the §6-D empty state with a create CTA when no policies exist', async () => {
 		stubFetch([]);
 		// renderAsUser overwrites jmapSession, so grant the perms AFTER render.
@@ -157,6 +175,24 @@ describe('admin sharing console', () => {
 			expect(calls.some(call => call.method === 'DELETE')).toBe(false);
 		}
 	);
+
+	it('does not send a deletion when its recheck finishes after leaving the page', async () => {
+		const recheck = Promise.withResolvers<Response>();
+		const wire = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json(DEFAULTS))
+			.mockReturnValueOnce(recheck.promise)
+			.mockResolvedValue(new Response(null, { status: 204 }));
+		vi.stubGlobal('fetch', wire);
+		setSharingPerms();
+		const page = render(SharingPage);
+		await fireEvent.click(await screen.findByLabelText('Delete default'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm removal' }));
+		await waitFor(() => expect(wire).toHaveBeenCalledTimes(2));
+		page.unmount();
+		recheck.resolve(Response.json(DEFAULTS));
+		await new Promise<void>(resolve => setTimeout(resolve, 0));
+		expect(wire.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'GET']);
+	});
 
 	it('rechecks the reviewed level on confirmation', async () => {
 		const rules = [...DEFAULTS];
@@ -275,6 +311,12 @@ describe('admin sharing console', () => {
 		await waitFor(() =>
 			expect(toasts.some((item) => item.message.includes('refreshing the authoritative list failed'))).toBe(true)
 		);
+		expect(await screen.findByRole('button', { name: 'Retry' })).toBeEnabled();
+		expect(screen.queryByLabelText('Delete default')).toBeNull();
+		expect(screen.queryByText('No sharing defaults')).toBeNull();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Per-user' }));
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
 	});
 
 	it('shows unknown-outcome error when DELETE default returns 504', async () => {
@@ -295,6 +337,23 @@ describe('admin sharing console', () => {
 		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
 		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		expect(await screen.findByText(/timed out/i)).toBeTruthy();
+	});
+
+	it.each(['Add default', 'Delete default'])('retires %s when sharing access becomes read-only', async action => {
+		const calls = stubFetch();
+		setSharingPerms();
+		render(SharingPage);
+		await fireEvent.click(await screen.findByRole('button', { name: action }));
+		expect(screen.getByRole('dialog')).toBeVisible();
+
+		setSharingPerms(['sharing.read']);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.getByText(/Whole domain — test.local/)).toBeVisible();
+		expect(screen.queryByRole('button', { name: action })).toBeNull();
+		setSharingPerms();
+		expect(await screen.findByRole('button', { name: action })).toBeEnabled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(calls.filter(call => call.method !== 'GET')).toEqual([]);
 	});
 
 	it('hides the manage affordances for a read-only (sharing.read) admin', async () => {

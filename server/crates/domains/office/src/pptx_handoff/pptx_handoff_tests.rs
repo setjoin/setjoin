@@ -226,6 +226,15 @@ fn actor_scoped_retry_and_receipt_validation() {
     let first = save.receipt(result.clone()).unwrap();
     assert_eq!(first.author_user_id, actor);
     assert_eq!(first.content_sha256, token_hash_bytes(save.bytes()));
+    let mut inconsistent = result.clone();
+    inconsistent["branchId"] = json!(10);
+    assert!(save.receipt(inconsistent.clone()).is_err());
+    inconsistent["replayed"] = json!(true);
+    inconsistent
+        .as_object_mut()
+        .unwrap()
+        .remove("responseClass");
+    assert!(save.receipt(inconsistent).is_err());
     result["conflict"] = json!(true);
     assert!(save.receipt(result.clone()).is_err());
     result["branchId"] = json!(10);

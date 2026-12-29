@@ -18,11 +18,12 @@
 
 	const text = $derived(copy[$locale]);
 	const feed = getContext<Readable<SharedSnapshot | null> | undefined>(driveSharing);
-	const scope = $derived($sessionResolved && $user?.accountType === 'member'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? {
-			accountId: authIdentity($user), authGeneration: $authGeneration,
-			discoveryRevision: $discoveryRevision, login: mailLoginSignal()
-		} : null);
+	const accountId = $derived($sessionResolved && $user?.accountType === 'member'
+		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? authIdentity($user) : null);
+	const scope = $derived(accountId ? {
+		accountId, authGeneration: $authGeneration,
+		discoveryRevision: $discoveryRevision, login: mailLoginSignal()
+	} : null);
 	let ended = $state(false);
 	let filter = $state<Filter>('shared');
 	let refresh = $state(0);

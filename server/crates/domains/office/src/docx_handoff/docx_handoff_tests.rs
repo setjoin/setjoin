@@ -354,7 +354,7 @@ fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
     ));
     let abort = || CommandOutcome::RolledBack(Rejection::Body(invalid()));
     assert!(matches!(
-        finish_save(abort(), None),
+        finish_save(abort(), None::<DocxReceipt>),
         CommandOutcome::RolledBack(_)
     ));
     assert!(matches!(
@@ -374,6 +374,15 @@ fn actual_v013_receipt_shapes_and_malformed_results() {
         assert_eq!(receipt.response_class, class);
         assert_eq!(receipt.branch_id, branch);
         assert!(!receipt.replayed);
+        let mut inconsistent = result.clone();
+        inconsistent["branchId"] = if conflict { Value::Null } else { json!(41) };
+        assert!(DocxReceipt::decode(&inconsistent, actor).is_err());
+        inconsistent["replayed"] = json!(true);
+        inconsistent
+            .as_object_mut()
+            .unwrap()
+            .remove("responseClass");
+        assert!(DocxReceipt::decode(&inconsistent, actor).is_err());
         result.as_object_mut().unwrap().remove("responseClass");
         assert!(DocxReceipt::decode(&result, actor).is_err());
         result["replayed"] = json!(true);

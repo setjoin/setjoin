@@ -161,6 +161,25 @@ describe('/office/excel', () => {
 		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
 	});
 
+	it('warns on unload while recalculated bytes are unsaved, including during submission', async () => {
+		const canUnload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof saveOfficeVersion>>>();
+		vi.mocked(saveOfficeVersion).mockReturnValueOnce(pending.promise);
+		vi.mocked(listVersions).mockResolvedValue([driveVersion(23), driveVersion(24)]);
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		await show();
+		expect(canUnload()).toBe(true);
+		await fireEvent.click(button('Refresh'));
+		await screen.findByText(/may ignore the saved print area/);
+		expect(canUnload()).toBe(false);
+		await fireEvent.click(button('Save new version'));
+		await waitFor(() => expect(saveOfficeVersion).toHaveBeenCalledOnce());
+		expect(canUnload()).toBe(false);
+		pending.resolve({ ...target, baseVersionId: 23, versionId: 24, versionToken: 'v24' });
+		await screen.findByText('24', { selector: 'code' });
+		expect(canUnload()).toBe(true);
+	});
+
 	it('rechecks retention after recalculation and refuses a newly protected base', async () => {
 		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
 		await show();
@@ -173,6 +192,22 @@ describe('/office/excel', () => {
 		expect(await screen.findByText(/Delete-Protected Version/)).toBeVisible();
 		expect(screen.getByText(/cannot overwrite the original/)).toBeVisible();
 		expect(button('Save new version')).toBeDisabled();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ change: { capabilities: ['download'] as DriveNodeMeta['capabilities'] }, message: 'permission' },
+		{ change: { spaceId: 2 }, message: 'permission' },
+		{ change: { headVersionId: 24 }, message: 'Version conflict' }
+	])('refuses to save recalculated bytes after Drive metadata changes $change', async ({ change, message }) => {
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		await screen.findByText(/may ignore the saved print area/);
+		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, ...change }]);
+		await fireEvent.click(button('Save new version'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(message);
+		expect(screen.queryByRole('grid')).toBeNull();
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
@@ -429,7 +464,9 @@ describe('/office/excel', () => {
 		await fireEvent.click(button('Save new version'));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Version conflict');
 		expect(saveOfficeVersion).toHaveBeenCalledOnce();
-		expect(getNodesMeta).toHaveBeenCalledOnce();
+		expect(getNodesMeta).toHaveBeenCalledTimes(2);
+		expect(getNodesMeta).toHaveBeenLastCalledWith([7]);
+		expect(openOfficeDocument).toHaveBeenCalledOnce();
 	});
 
 	it('prevents recalculation and saving without modify permission', async () => {
