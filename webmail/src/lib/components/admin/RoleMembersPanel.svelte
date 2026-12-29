@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Table, Dialog, Button, Select, Input, Badge, EmptyState, Spinner, showToast, Tooltip } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { adminGetRole, adminAssignMember, adminRemoveMember, type RoleMember } from '$lib/admin/roles';
@@ -27,6 +28,7 @@
 	let removeTarget = $state<RoleMember | null>(null);
 	let userQuery = $state('');
 	let userResults = $state<AdminUser[]>([]);
+	let userSearchGeneration = 0;
 	let pickedUserStr = $state('');
 	let domainOverrideStr = $state('');
 	let expiresAt = $state('');
@@ -41,7 +43,7 @@
 	const previewBlocked = $derived(scopeMode === 'set' && setScopeIdStr !== '' && compositionStatus !== 'ready');
 	let setMembers = $state<ScopeSetMember[]>([]);
 	// ponytail: flat dept id→name lookup for scope column labels; populated once on mount
-	let deptMap = $state<Map<number, string>>(new Map());
+	let deptMap = $state(new SvelteMap<number, string>());
 
 	// ── Audit policy: reason-required gate ──
 	// ponytail: fetched once on mount; false = no prompt (default policy)
@@ -53,14 +55,14 @@
 	let grantMode = $state<'standing' | 'eligible'>('standing');
 
 	// ── Bulk selection (remove) ──
-	let selectedIds = $state(new Set<number>());
+	const selectedIds = new SvelteSet<number>();
 	let showBulkRevoke = $state(false);
 
 	// ── Bulk add picker ──
 	let showBulkAdd = $state(false);
 	let bulkQuery = $state('');
 	let bulkUserResults = $state<AdminUser[]>([]);
-	let bulkSelectedIds = $state(new Set<number>());
+	const bulkSelectedIds = new SvelteSet<number>();
 	let bulkExpiresAt = $state('');
 	let bulkReason = $state('');
 	// ── OU scope picker for bulk-assign (mirrors single-assign; null = whole domain) ──
@@ -88,7 +90,7 @@
 		}).catch(() => { /* non-fatal: default = no prompt */ });
 		void adminDeptTree().then((nodes) => {
 			// ponytail: flatten tree to id→name for scope-column lookup
-			const map = new Map<number, string>();
+			const map = new SvelteMap<number, string>();
 			function walk(ns: typeof nodes) {
 				for (const n of ns) { map.set(n.id, n.name); walk(n.children); }
 			}
@@ -120,11 +122,16 @@
 		return isExpiringSoon(m.expiresAt, Date.now());
 	}
 
-	async function searchUsers() {
+	async function searchUsers(query = userQuery) {
+		const generation = ++userSearchGeneration;
+		pickedUserStr = '';
+		userResults = [];
 		try {
-			userResults = await adminUserList(userQuery || undefined);
+			const users = await adminUserList(query || undefined);
+			if (generation !== userSearchGeneration) return;
+			userResults = users.filter((user) => user.manageable === true);
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === userSearchGeneration) error = parseError(e).message;
 		}
 	}
 
@@ -187,7 +194,8 @@
 
 	async function assign(reason?: string) {
 		const userId = pickedUserStr === '' ? null : Number(pickedUserStr);
-		if (!userId) {
+		if (!canEdit || !showAssign) return;
+		if (!userId || !userResults.some((user) => user.id === userId && user.manageable === true)) {
 			error = t('admin.roles.pick_user');
 			return;
 		}
@@ -214,7 +222,7 @@
 				{
 					userId,
 					domainOverride: domainOverrideStr === '' ? null : Number(domainOverrideStr),
-					expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+					expiresAt: expiresAt ? new SvelteDate(expiresAt).toISOString() : null,
 					...(scope ? { scopeType: scope.scopeType, scopeId: scope.scopeId } : {}),
 					// Only send eligible when JIT is on; off keeps today's standing-only default.
 					...(jitEnabled ? { eligible: grantMode === 'eligible' } : {}),
@@ -284,7 +292,7 @@
 
 	function openBulkAdd() {
 		bulkQuery = '';
-		bulkSelectedIds = new Set();
+		bulkSelectedIds.clear();
 		bulkExpiresAt = '';
 		bulkReason = '';
 		bulkScope = null;
@@ -294,10 +302,8 @@
 	}
 
 	function toggleBulkUser(id: number) {
-		const next = new Set(bulkSelectedIds);
-		if (next.has(id)) next.delete(id);
-		else next.add(id);
-		bulkSelectedIds = next;
+		if (bulkSelectedIds.has(id)) bulkSelectedIds.delete(id);
+		else bulkSelectedIds.add(id);
 	}
 
 	async function pollJob(jobId: number): Promise<BulkRoleJob> {
@@ -337,7 +343,7 @@
 			const { jobId } = await bulkAssignRole(
 				roleId,
 				Array.from(bulkSelectedIds),
-				bulkExpiresAt ? new Date(bulkExpiresAt).toISOString() : undefined,
+				bulkExpiresAt ? new SvelteDate(bulkExpiresAt).toISOString() : undefined,
 				bulkReason.trim() || undefined,
 				bulkScope
 			);
@@ -355,10 +361,8 @@
 
 	function toggleSelect(m: RoleMember) {
 		if (m.manageable === false) return;
-		const next = new Set(selectedIds);
-		if (next.has(m.userId)) next.delete(m.userId);
-		else next.add(m.userId);
-		selectedIds = next;
+		if (selectedIds.has(m.userId)) selectedIds.delete(m.userId);
+		else selectedIds.add(m.userId);
 	}
 
 	let hasSelection = $derived(selectedIds.size > 0);
@@ -376,7 +380,7 @@
 			);
 			const job = await pollJob(jobId);
 			bulkReport = { job };
-			selectedIds = new Set();
+			selectedIds.clear();
 			await load();
 		} catch (e) {
 			error = parseError(e).message;
@@ -411,7 +415,7 @@
 		return t(key) ?? reason;
 	}
 	function groupByReason(blocked: BulkRoleJob['results']) {
-		const map = new Map<string, number[]>();
+		const map = new SvelteMap<string, number[]>();
 		for (const r of blocked) {
 			const k = r.reason ?? 'unknown';
 			if (!map.has(k)) map.set(k, []);
@@ -549,7 +553,7 @@
 			{:else if col.key === 'expires'}
 				{#if m.expiresAt}
 					<span class="sj-expires">
-						{new Date(m.expiresAt).toLocaleDateString()}
+						{new SvelteDate(m.expiresAt).toLocaleDateString()}
 						{#if expiringSoon(m)}
 							<Badge variant="warning" label={t('admin.roles.expiring_soon')} />
 						{/if}
@@ -584,7 +588,7 @@
 			<Input
 				label={t('admin.roles.search_user')}
 				bind:value={userQuery}
-				oninput={() => void searchUsers()}
+				oninput={(event) => void searchUsers((event.target as HTMLInputElement).value)}
 			/>
 			<Select
 				label={t('admin.roles.user')}

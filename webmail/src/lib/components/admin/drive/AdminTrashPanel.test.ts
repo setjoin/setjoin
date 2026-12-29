@@ -87,6 +87,29 @@ describe('AdminTrashPanel', () => {
 		expect(screen.queryByText(item.name)).toBeNull();
 	});
 
+	it('retires a pending confirmation when management access is lost', async () => {
+		const view = render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore' }));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		await view.rerender({ spaceId: 7, canManage: false });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await view.rerender({ spaceId: 7, canManage: true });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(api.purgeRestore).not.toHaveBeenCalled();
+	});
+
+	it('prevents another restore confirmation while the first write is pending', async () => {
+		const pending = Promise.withResolvers<void>();
+		api.purgeRestore.mockReturnValueOnce(pending.promise);
+		render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' }).at(-1)!);
+		expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
+		pending.resolve();
+		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledTimes(2));
+		expect(api.purgeRestore).toHaveBeenCalledTimes(1);
+	});
+
 	it('re-reads authoritative trash list on unknown-outcome restore error', async () => {
 		api.trashAdminList.mockResolvedValue({ items: [item] });
 		api.purgeRestore.mockRejectedValueOnce(new DOMException('aborted', 'AbortError'));

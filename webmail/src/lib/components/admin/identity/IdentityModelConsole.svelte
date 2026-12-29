@@ -591,7 +591,7 @@
 
 	function formatWhen(value?: string | null): string {
 		if (!value) return t('identity.console.notRecorded');
-		const date = new Date(value);
+		const date = new SvelteDate(value);
 		return Number.isNaN(date.valueOf()) ? value : date.toLocaleString(localeCode());
 	}
 
@@ -1686,6 +1686,12 @@
 				);
 			}
 			if (!current()) return;
+			if (updated.transitionId !== target.transitionId) {
+				throw new Error(t('identity.console.transitionDetailMismatch'));
+			}
+			if (updated.personId !== context.personId) {
+				throw new Error(t('identity.console.transitionPersonChanged'));
+			}
 			transitionDetail = updated;
 			transitionPreview = null;
 			transitionChallenge = null;

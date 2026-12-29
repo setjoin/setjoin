@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 import CompliancePanel from './CompliancePanel.svelte';
 import type { DriveSpace } from '$lib/drive/api';
 
@@ -65,6 +67,9 @@ describe('CompliancePanel', () => {
 		const upgradeBtn = screen.getByRole('button', { name: 'Upgrade' });
 		expect(upgradeBtn).toBeDisabled();
 
+		await fireEvent.input(screen.getByLabelText('Retention period (days)'), { target: { value: '1.5' } });
+		expect(upgradeBtn).toBeDisabled();
+
 		await fireEvent.input(screen.getByLabelText('Retention period (days)'), { target: { value: '30' } });
 		expect(upgradeBtn).not.toBeDisabled();
 	});
@@ -87,6 +92,68 @@ describe('CompliancePanel', () => {
 			expect(patchSpace).toHaveBeenCalledWith(7, { classification: 'gxp', retentionDays: 90, wormMode: 'governance' }),
 		);
 		await vi.waitFor(() => expect(onchanged).toHaveBeenCalled());
+	});
+
+	it('retires an upgrade confirmation when management access is withdrawn', async () => {
+		const props = { space: space(), wormPending: 0, canManage: true, canView: true, onchanged: noop };
+		const view = render(CompliancePanel, props);
+		await fireEvent.change(screen.getByLabelText('Upgrade classification to'), { target: { value: 'secure' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Upgrade' }));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		await view.rerender({ ...props, canManage: false });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await view.rerender(props);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(patchSpace).not.toHaveBeenCalled();
+	});
+
+	it('does not let a late upgrade close another space’s confirmation or report success', async () => {
+		const pending = Promise.withResolvers<void>();
+		patchSpace.mockReturnValueOnce(pending.promise);
+		const props = { wormPending: 0, canManage: true, canView: true, onchanged: vi.fn() };
+		const view = render(CompliancePanel, { ...props, space: space() });
+		async function openUpgrade() {
+			await fireEvent.change(screen.getByLabelText('Upgrade classification to'), { target: { value: 'secure' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Upgrade' }));
+		}
+		await openUpgrade();
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm upgrade' }));
+		expect(patchSpace).toHaveBeenCalledWith(7, { classification: 'secure' });
+		await view.rerender({ ...props, space: space({ id: 8 }) });
+		await openUpgrade();
+		expect(screen.getByRole('button', { name: 'Confirm upgrade' })).toBeEnabled();
+		pending.resolve();
+		await tick();
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		expect(props.onchanged).not.toHaveBeenCalled();
+	});
+
+	it('keeps a late retention save from unlocking or confirming a different space’s save', async () => {
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		patchSpace.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const props = { wormPending: 0, canManage: true, canView: true, onchanged: vi.fn() };
+		const view = render(CompliancePanel, { ...props, space: space({ classification: 'gxp' }) });
+		const save = () => screen.getByRole('button', { name: t('drive.compliance.knobsSave') });
+		const setDays = (value: string) =>
+			fireEvent.input(screen.getByLabelText('Retention period (days)'), { target: { value } });
+		await setDays('1.5');
+		expect(save()).toBeDisabled();
+		await setDays('30');
+		await fireEvent.click(save());
+		await view.rerender({ ...props, space: space({ id: 8, classification: 'gxp' }) });
+		await setDays('60');
+		await fireEvent.click(save());
+		expect(patchSpace).toHaveBeenCalledTimes(2);
+		first.resolve();
+		await tick();
+		expect(save()).toBeDisabled();
+		expect(props.onchanged).not.toHaveBeenCalled();
+		expect(screen.queryByText(t('drive.compliance.knobsSaved'))).toBeNull();
+		second.resolve();
+		expect(await screen.findByText(t('drive.compliance.knobsSaved'))).toBeVisible();
+		expect(props.onchanged).toHaveBeenCalledTimes(1);
+		expect(save()).toBeEnabled();
 	});
 
 	it('shows the worm-pending count with an icon (never color alone) and the retry/backend-note copy on a gxp space', () => {
@@ -116,6 +183,31 @@ describe('CompliancePanel', () => {
 		await vi.waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
 		expect(screen.getByText(/5 rows checked/)).toBeTruthy();
 		expect(screen.getByText(/3, 4/)).toBeTruthy();
+	});
+
+	it('keeps the current broken verdict after a late clean response, even on returning to the original space', async () => {
+		const pending = Promise.withResolvers<{ checked: number; broken: number[] }>();
+		verifyAuditChain.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ checked: 5, broken: [4] });
+		const props = { space: space(), wormPending: 0, canManage: true, canView: true, onchanged: noop };
+		const view = render(CompliancePanel, props);
+		await fireEvent.click(screen.getByRole('button', { name: 'Verify audit chain' }));
+		await view.rerender({ ...props, space: space({ id: 8 }) });
+		await view.rerender({ ...props, space: space() });
+		await fireEvent.click(screen.getByRole('button', { name: 'Verify audit chain' }));
+		expect(verifyAuditChain).toHaveBeenCalledTimes(2);
+		expect(await screen.findByRole('alert')).toHaveTextContent('5 rows checked');
+		pending.resolve({ checked: 12, broken: [] });
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('5 rows checked');
+		expect(screen.queryByText(/Chain intact/)).toBeNull();
+	});
+
+	it.each([{ checked: 1, broken: {} }, { checked: -1, broken: [] }])('rejects malformed audit verdicts %j', async (result) => {
+		verifyAuditChain.mockResolvedValueOnce(result);
+		render(CompliancePanel, { space: space(), wormPending: 0, canManage: true, canView: true, onchanged: noop });
+		await fireEvent.click(screen.getByRole('button', { name: 'Verify audit chain' }));
+		expect(await screen.findByRole('alert')).toBeTruthy();
+		expect(screen.queryByText(/Chain intact/)).toBeNull();
 	});
 
 	it('hides the verify-chain button when the caller lacks drive.view', () => {
