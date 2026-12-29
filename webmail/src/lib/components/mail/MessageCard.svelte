@@ -553,7 +553,7 @@
 			<div class="sj-reading-body__votes">
 				<span class="sj-reading-body__votes-label">Vote:</span>
 				{#each email.voteOptions as option, i (`${option}-${i}`)}
-					<button class="sj-reading-body__vote-btn" onclick={() => onVoteResponse?.(option)}>
+					<button class="sj-reading-body__vote-btn" disabled={!onVoteResponse} onclick={() => onVoteResponse?.(option)}>
 						{option}
 					</button>
 				{/each}
@@ -654,7 +654,7 @@
 		     state/bytes/actions instead of a bare anchor. -->
 		{#if visibleAttachments.length > 0 && !downloadBlocked}
 			<div class="sj-reading-body__attachments" aria-label="Attachments">
-				{#each visibleAttachments as att (att.blobId)}
+				{#each visibleAttachments as att, i (`${att.blobId}:${i}`)}
 					{@const e5row = e5RowFor(att.blobId)}
 					{#if e5row !== null}
 						<div class="sj-e5-transfer-row" data-testid="e5-transfer-row">

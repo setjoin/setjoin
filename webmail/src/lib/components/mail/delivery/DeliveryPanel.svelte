@@ -168,7 +168,7 @@
 		'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 	function trapFocus(e: KeyboardEvent) {
-		if (!panelEl) return;
+		if (!panelEl || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			onClose();

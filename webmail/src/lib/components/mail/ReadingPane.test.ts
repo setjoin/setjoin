@@ -424,6 +424,23 @@ describe('ReadingPane', () => {
 		expect(onVoteResponse).toHaveBeenCalledWith('Approve');
 	});
 
+	it('only accepts a vote from the selected message in a thread', async () => {
+		const onVoteResponse = vi.fn();
+		const selected = makeEmail({ id: 'selected' });
+		const poll = makeEmail({ id: 'poll', voteOptions: ['Approve'] });
+		const view = render(ReadingPane, {
+			email: selected, emails: [selected, poll], mailboxes: [], currentRole: null,
+			actions: acts({ onVoteResponse }),
+		});
+		const vote = view.getByRole('button', { name: 'Approve' });
+		expect(vote).toBeDisabled();
+		await fireEvent.click(vote);
+		expect(onVoteResponse).not.toHaveBeenCalled();
+		await view.rerender({ email: poll });
+		await fireEvent.click(view.getByRole('button', { name: 'Approve' }));
+		expect(onVoteResponse).toHaveBeenCalledExactlyOnceWith('Approve');
+	});
+
 	it('renders a download anchor per non-previewable attachment (href + download + filename)', () => {
 		// A non-previewable type (zip) stays a download <a>; image/PDF now open a preview
 		// dialog (covered in the "attachment preview" describe below).
@@ -462,6 +479,22 @@ describe('ReadingPane', () => {
 		expect(names.length).toBe(2);
 		expect(names[0].textContent).toBe('invoice-2384.pdf');
 		expect(names[1].textContent).toBe('notes.txt');
+	});
+
+	it('keeps separate downloads for attachment parts sharing a blob', () => {
+		const names = ['first.txt', 'second.txt'];
+		const view = render(ReadingPane, {
+			email: makeEmail({
+				hasAttachment: true,
+				attachments: names.map(name => ({ blobId: 'shared', name, type: 'text/plain' })),
+			}),
+			mailboxes: [], currentRole: null, actions: acts(), accountId: 'acc1',
+		});
+		for (const name of names) {
+			const link = view.getByRole('link', { name: `Download ${name}` });
+			expect(link).toHaveAttribute('download', name);
+			expect(link).toHaveAttribute('href', `/jmap/download/acc1/shared/${name}?type=application/octet-stream`);
+		}
 	});
 
 	it('renders the "Save all" zip anchor only when there is more than one attachment', () => {
@@ -932,6 +965,41 @@ describe('ReadingPane — read-receipt $effect (Track A MDN privacy)', () => {
 
 	// The consent banner is a role="region" labelled by the privacy prompt string.
 	const bannerSelector = '[role="region"][aria-label="Send a read receipt?"]';
+
+	it('withdraws a pending receipt prompt when policy or request changes on the same message', async () => {
+		const onReadReceipt = vi.fn();
+		const email = makeEmail({ readReceiptRequested: true });
+		const view = render(ReadingPane, {
+			email, mailboxes: [], currentRole: null, actions: acts({ onReadReceipt }), readReceiptPolicy: 'ask',
+		});
+		expect(view.container.querySelector(bannerSelector)).toBeInTheDocument();
+		await view.rerender({ readReceiptPolicy: 'never' });
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		await view.rerender({ readReceiptPolicy: 'ask' });
+		expect(view.container.querySelector(bannerSelector)).toBeInTheDocument();
+		await view.rerender({ email: { ...email, readReceiptRequested: false } });
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		expect(onReadReceipt).not.toHaveBeenCalled();
+		await view.rerender({ email });
+		await fireEvent.click(bannerButton(view.container, "Don't send"));
+		await view.rerender({ readReceiptPolicy: 'always' });
+		expect(onReadReceipt).toHaveBeenCalledExactlyOnceWith(false);
+	});
+
+	it('sends once when a receipt request arrives after the message opens', async () => {
+		const onReadReceipt = vi.fn();
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null,
+			actions: acts({ onReadReceipt }), readReceiptPolicy: 'always',
+		});
+		expect(onReadReceipt).not.toHaveBeenCalled();
+		await view.rerender({ email: makeEmail({ readReceiptRequested: true }) });
+		expect(onReadReceipt).toHaveBeenCalledExactlyOnceWith(true);
+		await view.rerender({ readReceiptPolicy: 'ask' });
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		await view.rerender({ readReceiptPolicy: 'always' });
+		expect(onReadReceipt).toHaveBeenCalledTimes(1);
+	});
 
 	it("policy 'always' + receipt requested → auto-fires onReadReceipt(true), no banner", () => {
 		const onReadReceipt = vi.fn();

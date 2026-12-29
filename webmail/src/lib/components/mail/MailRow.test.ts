@@ -462,6 +462,27 @@ describe('MailRow — swipe actions (QoL #2)', () => {
 		}
 	});
 
+	it('does not let a retired row’s long press close the current swipe tray', async () => {
+		vi.useFakeTimers();
+		try {
+			const props = {
+				tags: [], selected: false, onOpen: vi.fn(), onArchive: vi.fn(), onStar: vi.fn(), onTrash: vi.fn(),
+			};
+			const previous = render(MailRow, { ...props, email: makeEmail({ id: 'previous' }) });
+			await touchDown(previous.container.querySelector('.sj-mailrow')!, 200);
+			previous.unmount();
+			const current = render(MailRow, { ...props, email: makeEmail({ id: 'current' }) });
+			const row = current.container.querySelector('.sj-mailrow')!;
+			await touchDown(row, 200);
+			await touchMove(row, 100);
+			await touchUp(row, 100);
+			await vi.advanceTimersByTimeAsync(650);
+			expect(row.querySelector('.sj-mailrow__swipe-tray')).toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('does not render an onSnooze tray button when onSnooze is absent', async () => {
 		const { container } = render(MailRow, {
 			email: makeEmail(),

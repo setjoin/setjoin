@@ -75,6 +75,7 @@
 	}
 
 	function navigate(event: KeyboardEvent) {
+		if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
 		let next: number;
 		switch (event.key) {
 			case 'ArrowRight': next = (active + 1) % tabs.length; break;
@@ -109,7 +110,8 @@
 				bind:value={query} disabled={!available} autocomplete="off" oninput={clearPage}
 				aria-invalid={invalid && !badRange} aria-describedby="{id}-status"
 				onkeydown={event => {
-					if (event.key === 'Escape' && !event.isComposing && (query || from || before || result)) {
+					if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+					if (event.key === 'Escape' && (query || from || before || result)) {
 						event.preventDefault();
 						event.stopPropagation();
 						reset();

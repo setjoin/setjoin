@@ -134,6 +134,32 @@ describe('ReadingPane — "Inspect delivery" overflow menu trigger', () => {
 		expect(view.queryByRole('button', { name: 'Resend' })).toBeNull();
 	});
 
+	it('only offers Resend while the inspected bounce is selected and compose is allowed', async () => {
+		vi.mocked(messageTrace).mockResolvedValueOnce({
+			direction: 'outbound', recipients: [{
+				email: 'a@example.test', status: 'bounced', attempts: [], deliveredAt: null,
+				mxHost: null, nextAttemptAt: null, lastSmtpCode: 550, lastSmtpText: null,
+			}],
+		});
+		const onResend = vi.fn();
+		const selected = makeEmail({ id: 'selected' });
+		const bounced = makeEmail({ id: 'bounced' });
+		const view = render(ReadingPane, {
+			...baseHandlers, actions: { ...baseHandlers.actions, onResend },
+			email: selected, emails: [selected, bounced],
+		});
+		await fireEvent.click(view.getByRole('button', { name: 'More actions' }));
+		await fireEvent.click(view.getByText('Inspect delivery'));
+		expect(await view.findByText('1 bounced')).toBeVisible();
+		expect(view.queryByRole('button', { name: /resend/i })).toBeNull();
+		await view.rerender({ email: bounced, composeDisabled: true, composeDisabledReason: 'Read only' });
+		expect(view.getByText('1 bounced')).toBeVisible();
+		expect(view.queryByRole('button', { name: /resend/i })).toBeNull();
+		await view.rerender({ composeDisabled: false });
+		await fireEvent.click(view.getByRole('button', { name: /resend/i }));
+		expect(onResend).toHaveBeenCalledTimes(1);
+	});
+
 	it('renders a "More actions" menu trigger button', () => {
 		const { container } = render(ReadingPane, {
 			email: makeEmail(),
