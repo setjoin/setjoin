@@ -172,6 +172,18 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('rejects offsetting price variances that inflate both totals on one receipt', () => {
+		const malformed = entry(100n, 100n);
+		malformed.lines = [
+			...malformed.lines,
+			{ account: 'priceVariance', side: 'debit', amountMinor: 10n },
+			{ account: 'priceVariance', side: 'credit', amountMinor: 10n }
+		];
+		expect(checkPostingBalance([entry(2n, 2n), malformed])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
 	it('rejects a receipt that credits inventory back to itself', () => {
 		const malformed = entry(5n, 5n);
 		malformed.lines[1].account = 'inventory';
