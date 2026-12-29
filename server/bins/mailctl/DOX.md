@@ -411,8 +411,12 @@ queue state after rejected upgrades, standalone grants and operator retries.
 The rehearsal waits for a concurrent worker acknowledgement on a shared
 Drive key and checks the restored deadline, newly pending compliance locks,
 untouched controls and rejected trigger changes. Later provisioning must
-preserve the worker's new receipt. Run it with the candidate mailctl binary
-before any current reducer reload.
+preserve the worker's new receipt and the independent evidence for another
+revision of the same Chat file. The V035 fixture includes active, offered,
+revoked and wiped devices. It commits delivery before ACK and compares every
+partnership field across rollback, upgrade and repeated provisioning. Run
+the candidate mailctl binary before any current reducer reload. Use normal
+Python because the shared disposable database helpers refuse optimized mode.
 
 The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
 and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).

@@ -47,6 +47,11 @@ grant options and PUBLIC execution before those grants. A failed repair
 rolls back the whole pass. Source inspection permits repair of ordinary
 app and worker grants. Target verification compares all direct EXECUTE
 grants, including each worker definer's explicit `setjoin_owner` grant.
+For [EAS](../../../sql/DOX.md#provision-and-remote-wipe), check the immutable
+wipe evidence, application read policy, trigger bindings and new enrollment
+constraints. Both application writers use worker definers. Only the worker
+can invoke their shared transition directly. Provisioning rejects stale
+enrollment and retention bodies and never reconstructs historical keys.
 The Drive check verifies forced RLS and both trigger bindings, including
 the exact policy columns and condition. Keep app execution for the existing
 refcount trigger and deny it for the policy trigger. Verification also

@@ -11,7 +11,10 @@ links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 requires the complete V001–V035 ledger and both operator locks in order.
 The runner owns the transaction. The [upgrade procedure](REFERENCE.md#v036-upgrade)
 includes disk, WAL and quiescence requirements, Webcal validator invalidation
-and reconciliation of historical queue and MIME evidence.
+and reconciliation of historical queue, partnership and MIME evidence.
+[ActiveSync](#provision-and-remote-wipe) backfills activation with the
+V035 wipe guard still active. Existing rows keep all five enrollment fields
+null. The new state machine and the migration do not enable an HTTP route.
 
 The [reducers](reducers/README.md#mail-integrity-v036) reserve submission
 targets before writes, preserve independent IMAP copies and retain pending
@@ -27,8 +30,9 @@ An unknown grantee, PUBLIC execution or grant option on a protected function
 blocks the transaction. The initial administrative load of an empty V035
 catalog removes first-load PUBLIC defaults. Only two historical Meet invokers
 can have that default when V036 itself runs. Every worker-owned definer
-requires a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`
-or `trg_drive_worm_policy_fn`. Preserve its existing grant on the worker-owned
+requires a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`,
+`chat_channel_set_classification` or `trg_drive_worm_policy_fn`.
+Preserve its existing grant on the worker-owned
 manifest refcount trigger. Only the app may invoke the scoped Seen command.
 Repair ordinary app and worker grants and restore the pinned function settings.
 The final matrix checks every direct grant and rejects extra settings.
@@ -47,6 +51,9 @@ keep the original chunk scope on historical sources and validate destination
 proof separately. Only the worker can invoke the two retention lookups.
 The migration reconciles retained GXP content once. Role repair verifies
 the exact policy and manifest trigger bindings without changing receipts.
+The manifest trigger consumes only a live, matching upload authorization.
+A Chat compliance change can strengthen a global object's mode only through
+the exact attached content revision, file, message and channel.
 
 `smtp_outbound_claims` stores a worker's lease and per-recipient progress.
 The DDL owner retains this permanent table with forced RLS and zero policies.
@@ -62,6 +69,8 @@ and fresh installation with two provisioning passes. Check [reservation](tests/s
 [durability](tests/smtp_queue_durability.pg), [direct grants](tests/rls_role_model.pg),
 [contact paging](tests/jmap_contact.pg), [Seen](tests/jmap_email_set_seen.pg),
 [Chat cursors](tests/chat_seq_cursor.pg), [Drive retention](tests/drive_worm_global.pg),
+[mixed Chat attachments](tests/chat_mixed_worm.pg), [EAS policy](tests/eas_bound_policy.pg),
+[EAS wipe evidence](tests/ex13_09_11_ics_eas.pg),
 [restore scopes](tests/drive_restore_scopes.pg), [COPY](tests/imap_batch_copy.pg),
 [STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
 [mailbox hierarchy](tests/jmap_mailbox_hierarchy.pg), [calendar events](tests/jmap_calendar.pg),
@@ -269,9 +278,21 @@ key immediately. Only `sync` accepts the active key for data access and
 updates `last_sync_at`. Key exhaustion fails closed. Every policy or wipe
 transition advances the grant generation. Always send the observed generation.
 
+V036 records the trusted company, case-sensitive wire ID, enrollment and
+revocation generations, and policy version together. The bound writer
+requires all five. The legacy writer cannot supply a missing binding or
+negotiate a bound partnership. Both call the same private worker-owned
+invoker under the authenticated user's scope. A negative policy ACK
+consumes the offer and commits `blocked` without erasing the key floor,
+previous activation or wipe history. Only a live, unrestricted `mam.write`
+administrator can replace the policy with a newer version on the same
+active enrollment and return it to `unprovisioned`. Issue the next odd
+offer only if the paired final key and both grant increments will fit.
+
 The wipe path follows [DeviceState](../server/crates/http-wire/src/eas_sync.rs).
 Pass a null PolicyKey for wipe actions. An administrative `request_wipe`
 sets pending and revokes access immediately, preserving any earlier revocation.
+Commit `deliver_wipe` before acknowledging the matching generation.
 The authenticated device can acknowledge a pending wipe with `ack_wipe` even
 if its enrollment is revoked or flagged for wipe. The owner and mailbox must
 still be active. An administrator records confirmed completion separately

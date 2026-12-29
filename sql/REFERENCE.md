@@ -581,8 +581,9 @@ First verify the [cluster parameter grants](../docs/guides/UPGRADE.md#function-s
 for `setjoin_owner`. Keep function declarations, dispatch settings and
 runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
 
-1. Pause submission, queue drains, scheduled release, Webcal fetches,
-   Drive writes, Object Lock workers and destructive blob cleanup. Keep
+1. Pause submission, queue drains, scheduled release, Webcal fetches, EAS
+   enrollment and wipe writers, Drive writes, Object Lock workers and
+   destructive blob cleanup. Keep
    approval releases paused until all referenced MIME is available. Budget
    for exclusive queue locks, a temporary copy of hot rows, the table and
    index rewrite and its WAL. Drive repair uses READ COMMITTED, shared locks
@@ -605,6 +606,13 @@ runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
    envelope and diagnostic. Avoid automatic resend, bounce or deletion.
    V036 leaves historical multi-tag messages intact.
    Reconcile suspected historic COPY loss from independent evidence.
+   The migration also requests an exclusive lock on `eas_device_partnerships`
+   and validates its [policy and wipe protections](DOX.md#provision-and-remote-wipe).
+   While forced RLS and the V035 guard remain active, the migration worker
+   marks previous activation on historical keys of two or more. It compares
+   the original evidence and leaves every unknown binding null. After the
+   upgrade, a superseded odd offer can raise the key floor without activation.
+   Provisioning must never infer history again.
 4. For each verified subscription, calendar and mailbox owner match, the
    migration supersedes old fetch claims and clears HTTP validators so the
    next refresh gets a complete feed. Missing event ETags and affected
@@ -1085,6 +1093,8 @@ repeated application. No release action is part of this fixture.
 from its referencing GXP content versions and the latest of their deadlines,
 the stored deadline and any finite prior acknowledgement. A compliance
 reference can invalidate governance evidence even with a shorter term.
+A Chat reference must match the attachment's message, channel, file and
+specific version. Another revision of that file keeps independent evidence.
 Policy changes lock referenced chunks in key order after locking the space
 and recheck the retained state after a wait. An expired settled window
 reopens only for a live extension. Ordinary global references and previews
