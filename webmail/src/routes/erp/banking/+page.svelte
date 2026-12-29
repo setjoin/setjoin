@@ -25,10 +25,14 @@
 
 	// A retained preview cannot grant live access or override a withdrawn scope.
 	const scopeFields = ['tenantId', 'companyId', 'identityId', 'capabilityKey', 'accountId'] as const;
+	let scopeRequired = $state(false);
+	$effect.pre(() => {
+		if (enabled && ownValue(data, 'scope') !== undefined) scopeRequired = true;
+	});
 	const scope = $derived.by(() => {
 		if (!enabled) return null;
 		const direct = ownValue(data, 'scope');
-		const candidate = client || Object.hasOwn(data, 'scope') ? direct : ownValue(snapshot, 'scope');
+		const candidate = client || scopeRequired || Object.hasOwn(data, 'scope') ? direct : ownValue(snapshot, 'scope');
 		if (!candidate || typeof candidate !== 'object') return null;
 		// hasScope and the panel read these fields directly.
 		if ('revoked' in candidate && ownValue(candidate, 'revoked') === undefined) return null;

@@ -54,12 +54,16 @@
 	const available = $derived(enabled && !own(data, 'revoked'));
 	const client = $derived(available ? own(data, 'liveClient') : undefined);
 	const salesOrderConfirm = $derived(own(client, 'salesOrderConfirm'));
+	const company = $derived(enabled ? own(data, 'activeCompanyId') : undefined);
+	let companyRequired = $state(false);
+	$effect.pre(() => {
+		if (company !== undefined) companyRequired = true;
+	});
 	const snapshot = $derived.by((): SalesSnapshot => {
 		if (!available) return {};
-		const company = own(data, 'activeCompanyId');
 		// Only a local preview can omit the current company.
 		if (client && (!company || typeof salesOrderConfirm !== 'function')) return {};
-		if (company === null || company === '') return {};
+		if (company === null || company === '' || (companyRequired && company === undefined)) return {};
 		// A cleared snapshot must not resurrect older, individually supplied previews.
 		const supplied = own(data, 'snapshot');
 		const source = supplied === undefined ? data : supplied;

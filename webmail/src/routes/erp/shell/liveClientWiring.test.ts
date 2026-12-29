@@ -217,6 +217,26 @@ describe('/erp/shell live access', () => {
 		expect(screen.queryByText('North')).toBeNull();
 	});
 
+	it('requires own role keys even when the response supplies a membership check', async () => {
+		const liveClient = client();
+		const includes = vi.fn(() => true);
+		const read = vi.fn(() => 'sales');
+		const roles = Object.assign(['viewer'], { includes });
+		const accessor = Object.defineProperty(['viewer'], '0', { get: read });
+		liveClient.companyTxEnter.mockResolvedValueOnce(roles).mockResolvedValueOnce(accessor);
+		liveClient.currentCompanyRoles.mockResolvedValueOnce(accessor);
+		const { container, rerender } = render(Page, { props: { data: { enabled: true, liveClient, snapshot: north } } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		await rerender({ data: { enabled: true, liveClient, snapshot: south } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(container).not.toHaveTextContent(/North|South/);
+		await rerender({ data: { enabled: true, liveClient } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(includes).not.toHaveBeenCalled();
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('hides the snapshot on failure, redacts details and retries with exact company IDs', async () => {
 		const liveClient = client();
 		liveClient.companyTxEnter.mockRejectedValueOnce(new Error('private detail'))

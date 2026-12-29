@@ -182,6 +182,10 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 		await fireEvent.click(button());
 		expect(panel().getByRole('status')).toHaveTextContent('Preparing payroll');
+		await rerender({ data: {
+			...data, context: { ...data.context }, scope: { ...data.scope },
+			payroll: { ...data.payroll, request: { ...request } }
+		} });
 		expect(button()).toBeDisabled();
 		await fireEvent.click(button());
 		expect(prepare).toHaveBeenCalledExactlyOnceWith(request, {
@@ -192,6 +196,7 @@ describe('HR expenses live client', () => {
 		response.resolve('709');
 		await response.promise;
 		await tick();
+		await rerender({ data });
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 709');
 		expect(button()).toBeDisabled();
 
@@ -206,7 +211,7 @@ describe('HR expenses live client', () => {
 	it('redacts errors, reuses the request key on retry and withdraws the action on denial', async () => {
 		prepare.mockRejectedValueOnce(new Error('internal detail'))
 			.mockRejectedValueOnce(new V034RequestError({ cause: { status: 403 } }));
-		render(Page, { props: { data } });
+		const { rerender } = render(Page, { props: { data } });
 		await fireEvent.click(button());
 		expect(panel().getByRole('alert')).toHaveTextContent('Payroll preparation could not be confirmed');
 		expect(screen.queryByText(/internal detail/)).toBeNull();
@@ -214,6 +219,9 @@ describe('HR expenses live client', () => {
 		expect(prepare).toHaveBeenLastCalledWith(request, expect.objectContaining({ idempotencyKey: 'run-jan' }));
 		expect(prepare.mock.calls[1][1]?.stillCurrent?.()).toBe(false);
 		expect(panel().queryByRole('alert')).toBeNull();
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request } } } });
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
 	});

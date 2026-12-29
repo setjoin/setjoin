@@ -77,6 +77,10 @@
 
 	const host = $derived(enabled ? data : undefined);
 	const activeTenantId = $derived(own(host, 'activeTenantId'));
+	let tenantRequired = $state(false);
+	$effect.pre(() => {
+		if (activeTenantId !== undefined) tenantRequired = true;
+	});
 	const activeCompanyId = $derived(own(host, 'activeCompanyId'));
 	function identity(value: string | null | undefined) {
 		return typeof value === 'string' && value.trim() ? value : null;
@@ -179,7 +183,7 @@
 	{@const warehouseScope = record(own(host, 'warehouseScope'), 'companyId', 'tenantId', 'actorId',
 		'capabilityVersion', 'canPreview', 'revoked')}
 	{@const warehouseAccess = warehouseScope && warehouseScope.companyId === activeCompanyId
-		&& (activeTenantId === undefined || warehouseScope.tenantId === activeTenantId)
+		&& (activeTenantId === undefined ? !tenantRequired : warehouseScope.tenantId === activeTenantId)
 		&& warehouseScope.actorId === actorId ? warehouseScope : undefined}
 	{@const warehouseSnapshot = own(host, 'warehouseSnapshot') ?? own(host, 'snapshot')}
 	{@const countAccess = record(own(host, 'countAccess'), 'revoked')}

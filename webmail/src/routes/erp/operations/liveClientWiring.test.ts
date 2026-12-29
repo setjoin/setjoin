@@ -92,6 +92,36 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition).not.toHaveBeenCalled();
 	});
 
+	it('rejects nested grant getters before checking or displaying the subscription', async () => {
+		const read = vi.fn(() => { throw new Error('Unexpected grant read'); });
+		const record = { ...identity, access: 'granted', recordId: 'order-1' } as const;
+		const inherited = Object.create(Object.defineProperty({}, 'access', { get: read }));
+		Object.assign(inherited, identity, { recordId: record.recordId });
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(pause()).toBeEnabled();
+		for (const change of [
+			{ subscription: Object.defineProperty({ ...subscription }, 'revoked', { get: read }) },
+			{ scope: Object.defineProperty({ ...scope }, 'companyId', { get: read }), record },
+			{ record: inherited }
+		]) {
+			await rerender({ data: { ...data, ...change } });
+			expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+			expect(container).not.toHaveTextContent(subscription.subId);
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
+	it('withholds a non-string subscription ID before building the request context', () => {
+		const row = { ...subscription };
+		Reflect.set(row, 'subId', 42n);
+		render(Page, { props: { data: { ...data, subscription: row } } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
 	it('withholds subscription details if the client method is not callable', () => {
 		const client = { ...liveClient };
 		Reflect.set(client, 'subscriptionTransition', { call: subscriptionTransition });

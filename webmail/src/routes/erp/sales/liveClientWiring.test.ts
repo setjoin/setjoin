@@ -220,6 +220,20 @@ describe('Sales live confirmation', () => {
 		expect(send).toHaveBeenCalledTimes(1);
 	});
 
+	it('does not recover a retained order as a local preview after losing the company', async () => {
+		const { salesOrder, activeCompanyId } = liveSales();
+		const local = { enabled: true, snapshot: { salesOrder } };
+		const { container, rerender } = render(Page, { props: { data: local } });
+		expect(container).toHaveTextContent(salesOrder.order.orderId);
+		await rerender({ data: { ...local, activeCompanyId: '22' } });
+		expect(container).not.toHaveTextContent(salesOrder.order.orderId);
+		await rerender({ data: local });
+		expect(container).not.toHaveTextContent(salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		await rerender({ data: { ...local, activeCompanyId } });
+		expect(confirmation().getByRole('button', { name: 'Check order' })).toBeEnabled();
+	});
+
 	it('discards a late denial even when the same company grant is restored', async () => {
 		const data = liveSales();
 		const pending = Promise.withResolvers<void>();
