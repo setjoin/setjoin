@@ -550,6 +550,30 @@ describe('/office/word', () => {
 		expect(within(await editor()).getByRole('textbox')).toHaveValue('Updated paragraph');
 	});
 
+	it('locks the submitted file and ignores a late save receipt after PDF export revokes access', async () => {
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof saveOfficeVersion>>>();
+		vi.mocked(saveOfficeVersion).mockReturnValueOnce(pending.promise);
+		vi.mocked(exportOfficePdf).mockRejectedValueOnce(new OfficeApiError('revoked'));
+		render(WordPage);
+		await editor();
+		await submitReplacement(bytes);
+		await waitFor(() => expect(saveOfficeVersion).toHaveBeenCalledOnce());
+		expect(screen.getByLabelText('Save a new version from a file')).toBeDisabled();
+
+		await fireEvent.click(button('Print'));
+		const dialog = within(screen.getByRole('dialog', { name: 'Print or export to PDF' }));
+		await fireEvent.click(dialog.getByRole('tab', { name: 'Export to PDF' }));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Export to PDF' }));
+		await screen.findByText(/You no longer have permission/);
+		expect(vi.mocked(saveOfficeVersion).mock.calls[0][1]).toMatchObject({ aborted: true });
+		pending.resolve({ ...pin, baseVersionId: 7, versionId: 8, versionToken: 'next' });
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission');
+		expect(getNodesMeta).toHaveBeenCalledTimes(2);
+		expect(openOfficeDocument).toHaveBeenCalledOnce();
+	});
+
 	it('requires a fresh open and explicit file selection after a version conflict', async () => {
 		vi.mocked(saveOfficeVersion).mockRejectedValue(new OfficeApiError('conflict'));
 		render(WordPage);

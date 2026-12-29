@@ -175,6 +175,7 @@
 		canModify: boolean;
 		supported: boolean;
 		protection: ReturnType<typeof versionProtection>;
+		lifetime: AbortController;
 		signal: AbortSignal;
 		report: ReturnType<typeof preview>;
 	}
@@ -189,6 +190,7 @@
 	let retry = $state(0);
 	let dialog = $state<'references' | 'print' | 'merge'>();
 	let replacement = $state<File>();
+	let saving = $state(false);
 	let savedVersion = $state<number>();
 	let editor = $state<HTMLDivElement>();
 
@@ -199,6 +201,7 @@
 	}
 
 	function refuse(error: unknown) {
+		workspace?.lifetime.abort();
 		workspace = undefined;
 		replacement = undefined;
 		savedVersion = undefined;
@@ -220,7 +223,8 @@
 			canModify: meta.capabilities.includes('modify_content') };
 	}
 
-	async function load(nodeId: number, signal: AbortSignal) {
+	async function load(nodeId: number, lifetime: AbortController) {
+		const { signal } = lifetime;
 		try {
 			const { name, spaceId, versionId, canModify } = await driveHead(nodeId, signal);
 			signal.throwIfAborted();
@@ -231,7 +235,7 @@
 			signal.throwIfAborted();
 			workspace = {
 				name, spaceId, version: { ...target, versionToken: opened.versionToken },
-				canModify, supported, protection: versionProtection(versions, versionId), signal, report: preview(parts)
+				canModify, supported, protection: versionProtection(versions, versionId), lifetime, signal, report: preview(parts)
 			};
 		} catch (error) {
 			if (!signal.aborted) refuse(error);
@@ -255,6 +259,7 @@
 		failure = undefined;
 		dialog = undefined;
 		replacement = undefined;
+		saving = false;
 		if (!fileId || !allowed) return;
 		const lifetime = new AbortController();
 		const login = mailLoginSignal();
@@ -264,7 +269,7 @@
 		}
 		if (login.aborted) return revoke();
 		login.addEventListener('abort', revoke, { once: true });
-		void load(fileId, lifetime.signal);
+		void load(fileId, lifetime);
 		return () => {
 			login.removeEventListener('abort', revoke);
 			lifetime.abort();
@@ -276,9 +281,10 @@
 	}
 
 	async function save(current: Workspace, file: File) {
+		if (saving || workspace !== current || !canUpload(current) || !/\.docx$/i.test(file.name)
+			|| !file.size || file.size > maxPackage) unavailable();
+		saving = true;
 		try {
-			if (workspace !== current || !canUpload(current) || !/\.docx$/i.test(file.name)
-				|| !file.size || file.size > maxPackage) unavailable();
 			const contentBase64 = await new Promise<string>((resolve, reject) => {
 				const reader = new FileReader();
 				reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -311,6 +317,8 @@
 			if (!current.signal.aborted && workspace === current && error instanceof OfficeApiError
 				&& (error.code === 'revoked' || error.code === 'conflict')) refuse(error);
 			throw error;
+		} finally {
+			if (!current.signal.aborted) saving = false;
 		}
 	}
 
@@ -457,7 +465,8 @@
 			{#if upload}
 				<label>
 					{t('drive.office.upload')}
-					<input type="file" accept=".docx" onchange={event => {
+					<input type="file" accept=".docx" disabled={saving} onchange={event => {
+						if (saving) return;
 						savedVersion = undefined;
 						replacement = event.currentTarget.files?.[0];
 					}} />

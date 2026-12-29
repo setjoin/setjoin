@@ -309,7 +309,7 @@
 		}
 	}
 
-	async function openWorkbook(nodeId: number, signal: AbortSignal) {
+	async function driveHead(nodeId: number, signal: AbortSignal) {
 		const rows = await getNodesMeta([nodeId]);
 		signal.throwIfAborted();
 		const [meta] = rows;
@@ -323,15 +323,20 @@
 			typeof meta.name !== 'string' || !/\.xlsx$/i.test(meta.name)) {
 			throw new OfficeApiError('invalid-input');
 		}
+		return { versionId, title: meta.name, spaceId: meta.spaceId, writable: meta.capabilities.includes('modify_content') };
+	}
+
+	async function openWorkbook(nodeId: number, signal: AbortSignal) {
+		const { versionId, title, spaceId, writable } = await driveHead(nodeId, signal);
+		signal.throwIfAborted();
 		const target = { nodeId, versionId, family: 'xlsx' as const };
 		const opened = await openOfficeDocument(target, signal);
 		signal.throwIfAborted();
 		const preview = await previewWorkbook(opened.contentBase64, signal);
 		const protection = await readProtection(target, signal);
 		return {
-			pin: { ...target, versionToken: opened.versionToken }, title: meta.name, signal, preview, protection,
-			recalculated: false,
-			writable: meta.capabilities.includes('modify_content'), content: opened.contentBase64, changed: false
+			pin: { ...target, versionToken: opened.versionToken }, title, spaceId, signal, preview, protection,
+			recalculated: false, writable, content: opened.contentBase64, changed: false
 		};
 	}
 
@@ -379,6 +384,16 @@
 		};
 	});
 
+	$effect(() => {
+		if (!current?.changed) return;
+		function warn(event: BeforeUnloadEvent) {
+			event.preventDefault();
+			event.returnValue = true;
+		}
+		window.addEventListener('beforeunload', warn);
+		return () => window.removeEventListener('beforeunload', warn);
+	});
+
 	async function recalculate() {
 		const book = current;
 		if (!book || !writable || book.changed || busy || book.signal.aborted) return;
@@ -409,9 +424,14 @@
 		busy = true;
 		try {
 			const { nodeId, family, versionToken } = book.pin;
-			const protection = await readProtection(book.pin, book.signal);
+			const [head, protection] = await Promise.all([
+				driveHead(nodeId, book.signal), readProtection(book.pin, book.signal)
+			]);
 			book.signal.throwIfAborted();
-			if (current !== book || !writable) throw new OfficeApiError('revoked');
+			if (current !== book || !writable || !head.writable || head.spaceId !== book.spaceId) {
+				throw new OfficeApiError('revoked');
+			}
+			if (head.versionId !== baseVersionId) throw new OfficeApiError('conflict');
 			if (protection !== 'clear') {
 				current = { ...book, protection };
 				throw new OfficeApiError('invalid-input');
