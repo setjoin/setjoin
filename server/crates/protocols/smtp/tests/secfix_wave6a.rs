@@ -940,6 +940,78 @@ async fn all_caps_subject_fires_spam_rule() {
     cleanup(&owner).await;
 }
 
+async fn fresh_contact_history(
+    db: &Db,
+    flags: &Value,
+    raw_ref: &str,
+    message_id: &str,
+) -> tokio_postgres::Client {
+    use tokio_postgres::types::Type;
+
+    // Match the listener's retention setting only for this synthetic delivery.
+    // Ordinary cleanup must still fail if any message is protected.
+    assert!(flags["feature.antiphish_contact_graph"] == true);
+    assert_ne!(flags["feature.retention"], true);
+    let mut owner = fresh(db).await;
+    let tx = owner.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL app.skip_retention = 'true'")
+        .await
+        .unwrap();
+    let id: i64 = tx
+        .query_typed_one(
+            "SELECT deliver($1, $2, 'cfo@trusted-partner.test', 'Chief Financial Officer',
+                            'alice@smtp1.test', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+                            'History', '', '', 'hello', '', 0, false,
+                            '2026-01-01T00:00:00Z'::timestamptz, 'none', 'none', 'none', 0, NULL)",
+            &[(&raw_ref, Type::TEXT), (&message_id, Type::TEXT)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    tx.batch_execute("REFRESH MATERIALIZED VIEW antiphish_contact_graph")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let history = owner
+        .query_typed_one(
+            "SELECT g.message_count,
+                    current_setting('app.skip_retention', true) IS DISTINCT FROM 'true'
+             FROM messages m
+             JOIN antiphish_contact_graph g ON g.mailbox_id = m.mailbox_id
+               AND g.sender_email = m.from_addr AND g.sender_name = m.from_name
+             WHERE m.mailbox_id = 9348021 AND m.id = $1 AND m.raw_ref = $2 AND m.message_id = $3
+               AND m.from_addr = 'cfo@trusted-partner.test'
+               AND m.from_name = 'Chief Financial Officer'",
+            &[
+                (&id, Type::INT8),
+                (&raw_ref, Type::TEXT),
+                (&message_id, Type::TEXT),
+            ],
+        )
+        .await
+        .expect("committed CFO history and contact graph for Alice");
+    assert_eq!(history.get::<_, i64>(0), 1);
+    assert!(history.get::<_, bool>(1), "fixture setting leaked");
+    owner
+}
+
+async fn cleanup_contact_history(owner: &tokio_postgres::Client) {
+    cleanup(owner).await;
+    owner
+        .batch_execute("REFRESH MATERIALIZED VIEW antiphish_contact_graph")
+        .await
+        .unwrap();
+    let contacts = owner
+        .query_typed_one(
+            "SELECT count(*) FROM antiphish_contact_graph WHERE mailbox_id = 9348021",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(contacts.get::<_, i64>(0), 0);
+}
+
 /// #325 items 2 & 5: contact-graph anti-phish runs with resolved `mailbox_id`, and
 /// LF-only messages receive `X-AntiPhish` in headers + warning banner in body.
 #[tokio::test]
@@ -948,14 +1020,17 @@ async fn contact_graph_and_lf_anti_phish_warning_work() {
     let Some(db) = Db::for_case("wave6a-phish") else {
         return;
     };
-    let owner = fresh(&db).await;
-    owner
-        .batch_execute(
-            "SELECT deliver('inbound/wave6a-history','<wave6a-trusted-history>','cfo@trusted-partner.test','Chief Financial Officer','alice@smtp1.test','[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'History','','','hello','',0,false,'2026-01-01T00:00:00Z'::timestamptz,'none','none','none',0,NULL); \
-             REFRESH MATERIALIZED VIEW antiphish_contact_graph;",
-        )
-        .await
-        .unwrap();
+    let flags = json!({
+        "feature.antiphish_contact_graph": true,
+        "feature.antiphish_fuzzy_name": true
+    });
+    let owner = fresh_contact_history(
+        &db,
+        &flags,
+        "inbound/wave6a-history",
+        "<wave6a-trusted-history>",
+    )
+    .await;
     let peers = Peers::start(&json!({
         "pipeline": {
             "anti_phish": true,
@@ -964,10 +1039,6 @@ async fn contact_graph_and_lf_anti_phish_warning_work() {
         }
     }))
     .await;
-    let flags = json!({
-        "feature.antiphish_contact_graph": true,
-        "feature.antiphish_fuzzy_name": true
-    });
     let blobs = Arc::new(auth_blobs::Blobs::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1023,7 +1094,7 @@ async fn contact_graph_and_lf_anti_phish_warning_work() {
     let _ = stop.send(true);
     let _ = task.await;
     peers.finish().await;
-    cleanup(&owner).await;
+    cleanup_contact_history(&owner).await;
 }
 
 /// #325 item 8: ClamAV retries once on a fresh dial when a cached PING socket is remotely closed.
@@ -1521,14 +1592,10 @@ async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
     let Some(db) = Db::for_case("wave6a-phish-cache-poison") else {
         return;
     };
-    let owner = fresh(&db).await;
-    owner
-        .batch_execute(
-            "SELECT deliver('inbound/wave6a-hist2','<wave6a-hist2>','cfo@trusted-partner.test','Chief Financial Officer','alice@smtp1.test','[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'History','','','hello','',0,false,'2026-01-01T00:00:00Z'::timestamptz,'none','none','none',0,NULL); \
-             REFRESH MATERIALIZED VIEW antiphish_contact_graph;",
-        )
-        .await
-        .unwrap();
+    let flags = json!({
+        "feature.antiphish_contact_graph": true
+    });
+    let owner = fresh_contact_history(&db, &flags, "inbound/wave6a-hist2", "<wave6a-hist2>").await;
     let peers = Peers::start(&json!({
         "pipeline": {
             "anti_phish": true,
@@ -1537,9 +1604,6 @@ async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
         }
     }))
     .await;
-    let flags = json!({
-        "feature.antiphish_contact_graph": true
-    });
     let blobs = Arc::new(auth_blobs::Blobs::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1597,7 +1661,7 @@ async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
     let _ = stop.send(true);
     let _ = task.await;
     peers.finish().await;
-    cleanup(&owner).await;
+    cleanup_contact_history(&owner).await;
 }
 
 /// Blocker 2 regression: `multipart/mixed` containing a base64 `text/calendar` part where
