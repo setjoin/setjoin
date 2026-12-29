@@ -30,7 +30,7 @@ interface LineIssue {
 }
 
 export function isNonblank(value: unknown): value is string {
-	return typeof value === 'string' && /[^\s\p{Cc}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
+	return typeof value === 'string' && /[^\s\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
 }
 
 export function validateVoucherHeader({ companyId, reference, currency, date }: Voucher) {
