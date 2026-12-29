@@ -170,6 +170,28 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
+	it('keeps cleanup bound to the outgoing transaction on report changes, switches and revocation', async () => {
+		const released: CompanyTx[] = [];
+		const children = createRawSnippet<[CompanyTx]>((tx) => ({
+			render: () => '<span>Company content</span>',
+			setup: () => () => {
+				released.push(tx());
+			},
+		}));
+		const input = { ...props, memberships: [group, b], children };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'b' } });
+		await fireEvent.click(company('Company B'));
+		await view.rerender({ ...input, memberships: [group, { ...b, status: 'revoked' }] });
+
+		expect(released).toMatchObject([
+			{ activeCompanyId: 'a', targetCompanyId: 'a', readOnly: false },
+			{ activeCompanyId: 'a', targetCompanyId: 'b', readOnly: true },
+			{ activeCompanyId: 'b', targetCompanyId: 'b', readOnly: false },
+		]);
+	});
+
 	it('withdraws content on revocation and requires a fresh choice after reinstatement', async () => {
 		const mounted = vi.fn<(tx: CompanyTx) => void>();
 		const children = createRawSnippet<[CompanyTx]>((tx) => ({

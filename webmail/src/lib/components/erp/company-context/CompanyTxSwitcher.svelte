@@ -142,9 +142,9 @@
 				</p>
 				{#if checked}<p class="hint">{checked}</p>{/if}
 				{#if tx && children}
-					{#key companyTxScopeKey(tx)}
-						{@render children(tx)}
-					{/key}
+					{#each [tx] as scope (companyTxScopeKey(scope))}
+						{@render children(scope)}
+					{/each}
 				{/if}
 			</div>
 		</Card>
