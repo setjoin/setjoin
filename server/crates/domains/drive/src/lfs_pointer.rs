@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fmt, str::FromStr};
 
 const VERSION: &str = "version https://git-lfs.github.com/spec/v1";
+pub(crate) const EMPTY_OID: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 pub const MAX_POINTER_BYTES: usize = 1024;
 pub const MAX_BATCH_BYTES: usize = 1 << 20;
 pub const MAX_BATCH_OBJECTS: usize = 100;
