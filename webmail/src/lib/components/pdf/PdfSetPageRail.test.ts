@@ -160,6 +160,33 @@ describe('PdfSet Phase A', () => {
 		expect(document.body).toHaveFocus();
 	});
 
+	it('respects an explicit blur before a keyboard reorder renders', async () => {
+		openShell();
+		const [first] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		first.blur();
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(document.body).toHaveFocus();
+	});
+
+	it('drops the pending Delete target on a null-target blur before reinsertion', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		first.dispatchEvent(new FocusEvent('blur', { relatedTarget: null }));
+		first.dispatchEvent(new FocusEvent('focus'));
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+	});
+
 	it('does not reclaim focus when a toolbar control takes and releases it during a move', async () => {
 		openShell();
 		const [first] = railButtons();

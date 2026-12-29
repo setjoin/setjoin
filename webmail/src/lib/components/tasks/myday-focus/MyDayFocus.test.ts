@@ -130,6 +130,23 @@ describe('My Day focus', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('0 of 2 complete');
 	});
 
+	it('keeps keyboard focus through refresh but retires the button when another account reuses the ID', async () => {
+		const onComplete = vi.fn(async (request: Completion) => request);
+		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete });
+		const first = submit();
+		first.focus();
+		await fireEvent.keyDown(first, { key: ' ' });
+		await rerender(snapshot());
+		expect(first).toHaveFocus();
+
+		await rerender(snapshot('other'));
+		expect(first).not.toBeInTheDocument();
+		expect(submit()).not.toHaveFocus();
+		expect(onComplete).not.toHaveBeenCalled();
+		await fireEvent.click(submit());
+		expect(onComplete).toHaveBeenCalledExactlyOnceWith({ ...receipt, accountId: 'other' });
+	});
+
 	it('keeps locks separate when a replacement account reuses a task ID', async () => {
 		const response = Promise.withResolvers<Completion>();
 		const onComplete = vi.fn<(request: Completion) => Promise<Completion>>()

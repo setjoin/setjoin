@@ -118,6 +118,36 @@ describe('projectScopedFacets', () => {
 		expect(projectScopedFacets(scopeKey, page, { ...acl, grants: [current] })).toStrictEqual(empty);
 	});
 
+	it('checks every hit for an item against a single grant version', () => {
+		const mixed = { scopeKey, hits: [{ ...file, version: 'v1' }, file] };
+		let reads = 0;
+		const current = {
+			...grant(file),
+			get version() { return ++reads === 1 ? 'v3' : file.version; },
+		};
+		expect(projectScopedFacets(scopeKey, mixed, { ...acl, grants: [current] })).toStrictEqual(empty);
+		expect(reads).toBe(1);
+		expect(projectScopedFacets(scopeKey, mixed, acl)).toStrictEqual({
+			rows: [{ key: 'file:drive-item', kind: 'file', title: 'Agenda', snippet: 'Discussion topics' }],
+			facets: [{ kind: 'file', count: 1 }],
+		});
+	});
+
+	it('keeps the original preview decision while reading the title', () => {
+		const decision = { ...grant(file), canReadSnippet: false };
+		const hit = {
+			...file,
+			get title() { decision.canReadSnippet = true; return file.title; },
+			get snippet(): never { throw new Error('Read denied preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [decision],
+		})).toStrictEqual({
+			rows: [{ key: 'file:drive-item', kind: 'file', title: 'Agenda' }],
+			facets: [{ kind: 'file', count: 1 }],
+		});
+	});
+
 	it('uses the authorized folder kind for preview suppression, rows and counts', () => {
 		const folder: SearchHit = { ...file, kind: 'folder' };
 		let kind = folder.kind;

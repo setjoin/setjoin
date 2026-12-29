@@ -222,9 +222,10 @@
 		endError = '';
 		if (!enabled) return true;
 		if (!delegateId) delegateError = t('approvalDelegation.pick_delegate_error');
-		if (!startsAt) startError = t('approvalDelegation.start_required');
-		if (!endsAt) endError = t('approvalDelegation.end_required');
-		else if (startsAt && startsAt >= endsAt) {
+		if (!isDelegationTime(startsAt)) startError = t('approvalDelegation.start_required');
+		if (!isDelegationTime(endsAt)) endError = t('approvalDelegation.end_required');
+		// Compare wall times at the same precision without applying the browser's time zone.
+		else if (!startError && !(Date.parse(startsAt + 'Z') < Date.parse(endsAt + 'Z'))) {
 			endError = t('approvalDelegation.date_range_error');
 		}
 		return !delegateError && !startError && !endError;

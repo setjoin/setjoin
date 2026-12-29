@@ -168,9 +168,11 @@ describe('Purchasing live approval', () => {
 		expectStale();
 	});
 
-	it('retires a denied order instead of offering another approval', async () => {
+	it.each([
+		new TradeError({ status: 403 }), { status: 401 }, { status: 403 }
+	])('retires a denied order instead of offering another approval (%s)', async denial => {
 		const data = purchasing();
-		data.liveClient.purchaseOrderApprove.mockRejectedValue(new TradeError({ status: 403 }));
+		data.liveClient.purchaseOrderApprove.mockRejectedValue(denial);
 		const { rerender } = render(Page, { props: { data } });
 		await fireEvent.click(approve());
 		expectStale();

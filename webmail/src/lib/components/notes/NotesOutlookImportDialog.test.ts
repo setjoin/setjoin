@@ -44,6 +44,16 @@ afterEach(() => {
 
 describe('Outlook import batches', () => {
 	it.each([
+		{ batchId: ' ' }, { revision: 0 }, { totalItems: 11 },
+		{ totalItems: 501, importedCount: 494 }, { pendingCount: 0.5, importedCount: 3.5 }
+	])('withholds previews and writes for invalid batch metadata %o', patch => {
+		setup({ batch: { ...batch, pendingCount: 1, importedCount: 3, ...patch } });
+		expect(screen.getByRole('status')).toHaveTextContent('Unavailable');
+		expect(screen.getByRole('dialog')).not.toHaveTextContent(/Budget|Draft/);
+		expect(screen.queryByRole('button', { name: /import|existing|update|copy/i })).toBeNull();
+	});
+
+	it.each([
 		['staged', 'Pending', 'Start import'],
 		['running', 'Running', 'Continue import']
 	])('runs a %s batch with its batch revision', async (status, label, action) => {
@@ -214,6 +224,28 @@ describe('Outlook invalid note correction', () => {
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 	});
 
+	it('suspends correction retry until the complete item list returns', async () => {
+		const { onSubmit, rerender } = setup({ batch: paused, items: [missing, invalid] });
+		onSubmit.mockRejectedValueOnce(new Error());
+		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
+		await fireEvent.input(field('Source note ID'), { target: { value: 'corrected' } });
+		await fireEvent.click(button('Save correction'));
+		await screen.findByRole('button', { name: 'Retry' });
+
+		await rerender({ items: [missing] });
+		expect(button('Cancel import')).toBeDisabled();
+		expect(button('Retry')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		await rerender({ items: [missing, invalid] });
+		expect(field('Source note ID')).toHaveValue('corrected');
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
 	it('reports a rejected conflict decision even when a correction form is present', async () => {
 		const { onSubmit } = setup({ items: [missing, conflict, second] });
 		onSubmit.mockResolvedValueOnce('invalid');
@@ -370,6 +402,24 @@ describe('Outlook conflict review', () => {
 
 		await rerender({ items: [conflict, second] });
 		expect(button('Apply update')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the original decision locked when a refresh only contains another conflict', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender({ items: [second] });
+		expect(button('Cancel import')).toBeDisabled();
+		expect(button('Save as copy')).toBeDisabled();
+		pending.reject(new Error());
+		expect(await screen.findByRole('button', { name: 'Retry' })).toBeDisabled();
+
+		await rerender({ items: [second, conflict] });
+		expect(screen.getByRole('combobox')).toHaveValue(conflict.itemId);
 		await fireEvent.click(button('Retry'));
 		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();

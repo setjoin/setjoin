@@ -167,6 +167,28 @@ describe('/settings/mobile-devices', () => {
 		expect(within(second).queryByRole('button')).toBeNull();
 	});
 
+	it('keeps a wipe locked across same-account updates until a new inventory arrives', async () => {
+		const { wipe, publish } = await inventory();
+		const request = Promise.withResolvers<void>();
+		wipe.mockReturnValueOnce(request.promise);
+		await fireEvent.click(button('Remote wipe'));
+		await fireEvent.click(button('Wipe device'));
+		user.update(account => account && { ...account });
+		await tick();
+		expect(panel()).toHaveTextContent('Sending request');
+		expect(screen.queryByRole('button')).toBeNull();
+		request.resolve();
+		await request.promise;
+		await tick();
+		user.update(account => account && { ...account });
+		await tick();
+		expect(panel()).toHaveTextContent('Waiting for updated device status');
+		expect(screen.queryByRole('button')).toBeNull();
+		await publish({ devices: [{ ...phone, state: 'WipePending' }] });
+		expect(panel()).toHaveTextContent('Wipe pending');
+		expect(wipe).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a wipe locked across refreshes and gives a pending ACK priority over a late failure', async () => {
 		const { wipe, publish } = await inventory();
 		const request = Promise.withResolvers<void>();

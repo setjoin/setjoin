@@ -43,7 +43,7 @@ interface ScopedResults {
 	readonly facets: readonly { kind: SearchKind; count: number }[];
 }
 
-function validKey(value: string): boolean {
+function validKey(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
 
@@ -83,12 +83,17 @@ export function projectScopedFacets(
 	if (!Array.isArray(hits)) return { rows: [], facets: [] };
 
 	// A conflicting decision must never be resolved by grant order.
-	const grants = new SvelteMap<string, SearchGrant | null>();
+	const grants = new SvelteMap<string, Pick<SearchGrant, 'version' | 'canReadSnippet'> | null>();
 	for (let i = 0; i < decisions.length; i++) {
 		if (!Object.hasOwn(decisions, i)) return { rows: [], facets: [] };
 		const grant = decisions[i];
 		const key = itemKey(grant)?.key;
-		if (key) grants.set(key, grants.has(key) || !hasOwnRef(grant) ? null : grant);
+		if (!key) continue;
+		const version = !grants.has(key) && hasOwnRef(grant) && own(grant, 'canReadTitle') === true
+			? own(grant, 'version') : undefined;
+		grants.set(key, validKey(version)
+			? { version, canReadSnippet: own(grant, 'canReadSnippet') === true }
+			: null);
 	}
 
 	const rows: VisibleHit[] = [];
@@ -101,15 +106,13 @@ export function projectScopedFacets(
 		if (!identity) continue;
 		const { key, kind } = identity;
 		const grant = grants.get(key);
-		if (!grant || own(grant, 'canReadTitle') !== true) continue;
-		const version = grant.version;
-		if (!validKey(version) || version !== hit.version) continue;
+		if (!grant || grant.version !== own(hit, 'version')) continue;
 		const title = own(hit, 'title');
 		if (typeof title !== 'string' || !title.trim()) continue;
 
 		// Consume each grant once. Never copy raw hits, counts or denied fields.
 		grants.delete(key);
-		const snippet = own(grant, 'canReadSnippet') === true && kind !== 'folder' ? own(hit, 'snippet') : undefined;
+		const snippet = grant.canReadSnippet && kind !== 'folder' ? own(hit, 'snippet') : undefined;
 		rows.push({
 			key, kind, title,
 			...(typeof snippet === 'string' && snippet.trim() ? { snippet } : {}),

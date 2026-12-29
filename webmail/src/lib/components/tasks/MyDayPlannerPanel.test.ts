@@ -288,6 +288,24 @@ describe('My Day planner', () => {
 		expect(onChange).toHaveBeenCalledOnce();
 	});
 
+	it('retires the focused Start fresh button when another account also has unfinished tasks', async () => {
+		const onChange = vi.fn<(next: MyDayPlanner) => void>();
+		const { rerender } = render(MyDayPlannerPanel, { planner: plan(atMs - 1, 'a'), tasks, atMs, onChange });
+		const first = button('Start fresh');
+		first.focus();
+		await fireEvent.keyDown(first, { key: ' ' });
+		await rerender({ planner: plan(atMs - 1, 'a') });
+		expect(first).toHaveFocus();
+
+		const other = createMyDayPlanner('other', zone, atMs - 1, tasks);
+		await rerender({ planner: { ...other, taskIds: ['a'] } });
+		expect(first).not.toBeInTheDocument();
+		expect(button('Start fresh')).not.toHaveFocus();
+		expect(onChange).not.toHaveBeenCalled();
+		await activate(button('Start fresh'), ' ');
+		expect(onChange).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ accountId: 'other', taskIds: [] }));
+	});
+
 	it('discards local state and live text on replacement with overlapping account IDs', async () => {
 		const { rerender, container } = render(MyDayPlannerPanel, { planner: plan(atMs), tasks, atMs });
 		await fireEvent.click(tab('Overdue'));

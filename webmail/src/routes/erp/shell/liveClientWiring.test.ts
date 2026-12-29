@@ -358,7 +358,9 @@ describe('/erp/shell live access', () => {
 		expect(request).toHaveBeenCalledOnce();
 	});
 
-	it.each([new DOMException('Expired', 'AbortError'), new V030RequestError({ status: 403 })])(
+	it.each([
+		new DOMException('Expired', 'AbortError'), new V030RequestError({ status: 403 }), { status: 401 }, { status: 403 }
+	])(
 		'treats %s as stale without offering a retry', async error => {
 			const liveClient = client();
 			liveClient.companyTxEnter.mockRejectedValueOnce(error);

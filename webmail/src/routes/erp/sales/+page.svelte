@@ -12,7 +12,7 @@
 	import CreditNotePanel from '$lib/components/erp/credit-notes/CreditNotePanel.svelte';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import { locale } from '$lib/i18n';
-	import { ownData as own, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as own, routeEnabled } from '../ownData';
 
 	interface SalesSnapshot {
 		pipeline?: Omit<ComponentProps<typeof CrmLeadPipeline>, 'enabled'>;
@@ -111,8 +111,8 @@
 		]);
 	});
 	const command = $derived.by(() => {
-		if (!client || !salesOrderConfirm || !grant || !revision) return null;
-		return { client, salesOrderConfirm, grant, controller: new AbortController(), idempotencyKey: '' };
+		if (!salesOrderConfirm || !grant || !revision) return null;
+		return { salesOrderConfirm, grant, controller: new AbortController(), idempotencyKey: '' };
 	});
 	$effect.pre(() => {
 		const current = command;
@@ -122,8 +122,9 @@
 	// The panel owns localized progress and failure messages. Only a current reply may resolve.
 	async function confirmOrder({ orderId }: ConfirmationRequest) {
 		const current = command;
+		const sender = client;
 		const access = own(salesOrder, 'access');
-		if (!current || !access || orderId !== own(salesOrder, 'order')?.orderId) {
+		if (!current || !sender || !access || orderId !== own(salesOrder, 'order')?.orderId) {
 			throw new DOMException('Operation expired', 'AbortError');
 		}
 		const { signal } = current.controller;
@@ -134,11 +135,11 @@
 		};
 		current.idempotencyKey ||= crypto.randomUUID();
 		try {
-			await current.salesOrderConfirm.call(current.client, request, {
+			await current.salesOrderConfirm.call(sender, request, {
 				enabled, signal, stillCurrent, idempotencyKey: current.idempotencyKey
 			});
 		} catch (error) {
-			if (stillCurrent() && error instanceof TradeError && [401, 403].includes(error.problem.status)) {
+			if (stillCurrent() && isAccessDenied(error instanceof TradeError ? error.problem : error)) {
 				denied.add(current.grant);
 			}
 			throw error;

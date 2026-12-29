@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { getAbortSignal, tick } from 'svelte';
+	import { getAbortSignal, tick, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { Badge, Button, Card, Dialog, ListSkeleton } from '$lib/components/ui';
 	import { locale, t, type Locale } from '$lib/i18n';
@@ -69,8 +69,9 @@
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& $effectiveCaps.enabledApps.includes('mail'));
 	type RequestState = { row: PartnershipRow; status: 'sending' | 'sent' | 'failed' };
-	const owner = $derived(allowed ? {
-		user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal(),
+	const actorKey = $derived($user && JSON.stringify([$user.userId, $user.email, $user.hasMailbox]));
+	const owner = $derived(allowed && actorKey ? {
+		user: untrack(() => $user), auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal(),
 		requests: new SvelteMap<string, RequestState>()
 	} : null);
 
@@ -83,7 +84,8 @@
 		login.addEventListener('abort', () => { endedLogin = login; }, { once: true, signal: getAbortSignal() });
 	});
 
-	const rows = $derived(active ? readPartnerships(data?.eas, owner, $jmapSession) : null);
+	const snapshot = $derived(data?.eas);
+	const rows = $derived(active ? readPartnerships(snapshot, owner, $jmapSession) : null);
 	type Selection = { row: PartnershipRow; action: Action };
 	let selection = $state.raw<Selection | null>(null);
 	const selected = $derived(selection && rows?.includes(selection.row) ? selection : null);

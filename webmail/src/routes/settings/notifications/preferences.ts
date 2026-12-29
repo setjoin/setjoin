@@ -31,6 +31,12 @@ function validTime(value: unknown) {
 		/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?$/.test(value));
 }
 
+export function validQuietHours(row: Record<string, unknown>) {
+	return validTime(row.dnd_start) && validTime(row.dnd_end) &&
+		typeof row.dnd_days === 'number' && Number.isInteger(row.dnd_days) &&
+		row.dnd_days >= 0 && row.dnd_days <= 127;
+}
+
 function normalizeTime(value: string | null | undefined): string {
 	if (!value) return '';
 	const match = /^(\d{2}):(\d{2})/.exec(value);
@@ -47,9 +53,7 @@ function isNotificationPrefs(value: unknown): value is NotificationPrefs {
 		typeof row.push_enabled === 'boolean' &&
 		typeof row.push_sound === 'string' &&
 		typeof row.stop_push_when_desktop_online === 'boolean' &&
-		validTime(row.dnd_start) && validTime(row.dnd_end) &&
-		typeof row.dnd_days === 'number' && Number.isInteger(row.dnd_days) &&
-		row.dnd_days >= 0 && row.dnd_days <= 127 &&
+		validQuietHours(row) &&
 		(row.mail_notifications === 'all' || row.mail_notifications === 'important' || row.mail_notifications === 'off') &&
 		typeof row.calendar_reminders === 'boolean' &&
 		typeof row.task_reminders === 'boolean'

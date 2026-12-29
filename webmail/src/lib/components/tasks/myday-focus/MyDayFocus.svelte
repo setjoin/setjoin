@@ -77,6 +77,7 @@
 	}
 </script>
 
+{#key accountId}
 <section lang={$locale} aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">{labels.title}</h2>
@@ -137,6 +138,7 @@
 		{/if}
 	{/if}
 </section>
+{/key}
 
 <style>
 	section {

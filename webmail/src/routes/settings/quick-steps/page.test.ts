@@ -947,6 +947,18 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(saveQuickStep).not.toHaveBeenCalled();
 	});
 
+	it('preserves the draft when authentication refreshes for the same owner', async () => {
+		render(QuickStepsPage);
+		await screen.findByText('File receipt');
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipts' } });
+		authResolution.set({ state: 'authenticated', attempt: 2, user: { ...actor } });
+		await tick();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipts');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
+	});
+
 	it('keeps the draft through a language switch and withdraws it when authentication ends', async () => {
 		render(QuickStepsPage);
 		await screen.findByText('File receipt');
