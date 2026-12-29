@@ -15,7 +15,7 @@
 	import { createWasmHostAdapter, type WasmHostOptions } from '$lib/components/pdfset/wasm-viewport/wasmHostAdapter';
 	import { renderWorkerTile, type WasmQualification } from '$lib/components/pdfset/wasm-viewport/wasmWorker';
 	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
-	import { locale } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { visibleSuiteApps } from '$lib/nav/suiteApps';
 	import { pdfLabels } from '$lib/pdf/labels';
 	import { applyCommand, createHistory } from '$lib/pdf/operations';
@@ -189,7 +189,7 @@
 	<div class="pdf-set">
 		{#if data?.pdf}
 			<section class="summary">
-				<h1>PdfSet / <span lang="zh">版集</span></h1>
+				<h1>PdfSet / <span lang="zh">{t('suite.app.pdf.formal')}</span></h1>
 				{#if viewer.kind === 'document'}
 					<div class="checks" role="status">
 						<h2>{copy.summary}</h2>
