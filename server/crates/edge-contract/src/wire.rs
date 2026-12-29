@@ -132,14 +132,14 @@ where
         type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a rule parameter object with unique keys")
+            f.write_str("an object with unique keys")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut fields = BTreeMap::new();
             while let Some((key, value)) = map.next_entry()? {
                 if fields.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("duplicate rule parameter"));
+                    return Err(serde::de::Error::custom("duplicate object key"));
                 }
             }
             Ok(fields)
@@ -155,10 +155,50 @@ pub(crate) fn rule_params<'de, D: serde::Deserializer<'de>>(
     unique_rule_map(deserializer).map(Some)
 }
 
+pub(crate) fn preference_extras<S: serde::Serializer>(
+    extra: &BTreeMap<String, serde_json::Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    for field in [
+        "defaultView",
+        "readingPane",
+        "senderImages",
+        "extSenderWarning",
+        "smartMute",
+        "undoSendDelay",
+        "offlineWindow",
+    ] {
+        if extra.contains_key(field) {
+            return Err(serde::ser::Error::custom("reserved view preference key"));
+        }
+    }
+    serde::Serialize::serialize(extra, serializer)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::generated::*;
     use serde_json::json;
+
+    #[test]
+    fn preference_extras_cannot_shadow_typed_fields() -> Result<(), serde_json::Error> {
+        let valid = json!({"senderImages":false,"defaultView":null,"custom":null});
+        let mut prefs: ViewPreferences = serde_json::from_value(valid.clone())?;
+        assert_eq!(serde_json::to_value(&prefs)?, valid);
+        for key in ["senderImages", "defaultView", "undoSendDelay"] {
+            prefs.extra.insert(key.to_owned(), json!(true));
+            assert!(serde_json::to_string(&prefs).is_err(), "{key}");
+            assert!(serde_json::to_value(&prefs).is_err(), "{key}");
+            prefs.extra.remove(key);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preference_extras_reject_duplicate_decoded_keys() {
+        let wire = r#"{"custom":null,"c\u0075stom":true}"#;
+        assert!(serde_json::from_str::<ViewPreferences>(wire).is_err());
+    }
 
     #[test]
     fn duplicate_forwarding_fields_cannot_fall_back_to_bindings() -> Result<(), serde_json::Error> {
