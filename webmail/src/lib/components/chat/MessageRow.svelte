@@ -1,13 +1,14 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 	// The timeline and thread can both render the same root.
 	const pendingMutations = new SvelteSet<string>();
 	const pendingReactions = new SvelteSet<string>();
 	const pendingPins = new SvelteSet<string>();
-	const pendingSaves = new SvelteSet<string>();
+	const pendingSaves = new SvelteMap<string, symbol>();
+	const bookmarks = new SvelteMap<string, { views: number; saved: boolean }>();
 
 	// A null author ID is shared by remote senders and system markers.
 	export const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -38,6 +39,8 @@
 	import { chatStore, chatErrorMessage, chatErrorReason, type StoreMessage } from '$lib/chat/store.svelte';
 	import { renderChatMarkdown } from '$lib/chat/markdown';
 	import { authGeneration } from '$lib/stores/auth';
+	import { untrack } from 'svelte';
+	import { get } from 'svelte/store';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
@@ -121,34 +124,54 @@
 	let canSave = $derived(isLive);
 	let canTranslate = $derived(isLive);
 	let hasOverflow = $derived(canPin || canSave || canTranslate || canEdit || canDelete);
-	let saved = $state(false);
+	const saveOwner = Symbol();
+	const confirmedSave = $derived(bookmarks.get(rowKey)?.saved ?? false);
+	const saved = $derived(pendingSaves.get(rowKey) === saveOwner ? !confirmedSave : confirmedSave);
 	const pinPending = $derived(pendingPins.has(rowKey));
 	const savePending = $derived(pendingSaves.has(rowKey));
+
+	$effect(() => {
+		const key = rowKey;
+		untrack(() => {
+			const bookmark = bookmarks.get(key);
+			if (bookmark) bookmark.views++;
+			else bookmarks.set(key, { views: 1, saved: false });
+		});
+		return () => {
+			const bookmark = bookmarks.get(key);
+			if (bookmark && --bookmark.views === 0) bookmarks.delete(key);
+		};
+	});
 
 	async function doTogglePin(): Promise<void> {
 		if (pinPending || !canPin) return;
 		moreOpen = false;
-		const rows = chatStore.messagesByChannel[channelId];
+		const cid = channelId;
+		const generation = $authGeneration;
+		const rows = chatStore.messagesByChannel[cid];
 		if (!rows) return;
 		const key = rowKey;
 		pendingPins.add(key);
 		const id = message.messageId;
-		const idx = rows.findIndex((r) => r.messageId === id);
+		const idx = rows.findIndex((r) => r.channelId === cid && r.messageId === id);
 		const seq = rows[idx]?.seq;
-		const currentIndex = () => rows.findIndex((r) => r.messageId === id && r.seq === seq);
 		const before = idx >= 0 ? rows[idx].pinned : undefined;
 		if (idx >= 0) rows[idx] = { ...rows[idx], pinned: !before };
+		function settle(pinned: StoreMessage['pinned']) {
+			const current = chatStore.messagesByChannel[cid];
+			if (!current || idx < 0 || generation !== get(authGeneration)) return;
+			const index = current.findIndex((r) => r.channelId === cid && r.messageId === id && r.seq === seq && r.pinned === !before);
+			if (index >= 0) current[index] = { ...current[index], pinned };
+		}
 		try {
 			const { pinned } = await chatApi.togglePin(id);
-			const cur = currentIndex();
-			if (cur >= 0) rows[cur] = { ...rows[cur], pinned };
+			settle(pinned);
 		} catch (err) {
-			const cur = currentIndex();
-			if (cur >= 0) rows[cur] = { ...rows[cur], pinned: before };
+			settle(before);
 			// [UX #7/#14, pipeline review] doTogglePin used to re-throw into this
 			// bare onclick handler — an unhandled promise rejection with no user
 			// feedback. Toast instead, matching the standard chat error idiom.
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
 			pendingPins.delete(key);
 		}
@@ -158,15 +181,13 @@
 		if (savePending || !canSave) return;
 		moreOpen = false;
 		const key = rowKey;
-		pendingSaves.add(key);
-		const before = saved;
-		saved = !before;
+		pendingSaves.set(key, saveOwner);
 		try {
 			const res = await chatApi.toggleSave(message.messageId);
-			saved = res.saved;
+			const bookmark = bookmarks.get(key);
+			if (bookmark) bookmarks.set(key, { ...bookmark, saved: res.saved });
 		} catch (err) {
-			saved = before;
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (bookmarks.has(key)) showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
 			pendingSaves.delete(key);
 		}

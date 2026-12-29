@@ -83,7 +83,7 @@
 	let containerEl = $state<HTMLDivElement | undefined>();
 
 	// ── top-level messages, ascending ─────────────────────────────────────
-	let messages = $derived((chatStore.messagesByChannel[channelId] ?? []).filter((m) => m.parentMessageId == null));
+	let messages = $derived((chatStore.messagesByChannel[channelId] ?? []).filter((m) => m.channelId === channelId && m.parentMessageId == null));
 
 	// ── "New" divider — frozen at the lastReadSeq this session started with ──
 	let frozenLastReadSeq = $state(0);

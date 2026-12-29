@@ -117,6 +117,7 @@
 	let lastKey: string | null = null;
 	let sheetRevision = 0;
 	let initialNotif: typeof notifLevel;
+	let savedNotif: typeof notifLevel | undefined;
 	let initialPost: typeof postPermission;
 	let initialBroadcast: typeof broadcastPermission;
 	$effect.pre(() => {
@@ -128,6 +129,7 @@
 		invalidateGuestPreview();
 		if (!open) return;
 		initialNotif = editNotif = notifLevel;
+		savedNotif = undefined;
 		initialPost = editPost = postPermission;
 		initialBroadcast = editBroadcast = broadcastPermission;
 	});
@@ -263,13 +265,20 @@
 		if (!open || saving) return;
 		const owner = sheetRevision;
 		const cid = channelId;
+		const notif = editNotif;
+		const changeNotif = savedNotif === undefined
+			? notif !== initialNotif && notif !== notifLevel
+			: notif !== savedNotif;
 		const changePost = canManage && editPost !== initialPost;
 		const changeBroadcast = canManage && editBroadcast !== initialBroadcast;
 		const key = `save:${scope}`;
 		pending.add(key);
 		try {
-			if (editNotif !== initialNotif && editNotif !== notifLevel) await chatApi.setChannelNotif(cid, editNotif);
-			if (owner !== sheetRevision) return;
+			if (changeNotif) {
+				await chatApi.setChannelNotif(cid, notif);
+				if (owner !== sheetRevision) return;
+				savedNotif = notif;
+			}
 			if (canManage && kind === 'channel' && (changePost || changeBroadcast)) {
 				await chatApi.updateChannel(cid, {
 					postPermission: changePost ? editPost : postPermission,

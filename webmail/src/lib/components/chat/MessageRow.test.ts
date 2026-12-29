@@ -491,6 +491,21 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 			expect(chatStore.messagesByChannel[1][0].pinned).toBe(false);
 		});
 
+		it('rolls back the optimistic pin when history prepends a replacement array', async () => {
+			const request = Promise.withResolvers<{ pinned: boolean }>();
+			vi.mocked(chatApi.togglePin).mockReturnValueOnce(request.promise);
+			const message = msg({ messageId: 5, seq: 5, pinned: false });
+			chatStore.messagesByChannel[1] = [message];
+			render(MessageRow, { ...baseProps, message, canModerate: true });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText('Pin message'));
+			expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
+			chatStore.messagesByChannel[1] = [msg({ pinned: true }), ...chatStore.messagesByChannel[1]];
+			request.reject(chatError('BZ161', 'access denied'));
+			await waitFor(() => expect(toasts.at(-1)?.message).toBe('access denied'));
+			expect(chatStore.messagesByChannel[1].map((row) => row.pinned)).toEqual([true, false]);
+		});
+
 		it.each(['receipt', 'rollback'])('keeps a newer replayed pin state after a late %s', async (outcome) => {
 			const request = Promise.withResolvers<{ pinned: boolean }>();
 			vi.mocked(chatApi.togglePin).mockReturnValueOnce(request.promise);
@@ -549,6 +564,19 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
 		expect(toasts.at(-1)?.message).toBe('access denied');
 		clearToasts();
+	});
+
+	it('shares confirmed bookmarks between the timeline and thread in both directions', async () => {
+		vi.mocked(chatApi.toggleSave).mockResolvedValueOnce({ saved: true }).mockResolvedValueOnce({ saved: false });
+		const timeline = within(render(MessageRow, { ...baseProps, message: msg() }).container);
+		const thread = within(render(MessageRow, { ...baseProps, message: msg() }).container);
+		await fireEvent.click(timeline.getByLabelText('More actions'));
+		await fireEvent.click(timeline.getByText('Save message'));
+		await fireEvent.click(thread.getByLabelText('More actions'));
+		await fireEvent.click(await thread.findByText('Remove from saved'));
+		await fireEvent.click(timeline.getByLabelText('More actions'));
+		expect(await timeline.findByText('Save message')).toBeEnabled();
+		expect(chatApi.toggleSave).toHaveBeenCalledTimes(2);
 	});
 
 	it('save is offered to every member and calls chatApi.toggleSave, flipping the label', async () => {

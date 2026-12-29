@@ -61,6 +61,11 @@
 	let prevKey: { scope: string; generation: number } | undefined;
 	onDestroy(() => { prevKey = undefined; });
 
+	function belongsToThread(row: chatApi.ChatMessage): boolean {
+		return row.channelId === channelId &&
+			(row.messageId === parentId ? row.parentMessageId === null : row.parentMessageId === parentId);
+	}
+
 	$effect.pre(() => {
 		const pid = parentId;
 		const cid = channelId;
@@ -80,7 +85,7 @@
 			.then((rows) => {
 				if (prevKey !== key) return;
 				seedRows = rows
-					.filter((m) => m.channelId === cid && (m.messageId === pid || m.parentMessageId === pid))
+					.filter(belongsToThread)
 					.map((m) => ({ ...m, status: 'sent' as const }));
 			})
 			.catch(() => {
@@ -100,7 +105,7 @@
 
 	let rows = $derived.by(() => {
 		const channelRows = chatStore.messagesByChannel[channelId] ?? [];
-		const live = channelRows.filter((r) => r.messageId === parentId || r.parentMessageId === parentId);
+		const live = channelRows.filter(belongsToThread);
 		const byId = new SvelteMap<number, StoreMessage>();
 		for (const r of seedRows) byId.set(r.messageId, r);
 		for (const r of live) {

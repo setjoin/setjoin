@@ -120,6 +120,7 @@
 	}
 
 	function handleFileInputChange(e: Event & { currentTarget: HTMLInputElement }): void {
+		if (e.currentTarget !== fileInputEl) return;
 		const files = Array.from(e.currentTarget.files ?? []);
 		addFiles(files);
 		// M16: reset so picking the SAME file again re-fires change (mobile camera
@@ -470,6 +471,7 @@
 
 	let mentionOpen = $state(false);
 	let mentionStart = $state(0);
+	let mentionEnd = 0;
 	let mentionIndex = $state(0);
 	let mentionCandidates = $state<MentionCandidate[]>([]);
 	let mentionRequestId = 0;
@@ -602,15 +604,19 @@
 		const token = currentMentionToken(value, cursor);
 		if (token) {
 			mentionStart = token.start;
+			mentionEnd = cursor;
 			void searchMentions(token.query);
 		}
 	}
 
 	function selectMention(cand: MentionCandidate | undefined): void {
 		if (!cand) return;
-		const cursor = taEl?.selectionStart ?? value.length;
+		if (taEl?.selectionStart !== mentionEnd || taEl.selectionEnd !== mentionEnd) {
+			closeMentions();
+			return;
+		}
 		const before = value.slice(0, mentionStart);
-		const after = value.slice(cursor);
+		const after = value.slice(mentionEnd);
 		const inserted = `@${cand.insertText} `;
 		const newPos = (before + inserted).length;
 		updateDraft(before + inserted + after, newPos, mentionStart);
@@ -827,14 +833,16 @@
 				onpaste={handlePaste}
 			></textarea>
 			{#if chatStore.attachmentsEnabled}
-				<input
-					type="file"
-					multiple
-					hidden
-					bind:this={fileInputEl}
-					onchange={handleFileInputChange}
-					data-testid="composer-file-input"
-				/>
+				{#key draftKey}
+					<input
+						type="file"
+						multiple
+						hidden
+						bind:this={fileInputEl}
+						onchange={handleFileInputChange}
+						data-testid="composer-file-input"
+					/>
+				{/key}
 				<Tooltip text={noAttachments ? t('chat.federation.attachDisabled') : ''}>
 					<button
 						type="button"

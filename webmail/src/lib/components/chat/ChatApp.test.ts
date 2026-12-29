@@ -25,6 +25,7 @@ const joinChannel = vi.fn();
 const openDM = vi.fn();
 const openFederatedDM = vi.fn();
 const listMessages = vi.fn();
+const searchMessages = vi.fn();
 const threadMessages = vi.fn();
 const sinceMessages = vi.fn();
 // A3 QoL Task 15: Composer's onMount now calls chatStore.loadScheduled() (the
@@ -50,6 +51,7 @@ vi.mock('$lib/chat/api', async () => {
 		openDM: (...a: unknown[]) => openDM(...a),
 		openFederatedDM: (...a: unknown[]) => openFederatedDM(...a),
 		listMessages: (...a: unknown[]) => listMessages(...a),
+		searchMessages: (...a: unknown[]) => searchMessages(...a),
 		threadMessages: (...a: unknown[]) => threadMessages(...a),
 		sinceMessages: (...a: unknown[]) => sinceMessages(...a),
 		listScheduled: (...a: unknown[]) => listScheduled(...a),
@@ -1088,6 +1090,24 @@ describe('ChatApp', () => {
 		expect(dialog.getByLabelText('Address')).toHaveValue('');
 	});
 
+	it('does not resubmit a previous login’s chat search when the next conversation list loads', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		searchMessages.mockResolvedValue([]);
+		render(ChatApp);
+		const input = await screen.findByPlaceholderText('Search messages');
+		await fireEvent.input(input, { target: { value: 'private query' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(searchMessages).toHaveBeenCalledExactlyOnceWith('private query', {}));
+
+		listConversations.mockResolvedValue({ conversations: [conv({ name: 'fresh room' })], attachmentsEnabled: true });
+		endLogin();
+		user.set({ email: 'new@example.test', displayName: 'New', userId: 77, isAdmin: false, hasMailbox: true, accountType: 'member' });
+		await screen.findByText('fresh room');
+		expect(screen.queryByDisplayValue('private query')).toBeNull();
+		expect(searchMessages).toHaveBeenCalledTimes(1);
+	});
+
 	it('ignores the first login’s late DM after returning as the same actor', async () => {
 		verified();
 		directory([alex]);
@@ -1282,6 +1302,32 @@ describe('ChatApp', () => {
 			render(ChatApp);
 
 			await waitFor(() => expect(chatStore.selfUserId).toBe(42));
+		});
+
+		it('ignores a legacy roster lookup after another login resolves the same name by ID', async () => {
+			const late = Promise.withResolvers<typeof members>();
+			user.set({ email: 'old@example.test', displayName: 'Me', isAdmin: false, hasMailbox: true });
+			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 2, kind: 'dm', name: 'Team', memberIds: [42, 43] })], attachmentsEnabled: true });
+			listMembers.mockReturnValueOnce(late.promise);
+			render(ChatApp);
+			await waitFor(() => expect(listMembers).toHaveBeenCalledWith(2));
+			endLogin();
+			user.set({ email: 'new@example.test', displayName: 'Me', isAdmin: false, hasMailbox: true, userId: 77 });
+			await waitFor(() => expect(chatStore.selfUserId).toBe(77));
+			late.resolve(members);
+			await late.promise;
+			await tick();
+			expect(chatStore.selfUserId).toBe(77);
+		});
+
+		it('leaves self unresolved for ambiguous legacy roster names', async () => {
+			user.set({ email: 'me@example.test', displayName: 'Me', isAdmin: false, hasMailbox: true });
+			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 2, kind: 'dm', name: 'Team', memberIds: [42, 43] })], attachmentsEnabled: true });
+			listMembers.mockResolvedValue(members.map((m) => ({ ...m, displayName: 'Me' })));
+			render(ChatApp);
+			await waitFor(() => expect(listMembers).toHaveBeenCalledWith(2));
+			await tick();
+			expect(chatStore.selfUserId).toBeNull();
 		});
 
 		it('falls back to the displayName match only when $user.userId is absent (old-gateway compatibility)', async () => {
