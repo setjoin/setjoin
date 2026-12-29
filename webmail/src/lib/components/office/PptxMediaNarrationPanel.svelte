@@ -129,6 +129,7 @@
 			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || ids.has(id)) return false;
 			if (typeof clip.name !== 'string' || (clip.kind !== 'audio' && clip.kind !== 'video') ||
 				typeof clip.durationMs !== 'number' || typeof clip.startMs !== 'number' || typeof clip.endMs !== 'number' ||
+				typeof clip.volume !== 'number' ||
 				typeof clip.muted !== 'boolean' || typeof clip.looping !== 'boolean' || typeof clip.autoplay !== 'boolean') return false;
 			if (clip.captions !== undefined && (typeof clip.captions?.language !== 'string' ||
 				typeof clip.captions.webvtt !== 'string')) return false;

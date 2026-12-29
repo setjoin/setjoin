@@ -161,6 +161,30 @@ describe('purchase order budget preview', () => {
 		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
 	});
 
+	it('keeps separate amounts in an initial draft visibly invalid', () => {
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '12\r\n34' } });
+		const input = screen.getByRole('textbox');
+		expect(input).toHaveValue('12 34');
+		expect(input).toBeInvalid();
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
+	it('prevents a multiline paste from joining digits and routing a different amount', async () => {
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '100' } });
+		const input = screen.getByRole<HTMLInputElement>('textbox');
+		expect(screen.getByRole('status')).toHaveTextContent('Morgan');
+		input.setSelectionRange(1, 3);
+		const paste = Object.assign(new Event('paste', { bubbles: true, cancelable: true }), {
+			clipboardData: { getData: () => '2\n34' }
+		});
+		await fireEvent(input, paste);
+		expect(paste.defaultPrevented).toBe(true);
+		expect(input).toHaveValue('12 34');
+		expect(input).toBeInvalid();
+		expect(screen.getByRole('status')).toHaveTextContent('two decimal places');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
 	it('formats large caps and distinguishes adjacent tier and budget boundaries to the cent', async () => {
 		const cap = 900_719_925_474_099_301n;
 		render(PurchaseOrderBudget, {

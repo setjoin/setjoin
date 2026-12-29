@@ -89,6 +89,30 @@ describe('OfficeDeckBridge', () => {
 		expectBlank(bridge);
 	});
 
+	it.each([0, 12])('keeps older reads fenced after rejecting presenter %s', presenterParticipantId => {
+		const bridge = start();
+		const connection = bridge.connection;
+		const denied = { ...checkpoint, checkpointSeq: 6, presenterParticipantId };
+		expect(bridge.applyCheckpoint(connection, denied, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.applyCheckpoint(connection, { ...checkpoint, checkpointSeq: 5 }, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.applyCheckpoint(connection, {
+			...checkpoint, checkpointSeq: 7, presenterGeneration: 3,
+		}, slides)).toBe(true);
+		expect(bridge.currentIndex).toBe(1);
+	});
+
+	it('retains a new generation while waiting for its presenter identity', () => {
+		const bridge = start();
+		const next = { ...checkpoint, checkpointSeq: 5, presenterGeneration: 3 };
+		expect(bridge.applyCheckpoint(bridge.connection, { ...next, presenterParticipantId: 0 }, slides)).toBe(false);
+		expect(bridge.applyCheckpoint(bridge.connection, { ...checkpoint, checkpointSeq: 6 }, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.applyCheckpoint(bridge.connection, { ...next, checkpointSeq: 7 }, slides)).toBe(true);
+		expect(bridge.currentIndex).toBe(1);
+	});
+
 	it('requires a fresh read after reconnect even if Meet reuses the generation', () => {
 		const bridge = start();
 		const old = bridge.connection;

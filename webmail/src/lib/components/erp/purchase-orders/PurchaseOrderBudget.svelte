@@ -16,7 +16,7 @@
 	}: Props = $props();
 
 	const context = $derived({ enabled, activeCompanyId, authenticatedUserId, revoked, policy });
-	let total = $state(untrack(() => initialTotal));
+	let total = $state(untrack(() => singleLineTotal(initialTotal)));
 	const check = $derived(validatePurchaseOrder({ ...context, total }));
 	const copy = $derived(messages[$locale]);
 	const statusId = $props.id();
@@ -24,6 +24,22 @@
 	const available = $derived(
 		check.status !== 'disabled' && check.status !== 'revoked' && check.status !== 'invalidPolicy'
 	);
+
+	// A single-line input strips CR and LF, which can join two amounts into one.
+	function singleLineTotal(text: string): string {
+		return typeof text === 'string' ? text.replace(/\r\n?|\n/g, ' ') : text;
+	}
+
+	function pasteTotal(event: ClipboardEvent) {
+		const input = event.target;
+		if (!(input instanceof HTMLInputElement) || !event.clipboardData) return;
+		const text = event.clipboardData.getData('text/plain');
+		const separated = singleLineTotal(text);
+		if (separated === text) return;
+		event.preventDefault();
+		input.setRangeText(separated);
+		total = input.value;
+	}
 
 	// Seed only the original authorized draft. Never replay it when access returns.
 	let prevKey: string | null | undefined;
@@ -69,7 +85,7 @@
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card title={copy.title}>
-			<div class="budget">
+			<div class="budget" onpaste={pasteTotal}>
 				{#if display && policy}
 					<dl>
 						<div>

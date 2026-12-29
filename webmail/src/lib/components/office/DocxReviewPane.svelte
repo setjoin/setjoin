@@ -64,13 +64,40 @@
 		}
 	}));
 
-	$effect(() => {
+	const replyKeys = $derived.by(() => {
+		const keys: Record<number, Message & { parentId?: number }> = {};
+		if (!writable || !replyTargets?.size) return keys;
+		function remember({ id, author, timestampUtc, body }: Message, parentId?: number) {
+			keys[id] = { id, author, timestampUtc, body, parentId };
+		}
+		for (const item of items) {
+			if (item.kind !== 'comment') continue;
+			remember(item);
+			for (const child of item.replies) remember(child, child.parentId);
+		}
+		return keys;
+	});
+	let prevKey: typeof replyKeys | undefined;
+	function sameThread(id: number): boolean {
+		const before = prevKey?.[id];
+		const after = replyKeys[id];
+		return !!before && !!after && before.author === after.author && before.body === after.body &&
+			before.timestampUtc === after.timestampUtc && before.parentId === after.parentId &&
+			(after.parentId === undefined || sameThread(after.parentId));
+	}
+	$effect.pre(() => {
+		if (replyKeys === prevKey) return;
 		if (!writable) {
 			drafts = {};
 			pending = null;
 			notice = '';
 			failure = '';
+		} else {
+			for (const id of Object.keys(drafts).map(Number)) {
+				if (!replyTargets?.has(id) || !sameThread(id)) delete drafts[id];
+			}
 		}
+		prevKey = replyKeys;
 	});
 
 	function focusItem(index: number) {

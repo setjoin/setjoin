@@ -228,6 +228,50 @@ describe('DriveApp', () => {
 		expect(screen.queryByRole('tree')).toBeNull();
 	});
 
+	it('keeps a pending folder navigation when a trash receipt arrives from the previous folder', async () => {
+		const write = Promise.withResolvers<void>();
+		const navigation = Promise.withResolvers<unknown[]>();
+		h.trashNode.mockReturnValueOnce(write.promise);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getAllByLabelText('Move to trash')[1]);
+		expect(h.trashNode).toHaveBeenCalledWith(file.id);
+		h.tree.mockClear().mockReturnValueOnce(navigation.promise);
+		await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+		expect(h.tree).toHaveBeenCalledWith(space.id, { parent: folder.id, deleted: false });
+
+		write.resolve();
+		await write.promise;
+		await tick();
+		navigation.resolve([{ ...file, id: 99, parentId: folder.id, name: 'InsidePlans.docx' }]);
+		await screen.findByText('InsidePlans.docx');
+		expect(h.tree).toHaveBeenCalledOnce();
+		expect(screen.queryByText(/Roadmap\.docx/)).toBeNull();
+	});
+
+	it('retires an old trash receipt after leaving and returning to the same space', async () => {
+		const write = Promise.withResolvers<void>();
+		h.trashNode.mockReturnValueOnce(write.promise);
+		h.listSpaces.mockResolvedValue([space, { ...space, id: 8, name: 'Design' }]);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getAllByLabelText('Move to trash')[1]);
+		expect(h.trashNode).toHaveBeenCalledWith(file.id);
+		h.tree.mockResolvedValue([{ ...file, name: 'Design.docx' }]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Design' }));
+		await screen.findByText('Design.docx');
+		h.tree.mockResolvedValue([{ ...file, name: 'Current.docx' }]);
+		await fireEvent.click(screen.getByRole('button', { name: space.name }));
+		await screen.findByText('Current.docx');
+
+		h.tree.mockClear();
+		write.resolve();
+		await write.promise;
+		await tick();
+		expect(h.tree).not.toHaveBeenCalled();
+		expect(screen.queryByText(/Roadmap\.docx/)).toBeNull();
+	});
+
 	function renderSignedIn() {
 		const signedIn = vi.spyOn(authenticated, 'subscribe').mockImplementation(writable(true).subscribe);
 		user.set({ email: 'first@example.test', userId: 1, isAdmin: false, hasMailbox: true });
@@ -342,8 +386,30 @@ describe('DriveApp', () => {
 		} finally { await view.close(); }
 	});
 
+	it.each([
+		{ kind: 'folder', nodeId: '91', spaceId: '7', nodeKind: 'folder' },
+		{ kind: 'file', nodeId: '11', spaceId: '8', nodeKind: 'folder' },
+		{ kind: 'file', nodeId: '11', spaceId: '7', nodeKind: 'file' },
+	])('rejects a $kind search result with mismatched folder access ($spaceId/$nodeId, $nodeKind)', async ({ kind, ...detail }) => {
+		h.searchNodes.mockResolvedValue({ items: [kind === 'folder' ? folder : { ...file, parentId: folder.id }] });
+		h.getNodeAccess.mockResolvedValueOnce({ ...detail, nodeName: 'Other folder', capabilities: ['create_child'] });
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.input(screen.getByRole('searchbox', { name: 'Search files' }), {
+			target: { value: kind === 'folder' ? 'plans' : 'road' },
+		});
+		await vi.waitFor(() => expect(document.querySelector('.drive-app__search-row')).toBeTruthy());
+		h.tree.mockClear();
+		await fireEvent.click(document.querySelector('.drive-app__search-row')!);
+		await screen.findByRole('alert');
+		expect(h.getNodeAccess).toHaveBeenCalledWith(folder.id);
+		expect(h.tree).not.toHaveBeenCalled();
+		expect(screen.queryByText('Other folder')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull();
+	});
+
 	it.each(['folder', 'file'])('stops a pending %s search navigation before reading a folder under another login', async kind => {
-		const pending = Promise.withResolvers<{ nodeId: string; spaceId: string; capabilities: string[] }>();
+		const pending = Promise.withResolvers<{ nodeId: string; spaceId: string; nodeKind: 'folder'; capabilities: string[] }>();
 		h.getNodeAccess.mockReturnValueOnce(pending.promise);
 		h.searchNodes.mockResolvedValue({ items: [
 			kind === 'folder' ? folder : { ...file, parentId: folder.id, sizeBytes: file.size },
@@ -359,7 +425,7 @@ describe('DriveApp', () => {
 			expect(h.getNodeAccess).toHaveBeenCalledWith(folder.id);
 			await view.switchAccount();
 			h.tree.mockClear();
-			pending.resolve({ nodeId: String(folder.id), spaceId: String(space.id), capabilities: ['list_children'] });
+			pending.resolve({ nodeId: String(folder.id), spaceId: String(space.id), nodeKind: 'folder', capabilities: ['list_children'] });
 			await pending.promise;
 			await tick();
 			expect(h.tree).not.toHaveBeenCalled();
@@ -458,6 +524,46 @@ describe('DriveApp', () => {
 		const confirmDialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
 		await fireEvent.click(confirmDialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await vi.waitFor(() => expect(h.destroyNode).toHaveBeenCalledWith(11));
+	});
+
+	it.each(['permission loss', 'rename during deletion'])('dismisses a permanent deletion confirmation after sync reports %s', async change => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const write = Promise.withResolvers<void>();
+		h.tree.mockResolvedValue([file]);
+		const view = render(DriveApp);
+		try {
+			await screen.findByText(file.name);
+			await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Delete permanently' }));
+			const dialog = screen.getByRole('dialog', { name: 'Delete permanently' });
+			const renamed = change === 'rename during deletion';
+			if (renamed) {
+				h.destroyNode.mockReturnValueOnce(write.promise);
+				await fireEvent.click(dialog.querySelector('.sj-btn--danger')!);
+				expect(h.destroyNode).toHaveBeenCalledWith(file.id);
+			}
+			const fresh = renamed ? { ...file, name: 'Revised.docx' } : { ...file, capabilities: ['read_metadata'] };
+			h.changesPage.mockResolvedValueOnce({ changed: [{ seq: 9 }], newState: 9, hasMore: false, bytes: 60 });
+			h.treePage.mockResolvedValueOnce({ nodes: [fresh], head: 9, hasMore: false, bytes: 80 });
+			const coordinator = getWebmailSyncCoordinator('member');
+			coordinator.handleWakeup({ scopeKind: 'space', scopeId: '7', seq: 9 });
+			await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+			await coordinator.flush();
+			await vi.waitFor(() => expect(dialog).not.toBeInTheDocument());
+			expect(screen.getByText(fresh.name)).toBeInTheDocument();
+			if (renamed) {
+				await fireEvent.click(screen.getByRole('button', { name: 'Delete permanently' }));
+				const next = screen.getByRole('dialog', { name: 'Delete permanently' });
+				expect(next.querySelector('.sj-btn--danger')).toBeEnabled();
+				write.resolve();
+				await write.promise;
+				await tick();
+				expect(next).toBeInTheDocument();
+				expect(next).toHaveTextContent(fresh.name);
+			} else {
+				expect(h.destroyNode).not.toHaveBeenCalled();
+			}
+		} finally { await view.unmount(); }
 	});
 
 	it('runs a scoped search, opens a file result, and clears the search', async () => {
@@ -669,7 +775,7 @@ describe('DriveApp', () => {
 		await coordinator.flush();
 		expect(screen.queryByText(file.name)).toBeNull();
 		h.tree.mockResolvedValueOnce([{ ...file, parentId: 32, name: 'Shared child' }]);
-		access.resolve({ nodeId: '32', spaceId: '7', capabilities: [] });
+		access.resolve({ nodeId: '32', spaceId: '7', nodeKind: 'folder', capabilities: [] });
 		await screen.findByText('Shared child');
 		expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 32, deleted: false });
 	});
@@ -716,7 +822,7 @@ describe('DriveApp', () => {
 		render(DriveApp);
 		await screen.findByText(file.name);
 		await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
-		h.getNodeAccess.mockResolvedValueOnce({ nodeId: '32', spaceId: '7', capabilities: [] });
+		h.getNodeAccess.mockResolvedValueOnce({ nodeId: '32', spaceId: '7', nodeKind: 'folder', capabilities: [] });
 		h.tree.mockRejectedValueOnce(new Error('offline'));
 		await fireEvent.click(await screen.findByRole('button', { name: /Design/ }));
 		await screen.findByRole('alert');
@@ -978,6 +1084,7 @@ describe('DriveApp', () => {
 		expect(screen.getByText('Roadmap.docx')).toBeTruthy();
 		expect(upBtn.disabled).toBe(true);
 
+		h.getNodeAccess.mockResolvedValueOnce({ nodeId: '11', spaceId: '7', nodeKind: 'folder', capabilities: [] });
 		h.tree.mockResolvedValueOnce([{ ...file, id: 99, parentId: 11, name: 'InsidePlans.docx' }]);
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 		await vi.waitFor(() => expect(screen.getByText('InsidePlans.docx')).toBeTruthy());

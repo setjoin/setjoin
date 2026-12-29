@@ -48,7 +48,7 @@
 	async function loadSide(attempt: ViewAttempt, currentMode: string, version: DriveVersion): Promise<SidePayload> {
 		const res =
 			currentMode === 'officeRendition' ? await fetchVersionPreview(version.id) : await fetchVersionContent(version.id);
-		if (res.status >= 400) throw res;
+		if (res.status !== 200) throw res;
 		const blob = await res.blob();
 		if (currentMode === 'text') {
 			const text = await blob.text();

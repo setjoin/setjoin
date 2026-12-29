@@ -81,6 +81,16 @@ describe('XlsxChartInspector', () => {
 		expect(button('Save chart')).toBeEnabled();
 	});
 
+	it.each([
+		{ title: 42 }, { subtitle: null }, { axis: { min: 1, max: null } }, { axis: { max: 10 } }
+	])('rejects malformed titles or bounds before creating a chart draft %o', settings => {
+		const { readRange } = setup(settings as unknown as Partial<XlsxChartConfig>);
+		expect(screen.getByRole('status')).toHaveTextContent('Invalid chart titles or axis bounds');
+		expect(screen.queryByRole('img')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save chart' })).toBeNull();
+		expect(readRange).not.toHaveBeenCalled();
+	});
+
 	it('keeps finite axis endpoints when rounding would overflow', () => {
 		setup({ axis: { min: -Number.MAX_VALUE, max: Number.MAX_VALUE } });
 		const ticks = screen.getByRole('img').querySelectorAll('text');

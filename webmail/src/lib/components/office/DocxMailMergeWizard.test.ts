@@ -323,6 +323,33 @@ describe('DOCX mail merge', () => {
 		expect(button('Preview recipients')).toBeDisabled();
 	});
 
+	it('distinguishes a missing optional cell from a confirmed blank value', async () => {
+		const { rerender, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		const cells = [...csv.rows[1].cells];
+		Reflect.deleteProperty(cells, 2);
+		await rerender({ sources: [{ ...csv, rows: [csv.rows[0], { ...csv.rows[1], cells }] }] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(screen.getByText('Invalid cell value')).toBeVisible();
+		await click('Prepare batch');
+		expect(onPrepare).toHaveBeenLastCalledWith(expect.objectContaining({ rowIndices: [2] }));
+	});
+
+	it.each([0, 1, 2])('excludes a non-text value in column %i before checking the row', async index => {
+		const cells = [...csv.rows[1].cells];
+		Reflect.set(cells, index, 42);
+		const { onPrepare } = setup(approved, [{ ...csv, rows: [csv.rows[0], { ...csv.rows[1], cells }] }]);
+		await click('Preview recipients');
+		expect(screen.getByRole('status')).toHaveTextContent('1 ready · 1 excluded');
+		await click('Prepare batch');
+		expect(onPrepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rowIndices: [2] }));
+	});
+
 	it('invalidates approval when an excluded row shares a prepared row number', async () => {
 		const { rerender, onPrepare, onDispatch } = setup();
 		await prepare();

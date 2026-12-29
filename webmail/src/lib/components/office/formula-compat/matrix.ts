@@ -56,7 +56,10 @@ function isReport(value: unknown): value is FamilyReport {
 export function parseMatrix(input: unknown) {
 	if (!Array.isArray(input) || input.length > familyIds.length) return null;
 	const reports = new SvelteMap<FamilyId, FamilyReport>();
-	for (const item of input) {
+	for (let index = 0; index < input.length; index++) {
+		const slot = Object.getOwnPropertyDescriptor(input, index);
+		if (!slot || !('value' in slot)) return null;
+		const item: unknown = input[index];
 		if (!isReport(item) || reports.has(item.id)) return null;
 		reports.set(item.id, item);
 	}

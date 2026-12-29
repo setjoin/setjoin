@@ -347,6 +347,39 @@ describe('MailWorkRail', () => {
 		});
 	});
 
+	it('keeps the draft but blocks replacement when a poll tombstones the edited comment', async () => {
+		const comment = {
+			kind: 'comment', id: 'c1', authorUserId: '7', authorDisplay: 'Agent', body: 'Old note', tombstoned: false,
+		};
+		mocks.commentGet.mockResolvedValueOnce([comment]).mockResolvedValueOnce([{ ...comment, tombstoned: true }]);
+		vi.useFakeTimers();
+		try {
+			const view = render(MailWorkRail, {
+				accountId: '99', threadId: 'thread-1', canCollaborate: true,
+				commentsEnabled: true, onClose: vi.fn(),
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			await fireEvent.click(view.getByText('Edit comment'));
+			const editor = view.getByLabelText('Edit comment');
+			await fireEvent.input(editor, { target: { value: 'Pending correction' } });
+			const save = view.getByRole('button', { name: 'Save' });
+			expect(save).toBeEnabled();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(view.queryByText('Old note')).toBeNull();
+			expect(editor).toHaveValue('Pending correction');
+			expect(view.getByRole('alert')).toBeVisible();
+			expect(save).toBeDisabled();
+			await fireEvent.click(save);
+			expect(mocks.commentSet).not.toHaveBeenCalled();
+			await fireEvent.click(view.getByText('Cancel'));
+			expect(view.queryByRole('alert')).toBeNull();
+			expect(view.getByLabelText('Private comment')).toHaveValue('');
+			view.unmount();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('revises an own comment by appending a replacement and retaining mentions', async () => {
 		mocks.get.mockResolvedValue({ accountId: '99', state: '4', list: [{
 			id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7', dueAt: null, generation: '3',

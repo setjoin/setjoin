@@ -37,6 +37,22 @@ describe('ERP shell visibility', () => {
 		}
 	});
 
+	it('rejects an invalid asOf made valid only during its read', () => {
+		const input = {
+			...snapshot,
+			asOf: 'invalid',
+			get session() {
+				this.asOf = snapshot.asOf;
+				return snapshot.session;
+			},
+			get bindings() {
+				this.asOf = 'invalid';
+				return snapshot.bindings;
+			}
+		};
+		expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('never borrows access from another tenant, company or subject', () => {
 		const bindings = [
 			{ __proto__: sales },

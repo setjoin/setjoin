@@ -22,19 +22,22 @@
 		source: '', output: '', row: '', column: '', grouping: 'none',
 		filter: '', value: '', aggregation: 'SUM', chartValues: '', chartCategories: ''
 	});
+	function configKey(value: GridPivotConfig) {
+		return JSON.stringify([
+			value.source, value.output, value.row, value.column, value.grouping,
+			value.filter, value.value, value.aggregation, value.chartValues, value.chartCategories
+		]);
+	}
 	let prevKey: string | undefined;
 	$effect.pre(() => {
-		const key = JSON.stringify([
-			config.source, config.output, config.row, config.column, config.grouping,
-			config.filter, config.value, config.aggregation, config.chartValues, config.chartCategories
-		]);
+		const key = configKey(config);
 		if (key === prevKey) return;
 		prevKey = key;
-		submission = null;
+		if (submission?.binding !== key) submission = null;
 		draft = { ...config };
 	});
 	const result = $derived(validateGridPivot(workbook, draft));
-	const binding = $derived(result.ok ? JSON.stringify(result.config) : null);
+	const binding = $derived(result.ok ? configKey(result.config) : null);
 	let submission = $state.raw<{
 		binding: string;
 		phase: 'applying' | 'applied' | 'failed';

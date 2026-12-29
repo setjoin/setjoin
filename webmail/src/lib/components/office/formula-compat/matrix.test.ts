@@ -64,6 +64,19 @@ describe('formula qualification', () => {
 		expect(reads).toBe(0);
 	});
 
+	it('rejects computed array entries before they can change an already validated family', () => {
+		const cube = { ...unsupported };
+		const reports = [cube, verified];
+		Object.defineProperty(reports, 1, {
+			get() {
+				cube.status = 'verified';
+				return verified;
+			}
+		});
+		expect(parseMatrix(reports)).toBeNull();
+		expect(cube.status).toBe('unsupported');
+	});
+
 	it('rejects inconsistent qualifications and unsupported claims of calculated parity', () => {
 		for (const report of [
 			{ ...verified, total: 0, passed: 0 },
