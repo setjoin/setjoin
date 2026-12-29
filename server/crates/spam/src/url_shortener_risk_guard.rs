@@ -291,6 +291,7 @@ fn check_domain(host: &str) -> Result<(), Denial> {
             "arpa",
             "onion",
             "invalid",
+            "alt",
             "test",
             "example",
         ]
@@ -591,6 +592,7 @@ mod tests {
             "https://localhost/",
             "http://a.localhost/",
             "https://printer.local/",
+            "https://link.AlT/",
             "https://x.internal/",
             "https://bad..com/",
             "https://bücher.example.com/",
