@@ -64,15 +64,8 @@
 		actorId: string;
 		history: readonly AuditEntry[];
 	} | null>(null);
-	let lastPreviewKey = '';
-	$effect.pre(() => {
-		if (!authorized || !validPeriod(period)) {
-			if (!lastPreviewKey) return;
-			lastPreviewKey = '';
-			preview = null;
-			return;
-		}
-		const key = JSON.stringify([
+	function previewKey(period: FiscalPeriod) {
+		return JSON.stringify([
 			enabled,
 			activeCompanyId,
 			actorId,
@@ -85,6 +78,16 @@
 			period.start,
 			period.end
 		]);
+	}
+	let lastPreviewKey = '';
+	$effect.pre(() => {
+		if (!authorized || !validPeriod(period)) {
+			if (!lastPreviewKey) return;
+			lastPreviewKey = '';
+			preview = null;
+			return;
+		}
+		const key = previewKey(period);
 		if (key === lastPreviewKey) return;
 		lastPreviewKey = key;
 		preview = { period, actorId, history: [] };
@@ -115,8 +118,10 @@
 	function advance(event?: MouseEvent) {
 		// The same button hosts the next action after a successful transition.
 		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change || blocker) return;
-		const result = suppliedPeriod?.companyId === preview.period.companyId
-			? transitionPeriod({ ...change, fx: suppliedFx, at: new SvelteDate().toISOString() })
+		const source = suppliedFx;
+		const live = scopedPeriod(scope, suppliedPeriod, source);
+		const result = validPeriod(live) && previewKey(live) === lastPreviewKey
+			? transitionPeriod({ ...change, fx: source, at: new SvelteDate().toISOString() })
 			: null;
 		if (!result?.ok) {
 			validationRevision++;
