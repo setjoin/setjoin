@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FX=$(mktemp -d)
 trap 'rm -rf -- "$FX"' EXIT
 FX=$(cd "$FX" && pwd -P)
-if (( EUID == 0 )); then
+if ((EUID == 0)); then
   # Native HTTPS (#413) forbids root from managing a temporary TLS cache.
   # Exercise that refusal before dropping privileges for the refresh tests.
   (
