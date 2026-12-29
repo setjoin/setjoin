@@ -39,6 +39,54 @@ fn valid_address_literal(inner: &str) -> bool {
     }
 }
 
+// Count the ASCII label octets without building a second address (RFC 3492 §§6.1, 6.3).
+// The SMTP path bound limits each delta to at most 255 times the Unicode range.
+fn dns_label_len(label: &str) -> usize {
+    if label.is_ascii() {
+        return label.len();
+    }
+    let basic = label.bytes().filter(u8::is_ascii).count();
+    let mut len = 4 + basic + usize::from(basic != 0); // xn-- and optional delimiter
+    let mut handled = basic;
+    let (mut n, mut delta, mut bias) = (128, 0, 72);
+    let points = || label.chars().map(|c| c as usize);
+    while let Some(next) = points().filter(|&c| c >= n).min() {
+        delta += (next - n) * (handled + 1);
+        for c in points() {
+            if c < next {
+                delta += 1;
+            }
+            if c != next {
+                continue;
+            }
+            let mut q = delta;
+            let mut k = 36usize;
+            loop {
+                len += 1;
+                let threshold = k.saturating_sub(bias).clamp(1, 26);
+                if q < threshold {
+                    break;
+                }
+                q = (q - threshold) / (36 - threshold);
+                k += 36;
+            }
+            let mut scaled = delta / if handled == basic { 700 } else { 2 };
+            handled += 1;
+            scaled += scaled / handled;
+            bias = 0;
+            while scaled > 455 {
+                scaled /= 35;
+                bias += 36;
+            }
+            bias += 36 * scaled / (scaled + 38);
+            delta = 0;
+        }
+        delta += 1;
+        n = next + 1;
+    }
+    len
+}
+
 fn valid_forward_parts(user: &str, domain: &str) -> bool {
     let dot_atom = |part: &str| {
         !part.contains(['"', '\\', '[', ']', '(', ')', '<', '>', ':'])
@@ -56,17 +104,20 @@ fn valid_forward_parts(user: &str, domain: &str) -> bool {
     }
     match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Some(inner) => valid_address_literal(inner),
-        None => domain.split('.').all(|label| {
-            // Punycode needs at least one octet per scalar after the xn-- prefix.
-            let max_chars = if label.is_ascii() { 63 } else { 59 };
-            !label.is_empty()
-                && label.chars().count() <= max_chars
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-')
-        }),
+        None => {
+            let mut wire_len = 1; // terminating root label
+            domain.split('.').all(|label| {
+                let len = dns_label_len(label);
+                wire_len += 1 + len;
+                (1..=63).contains(&len)
+                    && wire_len <= 255
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-')
+            })
+        }
     }
 }
 

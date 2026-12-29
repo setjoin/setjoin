@@ -89,10 +89,10 @@ pub(super) fn parse_if_in_state(raw: Option<&RawValue>) -> Result<Option<String>
 // The reducer orders keys by bigint before entering its per-item exception
 // block. Preserve castable keys verbatim, including zero and negative IDs
 // (normally notFound), signed/zero-padded decimals and PostgreSQL radix forms.
-fn ordinary_id_fits_bigint(key: &str) -> bool {
+fn ordinary_id(key: &str) -> Option<i64> {
     let key = key.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    if key.parse::<i64>().is_ok() {
-        return true;
+    if let Ok(id) = key.parse::<i64>() {
+        return Some(id);
     }
     let digits = key.strip_prefix(['+', '-']).unwrap_or(key);
     let (radix, digits) = match digits.as_bytes() {
@@ -100,13 +100,13 @@ fn ordinary_id_fits_bigint(key: &str) -> bool {
         [b'0', b'o' | b'O', ..] => (8, &digits[2..]),
         [b'0', b'b' | b'B', ..] => (2, &digits[2..]),
         _ if digits.contains('_') && !digits.starts_with('_') => (10, digits),
-        _ => return false,
+        _ => return None,
     };
     if digits.ends_with('_') || digits.contains("__") || digits.contains(['+', '-']) {
-        return false;
+        return None;
     }
-    u64::from_str_radix(&digits.replace('_', ""), radix)
-        .is_ok_and(|n| n <= i64::MAX as u64 + u64::from(key.starts_with('-')))
+    let n = i128::from(u64::from_str_radix(&digits.replace('_', ""), radix).ok()?);
+    i64::try_from(if key.starts_with('-') { -n } else { n }).ok()
 }
 
 pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
@@ -164,6 +164,7 @@ pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetReques
         Some(raw) => {
             let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get()).ok()?;
             let mut ordinary: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
+            let mut message_ids = HashSet::new();
             for (id, patch) in map {
                 if let Value::Object(fields) = serde_json::from_str(patch.get()).ok()? {
                     if let Some(until) = fields.get("snoozeUntil").filter(|v| !v.is_null()) {
@@ -196,11 +197,19 @@ pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetReques
                         }
                     }
                 }
-                if ordinary_id_fits_bigint(&id) {
+                if let Some(message) = ordinary_id(&id) {
+                    message_ids.insert(message);
                     ordinary.insert(id, patch);
                 } else {
                     bad_update_ids.push(id);
                 }
+            }
+            if snooze_updates
+                .iter()
+                .filter_map(|(id, _)| parse_id(id))
+                .any(|message| !message_ids.insert(message))
+            {
+                return invalid("snoozeUntil requires a single update per message".into());
             }
             if ordinary.is_empty() && bad_update_ids.is_empty() {
                 None
@@ -946,8 +955,9 @@ mod tests {
             "0o17",
             "0b10_01",
         ] {
-            assert!(ordinary_id_fits_bigint(id), "{id}");
+            assert!(ordinary_id(id).is_some(), "{id}");
         }
+        assert_eq!(ordinary_id("-0X8000000000000000"), Some(i64::MIN));
         for id in [
             "",
             "local",
@@ -962,7 +972,7 @@ mod tests {
             "5__0",
             "5_",
         ] {
-            assert!(!ordinary_id_fits_bigint(id), "{id}");
+            assert!(ordinary_id(id).is_none(), "{id}");
         }
     }
 
@@ -1059,6 +1069,36 @@ mod tests {
                 SetArgs::Invalid("snoozeUntil cannot be combined with other properties".into())
             );
         }
+    }
+
+    #[test]
+    fn snooze_rejects_updates_to_the_same_numeric_message() {
+        let snooze = serde_json::json!({"snoozeUntil":"2030-02-03T10:30:00Z"});
+        let seen = serde_json::json!({"keywords/$seen":true});
+        for (id, other, patch) in [
+            ("5", "05", &seen),
+            ("+5", "5", &seen),
+            ("5", " 0x_5 ", &seen),
+            ("5", "+5", &snooze),
+        ] {
+            let raw = serde_json::json!({"accountId":"12","update":{(id):snooze,(other):patch}});
+            assert_eq!(
+                classify_locked_call(&raw.to_string(), "c1").unwrap().args,
+                SetArgs::Invalid("snoozeUntil requires a single update per message".into()),
+                "{id} and {other}"
+            );
+        }
+
+        let raw = serde_json::json!({
+            "accountId":"12","update":{"05":snooze,"0x6":seen,"bad":snooze,"other":snooze}
+        });
+        let request = classify_locked_call(&raw.to_string(), "c1").unwrap();
+        assert!(matches!(
+            request.args,
+            SetArgs::Valid { ordinary_update: Some(update), snooze_updates, .. }
+                if update == r#"{"0x6":{"keywords/$seen":true}}"#
+                    && snooze_updates.iter().map(|(id, _)| id.as_str()).eq(["bad", "other", "05"])
+        ));
     }
 
     #[test]

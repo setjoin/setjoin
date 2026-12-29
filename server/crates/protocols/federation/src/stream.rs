@@ -414,6 +414,9 @@ pub async fn dial(
             Ok(Err(e)) => return Err(map_tls_error(e)),
         },
     };
+    if !flags.federation_enabled() {
+        return Err(FedError::Disabled);
+    }
     // Bound both the hello write and the peer hello read by the same dial
     // deadline so a peer that stalls after TLS cannot hang the dialer (#257).
     let exchange = async {

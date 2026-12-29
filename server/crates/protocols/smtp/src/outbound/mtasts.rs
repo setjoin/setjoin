@@ -285,7 +285,12 @@ impl MtaSts {
         let raw=serde_json::json!({"Version":policy.version,"Mode":policy.mode,"MX":policy.mx,"MaxAge":policy.max_age,"CachedAt":timestamp}).to_string();
         let _ = crate::worker_query(
             &self.db,
-            "INSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES($1,$2::jsonb,$3::timestamptz) ON CONFLICT(domain) DO UPDATE SET policy_json=$2::jsonb,fetched_at=$3::timestamptz",
+            "WITH refreshed AS ( \
+                INSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES($1,$2::jsonb,$3::timestamptz) \
+                ON CONFLICT(domain) DO UPDATE SET policy_json=EXCLUDED.policy_json,fetched_at=EXCLUDED.fetched_at \
+                RETURNING domain \
+             ) DELETE FROM mta_sts_policies AS legacy USING refreshed \
+               WHERE lower(legacy.domain COLLATE \"C\") = refreshed.domain AND legacy.domain <> refreshed.domain",
             &[(&domain, Type::TEXT), (&raw, Type::TEXT), (&timestamp, Type::TEXT)],
         )
         .await;

@@ -392,6 +392,46 @@ async fn listener_rechecks_disable_during_lookup_and_on_next_accept() {
 }
 
 #[tokio::test]
+async fn dial_disabled_during_tls_sends_no_hello() {
+    let ln = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = ln.local_addr().unwrap();
+    let enabled = AtomicBool::new(true);
+    let server = async {
+        let (tcp, _) = ln.accept().await.unwrap();
+        enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut tls = tokio_rustls::TlsAcceptor::from(identity("zulu").server_config().unwrap())
+            .accept(tcp)
+            .await
+            .unwrap();
+        let mut byte = [0];
+        match tls.read(&mut byte).await {
+            Ok(n) => assert_eq!(n, 0, "dialer started a hello after disable"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+        }
+    };
+    let client = async {
+        let result = dial(
+            &CancellationToken::new(),
+            &enabled,
+            &endpoint(addr, "zulu.test"),
+            &identity("alpha"),
+            anchor("zulu"),
+            &Hello::new("alpha.test"),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(result, Err(FedError::Disabled)));
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn dial_rechecks_disable_during_hello_exchange() {
     let enabled = Arc::new(AtomicBool::new(true));
     let flag = enabled.clone();
