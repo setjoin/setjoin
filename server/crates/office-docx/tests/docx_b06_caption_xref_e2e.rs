@@ -131,6 +131,116 @@ fn chapter_figures_and_global_tables_renumber_independently_after_moves() -> Tes
 }
 
 #[test]
+fn forward_and_backward_references_follow_both_labels_through_inverse_moves() -> TestResult {
+    let totals_table = TABLE.replace("Rates", "Totals");
+    let input = package(&format!(
+        "<w:p/>{}{TABLE}{}{totals_table}<w:p/>",
+        picture(11, ""),
+        picture(22, "")
+    ));
+    let mut doc = CaptionDocument::open(&input)?;
+    let first = doc.insert_caption(1, "Figure", "Plot", None)?;
+    let rates = doc.insert_caption(3, "Table", "Rates", None)?;
+    let second = doc.insert_caption(5, "Figure", "Plot", None)?;
+    let totals = doc.insert_caption(7, "Table", "Totals", None)?;
+    for target in [first, rates] {
+        doc.insert_reference(0, target, Object)?;
+    }
+    for target in [second, totals] {
+        doc.insert_reference(doc.blocks().len() - 1, target, Object)?;
+    }
+    let original = doc.xml().to_owned();
+    let bindings = doc.references().to_vec();
+
+    doc.move_object(second, doc.index("Figure")[0].object_block)?;
+    doc.move_object(rates, doc.blocks().len() - 1)?;
+    let moved = doc.save()?;
+    assert_fields(
+        &moved,
+        &[
+            (r"REF _Ref1 \h", "Figure 2"),
+            (r"REF _Ref3 \h", "Table 2"),
+            (r"SEQ Figure \* ARABIC", "1"),
+            (r"SEQ Figure \* ARABIC", "2"),
+            (r"SEQ Table \* ARABIC", "1"),
+            (r"SEQ Table \* ARABIC", "2"),
+            (r"REF _Ref5 \h", "Figure 1"),
+            (r"REF _Ref7 \h", "Table 1"),
+        ],
+    )?;
+    let mut reopened = CaptionDocument::open(&moved)?;
+    assert_eq!(reopened.references(), bindings);
+    assert!(matches!(&reopened.blocks()[1], Block::Paragraph(p) if p.images[0].id == 22));
+    assert!(matches!(
+        &reopened.blocks()[5],
+        Block::Table(t) if t.rows[0].cells[0].paragraphs[0].runs[0].text == "Totals"
+    ));
+    assert_eq!(reopened.save()?, moved);
+    reopened.move_object(rates, reopened.index("Table")[0].object_block)?;
+    reopened.move_object(second, reopened.index("Table")[1].object_block)?;
+    assert_eq!(document_text(&reopened.save()?), original);
+    Ok(())
+}
+
+#[test]
+fn deleted_table_caches_cannot_bind_to_the_table_inheriting_its_number() -> TestResult {
+    let input = support::package_with_body(&format!("<w:p/>{TABLE}{TABLE}"));
+    let mut doc = CaptionDocument::open(&input)?;
+    let deleted = doc.insert_caption(1, "Table", "Rates", None)?;
+    let survivor = doc.insert_caption(3, "Table", "Rates", None)?;
+    for target in [deleted, survivor] {
+        for kind in [Object, Text, PageNumber] {
+            doc.insert_reference(0, target, kind)?;
+        }
+    }
+    let metrics = FontMetricsTable::synthetic();
+    let config = LayoutConfig::default();
+    let section = Section::default().with_page_numbering(PageNumbering::start_at(17));
+    doc.paginate(&section, &metrics, &config)?;
+    assert_eq!(doc.resolve(deleted, PageNumber).as_deref(), Ok("17"));
+    assert_eq!(doc.resolve(survivor, Object).as_deref(), Ok("Table 2"));
+
+    // Simulate a writer removing the first pair without refreshing any field results.
+    let mut xml = document_text(&doc.save()?);
+    let first = xml.find(TABLE).ok_or("missing first table")?;
+    let second = xml.rfind(TABLE).ok_or("missing second table")?;
+    assert!(first < second);
+    xml.replace_range(first..second, "");
+    let stale = package_with_parts("", &[("word/document.xml", xml.as_bytes())]);
+    let repaired = CaptionDocument::open(&stale)?.save()?;
+    let broken = "Error! Reference source not found.";
+    assert_fields(
+        &repaired,
+        &[
+            (r"REF _Ref1 \h", broken),
+            (r"REF _Ref2 \h", broken),
+            (r"PAGEREF _Ref1 \h", broken),
+            (r"REF _Ref3 \h", "Table 1"),
+            (r"REF _Ref4 \h", "Rates"),
+            (r"PAGEREF _Ref3 \h", "17"),
+            (r"SEQ Table \* ARABIC", "1"),
+        ],
+    )?;
+    let reopened = CaptionDocument::open(&repaired)?;
+    assert_eq!(reopened.save()?, repaired);
+    assert_eq!(reopened.references(), doc.references());
+    for kind in [Object, Text, PageNumber] {
+        assert_eq!(
+            reopened.resolve(deleted, kind),
+            Err(Diagnostic::BrokenReference(deleted))
+        );
+    }
+    assert_eq!(
+        reopened.resolve(survivor, PageNumber),
+        Err(Diagnostic::MissingLayout(survivor))
+    );
+    doc.delete_object(deleted)?;
+    doc.paginate(&section, &metrics, &config)?;
+    assert_eq!(doc.xml(), reopened.xml());
+    Ok(())
+}
+
+#[test]
 fn deleting_a_picture_keeps_table_links_in_the_shared_paragraph() -> TestResult {
     let input = package(&format!("<w:p/>{}{TABLE}", picture(31, SOURCE)));
     let mut doc = CaptionDocument::open(&input)?;
