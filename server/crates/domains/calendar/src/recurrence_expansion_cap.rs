@@ -137,6 +137,10 @@ mod tests {
     fn malformed_rules_cannot_fall_back_to_rdates() {
         let start = ts("2026-01-01T00:00Z");
         for rule in [
+            "   ",
+            "\t",
+            "FREQ=DAILY;\tCOUNT=1",
+            "FREQ=DAILY\u{000c}",
             "FREQ=DAILY;FREQ=SECONDLY",
             "FREQ=DAILY;INTERVAL=0",
             "FREQ=DAILY;COUNT=18446744073709551616",

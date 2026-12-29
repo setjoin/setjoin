@@ -8,13 +8,28 @@ use hyper::{Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::MailboxId;
 
-fn valid_token(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Some(String::new());
+fn parse_report(bytes: &[u8], parts: &[String]) -> Result<xml::Input, u16> {
+    let root = if parts.first().is_some_and(|p| p == "gal") {
+        xml::parse(bytes)
+    } else {
+        query::report_tree(bytes)
     }
-    let number = value.rsplit('/').next()?.parse::<i64>().ok()?;
-    (number >= 0).then(|| number.to_string())
+    .map_err(|_| 400u16)?;
+    let namespace = match root.name.as_str() {
+        "sync-collection" => "DAV:",
+        "addressbook-multiget" | "addressbook-query" => xml::CARD,
+        _ => return Err(501),
+    };
+    if root.ns != namespace {
+        return Err(400);
+    }
+    if root.name == "sync-collection" {
+        let [book] = parts else { return Err(404) };
+        if book != "gal" && !book.parse::<i64>().is_ok_and(|id| id > 0) {
+            return Err(404);
+        }
+    }
+    Ok(root)
 }
 pub(super) fn invalid_token(c: &RequestContext<'_>, id: String) -> Response<Body> {
     reply(
@@ -64,41 +79,26 @@ pub(super) async fn handle(
         Ok(b) => b,
         Err(status) => return MOUNT.body_error(status, r, c, id),
     };
-    if MOUNT.path(r).1.first().is_some_and(|p| p == "gal") {
-        return super::gal::report(tx, gal, user, &bytes, c, id).await;
-    }
-    let Ok(root) = query::report_tree(&bytes) else {
-        return reply(400, String::new(), None, c.scheme, id);
-    };
-    let kind = root.name.as_str();
-    let namespace = match kind {
-        "sync-collection" => "DAV:",
-        "addressbook-multiget" | "addressbook-query" => xml::CARD,
-        _ => return reply(501, String::new(), None, c.scheme, id),
-    };
-    if root.ns != namespace {
-        return reply(400, String::new(), None, c.scheme, id);
-    }
     let (_, parts) = MOUNT.path(r);
+    let root = match parse_report(&bytes, &parts) {
+        Ok(root) => root,
+        Err(status) => return reply(status, String::new(), None, c.scheme, id),
+    };
+    if parts.first().is_some_and(|p| p == "gal") {
+        return super::gal::report(tx, gal, user, root, c, id).await;
+    }
+    let kind = root.name.as_str();
     let book = parts
         .first()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     if kind == "sync-collection" {
-        if parts.first().is_none_or(|s| s.parse::<i64>().is_err()) {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
         let book = match crate::carddav::book(tx, user, book).await {
             Ok(Some(book)) => book,
             Ok(None) => return reply(404, String::new(), None, c.scheme, id),
             Err(_) => return reply(500, String::new(), None, c.scheme, id),
         };
-        let token = root
-            .children
-            .iter()
-            .find(|p| p.name == "sync-token" && p.ns == "DAV:")
-            .map_or("", |p| p.text.as_str());
-        let Some(since) = valid_token(token) else {
+        let Some(since) = super::super::caldav::report::sync_cursor(&root) else {
             return invalid_token(c, id);
         };
         let Ok(book_mb_id) = MailboxId::new(book.mailbox) else {
@@ -227,7 +227,44 @@ pub(super) async fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_contact_href;
+    use super::{parse_contact_href, parse_report};
+    use crate::http::dav_wire::sync_token;
+
+    #[test]
+    fn sync_requires_a_collection_and_one_explicit_token() {
+        let doc = br#"<sync-collection xmlns="DAV:"><sync-token/></sync-collection>"#;
+        assert_eq!(parse_report(doc, &[]).err(), Some(404));
+        assert_eq!(parse_report(doc, &["0".into()]).err(), Some(404));
+        for book in ["7", "gal"] {
+            let parts = [book.to_owned()];
+            let root = parse_report(doc, &parts).unwrap();
+            assert_eq!(sync_token(&root), Some(""));
+            assert_eq!(
+                parse_report(doc, &[book.into(), "u1.vcf".into()]).err(),
+                Some(404)
+            );
+            for fields in [
+                "",
+                "<sync-token/><sync-token>9</sync-token>",
+                "<sync-token>4<other/>2</sync-token>",
+            ] {
+                let body = format!(r#"<sync-collection xmlns="DAV:">{fields}</sync-collection>"#);
+                let root = parse_report(body.as_bytes(), &parts).unwrap();
+                assert_eq!(sync_token(&root), None, "{book} {fields}");
+            }
+        }
+    }
+
+    #[test]
+    fn directory_query_text_does_not_select_a_sync_report() {
+        let doc = br#"<addressbook-query xmlns="urn:ietf:params:xml:ns:carddav">
+            <filter><prop-filter name="FN">
+                <text-match>sync-collection</text-match>
+            </prop-filter></filter>
+        </addressbook-query>"#;
+        let root = parse_report(doc, &["gal".into()]).unwrap();
+        assert_eq!(root.name, "addressbook-query");
+    }
 
     #[test]
     fn parses_mounted_and_unmounted_contact_hrefs() {

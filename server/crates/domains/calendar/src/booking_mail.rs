@@ -425,6 +425,7 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     };
     let (start_dt, start) = parse(&p.start)?;
     let (end_dt, end) = parse(&p.end)?;
+    crate::imip::validate_invite_interval((start_dt, start), (end_dt, end), all_day)?;
     let uid = p.uid.clone().unwrap_or_default();
     let title = p.title.clone().unwrap_or_default();
     let description = p.description.clone().unwrap_or_default();

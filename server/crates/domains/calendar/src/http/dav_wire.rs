@@ -28,6 +28,18 @@ pub fn reply(
 
 pub(super) const SYNC_TOKEN: &str = "https://setjoin.invalid/ns/sync/";
 
+pub(super) fn sync_token(root: &super::caldav::xml::Input) -> Option<&str> {
+    let mut tokens = root
+        .children
+        .iter()
+        .filter(|n| n.name == "sync-token" && n.ns == "DAV:");
+    let token = tokens.next()?;
+    if tokens.next().is_some() || !token.children.is_empty() {
+        return None;
+    }
+    Some(token.text.trim())
+}
+
 // Legacy rows may lack validators. Never advertise a shared empty tag.
 pub(super) fn quoted_etag(tag: &str) -> Option<String> {
     (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
@@ -63,7 +75,19 @@ pub(super) fn sync_response(
         .new_token
         .parse::<i64>()
         .map_err(|_| crate::invalid())?;
-    if seq < 0 {
+    // Multiget reads the literal UID, while GET decodes the path before splitting.
+    let mut uids = changes
+        .changed
+        .iter()
+        .map(|row| &row.uid)
+        .chain(&changes.removed);
+    if seq < 0
+        || uids.any(|uid| {
+            uid.is_empty()
+                || uid.contains(['/', '\\', '?', '#', '%', ' '])
+                || uid.chars().any(char::is_control)
+        })
+    {
         return Err(crate::invalid());
     }
     let mut responses = Vec::with_capacity(changes.changed.len() + changes.removed.len());
@@ -158,6 +182,34 @@ impl Mount {
 mod tests {
     use super::*;
     use crate::http::caldav::xml;
+
+    #[test]
+    fn sync_withholds_the_entire_delta_for_an_unusable_resource_href() {
+        for uid in [
+            "",
+            "team/event",
+            "team\\event",
+            "team%2Fevent",
+            "one two",
+            "one?two",
+            "one#two",
+            "one\ntwo",
+        ] {
+            for (changed, removed) in [(uid, "three"), ("two", uid)] {
+                let raw = serde_json::json!({
+                    "resync": false, "newToken": "9",
+                    "changed": [{"uid": "one", "etag": "v1"}, {"uid": changed, "etag": "v2"}],
+                    "removed": [removed]
+                });
+                let result = sync_response(
+                    &raw.to_string(),
+                    |uid| format!("/1/{uid}.ics"),
+                    xml::multistatus,
+                );
+                assert!(result.is_err(), "changed={changed:?}, removed={removed:?}");
+            }
+        }
+    }
 
     #[test]
     fn sync_withholds_the_entire_delta_for_an_unusable_etag() {

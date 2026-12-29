@@ -90,16 +90,8 @@ fn parse_report(bytes: &[u8], parts: &[String]) -> Result<(xml::Input, i64), u16
     Ok((root, calendar))
 }
 
-fn sync_cursor(root: &xml::Input) -> Option<String> {
-    let mut tokens = root
-        .children
-        .iter()
-        .filter(|n| n.name == "sync-token" && n.ns == "DAV:");
-    let token = tokens.next()?;
-    if tokens.next().is_some() || !token.children.is_empty() {
-        return None;
-    }
-    valid_token(&token.text)
+pub(in crate::http) fn sync_cursor(root: &xml::Input) -> Option<String> {
+    valid_token(super::super::dav_wire::sync_token(root)?)
 }
 
 fn valid_token(value: &str) -> Option<String> {

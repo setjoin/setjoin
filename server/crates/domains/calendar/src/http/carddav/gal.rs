@@ -223,40 +223,18 @@ pub(super) async fn report(
     tx: &TxFactory,
     gal: Option<&dyn CardDavGalPort>,
     user: &UserPrincipal,
-    bytes: &[u8],
+    root: xml::Input,
     c: &RequestContext<'_>,
     id: String,
 ) -> Response<Body> {
     if !enabled(tx).await {
         return reply(404, String::new(), None, c.scheme, id);
     }
-    let body = String::from_utf8_lossy(bytes);
-    let name = if body.contains("sync-collection") {
-        "sync-collection"
-    } else if body.contains("addressbook-multiget") {
-        "addressbook-multiget"
-    } else if body.contains("addressbook-query") {
-        "addressbook-query"
-    } else {
-        return reply(501, String::new(), None, c.scheme, id);
-    };
-    let ns = if name == "sync-collection" {
-        "DAV:"
-    } else {
-        xml::CARD
-    };
-    let Some(root) = xml::parse(bytes)
-        .ok()
-        .filter(|r| r.name == name && r.ns == ns)
-    else {
-        return reply(400, String::new(), None, c.scheme, id);
-    };
+    let name = root.name.as_str();
     if name == "sync-collection" {
-        let token = root
-            .children
-            .iter()
-            .find(|n| n.name == "sync-token" && n.ns == "DAV:")
-            .map_or("", |n| n.text.trim());
+        let Some(token) = super::super::dav_wire::sync_token(&root) else {
+            return report::invalid_token(c, id);
+        };
         let pair = if token.is_empty() {
             Some((0, 0))
         } else {

@@ -302,6 +302,9 @@ fn build_invite_mime(payload: &str) -> Result<Option<Imip>, &'static str> {
         return Err("invalid invite method");
     };
 
+    if !addr_spec(&p.organizer_email) {
+        return Err("invalid organizer");
+    }
     let shared = !p.sent_by.is_empty() && !p.sent_by.eq_ignore_ascii_case(&p.organizer_email);
     let from = if shared {
         &p.sent_by
@@ -443,7 +446,24 @@ pub(super) fn mime_display_name(name: &str) -> String {
     quoted
 }
 
+// RFC 5545 section 3.8.2.2 requires an explicit DTEND to be later than
+// DTSTART at wire precision. A repeated hour can reverse local clock order.
+pub(super) fn validate_invite_interval(
+    start: (CivilDateTime, Timestamp),
+    end: (CivilDateTime, Timestamp),
+    all_day: bool,
+) -> Result<(), &'static str> {
+    let second = |t: Timestamp| t.as_nanosecond().div_euclid(1_000_000_000);
+    let increasing = if all_day {
+        start.0.date() < end.0.date()
+    } else {
+        second(start.1) < second(end.1)
+    };
+    increasing.then_some(()).ok_or("invalid event interval")
+}
+
 fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
+    validate_invite_interval(p.start, p.end, p.all_day)?;
     if !(0..=i64::from(i32::MAX)).contains(&p.sequence) {
         return Err("invalid sequence");
     }
@@ -1082,6 +1102,42 @@ mod tests {
             build_invite_mime(&event.to_string()),
             Err("invalid event status")
         ));
+    }
+
+    #[test]
+    fn shared_invite_requires_a_valid_organizer_even_with_a_valid_sender() {
+        for organizer in ["", "not-a-mailbox", "a@b@example.test"] {
+            let payload = serde_json::json!({
+                "uid":"shared", "organizerEmail":organizer, "sentBy":"writer@example.test",
+                "start":"2026-03-02T14:00:00Z", "end":"2026-03-02T15:00:00Z",
+                "attendees":[{"email":"guest@example.test"}]
+            });
+            assert!(matches!(
+                build_invite_mime(&payload.to_string()),
+                Err("invalid organizer")
+            ));
+        }
+    }
+
+    #[test]
+    fn invitations_and_counters_require_increasing_wire_endpoints() {
+        for (all_day, end) in [
+            (false, "2026-03-02T13:59:59Z"),
+            (false, "2026-03-02T09:00:00-05:00"),
+            (false, "2026-03-02T14:00:00.9Z"),
+            (true, "2026-03-02T23:00:00-05:00"),
+        ] {
+            let payload = serde_json::json!({
+                "uid":"meeting", "organizerEmail":"host@example.test",
+                "start":"2026-03-02T14:00:00Z", "end":end, "allDay":all_day,
+                "attendees":[{"email":"guest@example.test"}], "attendeeEmail":"guest@example.test"
+            })
+            .to_string();
+            let error = Some("invalid event interval");
+            assert_eq!(build_invite_mime(&payload).err(), error);
+            assert_eq!(build_counter_mime(&payload).err(), error);
+            assert_eq!(booking_mail::invite(&payload).err().as_deref(), error);
+        }
     }
 
     #[test]

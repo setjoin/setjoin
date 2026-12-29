@@ -296,14 +296,14 @@ fn numbers(list: Option<&str>, min: i16, max: i16) -> Result<Vec<i16>, Expansion
 impl Rule {
     fn parse(raw: &str) -> Result<Option<Self>, ExpansionError> {
         use ExpansionError::{InvalidRule, UnsupportedRule};
-        if raw.len() > MAX_RULE_BYTES || !raw.is_ascii() || raw.contains(['\r', '\n']) {
+        if raw.len() > MAX_RULE_BYTES || !raw.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
             return Err(InvalidRule);
         }
-        let raw = raw.trim().to_ascii_uppercase();
         if raw.is_empty() {
             // A skipped DTSTART has no later slot to fill, unlike COUNT=1.
             return Ok(None);
         }
+        let raw = raw.trim().to_ascii_uppercase();
         let body = raw.strip_prefix("RRULE:").unwrap_or(&raw);
         let mut parts = BTreeMap::new();
         for part in body.split(';') {
