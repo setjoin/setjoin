@@ -93,6 +93,15 @@ describe('vCard preview and exchange boundary', () => {
 		expect(sanitizeVCard(input, mime)).toEqual({ kind: 'invalid' });
 	});
 
+	it('rejects an invisible formatted name but preserves joiners within a name', () => {
+		expect(sanitizeVCard(card('FN: \u200B\u200D\u2060\uFE0F'), mime)).toEqual({ kind: 'invalid' });
+		const name = 'علی\u200Cرضا';
+		const result = sanitizeVCard(card('FN:' + name), mime);
+		expect(result).toMatchObject({
+			kind: 'ready', preview: { fields: { displayName: name } }, wire: expect.stringContaining('FN:' + name)
+		});
+	});
+
 	it('bounds UTF-8 bytes before and after unfolding and escaping', () => {
 		const atLimit = 'FN:' + '界'.repeat(1364) + 'a';
 		const result = sanitizeVCard(card(atLimit), mime);

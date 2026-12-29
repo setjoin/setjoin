@@ -78,6 +78,20 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(onDownload).not.toHaveBeenCalled();
 	});
 
+	it.each([null, { text: vCardText }, ' \u200B\r\n\u200D\u2060\uFE0F'])(
+		'keeps contact details but disables exports for malformed or invisible card text %#', async (value) => {
+			const { onCopy, onDownload } = show({ vCardText: value as unknown as string });
+			expect(screen.getByRole('heading', { name: contact.displayName })).toBeVisible();
+			expect(screen.getByText('No vCard available.')).toBeVisible();
+			expect(button('Copy vCard')).toBeDisabled();
+			expect(button('Download vCard')).toBeDisabled();
+			await fireEvent.click(button('Copy vCard'));
+			await fireEvent.click(button('Download vCard'));
+			expect(onCopy).not.toHaveBeenCalled();
+			expect(onDownload).not.toHaveBeenCalled();
+		}
+	);
+
 	it('copies and downloads the unmodified vCard and announces each result', async () => {
 		const { onCopy, onDownload } = show();
 		await fireEvent.click(button('Copy vCard'));

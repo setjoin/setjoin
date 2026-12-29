@@ -228,7 +228,7 @@ fn sanitize(text: &str) -> Result<String, Denial> {
             clean.push(ch);
         }
     }
-    if clean.trim().is_empty() {
+    if !crate::has_visible_text(&clean) {
         return Err(Denial::EmptyText);
     }
     Ok(clean)
@@ -461,7 +461,14 @@ mod tests {
     #[test]
     fn raw_byte_limit_precedes_stripping_and_blank_results_are_rejected() -> Result<(), Denial> {
         let mut guard = room()?;
-        for raw in ["", "  \u{3000}", "\u{2067}\t\u{202c}\0", "\u{200b}\u{feff}"] {
+        for raw in [
+            "",
+            "  \u{3000}",
+            "\u{2067}\t\u{202c}\0",
+            "\u{200b}\u{feff}",
+            "\u{200d}",
+            "\u{fe0f}",
+        ] {
             assert_eq!(guard.push(HOST, 0, 1, raw).err(), Some(Denial::EmptyText));
         }
         let full = "é".repeat(MAX_SEGMENT_BYTES / 2);

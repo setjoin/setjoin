@@ -34,8 +34,8 @@ impl Throttle {
 
     /// `Ok` when one refresh is admitted, else the clamped back-off.
     fn admit(&self, user: i64) -> Result<(), Duration> {
-        let now = self.1.unwrap_or_else(Instant::now);
         let mut buckets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.1.unwrap_or_else(Instant::now);
         if buckets.len() > 1024 {
             buckets.retain(|_, (_, last)| now.duration_since(*last) <= MAX_RETRY);
         }
@@ -43,8 +43,8 @@ impl Throttle {
         let elapsed = now.saturating_duration_since(*last).as_secs_f64();
         if elapsed > 0.0 {
             *tokens = REFRESH_BURST.min(*tokens + elapsed * REFRESH_PER_SECOND);
+            *last = now;
         }
-        *last = now;
         if *tokens >= 1.0 {
             *tokens -= 1.0;
             return Ok(());
@@ -681,5 +681,26 @@ impl Authed<'_> {
         } else {
             Ok(self.fact_reply(&fact, "annotation.cleared", None, None))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_checkpoint_timestamp_cannot_refill_the_same_interval_twice() {
+        let mut throttle = Throttle::pinned();
+        let start = throttle.1.unwrap();
+        let mut admit = |ms| {
+            throttle.1 = Some(start + Duration::from_millis(ms));
+            throttle.admit(7)
+        };
+        assert_eq!(admit(0), Ok(()));
+        assert_eq!(admit(0), Ok(()));
+        assert_eq!(admit(200), Ok(()));
+        assert_eq!(admit(0), Err(MIN_RETRY));
+        assert_eq!(admit(200), Err(MIN_RETRY));
+        assert_eq!(admit(400), Ok(()));
     }
 }

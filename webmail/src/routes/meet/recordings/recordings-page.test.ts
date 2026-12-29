@@ -122,6 +122,29 @@ describe('Meet recordings route', () => {
 		expectClosed();
 	});
 
+	it.each([
+		['authentication', stores.authInitializing, true],
+		['discovery', stores.sessionResolved, false]
+	] as const)('retires a publisher when a %s recheck finishes before render', async (_, store, checking) => {
+		const { host } = mountHost();
+		const [, signal, publish] = host.mock.calls[0];
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		store.set(checking);
+		store.set(!checking);
+		await tick();
+		expect(signal.aborted).toBe(true);
+		expect(host).toHaveBeenCalledTimes(2);
+		expectClosed();
+		publish(recording());
+		await tick();
+		expectClosed();
+		host.mock.calls[1][2](recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+	});
+
 	it('does not connect a host for an already ended login', () => {
 		vi.spyOn(login, 'mailLoginSignal').mockReturnValue(AbortSignal.abort());
 		const { host } = mountHost();

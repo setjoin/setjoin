@@ -26,6 +26,7 @@
 -->
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
+	import { derived as deriveStore } from 'svelte/store';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { authenticated, authInitializing } from '$lib/stores/auth';
@@ -46,7 +47,9 @@
 	import type { SheetParticipant } from '$lib/components/meet/ControlsBar.svelte';
 
 	const slug = $derived(page.params.slug ?? '');
-	const authState = $derived($authInitializing ? 'checking' : $authenticated ? 'signed-in' : 'guest');
+	// A recheck can start and finish between renders. Each store transition retires the old attempt.
+	const authSnapshot = deriveStore([authInitializing, authenticated], ([checking, signedIn]) => ({ checking, signedIn }));
+	const authState = $derived($authSnapshot.checking ? 'checking' : $authSnapshot.signedIn ? 'signed-in' : 'guest');
 
 	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting' | 'device-error';
 	let view = $state<View>('form');
@@ -71,8 +74,8 @@
 	function currentAttempt() {
 		const id = attempt;
 		const target = slug;
-		const auth = authState;
-		return () => id === attempt && target === slug && auth === authState;
+		const auth = $authSnapshot;
+		return () => id === attempt && target === slug && auth === $authSnapshot;
 	}
 
 	let room = $state<MeetRoom | null>(null);
@@ -98,10 +101,10 @@
 		};
 	});
 
-	let prevKey: typeof authState | undefined;
+	let prevKey: typeof $authSnapshot | undefined;
 	$effect.pre(() => {
-		if (prevKey !== undefined && authState !== prevKey) untrack(leave);
-		prevKey = authState;
+		if (prevKey !== undefined && $authSnapshot !== prevKey) untrack(leave);
+		prevKey = $authSnapshot;
 	});
 
 	$effect(() => {

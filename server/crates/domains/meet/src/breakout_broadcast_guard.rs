@@ -203,7 +203,7 @@ fn sanitize(message: &[u8]) -> Result<String, Denial> {
 
 // Unicode format and bidi controls, line separators, default ignorables
 // (including joiners, variation selectors and tags), and blank fillers.
-fn invisible(ch: char) -> bool {
+pub(super) fn invisible(ch: char) -> bool {
     matches!(ch,
         '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}'
         | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}'

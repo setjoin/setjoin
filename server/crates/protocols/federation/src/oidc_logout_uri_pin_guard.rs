@@ -392,10 +392,11 @@ impl<'a, P: LogoutUriProvider> OidcLogoutUriPinGuard<'a, P> {
         }
         self.observe(live.binding, live.state)?;
         let owner = authorize(&self.provider, user, admin, self.binding.tenant_id)?;
+        let refreshed = self.validate_live(live, now);
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        self.validate_live(live, now)?;
+        refreshed?;
         // Exact equality with a fully validated entry also bounds the input.
         if !live
             .registered_uris
@@ -1013,6 +1014,26 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    #[test]
+    fn quarantine_preserves_hint_age_limit_without_spending_hint() {
+        let mut g = guard();
+        let mut strict = LIVE;
+        strict.policy.max_hint_age_seconds = 10;
+        let paused = Live {
+            state: State::Quarantined,
+            ..strict
+        };
+        assert_eq!(
+            consume(&mut g, paused, request(), 100),
+            Err(Denial::Quarantined)
+        );
+        assert_eq!(
+            consume(&mut g, LIVE, request(), 101),
+            Err(Denial::InvalidPolicy)
+        );
+        assert_eq!(consume(&mut g, strict, request(), 101), Ok(()));
     }
 
     #[test]

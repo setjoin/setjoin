@@ -293,19 +293,6 @@ impl LiveKit {
         Ok((token, expires.to_string()))
     }
 
-    async fn twirp(
-        &self,
-        service: &str,
-        method: &str,
-        grant: Value,
-        body: Value,
-    ) -> Result<(), ()> {
-        self.twirp_bytes(service, method, grant, body)
-            .await
-            .map(|_| ())
-            .map_err(|_| ())
-    }
-
     async fn twirp_call(
         &self,
         service: &str,
@@ -392,10 +379,7 @@ impl LiveKit {
             )
             .await?;
         let (id, active, _) = egress_entry(&out).map_err(|()| PeripheralError::Failed)?;
-        let room_name = match (out.get("roomName"), out.get("room_name")) {
-            (Some(_), Some(_)) => return Err(PeripheralError::Failed),
-            (name, alias) => name.or(alias),
-        };
+        let room_name = out.get("roomName").or_else(|| out.get("room_name"));
         if !active
             || out
                 .get("status")
@@ -443,13 +427,22 @@ impl LiveKit {
 
     /// Idempotently pre-creates a room (auto-create is off in livekit.yaml).
     pub async fn create_room(&self, room: &str, empty: u32, departure: u32) -> Result<(), ()> {
-        self.twirp(
-            "RoomService",
-            "CreateRoom",
-            json!({"roomCreate":true}),
-            json!({"name":room,"emptyTimeout":empty,"departureTimeout":departure}),
-        )
-        .await
+        let out = self
+            .twirp_call(
+                "RoomService",
+                "CreateRoom",
+                json!({"roomCreate":true}),
+                json!({"name":room,"emptyTimeout":empty,"departureTimeout":departure}),
+            )
+            .await
+            .map_err(|_| ())?;
+        if out.as_object().is_some_and(|fields| fields.is_empty()) {
+            return Ok(());
+        }
+        let name = identifier(out.get("name").ok_or(())?)?;
+        (name == room && out.get("code").is_none())
+            .then_some(())
+            .ok_or(())
     }
 
     async fn evict(&self, method: &str, room: &str, body: Value) -> Result<(), ()> {
@@ -852,6 +845,13 @@ fn egress_id(item: &Value) -> Result<&str, ()> {
 
 fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
     let id = egress_id(item)?;
+    match (item.get("roomName"), item.get("room_name")) {
+        (Some(_), Some(_)) => return Err(()),
+        (Some(name), None) | (None, Some(name)) => {
+            identifier(name)?;
+        }
+        (None, None) => {}
+    }
     let status = match item.get("status") {
         None => 0, // ProtoJSON omits EGRESS_STARTING.
         Some(Value::String(name)) => STATUS.iter().position(|s| *s == name).ok_or(())?,
@@ -1129,6 +1129,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_room_rejects_malformed_or_mismatched_replies() {
+        let invalid = [
+            "",
+            "{",
+            "null",
+            "[]",
+            "{}{}",
+            r#"{"code":"unavailable"}"#,
+            r#"{"name":"main","code":"unavailable"}"#,
+            r#"{"sid":"RM_main"}"#,
+            r#"{"name":42}"#,
+            r#"{"name":"other"}"#,
+            r#"{"name":"other","name":"main"}"#,
+        ];
+        let valid = ["{}", r#"{"name":"main","sid":"RM_main"}"#];
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.RoomService/CreateRoom",
+            invalid.into_iter().chain(valid),
+        )
+        .await;
+        for body in invalid {
+            assert!(client.create_room("main", 300, 20).await.is_err(), "{body}");
+        }
+        for body in valid {
+            assert!(client.create_room("main", 300, 20).await.is_ok(), "{body}");
+        }
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn eviction_requires_an_empty_protojson_acknowledgement() {
         let invalid = ["", "{", "null", "[]", "{}{}", r#"{"code":"unavailable"}"#];
         for (path, participant) in [
@@ -1284,6 +1314,9 @@ mod tests {
             r#"{"items":[{"egressId":" "}]}"#,
             r#"{"items":[{"egressId":"EG_live","status":"UNKNOWN"}]}"#,
             r#"{"items":[{"egressId":"EG_live","status":99}]}"#,
+            r#"{"items":[{"egressId":"EG_live","roomName":" main"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","room_name":42}]}"#,
+            r#"{"items":[{"egressId":"EG_live","roomName":"main","room_name":"main"}]}"#,
             r#"{"items":[{"egressId":"EG_live","startedAt":"bad"}]}"#,
             r#"{"items":[{"egressId":"EG_live","startedAt":"1","started_at":"2"}]}"#,
             r#"{"items":[{"egressId":"EG_live","updatedAt":1,"updated_at":1}]}"#,
@@ -1291,9 +1324,9 @@ mod tests {
         ];
         let valid = r#"{"items":[
             {"egressId":"EG_live","status":"EGRESS_ACTIVE","startedAt":"9007199254740993"},
-            {"egressId":"EG_starting","updatedAt":42},
+            {"egressId":"EG_starting","updatedAt":42,"roomName":"main"},
             {"egressId":"EG_alias","started_at":"9007199254740993","updatedAt":42},
-            {"egressId":"EG_pending","updated_at":"43"},
+            {"egressId":"EG_pending","updated_at":"43","room_name":"main"},
             {"egressId":"EG_done","status":3}
         ]}"#;
         let (client, peer) = twirp_responses(

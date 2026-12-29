@@ -358,7 +358,17 @@ impl<P: RefreshProvider> OAuthRefreshRotCapGuard<P> {
         // or a concurrent revocation cannot mask evidence of reuse.
         let reuse = presented.as_ref().is_some_and(|t| family.spent(t))
             | successor.as_ref().is_some_and(|t| family.known(t));
-        family.observe(live.state, reuse)?;
+        if let Err(reason) = family.observe(live.state, reuse) {
+            if reason == Denial::Ineligible
+                && self.provider.require_direct_user(user, binding)
+                && self.check_time(now).is_ok()
+                && self.family(index)?.deadline(live.policy).is_ok()
+            {
+                self.family(index)?.policy = live.policy;
+                self.last_now = now;
+            }
+            return Err(reason);
+        }
         let deadline = family.deadline(live.policy)?;
         let matches = presented.is_some_and(|t| t == family.current);
         if !self.provider.require_direct_user(user, binding) {
@@ -688,6 +698,22 @@ mod tests {
         );
         assert_eq!(g.last_now, 10);
         assert_eq!(g.rotate(&live(1), &USER, "a", "b", 10), Ok(70));
+    }
+
+    #[test]
+    fn quarantine_preserves_lower_rotation_cap_without_rotating() {
+        let mut g = issued(3);
+        let mut strict = live(1);
+        strict.policy.max_rotations = 1;
+        let paused = LiveFamily {
+            state: State::Quarantined,
+            ..strict
+        };
+        assert_eq!(g.rotate(&paused, &USER, "a", "b", 11), Err(Ineligible));
+        assert_eq!(g.rotate(&strict, &USER, "a", "b", 10), Err(InvalidTime));
+        assert_eq!(g.rotate(&live(1), &USER, "a", "b", 12), Err(InvalidPolicy));
+        assert_eq!(g.rotate(&strict, &USER, "a", "b", 12), Ok(70));
+        assert_eq!(g.rotate(&strict, &USER, "b", "c", 13), Err(RotationLimit));
     }
 
     #[test]

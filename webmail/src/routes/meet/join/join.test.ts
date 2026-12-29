@@ -539,6 +539,23 @@ describe('guest waiting controls (#897)', () => {
 		expect(guestPoll).toHaveBeenCalledOnce();
 	});
 
+	it('discards a pending request when an auth recheck finishes before render', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof request>>();
+		guestJoinRequest.mockReturnValueOnce(pending.promise);
+		guestPoll.mockReturnValue(new Promise(() => {}));
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		expect(guestJoinRequest).toHaveBeenCalledOnce();
+		authInitializing.set(true);
+		authInitializing.set(false);
+		pending.resolve(request(1));
+		await pending.promise;
+		await flushUI();
+		expect(screen.getByLabelText('Your name')).toBeEnabled();
+		expect(screen.queryByTestId('lobby-waiting')).toBeNull();
+		expect(guestPoll).not.toHaveBeenCalled();
+	});
+
 	it('retires guest media and ignores a late admission when authentication is rechecked', async () => {
 		const pending = Promise.withResolvers<typeof admission>();
 		const stream = fakeStream();
@@ -583,6 +600,22 @@ describe('guest waiting controls (#897)', () => {
 		expect(screen.getByLabelText('Your name')).toBeEnabled();
 		expect(guestJoinRequest).toHaveBeenCalledOnce();
 		expect(guestPoll).toHaveBeenCalledOnce();
+	});
+
+	it('ignores a live room disconnect during an auth recheck that finishes before render', async () => {
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockResolvedValueOnce(admission).mockReturnValue(new Promise(() => {}));
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		await screen.findByTestId('leave');
+		const live = roomState.lastRoom!;
+		authInitializing.set(true);
+		authInitializing.set(false);
+		live.emit('disconnected', 'SERVER_SHUTDOWN');
+		await flushUI();
+		expect(live.disconnect).toHaveBeenCalledOnce();
+		expect(guestPoll).toHaveBeenCalledOnce();
+		expect(screen.getByLabelText('Your name')).toBeEnabled();
 	});
 
 	it.each(['', '   '])('shows a fallback alert for blank meeting error detail %#', async (detail) => {

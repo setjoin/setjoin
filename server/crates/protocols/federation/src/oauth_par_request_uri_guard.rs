@@ -278,10 +278,11 @@ impl<'a, P: ParProvider> OAuthParRequestUriGuard<'a, P> {
         }
         self.observe(live.binding, live.state)?;
         let owner = authorize(&self.provider, user, admin, self.binding.tenant_id)?;
+        let refreshed = self.refresh(live.policy, now);
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        self.refresh(live.policy, now)?;
+        refreshed?;
         // Unescaped RFC 3986 unreserved characters only. No normalization,
         // aliases, query strings, fragments or nested URIs.
         let opaque = request
@@ -826,6 +827,27 @@ mod tests {
         assert_eq!(consume(&mut g, A, 5), Err(Denial::InvalidRequest));
         assert!(g.records.is_empty());
         assert_eq!(consume(&mut g, A, 1), Err(Denial::InvalidTime));
+    }
+
+    #[test]
+    fn quarantine_preserves_redirect_withdrawal_without_spending_other_handles() {
+        let mut g = guard();
+        push(&mut g, A, 60, 0).unwrap();
+        let removed = Request {
+            redirect_uri_hash: [2; 32],
+            ..B
+        };
+        push(&mut g, removed, 60, 0).unwrap();
+        let mut paused = LIVE;
+        paused.state = State::Quarantined;
+        paused.policy.redirect_uri_hashes = &[[1; 32]];
+        assert_eq!(
+            g.consume(&7, &admin(), &paused, &A, 1),
+            Err(Denial::Quarantined)
+        );
+        assert_eq!(consume(&mut g, removed, 2), Err(Denial::InvalidRequest));
+        assert_eq!(push(&mut g, B, 60, 2), Err(Denial::Replay));
+        assert_eq!(consume(&mut g, A, 2), Ok(()));
     }
 
     #[test]

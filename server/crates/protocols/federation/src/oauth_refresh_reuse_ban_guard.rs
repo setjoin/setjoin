@@ -338,11 +338,17 @@ impl<P: ReuseProvider> OAuthRefreshReuseBanGuard<P> {
         let reuse = presented.as_ref().is_some_and(|d| family.spent(d))
             | successor.as_ref().is_some_and(|d| family.known(d));
         family.observe(live.state, reuse)?;
-        self.authorize(live, user)?;
+        let expires = deadline(family.issued_at, live.policy, family.held_floor);
+        if let Err(reason) = self.authorize(live, user) {
+            if reason == Denial::Quarantined && expires.is_ok() && self.check_time(now).is_ok() {
+                self.family(index)?.held_floor = live.policy;
+                self.last_now = now;
+            }
+            return Err(reason);
+        }
         self.check_time(now)?;
-
+        let expires = expires?;
         let family = self.family(index)?;
-        let expires = deadline(family.issued_at, live.policy, family.held_floor)?;
         // A valid authority snapshot tightens the original lease even when
         // the credential exchange fails. Invalid inputs never spend a token.
         family.held_floor = live.policy;
@@ -661,6 +667,22 @@ mod tests {
         );
         assert_eq!(g.last_now, 10);
         assert_eq!(g.rotate(&live(1), &USER, &first, 10), Ok(70));
+    }
+
+    #[test]
+    fn quarantine_preserves_shorter_family_lifetime_without_rotating() {
+        let mut g = issued(2);
+        let mut strict = live(1);
+        strict.policy.family_seconds = 20;
+        let paused = LiveFamily {
+            state: State::Quarantined,
+            ..strict
+        };
+        let first = request(1, "a", "b");
+        assert_eq!(g.rotate(&paused, &USER, &first, 11), Err(Quarantined));
+        assert_eq!(g.rotate(&strict, &USER, &first, 10), Err(InvalidTime));
+        assert_eq!(g.rotate(&live(1), &USER, &first, 12), Err(InvalidPolicy));
+        assert_eq!(g.rotate(&strict, &USER, &first, 12), Ok(30));
     }
 
     #[test]

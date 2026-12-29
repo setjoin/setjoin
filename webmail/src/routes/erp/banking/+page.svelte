@@ -29,7 +29,7 @@
 	const scopeFields = ['tenantId', 'companyId', 'identityId', 'capabilityKey', 'accountId'] as const;
 	let scopeRequired = $state(false);
 	$effect.pre(() => {
-		if (enabled && ownValue(data, 'scope') !== undefined) scopeRequired = true;
+		if (enabled && Reflect.ownKeys(data).includes('scope')) scopeRequired = true;
 	});
 	const scope = $derived.by(() => {
 		if (!enabled) return null;

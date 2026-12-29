@@ -150,10 +150,7 @@ fn label(raw: &str, limit: usize) -> Option<&str> {
         return None;
     }
     let trimmed = raw.trim();
-    trimmed
-        .chars()
-        .any(|c| !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}'))
-        .then_some(trimmed)
+    crate::has_visible_text(trimmed).then_some(trimmed)
 }
 
 impl LivePollGuard {
@@ -341,6 +338,9 @@ mod tests {
             "",
             " \u{3000}",
             "\u{200d}",
+            "\u{034f}",
+            "\u{2800} \u{fe0f}",
+            "\u{fe0f}",
             "\nabc",
             "a\0b",
             "a\u{202e}",
@@ -356,6 +356,7 @@ mod tests {
                 Some(Denial::InvalidOptions)
             );
         }
+        assert_eq!(label("❤\u{fe0f}", MAX_OPTION_BYTES), Some("❤\u{fe0f}"));
     }
 
     #[test]

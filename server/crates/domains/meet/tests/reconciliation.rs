@@ -1137,6 +1137,10 @@ async fn partial_egress_responses_never_publish_a_missing_recording() {
     for invalid in [
         (206, "{}"),
         (200, r#"{"items":[{"egressId":"other"},{}]}"#),
+        (
+            200,
+            r#"{"items":[{"egressId":"EG_recording","status":3,"roomName":"active-room","room_name":"other"}]}"#,
+        ),
         (200, r#"{"items":null}"#),
         OFFLINE,
     ] {

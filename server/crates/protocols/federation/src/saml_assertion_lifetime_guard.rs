@@ -423,10 +423,11 @@ impl<'a, P: LifetimeProvider> SamlAssertionLifetimeGuard<'a, P> {
         }
         self.observe(live.binding, live.state)?;
         let owner = authorize(&self.provider, user, admin, self.binding.tenant_id)?;
+        let refreshed = self.refresh(live.policy, now);
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        self.refresh(live.policy, now)?;
+        refreshed?;
 
         let assertion = request.assertion.ok_or(Denial::InvalidAssertion)?;
         let [bearer] = assertion.confirmations else {
@@ -1073,6 +1074,25 @@ mod tests {
                 Err(InvalidPolicy)
             ));
         }
+    }
+
+    #[test]
+    fn quarantine_preserves_signed_response_requirement() {
+        let mut g = guard();
+        let mut paused = live();
+        paused.state = State::Quarantined;
+        paused.policy.require_signed_response = true;
+        let signed = request(assertion());
+        let unsigned = Request {
+            response_signature_verified: false,
+            ..signed
+        };
+        assert_eq!(consume(&mut g, paused, signed, 100), Err(Quarantined));
+        assert_eq!(
+            consume(&mut g, live(), unsigned, 101),
+            Err(InvalidAssertion)
+        );
+        assert_eq!(consume(&mut g, live(), signed, 101), Ok(()));
     }
 
     #[test]

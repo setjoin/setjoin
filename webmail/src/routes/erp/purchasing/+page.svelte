@@ -60,7 +60,7 @@
 	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
 	const approval = $derived(client ? own(data, 'approval') : undefined);
-	const revoked = $derived(enabled ? own(data, 'revoked') : undefined);
+	const revoked = $derived(enabled && hasOwn(data, 'revoked') ? own(data, 'revoked') !== false : undefined);
 	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
 	const activeCompanyId = $derived(enabled ? own(data, 'activeCompanyId') : undefined);
 
@@ -94,16 +94,19 @@
 	const idempotencyKey = $derived(candidate?.idempotencyKey);
 	const poId = $derived(candidate?.poId);
 	const live = $derived.by(() => {
-		if (!tenantId || !activeCompanyId || !send || !grant || !check || !idempotencyKey || !poId) return null;
+		if (!tenantId || !activeCompanyId || !send || !grant || !idempotencyKey || !poId) return null;
 		return {
 			send, request: { tenantId, companyId: activeCompanyId, poId }, idempotencyKey,
-			stillCurrent: check, grant, controller: new AbortController()
+			grant, controller: new AbortController()
 		};
 	});
 	let status = $state<'idle' | 'pending' | 'approved' | 'error' | 'stale'>('idle');
+	let prevKey: typeof live | undefined;
 
 	$effect.pre(() => {
 		const scope = live;
+		if (prevKey === scope) return;
+		prevKey = scope;
 		status = 'idle';
 		if (!scope) return;
 		const revoke = () => {
@@ -120,10 +123,12 @@
 
 	async function approve() {
 		const scope = live;
-		if (!scope || status !== 'idle') return;
+		const originalCheck = check;
+		if (!scope || !originalCheck || status !== 'idle') return;
 		const { signal } = scope.controller;
 		const stillCurrent = () => !signal.aborted && scope === live && status !== 'stale'
-			&& !scope.grant.aborted && currentGrant(scope.stillCurrent);
+			&& !scope.grant.aborted && currentGrant(originalCheck)
+			&& (check === originalCheck || (!!check && currentGrant(check)));
 		if (!stillCurrent()) {
 			status = 'stale';
 			return;
@@ -157,7 +162,7 @@
 		});
 	}
 
-	const panels = $derived(enabled ? own(data, 'snapshot') ?? data : undefined);
+	const panels = $derived(enabled ? (hasOwn(data, 'snapshot') ? own(data, 'snapshot') : data) : undefined);
 	const rfq = $derived(own(panels, 'rfq'));
 	const purchaseOrder = $derived(own(panels, 'purchaseOrder'));
 	const threeWayMatch = $derived(own(panels, 'threeWayMatch'));

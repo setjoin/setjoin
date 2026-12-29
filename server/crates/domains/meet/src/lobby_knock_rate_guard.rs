@@ -123,7 +123,7 @@ impl LobbyKnockRateGuard {
             return Err(Denial::Forbidden);
         }
         if display_name.len() > MAX_NAME_BYTES
-            || display_name.trim().is_empty()
+            || !crate::has_visible_text(display_name)
             || display_name.chars().any(forbidden)
         {
             return Err(Denial::InvalidName);
@@ -367,7 +367,7 @@ mod tests {
         let room = lobby(1, 1);
         let mut guard = LobbyKnockRateGuard::new(room.scope.tenant);
         let caller = guest(room, 1);
-        for name in ["", " \u{3000}", &"a".repeat(MAX_NAME_BYTES + 1)] {
+        for name in ["", " \u{3000}", "\u{fe0f}", &"a".repeat(MAX_NAME_BYTES + 1)] {
             assert_eq!(
                 guard.knock(room, caller, name, 1).err(),
                 Some(Denial::InvalidName)

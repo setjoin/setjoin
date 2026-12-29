@@ -95,7 +95,7 @@ impl CaptionStreamRateGuard {
         if text.len() > MAX_LINE_BYTES {
             return Err(Denial::ChunkTooLarge);
         }
-        if text.trim().is_empty() || text.chars().any(forbidden) {
+        if !crate::has_visible_text(text) || text.chars().any(forbidden) {
             return Err(Denial::InvalidText);
         }
 
@@ -421,7 +421,7 @@ mod tests {
     fn rejects_blank_lines_controls_and_bidi_without_echoing_or_charging() -> Result<(), Denial> {
         let policy = live()?;
         let mut guard = CaptionStreamRateGuard::new(SCOPE)?;
-        for text in ["", " \u{3000} "] {
+        for text in ["", " \u{3000} ", "\u{fe0f}"] {
             assert_eq!(
                 guard.admit(&policy, SCOPE, 1, text, 0),
                 Err(Denial::InvalidText)

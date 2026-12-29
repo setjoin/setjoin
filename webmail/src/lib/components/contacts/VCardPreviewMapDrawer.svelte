@@ -5,7 +5,7 @@
 	import { Avatar, Button, Dialog, Drawer } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import type { ContactCard } from '$lib/types/jmap';
-	import { isValidPostalAddress } from './vcard/preview';
+	import { hasVisibleText, isValidPostalAddress } from './vcard/preview';
 
 	type ExportAction = (text: string) => void | Promise<void>;
 	type ExportPhase = 'copying' | 'downloading' | 'copied' | 'downloaded' | 'failed';
@@ -13,7 +13,7 @@
 	let {
 		open = true,
 		contact,
-		vCardText,
+		vCardText: rawVCardText,
 		mapProviderUrl,
 		onCopy,
 		onDownload,
@@ -91,8 +91,9 @@
 	const provider = $derived(parseProvider(mapProviderUrl));
 	// A refreshed contact object with the same ID must not release an in-flight export.
 	const contactId = $derived(contact.id);
+	const vCardText = $derived(typeof rawVCardText === 'string' ? rawVCardText : '');
 	const cardKey = $derived(JSON.stringify([open, contactId, vCardText]));
-	const hasText = $derived(Boolean(vCardText.trim()));
+	const hasText = $derived(hasVisibleText(vCardText));
 	let currentExport = $state.raw<{ phase: ExportPhase } | null>(null);
 	const exportPhase = $derived(currentExport?.phase);
 	const busy = $derived(exportPhase === 'copying' || exportPhase === 'downloading');

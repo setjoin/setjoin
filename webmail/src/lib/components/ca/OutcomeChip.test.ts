@@ -86,6 +86,12 @@ describe('OutcomeChip', () => {
 		expect(chip).not.toBeNull();
 		// raw value visible as label
 		expect(screen.getByText(outcome)).toBeTruthy();
+		expect(screen.getByRole('img', { name: outcome })).toBe(chip);
+	});
+
+	it('exposes the raw would_allow outcome and count together to screen readers', () => {
+		render(OutcomeChip, { props: { outcome: 'would_allow', count: 3 } });
+		expect(screen.getByRole('img', { name: 'would_allow · 3' })).toBeTruthy();
 	});
 
 	it('chip has no CSS transition/animation on mount (chips appear with their row — §1)', () => {
