@@ -73,7 +73,11 @@ fn combine(names: &[&str]) -> PdfCombineRequest {
     }
 }
 
-struct Spy(Cell<usize>, fn(&PdfRenderRequest) -> PdfResult<PathBuf>);
+struct Spy(
+    Cell<usize>,
+    fn(&PdfRenderRequest) -> PdfResult<PathBuf>,
+    u32,
+);
 
 impl Default for Spy {
     fn default() -> Self {
@@ -86,7 +90,7 @@ impl Default for Spy {
 
 impl Spy {
     fn rendering(render: fn(&PdfRenderRequest) -> PdfResult<PathBuf>) -> Self {
-        Self(Cell::new(0), render)
+        Self(Cell::new(0), render, 2)
     }
 
     fn record<T>(&self, response: T) -> PdfResult<T> {
@@ -97,7 +101,7 @@ impl Spy {
 
 impl PdfEngineSidecar for Spy {
     fn info(&self, _: &Admitted<PdfFileRequest>) -> PdfResult<PdfInfoResponse> {
-        self.record(PdfInfoResponse { page_count: 2 })
+        self.record(PdfInfoResponse { page_count: self.2 })
     }
 
     fn render_page(&self, req: &Admitted<PdfRenderRequest>) -> PdfResult<PdfOutput> {
@@ -145,6 +149,16 @@ fn rejected_inputs_never_reach_an_engine() -> PdfResult<()> {
         Err(AdmissionRejected(PdfRejectionReason::Empty))
     );
     assert_eq!(service.engine.0.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn generic_info_rejects_zero_pages() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let mut service = workspace.service(Spy::default())?;
+    service.engine.2 = 0;
+    assert_eq!(service.info(file(SAFE)), Err(MalformedOutput));
+    assert_eq!(service.engine.0.get(), 1);
     Ok(())
 }
 

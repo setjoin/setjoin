@@ -276,7 +276,11 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
 
     pub fn info(&self, mut request: PdfFileRequest) -> PdfResult<PdfInfoResponse> {
         request.file = self.read_only_input(&request.file)?;
-        self.engine.info(&self.admitted(request))
+        let info = self.engine.info(&self.admitted(request))?;
+        if info.page_count == 0 {
+            return Err(PdfSidecarError::MalformedOutput);
+        }
+        Ok(info)
     }
 
     pub fn render_page(&self, mut request: PdfRenderRequest) -> PdfResult<PdfOutput> {
