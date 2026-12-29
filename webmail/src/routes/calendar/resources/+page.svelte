@@ -12,12 +12,14 @@
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
 	import type { CalendarResource } from '$lib/types/jmap';
+	import { hasCalendarAppGrant } from '../calendarAppGrant';
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const allowed = $derived(!checking && $authenticated
 		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
-		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar')
+		&& !$isGuestSession && !$impersonating && hasCalendarAppGrant($jmapSession)
+		&& $effectiveCaps.enabledApps.includes('calendar')
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false));
 	const owner = $derived.by(() => {
 		if (!allowed || !$jmapSession || !Object.hasOwn($jmapSession, 'primaryAccounts')

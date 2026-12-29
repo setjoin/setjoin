@@ -9,6 +9,7 @@
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
+	import { hasCalendarAppGrant } from '../calendarAppGrant';
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const personalCalendar = $derived.by(() => {
@@ -28,13 +29,11 @@
 
 	const uid = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const caps = $derived($jmapSession?.effectiveCapabilities);
 	const allowed = $derived($authenticated && $sessionResolved
 		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
 		&& !$isGuestSession && !$impersonating
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
-		&& !!caps && !Array.isArray(caps) && Object.hasOwn(caps, 'apps')
-		&& !!caps.apps && !Array.isArray(caps.apps) && Object.hasOwn(caps.apps, 'calendar')
+		&& hasCalendarAppGrant($jmapSession)
 		&& $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
 	const owner = $derived(!checking && allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }

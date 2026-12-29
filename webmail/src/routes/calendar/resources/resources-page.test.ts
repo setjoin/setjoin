@@ -9,7 +9,7 @@ import ResourcesPage from './+page.svelte';
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	type Account = { userId: number; accountType?: 'member' | 'guest' };
-	type Discovery = Pick<import('$lib/types/jmap').JmapSession, 'primaryAccounts' | 'accounts'>;
+	type Discovery = Pick<import('$lib/types/jmap').JmapSession, 'primaryAccounts' | 'accounts' | 'effectiveCapabilities'>;
 	return {
 		user: writable<Account | null>(null),
 		authenticated: writable(true),
@@ -31,7 +31,11 @@ vi.mock('$lib/jmap/client', () => ({ jmapCall: mocks.jmapCall }));
 
 const calendar = 'urn:ietf:params:jmap:calendars';
 const account = { name: 'Personal', isPersonal: true, accountCapabilities: { [calendar]: {} } };
-const discovery = { primaryAccounts: { [calendar]: '42' }, accounts: { '42': account } };
+const discovery = {
+	primaryAccounts: { [calendar]: '42' },
+	accounts: { '42': account },
+	effectiveCapabilities: { apps: { calendar: true }, features: {} }
+};
 const room = {
 	id: '10', name: 'Cedar', resourceType: 'room', capacity: 8, bookingPolicy: 'manual',
 	email: 'cedar@example.test'
@@ -200,8 +204,11 @@ describe('/calendar/resources', () => {
 	it.each([
 		['sign-out before user teardown', () => mocks.authenticated.set(false)],
 		['reauthentication', () => mocks.authInitializing.set(true)],
-		['impersonation', () => mocks.impersonating.set(true)]
-	] as const)('retires a pending read on %s while discovery is unchanged', async (_, change) => {
+		['impersonation', () => mocks.impersonating.set(true)],
+		['calendar revocation in discovery', () => mocks.jmapSession.set({
+			...discovery, effectiveCapabilities: { apps: { calendar: false }, features: {} }
+		})]
+	] as const)('retires a pending read on %s while the enabled-app list is unchanged', async (_, change) => {
 		const pending = Promise.withResolvers<JmapResponse>();
 		mocks.jmapCall.mockReturnValueOnce(pending.promise);
 		render(ResourcesPage);
@@ -225,7 +232,7 @@ describe('/calendar/resources', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
 	});
 
-	it.each(['primaryAccounts', 'accounts'] as const)('does not read the directory with inherited %s', field => {
+	it.each(['primaryAccounts', 'accounts', 'effectiveCapabilities'] as const)('does not read the directory with inherited %s', field => {
 		const { [field]: inherited, ...own } = discovery;
 		mocks.jmapSession.set(Object.assign(Object.create({ [field]: inherited }), own));
 		render(ResourcesPage);
@@ -236,6 +243,10 @@ describe('/calendar/resources', () => {
 
 	it.each([
 		['invalid guest flag', { isGuest: null }],
+		['missing capabilities', { effectiveCapabilities: undefined }],
+		['inherited apps', { effectiveCapabilities: Object.create(discovery.effectiveCapabilities) }],
+		['inherited calendar app', { effectiveCapabilities: { apps: Object.create({ calendar: true }) } }],
+		['non-boolean calendar app', { effectiveCapabilities: { apps: { calendar: 'true' } } }],
 		['inherited primary', { primaryAccounts: Object.create(discovery.primaryAccounts) }],
 		['inherited account', { accounts: Object.create(discovery.accounts) }],
 		['array of accounts', { primaryAccounts: { [calendar]: '1' }, accounts: [null, account] }],

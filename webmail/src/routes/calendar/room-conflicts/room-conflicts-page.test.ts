@@ -94,7 +94,7 @@ describe('/calendar/room-conflicts', () => {
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
 	});
 
-	it.each(['primaryAccounts', 'accounts'] as const)('withdraws the panel on inherited %s', async field => {
+	it.each(['primaryAccounts', 'accounts', 'effectiveCapabilities'] as const)('withdraws the panel on inherited %s', async field => {
 		await openPage();
 		expect(screen.getByRole('region')).toBeVisible();
 		jmapSession.update(s => {
