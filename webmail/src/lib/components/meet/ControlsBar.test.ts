@@ -5,6 +5,9 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import ControlsBar from './ControlsBar.svelte';
 import type { MeetRoom } from '$lib/meet/room.svelte';
+import { saveBlurPref } from '$lib/meet/blur';
+
+vi.mock('$lib/meet/blur', () => ({ saveBlurPref: vi.fn() }));
 
 function fakeRoom(): MeetRoom {
 	return {
@@ -43,6 +46,33 @@ const baseProps = {
 };
 
 describe('ControlsBar', () => {
+	it.each(['unmount', 'replacement'])('ignores a pending blur change after room %s', async (exit) => {
+		vi.mocked(saveBlurPref).mockClear();
+		const pending = Promise.withResolvers<void>();
+		const toggleBlur = vi.fn(() => pending.promise);
+		const room = Object.assign(fakeRoom(), { blurSupported: true, blurEnabled: false, toggleBlur });
+		const props = { ...baseProps, room, selfRole: 'member' as const };
+		const { rerender, unmount } = render(ControlsBar, props);
+		const button = screen.getByRole('button', { name: /blur/i });
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		await fireEvent.click(button);
+		expect(toggleBlur).toHaveBeenCalledExactlyOnceWith(true);
+		if (exit === 'replacement') {
+			const next = Object.assign(fakeRoom(), { blurSupported: true, blurEnabled: true, toggleBlur: vi.fn() });
+			await rerender({ ...props, room: next });
+			const nextButton = screen.getByRole('button', { name: /blur/i });
+			expect(nextButton).toBeEnabled();
+			await fireEvent.click(nextButton);
+			expect(saveBlurPref).toHaveBeenCalledExactlyOnceWith(true);
+		} else {
+			unmount();
+		}
+		pending.resolve();
+		await pending.promise;
+		expect(saveBlurPref).toHaveBeenCalledTimes(exit === 'replacement' ? 1 : 0);
+	});
+
 	it('toggles media once per keypress and ignores typing and unrelated shortcuts', async () => {
 		const room = fakeRoom();
 		const { container } = render(ControlsBar, { ...baseProps, room, selfRole: 'member' });

@@ -49,7 +49,7 @@ export function normalizeImapTlsMode(value: unknown): string {
 		return value === 'ssl' ? 'tls' : value;
 	}
 	if (value === null || value === undefined) return 'tls';
-	return String(value);
+	return 'invalid';
 }
 
 export function isSupportedImapTlsMode(value: unknown): value is ImapTlsMode {
@@ -593,7 +593,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			if (readStates[key].phase !== 'loading') readStates[key] = { phase: 'loaded', errorKey: null };
 			// Keep the tenant id picked up by the OAuth consent callback fresh,
 			// but only for this source and only while the saved draft is intact.
-			if (key === 'm365' && key === sourceKey && !disposed) void loadSource('m365');
+			if (key === 'm365' && key === sourceKey && revision === digest(m365Payload())) void loadSource('m365');
 		} catch (err) {
 			if (disposed || seq !== saveSeq[key]) return;
 			const status = statusOf(err);

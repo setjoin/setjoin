@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { Badge, Button, Dialog, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { messages } from './copy';
@@ -21,6 +21,7 @@
 	const copy = $derived(messages[$locale]);
 	const source = $derived({ devices, request: onRequestWipe });
 	let model = $state.raw(untrack(() => reconcile(source.devices)));
+	let prevKey: RequestWipe | undefined;
 	let controller: AbortController | undefined;
 	let heading: HTMLHeadingElement;
 	const reviewing = $derived(model.flow.phase === 'confirming' ? model.flow : null);
@@ -28,13 +29,16 @@
 
 	$effect.pre(() => {
 		const previous = untrack(() => model);
-		model = reconcile(source.devices, previous);
+		const next = reconcile(source.devices, previous, prevKey === source.request);
+		prevKey = source.request;
+		model = next;
+		if (next.flow === previous.flow) return;
+		controller?.abort();
+		controller = undefined;
 		if (previous.flow.phase === 'confirming') void restoreFocus();
-		return () => {
-			controller?.abort();
-			controller = undefined;
-		};
 	});
+
+	onDestroy(() => controller?.abort());
 
 	async function restoreFocus() {
 		await tick();

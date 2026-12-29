@@ -407,6 +407,19 @@ describe('MailSidebar manage labels', () => {
 		expect(group?.querySelectorAll('.sj-swatch').length).toBe(8);
 	});
 
+	it.each(['New tag', 'Edit label'])('keeps %s drafts local to the primary mailbox', async name => {
+		const view = render(MailSidebar, { ...baseProps, primaryId: '31', mailboxes });
+		const open = () => fireEvent.click(view.getByRole('button', { name }));
+		await open();
+		await fireEvent.input(view.getByRole('textbox'), { target: { value: 'Private draft' } });
+		await view.rerender({ mailboxes: [...mailboxes] });
+		expect(view.getByRole('textbox')).toHaveValue('Private draft');
+		await view.rerender({ primaryId: '42', mailboxes: [makeMailbox({ id: 'finance', name: 'Budget' })] });
+		expect(view.queryByRole('textbox')).toBeNull();
+		await open();
+		expect(view.getByRole('textbox')).toHaveValue(name === 'New tag' ? '' : 'Budget');
+	});
+
 	it.each(['New tag', 'Edit label'])('keeps %s open through IME and consumed keys', async name => {
 		const onNewTag = vi.fn();
 		const onUpdateTag = vi.fn();

@@ -28,6 +28,7 @@
 </script>
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, Dialog, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { noteText } from '$lib/notes/types';
@@ -53,11 +54,23 @@
 	const canRun = $derived(active && batch.pendingCount > 0 && validRevision(batch.revision));
 	const conflicts = $derived(active && batch.conflictCount > 0
 		? items.filter(item => item.state === 'conflict_diff') : []);
-	const current = $derived(conflicts.find(item => item.itemId === selectedId) ?? conflicts[0]);
 	const invalid = $derived(active && batch.invalidCount > 0
 		? items.filter(item => item.state === 'missing_identity' || item.state === 'invalid_record')
 			.sort((a, b) => a.ordinal - b.ordinal) : []);
-	const target = $derived(invalid.length === batch.invalidCount
+	const identitiesValid = $derived.by(() => {
+		if (!Number.isSafeInteger(batch.totalItems) || batch.totalItems < 1) return false;
+		const ids = new SvelteSet<string>();
+		const ordinals = new SvelteSet<number>();
+		for (const { itemId, ordinal } of [...conflicts, ...invalid]) {
+			if (typeof itemId !== 'string' || !itemId || itemId.trim() !== itemId || ids.has(itemId)
+				|| !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > batch.totalItems || ordinals.has(ordinal)) return false;
+			ids.add(itemId);
+			ordinals.add(ordinal);
+		}
+		return true;
+	});
+	const current = $derived(identitiesValid ? conflicts.find(item => item.itemId === selectedId) ?? conflicts[0] : undefined);
+	const target = $derived(identitiesValid && invalid.length === batch.invalidCount
 		? invalid.find(item => item.itemId === invalidId) ?? invalid[0] : undefined);
 	const reason = $derived.by(() => {
 		if (target?.state === 'missing_identity') return copy[$locale].missing_identity;
@@ -69,6 +82,7 @@
 
 	// Only a change to the submitted batch or item can retire its retry key.
 	const batchKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status]));
+	const ambiguousRequest = $derived(!identitiesValid && (request?.kind === 'correct' || request?.kind === 'resolve'));
 	let submittedKey = $state('');
 	function reviewKey(kind: OutlookImportRequest['kind']) {
 		if (kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
@@ -76,10 +90,14 @@
 		return batchKey;
 	}
 
+	let prevKey = '';
 	$effect.pre(() => {
-		void batchKey;
-		confirming = false;
-		if (!request || submittedKey === reviewKey(request.kind)) return;
+		const batchChanged = prevKey !== batchKey;
+		if (batchChanged) {
+			prevKey = batchKey;
+			confirming = false;
+		}
+		if (!request || (!batchChanged && ambiguousRequest) || submittedKey === reviewKey(request.kind)) return;
 		request = undefined;
 		phase = 'idle';
 	});
@@ -139,7 +157,7 @@
 	});
 
 	async function send(next: OutlookImportRequest) {
-		if (locked && !(phase === 'failed' && next === request)) return;
+		if (locked && !(phase === 'failed' && next === request && !ambiguousRequest)) return;
 		confirming = false;
 		submittedKey = reviewKey(next.kind);
 		request = next;
@@ -274,7 +292,7 @@
 			{/if}
 			<Button variant="secondary" disabled={phase === 'sending'} onclick={onClose}>{t('common.close')}</Button>
 			{#if phase === 'failed'}
-				<Button onclick={() => request && void send(request)}>{t('common.retry')}</Button>
+				<Button disabled={ambiguousRequest} onclick={() => request && void send(request)}>{t('common.retry')}</Button>
 			{:else if canRun}
 				<Button disabled={locked} onclick={() => submitBatch('run')}>
 					{batch.status === 'running' ? msg('Continue import', '继续导入', 'Import fortsetzen')

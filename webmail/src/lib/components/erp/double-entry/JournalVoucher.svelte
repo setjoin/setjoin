@@ -33,7 +33,11 @@
 		// Single-line inputs strip CR and LF, leaving the editor and preview with different values.
 		if (voucher.status === 'draft' && voucher.lines.some(line =>
 			fields.some(field => /[\r\n]/.test(line[field])))) return null;
-		return { companyId, identityId, voucher, day };
+		const key = JSON.stringify([
+			companyId, identityId, voucher.reference, voucher.date, voucher.currency, voucher.status,
+			voucher.lines.map(({ account, debit, credit }) => [account, debit, credit])
+		]);
+		return { key, voucher, day };
 	});
 
 	const uid = $props.id();
@@ -58,7 +62,10 @@
 
 	// Seed server rendering too. A new session resets edits, review and reversal before DOM updates.
 	let sheet = $state.raw(untrack(() => initialSheet));
+	let prevKey = untrack(() => session?.key);
 	$effect.pre(() => {
+		if (prevKey === session?.key) return;
+		prevKey = session?.key;
 		sheet = initialSheet;
 	});
 
@@ -87,14 +94,14 @@
 
 	async function resize(remove?: number) {
 		if (!editing || (remove !== undefined && sheet.lines.length <= 2)) return;
-		const source = session;
+		const source = session?.key;
 		const lines = sheet.lines.slice();
 		if (remove === undefined) lines.push({ key: lines[lines.length - 1].key + 1, ...blank() });
 		else lines.splice(remove, 1);
 		sheet = { ...sheet, lines };
 		const next = lines[Math.min(remove ?? lines.length, lines.length - 1)];
 		await tick();
-		if (editing && session === source) document.getElementById(uid + '-account-' + next.key)?.focus();
+		if (editing && session?.key === source) document.getElementById(uid + '-account-' + next.key)?.focus();
 	}
 
 	function toggleReview() {
@@ -115,7 +122,7 @@
 			{#if revoked}
 				<p role="status">{copy.revoked}</p>
 			{:else if session}
-				{#key session}
+				{#key session.key}
 					{@render content(session.voucher, session.day)}
 				{/key}
 			{/if}

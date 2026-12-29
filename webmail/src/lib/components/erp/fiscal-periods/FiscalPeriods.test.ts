@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
@@ -238,6 +238,32 @@ describe('FiscalPeriods', () => {
 		expect(entries[2]).toHaveTextContent('UTC');
 		expect(within(entries[2]).getByText('Correct accrual').textContent).toBe('Correct accrual');
 		expect(period.state).toBe('open');
+	});
+
+	it('keeps the draft when unrelated permissions refresh the reopening prop', async () => {
+		const permissions = new SvelteSet(['reopen']);
+		const component = mount(FiscalPeriods, {
+			target: document.body,
+			props: {
+				...props, period: closed,
+				get canReopen() { return [...permissions].includes('reopen'); }
+			}
+		});
+		try {
+			await tick();
+			await createHistoryAndDraft();
+			permissions.add('report');
+			await tick();
+			expect(screen.getByRole('textbox')).toHaveValue('Draft');
+			expect(screen.getByRole('button', { name: 'Reopen period' })).toBeEnabled();
+			expect(screen.getByRole('list', { name: 'Audit history' })).toHaveTextContent('Correct accrual');
+			permissions.delete('reopen');
+			await tick();
+			expect(screen.queryByRole('textbox')).toBeNull();
+			expect(screen.getByRole('button')).toBeDisabled();
+		} finally {
+			await unmount(component);
+		}
 	});
 
 	it('requires explicit permission and forgets the draft when permission is revoked', async () => {

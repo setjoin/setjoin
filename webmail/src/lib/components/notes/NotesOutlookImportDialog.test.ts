@@ -119,6 +119,18 @@ describe('Outlook import batches', () => {
 		expect(onSubmit).toHaveBeenCalledOnce();
 	});
 
+	it('keeps cancellation confirmation through an equivalent read after a rejected decision', async () => {
+		const { onSubmit, rerender } = setup();
+		onSubmit.mockResolvedValueOnce('invalid');
+		await fireEvent.click(button('Keep existing'));
+		await fireEvent.click(button('Cancel import'));
+		await rerender({ items: [{ ...conflict }, { ...second }] });
+		await fireEvent.click(button('Discard remaining notes'));
+		expect(onSubmit).toHaveBeenLastCalledWith({
+			kind: 'cancel', batchId: batch.batchId, body: { expectedRevision: batch.revision }, idempotencyKey
+		});
+	});
+
 	it('drops cancellation confirmation when the batch changes', async () => {
 		const { rerender, onSubmit } = setup();
 		await fireEvent.click(button('Cancel import'));
@@ -144,6 +156,15 @@ describe('Outlook invalid note correction', () => {
 			sourceModifiedAt: 'bad date', categories: ['Work'], color: 'blue' }
 	};
 	const field = (name: string) => screen.getByRole('textbox', { name });
+
+	it.each([
+		{ itemId: missing.itemId }, { ordinal: missing.ordinal }, { itemId: ' ' }, { ordinal: 3 }
+	])('withholds corrections for ambiguous or invalid item coordinates %o', patch => {
+		setup({ batch: paused, items: [missing, { ...invalid, ...patch }] });
+		expect(screen.getByRole('dialog')).toHaveTextContent('incomplete or out of date');
+		expect(screen.queryByRole('button', { name: 'Save correction' })).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+	});
 
 	it('isolates drafts by item and retries only the selected correction with its original rich text', async () => {
 		const { onSubmit } = setup({ batch: paused, items: [invalid, missing] });
@@ -221,6 +242,15 @@ describe('Outlook invalid note correction', () => {
 });
 
 describe('Outlook conflict review', () => {
+	it.each([
+		{ itemId: conflict.itemId }, { ordinal: conflict.ordinal }, { itemId: '' }, { ordinal: 0 }
+	])('withholds decisions for ambiguous or invalid conflict coordinates %o', patch => {
+		setup({ items: [conflict, { ...second, ...patch }] });
+		expect(screen.getByRole('dialog')).toHaveTextContent('Conflict details are unavailable');
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Keep existing|Save as copy|Apply update/ })).toBeNull();
+	});
+
 	it('keeps marked columns on one line and repeated tasks on separate lines', async () => {
 		const task = { type: 'taskItem', attrs: { checked: true }, content: [
 			{ type: 'paragraph', content: [] },
@@ -323,6 +353,26 @@ describe('Outlook conflict review', () => {
 		await fireEvent.click(button('Retry'));
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 		expect(onSubmit.mock.calls[1]).toStrictEqual(onSubmit.mock.calls[0]);
+	});
+
+	it('suspends retry through an ambiguous refresh without losing the pending decision', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender({ items: [conflict, { ...second, itemId: conflict.itemId }] });
+		expect(button('Cancel import')).toBeDisabled();
+		pending.reject(new Error());
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(retry).toBeDisabled();
+		await fireEvent.click(retry);
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		await rerender({ items: [conflict, second] });
+		expect(button('Apply update')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 	});
 
 	it('retains the default conflict and its retry key when a refresh reorders items', async () => {

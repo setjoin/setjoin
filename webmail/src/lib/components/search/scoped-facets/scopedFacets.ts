@@ -47,9 +47,12 @@ function validKey(value: string): boolean {
 	return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
 
-function itemKey(ref: SearchRef): string | null {
-	if (!ref || !kinds.includes(ref.kind) || !validKey(ref.id)) return null;
-	return `${ref.kind}:${ref.id}`;
+function itemKey(ref: SearchRef): { key: string; kind: SearchKind } | null {
+	if (!ref) return null;
+	const kind = ref.kind;
+	if (!kinds.includes(kind)) return null;
+	const id = ref.id;
+	return validKey(id) ? { key: `${kind}:${id}`, kind } : null;
 }
 
 function hasOwnRef(ref: SearchRef): boolean {
@@ -84,7 +87,7 @@ export function projectScopedFacets(
 	for (let i = 0; i < decisions.length; i++) {
 		if (!Object.hasOwn(decisions, i)) return { rows: [], facets: [] };
 		const grant = decisions[i];
-		const key = itemKey(grant);
+		const key = itemKey(grant)?.key;
 		if (key) grants.set(key, grants.has(key) || !hasOwnRef(grant) ? null : grant);
 	}
 
@@ -93,21 +96,25 @@ export function projectScopedFacets(
 	for (let i = 0; i < hits.length; i++) {
 		if (!Object.hasOwn(hits, i)) return { rows: [], facets: [] };
 		const hit = hits[i];
-		const key = itemKey(hit);
-		if (!key || !hasOwnRef(hit)) continue;
+		if (!hit || !hasOwnRef(hit)) continue;
+		const identity = itemKey(hit);
+		if (!identity) continue;
+		const { key, kind } = identity;
 		const grant = grants.get(key);
-		if (!grant || own(grant, 'canReadTitle') !== true || !validKey(grant.version) || grant.version !== hit.version) continue;
+		if (!grant || own(grant, 'canReadTitle') !== true) continue;
+		const version = grant.version;
+		if (!validKey(version) || version !== hit.version) continue;
 		const title = own(hit, 'title');
 		if (typeof title !== 'string' || !title.trim()) continue;
 
 		// Consume each grant once. Never copy raw hits, counts or denied fields.
 		grants.delete(key);
-		const snippet = own(grant, 'canReadSnippet') === true && hit.kind !== 'folder' ? own(hit, 'snippet') : undefined;
+		const snippet = own(grant, 'canReadSnippet') === true && kind !== 'folder' ? own(hit, 'snippet') : undefined;
 		rows.push({
-			key, kind: hit.kind, title,
+			key, kind, title,
 			...(typeof snippet === 'string' && snippet.trim() ? { snippet } : {}),
 		});
-		counts.set(hit.kind, (counts.get(hit.kind) ?? 0) + 1);
+		counts.set(kind, (counts.get(kind) ?? 0) + 1);
 	}
 
 	// Preserve search rank for rows. Equal counts use a locale-independent key.

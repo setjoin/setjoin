@@ -1448,6 +1448,34 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(textarea.value).toBe('Sounds good');
 		});
 
+		it('shares a pending suggestion lookup across refocus and ignores it after an edit', async () => {
+			const late = Promise.withResolvers<string>();
+			vi.mocked(assistComplete).mockReturnValueOnce(late.promise).mockResolvedValueOnce('Current');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const input = view.container.querySelector('textarea')!;
+			await fireEvent.focus(input);
+			await fireEvent.blur(input);
+			await view.rerender({ email: makeEmail(), actions: acts() });
+			await fireEvent.focus(input);
+			expect(assistComplete).toHaveBeenCalledOnce();
+			await fireEvent.input(input, { target: { value: 'Draft' } });
+			await fireEvent.input(input, { target: { value: '' } });
+			await fireEvent.blur(input);
+			await fireEvent.focus(input);
+			const chip = await view.findByRole('button', { name: /Use suggested reply/ });
+			late.resolve('Stale');
+			await late.promise;
+			await tick();
+			expect(chip).toBeInTheDocument();
+			expect(chip).toHaveTextContent('Current');
+			await fireEvent.input(input, { target: { value: 'My reply' } });
+			await view.rerender({ email: makeEmail(), actions: acts() });
+			expect(view.queryByRole('button', { name: /Use suggested reply/ })).toBeNull();
+			expect(input).toHaveValue('My reply');
+		});
+
 		it.each([true, false])('protects the draft on access revocation (suggestions pending %s)', async pending => {
 			const result = Promise.withResolvers<string>();
 			vi.mocked(assistComplete).mockReturnValueOnce(result.promise);

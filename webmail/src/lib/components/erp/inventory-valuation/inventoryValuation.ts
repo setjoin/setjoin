@@ -99,6 +99,7 @@ type Result =
 
 /** Process in the supplied order, including same-day movements. Never mutate the draft. */
 export function validateInventoryValuation(input: ValuationInput): Result {
+	if (!input) return { ok: false, error: 'invalidMethod' };
 	const { method, movements } = input;
 	if (method !== 'fifo' && method !== 'avco' && method !== 'standard') {
 		return { ok: false, error: 'invalidMethod' };

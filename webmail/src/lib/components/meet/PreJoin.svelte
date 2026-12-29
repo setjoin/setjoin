@@ -12,6 +12,7 @@
 	import { Room, LocalVideoTrack } from 'livekit-client';
 	import { pickVideoCodec, type MeetCodec } from '$lib/meet/codecProbe';
 	import type { PreJoinChoice } from '$lib/meet/room.svelte';
+	import { attachMedia } from '$lib/meet/playback';
 	import { isBlurAvailable, loadBlurPref, saveBlurPref, setBlur } from '$lib/meet/blur';
 	import { Button, Select, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -91,7 +92,6 @@
 
 	function releaseBlur(track: LocalVideoTrack | null) {
 		if (!track) return;
-		track.detach();
 		void setBlur(track, false);
 	}
 
@@ -157,7 +157,7 @@
 	$effect(() => {
 		if (!videoEl) return;
 		if (camOn && localVideoTrack) {
-			localVideoTrack.attach(videoEl);
+			return attachMedia(videoEl, localVideoTrack);
 		} else if (camOn && previewStream) {
 			videoEl.srcObject = previewStream;
 		} else {

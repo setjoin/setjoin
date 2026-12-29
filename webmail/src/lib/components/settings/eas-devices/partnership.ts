@@ -37,7 +37,7 @@ function own<K extends keyof EasDevice>(row: EasDevice, field: K): EasDevice[K] 
 }
 
 /** Copy just the display and decision fields. Never choose between ambiguous targets. */
-function readDevices(devices: readonly EasDevice[] | null): readonly EasDevice[] | null {
+function readDevices(devices: readonly EasDevice[] | null): EasDevice[] | null {
 	try {
 		if (!Array.isArray(devices)) return null;
 		const enrollments = new SvelteSet<string>();
@@ -87,18 +87,31 @@ export interface State {
 	readonly flow: Flow;
 }
 
-export function reconcile(devices: State['rows'], prior?: State): State {
+export function reconcile(devices: State['rows'], prior?: State, sameHandler = false): State {
 	const rows = readDevices(devices);
 	const locks = new SvelteMap(prior?.fences);
+	let flow: Flow = { phase: 'idle' };
+	if (sameHandler && rows && (prior?.flow.phase === 'confirming' || prior?.flow.phase === 'sending')) {
+		const target = prior.flow.device;
+		const index = rows.findIndex(row => row.enrollmentId === target.enrollmentId
+			&& row.deviceId === target.deviceId && row.partnership === target.partnership
+			&& row.policyKey === target.policyKey && row.previouslyActive === target.previouslyActive
+			&& row.revoked === target.revoked && row.canWipe === target.canWipe);
+		if (index !== -1) {
+			// Confirmation and result checks use the original device and request identities.
+			rows[index] = target;
+			flow = prior.flow;
+		}
+	}
 	// Losing the request context cannot establish that the command failed.
-	if (prior?.flow.phase === 'sending') locks.set(prior.flow.device.enrollmentId, 'uncertain');
+	if (prior?.flow.phase === 'sending' && flow !== prior.flow) locks.set(prior.flow.device.enrollmentId, 'uncertain');
 	for (const row of rows ?? []) {
 		const next = row.revoked ? 'revoked' : row.partnership;
 		if (next !== 'revoked' && next !== 'wipePending' && next !== 'wipeAcknowledged' && next !== 'wiped') continue;
 		const known = untrack(() => locks.get(row.enrollmentId));
 		if (!known || fences.indexOf(next) > fences.indexOf(known)) locks.set(row.enrollmentId, next);
 	}
-	return { rows, fences: locks, flow: { phase: 'idle' } };
+	return { rows, fences: locks, flow };
 }
 
 export function posture(state: State, device: EasDevice) {

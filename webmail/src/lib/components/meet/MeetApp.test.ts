@@ -25,6 +25,7 @@ const listMeetings = vi.fn();
 const getMeeting = vi.fn();
 const resolveSlug = vi.fn();
 const decideRequest = vi.fn();
+const setGuestAllowed = vi.fn();
 const join = vi.fn();
 const knock = vi.fn();
 const guestPoll = vi.fn();
@@ -50,6 +51,7 @@ vi.mock('$lib/meet/api', async () => {
 		getMeeting: (...a: unknown[]) => getMeeting(...a),
 		resolveSlug: (...a: unknown[]) => resolveSlug(...a),
 		decideRequest: (...a: unknown[]) => decideRequest(...a),
+		setGuestAllowed: (...a: unknown[]) => setGuestAllowed(...a),
 		join: (...a: unknown[]) => join(...a),
 		knock: (...a: unknown[]) => knock(...a),
 		guestPoll: (...a: unknown[]) => guestPoll(...a),
@@ -1709,6 +1711,35 @@ describe('MeetApp — LobbyPanel toggle (whole-pipeline review UX #9)', () => {
 
 		await fireEvent.click(screen.getByLabelText('Close'));
 		await vi.waitFor(() => expect(document.querySelector('.lobby-panel')).toBeNull());
+	});
+
+	it('keeps pending lobby decisions and guest access locked across close and reopen', async () => {
+		const m = meeting({
+			pendingJoinRequests: [{ requestId: 7, displayName: 'Alice', isMemberKnock: false, createdAt: '', expiresAt: '' }],
+		});
+		join.mockResolvedValueOnce({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
+		const decision = Promise.withResolvers<void>();
+		const access = Promise.withResolvers<void>();
+		decideRequest.mockReturnValueOnce(decision.promise);
+		setGuestAllowed.mockReturnValueOnce(access.promise);
+		await toPreJoin(m);
+		await clickPreJoinJoin();
+		const lobby = await screen.findByLabelText('Waiting to join (1)');
+		await fireEvent.click(lobby);
+		await fireEvent.click(screen.getByRole('switch'));
+		await fireEvent.click(screen.getByText('Admit'));
+		await fireEvent.click(screen.getByLabelText('Close'));
+		await fireEvent.click(lobby);
+
+		expect(screen.queryByTestId('knock-7')).toBeNull();
+		expect(screen.getByRole('switch')).toBeDisabled();
+		expect(decideRequest).toHaveBeenCalledExactlyOnceWith(m.meetingId, 7, 'admit');
+		expect(setGuestAllowed).toHaveBeenCalledExactlyOnceWith(m.meetingId, true);
+		decision.reject(new Error('offline'));
+		access.reject(new Error('offline'));
+		await screen.findByTestId('knock-7');
+		expect(screen.getByRole('switch')).toBeEnabled();
+		expect(screen.getByRole('switch')).not.toBeChecked();
 	});
 
 	it('a plain member never sees the Lobby toggle (host/cohost only, the breakouts-button precedent)', async () => {

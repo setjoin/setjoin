@@ -1,6 +1,7 @@
 // LobbyPanel.test.ts — Meet B1 Task 16 named tests: admit calls decideRequest
 // and removes the row; the guestAllowed toggle calls the settings route.
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, within } from '@testing-library/svelte/svelte5';
 import LobbyPanel from './LobbyPanel.svelte';
 import { MeetError } from '$lib/meet/api';
@@ -48,6 +49,28 @@ describe('LobbyPanel', () => {
 		await screen.findByTestId('knock-7');
 		expect(screen.queryByTestId('knock-8')).toBeNull();
 		expect(screen.getByTestId('knock-9')).toBeTruthy();
+	});
+
+	it.each(['replacement', 'unmount'])('ignores a late blocked admission after %s', async (exit) => {
+		clearToasts();
+		const old = Promise.withResolvers<void>();
+		decideRequest.mockReturnValueOnce(old.promise);
+		const props = { meetingId: 42, pendingRequests: [REQ], guestAllowed: false };
+		const { rerender, unmount } = render(LobbyPanel, props);
+		await fireEvent.click(screen.getByText('Admit'));
+		if (exit === 'replacement') {
+			await rerender({ ...props, meetingId: 43 });
+			await rerender(props);
+			decideRequest.mockResolvedValueOnce(undefined);
+			await fireEvent.click(screen.getByText('Deny'));
+		} else {
+			unmount();
+		}
+		old.reject(new MeetError({ status: 403, code: 'BZ199', detail: 'recording in progress' }));
+		await old.promise.catch(() => undefined);
+		await tick();
+		expect(screen.queryByTestId('knock-7')).toBeNull();
+		expect(toasts).toHaveLength(0);
 	});
 
 	it('the guestAllowed toggle calls the settings route with the flipped value', async () => {

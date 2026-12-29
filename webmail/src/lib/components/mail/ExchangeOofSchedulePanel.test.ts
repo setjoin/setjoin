@@ -297,6 +297,27 @@ describe('ExchangeOofSchedulePanel', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('keeps edits and the pending save when only the write callback changes', async () => {
+		const { onChange, rerender } = mountPanel(enabled);
+		const pending = Promise.withResolvers<void>();
+		const saveDraft = vi.fn<(change: ExchangeOofSettings) => Promise<void>>(() => pending.promise);
+		await input(internal(), 'Keep this draft');
+		await rerender({ onChange: saveDraft });
+		expect(internal()).toHaveValue('Keep this draft');
+		await fireEvent.click(save());
+		expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ ...enabled, internalReply: 'Keep this draft' });
+		await rerender({ onChange });
+		expect(internal()).toBeDisabled();
+		expect(internal()).toHaveValue('Keep this draft');
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onChange).not.toHaveBeenCalled();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(internal()).toBeEnabled();
+		expect(save()).toBeDisabled();
+	});
+
 	it('isolates a replacement snapshot from a late callback failure', async () => {
 		const { onChange, rerender } = mountPanel(enabled);
 		const pending = Promise.withResolvers<void>();

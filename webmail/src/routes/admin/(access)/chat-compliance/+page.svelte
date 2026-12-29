@@ -262,6 +262,10 @@
 	$effect(() => {
 		if (canView) {
 			const tab = activeTab;
+			if (tab === 'ediscovery' && !canEDiscovery) {
+				changeTab('overview');
+				return;
+			}
 			if (tab === 'channels') {
 				void userIdParam;
 				sheetOpen = false;
@@ -481,13 +485,15 @@
 	oncancel={() => (policyEditorOpen = false)}
 />
 
-<ChannelComplianceSheet
-	open={sheetOpen}
-	channel={sheetChannel}
-	{canManage}
-	onClose={() => (sheetOpen = false)}
-	onChanged={onChannelChanged}
-/>
+{#key sheetChannel?.id}
+	<ChannelComplianceSheet
+		open={sheetOpen}
+		channel={sheetChannel}
+		{canManage}
+		onClose={() => (sheetOpen = false)}
+		onChanged={onChannelChanged}
+	/>
+{/key}
 
 {#if policyDeleteTarget && !policyDeleteConfirmOpen}
 	<Dialog open title={t('admin.chatCompliance.policy.delete')} onClose={() => { if (!policyDeleteBusy) policyDeleteTarget = null; }}>

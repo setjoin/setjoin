@@ -219,6 +219,38 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.queryByText('Company content')).toBeNull();
 	});
 
+	it('blocks stale grants after a downgrade and requires a fresh choice on recovery', async () => {
+		const input = { ...props, checkedAtMs: 100, children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		const readOnly: CompanyMembership = { ...a, roles: ['group_consolidation'] };
+		const current = { ...input, checkedAtMs: 200, memberships: [readOnly, b] };
+		await view.rerender(current);
+		expect(screen.getByRole('status')).toHaveTextContent('Read only');
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+		await view.rerender({ ...current, checkedAtMs: 300 });
+		expect(screen.getByRole('textbox')).toHaveValue('Unsaved');
+
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await view.rerender({ ...input, checkedAtMs: undefined });
+		expect(screen.queryByRole('radio')).toBeNull();
+
+		await view.rerender({ ...current, checkedAtMs: 300 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('status')).toHaveTextContent('Read only');
+		expect(screen.getByRole('textbox')).toHaveValue('');
+
+		await view.rerender({ ...input, userId: 'other', memberships: [{ ...a, userId: 'other' }] });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
 	it('drops the report draft and selection when the target refresh repeats a role', async () => {
 		const input = { ...props, memberships: [group, b], children: draft };
 		const view = render(CompanyTxSwitcher, { props: input });

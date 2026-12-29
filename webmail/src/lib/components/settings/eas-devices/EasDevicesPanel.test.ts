@@ -142,6 +142,39 @@ describe('ActiveSync device settings', () => {
 		}
 	});
 
+	it('keeps the confirmation and pending request when another device changes', async () => {
+		const { onRequestWipe, resolve } = pendingRequest();
+		const { rerender } = render(EasDevicesPanel, { props: { devices: [phone, tablet], onRequestWipe } });
+		const dialog = await openReview();
+		await fireEvent.input(dialog.getByRole('textbox'), { target: { value: 'WIPE Phone-7' } });
+		await rerender({ devices: [{ ...tablet, canWipe: false }, { ...phone }], onRequestWipe });
+		expect(screen.getByRole('textbox')).toHaveValue('WIPE Phone-7');
+		await fireEvent.click(screen.getByRole('button', { name: 'Request wipe' }));
+		expect(onRequestWipe).toHaveBeenCalledTimes(1);
+		expect(onRequestWipe.mock.calls[0][0]).toEqual({ enrollmentId: phone.enrollmentId, deviceId: phone.deviceId });
+		expect(screen.queryByRole('button', { name: /Tablet/ })).toBeNull();
+
+		await rerender({ devices: [{ ...phone }, tablet], onRequestWipe });
+		expect(onRequestWipe.mock.calls[0][1].aborted).toBe(false);
+		expect(screen.getByRole('button', { name: /Tablet/ })).toBeDisabled();
+		const status = screen.getByRole('status', { name: 'Phone-7' });
+		expect(status).toHaveTextContent('Requesting a remote wipe');
+		resolve('accepted');
+		await waitFor(() => expect(status).toHaveTextContent('Request accepted'));
+		expect(screen.getByRole('button', { name: /Tablet/ })).toBeEnabled();
+	});
+
+	it('retires the typed draft when the same device ID is enrolled again', async () => {
+		const onRequestWipe = vi.fn<RequestWipe>();
+		const { rerender } = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		const dialog = await openReview();
+		await fireEvent.input(dialog.getByRole('textbox'), { target: { value: 'WIPE Phone-7' } });
+		await rerender({ devices: [{ ...phone, enrollmentId: 'new-enrollment' }], onRequestWipe });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect((await openReview()).getByRole('textbox')).toHaveValue('');
+		expect(onRequestWipe).not.toHaveBeenCalled();
+	});
+
 	it('retires the typed draft on handler replacement or grant withdrawal', async () => {
 		const original = vi.fn<RequestWipe>();
 		const replacement = vi.fn<RequestWipe>();
