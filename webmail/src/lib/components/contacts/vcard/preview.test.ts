@@ -162,6 +162,14 @@ describe('postal location disclosure', () => {
 		expect(isValidPostalAddress('\uD840\r\n\uDC00')).toBe(false);
 	});
 
+	it('rejects invisible postal selections but preserves joiners within an address', () => {
+		const blank = ' \u200B\r\n\u200D\u2060\uFE0F';
+		expect(isValidPostalAddress(blank)).toBe(false);
+		expect(reviewAddressMap({ ...location, address: blank }, ready)).toBeNull();
+		const address = 'خیابان ولی\u200Cعصر';
+		expect(reviewAddressMap({ address })?.copyText).toBe(address);
+	});
+
 	it.each(['', ' ', 'A\u0000B', 'A\rB', '\uD800', '\uD840\n\uDC00', '\u202Eroad', '\uFFFD', 'a'.repeat(1025)])(
 		'rejects unusable postal data %#', (address) => {
 			expect(reviewAddressMap({ address }, ready)).toBeNull();

@@ -69,6 +69,8 @@
 		try {
 			const url = new SvelteURL(value);
 			if (url.protocol !== 'https:' || url.username || url.password) return null;
+			const host = url.hostname.replace(/\.$/, '');
+			if (host.length > 253 || host.split('.').some((label) => !label || label.length > 63)) return null;
 			// Setting q would silently rewrite malformed escapes or invalid UTF-8 in other parameters.
 			decodeURIComponent(url.search);
 			return url;
