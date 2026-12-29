@@ -337,6 +337,32 @@ mod tests {
     }
 
     #[test]
+    fn removal_hides_retry_outcomes_and_preserves_the_original_send() {
+        let mut policy = SendPolicy::default();
+        let mut send = |member, message| policy.admit(access(ALICE), member, message);
+        let original = Message {
+            mentions: &[BOB.user_id; MAX_MENTIONS],
+            attachments: &[[1; 32], [2; 32]],
+            ..MESSAGE
+        };
+        let reordered = Message {
+            attachments: &[[2; 32], [1; 32]],
+            ..original
+        };
+        let fresh = Message {
+            client_message_id: [2; 16],
+            ..original
+        };
+        assert_eq!(send(Some(MEMBER), original), Ok(Decision::Send));
+        for message in [original, reordered, fresh] {
+            assert_eq!(send(None, message), Err(Denial::Forbidden));
+        }
+        assert_eq!(send(Some(MEMBER), reordered), Err(Denial::ClientIdConflict));
+        assert_eq!(send(Some(MEMBER), original), Ok(Decision::Duplicate));
+        assert_eq!(send(Some(MEMBER), fresh), Ok(Decision::Send));
+    }
+
+    #[test]
     fn caps_utf8_bytes_and_counts_repeated_ids_before_deduplication() {
         let mut policy = SendPolicy::default();
         let mut send = |message| policy.admit(access(ALICE), Some(MEMBER), message);

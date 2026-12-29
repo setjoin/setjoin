@@ -514,6 +514,11 @@ mod tests {
                 );
                 assert_eq!(plan.x_content_type_options, "nosniff");
             }
+            let revoked = UploadScanGate {
+                membership: None,
+                ..GATE
+            };
+            denied(&revoked, file, scan, Denial::AccessDenied);
         }
         Ok(())
     }
