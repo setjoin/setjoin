@@ -111,13 +111,16 @@ function nonnegative(value: bigint): boolean {
 	return typeof value === 'bigint' && value >= 0n;
 }
 
-function validHistory(prior: PayrollLine['prior'], period: string): boolean {
-	if (prior === null) return true;
+function checkedHistory(prior: PayrollLine['prior'], period: string): PayrollLine['prior'] | undefined {
+	if (prior === null) return null;
+	if (!prior) return undefined;
+	const { through, months, grossFen, deductionsFen, withheldFen } = prior;
 	const month = Number(period.slice(5));
-	return !!prior && Number.isInteger(prior.months) && prior.months >= 1 && prior.months < month &&
-		prior.through === period.slice(0, 5) + String(month - 1).padStart(2, '0') &&
-		nonnegative(prior.grossFen) && nonnegative(prior.deductionsFen) &&
-		nonnegative(prior.withheldFen) && prior.withheldFen <= prior.grossFen;
+	if (!Number.isInteger(months) || months < 1 || months >= month ||
+		through !== period.slice(0, 5) + String(month - 1).padStart(2, '0') ||
+		!nonnegative(grossFen) || !nonnegative(deductionsFen) ||
+		!nonnegative(withheldFen) || withheldFen > grossFen) return undefined;
+	return { through, months, grossFen, deductionsFen, withheldFen };
 }
 
 // Round each nonnegative charge half up to one fen, before adding charges.
@@ -153,7 +156,7 @@ function positivePart(amount: bigint): bigint {
 	return amount > 0n ? amount : 0n;
 }
 
-function withholding({ grossFen, prior, otherDeductionsFen }: PayrollLine, personalFen: bigint) {
+function withholding(grossFen: bigint, prior: PayrollLine['prior'], otherDeductionsFen: bigint, personalFen: bigint) {
 	const allowanceFen = BigInt((prior?.months ?? 0) + 1) * 500_000n;
 	const taxableFen = positivePart((prior?.grossFen ?? 0n) + grossFen - allowanceFen -
 		(prior?.deductionsFen ?? 0n) - personalFen - otherDeductionsFen);
@@ -172,20 +175,32 @@ const deductionKeys = [
 ] as const;
 
 export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun | null): PayrollPreview {
-	if (!scope || !validId(scope.tenantId) || !validId(scope.companyId) || !validId(scope.identityId) ||
-		!validGeneration(scope.authGeneration) || !validGeneration(scope.capabilityGeneration) ||
-		!run || !matches(scope, run)) return { status: 'unavailable' };
+	if (!scope || !run) return { status: 'unavailable' };
+	const { tenantId, companyId, identityId, authGeneration, capabilityGeneration } = scope;
+	const active = { tenantId, companyId, identityId, authGeneration, capabilityGeneration };
+	if (!validId(tenantId) || !validId(companyId) || !validId(identityId) ||
+		!validGeneration(authGeneration) || !validGeneration(capabilityGeneration) ||
+		!matches(active, run)) return { status: 'unavailable' };
 	const rows = run.employees;
 	if (!Array.isArray(rows)) return { status: 'unavailable' };
 	// Check the entire batch before returning even a row-specific diagnostic.
 	const employees: PayrollLine[] = [];
-	for (let index = 0; index < rows.length; index++) {
+	const count = rows.length;
+	for (let index = 0; index < count; index++) {
 		const employee: PayrollLine = rows[index];
-		if (!matches(scope, employee)) return { status: 'unavailable' };
+		if (!matches(active, employee)) return { status: 'unavailable' };
 		employees.push(employee);
 	}
-	if (typeof run.period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(run.period) ||
-		run.period < '2019-01') return { status: 'invalidPeriod' };
+	const result = previewEmployees(run, employees);
+	if (rows.length !== count || employees.some(employee => !matches(active, employee)) ||
+		!matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
+	return result;
+}
+
+function previewEmployees(run: PayrollRun, employees: readonly PayrollLine[]): PayrollPreview {
+	const { period } = run;
+	if (typeof period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period) ||
+		period < '2019-01') return { status: 'invalidPeriod' };
 	if (run.currency !== 'CNY') return { status: 'invalidCurrency' };
 	if (!employees.length) return { status: 'empty' };
 
@@ -197,16 +212,17 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	};
 	for (const [index, employee] of employees.entries()) {
 		const line = index + 1;
-		const { employeeId, grossFen, otherDeductionsFen, prior, reported } = employee;
+		const { employeeId, grossFen, otherDeductionsFen, reported } = employee;
 		if (!validId(employeeId)) return { status: 'invalidEmployee', line };
 		if (seen.has(employeeId)) return { status: 'duplicate', line };
 		seen.add(employeeId);
 		if (!nonnegative(grossFen) || !nonnegative(otherDeductionsFen)) return { status: 'invalidAmount', line };
-		if (!validHistory(prior, run.period)) return { status: 'invalidHistory', line };
+		const prior = checkedHistory(employee.prior, period);
+		if (prior === undefined) return { status: 'invalidHistory', line };
 		const shares = contributions(employee.contributions);
 		if (!shares) return { status: 'invalidContribution', line };
 		const personalFen = shares.employeeInsuranceFen + shares.employeeHousingFen;
-		const tax = withholding(employee, personalFen);
+		const tax = withholding(grossFen, prior, otherDeductionsFen, personalFen);
 		const netFen = grossFen - personalFen - tax.iitFen;
 		if (netFen < 0n) return { status: 'negativeNet', line };
 		const slip = { employeeId, grossFen, ...shares, ...tax, netFen };
@@ -217,5 +233,5 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 		totals.grossFen += grossFen;
 		for (const key of deductionKeys) totals[key] += slip[key];
 	}
-	return { status: 'valid', period: run.period, totals, payslips };
+	return { status: 'valid', period, totals, payslips };
 }
