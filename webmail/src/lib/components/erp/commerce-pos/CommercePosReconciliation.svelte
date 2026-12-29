@@ -84,15 +84,23 @@
 		return text[result.status];
 	});
 
+	function updateCount(value: string) {
+		if (value === counted) return;
+		counted = value;
+		if (phase !== 'pending') phase = 'draft';
+	}
+
 	function preview() {
 		if (result.status !== 'balanced' || locked) return;
+		const submitted = result;
 		phase = 'pending';
 		try {
-			onPreview?.({ ...result.preview });
+			onPreview?.({ ...submitted.preview });
 			phase = 'done';
 		} catch {
 			phase = 'failed';
 		}
+		if (result !== submitted) phase = 'draft';
 	}
 </script>
 
@@ -128,8 +136,7 @@
 						hint={text.hint}
 						aria-invalid={result.status === 'invalidCount'}
 						aria-describedby={statusId}
-						bind:value={counted}
-						oninput={() => { phase = 'draft'; }}
+						bind:value={() => counted, updateCount}
 					/>
 				{/if}
 				<div class="feedback">

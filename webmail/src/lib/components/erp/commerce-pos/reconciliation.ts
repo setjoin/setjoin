@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 // ARCH-049, #1986. These values fence an in-memory preview of one CompanyTx
 // projection. Only the authenticated server session can establish authority.
 export interface SessionScope {
@@ -74,7 +76,7 @@ function validUtc(value: string): boolean {
 	}
 	// Reject dates silently rolled over by Date.parse, such as February 30.
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 19) === value.slice(0, 19);
 }
 
 function drawer(session: SessionSnapshot) {
@@ -85,13 +87,13 @@ function drawer(session: SessionSnapshot) {
 		return null;
 	}
 
-	const seen = new Set<string>();
 	const cash = { online: 0n, pos: 0n };
 	let nonCash = 0n;
 	const payments: readonly Payment[] = session.payments;
+	const ids = new SvelteSet(payments.map((payment) => payment?.id));
+	if (ids.size !== payments.length) return null;
 	for (const payment of payments) {
-		if (!payment || !present(payment.id) || seen.has(payment.id)) return null;
-		seen.add(payment.id);
+		if (!payment || !present(payment.id)) return null;
 		const amount = minor(payment.amountMinor);
 		if (amount === null || (payment.channel !== 'pos' && payment.channel !== 'online')) return null;
 		if (payment.kind !== 'refund' && payment.kind !== 'sale') return null;
@@ -103,7 +105,9 @@ function drawer(session: SessionSnapshot) {
 
 	const movements = paidIn - paidOut;
 	const expected = opening + movements + cash.pos + cash.online;
-	return expected < 0n ? null : { opening, movements, cash, nonCash, expected };
+	// The count field admits at most 38 whole digits, even after summing postings.
+	if (expected < 0n || expected >= 10n ** BigInt(38 + session.minorDigits)) return null;
+	return { opening, movements, cash, nonCash, expected };
 }
 
 export function inspectSession(context?: CommerceContext, session?: CommerceSession) {
