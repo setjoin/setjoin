@@ -139,6 +139,41 @@ describe('Toast renderer', () => {
 		await vi.waitFor(() => expect(screen.queryByText('Task deleted')).toBeNull());
 	});
 
+	it('keeps a pending action locked across a host remount', async () => {
+		let resolve!: () => void;
+		const onAction = vi.fn(() => new Promise<void>((done) => { resolve = done; }));
+		const first = render(Toast);
+		showToast('Archived', { actionLabel: 'Undo', onAction, durationMs: 0 });
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		first.unmount();
+		render(Toast);
+		const action = screen.getByRole('button', { name: 'Undo' });
+		expect(action).toBeDisabled();
+		await fireEvent.click(action);
+		expect(onAction).toHaveBeenCalledTimes(1);
+		resolve();
+		await vi.waitFor(() => expect(screen.queryByText('Archived')).toBeNull());
+	});
+
+	it('releases hover and focus pauses when the host unmounts', async () => {
+		vi.useFakeTimers();
+		const first = render(Toast);
+		showToast('Saved', { durationMs: 1000 });
+		await tick();
+		vi.advanceTimersByTime(400);
+		await fireEvent.mouseEnter(screen.getByRole('status'));
+		await fireEvent.focusIn(screen.getByRole('button', { name: 'Dismiss' }));
+		first.unmount();
+		render(Toast);
+		vi.advanceTimersByTime(599);
+		await tick();
+		expect(screen.getByText('Saved')).toBeInTheDocument();
+		vi.advanceTimersByTime(1);
+		await tick();
+		expect(screen.queryByText('Saved')).toBeNull();
+	});
+
 	it('keeps the action available when its promise rejects and surfaces a fallback error toast', async () => {
 		const onAction = vi.fn().mockRejectedValue(new Error('restore failed'));
 		render(Toast);

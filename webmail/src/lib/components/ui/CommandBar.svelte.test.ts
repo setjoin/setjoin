@@ -424,6 +424,26 @@ describe('CommandBar', () => {
 		expect(screen.getByRole('menuitem', { name: 'Print' })).toHaveFocus();
 	});
 
+	it('never turns an empty menu into a standalone action in overflow', async () => {
+		const onclick = vi.fn();
+		const menu: CommandBarItem = { id: 'menu', kind: 'menu', label: 'Options', onclick };
+		const print = { id: 'print', label: 'Print', width: 88, onclick: vi.fn() };
+		const { rerender } = render(CommandBar, {
+			label: 'Actions', items: [print, { ...menu, menuItems: [] }], maxVisibleWidth: 32
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		expect(screen.queryByRole('menuitem', { name: 'Options' })).toBeNull();
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Print' }));
+		expect(print.onclick).toHaveBeenCalledTimes(1);
+		expect(onclick).not.toHaveBeenCalled();
+
+		await rerender({ items: [menu] });
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+		await rerender({ items: [print], maxVisibleWidth: 88, overflowItems: [menu] });
+		expect(screen.getByRole('button', { name: 'Print' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+	});
+
 	it.each(['menu', 'split'] as const)('dispatches distinct top-level and nested %s actions with overlapping IDs', async (kind) => {
 		const onclick = vi.fn();
 		const select = vi.fn();

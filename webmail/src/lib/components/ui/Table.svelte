@@ -103,17 +103,25 @@
 			: 'none'
 	);
 	const selectionScope = $derived<SelectionScope>(allMatchingSelected ? 'all' : 'page');
-	const displaySelectedCount = $derived(
-		allMatchingSelected && totalCount != null ? totalCount : activeSelectedKeys.size
+	const matchingCount = $derived(
+		totalCount != null && Number.isSafeInteger(totalCount) && totalCount > 0 && totalCount >= rows.length
+			? totalCount
+			: undefined
 	);
-	const hasSelection = $derived(selectable && displaySelectedCount > 0);
+	const displaySelectedCount = $derived(allMatchingSelected ? matchingCount : activeSelectedKeys.size);
+	const hasSelection = $derived(selectable && (allMatchingSelected || activeSelectedKeys.size > 0));
+	const selectionLabel = $derived(
+		hasSelection && displaySelectedCount != null
+			? t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) })
+			: ''
+	);
 	const showToolbarSlot = $derived(Boolean(toolbar) || selectable);
 	const showCrossPageBanner = $derived(
 		selectable &&
 			(allMatchingSelected || selectAllState === 'all') &&
 			rows.length > 0 &&
-			totalCount != null &&
-			totalCount > rows.length &&
+			matchingCount != null &&
+			matchingCount > rows.length &&
 			Boolean(onSelectAllMatching)
 	);
 
@@ -180,7 +188,7 @@
 {#if showToolbarSlot}
 	{#if selectable}
 		<span class="sr-only" role="status" aria-live="polite" data-selection-live="true">
-			{hasSelection ? t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) }) : ''}
+			{selectionLabel}
 		</span>
 	{/if}
 	<div class="sj-table__toolbar-slot">
@@ -195,10 +203,10 @@
 				onkeydown={handleBatchKeydown}
 			>
 				<span class="sj-table__batch-count">
-					{t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) })}
+					{selectionLabel}
 				</span>
 				<div class="sj-table__batch-actions">
-					{#if batchActions}
+					{#if batchActions && displaySelectedCount != null}
 						{@render batchActions({
 							count: displaySelectedCount,
 							scope: selectionScope,
