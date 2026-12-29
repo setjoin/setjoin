@@ -120,6 +120,14 @@ describe('per-recipient tracking', () => {
 		]);
 	});
 
+	it('uses the localized unknown label for uncertain delivery', () => {
+		const [row] = trackingPreview([{ status: 'uncertain' }]);
+		expect(row).toStrictEqual({ ordinal: 1, status: 'unknown' });
+		for (const messages of Object.values(copy)) {
+			expect(messages[row.status]).toBe(messages.unknown);
+		}
+	});
+
 	it('never echoes an unrecognized status or fabricates a recipient', () => {
 		expect(trackingPreview([])).toStrictEqual([]);
 		for (const status of ['delivered to redacted@example.invalid', 'constructor', '__proto__', null, {}]) {

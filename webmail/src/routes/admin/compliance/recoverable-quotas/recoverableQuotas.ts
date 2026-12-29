@@ -1,5 +1,3 @@
-import type { Recipient } from '$lib/types/delivery';
-
 export const protections = ['litigationHold', 'inPlaceHold', 'worm', 'dpv'] as const;
 export const folders = ['Deletions', 'Versions', 'Purges', 'DiscoveryHolds'] as const;
 export const quotaFields = ['used', 'warning', 'prohibitSend', 'prohibitSendReceive'] as const;
@@ -61,7 +59,9 @@ export function quotaLevel(bytes: Partial<Record<QuotaField, number | null>>) {
 	return 'belowWarning';
 }
 
-function deliveryStatus(status: unknown): Recipient['status'] | 'unknown' {
+type PreviewStatus = 'delivered' | 'deferred' | 'bounced' | 'queued' | 'unknown';
+
+function deliveryStatus(status: unknown): PreviewStatus {
 	switch (status) {
 		case 'delivered':
 		case 'deferred':

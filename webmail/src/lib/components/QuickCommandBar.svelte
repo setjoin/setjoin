@@ -32,7 +32,7 @@
 
 	// Bind to the drawer, including its loading and retry states. Losing
 	// access removes the keyed drawer without invoking its close button.
-	function reportDrawer() {
+	function reportDrawer(_node: HTMLElement) {
 		host?.setQuickCommandsOpen(true);
 		return { destroy: () => host?.setQuickCommandsOpen(false) };
 	}
