@@ -117,17 +117,17 @@ impl Guard {
         }
         // A stale correlation cannot suppress a trusted stop for this device
         // or advance the clock for another enrollment.
+        let deadline = deadline.filter(|_| now >= self.last_seen);
+        let allowed = device.state == Some(State::Allowed);
+        if !allowed && deadline.is_some() {
+            self.phase = Phase::Idle;
+        }
         if offer.is_some_and(|issued| issued.binding != self.binding) {
             return Err(Denial::BindingMismatch);
         }
-        if now < self.last_seen {
-            return Err(Denial::InvalidClock);
-        }
         let expires_at = deadline.ok_or(Denial::InvalidClock)?;
-        if device.state != Some(State::Allowed) {
-            // A later access change must not revive an outstanding offer.
+        if !allowed {
             self.last_seen = now;
-            self.phase = Phase::Idle;
             return Err(Denial::DeviceNotAllowed);
         }
         Ok(expires_at)
@@ -435,6 +435,33 @@ mod tests {
             guard.acknowledge(live(), issued, ack(7), 10),
             Err(Denial::WipeFenced)
         );
+    }
+
+    #[test]
+    fn stale_correlation_cannot_preserve_an_offer_across_access_loss() {
+        for state in [Some(State::Blocked), Some(State::Quarantined), None] {
+            let (mut guard, issued) = pending();
+            let stale = Issued {
+                binding: binding(1, 2, 3, 2),
+                ..issued
+            };
+            let denied = Device { state, ..live() };
+            assert_eq!(
+                guard.acknowledge(denied, stale, ack(7), 11),
+                Err(Denial::BindingMismatch)
+            );
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(
+                guard.acknowledge(live(), issued, ack(7), 12),
+                Err(Denial::NoChallenge)
+            );
+            assert_eq!(
+                guard.issue(live(), offer(7), 12).err(),
+                Some(Denial::InvalidOffer)
+            );
+            let fresh = guard.issue(live(), offer(8), 12).unwrap();
+            assert_eq!(guard.acknowledge(live(), fresh, ack(8), 12), Ok(()));
+        }
     }
 
     #[test]
