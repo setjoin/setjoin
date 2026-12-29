@@ -18,14 +18,17 @@
 	const tabStopId = $derived(pages.some((page) => page.id === selectedId) ? selectedId : pages[0]?.id);
 	const hintId = $props.id();
 	let rail: HTMLOListElement;
+	let pendingFocus: { button: HTMLButtonElement; targetId: string } | undefined;
 
-	function handleKey(event: KeyboardEvent, id: string) {
+	function handleKey(event: KeyboardEvent, buttonId: string) {
 		if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
 			event.altKey || event.ctrlKey || event.metaKey) return;
 		const { key, shiftKey } = event;
 		const button = event.currentTarget;
 		if (!(button instanceof HTMLButtonElement)) return;
-		// A previous move can change the order before the keyed DOM updates.
+		// Selection and order can change before focus leaves the previous button.
+		const id = pendingFocus?.button === button && pendingFocus.targetId === selectedId
+			? selectedId : buttonId;
 		const index = pages.findIndex((page) => page.id === id);
 		if (index < 0) return;
 
@@ -40,8 +43,12 @@
 			} else {
 				onSelect(next.id);
 			}
+			const request = { button, targetId };
+			pendingFocus = request;
 			// Reinsertion can drop focus to the body. Respect a newer selection or focus change.
 			void tick().then(() => {
+				if (pendingFocus !== request) return;
+				pendingFocus = undefined;
 				if (!button.isConnected || selectedId !== targetId) return;
 				if (document.activeElement !== button && document.activeElement !== document.body) return;
 				rail.querySelector<HTMLButtonElement>('button[aria-current="page"]')?.focus();

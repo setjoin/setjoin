@@ -92,6 +92,22 @@ describe('PdfSet Phase A', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Unverified');
 	});
 
+	it('applies a same-turn Delete to the newly selected page before focus catches up', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown');
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).not.toHaveTextContent('Deleted');
+		expect(second).toHaveTextContent('Deleted');
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(second).toHaveFocus();
+		await fireEvent.click(action('Undo'));
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(action('Undo')).toBeDisabled();
+	});
+
 	it('applies a same-turn Delete to the moved page and undoes only that deletion', async () => {
 		openShell();
 		const [first, second] = railButtons();
