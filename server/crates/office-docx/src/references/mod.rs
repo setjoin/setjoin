@@ -288,23 +288,24 @@ fn edit_body(parts: &mut Parts, edits: Vec<Patch>) -> Result<()> {
     Ok(())
 }
 
-// Match by decimal ID across wrappers, including alternate prefixes and
-// leading zeroes. A paragraph inside an unrelated span can still be deleted.
+fn bookmark_marker(n: &roxmltree::Node<'_, '_>) -> bool {
+    n.has_tag_name((W, "bookmarkStart")) || n.has_tag_name((W, "bookmarkEnd"))
+}
+
+// Match by decimal ID across wrappers, alternate prefixes and leading zeroes.
+fn bookmark_id(n: roxmltree::Node<'_, '_>) -> Option<i64> {
+    n.attribute((W, "id")).and_then(|v| v.trim().parse().ok())
+}
+
 fn check_bookmark_deletion(
     body: roxmltree::Node<'_, '_>,
-    paragraph: roxmltree::Node<'_, '_>,
+    range: std::ops::Range<usize>,
 ) -> Result<()> {
-    let marker = |n: &roxmltree::Node<'_, '_>| {
-        n.has_tag_name((W, "bookmarkStart")) || n.has_tag_name((W, "bookmarkEnd"))
-    };
-    let id = |n: roxmltree::Node<'_, '_>| {
-        n.attribute((W, "id"))
-            .and_then(|v| v.trim().parse::<i64>().ok())
-    };
     let mut starts = BTreeSet::new();
     let mut open = BTreeSet::new();
-    for n in paragraph.descendants().filter(marker) {
-        let key = id(n).ok_or(ReferenceError::Invalid("bookmark id"))?;
+    let markers = || body.descendants().filter(bookmark_marker);
+    for n in markers().filter(|n| range.contains(&n.range().start)) {
+        let key = bookmark_id(n).ok_or(ReferenceError::Invalid("bookmark id"))?;
         if n.has_tag_name((W, "bookmarkStart")) {
             if !starts.insert(key) {
                 return Err(ReferenceError::Invalid("duplicate bookmark start"));
@@ -318,10 +319,10 @@ fn check_bookmark_deletion(
         return Err(ReferenceError::Unsupported("deleting a partial bookmark"));
     }
     // A contained pair with a reused ID elsewhere is ambiguous.
-    let range = paragraph.range();
     if !starts.is_empty()
-        && body.descendants().filter(marker).any(|n| {
-            !range.contains(&n.range().start) && id(n).is_some_and(|key| starts.contains(&key))
+        && markers().any(|n| {
+            !range.contains(&n.range().start)
+                && bookmark_id(n).is_some_and(|key| starts.contains(&key))
         })
     {
         return Err(ReferenceError::Invalid("duplicate bookmark id"));
@@ -455,7 +456,7 @@ impl ReferenceDocument {
             if p.descendants().any(|n| n.has_tag_name((W, "sectPr"))) {
                 return Err(ReferenceError::Unsupported("deleting a section boundary"));
             }
-            check_bookmark_deletion(body, p)?;
+            check_bookmark_deletion(body, p.range())?;
             edit_body(parts, vec![(p.range(), String::new())])
         })
     }

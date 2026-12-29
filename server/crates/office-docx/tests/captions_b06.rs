@@ -236,6 +236,43 @@ fn chapter_restarts_and_label_indexes_follow_the_table_not_its_ordinal() {
 }
 
 #[test]
+fn caption_layout_preserves_inherited_visibility_after_reopen() -> Result<(), FlowError> {
+    let styles = support::styles_xml().replace(
+        "</w:styles>",
+        "<w:style w:type='paragraph' w:styleId='Caption'><w:basedOn w:val='Hidden'/></w:style>\
+         <w:style w:type='paragraph' w:styleId='Hidden'><w:rPr><w:vanish/></w:rPr></w:style>\
+         </w:styles>",
+    );
+    let bytes = support::package_with_parts(TABLE, &[("word/styles.xml", styles.as_bytes())]);
+    let mut doc = CaptionDocument::open(&bytes)?;
+    doc.insert_caption(0, "Table", "Hidden label", None)?;
+    let mut reopened = CaptionDocument::open(&doc.save()?)?;
+    for current in [&mut doc, &mut reopened] {
+        assert!(current.xml().contains("Hidden label"));
+        let Block::Paragraph(caption) = &current.blocks()[1] else {
+            return Err(FlowError::Invalid("missing caption paragraph"));
+        };
+        assert!(caption.text.runs.is_empty());
+        let layout = current.paginate(
+            &section(1),
+            &FontMetricsTable::synthetic(),
+            &LayoutConfig::default(),
+        )?;
+        let lines: Vec<_> = layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.fragments)
+            .filter_map(|fragment| match fragment {
+                Fragment::Text { block: 1, line } => Some(line.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, [""]);
+    }
+    Ok(())
+}
+
+#[test]
 fn page_fields_reflow_with_display_numbers_and_invalidate_on_edit() {
     let bytes = package(&format!("<w:p/>{}{TABLE}<w:sectPr/>", BODY.repeat(10)));
     let mut d = CaptionDocument::open(&bytes).unwrap();

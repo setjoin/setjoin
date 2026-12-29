@@ -1034,6 +1034,15 @@ pub fn retry_failed_rows(
         }
     }
 
+    for &row_index in previous.artifact_digests.keys() {
+        if !previous_by_row.contains_key(&row_index) {
+            return Err(BatchError::RowBindingMismatch {
+                row_index,
+                detail: "artifact manifest contains an orphan row".to_string(),
+            });
+        }
+    }
+
     let expected_batch_state = compute_batch_state_sha256(
         &previous.template_sha256,
         &previous.data_source_sha256,
