@@ -159,7 +159,77 @@ describe('XLSX formula bar', () => {
 	});
 });
 
+// Synthetic catalog records only. A matched observation may report an unavailable operation.
+function reviewedFunctions() {
+	const binding = {
+		edition: 'LTSC 2024', platform: 'Windows', referenceBuild: '16.0.12345.1000',
+		candidateBuild: 'candidate-42', language: 'ja-JP', region: 'JP', role: 'editor',
+		configurationId: 'profile-1', environmentId: 'isolated-lab', authorizationId: 'approval-1',
+		reviewerId: 'reviewer-1', alphabeticalSha256: 'a'.repeat(64), byCategorySha256: 'b'.repeat(64),
+		baselineSha256: 'c'.repeat(64)
+	} as const;
+	const sample = { sampleId: 'book-1', sampleSha256: 'd'.repeat(64), stepsSha256: 'e'.repeat(64) };
+	const sum = { name: 'SUM', category: 'Math', kind: 'built-in', versionSource: 'fixture', sample } as const;
+	const aliases = ['OLD.SUM', 'HIDDEN.SUM', 'LEGACY.SUM'].map(name => ({
+		...sum, name, kind: 'legacy-alias' as const, aliasOf: 'SUM'
+	}));
+	const entries = [sum, ...aliases];
+	function observation(steps: string, available: boolean) {
+		const result = { available, value: available ? '3' : 'unrecognized' };
+		return { steps, reference: result, actual: result, conclusion: 'match' } as const;
+	}
+	return reconcileLtsc2024FunctionCatalog({
+		alphabetical: { sha256: binding.alphabeticalSha256, entries },
+		byCategory: { sha256: binding.byCategorySha256, entries },
+		approval: { binding, entries },
+		workPackages: Object.fromEntries(entries.map(({ name }) => [name, 'math'])),
+		reviews: entries.map(({ name }) => ({
+			name, binding, evidenceId: 'review-' + name, basis: 'isolated-original' as const,
+			syntheticInput: true, redacted: true,
+			reference: { ...sample, copyId: 'original-copy', build: binding.referenceBuild },
+			candidate: { ...sample, copyId: 'candidate-copy', build: binding.candidateBuild },
+			observations: {
+				input: observation('Enter the formula', name !== 'OLD.SUM'),
+				wizard: name === 'HIDDEN.SUM' ? {
+					...observation('Insert from wizard', true),
+					actual: { available: false, value: 'hidden' },
+					conclusion: 'intentional' as const, difference: 'No wizard entry', approvedDecisionId: 'decision-1'
+				} : observation('Insert from wizard', true),
+				reopen: observation('Reopen original', name !== 'LEGACY.SUM')
+			}
+		}))
+	}).rows;
+}
+
 describe('LTSC 2024 function picker', () => {
+	it('requires input and wizard availability for each version-locked spelling', async () => {
+		const catalog = reviewedFunctions();
+		expect(catalog).toHaveLength(4);
+		for (const row of catalog) expect(row.status).toBe('version-locked');
+		const { fx, editor, commit, onCommit } = setup({ formula: '=1+', catalog });
+		editor.setSelectionRange(3, 3);
+		await fireEvent.click(fx);
+		const dialog = screen.getByRole('dialog');
+		const picker = within(dialog);
+		const search = picker.getByRole('searchbox');
+		expect(picker.getByRole('status')).toHaveTextContent('2 functions');
+		expect(picker.getByRole('button', { name: 'SUM Math' })).toBeInTheDocument();
+		expect(picker.getByRole('button', { name: 'LEGACY.SUM Math' })).toBeInTheDocument();
+		for (const name of ['OLD.SUM', 'HIDDEN.SUM']) {
+			await input(search, name);
+			expect(picker.getByRole('status')).toHaveTextContent('No matching functions');
+			expect(picker.queryByRole('button', { name: name + ' Math' })).toBeNull();
+			await key(search, 'Enter');
+			expect(dialog).toBeInTheDocument();
+			expect(editor).toHaveValue('=1+');
+			expect(commit).toBeDisabled();
+		}
+		await input(search, 'legacy.sum');
+		await key(search, 'Enter');
+		expect(editor).toHaveValue('=1+LEGACY.SUM()');
+		expect(onCommit).not.toHaveBeenCalled();
+	});
+
 	it('combines category and name filters, announces empty results and inserts at the caret', async () => {
 		const { fx, editor, onCommit } = setup({ formula: '=1+' });
 		editor.setSelectionRange(3, 3);

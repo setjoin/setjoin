@@ -19,11 +19,19 @@
 		Text: 'CONCAT CONCATENATE EXACT FIND LEFT LEN LOWER MID PROPER REPLACE RIGHT SEARCH SUBSTITUTE TEXT TEXTAFTER TEXTBEFORE TEXTJOIN TEXTSPLIT TRIM UPPER VALUE'
 	}).flatMap(([category, names]) => names.split(' ').map(name => ({ name, category, kind: 'built-in' as const })));
 
+	function canInsert(row: CatalogRow) {
+		// A version lock can record a rejected spelling. Reopening a file is a separate check.
+		return row.status === 'version-locked' && !row.excludedBy &&
+			['input', 'wizard'].every(operation =>
+				row.checks.some(check => check.operation === operation && check.actual?.available)
+			);
+	}
+
 	function available(entries: readonly (Entry | CatalogRow)[]) {
 		const functions: { name: string; category: string }[] = [];
 		const seen = new SvelteSet<string>();
 		for (const row of entries) {
-			if ('status' in row && (row.status !== 'version-locked' || row.excludedBy)) continue;
+			if ('status' in row && !canInsert(row)) continue;
 			if (row.kind !== 'built-in' && row.kind !== 'legacy-alias') continue;
 			const name = row.name.trim().toUpperCase();
 			const category = row.category?.trim();
@@ -156,7 +164,7 @@
 	}
 
 	function insert(name: string) {
-		if (!open || locked || !editor) return;
+		if (!open || locked || !editor || !matches.some(item => item.name === name)) return;
 		const offset = draft.startsWith('=') ? 1 : 0;
 		let start = Math.max(offset, editor.selectionStart);
 		let end = Math.max(offset, editor.selectionEnd);
