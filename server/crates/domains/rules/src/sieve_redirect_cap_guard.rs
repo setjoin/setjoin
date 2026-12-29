@@ -860,6 +860,38 @@ mod tests {
     }
 
     #[test]
+    fn vacation_and_redirects_are_checked_as_one_batch() -> Result<(), Denial> {
+        let s = live();
+        let mut guard = Guard::new(s.binding)?;
+        let envelope = Envelope {
+            hop_count: 1,
+            prior_forwarders: Some(&["prior@home.test"]),
+            ..ORIGINAL
+        };
+        for (last, denial) in [
+            (Redirect("PRIOR@Home.test"), RedirectLoop),
+            (Vacation, VacationLimit),
+        ] {
+            let actions = [Vacation, LOCAL, last];
+            assert_eq!(
+                guard.evaluate(&s, envelope, &actions, 20, |_| Ok(())),
+                Err(denial)
+            );
+        }
+        // Neither rejected suffix may advance the script's clock.
+        assert_eq!(
+            guard.evaluate(&s, envelope, &[Vacation, LOCAL], 10, |_| Ok(()))?,
+            Counts {
+                actions: 2,
+                redirects: 1,
+                vacation: 1,
+                ..Counts::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_exact_external_grants_and_valid_dns_mailboxes() {
         let external = Redirect("other@PARTNER.test");
         assert_eq!(check(POLICY, &[LOCAL, external]), Err(ExternalDenied));

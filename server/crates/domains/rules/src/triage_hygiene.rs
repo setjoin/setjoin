@@ -637,6 +637,30 @@ mod tests {
     }
 
     #[test]
+    fn protected_sender_blocks_a_shared_list_but_leaves_other_senders_eligible() {
+        let review = review();
+        let mut rows = [1, 2, 3, 4, 5, 6, 7].map(delivery);
+        rows[5].value.message.from_addr = "vip@example.org";
+        let ordinary = &mut rows[6].value;
+        ordinary.message.from_addr = "vip@example.org";
+        ordinary.message.list_id = None;
+        ordinary.message.received_at = snapshot().as_of - DAY * 30;
+        ordinary.bulk = false;
+        ordinary.vip = true;
+
+        let list = scoped(Subject::ListId(LIST));
+        let sender = scoped(Subject::FromAddr(FROM));
+        let cleanup = review.cleanup(&rows).unwrap();
+        assert_eq!(cleanup.candidates().collect::<Vec<_>>(), [sender]);
+        assert!(cleanup.archive_probe(list).is_none());
+        assert!(cleanup.archive_probe(sender).is_some());
+
+        rows[6].value.message.received_at -= TICK;
+        let cleanup = review.cleanup(&rows).unwrap();
+        assert_eq!(cleanup.candidates().collect::<Vec<_>>(), [list, sender]);
+    }
+
+    #[test]
     fn cleanup_requires_explicit_choice_and_exact_archive_or_one_click_evidence() {
         let review = review();
         let rows = [1, 2, 3, 4, 5].map(delivery);

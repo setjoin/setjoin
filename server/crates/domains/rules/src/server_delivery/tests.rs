@@ -137,6 +137,46 @@ fn equal_priorities_use_id_and_stop_without_actions_has_no_audit() {
 }
 
 #[test]
+fn tied_stop_only_rule_falls_through_on_exception_without_changing_vacation() {
+    let mut stop = rule(1, 10);
+    stop.actions = Actions::default();
+    stop.except_subject_contains = Some("urgent");
+    let mut forward = rule(2, 10);
+    forward.actions.stored_forward = true;
+    let suppressed = Sample {
+        vacation_eligible: false,
+        ..sample(1, "URGENT")
+    };
+    let attempts = [
+        suppressed,
+        sample(2, "ordinary"),
+        suppressed,
+        sample(3, "urgent"),
+    ];
+    let result = plan(OWNER, &[forward, stop], &attempts).unwrap();
+    let [first, stopped, retry, recent] = result.deliveries.as_slice() else {
+        panic!("expected four attempts");
+    };
+
+    for delivery in [first, retry, recent] {
+        assert_eq!(delivery.trace, [(1, Excepted), (2, Stopped)]);
+        assert!(delivery.read);
+    }
+    for delivery in [first, recent] {
+        assert_eq!(delivery.forward_rules, [2]);
+        assert_eq!(delivery.audit, [MatchAudit { rule_id: 2 }]);
+    }
+    assert_eq!(first.reply, Reply::Ineligible);
+    assert_eq!(stopped.trace, [(1, Stopped)]);
+    assert!(!stopped.read);
+    assert!(stopped.forward_rules.is_empty() && stopped.audit.is_empty());
+    assert_eq!(stopped.reply, Reply::Planned);
+    assert!(retry.forward_rules.is_empty() && retry.audit.is_empty());
+    assert_eq!(retry.reply, Reply::Replay);
+    assert_eq!(recent.reply, Reply::Cooldown);
+}
+
+#[test]
 fn client_inventory_survives_stops_and_disabled_rows_and_unknown_blocks_plan() {
     let mut local = rule(5, 100);
     local.enabled = false;
