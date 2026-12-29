@@ -37,6 +37,45 @@ describe('SearchIntent', () => {
 		expect(intent.filters).toEqual([{ kind: 'text', value: 'is:flagged is:unknown' }]);
 	});
 
+	it('keeps a quoted mixed-case keyword from replacing the last real quick filter', () => {
+		const preview = buildSearchIntentPreview('is:read is:flagged "IS:UNREAD"', mailboxes, 'en');
+		expect(preview.raw).toBe('is:starred "IS:UNREAD"');
+		expect(parseSearch(preview.raw, mailboxes)).toEqual({ hasKeyword: '$flagged', text: 'IS:UNREAD' });
+	});
+
+	it('keeps apostrophes from swallowing intervening filters and preserves quoted spacing', () => {
+		const preview = buildSearchIntentPreview("from:O'Brien is:flagged to:O'Neil subject:'two  spaces'", mailboxes, 'en');
+		expect(preview.intent.filters).toEqual([
+			{ kind: 'from', value: "O'Brien" },
+			{ kind: 'keyword', value: 'starred' },
+			{ kind: 'to', value: "O'Neil" },
+			{ kind: 'subject', value: 'two  spaces' },
+		]);
+		expect(intentFromTypedSearch(preview.raw, mailboxes).filters).toEqual(preview.intent.filters);
+		const quoted = `subject:"'urgent'" is:read`;
+		expect(buildSearchIntentPreview(quoted, mailboxes, 'en').raw).toBe(quoted);
+	});
+
+	it('skips quoted keywords when detecting natural-language filters', () => {
+		const literal = buildSearchIntentPreview('"is:unread"', mailboxes, 'en');
+		expect(literal.recognizedNaturalLanguage).toBe(false);
+		expect(literal.raw).toBe('"is:unread"');
+		const mixed = buildSearchIntentPreview('starred "is:read  later"', mailboxes, 'en');
+		expect(mixed.raw).toBe('is:starred "is:read  later"');
+	});
+
+	it('round-trips escaped quotes and backslashes without activating a quoted keyword', () => {
+		const raw = String.raw`subject:"re: \"is:read\" a\\b" is:starred`;
+		const preview = buildSearchIntentPreview(raw, mailboxes, 'en');
+		expect(preview.intent.filters).toEqual([
+			{ kind: 'subject', value: 're: "is:read" a\\b' },
+			{ kind: 'keyword', value: 'starred' },
+		]);
+		expect(preview.raw).toBe(raw);
+		expect(buildSearchIntentPreview(String.raw`starred subject "re: \"is:read\" a\\b"`, mailboxes, 'en').raw)
+			.toBe(String.raw`is:starred subject:"re: \"is:read\" a\\b"`);
+	});
+
 	it('preserves terabyte thresholds through preview and query parsing', () => {
 		const preview = buildSearchIntentPreview('larger:0.5t smaller:1TB', mailboxes, 'en');
 		expect(preview.intent.filters).toEqual([
@@ -46,8 +85,26 @@ describe('SearchIntent', () => {
 		expect(parseSearch(preview.raw, mailboxes)).toEqual({ minSize: 512 * 1024 ** 3, maxSize: 1024 ** 4 });
 	});
 
+	it.each([
+		['en', 'larger than 0.5t smaller than 1 TB'],
+		['zh-CN', '0.5 TB 以上 1.000t以下'],
+	])('preserves natural-language terabyte bounds in %s', (locale, raw) => {
+		const preview = buildSearchIntentPreview(raw, mailboxes, locale);
+		expect(preview.recognizedNaturalLanguage).toBe(true);
+		expect(parseSearch(preview.raw, mailboxes)).toEqual({ minSize: 512 * 1024 ** 3, maxSize: 1024 ** 4 });
+	});
+
 	it('rejects typed sizes above one terabyte', () => {
 		expect(() => intentFromTypedSearch('larger:1.5TB', mailboxes)).toThrowError(SearchIntentError);
+	});
+
+	it.each([
+		['en', 'smaller:1.00000000000000001t'],
+		['en', 'larger:1099511627776.1B'],
+		['en', 'larger than 2 TB'],
+		['zh-CN', '1.1t以下'],
+	])('rejects sizes above one terabyte before rounding (%s, %s)', (locale, raw) => {
+		expect(() => buildSearchIntentPreview(raw, mailboxes, locale)).toThrowError(SearchIntentError);
 	});
 
 	it('tokenizes spaces inside quoted operator values', () => {
@@ -106,6 +163,13 @@ describe('SearchIntent', () => {
 		expect(() => compileSearchIntent({
 			version: 1, source: 'typed', confidence: 'exact', filters: [{ kind: 'size', op: 'larger', bytes: Number.MAX_SAFE_INTEGER }],
 		}, mailboxes)).toThrowError(SearchIntentError);
+	});
+
+	it('checks the query byte budget before tokenization and filter count before deduplication', () => {
+		expect(() => tokenizeSearch('é'.repeat(2049))).toThrowError(SearchIntentError);
+		expect(intentFromTypedSearch('is:read '.repeat(32), mailboxes).filters).toEqual([{ kind: 'keyword', value: 'read' }]);
+		expect(() => intentFromTypedSearch('is:read '.repeat(33), mailboxes)).toThrowError(SearchIntentError);
+		expect(() => intentFromLocalLanguage('unread '.repeat(33), mailboxes, 'en')).toThrowError(SearchIntentError);
 	});
 
 	it('property sweep preserves every generated typed constraint after canonicalization', () => {
