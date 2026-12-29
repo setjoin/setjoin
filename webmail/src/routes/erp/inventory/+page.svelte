@@ -16,7 +16,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { documentIdentity } from '../documentIdentity.svelte';
-	import { isAccessDenied, routeEnabled } from '../ownData';
+	import { isAccessDenied, isSignedI64, routeEnabled, validLiveScope } from '../ownData';
 
 	// The host supplies current access independently of any retained inventory records.
 	interface InventoryData {
@@ -120,7 +120,7 @@
 
 	const candidate = $derived.by(() => {
 		const stockMovePost = own(client, 'stockMovePost');
-		if (!client || typeof stockMovePost !== 'function' || !activeTenantId || !activeCompanyId
+		if (!client || typeof stockMovePost !== 'function' || !validLiveScope(activeTenantId, activeCompanyId)
 			|| !actorId || !identityId || grant?.canPost !== true || grant.revoked !== false
 			|| grant.companyId !== activeCompanyId || grant.actorId !== actorId) return null;
 
@@ -134,7 +134,8 @@
 
 		const { tenantId, companyId, productId, warehouseId, lotId, moveKind,
 			qtyMilli, unitCostMinor, referenceKey } = request;
-		if ([qtyMilli, unitCostMinor].some(value => typeof value !== 'bigint' && !Number.isSafeInteger(value))) return null;
+		if (![productId, warehouseId, moveKind, referenceKey].every(identity)) return null;
+		if (![qtyMilli, unitCostMinor].every(isSignedI64)) return null;
 		const payload: StockMovePostRequest = {
 			tenantId, companyId, productId, warehouseId, lotId, moveKind, qtyMilli, unitCostMinor, referenceKey
 		};
@@ -164,20 +165,23 @@
 	}
 
 	// Only a different command or access transition should invalidate the request lifetime.
-	let live = $state.raw(untrack(() => candidate));
-	$effect.pre(() => {
-		if (!sameCommand(live, candidate)) live = candidate;
-	});
-
+	let prevKey = untrack(() => candidate);
+	let live = $state.raw(prevKey);
 	let status = $state<'idle' | 'pending' | 'posted' | 'error' | 'stale'>('idle');
 	let receipt = $state('');
+	$effect.pre(() => {
+		if (sameCommand(prevKey, candidate)) return;
+		prevKey = candidate;
+		live = candidate;
+		status = 'idle';
+		receipt = '';
+	});
+
 	let lifetime: AbortSignal;
 	$effect.pre(() => {
 		// A return to the same company must never revive a previous request.
 		void live;
 		lifetime = getAbortSignal();
-		status = 'idle';
-		receipt = '';
 	});
 
 	async function post(command: NonNullable<typeof live>) {

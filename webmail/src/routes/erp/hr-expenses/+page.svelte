@@ -13,7 +13,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { documentIdentity } from '../documentIdentity.svelte';
-	import { isAccessDenied, routeEnabled } from '../ownData';
+	import { isAccessDenied, isSignedI64, routeEnabled, validLiveScope } from '../ownData';
 
 	// The host supplies a separately authorized payroll action with its original session
 	// and grant keys. None of the local preview drafts are payroll inputs.
@@ -156,9 +156,9 @@
 		if (!request) return null;
 		const { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor } = request;
 		if (tenantId !== context.tenantId || companyId !== context.companyId) return null;
-		if ([grossMinor, socialMinor, taxMinor, netMinor].some(
-			value => typeof value !== 'bigint' && !Number.isSafeInteger(value)
-		)) return null;
+		if (!validLiveScope(tenantId, companyId)) return null;
+		if (![periodStart, periodEnd].every(value => typeof value === 'string' && value.trim())) return null;
+		if (![grossMinor, socialMinor, taxMinor, netMinor].every(isSignedI64)) return null;
 		return {
 			identityId, scopeKey, capabilityKey, idempotencyKey, send: client.payrollRunPrepare,
 			controller: new AbortController(),

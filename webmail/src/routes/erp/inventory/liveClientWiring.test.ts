@@ -261,18 +261,47 @@ describe('inventory live stock moves', () => {
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 
+	it.each([{ tenantId: '9223372036854775808' }, { companyId: ' ' }])(
+		'withholds a move when matching scope IDs are invalid %j', change => {
+			const data = inventory();
+			const input = { ...request, ...change };
+			render(Page, { props: { data: {
+				...data, activeCompanyId: input.companyId, activeTenantId: input.tenantId,
+				moveGrant: { ...moveGrant, companyId: input.companyId }, liveMove: { ...liveMove, request: input }
+			} } });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each(['productId', 'warehouseId', 'moveKind', 'referenceKey'])(
+		'withholds a move without coercing a malformed %s', field => {
+			const data = inventory();
+			const read = vi.fn(() => { throw new Error('Unexpected move conversion'); });
+			const input = { ...request, [field]: { [Symbol.toPrimitive]: read } };
+			render(Page, { props: { data: { ...data, liveMove: { ...liveMove, request: input } } } });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(read).not.toHaveBeenCalled();
+			expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+		}
+	);
+
 	it.each(['qtyMilli', 'unitCostMinor'] as const)('withholds moves with a malformed or inexact %s', async field => {
 		const data = inventory();
 		const { container, rerender } = render(Page, { props: { data } });
-		for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}]) {
+		for (const value of [
+			NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}, -9223372036854775809n, 9223372036854775808n
+		]) {
 			const input = refresh(data, {});
 			Reflect.set(input.liveMove.request, field, value);
 			await rerender({ data: input });
 			expect(screen.queryByRole('button', action)).toBeNull();
 			expect(container).not.toHaveTextContent(request.referenceKey);
 		}
-		await rerender({ data: refresh(data, { [field]: 9007199254740992n }) });
-		expect(screen.getByRole('button', action)).toBeEnabled();
+		for (const value of [9007199254740992n, -9223372036854775808n, 9223372036854775807n]) {
+			await rerender({ data: refresh(data, { [field]: value }) });
+			expect(screen.getByRole('button', action)).toBeEnabled();
+		}
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 

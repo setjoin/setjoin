@@ -16,7 +16,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { documentIdentity, isPlainData } from '../documentIdentity.svelte';
-	import { isAccessDenied, routeEnabled } from '../ownData';
+	import { isAccessDenied, routeEnabled, validLiveScope } from '../ownData';
 
 	interface PurchasingSnapshot {
 		rfq?: Omit<ComponentProps<typeof VendorRfq>, 'enabled'>;
@@ -73,7 +73,7 @@
 	}
 
 	const candidate = $derived.by(() => {
-		if (!client || revoked !== false || !tenantId || !activeCompanyId) return null;
+		if (!client || revoked !== false || !validLiveScope(tenantId, activeCompanyId)) return null;
 		const send = own(client, 'purchaseOrderApprove');
 		const grant = own(approval, 'signal');
 		const stillCurrent = own(approval, 'stillCurrent');

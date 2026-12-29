@@ -144,6 +144,26 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
+	it.each(['tenantId', 'companyId'])('withholds payroll when matching %s values exceed signed i64', key => {
+		const input = { ...request, [key]: '9223372036854775808' };
+		const { tenantId, companyId } = input;
+		render(Page, { props: { data: {
+			...data, context: { ...data.context, tenantId, companyId }, scope: { ...data.scope, companyId },
+			payroll: { ...data.payroll, request: input }
+		} } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each(['periodStart', 'periodEnd'])('withholds payroll without coercing a malformed %s', key => {
+		const read = vi.fn(() => { throw new Error('Unexpected date conversion'); });
+		const input = { ...request, [key]: { [Symbol.toPrimitive]: read } };
+		render(Page, { props: { data: { ...data, payroll: { ...data.payroll, request: input } } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
 	it.each(['periodStart', 'netMinor'])('withholds payroll without reading an accessor for %s', key => {
 		const read = vi.fn(() => { throw new Error('unexpected request read'); });
 		const input = Object.defineProperty({ ...request }, key, { enumerable: true, get: read });
@@ -233,12 +253,19 @@ describe('HR expenses live client', () => {
 		'withholds payroll for a malformed or inexact %s', async field => {
 			const { rerender } = render(Page, { props: { data } });
 			expect(button()).toBeEnabled();
-			for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}]) {
+			for (const value of [
+				NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}, -9223372036854775809n, 9223372036854775808n
+			]) {
 				const input = { ...request };
 				Reflect.set(input, field, value);
 				await rerender({ data: { ...data, payroll: { ...data.payroll, request: input } } });
 				expect(panel().queryByRole('button')).toBeNull();
 				expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+			}
+			for (const value of [-9223372036854775808n, 9223372036854775807n]) {
+				const input = { ...request, [field]: value };
+				await rerender({ data: { ...data, payroll: { ...data.payroll, request: input } } });
+				expect(button()).toBeEnabled();
 			}
 			expect(prepare).not.toHaveBeenCalled();
 		}
