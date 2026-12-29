@@ -3,6 +3,7 @@
 
 use crate::http::input::SpamTrain;
 use crate::spam_model::Model;
+use setjoin_contracts::json::Object;
 use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
 
 pub const NAME: &str = "spam-trainer";
@@ -47,7 +48,7 @@ fn warn(what: &str, error: impl std::fmt::Display) {
 pub struct SpamTrainerRunner<S, O> {
     store: S,
     objects: Option<O>,
-    pending: HashMap<i64, SpamTrain>,
+    pending: HashMap<(i64, i64), SpamTrain>,
 }
 
 impl<S: SpamTrainerStore, O: SpamTrainerObjectStore> SpamTrainerRunner<S, O> {
@@ -64,21 +65,22 @@ impl<S: SpamTrainerStore, O: SpamTrainerObjectStore> SpamTrainerRunner<S, O> {
     }
 
     pub fn on_notification(&mut self, payload: &str) {
-        match serde_json::from_str::<SpamTrain>(payload) {
-            Ok(event) => self.collect(event),
+        match serde_json::from_str::<Object<SpamTrain>>(payload) {
+            Ok(Object(event)) => self.collect(event),
             Err(error) => warn("invalid notification", error),
         }
     }
 
     pub fn collect(&mut self, event: SpamTrain) {
+        let key = (event.user_id, event.message_id);
         if self
             .pending
-            .get(&event.message_id)
+            .get(&key)
             .is_some_and(|old| old.is_spam != event.is_spam)
         {
-            self.pending.remove(&event.message_id);
+            self.pending.remove(&key);
         } else {
-            self.pending.insert(event.message_id, event);
+            self.pending.insert(key, event);
         }
     }
 

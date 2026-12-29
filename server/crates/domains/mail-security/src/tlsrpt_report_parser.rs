@@ -127,7 +127,7 @@ fn parse_rua(value: &str) -> Result<DnsSummary, ParseError> {
     Ok(summary)
 }
 
-fn valid_domain(host: &str) -> bool {
+pub(crate) fn valid_domain(host: &str) -> bool {
     host.len() <= 253
         && host.contains('.')
         && host.split('.').all(|label| {

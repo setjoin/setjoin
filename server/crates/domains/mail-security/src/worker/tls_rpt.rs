@@ -62,10 +62,7 @@ fn is_safe_header_token(s: &str) -> bool {
 }
 
 pub fn is_valid_domain(domain: &str) -> bool {
-    is_safe_header_token(domain)
-        && !domain.contains('@')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
+    crate::tlsrpt_report_parser::valid_domain(domain)
 }
 
 pub fn is_valid_email(email: &str) -> bool {
@@ -138,6 +135,9 @@ pub fn build_mailto_mime(
     }
     if !is_valid_email(to) {
         return Err(format!("invalid recipient '{to}'"));
+    }
+    if !jiff::civil::Date::strptime("%Y-%m-%d", date).is_ok_and(|day| day.to_string() == date) {
+        return Err("invalid TLS-RPT report date".into());
     }
     let report_id = format!("{}.{domain}", date.replace('-', ""));
     let message_id = format!("<tls-rpt-{domain}-{date}-{}@{hostname}>", now.as_second());
@@ -236,6 +236,10 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
 
     pub async fn tick(&self) {
         let _guard = self.running.lock().await;
+        if !is_valid_domain(&self.hostname) {
+            eprintln!("tls-rpt: warning: HOSTNAME must be an FQDN, skipping report delivery");
+            return;
+        }
         let yesterday = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24))
             .to_zoned(jiff::tz::TimeZone::UTC)
             .strftime("%Y-%m-%d")
@@ -256,6 +260,10 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
     }
 
     async fn build_report(&self, domain: &str, date: &str) -> Option<String> {
+        if !is_valid_domain(domain) {
+            eprintln!("tls-rpt: skipping invalid policy domain");
+            return None;
+        }
         let sessions = self.store.domain_sessions(domain, date).await.ok()?;
         if sessions.is_empty() {
             return None;
@@ -263,6 +271,10 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
         let (mut success, mut failure) = (0i64, 0i64);
         let mut failures: Vec<Value> = vec![];
         for s in &sessions {
+            if s.session_count < 0 || (s.result != "success" && s.session_count == 0) {
+                eprintln!("tls-rpt: skipping report with invalid session count");
+                return None;
+            }
             if s.result == "success" {
                 success += i64::from(s.session_count);
             } else {
@@ -443,8 +455,26 @@ mod tests {
         assert!(parse_mailto_target("bad addr@x.test").is_err());
         assert!(parse_mailto_target("a@\"bad\".test").is_err());
         assert!(parse_mailto_target("a@<bad>.test").is_err());
+        assert!(parse_mailto_target("a@bad..test").is_err());
+        assert!(parse_mailto_target("a@x.test?subject=report").is_err());
         assert!(parse_mailto_target("missing-at.test").is_err());
         assert!(parse_mailto_target("@x.test").is_err());
+    }
+
+    #[test]
+    fn mailto_mime_requires_a_canonical_calendar_date() {
+        for date in ["2026-02-29", "2026-11-28\r\nX-Extra: value"] {
+            assert!(build_mailto_mime(
+                "mx.test",
+                "ok.test",
+                "ops@ok.test",
+                "{}",
+                date,
+                jiff::Timestamp::now(),
+                None,
+            )
+            .is_err());
+        }
     }
 
     #[test]
