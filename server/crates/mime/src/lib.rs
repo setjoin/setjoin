@@ -60,7 +60,8 @@ pub use transfer::{
 };
 pub use walk::{rewrite_parts, walk_parts, WalkError};
 
-use bytes::find;
+use header_folding_abuse_guard::MAX_HEADER_BYTES;
+use nested_multipart_depth_guard::Policy as MimeLimits;
 
 /// Encode a system mail body, retaining CRLF lines and soft wrapping after 75 columns.
 pub fn quoted_printable(text: &str) -> String {
@@ -97,49 +98,104 @@ fn encode_quoted_printable(bytes: &[u8]) -> String {
     out
 }
 
-/// Unfold continuation lines while retaining field order.
-pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
-    let mut unfolded: Vec<Vec<u8>> = Vec::new();
-    let mut buf: Vec<u8> = Vec::new();
-    for line in headers.split(|c| *c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if !line.is_empty() && (line[0] == b' ' || line[0] == b'\t') {
-            buf.push(b' ');
-            buf.extend_from_slice(line.trim_ascii());
-        } else {
-            if !buf.is_empty() {
-                unfolded.push(std::mem::take(&mut buf));
-            }
-            buf = line.to_vec();
-        }
-    }
-    if !buf.is_empty() {
-        unfolded.push(buf);
-    }
-    unfolded.join(&b'\n')
+fn strip_eol(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line)
 }
 
-/// Unfolded, undecoded bytes of the first matching ASCII field.
-pub fn header_value(body: &[u8], name: &str) -> Vec<u8> {
-    let header_end = header_split(body).map(|(end, _)| end);
-    let headers = header_end.map_or(body, |end| &body[..end]);
-    let headers = unfold_headers(headers);
-    for line in headers.split(|c| *c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(i) = line.iter().position(|c| *c == b':').filter(|i| *i > 0) else {
-            continue;
-        };
-        if line[..i].eq_ignore_ascii_case(name.as_bytes()) {
-            return line[i + 1..].trim_ascii().to_vec();
+fn header_lines(headers: &[u8]) -> impl Iterator<Item = &[u8]> {
+    headers.split_inclusive(|&b| b == b'\n').map(strip_eol)
+}
+
+/// Unfold continuation lines in one bounded buffer, retaining field order.
+pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
+    if headers.len() > MAX_HEADER_BYTES {
+        return Vec::new();
+    }
+    let mut unfolded = Vec::with_capacity(headers.len());
+    for line in header_lines(headers) {
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            unfolded.push(b' ');
+            unfolded.extend_from_slice(line.trim_ascii());
+        } else if !line.is_empty() {
+            if !unfolded.is_empty() {
+                unfolded.push(b'\n');
+            }
+            unfolded.extend_from_slice(line);
         }
     }
-    Vec::new()
+    unfolded
+}
+
+fn field_values<'a>(fields: &'a [u8], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    fields.split(|&b| b == b'\n').filter_map(move |line| {
+        let i = line.iter().position(|&b| b == b':')?;
+        (i > 0 && line[..i].eq_ignore_ascii_case(name.as_bytes()))
+            .then(|| line[i + 1..].trim_ascii())
+    })
+}
+
+fn first_field<'a>(fields: &'a [u8], name: &'a str) -> &'a [u8] {
+    field_values(fields, name).next().unwrap_or_default()
+}
+
+fn content_id(fields: &[u8]) -> Result<Option<&[u8]>, WordError> {
+    let mut ids = field_values(fields, "Content-ID");
+    let first = ids.next();
+    if ids.next().is_some() {
+        return Err(WordError::Invalid);
+    }
+    Ok(first)
+}
+
+// Check physical lines before trimming or unfolding can hide a bare CR.
+fn invalid_header_bytes(headers: &[u8]) -> bool {
+    headers.len() > MAX_HEADER_BYTES
+        || header_lines(headers).any(|line| line.iter().any(|&b| b == 0 || b == b'\r'))
+}
+
+fn checked_fields(headers: &[u8]) -> Result<Vec<u8>, WordError> {
+    if invalid_header_bytes(headers) {
+        return Err(WordError::Invalid);
+    }
+    Ok(unfold_headers(headers))
+}
+
+fn header_block(message: &[u8]) -> &[u8] {
+    header_split(message).map_or(message, |(end, _)| &message[..end])
+}
+
+/// Unfolded, undecoded bytes of the first matching ASCII field. An ambiguous
+/// Content-ID cannot identify a part.
+pub fn header_value(body: &[u8], name: &str) -> Vec<u8> {
+    let headers = header_block(body);
+    if name.eq_ignore_ascii_case("Content-ID") {
+        let Ok(fields) = checked_fields(headers) else {
+            return Vec::new();
+        };
+        return content_id(&fields)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_vec();
+    }
+    let fields = unfold_headers(headers);
+    first_field(&fields, name).to_vec()
+}
+
+fn decode_header_word(raw: &[u8]) -> Result<Vec<u8>, WordError> {
+    use encoded_word_charset_guard::{validate_word, Error};
+    match validate_word(raw) {
+        Ok(()) | Err(Error::UnsupportedCharset) => decode_word(raw),
+        Err(_) => Err(WordError::Invalid),
+    }
 }
 
 /// Imports retain an unrecognized word verbatim for inspection.
 pub fn extract_header(body: &[u8], name: &str) -> Vec<u8> {
     let raw = header_value(body, name);
-    decode_word(&raw).unwrap_or(raw)
+    decode_header_word(&raw).unwrap_or(raw)
 }
 
 // RFC 2047 §6.2 ignores whitespace between adjacent encoded words. Preflight
@@ -161,17 +217,21 @@ fn decode_subject_words(raw: &[u8]) -> Option<Vec<u8>> {
 /// complete runs of supported words. Mixed text, unsupported charsets and
 /// unrecognized runs keep their unfolded literal bytes.
 pub fn checked_header(body: &[u8], name: &str) -> Result<Vec<u8>, WordError> {
-    let raw = header_value(body, name);
+    let fields = checked_fields(header_block(body))?;
+    content_id(&fields)?;
+    let raw = first_field(&fields, name).to_vec();
     if !raw.starts_with(b"=?") || !raw.ends_with(b"?=") {
         return Ok(raw);
     }
-    if raw.iter().filter(|b| **b == b'?').count() != 4 {
+    if raw.iter().filter(|b| **b == b'?').count() != 4
+        && raw.iter().any(|b| matches!(b, b' ' | b'\t'))
+    {
         if name.eq_ignore_ascii_case("Subject") {
             return Ok(decode_subject_words(&raw).unwrap_or(raw));
         }
         return Ok(raw);
     }
-    match decode_word(&raw) {
+    match decode_header_word(&raw) {
         Err(WordError::Charset) => Ok(raw),
         result => result,
     }
@@ -235,9 +295,16 @@ pub fn parse_address_list(s: &[u8]) -> String {
 
 /// The header block end and separator length the body extractors use.
 fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
-    let crlf = find(msg, b"\r\n\r\n").map(|i| (i, 4));
-    let lf = find(msg, b"\n\n").map(|i| (i, 2));
-    crlf.into_iter().chain(lf).min()
+    let window = msg.get(..MAX_HEADER_BYTES + 2).unwrap_or(msg);
+    let mut offset = 0;
+    for wire in window.split_inclusive(|&b| b == b'\n') {
+        if wire == b"\n" || wire == b"\r\n" {
+            let end = strip_eol(&msg[..offset]).len();
+            return (offset <= MAX_HEADER_BYTES).then_some((end, offset + wire.len() - end));
+        }
+        offset += wire.len();
+    }
+    None
 }
 
 fn body_part(headers: &[u8], body: &[u8], kind: &[u8]) -> Vec<u8> {
@@ -248,23 +315,39 @@ fn body_part(headers: &[u8], body: &[u8], kind: &[u8]) -> Vec<u8> {
     trim_space(&decode_charset(&decoded, kind)).to_vec()
 }
 
+fn is_multipart(content: &[u8]) -> bool {
+    content
+        .get(..b"multipart/".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+}
+
 fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
+    if msg.len() > MimeLimits::MAX.max_wire_bytes {
+        return Vec::new();
+    }
     let Some((end, sep)) = header_split(msg) else {
         return Vec::new();
     };
     let headers = &msg[..end];
     let body = &msg[end + sep..];
-    let content = header_value(headers, "Content-Type");
-    if !content.to_ascii_lowercase().starts_with(b"multipart/") {
+    let fields = unfold_headers(headers);
+    let Ok(id) = content_id(&fields) else {
+        return Vec::new();
+    };
+    let content = first_field(&fields, "Content-Type");
+    if !is_multipart(content) {
         if wanted == b"text/html"
-            && !parse_media_type(&content).is_ok_and(|(kind, _)| kind == wanted)
+            && !parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted)
         {
             return Vec::new();
         }
-        return body_part(headers, body, &content);
+        return body_part(headers, body, content);
+    }
+    if invalid_header_bytes(headers) {
+        return Vec::new();
     }
     let mut found = Vec::new();
-    let walked = walk_parts(&content, body, &mut |headers, part| {
+    let walked = walk::walk_with_id(id, content, body, &mut |headers, part| {
         if !found.is_empty() {
             return;
         }

@@ -1,7 +1,7 @@
 //! RFC 5322 address lists, comments and groups with UTF-8 display names.
 //! Validate octets once before parsing. ASCII delimiters never split a
 //! multibyte character, so the parser can retain validated name bytes.
-use super::media::decode_word;
+use super::decode_header_word;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Address {
     pub name: Vec<u8>,
@@ -229,7 +229,7 @@ impl<'a> Parser<'a> {
         if !bytes.starts_with(b"=?") || !bytes.ends_with(b"?=") {
             return Ok((bytes, false));
         }
-        let decoded = decode_word(&bytes).map_err(|_| ())?;
+        let decoded = decode_header_word(&bytes).map_err(|_| ())?;
         valid_text(&decoded)?;
         Ok((decoded, true))
     }

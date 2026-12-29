@@ -29,6 +29,8 @@ proptest! {
         hdr_name in "[a-zA-Z0-9-]{1,24}",
     ) {
         let _ = unfold_headers(&raw);
+        let _ = crate::checked_header(&raw, &hdr_name);
+        let _ = crate::rewrite_text_parts(&raw, &mut |_, _| Ok(None));
         let _ = extract_header(&raw, &hdr_name);
         let _ = extract_addr(&raw);
         let _ = parse_from(&raw);
@@ -225,11 +227,198 @@ proptest! {
 }
 mod fuzz_regressions {
     use super::*;
+    use crate::{checked_header, header_value, rewrite_text_parts, RewriteError, WordError};
 
     #[test]
     fn empty_and_nul_inputs_fail_closed_without_panic() {
         assert!(parse_address(b"").is_err());
         assert!(parse_address(b"\x00").is_err());
         assert!(parse_media_type(b"").is_err());
+    }
+
+    #[test]
+    fn single_words_enforce_wire_length_and_reject_malformed_or_hidden_controls() {
+        let valid = format!("=?UTF-8?Q?{}?=", "a".repeat(63));
+        assert_eq!(valid.len(), 75);
+        let message = format!("Subject: {valid}\r\n\r\n");
+        assert_eq!(
+            checked_header(message.as_bytes(), "Subject"),
+            Ok(vec![b'a'; 63])
+        );
+        let address = format!("{valid} <a@example.test>");
+        assert_eq!(parse_from(address.as_bytes()).0, vec![b'a'; 63]);
+
+        let long = format!("=?UTF-8?Q?{}?=", "a".repeat(64));
+        let address = format!("{long} <a@example.test>");
+        assert!(parse_address(address.as_bytes()).is_err());
+        for word in [
+            long.as_str(),
+            "=?UTF-8?Q?a?b?=",
+            "=?UTF-8?Q?bad=A?=",
+            "=?UTF-8?B?YR==?=",
+            "=?UTF-8?B?AA==?=",
+            "=?ISO-8859-1?Q?=0D?=",
+            "=?US-ASCII?Q?=0A?=",
+            "=?UTF-8?Q?=3D=3Fhidden?=",
+        ] {
+            let message = format!("Subject: {word}\r\n\r\n");
+            assert_eq!(
+                checked_header(message.as_bytes(), "Subject"),
+                Err(WordError::Invalid),
+                "{word}"
+            );
+            assert_eq!(
+                extract_header(message.as_bytes(), "Subject"),
+                word.as_bytes()
+            );
+
+            let run = format!("=?UTF-8?Q?ok?= {word}");
+            let message = format!("Subject: {run}\r\n\r\n");
+            assert_eq!(
+                checked_header(message.as_bytes(), "Subject"),
+                Ok(run.into_bytes())
+            );
+        }
+        let payload = "a".repeat(crate::header_folding_abuse_guard::MAX_FIELD_BYTES);
+        let word = format!("=?UTF-8?Q?{payload}?=");
+        assert_eq!(decode_word(word.as_bytes()), Err(WordError::Invalid));
+    }
+
+    #[test]
+    fn physical_header_controls_fail_before_trimming_but_body_bytes_are_opaque() {
+        for value in ["a\0b", "a\rb", "end\r", "one\r\n \rtwo"] {
+            let wire = format!("Subject: {value}\r\n\r\ntext");
+            assert_eq!(
+                checked_header(wire.as_bytes(), "Subject"),
+                Err(WordError::Invalid)
+            );
+            assert_eq!(
+                rewrite_text_parts(wire.as_bytes(), &mut |_, _| Ok(None)),
+                Err(RewriteError::Headers)
+            );
+            let part = format!("--b\r\nX-Value: {value}\r\n\r\ntext\r\n--b--");
+            assert_rejected_part(part.as_bytes());
+        }
+        let wire = b"Subject: one\r\n\ttwo\r\n\r\nbody\0\rbytes";
+        assert_eq!(checked_header(wire, "Subject"), Ok(b"one two".to_vec()));
+        assert_eq!(
+            rewrite_text_parts(wire, &mut |_, _| Ok(None)),
+            Ok(wire.to_vec())
+        );
+        assert_eq!(extract_header(b"Subject: a\0b\r\n\r\n", "Subject"), b"a\0b");
+        assert_eq!(checked_header(b"\r\nSubject: a\0b", "Subject"), Ok(vec![]));
+    }
+
+    #[test]
+    fn oversized_header_block_is_never_partially_selected() {
+        let limit = crate::header_folding_abuse_guard::MAX_HEADER_BYTES;
+        let prefix = "Subject: keep\nX: ";
+        let mut headers = format!("{prefix}{}\n", "a".repeat(limit - prefix.len() - 1));
+        let message = format!("{headers}\nbody");
+        assert_eq!(header_value(message.as_bytes(), "Subject"), b"keep");
+        headers.insert(headers.len() - 1, 'a');
+        headers.push_str("\nbody");
+        assert_eq!(
+            checked_header(headers.as_bytes(), "Subject"),
+            Err(WordError::Invalid)
+        );
+        assert!(header_value(headers.as_bytes(), "Subject").is_empty());
+        assert!(extract_body_text(headers.as_bytes()).is_empty());
+    }
+
+    const MIXED: &[u8] = b"multipart/mixed; boundary=b";
+
+    fn assert_rejected_part(body: &[u8]) {
+        let mut visits = 0;
+        assert_eq!(
+            walk_parts(MIXED, body, &mut |_, _| visits += 1),
+            Err(WalkError)
+        );
+        assert_eq!(visits, 0);
+    }
+
+    #[test]
+    fn duplicate_content_ids_fail_within_an_entity_and_across_nested_parts() {
+        let fields = "Content-ID: <a@example.test>\r\ncontent-id: <b@example.test>";
+        assert!(header_value(fields.as_bytes(), "Content-ID").is_empty());
+        assert_eq!(
+            checked_header(fields.as_bytes(), "Content-ID"),
+            Err(WordError::Invalid)
+        );
+        assert_rejected_part(format!("--b\r\n{fields}\r\n\r\ntext\r\n--b--").as_bytes());
+
+        let valid = concat!(
+            "Content-ID: <root@example.test>\r\n",
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n",
+            "--b\r\nContent-ID: <first@example.test>\r\nContent-Type: text/plain\r\n\r\nearly\r\n",
+            "--b\r\nContent-ID: <group@example.test>\r\n",
+            "Content-Type: multipart/related; boundary=c\r\n\r\n",
+            "--c\r\nContent-ID:\r\n <last@example.test>\r\nContent-Type: image/png\r\n\r\n",
+            "opaque\r\n--c--\r\n--b--\r\n"
+        );
+        assert_eq!(extract_body_text(valid.as_bytes()), b"early");
+        for duplicate in ["ROOT", "First", "group"] {
+            let wire = valid.replace("last@", &format!("{duplicate}@"));
+            assert!(extract_body_text(wire.as_bytes()).is_empty());
+            assert_eq!(
+                rewrite_text_parts(wire.as_bytes(), &mut |_, _| Ok(Some(b"edited".to_vec()))),
+                Err(RewriteError::Multipart)
+            );
+        }
+        assert_eq!(
+            rewrite_text_parts(valid.as_bytes(), &mut |_, _| Ok(None)),
+            Ok(valid.as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn multipart_limits_count_all_openings_across_containers() {
+        let leaf = "--c\r\nContent-Type: text/plain\r\n\r\nx\r\n";
+        let nested = "--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n";
+        // Root and nested container consume two of 4096 entity slots.
+        let wire = format!("{nested}{}--c--\r\n--b--", leaf.repeat(4094));
+        let mut count = 0;
+        assert_eq!(
+            walk_parts(MIXED, wire.as_bytes(), &mut |_, _| count += 1),
+            Ok(())
+        );
+        assert_eq!(count, 4094);
+        let excess = format!("{nested}{}--c--\r\n--b--", leaf.repeat(4095));
+        assert_rejected_part(excess.as_bytes());
+    }
+
+    #[test]
+    fn boundary_length_and_depth_are_inclusive() {
+        for (size, expected) in [(70, Ok(())), (71, Err(WalkError))] {
+            let token = "b".repeat(size);
+            let media = format!("multipart/mixed; boundary={token}");
+            let body = format!("--{token}\r\n\r\nx\r\n--{token}--");
+            assert_eq!(
+                walk_parts(media.as_bytes(), body.as_bytes(), &mut |_, _| {}),
+                expected
+            );
+        }
+        let mut body = String::from("--b0\r\nContent-Type: text/plain\r\n\r\nx\r\n--b0--");
+        for level in 1..=20 {
+            body = format!(
+                "--b{level}\r\nContent-Type: multipart/mixed; boundary=b{}\r\n\r\n\
+                 {body}\r\n--b{level}--",
+                level - 1
+            );
+            if level >= 19 {
+                let media = format!("multipart/mixed; boundary=b{level}");
+                let mut seen = Vec::new();
+                let result = walk_parts(media.as_bytes(), body.as_bytes(), &mut |_, part| {
+                    seen.push(part.to_vec());
+                });
+                if level == 19 {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(seen, [b"x"]);
+                } else {
+                    assert_eq!(result, Err(WalkError));
+                    assert!(seen.is_empty());
+                }
+            }
+        }
     }
 }
