@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import {
 		Table,
 		Badge,
@@ -44,6 +44,7 @@
 	// Progress derived values
 	let kept = $derived(detail?.items.filter((i) => i.decision === 'keep').length ?? 0);
 	let revoked = $derived(detail?.items.filter((i) => i.decision === 'revoke').length ?? 0);
+	const applied = $derived(detail?.items.filter(appliedRevoke).length ?? 0);
 	let undecided = $derived(detail?.items.filter((i) => i.decision === 'undecided').length ?? 0);
 	let total = $derived(detail?.items.length ?? 0);
 	let reviewed = $derived(kept + revoked);
@@ -90,12 +91,22 @@
 		{ key: 'decision', label: t('admin.access_reviews.col_decision') }
 	];
 
-	async function load() {
+	function appliedRevoke(item: AccessReviewItem) {
+		return item.decision === 'revoke' && typeof item.appliedAt === 'string' &&
+			Number.isFinite(SvelteDate.parse(item.appliedAt));
+	}
+
+	async function load(requireClosed = false) {
 		loading = true;
 		selected.clear();
 		error = '';
 		try {
-			detail = await getAccessReview(id);
+			const next = await getAccessReview(id);
+			if (next?.campaign?.id !== id || !Array.isArray(next.items) ||
+				(requireClosed && (next.campaign.status !== 'closed' || next.items.length !== next.campaign.total))) {
+				throw new Error(t('common.error'));
+			}
+			detail = next;
 		} catch (e) {
 			detail = null;
 			error = parseError(e).message;
@@ -182,14 +193,11 @@
 		closeBusy = true;
 		try {
 			await closeAccessReview(id);
-			showToast(
-				t('admin.access_reviews.close_done', {
-					revoked: String(revoked),
-					applied: String(revoked)
-				})
-			);
 			closeOpen = false;
-			await load();
+			await load(true);
+			if (isClosed) {
+				showToast(t('admin.access_reviews.close_done', { revoked: String(applied) }));
+			}
 		} catch (e) {
 			const msg = parseError(e).message;
 			if (msg.includes('409') || msg.toLowerCase().includes('closed')) {
@@ -245,7 +253,7 @@
 						})}
 						·
 						{t('admin.access_reviews.close_summary', {
-							revoked: String(revoked),
+							revoked: String(applied),
 							kept: String(kept),
 							not_reviewed: String(undecided)
 						})}
@@ -408,7 +416,7 @@
 										<span class="sj-arc-dec-keep">{t('admin.access_reviews.keep')}</span>
 									{:else if item.decision === 'revoke'}
 										<span class="sj-arc-dec-revoke">{t('admin.access_reviews.revoke')}</span>
-										{#if item.appliedAt == null}
+										{#if !appliedRevoke(item)}
 											<Tag
 												label={t('admin.access_reviews.not_applied')}
 												color="gray"

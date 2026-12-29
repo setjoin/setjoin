@@ -11,6 +11,7 @@ const mockGetAccessReview = vi.fn();
 const mockDecideAccessReviewItem = vi.fn();
 const mockDecideAccessReviewBulk = vi.fn();
 const mockCloseAccessReview = vi.fn();
+const mockShowToast = vi.hoisted(() => vi.fn());
 
 vi.mock('$lib/admin/accessReviews', () => ({
 	getAccessReview: (...args: unknown[]) => mockGetAccessReview(...args),
@@ -25,7 +26,7 @@ vi.mock('$lib/components/ui', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/components/ui')>();
 	return {
 		...actual,
-		showToast: vi.fn(),
+		showToast: mockShowToast,
 	};
 });
 
@@ -378,6 +379,56 @@ describe('AccessReviewCampaign (behavioral)', () => {
 		expect(stats[1].textContent).toContain('1');
 		// Stat 2: undecided count = 1
 		expect(stats[2].textContent).toContain('1');
+	});
+
+	async function confirmClose(container: HTMLElement) {
+		const panel = within(container);
+		await fireEvent.click(panel.getByRole('button', { name: 'Close review' }));
+		const dialog = within(await panel.findByRole('dialog'));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Close review' }));
+	}
+
+	it('reports only confirmed applied revocations after refreshing the closed campaign', async () => {
+		const items = [
+			{ ...ITEMS[0], decision: 'revoke' },
+			{ ...ITEMS[2], decision: 'revoke' },
+			{ ...ITEMS[1], decision: 'keep' }
+		];
+		const { container } = await mountWithItems({ ...OPEN_CAMPAIGN, reviewed: 3 }, items);
+		const refresh = Promise.withResolvers<{ campaign: CampaignLike; items: ItemLike[] }>();
+		mockGetAccessReview.mockReturnValueOnce(refresh.promise);
+		await confirmClose(container);
+		await waitFor(() => expect(mockGetAccessReview).toHaveBeenCalledTimes(2));
+		expect(mockCloseAccessReview.mock.calls).toEqual([[OPEN_CAMPAIGN.id]]);
+		expect(mockShowToast).not.toHaveBeenCalled();
+
+		refresh.resolve({
+			campaign: { ...CLOSED_CAMPAIGN, id: OPEN_CAMPAIGN.id, name: OPEN_CAMPAIGN.name },
+			items: [
+				{ ...items[0], appliedAt: CLOSED_CAMPAIGN.closedAt },
+				items[1],
+				{ ...items[2], appliedAt: CLOSED_CAMPAIGN.closedAt }
+			]
+		});
+		await waitFor(() => expect(mockShowToast.mock.calls).toEqual([
+			[t('admin.access_reviews.close_done', { revoked: '1' })]
+		]));
+		expect(container).toHaveTextContent('1 revoked · 1 kept · 0 not reviewed');
+	});
+
+	it.each(['failed', 'still open', 'different campaign', 'incomplete'])('withholds close success on refresh (%s)', async (result) => {
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		if (result === 'failed') mockGetAccessReview.mockRejectedValueOnce(new Error('Refresh failed'));
+		else if (result === 'incomplete') mockGetAccessReview.mockResolvedValueOnce({
+			campaign: { ...CLOSED_CAMPAIGN, id: OPEN_CAMPAIGN.id }, items: ITEMS.slice(1)
+		});
+		else mockGetAccessReview.mockResolvedValueOnce({
+			campaign: result === 'still open' ? OPEN_CAMPAIGN : CLOSED_CAMPAIGN, items: ITEMS
+		});
+		await confirmClose(container);
+		expect(await within(container).findByRole('alert')).toBeVisible();
+		expect(mockShowToast).not.toHaveBeenCalled();
+		expect(within(container).queryByRole('button', { name: 'Close review' })).toBeNull();
 	});
 
 	// (e) decide revert-on-error: decideAccessReviewItem rejects → row decision reverts
