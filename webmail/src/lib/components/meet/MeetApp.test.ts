@@ -116,7 +116,13 @@ vi.mock('$lib/meet/blur', () => ({
 // import at all, no `canvas` npm package installed) — its own wiring is
 // WhiteboardPanel.test.ts's job. Stubbed here (the directory/OrgChart.svelte
 // genre) so MeetApp's own open/close toggle is what's under test.
-vi.mock('./WhiteboardPanel.svelte', () => ({ default: () => null }));
+const whiteboardChannel = vi.fn();
+vi.mock('./WhiteboardPanel.svelte', () => ({
+	default: (_anchor: unknown, props: { chatChannelId: number | null }) => {
+		whiteboardChannel(props.chatChannelId);
+		return null;
+	},
+}));
 
 // vi.mock factories are hoisted above every import (incl. MeetApp's own
 // static import chain through PreJoin/MeetingRoom/room.svelte, which all
@@ -1535,6 +1541,22 @@ describe('MeetApp — breakout retro fixes', () => {
 		expect(join).toHaveBeenCalledTimes(1); // no rejoin fired for a foreign meeting
 	});
 
+	it('lets a host dismiss the full-screen breakout panel without closing rooms', async () => {
+		const m = meeting({
+			myRole: 'host', breakoutsEnabled: true,
+			breakouts: [{ breakoutId: 10, idx: 1, title: 'Room A' }],
+		});
+		join.mockResolvedValue({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
+		await toPreJoin(m);
+		await clickPreJoinJoin();
+		await fireEvent.click(await screen.findByLabelText('Breakout rooms'));
+		expect(screen.getByTestId('breakouts-join-10')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		expect(screen.queryByTestId('breakouts-join-10')).toBeNull();
+		await fireEvent.click(screen.getByLabelText('Breakout rooms'));
+		expect(screen.getByTestId('breakouts-join-10')).toBeVisible();
+	});
+
 	// eng finding #7/#11: currentBreakoutId must seed from the FRESH join
 	// response, not the stale pre-join snapshot fetched before PreJoin dwell.
 	it('an assignment made during the PreJoin dwell yields the correct currentBreakoutId after connect (fresh join response, not the stale snapshot)', async () => {
@@ -1839,6 +1861,7 @@ describe('MeetApp — whiteboard (Meet B3 Task 9)', () => {
 // rather than opening an empty/erroring panel.
 describe('MeetApp — huddle chat-bridge membership (V131 chatChannelMember)', () => {
 	it('hides the chat + poll entry points when chatChannelMember is false, even though chatChannelId is set', async () => {
+		jmapSession.set({ effectiveCapabilities: { apps: { meet: true, chat: true }, features: {} } } as never);
 		const m = meeting({ meetingId: 180, slug: 'huddle-nonmember', myRole: 'member', chatChannelId: 5, chatChannelMember: false });
 		join.mockResolvedValue({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
 
@@ -1848,6 +1871,8 @@ describe('MeetApp — huddle chat-bridge membership (V131 chatChannelMember)', (
 
 		expect(screen.queryByLabelText('Chat')).toBeNull();
 		expect(screen.queryByLabelText('Poll')).toBeNull();
+		await fireEvent.click(screen.getByLabelText('Whiteboard'));
+		expect(whiteboardChannel).toHaveBeenCalledExactlyOnceWith(null);
 	});
 
 	it('shows the chat + poll entry points when chatChannelMember is true (the default provisioned-huddle/regular-meeting shape)', async () => {
@@ -1861,6 +1886,8 @@ describe('MeetApp — huddle chat-bridge membership (V131 chatChannelMember)', (
 
 		expect(screen.getByLabelText('Chat')).toBeTruthy();
 		expect(screen.getByLabelText('Poll')).toBeTruthy();
+		await fireEvent.click(screen.getByLabelText('Whiteboard'));
+		expect(whiteboardChannel).toHaveBeenCalledExactlyOnceWith(5);
 	});
 });
 

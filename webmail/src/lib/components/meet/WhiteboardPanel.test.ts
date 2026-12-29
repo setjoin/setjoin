@@ -40,8 +40,8 @@ beforeEach(() => {
 	wireRoomSyncMock.mockReset();
 	mountWhiteboardMock.mockReturnValue(fakeHandle());
 	chatStore.activeChannelId = null;
-	chatStore.openChannel = vi.fn().mockResolvedValue(undefined);
-	chatStore.addAttachments = vi.fn().mockReturnValue([]);
+	chatStore.openChannel = vi.fn().mockImplementation(async (id: number) => { chatStore.activeChannelId = id; });
+	chatStore.addAttachments = vi.fn().mockReturnValue([Promise.resolve()]);
 	chatStore.send = vi.fn().mockResolvedValue(undefined);
 	clearToasts();
 });
@@ -101,6 +101,64 @@ describe('WhiteboardPanel — mount wiring', () => {
 });
 
 describe('WhiteboardPanel — export to chat (A2 rail)', () => {
+	it('does not upload when the panel closes during channel selection', async () => {
+		const opened = Promise.withResolvers<void>();
+		chatStore.openChannel = vi.fn().mockReturnValue(opened.promise);
+		const { unmount } = render(WhiteboardPanel, {
+			room: fakeRoom(), theme: 'light', chatChannelId: 42, onClose: vi.fn(),
+		});
+		await waitFor(() => expect(mountWhiteboardMock).toHaveBeenCalledOnce());
+		const opts = mountWhiteboardMock.mock.calls[0][1] as MountWhiteboardOptions;
+		opts.onExport?.(new Blob(['png'], { type: 'image/png' }));
+		expect(chatStore.openChannel).toHaveBeenCalledExactlyOnceWith(42);
+		unmount();
+		chatStore.activeChannelId = 42;
+		opened.resolve();
+		await opened.promise;
+		expect(chatStore.addAttachments).not.toHaveBeenCalled();
+	});
+
+	it.each(['unmount', 'revocation', 'regrant', 'channel switch'])('retires a pending export on %s', async (change) => {
+		chatStore.activeChannelId = 42;
+		const upload = Promise.withResolvers<void>();
+		chatStore.addAttachments = vi.fn().mockReturnValue([upload.promise]);
+		const { unmount, rerender } = render(WhiteboardPanel, {
+			room: fakeRoom(), theme: 'light', chatChannelId: 42, onClose: vi.fn(),
+		});
+		await waitFor(() => expect(mountWhiteboardMock).toHaveBeenCalledOnce());
+		const opts = mountWhiteboardMock.mock.calls[0][1] as MountWhiteboardOptions;
+		const blob = new Blob(['png'], { type: 'image/png' });
+		opts.onExport?.(blob);
+		opts.onExport?.(blob);
+		expect(chatStore.addAttachments).toHaveBeenCalledOnce();
+		if (change === 'unmount') unmount();
+		else if (change === 'channel switch') chatStore.activeChannelId = 43;
+		else {
+			await rerender({ chatChannelId: null });
+			if (change === 'regrant') await rerender({ chatChannelId: 42 });
+		}
+		upload.resolve();
+		await upload.promise;
+		await Promise.resolve();
+		expect(chatStore.send).not.toHaveBeenCalled();
+	});
+
+	it.each(['rejected', 'missing'])('does not send after a %s upload and allows retry', async (failure) => {
+		chatStore.activeChannelId = 42;
+		chatStore.addAttachments = vi.fn()
+			.mockImplementationOnce(() => failure === 'missing' ? [] : [Promise.reject(new Error('offline'))])
+			.mockReturnValue([Promise.resolve()]);
+		render(WhiteboardPanel, { room: fakeRoom(), theme: 'light', chatChannelId: 42, onClose: vi.fn() });
+		await waitFor(() => expect(mountWhiteboardMock).toHaveBeenCalledOnce());
+		const opts = mountWhiteboardMock.mock.calls[0][1] as MountWhiteboardOptions;
+		const blob = new Blob(['png'], { type: 'image/png' });
+		opts.onExport?.(blob);
+		await waitFor(() => expect(toasts).toHaveLength(1));
+		expect(chatStore.send).not.toHaveBeenCalled();
+		opts.onExport?.(blob);
+		await waitFor(() => expect(chatStore.send).toHaveBeenCalledExactlyOnceWith('', null));
+	});
+
 	it('"Export to chat" uploads the PNG through chatStore.addAttachments then sends an attachment-only message', async () => {
 		render(WhiteboardPanel, { room: fakeRoom(), theme: 'light', chatChannelId: 42, onClose: vi.fn() });
 		await waitFor(() => expect(mountWhiteboardMock).toHaveBeenCalledTimes(1));

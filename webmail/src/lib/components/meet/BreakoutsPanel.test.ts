@@ -3,6 +3,7 @@
 // calls, and the informational-not-alarming failure copy (D3 wire note).
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import BreakoutsPanel from './BreakoutsPanel.svelte';
 import { MeetError, type Breakout } from '$lib/meet/api';
 import type { SheetParticipant } from './ControlsBar.svelte';
@@ -92,6 +93,41 @@ describe('BreakoutsPanel — open (no breakouts yet)', () => {
 });
 
 describe('BreakoutsPanel — rooms open', () => {
+	it.each(['open', 'close-all'])('accepts a pending %s after an equivalent room snapshot', async (action) => {
+		const pending = Promise.withResolvers<unknown>();
+		const request = action === 'open' ? openBreakouts : closeBreakouts;
+		request.mockReturnValueOnce(pending.promise);
+		const rooms = action === 'open' ? [] : ROOMS;
+		const { rerender } = render(BreakoutsPanel, baseProps({ breakouts: rooms }));
+		await fireEvent.click(screen.getByTestId(`breakouts-${action}`));
+		await rerender({ breakouts: rooms.map((room) => ({ ...room })) });
+		expect(screen.getByTestId(`breakouts-${action}`)).toBeDisabled();
+		pending.resolve(action === 'open' ? { breakouts: ROOMS } : undefined);
+		await pending.promise;
+		await tick();
+		expect(screen.getByTestId(action === 'open' ? 'breakouts-close-all' : 'breakouts-open')).toBeEnabled();
+	});
+
+	it.each(['open', 'close-all'])('keeps a newer room and assignment after a late %s response', async (action) => {
+		const pending = Promise.withResolvers<unknown>();
+		const request = action === 'open' ? openBreakouts : closeBreakouts;
+		request.mockReturnValueOnce(pending.promise);
+		const { rerender } = render(BreakoutsPanel, baseProps({
+			breakouts: action === 'open' ? [] : ROOMS, onJoinRoom: vi.fn(),
+		}));
+		await fireEvent.click(screen.getByTestId(`breakouts-${action}`));
+		expect(request).toHaveBeenCalledOnce();
+		await rerender({
+			breakouts: [{ breakoutId: 12, idx: 1, title: 'New room' }], assignments: { 'u:2': 12 },
+		});
+		pending.resolve(action === 'open' ? { breakouts: ROOMS } : undefined);
+		await pending.promise;
+		await tick();
+		expect(screen.getByTestId('breakouts-join-12')).toBeVisible();
+		expect(screen.queryByTestId('breakouts-join-10')).toBeNull();
+		expect(screen.getByTestId('breakouts-assign-u:2')).toHaveValue('12');
+	});
+
 	it('D3: lists ONLY assignable targets — self and guests are filtered client-side', () => {
 		render(BreakoutsPanel, baseProps({ breakouts: ROOMS }));
 		expect(screen.queryByTestId('breakouts-assign-u:1')).toBeNull(); // self

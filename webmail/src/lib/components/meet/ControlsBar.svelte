@@ -198,11 +198,11 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {
-		if (e.defaultPrevented || e.isComposing || e.altKey || isTypingTarget(e.target)) return;
+		if (e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey || isTypingTarget(e.target)) return;
 		if (!e.ctrlKey && !e.metaKey && (e.key === 'm' || e.key === 'M')) {
 			e.preventDefault();
 			if (!e.repeat) void room.toggleMic();
-		} else if ((e.metaKey || e.ctrlKey) && (e.key === 'e' || e.key === 'E')) {
+		} else if (e.metaKey !== e.ctrlKey && (e.key === 'e' || e.key === 'E')) {
 			e.preventDefault();
 			if (!e.repeat) void room.toggleCamera();
 		}

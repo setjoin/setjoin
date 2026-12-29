@@ -86,6 +86,7 @@
 	let blurSupported = $derived(isBlurAvailable(codec));
 	let localVideoTrack = $state<LocalVideoTrack | null>(null);
 	let pendingBlur = $state.raw<LocalVideoTrack | null>(null);
+	const joinDisabled = $derived(joining || (pendingBlur !== null && pendingBlur === localVideoTrack));
 	let previewGeneration = 0;
 	let blurGeneration = 0;
 	let disposed = false;
@@ -125,16 +126,15 @@
 	async function toggleBlur(): Promise<void> {
 		const track = localVideoTrack;
 		if (controlsDisabled || !track || pendingBlur === track) return;
-		const before = blurOn;
+		const requested = !blurOn;
 		pendingBlur = track;
-		blurOn = !before;
 		try {
-			const ok = await setBlur(track, blurOn).catch(() => false);
+			const ok = await setBlur(track, requested).catch(() => false);
 			if (track !== localVideoTrack) {
 				releaseBlur(track);
 				return;
 			}
-			if (!ok) blurOn = before;
+			if (ok) blurOn = requested;
 			saveBlurPref(blurOn);
 		} finally {
 			if (pendingBlur === track) pendingBlur = null;
@@ -249,6 +249,7 @@
 	}
 
 	function join(): void {
+		if (joinDisabled) return;
 		savePrefs({ micOn, camOn, audioDeviceId, videoDeviceId });
 		stopPreview();
 		onJoin({ micOn, camOn, codec, audioDeviceId, videoDeviceId, blurEnabled: blurOn });
@@ -356,7 +357,7 @@
 		<span>{codecLabel}</span>
 	</div>
 
-	<Button variant="primary" size="lg" onclick={join} disabled={joining}>
+	<Button variant="primary" size="lg" onclick={join} disabled={joinDisabled}>
 		{joining ? t('common.loading') : t('meet.prejoin.join')}
 	</Button>
 </div>

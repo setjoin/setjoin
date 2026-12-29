@@ -40,21 +40,41 @@
 
 	let canvasEl = $state<HTMLDivElement | undefined>();
 	let handle: WhiteboardHandle | null = null;
+	let exporting = false;
 	let loading = $state(true);
 	let mountFailed = $state(false);
+	let prevKey: { room: MeetRoom; channelId: number | null } | undefined;
+	$effect.pre(() => {
+		if (prevKey && prevKey.room === room && prevKey.channelId === chatChannelId) return;
+		prevKey = { room, channelId: chatChannelId };
+	});
 
 	/** "Export PNG to chat" (spec §4.4): the PNG rides the EXISTING A2 chat
 	 *  attachment upload rail (chunked hash/upload + chat_message_send) — the
 	 *  same rail Composer's file-picker uses — so it inherits Drive
 	 *  governance/retention for free, no bespoke upload path. `send('', ...)`
 	 *  mirrors Composer's own attachment-only-message shape (design C2). */
-	async function exportToChat(blob: Blob): Promise<void> {
-		if (chatChannelId == null) return;
-		const channelId = chatChannelId;
-		if (chatStore.activeChannelId !== channelId) await chatStore.openChannel(channelId);
-		const file = new File([blob], `whiteboard-${Date.now()}.png`, { type: 'image/png' });
-		await Promise.allSettled(chatStore.addAttachments(channelId, null, [file]));
-		await chatStore.send('', null);
+	async function exportToChat(blob: Blob, owner: MeetRoom, channelId: number): Promise<void> {
+		const grant = prevKey;
+		const current = () => handle !== null && grant === prevKey && room === owner && chatChannelId === channelId;
+		if (!grant || !current() || exporting) return;
+		exporting = true;
+		try {
+			if (chatStore.activeChannelId !== channelId) await chatStore.openChannel(channelId);
+			if (!current() || chatStore.activeChannelId !== channelId) return;
+			const file = new File([blob], `whiteboard-${Date.now()}.png`, { type: 'image/png' });
+			const uploads = await Promise.all(chatStore.addAttachments(channelId, null, [file]));
+			if (!current() || chatStore.activeChannelId !== channelId) return;
+			if (uploads.length !== 1) {
+				showToast(t('common.error'), { variant: 'danger' });
+				return;
+			}
+			await chatStore.send('', null);
+		} catch {
+			if (current()) showToast(t('common.error'), { variant: 'danger' });
+		} finally {
+			exporting = false;
+		}
 	}
 
 	onMount(() => {
@@ -65,10 +85,12 @@
 				// anywhere in the app, and it is dynamic — see the test guard.
 				const { mountWhiteboard, wireRoomSync } = await import('$lib/meet/whiteboard');
 				if (cancelled || !canvasEl) return;
+				const owner = room;
+				const channelId = chatChannelId;
 				handle = mountWhiteboard(canvasEl, {
 					theme,
 					onChange: (elements) => room.sendWhiteboard(elements),
-					onExport: chatChannelId != null ? (blob) => void exportToChat(blob) : undefined,
+					onExport: channelId != null ? (blob) => void exportToChat(blob, owner, channelId) : undefined,
 					onFull: () => showToast(t('meet.wb.full')),
 				});
 				wireRoomSync(room, handle);

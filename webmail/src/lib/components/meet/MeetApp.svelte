@@ -719,7 +719,7 @@
 							<WhiteboardPanel
 								room={store.room}
 								theme={currentTheme()}
-								chatChannelId={chatEnabled ? (store.meeting.chatChannelId ?? null) : null}
+								chatChannelId={chatEnabled && store.meeting.chatChannelMember ? (store.meeting.chatChannelId ?? null) : null}
 								onClose={() => (store.whiteboardOpen = false)}
 							/>
 							{#snippet failed(error, reset)}
@@ -834,6 +834,7 @@
 						selfCurrentBreakoutId={store.currentBreakoutId}
 						onJoinRoom={(id) => void store.actions.moveToBreakout(id)}
 						onReturnToMain={() => void store.actions.rejoinMain()}
+						onClose={() => (store.sidePanel = null)}
 					/>
 				</div>
 			{/if}

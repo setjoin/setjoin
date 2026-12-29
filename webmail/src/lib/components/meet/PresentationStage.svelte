@@ -55,7 +55,7 @@
 	} = $props();
 
 	let canvasEl = $state<HTMLElement | undefined>();
-	let showHandoff = $state(false);
+	let handoffFor = $state<string | null>(null);
 	// In-progress local ink draft (normalized flat x,y pairs) — committed to
 	// the store's ephemeral plane on pointerup, never persisted anywhere.
 	let draftPoints = $state<number[]>([]);
@@ -63,6 +63,7 @@
 
 	const isPresenter = $derived(presentation.amPresenter);
 	const cp = $derived(presentation.checkpoint);
+	const presenterKey = $derived(!controller && isPresenter && cp ? `${cp.presentationId}/${cp.presenterGeneration}` : null);
 	const page = $derived(presentation.currentPage);
 	const controlsDisabled = $derived(presentation.pageState === 'stale' || presentation.resyncing);
 	const presenterName = $derived(
@@ -355,7 +356,7 @@
 					>
 						<Icon name="ScrollText" size={16} />
 					</IconButton>
-					<IconButton label={t('meet.presentation.stage.handoff')} disabled={controlsDisabled} onclick={() => (showHandoff = true)} data-testid="stage-handoff">
+					<IconButton label={t('meet.presentation.stage.handoff')} disabled={controlsDisabled} onclick={() => (handoffFor = presenterKey)} data-testid="stage-handoff">
 						<Icon name="Forward" size={16} />
 					</IconButton>
 					<Button variant="secondary" size="sm" onclick={() => void presentation.end()} data-testid="stage-end">
@@ -384,8 +385,8 @@
 	{/if}
 </div>
 
-{#if showHandoff && !controller}
-	<Dialog open={true} title={t('meet.presentation.stage.handoffTitle')} onClose={() => (showHandoff = false)}>
+{#if presenterKey !== null && handoffFor === presenterKey}
+	<Dialog open={true} title={t('meet.presentation.stage.handoffTitle')} onClose={() => (handoffFor = null)}>
 		{#snippet children()}
 			<div class="pres-stage__handoff">
 				{#if presentation.handoffReason}
@@ -401,7 +402,7 @@
 								<Button
 									variant="secondary"
 									size="sm"
-									disabled={presentation.pendingGrant !== null}
+									disabled={controlsDisabled || presentation.pendingGrant !== null}
 									data-testid="handoff-grant-{p.participantId}"
 									onclick={() => void presentation.grantPresenter(p.participantId)}
 								>
@@ -414,7 +415,7 @@
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="secondary" onclick={() => (showHandoff = false)}>{t('common.close')}</Button>
+			<Button variant="secondary" onclick={() => (handoffFor = null)}>{t('common.close')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}
