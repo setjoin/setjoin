@@ -267,7 +267,9 @@
 			const ids = new SvelteSet<number>();
 			for (const rule of stored) {
 				if (!rule || !Number.isSafeInteger(rule.id) || rule.id <= 0 || ids.has(rule.id)
-					|| typeof rule.name !== 'string') throw new Error('Invalid rule record');
+					|| typeof rule.name !== 'string' || typeof rule.enabled !== 'boolean'
+					|| typeof rule.stopProcessing !== 'boolean' || !Number.isSafeInteger(rule.priority)
+					|| !RUN_ON.includes(rule.runOn)) throw new Error('Invalid rule record');
 				ids.add(rule.id);
 			}
 			rules = stored;
