@@ -186,6 +186,12 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         // Session-local sequence values can outlive the previous borrower's transaction.
         "currval",
         "lastval",
+        // Both the views and their backing functions expose SQL from held cursors
+        // and named statements that can survive a previous borrower's commit.
+        "pg_cursors",
+        "pg_cursor",
+        "pg_prepared_statements",
+        "pg_prepared_statement",
         "into",
         "insert",
         "update",

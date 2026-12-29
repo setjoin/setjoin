@@ -282,6 +282,28 @@ fn refuses_session_local_sequence_reads_on_pooled_connections() -> Result<(), Gu
 }
 
 #[test]
+fn refuses_session_statement_text_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT statement FROM pg_cursors",
+            "SELECT statement FROM pg_catalog.PG_CURSOR()",
+            "SELECT statement FROM pg_catalog.PG_PREPARED_STATEMENTS",
+            "SELECT statement FROM pg_prepared_statement()",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT $1::text AS pg_cursor_name")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_backend_cancellation_and_termination_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {
