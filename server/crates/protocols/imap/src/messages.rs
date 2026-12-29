@@ -1,5 +1,5 @@
 //! FETCH, SEARCH, STORE and UID commands over the selected tag (#344).
-use crate::fetch_body_budget_guard::{MAX_SECTIONS, MAX_WINDOW_BYTES};
+use crate::fetch_body_budget_guard::{MAX_MIME_DEPTH, MAX_SECTIONS, MAX_WINDOW_BYTES};
 use crate::session::{query_vanished_uids_in_tx, BlobReader, Session};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use setjoin_contracts::ids::OperationId;
@@ -1386,7 +1386,6 @@ impl Session {
         }
         let include_modseq =
             req.wants_modseq || req.changed_since.is_some() || self.condstore_enabled;
-        let sets_seen = !self.read_only && req.items.iter().any(FetchItem::sets_seen);
         // Prepare *every* byte before the implicit write. During preparation a
         // pending MODSEQ gets its maximum decimal width, compacted after commit.
         let mut reply = FetchReply::new(MAX_FETCH);
@@ -1402,7 +1401,9 @@ impl Session {
         }
         let mut unread = Vec::new();
         for row in &matched {
-            let set_seen = sets_seen && !row.msg.read;
+            let set_seen = !self.read_only
+                && !row.msg.read
+                && items.iter().any(|item| item.sets_seen(&row.mime));
             if set_seen {
                 unread.push(row.msg.clone());
             }
@@ -2245,14 +2246,32 @@ async fn assemble_detached(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BodySectionSpec {
     All,
-    Header,
-    Text,
-    HeaderFields(Vec<String>),
-    HeaderFieldsNot(Vec<String>),
     Part(Vec<usize>),
     PartMime(Vec<usize>),
-    PartHeader(Vec<usize>),
-    PartText(Vec<usize>),
+    Message(Vec<usize>, MessageSection),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MessageSection {
+    Header,
+    Text,
+    Fields { names: Vec<String>, exclude: bool },
+}
+
+impl BodySectionSpec {
+    // A numbered HEADER or TEXT describes the enclosed message. MIME
+    // describes its wrapper. An absent section is distinct from zero bytes.
+    fn target<'a>(&self, root: &'a MimePart) -> Option<&'a MimePart> {
+        match self {
+            Self::All => Some(root),
+            Self::Part(path) | Self::PartMime(path) => root.part(path),
+            Self::Message(path, _) if path.is_empty() => Some(root),
+            Self::Message(path, _) => match &root.part(path)?.content {
+                MimeContent::Message { inner, .. } => Some(inner),
+                _ => None,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2277,11 +2296,16 @@ enum FetchItem {
 }
 
 impl FetchItem {
-    fn sets_seen(&self) -> bool {
-        matches!(
-            self,
-            FetchItem::Rfc822 | FetchItem::Rfc822Text | FetchItem::BodySection { peek: false, .. }
-        )
+    fn sets_seen(&self, root: &MimePart) -> bool {
+        match self {
+            Self::Rfc822 | Self::Rfc822Text => true,
+            Self::BodySection {
+                section,
+                peek: false,
+                ..
+            } => section.target(root).is_some(),
+            _ => false,
+        }
     }
 
     fn needs_headers(&self) -> bool {
@@ -2401,7 +2425,7 @@ impl FetchRow {
         // Original bytes are immutable, even when delegated sender metadata
         // lives only in the envelope. Synthesis emits its own Sender field.
         let mut remaining = MAX_PARTS;
-        let mime = MimePart::parse(&wire, 0, 1, &mut remaining)?;
+        let mime = MimePart::parse(&wire, 0, 1, &mut remaining, MimeSource::Root)?;
         if mime.attachments < attachments && !mime.opaque {
             return Err(failure("missing MIME attachment"));
         }
@@ -2503,14 +2527,122 @@ fn render_parameters(params: &MimeParameters) -> String {
     format!("({})", fields.join(" "))
 }
 
+// Only the fields of this embedded message can supply its envelope. Keep
+// unfolded values, not an expanded address list for every raw-only FETCH.
+struct NestedEnvelope([String; 10]);
+
+impl NestedEnvelope {
+    fn parse(headers: &[u8]) -> Result<Self, StatementFailure> {
+        const NAMES: [&str; 10] = [
+            "Date",
+            "Subject",
+            "From",
+            "Sender",
+            "Reply-To",
+            "To",
+            "Cc",
+            "Bcc",
+            "In-Reply-To",
+            "Message-ID",
+        ];
+        let unfolded = setjoin_mime::unfold_headers(headers);
+        let unfolded =
+            std::str::from_utf8(&unfolded).map_err(|_| failure("invalid embedded headers"))?;
+        let mut values = [None; NAMES.len()];
+        for line in unfolded.lines() {
+            let (name, value) = line
+                .split_once(':')
+                .filter(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or_else(|| failure("invalid embedded header"))?;
+            if let Some(i) = NAMES.iter().position(|key| key.eq_ignore_ascii_case(name)) {
+                if values[i].replace(value.trim()).is_some() {
+                    return Err(failure("duplicate embedded header"));
+                }
+            }
+        }
+        Ok(Self(
+            values.map(|value| value.unwrap_or_default().to_owned()),
+        ))
+    }
+
+    fn addresses(value: &str) -> String {
+        let Ok(list) = setjoin_mime::parse_address_list_raw(value.as_bytes()) else {
+            return "NIL".into();
+        };
+        if list.is_empty() {
+            return "NIL".into();
+        }
+        let mut out = String::from("(");
+        for addr in list {
+            let address = String::from_utf8_lossy(&addr.address);
+            let (local, host) = split_address(&address);
+            out.push_str(&format!(
+                "({} NIL {} {})",
+                quote(&String::from_utf8_lossy(&addr.name)),
+                quote(local),
+                quote(host)
+            ));
+        }
+        out.push(')');
+        out
+    }
+
+    fn render(&self, out: &mut FetchReply) {
+        let [date, subject, from, sender, reply, to, cc, bcc, parent, id] = &self.0;
+        let from = Self::addresses(from);
+        out.append(b"(");
+        out.append(quote(date).as_bytes());
+        out.append(b" ");
+        out.append(quote(subject).as_bytes());
+        out.append(b" ");
+        out.append(from.as_bytes());
+        for field in [sender, reply] {
+            out.append(b" ");
+            if field.is_empty() {
+                out.append(from.as_bytes());
+            } else {
+                out.append(Self::addresses(field).as_bytes());
+            }
+        }
+        for field in [to, cc, bcc] {
+            out.append(b" ");
+            out.append(Self::addresses(field).as_bytes());
+        }
+        out.append(b" ");
+        out.append(quote(parent).as_bytes());
+        out.append(b" ");
+        out.append(quote(id).as_bytes());
+        out.append(b")");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MimeSource {
+    Root,
+    Part { digest: bool },
+    Embedded { delimited: bool },
+}
+
+#[derive(Default)]
+enum MimeContent {
+    #[default]
+    Leaf,
+    Multipart(Vec<MimePart>),
+    Message {
+        envelope: Box<NestedEnvelope>,
+        inner: Box<MimePart>,
+        lines: usize,
+    },
+}
+
 // Byte offsets into one canonical wire image. Part bodies stay transfer encoded.
 #[derive(Default)]
 struct MimePart {
     start: usize,
     body: usize,
     end: usize,
-    children: Vec<MimePart>,
-    encapsulated: bool,
+    content: MimeContent,
+    message_root: bool,
     opaque: bool,
     fields: String,
     extension: String,
@@ -2523,13 +2655,29 @@ impl MimePart {
         start: usize,
         depth: usize,
         remaining: &mut usize,
+        source: MimeSource,
     ) -> Result<Self, StatementFailure> {
-        if depth > crate::fetch_body_budget_guard::MAX_MIME_DEPTH || *remaining == 0 {
+        if depth > MAX_MIME_DEPTH || *remaining == 0 {
             return Err(failure("MIME limit exceeded"));
         }
         *remaining -= 1;
         let split = header_end(wire)?;
-        let (headers, body) = wire.split_at(split);
+        let (headers, raw_body) = wire.split_at(split);
+        // A multipart delimiter owns one preceding newline. Wait until
+        // after the innermost header separator to trim it, even for empty
+        // bodies and a message/rfc822 nested inside another message/rfc822.
+        let delimited = matches!(
+            source,
+            MimeSource::Part { .. } | MimeSource::Embedded { delimited: true }
+        );
+        let mut body = if delimited {
+            raw_body
+                .strip_suffix(b"\r\n")
+                .or_else(|| raw_body.strip_suffix(b"\n"))
+                .unwrap_or(raw_body)
+        } else {
+            raw_body
+        };
         let unfolded = setjoin_mime::unfold_headers(headers);
         let unfolded =
             std::str::from_utf8(&unfolded).map_err(|_| failure("invalid MIME headers"))?;
@@ -2544,8 +2692,14 @@ impl MimePart {
             }
             Ok(value)
         };
+        // RFC 2046 §5.1.5 only changes the default of a direct digest member.
+        let default_type = if matches!(source, MimeSource::Part { digest: true }) {
+            "message/rfc822"
+        } else {
+            "text/plain"
+        };
         let (media, params) = setjoin_mime::parse_media_type(
-            header("Content-Type")?.unwrap_or("text/plain").as_bytes(),
+            header("Content-Type")?.unwrap_or(default_type).as_bytes(),
         )
         .map_err(|_| failure("invalid MIME type"))?;
         let media = std::str::from_utf8(&media).map_err(|_| failure("invalid MIME type"))?;
@@ -2571,16 +2725,19 @@ impl MimePart {
         let mut part = Self {
             start,
             body: start + split,
-            end: start + wire.len(),
-            encapsulated: media.eq_ignore_ascii_case("message/rfc822"),
+            end: start + split + body.len(),
+            message_root: !matches!(source, MimeSource::Part { .. }),
             opaque: media.eq_ignore_ascii_case("application/pkcs7-mime")
                 || media.eq_ignore_ascii_case("application/x-pkcs7-mime")
                 || media.eq_ignore_ascii_case("multipart/encrypted"),
             ..Self::default()
         };
-        let subtype = quote(&subtype.to_ascii_uppercase());
         let parameters = render_parameters(&params);
         if kind.eq_ignore_ascii_case("multipart") {
+            let mut children = Vec::new();
+            let source = MimeSource::Part {
+                digest: subtype.eq_ignore_ascii_case("digest"),
+            };
             let boundary = params
                 .get(b"boundary".as_slice())
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -2601,22 +2758,16 @@ impl MimePart {
                 }
                 if let Some(begin) = child_start {
                     let raw: &[u8] = &body[begin..pos];
-                    let raw = if raw.ends_with(b"\r\n\r\n") && header_end(raw)? == raw.len() {
-                        raw
-                    } else {
-                        raw.strip_suffix(b"\r\n")
-                            .or_else(|| raw.strip_suffix(b"\n"))
-                            .unwrap_or(raw)
-                    };
-                    let child = Self::parse(raw, part.body + begin, depth + 1, remaining)?;
+                    let child = Self::parse(raw, part.body + begin, depth + 1, remaining, source)?;
                     part.attachments += child.attachments;
-                    part.children.push(child);
+                    children.push(child);
                 }
                 if suffix == b"--" {
-                    if part.children.is_empty() {
+                    if children.is_empty() {
                         return Err(failure("empty multipart body"));
                     }
-                    part.fields = format!(" {subtype}");
+                    part.content = MimeContent::Multipart(children);
+                    part.fields = format!(" {}", quote(&subtype.to_ascii_uppercase()));
                     part.extension = format!(" {parameters} {disp}");
                     return Ok(part);
                 }
@@ -2627,9 +2778,51 @@ impl MimePart {
         let encoding = header("Content-Transfer-Encoding")?.unwrap_or("7BIT");
         let id = header("Content-ID")?.unwrap_or_default();
         let description = header("Content-Description")?.unwrap_or_default();
+        let (kind, subtype) = if media.eq_ignore_ascii_case("message/rfc822") {
+            if encoding.is_empty() {
+                return Err(failure("missing message transfer encoding"));
+            }
+            if setjoin_mime::TransferEncoding::parse(encoding.as_bytes())
+                == Ok(setjoin_mime::TransferEncoding::Identity)
+            {
+                let inner = Self::parse(
+                    raw_body,
+                    part.body,
+                    depth + 1,
+                    remaining,
+                    MimeSource::Embedded { delimited },
+                )?;
+                part.end = inner.end;
+                body = &raw_body[..part.end - part.body];
+                let inner_headers = &body[..inner.body - part.body];
+                let envelope = NestedEnvelope::parse(inner_headers)?;
+                // The message line count includes the enclosed headers.
+                // Avoid rescanning the entire payload for chains of wrappers.
+                let lines = match &inner.content {
+                    MimeContent::Message { lines, .. } => {
+                        inner_headers.split_inclusive(|&c| c == b'\n').count() + lines
+                    }
+                    _ => body.split_inclusive(|&c| c == b'\n').count(),
+                };
+                part.content = MimeContent::Message {
+                    envelope: Box::new(envelope),
+                    inner: Box::new(inner),
+                    lines,
+                };
+                (kind, subtype)
+            } else {
+                // RFC 2046 §5.2.1 forbids encoded wrappers. Preserve legacy
+                // detached files as downloadable bytes without interpreting
+                // encoded text as headers or emitting a partial body-type-msg.
+                ("application", "octet-stream")
+            }
+        } else {
+            (kind, subtype)
+        };
         part.fields = format!(
-            "{} {subtype} {parameters} {} {} {} {}",
+            "{} {} {parameters} {} {} {} {}",
             quote(&kind.to_ascii_uppercase()),
+            quote(&subtype.to_ascii_uppercase()),
             quote(id),
             quote(description),
             quote(&encoding.to_ascii_uppercase()),
@@ -2651,16 +2844,52 @@ impl MimePart {
         Ok(part)
     }
 
-    fn structure(&self, extended: bool, out: &mut String) {
-        out.push('(');
-        for child in &self.children {
-            child.structure(extended, out);
+    // RFC 9051 section-part numbers the body of each message starting
+    // at 1. The root of an enclosed multipart consumes no extra number.
+    fn part(&self, path: &[usize]) -> Option<&Self> {
+        let mut part = self;
+        for (index, &number) in path.iter().enumerate() {
+            let container = match (&part.content, index) {
+                (_, 0) | (MimeContent::Multipart(_), _) => part,
+                (MimeContent::Message { inner, .. }, _) => inner.as_ref(),
+                (MimeContent::Leaf, _) => return None,
+            };
+            part = match &container.content {
+                MimeContent::Multipart(children) => children.get(number.checked_sub(1)?)?,
+                _ if number == 1 => container,
+                _ => return None,
+            };
         }
-        out.push_str(&self.fields);
+        Some(part)
+    }
+
+    fn structure(&self, extended: bool, out: &mut FetchReply) {
+        out.append(b"(");
+        if let MimeContent::Multipart(children) = &self.content {
+            for child in children {
+                child.structure(extended, out);
+                if out.overflow {
+                    return;
+                }
+            }
+        }
+        out.append(self.fields.as_bytes());
+        if let MimeContent::Message {
+            envelope,
+            inner,
+            lines,
+        } = &self.content
+        {
+            out.append(b" ");
+            envelope.render(out);
+            out.append(b" ");
+            inner.structure(extended, out);
+            out.append(format!(" {lines}").as_bytes());
+        }
         if extended {
-            out.push_str(&self.extension);
+            out.append(self.extension.as_bytes());
         }
-        out.push(')');
+        out.append(b")");
     }
 }
 
@@ -2669,6 +2898,7 @@ fn filtered_headers(headers: &[u8], keep: impl Fn(&str) -> bool) -> Vec<u8> {
     let mut include = false;
     for line in headers.split_inclusive(|&byte| byte == b'\n') {
         if line == b"\r\n" || line == b"\n" {
+            result.extend_from_slice(line);
             break;
         }
         if !line.starts_with(b" ") && !line.starts_with(b"\t") {
@@ -2681,70 +2911,40 @@ fn filtered_headers(headers: &[u8], keep: impl Fn(&str) -> bool) -> Vec<u8> {
             result.extend_from_slice(line);
         }
     }
-    result.extend_from_slice(b"\r\n");
     result
 }
 
 fn render_body_section_bytes<'a>(
     row: &'a FetchRow,
     spec: &BodySectionSpec,
-) -> std::borrow::Cow<'a, [u8]> {
+) -> Option<std::borrow::Cow<'a, [u8]>> {
     let wire = row.wire.as_slice();
-    let root = &row.mime;
-    match spec {
+    let part = spec.target(&row.mime)?;
+    let headers = &wire[part.start..part.body];
+    Some(match spec {
         BodySectionSpec::All => wire.into(),
-        BodySectionSpec::Header => (&wire[..root.body]).into(),
-        BodySectionSpec::Text => (&wire[root.body..]).into(),
-        BodySectionSpec::HeaderFields(fields) | BodySectionSpec::HeaderFieldsNot(fields) => {
-            let exclude = matches!(spec, BodySectionSpec::HeaderFieldsNot(_));
-            filtered_headers(&row.wire[..root.body], |key| {
-                fields.iter().any(|f| key.eq_ignore_ascii_case(f)) != exclude
+        BodySectionSpec::Part(_) | BodySectionSpec::Message(_, MessageSection::Text) => {
+            (&wire[part.body..part.end]).into()
+        }
+        BodySectionSpec::PartMime(_) if part.message_root => {
+            // A single-part message has no separate MIME header block.
+            // Exclude envelope and trace fields at every such root.
+            filtered_headers(headers, |key| {
+                key.get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("content-"))
             })
             .into()
         }
-        BodySectionSpec::Part(path)
-        | BodySectionSpec::PartMime(path)
-        | BodySectionSpec::PartHeader(path)
-        | BodySectionSpec::PartText(path) => {
-            let mut part = root;
-            if !root.children.is_empty() || path.as_slice() != [1] {
-                for number in path {
-                    let Some(child) = part.children.get(number - 1) else {
-                        return Vec::new().into();
-                    };
-                    part = child;
-                }
-            }
-            if matches!(
-                spec,
-                BodySectionSpec::PartHeader(_) | BodySectionSpec::PartText(_)
-            ) && part.encapsulated
-            {
-                let inner = &row.wire[part.body..part.end];
-                let Ok(split) = header_end(inner) else {
-                    return Vec::new().into();
-                };
-                return if matches!(spec, BodySectionSpec::PartHeader(_)) {
-                    (&inner[..split]).into()
-                } else {
-                    (&inner[split..]).into()
-                };
-            }
-            if matches!(spec, BodySectionSpec::PartHeader(_)) {
-                (&wire[part.start..part.body]).into()
-            } else if matches!(spec, BodySectionSpec::PartMime(_)) {
-                if root.children.is_empty() {
-                    return filtered_headers(&row.wire[..part.body], |key| {
-                        key.to_ascii_lowercase().starts_with("content-")
-                    })
-                    .into();
-                }
-                (&wire[part.start..part.body]).into()
-            } else {
-                (&wire[part.body..part.end]).into()
-            }
+        BodySectionSpec::PartMime(_) | BodySectionSpec::Message(_, MessageSection::Header) => {
+            headers.into()
         }
-    }
+        BodySectionSpec::Message(_, MessageSection::Fields { names, exclude }) => {
+            filtered_headers(headers, |key| {
+                names.iter().any(|name| key.eq_ignore_ascii_case(name)) != *exclude
+            })
+            .into()
+        }
+    })
 }
 
 // The byte allowance includes all literals, repeated items, implicit flags,
@@ -2890,24 +3090,24 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
         }
         FetchItem::BodyStructure | FetchItem::BodySummary => {
             let extended = matches!(item, FetchItem::BodyStructure);
-            let mut result = String::from(if extended { "BODYSTRUCTURE " } else { "BODY " });
-            row.mime.structure(extended, &mut result);
-            out.append(result.as_bytes());
+            out.append(if extended {
+                b"BODYSTRUCTURE "
+            } else {
+                b"BODY "
+            });
+            row.mime.structure(extended, out);
         }
         FetchItem::Rfc822 => {
-            let data = render_body_section_bytes(row, &BodySectionSpec::All);
             out.append(b"RFC822 ");
-            push_literal(out, &data);
+            push_literal(out, &row.wire);
         }
         FetchItem::Rfc822Header => {
-            let data = render_body_section_bytes(row, &BodySectionSpec::Header);
             out.append(b"RFC822.HEADER ");
-            push_literal(out, &data);
+            push_literal(out, &row.wire[..row.mime.body]);
         }
         FetchItem::Rfc822Text => {
-            let data = render_body_section_bytes(row, &BodySectionSpec::Text);
             out.append(b"RFC822.TEXT ");
-            push_literal(out, &data);
+            push_literal(out, &row.wire[row.mime.body..]);
         }
         FetchItem::BodySection {
             section,
@@ -2915,16 +3115,19 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
             partial,
             ..
         } => {
-            let full = render_body_section_bytes(row, section);
-            if let Some((origin, count)) = *partial {
-                let start = origin.min(full.len());
-                let end = start.saturating_add(count).min(full.len());
+            if let Some((origin, _)) = *partial {
                 out.append(format!("BODY[{label}]<{origin}> ").as_bytes());
-                push_literal(out, &full[start..end]);
             } else {
                 out.append(format!("BODY[{label}] ").as_bytes());
-                push_literal(out, &full);
             }
+            let Some(full) = render_body_section_bytes(row, section) else {
+                out.append(b"NIL");
+                return;
+            };
+            let (origin, count) = partial.unwrap_or((0, full.len()));
+            let start = origin.min(full.len());
+            let end = start.saturating_add(count).min(full.len());
+            push_literal(out, &full[start..end]);
         }
         FetchItem::Modseq => {
             out.append(format!("MODSEQ ({})", target.modseq).as_bytes());
@@ -2933,76 +3136,68 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
 }
 
 fn parse_body_section(raw_inside: &str) -> Result<BodySectionSpec, &'static str> {
-    let trimmed = raw_inside.trim();
-    if trimmed.is_empty() {
+    // Parse part numbers before the suffix. Dots in a header field name
+    // are data, never part separators.
+    let mut suffix = raw_inside.trim();
+    if suffix.is_empty() {
         return Ok(BodySectionSpec::All);
     }
-    let upper = trimmed.to_ascii_uppercase();
-    if upper == "HEADER" {
-        return Ok(BodySectionSpec::Header);
-    }
-    if upper == "TEXT" {
-        return Ok(BodySectionSpec::Text);
-    }
-    if upper.starts_with("HEADER.FIELDS.NOT") || upper.starts_with("HEADER.FIELDS") {
-        let is_not = upper.starts_with("HEADER.FIELDS.NOT");
-        let after = if is_not {
-            trimmed["HEADER.FIELDS.NOT".len()..].trim()
-        } else {
-            trimmed["HEADER.FIELDS".len()..].trim()
-        };
-        if !after.starts_with('(') || !after.ends_with(')') {
-            return Err("BAD Invalid HEADER.FIELDS syntax");
-        }
-        let fields: Vec<String> = after[1..after.len() - 1]
-            .split_whitespace()
-            .map(|f| f.trim_matches('"').to_string())
-            .filter(|f| !f.is_empty())
-            .collect();
-        if fields.is_empty() {
-            return Err("BAD Empty HEADER.FIELDS list");
-        }
-        if fields.len() > 128
-            || fields.iter().any(|name| {
-                !name
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() && !matches!(b, b':' | b'(' | b')' | b'"'))
-            })
-        {
-            return Err("BAD Invalid HEADER.FIELDS list");
-        }
-        return Ok(if is_not {
-            BodySectionSpec::HeaderFieldsNot(fields)
-        } else {
-            BodySectionSpec::HeaderFields(fields)
-        });
-    }
-    let (numbers, section): (&str, fn(Vec<usize>) -> BodySectionSpec) =
-        if let Some(prefix) = upper.strip_suffix(".MIME") {
-            (prefix, BodySectionSpec::PartMime)
-        } else if let Some(prefix) = upper.strip_suffix(".HEADER") {
-            (prefix, BodySectionSpec::PartHeader)
-        } else if let Some(prefix) = upper.strip_suffix(".TEXT") {
-            (prefix, BodySectionSpec::PartText)
-        } else {
-            (&upper, BodySectionSpec::Part)
-        };
     let mut path = Vec::new();
-    for component in numbers.split('.') {
-        if path.len() == crate::fetch_body_budget_guard::MAX_MIME_DEPTH
-            || component.starts_with('0')
-            || !component.bytes().all(|b| b.is_ascii_digit())
-        {
+    while suffix.starts_with(|c: char| c.is_ascii_digit()) {
+        let (component, rest) = suffix.split_once('.').unwrap_or((suffix, ""));
+        if path.len() == MAX_MIME_DEPTH || component.starts_with('0') {
             return Err("BAD Unsupported BODY section");
         }
         let number = component
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| u32::try_from(n).is_ok())
-            .ok_or("BAD Unsupported BODY section")?;
-        path.push(number);
+            .parse::<u32>()
+            .map_err(|_| "BAD Unsupported BODY section")?;
+        path.push(number as usize);
+        if component.len() == suffix.len() {
+            return Ok(BodySectionSpec::Part(path));
+        }
+        suffix = rest;
     }
-    Ok(section(path))
+    if !path.is_empty() && suffix.eq_ignore_ascii_case("MIME") {
+        return Ok(BodySectionSpec::PartMime(path));
+    }
+    let section = if suffix.eq_ignore_ascii_case("HEADER") {
+        MessageSection::Header
+    } else if suffix.eq_ignore_ascii_case("TEXT") {
+        MessageSection::Text
+    } else {
+        let (kind, list) = suffix
+            .split_once(' ')
+            .ok_or("BAD Unsupported BODY section")?;
+        let exclude = kind.eq_ignore_ascii_case("HEADER.FIELDS.NOT");
+        if !exclude && !kind.eq_ignore_ascii_case("HEADER.FIELDS") {
+            return Err("BAD Unsupported BODY section");
+        }
+        let fields = list
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or("BAD Invalid HEADER.FIELDS syntax")?;
+        if fields.is_empty() {
+            return Err("BAD Empty HEADER.FIELDS list");
+        }
+        let mut names = Vec::new();
+        for token in fields.split(' ') {
+            let name = token
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(token);
+            if names.len() == 128
+                || name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !b"(){}[]%*\":\\".contains(&b))
+            {
+                return Err("BAD Invalid HEADER.FIELDS list");
+            }
+            names.push(name.to_owned());
+        }
+        MessageSection::Fields { names, exclude }
+    };
+    Ok(BodySectionSpec::Message(path, section))
 }
 
 fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
@@ -3818,8 +4013,11 @@ mod tests {
             fetch_item(&row, FetchItem::Rfc822Size),
             format!("RFC822.SIZE {}", raw.len())
         );
-        let section =
-            |s| render_body_section_bytes(&row, &parse_body_section(s).unwrap()).into_owned();
+        let section = |s| {
+            render_body_section_bytes(&row, &parse_body_section(s).unwrap())
+                .unwrap()
+                .into_owned()
+        };
         assert_eq!(section("1.1"), "café".as_bytes());
         assert_eq!(section("2"), b"YWJj");
         assert!(section("2.MIME").ends_with(b"Content-Transfer-Encoding: base64\r\n\r\n"));
@@ -3843,6 +4041,387 @@ mod tests {
                 .unwrap();
             assert_eq!(row.wire, raw.as_bytes());
             assert_eq!(fetch_item(&row, FetchItem::BodyStructure), structure);
+        }
+    }
+
+    #[test]
+    fn nested_mime_body_and_bodystructure_enclose_the_wire_envelope_in_order() {
+        // RFC 9051 body-type-msg = media-message SP body-fields SP envelope
+        // SP body SP body-fld-lines. Neither BODY object contains outer mail fields.
+        let wrapper = concat!(
+            "Content-Type: Message/RFC822\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n",
+            "Content-Disposition: attachment; filename=note.eml\r\n\r\n"
+        );
+        let mime = concat!(
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        );
+        let headers = format!(
+            "Date: Tue, 13 Oct 2026 12:00:00 +0000\r\n\
+             Subject: inner\r\n\t\"only\"\r\n\
+             From: \"Doe, Pat\" <pat@inner.test>\r\n\
+             Sender: delegate@sender.test\r\n\
+             Reply-To: reply@other.test\r\n\
+             To: one@to.test,\r\n\ttwo@to.test\r\n\
+             Cc: copy@cc.test\r\nBcc: blind@bcc.test\r\n\
+             In-Reply-To: <first@example.test>\r\nMessage-ID: <inner@example.test>\r\n{mime}"
+        );
+        let text = "caf=C3=A9\r\nz";
+        let inner = format!("{headers}{text}");
+        let raw = format!("Subject: outer\r\n{wrapper}{inner}");
+        let mut row = FetchRow {
+            subject: "DB subject".into(),
+            message_id: "<other@outer.test>".into(),
+            ..FetchRow::default()
+        };
+        row.install_wire(raw.as_bytes().to_vec(), 1).unwrap();
+        let envelope = concat!(
+            r#"("Tue, 13 Oct 2026 12:00:00 +0000" "inner \"only\"""#,
+            r#" (("Doe, Pat" NIL "pat" "inner.test")) ((NIL NIL "delegate" "sender.test"))"#,
+            r#" ((NIL NIL "reply" "other.test")) ((NIL NIL "one" "to.test")(NIL NIL "two" "to.test"))"#,
+            r#" ((NIL NIL "copy" "cc.test")) ((NIL NIL "blind" "bcc.test"))"#,
+            r#" "<first@example.test>" "<inner@example.test>")"#
+        );
+        // 12 physical envelope lines, two MIME lines, separator, two text lines.
+        let message = format!(
+            r#""MESSAGE" "RFC822" NIL NIL NIL "8BIT" {} {envelope}"#,
+            inner.len()
+        );
+        let leaf = r#""TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "QUOTED-PRINTABLE" 12 2"#;
+        assert_eq!(
+            fetch_item(&row, FetchItem::BodySummary),
+            format!("BODY ({message} ({leaf}) 17)")
+        );
+        let structure = format!(
+            r#"BODYSTRUCTURE ({message} ({leaf} NIL NIL) 17 NIL ("ATTACHMENT" ("FILENAME" "note.eml")))"#
+        );
+        assert_eq!(fetch_item(&row, FetchItem::BodyStructure), structure);
+        let mut under = FetchReply::new(structure.len() - 1);
+        render_fetch_item(&mut under, &row.msg, &row, &FetchItem::BodyStructure);
+        assert!(under.finish(&Default::default()).is_none());
+        for (label, expected) in [
+            ("1", inner.as_str()),
+            ("1.MIME", wrapper),
+            ("1.HEADER", headers.as_str()),
+            ("1.TEXT", text),
+            ("1.1", text),
+            ("1.1.MIME", mime),
+            (
+                "1.header.fields (\"sUbJeCt\")",
+                "Subject: inner\r\n\t\"only\"\r\n\r\n",
+            ),
+            ("1.HEADER.FIELDS (X-Missing)", "\r\n"),
+        ] {
+            let item = parse_fetch_items(&format!("BODY.PEEK[{label}]"))
+                .unwrap()
+                .remove(0);
+            assert!(!item.sets_seen(&row.mime));
+            assert_eq!(
+                fetch_item(&row, item),
+                format!("BODY[{label}] {{{}}}\r\n{expected}", expected.len())
+            );
+        }
+        let partial = parse_fetch_items("BODY[1.1]<3.6>").unwrap().remove(0);
+        assert!(partial.sets_seen(&row.mime));
+        assert_eq!(fetch_item(&row, partial), "BODY[1.1]<3> {6}\r\n=C3=A9");
+        assert_eq!(row.wire, raw.as_bytes());
+    }
+
+    #[test]
+    fn nested_mime_numbering_never_crosses_wrappers_siblings_or_leaf_parts() {
+        // RFC 9051's nested multipart example uses e.g. 4.2.1 for the first
+        // inner part of a wrapper at 4.2, with no phantom multipart number.
+        let inside = concat!(
+            "From: inside@inner.test\r\nSubject: inner\r\nX.Fold: yes\r\n\tfold\r\n",
+            "Content-Type: multipart/mixed; boundary=i\r\n\r\n"
+        );
+        let body = concat!(
+            "preamble\r\n--i\r\nContent-Type: text/plain\r\n\r\none\r\n",
+            "--i\r\nContent-Type: message/rfc822\r\n\r\n",
+            "Subject: deeper\r\nContent-Type: text/html\r\n\r\nlast\r\n\r\n",
+            "--i--\r\nepilogue"
+        );
+        let raw = format!(
+            "Subject: outer\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nSubject: sibling\r\n\r\nleft\r\n\
+             --b\r\nContent-Type: message/rfc822\r\nContent-ID: <attached>\r\n\r\n{inside}{body}\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nright\r\n--b--\r\n"
+        );
+        let mut row = FetchRow::default();
+        row.install_wire(raw.as_bytes().to_vec(), 1).unwrap();
+        // A file inside an attached message is not a second outer attachment.
+        assert!(row.install_wire(raw.into_bytes(), 2).is_err());
+        let section =
+            |label| render_body_section_bytes(&row, &parse_body_section(label).unwrap()).unwrap();
+        assert_eq!(&*section("1"), b"left");
+        assert_eq!(&*section("3"), b"right");
+        assert_eq!(
+            &*section("2.MIME"),
+            b"Content-Type: message/rfc822\r\nContent-ID: <attached>\r\n\r\n"
+        );
+        assert_eq!(&*section("2.HEADER"), inside.as_bytes());
+        assert_eq!(&*section("2.TEXT"), body.as_bytes());
+        assert_eq!(&*section("2.1"), b"one");
+        assert_eq!(&*section("2.1.MIME"), b"Content-Type: text/plain\r\n\r\n");
+        assert_eq!(
+            &*section("2.2.MIME"),
+            b"Content-Type: message/rfc822\r\n\r\n"
+        );
+        assert_eq!(
+            &*section("2.2.HEADER"),
+            b"Subject: deeper\r\nContent-Type: text/html\r\n\r\n"
+        );
+        assert_eq!(&*section("2.2.1.MIME"), b"Content-Type: text/html\r\n\r\n");
+        assert_eq!(&*section("2.2.1"), b"last\r\n");
+        assert_eq!(
+            &*section("2.HEADER.FIELDS.NOT (Subject x.fold)"),
+            b"From: inside@inner.test\r\nContent-Type: multipart/mixed; boundary=i\r\n\r\n"
+        );
+        let fields = parse_fetch_items("BODY.PEEK[2.HEADER.FIELDS (X.Fold)]<8.9>")
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            fetch_item(&row, fields),
+            "BODY[2.HEADER.FIELDS (X.Fold)]<8> {9}\r\nyes\r\n\tfol"
+        );
+        for bad in [
+            "1.HEADER",
+            "1.TEXT",
+            "1.1",
+            "2.1.1",
+            "2.1.HEADER.FIELDS (Subject)",
+            "2.2.2",
+            "2.3",
+            "2.3.MIME",
+            "3.1",
+            "4294967295",
+        ] {
+            let item = parse_fetch_items(&format!("BODY[{bad}]"))
+                .unwrap()
+                .remove(0);
+            assert!(!item.sets_seen(&row.mime));
+            assert_eq!(fetch_item(&row, item), format!("BODY[{bad}] NIL"));
+        }
+        let from = r#"((NIL NIL "inside" "inner.test"))"#;
+        assert!(fetch_item(&row, FetchItem::BodySummary).contains(&format!(
+            "(NIL \"inner\" {from} {from} {from} NIL NIL NIL NIL NIL) ((\"TEXT\""
+        )));
+    }
+
+    #[test]
+    fn nested_mime_empty_headers_and_text_retain_separators_and_zero_length_literals() {
+        for eol in ["\r\n", "\n"] {
+            let raw = format!(
+                "Content-Type: multipart/digest; boundary=b{eol}{eol}\
+                 --b{eol}{eol}Subject: empty{eol}{eol}\
+                 --b{eol}Content-Type: message/rfc822{eol}{eol}{eol}{eol}\
+                 --b{eol}Content-Type: text/plain{eol}{eol}leaf{eol}--b--{eol}"
+            );
+            let mut row = FetchRow::default();
+            row.install_wire(raw.into_bytes(), 2).unwrap();
+            let section = |label| {
+                render_body_section_bytes(&row, &parse_body_section(label).unwrap()).unwrap()
+            };
+            assert_eq!(
+                &*section("1"),
+                format!("Subject: empty{eol}{eol}").as_bytes()
+            );
+            for label in [
+                "1.MIME",
+                "1.1.MIME",
+                "2.HEADER",
+                "2.HEADER.FIELDS.NOT (Subject)",
+                "2.1.MIME",
+            ] {
+                assert_eq!(&*section(label), eol.as_bytes());
+            }
+            assert_eq!(&*section("3"), b"leaf");
+            for label in ["1.1", "1.TEXT", "2.1", "2.TEXT"] {
+                let item = parse_fetch_items(&format!("BODY[{label}]"))
+                    .unwrap()
+                    .remove(0);
+                assert!(item.sets_seen(&row.mime));
+                assert_eq!(fetch_item(&row, item), format!("BODY[{label}] {{0}}\r\n"));
+            }
+            let summary = fetch_item(&row, FetchItem::BodySummary);
+            assert!(summary.contains(r#"(NIL "empty" NIL NIL NIL NIL NIL NIL NIL NIL) ("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0) 2)"#));
+            assert!(summary.contains(r#"(NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) ("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0) 1)"#));
+        }
+    }
+
+    #[test]
+    fn nested_mime_binary_message_partial_preserves_octets_and_stops_at_boundary() {
+        let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: BINARY\r\n\r\n\
+            Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\
+            \0\xff\x80\r\n--b\r\n\r\ndecoy\r\n--b--\r\n";
+        let mut row = FetchRow::default();
+        row.install_wire(raw.to_vec(), 1).unwrap();
+        for (request, expected) in [
+            (
+                "BODY.PEEK[1.1]<1.20>",
+                b"BODY[1.1]<1> {2}\r\n\xff\x80".as_slice(),
+            ),
+            (
+                "BODY.PEEK[1.TEXT]<0.3>",
+                b"BODY[1.TEXT]<0> {3}\r\n\0\xff\x80",
+            ),
+            ("BODY.PEEK[1.1]<3.1>", b"BODY[1.1]<3> {0}\r\n"),
+            ("BODY.PEEK[1.2]<3.1>", b"BODY[1.2]<3> NIL"),
+        ] {
+            let item = parse_fetch_items(request).unwrap().remove(0);
+            let mut reply = FetchReply::new(expected.len());
+            render_fetch_item(&mut reply, &row.msg, &row, &item);
+            assert_eq!(reply.finish(&Default::default()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn nested_mime_shares_depth_entity_and_header_limits_before_publication() {
+        const WRAPPER: &str = "Content-Type: message/rfc822\r\n\r\n";
+        let mut row = FetchRow::default();
+        let exact = format!(
+            "{}Subject: last\r\n\r\nz",
+            WRAPPER.repeat(MAX_MIME_DEPTH - 1)
+        );
+        row.install_wire(exact.as_bytes().to_vec(), 1).unwrap();
+        let path = vec!["1"; MAX_MIME_DEPTH].join(".");
+        let item = parse_fetch_items(&format!("BODY.PEEK[{path}]"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(fetch_item(&row, item), format!("BODY[{path}] {{1}}\r\nz"));
+        assert!(parse_fetch_items(&format!("BODY[{path}.1.HEADER.FIELDS (To)]")).is_err());
+        assert!(row
+            .install_wire(format!("{WRAPPER}{exact}").into_bytes(), 1)
+            .is_err());
+        assert_eq!(row.wire, exact.as_bytes());
+
+        // Root + 511 pairs (wrapper and message) + one ordinary part.
+        let pairs = (MAX_PARTS - 2) / 2;
+        let siblings = format!("--b\r\n{WRAPPER}Subject: attached\r\n\r\nx\r\n").repeat(pairs);
+        let tree = |n| {
+            format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\r\n{siblings}{}--b--\r\n",
+                "--b\r\n\r\nend\r\n".repeat(n)
+            )
+        };
+        row.install_wire(tree(1).into_bytes(), pairs as i64)
+            .unwrap();
+        assert!(row
+            .install_wire(tree(2).into_bytes(), pairs as i64)
+            .is_err());
+        let section = parse_body_section(&(pairs + 1).to_string()).unwrap();
+        assert_eq!(&*render_body_section_bytes(&row, &section).unwrap(), b"end");
+
+        let header = |limit| format!("{WRAPPER}X: {}\r\n\r\nbody", "x".repeat(limit - 7));
+        row.install_wire(header(MAX_HEADER).into_bytes(), 1)
+            .unwrap();
+        assert!(row
+            .install_wire(header(MAX_HEADER + 1).into_bytes(), 1)
+            .is_err());
+        for inner in [
+            "",
+            "no terminator",
+            "Subject: unterminated\r\n",
+            "not a header\r\n\r\nbody",
+            "Subject: a\r\nSubject: b\r\n\r\nbody",
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nbroken",
+            "Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\nbody",
+            "Content-Type: message/rfc822\r\nContent-Transfer-Encoding:\r\n\r\n\r\n",
+        ] {
+            let raw = format!("{WRAPPER}{inner}");
+            assert!(
+                row.prepare_wire(Some("cache"), None, &raw, false, 0, MAX_WIRE)
+                    .is_err(),
+                "{inner:?}"
+            );
+        }
+        assert_eq!(row.wire, header(MAX_HEADER).as_bytes());
+    }
+
+    #[test]
+    fn nested_mime_invalid_section_and_partial_syntax_refuse_the_entire_fetch() {
+        for section in [
+            "1.",
+            "1..1",
+            "1.00",
+            "1.0.HEADER",
+            "1.+1",
+            "1.4294967296.MIME",
+            "1.HEADER.FIELDS.NOT ()",
+            "1.HEADER.FIELDS(To)",
+            "1.HEADER.FIELDS (\"To)",
+            "1.HEADER.FIELDS (\"\")",
+            "1.HEADER.FIELDS (From:)",
+            "1.HEADER.FIELDS (To\tFrom)",
+            "1.HEADER.FIELDS (To)(Cc)",
+            "1.HEADER.MIME",
+            "1.1]<4294967295.1> BODY[1..2",
+        ] {
+            assert!(
+                parse_fetch_args(&format!("1 (BODY[] BODY[{section}])"), false).is_err(),
+                "{section}"
+            );
+        }
+        for partial in ["<1.0>", "<4294967295.1>", "<+2.1>", "<0.50000001>"] {
+            assert!(parse_fetch_args(&format!("1 (BODY[] BODY[1.1]{partial})"), true).is_err());
+        }
+        let fields = |n| format!("1.HEADER.FIELDS.NOT ({})", vec!["Subject"; n].join(" "));
+        assert!(parse_body_section(&fields(128)).is_ok());
+        assert!(parse_body_section(&fields(129)).is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_mime_encoded_detached_message_remains_a_downloadable_leaf() {
+        // Existing detached JMAP assembly uses base64 for every file. It is
+        // not legal to parse those encoded octets as an embedded RFC 5322 header.
+        let draft = "Content-Type: text/plain\r\n\r\nbody";
+        const FILE: &[u8] = b"Subject: forwarded\r\n\r\nabc";
+        let file = Attachment {
+            digest: format!("{:x}", Sha256::digest(FILE)),
+            content_type: "message/rfc822".into(),
+            disposition: "attachment".into(),
+            filename: "file.eml".into(),
+            content_id: String::new(),
+            size: FILE.len(),
+        };
+        let reader: &BlobReader = &|_, _| Box::pin(async { Ok(FILE.to_vec()) });
+        let mut budget = FILE.len();
+        let wire = assemble_detached(
+            Some(reader),
+            draft,
+            &[file],
+            (draft.len() + FILE.len()) as i64,
+            MAX_WIRE,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        let mut row = FetchRow::default();
+        row.install_wire(wire, 1).unwrap();
+        let encoded = STANDARD.encode(FILE);
+        let item = parse_fetch_items("BODY[2]").unwrap().remove(0);
+        assert!(item.sets_seen(&row.mime));
+        assert_eq!(
+            fetch_item(&row, item),
+            format!("BODY[2] {{{}}}\r\n{encoded}", encoded.len())
+        );
+        let structure = fetch_item(&row, FetchItem::BodyStructure);
+        assert!(structure.contains(r#""APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64""#));
+        assert!(structure.contains(r#"("ATTACHMENT" ("FILENAME" "file.eml"))"#));
+        for label in [
+            "2.HEADER",
+            "2.HEADER.FIELDS (Subject)",
+            "2.TEXT",
+            "2.1",
+            "2.1.MIME",
+        ] {
+            let item = parse_fetch_items(&format!("BODY[{label}]"))
+                .unwrap()
+                .remove(0);
+            assert!(!item.sets_seen(&row.mime));
+            assert_eq!(fetch_item(&row, item), format!("BODY[{label}] NIL"));
         }
     }
 
@@ -3985,11 +4564,11 @@ mod tests {
         let len = wire.len();
         row.install_wire(wire, 2).unwrap();
         assert_eq!(
-            &*render_body_section_bytes(&row, &BodySectionSpec::Part(vec![2])),
+            &*render_body_section_bytes(&row, &BodySectionSpec::Part(vec![2])).unwrap(),
             b"YWJj"
         );
         assert_eq!(
-            &*render_body_section_bytes(&row, &BodySectionSpec::Part(vec![3])),
+            &*render_body_section_bytes(&row, &BodySectionSpec::Part(vec![3])).unwrap(),
             b"YWJj"
         );
         for (expected, limit, mut remaining) in
@@ -4251,11 +4830,11 @@ mod tests {
         assert!(matches!(
             &req.items[2],
             FetchItem::BodySection {
-                section: BodySectionSpec::HeaderFields(f),
+                section: BodySectionSpec::Message(path, MessageSection::Fields { names: f, exclude: false }),
                 peek: true,
                 partial: None,
                 ..
-            } if f == &vec!["From".to_string(), "Subject".to_string()]
+            } if path.is_empty() && f == &vec!["From".to_string(), "Subject".to_string()]
         ));
         assert!(matches!(
             &req.items[3],

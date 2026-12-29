@@ -1,4 +1,4 @@
-//! Independent socket and committed-state checks for CLOSE and APPEND.
+//! Independent socket and committed-state checks for CLOSE, APPEND and FETCH.
 use super::start;
 use crate::common::{peer, serial, server};
 use futures_util::FutureExt;
@@ -804,6 +804,108 @@ async fn send_literal(client: &mut peer::Peer, destination: &str, literal: &str)
         .await;
     client.expect("literal", "+ Ready for literal data").await;
     client.send(format!("{literal}\r\n")).await;
+}
+
+async fn check_nested_mime_seen(owner: &Client, downloaded: bool) {
+    let rows = owner.query(
+        "SELECT mt.imap_uid, m.is_read, t.unread_count, mb.jmap_email_state,
+                (SELECT count(*) FROM jmap_changes_journal j WHERE j.mailbox_id=mb.id
+                 AND j.datatype='email' AND j.entity_id=m.id AND j.op='updated')
+           FROM mailboxes mb JOIN tags t ON t.mailbox_id=mb.id
+           JOIN message_tags mt ON mt.tag_id=t.id AND mt.is_primary
+           JOIN messages m ON (m.id,m.received_at)=(mt.message_id,mt.received_at) AND m.mailbox_id=mb.id
+          WHERE mb.id=9345021 AND mb.user_id=9345011 AND t.name='Dup' ORDER BY mt.imap_uid",
+        &[],
+    ).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, uid) in rows.iter().zip([2_i64, 4, 6, 8]) {
+        let seen = downloaded && uid == 2;
+        assert_eq!(row.get::<_, i64>(0), uid);
+        assert_eq!(row.get::<_, bool>(1), seen, "UID {uid}");
+        assert_eq!(row.get::<_, i32>(2), 4 - i32::from(downloaded));
+        assert_eq!(row.get::<_, i64>(3), 4 + i64::from(downloaded));
+        assert_eq!(row.get::<_, i64>(4), i64::from(seen));
+    }
+}
+
+#[tokio::test]
+async fn nested_mime_fetch_preflights_all_rows_and_marks_only_downloaded_messages() {
+    // RFC 9051 BODY[section], BODY.PEEK[section], body-type-msg and section-msgtext.
+    // Use an independently framed literal and observe committed changes via the owner.
+    exercise_transport("imap-nested-mime", None, "tls", async |owner, client| {
+        let wrapper = "Content-Type: message/rfc822\r\nContent-Disposition: attachment\r\n\r\n";
+        let mime = "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+        let subject = "Subject: inner\r\n\tfold\r\n";
+        let header = format!("From: a@inside.test\r\n{subject}{mime}");
+        let inner = format!("{header}YWJj");
+        let raw = format!(
+            "Subject: outer\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\n\r\nbefore\r\n--b\r\n{wrapper}{inner}\r\n--b\r\n\r\nafter\r\n--b--\r\n"
+        );
+        // This legacy encoded wrapper looks like headers but is not traversable.
+        let opaque_body = "Subject: decoy\r\n\r\nab=3D";
+        let opaque = format!(
+            "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{opaque_body}"
+        );
+        let malformed = format!("{wrapper}Subject: truncated\r\n");
+        let deep = format!("{}\r\ntext", wrapper.repeat(setjoin_imap::fetch_body_budget_guard::MAX_MIME_DEPTH));
+        for (uid, literal) in [(2, &raw), (4, &opaque), (6, &malformed), (8, &deep)] {
+            send_literal(client, "Dup", literal).await;
+            client.expect("assigned UID", &format!("a OK [APPENDUID 7777 {uid}] APPEND completed")).await;
+        }
+        client.send("x EXAMINE Dup\r\n").await;
+        client.expect_all("read only", peer::selected("x", true, 4, 7777, 9)).await;
+        client.send("r FETCH 1 BODY[2.1]\r\n").await;
+        client.expect("read only body", "* 1 FETCH (BODY[2.1] {4}\r\nYWJj)").await;
+        client.expect("read only", "r OK FETCH completed").await;
+        client.send("s SELECT Dup\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client.expect_all("writable", peer::selected("s", false, 4, 7777, 9)).await;
+
+        let from = r#"((NIL NIL "a" "inside.test"))"#;
+        let envelope = format!(r#"(NIL "inner fold" {from} {from} {from} NIL NIL NIL NIL NIL)"#);
+        let message = format!(r#""MESSAGE" "RFC822" NIL NIL NIL "7BIT" {} {envelope}"#, inner.len());
+        let plain = r#""TEXT" "PLAIN" NIL NIL NIL "7BIT""#;
+        let leaf = r#""TEXT" "PLAIN" NIL NIL NIL "BASE64" 4 1"#;
+        let summary = format!(r#"BODY (({plain} 6 1)({message} ({leaf}) 7)({plain} 5 1) "MIXED")"#);
+        let structure = format!(
+            r#"BODYSTRUCTURE (({plain} 6 1 NIL NIL)({message} ({leaf} NIL NIL) 7 NIL ("ATTACHMENT" NIL))({plain} 5 1 NIL NIL) "MIXED" ("BOUNDARY" "b") NIL)"#
+        );
+        client.send("b UID FETCH 2 (BODY BODYSTRUCTURE FLAGS)\r\n").await;
+        client.expect("complete structures", &format!("* 1 FETCH (UID 2 {summary} {structure} FLAGS ())")).await;
+        client.expect("structures", "b OK FETCH completed").await;
+
+        for (section, expected) in [
+            ("2", inner.as_str()), ("2.MIME", wrapper), ("2.HEADER", &header),
+            ("2.HEADER.FIELDS (subject)", &format!("{subject}\r\n")),
+            ("2.HEADER.FIELDS.NOT (Subject)", &format!("From: a@inside.test\r\n{mime}")),
+            ("2.TEXT", "YWJj"), ("2.1.MIME", mime), ("3", "after"), ("2.1", "YWJj"),
+        ] {
+            client.send(format!("p UID FETCH 2 BODY.PEEK[{section}]\r\n")).await;
+            client.expect(section, &format!("* 1 FETCH (UID 2 BODY[{section}] {{{}}}\r\n{expected})", expected.len())).await;
+            client.expect(section, "p OK FETCH completed").await;
+        }
+        client.send("o UID FETCH 4 (BODY.PEEK[1] BODY[1.HEADER] BODY[1.1])\r\n").await;
+        client.expect("no encoded child", &format!(
+            "* 2 FETCH (UID 4 BODY[1] {{{}}}\r\n{opaque_body} BODY[1.HEADER] NIL BODY[1.1] NIL)", opaque_body.len()
+        )).await;
+        client.expect("original only", "o OK FETCH completed").await;
+        for bad in [6, 8] {
+            client.send(format!("f UID FETCH 2,{bad} (BODY[2.1] BODYSTRUCTURE)\r\n")).await;
+            client.expect("no partial publication", "f NO Server error").await;
+        }
+        client.send("i UID FETCH 2 (BODY[2.1] BODY[2.0.HEADER])\r\n").await;
+        client.expect("invalid path before mutation", "i BAD Unsupported BODY section").await;
+        check_nested_mime_seen(owner, false).await;
+        // A valid part on UID 2 and an absent path on UID 4 in the same command.
+        for implicit in [" FLAGS (\\Seen)", ""] {
+            client.send("d UID FETCH 2,4 BODY[2.1]<1.2>\r\n").await;
+            client.expect("encoded partial", &format!("* 1 FETCH (UID 2 BODY[2.1]<1> {{2}}\r\nWJ{implicit})")).await;
+            client.expect("missing part", "* 2 FETCH (UID 4 BODY[2.1]<1> NIL)").await;
+            client.expect("download", "d OK FETCH completed").await;
+            check_nested_mime_seen(owner, true).await;
+        }
+    }).await;
 }
 
 async fn search_id(client: &mut peer::Peer, uid: bool, value: &str, expected: &str) {
