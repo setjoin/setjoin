@@ -111,6 +111,18 @@ describe('purchase order budget checks', () => {
 		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
 	});
 
+	it('rejects annotation-only and multiline identities before exposing a preview', () => {
+		for (const identity of ['\ufff9\ufffa\ufffb', 'A\u2028B', 'A\u2029B']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+			})).toEqual({ status: 'revoked' });
+			expect(check('1', { tiers: [{ ...last, approverName: identity }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: 'علی\u200cرضا' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
+	});
+
 	it('keeps adjacent cents distinct beyond the safe integer boundary', () => {
 		const limit = 9_007_199_254_740_993n;
 		const limits = { budgetCapMinor: limit, tiers: [{ ...first, upToMinor: limit }] };
