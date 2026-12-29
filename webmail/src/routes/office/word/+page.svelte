@@ -117,6 +117,12 @@
 	}
 
 	function preview(parts: WordParts) {
+		// Compatibility has already checked the original markup. The preview cannot select an alternate branch.
+		const mc = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+		for (const part of Object.values(parts)) {
+			if (!part) continue;
+			for (const alternate of Array.from(part.getElementsByTagNameNS(mc, 'AlternateContent'))) alternate.remove();
+		}
 		const root = parts['word/document.xml']?.documentElement;
 		const body = root?.getElementsByTagNameNS(word, 'body')[0];
 		if (!body || body.parentElement !== root || root?.namespaceURI !== word || root.localName !== 'document') unavailable();

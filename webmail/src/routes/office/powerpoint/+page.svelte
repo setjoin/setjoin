@@ -180,7 +180,7 @@
 			}
 			const lines = Array.from(paragraphs).filter(p => {
 				for (let ancestor = p.parentElement; ancestor; ancestor = ancestor.parentElement) {
-					if (hidden.has(ancestor) || ancestor.localName === 'extLst') return false;
+					if (hidden.has(ancestor) || ancestor.localName === 'extLst' || ancestor.localName === 'AlternateContent') return false;
 				}
 				return true;
 			}).map(p =>

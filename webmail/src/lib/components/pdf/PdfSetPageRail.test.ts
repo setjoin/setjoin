@@ -229,7 +229,7 @@ describe('PdfSet Phase A', () => {
 		expect(first).toHaveFocus();
 	});
 
-	it('targets Delete at the refocused page after reinsertion without a second blur', async () => {
+	it.each([false, true])('targets Delete at the refocused page after reinsertion without a second blur (focusin stopped = %s)', async (stopFocusIn) => {
 		openShell();
 		const [first, second] = railButtons();
 		first.focus();
@@ -239,6 +239,7 @@ describe('PdfSet Phase A', () => {
 		expect(railButtons()[1]).toBe(first);
 		expect(second).toHaveAttribute('aria-current', 'page');
 		// Model focus returning after the browser dropped it during reinsertion.
+		if (stopFocusIn) first.addEventListener('focusin', (event) => event.stopPropagation(), { once: true });
 		first.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 		dispatchRailKey(first, 'Delete');
 		await tick();

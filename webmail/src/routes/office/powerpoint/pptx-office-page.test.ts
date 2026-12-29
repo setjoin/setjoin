@@ -284,6 +284,24 @@ describe('/office/powerpoint', () => {
 		expect(container).not.toHaveTextContent(/Run metadata|Extra paragraph/);
 	});
 
+	it('omits unresolved alternate shapes from the slide preview and slideshow', async () => {
+		const shape = (text: string) => `<p:sp><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+		const slide = slideXml(`<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+			xmlns:feature="urn:example">
+			<mc:Choice Requires="feature">${shape('Choice text')}</mc:Choice>
+			<mc:Fallback>${shape('Fallback text')}</mc:Fallback>
+		</mc:AlternateContent>${shape('Overview')}`);
+		const contentBase64 = deckZip(slide, slideXml(''), slideXml(''));
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		const { container } = render(PowerPoint);
+		expect(await screen.findByText(/unsupported objects/)).toBeVisible();
+		expect(container).not.toHaveTextContent(/Choice text|Fallback text/);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start slideshow' }));
+		const dialog = screen.getByRole('dialog', { name: 'Slideshow' });
+		expect(dialog).toHaveTextContent('Overview');
+		expect(dialog).not.toHaveTextContent(/Choice text|Fallback text/);
+	});
+
 	it('previews visible slide text in deck order and exports the pinned PDF', async () => {
 		const { container } = render(PowerPoint);
 		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');

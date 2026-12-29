@@ -79,7 +79,7 @@
 	}
 </script>
 
-<svelte:document onfocusin={() => { pendingFocus = undefined; }} />
+<svelte:document onfocusincapture={() => { pendingFocus = undefined; }} />
 
 <section aria-label={labels.rail}>
 	<h2>{labels.rail}</h2>

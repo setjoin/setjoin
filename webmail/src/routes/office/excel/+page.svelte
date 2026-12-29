@@ -205,14 +205,16 @@
 		const errors: string[] = [];
 		const names: XlsxEntry[] = [];
 		let printArea = false;
-		const calc = workbook.querySelector('calcPr');
+		const calc = singleChild(workbook.documentElement, 'calcPr');
 		const enabled = (key: string) => ['1', 'true'].includes(calc?.getAttribute(key) ?? '');
 		const mode = calc?.getAttribute('calcMode') ?? 'auto';
 		requireValid(['manual', 'auto', 'autoNoTable'].includes(mode));
 		const calculationMode: CalculationMode = mode === 'manual' ? 'manual' : enabled('iterate') ? 'iterative' : 'auto';
 		let needsRecalc = mode !== 'auto' || enabled('fullCalcOnLoad') || enabled('forceFullCalc') ||
 			['0', 'false'].includes(calc?.getAttribute('calcCompleted') ?? '');
-		for (const item of workbook.querySelectorAll('definedNames > definedName')) {
+		const definitions = singleChild(workbook.documentElement, 'definedNames');
+		for (const item of definitions?.children ?? []) {
+			requireValid(item.namespaceURI === spreadsheet && item.localName === 'definedName' && !item.childElementCount);
 			const name = item.getAttribute('name');
 			if (name?.toLowerCase() === '_xlnm.print_area') printArea = true;
 			const hidden = item.getAttribute('hidden')?.trim() ?? '0';
@@ -226,7 +228,11 @@
 		requireValid(sheetLists.length === 1);
 		const tabs = sheetLists[0].children;
 		requireValid(tabs.length && tabs.length <= 32);
-		const saved = workbook.querySelector('bookViews > workbookView')?.getAttribute('activeTab');
+		const views = singleChild(workbook.documentElement, 'bookViews');
+		for (const view of views?.children ?? []) {
+			requireValid(view.namespaceURI === spreadsheet && view.localName === 'workbookView');
+		}
+		const saved = views?.firstElementChild?.getAttribute('activeTab');
 		const activeIndex = parseActiveTab(saved, tabs.length);
 		const sheetIds = new SvelteSet<number>();
 		const sheetNames = new SvelteSet<string>();
