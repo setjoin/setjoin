@@ -158,6 +158,18 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 
+	it('does not restore snapshot access after an explicitly cleared scope is omitted', async () => {
+		const local = { enabled: true, snapshot };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		await rerender({ data: { ...local, scope: undefined } });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ data: local });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ data: { ...local, scope } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+	});
+
 	it('creates only on explicit submission, prevents duplicates and clears the receipt on grant rotation', async () => {
 		const held = Promise.withResolvers<string>();
 		journalCreate.mockReturnValueOnce(held.promise);

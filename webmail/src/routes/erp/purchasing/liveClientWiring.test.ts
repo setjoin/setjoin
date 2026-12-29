@@ -157,6 +157,42 @@ describe('Purchasing live approval', () => {
 		expect(options.stillCurrent()).toBe(false);
 	});
 
+	it('keeps pending and approved orders locked when the host replaces only the session check', async () => {
+		const data = purchasing();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await fireEvent.click(approve());
+		const [, options] = send.mock.calls[0];
+		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: () => true } } });
+		expect(options.signal?.aborted).toBe(false);
+		expect(options.stillCurrent()).toBe(true);
+		expect(approve()).toBeDisabled();
+		await fireEvent.click(approve());
+		expect(send).toHaveBeenCalledOnce();
+		pending.resolve();
+		expect(await screen.findByText('Approved')).toBeVisible();
+		await rerender({ data });
+		expect(approve()).toBeDisabled();
+		expect(screen.getByText('Approved')).toBeVisible();
+	});
+
+	it.each(['original', 'replacement'])('withdraws a pending approval if the %s session check expires', async which => {
+		const data = purchasing();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await fireEvent.click(approve());
+		const replacement = vi.fn(() => true);
+		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: replacement } } });
+		const check = which === 'original' ? data.approval.stillCurrent : replacement;
+		check.mockReturnValue(false);
+		expect(send.mock.calls[0][1].stillCurrent()).toBe(false);
+		pending.resolve();
+		await waitFor(expectStale);
+		expect(screen.queryByText('Approved')).toBeNull();
+	});
+
 	it('reports an unconfirmed decision without echoing error details and clears it on tenant change', async () => {
 		const data = purchasing();
 		data.liveClient.purchaseOrderApprove.mockRejectedValue(new Error('internal detail'));
@@ -177,6 +213,8 @@ describe('Purchasing live approval', () => {
 		await fireEvent.click(approve());
 		expectStale();
 		await rerender({ data: { ...data, approval: { ...data.approval, request: { ...request } } } });
+		expectStale();
+		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: () => true } } });
 		expectStale();
 		const grant = new AbortController();
 		await rerender({ data: { ...data, approval: { ...data.approval, signal: grant.signal } } });
@@ -336,6 +374,24 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender({ data: { ...data, activeCompanyId: null } });
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+	});
+
+	it.each(['revoked', 'snapshot'])('withholds inline documents when an explicit %s is unreadable', async key => {
+		const match = documents();
+		const data = { enabled: true, tenantId: '7', activeCompanyId: companyId,
+			threeWayMatch: { activeCompanyId: companyId, match } };
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		const read = vi.fn(() => { throw new Error('Unexpected host read'); });
+		for (const descriptor of [{ get: read }, { value: undefined }]) {
+			await rerender({ data: Object.defineProperty({ ...data }, key, descriptor) });
+			expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+			expect(screen.queryByText(match.receipt.id)).toBeNull();
+			expect(screen.queryByText(match.vendorBill.id)).toBeNull();
+		}
+		expect(read).not.toHaveBeenCalled();
+		await rerender({ data: { ...data, revoked: false, snapshot: { threeWayMatch: data.threeWayMatch } } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
 	});
 
 	it('withdraws a legacy preview when company scope is added and then removed in place', async () => {
