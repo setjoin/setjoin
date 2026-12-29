@@ -376,7 +376,7 @@ impl M365Connector {
     /// #536 (owner-approved divergence from frozen Go, which sent the bearer token to any
     /// `@odata.nextLink`): every Graph request, continuation and restored delta link must be
     /// https, on the Graph host of the configured cloud, on the default port, without userinfo.
-    fn pinned(&self, link: &str) -> Result<(), String> {
+    fn pinned(&self, link: &str) -> Result<url::Url, String> {
         let base = url::Url::parse(self.graph_base()).map_err(|e| e.to_string())?;
         let refuse = |why: &str| {
             Err(format!(
@@ -399,6 +399,21 @@ impl M365Connector {
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return refuse("link carries userinfo");
+        }
+        Ok(parsed)
+    }
+    fn continuation(&self, current: &str, next: &str) -> Result<(), String> {
+        let current = self.pinned(current)?;
+        let next = self.pinned(next)?;
+        let decode = |part: &str| percent_encoding::percent_decode_str(part).collect::<Vec<_>>();
+        if next.fragment().is_some()
+            || !current
+                .path()
+                .split('/')
+                .map(decode)
+                .eq(next.path().split('/').map(decode))
+        {
+            return Err("Graph continuation collection mismatch".into());
         }
         Ok(())
     }
@@ -530,7 +545,7 @@ impl M365Connector {
                 let Some(next) = optional_str(&page, "@odata.nextLink")? else {
                     break;
                 };
-                self.pinned(next)?;
+                self.continuation(&link, next)?;
                 link = next.into();
             }
             parent = tree.next_parent();
@@ -596,6 +611,7 @@ impl M365Connector {
                     return Err("Graph inventory mailbox or collection mismatch".into());
                 }
             } else if let Some(saved) = self.links.get(scope) {
+                self.continuation(link, saved)?;
                 *link = saved.clone();
             }
         }
@@ -632,8 +648,8 @@ impl M365Connector {
         if !next.is_empty() && (!delta.is_empty() || next == link) {
             return Err("invalid Graph delta continuation".into());
         }
-        for link in [next, delta].into_iter().filter(|l| !l.is_empty()) {
-            self.pinned(link)
+        for candidate in [next, delta].into_iter().filter(|l| !l.is_empty()) {
+            self.continuation(&link, candidate)
                 .map_err(|e| format!("delta response: {e}"))?;
         }
         let mut items = vec![];
@@ -1289,6 +1305,33 @@ mod tests {
             r#"{"value":[{"id":"user-1"}],"error":{}}"#,
         ] {
             assert!(check_users_page(page.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_continuations_keep_the_mailbox_folder_and_collection() -> Result<(), String> {
+        let source = M365Connector::new(M365Config {
+            client_id: String::new(),
+            client_secret: String::new(),
+            tenant_id: String::new(),
+            cloud: "global".into(),
+            source_email: String::new(),
+            source_user_id: "source".into(),
+        })?;
+        let base = format!("{}/v1.0/users/source", source.graph_base());
+        let first = format!("{base}/contactFolders/a%2Fb/contacts/delta?$top=100");
+        let next = format!("{base}/contactFolders/a%2fb/contacts/delta?$skiptoken=page");
+        source.continuation(&first, &next)?;
+        for wrong in [
+            next.replace("/source/", "/other/"),
+            next.replace("a%2fb", "A%2fb"),
+            next.replace("a%2fb", "a/b"),
+            next.replace("contacts/delta", "childFolders"),
+            next.replace("graph.microsoft.com", "microsoftgraph.chinacloudapi.cn"),
+            format!("{next}#fragment"),
+        ] {
+            assert!(source.continuation(&first, &wrong).is_err());
         }
         Ok(())
     }

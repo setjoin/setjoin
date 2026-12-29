@@ -531,7 +531,7 @@ where
         .ok_or_else(|| "missing EWS GetItem result".into())
 }
 
-fn check_page_state(
+pub(super) fn check_page_state(
     seen: &mut BTreeSet<[u8; 32]>,
     previous: &str,
     state: &str,
