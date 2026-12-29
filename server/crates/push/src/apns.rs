@@ -174,7 +174,6 @@ pub(crate) async fn send(
         .await
         .map_err(|e| format!("apns2 push: {}", scrub(&e.to_string())))?;
     if response.status().as_u16() == 200 {
-        let _ = response.bytes().await;
         return Ok(());
     }
     let status = response.status().as_u16();
@@ -184,8 +183,8 @@ pub(crate) async fn send(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body: serde_json::Value =
-        serde_json::from_slice(&response.bytes().await.unwrap_or_default()).unwrap_or_default();
+    let bytes = provider_body(response).await.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
     let reason = body["reason"].as_str().unwrap_or_default();
     Err(rejection(status, reason, &id))
 }
