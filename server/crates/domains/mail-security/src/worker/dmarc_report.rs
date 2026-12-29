@@ -123,23 +123,39 @@ pub fn records_for_row(
     let mut out = Vec::new();
     let ip = source_ip.to_owned();
     if count_pass > 0 {
-        let (dkim, spf) = if spf_pass > 0 || dkim_pass > 0 {
-            (
-                if dkim_pass > 0 { "pass" } else { "fail" },
-                if spf_pass > 0 { "pass" } else { "fail" },
-            )
+        if spf_pass < 0 || dkim_pass < 0 {
+            return out;
+        }
+        let (spf_only, dkim_only) = if spf_pass == 0 && dkim_pass == 0 {
+            (0, 0)
         } else {
-            ("pass", "pass")
+            (
+                count_pass - dkim_pass.min(count_pass),
+                count_pass - spf_pass.min(count_pass),
+            )
         };
-        out.push(ReportRecord {
-            source_ip: ip.clone(),
-            count: count_pass,
-            disposition: "none",
-            eval_dkim: dkim,
-            eval_spf: spf,
-            auth_dkim: dkim,
-            auth_spf: spf,
-        });
+        // Subtract the exclusive counts so overlapping passes cannot overflow i64.
+        let both = count_pass - spf_only - dkim_only;
+        if both < 0 {
+            return out;
+        }
+        for (count, dkim, spf) in [
+            (both, "pass", "pass"),
+            (spf_only, "fail", "pass"),
+            (dkim_only, "pass", "fail"),
+        ] {
+            if count > 0 {
+                out.push(ReportRecord {
+                    source_ip: ip.clone(),
+                    count,
+                    disposition: "none",
+                    eval_dkim: dkim,
+                    eval_spf: spf,
+                    auth_dkim: dkim,
+                    auth_spf: spf,
+                });
+            }
+        }
     }
     if count_fail > 0 {
         out.push(ReportRecord {
@@ -481,7 +497,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             total_all = total_all.checked_add(row.total)?;
             min_begin = min_begin.min(row.begin_epoch);
             max_end = max_end.max(row.end_epoch);
-            records.extend(records_for_row(
+            let row_records = records_for_row(
                 &row.source_ip,
                 row.total,
                 row.count_none,
@@ -491,7 +507,11 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
                 row.count_permerror,
                 row.spf_pass,
                 row.dkim_pass,
-            ));
+            );
+            if row_records.is_empty() {
+                return None;
+            }
+            records.extend(row_records);
         }
         if total_all == 0 || records.is_empty() {
             return None;
