@@ -72,7 +72,9 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	const { memoryPages, timeoutMs } = budget;
 	const version = { ...document, admission };
 	// Reading viewport inputs and copying the version can synchronously change policy or grants.
-	if (options.document !== document || pdfAdmissionState(document).admission !== admission) {
+	if (options.document !== document || pdfAdmissionState(document).admission !== admission
+		|| Object.getOwnPropertyDescriptor(document, 'authorized')?.value !== true
+		|| !Object.is(Object.getOwnPropertyDescriptor(document, 'pageCount')?.value, version.pageCount)) {
 		throw new Error('Rejected');
 	}
 	requireRendererPolicy(options);
