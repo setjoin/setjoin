@@ -95,7 +95,8 @@ def check(files):
                 "RAISE EXCEPTION 'V036 unexpected owner, settings or privileges")
     ordered(ddl, "pg_try_advisory_xact_lock(21322, 21840)", "pg_try_advisory_xact_lock(21322, 21848)",
             "IS DISTINCT FROM ARRAY[" + ",".join(map(str, range(1, 36))) + "]",
-            "DO $v036_inputs$", "AND r.signature IN ('public.meeting_join(bigint,bigint)',",
+            "DO $v036_inputs$", "AND r.signature IN ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)',",
+            "'public.meeting_join(bigint,bigint)',",
             "'public.meeting_admit(bigint,bigint)'))", "$v036_inputs$;",
             "LOCK TABLE public.outbound_queue_hot IN ACCESS EXCLUSIVE MODE",
             "LOCK TABLE public.outbound_queue IN ACCESS EXCLUSIVE MODE",
@@ -125,10 +126,29 @@ def check(files):
             "CREATE TRIGGER outbound_queue_delete_guard BEFORE DELETE ON public.outbound_queue")
 
     # Compare full marked declarations and bodies, including default arguments,
-    # language and per-function settings. Do not replay source-only DROP / ACL SQL.
+    # language and per-function settings. The mail import also carries its
+    # exact overload drops and grants, with CREATE limited to the ownership transfer.
+    imports = "sql/reducers/import_export.sql"
+    projection = "sql/reducers/migration_apply_mail_object.sql"
+    ordered(ddl, f"-- Source: {imports}", "DROP FUNCTION IF EXISTS public.import_message(",
+            "DROP FUNCTION IF EXISTS public.import_message(", "CREATE OR REPLACE FUNCTION public.import_message(",
+            "GRANT CREATE ON SCHEMA public TO setjoin_worker;", f"-- Source: {projection}",
+            "CREATE OR REPLACE FUNCTION public.migration_apply_mail_object_v2(",
+            "CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(",
+            "REVOKE CREATE ON SCHEMA public FROM setjoin_worker;")
     parts = source.split(ddl.split("-- End V036 canonical reducers.", 1)[0])
     installed = {}
     for path, section in zip(parts[1::2], parts[2::2]):
+        if path in (imports, projection):
+            if path == imports:
+                start = "-- #19. Drop only the exact older forms."
+                boundary = "GRANT CREATE ON SCHEMA public TO setjoin_worker;"
+            else:
+                start = "CREATE OR REPLACE FUNCTION public.migration_apply_mail_object_v2("
+                boundary = "REVOKE CREATE ON SCHEMA public FROM setjoin_worker;"
+            canonical = files[path][files[path].index(start):]
+            require(section.strip() == canonical + "\n" + boundary, f"mail import or grants differ from {path}")
+            section = "\n".join(re.findall(r"^CREATE OR REPLACE FUNCTION .*?^\$\$;", canonical, re.M | re.S))
         for statement in re.split(r"(?m)(?=^CREATE OR REPLACE (?:FUNCTION|VIEW) )", section.strip()):
             if not statement:
                 continue
@@ -312,8 +332,10 @@ def check(files):
             'p_wire_device_id COLLATE "C"', "Invalid EAS binding", "public.eas_partnership_transition(")
     digest_checks = between(ddl, "-- V036 enrollment and retention bodies.",
                             "-- End V036 enrollment and retention bodies.")
+    checked_bodies = set()
     for name in ("chat_channel_set_classification", "ex13_lock_mailbox", "eas_wipe_transition_guard",
                  "eas_partnership_transition", "eas_partnership_apply", "eas_partnership_apply_bound",
+                 "drive_file_lock", "import_message", "migration_apply_mail_object_v2", "migration_apply_mail_object",
                  "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy",
                  "jmap_calendar_event_get", "jmap_calendar_event_set_occurrence",
                  "identity_source_batch_begin", "jmap_email_set_update", "jmap_mailbox_query", "jmap_mailbox_query_changes",
@@ -328,10 +350,15 @@ def check(files):
         header, body, _ = statement.split("$$", 2)
         digest = hashlib.sha256(body.encode()).hexdigest()
         defaults = len(re.findall(r"\bDEFAULT\b", header, re.I))
-        require(re.search(rf"\('public\.{name}\([^']*\)',\s*'{digest}', {defaults}\)", digest_checks),
-                f"installed body or defaults do not match {name}")
+        row = re.search(rf"\('public\.({name}\([^']*\))',\s*'{digest}', {defaults}\)", digest_checks)
+        require(row, f"installed body or defaults do not match {name}")
+        checked_bodies.add(row[1])
 
-    ordered(digest_checks, "p.pronargdefaults<>wanted.defaults",
+    ordered(digest_checks, "proname='import_message') = 1", "p.pronargdefaults<>wanted.defaults",
+            "WHEN p.proname IN ('send','import_message') THEN 'bigint'",
+            "WHEN p.proname='drive_file_lock' THEN '''soft''::text, NULL::bigint, NULL::bigint, NULL::text, 480'",
+            "WHEN p.proname='import_message'",
+            "NULL::bigint, NULL::text, NULL::bigint, NULL::bigint, NULL::timestamp with time zone",
             "p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype",
             "pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname",
             "WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'",
@@ -460,6 +487,17 @@ def check(files):
             "c.display_name ASC, c.id ASC", "WHERE %s ORDER BY %s LIMIT %s OFFSET %s",
             "v_where, v_order, p_limit, p_position", "USING p_mailbox_id")
     definers = re.findall(r"\('(public\.\w+\([^']*\))', (true|false), true, true, true,", values)
+    mail_args = ("bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,"
+                 "text,text,text,text,bigint,boolean,boolean,text,timestamptz")
+    projections = (f"public.migration_apply_mail_object_v2({mail_args},timestamptz)",
+                   f"public.migration_apply_mail_object({mail_args})")
+    exclusions = between(local, "ON ALL FUNCTIONS IN SCHEMA public", ") AS exact_worker(signature)")
+    for signature in projections:
+        require(f"('{signature}', false, true, true, true, false, NULL)" in values
+                and f"('{signature}')" in exclusions, f"missing worker-only projection: {signature}")
+        ordered(files[projection], f"ALTER FUNCTION {signature} OWNER TO setjoin_worker;",
+                f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC, setjoin_app;",
+                f"GRANT EXECUTE ON FUNCTION {signature} TO setjoin_worker, setjoin_owner;")
     definer_names = {sig.split("(")[0].removeprefix("public.") for sig, _ in definers}
     require(definer_names == {"blob_live_catalog", "chat_channel_set_classification",
             "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
@@ -468,9 +506,10 @@ def check(files):
             "guest_set_status", "identity_source_batch_begin", "imap_batch_copy", "meeting_join_request_create",
             "jmap_calendar_event_set_occurrence",
             "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
+            "migration_apply_mail_object_v2", "migration_apply_mail_object",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
     require({sig for sig,app in definers if app=="false"} ==
-            {"public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
+            {*projections, "public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
              "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)",
              "public.trg_drive_worm_policy_fn()"}, "unexpected app grant on a V036 private definer")
     batch = "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)"
@@ -519,13 +558,17 @@ def check(files):
         tested = re.findall(r"\('(public\.\w+\([^']*\))', (true|false)\)", cases)
         require(Counter(tested)==Counter(definers), f"incomplete direct-grant proof in {path}")
     for signature in ("chat_messages_page(bigint,bigint,bigint,bigint,bigint)",
+                      "drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)",
+                      "import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,"
+                      "bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)",
                       "drive_branch_resolve(bigint,bigint,text,text)",
                       "drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)",
                       "drive_file_restore_prepare(bigint,bigint,jsonb)",
                       "drive_file_restore_source(bigint,bigint,bigint)",
                       "drive_file_restore_version(bigint,bigint,bigint,bigint,text,text,bigint)",
                       "drive_file_restore_version_with_manifest(bigint,bigint,jsonb)"):
-        require(f"('public.{signature}', true, true, false, false, false, NULL)" in values,
+        require(f"('public.{signature}', true, true, false, false, false, NULL)" in values
+                and f"('public.{signature}', true, true)" in files[roles_test],
                 f"{signature} must remain an app and worker invoker")
     for signature in ("drive_worm_policy(text,text)", "drive_space_worm_pending(bigint)"):
         require(f"('public.{signature}', false, true, false, false, false, NULL)" in values,
@@ -647,7 +690,8 @@ def check(files):
             "exercise_ad_retry(worker, history)", "exercise_open_page(worker, pending)",
             "exercise_archive(app, worker, archived)", "check_stored_moves(app, worker, events, upgraded=True)",
             "replay_occurrence(app, worker, events)", "for _ in range(2):",
-            "for reducer in (", '"identity_source_batch_begin.sql"', '"jmap_mailbox.sql"', '"jmap_email.sql"',
+            "for reducer in (", '"drive_file_lock.sql"', '"import_export.sql"', '"migration_apply_mail_object.sql"',
+            '"identity_source_batch_begin.sql"', '"jmap_mailbox.sql"', '"jmap_email.sql"',
             '"jmap_calendar.sql"', '"calendar_recurrence.sql"',
             '(ROOT / "sql/reducers" / reducer).read_text("utf-8")', 'sql(owner, DEFINERS) == "t"',
             'run("provision-roles")', "inspect_target(owner, True)", "exercise_root_query(app, old_token)",
@@ -809,10 +853,15 @@ def check(files):
         defaults = len(re.findall(r"\bDEFAULT\b", header, re.I))
         require(f"('public.{signature}', '{digest}', {defaults})" in " ".join(digest_checks.split()),
                 f"missing body verification for {signature}")
+        checked_bodies.add(signature)
         flags = ", ".join(str(x).lower() for x in (app, owned, utc, dispatch))
         entry = re.escape(f"('public.{signature}', {flags}, {defaults}, ")
         require(re.search(entry + rf"(?:NULL::text|'[^']*'), '[^']*', '{digest}'\)", " ".join(catalog.split())),
                 f"missing direct execution test for {signature}")
+    body_signatures = re.findall(r"\('public\.(\w+\([^']*\))',\s*'[a-f0-9]{64}', \d+\)", digest_checks)
+    require(Counter(body_signatures) == Counter(checked_bodies)
+            and all(f"('public.{sig}'," in values for sig in checked_bodies),
+            "body digest inventory differs from the checked overloads or ACL matrix")
     drain = installed["drain_outbound_hot"][0]
     ordered(drain, "SECURITY INVOKER", "DELETE FROM public.outbound_queue_hot RETURNING *",
             "INSERT INTO public.outbound_queue SELECT * FROM drained;")
@@ -926,11 +975,15 @@ def check(files):
             "copy_selection(", "return copy_in_tx(", "INSERT INTO message_tags")
     require("INSERT INTO message_tags" not in files[transfer].split("return copy_in_tx(", 1)[0],
             "COPY still inserts a shared membership")
-    return len(names)
+    return len(names), len(checked_bodies)
 
-count = check(inputs)
+count, digest_count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
+        (migration, "DROP FUNCTION IF EXISTS public.import_message(", "DROP FUNCTION public.import_message("),
+        (provision, "boolean,text,timestamptz,timestamptz)'),", "boolean,text,timestamptz)'),"),
+        (ownership, "5b3cd99443b24d3e", "0000000000000000"),
+        (roles_test, "drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)', true", "drive_file_lock()', false"),
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
         (migration, "ADD COLUMN requires_binarymime boolean NOT NULL DEFAULT false;",
                     "ADD COLUMN requires_binarymime boolean DEFAULT false;"),
@@ -1094,5 +1147,5 @@ if sys.argv[1:]:
         except ValueError:
             continue
         sys.exit(f"V036 accepted broken {path}: {before}")
-print(f"V036 verified {count} reducer definitions, role grants, durable queues and mail integrity")
+print(f"V036 verified {count} reducer definitions, {digest_count} body digests, role grants, durable queues and mail integrity")
 PY

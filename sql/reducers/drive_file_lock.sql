@@ -12,7 +12,7 @@
 -- drive_file_locks the state is guaranteed current. The INSERT ... ON
 -- CONFLICT ... RETURNING check below is defense in depth (batch-1 #1's
 -- "verify the write landed"), not the primary guard.
-CREATE OR REPLACE FUNCTION drive_file_lock(
+CREATE OR REPLACE FUNCTION public.drive_file_lock(
   p_user_id      bigint,
   p_node_id      bigint,
   p_mode         text    DEFAULT 'soft',
@@ -20,7 +20,8 @@ CREATE OR REPLACE FUNCTION drive_file_lock(
   p_version_id   bigint  DEFAULT NULL,
   p_device_label text    DEFAULT NULL,
   p_ttl_minutes  int     DEFAULT 480
-) RETURNS jsonb AS $$
+) RETURNS jsonb
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_space_id bigint; v_ttl int; v_existing drive_file_locks%ROWTYPE;
   v_version_id bigint; v_fresh boolean := false; v_effective_mode text; v_ok boolean;

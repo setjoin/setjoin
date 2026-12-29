@@ -37,6 +37,17 @@ CONTACT = "public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)"
 BATCH = "public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)"
 MAILBOX_QUERY = "public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)"
 MAILBOX_DELTA = "public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)"
+DRIVE_LOCK = "public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)"
+IMPORT_MESSAGE = (
+    "public.import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,"
+    "text,text,bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)"
+)
+PROJECTION_ARGS = (
+    "bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,"
+    "text,text,text,text,bigint,boolean,boolean,text,timestamptz"
+)
+PROJECTION = f"public.migration_apply_mail_object({PROJECTION_ARGS})"
+PROJECTION_V2 = f"public.migration_apply_mail_object_v2({PROJECTION_ARGS},timestamptz)"
 LIVE = "public.blob_live_catalog()"
 LOBBY = "public.meeting_join_request_create(text,text,bigint)"
 POLICY = "public.trg_drive_worm_policy_fn()"
@@ -2033,6 +2044,8 @@ def check_state(dsn, worker, *, upgraded):
                 dsn,
                 f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
+               AND to_regprocedure('{PROJECTION_V2}') IS NULL
+               AND to_regprocedure('{IMPORT_MESSAGE}') IS NULL
                AND has_function_privilege('setjoin_app','public.drain_outbound_hot()','EXECUTE')
                AND NOT EXISTS (SELECT FROM pg_attribute
                      WHERE attrelid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass)
@@ -2063,7 +2076,7 @@ def check_state(dsn, worker, *, upgraded):
         sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
     )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
-    require(sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail invoker grants")
+    require(sql(dsn, MAILBOX_INVOKERS) == "t", "unexpected mail or Drive invoker grants")
     require(
         sql(
             dsn,
@@ -2102,6 +2115,8 @@ DEFINERS = """
         ('public.meeting_join_request_poll(text,bigint,text)', true),
         ('public.meeting_local_capture_lease_expire(integer)', true),
         ('public.meeting_participant_event(uuid,text,text,timestamptz)', true),
+        ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)', false),
+        ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)', false),
         ('public.trg_drive_vc_refcount_inc_fn()', true),
         ('public.trg_drive_worm_policy_fn()', false)
     )
@@ -2225,7 +2240,10 @@ WHERE c.oid IN ('public.outbound_queue_hot'::regclass,'public.outbound_queue'::r
 
 
 MAILBOX_INVOKERS = f"""
-    SELECT count(*)=4 AND bool_and((
+    SELECT count(*)=6
+      AND (SELECT count(*) FROM pg_proc
+            WHERE pronamespace='public'::regnamespace AND proname='import_message')=1
+      AND bool_and((
         NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
         AND (p.oid NOT IN ('{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure) OR
              (p.pronargdefaults=0 AND p.proargdefaults IS NULL AND NOT p.proisstrict))
@@ -2239,6 +2257,7 @@ MAILBOX_INVOKERS = f"""
                FROM aclexplode(p.proacl) g)
     ) IS TRUE)
     FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure,
+                                   '{DRIVE_LOCK}'::regprocedure,'{IMPORT_MESSAGE}'::regprocedure,
                                    '{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure)
 """
 
@@ -2863,6 +2882,8 @@ def exercise_eas_contract(app, worker):
 def exercise_replay_drift(dsn, owner, run):
     # A default can change without changing either pronargdefaults or prosrc.
     for signature, default, changed in (
+        (DRIVE_LOCK, "DEFAULT 480", "DEFAULT 481"),
+        (IMPORT_MESSAGE, "DEFAULT NULL::timestamp with time zone", "DEFAULT now()"),
         (BATCH, "DEFAULT NULL::uuid", "DEFAULT gen_random_uuid()"),
         (MAILBOX_QUERY, "DEFAULT 0", "DEFAULT 1"),
         (MAILBOX_DELTA, "DEFAULT '0'::text", "DEFAULT '1'::text"),
@@ -2890,6 +2911,8 @@ def exercise_replay_drift(dsn, owner, run):
             )
 
     for signature, old, new in (
+        (PROJECTION_V2, "p_sent_at => p_sent_at", "p_sent_at => NULL"),
+        (PROJECTION, "p_date,NULL::timestamptz", "p_date,p_date"),
         (
             DRAIN,
             "SELECT * FROM drained;",
@@ -2901,7 +2924,7 @@ def exercise_replay_drift(dsn, owner, run):
     ):
         saved = sql(owner, f"SELECT pg_get_functiondef('{signature}'::regprocedure)")
         stale = saved.replace(old, new, 1)
-        require(stale != saved, f"missing submission control for {signature}")
+        require(stale != saved, f"missing definition control for {signature}")
         reject_drift(
             dsn,
             owner,
@@ -2958,6 +2981,7 @@ def exercise_definer_preflight(dsn, owner, run, signature, diagnostic):
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
+        (DRIVE_LOCK, "PUBLIC", False),
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
         (BATCH, "pg_monitor", False),
@@ -2996,6 +3020,9 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
     else:
         cases.extend(
             [
+                (IMPORT_MESSAGE, "setjoin_app", True),
+                (PROJECTION_V2, "PUBLIC", False),
+                (PROJECTION, "setjoin_owner", True),
                 (BATCH, "PUBLIC", False),
                 (OCCURRENCE, "PUBLIC", False),
                 (LIVE, "PUBLIC", False),
@@ -3979,6 +4006,8 @@ def rehearse(binary, dsn, owner, app, worker):
         EAS_BOUND,
         BATCH,
         OCCURRENCE,
+        PROJECTION_V2,
+        PROJECTION,
     ):
         sql(owner, f"REVOKE EXECUTE ON FUNCTION {function} FROM setjoin_owner")
         require(
@@ -4000,6 +4029,8 @@ def rehearse(binary, dsn, owner, app, worker):
         owner,
         f"""
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {DRIVE_LOCK}, {IMPORT_MESSAGE} FROM setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION {PROJECTION_V2}, {PROJECTION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {EMAIL_UPDATE} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {EMAIL_GET}, {SUBMIT_GET}, {SUBMIT_QUERY}, {RULE_ACTION}
@@ -4069,6 +4100,9 @@ def rehearse(binary, dsn, owner, app, worker):
     # REDUCERS_ROOT. Examine the private footer before repair can hide drift.
     for _ in range(2):
         for reducer in (
+            "drive_file_lock.sql",
+            "import_export.sql",
+            "migration_apply_mail_object.sql",
             "identity_source_batch_begin.sql",
             "jmap_mailbox.sql",
             "jmap_email.sql",

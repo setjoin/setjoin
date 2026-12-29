@@ -111,6 +111,7 @@ BEGIN
     ('public.drain_outbound_hot()', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
     ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)', true, true, false, false, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
     ('public.drive_file_restore_prepare(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.drive_file_restore_source(bigint,bigint,bigint)', true, true, false, false, false, NULL),
@@ -137,6 +138,7 @@ BEGIN
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
     ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true, false, false, false, NULL),
+    ('public.import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
     ('public.jmap_calendar_event_get(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
@@ -205,6 +207,8 @@ BEGIN
     ('public.meeting_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)', true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)', false, true, true, true, false, NULL),
+    ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)', false, true, true, true, false, NULL),
     ('public.get_queue_summary(text)', true, true, false, false, false, NULL),
     ('public.list_queue(text,text,integer,integer)', true, true, false, false, false, NULL),
     ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
@@ -332,7 +336,7 @@ BEGIN
   END IF;
   -- End V036 EAS evidence.
 
-  -- V023 created two invokers with PostgreSQL's default PUBLIC execution.
+  -- V023 created three invokers with PostgreSQL's default PUBLIC execution.
   -- Only a pristine installer can still have that first-load ACL. The
   -- application and worker grants are repaired separately after replacement.
   IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36)
@@ -351,7 +355,8 @@ BEGIN
         g.grantee IN (p.proowner, 'setjoin_app'::regrole, 'setjoin_worker'::regrole)
         OR (r.worker_owned AND r.is_definer AND g.grantee = 'setjoin_owner'::regrole)
         OR (v_bootstrap AND p.proowner = v_owner AND g.grantee = 0
-            AND r.signature IN ('public.meeting_join(bigint,bigint)',
+            AND r.signature IN ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)',
+                                'public.meeting_join(bigint,bigint)',
                                 'public.meeting_admit(bigint,bigint)'))
       )
    ORDER BY r.signature LIMIT 1;
@@ -659,6 +664,434 @@ ALTER TABLE public.eas_device_partnerships VALIDATE CONSTRAINT eas_activation_hi
 -- Existing message identities and MIME remain untouched. The validated
 -- outer Message-ID is optional IMAP metadata and can repeat across rows.
 ALTER TABLE public.messages ADD COLUMN imap_append_message_id text;
+
+-- Source: sql/reducers/import_export.sql
+
+-- #19. Drop only the exact older forms. Their trailing defaults would
+-- otherwise make existing positional and named imports ambiguous (42725).
+DROP FUNCTION IF EXISTS public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT);
+DROP FUNCTION IF EXISTS public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT, BIGINT, BIGINT);
+
+CREATE OR REPLACE FUNCTION public.import_message(
+  p_mailbox_id     BIGINT,
+  p_tag_id         BIGINT,        -- NULL = Inbox tag
+  p_message_id     TEXT,
+  p_subject        TEXT,
+  p_from_addr      TEXT,
+  p_from_name      TEXT,
+  p_to_addrs       JSONB,
+  p_cc_addrs       JSONB,
+  p_bcc_addrs      JSONB,
+  p_in_reply_to    TEXT,
+  p_references_hdr TEXT,
+  p_body_text      TEXT,
+  p_body_html      TEXT,
+  p_size_bytes     BIGINT,
+  p_is_read        BOOL,
+  p_is_flagged     BOOL,
+  p_raw_ref        TEXT,
+  p_date           TIMESTAMPTZ,   -- receipt date, falling back to sent time then now()
+  p_user_id        BIGINT DEFAULT NULL,  -- vestigial, never passed; signature stability only
+  p_list_id        TEXT DEFAULT NULL,
+  p_actor_id       BIGINT DEFAULT NULL,  -- NULL = system path (migration) → skip predicate
+  p_domain_scope   BIGINT DEFAULT NULL,  -- caller's admin domain scope (0/NULL = none)
+  p_sent_at        TIMESTAMPTZ DEFAULT NULL
+) RETURNS BIGINT
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_tag_id      BIGINT;
+  v_tag_name    TEXT;
+  v_thread_id   TEXT;
+  v_imap_uid    BIGINT;
+  v_message_id  BIGINT;
+  v_received_at TIMESTAMPTZ := COALESCE(p_date, p_sent_at, now());
+BEGIN
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+
+  -- 1. Resolve tag (default to Inbox). A supplied tag id MUST belong to the target
+  -- mailbox: this runs on the BYPASSRLS worker pool, so an unowned tag id would
+  -- otherwise write messages.folder_id pointing at another mailbox's tag (a
+  -- cross-mailbox trust-boundary leak inside the privileged reducer).
+  IF p_tag_id IS NOT NULL THEN
+    v_tag_id := p_tag_id;
+    SELECT name INTO v_tag_name FROM tags WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
+    IF v_tag_name IS NULL THEN
+      RAISE EXCEPTION 'Tag % does not belong to mailbox %', v_tag_id, p_mailbox_id
+        USING ERRCODE = 'BZ002', HINT = jsonb_build_object('type', 'forbidden', 'mailbox_id', p_mailbox_id)::TEXT;
+    END IF;
+  ELSE
+    v_tag_id := get_tag_id('Inbox', p_mailbox_id);
+    v_tag_name := 'Inbox';
+    IF v_tag_id IS NULL THEN
+      RAISE EXCEPTION 'Mailbox has no Inbox tag'
+        USING ERRCODE = 'BZ008', HINT = jsonb_build_object('type', 'missing_inbox', 'mailbox_id', p_mailbox_id)::TEXT;
+    END IF;
+  END IF;
+
+  -- 2. Threading
+  v_thread_id := compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, p_mailbox_id);
+
+  -- 3. IMAP UID (tag-based)
+  v_imap_uid := next_imap_uid_for_tag(v_tag_id);
+
+  -- 3a. Quota enforcement
+  IF NOT check_quota(p_mailbox_id, p_size_bytes) THEN
+    RAISE EXCEPTION 'Mailbox over quota'
+      USING ERRCODE = 'BZ001', HINT = jsonb_build_object('type', 'over_quota', 'mailbox_id', p_mailbox_id)::TEXT;
+  END IF;
+
+  -- 3b. Serialize with Mark-and-Sweep GC / orphan cleanup (#551) in the same
+  -- transaction that inserts the message row (holding the lock through COMMIT).
+  IF p_raw_ref IS NOT NULL AND p_raw_ref <> '' AND p_raw_ref !~ E'[\r\n]' THEN
+    PERFORM pg_catalog.pg_advisory_xact_lock(public.blob_gc_lock_key(p_raw_ref));
+  END IF;
+
+  -- 4. Insert message — statement-level authorization lives in this SELECT's
+  -- WHERE (round 3/4): the actor claims ride INTO the reducer so authority is
+  -- re-resolved LIVE at INSERT time, not at the route seam. p_actor_id IS NULL
+  -- is the system path (migration orchestration — no human actor) and skips
+  -- the predicate; actor 0 (unauthenticated fallback) matches no assignment
+  -- and fails closed. A revocation during a slow upload inserts ZERO rows,
+  -- RETURNING yields nothing, v_message_id stays NULL, and the caller reports
+  -- the message failed — it is never inserted on stale authority.
+  INSERT INTO messages (
+    mailbox_id, folder_id,
+    message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs,
+    in_reply_to, references_hdr,
+    body_text, body_html,
+    size_bytes, is_read, is_flagged,
+    raw_ref, thread_id, imap_uid,
+    received_at, sent_at,
+    list_id
+  )
+  SELECT
+    p_mailbox_id, v_tag_id,
+    p_message_id, p_subject, p_from_addr, p_from_name,
+    COALESCE(p_to_addrs, '[]'::JSONB),
+    COALESCE(p_cc_addrs, '[]'::JSONB),
+    COALESCE(p_bcc_addrs, '[]'::JSONB),
+    p_in_reply_to, p_references_hdr,
+    p_body_text, p_body_html,
+    p_size_bytes, COALESCE(p_is_read, FALSE), COALESCE(p_is_flagged, FALSE),
+    p_raw_ref, v_thread_id, v_imap_uid,
+    v_received_at, COALESCE(p_sent_at, v_received_at),
+    normalize_list_id(p_list_id)
+  WHERE (
+    p_actor_id IS NULL
+    OR admin_can_reach_mailbox(p_actor_id, p_domain_scope, p_mailbox_id)
+  )
+  RETURNING id INTO v_message_id;
+
+  -- 5.+6. Tag + notify connected clients — ONLY when a row was actually
+  -- inserted; the revocation no-op path must leave no side effects.
+  IF v_message_id IS NOT NULL THEN
+    -- Register bare 64-hex raw body in public.blobs atomically under the held
+    -- per-sha256 advisory lock (never on the revoked-authority no-op path).
+    IF p_raw_ref IS NOT NULL AND p_raw_ref ~ '^[0-9a-f]{64}$' THEN
+      PERFORM public.blob_gc_register_and_reactivate(
+        p_raw_ref,
+        p_raw_ref,
+        GREATEST(COALESCE(p_size_bytes, 0), 0),
+        'message/rfc822'
+      );
+    END IF;
+
+    -- Add tag (trigger handles counters)
+    PERFORM tag_message(v_message_id, v_received_at, v_tag_name, p_mailbox_id, 'import', TRUE);
+
+    -- Notify connected clients
+    PERFORM app_notify(
+      'tag:' || p_mailbox_id,
+      jsonb_build_object(
+        'event', 'imported',
+        'message_id', v_message_id,
+        'tag_id', v_tag_id
+      )::TEXT
+    );
+  END IF;
+
+  RETURN v_message_id;
+END;
+$$;
+
+-- Changing the argument list creates a new function with fresh privileges.
+REVOKE ALL ON FUNCTION public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT, BIGINT, BIGINT, TIMESTAMPTZ)
+  FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.import_message(
+  BIGINT, BIGINT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT,
+  TEXT, TEXT, BIGINT, BOOL, BOOL, TEXT, TIMESTAMPTZ, BIGINT, TEXT, BIGINT, BIGINT, TIMESTAMPTZ)
+  TO setjoin_app, setjoin_worker;
+
+GRANT CREATE ON SCHEMA public TO setjoin_worker;
+
+-- Source: sql/reducers/migration_apply_mail_object.sql
+
+CREATE OR REPLACE FUNCTION public.migration_apply_mail_object_v2(
+  p_job_id bigint,
+  p_operation_id uuid,
+  p_source_object_id text,
+  p_source_version text,
+  p_source_folder_id text,
+  p_source_change text,
+  p_content_hash text,
+  p_tag_id bigint,
+  p_message_id text,
+  p_subject text,
+  p_from_addr text,
+  p_from_name text,
+  p_to_addrs jsonb,
+  p_cc_addrs jsonb,
+  p_bcc_addrs jsonb,
+  p_in_reply_to text,
+  p_references_hdr text,
+  p_body_text text,
+  p_body_html text,
+  p_size_bytes bigint,
+  p_is_read boolean,
+  p_is_flagged boolean,
+  p_raw_ref text,
+  p_date timestamptz,
+  p_sent_at timestamptz
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_instance_id uuid;
+  v_mailbox_id bigint;
+  v_user_id bigint;
+  v_existing public.migration_source_objects%ROWTYPE;
+  v_operation public.migration_object_operations%ROWTYPE;
+  v_target_id bigint;
+  v_target_received_at timestamptz;
+  v_removed_bytes bigint;
+  v_had_existing boolean := false;
+  v_outcome text;
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE='Migration worker required';
+  END IF;
+  -- Lock only the mailbox during discovery. Recheck the binding under the
+  -- job lock before locking the instance, matching migration_source_bind.
+  SELECT m.id, m.user_id INTO v_mailbox_id, v_user_id
+    FROM public.mailboxes m
+    JOIN public.migration_jobs j ON j.target_mailbox_id=m.id AND j.user_id=m.user_id
+   WHERE j.id=p_job_id FOR UPDATE OF m;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Migration target mailbox is missing'
+      USING ERRCODE='BZ270', HINT=jsonb_build_object('type','notFound','job_id',p_job_id)::text;
+  END IF;
+  PERFORM 1 FROM public.migration_jobs j
+   WHERE j.id=p_job_id AND j.target_mailbox_id=v_mailbox_id AND j.user_id=v_user_id
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE serialization_failure USING MESSAGE='Migration target binding changed';
+  END IF;
+  SELECT i.id INTO v_instance_id FROM public.migration_source_instances i
+   WHERE i.job_id=p_job_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Migration source instance is not bound'
+      USING ERRCODE='BZ265', HINT='Call migration_source_bind first';
+  END IF;
+  IF p_source_object_id IS NULL OR p_source_object_id = ''
+     OR p_source_change NOT IN ('upsert','move','delete') THEN
+    RAISE EXCEPTION 'Invalid source object envelope' USING ERRCODE='BZ265';
+  END IF;
+
+  INSERT INTO public.migration_object_operations (
+    operation_id, job_id, source_instance_id, object_type, source_object_id,
+    source_version, source_folder_id, source_change, content_hash, state)
+  VALUES (p_operation_id, p_job_id, v_instance_id, 'mail', p_source_object_id,
+    COALESCE(p_source_version,''), COALESCE(p_source_folder_id,''), p_source_change,
+    p_content_hash, 'accepted')
+  ON CONFLICT (operation_id) DO NOTHING;
+
+  SELECT * INTO v_operation FROM public.migration_object_operations
+   WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id
+   FOR UPDATE;
+  IF NOT FOUND OR v_operation.object_type <> 'mail'
+     OR v_operation.source_object_id <> p_source_object_id
+     OR v_operation.source_version <> COALESCE(p_source_version,'')
+     OR v_operation.source_change <> p_source_change
+     OR v_operation.content_hash IS DISTINCT FROM p_content_hash THEN
+    RAISE EXCEPTION 'Migration operation replay conflict' USING ERRCODE='BZ266';
+  END IF;
+  IF v_operation.state = 'completed' THEN
+    RETURN jsonb_build_object('replayed',true,'outcome','replayed','targetKind',v_operation.target_kind,
+      'targetId',v_operation.target_id);
+  END IF;
+
+  SELECT * INTO v_existing FROM public.migration_source_objects
+   WHERE source_instance_id = v_instance_id AND object_type='mail'
+     AND source_object_id = p_source_object_id FOR UPDATE;
+  v_had_existing := FOUND;
+
+  IF FOUND AND v_existing.source_version = COALESCE(p_source_version,'')
+     AND ((p_source_change = 'delete' AND v_existing.projection_state='tombstoned')
+       OR (p_source_change <> 'delete' AND v_existing.projection_state='applied'
+           AND v_existing.source_folder_id=COALESCE(p_source_folder_id,''))) THEN
+    UPDATE public.migration_object_operations SET state='completed',
+      target_kind=v_existing.target_kind, target_id=v_existing.target_id,
+      completed_at=now() WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
+    RETURN jsonb_build_object('replayed',true,'outcome','unchanged','targetKind',v_existing.target_kind,
+      'targetId',v_existing.target_id);
+  END IF;
+
+  -- Graph message delta is folder-scoped. During a move, the destination
+  -- upsert and old-folder removal can arrive in either order. Once an applied
+  -- object names a different current folder, the old-folder removal is stale
+  -- evidence and must not tombstone the destination projection.
+  IF v_had_existing AND p_source_change='delete'
+     AND v_existing.projection_state='applied'
+     AND v_existing.source_folder_id<>'' AND COALESCE(p_source_folder_id,'')<>''
+     AND v_existing.source_folder_id<>p_source_folder_id THEN
+    UPDATE public.migration_object_operations SET state='completed',
+      target_kind=v_existing.target_kind,target_id=v_existing.target_id,completed_at=now()
+     WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
+    RETURN jsonb_build_object('replayed',false,'outcome','unchanged',
+      'targetKind',v_existing.target_kind,'targetId',v_existing.target_id);
+  END IF;
+
+  IF p_source_change <> 'delete' AND (p_size_bytes IS NULL OR p_size_bytes < 0) THEN
+    RAISE EXCEPTION 'Invalid migration message size'
+      USING ERRCODE='BZ265', HINT=jsonb_build_object('type','invalidArguments','job_id',p_job_id)::text;
+  END IF;
+
+  IF v_had_existing AND v_existing.projection_state='applied' THEN
+    SELECT received_at INTO v_target_received_at FROM public.messages
+     WHERE id=v_existing.target_id AND mailbox_id=v_mailbox_id FOR UPDATE;
+    IF FOUND THEN
+      -- Release live bytes before import_message checks the replacement.
+      -- A local soft delete already released its bytes.
+      DELETE FROM public.messages
+       WHERE id=v_existing.target_id AND received_at=v_target_received_at
+         AND mailbox_id=v_mailbox_id
+       RETURNING CASE WHEN is_deleted THEN 0 ELSE size_bytes END INTO v_removed_bytes;
+      IF v_removed_bytes > 0 THEN
+        UPDATE public.mailboxes SET used_bytes=GREATEST(0,used_bytes-v_removed_bytes)
+         WHERE id=v_mailbox_id;
+      END IF;
+    END IF;
+  END IF;
+
+  IF p_source_change = 'delete' THEN
+    INSERT INTO public.migration_source_objects (
+      source_instance_id,object_type,source_object_id,source_version,
+      source_folder_id,projection_state,target_kind,target_id,content_hash,
+      applied_operation_id,applied_at)
+    VALUES (v_instance_id,'mail',p_source_object_id,COALESCE(p_source_version,''),
+      COALESCE(p_source_folder_id,''),'tombstoned',NULL,NULL,p_content_hash,
+      p_operation_id,now())
+    ON CONFLICT (source_instance_id,object_type,source_object_id) DO UPDATE SET
+      source_version=EXCLUDED.source_version, source_folder_id=EXCLUDED.source_folder_id,
+      projection_state='tombstoned', target_kind=NULL, target_id=NULL,
+      content_hash=EXCLUDED.content_hash, applied_operation_id=EXCLUDED.applied_operation_id,
+      applied_at=now();
+  ELSE
+    -- System migration path (round 4, Astra r13): import_message carries an
+    -- authorization tail (p_actor_id/p_domain_scope). This reducer has no human
+    -- actor, so the tail is passed as explicit NULLs by name — p_actor_id IS NULL
+    -- selects the reducer's system arm that skips the statement-level
+    -- authorization predicate, and named notation pins the tail so positional
+    -- drift can never land an actor in the vestigial p_user_id/p_list_id params
+    -- or resolve against a stale overload.
+    v_target_id := public.import_message(v_mailbox_id,p_tag_id,p_message_id,p_subject,
+      p_from_addr,p_from_name,p_to_addrs,p_cc_addrs,p_bcc_addrs,p_in_reply_to,
+      p_references_hdr,p_body_text,p_body_html,p_size_bytes,p_is_read,p_is_flagged,
+      p_raw_ref,p_date,
+      p_actor_id => NULL, p_domain_scope => NULL, p_sent_at => p_sent_at);
+    -- import_message holds the mailbox lock but only checks headroom.
+    UPDATE public.mailboxes SET used_bytes=used_bytes+p_size_bytes
+     WHERE id=v_mailbox_id AND used_bytes+p_size_bytes <= quota_bytes;
+    IF NOT FOUND OR v_target_id IS NULL THEN
+      RAISE EXCEPTION 'Mailbox over quota'
+        USING ERRCODE='BZ001', HINT=jsonb_build_object('type','over_quota','mailbox_id',v_mailbox_id)::text;
+    END IF;
+
+    INSERT INTO public.migration_source_objects (
+      source_instance_id,object_type,source_object_id,source_version,
+      source_folder_id,projection_state,target_kind,target_id,content_hash,
+      applied_operation_id,applied_at)
+    VALUES (v_instance_id,'mail',p_source_object_id,COALESCE(p_source_version,''),
+      COALESCE(p_source_folder_id,''),'applied','message',v_target_id,p_content_hash,
+      p_operation_id,now())
+    ON CONFLICT (source_instance_id,object_type,source_object_id) DO UPDATE SET
+      source_version=EXCLUDED.source_version, source_folder_id=EXCLUDED.source_folder_id,
+      projection_state='applied', target_kind='message', target_id=EXCLUDED.target_id,
+      content_hash=EXCLUDED.content_hash, applied_operation_id=EXCLUDED.applied_operation_id,
+      applied_at=now();
+  END IF;
+
+  UPDATE public.migration_object_operations SET state='completed',
+    target_kind=CASE WHEN p_source_change='delete' THEN NULL ELSE 'message' END,
+    target_id=CASE WHEN p_source_change='delete' THEN NULL ELSE v_target_id END,
+    completed_at=now() WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
+
+  v_outcome := CASE
+    WHEN p_source_change='delete' THEN 'deleted'
+    WHEN p_source_change='move' THEN 'moved'
+    WHEN v_had_existing AND v_existing.source_folder_id<>COALESCE(p_source_folder_id,'') THEN 'moved'
+    WHEN v_had_existing THEN 'updated'
+    ELSE 'imported'
+  END;
+  RETURN jsonb_build_object('replayed',false,'outcome',v_outcome,'targetKind',
+    CASE WHEN p_source_change='delete' THEN NULL ELSE 'message' END,
+    'targetId',CASE WHEN p_source_change='delete' THEN NULL ELSE v_target_id END);
+END;
+$$;
+
+-- Preserve the exact one-date ABI for older workers, including named calls.
+-- Both entry points use the same operation ledger and transaction.
+CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(
+  p_job_id bigint,
+  p_operation_id uuid,
+  p_source_object_id text,
+  p_source_version text,
+  p_source_folder_id text,
+  p_source_change text,
+  p_content_hash text,
+  p_tag_id bigint,
+  p_message_id text,
+  p_subject text,
+  p_from_addr text,
+  p_from_name text,
+  p_to_addrs jsonb,
+  p_cc_addrs jsonb,
+  p_bcc_addrs jsonb,
+  p_in_reply_to text,
+  p_references_hdr text,
+  p_body_text text,
+  p_body_html text,
+  p_size_bytes bigint,
+  p_is_read boolean,
+  p_is_flagged boolean,
+  p_raw_ref text,
+  p_date timestamptz
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.migration_apply_mail_object_v2(
+    p_job_id,p_operation_id,p_source_object_id,p_source_version,p_source_folder_id,
+    p_source_change,p_content_hash,p_tag_id,p_message_id,p_subject,p_from_addr,p_from_name,
+    p_to_addrs,p_cc_addrs,p_bcc_addrs,p_in_reply_to,p_references_hdr,p_body_text,p_body_html,
+    p_size_bytes,p_is_read,p_is_flagged,p_raw_ref,p_date,NULL::timestamptz);
+END;
+$$;
+
+-- Keep both worker-only entry points in the post-provisioning exclusions.
+ALTER FUNCTION public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz) TO setjoin_worker, setjoin_owner;
+ALTER FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) TO setjoin_worker, setjoin_owner;
+
+REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
 
 -- Source: sql/reducers/blob_gc.sql
 
@@ -2312,6 +2745,134 @@ BEGIN
     'newNodeId', v_kept_node_id);
 END;
 $$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+
+-- Source: sql/reducers/drive_file_lock.sql
+
+CREATE OR REPLACE FUNCTION public.drive_file_lock(
+  p_user_id      bigint,
+  p_node_id      bigint,
+  p_mode         text    DEFAULT 'soft',
+  p_branch_id    bigint  DEFAULT NULL,
+  p_version_id   bigint  DEFAULT NULL,
+  p_device_label text    DEFAULT NULL,
+  p_ttl_minutes  int     DEFAULT 480
+) RETURNS jsonb
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_space_id bigint; v_ttl int; v_existing drive_file_locks%ROWTYPE;
+  v_version_id bigint; v_fresh boolean := false; v_effective_mode text; v_ok boolean;
+BEGIN
+  IF p_mode NOT IN ('soft','hard') THEN
+    RAISE EXCEPTION 'invalid lock mode' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"mode must be soft or hard"}';
+  END IF;
+  v_ttl := LEAST(GREATEST(COALESCE(p_ttl_minutes, 480), 5), 1440);
+
+  SELECT n.space_id INTO v_space_id FROM drive_nodes n
+   WHERE n.id = p_node_id AND n.kind = 'file' AND n.deleted_at IS NULL;
+  IF v_space_id IS NULL THEN
+    RAISE EXCEPTION 'not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+  PERFORM public.drive_require_node_capability(p_user_id,p_node_id,'modify_content');
+  PERFORM public.drive_tree_lock(v_space_id);
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_node_id,'modify_content');
+  PERFORM 1 FROM public.drive_files f JOIN public.drive_nodes n ON n.id = f.node_id
+   WHERE f.node_id = p_node_id AND f.space_id = v_space_id AND n.space_id = v_space_id
+     AND n.deleted_at IS NULL AND n.purged_at IS NULL
+   FOR UPDATE OF f;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+  IF p_branch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM drive_file_branches b
+       WHERE b.id = p_branch_id AND b.file_node_id = p_node_id AND b.status IN ('open','review')) THEN
+    RAISE EXCEPTION 'unknown branch' USING ERRCODE='BZ150',
+      HINT='{"type":"branchError","detail":"branch not open on this file"}';
+  END IF;
+
+  -- An explicit checkout may name an older revision of this file.
+  -- The file and its tree are locked above, as in drive_file_put_version.
+  IF p_version_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.drive_file_versions v
+     WHERE v.id = p_version_id AND v.file_node_id = p_node_id
+       AND v.space_id = v_space_id
+  ) THEN
+    RAISE EXCEPTION 'version does not belong to this file' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"versionId must belong to this file"}';
+  END IF;
+
+  v_version_id := COALESCE(p_version_id,
+    (SELECT COALESCE(b.head_version_id, f.head_version_id)
+       FROM drive_files f LEFT JOIN drive_file_branches b ON b.id = p_branch_id
+      WHERE f.node_id = p_node_id));
+  IF v_version_id IS NULL THEN
+    RAISE EXCEPTION 'file has no version to lock' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"file has no saved version yet"}';
+  END IF;
+
+  SELECT * INTO v_existing FROM drive_file_locks WHERE node_id = p_node_id;
+
+  IF FOUND AND v_existing.user_id <> p_user_id AND v_existing.expires_at > now() THEN
+    RETURN jsonb_build_object('status','held','holderId',v_existing.user_id,
+      'mode',v_existing.mode,'since',v_existing.acquired_at,'expiresAt',v_existing.expires_at,
+      'branchId',v_existing.branch_id);
+  END IF;
+
+  IF FOUND AND v_existing.user_id <> p_user_id THEN          -- expired: takeover
+    DELETE FROM drive_file_locks WHERE node_id = p_node_id;
+    v_fresh := true;
+  ELSIF NOT FOUND THEN
+    v_fresh := true;
+  END IF;
+
+  -- Same-holder re-acquire (AUTOPLAN batch-3 #2, supersedes batch-1 #8's
+  -- literal "renew expires_at only"): ALWAYS renew + refresh branch/version/
+  -- device_label; mode may only ESCALATE. soft->hard is a fresh checkout
+  -- (audited like an acquire); hard + p_mode='soft' keeps 'hard' and just
+  -- renews -- never a silent downgrade. The response always carries the
+  -- EFFECTIVE mode.
+  IF NOT v_fresh AND v_existing.mode = 'soft' AND p_mode = 'hard' THEN
+    v_fresh := true;   -- escalation: audited exactly like a fresh acquire
+  END IF;
+  v_effective_mode := CASE
+    WHEN v_fresh THEN p_mode
+    WHEN v_existing.mode = 'hard' THEN 'hard'
+    ELSE p_mode
+  END;
+
+  INSERT INTO drive_file_locks (node_id, space_id, user_id, branch_id, version_id,
+                                device_label, mode, acquired_at, expires_at)
+  VALUES (p_node_id, v_space_id, p_user_id, p_branch_id, v_version_id,
+          p_device_label, v_effective_mode,
+          CASE WHEN v_fresh THEN now() ELSE v_existing.acquired_at END,
+          now() + make_interval(mins => v_ttl))
+  ON CONFLICT (node_id) DO UPDATE SET
+      mode = v_effective_mode, branch_id = EXCLUDED.branch_id,
+      version_id = EXCLUDED.version_id, device_label = EXCLUDED.device_label,
+      expires_at = EXCLUDED.expires_at
+    WHERE drive_file_locks.user_id = p_user_id
+  RETURNING true INTO v_ok;
+  IF NOT v_ok THEN
+    -- Defense in depth: under the FOR UPDATE serialization above this arm is
+    -- unreachable, but never silently succeed if it somehow is (batch-1 #1).
+    SELECT * INTO v_existing FROM drive_file_locks WHERE node_id = p_node_id;
+    RETURN jsonb_build_object('status','held','holderId',v_existing.user_id,
+      'mode',v_existing.mode,'since',v_existing.acquired_at,'expiresAt',v_existing.expires_at,
+      'branchId',v_existing.branch_id);
+  END IF;
+
+  IF v_fresh THEN
+    PERFORM drive_access_audit(p_user_id, v_space_id, 'lock.acquire', 'node', p_node_id,
+      NULL, jsonb_build_object('mode', v_effective_mode, 'branchId', p_branch_id), NULL, NULL);
+    PERFORM app_notify('drive', json_build_object('spaceId', v_space_id,
+      'kind', 'lock', 'nodeId', p_node_id)::text);             -- presence nudge, not journaled
+  END IF;
+  RETURN jsonb_build_object('status', CASE WHEN v_fresh THEN 'acquired' ELSE 'renewed' END,
+    'expiresAt', now() + make_interval(mins => v_ttl), 'mode', v_effective_mode);
+END;
+$$ LANGUAGE plpgsql;
 
 -- Source: sql/reducers/drive_file_put_version.sql
 
@@ -16024,7 +16585,9 @@ BEGIN
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.
   IF NOT (
-    NOT EXISTS (
+    (SELECT count(*) FROM pg_catalog.pg_proc
+      WHERE pronamespace='public'::regnamespace AND proname='import_message') = 1
+    AND NOT EXISTS (
       SELECT FROM (VALUES
         ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)',
          '424e879850aba8895e6c944d56279022f8415e8aa8882845d000305aa949f69b', 1),
@@ -16072,6 +16635,14 @@ BEGIN
          '770d0e9c39ee3065d1efc89e65a1fc0b69cb53ada91198b13bae71307e371a3b', 1),
         ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)',
          '5f2e98d9d968ab39e029674077f736c4cd3cb8d989aeb47c018839cdc0cacb11', 0),
+        ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)',
+         '5b3cd99443b24d3eeee153aacbaab9c14f50b742c6eed8c96d07a112ad77db09', 5),
+        ('public.import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)',
+         'c40c17774ef937eedf96c4ebfb77e48a10a5c318d1570c8335f8b4d3eeb7fe7a', 5),
+        ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)',
+         '5be6286141c57615e123f475bbf2b632cf2106b64793dd9c1fddfc44e131125e', 0),
+        ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)',
+         '83ee56fd16fa7c02a579a53c628750e4c6620668b0b126d046c7c681f26dff9c', 0),
         ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)',
          '10b74b96828ce3b2cb92a9ec3adfcbb7caf89640d4e418ccad4c7d433d68b0ef', 1),
         ('public.trg_drive_vc_refcount_inc_fn()',
@@ -16097,7 +16668,8 @@ BEGIN
       ) AS wanted(signature,source_sha256,defaults)
       LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
-         OR (p.proname IN ('drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
+         OR (p.proname IN ('drive_file_lock','import_message','migration_apply_mail_object_v2','migration_apply_mail_object',
+                           'drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
                            'jmap_email_submission_get','jmap_email_submission_query','mail_external_approval_decide',
                            'rule_apply_action','send','smtp_submission_reserve','smtp_submission_send','smtp_submit_resolved')
              AND (p.proisstrict OR p.provolatile<>'v'
@@ -16106,11 +16678,14 @@ BEGIN
                     WHEN p.proname='drain_outbound_hot' THEN 'void'
                     WHEN p.proname='mail_external_approval_decide' THEN 'text'
                     WHEN p.proname='rule_apply_action' THEN 'boolean'
-                    WHEN p.proname='send' THEN 'bigint'
+                    WHEN p.proname IN ('send','import_message') THEN 'bigint'
                     WHEN p.proname IN ('smtp_submission_send','smtp_submit_resolved')
                       THEN 'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)'
                     ELSE 'jsonb' END
                   OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE
+                    WHEN p.proname='drive_file_lock' THEN '''soft''::text, NULL::bigint, NULL::bigint, NULL::text, 480'
+                    WHEN p.proname='import_message'
+                      THEN 'NULL::bigint, NULL::text, NULL::bigint, NULL::bigint, NULL::timestamp with time zone'
                     WHEN p.proname='jmap_email_get' THEN 'NULL::text[]'
                     WHEN p.proname='jmap_email_submission_set' THEN 'NULL::jsonb, NULL::jsonb'
                     WHEN p.proname='jmap_email_submission_get' THEN 'NULL::bigint[]'
