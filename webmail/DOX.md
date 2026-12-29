@@ -4179,9 +4179,21 @@ The [pure Stage-0 matrix](src/lib/governance/gaWaveQualificationMatrix.ts) and
 default OFF. Recorded [wave decisions](../docs/agents/PROGRAM_STATUS.md#first-core-ga)
 stay separate from the checklist. W0 still needs administrator review. W4's
 signed V340 evidence cannot qualify the [W6 baseline and first patch](../docs/verification/2026-12-20-first-core-ga-w6.md).
-Core GA remains on hold. Exchange #1 separately requires the customer estate,
-client builds, AD setup and migration and recovery evidence. Live server, UI,
-E2E and customer lab verification remain pending. No result authorizes rollout.
+Core GA remains on hold and is independent of Exchange qualification.
+
+Each Exchange gate requires exactly one receipt marked `passed` with a
+nonblank reference for the same customer estate and deployment. Windows
+Outlook (#11) and the customer decision (#1) must match the scope's nonblank
+`windowsBuild`. The Outlook for Mac sample (#14) and #1 must both match the
+scope's nonblank `macBuild` and `macChannel` exactly. Legacy receipts without
+a channel cannot satisfy either check. A stale Mac sample leaves #14 and #1
+incomplete even if only the channel changed. Windows remains independent.
+A mismatch on the decision alone affects only #1.
+
+The decision also requires all prerequisite gates and matching AD setup,
+migration and recovery plans. Live server, UI, E2E, native client and customer
+lab verification remain pending. The checklist grants no sign-off or rollout
+approval.
 
 #### Standard client mail exchange (A14, #981)
 

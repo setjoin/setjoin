@@ -158,7 +158,9 @@ calls `EwsHost::read` once per position with a single-ID envelope. A host
 opting into `supports_get_item_batch` receives the original envelope once
 and must answer from one snapshot. Both paths validate one typed result per
 position, including duplicates, under a shared 1 MiB response budget.
-Preserve per-item `ErrorAccessDenied`. A missing, extra or mismatched result
+For saved drafts, reuse the `CreateItem` ID and ChangeKey in `IdOnly` reads.
+Keep `ErrorInvalidChangeKey`, `ErrorItemNotFound` and `ErrorAccessDenied`
+in their original positions. A missing, extra or mismatched result
 or an HTTP 401 or 403 withholds the batch.
 A singleton goes directly to the host for projection checks. See the
 [production read and audit contract](../../bins/setjoind/DOX.md#exchange-http).
@@ -238,8 +240,8 @@ implements the [ARCH-048](../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engin
 gate for 4 clients × 7 live journeys. Each pair must appear once. Outlook
 2024 LTSC, Android Outlook and iOS Outlook need evidence for all 21 passes,
 including revocation across all six protocols and zero lost or duplicated
-messages at cutover. The iOS Mail probe reports outcomes separately and
-never blocks GA. V1 excludes public folders (#990), Hybrid deployments,
+messages at cutover. Valid iOS Mail probe outcomes are informational.
+V1 excludes public folders (#990), Hybrid deployments,
 database availability groups and Exchange PowerShell cmdlets.
 The [offline validator](../../../scripts/qualify/exchange_4client_evidence.py)
 reports these fixed exclusions in `v1_exclusions` and always emits
@@ -254,7 +256,13 @@ when it fails.
 (#1530, #1531) with an independently pinned candidate SHA, server build,
 fixture ID and topology. The gate binds each SHA-256-verified JSON object to
 its cell and provenance, requires distinct digests for required passes, then
-checks the matrix. Required cells must carry `"outcome": "pass"` in the payload.
+checks the matrix. In each `verify_bundle` call, every client, including the
+iOS Mail probe, must use one exact `client_build` across all journeys through
+cutover. Builds may differ between clients. A change from that client's first
+accepted build returns `ClientBuildMismatch` at the offending record index
+and withholds the scorecard.
+
+Required cells must carry `"outcome": "pass"` in the payload.
 Use exact enum variant names in JSON. Duplicate keys,
 unknown fields and trailing bytes fail verification. Required AD evidence
 needs a client observation and six distinct protocol probes with 401 or 403
@@ -292,8 +300,10 @@ deadline, even after waiting for the queue lock. Terminal frames have detached
 and still require live authorization. On failure drop the body immediately.
 The next body poll acknowledges the preceding delivery. Until then, a live
 reconnect replays a watermark-advancing page, including Missed, ahead of
-new events. A late poll of the old body cannot acknowledge the replay.
-Revocation clears pending data.
+new events. Once every subscription reopens, the old body cannot acknowledge
+a pending page, even before the first replay poll. A failed or cancelled
+open preserves the old body's ability to acknowledge it. Revocation clears
+pending data.
 
 ### Autodiscover and OAB v4 (#1558)
 
@@ -308,9 +318,10 @@ server's POX URL.
 Parse the full request before resolving distinct nonprimary addresses under
 the verified grant. Require one exact [mailbox match](../http-wire/DOX.md#autodiscover)
 per accepted alias. Preserve SOAP order and repetitions, reporting `InvalidUser`
-or `InvalidSetting` in place. An incomplete first lookup returns 503. Recheck
-all accepted aliases before delivery. A missing, ambiguous or failed recheck
-withholds the entire response with 403.
+or `InvalidSetting` in place. An incomplete first lookup returns 503. A complete
+lookup with zero or multiple matches returns HTTP 404 for v2, POX error code
+`500` or SOAP `InvalidUser`. Recheck all accepted aliases before delivery.
+A missing, ambiguous or failed recheck withholds the entire response with 403.
 
 [AutodiscoverOabService](src/autodiscover_oab_dispatch.rs) checks mailbox
 read access and a nonzero generation before resolving settings for discovery,
@@ -353,9 +364,10 @@ previously verified cache, staged patches and their shared deadline.
 The method rechecks the live grant before returning any `VerifiedUpdate`.
 `Current` keeps the cache without requiring Full bytes, even after patch
 expiry. `Incremental` returns the revision and decoded bytes only after every
-patch verifies. `Full` returns the verified 3.1 wire envelope when the planner
-chooses Full or the chain is unavailable, expired or corrupt. Scope changes
-and sequence rollbacks fail without fallback.
+patch verifies. `Full` returns the verified 3.1 wire envelope when the
+[planner](../http-wire/DOX.md#exchange-gateway-dispatch-1550-1551) chooses Full,
+the cached size is invalid or the chain is unavailable, expired or corrupt.
+Scope changes and sequence rollbacks fail without fallback.
 
 ### Exchange GA-2 Stage A
 
@@ -394,11 +406,13 @@ counter across device deletion. The host persists `SyncState` with a shared
 high-water mark, folder membership and key, per-collection keys and the last
 replay receipt for each scope. Replay requires the same previous SyncKey,
 request bytes, protocol version, final wire PolicyKey and independent grant
-generation. The [dispatcher](src/eas_dispatch.rs) checks the wire key before
-translation and rechecks the live binding after the body read. Never substitute
-a process-local key or reconstruct a saved key from today's offset. Match
-both values and the version on a hierarchy status 9 or collection status 3
-reset before accepting a new zero baseline.
+generation. An exact retry replays the saved bytes without repeating writes,
+even after another collection advances the shared key. A failed continuation
+commit preserves the last receipt. The [dispatcher](src/eas_dispatch.rs)
+checks the wire key before translation and rechecks the live binding after
+the body read. Never substitute a process-local key or reconstruct a saved
+key from today's offset. Match both values and the version on a hierarchy
+status 9 or collection status 3 reset before accepting a new zero baseline.
 
 FolderSync owns the hierarchy checkpoint. Enrolled FolderCreate, FolderUpdate
 and FolderDelete require a live owner's `SyncStore::folder_writer` even on
@@ -535,11 +549,13 @@ MeetingResponse and SendMail. For direct WBXML requests, `handle_command`
 checks device policy, decodes the command and returns 403 on authorization
 failure. MeetingResponse requires an owning user. Only that owner or a
 delegate with explicit `ManageCalendar` authority can respond.
-Resolve the exact pending attendee copy and
-recheck the grant and owner before consuming it. SendMail requires owner
-or `SendAs` authority even on retries. V025 excludes `FullAccess` alone.
-Pass the authenticated actor unchanged to the sender and commit the exact
-ClientId receipt with the submission.
+Resolve the exact pending attendee copy and recheck the grant and owner
+before consuming it. In `handle_command`, a failed writer returns 503.
+An answered copy returns 403 without a second write.
+
+SendMail requires owner or `SendAs` authority even on retries. V025 excludes
+`FullAccess` alone. Pass the authenticated actor unchanged to the sender and
+commit the exact ClientId receipt with the submission.
 
 For each chunk and retry, [`EasAttachmentFetchAdapter::handle_scoped`](src/eas_attachment_fetch_adapter.rs)
 binds the issued reference to a message, checks current read access before

@@ -19,6 +19,12 @@ against a completed job and independently measured inventories.
 allows confirmation of an observed MX switch using the original approval and
 the latest protected journal. The caller supplies the retained evidence.
 
+Before polling, the [PST export planner](src/migration_runner/pst_export_plan.rs)
+checks selected item sizes, then IDs. A volume manifest identifies items
+by ID alone, so each selected ID must occur exactly once in the entire
+mailbox snapshot. Even a filtered copy triggers `DuplicateItemId`. Correct
+the snapshot and rescan. IDs found only in excluded rows may repeat.
+
 [ARCH-048 Journey 7](tests/exchange_ga_journey_7_e2e.rs) (#1531, refs #1526)
 drives the migration engine and write fence with an in-memory mailbox and
 simulated MX switch. It checks interruptions before and after the final
@@ -28,17 +34,25 @@ sanitized IDs to the [evidence verifier](../http-adapters/src/exchange_evidence_
 The EWS adapter tests restart the frozen target and require the latest journal
 head and source reconciliation to finish rollback. The synthetic Ex2019Lab
 cell runs without a database and cannot qualify a release.
+The [durable worker case](tests/exchange_ga_journey_7_e2e/durable_worker.rs)
+uses a disposable PostgreSQL 17+ clone to recheck the full journal and
+Sent-copy settings at restart and MX confirmation.
 
 For [T09 recovery](tests/migration_cutover_e2e.rs) (#20),
-[`verify_recovery`](src/migration_cutover_verify.rs) first checks baseline
-fidelity. Record the switch, acceptance of a new delivery, failure and
-recovery in that order. Replay or restore and reconcile, drain both queues
-and account for each authoritative delivery exactly once across both systems.
-A DNS change alone fails. The nonempty source inventory must establish one
-exact owner for the accepted delivery. An alias, case change or mixed baseline
-produces `Difference::Owner` even if acceptance and recovery agree. Keep any
-loss or content differences alongside it. This offline consistency check
-grants no write authority. The controlled recovery drill remains external.
+[`verify_recovery`](src/migration_cutover_verify.rs) checks one mailbox.
+Apply source folder and tag mappings only when verifying baseline fidelity.
+Record the switch, acceptance of a new delivery, failure and recovery in
+that order. Replay or restore and reconcile. A DNS change alone fails.
+Drain both queues, then reconcile authoritative deliveries across both
+systems using target names. Match each original and the new delivery
+exactly once by ID. Reject blank IDs and preserve whitespace in other IDs.
+
+The originals must establish one exact owner for the accepted delivery.
+An empty or mixed-owner baseline, an alias or a case change yields one
+`Difference::Owner` on the accepted ID even if acceptance and recovery
+agree. Preserve any loss, content or attachment differences alongside it.
+This offline check grants no write authority. The controlled recovery
+drill remains external.
 
 Use [HTTP wire](../http-wire/DOX.md#input) for bounded requests. The
 multipart reader verifies the boundary and reads the whole body before
@@ -346,14 +360,19 @@ an explicit matching `DB_WORKER_DSN` and a separate idle, schema-loaded
 `LANE_TEMPLATE_DB`. The test creates and drops its own database clone and
 uses independent `setjoin_worker` connections for writes and observations.
 
-The [synthetic export](tests/ad_lifecycle_interop/ad_export.rs) replaces
-directory fetch with three observations of one objectGUID. Check creation,
-disable and renamed reactivation against stable user, mailbox and link IDs,
-committed USN cursors, batch events and session revocation. Replaying the
-disable must preserve the original receipt. A competing lease skips fetch,
-duplicate subjects leave no batch, and a second source resumes the same
-blocked `BZ231` match without advancing its cursor. This fixture exercises
-neither live AD/LDAP transport nor login, Outlook or protocol revocation.
+The [synthetic export](tests/ad_lifecycle_interop/ad_export.rs) tracks one
+`objectGUID` through creation, an enabled profile edit, disable and renamed
+reactivation. Check stable user, mailbox and link IDs and committed batch
+events. Disabling the account revokes the session and advances the source
+cursor to USN 105 while the profile retains USN 103. An immediate retry
+preserves its receipt. A late retry leaves the reactivated account at USN 109.
+Two empty polls under a new worker ID each commit a batch at the unchanged
+cursor without replacing the last nonempty receipt.
+
+A competing lease skips fetch, duplicate subjects leave no batch, and a
+second source resumes the same blocked `BZ231` match without advancing its
+cursor. This fixture exercises neither live AD/LDAP transport nor login,
+Outlook or protocol revocation.
 
 ## Slice `user-lifecycle` (#282)
 

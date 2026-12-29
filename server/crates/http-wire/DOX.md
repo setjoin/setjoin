@@ -8,6 +8,14 @@ company, mailbox and generation. It checks the EWS SOAP operation, modern
 ActiveSync command and WBXML root, or exact OAB publication name. The host
 owns protocol enablement, HTTP headers, field decoding and final authorization.
 
+For incremental OAB refresh, [`VerifiedManifest::plan`](src/oab_manifest_verifier.rs)
+checks that the decoded cache length matches the saved revision size.
+Both the planner and [`Manifest::next_patch`](src/oab_binpatch.rs) require
+12 bytes to 128 MiB inclusive. If the manifest retains the Diff that produced
+the cached revision, its uncompressed size must also match. The planner
+returns `FallbackToFullOab` on a size mismatch. Scope mismatches and sequence
+rollbacks remain errors.
+
 ## EWS SOAP dispatch
 
 The [operation table](src/ews_dispatch.rs) owns all SOAP Body names, aliases,
@@ -87,6 +95,9 @@ punctuation rejected in FreeText remains literal there. Charge repeated string
 table references each time. Recheck row scope before counting and paging.
 Requests allow 8192 bytes, 1024 resolved query bytes,
 32 whitespace-separated terms, 64 nodes, depth 8 and inclusive Range 0–99.
+Preserve match order and opaque IDs. Report the actual returned `Range` and
+the full visible `Total`. An empty page keeps `Total`, emits an empty `Result`
+and omits `Range`.
 
 [Body preferences](src/eas_activesync_air_filter.rs) retain `AllOrNone`
 independently of `TruncationSize`. Check each selected rendition against
@@ -238,7 +249,12 @@ shared percent decoder.
 
 ### ActiveSync secondary commands (#1562)
 
-MeetingResponse rejects either proposed time, including on tentative replies.
+The [command adapter](../http-adapters/src/eas_command_adapter.rs) accepts
+proposed times only under EAS 16.1. [`MeetingResponse`](src/eas_meeting_response.rs)
+allows them only on Tentative replies and requires both UTC times with start
+before end. Success includes `CalendarId` for Accept and Tentative and omits
+it for Decline.
+
 ItemOperations and GetAttachment accept only opaque ASCII references matching
 `[A-Za-z0-9_-]+`. Once both endpoints pass validation, a span exceeding the
 wire transfer limit fails before lookup with `TransferTooLarge`.
