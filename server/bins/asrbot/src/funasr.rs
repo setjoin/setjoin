@@ -262,17 +262,19 @@ impl Run {
 
     async fn emit_degraded(&self) -> bool {
         tokio::select! {
-            sent = self.results.send(FunResult { degraded: true, ..FunResult::default() }) => sent.is_ok(),
+            biased;
             _ = self.closed.cancelled() => false,
             _ = self.cancel.cancelled() => false,
+            sent = self.results.send(FunResult { degraded: true, ..FunResult::default() }) => sent.is_ok(),
         }
     }
 
     async fn sleep_or_done(&self, d: Duration) -> bool {
         tokio::select! {
-            _ = tokio::time::sleep(d) => true,
+            biased;
             _ = self.closed.cancelled() => false,
             _ = self.cancel.cancelled() => false,
+            _ = tokio::time::sleep(d) => true,
         }
     }
 }
@@ -341,6 +343,31 @@ impl StreamCloser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn close_wins_over_ready_retry_and_unblocked_degraded_marker() {
+        let (results, mut rx) = mpsc::channel(1);
+        let run = Run {
+            url: String::new(),
+            sample_rate: 16000,
+            wav_name: "track".into(),
+            cancel: CancellationToken::new(),
+            closed: CancellationToken::new(),
+            results,
+        };
+        assert!(run.emit_degraded().await);
+        let marker = run.emit_degraded();
+        let retry = run.sleep_or_done(RECONNECT_BACKOFF);
+        tokio::pin!(marker, retry);
+        assert!(futures_util::poll!(&mut marker).is_pending());
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        tokio::time::sleep(RECONNECT_BACKOFF).await;
+        run.closed.cancel();
+        assert!(rx.try_recv().unwrap().degraded);
+        assert!(!marker.await);
+        assert!(!retry.await);
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn repeated_result_fields_cannot_hide_invalid_types_or_erase_text_with_null() {

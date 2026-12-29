@@ -2,14 +2,15 @@
 
 use crate::support;
 
-use setjoin_asrbot::funasr::Client;
+use setjoin_asrbot::funasr::{Client, Recognizer, StreamHandle};
 use setjoin_asrbot::livekit::Options;
-use setjoin_asrbot::registry::RoomRegistry;
+use setjoin_asrbot::registry::{RoomRegistry, RoomRunner};
 use setjoin_asrbot::session::Sessions;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::fake_funasr::{FakeFunasr, Frame};
 use support::fake_sfu::{FakeSfu, SfuOptions, SignalObs};
+use tokio_util::sync::CancellationToken;
 
 async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -24,6 +25,48 @@ fn loopback_options() -> Options {
         udp_bind: vec!["127.0.0.1:0".into()],
         include_loopback: true,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
+    struct Probe {
+        client: Client,
+        opened: tokio::sync::mpsc::Sender<CancellationToken>,
+    }
+
+    impl Recognizer for Probe {
+        fn stream(&self, cancel: CancellationToken, rate: i64, name: &str) -> StreamHandle {
+            let _ = self.opened.try_send(cancel.clone());
+            self.client.stream(cancel, rate, name)
+        }
+    }
+
+    let funasr = FakeFunasr::start("p", "f").await;
+    let sfu = FakeSfu::start(SfuOptions {
+        silence_frames: 0,
+        leave_after_audio: true,
+        ..SfuOptions::default()
+    })
+    .await;
+    let (opened, mut streams) = tokio::sync::mpsc::channel(1);
+    let probe = Arc::new(Probe {
+        client: Client::new(&funasr.url()),
+        opened,
+    });
+    let retained = Arc::downgrade(&probe);
+    let sessions = Sessions::with_parts(&sfu.url(), 4, probe, loopback_options());
+    let parent = CancellationToken::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        sessions.run(parent.clone(), "meeting-1".into(), "room-token".into()),
+    )
+    .await
+    .expect("server leave ends the session");
+    assert!(!parent.is_cancelled());
+    assert!(streams.try_recv().expect("active stream").is_cancelled());
+    drop(sessions);
+    wait_for("client leave", || sfu.observed.lock().unwrap().left).await;
+    wait_for("room pipeline release", || retained.upgrade().is_none()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

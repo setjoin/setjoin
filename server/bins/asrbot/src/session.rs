@@ -13,7 +13,7 @@ use crate::worker::{
     RtpReader, TrackAdmission, HB_INTERVAL, VAD_HANGOVER_FRAMES, VAD_THRESHOLD,
 };
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -58,19 +58,20 @@ impl Sessions {
 /// gives up on a result task after that long, and a publish that outlived it could land after
 /// the next stream's partials. A connect slower than this loses the early caption, as in Go.
 const PUBLISH_CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
-const _: () = assert!(PUBLISH_CONNECT_WAIT.as_millis() < crate::worker::RESULT_DRAIN_TIMEOUT.as_millis());
+const _: () =
+    assert!(PUBLISH_CONNECT_WAIT.as_millis() < crate::worker::RESULT_DRAIN_TIMEOUT.as_millis());
 
 #[derive(Clone)]
 enum Conn {
     Connecting,
-    Up(Arc<Room>),
+    // Room owns the event handler whose publisher holds this watch receiver.
+    Up(Weak<Room>),
     Failed,
 }
 
 struct Events {
     pipeline: RoomPipeline,
     cancel: CancellationToken,
-    disconnected: CancellationToken,
 }
 
 #[async_trait]
@@ -81,7 +82,7 @@ impl RoomEvents for Events {
     }
 
     fn on_disconnected(&self) {
-        self.disconnected.cancel();
+        self.cancel.cancel();
     }
 }
 
@@ -96,24 +97,27 @@ impl RoomRunner for Sessions {
         let publish: Publish = Arc::new(move |payload: Vec<u8>| {
             let mut watcher = watcher.clone();
             Box::pin(async move {
-                let settled = tokio::time::timeout(
-                    PUBLISH_CONNECT_WAIT,
-                    async {
-                        match watcher.wait_for(|c| !matches!(c, Conn::Connecting)).await {
-                            Ok(c) => c.clone(),
-                            Err(_) => Conn::Failed,
-                        }
-                    },
-                )
+                let settled = tokio::time::timeout(PUBLISH_CONNECT_WAIT, async {
+                    match watcher.wait_for(|c| !matches!(c, Conn::Connecting)).await {
+                        Ok(c) => c.clone(),
+                        Err(_) => Conn::Failed,
+                    }
+                })
                 .await;
                 let current = settled.unwrap_or(Conn::Failed);
                 match current {
-                    Conn::Up(room) => room.publish_data(&payload).await,
+                    Conn::Up(room) => {
+                        let room = room
+                            .upgrade()
+                            .ok_or_else(|| "asrbot: livekit room ended".to_owned())?;
+                        room.publish_data(&payload).await
+                    }
                     _ => Err("asrbot: publish before livekit connect completed".to_owned()),
                 }
             })
         });
-        let disconnected = CancellationToken::new();
+        let media = cancel.child_token();
+        let _stop_media = media.clone().drop_guard();
         let events = Arc::new(Events {
             pipeline: RoomPipeline {
                 room: room.clone(),
@@ -131,8 +135,7 @@ impl RoomRunner for Sessions {
                     opus::Decoder::new().map(|d| Box::new(d) as Box<dyn PcmDecoder>)
                 }),
             },
-            cancel: cancel.clone(),
-            disconnected: disconnected.clone(),
+            cancel: media.clone(),
         });
 
         // Not cancellable, as in Go: a stop that lands during the join leaves the identity
@@ -155,22 +158,17 @@ impl RoomRunner for Sessions {
                 return;
             }
         };
-        let _ = slot.send(Conn::Up(lk_room.clone()));
+        let _ = slot.send(Conn::Up(Arc::downgrade(&lk_room)));
 
         // hb keepalive: stops on an explicit stop AND on a natural disconnect.
-        let hb_cancel = cancel.child_token();
         tokio::spawn(publish_heartbeats(
-            hb_cancel.clone(),
+            media.clone(),
             publish,
             room.clone(),
             HB_INTERVAL,
         ));
 
-        tokio::select! {
-            _ = cancel.cancelled() => {}
-            _ = disconnected.cancelled() => {}
-        }
-        hb_cancel.cancel();
+        media.cancelled().await;
         lk_room.disconnect().await;
     }
 }

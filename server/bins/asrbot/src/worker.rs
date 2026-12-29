@@ -314,12 +314,24 @@ async fn read_results(
             continue;
         }
         let payload = cc_payload(&track_id, &identity, &result.text, result.is_final);
-        if let Some(Err(err)) = cancel
-            .run_until_cancelled(publish(payload.into_bytes()))
-            .await
+        if let Some(Err(err)) =
+            publish_until_cancelled(&cancel, &publish, payload.into_bytes()).await
         {
             log::warn("cc publish failed", &[("room", s(&room)), ("err", s(err))]);
         }
+    }
+}
+
+async fn publish_until_cancelled(
+    cancel: &CancellationToken,
+    publish: &Publish,
+    payload: Vec<u8>,
+) -> Option<Result<(), String>> {
+    // A stop must win even if the publisher becomes writable on the same poll.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = async { publish(payload).await } => Some(result),
     }
 }
 
@@ -348,7 +360,7 @@ pub async fn publish_heartbeats(
             biased;
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {
-                if let Some(Err(err)) = cancel.run_until_cancelled(publish(HB_FRAME_PAYLOAD.to_vec())).await {
+                if let Some(Err(err)) = publish_until_cancelled(&cancel, &publish, HB_FRAME_PAYLOAD.to_vec()).await {
                     log::warn("hb publish failed", &[("room", s(&room)), ("err", s(err))]);
                 }
             }

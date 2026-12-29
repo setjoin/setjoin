@@ -715,10 +715,7 @@ fn spawn_track(inner: &Arc<Inner>, participants: &Arc<Participants>, track: Arc<
         let pump = track.clone();
         tokio::spawn(async move {
             loop {
-                let event = tokio::select! {
-                    event = pump.poll() => event,
-                    _ = closed.cancelled() => None,
-                };
+                let event = next_track_event(&closed, &tx, pump.poll()).await;
                 match event {
                     Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
                         // A full queue drops the packet: media never back-pressures the driver.
@@ -734,6 +731,19 @@ fn spawn_track(inner: &Arc<Inner>, participants: &Arc<Participants>, track: Arc<
             .on_track_subscribed(identity, Box::new(TrackReader { id: track_id, rx }))
             .await;
     });
+}
+
+async fn next_track_event(
+    closed: &CancellationToken,
+    tx: &mpsc::Sender<Vec<u8>>,
+    next: impl std::future::Future<Output = Option<TrackRemoteEvent>>,
+) -> Option<TrackRemoteEvent> {
+    tokio::select! {
+        biased;
+        _ = closed.cancelled() => None,
+        _ = tx.closed() => None,
+        event = next => event,
+    }
 }
 
 struct TrackReader {
@@ -804,4 +814,25 @@ async fn validate(room_url: &str, token: &str) -> Result<(), LkError> {
         text.push_str(&String::from_utf8_lossy(&body));
     }
     Err(LkError(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_a_track_reader_stops_an_idle_pump_even_with_a_full_queue() {
+        let closed = CancellationToken::new();
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(vec![1]).unwrap();
+        let next = next_track_event(&closed, &tx, std::future::pending());
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(rx);
+        assert!(matches!(
+            futures_util::poll!(&mut next),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(!closed.is_cancelled());
+    }
 }
