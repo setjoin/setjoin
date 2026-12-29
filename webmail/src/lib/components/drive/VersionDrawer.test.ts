@@ -527,6 +527,44 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(setLabel).toHaveBeenCalledWith(20, 'Final'));
 	});
 
+	it('isolates pending label saves across file switches and reopening the same file', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		setLabel.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const refresh = vi.fn();
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop,
+			onView: noop, onLabelsChanged: refresh,
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		const input = screen.getByPlaceholderText('e.g. Approved v2');
+		await fireEvent.input(input, { target: { value: 'First' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(setLabel).toHaveBeenCalledWith(20, 'First');
+
+		await rerender({ node: node({ id: 6, headVersionId: 30 }), versions: [version({ id: 30 })] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		expect(screen.getByPlaceholderText('e.g. Approved v2')).not.toHaveAttribute('readonly');
+		await rerender({ node: node(), versions: [version()] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		const current = screen.getByPlaceholderText('e.g. Approved v2');
+		await fireEvent.input(current, { target: { value: 'Second' } });
+		await fireEvent.keyDown(current, { key: 'Enter' });
+		expect(setLabel).toHaveBeenLastCalledWith(20, 'Second');
+		first.resolve();
+		await first.promise;
+		await fireEvent.keyDown(current, { key: 'Enter' });
+		expect(current).toBeInTheDocument();
+		expect(current).toHaveAttribute('readonly');
+		expect(setLabel).toHaveBeenCalledTimes(2);
+		expect(refresh).not.toHaveBeenCalled();
+		second.resolve();
+		await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+	});
+
 	it('offers a Compare button on a non-current row (never on the current one) that opens CompareView against the current version', async () => {
 		listBranches.mockResolvedValue([]);
 		render(VersionDrawer, {

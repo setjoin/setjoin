@@ -270,6 +270,16 @@
 	let addingLabelFor = $state<number | null>(null);
 	let labelValue = $state('');
 	let labelBusy = $state(false);
+	let labelGeneration = 0;
+	$effect(() => {
+		void fileId;
+		void open;
+		void canWrite;
+		addingLabelFor = null;
+		labelValue = '';
+		labelBusy = false;
+		return () => { labelGeneration++; };
+	});
 
 	// ── H0: normalized file history ──────────────────────────────────────────
 	// History is deliberately additive.  The existing version/branch actions
@@ -530,35 +540,36 @@
 	}
 
 	async function submitLabel(versionId: number): Promise<void> {
-		const target = node.id;
+		const generation = labelGeneration;
 		const label = labelValue.trim();
 		if (!label || labelBusy) return;
 		labelBusy = true;
 		try {
 			await api.setLabel(versionId, label);
-			if (target !== node.id) return;
+			if (generation !== labelGeneration) return;
 			if (addingLabelFor === versionId) await finishLabel();
+			if (generation !== labelGeneration) return;
 			notice = { action: 'label', message: 'drive.office.labelSaved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			if (target === node.id) reject('label-' + versionId, e);
+			if (generation === labelGeneration) reject('label-' + versionId, e);
 		} finally {
-			labelBusy = false;
+			if (generation === labelGeneration) labelBusy = false;
 		}
 	}
 
 	async function removeVersionLabel(versionId: number, label: string, trigger: HTMLButtonElement): Promise<void> {
-		const target = node.id;
+		const generation = labelGeneration;
 		try {
 			await api.removeLabel(versionId, label);
-			if (target !== node.id) return;
+			if (generation !== labelGeneration) return;
 			if (document.activeElement === trigger) {
 				trigger.closest('.vd__labels')?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
 			}
 			notice = { action: 'label', message: 'drive.office.labelRemoved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			if (target === node.id) reject('label-' + versionId, e);
+			if (generation === labelGeneration) reject('label-' + versionId, e);
 		}
 	}
 

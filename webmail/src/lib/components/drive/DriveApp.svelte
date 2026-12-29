@@ -290,6 +290,7 @@
 		} catch (e) {
 			if (generation !== asOfGeneration) return;
 			if (isUnauthorizedError(e)) return handleSessionExpired();
+			if (isAccessLostError(e)) exitAsOf();
 			bannerError = driveErrorMessage(e);
 		} finally {
 			if (generation === asOfGeneration) asOfLoading = false;
@@ -540,6 +541,7 @@
 	function replaceListing(nodes: DriveNode[]) {
 		folderAccessLost = false;
 		listing = nodes;
+		if (accessNode && !nodes.some(node => node.id === accessNode?.id)) accessNode = null;
 		if (!selectedFile) return;
 		const fresh = nodes.find(node => node.id === selectedFile?.id);
 		// Shared files can live outside the current folder.
@@ -728,6 +730,7 @@
 		trashedNoticeAction = false;
 		bannerNotice = '';
 		selectedFile = null;
+		accessNode = null;
 		versions = [];
 		versionsError = '';
 		destroyTarget = null;
