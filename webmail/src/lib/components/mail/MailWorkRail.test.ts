@@ -220,6 +220,27 @@ describe('MailWorkRail', () => {
 		}));
 	});
 
+	it('keeps the confirmed delivery option after rejection and allows retrying the same choice', async () => {
+		mocks.prefSet.mockRejectedValueOnce(new Error('Conflict'));
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: false, notificationsEnabled: true, onClose: vi.fn(),
+		});
+		const due = await view.findByLabelText('Due soon');
+		await fireEvent.change(due, { target: { value: 'immediate' } });
+		expect(await view.findByRole('alert')).toBeInTheDocument();
+		expect(due).toHaveValue('digest');
+		expect(due).toBeEnabled();
+
+		mocks.prefsGet.mockResolvedValueOnce([
+			{ category: 'due', delivery: 'immediate', timezone: 'UTC', digestHour: 9, generation: '1' },
+		]);
+		await fireEvent.change(due, { target: { value: 'immediate' } });
+		await vi.waitFor(() => expect(due).toHaveValue('immediate'));
+		expect(mocks.prefSet).toHaveBeenCalledTimes(2);
+		expect(view.queryByRole('alert')).toBeNull();
+	});
+
 	it('queues only a selected, authorized internal target and never accepts a raw typed id', async () => {
 		mocks.get.mockResolvedValue({ accountId: '99', state: '4', list: [{
 			id: 'thread-1', threadId: 'thread-1', status: 'owned', assigneeUserId: '7',
@@ -315,6 +336,27 @@ describe('MailWorkRail', () => {
 		expect(container.textContent).toContain('5m');
 		expect(container.textContent).toContain('4 / 1');
 		expect(container.textContent).not.toContain('actorUserId');
+	});
+
+	it('blocks an empty workweek and saves only the newly selected workday', async () => {
+		mocks.policyGet.mockResolvedValueOnce({ accountId: '99', canManage: true, policy: {
+			version: 1, timezone: 'UTC', weekdayMask: 2, workdayStart: '09:00:00', workdayEnd: '17:00:00',
+			holidays: [], slaMinutes: 480, generation: '1', source: 'mailbox',
+		} });
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: false, onClose: vi.fn(),
+		});
+		const days = await view.findAllByRole('checkbox');
+		const save = view.getByRole('button', { name: 'Save' });
+		expect(days[1]).toBeChecked();
+		await fireEvent.click(days[1]);
+		expect(days[1]).not.toBeChecked();
+		expect(save).toBeDisabled();
+		await fireEvent.click(days[2]);
+		expect(save).toBeEnabled();
+		await fireEvent.click(save);
+		expect(mocks.policySet).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ weekdayMask: 4 }));
 	});
 
 	it('lets only a policy manager save a generation-bound business calendar', async () => {

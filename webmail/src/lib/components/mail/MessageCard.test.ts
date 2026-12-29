@@ -8,6 +8,7 @@ import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
 import { addressBooks } from '$lib/stores/contacts';
+import { imageTrust } from '$lib/stores/imageTrust.svelte';
 import { endMailLogin } from '$lib/offline/personalSession';
 import { showToast } from '$lib/components/ui';
 import { t } from '$lib/i18n';
@@ -264,6 +265,46 @@ describe('MessageCard external identity label', () => {
 });
 
 describe('MessageCard tracker banner (U3 Item A)', () => {
+	it.each(['no logout', 'logout before receipt', 'logout before Undo'])('binds image approval and Undo to the original sender and login (%s)', async scenario => {
+		vi.mocked(showToast).mockClear();
+		const approval = Promise.withResolvers<void>();
+		const add = vi.spyOn(imageTrust, 'add').mockReturnValue(approval.promise);
+		const remove = vi.spyOn(imageTrust, 'remove').mockResolvedValue(undefined);
+		try {
+			const email = makeEmail('<p>Photo</p><img src="https://example.test/photo.jpg">');
+			const view = render(MessageCard, {
+				email, expanded: true, onToggle: noop, onReply: noop, onForward: noop,
+			});
+			await fireEvent.click(view.getByText('Show HTML'));
+			await fireEvent.click(view.getByText(t('inbox.images_always')));
+			expect(add).toHaveBeenCalledExactlyOnceWith('sender@example.com');
+			await view.rerender({ email: { ...email, keywords: { $flagged: true } } });
+			expect(view.queryByText('Load images')).toBeNull();
+			await view.rerender({ email: { ...email, from: [{ email: 'other@example.test' }] } });
+			expect(view.getByText('Load images')).toBeVisible();
+
+			if (scenario === 'logout before receipt') endMailLogin();
+			approval.resolve();
+			await approval.promise;
+			if (scenario === 'logout before receipt') {
+				expect(showToast).not.toHaveBeenCalled();
+				return;
+			}
+			expect(showToast).toHaveBeenCalledExactlyOnceWith(
+				t('inbox.images_always_toast', { sender: 'sender@example.com' }),
+				expect.objectContaining({ onAction: expect.any(Function) }),
+			);
+			if (scenario === 'logout before Undo') endMailLogin();
+			const options = vi.mocked(showToast).mock.calls[0][1];
+			if (typeof options === 'object') await options?.onAction?.();
+			if (scenario === 'logout before Undo') expect(remove).not.toHaveBeenCalled();
+			else expect(remove).toHaveBeenCalledExactlyOnceWith('sender@example.com');
+		} finally {
+			add.mockRestore();
+			remove.mockRestore();
+		}
+	});
+
 	it('shows "N trackers blocked" plus an escape hatch when the body carries a tracker pixel', async () => {
 		const email = makeEmail('<img src="https://sendgrid.net/open.gif" width="1" height="1"><p>hi</p>');
 		const { getByText, findByText } = render(MessageCard, {
