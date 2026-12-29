@@ -340,6 +340,34 @@ describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', (
 		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
 	});
 
+	it.each(['overlap', 'changed total'])('restarts Scheduled paging on %s and keeps unique message keys', async reason => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: ['s1'], total: 2, position: 0 })
+			.mockResolvedValueOnce(reason === 'overlap' ? { ids: ['s1'], total: 2, position: 1 }
+				: { ids: [], total: 1, position: 1 })
+			.mockResolvedValueOnce({ ids: ['s2', 's3'], total: 2, position: 0 });
+		emailSubmissionGet.mockResolvedValueOnce([{ id: 's1', emailId: 'old', sendAt: '2026-07-01T10:00:00Z' }])
+			.mockResolvedValueOnce([{ id: 's2', emailId: 'new' }, { id: 's3', emailId: 'new' }]);
+		emailGet.mockResolvedValueOnce([em('old')]).mockResolvedValueOnce([em('new'), em('new')]);
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(emailSubmissionQuery.mock.calls.map(call => call[1])).toEqual([undefined, 1, undefined]);
+		expect(s.threadList.map(row => row.id)).toEqual(['new']);
+		expect(s.scheduledMap).toEqual({});
+		expect(s.currentPosition).toBe(2);
+		expect(s.hasMore).toBe(false);
+	});
+
+	it('stops paging when Scheduled returns no IDs at the current position', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: [], total: 1, position: 0 });
+		await s.loadEmails();
+		expect(s.hasMore).toBe(false);
+		expect(emailSubmissionGet).not.toHaveBeenCalled();
+	});
+
 	it('handles empty reset and appends a later scheduled page without sendAt', async () => {
 		const s = new InboxStore();
 		s.view = 'scheduled';
@@ -1309,7 +1337,13 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 });
 
 describe('InboxStore follow-up reads', () => {
-	it.each(['snippet', 'detail', 'write'])('withdraws shared mail on a current %s denial', async source => {
+	it.each([
+		['snippet', 'forbidden'],
+		['detail', 'forbidden'],
+		['write', 'forbidden'],
+		['snippet', 'urn:ietf:params:jmap:error:forbidden'],
+		['detail', 'urn:ietf:params:jmap:error:accountNotFound'],
+	])('withdraws shared mail on a current %s denial (%s)', async (source, jmapType) => {
 		const s = new InboxStore();
 		s.accountOverride = 'team';
 		s.mailboxes = MAILBOXES;
@@ -1318,7 +1352,7 @@ describe('InboxStore follow-up reads', () => {
 		s.selectedEmail = row;
 		s.threadEmails = [row];
 		const workspace = s.workspaceSignal;
-		const denial = Object.assign(new Error('denied'), { jmapType: 'forbidden' });
+		const denial = Object.assign(new Error('denied'), { jmapType });
 		if (source === 'snippet') {
 			s.rawSearch = 'report';
 			emailQuery.mockResolvedValueOnce({ ids: ['a'], total: 1, position: 0 });

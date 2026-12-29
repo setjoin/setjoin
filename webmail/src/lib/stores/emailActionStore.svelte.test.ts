@@ -294,6 +294,22 @@ describe('EmailActionStore.dispatch — archive', () => {
 		expect(host.loadEmails).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([true, false])('withdraws only the current shared workspace on denied Undo (current: %s)', async active => {
+		const revokeSharedMailbox = vi.fn();
+		const host = makeHost({ accountOverride: 'team', revokeSharedMailbox });
+		const store = new EmailActionStore(host);
+		const snap = asSnap(await store.dispatch({ type: 'archive', email: inboxMember('e1') }));
+		const write = Promise.withResolvers<never>();
+		emailSet.mockReturnValueOnce(write.promise);
+		const undoing = store.undo(snap!);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		if (!active) host.accountOverride = 'other';
+		write.reject(new JmapMethodError('urn:ietf:params:jmap:error:forbidden'));
+		await undoing;
+		if (active) expect(revokeSharedMailbox).toHaveBeenCalledExactlyOnceWith('team');
+		else expect(revokeSharedMailbox).not.toHaveBeenCalled();
+	});
+
 	it('ignores Undo once the original workspace has closed, even with the same account ID', async () => {
 		const host = makeHost({ accountOverride: 'team' });
 		const store = new EmailActionStore(host);
@@ -1015,6 +1031,13 @@ describe('EmailActionStore.cancelReply', () => {
 		expect(emailSubmissionCancel).toHaveBeenCalledWith('eReply', '41');
 		expect(emailSubmissionCancel).toHaveBeenCalledOnce();
 		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it('withdraws the shared workspace on a denied reply cancellation', async () => {
+		const host = makeHost({ accountOverride: 'team' });
+		emailSubmissionCancel.mockRejectedValueOnce(new JmapMethodError('accountNotFound'));
+		await expect(new EmailActionStore(host).cancelReply('reply')).resolves.toBe(false);
+		expect(host.accessRevoked).toBe(true);
 	});
 
 	it('reports a failed cancellation without retrying', async () => {

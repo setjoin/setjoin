@@ -244,11 +244,12 @@ export async function fetchTaskOrder(isCurrent: () => boolean): Promise<Task[]> 
 		}
 		return batch.list;
 	} catch (error) {
-		if (!current()) throw new DOMException('Task view retired', 'AbortError');
-		if (isTaskAccessLoss(error)) {
+		const active = current();
+		if (!login.aborted && revision === resetRevision && isTaskAccessLoss(error)) {
 			tasksLoadSeq++;
 			tasks.set([]);
 		}
+		if (!active) throw new DOMException('Task view retired', 'AbortError');
 		throw error;
 	}
 }

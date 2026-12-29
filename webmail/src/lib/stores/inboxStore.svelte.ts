@@ -73,7 +73,9 @@ const INBOX_PUSH_TYPES = ['Email', 'Mailbox'] as const;
 const RESYNC_MAX_CHANGES = 64;
 
 function sharedReadDenied(error: unknown): boolean {
-	return isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden');
+	return isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden') ||
+		isJmapMethodError(error, 'urn:ietf:params:jmap:error:accountNotFound') ||
+		isJmapMethodError(error, 'urn:ietf:params:jmap:error:forbidden');
 }
 
 /** Email/query sort whitelist — must match jmap_email.sql's ORDER BY CASE
@@ -524,13 +526,20 @@ export class InboxStore {
 				);
 				if (!current()) return;
 				const subIds = subResult.ids;
+				if (!reset && (subIds.some(id => this.#pageIds.has(id)) ||
+					(this.#pageTotal !== undefined && subResult.total !== undefined && subResult.total !== this.#pageTotal))) {
+					return this.loadEmails(true, syncExec);
+				}
 				if (subIds.length > 0) {
 					const submissions = await emailSubmissionGet(subIds, signal);
 					if (!current()) return;
-					const emailIds = submissions.map((s) => s.emailId);
-					const fetched = await emailGet(emailIds, undefined, signal);
+					const visible = new SvelteSet(this.emails.map(row => row.id));
+					const emailIds = [...new SvelteSet(submissions.map(s => s.emailId))].filter(id => !visible.has(id));
+					const fetched = emailIds.length ? inQueryOrder(emailIds, await emailGet(emailIds, undefined, signal)) : [];
 					if (!current()) return;
 					syncExec?.fence?.assertCommitAllowed();
+					for (const id of subIds) this.#pageIds.add(id);
+					this.#pageTotal = subResult.total;
 					fetched.forEach(flags.apply);
 					this.emails = reset ? fetched : [...this.emails, ...fetched];
 					const next = { ...this.scheduledMap };
@@ -543,7 +552,7 @@ export class InboxStore {
 				}
 				this.currentPosition = (subResult.position ?? this.currentPosition) + subIds.length;
 				this.totalEmails = subResult.total ?? 0;
-				this.hasMore = this.currentPosition < this.totalEmails;
+				this.hasMore = subIds.length > 0 && this.currentPosition < this.totalEmails;
 			} else if ((!this.online || offline.effectiveOffline) && !this.tagFilter && this.view === 'inbox' && !this.accountOverride) {
 				// Only the unfiltered personal Inbox has local membership data.
 				this.#emailState = null;

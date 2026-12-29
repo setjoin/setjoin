@@ -444,7 +444,7 @@ export class CalendarActionStore {
 				}
 			}
 			committed = true;
-			this.scopePending = null;
+			if (this.scopePending === pending) this.scopePending = null;
 			await this.#host.reload();
 			return null;
 		} catch (e) {
@@ -454,7 +454,7 @@ export class CalendarActionStore {
 			if (dragPatch && snap) {
 				this.rollbackDrag(snap, dragPatch);
 			}
-			this.scopePending = null;
+			if (this.scopePending === pending) this.scopePending = null;
 			throw e;
 		} finally {
 			this.saving = false;
@@ -464,6 +464,7 @@ export class CalendarActionStore {
 
 	private cancelScope(): null {
 		const pending = this.scopePending;
+		if (pending?.dragPatch && this.#applyingScopeDrag) return null;
 		this.scopePending = null;
 		if (pending?.dragPatch && pending.snapshot) {
 			// INVARIANT (a) — drag rollback path 3 of 3: dismissing the recurring-scope

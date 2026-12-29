@@ -876,6 +876,23 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		expect(c.galQuery).toBe('');
 	});
 
+	it('keeps Reply-To unresolved until a group supplies one bare address', async () => {
+		const c = new ComposeStore();
+		const member = { name: 'Alex', email: 'one@example.test' };
+		c.replyTo = 'team@example.test';
+		c.onGalInput('replyTo', c.replyTo);
+		vi.mocked(expandGroup).mockResolvedValueOnce([member, { name: '', email: 'two@example.test' }]);
+		await c.pickGroup({ id: 'g1', name: 'Team', memberCount: 2 });
+		expect(c.replyTo).toBe('team@example.test');
+		expect(c.expandingGroup).toBe(true);
+		c.onGalInput('replyTo', c.replyTo);
+		vi.mocked(expandGroup).mockResolvedValueOnce([member]);
+		await c.pickGroup({ id: 'g2', name: 'Solo', memberCount: 1 });
+		expect(c.expandingGroup).toBe(false);
+		expect(c.buildMsg(null).replyTo).toEqual([{ email: member.email }]);
+		c.teardown();
+	});
+
 	it('replaces a Bcc query with the complete group and rejects malformed or superseded expansions', async () => {
 		const c = new ComposeStore();
 		const group = { id: 'g1', name: 'Team', memberCount: 2 };
@@ -1490,11 +1507,32 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		c.teardown();
 	});
 
-	it.each(['save', 'stage', 'submit'] as const)('retains the original draft on an unconfirmed %s receipt', async phase => {
+	it('refuses a changed primary before writing an ordinary personal draft', async () => {
 		const c = restoredReply();
+		c.inReplyTo = '';
+		c.replyAccountId = null;
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('72'));
+		await expect(c.saveDraft(null)).resolves.toBe('failed');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		c.teardown();
+	});
+
+	it.each([
+		['save', true], ['stage', true], ['submit', true],
+		['save', false], ['stage', false], ['submit', false],
+	] as const)('retains the original draft on an unconfirmed %s receipt (reply: %s)', async (phase, reply) => {
+		const c = restoredReply();
+		if (!reply) {
+			c.inReplyTo = '';
+			c.replyAccountId = null;
+		}
 		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
 		if (phase === 'save') {
-			vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: '82' } } } });
+			vi.mocked(emailSet).mockResolvedValueOnce({
+				kind: 'online', response: { ...(!reply && { accountId: '72' }), created: { 'draft-1': { id: '82' } } },
+			});
 			await expect(c.saveDraft(null)).resolves.toBe('unknown');
 		} else {
 			vi.mocked(emailSet).mockResolvedValueOnce({
@@ -1508,7 +1546,7 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(emailSet).toHaveBeenCalledTimes(1);
 		expect(emailSubmissionSet).toHaveBeenCalledTimes(phase === 'submit' ? 1 : 0);
 		expect(c.editingDraftId).toBe('81');
-		expect(c.inReplyTo).toBe('52');
+		expect(c.inReplyTo).toBe(reply ? '52' : '');
 		expect(c.pendingDelivery).toBe('unknown');
 		c.teardown();
 	});
@@ -1556,25 +1594,23 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		{ id: 'tag', name: 'Archive', role: 'archive' },
 	])('files $name on the accepted Sent id and retries only filing after an unconfirmed patch', async label => {
 		const c = new ComposeStore();
-		c.primaryId = 'owner';
+		c.primaryId = '71';
 		c.mailboxes = [...MAILBOXES, label].map(folder => ({
-			...folder, accountId: 'owner',
+			...folder, accountId: '71',
 			myRights: { mayAddItems: true, mayRemoveItems: true, mayRename: folder.id === label.id }
 		}));
-		vi.mocked(loadSession).mockResolvedValue({
-			primaryAccounts: { 'urn:ietf:params:jmap:mail': 'owner' }, accounts: { owner: { isPersonal: true } },
-		} as never);
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
 		vi.mocked(mailboxGet).mockResolvedValue(c.mailboxes);
 		expect(await c.sentCopy.refresh()).toBe(true);
 		c.sendTags = ['tag'];
 		await expect(c.createAndSubmit(null, '', 'custom', 30)).rejects.toThrow();
 		expect(emailSet).not.toHaveBeenCalled();
 		vi.mocked(emailSet)
-			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', created: { 'email-1': { id: 'stage' } } } })
-			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { other: null } } })
-			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { sent: null } } });
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'email-1': { id: 'stage' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', updated: { other: null } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', updated: { sent: null } } });
 		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
-			kind: 'online', response: { accountId: 'owner', created: { 'sub-1': { id: 'sent' } } },
+			kind: 'online', response: { accountId: '71', created: { 'sub-1': { id: 'sent' } } },
 		});
 		const result = await c.createAndSubmit(null, 'me@example.test', 'now', 30);
 		if (!('copy' in result) || !result.copy) throw new Error('Missing filing receipt');
@@ -1592,7 +1628,7 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(result.copy.filed).toBe(true);
 		expect(emailSubmissionSet).toHaveBeenCalledTimes(1);
 		for (const attempt of [2, 3]) {
-			expect(emailSet).toHaveBeenNthCalledWith(attempt, null, { sent: { 'mailboxIds/tag': true } }, null, 'owner', guarded);
+			expect(emailSet).toHaveBeenNthCalledWith(attempt, null, { sent: { 'mailboxIds/tag': true } }, null, '71', guarded);
 		}
 	});
 
@@ -1847,6 +1883,24 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 5)).rejects.toBeInstanceOf(SubmissionMarkerError);
 		expect(emailSet).toHaveBeenCalledTimes(2);
 		expect(emailSet).toHaveBeenLastCalledWith(null, null, ['stage'], null, guarded);
+	});
+
+	it('stops cleanup when the first destroy confirms a different personal account', async () => {
+		const c = restoredReply();
+		c.inReplyTo = '';
+		c.replyAccountId = null;
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'email-1': { id: 'stage' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '72', destroyed: ['stage'] } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: '71', notCreated: { 'sub-1': { type: 'overQuota', description: '' } } },
+		});
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toBeInstanceOf(SubmissionMarkerError);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSet).toHaveBeenLastCalledWith(null, null, ['stage'], '71', guarded);
+		expect(c.editingDraftId).toBe('81');
+		c.teardown();
 	});
 
 	it('rechecks the same login after the first staged destroy', async () => {

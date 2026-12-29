@@ -472,7 +472,7 @@ describe('CalendarActionStore.dispatch — applyScope', () => {
 		expect(host.reload).not.toHaveBeenCalled();
 	});
 
-	it('preserves a committed recurring drag when the subsequent reload fails', async () => {
+	it.each([false, true])('preserves a committed recurring drag when the subsequent reload fails (cancel during save: %s)', async cancel => {
 		const host = makeHost();
 		host.reload.mockRejectedValueOnce(new Error('refresh failed'));
 		const store = new CalendarActionStore(host);
@@ -483,15 +483,38 @@ describe('CalendarActionStore.dispatch — applyScope', () => {
 			snapshot: SNAP,
 		});
 
-		await expect(
-			store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) }),
-		).rejects.toThrow('refresh failed');
+		const applying = store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) });
+		if (cancel) await store.dispatch({ type: 'cancelScope' });
+		await expect(applying).rejects.toThrow('refresh failed');
 
 		expect(updateOccurrence).toHaveBeenCalledWith(SNAP.id, SNAP.start, 'this', MOVED);
 		expect(host.patchEventTimes).not.toHaveBeenCalled();
 		expect(store.scopePending).toBeNull();
 		expect(store.saving).toBe(false);
 		expect(store.isDragBusy(SNAP.id)).toBe(false);
+	});
+
+	it.each([false, true])('keeps a newer drag pending when an older scoped edit settles (rejected: %s)', async rejected => {
+		const host = makeHost();
+		const store = new CalendarActionStore(host);
+		const write = Promise.withResolvers<void>();
+		updateOccurrence.mockReturnValueOnce(write.promise);
+		store.requestScope(ev('other', { recurrenceRule: 'FREQ=DAILY' }));
+		const applying = store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({ title: 'x' }) });
+		await expect(store.dispatch({
+			type: 'dragCommit', event: ev(SNAP.id, { ...MOVED, recurrenceRule: 'FREQ=WEEKLY' }),
+			patch: MOVED, snapshot: SNAP,
+		})).resolves.toEqual({ scopeRequired: true });
+		if (rejected) {
+			write.reject(new Error('rejected'));
+			await expect(applying).rejects.toThrow('rejected');
+		} else {
+			write.resolve();
+			await applying;
+		}
+		expect(store.scopePending?.event.id).toBe(SNAP.id);
+		await store.dispatch({ type: 'cancelScope' });
+		expect(host.patchEventTimes).toHaveBeenCalledExactlyOnceWith(SNAP.id, SNAP.start, SNAP.end);
 	});
 
 	it('a rejected scope-apply from the edit-form entry does NOT patch the grid (nothing was dragged)', async () => {

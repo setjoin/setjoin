@@ -17,7 +17,7 @@ vi.mock('$lib/jmap/client', async (importOriginal) => ({
 	taskSet: (...a: unknown[]) => taskSet(...a),
 }));
 
-import { computeReorderSortOrder, createTask, deleteTask, fetchTasks, loadTasks, myDaySnapshot, reset, tasks, updateTask } from './tasks';
+import { computeReorderSortOrder, createTask, deleteTask, fetchTaskOrder, fetchTasks, loadTasks, myDaySnapshot, reset, tasks, updateTask } from './tasks';
 import { authenticated, authInitializing, user } from './auth';
 import { jmapSession, sessionResolved } from './session';
 import { endMailLogin } from '$lib/offline/personalSession';
@@ -501,6 +501,30 @@ describe('fetchTasks and loadTasks isolation', () => {
 		finish([mkTask('late')]);
 		await expect(newer).resolves.toBe(false);
 		expect(get(tasks)).toEqual([]);
+	});
+
+	it.each(['view', 'reset', 'logout'])('limits a late order denial to the same session after %s retirement', async reason => {
+		loadSession.mockResolvedValueOnce(session);
+		const denied = Promise.withResolvers<never>();
+		jmapCall.mockReturnValueOnce(denied.promise);
+		let current = true;
+		const order = fetchTaskOrder(() => current);
+		await vi.waitFor(() => expect(jmapCall).toHaveBeenCalledOnce());
+		current = false;
+		if (reason === 'reset') reset();
+		if (reason === 'logout') endMailLogin();
+		tasks.set([mkTask('visible')]);
+		const rows = Promise.withResolvers<Task[]>();
+		taskQuery.mockResolvedValueOnce(['late']);
+		taskGet.mockReturnValueOnce(rows.promise);
+		const loading = loadTasks();
+		await vi.waitFor(() => expect(taskGet).toHaveBeenCalledOnce());
+		denied.reject({ jmapType: 'forbidden' });
+		await expect(order).rejects.toMatchObject({ name: 'AbortError' });
+		expect(get(tasks)).toEqual(reason === 'view' ? [] : [mkTask('visible')]);
+		rows.resolve([mkTask('late')]);
+		await expect(loading).resolves.toBe(reason !== 'view');
+		expect(get(tasks)).toEqual(reason === 'view' ? [] : [mkTask('late')]);
 	});
 
 	it.each(['reset', 'logout'])('ignores a delayed denial from before %s', async reason => {

@@ -205,6 +205,12 @@ export class EmailActionStore {
 		return { account, signal, current };
 	}
 
+	private revokeIfDenied(scope: Scope | undefined, error: unknown) {
+		if (!scope?.account || !scope.current() || !sharedWriteDenied(error)) return;
+		if (this.host.revokeSharedMailbox) this.host.revokeSharedMailbox(scope.account);
+		else this.host.accessRevoked = true;
+	}
+
 	async dispatch(action: EmailAction, allowed: Current = () => true): Promise<DispatchResult> {
 		const email = 'email' in action ? action.email : undefined;
 		const id = action.type === 'cancelScheduled' ? action.emailId : action.email.id;
@@ -224,10 +230,7 @@ export class EmailActionStore {
 			if (result && 'emailId' in result) this.#undoScopes.set(result, scope);
 			return result;
 		} catch (e) {
-			if (scope.account && scope.current() && sharedWriteDenied(e)) {
-				if (this.host.revokeSharedMailbox) this.host.revokeSharedMailbox(scope.account);
-				else this.host.accessRevoked = true;
-			}
+			this.revokeIfDenied(scope, e);
 			throw e;
 		} finally {
 			if (this.#active.get(key) === scope.current) this.#active.delete(key);
@@ -271,10 +274,11 @@ export class EmailActionStore {
 
 	/** Replay the inverse JMAP patch for a captured snapshot (the toast's Undo). */
 	async undo(snap: Snapshot, onError?: (error: unknown) => void): Promise<void | PendingEdit> {
+		let scope = this.#undoScopes.get(snap);
 		try {
 			if (this.#usedUndo.has(snap)) return;
 			this.#usedUndo.add(snap);
-			const scope = this.#undoScopes.get(snap) ?? this.capture(() => true);
+			scope ??= this.capture(() => true);
 			requireCurrent(scope.current);
 			const update: Record<string, unknown> = Object.create(null);
 			if (snap.archived) {
@@ -292,6 +296,7 @@ export class EmailActionStore {
 			requireCurrent(scope.current);
 			await this.host.loadEmails();
 		} catch (error) {
+			this.revokeIfDenied(scope, error);
 			if (this.#undoScopes.get(snap)?.current()) onError?.(error);
 		}
 	}
@@ -299,14 +304,16 @@ export class EmailActionStore {
 	// The toast owns its one-shot guard and the original mailbox predicate.
 	// Direct calls without a toast remain limited to the store's initial scope.
 	async cancelReply(submissionId: string, allowed: Current = this.#initialMailbox, sourceAccount?: string): Promise<boolean> {
+		let scope: Scope | undefined;
 		try {
-			const scope = this.capture(allowed);
+			scope = this.capture(allowed);
 			const account = sourceAccount ?? scope.account;
 			const receipt = await emailSubmissionCancel(submissionId, account);
 			requireCurrent(scope.current);
 			requireCancellation(receipt, submissionId, account);
 			return true;
-		} catch {
+		} catch (error) {
+			if (sourceAccount === undefined || sourceAccount === scope?.account) this.revokeIfDenied(scope, error);
 			return false;
 		}
 	}
