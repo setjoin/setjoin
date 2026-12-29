@@ -104,14 +104,21 @@ pub(super) fn open(input: &[u8]) -> Result<Parts> {
     }
     if let Some(xml) = parts.get(ITEM_RELS) {
         let doc = parse(xml, RELS, "Relationships")?;
+        let mut ids = BTreeSet::new();
         for link in doc
             .root_element()
             .children()
             .filter(roxmltree::Node::is_element)
         {
+            let id = link.attribute("Id").unwrap_or_default();
             if !link.has_tag_name((RELS, "Relationship"))
+                || crate::package::qualified_binding(link, &["Id", "Type", "Target", "TargetMode"])
+                || id.is_empty()
+                || id.contains(char::is_whitespace)
+                || !ids.insert(id)
                 || link.attribute("Type") != Some(&format!("{OFFICE}/customXmlProps"))
                 || link.attribute("Target") != Some("itemProps1.xml")
+                || archive.index_for_name_raw(PROPS.as_bytes()).is_none()
                 || link
                     .attribute("TargetMode")
                     .is_some_and(|m| m != "Internal")

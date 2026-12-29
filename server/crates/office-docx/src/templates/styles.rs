@@ -165,6 +165,17 @@ impl Styles {
                 styles.get(Kind::Paragraph, next)?;
             }
         }
+        if let Some(text) = parts.xml.get(crate::package::SETTINGS_PART) {
+            let settings = admission::parse(text)?;
+            for (name, kind) in [
+                ("defaultTableStyle", Kind::Table),
+                ("clickAndTypeStyle", Kind::Paragraph),
+            ] {
+                if let Some(id) = value(settings.root_element(), name)? {
+                    styles.get(kind, id)?;
+                }
+            }
+        }
         // Header/footer text stays opaque during editing, but its references
         // must still resolve after replacing the style sheet.
         for (path, text) in &parts.xml {

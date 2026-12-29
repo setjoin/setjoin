@@ -684,6 +684,40 @@ fn template_switch_cannot_orphan_abstract_numbering_style_links() -> Result<(), 
 }
 
 #[test]
+fn template_switch_cannot_orphan_settings_styles() -> Result<(), Error> {
+    let donor = package(parts());
+    TemplateDocument::open(&donor)?;
+    for (setting, kind) in [
+        ("defaultTableStyle", "table"),
+        ("clickAndTypeStyle", "paragraph"),
+    ] {
+        let mut files = parts();
+        files.insert(
+            SETTINGS.into(),
+            support::settings_xml(&format!("<w:{setting} w:val='Custom'/>")),
+        );
+        replace(
+            &mut files,
+            STYLE,
+            "</w:styles>",
+            &format!("<w:style w:type='{kind}' w:styleId='Custom'/></w:styles>"),
+        );
+        let original = package(files);
+        let mut doc = TemplateDocument::open(&original)?;
+        assert_eq!(
+            doc.apply(Change::Template(&donor)),
+            Err(Error::Missing {
+                kind: "style",
+                id: "Custom".into()
+            })
+        );
+        assert_eq!(doc.save(), original);
+        assert!(!doc.undo()?);
+    }
+    Ok(())
+}
+
+#[test]
 fn template_switch_cannot_orphan_control_character_styles() -> Result<(), Error> {
     let mut files = parts();
     replace(

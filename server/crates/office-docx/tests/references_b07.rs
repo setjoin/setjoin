@@ -712,6 +712,45 @@ fn retarget_and_delete_group_members_preserve_field_formatting_and_switches() {
 }
 
 #[test]
+fn source_properties_require_valid_relationships_and_target() -> Result<(), ReferenceError> {
+    let store = format!("<b:Sources xmlns:b='{B}'/>");
+    let make = |binding: &str, copies: usize, with_props: bool| {
+        let link = format!(
+            "<Relationship {binding} Target='itemProps1.xml' \
+             Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps'/>"
+        );
+        let rels = format!(
+            "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'>\
+             {}</Relationships>",
+            link.repeat(copies)
+        );
+        let mut parts = vec![
+            (STORE, store.as_bytes()),
+            ("customXml/_rels/item1.xml.rels", rels.as_bytes()),
+        ];
+        if with_props {
+            parts.push(("customXml/itemProps1.xml", b"<properties/>"));
+        }
+        package_with_parts(BODY, &parts)
+    };
+    let valid = make("Id='props'", 1, true);
+    assert_eq!(Doc::open(&valid)?.save()?, valid);
+    for input in [
+        make("", 1, true),
+        make("Id='two words'", 1, true),
+        make("Id='props'", 2, true),
+        make("Id='props' xmlns:x='urn:other' x:Id='props'", 1, true),
+        make("Id='props'", 1, false),
+    ] {
+        assert!(matches!(
+            Doc::open(&input),
+            Err(ReferenceError::Unsupported("source relationships"))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_deleted_source_part_reports_every_reference_and_can_be_rebuilt() {
     let mut doc = Doc::open(&package_with_body(BODY)).unwrap();
     doc.upsert_source(&source("lost", "A", "Title")).unwrap();

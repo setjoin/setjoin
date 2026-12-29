@@ -64,7 +64,9 @@ impl Context {
             let ty = rel.attribute("Type").unwrap_or_default();
             let target = rel.attribute("Target").unwrap_or_default();
             if !rel.has_tag_name((PACKAGE_RELS_NS, "Relationship"))
-                || id.trim().is_empty()
+                || package::qualified_binding(rel, &["Id", "Type", "Target", "TargetMode"])
+                || id.is_empty()
+                || id.contains(char::is_whitespace)
                 || id.len() > 256
                 || ty.is_empty()
                 || target.is_empty()

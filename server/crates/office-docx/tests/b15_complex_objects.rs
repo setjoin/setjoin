@@ -451,6 +451,22 @@ fn active_parts_and_content_types_are_classified_independently() {
 }
 
 #[test]
+fn reject_ambiguous_relationship_bindings_and_whitespace_ids() {
+    for (part, xml) in [
+        ("_rels/.rels", support::package_rels()),
+        (RELS, support::document_rels()),
+    ] {
+        for binding in ["Id='split id'", "Id='rId1' xmlns:x='urn:other' x:Id='rId1'"] {
+            let links = xml.replacen(r#"Id="rId1""#, binding, 1);
+            assert_eq!(
+                refuses(&package(MATH, &[(part, links.as_bytes())])),
+                ObjectError::Invalid("relationship")
+            );
+        }
+    }
+}
+
+#[test]
 fn reject_non_opc_relationship_paths_without_a_canonical_twin() {
     for path in [
         "word/charts/_RELS/chart1.xml.rels",
