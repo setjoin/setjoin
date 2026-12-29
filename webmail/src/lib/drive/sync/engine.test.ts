@@ -234,6 +234,11 @@ async function makeHarness(
 	return { engine, http, store, index, advanceClock: (ms: number) => (clock += ms) };
 }
 
+async function sha256(text: string) {
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 function meta(overrides: Partial<NodeMeta> = {}): NodeMeta {
 	return {
 		nodeId: 1,
@@ -307,7 +312,7 @@ describe('SyncEngine — local upsert -> chunk dedup -> putVersion', () => {
 			nodeId: 100,
 			relPath: 'a (conflict bobs-laptop 2026-07-09).txt',
 		});
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(1);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(1);
 		expect((await index.issues(1)).map((i) => i.code)).toEqual(['name-collision']);
 	});
 
@@ -348,7 +353,7 @@ describe('SyncEngine — local upsert -> chunk dedup -> putVersion', () => {
 		expect(store.movedCalls[0]).toEqual({ nodeId: 0, oldRel: 'a.txt', newRel: 'a (conflict bobs-laptop 2026-07-09).txt' });
 		expect(store.movedCalls.at(-1)?.newRel).toBe('a (conflict bobs-laptop 2026-07-09) -20.txt');
 		expect(store.removedPaths).toEqual(['a (conflict bobs-laptop 2026-07-09) -20.txt']);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
 		expect((await index.issues(1)).map((i) => i.code)).toEqual(['name-collision']);
 	});
 
@@ -806,7 +811,7 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 
 		expect(http.createNodeCalls).toEqual([]);
 		expect(store.removedPaths).toEqual(['denied.txt']);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
 		expect((await index.issues(1)).map((issue) => issue.code)).toContain('traverse-only');
 	});
 
@@ -831,7 +836,7 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 		expect(store.revokeCalls).toEqual([{ nodeId: 7, forceQuarantine: true }]);
 		expect(store.putLocalCalls.at(-1)).toMatchObject({ nodeId: 7, plan: { contentSha256: 'server-sha' } });
 		expect(http.putVersionCalls).toEqual([]);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
 		expect((await index.issues(1)).map((issue) => issue.code)).toContain('permission-denied');
 	});
 
@@ -903,7 +908,7 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 		expect(http.putVersionCalls).toEqual([]);
 		expect(store.revokeCalls).toEqual([{ nodeId: 7, forceQuarantine: true }]);
 		expect(await index.getNode(7)).toBeNull();
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
 		expect(await index.getSyncState(1)).toEqual({
 			version: 2, contentState: '6', accessCursor: 'acl-new', aclEpoch: '2',
 		});
@@ -924,7 +929,7 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 			version: 2, contentState: '5', accessCursor: 'acl-old', aclEpoch: '1',
 		});
 		expect(await index.getNode(7)).not.toBeNull();
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(1);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(1);
 	});
 
 	it('purges the whole local space when both content and visibility return 404 after terminal revocation', async () => {
@@ -1325,6 +1330,123 @@ describe('SyncEngine — stale cursor triggers a windowed full resync', () => {
 });
 
 describe('SyncEngine — crash-safe resume', () => {
+	it('restores one removed head and keeps its edit through Retry-After', async () => {
+		class MirrorStore extends MemContentStore {
+			override async remove(nodeId: number) {
+				await super.remove(nodeId);
+				this.manifests.delete(nodeId);
+			}
+		}
+		const spaceId = 1;
+		const nodeId = 1;
+		const relPath = 'memo.txt';
+		const { engine, http, store, index, advanceClock } = await makeHarness({
+			includesHead: (node, path) => node.spaceId === spaceId && node.nodeId === nodeId && path === relPath,
+		}, new MirrorStore());
+		const pending = () => index.due(Number.MAX_SAFE_INTEGER, 10, spaceId);
+		const original = await sha256('memo');
+		const edit = await sha256('edit');
+		const live = meta({
+			spaceId, nodeId, name: relPath, headVersionId: 5, contentSha256: original, sizeBytes: 4,
+			capabilities: ['read_metadata', 'download', 'modify_content'],
+		});
+		const baseline = {
+			spaceId, nodeId, relPath, diskSha256: original, diskSize: 4, diskMtimeMs: null,
+			baseVersionId: 5, materializedOfVersion: null,
+		};
+		await index.setCursor(spaceId, '10');
+		await index.upsertNode(live);
+		await index.upsertMirror(baseline);
+		store.manifests.set(nodeId, { contentSha256: original, size: 4, chunks: [{ sha256: original, size: 4 }] });
+
+		http.changesBySince.set('10', {
+			resync: false, newState: '11', changed: [{ nodeId, op: 'trash', seq: 11 }], hasMore: false,
+		});
+		http.nodesMetaMap.set(nodeId, { ...live, deletedAt: '2026-07-09T00:00:00Z' });
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, downloaded: 0, issues: 0 });
+		expect(store.removedNodes).toEqual([nodeId]);
+		expect(store.manifests.size).toBe(0);
+		expect(await index.getMirror(nodeId)).toBeNull();
+		expect(await index.getCursor(spaceId)).toBe('11');
+
+		http.changesBySince.set('11', {
+			resync: false, newState: '12', changed: [{ nodeId, op: 'restore', seq: 12 }], hasMore: false,
+		});
+		http.nodesMetaMap.set(nodeId, live);
+		store.putLocalThrowsOnce = true;
+		await expect(engine.syncOnce()).rejects.toThrow('simulated crash mid-apply');
+		expect(await index.getCursor(spaceId)).toBe('11');
+		expect(await index.getMirror(nodeId)).toBeNull();
+		expect(store.manifests.size).toBe(0);
+		expect(await pending()).toEqual([]);
+
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, downloaded: 1, issues: 0 });
+		expect(await index.getCursor(spaceId)).toBe('12');
+		expect(await index.getMirror(nodeId)).toEqual(baseline);
+		expect(store.manifests.get(nodeId)).toMatchObject({ contentSha256: original, size: 4 });
+		http.changesBySince.set('12', { resync: false, newState: '12', changed: [], hasMore: false });
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, downloaded: 0, issues: 0 });
+		expect(store.putLocalCalls).toEqual([{ nodeId, plan: { headVersionId: 5, contentSha256: original, size: 4 } }]);
+		expect(await index.nodeIds(spaceId)).toEqual([nodeId]);
+		expect(http.putVersionCalls).toEqual([]);
+		expect(await pending()).toEqual([]);
+
+		const manifest = { contentSha256: edit, size: 4, chunks: [{ sha256: edit, size: 4 }] };
+		store.manifests.set(nodeId, structuredClone(manifest));
+		http.presentChunks.add(edit);
+		await engine.onLocalChange({ kind: 'upsert', relPath });
+		const queued = await pending();
+		expect(queued).toEqual([{
+			id: expect.any(Number), spaceId, kind: 'upsert', payload: { nodeId }, attempts: 0, nextAttemptMs: 0,
+		}]);
+
+		const attempts: Array<{ url: string; method?: string; body: unknown }> = [];
+		let commits = 0;
+		const transport = new DriveHttp(async (url, init) => {
+			attempts.push({ url, method: init?.method, body: JSON.parse(String(init?.body)) });
+			if (attempts.length === 1) {
+				return new Response(null, { status: 429, headers: { 'Retry-After': '7' } });
+			}
+			commits++;
+			return Response.json({
+				versionId: 6, headVersionId: 6, conflict: false, branchId: null, wormPending: false,
+			}, { status: 201 });
+		}, '');
+		http.putVersion = transport.putVersion.bind(transport);
+		const request = {
+			url: '/files/1/versions', method: 'POST',
+			body: { baseVersionId: 5, contentSha256: edit, size: 4, manifest: manifest.chunks, deviceLabel: 'bobs-laptop' },
+		};
+		async function runDeferredPass() {
+			expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, downloaded: 0, issues: 0 });
+			expect(attempts).toEqual([request]);
+			expect(commits).toBe(0);
+			expect(await pending()).toEqual([{ ...queued[0], attempts: 1, nextAttemptMs: 1_007_000 }]);
+			expect(await index.getMirror(nodeId)).toEqual(baseline);
+			expect(store.manifests.get(nodeId)).toEqual(manifest);
+			expect(await index.getCursor(spaceId)).toBe('12');
+		}
+		await runDeferredPass();
+		advanceClock(6_999);
+		await runDeferredPass();
+		advanceClock(1);
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 1, downloaded: 0, issues: 0 });
+		expect(await pending()).toEqual([]);
+		expect(await index.getMirror(nodeId)).toEqual({ ...baseline, baseVersionId: 6, diskSha256: edit });
+
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, downloaded: 0, issues: 0 });
+		expect(attempts).toEqual([request, request]);
+		expect(commits).toBe(1);
+		expect(await pending()).toEqual([]);
+		expect(await index.getCursor(spaceId)).toBe('12');
+		expect(await index.nodeIds(spaceId)).toEqual([nodeId]);
+		expect(http.createNodeCalls).toEqual([]);
+		expect(store.putLocalCalls).toHaveLength(1);
+		expect(store.renamedToSibling).toEqual([]);
+		expect(store.materializedVersions).toEqual([]);
+		expect(store.pushedChunks).toEqual([]);
+	});
+
 	it('a throw mid-apply leaves the cursor unmoved; re-running the same batch converges exactly once', async () => {
 		const { engine, http, store, index } = await makeHarness();
 		await index.setCursor(1, '5');
@@ -1349,6 +1471,39 @@ describe('SyncEngine — crash-safe resume', () => {
 });
 
 describe('SyncEngine — upload rejections', () => {
+	it('keeps the same row across repeated throttles and unconfirmed version responses', async () => {
+		const { engine, http, store, index, advanceClock } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'memo.txt' });
+		const nodeId = http.nextCreatedId - 1;
+		const digest = await sha256('edit');
+		store.manifests.set(nodeId, { contentSha256: digest, size: 4, chunks: [{ sha256: digest, size: 4 }] });
+		http.presentChunks.add(digest);
+		const pending = () => index.due(Number.MAX_SAFE_INTEGER, 10, 1);
+		const [queued] = await pending();
+		const baseline = await index.getMirror(nodeId);
+		const responses = [
+			new Response(null, { status: 429, headers: { 'Retry-After': 'Thu, 01 Jan 1970 00:16:47 GMT' } }),
+			new Response(null, { status: 429, headers: { 'Retry-After': 'invalid' } }),
+			new Response(null, { status: 429 }),
+			Response.json({ versionId: 6, conflict: false }, { status: 202 }),
+			Response.json({}, { status: 201 }),
+		];
+		let calls = 0;
+		const transport = new DriveHttp(async () => responses[calls++], '');
+		http.putVersion = transport.putVersion.bind(transport);
+
+		// The date sets the first deadline. Subsequent failures use the journal's backoff.
+		for (const [i, delay] of [7_000, 4_000, 8_000, 16_000, 32_000].entries()) {
+			expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 0 });
+			expect(calls).toBe(i + 1);
+			const nextAttemptMs = advanceClock(delay);
+			expect(await pending()).toEqual([{ ...queued, attempts: i + 1, nextAttemptMs }]);
+			expect(await index.getMirror(nodeId)).toEqual(baseline);
+		}
+	});
+
 	it('a 4xx (BZ148 quota) records an issue and dequeues — never retry-loops', async () => {
 		const { engine, http, store, index } = await makeHarness();
 		await index.setCursor(1, '0');
@@ -1370,7 +1525,7 @@ describe('SyncEngine — upload rejections', () => {
 
 		const res = await engine.syncOnce();
 		expect(res.issues).toBe(1);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(0); // dequeued, not retried
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(0); // dequeued, not retried
 		expect((await index.issues(1))[0]).toMatchObject({ code: 'quota', relPath: 'big.bin' });
 	});
 
@@ -1395,7 +1550,7 @@ describe('SyncEngine — upload rejections', () => {
 
 		const res = await engine.syncOnce();
 		expect(res.issues).toBe(1);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(0); // dequeued (ack), not retried
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(0); // dequeued (ack), not retried
 		expect((await index.issues(1))[0]).toMatchObject({ code: 'locked-file', relPath: 'locked.docx' });
 	});
 
@@ -1421,7 +1576,7 @@ describe('SyncEngine — upload rejections', () => {
 		const res = await engine.syncOnce();
 		expect(http.putVersionCalls).toHaveLength(1);
 		expect(res.issues).toBe(0); // not an issue yet — it's a transient failure
-		expect(await index.due(1_000_000, 10)).toHaveLength(0); // in backoff, not immediately due
+		expect(await index.due(1_000_000, 10, 1)).toHaveLength(0); // in backoff, not immediately due
 		expect(await index.hasPendingUpsert(1)).toBe(true);
 	});
 
@@ -1446,10 +1601,6 @@ describe('SyncEngine — upload rejections', () => {
 		const owner = await makeRoot(1);
 		const sibling = await makeRoot(2);
 
-		async function sha256(text: string) {
-			const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-			return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-		}
 		const nodeId = 71;
 		const relPath = 'draft.txt';
 		const base = await sha256('base');
@@ -1551,7 +1702,7 @@ describe('SyncEngine — selective sync', () => {
 	it('excludes a local change from ever being enqueued', async () => {
 		const { engine, index } = await makeHarness({ isExcluded: (p) => p.startsWith('big/') });
 		await engine.onLocalChange({ kind: 'upsert', relPath: 'big/movie.mp4' });
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(0);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(0);
 	});
 
 	it('excludes a remote feed op from content download but keeps the metadata mirror whole', async () => {
@@ -2113,7 +2264,7 @@ describe('SyncEngine — bounded issue ledger (unbounded-retry-ledger hardening)
 
 		const res = await engine.syncOnce();
 		expect(res.issues).toBe(1);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
 		expect((await index.issues(1)).map((i) => i.code)).toEqual(['name-collision']);
 	});
 
@@ -2164,10 +2315,10 @@ describe('SyncEngine — bounded issue ledger (unbounded-retry-ledger hardening)
 
 		await engine.onLocalChange({ kind: 'upsert', relPath: 'doc.md' });
 		expect(await index.hasPendingUpsert(30, null)).toBe(true);
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(2);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(2);
 
 		await engine.onLocalChange({ kind: 'upsert', relPath: 'doc.md' });
-		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(2);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(2);
 	});
 
 	it('onLocalChange defers EACCES from hasLocalFile probe after BZ260 without wedging later changes', async () => {
