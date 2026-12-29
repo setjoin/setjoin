@@ -13,6 +13,8 @@ use crate::ooxml::{
 };
 use crate::{ObjectId, SlideId};
 
+mod write;
+
 const MEDIA_REL: &str = "http://schemas.microsoft.com/office/2007/relationships/media";
 const AUDIO_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio";
 const VIDEO_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
@@ -174,13 +176,7 @@ impl Reader<'_> {
         timing_node: Option<Node<'_, '_>>,
         rels: &Relations,
     ) -> Result<MediaClip> {
-        let mut sources = properties
-            .descendants()
-            .filter(|n| is_el(*n, P14_NS, "media") || is_el(*n, A_NS, "wavAudioFile"));
-        let media = sources.next().ok_or(MediaError::ExternalOrLinked)?;
-        if sources.next().is_some() || media.has_attribute((R_NS, "link")) {
-            return Err(MediaError::ExternalOrLinked);
-        }
+        let media = source(properties)?;
         let rid = media
             .attribute((R_NS, "embed"))
             .filter(|s| s.len() <= 256)
@@ -266,6 +262,39 @@ fn is_media(n: Node<'_, '_>) -> bool {
         || is_el(n, A_NS, "videoFile")
 }
 
+fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
+    let mut sources = properties
+        .descendants()
+        .filter(|n| is_el(*n, P14_NS, "media") || is_el(*n, A_NS, "wavAudioFile"));
+    let media = sources.next().ok_or(MediaError::ExternalOrLinked)?;
+    if sources.next().is_some() || media.has_attribute((R_NS, "link")) {
+        return Err(MediaError::ExternalOrLinked);
+    }
+    Ok(media)
+}
+
+fn bindings<'a, 'i>(root: Node<'a, 'i>) -> impl Iterator<Item = Result<(ObjectId, Node<'a, 'i>)>> {
+    root.descendants()
+        .filter(|n| is_el(*n, PM_NS, "nvPr") && n.descendants().any(is_media))
+        .map(|properties| {
+            let object = properties
+                .parent_element()
+                .and_then(|parent| child(parent, PM_NS, "cNvPr"))
+                .and_then(|n| n.attribute("id"))
+                .and_then(|v| v.parse().ok())
+                .map(ObjectId)
+                .ok_or(MediaError::InvalidPresentation)?;
+            Ok((object, properties))
+        })
+}
+
+fn slide_rels(part: &str) -> Result<String> {
+    let file = part
+        .strip_prefix("ppt/slides/")
+        .ok_or(MediaError::InvalidRelationship)?;
+    Ok(format!("ppt/slides/_rels/{file}.rels"))
+}
+
 pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
     let mut entries = read_archive(deck.original)?;
     let types = content_types(&entries)?;
@@ -282,10 +311,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
         let doc = xml(&entries, &part, PM_NS, "sld")?;
         let root = doc.root_element();
         let mut timings = timing::collect(root)?;
-        let file = part
-            .strip_prefix("ppt/slides/")
-            .ok_or(MediaError::InvalidRelationship)?;
-        let path = format!("ppt/slides/_rels/{file}.rels");
+        let path = slide_rels(&part)?;
         let rels = if entries.contains_key(&path) {
             relations(&entries, &path)?
         } else {
@@ -301,25 +327,14 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
                 return Err(MediaError::InvalidPresentation);
             }
         }
-        let mut bindings = BTreeSet::new();
-        for properties in root
-            .descendants()
-            .filter(|n| is_el(*n, PM_NS, "nvPr") && n.descendants().any(is_media))
-        {
+        let mut bound = BTreeSet::new();
+        for binding in bindings(root) {
             if deck.clips.len() + deck.diagnostics.len() >= MAX_MEDIA_ITEMS {
                 return Err(MediaError::TooManyItems);
             }
-            let object = properties
-                .parent_element()
-                .and_then(|parent| child(parent, PM_NS, "cNvPr"))
-                .and_then(|n| n.attribute("id"))
-                .and_then(|v| v.parse().ok())
-                .map(ObjectId)
-                .ok_or(MediaError::InvalidPresentation)?;
+            let (object, properties) = binding?;
             let id = MediaId { slide, object };
-            if !bindings.insert(object)
-                || !properties.ancestors().any(|n| is_el(n, PM_NS, "spTree"))
-            {
+            if !bound.insert(object) || !properties.ancestors().any(|n| is_el(n, PM_NS, "spTree")) {
                 return Err(MediaError::InvalidPresentation);
             }
             let clip = reader.clip(id, properties, timings.remove(&object), &rels);
@@ -359,6 +374,7 @@ mod tests {
     use super::*;
     use crate::media::{inspect, PlaybackError};
     use crate::tests::fixture::{Fixture, CONTENT_TYPES_PART, PRESENTATION_PART};
+    use crate::Bounds;
 
     const SLIDE: &str = "ppt/slides/slide1.xml";
     const RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
@@ -366,6 +382,12 @@ mod tests {
     const CUE: MediaId = MediaId {
         slide: SlideId(256),
         object: ObjectId(5),
+    };
+    const BOX: Bounds = Bounds {
+        x: 100,
+        y: 200,
+        w: 914_400,
+        h: 914_400,
     };
 
     fn mp3_package() -> Fixture {
@@ -406,6 +428,151 @@ mod tests {
                 </p:cMediaNode></p:audio></p:tnLst></p:timing></p:sld>"#,
         );
         package
+    }
+
+    #[test]
+    fn save_trims_shared_audio_by_object_and_preserves_fractional_eof() {
+        let mut package = mp3_package();
+        let other = MediaId {
+            object: ObjectId(6),
+            ..CUE
+        };
+        package.replace(
+            SLIDE,
+            "</p:spTree>",
+            &format!(
+                r#"<p:pic><p:nvPicPr><p:cNvPr id="6" name="Second"/><p:nvPr>
+                <m:media xmlns:m="{P14_NS}" r:embed="cue"/>
+                </p:nvPr></p:nvPicPr></p:pic></p:spTree>"#
+            ),
+        );
+        let original = package.bytes();
+        let mut deck = inspect(&original);
+        assert_eq!(deck.to_bytes().unwrap(), original);
+        deck.set_trim(CUE, 4, 40).unwrap();
+        deck.set_trim_to_end(other, 52).unwrap();
+        assert_eq!(deck.set_trim(other, 52, 53), Err(MediaError::InvalidTrim));
+        let copy = deck.to_bytes().unwrap();
+        assert_eq!(deck.to_bytes().unwrap(), copy);
+        assert_eq!(deck.original_bytes(), original);
+        assert_eq!(inspect(&original).clips()[&CUE].start_ms, 2);
+        let saved = inspect(&copy);
+        assert_eq!(saved.diagnostics(), &[]);
+        assert_eq!(saved.clips(), deck.clips());
+        assert_eq!(saved.payload(other), Some(package.entries[PART].as_slice()));
+        assert_eq!(saved.clips()[&other].duration_ticks(), (2304, 44_100));
+        let mut entries = read_archive(&copy).unwrap();
+        let slide = String::from_utf8(entries.remove(SLIDE).unwrap()).unwrap();
+        assert!(slide.contains(r#"st="4" end="40""#));
+        assert!(slide.contains(r#"st="52"/>"#));
+        assert!(slide.contains(r#"<p:cTn repeatCount="indefinite"/>"#));
+        package.entries.remove(SLIDE);
+        assert_eq!(entries, package.entries);
+    }
+
+    #[test]
+    fn insert_audio_validates_the_payload_and_window_before_returning_a_copy() {
+        let mut package = Fixture::standard();
+        package.entries.remove(RELS);
+        let original = package.bytes();
+        let deck = inspect(&original);
+        let source = mp3_package();
+        let audio = &source.entries[PART];
+        for (start, end) in [(10, Some(10)), (20, Some(1)), (0, Some(53)), (53, None)] {
+            assert_eq!(
+                deck.insert_media(CUE, BOX, "audio/mpeg", audio, start, end),
+                Err(MediaError::InvalidTrim)
+            );
+        }
+        for (mime, error) in [
+            ("audio/unknown", MediaError::UnknownCodec),
+            ("audio/wav", MediaError::Unplayable),
+            ("video/mp4", MediaError::Unplayable),
+        ] {
+            assert_eq!(
+                deck.insert_media(CUE, BOX, mime, audio, 0, None),
+                Err(error)
+            );
+        }
+        let copy = deck
+            .insert_media(CUE, BOX, "audio/mpeg", audio, 1, Some(52))
+            .unwrap();
+        assert!(deck.clips().is_empty());
+        assert_eq!(deck.original_bytes(), original);
+        let saved = inspect(&copy);
+        let clip = &saved.clips()[&CUE];
+        assert_eq!(
+            (clip.codec, clip.start_ms, clip.end_ms),
+            (Codec::Mp3, 1, 52)
+        );
+        assert_eq!(saved.payload(CUE), Some(audio.as_slice()));
+        assert_eq!(
+            saved.insert_media(CUE, BOX, "audio/mpeg", audio, 0, None),
+            Err(MediaError::InvalidRelationship)
+        );
+        assert_eq!(saved.to_bytes().unwrap(), copy);
+    }
+
+    #[test]
+    fn wav_trims_save_on_p14_embeddings_but_never_corrupt_legacy_audio() {
+        let mut wav = b"RIFF\x34\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend_from_slice(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x10\0\0\0");
+        wav.extend_from_slice(&[128; 16]);
+        let original = Fixture::standard().bytes();
+        let copy = inspect(&original)
+            .insert_media(CUE, BOX, "audio/wav", &wav, 1, None)
+            .unwrap();
+        let saved = inspect(&copy);
+        let clip = &saved.clips()[&CUE];
+        assert_eq!((clip.start_ms, clip.end_ms), (1, 2));
+        assert_eq!(saved.payload(CUE), Some(wav.as_slice()));
+
+        let mut legacy = Fixture {
+            entries: read_archive(&copy).unwrap(),
+        };
+        let mut slide = legacy.text(SLIDE);
+        let target = {
+            let doc = parse_xml(SLIDE, &slide).unwrap();
+            let (_, props) = bindings(doc.root_element()).next().unwrap().unwrap();
+            props.range()
+        };
+        slide.replace_range(
+            target,
+            r#"<p:nvPr><a:wavAudioFile r:embed="rFile5"/></p:nvPr>"#,
+        );
+        legacy.set(SLIDE, slide);
+        let bytes = legacy.bytes();
+        let mut deck = inspect(&bytes);
+        deck.set_trim(CUE, 0, 1).unwrap();
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTrim));
+        assert_eq!(deck.payload(CUE), Some(wav.as_slice()));
+        assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn invalid_source_blocks_save_without_losing_the_input() {
+        for bad in [
+            r#"<p14:trim st="+2"/>"#,
+            r#"<p14:trim p14:end="100"/>"#,
+            r#"<trim st="50" end="1"/>"#,
+            r#"<p14:extLst><p14:trim end="53"/></p14:extLst>"#,
+            r#"<p14:trim end="53"/>"#,
+            r#"<p14:trim st="2"/><p14:trim end="5"/>"#,
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, r#"<p14:trim st="2"/>"#, bad);
+            let original = package.bytes();
+            let deck = inspect(&original);
+            assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTrim));
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.original_bytes(), original);
+        }
+        let mut package = mp3_package();
+        package.replace(CONTENT_TYPES_PART, "audio/mpeg", "audio/unknown");
+        let original = package.bytes();
+        let deck = inspect(&original);
+        assert_eq!(deck.to_bytes(), Err(MediaError::UnknownCodec));
+        assert_eq!(deck.original_bytes(), original);
     }
 
     #[test]

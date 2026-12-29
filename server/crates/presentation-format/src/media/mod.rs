@@ -1,6 +1,6 @@
-//! Read-only embedded media inspection and a device-independent slideshow clock.
+//! Embedded media inspection, copy editing and a device-independent slideshow clock.
 //! Call [`inspect`] and surface its diagnostics before starting the controller.
-//! No network, files, decoder, wall clock or package writer is involved.
+//! [`MediaDeck::to_bytes`] and [`MediaDeck::insert_media`] produce separate PPTX copies.
 #![forbid(unsafe_code)]
 
 mod codec;
@@ -174,8 +174,7 @@ impl<'a> MediaDeck<'a> {
         &self.clips
     }
 
-    /// Adjust the playback window in memory. Neither the package nor its
-    /// compressed or decompressed media bytes are rewritten.
+    /// Adjust the playback window in memory. Use [`Self::to_bytes`] to save a copy.
     /// Explicit endpoints must not exceed the exact source duration.
     pub fn set_trim(&mut self, id: MediaId, start_ms: u64, end_ms: u64) -> Result<(), MediaError> {
         let clip = self.clips.get_mut(&id).ok_or(MediaError::UnknownClip)?;
