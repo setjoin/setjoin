@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseStatement } from './statement';
 
 const csv = 'id,date,amount,currency';
@@ -93,6 +93,52 @@ describe('statement parser', () => {
 				{ id: 'T2', amountMinor: 1230n, date: '2024-03-01' }
 			]
 		});
+	});
+
+	it.each([
+		['external', '<!ENTITY source SYSTEM "urn:example:unavailable">'],
+		['nested', '<!ENTITY seed "x"><!ENTITY source "&seed;&seed;">']
+	])('blocks CAMT %s entities before invoking the XML parser', (_, declaration) => {
+		const input = `<!DOCTYPE Document [${declaration}]>` + camt.replace('Books', '&source;');
+		const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
+		try {
+			expect(parseStatement('CAMT', input)).toEqual({ ok: false, error: 'structure' });
+			expect(parse).not.toHaveBeenCalled();
+		} finally {
+			parse.mockRestore();
+		}
+	});
+
+	it('requires CAMT bookings to match the declared account currency', () => {
+		const declared = camt.replace('</Acct>', '<Ccy>EUR</Ccy></Acct>');
+		expect(parseStatement('CAMT', declared)).toMatchObject({
+			ok: true, lines: [{ currency: 'EUR', amountMinor: -1230n }]
+		});
+		for (const input of [
+			declared.replace('<Ccy>EUR</Ccy>', '<Ccy/>'),
+			declared.replace('Ccy="EUR"', 'Ccy="USD"'),
+			declared.replace(' Ccy="EUR"', '')
+		]) {
+			expect(parseStatement('CAMT', input)).toEqual({ ok: false, error: 'currency', row: 1 });
+		}
+	});
+
+	it.each([
+		['EUR', 2], ['ZZZ', 1], ['', 1]
+	] as const)('rejects invalid or mixed CAMT currencies without an account currency %#', (first, row) => {
+		const bookings = entry.replace('EUR', first) + entry.replace('T1', 'T2').replace('EUR', 'USD');
+		expect(parseStatement('CAMT', camt.replace(entry, bookings)))
+			.toEqual({ ok: false, error: 'currency', row });
+	});
+
+	it.each([
+		entry.replace('T1', ' T&#49; '),
+		entry.replaceAll('NtryRef', 'AcctSvcrRef'),
+		entry.replace('<NtryRef>T1</NtryRef>', '').replace('<Refs>', '<Refs><AcctSvcrRef>T1</AcctSvcrRef>')
+	])('rejects duplicate resolved CAMT IDs across reference sources %#', second => {
+		const changed = second.replace('12.30', '42.00').replace('R8', 'R9');
+		expect(parseStatement('CAMT', camt.replace(entry, entry + changed)))
+			.toEqual({ ok: false, error: 'duplicate', row: 2 });
 	});
 
 	it.each(['', '<Sts/>', '<Sts>PDNG</Sts>', '<Sts><Cd>PDNG</Cd></Sts>'])(

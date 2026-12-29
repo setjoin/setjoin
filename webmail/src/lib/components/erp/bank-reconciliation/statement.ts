@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 export type StatementFormat = 'CSV' | 'OFX' | 'CAMT';
 export type StatementError = 'empty' | 'limit' | 'structure' | 'date' | 'amount' | 'currency' | 'duplicate';
 
@@ -15,7 +17,7 @@ export type StatementResult =
 	| { ok: false; error: StatementError; row?: number };
 
 const maxRows = 250;
-const currencies = new Set(Intl.supportedValuesOf('currency'));
+const currencies = new SvelteSet(Intl.supportedValuesOf('currency'));
 
 export function fractionDigits(currency: string): number {
 	return new Intl.NumberFormat(undefined, { style: 'currency', currency })
@@ -25,7 +27,7 @@ export function fractionDigits(currency: string): number {
 export function validDate(date: string): boolean {
 	if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
 	const day = Date.parse(date);
-	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === date;
+	return Number.isFinite(day) && new SvelteDate(day).toISOString().slice(0, 10) === date;
 }
 
 export function validId(id: string): boolean {
@@ -99,7 +101,7 @@ function csv(source: string) {
 	if (!header) throw new InvalidStatement('structure');
 	const names = header.map(name => name.toLowerCase());
 	const required = ['id', 'date', 'amount', 'currency'];
-	if (new Set(names).size !== names.length || required.some(key => !names.includes(key))
+	if (new SvelteSet(names).size !== names.length || required.some(key => !names.includes(key))
 		|| names.some(name => ![...required, 'reference', 'description'].includes(name))) {
 		throw new InvalidStatement('structure');
 	}
@@ -135,10 +137,14 @@ function child(parent: Element, name: string): Element | undefined {
 	return found[0];
 }
 
-function value(parent: Element | undefined, name: string): string {
+function optionalValue(parent: Element | undefined, name: string): string | undefined {
 	const node = parent && child(parent, name);
 	if (node?.childElementCount) throw new InvalidStatement('structure');
-	return node?.textContent?.trim() ?? '';
+	return node?.textContent?.trim();
+}
+
+function value(parent: Element | undefined, name: string): string {
+	return optionalValue(parent, name) ?? '';
 }
 
 function ofx(source: string) {
@@ -187,6 +193,8 @@ function camt(source: string) {
 	const accountId = value(identifier, 'IBAN') || value(identifier && child(identifier, 'Othr'), 'Id');
 	const entries = children(statement, 'Ntry');
 	if (entries.length > maxRows) throw new InvalidStatement('limit');
+	// Only an omitted account currency allows the first booking to establish it.
+	let statementCurrency = optionalValue(account, 'Ccy');
 	const rows = entries.map((entry, index) => {
 		const amount = child(entry, 'Amt');
 		const direction = value(entry, 'CdtDbtInd');
@@ -203,6 +211,10 @@ function camt(source: string) {
 		if (!/^(CRDT|DBIT)$/.test(direction) || !/^\d/.test(text)) {
 			throw new InvalidStatement('amount', index + 1);
 		}
+		const currency = amount?.getAttribute('Ccy') ?? '';
+		if (!currencies.has(currency)) throw new InvalidStatement('currency', index + 1);
+		statementCurrency ??= currency;
+		if (currency !== statementCurrency) throw new InvalidStatement('currency', index + 1);
 		// One entry is one bank movement. Do not attribute a batch to its first transaction.
 		const details = children(entry, 'NtryDtls').flatMap(detail => children(detail, 'TxDtls'));
 		const tx = details.length === 1 ? details[0] : undefined;
@@ -211,7 +223,7 @@ function camt(source: string) {
 		return {
 			id: value(entry, 'NtryRef') || value(entry, 'AcctSvcrRef') || value(refs, 'AcctSvcrRef'),
 			date: date || dateTime.split('T')[0],
-			currency: amount?.getAttribute('Ccy') ?? '', amount: (direction === 'DBIT' ? '-' : '') + text,
+			currency, amount: (direction === 'DBIT' ? '-' : '') + text,
 			reference: reference === 'NOTPROVIDED' ? '' : reference,
 			description: value(entry, 'AddtlNtryInf') || value(tx && child(tx, 'RmtInf'), 'Ustrd')
 		};
@@ -227,7 +239,7 @@ export function parseStatement(format: StatementFormat, input: string): Statemen
 	try {
 		const { rows, accountId } = { CSV: csv, CAMT: camt, OFX: ofx }[format](source);
 		if (!rows.length) throw new InvalidStatement('empty');
-		const ids = new Set<string>();
+		const ids = new SvelteSet<string>();
 		const lines = rows.map(({ amount, ...line }, index) => {
 			const row = index + 1;
 			if (!validId(line.id) || line.reference.length > 256 || line.description.length > 1024) {
