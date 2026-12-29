@@ -90,7 +90,7 @@
 	));
 	// Filters must not hide a conflicting record for the same command target.
 	const duplicateIds = $derived(new SvelteSet(batches.map(batch => batch.batchId)).size !== batches.length);
-	const canManage = $derived(!revoked && !readOnly && !loading && !error && !duplicateIds && !!onAction);
+	const canManage = $derived(!revoked && !readOnly && !loading && error === null && !duplicateIds && !!onAction);
 
 	function allowed(batch: MigrationBatch) {
 		return canManage && severity(batch) !== 'Blockers' && !!batch.revision.trim() && !!batch.batchId.trim();
@@ -182,8 +182,12 @@
 		<p role="alert">Access to migration batches has been revoked.</p>
 	{:else if loading}
 		<ListSkeleton variant="table" label="Loading migration batches" />
-	{:else if error || duplicateIds}
-		<p role="alert" lang={error ? $locale : 'en'}>{error || 'Duplicate batch IDs. Reload the batch list.'}</p>
+	{:else if error !== null || duplicateIds}
+		{@const message = error?.trim()}
+		{@const fallback = duplicateIds ? 'Duplicate batch IDs. Reload the batch list.' : 'Cannot load batches. Reload the batch list.'}
+		<p role="alert" lang={message ? $locale : 'en'}>
+			{message || fallback}
+		</p>
 		{#if onReload}<Button variant="secondary" onclick={onReload}>Reload batches</Button>{/if}
 	{:else if !batches.length}
 		<p role="status" aria-live="polite">No migration batches yet.</p>

@@ -50,14 +50,19 @@
 		preview?: ReturnType<typeof reviewPreview>;
 	};
 	let request = $state.raw<Request | null>(null);
-	const applying = new SvelteMap<string, Request>();
-	const submitted = new WeakMap<PstLedger, 'requested' | 'uncertain'>();
+	type Write = { phase: 'applying' | 'requested' | 'uncertain' };
+	const applying = new SvelteMap<string, Write>();
+	const submitted = new WeakMap<PstLedger, Write>();
+	// A snapshot seen during a write cannot confirm its outcome, even after switching jobs.
+	$effect.pre(() => {
+		if (!ledger || !applying.size) return;
+		const write = applying.get(writeKey(ledger));
+		if (write) submitted.set(ledger, write);
+	});
 	const current = $derived.by((): Request | null => {
 		if (!session) return null;
-		const pending = applying.get(session.key);
-		if (pending) return pending;
-		const phase = submitted.get(session.ledger);
-		if (phase) return { owner: session, phase };
+		const write = applying.get(session.key) ?? submitted.get(session.ledger);
+		if (write) return { owner: session, phase: write.phase };
 		return request?.owner === session ? request : null;
 	});
 	const locked = $derived(current !== null && current.phase !== 'review' && current.phase !== 'previewFailed');
@@ -67,18 +72,18 @@
 		if (!owner || locked) return;
 		if (!dryRun) {
 			if (!current?.preview || current.preview.exceedsLimit) return;
-			request = { owner, phase: 'applying' };
-			applying.set(owner.key, request);
-			let phase: 'requested' | 'uncertain';
+			request = null;
+			const write: Write = { phase: 'applying' };
+			applying.set(owner.key, write);
+			submitted.set(owner.ledger, write);
 			try {
 				await owner.run({ ...owner.command, dryRun });
-				phase = 'requested';
+				write.phase = 'requested';
 			} catch {
-				phase = 'uncertain';
+				write.phase = 'uncertain';
 			}
-			submitted.set(owner.ledger, phase);
 			if (ledger && writeKey(ledger) === owner.key) {
-				submitted.set(ledger, phase);
+				submitted.set(ledger, write);
 			}
 			applying.delete(owner.key);
 			return;
@@ -86,11 +91,11 @@
 		request = { owner, phase: 'previewing' };
 		try {
 			const response = await owner.run({ ...owner.command, dryRun });
-			if (request.owner !== owner || session !== owner) return;
+			if (request?.owner !== owner || session !== owner) return;
 			const preview = reviewPreview(owner.report, response);
 			request = { owner, phase: preview ? 'review' : 'previewFailed', preview };
 		} catch {
-			if (request.owner === owner && session === owner) request = { owner, phase: 'previewFailed' };
+			if (request?.owner === owner && session === owner) request = { owner, phase: 'previewFailed' };
 		}
 	}
 </script>
