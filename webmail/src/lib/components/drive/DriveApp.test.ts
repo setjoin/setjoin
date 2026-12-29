@@ -297,6 +297,31 @@ describe('DriveApp', () => {
 		} finally { await view.close(); }
 	});
 
+	it.each(['folder', 'file'])('stops a pending %s search navigation before reading a folder under another login', async kind => {
+		const pending = Promise.withResolvers<{ nodeId: string; spaceId: string; capabilities: string[] }>();
+		h.getNodeAccess.mockReturnValueOnce(pending.promise);
+		h.searchNodes.mockResolvedValue({ items: [
+			kind === 'folder' ? folder : { ...file, parentId: folder.id, sizeBytes: file.size },
+		] });
+		const view = renderSignedIn();
+		try {
+			await screen.findByText(file.name);
+			await fireEvent.input(screen.getByRole('searchbox', { name: 'Search files' }), {
+				target: { value: kind === 'folder' ? 'plans' : 'road' },
+			});
+			await vi.waitFor(() => expect(document.querySelector('.drive-app__search-row')).toBeTruthy());
+			await fireEvent.click(document.querySelector('.drive-app__search-row')!);
+			expect(h.getNodeAccess).toHaveBeenCalledWith(folder.id);
+			await view.switchAccount();
+			h.tree.mockClear();
+			pending.resolve({ nodeId: String(folder.id), spaceId: String(space.id), capabilities: ['list_children'] });
+			await pending.promise;
+			await tick();
+			expect(h.tree).not.toHaveBeenCalled();
+			expect(screen.getByText('Current.docx')).toBeInTheDocument();
+		} finally { await view.close(); }
+	});
+
 	it('prevents an earlier account’s watch notification from undoing the current account’s watch', async () => {
 		h.tree.mockResolvedValue([file]);
 		const view = renderSignedIn();

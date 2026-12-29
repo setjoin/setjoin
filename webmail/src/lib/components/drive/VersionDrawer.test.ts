@@ -640,6 +640,31 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(screen.getByText('Content differs')).toBeTruthy();
 	});
 
+	it('uses refreshed comparison metadata and retires the dialog on removal or drawer close', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const versions = [version(), version({ id: 19, note: 'First note' })];
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions, loading: false, classification: 'regular', canWrite: false,
+			onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		const dialog = () => screen.queryByRole('dialog', { name: 'Compare versions' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+		expect(dialog()).toHaveTextContent('First note');
+		await rerender({ versions: [version(), version({ id: 19, note: 'Updated note' })] });
+		expect(dialog()).toHaveTextContent('Updated note');
+		await rerender({ versions: [version()] });
+		expect(dialog()).toBeNull();
+		await rerender({ versions });
+		expect(dialog()).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+		expect(dialog()).toBeInTheDocument();
+		await rerender({ open: false });
+		expect(dialog()).toBeNull();
+		await rerender({ open: true });
+		expect(dialog()).toBeNull();
+	});
+
 	it('soft auto-opens the lock store for an office file type on mount when canWrite', async () => {
 		listBranches.mockResolvedValue([]);
 		render(VersionDrawer, {

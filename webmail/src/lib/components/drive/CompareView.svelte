@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import type { DriveVersion } from '$lib/drive/api';
+	import type { DriveSpace, DriveVersion } from '$lib/drive/api';
 	import { editorErrorKey, isAccessLostError, isUnauthorizedError } from '$lib/drive/errors';
 	import { fetchVersionContent, fetchVersionPreview } from '$lib/drive/api';
 	import { formatBytes } from '$lib/utils/display';
@@ -14,15 +14,20 @@
 		left,
 		right,
 		fileName,
+		classification,
 		onSessionExpired,
 	}: {
 		left: DriveVersion;
 		right: DriveVersion;
 		fileName: string;
+		classification: DriveSpace['classification'];
 		onSessionExpired?: () => void;
 	} = $props();
 
-	let mode = $derived(comparePaneMode(left, right, fileName));
+	let mode = $derived.by(() => {
+		const pane = comparePaneMode(left, right, fileName);
+		return classification === 'regular' || pane === 'officeRendition' ? pane : 'metadataOnly';
+	});
 	let identical = $derived(left.sha256 === right.sha256);
 
 	// Side-by-side content — fetched only when the pane is actually renderable

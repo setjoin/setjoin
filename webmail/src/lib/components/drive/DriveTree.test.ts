@@ -31,6 +31,19 @@ describe('DriveTree', () => {
 		expect(tree).toHaveBeenCalledTimes(2);
 	});
 
+	it('skips a cached ancestor moved under its former child between expansions', async () => {
+		tree.mockReset()
+			.mockResolvedValueOnce([folder(1, 'Parent')])
+			.mockResolvedValueOnce([folder(2, 'Child', 1)])
+			.mockResolvedValueOnce([folder(1, 'Parent', 2), folder(3, 'Sibling', 2)]);
+		render(DriveTree, { spaceId: 3, selectedFolderId: null, onSelect: vi.fn() });
+		await fireEvent.keyDown(await screen.findByRole('treeitem', { name: /Parent/ }), { key: 'ArrowRight' });
+		await fireEvent.keyDown(await screen.findByRole('treeitem', { name: /Child/ }), { key: 'ArrowRight' });
+		expect(await screen.findByRole('treeitem', { name: /Sibling/ })).toHaveAttribute('aria-level', '4');
+		expect(screen.getAllByText('Parent')).toHaveLength(1);
+		expect(tree).toHaveBeenCalledTimes(3);
+	});
+
 	it('leaves Enter on nested buttons to their native click handler', async () => {
 		tree.mockReset().mockResolvedValueOnce([folder(1, 'Parent')]).mockResolvedValueOnce([]);
 		const onSelect = vi.fn();

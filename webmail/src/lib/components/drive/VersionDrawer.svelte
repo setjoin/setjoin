@@ -461,12 +461,6 @@
 	}
 
 	$effect(() => {
-		void fileId;
-		historyTab = 'current';
-		compareTarget = null;
-	});
-
-	$effect(() => {
 		if (loading) return;
 		void versions;
 		void loadHistory(true);
@@ -587,7 +581,21 @@
 
 	// ── P4: compare (Task 13) ────────────────────────────────────────────────
 	let currentVersion = $derived(versions.find((v) => v.id === node.headVersionId));
-	let compareTarget = $state<DriveVersion | null>(null);
+	let compareTargetId = $state<number | null>(null);
+	const compareTarget = $derived(open && currentVersion && compareTargetId !== null && compareTargetId !== currentVersion.id
+		? versions.find((v) => v.id === compareTargetId) : undefined);
+	let previousHistoryKey: string | undefined;
+	$effect.pre(() => {
+		const key = JSON.stringify([spaceId, fileId, open]);
+		const invalidComparison = compareTargetId !== null && !compareTarget;
+		if (previousHistoryKey !== key) {
+			previousHistoryKey = key;
+			historyTab = 'current';
+			compareTargetId = null;
+		} else if (invalidComparison) {
+			compareTargetId = null;
+		}
+	});
 
 	// ── P4 Task 14: soft auto-checkout on edit-open + explicit check-out ────
 	// Opening this drawer for an office-edit file type (with write access) IS
@@ -1040,7 +1048,7 @@
 									<ExportRequestButton versionId={version.id} action="print" {classification} />
 								{/if}
 								{#if !isCurrent && currentVersion}
-									<Button variant="ghost" size="sm" onclick={() => (compareTarget = version)}>
+									<Button variant="ghost" size="sm" onclick={() => (compareTargetId = version.id)}>
 										{t('drive.compare.action')}
 									</Button>
 								{/if}
@@ -1060,9 +1068,9 @@
 </Drawer>
 
 {#if compareTarget && currentVersion}
-	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
+	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTargetId = null)} wide>
 		<svelte:boundary>
-			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} {onSessionExpired} />
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} {classification} {onSessionExpired} />
 			{#snippet failed(error, reset)}
 				<ErrorFallback
 					{error}
