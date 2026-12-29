@@ -344,14 +344,17 @@ impl GuestInviteExpiryGuard {
     ) -> Result<(), Denied> {
         self.check_live(live, policy, now)?;
         let mailbox = policy.mailbox(live.email)?;
-        let token = token_hash(token)?;
-        self.advance(now);
+        let token = token_hash(token);
+        if token.is_ok() {
+            self.advance(now);
+        }
         let mut redeemed = false;
         // Compare both hashes for every slot, even for an unknown binding.
         // A shorter live ceiling retires only the affected invitation.
         self.pending.retain(|entry| {
             let bound = entry.binding == live.binding;
-            let credentials = (entry.token == token) & (entry.mailbox == mailbox);
+            let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
+            let credentials = token_matches & (entry.mailbox == mailbox);
             let within_limits = entry.ttl_secs <= policy.max_ttl_secs
                 && live
                     .guest_expires_at
@@ -683,6 +686,24 @@ mod tests {
             let mut guard = issued();
             assert_eq!(guard.redeem(live, &policy, &token(), 11), Err(Denied));
             assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 11), Err(Denied));
+        }
+    }
+
+    #[test]
+    fn malformed_token_cannot_hide_a_shorter_invite_ceiling() {
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        let stricter = TenantPolicy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (live, policy) in [(shortened, POLICY), (LIVE, stricter)] {
+            let mut guard = issued();
+            assert_eq!(guard.redeem(live, &policy, "", 11), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
         }
     }
 
