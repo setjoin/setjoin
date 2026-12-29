@@ -178,12 +178,6 @@ impl<'a> NotebookShareLinkGuard<'a> {
         {
             return Err(Denied);
         }
-        let role = match self.audience {
-            Audience::Internal if access.user_id != self.owner => {
-                self.role.min(access.membership.ok_or(Denied)?)
-            }
-            _ => self.role,
-        };
         let credentials = self.credentials.as_ref().ok_or(Denied)?;
         let ttl = self.expires_at.checked_sub(self.issued_at).ok_or(Denied)?;
         // A nonpositive ceiling closes the link at issuance. Record both
@@ -194,6 +188,12 @@ impl<'a> NotebookShareLinkGuard<'a> {
             .ok_or(Denied)?;
         self.last_seen = now;
         self.expires_at = deadline;
+        let role = match self.audience {
+            Audience::Internal if access.user_id != self.owner => {
+                self.role.min(access.membership.ok_or(Denied)?)
+            }
+            _ => self.role,
+        };
         book.check_policy(credentials.password.is_some())?;
         if now >= deadline || credentials.token_hash != CtOutput::new(Sha256::digest(token)) {
             return Err(Denied);
@@ -523,6 +523,29 @@ mod tests {
             Ok(Role::Reader)
         );
         assert_eq!(link.authorize(OWNER, &BOOK, 5, &TOKEN, None), Err(Denied));
+    }
+
+    #[test]
+    fn missing_membership_still_records_the_internal_link_deadline() {
+        let internal = Request {
+            audience: Audience::Internal,
+            ..PUBLIC
+        };
+        let mut link = issue(OWNER, &BOOK, internal, 10).unwrap();
+        let tighter = Notebook {
+            max_ttl_secs: 5,
+            ..BOOK
+        };
+        assert_eq!(
+            link.authorize(ADMIN, &tighter, 13, &TOKEN, None),
+            Err(Denied)
+        );
+        assert_eq!(link.authorize(EDITOR, &BOOK, 12, &TOKEN, None), Err(Denied));
+        assert_eq!(
+            link.authorize(EDITOR, &BOOK, 14, &TOKEN, None),
+            Ok(Role::Editor)
+        );
+        assert_eq!(link.authorize(EDITOR, &BOOK, 15, &TOKEN, None), Err(Denied));
     }
 
     struct Verifier(AtomicUsize);
