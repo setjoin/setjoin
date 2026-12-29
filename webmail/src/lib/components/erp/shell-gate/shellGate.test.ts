@@ -65,6 +65,27 @@ describe('ERP shell visibility', () => {
 		});
 	});
 
+	it('rejects a temporary company switch restored by the next getter in the same record', () => {
+		function switching(record: typeof snapshot.session | typeof sales, temporary: string) {
+			return {
+				...record,
+				get tenantId() {
+					this.companyId = temporary;
+					return scope.tenantId;
+				},
+				get subjectId() {
+					this.companyId = record.companyId;
+					return scope.subjectId;
+				}
+			};
+		}
+		const south = { ...sales, companyId: 'south', role: 'cfo' };
+		const session = switching(snapshot.session, 'south');
+		expect(validateErpShell({ ...snapshot, session, bindings: [south] })).toStrictEqual({ state: 'unavailable' });
+		const bindings = [switching(south, 'north')];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('never falls back to an inherited company ID removed by an earlier getter', () => {
 		const session = {
 			__proto__: { companyId: 'north' }, ...snapshot.session, companyId: 'south',
@@ -92,6 +113,24 @@ describe('ERP shell visibility', () => {
 		};
 		expect(validateErpShell({ ...snapshot, bindings: [sales, unreadable] }))
 			.toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('withholds a grant if a later getter restores the company ID of a skipped revocation', () => {
+		const revoked = {
+			...sales, active: false,
+			get tenantId() {
+				Reflect.deleteProperty(this, 'companyId');
+				return scope.tenantId;
+			}
+		};
+		const grant = {
+			...sales,
+			get active() {
+				revoked.companyId = scope.companyId;
+				return true;
+			}
+		};
+		expect(validateErpShell({ ...snapshot, bindings: [revoked, grant] })).toStrictEqual({ state: 'unavailable' });
 	});
 
 	it('ignores an inherited grant at a missing binding index', () => {
@@ -195,6 +234,23 @@ describe('ERP shell visibility', () => {
 			}
 		}] };
 		expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('withholds stale access when a snapshot getter replaces itself during its first read', () => {
+		for (const [field, replacement] of [
+			['enabled', false],
+			['session', { ...snapshot.session, guest: true }],
+			['bindings', []]
+		] as const) {
+			const input = { ...snapshot };
+			Object.defineProperty(input, field, {
+				get() {
+					Object.defineProperty(input, field, { value: replacement });
+					return snapshot[field];
+				}
+			});
+			expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+		}
 	});
 
 	it('rejects a reversal that would read the same grant twice and skip its revocation', () => {
