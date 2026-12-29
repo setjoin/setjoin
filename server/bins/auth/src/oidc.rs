@@ -53,6 +53,27 @@ fn code_response_mode_error(mode: &str, redirect: &str, state: &str) -> Option<S
 
 async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String>, &'static str> {
     let mut fields = form(req.uri().query().unwrap_or("").as_bytes())?;
+    // RFC 6749 §§2.3.1, 4.1.3, 6, RFC 7662 §2.1 and RFC 7009 §2.1
+    // require these parameters in the form body. Check decoded names before merging.
+    let body_only: &[&str] = match req.uri().path() {
+        "/oauth/token" => &[
+            "grant_type",
+            "client_id",
+            "client_secret",
+            "client_assertion",
+            "client_assertion_type",
+            "code",
+            "code_verifier",
+            "redirect_uri",
+            "refresh_token",
+            "scope",
+        ],
+        "/oauth/introspect" | "/revoke" => {
+            &["token", "token_type_hint", "client_id", "client_secret"]
+        }
+        _ => &[],
+    };
+    let misplaced = body_only.iter().any(|name| fields.contains_key(*name));
     if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH)
         && req
             .headers()
@@ -74,6 +95,9 @@ async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String
                 return Err("duplicate parameter");
             }
         }
+    }
+    if misplaced {
+        return Err("invalid request body");
     }
     Ok(fields)
 }

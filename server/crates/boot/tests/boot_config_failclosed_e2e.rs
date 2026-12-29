@@ -177,6 +177,10 @@ fn malformed_yaml_cannot_disable_worm_or_drop_a_scoped_secret() {
             "WORM_RETENTION_DAYS must be a scalar",
         ),
         (
+            "worm:\n  mode: compliance\n  retention_days: null",
+            "WORM_RETENTION_DAYS must be a scalar",
+        ),
+        (
             "approval:\n  link_secret: {}",
             "scoped secret must be a string",
         ),

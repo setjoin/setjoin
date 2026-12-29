@@ -312,10 +312,13 @@ fn refuses_whole_relation_xml_exports_on_static_read_pools() -> Result<(), Guard
         let observed = session(pool);
         for sql in [
             "SELECT table_to_xml($1::regclass, true, false, '')",
+            "SELECT table_to_xmlschema($1::regclass, true, false, '')",
             "SELECT pg_catalog.TABLE_TO_XML_AND_XMLSCHEMA($1::regclass, true, false, '')",
             "SELECT schema_to_xml($1::name, true, false, '')",
+            "SELECT pg_catalog.Schema_To_XmlSchema($1::name, true, false, '')",
             "SELECT pg_catalog.SCHEMA_TO_XML_AND_XMLSCHEMA($1::name, true, false, '')",
             "SELECT database_to_xml(true, false, '')",
+            "SELECT pg_catalog.DATABASE_TO_XMLSCHEMA(true, false, '')",
             "SELECT pg_catalog.DATABASE_TO_XML_AND_XMLSCHEMA(true, false, '')",
         ] {
             assert_eq!(

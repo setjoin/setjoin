@@ -187,12 +187,15 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "query_to_xml_and_xmlschema",
         "ts_stat",
         "ts_rewrite",
-        // These exports read whole relations without a caller-scoped predicate.
+        // These exports return relation data or schema metadata without a caller-scoped predicate.
         "table_to_xml",
+        "table_to_xmlschema",
         "table_to_xml_and_xmlschema",
         "schema_to_xml",
+        "schema_to_xmlschema",
         "schema_to_xml_and_xmlschema",
         "database_to_xml",
+        "database_to_xmlschema",
         "database_to_xml_and_xmlschema",
         "nextval",
         "setval",

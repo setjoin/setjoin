@@ -44,6 +44,7 @@ pub const SDK_VERSION: &str = "2.18.1";
 pub const PROTOCOL: u32 = 17;
 /// `ConnectTimeout` of the Go SDK's default join options.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SIGNAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_VALIDATE_BODY_BYTES: usize = 8 << 10;
 
 #[derive(Debug)]
@@ -134,9 +135,19 @@ struct Inner {
 type Sink = futures_util::stream::SplitSink<Socket, Message>;
 
 #[derive(Clone)]
-struct SignalSink(Arc<tokio::sync::Mutex<Sink>>);
+struct SignalSink {
+    sink: Arc<tokio::sync::Mutex<Sink>>,
+    failed: CancellationToken,
+}
 
 impl SignalSink {
+    fn new(sink: Sink) -> Self {
+        Self {
+            sink: Arc::new(tokio::sync::Mutex::new(sink)),
+            failed: CancellationToken::new(),
+        }
+    }
+
     async fn leave(&self) -> Result<(), LkError> {
         self.send(Req::Leave(lk::LeaveRequest {
             reason: lk::DisconnectReason::ClientInitiated as i32,
@@ -149,12 +160,30 @@ impl SignalSink {
         let request = lk::SignalRequest {
             message: Some(message),
         };
-        self.0
-            .lock()
+        // A blocked write also prevents the signalling loop from reading revocations.
+        let write = async {
+            let mut sink = self.sink.lock().await;
+            if self.failed.is_cancelled() {
+                return Err(LkError("LiveKit signal closed".into()));
+            }
+            sink.send(Message::binary(request.encode_to_vec()))
+                .await
+                .map_err(err)
+        };
+        let result = tokio::time::timeout(SIGNAL_WRITE_TIMEOUT, write)
             .await
-            .send(Message::binary(request.encode_to_vec()))
-            .await
-            .map_err(err)
+            .unwrap_or_else(|_| Err(LkError("LiveKit signal write timed out".into())));
+        if result.is_err() {
+            self.failed.cancel();
+        }
+        result
+    }
+
+    async fn close(&self, deadline: tokio::time::Instant) {
+        if !self.failed.is_cancelled() {
+            let close = async { self.sink.lock().await.close().await };
+            let _ = tokio::time::timeout_at(deadline, close).await;
+        }
     }
 }
 
@@ -284,16 +313,48 @@ fn nested_message<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], LkError> {
     Ok(message)
 }
 
-// Prost keeps the last scalar value. A second SID or state can redirect or
-// erase a disconnect before the participant update reaches the room.
+// Prost keeps the last scalar and narrows enum varints to i32. Check the
+// routing fields on the wire before trusting the decoded room, speaker or peer.
+fn check_binary_fields(
+    mut fields: &[u8],
+    last_scalar: u32,
+    enum_tag: Option<u32>,
+) -> Result<(), LkError> {
+    use prost::encoding::{decode_key, decode_varint, skip_field};
+
+    let mut seen = 0_u8;
+    while !fields.is_empty() {
+        let (tag, wire) = decode_key(&mut fields).map_err(err)?;
+        if tag <= last_scalar {
+            if seen & (1 << tag) != 0 {
+                return Err(LkError("duplicate LiveKit routing field".into()));
+            }
+            seen |= 1 << tag;
+        }
+        if Some(tag) == enum_tag {
+            i32::try_from(decode_varint(&mut fields).map_err(err)?).map_err(err)?;
+        } else {
+            skip_field(wire, tag, &mut fields, Default::default()).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_binary_participants(mut bytes: &[u8], join: bool) -> Result<(), LkError> {
     use prost::encoding::{decode_key, skip_field};
 
     let mut body = nested_message(&mut bytes)?;
+    let mut room_seen = false;
     let mut local_seen = false;
     while !body.is_empty() {
         let (tag, wire) = decode_key(&mut body).map_err(err)?;
         match (join, tag) {
+            (true, 1) if room_seen => return Err(LkError("duplicate LiveKit room".into())),
+            (true, 1) => {
+                room_seen = true;
+                check_binary_fields(nested_message(&mut body)?, 2, None)?;
+                continue;
+            }
             (true, 2) if local_seen => return Err(LkError("duplicate local participant".into())),
             (true, 2) => local_seen = true,
             (true, 3) | (false, 1) => {}
@@ -302,24 +363,7 @@ fn check_binary_participants(mut bytes: &[u8], join: bool) -> Result<(), LkError
                 continue;
             }
         }
-        let mut participant = nested_message(&mut body)?;
-        let mut seen = 0_u8;
-        while !participant.is_empty() {
-            let (tag, wire) = decode_key(&mut participant).map_err(err)?;
-            if (1..=3).contains(&tag) {
-                if seen & (1 << tag) != 0 {
-                    return Err(LkError("duplicate LiveKit participant field".into()));
-                }
-                seen |= 1 << tag;
-            }
-            if tag == 3 {
-                // Prost narrows enum varints to i32 before state validation.
-                let state = prost::encoding::decode_varint(&mut participant).map_err(err)?;
-                i32::try_from(state).map_err(err)?;
-            } else {
-                skip_field(wire, tag, &mut participant, Default::default()).map_err(err)?;
-            }
-        }
+        check_binary_fields(nested_message(&mut body)?, 3, Some(3))?;
     }
     Ok(())
 }
@@ -329,7 +373,7 @@ fn decode_binary_signal(mut bytes: &[u8]) -> Result<lk::SignalResponse, LkError>
     let mut message = None;
     while !bytes.is_empty() {
         let (tag, wire) = prost::encoding::decode_key(&mut bytes).map_err(err)?;
-        let raw = bytes;
+        let mut raw = bytes;
         let mut field = lk::SignalResponse::default();
         field
             .merge_field(tag, wire, &mut bytes, Default::default())
@@ -338,6 +382,7 @@ fn decode_binary_signal(mut bytes: &[u8]) -> Result<lk::SignalResponse, LkError>
         match &next {
             Resp::Join(_) => check_binary_participants(raw, true)?,
             Resp::Update(_) => check_binary_participants(raw, false)?,
+            Resp::Trickle(_) => check_binary_fields(nested_message(&mut raw)?, 2, Some(2))?,
             _ => {}
         }
         if message.replace(next).is_some() {
@@ -398,10 +443,10 @@ impl Room {
             // A Leave during negotiation has no connected Room owner to answer it.
             if inner.server_left.load(Ordering::SeqCst) {
                 let _ = tokio::time::timeout_at(deadline, inner.signal.leave()).await;
-                inner.shutdown().await;
+                inner.shutdown(deadline).await;
                 return Err(failure);
             }
-            inner.shutdown().await;
+            inner.shutdown(deadline).await;
         }
         // A diagnostic must not hold a stopping room's slot for another join timeout.
         if tokio::time::Instant::now() >= deadline {
@@ -437,7 +482,7 @@ impl Room {
         .await
         .map_err(err)?;
         let (sink, mut stream) = socket.split();
-        let signal = SignalSink(Arc::new(tokio::sync::Mutex::new(sink)));
+        let signal = SignalSink::new(sink);
 
         // The server sends the join response as soon as the socket is up.
         let join = loop {
@@ -569,8 +614,11 @@ impl Room {
 
     /// Leave the room (client initiated) and tear everything down.
     pub async fn disconnect(&self) {
-        let _ = self.inner.signal.leave().await;
-        self.inner.shutdown().await;
+        let deadline = tokio::time::Instant::now() + SIGNAL_WRITE_TIMEOUT;
+        if !self.inner.closed.is_cancelled() {
+            let _ = self.inner.signal.leave().await;
+        }
+        self.inner.shutdown(deadline).await;
     }
 }
 
@@ -653,12 +701,12 @@ impl Inner {
         Err(LkError("could not ensure publisher connected".into()))
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self, deadline: tokio::time::Instant) {
         if self.closed.is_cancelled() {
             return;
         }
         self.closed.cancel();
-        let _ = self.signal.0.lock().await.close().await;
+        self.signal.close(deadline).await;
         let _ = self.publisher.close().await;
         let _ = self.subscriber.close().await;
     }
@@ -822,6 +870,7 @@ async fn run_loop(
     loop {
         tokio::select! {
             _ = inner.closed.cancelled() => break,
+            _ = inner.signal.failed.cancelled() => break,
             message = stream.next() => {
                 let Some(Ok(message)) = message else { break };
                 if matches!(message, Message::Close(_)) {
@@ -873,7 +922,9 @@ async fn run_loop(
         }
     }
     let was_open = !inner.closed.is_cancelled();
-    inner.shutdown().await;
+    inner
+        .shutdown(tokio::time::Instant::now() + SIGNAL_WRITE_TIMEOUT)
+        .await;
     if was_open && !inner.server_left.load(Ordering::SeqCst) {
         inner.events.on_disconnected();
     }
@@ -1113,6 +1164,45 @@ async fn validate(room_url: &str, token: &str) -> Result<(), LkError> {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_signal_write_ends_delivery_and_bounds_leave_and_close() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (io, _peer) = tokio::io::duplex(1);
+        let socket = Socket::from_raw_socket(Box::new(io), Role::Client, None).await;
+        let (sink, _stream) = socket.split();
+        let signal = SignalSink::new(sink);
+        // A full socket holds the writer lock while the owner tries to leave.
+        let write = signal.send(Req::Answer(lk::SessionDescription::default()));
+        tokio::pin!(write);
+        assert!(futures_util::poll!(&mut write).is_pending());
+        let leave = signal.leave();
+        tokio::pin!(leave);
+        assert!(futures_util::poll!(&mut leave).is_pending());
+        tokio::time::sleep(SIGNAL_WRITE_TIMEOUT).await;
+        assert!(matches!(
+            futures_util::poll!(&mut leave),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(signal.failed.is_cancelled());
+        assert!(matches!(
+            futures_util::poll!(&mut write),
+            std::task::Poll::Ready(Err(_))
+        ));
+
+        // A half-built room has only the remaining join budget for its close frame.
+        let (io, _peer) = tokio::io::duplex(1);
+        let socket = Socket::from_raw_socket(Box::new(io), Role::Client, None).await;
+        let (sink, _stream) = socket.split();
+        let signal = SignalSink::new(sink);
+        let remaining = Duration::from_millis(50);
+        let close = signal.close(tokio::time::Instant::now() + remaining);
+        tokio::pin!(close);
+        assert!(futures_util::poll!(&mut close).is_pending());
+        tokio::time::sleep(remaining).await;
+        assert!(futures_util::poll!(&mut close).is_ready());
+    }
+
     #[tokio::test]
     async fn peer_event_overflow_ends_delivery_before_later_states() {
         use RTCPeerConnectionState::{Connected, Failed};
@@ -1198,6 +1288,42 @@ mod tests {
                 Some(Err(_))
             ));
         }
+    }
+
+    #[test]
+    fn binary_join_cannot_overwrite_the_admitted_room_binding() {
+        // Each join includes a local participant and ends with room name "b".
+        let local = b"\x12\x03\x0a\x01p";
+        let join = |room: &[u8]| {
+            let mut frame = vec![0x0a, (room.len() + local.len()) as u8];
+            frame.extend_from_slice(room);
+            frame.extend_from_slice(local);
+            decode_binary_signal(&frame)
+        };
+        assert!(join(b"\x0a\x06\x12\x01a\x12\x01b").is_err());
+        assert!(join(b"\x0a\x03\x12\x01a\x0a\x03\x12\x01b").is_err());
+        assert!(join(b"\x0a\x09\x0a\x01x\x0a\x01y\x12\x01b").is_err());
+        // Room extensions can repeat.
+        assert!(join(b"\x0a\x0a\x0a\x01x\x18\x01\x18\x02\x12\x01b").is_ok());
+    }
+
+    #[test]
+    fn binary_trickle_rejects_duplicate_fields_and_oversized_targets() {
+        let candidate = br#"{"candidate":"candidate:1"}"#;
+        let trickle = |target: &[u8]| {
+            let len = 2 + candidate.len() + target.len();
+            let mut frame = vec![0x22, len as u8, 0x0a, candidate.len() as u8];
+            frame.extend_from_slice(candidate);
+            frame.extend_from_slice(target);
+            decode_binary_signal(&frame)
+        };
+        assert!(trickle(b"\x0a\x02{}").is_err());
+        assert!(trickle(b"\x10\x01\x10\x00").is_err());
+        // 2^32 and 2^32 + 1 would otherwise select publisher and subscriber.
+        assert!(trickle(b"\x10\x80\x80\x80\x80\x10").is_err());
+        assert!(trickle(b"\x10\x81\x80\x80\x80\x10").is_err());
+        assert!(trickle(b"").is_ok());
+        assert!(trickle(b"\x10\x01\x18\x01").is_ok());
     }
 
     #[test]

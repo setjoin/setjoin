@@ -356,6 +356,57 @@ async fn bundled_inventory_serves_the_provider_lifecycle() {
 }
 
 #[tokio::test]
+async fn provider_rejects_query_tokens_before_rotation_or_revocation() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let env = grants::Env::start(false).await?;
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        let client = format!("client_id={}", grants::CLIENT);
+        env.send(
+            "POST",
+            &format!("/oauth/token?refresh%5Ftoken={}", issued.refresh),
+            format!("grant_type=refresh_token&{client}"),
+            &[form],
+        )
+        .await?
+        .verify(tokens::oauth_error(
+            true,
+            "invalid_request",
+            "error parsing form",
+        ))?;
+        env.send(
+            "POST",
+            &format!("/oauth/introspect?token={}", issued.access),
+            String::new(),
+            &[form],
+        )
+        .await?
+        .verify(tokens::challenge(
+            "Basic",
+            "ErrorType=invalid_request Description=cannot parse form Parent=invalid request body",
+        ))?;
+        env.send(
+            "POST",
+            &format!("/revoke?token={}", issued.access),
+            client,
+            &[form],
+        )
+        .await?
+        .verify(tokens::oauth_error(
+            false,
+            "invalid_request",
+            "unable to parse request",
+        ))?;
+        tokens::profile(&env, &issued, true).await?;
+        tokens::revoke(&env, &issued).await
+    }
+    .await;
+    env.close().await?;
+    result
+}
+
+#[tokio::test]
 async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), Err> {
     use crate::common::factors;
     use grants::plain;
