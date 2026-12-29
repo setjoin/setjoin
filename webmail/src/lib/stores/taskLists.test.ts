@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
+import { endMailLogin } from '$lib/offline/personalSession';
 import type { AssignedTask, Task, TaskList } from '$lib/types/jmap';
 
 const taskListGet = vi.fn();
@@ -76,6 +77,24 @@ beforeEach(() => {
 	taskListTaskSet.mockReset();
 	taskAssignedGet.mockReset().mockResolvedValue([]);
 	taskAssignedSetStatus.mockReset().mockResolvedValue(undefined);
+});
+
+it('withdraws shared rows and ignores pending list discovery when the login ends', async () => {
+	const pending = Promise.withResolvers<TaskList[]>();
+	taskListGet.mockReturnValueOnce(pending.promise);
+	taskLists.set([listRow('previous')]);
+	activeView.set({ kind: 'list', listId: 'previous' });
+	listTasks.set([taskRow('old')]);
+	assignedTasks.set([assignedRow('old')]);
+	const read = loadLists();
+	endMailLogin();
+	expect(get(taskLists)).toEqual([]);
+	expect(get(listTasks)).toEqual([]);
+	expect(get(assignedTasks)).toEqual([]);
+	expect(get(activeView)).toEqual({ kind: 'personal' });
+	pending.resolve([listRow('late')]);
+	await expect(read).resolves.toBe(false);
+	expect(get(taskLists)).toEqual([]);
 });
 
 it('rejects both old view and direct list responses after revocation', async () => {
@@ -410,6 +429,7 @@ describe('loadLists', () => {
 	});
 	it.each([
 		{ status: 403, type: 'forbidden' },
+		{ status: 200, type: 'accountNotFound' },
 		{ status: 404, type: 'notFound' }
 	])('withdraws the selected list when TaskList/tasks denies read access', async ({ status, type }) => {
 		taskListGet

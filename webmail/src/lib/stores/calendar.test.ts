@@ -36,8 +36,10 @@ vi.mock('$lib/jmap/client', () => ({
 }));
 
 import { clearLocalAuthSession } from '$lib/stores/auth';
+import { endMailLogin } from '$lib/offline/personalSession';
 import * as client from '$lib/jmap/client';
 import {
+	createEvent,
 	shareCalendar,
 	revokeShare,
 	loadShares,
@@ -86,6 +88,27 @@ describe('calendar store — A3 actions', () => {
 			}
 			throw new Error(`Unexpected ${method}`);
 		});
+	});
+
+	it.each(['reset', 'logout'])('stops calendar writes during discovery on %s', async reason => {
+		const creating = createEvent({ title: 'prior login' });
+		const sharing = shareCalendar('cal1', 'bob@example.test', 'write');
+		if (reason === 'logout') endMailLogin();
+		else reset();
+		await expect(creating).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(sharing).rejects.toMatchObject({ name: 'AbortError' });
+		expect(client.calendarEventSet).not.toHaveBeenCalled();
+		expect(client.calendarShareSet).not.toHaveBeenCalled();
+	});
+
+	it('drops a share list returned after logout', async () => {
+		const late = Promise.withResolvers<Awaited<ReturnType<typeof client.calendarShareGet>>>();
+		vi.mocked(client.calendarShareGet).mockReturnValueOnce(late.promise);
+		const read = loadShares('cal1');
+		await vi.waitFor(() => expect(client.calendarShareGet).toHaveBeenCalledOnce());
+		endMailLogin();
+		late.resolve({ list: [] });
+		await expect(read).rejects.toMatchObject({ name: 'AbortError' });
 	});
 
 	it('shareCalendar calls calendarShareSet with a grant and no revokes', async () => {

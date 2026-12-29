@@ -193,6 +193,22 @@ describe('InboxStore.loadEmails — standard Email/query path', () => {
 		expect(s.currentPosition).toBe(4);
 	});
 
+	it('restarts pagination when the Inbox search changed before load-more', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['old'], total: 2 })
+			.mockResolvedValueOnce({ ids: ['new'], total: 2 });
+		emailGet.mockResolvedValueOnce([em('old')]).mockResolvedValueOnce([em('new')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		await s.loadEmails();
+		s.rawSearch = 'report';
+		await s.loadEmails(false);
+		expect(emailQuery.mock.calls[1][3]).toBeUndefined();
+		expect(s.emails.map(row => row.id)).toEqual(['new']);
+		expect(s.appliedSearch).toBe('report');
+		expect(s.listConfirmed).toBe(true);
+	});
+
 	it('attaches SearchSnippet/get highlights to matching emails on a text search', async () => {
 		emailQuery.mockResolvedValue({ ids: ['e1', 'e2'], total: 2, position: 0 });
 		emailGet.mockResolvedValue([em('e1'), em('e2')]);
@@ -526,6 +542,23 @@ describe('InboxStore.handleSyncWakeup & teardown', () => {
 		expect(s.emails.map(row => row.id)).toEqual(['current']);
 		expect(s.loading).toBe(false);
 		expect(s.loadingMore).toBe(false);
+	});
+
+	it('drops a personal reload hook after a shared mailbox has loaded', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(query.promise).mockResolvedValueOnce({ ids: [] });
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.onAfterPushReload = vi.fn();
+		const wakeup = s.handleSyncWakeup({ Email: '2' });
+		expect(emailQuery).toHaveBeenCalledOnce();
+		s.accountOverride = 'shared-1';
+		s.mailboxes = MAILBOXES;
+		await s.loadEmails();
+		expect(s.listConfirmed).toBe(true);
+		query.resolve({ ids: ['personal'] });
+		await wakeup;
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
 	});
 
 	it('ignores own-mail wakeups in shared context and runs the post-reload hook otherwise', async () => {

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { endMailLogin } from '$lib/offline/personalSession';
 
 const { getAccountId, jmapCall } = vi.hoisted(() => ({
 	getAccountId: vi.fn(),
@@ -7,7 +8,7 @@ const { getAccountId, jmapCall } = vi.hoisted(() => ({
 
 vi.mock('$lib/jmap/client', () => ({ getAccountId, jmapCall }));
 
-import { directorySearch, setDirectoryAccountId } from './directory';
+import { directoryMembers, directorySearch, directoryTree, setDirectoryAccountId } from './directory';
 
 describe('directory account resolution', () => {
 	beforeEach(() => {
@@ -25,7 +26,7 @@ describe('directory account resolution', () => {
 		expect(getAccountId).toHaveBeenCalledOnce();
 		expect(jmapCall).toHaveBeenCalledWith([
 			['ContactCard/directorySearch', { accountId: '42', query: 'bob', limit: 8 }, 's'],
-		]);
+		], undefined, expect.any(AbortSignal));
 	});
 
 	it('preserves an explicitly selected address-book account', async () => {
@@ -35,7 +36,28 @@ describe('directory account resolution', () => {
 		expect(getAccountId).not.toHaveBeenCalled();
 		expect(jmapCall).toHaveBeenCalledWith([
 			['ContactCard/directorySearch', { accountId: '73', query: 'alice', limit: 5 }, 's'],
-		]);
+		], undefined, expect.any(AbortSignal));
+	});
+
+	it('retires the selected account and its delayed member response across logins', async () => {
+		setDirectoryAccountId('73');
+		const late = Promise.withResolvers<unknown>();
+		jmapCall.mockReturnValueOnce(late.promise);
+		const members = directoryMembers(1);
+		await vi.waitFor(() => expect(jmapCall).toHaveBeenCalledOnce());
+		endMailLogin();
+		expect(jmapCall.mock.calls[0][2].aborted).toBe(true);
+		late.resolve({ methodResponses: [['ContactCard/directoryMembers', { list: [] }, 'm']] });
+		await expect(members).rejects.toMatchObject({ name: 'AbortError' });
+		await directorySearch('bob');
+		expect(jmapCall.mock.calls[1][0][0][1].accountId).toBe('42');
+	});
+
+	it('stops before sending a tree request when the account changes during discovery', async () => {
+		const tree = directoryTree();
+		setDirectoryAccountId('73');
+		await expect(tree).rejects.toMatchObject({ name: 'AbortError' });
+		expect(jmapCall).not.toHaveBeenCalled();
 	});
 
 	it('fails before JMAP when no primary account is available', async () => {

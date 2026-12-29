@@ -2,7 +2,7 @@ import { derived, get, writable } from 'svelte/store';
 import { SvelteSet } from 'svelte/reactivity';
 import { localeCode, t } from '$lib/i18n';
 import { jmapCall, JmapMethodError, taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
-import { mailLoginSignal } from '$lib/offline/mailLogin';
+import { mailLoginGeneration, mailLoginSignal } from '$lib/offline/mailLogin';
 import { personalPrimary } from '$lib/offline/personalSession';
 import { myDayPreview, myDayScope } from '$lib/tasks/myDayPreview';
 import type { Task, JmapSession } from '$lib/types/jmap';
@@ -70,6 +70,7 @@ export function reset() {
 // of concurrently racing loads may write the store, else a pre-commit query
 // resolving last overwrites fresh results with stale ones.
 let tasksLoadSeq = 0;
+mailLoginGeneration.subscribe(reset);
 
 export interface LoadTasksOptions {
 	isCurrent?: () => boolean;
@@ -256,13 +257,13 @@ export async function loadTasks(
 	filter?: Record<string, unknown>,
 	opts?: LoadTasksOptions
 ): Promise<boolean> {
+	if (opts?.signal?.aborted || (opts?.isCurrent && !opts.isCurrent())) return false;
 	const seq = ++tasksLoadSeq;
 	const revision = resetRevision;
 	const stillCurrent = () =>
 		seq === tasksLoadSeq &&
 		!opts?.signal?.aborted &&
 		(opts?.isCurrent ? opts.isCurrent() : true);
-	if (!stillCurrent()) return false;
 	preview.set(null);
 	const reader = Object.keys(filter ?? {}).length === 0 ? get(owner) : null;
 	try {

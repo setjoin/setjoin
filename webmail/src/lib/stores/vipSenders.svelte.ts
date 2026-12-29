@@ -21,7 +21,7 @@ class VipSendersStore {
 	async load(): Promise<void> {
 		if (this.#loading) return this.#loading;
 		const signal = mailLoginSignal();
-		const changed = new SvelteSet(this.#edits.keys());
+		const changed = new SvelteSet<string>();
 		this.#changedDuringLoad = changed;
 		this.#loading = (async () => {
 			try {
@@ -29,8 +29,13 @@ class VipSendersStore {
 					loginRedirect: null, signal
 				});
 				if (signal.aborted || changed !== this.#changedDuringLoad) return;
+				const snapshot = data.senders ?? [];
+				for (const [email, edits] of this.#edits) {
+					if (!changed.has(email)) edits[0].vip = snapshot.includes(email);
+					changed.add(email);
+				}
 				this.senders = [
-					...(data.senders ?? []).filter(email => !changed.has(email)),
+					...snapshot.filter(email => !changed.has(email)),
 					...this.senders.filter(email => changed.has(email))
 				];
 				this.loaded = true;
@@ -53,7 +58,6 @@ class VipSendersStore {
 		const edit = { vip };
 		edits.push(edit);
 		this.#edits.set(lower, edits);
-		this.#changedDuringLoad?.add(lower);
 		this.#setMembership(lower, vip);
 		try {
 			await httpRequest('/api/user/vip-senders', {
@@ -64,7 +68,10 @@ class VipSendersStore {
 			});
 			// A confirmed edit supersedes all earlier writes for this sender.
 			const index = edits.indexOf(edit);
-			if (index > 0) edits.splice(0, index);
+			if (index > 0 && this.#edits.get(lower) === edits) {
+				this.#changedDuringLoad?.add(lower);
+				edits.splice(0, index);
+			}
 		} catch (e) {
 			if (signal.aborted) return;
 			const index = edits.indexOf(edit);

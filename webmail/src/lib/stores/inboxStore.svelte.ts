@@ -456,8 +456,9 @@ export class InboxStore {
 				return;
 			}
 			if (!reset && (this.loading || this.loadingMore)) return;
-			if (!this.listConfirmed || this.#pageAccount !== primary) reset = true;
+			if (this.#pageAccount !== primary) reset = true;
 		}
+		if (!this.listConfirmed) reset = true;
 		const login = captureMailLogin();
 		const criteria = this.#criteria;
 		const gen = ++this.#loadGen;
@@ -895,9 +896,10 @@ export class InboxStore {
 	async #pushReload(
 		syncExec?: { signal?: AbortSignal; fence?: { assertCommitAllowed(): void } },
 	): Promise<void> {
+		const expected = this.#loadGen + 1;
 		await this.loadEmails(true, syncExec);
 		syncExec?.fence?.assertCommitAllowed();
-		if (syncExec?.signal?.aborted) return;
+		if (syncExec?.signal?.aborted || this.#loadGen !== expected || !this.listConfirmed) return;
 		this.onAfterPushReload?.();
 	}
 

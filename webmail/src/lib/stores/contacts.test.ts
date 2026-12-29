@@ -361,6 +361,28 @@ describe('contacts store — find & merge duplicates', () => {
 		expect(client.contactFindDuplicates).not.toHaveBeenCalled();
 	});
 
+	it('keeps a different address book loading when a merge in the previous book completes', async () => {
+		const pair = [{ id: '1', addressbookId: 'a' }, { id: '2', addressbookId: 'a' }];
+		contacts.set(pair);
+		duplicateContacts.set({ '1': pair[0], '2': pair[1] });
+		selectedAddressBookId.set('a');
+		const receipt = Promise.withResolvers<void>();
+		vi.mocked(client.contactMerge).mockReturnValueOnce(receipt.promise);
+		const merging = merge('1', '2');
+		selectedAddressBookId.set('b');
+		const query = Promise.withResolvers<Awaited<ReturnType<typeof client.contactQuery>>>();
+		const next = { id: '3', addressbookId: 'b' };
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactGet).mockResolvedValueOnce([next]);
+		const loading = loadContacts('b');
+		receipt.resolve();
+		await merging;
+		query.resolve({ ids: ['3'], accountId: '71', state: 'q1', position: 0, total: 1 });
+		await loading;
+		expect(get(contacts)).toEqual([next]);
+		expect(client.contactQuery).toHaveBeenCalledOnce();
+	});
+
 	it('merge calls the client with keep/drop ids then refreshes list + re-detects', async () => {
 		selectedAddressBookId.set('ab-1');
 		await merge('1', '2');
@@ -458,6 +480,22 @@ describe('contacts store — find & merge duplicates', () => {
 		await expect(loadAddressBooks()).rejects.toThrow('temporary ab error');
 		await loadAddressBooks();
 		expect(get(addressBooks).map((ab) => ab.id)).toEqual(['ab-recovered']);
+	});
+
+	it('keeps active address book and directory reads when cancelled requests arrive', async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const card = { id: '1', addressbookId: 'book', displayName: 'Current' };
+		vi.mocked(client.contactQuery).mockResolvedValueOnce({
+			ids: [card.id], accountId: '71', state: 'q1', position: 0, total: 1
+		});
+		vi.mocked(client.contactGet).mockResolvedValueOnce([card]);
+		vi.mocked(client.galSearch).mockResolvedValueOnce([card]);
+		const live = [loadContacts('book'), searchGAL('Current')];
+		await Promise.all([loadContacts(null, '', controller.signal), searchGAL('', controller.signal)]);
+		await Promise.all(live);
+		expect(get(contacts)).toEqual([card]);
+		expect(get(galResults)).toEqual([card]);
 	});
 
 	it('searchGAL drops out-of-order responses, clears on empty query or reset, and respects AbortSignal', async () => {
