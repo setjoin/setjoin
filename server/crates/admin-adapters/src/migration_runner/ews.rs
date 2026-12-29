@@ -738,8 +738,8 @@ fn sync_changes(message: &Element) -> Result<Vec<(String, String, bool)>, String
                 };
                 object.child("t:ItemId")?
             }
-            "t:Delete" => change.child("t:ItemId")?,
-            "t:ReadFlagChange" => {
+            "t:Delete" if change.children.len() == 1 => change.child("t:ItemId")?,
+            "t:ReadFlagChange" if change.children.len() == 2 => {
                 boolean(change.value("t:IsRead")?)?;
                 change.child("t:ItemId")?
             }
@@ -1350,6 +1350,23 @@ mod tests {
             assert!(parse(&format!(r#" ChangeKey="{key}""#)).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn sync_rejects_ambiguous_delete_and_read_flag_changes() {
+        let parse = |change: &str| {
+            let changes = format!("<m:Changes>{change}</m:Changes>");
+            let reply = soap("SyncFolderItems", &changes);
+            sync_changes(&single(&reply, "SyncFolderItems")?)
+        };
+        for change in [
+            r#"<t:Delete><t:ItemId Id="one"/><t:Message><t:ItemId Id="two"/></t:Message></t:Delete>"#,
+            r#"<t:Delete><t:ItemId Id="one"><t:ItemId Id="two"/></t:ItemId></t:Delete>"#,
+            r#"<t:Delete><t:ItemId Id="one">two</t:ItemId></t:Delete>"#,
+            r#"<t:ReadFlagChange><t:ItemId Id="one"/><t:IsRead>true</t:IsRead><t:Delete/></t:ReadFlagChange>"#,
+        ] {
+            assert!(parse(change).is_err());
+        }
     }
 
     #[test]
