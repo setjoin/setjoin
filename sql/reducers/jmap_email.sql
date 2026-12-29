@@ -1108,7 +1108,7 @@ GRANT EXECUTE ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer
 -- INPUT: p_ids (BIGINT[], REQUIRED) — deleted email IDs to recover
 -- SIDE EFFECTS: UPDATE messages SET is_deleted=FALSE; transition_message_location(Inbox, notify=FALSE);
 --               UPDATE mailboxes quota with check_quota() guard;
---               notify_state_change(mailbox, NULL) → push on 'tag:{mailbox_id}'
+--               one created change per success at the batch state and one push on 'tag:{mailbox_id}'
 CREATE OR REPLACE FUNCTION jmap_email_recover(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[]
@@ -1120,7 +1120,12 @@ DECLARE
   v_id            BIGINT;
   v_received_at   TIMESTAMPTZ;
   v_size_bytes    BIGINT;
+  v_imap_uid      BIGINT;
+  v_removed_tag   BIGINT;
   v_recovered_ids BIGINT[] := '{}'::BIGINT[];
+  v_removed_tags  BIGINT[] := '{}'::BIGINT[];
+  v_legacy_uids   BIGINT[] := '{}'::BIGINT[];
+  v_idx           INT;
   v_had_inbox     BOOLEAN;
 BEGIN
   -- Canonical #481 lock order (mailboxes -> messages -> message_tags).
@@ -1129,9 +1134,18 @@ BEGIN
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
   LOOP
     BEGIN
-      SELECT received_at, size_bytes INTO v_received_at, v_size_bytes
-      FROM messages
-      WHERE id = v_id AND mailbox_id = p_mailbox_id AND is_deleted;
+      -- The journal identifies a message by ID alone. As in purge, reject
+      -- an ID shared by two receipt times before changing either partition.
+      SELECT m.received_at, m.size_bytes, m.imap_uid
+        INTO v_received_at, v_size_bytes, v_imap_uid
+      FROM public.messages m
+      WHERE m.id = v_id AND m.mailbox_id = p_mailbox_id AND m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM public.messages other
+          WHERE other.mailbox_id = p_mailbox_id AND other.id = v_id
+            AND other.received_at <> m.received_at
+        )
+      FOR UPDATE;
 
       IF NOT FOUND THEN
         v_notRecovered := v_notRecovered || jsonb_build_object(v_id::TEXT,
@@ -1147,14 +1161,28 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- Restore message
-      UPDATE messages SET is_deleted = FALSE, deleted_at = NULL
-      WHERE id = v_id AND received_at = v_received_at
-        AND mailbox_id = p_mailbox_id;
-
-      -- IMAP marks retain their Inbox membership. Replacing it would
-      -- retire a still-visible UID and allocate a different one on restore.
+      -- A retained Inbox UID survives recovery. Only a primary location
+      -- displaced by the swap is a source folder for QRESYNC. folder_id
+      -- can mirror another label and will point at Inbox after the swap.
       v_had_inbox := public.rule_message_in_inbox(p_mailbox_id, v_id, v_received_at);
+      v_removed_tag := NULL;
+      IF NOT v_had_inbox THEN
+        SELECT mt.tag_id INTO v_removed_tag
+        FROM public.message_tags mt
+        JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND mt.is_primary AND t.exclusive_group = 'location'
+        FOR UPDATE OF mt;
+      END IF;
+
+      UPDATE public.messages SET is_deleted = FALSE, deleted_at = NULL
+      WHERE id = v_id AND received_at = v_received_at
+        AND mailbox_id = p_mailbox_id AND is_deleted;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Message recovery refused'
+          USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+      END IF;
+
       IF NOT v_had_inbox THEN
         PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE);
         PERFORM public.rule_rescue(p_mailbox_id, v_id, v_received_at, 'inbox');
@@ -1164,6 +1192,8 @@ BEGIN
       WHERE id = p_mailbox_id;
 
       v_recovered_ids := array_append(v_recovered_ids, v_id);
+      v_removed_tags := array_append(v_removed_tags, v_removed_tag);
+      v_legacy_uids := array_append(v_legacy_uids, v_imap_uid);
       v_recovered := v_recovered || to_jsonb(v_id::TEXT);
     EXCEPTION WHEN OTHERS THEN
       v_notRecovered := v_notRecovered || jsonb_build_object(v_id::TEXT,
@@ -1174,8 +1204,11 @@ BEGIN
   -- Batch-collapse (#554): ONE bump + N precise 'created' journal rows + ONE push (no resync sentinel).
   IF array_length(v_recovered_ids, 1) IS NOT NULL THEN
     v_new_state := bump_email_state(p_mailbox_id);
-    FOREACH v_id IN ARRAY v_recovered_ids LOOP
-      PERFORM append_email_change(p_mailbox_id, v_new_state, v_id, 'created');
+    FOR v_idx IN 1..array_length(v_recovered_ids, 1) LOOP
+      PERFORM public.append_email_change(
+        p_mailbox_id, v_new_state, v_recovered_ids[v_idx], 'created',
+        v_removed_tags[v_idx], v_legacy_uids[v_idx]
+      );
     END LOOP;
     PERFORM app_notify('tag:' || p_mailbox_id, json_build_object(
       'event', 'state_change', 'tag_id', NULL, 'state', v_new_state)::TEXT);

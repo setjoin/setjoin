@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(46);
+SELECT plan(65);
 SELECT mk_account('imap-store') AS mb, mk_account('imap-other') AS other \gset
 SELECT user_id AS owner_id, domain_id AS tenant FROM mailboxes WHERE id=:mb \gset
 SELECT user_id AS delegate_id FROM mailboxes WHERE id=:other \gset
@@ -173,12 +173,16 @@ SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:lab
           'a held read message and live unread sibling both count on both labels after restart');
 UPDATE mailboxes SET litigation_hold=false WHERE id=:mb;
 SET LOCAL ROLE setjoin_app;
+SELECT imap_mailbox_highestmodseq(:mb) AS inbox_checkpoint \gset
 SELECT is(jmap_email_recover(:mb,ARRAY[:ordinary])->'recovered',jsonb_build_array(:ordinary::text),
           'JMAP can recover a message marked by IMAP after hold release');
 SELECT is((SELECT mt.imap_uid FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
            WHERE t.mailbox_id=:mb AND mt.message_id=:ordinary AND mt.received_at=:'ordinary_at'
              AND mt.tag_id=:inbox AND mt.is_primary),
           :original_uid::bigint, 'JMAP restore keeps the unexpunged Inbox UID');
+SELECT ok(imap_vanished_uids_since(:mb,:inbox,:inbox_checkpoint,true,NULL)->'vanished'='[]'::jsonb
+          AND imap_vanished_uids_since(:mb,:inbox,:inbox_checkpoint,false,NULL)->'vanished'='[]'::jsonb,
+          'restoring an existing Inbox membership retires neither UID');
 SELECT is((SELECT ARRAY[changed_count,charged_bytes,used_after]
            FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],false)),ARRAY[0,0,150]::bigint[],
           'IMAP restore retry after JMAP recovery cannot double charge');
@@ -207,5 +211,149 @@ SELECT startup_recovery();
 SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:label)
            AND total_count=1 AND unread_count=1 AND size_bytes=90),2::bigint,
           'restart after EXPUNGE retains both labels and the exact unread survivor');
+
+-- RFC 7162 VANISHED reports a removed folder UID, including when the
+-- JMAP event is a creation. Checkpoint after STORE so its destroyed row
+-- cannot stand in for recovery. Keep independent UID namespaces and a
+-- surviving primary label that makes the folder_id mirror point elsewhere.
+SELECT get_tag_id('Sent',:mb) AS sent \gset
+INSERT INTO tags(mailbox_id,name) VALUES (:mb,'kept') RETURNING id AS kept \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,imap_uid)
+VALUES (:mb,:sent,'<sent@test>','from@test','sent','sent',60,701)
+RETURNING id AS sent_msg, received_at AS sent_at \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+VALUES (:sent_msg,:'sent_at',:sent,true,73),
+       (:sent_msg,:'sent_at',:label,false,74),
+       (:sent_msg,:'sent_at',:kept,true,75);
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,
+                     size_bytes,imap_uid,is_deleted,deleted_at)
+VALUES (:mb,:sent,'<detached@test>','from@test','detached','detached',10,702,true,now())
+RETURNING id AS detached \gset
+UPDATE mailboxes SET used_bytes=150 WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:sent,ARRAY[:sent_msg],true)),
+          90::bigint,'marking Sent releases the one live charge across three memberships');
+SELECT imap_mailbox_highestmodseq(:mb) AS sent_checkpoint \gset
+RESET ROLE;
+SELECT COALESCE(max(id),0) AS watermark FROM notify_intents \gset
+UPDATE mailboxes SET quota_bytes=149 WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_recover(:mb,ARRAY[:sent_msg])->'notRecovered'->(:sent_msg::text)->>'type',
+          'overQuota','one byte short rejects recovery before the Sent swap');
+SELECT ok((SELECT used_bytes=90 AND jmap_email_state+1=:sent_checkpoint FROM mailboxes WHERE id=:mb)
+          AND EXISTS (SELECT 1 FROM messages m JOIN message_tags mt
+                     ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+                     WHERE m.mailbox_id=:mb AND m.id=:sent_msg AND m.is_deleted
+                       AND mt.tag_id=:sent AND mt.imap_uid=73 AND mt.is_primary),
+          'quota refusal preserves the marked message, exact Sent UID, state and usage');
+RESET ROLE;
+UPDATE mailboxes SET quota_bytes=160 WHERE id=:mb;
+
+-- Inject a fault at the second append, after both location changes and
+-- the batch bump, to exercise rollback of the first journal row as well.
+CREATE FUNCTION pg_temp.reject_recovery() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'recovery append fault' USING ERRCODE='40001';
+END;
+$$;
+CREATE TRIGGER reject_recovery BEFORE INSERT ON public.jmap_changes_journal
+FOR EACH ROW WHEN (NEW.mailbox_id=:mb AND NEW.datatype='email'
+                   AND NEW.entity_id=:detached AND NEW.op='created')
+EXECUTE FUNCTION pg_temp.reject_recovery();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT jmap_email_recover(%s,ARRAY[%s,%s])',:mb,:detached,:sent_msg),
+                 '40001','recovery append fault','late failure aborts both recoveries');
+RESET ROLE;
+DROP TRIGGER reject_recovery ON public.jmap_changes_journal;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT used_bytes=90 AND jmap_email_state+1=:sent_checkpoint FROM mailboxes WHERE id=:mb)
+          AND (SELECT count(*)=2 FROM messages WHERE mailbox_id=:mb
+               AND id IN (:sent_msg,:detached) AND is_deleted)
+          AND EXISTS (SELECT 1 FROM imap_membership_uid_ledger WHERE tag_id=:sent
+                      AND message_id=:sent_msg AND received_at=:'sent_at' AND imap_uid=73
+                      AND active AND retired_modseq IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM jmap_changes_journal WHERE mailbox_id=:mb
+                          AND datatype='email' AND state_seq>=:sent_checkpoint),
+          'failed append rolls back quota, flags, retirement, journal and state');
+
+SELECT jmap_email_recover(:mb,ARRAY[:detached,:sent_msg]) AS restored \gset
+SELECT is(:'restored'::jsonb,jsonb_build_object(
+            'accountId',:mb::text,'newState',:sent_checkpoint::text,
+            'recovered',jsonb_build_array(:sent_msg::text,:detached::text),'notRecovered','{}'::jsonb),
+          'recovery at the quota boundary publishes one new batch state');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(entity_id,op,collection_id,imap_uid,state_seq)
+                            ORDER BY entity_id)
+           FROM jmap_changes_journal WHERE mailbox_id=:mb AND datatype='email'
+             AND state_seq>=:sent_checkpoint),
+          jsonb_build_array(jsonb_build_array(:sent_msg,'created',:sent,701,:sent_checkpoint),
+                            jsonb_build_array(:detached,'created',:inbox,702,:sent_checkpoint)),
+          'only the displaced primary location supplies a source on the two created rows');
+SELECT is(jmap_email_changes(:mb,(:sent_checkpoint-1)::text,1),jsonb_build_object(
+            'accountId',:mb::text,'oldState',(:sent_checkpoint-1)::text,
+            'newState',:sent_checkpoint::text,'hasMoreChanges',false,
+            'created',jsonb_build_array(:sent_msg::text,:detached::text),
+            'updated','[]'::jsonb,'destroyed','[]'::jsonb),
+          'JMAP pagination keeps the recovery batch intact with no duplicate removal');
+SELECT ok((SELECT count(*)=2 FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:sent)
+             AND imap_modseq=:sent_checkpoint+1)
+          AND EXISTS (SELECT 1 FROM imap_membership_uid_ledger WHERE tag_id=:sent AND imap_uid=73
+                      AND message_id=:sent_msg AND received_at=:'sent_at' AND NOT active
+                      AND retired_modseq=:sent_checkpoint+1)
+          AND (SELECT count(*)=3 FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
+               WHERE t.mailbox_id=:mb AND mt.message_id=:sent_msg AND mt.received_at=:'sent_at'
+                 AND mt.imap_modseq=:sent_checkpoint+1 AND (
+                     (mt.tag_id=:inbox AND mt.is_primary)
+                     OR (mt.tag_id=:label AND mt.imap_uid=74 AND NOT mt.is_primary)
+                     OR (mt.tag_id=:kept AND mt.imap_uid=75 AND mt.is_primary))),
+          'the retired Sent UID, both folders and surviving memberships share the new MODSEQ');
+SELECT is(imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,true,NULL),
+          jsonb_build_object('highestModseq',:sent_checkpoint+1,'resyncRequired',false,'vanished','[73]'::jsonb),
+          'membership mode reports only the old Sent membership UID after STORE');
+SELECT is(imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,false,NULL),
+          jsonb_build_object('highestModseq',:sent_checkpoint+1,'resyncRequired',false,'vanished','[701]'::jsonb),
+          'legacy mode reports only the displaced message UID after STORE');
+SELECT ok(imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,true,ARRAY[73,73,701])->'vanished'='[73]'::jsonb
+          AND imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,false,ARRAY[701,73,701])->'vanished'='[701]'::jsonb
+          AND imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,true,ARRAY[701])->'vanished'='[]'::jsonb
+          AND imap_vanished_uids_since(:mb,:sent,:sent_checkpoint,false,ARRAY[73])->'vanished'='[]'::jsonb,
+          'known UIDs intersect and deduplicate in the selected namespace');
+SELECT ok((SELECT bool_and(imap_vanished_uids_since(:mb,tag_id,:sent_checkpoint,mode,NULL)->'vanished'='[]'::jsonb)
+           FROM unnest(ARRAY[:inbox,:kept,:label,:trash]) AS folders(tag_id)
+           CROSS JOIN unnest(ARRAY[true,false]) AS modes(mode)),
+          'neither mode reports a removal in Inbox, a surviving label or an unrelated folder');
+SELECT is(jmap_email_recover(:mb,ARRAY[:sent_msg])->'notRecovered',
+          jsonb_build_object(:sent_msg::text,jsonb_build_object('type','notFound')),
+          'a second recovery sees the already live message');
+SELECT ok((SELECT used_bytes=160 AND jmap_email_state=:sent_checkpoint FROM mailboxes WHERE id=:mb)
+          AND imap_vanished_uids_since(:mb,:sent,:sent_checkpoint+1,true,NULL)->'vanished'='[]'::jsonb
+          AND imap_vanished_uids_since(:mb,:sent,:sent_checkpoint+1,false,NULL)->'vanished'='[]'::jsonb,
+          'retry does not charge, advance state or repeat a retirement at the new cursor');
+RESET ROLE;
+SELECT ok((SELECT count(*)=1 FROM notify_intents WHERE id>:watermark AND channel='tag:'||:mb::text)
+          AND (SELECT count(*)=1 FROM notify_intents WHERE id>:watermark AND channel='sync'
+               AND payload='mailbox:'||:mb::text||':0:Email'),
+          'only successful recovery publishes one batch push and wakeup');
+
+-- A journal entity ID has no receipt-time discriminator. A repeated ID
+-- at another receipt time in the mailbox cannot be recovered safely.
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,is_deleted)
+VALUES (:mb,:sent,'<two@test>','from@test','two','first',true)
+RETURNING id AS ambiguous,received_at AS first_at \gset
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at,is_deleted)
+VALUES (:ambiguous,:mb,:inbox,'<other@test>','from@test','other','second',
+        :'first_at'::timestamptz-interval '1 month',true);
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,is_deleted)
+VALUES (:other,:foreign_tag,'<foreign@test>','from@test','foreign','foreign',true)
+RETURNING id AS foreign_msg \gset
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_recover(:mb,ARRAY[:ambiguous,:foreign_msg])->'notRecovered',
+          jsonb_build_object(:ambiguous::text,jsonb_build_object('type','notFound'),
+                             :foreign_msg::text,jsonb_build_object('type','notFound')),
+          'ambiguous and foreign message IDs have the same unavailable result');
+RESET ROLE;
+SELECT ok((SELECT count(*)=2 FROM messages WHERE mailbox_id=:mb AND id=:ambiguous AND is_deleted)
+          AND EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:other AND id=:foreign_msg AND is_deleted)
+          AND (SELECT jmap_email_state=:sent_checkpoint FROM mailboxes WHERE id=:mb),
+          'no receipt time or foreign mailbox was selected and the cursor did not advance');
 SELECT * FROM finish();
 ROLLBACK;
