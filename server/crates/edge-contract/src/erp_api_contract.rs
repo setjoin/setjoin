@@ -449,12 +449,37 @@ company_request!(IntercompanyEliminationPostRequest {
     pub credit_minor: i64,
 });
 
+mod decimal_total {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    fn validate(value: &str) -> Result<(), &'static str> {
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("expected an integer minor-unit total in decimal text");
+        }
+        Ok(())
+    }
+
+    pub fn serialize<S: Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        validate(value).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        validate(&value).map_err(serde::de::Error::custom)?;
+        Ok(value)
+    }
+}
+
 reducer_object!(
     "a consolidation total object",
     /// SUM(bigint) returns numeric. Decimal text preserves totals beyond i64.
     ConsolidationTotal {
         pub currency_code: String,
+        #[serde(with = "decimal_total")]
         pub debit_minor: String,
+        #[serde(with = "decimal_total")]
         pub credit_minor: String,
     }
 );
@@ -810,6 +835,29 @@ mod tests {
         )?;
         assert_eq!(rows[0].debit_minor, "125");
         assert_eq!(rows[0].credit_minor, "75");
+        Ok(())
+    }
+
+    #[test]
+    fn consolidation_totals_require_integer_text() -> Result<(), serde_json::Error> {
+        type Totals = <GroupConsolidationTotalsRequest as ReducerRequest>::Response;
+        round_trip::<Totals>(json!([{
+            "currencyCode":"CNY", "debitMinor":"-9223372036854775809", "creditMinor":"0"
+        }]))?;
+        for invalid in ["", "-", "NaN", "1.5", "1e3", " 1", "1 ", "--1", "１２"] {
+            for (debit, credit) in [(invalid, "0"), ("0", invalid)] {
+                let wire = json!([{
+                    "currencyCode":"CNY", "debitMinor":debit, "creditMinor":credit
+                }]);
+                assert!(serde_json::from_value::<Totals>(wire).is_err(), "{invalid:?}");
+                let row = ConsolidationTotal {
+                    currency_code: "CNY".to_owned(),
+                    debit_minor: debit.to_owned(),
+                    credit_minor: credit.to_owned(),
+                };
+                assert!(serde_json::to_string(&row).is_err(), "{invalid:?}");
+            }
+        }
         Ok(())
     }
 
