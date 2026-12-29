@@ -34,12 +34,12 @@ struct Parser {
 }
 
 pub fn parse(query: &str) -> Result<Predicate, String> {
+    if query.chars().nth(4096).is_some() {
+        return Err("query exceeds maximum length of 4096 characters".into());
+    }
     let query = query.trim();
     if query.is_empty() {
         return Err("empty query".into());
-    }
-    if query.chars().count() > 4096 {
-        return Err("query exceeds maximum length of 4096 characters".into());
     }
     // NUL is reserved for end of input, including inside quoted strings (#436).
     if query.contains('\0') {
@@ -194,7 +194,11 @@ impl Parser {
             return Ok(term);
         }
         if self.peek() == '"' {
+            let start = self.pos;
             term.text = self.quoted()?;
+            if term.text.trim().is_empty() {
+                return Err(format!("expected term at position {start}"));
+            }
             return Ok(term);
         }
         let word = self.word();
@@ -404,6 +408,25 @@ mod tests {
             assert_eq!(p.values, ["budget", literal]);
             assert_eq!(p.sql, quoted.sql);
         }
+    }
+
+    #[test]
+    fn character_limit_includes_padding_before_trimming() {
+        let query = format!(" {} ", "猫".repeat(4094));
+        assert!(parse(&query).is_ok());
+        assert_eq!(
+            parse(&format!("{query} ")).unwrap_err(),
+            "query exceeds maximum length of 4096 characters"
+        );
+    }
+
+    #[test]
+    fn blank_quoted_terms_cannot_broaden_a_search() {
+        for query in [r#""""#, r#"NOT " ""#, r#"mailbox:finance OR NOT ("  ")"#] {
+            assert!(parse(query).is_err());
+        }
+        let p = parse(r#"mailbox:finance OR NOT (" a ")"#).unwrap();
+        assert_eq!(p.values, ["finance", " a "]);
     }
 
     #[test]

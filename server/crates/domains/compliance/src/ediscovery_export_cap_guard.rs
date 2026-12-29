@@ -5,7 +5,10 @@
 //! Only aggregate receipts and fieldless denials are suitable for logging.
 #![forbid(unsafe_code)]
 
-use crate::ediscovery_bundle_verify::{BundleScope, BundleSummary, Format, MAX_CHUNKS};
+use crate::ediscovery_bundle_verify::{
+    BundleScope, BundleSummary, Format, MAX_CHUNKS, MAX_CHUNK_BYTES,
+};
+use crate::ediscovery_export_manifest::MAX_ITEM_BYTES;
 pub use crate::ediscovery_export_manifest::{MAX_EXPORT_BYTES, MAX_ITEMS};
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Digest, Generation};
@@ -59,6 +62,21 @@ impl Policy {
             || summary.redaction_count > inventory.item_count
             || !(1..=MAX_CHUNKS).contains(&summary.chunk_count)
             || (format == Format::Eml && summary.bundle_bytes != inventory.exported_bytes)
+        {
+            return Err(Error::InvalidBundle);
+        }
+        // Counts are bounded above. Each duplicate repeats one primary, and
+        // every delivered chunk must contain at least one byte.
+        let chunks = summary.chunk_count as u64;
+        let duplicate_bytes = inventory.logical_bytes - inventory.exported_bytes;
+        let duplicate_limit =
+            inventory.duplicate_count as u64 * MAX_ITEM_BYTES.min(inventory.exported_bytes);
+        if !(chunks..=chunks * MAX_CHUNK_BYTES).contains(&summary.bundle_bytes)
+            || inventory.exported_bytes > inventory.primary_count as u64 * MAX_ITEM_BYTES
+            || duplicate_bytes > duplicate_limit
+            || (inventory.primary_count == 1 && duplicate_bytes != duplicate_limit)
+            // EML files cannot share chunks. Only one primary can be empty.
+            || (format == Format::Eml && inventory.primary_count > summary.chunk_count + 1)
         {
             return Err(Error::InvalidBundle);
         }
@@ -762,6 +780,54 @@ mod tests {
         assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
         assert_eq!(POLICY.check_summary(Format::Eml, summary), invalid);
         summary.bundle_bytes = summary.inventory.exported_bytes;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+    }
+
+    #[test]
+    fn summary_bytes_must_fit_the_reported_chunks_and_sources() {
+        let invalid = Err(Error::InvalidBundle);
+        let mut summary = SUMMARY;
+        summary.chunk_count = 1;
+        summary.bundle_bytes = MAX_CHUNK_BYTES + 1;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.bundle_bytes = MAX_CHUNK_BYTES;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+        summary.chunk_count = 2;
+        summary.bundle_bytes = 1;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+
+        summary.chunk_count = 1;
+        summary.inventory.exported_bytes -= 1;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.item_count = 2;
+        summary.inventory.primary_count = 1;
+        summary.inventory.duplicate_count = 1;
+        summary.inventory.exported_bytes = MAX_ITEM_BYTES + 1;
+        summary.inventory.logical_bytes = 2 * summary.inventory.exported_bytes;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.exported_bytes = 1;
+        summary.inventory.logical_bytes = 3;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.logical_bytes = 1;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
+        summary.inventory.logical_bytes = 2;
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+    }
+
+    #[test]
+    fn eml_requires_a_separate_chunk_for_each_nonempty_primary() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 3;
+        summary.inventory.primary_count = 3;
+        summary.inventory.logical_bytes = 2;
+        summary.inventory.exported_bytes = 2;
+        summary.bundle_bytes = 2;
+        summary.chunk_count = 1;
+        assert_eq!(
+            POLICY.check_summary(Format::Eml, summary),
+            Err(Error::InvalidBundle)
+        );
+        summary.chunk_count = 2;
         assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
     }
 
