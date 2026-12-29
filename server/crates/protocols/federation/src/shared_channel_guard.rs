@@ -313,9 +313,18 @@ impl Room {
             }
             return Ok(State::Active);
         }
-        let entry = self.entry(member)?;
-        if !policy.allows(member) {
+        let entry = self
+            .members
+            .get_mut(&member.org_id)
+            .ok_or(Denial::UnknownMember)?;
+        if !policy.allows(Member {
+            generation: entry.generation,
+            ..member
+        }) {
             entry.state = State::Revoked;
+        }
+        if entry.generation != member.generation {
+            return Err(Denial::StaleMembership);
         }
         if entry.state == State::Revoked {
             return Err(Denial::Revoked);
@@ -781,6 +790,21 @@ mod tests {
                 Err(Denial::InvalidTransition)
             );
         }
+    }
+
+    #[test]
+    fn stale_recipient_cannot_mask_a_live_grant_withdrawal() {
+        let mut c = Case::new(WEST, EAST);
+        c.message.recipient.generation = Generation(6);
+        c.denied(Denial::StaleMembership);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Active));
+
+        let removed = c.grants.remove(2);
+        c.denied(Denial::StaleMembership);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Revoked));
+        c.grants.push(removed);
+        c.message.recipient = WEST;
+        c.denied(Denial::Revoked);
     }
 
     #[test]

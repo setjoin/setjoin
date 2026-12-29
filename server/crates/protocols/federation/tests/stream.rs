@@ -60,6 +60,33 @@ async fn partial_typing_timeout_prevents_followup_frames() {
 }
 
 #[tokio::test]
+async fn cancelling_a_read_closes_only_after_frame_bytes_arrive() {
+    use tokio::io::AsyncWriteExt;
+
+    let hello = Hello::new("peer.test");
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &hello.frame()).await.unwrap();
+    for cut in [0, 2, 4, bytes.len() - 1] {
+        let (reader, mut peer) = tokio::io::duplex(bytes.len());
+        let stream = PeerStream::new("peer.test", hello.clone(), reader, tokio::io::sink());
+        peer.write_all(&bytes[..cut]).await.unwrap();
+        assert!(stream.read_frame().now_or_never().is_none());
+        if cut == 0 {
+            assert!(!stream.is_closed());
+            peer.write_all(&bytes).await.unwrap();
+            assert_eq!(stream.read_frame().await.unwrap(), hello.frame());
+            assert!(!stream.is_closed());
+        } else {
+            assert!(stream.is_closed());
+            assert!(matches!(
+                stream.read_frame().now_or_never(),
+                Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelling_a_partial_write_prevents_followup_frames() {
     let (stream, mut peer) = bounded_stream();
     let frame = Hello::new("local.test").frame();
@@ -476,6 +503,36 @@ async fn concurrent_stream_bound_tracks_stream_lifetime() {
     }
     assert!(ok, "slot must free when the stream closes");
     h.ctx.cancel();
+}
+
+#[tokio::test]
+async fn listener_shutdown_interrupts_pending_anchor_lookup() {
+    let entered = CancellationToken::new();
+    let dropped = CancellationToken::new();
+    let lookup: AnchorLookup = {
+        let entered = entered.clone();
+        let dropped = dropped.clone();
+        Arc::new(move |_| {
+            let guard = dropped.clone().drop_guard();
+            entered.cancel();
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending().await
+            })
+        })
+    };
+    let h = serve(lookup, Bounds::default(), false).await;
+    let mut dial = std::pin::pin!(dial_as(&h, "alpha", "zulu.test", "zulu"));
+    tokio::select! {
+        _ = entered.cancelled() => {}
+        _ = &mut dial => panic!("dial ended before the anchor lookup"),
+    }
+    h.ctx.cancel();
+    tokio::time::timeout(Duration::from_secs(2), dropped.cancelled())
+        .await
+        .unwrap();
+    assert!(dial.await.is_err());
+    assert!(h.streams.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
