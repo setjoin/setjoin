@@ -89,6 +89,30 @@ fn config_key_and_deployment_are_bound() {
 }
 
 #[test]
+fn nul_delimiters_are_rejected_in_config_bindings() -> Result<(), ConfigSecretError> {
+    let mut invalid = ring();
+    invalid.deployment_id = "dep\0marker".into();
+    assert!(matches!(
+        ConfigSecretCodec::new(invalid),
+        Err(ConfigSecretError::Keyring(message)) if !message.contains("marker")
+    ));
+
+    let codec = ConfigSecretCodec::new(ring())?;
+    let stored = codec.encrypt("tls_key", b"1")?;
+    for name in ["tls_key\0marker", "identity_source.a\0marker"] {
+        for result in [codec.encrypt(name, b"1"), codec.decrypt(name, &stored)] {
+            assert_eq!(
+                result,
+                Err(ConfigSecretError::SourceMismatch {
+                    config_key: "[REDACTED]".into(),
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn source_keys_follow_configuration_families() {
     assert_eq!(source_key("ad_sync_x"), "legacy:ad");
     assert_eq!(source_key("ldap_sync_x"), "legacy:ldap");
