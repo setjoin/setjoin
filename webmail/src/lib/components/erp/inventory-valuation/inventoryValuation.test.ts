@@ -172,6 +172,27 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('rejects a receipt that credits inventory back to itself', () => {
+		const malformed = entry(5n, 5n);
+		malformed.lines[1].account = 'inventory';
+		expect(checkPostingBalance([entry(2n, 2n), malformed])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
+	it('requires the accounts for the declared movement even when amounts balance', () => {
+		const malformed = entry(5n, 5n);
+		expect(checkPostingBalance([{ ...malformed, kind: 'issue' }]).balanced).toBe(false);
+		malformed.lines[0].account = 'priceVariance';
+		expect(checkPostingBalance([malformed]).balanced).toBe(false);
+	});
+
+	it('does not treat an unknown movement kind as an issue', () => {
+		const { entries } = calculate('fifo', [receipt('1', '5'), issue('1')]);
+		Object.assign(entries[1], { kind: 'other' });
+		expect(checkPostingBalance(entries).balanced).toBe(false);
+	});
+
 	it('does not count an unknown side as credit or return partial totals', () => {
 		const malformed = entry(5n, 5n);
 		Object.assign(malformed.lines[1], { side: 'other' });

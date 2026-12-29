@@ -58,6 +58,9 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 	let balanced = entries.length > 0;
 	for (const entry of entries) {
 		if (!Array.isArray(entry?.lines)) return invalid;
+		if (entry.kind !== 'receipt' && entry.kind !== 'issue') return invalid;
+		const debitAccount = entry.kind === 'receipt' ? 'inventory' : 'cogs';
+		const creditAccount = entry.kind === 'receipt' ? 'receiptsClearing' : 'inventory';
 		let debits = 0n;
 		let credits = 0n;
 		let hasDebit = false;
@@ -66,15 +69,14 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 			if (typeof line?.amountMinor !== 'bigint') return invalid;
 			const { side, account, amountMinor } = line;
 			if (side !== 'debit' && side !== 'credit') return invalid;
-			if (account !== 'inventory' && account !== 'receiptsClearing'
-				&& account !== 'cogs' && account !== 'priceVariance') return invalid;
+			if (side === 'debit' && account === debitAccount) hasDebit = true;
+			else if (side === 'credit' && account === creditAccount) hasCredit = true;
+			else if (entry.kind !== 'receipt' || account !== 'priceVariance') return invalid;
 			if (amountMinor < 0n) balanced = false;
 			if (side === 'debit') {
-				hasDebit = true;
 				debits += amountMinor;
 				if (account === 'inventory') inventoryMinor += amountMinor;
 			} else {
-				hasCredit = true;
 				credits += amountMinor;
 				if (account === 'inventory') inventoryMinor -= amountMinor;
 			}
