@@ -31,6 +31,10 @@ pub const TRACK_ADMISSION_HEADROOM: i64 = 8;
 #[async_trait]
 pub trait RtpReader: Send + 'static {
     fn id(&self) -> String;
+    /// Bind the whole pipeline, including queued results, to the speaker's lifetime.
+    fn worker_token(&self, room: &CancellationToken) -> CancellationToken {
+        room.clone()
+    }
     /// The next RTP payload; `None` once the track ended.
     async fn read_rtp(&mut self) -> Option<Vec<u8>>;
 }
@@ -201,6 +205,7 @@ impl TrackWorker {
     }
 
     pub async fn run(mut self, cancel: CancellationToken, mut track: Box<dyn RtpReader>) {
+        let cancel = track.worker_token(&cancel);
         let track_id = track.id();
         loop {
             if cancel.is_cancelled() {
