@@ -1233,12 +1233,7 @@ impl AccountHost {
                     jsonb_build_object('mailboxIds', jsonb_build_object(d.id::text, true))))::text
                FROM audit a JOIN draft d USING (mailbox_id)"
         ), payload).await?;
-        let id = result["created"]["ews"]["id"].as_str().ok_or(unavailable)?;
-        let revision = result["newState"].as_str().ok_or(unavailable)?;
-        let item = create::ItemId {
-            id: id.to_owned(),
-            change_key: Some(format!("{id}-{revision}")),
-        };
+        let item = committed_draft(self.principal.mailbox().get(), &result)?;
         create::encode_response(request, &[create::ItemResult::Saved(&item)])
             .map_err(|_| unavailable)
     }
@@ -1339,6 +1334,42 @@ impl AccountHost {
     }
 }
 
+fn committed_revisions(mailbox_id: i64, result: &Value) -> Result<(i64, i64), DispatchError> {
+    let invalid = DispatchError::Unavailable;
+    let revision = |field: &str| {
+        let text = result[field].as_str().ok_or(invalid)?;
+        text.parse::<i64>()
+            .ok()
+            .filter(|&value| value >= 0 && value.to_string() == text)
+            .ok_or(invalid)
+    };
+    let old = revision("oldState")?;
+    let new = revision("newState")?;
+    if result["accountId"].as_str().and_then(positive_id) != Some(mailbox_id) || new < old {
+        return Err(invalid);
+    }
+    Ok((old, new))
+}
+
+fn committed_draft(mailbox_id: i64, result: &Value) -> Result<create::ItemId, DispatchError> {
+    let invalid = DispatchError::Unavailable;
+    let (old, new) = committed_revisions(mailbox_id, result)?;
+    let created = result["created"].as_object().ok_or(invalid)?;
+    let failed = result["notCreated"].as_object().ok_or(invalid)?;
+    if new == old || created.len() != 1 || !failed.is_empty() {
+        return Err(invalid);
+    }
+    let id = created
+        .get("ews")
+        .and_then(|item| item["id"].as_str())
+        .and_then(positive_id)
+        .ok_or(invalid)?;
+    Ok(create::ItemId {
+        id: id.to_string(),
+        change_key: Some(format!("{id}-{new}")),
+    })
+}
+
 fn committed_updates(
     mailbox_id: i64,
     actions: &[items::Mutation<'_>],
@@ -1372,20 +1403,10 @@ fn committed_updates(
     // Email/set includes a null value for each successful ID, even a no-op.
     // Only its mailbox-wide newState belongs to this committed batch.
     let invalid = DispatchError::Unavailable;
-    let revision = |field: &str| {
-        let text = result[field].as_str().ok_or(invalid)?;
-        text.parse::<i64>()
-            .ok()
-            .filter(|&value| value >= 0 && value.to_string() == text)
-            .ok_or(invalid)
-    };
-    let old = revision("oldState")?;
-    let new = revision("newState")?;
+    let (old, new) = committed_revisions(mailbox_id, result)?;
     let updated = result["updated"].as_object().ok_or(invalid)?;
     let failed = result["notUpdated"].as_object().ok_or(invalid)?;
-    if result["accountId"].as_str().and_then(positive_id) != Some(mailbox_id)
-        || new < old
-        || updated.values().any(|value| !value.is_null())
+    if updated.values().any(|value| !value.is_null())
         || failed.iter().any(|(id, error)| {
             updated.contains_key(id) || error["type"].as_str().is_none_or(str::is_empty)
         })
@@ -2750,6 +2771,39 @@ mod tests {
     use crate::exchange_protocols::{dispatch, BoundProvider};
     use http_body_util::{BodyExt, Empty, Full};
     use setjoin_http_adapters::{exchange_protocol_router::ExchangeProtocolRouter, ClientIdentity};
+
+    #[test]
+    fn ews_save_only_requires_one_confirmed_draft_in_the_bound_mailbox() {
+        let receipt = json!({
+            "accountId":"42", "oldState":"0", "newState":"1",
+            "created":{"ews":{"id":"13"}}, "notCreated":{}
+        });
+        let item = committed_draft(42, &receipt).unwrap();
+        assert_eq!(item.id, "13");
+        assert_eq!(item.change_key.as_deref(), Some("13-1"));
+
+        for (field, value) in [
+            ("accountId", json!("43")),
+            ("oldState", Value::Null),
+            ("oldState", json!("2")),
+            ("newState", json!("0")),
+            ("newState", json!("01")),
+            ("newState", json!("9223372036854775808")),
+            ("created", json!({"ews":{"id":"0"}})),
+            ("created", json!({"ews":{"id":"013"}})),
+            ("created", json!({"other":{"id":"13"}})),
+            ("created", json!({"ews":{"id":"13"},"other":{"id":"14"}})),
+            ("notCreated", Value::Null),
+            ("notCreated", json!({"ews":{"type":"forbidden"}})),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = value;
+            assert!(matches!(
+                committed_draft(42, &invalid),
+                Err(DispatchError::Unavailable)
+            ));
+        }
+    }
 
     #[test]
     fn ews_update_item_only_returns_confirmed_reducer_versions() {
