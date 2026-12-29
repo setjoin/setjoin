@@ -268,7 +268,11 @@ impl Artifact {
             ("client_build", &payload.client_build, &p.client_build),
             ("fixture_id", &payload.fixture_id, &p.fixture_id),
             ("operator", &payload.operator, &p.operator),
-            ("executed_at_utc", &payload.executed_at_utc, &p.executed_at_utc),
+            (
+                "executed_at_utc",
+                &payload.executed_at_utc,
+                &p.executed_at_utc,
+            ),
         ] {
             if actual != declared {
                 return Err(EvidenceError::PayloadMetadataMismatch(field));
@@ -296,7 +300,7 @@ impl RevocationObservation {
         client_observed: bool,
         probes: &[Object<ProtocolProbe>],
         required: bool,
-    ) -> Result<Self, EvidenceError> {
+    ) -> Result<(Self, BTreeSet<String>), EvidenceError> {
         let mut protocols = BTreeSet::new();
         let mut refs = BTreeSet::new();
         let mut denied = BTreeSet::new();
@@ -311,7 +315,10 @@ impl RevocationObservation {
                 _ => return Err(EvidenceError::InvalidProtocolProbe),
             };
             let reference = probe.probe_ref.trim();
-            if reference.is_empty() || !refs.insert(reference) || !protocols.insert(protocol) {
+            if reference.is_empty()
+                || !refs.insert(reference.to_owned())
+                || !protocols.insert(protocol)
+            {
                 return Err(EvidenceError::InvalidProtocolProbe);
             }
             if matches!(probe.status, 401 | 403) {
@@ -320,10 +327,13 @@ impl RevocationObservation {
                 return Err(EvidenceError::InvalidProtocolProbe);
             }
         }
-        Ok(Self {
-            client_observed,
-            protocol_observed: denied,
-        })
+        Ok((
+            Self {
+                client_observed,
+                protocol_observed: denied,
+            },
+            refs,
+        ))
     }
 
     fn validate(&self, errors: &mut Vec<EvidenceError>) {
@@ -407,6 +417,7 @@ impl MigrationReconciliation {
 
 struct Observations {
     revocation: Option<RevocationObservation>,
+    probe_refs: BTreeSet<String>,
     migration: Option<MigrationReconciliation>,
 }
 
@@ -415,11 +426,12 @@ impl Observations {
         let required = record.client.required();
         let ad = record.journey == Journey::AdDisableCrossProtocolRevocation;
         let cutover = record.journey == Journey::MigrationCutoverZeroLossZeroDup;
-        let revocation = match (artifact.client_observed, artifact.protocol_probes) {
+        let (revocation, probe_refs) = match (artifact.client_observed, artifact.protocol_probes) {
             (Some(client), Some(probes)) if ad => {
-                Some(RevocationObservation::observe(client, &probes, required)?)
+                let (observed, refs) = RevocationObservation::observe(client, &probes, required)?;
+                (Some(observed), refs)
             }
-            (None, None) if !ad || !required => None,
+            (None, None) if !ad || !required => (None, BTreeSet::new()),
             _ => return Err(EvidenceError::InvalidArtifactJson),
         };
         let migration = match (
@@ -438,6 +450,7 @@ impl Observations {
         };
         Ok(Self {
             revocation,
+            probe_refs,
             migration,
         })
     }
@@ -475,6 +488,13 @@ pub fn verify_artifact_and_build_cell(
     record: &EvidenceRecord,
     artifact_bytes: &[u8],
 ) -> Result<ScorecardCell, Vec<EvidenceError>> {
+    verify_artifact(record, artifact_bytes).map(|(cell, _)| cell)
+}
+
+fn verify_artifact(
+    record: &EvidenceRecord,
+    artifact_bytes: &[u8],
+) -> Result<(ScorecardCell, BTreeSet<String>), Vec<EvidenceError>> {
     let mut errors = Vec::new();
     record.provenance.validate(artifact_bytes, &mut errors);
     if !errors.is_empty() {
@@ -496,7 +516,7 @@ pub fn verify_artifact_and_build_cell(
             summary: evidence_ref,
         }
     };
-    Ok(ScorecardCell {
+    let cell = ScorecardCell {
         client: record.client,
         journey: record.journey,
         outcome,
@@ -508,10 +528,13 @@ pub fn verify_artifact_and_build_cell(
             messages_lost: migration.messages_lost,
             messages_duplicated: migration.messages_duplicated,
         }),
-    })
+    };
+    Ok((cell, observed.probe_refs))
 }
 
 /// Verify a single run's declarations, including provenance for every probe.
+/// Trimmed revocation probe references must be unique across all clients,
+/// including failed or partial iOS Mail observations.
 /// Matrix completeness and readiness remain the responsibility of
 /// [evaluate_ga_readiness](crate::exchange_ga_scorecard::evaluate_ga_readiness).
 pub fn verify_bundle(
@@ -522,7 +545,8 @@ pub fn verify_bundle(
         return Err(vec![EvidenceError::EmptyBundle]);
     }
     let mut cells = Vec::with_capacity(records.len());
-    let mut seen = BTreeSet::new();
+    let mut seen_digests = BTreeSet::new();
+    let mut seen_probe_refs = BTreeSet::new();
     let mut errors = Vec::new();
     for (index, &(record, bytes)) in records.iter().enumerate() {
         let provenance = &record.provenance;
@@ -539,12 +563,19 @@ pub fn verify_bundle(
         if provenance.fixture_id != expected.fixture_id {
             issues.push(EvidenceError::FixtureMismatch);
         }
-        if record.client.required() && !seen.insert(&provenance.artifact_sha256) {
+        if record.client.required() && !seen_digests.insert(&provenance.artifact_sha256) {
             issues.push(EvidenceError::DuplicateArtifact);
         }
         // Binding every payload to the declaration also binds it to all four pins.
-        match verify_artifact_and_build_cell(record, bytes) {
-            Ok(cell) => cells.push(cell),
+        match verify_artifact(record, bytes) {
+            Ok(_) if !issues.is_empty() => {}
+            Ok((_, refs)) if !seen_probe_refs.is_disjoint(&refs) => {
+                issues.push(EvidenceError::InvalidProtocolProbe);
+            }
+            Ok((cell, refs)) => {
+                seen_probe_refs.extend(refs);
+                cells.push(cell);
+            }
             Err(invalid) => issues.extend(invalid),
         }
         if !issues.is_empty() {
@@ -660,7 +691,7 @@ mod tests {
                         json!({
                             "protocol": format!("{protocol:?}"),
                             "status": if protocol == ExchangeProtocol::Eas { 403 } else { 401 },
-                            "probe_ref": format!("synthetic-{protocol:?}"),
+                            "probe_ref": format!("synthetic-{:?}-{protocol:?}", record.client),
                         })
                     }));
                 }
@@ -717,7 +748,10 @@ mod tests {
     fn reject_payload(record: &EvidenceRecord, json: Value, error: EvidenceError) {
         let (record, bytes) = with_bytes(record.clone(), json.to_string().into_bytes());
         let errors = verify_artifact_and_build_cell(&record, &bytes).unwrap_err();
-        assert!(errors.contains(&error), "expected {error:?}, got {errors:?}");
+        assert!(
+            errors.contains(&error),
+            "expected {error:?}, got {errors:?}"
+        );
     }
 
     #[test]
@@ -976,9 +1010,7 @@ mod tests {
         check(|m| m.write_fencing_verified = false, UnverifiedWriteFencing);
     }
 
-    #[test]
-    fn probe_preserves_partial_observations_without_claiming_a_pass() {
-        let pass = fixture(required(AdDisableCrossProtocolRevocation));
+    fn partial_revocation_probe() -> (EvidenceRecord, Value) {
         let mut probe = record(IosMailProbe, AdDisableCrossProtocolRevocation);
         probe.revocation = Some(RevocationObservation {
             client_observed: false,
@@ -990,6 +1022,51 @@ mod tests {
             {"protocol": "Eas", "status": 403, "probe_ref": "probe-eas"},
             {"protocol": "Ews", "status": 200, "probe_ref": "probe-ews"}
         ]);
+        (probe, json)
+    }
+
+    #[test]
+    fn bundle_rejects_reused_probe_refs_across_clients_even_with_distinct_digests() {
+        let pass = fixture(required(AdDisableCrossProtocolRevocation));
+        let source = payload(&pass.0);
+        let reference = source["protocol_probes"][0]["probe_ref"].as_str().unwrap();
+        let android = record(AndroidOutlook, AdDisableCrossProtocolRevocation);
+        let ios = record(ExchangeClient::IosOutlook, AdDisableCrossProtocolRevocation);
+        for (record, mut json) in [
+            (android.clone(), payload(&android)),
+            (ios.clone(), payload(&ios)),
+            partial_revocation_probe(),
+        ] {
+            // Include a cross-protocol alias and an unsuccessful iOS Mail probe.
+            if record.client == AndroidOutlook {
+                json["protocol_probes"][0]["probe_ref"] = json!(reference);
+            } else {
+                json["protocol_probes"][1]["probe_ref"] = json!(format!(" \t{reference}\u{2003}"));
+            }
+            let alias = with_bytes(record, json.to_string().into_bytes());
+            assert_ne!(
+                pass.0.provenance.artifact_sha256,
+                alias.0.provenance.artifact_sha256
+            );
+            assert!(verify_artifact_and_build_cell(&alias.0, &alias.1).is_ok());
+            for records in [[pair(&pass), pair(&alias)], [pair(&alias), pair(&pass)]] {
+                let errors = vec![AtRecord {
+                    index: 1,
+                    errors: vec![InvalidProtocolProbe],
+                }];
+                assert_eq!(verify_bundle(&records, &RELEASE), Err(errors.clone()));
+                assert_eq!(
+                    evaluate_verified_release_readiness(&records, &RELEASE),
+                    Err(ReleaseGateError::Evidence(errors))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_preserves_partial_observations_without_claiming_a_pass() {
+        let pass = fixture(required(AdDisableCrossProtocolRevocation));
+        let (probe, json) = partial_revocation_probe();
         let probe = with_bytes(probe, json.to_string().into_bytes());
         let card = verify_bundle(&[pair(&probe), pair(&pass)], &RELEASE).unwrap();
         let cell = card.probe_cells().next().unwrap();
@@ -1228,7 +1305,11 @@ mod tests {
             ("migration_run_id", json!("run-2"), RecoveryRunMismatch),
             ("receipt_id", json!(" "), BlankField("receipt_id")),
             ("receipt_id", json!("different"), ObservationMismatch),
-            ("write_fencing_verified", json!(false), UnverifiedWriteFencing),
+            (
+                "write_fencing_verified",
+                json!(false),
+                UnverifiedWriteFencing,
+            ),
         ] {
             let mut json = payload(&record);
             json["recovery_receipt"][field] = value;
