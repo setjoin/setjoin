@@ -299,6 +299,15 @@ impl Submission {
                 };
             let (command, arg) = line.split_once(' ').unwrap_or((&line, ""));
             match command.to_ascii_uppercase().as_str() {
+                "EHLO"
+                    if arg.is_empty()
+                        || arg.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+                {
+                    c.reply(501, "Syntax error").await?;
+                }
+                "STARTTLS" | "RSET" | "DATA" | "QUIT" if command.len() != line.len() => {
+                    c.reply(501, "Syntax error").await?;
+                }
                 "EHLO" => {
                     c.reset();
                     let auth = framing::AuthCapabilities::submission(c.tls, self.oauth.is_some());
@@ -966,6 +975,18 @@ impl Submission {
             c.reply(554, "5.6.0 Invalid message headers").await?;
             return Ok(false);
         };
+        // Check the original wire headers for RFC 6531, not decoded words.
+        // BINARYMIME permits arbitrary body octets but does not imply SMTPUTF8.
+        if !c.envelope.smtp_utf8
+            && msg
+                .split_inclusive(|&b| b == b'\n')
+                .take_while(|line| *line != b"\r\n" && *line != b"\n")
+                .any(|line| !line.is_ascii())
+        {
+            c.reply(554, "5.6.9 SMTPUTF8 required for UTF-8 headers")
+                .await?;
+            return Ok(false);
+        }
         let subject = headers.subject;
         let mut from_addr = headers.from;
         let Some(sender) = message::submission_sender(&msg).filter(|_| !from_addr.is_empty())
@@ -1363,9 +1384,11 @@ impl State {
             };
             // RFC 7628 and XOAUTH2 finish the failed SASL exchange with one
             // client response. Never dispatch that line as an SMTP command.
-            match self.continuation(&STANDARD.encode(json)).await?.as_deref() {
-                Some("AQ==" | "") => {}
-                Some("*") => return self.reply(501, "Authentication cancelled").await,
+            let ack = self.continuation(&STANDARD.encode(json)).await?;
+            match (mechanism, ack.as_deref()) {
+                (BearerMechanism::OAuthBearer, Some("AQ=="))
+                | (BearerMechanism::XOAuth2, Some("")) => {}
+                (_, Some("*")) => return self.reply(501, "Authentication cancelled").await,
                 _ => return self.reply(501, "Invalid bearer acknowledgement").await,
             }
         }
@@ -1473,7 +1496,91 @@ mod submission_wire_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    fn authenticated_stream() -> (Submission, State, tokio::io::DuplexStream) {
+        let pool = WorkerPool::from_dsn("application_name=setjoin-smtp-test", 1).unwrap();
+        let (peer, stream) = tokio::io::duplex(1024);
+        let mut state = State::new(
+            String::new(),
+            Box::new(stream),
+            Arc::new(watch::channel(false).0),
+        );
+        state.authed = true;
+        state.tls = true;
+        (Submission::new(pool), state, peer)
+    }
+
+    #[tokio::test]
+    async fn malformed_commands_preserve_the_chunked_transaction() {
+        let (server, mut state, mut peer) = authenticated_stream();
+        state.envelope = Envelope::mail("FROM:<a@example.test> BODY=BINARYMIME").unwrap();
+        state.partial = Some(framing::Body::default());
+        let commands = [
+            "EHLO",
+            "EHLO a b",
+            "EHLO a\x01b",
+            "RSET extra",
+            "DATA ",
+            "STARTTLS extra",
+            "QUIT extra",
+        ];
+        for command in commands {
+            peer.write_all(format!("{command}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        peer.write_all(b"NOOP\r\nQUIT\r\n").await.unwrap();
+        peer.shutdown().await.unwrap();
+        server.commands(&mut state).await.unwrap();
+        assert!(state.partial.is_some());
+        assert!(state.envelope.binary());
+        assert_eq!(state.envelope.from, "a@example.test");
+        drop(state);
+        let mut replies = String::new();
+        peer.read_to_string(&mut replies).await.unwrap();
+        assert_eq!(
+            replies,
+            format!(
+                "220 mailserver ESMTP submission ready\r\n{}250 OK\r\n221 Bye\r\n",
+                "501 Syntax error\r\n".repeat(commands.len())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_utf8_headers_require_smtputf8_for_data_and_binary_bdat() {
+        let raw = "From: a@example.test\r\nSubject: folded\r\n\tcafé\r\n\r\nbody\r\n";
+        for (verb, options) in [("DATA", "BODY=8BITMIME"), ("BDAT", "BODY=BINARYMIME")] {
+            let (server, mut state, mut peer) = authenticated_stream();
+            state.envelope = Envelope::mail(&format!("FROM:<a@example.test> {options}")).unwrap();
+            let rcpt = state.envelope.rcpt("TO:<b@example.test>").unwrap();
+            state.envelope.accept(rcpt);
+            peer.write_all(raw.as_bytes()).await.unwrap();
+            let arg = if verb == "DATA" {
+                peer.write_all(b".\r\n").await.unwrap();
+                String::new()
+            } else {
+                format!("{} LAST", raw.len())
+            };
+            peer.shutdown().await.unwrap();
+            assert!(server.data(&mut state, verb, &arg).await.unwrap());
+            assert!(state.envelope.from.is_empty() && state.envelope.to.is_empty());
+            assert!(state.partial.is_none() && state.authed);
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            let rejection = "554 5.6.9 SMTPUTF8 required for UTF-8 headers\r\n";
+            if verb == "DATA" {
+                assert_eq!(
+                    replies,
+                    format!("354 Start mail input; end with <CRLF>.<CRLF>\r\n{rejection}")
+                );
+            } else {
+                assert_eq!(replies, rejection);
+            }
+        }
+    }
 
     #[test]
     fn only_one_replay_after_confirmed_rollback_and_never_for_a_head_conflict() {
@@ -1583,18 +1690,34 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_failure_waits_for_one_ack_before_535() {
-        for (mechanism, frame, status, ack) in [
+        for (mechanism, frame, status, ack, expected) in [
             (
                 "OAUTHBEARER",
                 "n,,\x01auth=Bearer refused\x01\x01",
                 "invalid_token",
                 "AQ==",
+                "535 Authentication failed\r\n",
             ),
             (
                 "XOAUTH2",
                 "user=u\x01auth=Bearer refused\x01\x01",
                 "401",
                 "",
+                "535 Authentication failed\r\n",
+            ),
+            (
+                "OAUTHBEARER",
+                "n,,\x01auth=Bearer refused\x01\x01",
+                "invalid_token",
+                "",
+                "501 Invalid bearer acknowledgement\r\n",
+            ),
+            (
+                "XOAUTH2",
+                "user=u\x01auth=Bearer refused\x01\x01",
+                "401",
+                "AQ==",
+                "501 Invalid bearer acknowledgement\r\n",
             ),
         ] {
             let bearer = Bearer::parse(mechanism, frame.as_bytes()).unwrap();
@@ -1632,7 +1755,7 @@ mod tests {
             }
             let mut line = String::new();
             peer.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "535 Authentication failed\r\n");
+            assert_eq!(line, expected);
             assert!(matches!(framing::command(&mut state.io).await.unwrap(),
                 framing::Line::Command(command) if command == "NOOP"));
         }
