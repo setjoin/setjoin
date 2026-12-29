@@ -34,17 +34,24 @@
 		const formatter = formats.money;
 		if (minor === null || !formatter) return '—';
 		const digits = formatter.resolvedOptions().maximumFractionDigits;
-		// Intl accepts exact decimal strings, including totals beyond Number's precision.
-		return formatter.format(`${minor}e-${digits}` as `${number}`);
+		if (digits === undefined) return '—';
+		if (digits === 0) return formatter.format(minor);
+		// Decimal string inputs can overflow to infinity. Keep the whole part as bigint
+		// and preserve the sign of negative differences smaller than one major unit.
+		const scale = 10n ** BigInt(digits);
+		const whole = minor / scale;
+		const fraction = ((minor < 0n ? -minor : minor) % scale).toString().padStart(digits, '0');
+		return formatter.formatToParts(whole === 0n && minor < 0n ? -0 : whole)
+			.map(part => part.type === 'fraction' ? fraction : part.value).join('');
 	}
 
-	// A filter can contain a vendor name or contact. Retire it when access changes.
+	// Retire the filter when access or searchable vendor details change.
 	let query = $state('');
 	let previousAccess: string | undefined;
 	$effect.pre(() => {
 		const access = view && scope ? JSON.stringify([
 			scope.tenantId, scope.companyId, scope.identityId, scope.capabilityId,
-			view.hasRevokedVendors, view.rows.map(row => row.id)
+			view.hasRevokedVendors, view.rows.map(row => [row.id, row.name, row.contact])
 		]) : undefined;
 		if (access !== previousAccess) {
 			previousAccess = access;
