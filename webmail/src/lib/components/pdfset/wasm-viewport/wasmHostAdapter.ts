@@ -63,14 +63,15 @@ function requireRendererPolicy(options: WasmHostOptions) {
  */
 export function createWasmHostAdapter(options: WasmHostOptions = { enabled: false }) {
 	requireRendererPolicy(options);
-	const { document, budget, wasmPath, integrity, tile, textLayer } = options;
+	const { document } = options;
 	const { admission } = pdfAdmissionState(document);
 	if (!document || admission === 'Rejected') throw new Error('Rejected');
+	const version = { ...document, admission };
+	const { budget, wasmPath, integrity, tile, textLayer } = options;
 	const view = viewportModel({ enabled: true, wasmPath, integrity, tile, textLayer });
 	if (view.status !== 'ready' || !wasmPath || !integrity) throw new Error('InvalidViewport');
 	if (!budget) throw new Error('InvalidBudget');
 	const { memoryPages, timeoutMs } = budget;
-	const version = { ...document, admission };
 	// Reading viewport inputs and copying the version can synchronously change policy or grants.
 	if (options.document !== document || pdfAdmissionState(document).admission !== admission
 		|| Object.getOwnPropertyDescriptor(document, 'authorized')?.value !== true

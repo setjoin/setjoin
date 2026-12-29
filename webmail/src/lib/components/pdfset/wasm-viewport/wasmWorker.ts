@@ -29,6 +29,7 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 			reject(new Error('Trap'));
 			return;
 		}
+		let posted = false;
 		let retired = false;
 
 		// A queued event can outlive listener removal. Never look up a successor
@@ -61,6 +62,7 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 
 		function reply(event: Event) {
 			if (!retire()) return;
+			if (!posted) return reject(new Error('InvalidReply'));
 			try {
 				const data = (event as MessageEvent<unknown>).data;
 				// Promise resolution would invoke a thenable before the bridge
@@ -83,14 +85,18 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 		if (signal.aborted) return abort();
 		try {
 			worker.addEventListener('message', reply);
+			if (retired) return;
 			worker.addEventListener('error', fail);
+			if (retired) return;
 			worker.addEventListener('messageerror', fail);
+			if (retired) return;
 			if (signal.aborted) return abort();
 			if (performance.now() >= job.deadline) {
 				if (retire()) reject(new Error('Timeout'));
 				return;
 			}
 			signal.addEventListener('abort', abort);
+			posted = true;
 			worker.postMessage({ request, admission, wasmPath, integrity, tile, memory });
 		} catch {
 			fail();
