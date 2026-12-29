@@ -617,14 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn both_sent_copy_flags_are_preserved_verbatim() {
+    fn both_sent_copy_flags_are_preserved_verbatim() -> Result<(), Error> {
         for (as_enabled, behalf_enabled) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
             let mut doc = estate();
             mailbox(&mut doc)["messageCopyForSentAsEnabled"] = json!(as_enabled);
             mailbox(&mut doc)["messageCopyForSendOnBehalfEnabled"] = json!(behalf_enabled);
-            let result = plan(&doc).unwrap();
+            let result = plan(&doc)?;
             assert_eq!(result.message_copy_for_sent_as_enabled, as_enabled);
             assert_eq!(
                 result.message_copy_for_send_on_behalf_enabled,
@@ -643,7 +643,24 @@ mod tests {
                 }
             );
             assert_eq!(result.permissions.mailbox_grants, BTreeSet::from([Read]));
+
+            // #1548 US5 Q2 applies only at creation. Adding both send grants
+            // to an existing SharedMailbox must preserve even mixed settings.
+            mailbox(&mut doc)["sendAs"] = one(json!("c".repeat(64)));
+            mailbox(&mut doc)["grantSendOnBehalfTo"] = one(json!("c".repeat(64)));
+            let delegated = plan(&doc)?;
+            assert_eq!(
+                delegated.permissions.mailbox_grants,
+                BTreeSet::from([Read, SendAs, SendOnBehalf])
+            );
+            assert_eq!(delegated.message_copy_for_sent_as_enabled, as_enabled);
+            assert_eq!(
+                delegated.message_copy_for_send_on_behalf_enabled,
+                behalf_enabled
+            );
+            assert_eq!(delegated.sent_copy, result.sent_copy);
         }
+        Ok(())
     }
 
     #[test]
