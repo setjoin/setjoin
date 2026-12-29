@@ -204,6 +204,7 @@ BEGIN
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
+    ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
     ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
@@ -1911,6 +1912,10 @@ BEGIN
          '10b74b96828ce3b2cb92a9ec3adfcbb7caf89640d4e418ccad4c7d433d68b0ef', 1),
         ('public.trg_drive_vc_refcount_inc_fn()',
          'd72a2aeedf9b87a978dc4c2b4c6a1adc9fae3a4a945469324fd0f192f1d4568b', 0),
+        ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])',
+         '0afef42fe31640eaefb831303631a05d228b79a412c077200b931c9dcb74e052', 2),
+        ('public.jmap_email_recover(bigint,bigint[])',
+         '9490d36d415e0f5f783f62b191c31b3c498aa507195ed68c82802a068b848c05', 0),
         ('public.drive_worm_policy(text,text)',
          'c0c76734b5fb5fba75305be86f35b040d52cd4181e7382a7df5a6b2e95015043', 0)
       ) AS wanted(signature,source_sha256,defaults)
