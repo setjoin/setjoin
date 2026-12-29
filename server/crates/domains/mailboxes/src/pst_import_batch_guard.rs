@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::import_export::Reach;
+use crate::pst_header::{parse_header, MAX_HEADER_BYTES};
 use crate::pst_import_manifest::{
     Counts, ItemState, MailboxMessage, Manifest, ResumeAction, MAX_CHECKPOINT_BYTES,
 };
@@ -212,9 +213,22 @@ fn validate(
         .source_size_bytes
         .checked_add(1)
         .ok_or(Error::SourceMismatch)?;
+    let mut archive = archive.take(limit);
+    // Even ANSI archives must contain two root pages beyond the header.
+    // A matching archive digest alone cannot establish a valid PST header.
+    let mut prefix = [0; MAX_HEADER_BYTES];
+    archive
+        .read_exact(&mut prefix)
+        .map_err(|_| Error::SourceMismatch)?;
+    let parsed =
+        parse_header(&prefix, header.source_size_bytes).map_err(|_| Error::SourceMismatch)?;
+    if parsed.version != header.format_version {
+        return Err(Error::SourceMismatch);
+    }
     let mut hasher = Sha256::new();
-    let size =
-        io::copy(&mut archive.take(limit), &mut hasher).map_err(|_| Error::SourceMismatch)?;
+    hasher.update(prefix);
+    let size = MAX_HEADER_BYTES as u64
+        + io::copy(&mut archive, &mut hasher).map_err(|_| Error::SourceMismatch)?;
     let actual: [u8; 32] = hasher.finalize().into();
     if size != header.source_size_bytes || actual != header.source_archive_sha256 {
         return Err(Error::SourceMismatch);
@@ -407,18 +421,26 @@ mod tests {
     use super::*;
     use crate::pst_import_manifest::{Header, SourceItem};
 
-    const ARCHIVE: &[u8] = b"abc";
+    fn archive() -> &'static [u8] {
+        static BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            let mut bytes = vec![0; 65_536];
+            bytes[..512].copy_from_slice(&crate::pst_header::fixtures::ansi());
+            bytes
+        });
+        &BYTES
+    }
+
     const HEADER: Header = Header {
         tenant_id: 7,
         target_mailbox_id: 11,
-        // Published SHA-256 test vector for the three archive fixture bytes.
+        // Independent SHA-256 of the ANSI fixture padded to its logical EOF.
         source_archive_sha256: [
-            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-            0xf2, 0x00, 0x15, 0xad,
+            0x67, 0x2c, 0x02, 0xc9, 0xd0, 0xe7, 0x81, 0x8e, 0x8e, 0x0c, 0x44, 0x09, 0x31, 0x2c,
+            0x9b, 0xa2, 0x30, 0xd3, 0x1e, 0x1b, 0xcb, 0xe1, 0x27, 0x84, 0x08, 0x1b, 0xd2, 0xcd,
+            0xf7, 0x04, 0x19, 0x6a,
         ],
-        source_size_bytes: 3,
-        format_version: 23,
+        source_size_bytes: 65_536,
+        format_version: 14,
     };
 
     fn binding() -> Binding {
@@ -514,7 +536,7 @@ mod tests {
     }
 
     fn apply(source: &Manifest, old: &Manifest, batch: Batch<'_>) -> Result<Validated, Error> {
-        validate(batch.expected, source, ARCHIVE, &bytes(old), Some(batch))
+        validate(batch.expected, source, archive(), &bytes(old), Some(batch))
     }
 
     #[test]
@@ -662,9 +684,13 @@ mod tests {
         let original = source();
         let saved = bytes(&original);
         let h = head(&original);
-        for archive in [&b"ab"[..], b"abd", b"abcd"] {
+        let mut changed = archive().to_vec();
+        changed[65_535] ^= 1;
+        let mut longer = archive().to_vec();
+        longer.push(0);
+        for input in [&archive()[..65_535], &changed[..], &longer[..]] {
             assert_eq!(
-                validate(h, &original, archive, &saved, None),
+                validate(h, &original, input, &saved, None),
                 Err(Error::SourceMismatch)
             );
         }
@@ -678,13 +704,18 @@ mod tests {
             validate(h, &original, Broken, &saved, None),
             Err(Error::SourceMismatch)
         );
+        let interrupted = (&archive()[..1024]).chain(Broken);
+        assert_eq!(
+            validate(h, &original, interrupted, &saved, None),
+            Err(Error::SourceMismatch)
+        );
         let replacement = Header {
-            source_archive_sha256: Sha256::digest(b"xyz").into(),
+            source_archive_sha256: Sha256::digest(&changed).into(),
             ..HEADER
         };
-        let changed = inventory(replacement, &[1, 2, 3], 42);
+        let replacement = inventory(replacement, &[1, 2, 3], 42);
         assert_eq!(
-            validate(h, &changed, &b"xyz"[..], &saved, None),
+            validate(h, &replacement, &changed[..], &saved, None),
             Err(Error::SourceMismatch)
         );
         for altered in [
@@ -701,7 +732,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                validate(h, &altered, ARCHIVE, &saved, None),
+                validate(h, &altered, archive(), &saved, None),
                 Err(Error::SourceMismatch)
             );
             assert_eq!(
@@ -721,8 +752,47 @@ mod tests {
         ] {
             let foreign = inventory(header, &[1], 1);
             assert_eq!(
-                validate(head(&foreign), &foreign, ARCHIVE, &saved, None),
+                validate(head(&foreign), &foreign, archive(), &saved, None),
                 Err(Error::Forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn matching_checksums_cannot_resume_a_malformed_or_misidentified_archive() {
+        let mut bad_magic = archive().to_vec();
+        bad_magic[0] ^= 1;
+        let mut bad_crc = archive().to_vec();
+        bad_crc[4] ^= 1;
+        for (input, format_version) in [
+            (&bad_magic[..], 14),
+            (&bad_crc[..], 14),
+            (&archive()[..511], 14),
+            (&archive()[..65_535], 14),
+            (archive(), 23),
+        ] {
+            // Model an older job whose pins and partial checkpoint agree with
+            // the supplied bytes, even though the PST header is invalid.
+            let header = Header {
+                source_archive_sha256: Sha256::digest(input).into(),
+                source_size_bytes: input.len() as u64,
+                format_version,
+                ..HEADER
+            };
+            let original = inventory(header, &[1, 2], 42);
+            let mut partial = inventory(header, &[1, 2], 42);
+            partial
+                .record_outcome("00", ItemState::Imported { dest_message_id: 1 })
+                .unwrap();
+            let saved = bytes(&partial);
+            let resumed = Head {
+                checkpoint_sha256: partial.digest().unwrap(),
+                settled: 1,
+                ..head(&original)
+            };
+            assert_eq!(
+                validate(resumed, &original, input, &saved, None),
+                Err(Error::SourceMismatch)
             );
         }
     }
@@ -754,13 +824,13 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                validate(head(&invalid), &invalid, ARCHIVE, &bytes(&invalid), None),
+                validate(head(&invalid), &invalid, archive(), &bytes(&invalid), None),
                 Err(Error::SourceMismatch)
             );
         }
         let empty = inventory(HEADER, &[], 1);
         assert_eq!(
-            validate(head(&empty), &empty, ARCHIVE, &bytes(&empty), None)
+            validate(head(&empty), &empty, archive(), &bytes(&empty), None)
                 .unwrap()
                 .status,
             Status::Complete
@@ -779,7 +849,7 @@ mod tests {
         let saved = bytes(&original);
         assert!(saved.len() < MAX_CHECKPOINT_BYTES);
         assert_eq!(
-            validate(h, &original, ARCHIVE, &saved, None),
+            validate(h, &original, archive(), &saved, None),
             Err(Error::InvalidCheckpoint)
         );
         let mut legacy = Manifest::restore(&HEADER, &saved, h.checkpoint_sha256).unwrap();
@@ -799,7 +869,7 @@ mod tests {
             validate(
                 h,
                 &original,
-                ARCHIVE,
+                archive(),
                 &saved,
                 Some(proposal(h, &legacy, &[receipt]))
             ),
@@ -820,7 +890,7 @@ mod tests {
             ..h
         };
         assert_eq!(
-            validate(resumed, &original, ARCHIVE, &saved, None)
+            validate(resumed, &original, archive(), &saved, None)
                 .unwrap()
                 .status,
             Status::Pending
@@ -829,7 +899,7 @@ mod tests {
         let done = validate(
             resumed,
             &original,
-            ARCHIVE,
+            archive(),
             &saved,
             Some(proposal(resumed, &legacy, &[receipt])),
         )
@@ -839,27 +909,25 @@ mod tests {
         assert_eq!(done.counts.imported, 1);
         assert_eq!(done.counts.skipped_duplicate, 7_999);
         assert_eq!(
-            validate(done.head, &original, ARCHIVE, &bytes(&legacy), None),
+            validate(done.head, &original, archive(), &bytes(&legacy), None),
             Ok(done)
         );
     }
 
     #[test]
     fn rewound_archive_resumes_a_folder_hierarchy_across_partial_checkpoints() {
-        use crate::pst_header::{fixtures::ansi, parse_header, MAX_HEADER_BYTES};
         use std::io::{Cursor, Seek};
 
         // Only the header is parsed. The caller supplies the decoded rows separately.
-        let mut archive = vec![0; 65_536];
-        archive[..512].copy_from_slice(&ansi());
-        let mut stream = Cursor::new(archive.as_slice());
+        let archive = archive();
+        let mut stream = Cursor::new(archive);
         let mut prefix = [0; MAX_HEADER_BYTES];
         stream.read_exact(&mut prefix).unwrap();
         let file_len = archive.len() as u64;
         let parsed = parse_header(&prefix, file_len).unwrap();
         let header = Header {
             source_size_bytes: file_len,
-            source_archive_sha256: Sha256::digest(&archive).into(),
+            source_archive_sha256: Sha256::digest(archive).into(),
             format_version: parsed.version,
             ..HEADER
         };
@@ -966,11 +1034,11 @@ mod tests {
         assert_ne!(first.head.checkpoint_sha256, h.checkpoint_sha256);
         let saved = bytes(&next);
         assert_eq!(
-            validate(first.head, &original, ARCHIVE, &saved, None),
+            validate(first.head, &original, archive(), &saved, None),
             Ok(first)
         );
         assert_eq!(
-            validate(first.head, &original, ARCHIVE, &bytes(&original), None),
+            validate(first.head, &original, archive(), &bytes(&original), None),
             Err(Error::InvalidCheckpoint)
         );
         next.record_outcome(
@@ -983,7 +1051,7 @@ mod tests {
         let done = validate(
             first.head,
             &original,
-            ARCHIVE,
+            archive(),
             &saved,
             Some(proposal(first.head, &next, &[receipt(1)])),
         )
@@ -1029,7 +1097,7 @@ mod tests {
             validate(
                 first.head,
                 &original,
-                ARCHIVE,
+                archive(),
                 &saved,
                 Some(proposal(first.head, &next, &[higher]))
             ),
@@ -1051,7 +1119,7 @@ mod tests {
         assert_eq!(held.counts.quarantined_corrupt, 1);
         let saved = bytes(&next);
         assert_eq!(
-            validate(held.head, &original, ARCHIVE, &saved, None),
+            validate(held.head, &original, archive(), &saved, None),
             Ok(held)
         );
         next.record_outcome("01", corrupt("CRC")).unwrap();
@@ -1063,7 +1131,7 @@ mod tests {
             validate(
                 held.head,
                 &original,
-                ARCHIVE,
+                archive(),
                 &saved,
                 Some(proposal(held.head, &next, &[]))
             ),
@@ -1138,7 +1206,7 @@ mod tests {
                 validate(
                     h,
                     &source,
-                    ARCHIVE,
+                    archive(),
                     &saved,
                     Some(proposal(stale, &source, &[]))
                 ),
@@ -1147,19 +1215,19 @@ mod tests {
         }
         for settled in [1, u64::MAX] {
             assert_eq!(
-                validate(Head { settled, ..h }, &source, ARCHIVE, &saved, None),
+                validate(Head { settled, ..h }, &source, archive(), &saved, None),
                 Err(Error::InvalidProgress)
             );
         }
         assert_eq!(
-            validate(h, &source, ARCHIVE, &saved[1..], None),
+            validate(h, &source, archive(), &saved[1..], None),
             Err(Error::InvalidCheckpoint)
         );
         assert_eq!(
             validate(
                 h,
                 &source,
-                ARCHIVE,
+                archive(),
                 &vec![0; MAX_CHECKPOINT_BYTES + 1],
                 None
             ),
@@ -1171,7 +1239,7 @@ mod tests {
             ..h
         };
         assert_eq!(
-            validate(forged, &source, ARCHIVE, &bytes(&different), None),
+            validate(forged, &source, archive(), &bytes(&different), None),
             Err(Error::SourceMismatch)
         );
         assert_eq!(format!("{h:?}"), "Head { settled: 0, .. }");
@@ -1241,7 +1309,7 @@ mod tests {
             validate(
                 first.head,
                 &original,
-                ARCHIVE,
+                archive(),
                 &saved,
                 Some(proposal(first.head, &next, &[reused]))
             ),
