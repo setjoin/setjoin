@@ -404,10 +404,12 @@ fn write_sheet(
         }
     }
 
+    out.push_str("<sheetData");
+    out.push_str(&attr_list(&sheet.layout.sheet_data_namespaces));
     if sheet.rows.is_empty() {
-        out.push_str("<sheetData/>");
+        out.push_str("/>");
     } else {
-        out.push_str("<sheetData>");
+        out.push('>');
         let empty = Row::default();
         for (row_index, row, _) in with_followers(&sheet.rows, &arrays.followers) {
             write_row(

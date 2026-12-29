@@ -831,3 +831,28 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         res
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MarkResult;
+
+    #[test]
+    fn mark_requires_both_transition_counts_without_reference_counts() -> serde_json::Result<()> {
+        let result = serde_json::from_str::<MarkResult>(
+            r#"{"marked_eligible":3,"reactivated":2,"effective_grace_minutes":1440}"#,
+        )?;
+        assert_eq!(result.marked_eligible, 3);
+        assert_eq!(result.reactivated, 2);
+
+        for invalid in [
+            r#"{"ref_count":0}"#,
+            r#"{"marked_eligible":3,"ref_count":0}"#,
+            r#"{"reactivated":2,"ref_count":0}"#,
+            r#"{"marked_eligible":-1,"reactivated":2}"#,
+        ] {
+            let decoded = serde_json::from_str::<MarkResult>(invalid);
+            assert!(decoded.is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+}

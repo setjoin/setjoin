@@ -521,6 +521,32 @@ mod tests {
     }
 
     #[test]
+    fn guest_mapping_is_rechecked_at_the_expiry_instant() {
+        let guest = SourceIdentity {
+            kind: IdentityKind::Guest { expires_at: NOW },
+            ..IDENTITY
+        };
+        let inventory = Inventory {
+            identities: &[guest],
+            ..INVENTORY
+        };
+        let check = |now, expired_guest_reviewed_at| {
+            let approval = MappingApproval {
+                expired_guest_reviewed_at,
+                ..APPROVAL
+            };
+            verify_cutover(SCOPE, now, inventory, &[approval], &[DECISION], &[])
+        };
+
+        assert_eq!(check(NOW - 1, None), Ok(()));
+        assert_eq!(check(NOW - 1, Some(NOW - 1)), Err(Denial::InvalidInventory));
+        assert_eq!(check(NOW, None), Err(Denial::ExpiredGuest));
+        assert_eq!(check(NOW, Some(NOW)), Ok(()));
+        assert_eq!(check(NOW + 1, Some(NOW)), Ok(()));
+        assert_eq!(check(NOW + 1, Some(NOW + 1)), Ok(()));
+    }
+
+    #[test]
     fn unrecognized_protection_needs_item_specific_review_even_for_retention() {
         let protected = SourceItem {
             protection: Protection::Unrecognized,
@@ -776,6 +802,14 @@ mod tests {
             Err(Denial::InvalidTime)
         );
         assert_eq!(mappings(&[], &[]), Err(Denial::InvalidInventory));
+        let empty = Inventory {
+            items: &[],
+            ..INVENTORY
+        };
+        assert_eq!(
+            verify_cutover(SCOPE, NOW, empty, &[APPROVAL], &[], &[]),
+            Err(Denial::InvalidInventory)
+        );
         let large = vec![IDENTITY; MAX_IDENTITIES + 1];
         assert_eq!(mappings(&large, &[APPROVAL]), Err(Denial::InvalidInventory));
         // An oversized inventory must fail before trying to resolve owners.

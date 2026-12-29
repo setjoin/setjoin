@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
-import { shouldDenyNavigation, allowPermission, SESSION_CSP, shouldInjectSessionCsp } from './session-lockdown';
+import type { Session, WebContents } from 'electron';
+import { describe, it, expect, vi } from 'vitest';
+import { applySessionLockdown, shouldDenyNavigation, allowPermission, SESSION_CSP, shouldInjectSessionCsp } from './session-lockdown';
 
 describe('session lockdown decisions', () => {
 	const fileOrigin = ['file:///app/build/index.html'];
@@ -7,10 +8,46 @@ describe('session lockdown decisions', () => {
 
 	it('allows same-origin navigation (file + dev), denies off-origin', () => {
 		expect(shouldDenyNavigation('file:///app/build/index.html#/x', fileOrigin)).toBe(false);
+		expect(shouldDenyNavigation(fileOrigin[0] + '.bak', fileOrigin)).toBe(true);
+		expect(shouldDenyNavigation('blob:http://localhost:5173/id', devOrigin)).toBe(true);
 		expect(shouldDenyNavigation('http://localhost:5173/app', devOrigin)).toBe(false);
 		expect(shouldDenyNavigation('https://evil.example', fileOrigin)).toBe(true);
 		expect(shouldDenyNavigation('file:///etc/passwd', fileOrigin)).toBe(true);
 		expect(shouldDenyNavigation('not a url', devOrigin)).toBe(true);
+	});
+
+	it('denies off-origin top-level redirects and injects one fallback policy for blank headers', () => {
+		const on = vi.fn();
+		const setWindowOpenHandler = vi.fn();
+		const onHeadersReceived = vi.fn();
+		const session = {
+			webRequest: { onHeadersReceived },
+			setPermissionCheckHandler: vi.fn(),
+			setPermissionRequestHandler: vi.fn(),
+		};
+		const release = applySessionLockdown(session as unknown as Session,
+			{ on, setWindowOpenHandler } as unknown as WebContents, devOrigin);
+		expect(setWindowOpenHandler.mock.calls[0][0]()).toEqual({ action: 'deny' });
+		const redirect = on.mock.calls.find(([name]) => name === 'will-redirect')![1];
+		const preventDefault = vi.fn();
+		redirect({ isMainFrame: true, url: devOrigin[0] + '/inbox', preventDefault });
+		expect(preventDefault).not.toHaveBeenCalled();
+		redirect({ isMainFrame: true, url: 'https://other.example', preventDefault });
+		expect(preventDefault).toHaveBeenCalledOnce();
+
+		const headers = onHeadersReceived.mock.calls[0][0];
+		const respond = vi.fn();
+		const other = { 'Content-Type': ['text/html'], 'Content-Security-Policy-Report-Only': ["default-src 'self'"] };
+		headers({ responseHeaders: { ...other, 'content-security-policy': [' ', ''] } }, respond);
+		expect(respond).toHaveBeenCalledExactlyOnceWith({
+			responseHeaders: { ...other, 'Content-Security-Policy': [SESSION_CSP] },
+		});
+		headers({ responseHeaders: { 'content-security-policy': ['', "default-src 'none'"] } }, respond);
+		expect(respond).toHaveBeenLastCalledWith({});
+		release();
+		const decision = vi.fn();
+		session.setPermissionRequestHandler.mock.lastCall![0]({}, 'media', decision);
+		expect(decision).toHaveBeenCalledExactlyOnceWith(false);
 	});
 
 	it('permission handler is deny-by-default', () => {

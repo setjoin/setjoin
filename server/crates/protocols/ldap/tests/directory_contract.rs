@@ -186,6 +186,44 @@ pub async fn domain_filters(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) 
     }
 }
 
+pub async fn mailbox_visibility(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    mut compare: LdapMsg,
+    mail: &str,
+    visible: bool,
+) {
+    use LdapResultCode::{CompareTrue, NoSuchAttribute, Success};
+    use LdapSearchScope::{Base, Subtree};
+    let LdapOp::CompareRequest(assertion) = &compare.op else {
+        panic!("expected Compare")
+    };
+    let dn = assertion.dn.as_str();
+    let hit = [dn];
+    for (id, base, scope) in [(601, DOMAIN, Subtree), (602, dn, Base)] {
+        let filter = LdapFilter::Equality("mail".into(), mail.into());
+        check_dns(
+            socket,
+            id,
+            search_request(base, scope, filter),
+            vec![],
+            if visible { &hit } else { &[] },
+            Success,
+        )
+        .await;
+    }
+    compare.msgid = 603;
+    client::send(socket, compare).await;
+    let code = if visible {
+        CompareTrue
+    } else {
+        NoSuchAttribute
+    };
+    assert_eq!(
+        client::receive(socket).await,
+        client::message(603, LdapOp::CompareResult(client::result(code, "")))
+    );
+}
+
 pub async fn guest_visibility(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     use LdapSearchScope::{Base, Subtree};
     // In the TOTP fixture Bob is a guest and Hidden has a hidden mailbox.

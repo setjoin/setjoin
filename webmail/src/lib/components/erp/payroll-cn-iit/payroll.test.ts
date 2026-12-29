@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { basic, insured, run, scope, scopeChanges } from './fixtures';
 import { validatePayrollRun, type PayrollLine } from './payroll';
 
@@ -18,17 +18,24 @@ const prior = {
 
 describe('resident wage withholding in fen', () => {
 	it.each([
-		[3_600_000n, 3n, 10n, 108_000n],
-		[14_400_000n, 10n, 20n, 1_188_000n],
-		[30_000_000n, 20n, 25n, 4_308_000n],
-		[42_000_000n, 25n, 30n, 7_308_000n],
-		[66_000_000n, 30n, 35n, 14_508_000n],
-		[96_000_000n, 35n, 45n, 25_008_000n]
-	])('uses the lower rate through %s fen inclusive', (ceiling, rate, next, tax) => {
+		[3_600_000n, 3n, 10n, 108_000n, 1n],
+		[14_400_000n, 10n, 20n, 1_188_000n, 2n],
+		[30_000_000n, 20n, 25n, 4_308_000n, 3n],
+		[42_000_000n, 25n, 30n, 7_308_000n, 3n],
+		[66_000_000n, 30n, 35n, 14_508_000n, 4n],
+		[96_000_000n, 35n, 45n, 25_008_000n, 5n]
+	])('uses the lower rate through %s fen inclusive', (ceiling, rate, next, tax, increment) => {
 		const grossFen = ceiling + 500_000n;
 		expect(calculate({ ...basic, grossFen })).toMatchObject({ ratePercent: rate, iitFen: tax });
 		expect(calculate({ ...basic, grossFen: grossFen + 1n })).toMatchObject({
 			ratePercent: next, iitFen: tax
+		});
+
+		// January ended at the ceiling. February adds ten taxable fen at the new rate.
+		const january = { through: '2026-01', months: 1, grossFen, deductionsFen: 0n, withheldFen: tax };
+		expect(calculate({ ...basic, grossFen: 500_010n, prior: january }, '2026-02')).toMatchObject({
+			taxableFen: ceiling + 10n, ratePercent: next, cumulativeIitFen: tax + increment,
+			iitFen: increment, netFen: 500_010n - increment
 		});
 	});
 
@@ -75,6 +82,41 @@ describe('payroll run validation', () => {
 		expect(calculate({
 			...basic, contributions: { ...basic.contributions, pension: small, medical: small }
 		})).toMatchObject({ employeeInsuranceFen: 2n, employerInsuranceFen: 0n, netFen: 499_998n });
+	});
+
+	it('uses separately capped insurance and housing bases and rounds each housing share in fen', () => {
+		// The host has already assessed insurance at 1,000,000 fen and housing at 800,050.
+		const housingFund = { baseFen: 800_050n, employeeBps: 700n, employerBps: 1_200n };
+		expect(calculate({
+			...insured, contributions: { ...insured.contributions, housingFund }
+		})).toMatchObject({
+			employeeInsuranceFen: 105_000n, employerInsuranceFen: 255_000n,
+			employeeHousingFen: 56_004n, employerHousingFen: 96_006n,
+			taxableFen: 1_313_996n, iitFen: 39_420n, netFen: 1_799_576n
+		});
+	});
+
+	it.each(['pension', 'housingFund'] as const)('rejects out-of-range %s rates even on a zero base', scheme => {
+		for (const change of [{ employeeBps: 10_001n }, { employerBps: 10_001n }]) {
+			const contributions = {
+				...basic.contributions, [scheme]: { ...basic.contributions[scheme], ...change }
+			};
+			expect(preview({ ...basic, contributions })).toStrictEqual({ status: 'invalidContribution', line: 1 });
+		}
+	});
+
+	it('keeps payroll data out of console output for accepted and rejected batches', () => {
+		const levels = ['debug', 'info', 'log', 'warn', 'error', 'trace'] as const;
+		const logs = levels.map(level => vi.spyOn(console, level).mockImplementation(() => {}));
+		try {
+			expect(validatePayrollRun(scope, run).status).toBe('valid');
+			expect(validatePayrollRun(scope, { ...run, employees: [basic, { ...insured, grossFen: 1n }] }))
+				.toStrictEqual({ status: 'negativeNet', line: 2 });
+			expect(validatePayrollRun(null, run)).toStrictEqual({ status: 'unavailable' });
+			for (const log of logs) expect(log.mock.calls).toHaveLength(0);
+		} finally {
+			for (const log of logs) log.mockRestore();
+		}
 	});
 
 	it('compares declared payroll amounts down to the fen', () => {

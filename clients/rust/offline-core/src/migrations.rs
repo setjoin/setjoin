@@ -311,6 +311,16 @@ pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, Offlin
     if !disk.is_empty() || current == capture || (current && blobs) {
         return Err(unexpected());
     }
+    // SQLite permits a BLOB alongside a TEXT primary key with identical bytes.
+    // Neither a hidden marker nor two competing markers are safe to replay.
+    let blob_marker: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta_mail WHERE key=CAST(?1 AS BLOB))",
+        [SCHEMA_VERSION_KEY],
+        |r| r.get(0),
+    )?;
+    if blob_marker {
+        return Err(unexpected());
+    }
     let marker: Option<String> = conn
         .query_row(
             "SELECT value FROM meta_mail WHERE key=?1",
@@ -667,6 +677,38 @@ mod tests {
         // Re-applying on a current store is a clean no-op at the same version.
         let again = apply_migrations(&c, "mail", 3).expect("idempotent reopen");
         assert_eq!(again, 3);
+    }
+
+    #[test]
+    fn ambiguous_version_refuses_upgrade_without_touching_claimed_work() {
+        let c = Connection::open_in_memory().unwrap();
+        for statement in MAIL_MANIFEST_STEPS[0].statements {
+            c.execute_batch(statement).unwrap();
+        }
+        c.execute_batch(include_str!("../tests/fixtures/legacy_capture.sql"))
+            .unwrap();
+        c.execute_batch(
+            "INSERT INTO action_queue(type,payload,status,attempts,last_error,created_at)
+             VALUES('draft','unsent','awaiting_receipt',2,'transport',100);
+             INSERT INTO meta_mail VALUES(CAST('schema_version' AS BLOB),'4');",
+        )
+        .unwrap();
+
+        for text_marker in [false, true] {
+            if text_marker {
+                c.execute("INSERT INTO meta_mail VALUES('schema_version','1')", [])
+                    .unwrap();
+            }
+            let before = catalog(&c).unwrap();
+            let changes = c.total_changes();
+            let err = apply_migrations(&c, "mail", 3).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("unknown or incomplete mail schema"));
+            assert!(c.is_autocommit());
+            assert_eq!(catalog(&c).unwrap(), before);
+            assert_eq!(c.total_changes(), changes);
+        }
     }
 
     #[test]

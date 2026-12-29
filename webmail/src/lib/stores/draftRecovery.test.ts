@@ -82,6 +82,21 @@ describe('draftRecovery store', () => {
 		expect(readValidDraftSnapshotForOwner('user:10', 1000)?.drafts).toEqual([{ subject: 'Keep' }]);
 	});
 
+	it('rejects stored self-replies with an invalid or missing recovery mailbox', () => {
+		const selfReply = { draftId: '81', replyTo: '81', replyAccountId: '71' };
+		sessionStorage.setItem(DRAFT_RECOVERY_STORAGE_KEY, JSON.stringify({
+			version: 1, ownerIdentity: 'user:10', expiresAt: 2000,
+			drafts: [
+				{ subject: 'Invalid', ...selfReply, recoveryDraftAccountId: ' 22' },
+				{ subject: 'Missing', ...selfReply },
+			],
+		}));
+		expect(readValidDraftSnapshotForOwner('user:10', 1000)?.drafts).toStrictEqual([
+			{ subject: 'Invalid' },
+			{ subject: 'Missing', draftId: '81' },
+		]);
+	});
+
 	it('keeps the draft text when the personal mailbox is not known at capture', () => {
 		composeStore.open({ subject: 'Keep', replyTo: '15', replyToAddr: 'reply@example.test' });
 		expect(captureDraftSnapshotBeforeRedirect(1000)).toBe(true);

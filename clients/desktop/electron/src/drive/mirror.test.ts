@@ -1138,6 +1138,23 @@ describe('FolderMirror', () => {
 		}
 	});
 
+	it.each([undefined, null, '', 'ACL', 'legacy', 'shadow', true])(
+		'rejects chunk probes and both upload paths before any I/O with ACL mode %j', async (mode) => {
+			const http = fakeHttp({ headChunk: vi.fn(), pushChunk: vi.fn() });
+			const lookup = vi.spyOn(index, 'getMirror');
+			const mirror = new FolderMirror({
+				root: dir, spaceId: SPACE, http, index, aclMode: mode as 'acl' | undefined,
+			});
+			const chunks = [{ sha256: 'a'.repeat(64), size: 1 }];
+			await expect(mirror.hasChunk(chunks[0].sha256)).rejects.toThrow('upload ACL mode');
+			await expect(mirror.pushMissingChunks(1, chunks)).rejects.toThrow('upload ACL mode');
+			await expect(mirror.pushMissingChunksAtPath('absent.txt', chunks)).rejects.toThrow('upload ACL mode');
+			expect(lookup).not.toHaveBeenCalled();
+			expect(http.headChunk).not.toHaveBeenCalled();
+			expect(http.pushChunk).not.toHaveBeenCalled();
+		},
+	);
+
 	it('P4 Task 17: readManifestAtPath/pushMissingChunksAtPath/removeAtPath are the relPath-keyed branch-sibling verbs', async () => {
 		const siblingRel = 'Report (branch budget-redo).xlsx';
 		await writeFile(path.join(dir, siblingRel), 'branch content');
@@ -1145,6 +1162,7 @@ describe('FolderMirror', () => {
 		const mirror = new FolderMirror({
 			root: dir,
 			spaceId: SPACE,
+			aclMode: 'acl',
 			http: fakeHttp({ pushChunk: async (_space, sha256, bytes) => void pushed.push({ sha256, bytes }) }),
 			index,
 		});
@@ -1166,7 +1184,7 @@ describe('FolderMirror', () => {
 	});
 
 	it('spec ContentStore conformance: FolderMirror satisfies MirrorContentStore at compile time', async () => {
-		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, aclMode: 'acl', http: fakeHttp(), index });
 		await expect(mirror.fetchChunk({ sha256: 'x', size: 1 }, 'http://x', 'tok')).rejects.toThrow();
 		await expect(mirror.pushChunk({ sha256: 'x', size: 1 }, 'http://x', 'tok')).rejects.toThrow();
 		expect(await mirror.hasChunk('deadbeef')).toBe(false);

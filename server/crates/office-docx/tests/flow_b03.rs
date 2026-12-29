@@ -280,6 +280,79 @@ fn boundary_two_rows_shift_anchor_and_reopen_editable_package() {
 }
 
 #[test]
+fn inserted_row_moves_the_float_with_its_page_break_paragraph() -> Result<(), FlowError> {
+    let grid = table(&(row(HEAD, "H") + &row("", "A") + &row("", "B") + &row("", "C")));
+    for forced in [false, true] {
+        let mut anchor = paragraph(SQUARE, "Key");
+        if forced {
+            anchor = anchor.replacen("<w:p>", "<w:p><w:pPr><w:pageBreakBefore/></w:pPr>", 1);
+        }
+        let input = package(&format!("{grid}{anchor}"), REL);
+        let mut doc = FlowDocument::open(&input)?;
+        let before = layout(&doc, 4);
+        assert_eq!(before.pages.len(), 2);
+        assert_eq!(images(&before)[0].0, 1);
+
+        doc.insert_row(0, 3, &["X", "", ""])?;
+        let after = layout(&doc, 4);
+        let reopened = FlowDocument::open(&doc.save()?)?;
+        assert_eq!(reopened.xml().matches(HEAD).count(), 1);
+        assert_eq!(reopened.xml().matches("<wp:anchor ").count(), 1);
+        assert_eq!(layout(&reopened, 4), after);
+        // The repeated header and C leave exactly enough room for the
+        // 420-twip float. Only pageBreakBefore should move it again.
+        let page = if forced { 2 } else { 1 };
+        assert_eq!(after.pages.len(), page + 1);
+        let second = rows(&after.pages[1]);
+        assert_eq!(second.len(), 2);
+        assert_eq!((second[0].row, second[0].repeated), (0, true));
+        assert_eq!((second[1].row, second[1].repeated), (4, false));
+        assert_eq!(second[1].cells[0].lines[0].text, "C");
+        assert_eq!(images(&after).len(), 1);
+        let [.., Fragment::Image { block: 1, image }, Fragment::Text { block: 1, line }] =
+            after.pages[page].fragments.as_slice()
+        else {
+            return Err(FlowError::Invalid("expected float and anchor together"));
+        };
+        assert_eq!((image.id, image.wrap), (7, Some(Wrap::Square)));
+        assert_eq!(image.offset, 0);
+        let top = after.body.y_twips + if forced { 0 } else { 420 };
+        assert_eq!(image.rect.y_twips, top);
+        assert_eq!(image.rect.height_twips, 420);
+        assert_eq!(line.rect.y_twips, image.rect.y_twips);
+        assert_eq!(line.text, "Key");
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_grid_edits_preserve_package_bytes_and_layout() -> Result<(), FlowError> {
+    let grid = table(&(row(HEAD, "H") + &merged(START, "A") + &merged(CONT, "B")));
+    let body = grid + &paragraph(SQUARE, "Key");
+    let input = package(&body, REL);
+    let mut doc = FlowDocument::open(&input)?;
+    let before = layout(&doc, 4);
+    assert!(matches!(
+        doc.insert_row(0, 2, &["", "X"]),
+        Err(FlowError::Invalid("row index or width"))
+    ));
+    assert_eq!(doc.save()?, input);
+    assert!(matches!(
+        doc.insert_row(0, 2, &["", "lost", "X"]),
+        Err(FlowError::Invalid("covered cell value"))
+    ));
+    assert_eq!(doc.save()?, input);
+    assert_eq!(layout(&doc, 4), before);
+
+    let malformed = body.replace(r#"w:gridSpan w:val="3""#, r#"w:gridSpan w:val="2""#);
+    assert!(matches!(
+        FlowDocument::open(&package(&malformed, REL)),
+        Err(FlowError::Invalid("incomplete grid"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn prefix_headers_only_when_there_is_overflow() {
     let mut d = fixture(&table(
         &(row(HEAD, "A") + &row(HEAD, "B") + &row("", "C") + &row("", "D")),

@@ -304,6 +304,84 @@ fn latin_words_wrap_at_spaces_and_oversized_words_break_cleanly() {
 }
 
 #[test]
+fn overflow_keeps_hanging_spaces_with_the_visible_text_across_reflow() -> Result<(), LayoutError> {
+    let table = metrics();
+    let cfg = config();
+    let mut document = LayoutDocument::new(simple_section(1, 240));
+    let text = "甲。 \tAB\u{3000}乙 ";
+    let paragraph = mixed_paragraph(text).with_line_spacing(LineSpacing::ExactTwips(240));
+    document.append_paragraph(paragraph);
+
+    // One line per page. The full stop must stay with 甲 even when
+    // only 甲 fits. At full width the tab advances from 540 to 840 twips.
+    for (width, expected) in [
+        (
+            1,
+            vec![
+                ("甲。 \t", 480),
+                ("A", 120),
+                ("B\u{3000}", 120),
+                ("乙 ", 240),
+            ],
+        ),
+        (
+            240,
+            vec![("甲。 \t", 480), ("AB\u{3000}", 240), ("乙 ", 240)],
+        ),
+        (1560, vec![(text, 1560)]),
+    ] {
+        document.sections_mut()[0] = simple_section(width, 240);
+        let layout = document.layout(&table, &cfg)?;
+        let lines: Vec<_> = layout
+            .lines_for_paragraph(0)
+            .into_iter()
+            .map(|line| (line.text.as_str(), line.width_twips))
+            .collect();
+        assert_eq!(lines, expected, "body width {width}");
+        assert_eq!(layout.page_count(), expected.len());
+        assert_eq!(layout.text_by_page().concat(), text);
+        assert_eq!(layout, document.layout(&table, &cfg)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_lines_require_positive_body_and_paragraph_widths() -> Result<(), LayoutError> {
+    let table = metrics();
+    let cfg = config();
+    for width in [0, -1] {
+        let document = LayoutDocument::new(simple_section(width, 240));
+        assert!(matches!(
+            document.layout(&table, &cfg),
+            Err(LayoutError::InvalidSection {
+                section_index: 0,
+                ..
+            })
+        ));
+    }
+    for (left, right, first) in [(0, 0, 1), (1, 0, -1), (i32::MAX, i32::MAX, 0)] {
+        let mut document = LayoutDocument::new(simple_section(1, 240));
+        document.append_paragraph(LayoutParagraph::new(vec![]).with_indents(left, right, first));
+        assert!(matches!(
+            document.layout(&table, &cfg),
+            Err(LayoutError::InvalidParagraph {
+                paragraph_index: 0,
+                ..
+            })
+        ));
+    }
+
+    let mut document = LayoutDocument::new(simple_section(1, 240));
+    document.append_paragraph(LayoutParagraph::new(vec![]));
+    document.append_paragraph(LayoutParagraph::text("A \n"));
+    let layout = document.layout(&table, &cfg)?;
+    assert_eq!(layout.text_by_page(), ["", "A ", ""]);
+    assert_eq!(layout.paragraph_page_range(1), Some((1, 2)));
+    assert!(layout.diagnostics.is_empty());
+    Ok(())
+}
+
+#[test]
 fn line_spacing_paragraph_spacing_indents_and_alignment_geometry() {
     let table = metrics();
     let cfg = config();
@@ -577,6 +655,48 @@ fn widow_orphan_exact_boundary_splits_preserve_feasibility() {
 
 fn option_lines(layout: &setjoin_office_docx::pagination::Layout, page: usize) -> Vec<String> {
     layout.pages[page].lines_text()
+}
+
+#[test]
+fn missing_fonts_follow_first_use_across_wraps_and_hard_breaks() -> Result<(), LayoutError> {
+    let cfg = config().with_fallback_font("AbsentFallback");
+    let mut document = LayoutDocument::new(simple_section(480, 480));
+    let paragraph = LayoutParagraph::new(vec![
+        LayoutRun::plain("").with_latin_font("Unused"),
+        LayoutRun::plain("甲AB乙\n丙CD丁")
+            .with_east_asian_font(CJK)
+            .with_font_slot(FontSlot::HighAnsi, LATIN),
+        mixed_run("EF"),
+    ])
+    .with_line_spacing(LineSpacing::ExactTwips(240));
+    document.append_paragraph(paragraph);
+
+    let reference = document.layout(&metrics(), &cfg)?;
+    assert!(reference.diagnostics.is_empty());
+    assert_eq!(reference.text_by_page(), ["甲AB\n乙", "丙CD\n丁EF"]);
+    let empty = FontMetricsTable::new();
+    let layout = document.layout(&empty, &cfg)?;
+    assert_eq!(layout.pages, reference.pages);
+    assert_eq!(layout.paragraphs, reference.paragraphs);
+    let warning = |run_index, slot, family: &str| {
+        LayoutDiagnostic::MissingFont(MissingFont {
+            paragraph_index: 0,
+            run_index,
+            slot,
+            family: family.to_owned(),
+            fallback: BUILTIN_FALLBACK_LABEL.to_owned(),
+        })
+    };
+    assert_eq!(
+        layout.diagnostics,
+        [
+            warning(1, FontSlot::EastAsia, CJK),
+            warning(1, FontSlot::HighAnsi, LATIN),
+            warning(2, FontSlot::Ascii, LATIN),
+        ]
+    );
+    assert_eq!(layout, document.layout(&empty, &cfg)?);
+    Ok(())
 }
 
 #[test]

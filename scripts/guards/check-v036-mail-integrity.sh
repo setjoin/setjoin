@@ -814,6 +814,7 @@ def check(files):
         ("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)", False, True, True, False),
         ("jmap_email_submission_get(bigint,bigint[])", True, False, True, False),
         ("jmap_email_submission_query(bigint,jsonb,integer,integer)", True, False, False, False),
+        ("mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)", False, True, False, False),
         ("mail_external_approval_decide(bigint,bigint,text,text)", True, True, False, False),
         ("rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)", True, False, False, False),
         ("send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)", True, False, True, False),
@@ -824,6 +825,11 @@ def check(files):
     )
     catalog = between(files[rehearsal], 'SUBMISSION_CATALOG = """\n', '\n"""')
     require(catalog in files[roles_test], "fresh and upgraded submission catalog checks differ")
+    for path in (roles_test, rehearsal):
+        require(f"count(*)={len(transfer_cases)} AND bool_and(valid AND settings) FROM observed" in files[path],
+                "incomplete submission catalog")
+    ordered(files[rehearsal], f"count(*)={len(transfer_cases)} AND bool_and((valid AND CASE",
+            "WHEN proname='mail_deliver_attributed_v3' THEN proconfig=ARRAY['search_path=pg_catalog, public']")
     ordered(catalog, "NOT p.prosecdef AND NOT p.proisstrict", "pg_get_function_result(p.oid)=e.result",
             "pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM e.expressions", "p.prosrc",
             "p.proowner=CASE", "NOT has_function_privilege('public'", "has_function_privilege('setjoin_app'",
@@ -891,7 +897,7 @@ def check(files):
             "exercise_transfer_drift(dsn, owner, run)", "for _ in range(2):", 'run("provision-roles")',
             "exercise_submission_upgrade(app, worker, submissions, full_draft)",
             "for _ in range(2):", '"jmap_email.sql"', '"jmap_email_submission.sql"', '"drain_outbound_hot.sql"',
-            '"mail_external_approval_decide.sql"', '"rule_apply_action.sql"', '"send.sql"',
+            '"mail_deliver_attributed.sql"', '"mail_external_approval_decide.sql"', '"rule_apply_action.sql"', '"send.sql"',
             '"smtp_submission_reserve.sql"', '"smtp_submission_send.sql"', '"smtp_submit_resolved.sql"',
             'sql(owner, SUBMISSION_RELOADED) == "t"', 'run("provision-roles")',
             "exercise_submission_upgrade(app, worker, submissions, full_draft)")
@@ -920,13 +926,22 @@ def check(files):
     ordered(extended[0], "v_future AND NOT v_delegated AND NOT v_smtp",
             "current_setting('app.webhook_origin',true) = 'jmap_submission'", "p_context->'authority' = v_identity",
             "jsonb_build_object('jmap_identity_id',p_context->'jmap_identity_id')", "Prepared SMTP binary object changed")
+    for fn, target in ((installed["send"][0], "p_mailbox_id,v_message_id,v_sent_at"),
+                       (installed["mail_deliver_attributed_v3"][0], "v_mailbox.id,v_message_id,v_received_at")):
+        ordered(fn, "set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(",
+                f"'rule_target',jsonb_build_array({target})", "public.apply_rules_result(",
+                "set_config('app.smtp_submission_transfer',v_transfer::text,true)")
     ordered(installed["rule_apply_action"][0], "IN ('dispatch','replay')", "app.smtp_vacation_creates",
             "p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged()",
             "public.smtp_submission_assert_target(m.domain_id,m.id)", "forward_unwrap_links,",
-            "requires_binarymime)", "pg_current_xact_id_if_assigned()", "'message_id',message_id",
+            "requires_binarymime)", "v_smtp_transfer = jsonb_build_object(",
+            "pg_current_xact_id_if_assigned()", "'message_id',message_id",
+            "'rule_target',jsonb_build_array(p_mailbox_id,p_message_id,p_received_at)",
             "WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id")
     ordered(installed["mail_external_approval_decide"][0], "Mail release requires worker authority",
+            "Unexpected SMTP transfer during approval", "v_status := approval_decide(",
             "decided_by_user_id = p_actor FOR UPDATE", "jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean'",
+            "jsonb_typeof(v_p->'p_message_id') IS DISTINCT FROM 'string'",
             "Invalid SMTP transfer mode", "public.smtp_submission_reserve(", "IF v_p->'requires_binarymime'='true'::jsonb",
             "set_config('app.smtp_submission_transfer',jsonb_build_object(", "v_sent_id := send(",
             "set_config('app.smtp_submission_transfer','',true)")
@@ -1003,6 +1018,10 @@ if sys.argv[1:]:
         (ownership, "WHEN p.proname='send' AND p.pronargs=20", "WHEN p.proname='send' AND p.pronargs=22"),
         (roles_test, "p.proretset=e.dispatch AND pg_get_function_result(p.oid)=e.result", "true"),
         (migration, "p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged()", "true"),
+        (migration, "jsonb_build_array(p_mailbox_id,p_message_id,p_received_at)", "NULL"),
+        (migration, "jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)", "NULL"),
+        (rehearsal, "WHEN proname='mail_deliver_attributed_v3' THEN proconfig=ARRAY['search_path=pg_catalog, public']",
+                    "WHEN proname='mail_deliver_attributed_v3' THEN true"),
         (migration, "v_transfer - 'authority' - 'envelope'", "v_transfer"),
         (migration, "v_transfer->>'message_id' IS DISTINCT FROM p_message_id", "false"),
         (migration, "v_p->'requires_binarymime'='true'::jsonb", "false"),

@@ -47,8 +47,14 @@ pub struct SentCopyPlan<'a> {
 
 impl SentCopyPolicy {
     /// Import `MessageCopyForSentAsEnabled` and `MessageCopyForSendOnBehalfEnabled`
-    /// independently. V035 defaults both flags to false for new mailboxes.
-    /// A true flag adds the shared copy for that mode only.
+    /// independently. A true flag adds the shared copy for that mode only.
+    ///
+    /// #1548 US5 Q2 requires a forward migration for shared provisioning.
+    /// Keep V035's false/false column defaults for personal creation. Only the
+    /// authorized fresh shared INSERT should explicitly set both flags true
+    /// with `delegated_sent_policy = 'both'`. An unbound row can also back a
+    /// distribution group. Never backfill existing rows or reset either flag
+    /// on conflict, rebind or delegate grant.
     pub fn from_exchange_flags(copy_for_sent_as: bool, copy_for_send_on_behalf: bool) -> Self {
         fn location(enabled: bool) -> SentCopyLocation {
             if enabled {
@@ -110,9 +116,42 @@ mod tests {
         grant_active: true,
     };
     const SHA256: [u8; 32] = [42; 32];
+    const V035: &str = include_str!(
+        "../../../../../sql/dbschema/V035__longtail_r1_consolidation_and_smtp_fence.sql"
+    );
+
+    fn normalized_sql(source: &str) -> String {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 
     #[test]
-    fn new_mailboxes_default_to_sender_only_for_both_modes() -> Result<(), SentCopyError> {
+    fn personal_create_inherits_v035_defaults_and_admin_edits_preserve_policy() {
+        use crate::sql::{MAILBOX_CREATE, MAILBOX_UPDATE};
+
+        let create = normalized_sql(MAILBOX_CREATE.sql);
+        assert!(create.starts_with("INSERT INTO mailboxes (user_id, domain_id,"));
+        assert!(create.contains("SELECT u.id, u.domain_id, $2, $3, 'personal', FALSE,"));
+        assert!(create.contains("WHERE u.id = $1 AND ($5::bigint = 0 OR u.domain_id = $5)"));
+        for contract in [MAILBOX_CREATE, MAILBOX_UPDATE] {
+            let sql = contract.sql.to_ascii_lowercase();
+            assert!(!sql.contains("message_copy_for_"), "{}", contract.id);
+            assert!(!sql.contains("delegated_sent_policy"), "{}", contract.id);
+        }
+
+        assert!(normalized_sql(V035).contains(concat!(
+            "ALTER TABLE public.mailboxes ",
+            "ALTER COLUMN message_copy_for_sent_as_enabled SET DEFAULT false, ",
+            "ALTER COLUMN message_copy_for_send_on_behalf_enabled SET DEFAULT false;"
+        )));
+    }
+
+    #[test]
+    fn personal_defaults_keep_both_modes_private() -> Result<(), SentCopyError> {
         let digest = SHA256;
         let policy = SentCopyPolicy::default();
         assert_eq!(policy, SentCopyPolicy::from_exchange_flags(false, false));
@@ -121,8 +160,27 @@ mod tests {
             let plan = policy.evaluate(send, &digest)?;
             assert_eq!(plan.mailbox_ids, [11]);
             assert!(std::ptr::eq(plan.content_sha256, &digest));
+        }
+        Ok(())
+    }
 
-            let plan = SentCopyPolicy::from_exchange_flags(true, true).evaluate(send, &digest)?;
+    #[test]
+    fn shared_creation_requires_explicit_dual_copy_flags() -> Result<(), SentCopyError> {
+        // V035 permits an explicit true/true pair. Omission still gives false/false.
+        let guard = include_str!("../../../../../sql/reducers/mail_policy_write_guard.sql");
+        for source in [V035, guard] {
+            assert!(normalized_sql(source).contains(concat!(
+                "IF TG_OP = 'INSERT' THEN IF NEW.delegated_sent_policy = 'both' AND ",
+                "NEW.message_copy_for_sent_as_enabled = NEW.message_copy_for_send_on_behalf_enabled ",
+                "THEN RETURN NEW; END IF; RAISE EXCEPTION ",
+                "'mailboxes must be created with the default Sent policy' USING ERRCODE = '42501';"
+            )));
+        }
+
+        let digest = SHA256;
+        let policy = SentCopyPolicy::from_exchange_flags(true, true);
+        for mode in [SendAs, SendOnBehalf] {
+            let plan = policy.evaluate(DelegatedSend { mode, ..SEND }, &digest)?;
             assert_eq!(plan.mailbox_ids, [11, 22]);
             assert!(std::ptr::eq(plan.content_sha256, &digest));
         }

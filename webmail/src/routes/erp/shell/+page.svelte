@@ -4,7 +4,7 @@
 	import { V030RequestError, type V030Session, type v030CompanyTx } from '$lib/api/erp/v030CompanyTx';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import ErpShellGate from '$lib/components/erp/shell-gate/ErpShellGate.svelte';
-	import { validateErpShell, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
+	import { validateErpShell, type ErpRole, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
 	import { Button } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 
@@ -17,6 +17,20 @@
 	type LiveState =
 		| { status: 'loading' | 'error' | 'stale' | 'denied' }
 		| { status: 'ready'; snapshot?: ErpShellSnapshot };
+
+	// V030 membership keys map one way to host preview labels. Keep in sync
+	// with erp_exchange_http_gate.rs. A null label grants no navigation.
+	const v030Roles: readonly [string, ErpRole | null][] = [
+		['viewer', null],
+		['accountant', 'accountant'],
+		['sales', 'sales'],
+		['purchasing', 'buyer'],
+		['inventory', 'warehouse'],
+		['hr', 'hr'],
+		['approver', null],
+		['company_admin', null],
+		['group_consolidation_readonly', 'group-consolidation']
+	];
 
 	interface Props {
 		data?: {
@@ -95,7 +109,10 @@
 			if (typeof companyTxEnter !== 'function') return { status: 'stale' };
 			const { tenantId, companyId } = snapshot.session;
 			const roles = await companyTxEnter({ tenantId, companyId });
-			const bindings = snapshot.bindings.filter(binding => roles.includes(binding.role));
+			if (!Array.isArray(roles)) return { status: 'denied' };
+			const bindings = snapshot.bindings.filter(binding =>
+				v030Roles.some(([key, label]) => label !== null && label === binding.role && roles.includes(key))
+			);
 			return { status: 'ready', snapshot: { ...snapshot, bindings } };
 		} catch (error) {
 			const stale = (error instanceof DOMException && error.name === 'AbortError')

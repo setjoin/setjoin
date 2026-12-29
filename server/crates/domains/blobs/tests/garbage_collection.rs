@@ -2,13 +2,13 @@
 use setjoin_blobs::{
     gc::{
         BlobGcConfigRow, BlobGcRunner, BlobGcStore, Deletion, GcMode, MarkResult, PurgeBatch,
-        PurgeOutcome,
+        PurgeOutcome, TickSummary,
     },
     retention::Config,
     store::{BlobDeleteOutcome, BoxFuture, ObjectStore},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -65,7 +65,9 @@ struct State {
     stale: bool,
     lease_lost: AtomicBool,
     cancel_on_delete: Option<CancellationToken>,
-    candidates: Vec<String>,
+    scanned: Arc<AtomicBool>,
+    resume: Vec<String>,
+    claims: BTreeMap<String, &'static str>,
     orphans: Vec<String>,
     extracted_text: Arc<Mutex<u64>>,
 }
@@ -95,20 +97,26 @@ impl BlobGcStore for State {
         _: i32,
     ) -> BoxFuture<'_, Result<PurgeBatch, String>> {
         Box::pin(async {
+            self.scanned.store(true, Ordering::Relaxed);
             Ok(PurgeBatch {
-                resume: self.candidates.clone(),
-                candidates: Vec::new(),
+                resume: self.resume.clone(),
+                candidates: self.claims.keys().cloned().collect(),
             })
         })
     }
     fn claim_purging<'a>(
         &'a self,
-        _: &'a str,
+        sha: &'a str,
         _: i32,
         _: i32,
         _: i32,
     ) -> BoxFuture<'a, Result<String, String>> {
-        Box::pin(async { Ok("skipped".into()) })
+        Box::pin(async move {
+            self.claims
+                .get(sha)
+                .map(|status| (*status).to_owned())
+                .ok_or_else(|| format!("unexpected claim for {sha}"))
+        })
     }
     fn purge_one<'a>(
         &'a self,
@@ -273,11 +281,65 @@ async fn staging_must_outlive_an_uncertain_intent_check_and_a_stale_worker() {
 }
 
 #[tokio::test]
+async fn shadow_only_marks_and_live_requires_a_purging_claim_for_new_deletes() {
+    let resumed = "a".repeat(64);
+    let claimed = "b".repeat(64);
+    let mut claims = BTreeMap::from([
+        ("c".repeat(64), "reactivated"),
+        ("d".repeat(64), "cooldown"),
+        ("e".repeat(64), "skipped"),
+        ("f".repeat(64), "missing"),
+        ("0".repeat(64), "unknown"),
+    ]);
+    let protected: BTreeSet<_> = claims.keys().cloned().collect();
+    claims.insert(claimed.clone(), "purging");
+    let scanned = Arc::new(AtomicBool::new(false));
+    let state = State {
+        scanned: scanned.clone(),
+        resume: vec![resumed.clone(), resumed.clone()],
+        claims,
+        ..State::default()
+    };
+    let mut keys = protected.clone();
+    keys.extend([resumed, claimed]);
+    let store = Arc::new(Storage {
+        staged: Mutex::new(keys.clone()),
+        timeout: false,
+    });
+    let runner = BlobGcRunner::new(state, store.clone()).with_worm_config(Config::Off);
+
+    let shadow = runner.tick_with_mode(GcMode::Shadow).await.unwrap();
+    assert!(!scanned.load(Ordering::Relaxed));
+    assert_eq!(
+        shadow,
+        TickSummary {
+            mode: Some(GcMode::Shadow),
+            marked_eligible: 1,
+            ..TickSummary::default()
+        }
+    );
+    assert_eq!(*store.staged.lock().unwrap(), keys);
+
+    let live = runner.tick_with_mode(GcMode::Live).await.unwrap();
+    assert!(scanned.load(Ordering::Relaxed));
+    assert_eq!(
+        live,
+        TickSummary {
+            mode: Some(GcMode::Live),
+            marked_eligible: 1,
+            purged: 2,
+            ..TickSummary::default()
+        }
+    );
+    assert_eq!(*store.staged.lock().unwrap(), protected);
+}
+
+#[tokio::test]
 async fn a_timed_out_purge_stays_retryable_and_the_breaker_defers_other_objects() {
     let keys = ["a".repeat(64), "b".repeat(64)];
     let queue: BTreeSet<_> = keys.iter().cloned().collect();
     let state = || State {
-        candidates: keys.to_vec(),
+        resume: keys.to_vec(),
         ..State::default()
     };
     let mut store = Arc::new(Storage {
@@ -326,7 +388,7 @@ async fn invalid_retention_rejects_live_cleanup_before_any_storage_effect() {
     ] {
         let runner = BlobGcRunner::new(
             State {
-                candidates: vec![key.clone()],
+                resume: vec![key.clone()],
                 ..State::default()
             },
             store.clone(),

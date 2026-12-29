@@ -281,11 +281,7 @@ impl SubscriptionSyncRunner {
                     let next = base
                         .join(&location)
                         .map_err(|_| FetchError::CouldNotReach)?;
-                    let next = normalize_webcal(next.as_str());
-                    if !setjoin_authz::ssrf::valid_url(&next) {
-                        return Err(FetchError::CouldNotReach);
-                    }
-                    current = next;
+                    current = validated_feed_url(next.as_str()).ok_or(FetchError::CouldNotReach)?;
                 }
                 200 => {
                     let mut body = Vec::new();
@@ -458,9 +454,61 @@ pub fn normalize_webcal(raw: &str) -> String {
     }
 }
 
+/// Subscription creation and resolved redirects must admit the same feed URLs.
+pub(crate) fn validated_feed_url(raw: &str) -> Option<String> {
+    let feed = normalize_webcal(raw);
+    setjoin_authz::ssrf::valid_url(&feed).then_some(feed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_urls_preserve_http_and_upgrade_both_webcal_schemes() {
+        for (scheme, expected) in [
+            ("http", "http"),
+            ("https", "https"),
+            ("webcal", "https"),
+            ("webcals", "https"),
+        ] {
+            let feed = "calendar.example.test/team%20events.ics?view=week";
+            assert_eq!(
+                validated_feed_url(&format!("{scheme}://{feed}")),
+                Some(format!("{expected}://{feed}"))
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_urls_reject_blocked_literals_after_webcal_normalization() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let loopback = Ipv4Addr::LOCALHOST;
+        for host in [
+            loopback.to_string(),
+            format!("[{}]", Ipv6Addr::LOCALHOST),
+            format!("[{}]", loopback.to_ipv6_mapped()),
+        ] {
+            for scheme in ["http", "https", "webcal", "webcals"] {
+                let raw = format!("{scheme}://{host}/calendar.ics");
+                assert_eq!(validated_feed_url(&raw), None, "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn subscription_urls_reject_non_http_schemes_and_malformed_feeds() {
+        for raw in [
+            "ftp://calendar.example.test/team.ics",
+            "file:///team.ics",
+            "webcal://",
+            "webcals://calendar.example.test/bad%zz.ics",
+            "https://calendar.example.test/team\n.ics",
+        ] {
+            assert_eq!(validated_feed_url(raw), None, "{raw:?}");
+        }
+    }
 
     #[test]
     fn subscription_unfolds_one_marker_and_checks_roles_before_projection() {

@@ -2677,6 +2677,88 @@ fn invalid_digest_format_is_reported_before_input_size_limit() {
 }
 
 #[test]
+fn preflight_decisions_keep_one_original_and_save_base_across_retries() {
+    use AdmissionOutcome::{Blocked, Editable, ExternalRequired, ReadOnly};
+    use AdmissionReason::{DownloadPermissionDenied, InputTooLarge};
+    use PermissionState::{Allowed, Denied, Unknown};
+
+    let bytes = docx_with(&[]);
+    let digest = sha256_hex(&bytes);
+    let original = OriginalLocator {
+        space_id: 17,
+        node_id: 23,
+        version_id: 57,
+        content_sha256: digest.to_ascii_uppercase(),
+    };
+    let inspect = |input: &[u8], facts, max_input_bytes, expected| {
+        let report = assess_office_open_with_limits(
+            &OfficePreflightRequest {
+                original: &original,
+                display_name: "proposal.docx",
+                declared_mime: None,
+                declared_size: Some(bytes.len() as u64),
+                bytes: input,
+                permissions: facts,
+            },
+            &OfficePreflightLimits {
+                max_input_bytes,
+                ..OfficePreflightLimits::default()
+            },
+        );
+        assert_eq!(report.outcome, expected, "{report:?}");
+        assert_eq!(report.original, original);
+        assert_eq!(report.permissions, facts);
+        assert_eq!(report.writeback.base_version_id, original.version_id);
+        assert!(!report.writeback.overwrite_original);
+        assert_eq!(report.writeback.permitted, expected == Editable);
+        report
+    };
+
+    let limit = bytes.len();
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    for (read, reason) in [
+        (Denied, AdmissionReason::ReadPermissionDenied),
+        (Unknown, AdmissionReason::ReadPermissionUnknown),
+    ] {
+        // Read refusal takes precedence even over the external size fallback.
+        let facts = permissions(read, Allowed, Allowed);
+        let denied = inspect(&changed, facts, limit - 1, Blocked);
+        assert_eq!(denied.integrity, Integrity::NotInspected);
+        assert_eq!(denied.reasons, [reason]);
+        assert_eq!(denied.actual_sha256, None);
+        assert!(denied.fallbacks.is_empty());
+    }
+
+    let rejected = inspect(&changed, all_allowed(), limit, Blocked);
+    assert_eq!(rejected.integrity, Integrity::IdentityMismatch);
+    assert_eq!(rejected.reasons, [AdmissionReason::ContentDigestMismatch]);
+    assert_eq!(rejected.actual_sha256, Some(sha256_hex(&changed)));
+    assert!(rejected.fallbacks.is_empty());
+
+    let no_download = permissions(Allowed, Denied, Allowed);
+    let external = inspect(&bytes, no_download, limit - 1, ExternalRequired);
+    assert_eq!(external.integrity, Integrity::LimitExceeded);
+    assert_eq!(external.actual_sha256, None);
+    assert_eq!(external.reasons, [InputTooLarge, DownloadPermissionDenied]);
+    assert!(external.fallbacks.is_empty());
+
+    let read_only = permissions(Allowed, Unknown, Unknown);
+    let view = inspect(&bytes, read_only, limit, ReadOnly);
+    assert_eq!(view.integrity, Integrity::Verified);
+    assert_eq!(view.actual_sha256.as_ref(), Some(&digest));
+    assert_eq!(view.reasons, [AdmissionReason::EditPermissionUnknown]);
+    assert_eq!(view.fallbacks, [FallbackPath::ViewReadOnly]);
+
+    let writable = permissions(Allowed, Unknown, Allowed);
+    let edit = inspect(&bytes, writable, limit, Editable);
+    assert_eq!(edit.integrity, Integrity::Verified);
+    assert_eq!(edit.actual_sha256, Some(digest));
+    assert!(edit.reasons.is_empty());
+    assert!(edit.fallbacks.is_empty());
+}
+
+#[test]
 fn original_locator_is_echoed_for_every_outcome_and_writeback_stays_bound() {
     let protected =
         docx_with_settings(r#"<w:documentProtection w:edit="readOnly" w:enforcement="1"/>"#);

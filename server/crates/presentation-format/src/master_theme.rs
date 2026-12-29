@@ -2718,6 +2718,9 @@ fn validate_slide_definition(slide: &Slide, layout: Option<&SlideLayout>) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::master_package::extract_engine;
+    use crate::tests::fixture::{Fixture, LAYOUT_PART, MASTER_PART, SLIDE_IDS, THEME_PART};
+    use crate::EditError;
 
     #[test]
     fn tint_shade_and_alpha_use_deterministic_rounding() {
@@ -2746,12 +2749,113 @@ mod tests {
     }
 
     #[test]
+    fn identity_blends_and_opacity_keep_pending_hsl_precision() {
+        // Each offset alone is less than half a byte. Together they round to one.
+        let color = ColorRef::scheme(ThemeColorSlot::Dk1)
+            .with_transform(ColorTransform::LumOff(150))
+            .tint(100_000)
+            .alpha(50_000)
+            .shade(100_000)
+            .with_transform(ColorTransform::LumOff(150));
+        assert_eq!(
+            test_theme().resolve_color(&color),
+            Ok(ResolvedColor::new(1, 1, 1, 128))
+        );
+    }
+
+    fn layout_with_transforms(transforms: &str) -> Fixture {
+        let mut deck = Fixture::standard();
+        deck.replace(
+            LAYOUT_PART,
+            "<p:spTree>",
+            &format!(
+                r#"<p:bg><p:bgPr><a:solidFill>
+                <a:schemeClr val="accent1">{transforms}</a:schemeClr>
+                </a:solidFill></p:bgPr></p:bg><p:spTree>"#
+            ),
+        );
+        deck
+    }
+
+    #[test]
+    fn layout_background_applies_scheme_hsl_before_byte_blends() {
+        let mut deck = layout_with_transforms(
+            r#"<a:lumMod val="150000"/><a:lumOff val="-20000"/><a:satMod val="160000"/>
+            <a:tint val="50000"/><a:shade val="50000"/>"#,
+        );
+        deck.replace(THEME_PART, r#"val="2563EB""#, r#"val="3C78B4""#);
+        let engine = extract_engine(&deck.entries).expect("layout with a scheme background");
+        // Lightness moves from 120 to 180 to 129 in byte units. At 80%
+        // saturation the HSL group rounds to (28, 129, 230) before tint.
+        assert_eq!(
+            engine.resolve_background(SlideId(SLIDE_IDS[0])),
+            Ok(ResolvedBackground {
+                source: ResolutionSource::Layout,
+                color: ResolvedColor::new(71, 96, 122, 255),
+            })
+        );
+    }
+
+    #[test]
+    fn layout_rejects_missing_malformed_and_overflowing_hsl_values() {
+        for (name, attribute) in [
+            ("lumMod", ""),
+            ("lumOff", r#" val="-2147483649""#),
+            ("satMod", r#" val="NaN""#),
+        ] {
+            let deck = layout_with_transforms(&format!("<a:{name}{attribute}/>"));
+            assert_eq!(
+                extract_engine(&deck.entries).expect_err("invalid layout transform"),
+                EditError::InvalidEdit(format!(
+                    "a:{name} color transform has missing or invalid val"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn extraction_rejects_each_missing_theme_slot_even_when_unused() {
+        let mut deck = Fixture::standard();
+        let xml = deck.text(THEME_PART);
+        for slot in ThemeColorSlot::ALL {
+            let (before, rest) = xml.split_once(&format!("<a:{slot}>")).expect("slot");
+            let (_, after) = rest.split_once(&format!("</a:{slot}>")).expect("slot end");
+            deck.set(THEME_PART, format!("{before}{after}"));
+            assert_eq!(
+                extract_engine(&deck.entries).expect_err("incomplete color scheme"),
+                EditError::InvalidEdit(format!("{THEME_PART}: a:clrScheme is missing {slot}"))
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_theme_master_and_layout_xml_identifies_the_broken_part() {
+        for (part, end) in [
+            (THEME_PART, "</a:clrScheme>"),
+            (MASTER_PART, "</p:bgRef>"),
+            (LAYOUT_PART, "</p:spTree>"),
+        ] {
+            let mut deck = Fixture::standard();
+            deck.replace(part, end, "");
+            let error = extract_engine(&deck.entries).expect_err("mismatched XML tags");
+            assert!(
+                matches!(&error, EditError::Integrity(detail)
+                    if detail.starts_with(&format!("malformed-xml: {part}: "))),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_transform_and_font_are_diagnosed() {
         let theme = test_theme();
-        let error = theme
-            .resolve_color(&ColorRef::rgb(0, 0, 0).tint(100_001))
-            .expect_err("out of range tint");
-        assert_eq!(error.code, DiagnosticCode::InvalidColor);
+        for value in [100_001, u32::MAX] {
+            for transform in [ColorTransform::Tint(value), ColorTransform::Shade(value)] {
+                let color = ColorRef::rgb(0, 0, 0).with_transform(transform);
+                let error = theme.resolve_color(&color).expect_err("out of range blend");
+                assert_eq!(error.code, DiagnosticCode::InvalidColor);
+            }
+        }
 
         let mut invalid = test_theme();
         invalid.font_scheme.major.latin = " ".to_owned();

@@ -140,10 +140,14 @@ impl ReactionPinPolicy {
         if !allowed(emoji) {
             return Err(PolicyError::InvalidEmoji);
         }
-        if current.emojis.len() > ALLOWED_EMOJI.len()
-            || current.emojis.iter().any(|existing| !allowed(existing))
-        {
+        if current.emojis.len() > ALLOWED_EMOJI.len() {
             return Err(PolicyError::InvalidSnapshot);
+        }
+        // The storage key permits each emoji only once per message and user.
+        for (index, existing) in current.emojis.iter().enumerate() {
+            if !allowed(existing) || current.emojis[..index].contains(existing) {
+                return Err(PolicyError::InvalidSnapshot);
+            }
         }
         Ok(decide(action, current.emojis.contains(&emoji)))
     }
@@ -415,6 +419,19 @@ mod tests {
                 member.pin(MESSAGE, pins(1, &[MESSAGE]), action),
                 Err(Denied)
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_actor_rows_cannot_authorize_a_change_or_replay() {
+        for action in [Add, Remove] {
+            for emoji in ["👍", "✅"] {
+                let current = reactions(&["👍", "❤️", "👍"]);
+                assert_eq!(
+                    POLICY.reaction(current, emoji, action),
+                    Err(InvalidSnapshot)
+                );
+            }
         }
     }
 

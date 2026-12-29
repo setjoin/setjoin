@@ -79,27 +79,41 @@ fn prepare_rejects_output_that_would_fail_reopen_preflight() {
     let bytes = package(BODY, None);
     let p = launch(&bytes, 1);
     let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+    let base = session.expected_base_version_id();
+    assert_eq!(base.get(), 65);
+    let source_sha = format!("{:x}", Sha256::digest(&bytes));
+    session.set_text(1, None, "retained").unwrap();
+    let baseline = session.prepare("baseline").unwrap();
+    let baseline_bytes = baseline.bytes().to_vec();
+
     session.set_text(0, None, &"a".repeat(128 * 1024)).unwrap();
     let candidate = session.document().save().unwrap();
     assert!(editable(&candidate).is_ok());
+    let reason = AdmissionReason::ZipCompressionRatioExceeded;
     for result in [
         DocxHandoff::open(&launch(&candidate, 1), &candidate).map(|_| ()),
         session.prepare("compressed").map(|_| ()),
     ] {
-        assert!(matches!(
-            result,
-            Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ZipCompressionRatioExceeded)
-        ));
+        assert_eq!(result, Err(DocxError::Preflight(vec![reason])));
     }
+    assert_eq!(session.expected_base_version_id(), base);
+    assert_eq!(session.source_content_sha256(), source_sha);
+    assert_eq!(baseline.base, base);
+    assert_eq!(baseline.bytes(), baseline_bytes.as_slice());
+    assert_eq!(
+        baseline.content_sha256(),
+        format!("{:x}", Sha256::digest(&baseline_bytes))
+    );
 
     session.set_text(0, None, "revised").unwrap();
-    let saved = session.prepare("revised").unwrap();
+    let saved = session.prepare("compressed").unwrap();
+    assert_eq!(saved.base, base);
+    assert_ne!(saved.content_sha256(), baseline.content_sha256());
     let next = launch(saved.bytes(), 1);
     let reopened = DocxHandoff::open(&next, saved.bytes()).unwrap();
-    assert_eq!(
-        reopened.document().paragraphs().unwrap()[0].text(),
-        "revised"
-    );
+    let paragraphs = reopened.document().paragraphs().unwrap();
+    assert_eq!(paragraphs[0].text(), "revised");
+    assert_eq!(paragraphs[1].text(), "retained");
 }
 
 #[test]

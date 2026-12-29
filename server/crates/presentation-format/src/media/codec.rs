@@ -630,6 +630,63 @@ mod tests {
     }
 
     #[test]
+    fn insert_and_retrim_video_keeps_pending_audio_edits_and_both_originals() {
+        use crate::media::{inspect, MediaId, Start};
+        use crate::tests::fixture::Fixture;
+        use crate::{Bounds, ObjectId, SlideId};
+
+        let audio = MediaId {
+            slide: SlideId(256),
+            object: ObjectId(5),
+        };
+        let video = MediaId {
+            object: ObjectId(6),
+            ..audio
+        };
+        let bounds = Bounds::new(0, 0, 914_400, 914_400).unwrap();
+        let sound = frame([0xff, 0xfb, 0x90, 0x64], 417);
+        let movie = timed_mp4();
+        let base = Fixture::standard().bytes();
+        let first = inspect(&base)
+            .insert_media(audio, bounds, "audio/mpeg", &sound, 0, None)
+            .unwrap();
+        let mut deck = inspect(&first);
+        deck.set_trim(audio, 1, 20).unwrap();
+        let mut unsupported = movie.clone();
+        replace_word(&mut unsupported, b"avc1", 0, *b"xxxx");
+        assert_eq!(
+            deck.insert_media(video, bounds, "video/mp4", &unsupported, 0, None),
+            Err(UnknownCodec)
+        );
+        let second = deck
+            .insert_media(video, bounds, "video/mp4", &movie, 100, Some(900))
+            .unwrap();
+        assert_eq!(deck.original_bytes(), first);
+        let mut both = inspect(&second);
+        assert_eq!(both.clips()[&audio], deck.clips()[&audio]);
+        let clip = &both.clips()[&video];
+        assert_eq!(clip.start, Start::OnClick(Some(video.object)));
+        assert_eq!((clip.start_ms, clip.end_ms), (100, 900));
+        both.set_trim(video, 250, 750).unwrap();
+        assert_eq!(
+            both.set_trim(video, 500, 1001),
+            Err(MediaError::InvalidTrim)
+        );
+        let copy = both.to_bytes().unwrap();
+        let saved = inspect(&copy);
+        assert_eq!(saved.clips(), both.clips());
+        assert_eq!(saved.payload(video), Some(movie.as_slice()));
+        assert_eq!(saved.payload(audio), Some(sound.as_slice()));
+        assert_eq!(both.original_bytes(), second);
+        let mut player = saved.controller();
+        player.enter_slide(video.slide).unwrap();
+        player.click(Some(video.object));
+        assert_eq!(player.positions()[&video], 250);
+        player.advance(500);
+        assert!(player.positions().is_empty());
+    }
+
+    #[test]
     fn mp4_reconciles_sample_runs_and_exact_track_clocks() {
         let file = timed_mp4();
         let (_, duration) = probe("video/mp4", &file).unwrap();

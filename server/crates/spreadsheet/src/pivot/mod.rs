@@ -985,6 +985,7 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::charts::{ChartDefinition, ChartSnapshot, ChartSource, PlotValue};
     use CellValue::{Number, Text};
 
     fn current(book: &Workbook) -> Result<&PivotSnapshot> {
@@ -1013,6 +1014,111 @@ mod tests {
         def.rows.push("Region".into());
         def.values.push(("Amount".into(), TotalsRowFunction::Sum));
         Ok((book, def))
+    }
+
+    fn charted_sales() -> Result<Workbook> {
+        let (mut book, def) = sales()?;
+        book.add_pivot(def)?;
+        book.add_chart(ChartDefinition::new(
+            "By region",
+            "Report",
+            CellAddr::from_a1("D1")?,
+            ChartSource::Pivot("Sales".into()),
+        ))?;
+        Ok(book)
+    }
+
+    fn sales_chart(book: &Workbook) -> Result<&ChartSnapshot> {
+        let chart = book.charts()[0]
+            .current()
+            .ok_or_else(|| invalid("missing sales chart"))?;
+        assert_eq!(chart.version, current(book)?.version);
+        Ok(chart)
+    }
+
+    #[test]
+    fn chart_refresh_preserves_unlinked_pivot_until_explicit_refresh() -> Result<()> {
+        let mut book = charted_sales()?;
+        let mut other = book.pivot("Sales").unwrap().definition().clone();
+        other.name = "Unlinked".into();
+        other.anchor = CellAddr::from_a1("A6")?;
+        book.add_pivot(other)?;
+        book.refresh_pivot("Unlinked")?;
+        let first = book.pivot("Unlinked").unwrap().current().unwrap().clone();
+        book.recalculate()?;
+        assert_eq!(book.pivot("Unlinked").unwrap().current(), Some(&first));
+        assert!(sales_chart(&book)?.version > first.version);
+
+        book.set_cell_value(0, CellAddr::from_a1("B2")?, Number(15.0))?;
+        book.recalculate_incremental()?;
+        let unlinked = book.pivot("Unlinked").unwrap();
+        assert!(unlinked.stale() && unlinked.current().is_none());
+        assert_eq!(unlinked.version(), first.version);
+        assert_eq!(unlinked.previous(), Some(&first));
+        assert_eq!(
+            sales_chart(&book)?.series[0].points[0].value,
+            PlotValue::Number(35.0)
+        );
+        assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+
+        book.refresh_pivot("Unlinked")?;
+        let fresh = book.pivot("Unlinked").unwrap().current().unwrap();
+        assert_eq!(fresh.version, sales_chart(&book)?.version);
+        assert_eq!(fresh.grid[&(vec![], vec![])], [Number(35.0)]);
+        book.to_bytes()?;
+        Ok(())
+    }
+
+    #[test]
+    fn header_only_source_clears_chart_points_but_missing_header_fails_closed() -> Result<()> {
+        let mut book = charted_sales()?;
+        book.recalculate()?;
+        assert_eq!(sales_chart(&book)?.series[0].points.len(), 1);
+        book.delete_rows(0, 2, 2)?;
+        book.recalculate_incremental()?;
+        let empty = current(&book)?;
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.grid.len(), 1);
+        assert_eq!(empty.grid[&(vec![], vec![])], [Number(0.0)]);
+        assert!(sales_chart(&book)?.series.is_empty());
+
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        reopened.recalculate()?;
+        assert!(sales_chart(&reopened)?.series.is_empty());
+        let last_good = current(&reopened)?.clone();
+        reopened.clear_cell(0, CellAddr::from_a1("B1")?)?;
+        assert!(matches!(
+            reopened.refresh_pivot("Sales"),
+            Err(Error::Invalid(reason)) if reason == "pivot: missing text header"
+        ));
+        let failed = reopened.pivot("Sales").unwrap();
+        assert!(failed.current().is_none());
+        assert_eq!(failed.previous(), Some(&last_good));
+        assert!(reopened.charts()[0].current().is_none());
+        assert!(matches!(reopened.to_bytes(), Err(Error::Conflict(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn chart_uses_decimal_ties_rounded_per_record_before_summing() -> Result<()> {
+        let mut book = charted_sales()?;
+        for cell in ["B2", "B3"] {
+            book.set_formula(0, CellAddr::from_a1(cell)?, "ROUND(C2,2)")?;
+        }
+        for (input, rounded, total) in [(1.005, 1.01, 2.02), (-1.005, -1.01, -2.02)] {
+            book.set_cell_value(0, CellAddr::from_a1("C2")?, Number(input))?;
+            book.recalculate_incremental()?;
+            let pivot = current(&book)?;
+            assert_eq!(pivot.records[0][1], Number(rounded));
+            assert_eq!(pivot.records[1][1], Number(rounded));
+            assert_eq!(pivot.grid[&(vec![], vec![])], [Number(total)]);
+            let chart = sales_chart(&book)?;
+            assert_eq!(chart.series[0].points[0].value, PlotValue::Number(total));
+            let series = chart.series.clone();
+            book.recalculate()?;
+            assert_eq!(sales_chart(&book)?.series, series);
+        }
+        Ok(())
     }
 
     fn presentation(caption: &str, num_fmt_id: Option<u16>) -> PivotFieldFormat {

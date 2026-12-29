@@ -319,10 +319,8 @@ struct Frozen {
     version: FenceVersion,
 }
 
-fn sync_until_interrupted(
-    peer: &mut Peer,
-) -> (ExchangeMigrationEngine<'static>, ThrottleBudget, Frozen) {
-    use Phase::{Cutover, FinalSync, Freeze, IncrementalDelta, InitialSync};
+fn stage_final_page(peer: &mut Peer) -> (ExchangeMigrationEngine<'static>, ThrottleBudget, Frozen) {
+    use Phase::{FinalSync, Freeze, IncrementalDelta, InitialSync};
     use Step::AdvanceTo;
 
     assert!(peer.deliver_to_source(Mail::new(1)));
@@ -397,13 +395,28 @@ fn sync_until_interrupted(
     assert_eq!(peer.commits.len(), 2);
     assert_eq!(peer.fetches, [1, 2]);
     assert!(peer.staged.is_empty());
+    assert_eq!(poll(&mut engine, peer), Ok(SyncStatus::Pending));
+    (engine, budget, frozen)
+}
+
+fn sync_until_interrupted(
+    peer: &mut Peer,
+) -> (ExchangeMigrationEngine<'static>, ThrottleBudget, Frozen) {
+    let (mut engine, mut budget, frozen) = stage_final_page(peer);
+    let final_sync = engine.current();
+    let delta = frozen.checkpoint.as_str();
 
     // Stop once before publication, then lose the acknowledgement after
     // publication. Neither interruption can advance the engine's receipt.
     peer.interrupt_before_commit = true;
-    assert_eq!(poll(&mut engine, peer), Ok(SyncStatus::Pending));
-    assert_eq!(poll(&mut engine, peer), Ok(SyncStatus::Pending));
-    assert_eq!(poll(&mut engine, peer), Err(EngineError::CommitUnconfirmed));
+    assert_eq!(
+        engine.sync_next(final_sync, FOLDER, &mut budget, peer),
+        Ok(SyncStatus::Pending)
+    );
+    assert_eq!(
+        engine.sync_next(final_sync, FOLDER, &mut budget, peer),
+        Err(EngineError::CommitUnconfirmed)
+    );
     assert_eq!(peer.cursor.as_deref(), Some("2"));
     assert_eq!(peer.checkpoint, delta);
     assert_eq!(peer.target.as_slice(), &peer.source[..2]);
@@ -413,7 +426,7 @@ fn sync_until_interrupted(
     );
     assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), delta);
     assert_eq!(
-        engine.apply(final_sync, AdvanceTo(Cutover)),
+        engine.apply(final_sync, Step::AdvanceTo(Phase::Cutover)),
         Err(EngineError::SyncIncomplete)
     );
     (engine, budget, frozen)
@@ -957,6 +970,79 @@ fn cutover_recovers_every_delivery_once_and_verifies_lab_evidence() {
     let (record, bytes) = bind(record, &artifact);
     assert_passing_lab_cell(&record, &bytes);
     println!("{}", std::str::from_utf8(&bytes).unwrap());
+}
+
+#[test]
+fn expired_final_cursor_blocks_fetch_publication_and_lost_ack_retry() {
+    for (fetched, published) in [(false, false), (true, false), (true, true)] {
+        let mut peer = Peer::default();
+        let (mut engine, mut budget, frozen) = stage_final_page(&mut peer);
+        let key = engine.current();
+        if fetched {
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Ok(SyncStatus::Pending)
+            );
+        }
+        if published {
+            peer.lose_ack = true;
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Err(EngineError::CommitUnconfirmed)
+            );
+        }
+
+        let head = peer.checkpoint.clone();
+        let reads = peer.reads;
+        // The staged successor is invalid before commit. After a lost
+        // acknowledgement, an unrelated cursor still cannot authorize replay.
+        let wrong = if published { "1" } else { "4" };
+        let cursor = peer.cursor.replace(wrong.into()).unwrap();
+        assert_eq!(
+            engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+            Err(EngineError::Checkpoint(CheckpointError::CursorMismatch))
+        );
+        peer.cursor = None;
+        let expired = Err(EngineError::Checkpoint(CheckpointError::FullResyncRequired));
+        assert_eq!(
+            engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+            expired
+        );
+        let saved = engine.checkpoint(FOLDER).unwrap();
+        assert_eq!(saved.progress(), peer.published[1].progress);
+        let mut restored =
+            DeltaCheckpoint::decode(&saved.encode(), SCOPE, saved.progress()).unwrap();
+        assert_eq!(
+            restored.validate_resume(SCOPE, Cursor::Available(frozen.cursor.as_deref().unwrap())),
+            Ok(ResumeDecision::FullResyncRequired)
+        );
+
+        // Restoring the bytes cannot revive the rejected generation.
+        peer.cursor = Some(cursor);
+        let retry = engine.apply(key, Step::Retry).unwrap();
+        assert_eq!(retry.sync, frozen.step.sync);
+        let key = engine.current();
+        assert_eq!(
+            engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+            expired
+        );
+        assert_eq!(
+            engine.apply(key, Step::AdvanceTo(Phase::Cutover)),
+            Err(EngineError::SyncIncomplete)
+        );
+        assert_eq!(engine.receipt(key), None);
+        let rollback = engine.apply(key, Step::Rollback(None)).unwrap();
+        assert_eq!(rollback.sync, frozen.step.sync);
+        assert!(!rollback.cutover.mx_flip_confirmed);
+        assert_eq!(peer.reads, reads);
+        assert_eq!(peer.checkpoint, head);
+        assert_eq!(peer.commits.len(), if published { 3 } else { 2 });
+        assert_eq!(peer.published.len(), peer.commits.len());
+        let fetched_count = if fetched { 4 } else { 2 };
+        let published_count = if published { 4 } else { 2 };
+        assert_eq!(peer.fetches, [1, 2, 3, RETRIED][..fetched_count]);
+        assert_eq!(peer.target, peer.source[..published_count]);
+    }
 }
 
 #[test]

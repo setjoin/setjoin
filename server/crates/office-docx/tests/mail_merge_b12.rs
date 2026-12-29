@@ -402,6 +402,61 @@ fn drift_and_expiry_between_submissions_stop_the_same_wave() {
 }
 
 #[test]
+fn edit_before_an_immediate_pause_retires_dual_review_even_after_rollback() {
+    let mut ctx = context(DualReview);
+    let batch = generate(2);
+    let mut sink = sink(&ctx, &batch);
+    let mut delivery = confirmed(&ctx, &batch, &mut sink);
+    assert_eq!(
+        delivery.dispatch(&batch, 1, |_| submit(&ctx, ReceiptLost)),
+        Ok(1)
+    );
+    let mut edited = batch.clone();
+    apply_user_draft_edit(
+        &mut edited.rows[1].item.as_mut().unwrap().draft,
+        DraftUserEdit {
+            body_text: Some("Revised message".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(edited.batch_state_sha256, batch.batch_state_sha256);
+    assert_eq!(
+        delivery.dispatch(&edited, 1, |_| Dispatch::Halt(Halt::Pause)),
+        Err(Approval(ApprovalError::Blocked(
+            ApprovalStatus::Invalidated
+        )))
+    );
+    assert_eq!(delivery.status(), DeliveryStatus::Blocked);
+    assert_eq!(
+        delivery.resume(OPERATOR, &ctx, &batch, 3),
+        Err(InvalidTransition)
+    );
+    assert_eq!(delivery.reconcile(2), Ok(State::Succeeded));
+    assert_eq!(delivery.counts().pending, 1);
+    assert_eq!(delivery.sink().submissions(), 1);
+    assert_delivered(&delivery, &ctx, &batch, &[0]);
+
+    ctx.batch_version += 1;
+    let mut fresh = BatchApproval::new(&ctx, &edited).unwrap();
+    fresh
+        .decide(OPERATOR, ApprovalDecision::Confirm, &ctx, &edited)
+        .unwrap();
+    assert_eq!(
+        fresh.decide(OPERATOR, ApprovalDecision::Approve, &ctx, &edited),
+        Err(ApprovalError::WrongActor)
+    );
+    assert_eq!(
+        fresh.check_release(&ctx, &edited),
+        Err(ApprovalError::Blocked(ApprovalStatus::AwaitingReview))
+    );
+    fresh
+        .decide(REVIEWER, ApprovalDecision::Approve, &ctx, &edited)
+        .unwrap();
+    fresh.check_release(&ctx, &edited).unwrap();
+}
+
+#[test]
 fn resume_revalidates_actor_grants_sealed_content_and_deadline() {
     let batch = generate(2);
     let ctx = context(DualReview);

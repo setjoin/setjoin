@@ -579,6 +579,40 @@ mod tests {
     }
 
     #[test]
+    fn guest_mentions_obey_the_lower_of_channel_and_guest_limits() {
+        let guest = Actor {
+            guest: true,
+            ..USER
+        };
+        let mut snapshot = SNAPSHOT;
+        for (cap, limit) in [(1, 1), (MAX_MENTIONS, GUEST_MAX_MENTIONS)] {
+            snapshot.policy.max_individual_mentions = cap;
+            let body = "@人".repeat(limit);
+            let ids = vec![OWNER.user_id; limit];
+            let at_limit = Message {
+                body: &body,
+                mentions: &ids,
+                ..TEXT
+            };
+            let extra_name = Message {
+                body: &format!("{body}@人"),
+                ..at_limit
+            };
+            let extra_id = Message {
+                mentions: &vec![OWNER.user_id; limit + 1],
+                ..at_limit
+            };
+            assert_eq!(snapshot.check_mentions(guest, at_limit), Ok(false));
+            for message in [extra_name, extra_id] {
+                assert_eq!(
+                    snapshot.check_mentions(guest, message),
+                    Err(TooManyMentions)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn line_breaks_and_tabs_preserve_broadcast_detection() {
         let check = |body: &str| SNAPSHOT.check_mentions(USER, Message { body, ..TEXT });
         for body in ["one\ntwo", "one\rtwo", "one\r\ntwo", "one\ttwo"] {

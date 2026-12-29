@@ -5,11 +5,12 @@
 
 use setjoin_boot::gated_services_boot as boot;
 use setjoin_http_adapters::{
-    exchange_protocol_router::ProtocolSurfaceFlags, mapi_nspi_oab_admission as mapi,
+    exchange_protocol_router::ProtocolSurfaceFlags, mapi_dispatch, mapi_nspi_oab_admission as mapi,
 };
 use setjoin_http_wire::{
-    exchange_gateway_dispatch_codec as codec, mapi_ics_sync_state::Delta,
-    mapi_nspi::DirectoryPrincipal,
+    exchange_gateway_dispatch_codec as codec,
+    mapi_ics_sync_state::Delta,
+    mapi_nspi::{self, DirectoryPrincipal},
 };
 
 /// Trusted production host evidence in addition to the shared boot bindings.
@@ -121,6 +122,32 @@ impl ExchangeServiceWiring {
             return Err(mapi::Error::Denied);
         }
         admission.admit_directory(target, grant, nspi)
+    }
+
+    /// Resolve a directory DN after EWS dispatch and live mailbox admission.
+    pub fn resolve_ews_dn(
+        &self,
+        admission: &mapi::Admission<'_>,
+        directory: &mapi::LegacyDirectory<'_>,
+        call: &setjoin_http_wire::ews_dispatch::Dispatch<'_, '_>,
+    ) -> Result<String, mapi::Error> {
+        if !self.protocols.ews {
+            return Err(mapi::Error::Denied);
+        }
+        admission.resolve_ews_dn(directory, call)
+    }
+
+    /// Use the admitted NSPI transport. A failed lookup never switches to OAB.
+    pub fn resolve_nspi_names<'s>(
+        &self,
+        admission: &mapi::Admission<'_>,
+        directory: &mapi::LegacyDirectory<'_>,
+        abp_segment: &'s str,
+        scope: mapi_dispatch::Scope<'_>,
+        request: &mapi_nspi::Request,
+    ) -> Result<mapi_dispatch::Reply<'s>, mapi::Error> {
+        self.require_mapi()?;
+        admission.resolve_nspi_names(directory, abp_segment, scope, request)
     }
 }
 

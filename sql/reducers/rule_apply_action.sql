@@ -232,7 +232,8 @@ BEGIN
              CASE WHEN v_smtp_transfer IS NULL THEN false ELSE
                v_smtp_transfer = jsonb_build_object(
                  'xid',pg_current_xact_id_if_assigned()::text,'raw_ref',raw_ref,
-                 'message_id',message_id,'requires_binarymime',true) END
+                 'message_id',message_id,'requires_binarymime',true,
+                 'rule_target',jsonb_build_array(p_mailbox_id,p_message_id,p_received_at)) END
       FROM messages
       WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
         AND raw_ref ~ '[^[:space:]]';

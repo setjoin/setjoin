@@ -1,8 +1,12 @@
 //! B04 (#1025) review handoffs through the body, comments and extended comments fragments.
 
+use setjoin_office_docx::comment_threads::{self, CommentThreads};
 use setjoin_office_docx::review::{
     Attribution, CommentAnchor, ReviewDocument, ReviewError, RevisionKind,
 };
+use setjoin_office_docx::tracked_changes::{self, TrackedChanges};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn mina(id: u32) -> Attribution {
     Attribution::parse(id, "Mina", "2026-04-02T09:00:00Z").expect("valid draft attribution")
@@ -153,5 +157,133 @@ fn relay_rejects_cross_author_overlap_and_stale_body() -> Result<(), ReviewError
     assert_eq!(returned.raw_text(), "unit Price + VAT\nTotal (draft)");
     assert_eq!(returned.revision(20).expect("unit").attribution(), &leo(20));
     assert_eq!(returned.comment_anchor_text(2)?, "VAT");
+    Ok(())
+}
+
+fn resume(review: &TrackedChanges) -> Result<TrackedChanges, tracked_changes::Error> {
+    let parts = review.to_ooxml_fragments()?;
+    let reopened = TrackedChanges::resume(&parts, review.last_revision_id())?;
+    assert_eq!(&reopened, review);
+    Ok(reopened)
+}
+
+fn reviewed_insertion() -> Result<TrackedChanges, tracked_changes::Error> {
+    let mut draft = TrackedChanges::from_text("旧AZ")?;
+    draft.track_insertion(0, 2, "🌍!", mina(10))?;
+    let anchor = CommentAnchor {
+        paragraph: 0,
+        start: 2,
+        end: 4,
+    };
+    draft.add_comment(mina(16), "Keep the symbol?", anchor)?;
+
+    let mut review = resume(&draft)?;
+    assert_eq!(review.document().comment_anchor_text(16)?, "🌍!");
+    // The reply sorts before its parent, changing the root's saved paragraph ID.
+    review.reply_to_comment(16, leo(7), "Remove it.")?;
+    review.track_deletion(0, 0, 1, leo(20))?;
+    review.resolve_thread(16)?;
+    Ok(review)
+}
+
+#[test]
+fn reopened_thread_accepts_replies_after_anchor_shifts_and_collapses() -> TestResult {
+    let reviewed = reviewed_insertion()?;
+    let mut review = resume(&reviewed)?;
+    assert_eq!(
+        review
+            .document()
+            .revisions()
+            .map(|r| r.attribution().clone())
+            .collect::<Vec<_>>(),
+        [mina(10), leo(20)]
+    );
+    assert_eq!(review.accept_revision(20)?.applied(), &[20]);
+    let mut shifted = resume(&review)?;
+    let doc = shifted.document();
+    assert_eq!(doc.raw_text(), "A🌍!Z");
+    assert_eq!(doc.revision_count(), 1);
+    assert_eq!(doc.revision(10).map(|r| r.attribution()), Some(&mina(10)));
+    let anchor = CommentAnchor {
+        paragraph: 0,
+        start: 1,
+        end: 3,
+    };
+    for id in [16, 7] {
+        assert_eq!(doc.comment_anchor(id)?, anchor);
+        assert_eq!(doc.comment_anchor_text(id)?, "🌍!");
+        assert!(doc.comment(id).expect("resolved member").is_resolved());
+    }
+
+    assert_eq!(shifted.reject_revision(10)?.applied(), &[10]);
+    let mut collapsed = resume(&shifted)?;
+    assert!(collapsed
+        .document()
+        .comments()
+        .eq(reviewed.document().comments()));
+    collapsed.reopen_thread(16)?;
+    collapsed.reply_to_comment(16, mina(8), "Removed.")?;
+    let settled = resume(&collapsed)?;
+    let doc = settled.document();
+    assert_eq!(doc.raw_text(), "AZ");
+    assert_eq!(doc.revision_count(), 0);
+    assert_eq!(settled.next_revision_id(), Some(21));
+    let threads = CommentThreads::from_ooxml_fragments(&settled.to_ooxml_fragments()?)?;
+    assert_eq!(threads.links().len(), 3);
+    for (by, parent, body) in [
+        (mina(16), None, "Keep the symbol?"),
+        (leo(7), Some(16), "Remove it."),
+        (mina(8), Some(16), "Removed."),
+    ] {
+        let id = by.id();
+        let comment = doc.comment(id).expect("saved thread member");
+        assert_eq!(comment.attribution(), &by);
+        assert_eq!(comment.body(), body);
+        assert_eq!(threads.link(id)?.parent_id, parent);
+        assert_eq!(threads.link(id)?.root_id, 16);
+        assert!(!threads.is_resolved(id)?);
+        assert_eq!(threads.anchor(id)?, CommentAnchor { end: 1, ..anchor });
+        assert_eq!(doc.comment_anchor_text(id)?, "");
+    }
+    Ok(())
+}
+
+#[test]
+fn relay_rejects_dangling_ids_even_when_valid_in_another_id_space() -> TestResult {
+    let review = reviewed_insertion()?;
+    let parts = review.to_ooxml_fragments()?;
+    let threads = CommentThreads::from_ooxml_fragments(&parts)?;
+    assert_eq!(threads.link(7)?.parent_id, Some(16));
+
+    // Revision 10 cannot supply a comment, and comment 16 cannot supply a paraId.
+    let mut bad_reference = parts.clone();
+    bad_reference.document_xml = parts.document_xml.replace(
+        r#"<w:commentReference w:id="7"/>"#,
+        r#"<w:commentReference w:id="10"/>"#,
+    );
+    let mut bad_parent = parts;
+    bad_parent.comments_extended_xml = bad_parent.comments_extended_xml.replace(
+        r#"w15:paraIdParent="00000002""#,
+        r#"w15:paraIdParent="00000010""#,
+    );
+    for (bad, error) in [
+        (bad_reference, ReviewError::UnknownCommentReference(10)),
+        (
+            bad_parent,
+            ReviewError::DanglingCommentExParent {
+                para_id: "00000001".into(),
+                parent_para_id: "00000010".into(),
+            },
+        ),
+    ] {
+        assert_eq!(
+            TrackedChanges::resume(&bad, review.last_revision_id()),
+            Err(tracked_changes::Error::Review(error.clone()))
+        );
+        assert_eq!(
+            CommentThreads::from_ooxml_fragments(&bad),
+            Err(comment_threads::Error::Review(error))
+        );
+    }
     Ok(())
 }

@@ -144,13 +144,13 @@ interface SpaceRuntime {
 	watchScope: WatchScope | null;
 	manualResyncRequested: boolean;
 	pendingFullRevocationVerify: ScopeRevokedEvent | null;
-	aclMode: 'acl';
 	unmanagedAclRiskAccepted: boolean;
 }
 
 interface BlockedSpace {
 	spaceId: number;
 	name: string;
+	aclMode?: 'acl';
 }
 
 interface MirrorSpaceConfig {
@@ -451,7 +451,7 @@ export class MirrorService {
 				lastSyncMs: rt.lastSyncMs,
 				pendingUploads,
 				issues: spaceIssues.length,
-				aclMode: 'acl' as const,
+				aclMode: rt.mirror.aclMode,
 				unmanagedAclRiskAccepted: rt.unmanagedAclRiskAccepted,
 			});
 			issues.push(...spaceIssues);
@@ -464,7 +464,7 @@ export class MirrorService {
 				lastSyncMs: null,
 				pendingUploads: 0,
 				issues: 0,
-				aclMode: 'acl',
+				aclMode: blocked.aclMode,
 				unmanagedAclRiskAccepted: false,
 			});
 		}
@@ -746,9 +746,17 @@ export class MirrorService {
 		return this.deps.fetchFn(input, { ...init, signal });
 	}
 
-	private makeHttp(): DriveHttp {
+	private makeHttp(spaceId?: number): DriveHttp {
 		const fetchFn: FetchLike = async (input, init) => {
 			if (!this.token) throw new Error('drive: no auth token (waiting on refreshToken)');
+			// The engine sends HEAD and version commits directly, including for
+			// deduplicated files. Recheck admission if membership changed mid-pass.
+			if (init?.method && init.method !== 'GET') {
+				const active = spaceId === undefined ? undefined : this.spaces.get(spaceId);
+				if (!active || active.http !== http || active.mirror.aclMode !== 'acl') {
+					throw new Error('Missing or invalid Drive upload ACL mode');
+				}
+			}
 			const response = await this.fetch(input, {
 				...init,
 				headers: { ...(init?.headers ?? {}), Authorization: `Bearer ${this.token}` },
@@ -761,7 +769,8 @@ export class MirrorService {
 			}
 			return response;
 		};
-		return new DriveHttp(fetchFn, `${this.serverOrigin}/api/drive`);
+		const http = new DriveHttp(fetchFn, `${this.serverOrigin}/api/drive`);
+		return http;
 	}
 
 	// Called by the packaged picker even when membership loss leaves no
@@ -916,37 +925,55 @@ export class MirrorService {
 		}
 		if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
 		const userId = this.selfUserId();
-		if (this.deps.windowsRoots) {
-			if (!validMembership(remote)) return;
+		const invalidWindowsList = this.deps.windowsRoots && !validMembership(remote);
+		if (this.deps.windowsRoots && !invalidWindowsList) {
 			await this.reconcileWindowsMembership(checkedOrigin, checkedToken, remote);
 			if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
 		}
-		const remoteById = new Map(remote.map((space) => [space.id, space]));
+		const remoteById = new Map<number, Membership[number] | null>();
+		if (Array.isArray(remote)) {
+			for (const space of remote) {
+				if (!space) continue;
+				// Ambiguous membership must never pick a mode by row order.
+				remoteById.set(space.id, remoteById.has(space.id) ? null : space);
+			}
+		}
 
 		for (const cfg of this.pendingSpaces) {
 			const remoteSpace = remoteById.get(cfg.spaceId);
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
-			if (cfg.acceptUnmanagedAclRisk !== true || (this.deps.windowsRoots && (
-				remoteSpace?.classification !== 'regular' || remoteSpace.aclMode !== 'acl'))) {
+			const aclMode = remoteSpace?.aclMode === 'acl' ? remoteSpace.aclMode : undefined;
+			const invalidMode = remoteSpace !== undefined && !aclMode;
+			// An incomplete Windows list cannot admit or revoke a root, but an
+			// invalid mode for this space must still stop its uploads.
+			if (invalidWindowsList && !invalidMode) continue;
+			if (cfg.acceptUnmanagedAclRisk !== true || invalidMode ||
+				(this.deps.windowsRoots && remoteSpace?.classification !== 'regular')) {
 				const active = this.spaces.get(cfg.spaceId);
 				if (active) {
+					active.mirror.aclMode = undefined;
 					this.adapterUnsubs.get(cfg.spaceId)?.();
 					this.adapterUnsubs.delete(cfg.spaceId);
 					await active.mirror.stop();
 					this.spaces.delete(cfg.spaceId);
 				}
-				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
+				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name, aclMode });
 				continue;
 			}
 			this.blockedSpaces.delete(cfg.spaceId);
 			const existing = this.spaces.get(cfg.spaceId);
 			if (existing) {
+				if (existing.mirror.aclMode !== aclMode) {
+					existing.mirror.aclMode = aclMode;
+					existing.state = aclMode ? 'idle' : 'policy-blocked';
+					existing.replayStoppedChanges = !!aclMode;
+				}
 				if (existing.reconcileOnNextPass && !this.paused) {
 					this.syncCoordinator.trigger({ kind: 'space', id: String(cfg.spaceId) }, { immediate: true });
 				}
 				continue;
 			}
-			const http = this.makeHttp();
+			const http = this.makeHttp(cfg.spaceId);
 			let selection: RootSession | undefined;
 			if (this.deps.windowsRoots) {
 				if (!remoteSpace || userId === null) continue;
@@ -974,7 +1001,7 @@ export class MirrorService {
 				}, () => hasLegacyIndex(nativeDbLike(this.deps.native)));
 				if (!selected) {
 					cfg.acceptUnmanagedAclRisk = false;
-					this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
+					this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name, aclMode });
 					continue;
 				}
 				selection = selected;
@@ -985,11 +1012,11 @@ export class MirrorService {
 				this.serverOrigin === checkedOrigin && this.pendingSpaces.includes(cfg);
 			if (!current()) return;
 			if (!root) {
-				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
+				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name, aclMode });
 				continue;
 			}
 			const mirror = new FolderMirror({
-				root, selection, spaceId: cfg.spaceId, http, index: this.index,
+				root, selection, spaceId: cfg.spaceId, aclMode, http, index: this.index,
 				readdirFn: this.deps.mirrorReaddirFn, downloadSignal: this.shutdown.signal,
 			});
 			if (selection) {
@@ -1024,16 +1051,15 @@ export class MirrorService {
 				mirror,
 				engine,
 				http,
-				state: 'idle',
+				state: aclMode ? 'idle' : 'policy-blocked',
 				lastSyncMs: null,
 				lastPolledAtMs: 0,
 				verifyBeforeNextPass: false,
 				reconcileOnNextPass: !!selection,
-				replayStoppedChanges: remoteSpace !== undefined,
+				replayStoppedChanges: !!aclMode,
 				watchScope: userId === null ? null : { serverOrigin: checkedOrigin, userId, spaceId: cfg.spaceId, root },
 				manualResyncRequested: false,
 				pendingFullRevocationVerify: null,
-				aclMode: 'acl',
 				unmanagedAclRiskAccepted: cfg.acceptUnmanagedAclRisk === true,
 			};
 			this.spaces.set(cfg.spaceId, runtime);
@@ -1119,7 +1145,10 @@ export class MirrorService {
 				const manual = rt.manualResyncRequested;
 				const verify = rt.verifyBeforeNextPass;
 				rt.verifyBeforeNextPass = false;
-				if (this.paused && !manual) {
+				// A known root omitted from membership can still receive a confirmed
+				// revocation above. Never scan it or drain already queued uploads.
+				if (rt.mirror.aclMode !== 'acl' || (this.paused && !manual)) {
+					rt.manualResyncRequested = false;
 					return { kind: 'complete', recordsProcessed: 0 };
 				}
 				await this.maybeRenewToken();

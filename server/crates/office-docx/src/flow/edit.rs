@@ -393,3 +393,34 @@ impl FlowDocument {
         self.replace(patches)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::WML_NS;
+
+    #[test]
+    fn incomplete_grid_rolls_back_all_patches() -> Result<()> {
+        let xml = format!(
+            "<w:document xmlns:w='{WML_NS}'><w:body><w:tbl>\
+             <w:tblGrid><w:gridCol w:w='600'/><w:gridCol w:w='600'/></w:tblGrid>\
+             <w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>\
+             </w:tbl></w:body></w:document>"
+        );
+        let mut doc = FlowDocument::from_xml(&xml)?;
+        // A valid first patch must not leak through when the second leaves a gap.
+        let cells = &doc.table(0)?.rows[0].cells;
+        let patches = vec![
+            (cells[0].contents.clone(), plain("changed")?),
+            (cells[1].range.clone(), String::new()),
+        ];
+        let result = doc.replace(patches);
+        assert!(matches!(result, Err(Invalid("incomplete grid"))));
+        assert_eq!(doc.xml(), xml);
+        assert!(!doc.modified);
+        assert_eq!(doc.table(0)?.rows[0].cells.len(), 2);
+        doc.insert_row(0, 1, &["A", "B"])?;
+        assert_eq!(doc.table(0)?.rows.len(), 2);
+        Ok(())
+    }
+}

@@ -524,6 +524,7 @@ mod tests {
             assert_eq!(check(path, &[]), Err(Suppressed(Reason::SystemSender)));
         }
         for path in [
+            "+tag@example.test",
             "u@0x08080808",
             "u@010.0.0.1",
             "u@xn--a.test",
@@ -555,6 +556,10 @@ mod tests {
         );
         assert_eq!(check("<OWNER@EXAMPLE.test>", &[]), Err(SelfReply));
         for name in ["From", "sEnDeR"] {
+            assert_eq!(
+                check(SENDER, &[(name, "+tag@example.test")]),
+                Err(Suppressed(Reason::InvalidHeaders))
+            );
             assert_eq!(
                 check(SENDER, &[(name, "Someone\t<Alias+tag@Example.test>")]),
                 Err(SelfReply)
@@ -837,6 +842,36 @@ mod tests {
             attempt(&live, &mut budget, SENDER, 10 + POLICY.cooldown_seconds),
             Ok(())
         );
+    }
+
+    #[test]
+    fn suppressed_reply_at_expiry_does_not_consume_the_next_reservation() -> Result<(), Denial> {
+        let live = snapshot();
+        let mut guard = Guard::new(live.binding)?;
+        let mut budget = TenantBudget::new(live.binding.tenant_id)?;
+        let mut reserve = |mail: &Message<'_>, now| {
+            guard.admit(&live, &mut budget, mail, now, || owner(live.binding))
+        };
+        let manual = message(SENDER);
+        reserve(&manual, 0)?;
+        let suppressed = Message {
+            reverse_path: "<Person+tag@EXAMPLE.test>",
+            headers: &[
+                ("Auto-Submitted", "no"),
+                ("X-Auto-Response-Suppress", "None"),
+                ("x-auto-response-suppress", "DR, OoF"),
+            ],
+        };
+        let expiry = POLICY.cooldown_seconds;
+        for now in [expiry - 1, expiry] {
+            assert_eq!(
+                reserve(&suppressed, now),
+                Err(Suppressed(Reason::ResponseSuppressed))
+            );
+        }
+        reserve(&manual, expiry)?;
+        assert_eq!(reserve(&manual, expiry), Err(Cooldown));
+        Ok(())
     }
 
     #[test]

@@ -254,6 +254,31 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_holds_block_every_intersecting_slot_until_the_last_end() {
+        let schedule = [hours(Monday, 540, 720)];
+        let page = page(&UTC, &schedule);
+        let window = ts("2026-01-05T09:00Z")..ts("2026-01-05T12:00Z");
+        let available = |end| {
+            let busy = [
+                ts("2026-01-05T10:00Z")..ts("2026-01-05T10:15Z"),
+                ts("2026-01-05T10:20Z")..end,
+                ts("2026-01-05T09:30Z")..ts("2026-01-05T10:30Z"),
+            ];
+            generate_slots(&page, window.start, window.clone(), &busy, 2).unwrap()
+        };
+        let first = window.start..ts("2026-01-05T09:30Z");
+        let last_start = ts("2026-01-05T11:30Z");
+        assert_eq!(
+            available(ts("2026-01-05T11:00Z")),
+            [first.clone(), ts("2026-01-05T11:00Z")..last_start]
+        );
+        assert_eq!(
+            available(ts("2026-01-05T11:00:00.000000001Z")),
+            [first, last_start..window.end]
+        );
+    }
+
+    #[test]
     fn cap_counts_only_distinct_free_starts_in_time_order() {
         let schedule = [
             hours(Monday, 600, 720),
@@ -360,6 +385,24 @@ mod tests {
             generate_slots(&page, window.start, window, &[], 10).unwrap(),
             [ts("2009-11-01T02:30Z")..ts("2009-11-01T02:31Z")]
         );
+    }
+
+    #[test]
+    fn fall_notice_in_the_second_hour_and_elapsed_horizon_bound_the_whole_slot() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let schedule = [hours(Sunday, 60, 210)];
+        let mut page = page(&ny, &schedule);
+        page.min_notice_minutes = 22 * 60 + 30;
+        page.max_advance_days = 1;
+        let window = ts("2026-11-01T05:00Z")..ts("2026-11-01T08:30Z");
+        let available = |now| generate_slots(&page, now, window.clone(), &[], 10).unwrap();
+
+        // Notice opens at the second 01:00. The 24-hour horizon ends at 02:30 EST.
+        assert_eq!(
+            available(ts("2026-10-31T07:30Z")),
+            [ts("2026-11-01T07:00Z")..ts("2026-11-01T07:30Z")]
+        );
+        assert!(available(ts("2026-10-31T07:29:59Z")).is_empty());
     }
 
     #[test]

@@ -51,6 +51,42 @@ async fn ews_https_session_enumerates_mail_calendar_contacts_and_checkpoints(
 }
 
 #[tokio::test]
+async fn ews_expired_watermark_requires_a_fresh_session() -> Result<(), common::BoxError> {
+    let bind = format!("{}:0", std::net::Ipv4Addr::LOCALHOST);
+    for code in ["ErrorInvalidSyncStateData", "ErrorInvalidWatermark"] {
+        let peer = fake_microsoft::Peer::start(&bind, code).await?;
+        let cfg = EwsConfig {
+            server_url: format!("https://ews.mbox7.test:{}/EWS", peer.address.port()),
+            ..Default::default()
+        };
+        let mut source = EwsConnector::with_client(cfg.clone(), peer.client.clone())?;
+        let saved = ("inbox".into(), "ews_sync_state".into(), "restored".into());
+        source.restore(&Default::default(), &[saved])?;
+        for _ in 0..2 {
+            assert_eq!(
+                source.next_batch().await.err().as_deref(),
+                Some("EWS SyncState is invalid or expired; full resync required")
+            );
+        }
+        {
+            let seen = peer.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0]["operation"], "FindFolder");
+            assert_eq!(seen[1]["operation"], "SyncFolderItems");
+        }
+
+        // A separately started full sync must include the rejected folder.
+        let mut fresh = EwsConnector::with_client(cfg, peer.client.clone())?;
+        let mut ids = Vec::new();
+        while let Some(batch) = fresh.next_batch().await? {
+            ids.extend(batch.items.into_iter().map(|item| item.object_id));
+        }
+        assert_eq!(ids, ["inbox-item", "calendar-item", "contacts-item"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn m365_https_session_uses_oauth_and_resolves_one_mailbox() -> Result<(), common::BoxError> {
     use setjoin_admin_adapters::migration_runner::m365::{M365Config, M365Connector};
     let peer = fake_microsoft::Peer::start("127.0.0.1:0", "success").await?;

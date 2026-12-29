@@ -101,8 +101,12 @@ fn check_checkpoint_size(bytes: &[u8]) -> Result<(), Error> {
 }
 
 fn check_source(source: &Manifest) -> Result<(), Error> {
+    // Match the mailbox batch guard even for jobs provisioned with missing pins.
+    if source.header().source_archive_sha256 == [0; 32] {
+        return Err(Error::SourceMismatch);
+    }
     for row in source.items().values() {
-        if row.state != ItemState::Pending {
+        if row.state != ItemState::Pending || row.source.content_sha256 == [0; 32] {
             return Err(Error::SourceMismatch);
         }
         if !(1..=MAX_ITEM_BYTES).contains(&row.source.size_bytes) {
@@ -637,6 +641,7 @@ mod tests {
         evidence: (String, String),
         decoded: Vec<String>,
         decoded_size: Option<usize>,
+        damaged: Option<&'static str>,
         loads: usize,
         lookups: usize,
         saves: usize,
@@ -659,6 +664,7 @@ mod tests {
                 evidence: ("BAD_CRC".into(), "block".into()),
                 decoded: Vec::new(),
                 decoded_size: None,
+                damaged: None,
                 loads: 0,
                 lookups: 0,
                 saves: 0,
@@ -706,6 +712,10 @@ mod tests {
             self.decoded.push(key.into());
             if let Some(size) = self.decoded_size {
                 Ok(Decoded::Message(vec![0; size]))
+            } else if self.damaged == Some(key) {
+                let mut bytes = key.as_bytes().to_vec();
+                bytes[0] ^= 1;
+                Ok(Decoded::Message(bytes))
             } else if self.corrupt.contains(&key) {
                 Ok(Decoded::Corrupt {
                     reason_code: self.evidence.0.clone(),
@@ -1140,6 +1150,129 @@ mod tests {
         assert_eq!(done.head.settled, 4);
         assert_eq!(store.decoded, ["a", "b", "c"]);
         assert_eq!(store.messages.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_checksums_block_initial_and_preexisting_jobs() -> Result<(), Error> {
+        let missing_archive = Header {
+            source_archive_sha256: [0; 32],
+            ..HEADER
+        };
+        let (key, mut missing_item) = item("a", "a");
+        missing_item.content_sha256 = [0; 32];
+        for source in [
+            Manifest::new(missing_archive, 1, [item("a", "a")])?,
+            Manifest::new(HEADER, 1, [(key, missing_item)])?,
+        ] {
+            assert!(matches!(
+                Checkpoint::initial(&source, BadItemLimit(1)),
+                Err(Error::SourceMismatch)
+            ));
+            let pin = source.digest()?;
+            let head = Head {
+                source_manifest_sha256: pin,
+                checkpoint_sha256: pin,
+                bad_item_limit: BadItemLimit(1),
+                settled: 0,
+            };
+            let mut store = Memory::resume(Checkpoint {
+                head,
+                bytes: source.canonical_bytes()?,
+            });
+            assert_eq!(
+                process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+                Err(Error::SourceMismatch)
+            );
+            assert_eq!(store.lookups, 0);
+            assert!(store.decoded.is_empty());
+            assert!(store.messages.is_empty());
+            assert_eq!(store.saves, 0);
+            assert_eq!(store.saved.head, head);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checksum_interruption_resumes_from_durable_receipts_once() -> Result<(), Error> {
+        let source = Manifest::new(
+            HEADER,
+            5,
+            [
+                item("a", "a"),
+                item("b", "b"),
+                item("c", "b"),
+                item("d", "d"),
+                item("e", "e"),
+            ],
+        )?;
+        let mut store = Memory::resume(Checkpoint::initial(&source, BadItemLimit(1))?);
+        let first = process(&PROOF, SCOPE, &source, ONE, &mut store).await?;
+        assert_eq!(
+            first.counts,
+            Counts {
+                imported: 1,
+                pending: 4,
+                ..Counts::default()
+            }
+        );
+        let saved = store.saved.bytes.clone();
+        // The delivery of b commits, c is deferred and d fails its digest
+        // despite having the correct length. No quarantine budget is spent.
+        store.damaged = Some("d");
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+            Err(Error::SourceMismatch)
+        );
+        assert_eq!(store.saved.head, first.head);
+        assert_eq!(store.saved.bytes, saved);
+        assert_eq!(store.saves, 1);
+        assert_eq!(store.decoded, ["a", "b", "d"]);
+        assert_eq!(store.messages.len(), 2);
+        let delivered = store.messages[1];
+        assert_eq!(
+            delivered.content_sha256,
+            source.items()["b"].source.content_sha256
+        );
+
+        // Only the checkpoint and committed mailbox rows survive the restart.
+        let mut restarted = Memory::resume(store.saved);
+        restarted.messages = store.messages;
+        restarted.corrupt.push("e");
+        let done = process(&PROOF, SCOPE, &source, APPLY, &mut restarted).await?;
+        assert_eq!(
+            done.counts,
+            Counts {
+                imported: 2,
+                skipped_duplicate: 2,
+                quarantined_corrupt: 1,
+                pending: 0,
+            }
+        );
+        assert_eq!(done.head.settled, 5);
+        assert_eq!(
+            done.head.source_manifest_sha256,
+            first.head.source_manifest_sha256
+        );
+        assert_eq!(done.head, restarted.saved.head);
+        let (ledger, counts) = restarted.saved.restore(&source)?;
+        assert_eq!(counts, done.counts);
+        for key in ["b", "c"] {
+            assert_eq!(
+                ledger.items()[key].state,
+                ItemState::SkippedDuplicate {
+                    existing_dest_message_id: delivered.dest_message_id,
+                }
+            );
+        }
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut restarted).await?,
+            done
+        );
+        assert_eq!(restarted.decoded, ["d", "e"]);
+        assert_eq!(restarted.messages.len(), 3);
+        assert_eq!(restarted.lookups, 1);
+        assert_eq!(restarted.saves, 1);
         Ok(())
     }
 

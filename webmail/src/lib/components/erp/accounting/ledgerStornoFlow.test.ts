@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { typedFetch } from '$lib/http';
 import { createV031AccountingClient, type V031AccountingRoutes } from '$lib/api/erp/v031Accounting';
@@ -47,7 +48,7 @@ describe('M0 chart of accounts and journal entries (#1937)', () => {
 		send.mockResolvedValueOnce('9007199254740992').mockResolvedValueOnce('9007199254740993')
 			.mockResolvedValueOnce('9007199254740994').mockResolvedValueOnce('8')
 			.mockResolvedValueOnce('9007199254740995').mockResolvedValueOnce('9007199254740996');
-		const accounts = new Map<string, string>();
+		const accounts = new SvelteMap<string, string>();
 		for (const account of chart) {
 			accounts.set(account.code, await client.accountCreate({ ...scope, ...account }, enabled));
 		}
@@ -117,6 +118,28 @@ describe('M0 chart of accounts and journal entries (#1937)', () => {
 });
 
 describe('red-storno preview (#1937)', () => {
+	it('reconciles CN and standard reversals per account while distinguishing turnover (#1934)', () => {
+		const red = previewReversal(sale, 'red-storno');
+		const swap = previewReversal(sale, 'credit-note');
+		assert(red && swap);
+		expect(red.lines).toHaveLength(sale.lines.length);
+		expect(swap.lines).toHaveLength(sale.lines.length);
+		for (const [i, line] of sale.lines.entries()) {
+			const debit = BigInt(line.debit);
+			const credit = BigInt(line.credit);
+			const amount = debit + credit;
+			// Original plus reversal. V031 swaps sides even when the currency is CNY.
+			for (const reversal of [red.lines[i], swap.lines[i]]) {
+				expect(reversal.account).toBe(line.account);
+				expect(BigInt(reversal.debit) - BigInt(reversal.credit)).toBe(credit - debit);
+			}
+			expect(debit + BigInt(red.lines[i].debit)).toBe(0n);
+			expect(credit + BigInt(red.lines[i].credit)).toBe(0n);
+			expect(debit + BigInt(swap.lines[i].debit)).toBe(amount);
+			expect(credit + BigInt(swap.lines[i].credit)).toBe(amount);
+		}
+	});
+
 	it('cancels each original column without swapping sides or editing the posted sale', () => {
 		const original = structuredClone(sale);
 		expect(previewReversal({ ...sale, status: 'draft' }, 'red-storno')).toBeNull();
@@ -147,6 +170,13 @@ describe('red-storno preview (#1937)', () => {
 		const red = previewReversal(sale, 'red-storno');
 		assert(red);
 		const request = { ...target, entryId: '21', lines: red.lines };
+		await expect(client.journalEntryReverse(request, enabled))
+			.rejects.toThrow('Unexpected accounting field');
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('refuses a preview method on the V031 reversal command before dispatch', async () => {
+		const request = { ...target, entryId: '21', method: 'red-storno' };
 		await expect(client.journalEntryReverse(request, enabled))
 			.rejects.toThrow('Unexpected accounting field');
 		expect(send).not.toHaveBeenCalled();

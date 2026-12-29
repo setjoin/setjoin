@@ -8,14 +8,45 @@
 
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { isSenderAllowed } from './security/ipc-origin';
+import { checksFor } from './security/ipc-arguments';
 import type { HandlerMap } from './handlers/db';
 
-let allowedOrigins: string[] = [];
+interface AppContents {
+	readonly mainFrame: { readonly url: string };
+	isDestroyed(): boolean;
+	getURL(): string;
+}
+
+let active: { contents: AppContents; origin: string; lifetime: AbortController } | undefined;
 const registeredChannels = new Set<string>();
 
-/** Set the exact app-origin allowlist (bundled index.html URL, or dev server). */
-export function configureAllowedOrigins(origins: string[]): void {
-	allowedOrigins = origins;
+/** A delayed close of the old window must never retire its replacement. */
+export function bindIpcSender(contents: AppContents, origin: string): () => void {
+	active?.lifetime.abort();
+	const binding = { contents, origin, lifetime: new AbortController() };
+	active = binding;
+	return () => {
+		if (active === binding) active = undefined;
+		binding.lifetime.abort();
+	};
+}
+
+/** Long-running renderer work must end with its initiating document. */
+export function ipcSenderSignal(): AbortSignal {
+	if (!active) throw new Error('ipc: sender retired');
+	return active.lifetime.signal;
+}
+
+function allowed(event: IpcMainInvokeEvent): boolean {
+	try {
+		if (!active || event.sender !== active.contents || active.contents.isDestroyed() !== false) return false;
+		const frame = event.senderFrame;
+		return !!frame && frame === active.contents.mainFrame && frame.detached === false &&
+			frame.url === active.contents.getURL() && isSenderAllowed(frame.url, [active.origin]);
+	} catch {
+		// Electron can invalidate native frame handles during navigation.
+		return false;
+	}
 }
 
 /** Channels registered so far (audit/test helper). */
@@ -23,10 +54,12 @@ export function registeredChannelList(): string[] {
 	return [...registeredChannels];
 }
 
-/** Reset registrations (test helper). */
-export function _resetForTest(): void {
+/** Process-wide handlers survive window recreation, but never final shutdown. */
+export function disposeIpc(): void {
+	active?.lifetime.abort();
+	active = undefined;
+	for (const channel of registeredChannels) ipcMain.removeHandler(channel);
 	registeredChannels.clear();
-	allowedOrigins = [];
 }
 
 /**
@@ -41,18 +74,25 @@ export function registerHandler(
 	if (registeredChannels.has(channel)) {
 		throw new Error(`duplicate IPC channel registration: ${channel}`);
 	}
-	registeredChannels.add(channel);
+	const checks = checksFor(channel);
 	ipcMain.handle(channel, async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
-		if (!isSenderAllowed(event.senderFrame?.url, allowedOrigins)) {
+		if (!allowed(event)) {
 			throw new Error(`ipc: rejected sender origin for channel ${channel}`);
 		}
-		return handler(...args);
+		if (args.length !== checks.length || !checks.every((check, i) => check(args[i]))) {
+			throw new Error(`ipc: invalid arguments for channel ${channel}`);
+		}
+		const binding = active;
+		const result = await handler(...args);
+		if (binding !== active || !allowed(event)) throw new Error('ipc: sender retired');
+		return result;
 	});
+	registeredChannels.add(channel);
 }
 
 /** Register a whole `{channel: fn}` map through the wrapper. */
 export function registerHandlers(map: HandlerMap): void {
 	for (const [channel, fn] of Object.entries(map)) {
-		registerHandler(channel, fn as (...args: unknown[]) => unknown);
+		registerHandler(channel, fn);
 	}
 }

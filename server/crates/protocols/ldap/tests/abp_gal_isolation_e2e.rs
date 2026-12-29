@@ -6,7 +6,7 @@ use ldap3_proto::proto::{
 };
 use setjoin_ldap::{
     abp_filter::{AbpFilter, AddressBookPolicy, Entry, Membership, Recipient, View},
-    abp_gal_filter::{AbpGalFilter, GalError, GalSnapshot},
+    abp_gal_filter::{AbpGalFilter, GalError, GalRevision, GalSnapshot},
     address_list_eval::{RecipientType, MAX_PAGE_SIZE},
     attr_redaction_acl::{AclError, ReadGrants, MAX_GROUPS},
     search_timeout_guard::{SearchPrincipal, MAX_SIZE_LIMIT, MAX_TIME_LIMIT_SECONDS},
@@ -18,6 +18,13 @@ const PEOPLE: &str = "ou=People,dc=example,dc=test";
 const READER: SearchPrincipal = SearchPrincipal {
     tenant_id: 12,
     user_id: 41,
+};
+const REVISION: GalRevision = GalRevision {
+    reader_id: READER.user_id,
+    mailbox_id: 82,
+    assignment_generation: 4,
+    policy_generation: 3,
+    directory_generation: 9,
 };
 const POLICY: AddressBookPolicy = AddressBookPolicy {
     tenant_id: READER.tenant_id,
@@ -90,6 +97,7 @@ fn completion(code: LdapResultCode) -> LdapResult {
 
 fn snapshot<'a>(entries: &'a [Entry<'a>], done: &'a LdapResult) -> GalSnapshot<'a> {
     GalSnapshot {
+        revision: REVISION,
         tenant_id: POLICY.tenant_id,
         abp_id: POLICY.id,
         gal_id: POLICY.global_address_list_id,
@@ -100,7 +108,12 @@ fn snapshot<'a>(entries: &'a [Entry<'a>], done: &'a LdapResult) -> GalSnapshot<'
 }
 
 fn bind(root: &str) -> Result<AbpGalFilter<'_>, GalError> {
-    AbpGalFilter::new(Some(READER), Some(POLICY.id), POLICY, DOMAIN, root)
+    bind_at(root, REVISION)
+}
+
+fn bind_at(root: &str, revision: GalRevision) -> Result<AbpGalFilter<'_>, GalError> {
+    let assigned = Some(POLICY.id);
+    AbpGalFilter::new(Some(READER), assigned, POLICY, revision, DOMAIN, root)
 }
 
 fn search(
@@ -241,6 +254,82 @@ fn group_search_and_direct_lookup_follow_current_visibility_and_grants() -> Resu
 }
 
 #[test]
+fn same_list_ids_cannot_replay_a_previous_read_after_visibility_changes() -> Result<(), GalError> {
+    let attrs = [attr("cn", "Maya")];
+    let rows = [entry(MAYA, &attrs)];
+    let done = completion(LdapResultCode::Success);
+    let direct = LdapSearchRequest {
+        base: MAYA.dn.into(),
+        scope: LdapSearchScope::Base,
+        ..request()
+    };
+    for query in [request(), direct] {
+        assert_eq!(
+            search(&query, &rows, 1)?,
+            [LdapSearchResultEntry {
+                dn: MAYA.dn.into(),
+                attributes: vec![attr("cn", "Maya")],
+            }]
+        );
+        for revision in [
+            GalRevision {
+                reader_id: READER.user_id + 1,
+                ..REVISION
+            },
+            GalRevision {
+                mailbox_id: REVISION.mailbox_id + 1,
+                ..REVISION
+            },
+            GalRevision {
+                assignment_generation: REVISION.assignment_generation - 1,
+                ..REVISION
+            },
+            GalRevision {
+                policy_generation: REVISION.policy_generation - 1,
+                ..REVISION
+            },
+        ] {
+            let stale = GalSnapshot {
+                revision,
+                ..snapshot(&rows, &done)
+            };
+            assert_eq!(
+                bind(DOMAIN)?.search(&query, stale, 1),
+                Err(GalError::InvalidScope)
+            );
+        }
+        let hidden = Recipient {
+            hidden: true,
+            ..MAYA
+        };
+        let revoked = Recipient {
+            membership: Membership::default(),
+            ..MAYA
+        };
+        for (change, recipient) in [(1, hidden), (2, revoked)] {
+            let revision = GalRevision {
+                directory_generation: REVISION.directory_generation + change,
+                ..REVISION
+            };
+            assert_eq!(
+                bind_at(DOMAIN, revision)?.search(&query, snapshot(&rows, &done), 1),
+                Err(GalError::InvalidScope)
+            );
+            let current = [entry(recipient, &attrs)];
+            let source = GalSnapshot {
+                revision,
+                ..snapshot(&current, &done)
+            };
+            assert_eq!(
+                bind_at(DOMAIN, revision)?.search(&query, source, 1),
+                Ok(vec![])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn revoked_binding_and_stale_snapshot_take_precedence_over_expired_reads() -> Result<(), GalError> {
     let attrs = [attr("cn", "Maya")];
     let rows = [entry(MAYA, &attrs)];
@@ -250,7 +339,8 @@ fn revoked_binding_and_stale_snapshot_take_precedence_over_expired_reads() -> Re
     // The source reports deadline expiry. The filter itself owns no clock.
     let expired = completion(LdapResultCode::TimeLimitExceeded);
     let run = |reader, assignment, source| {
-        AbpGalFilter::new(reader, assignment, POLICY, DOMAIN, DOMAIN)?.search(&query, source, 1)
+        AbpGalFilter::new(reader, assignment, POLICY, REVISION, DOMAIN, DOMAIN)?
+            .search(&query, source, 1)
     };
     for (reader, assignment) in [
         (Some(READER), None),
@@ -270,6 +360,13 @@ fn revoked_binding_and_stale_snapshot_take_precedence_over_expired_reads() -> Re
         ..snapshot(&rows, &expired)
     };
     for source in [
+        GalSnapshot {
+            revision: GalRevision {
+                policy_generation: REVISION.policy_generation - 1,
+                ..REVISION
+            },
+            ..referred()
+        },
         GalSnapshot {
             tenant_id: POLICY.tenant_id + 1,
             ..referred()

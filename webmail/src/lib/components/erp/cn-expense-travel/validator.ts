@@ -1,5 +1,7 @@
 // ERP-W4-03 (#1988), ARCH-049. Local checks only. CompanyTx owns the complete
 // scoped snapshot and must recheck permissions, duplicates and card use atomically.
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export interface Scope {
 	tenantId: string;
 	companyId: string;
@@ -95,7 +97,7 @@ const dayMs = 86_400_000;
 function utcDay(value: string): number | null {
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return null;
 	const time = Date.parse(value + 'T00:00:00Z');
-	if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== value) return null;
+	if (!Number.isFinite(time) || new SvelteDate(time).toISOString().slice(0, 10) !== value) return null;
 	return time / dayMs;
 }
 
@@ -107,10 +109,15 @@ function fapiaoKey(value: string): string | null {
 }
 
 export function eligibleCharges(charges: readonly CardCharge[]): CardCharge[] {
-	const counts = new Map<string, number>();
-	for (const { id } of charges) counts.set(id, (counts.get(id) ?? 0) + 1);
+	// Count before filtering so a padded, foreign or reconciled row cannot hide a conflict.
+	const counts = new SvelteMap<string, number>();
+	for (const charge of charges) {
+		if (typeof charge?.id !== 'string') return [];
+		const key = charge.id.trim();
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
 	return charges.filter((charge) =>
-		charge.id.trim() && counts.get(charge.id) === 1 &&
+		charge.id !== '' && charge.id === charge.id.trim() && counts.get(charge.id) === 1 &&
 		charge.status === 'posted' && charge.currency === 'CNY' &&
 		Number.isSafeInteger(charge.amountFen) && charge.amountFen > 0 &&
 		utcDay(charge.transactionDate) !== null
@@ -131,15 +138,15 @@ export function validateTravel(draft: TravelDraft, snapshot: Snapshot | null): V
 	if (allowanceFen > maxFen) return { ok: false, issue: 'overflow' };
 	if (!draft.lines.length && allowanceFen === 0n) return { ok: false, issue: 'empty' };
 
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const prior of snapshot.usedFapiao) {
 		const key = fapiaoKey(prior);
 		if (!key) return { ok: false, issue: 'unavailable' };
 		seen.add(key);
 	}
 
-	const charges = new Map(eligibleCharges(snapshot.charges).map((charge) => [charge.id, charge]));
-	const matched = new Set<string>();
+	const charges = new SvelteMap(eligibleCharges(snapshot.charges).map((charge) => [charge.id, charge] as const));
+	const matched = new SvelteSet<string>();
 	const lines: ClaimPreview['lines'] = [];
 	let expensesFen = 0n;
 	let cardFen = 0n;

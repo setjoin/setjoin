@@ -512,6 +512,52 @@ mod tests {
     }
 
     #[test]
+    fn retries_preserve_inherited_and_explicit_grants_for_one_user() -> Result<(), PreflightError> {
+        let inherited = EffectiveShare {
+            grant_id: "parent",
+            audience: Audience::User("u1"),
+            ..LINK
+        };
+        let explicit = EffectiveShare {
+            grant_id: "direct",
+            role: Role::Write,
+            inherited: false,
+            ..inherited
+        };
+        let page = Page {
+            files: &[CloudFile {
+                effective_shares: &[inherited, explicit],
+                ..FILE
+            }],
+            ..EMPTY
+        };
+        let report = preflight(SCOPE, &[page, page])?;
+        let row = report.cloud.get(FILE.object_id).ok_or(Incomplete)?;
+        assert_eq!(row.file.effective_shares, [inherited, explicit]);
+
+        let changed = EffectiveShare {
+            inherited: false,
+            ..inherited
+        };
+        let retry = Page {
+            files: &[CloudFile {
+                effective_shares: &[changed, explicit],
+                ..FILE
+            }],
+            ..EMPTY
+        };
+        assert_eq!(preflight(SCOPE, &[page, retry]), Err(ChangedRetry));
+        assert_eq!(
+            scan(&[CloudFile {
+                effective_shares: &[inherited, changed],
+                ..FILE
+            }]),
+            Err(DuplicateGrant)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn desktop_and_download_state_never_imply_deletion() -> Result<(), PreflightError> {
         let files = [
             FILE,

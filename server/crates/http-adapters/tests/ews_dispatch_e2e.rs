@@ -64,6 +64,9 @@ struct Host {
     reads: Mutex<Vec<(Operation, Vec<u8>)>>,
     push_urls: Mutex<Vec<String>>,
     drafts: Mutex<Vec<SavedDraft>>,
+    next_item_reply: Mutex<Option<Result<String, DispatchError>>>,
+    batch_lookups: Mutex<usize>,
+    next_update_reply: Mutex<Option<Result<batch::BatchResults, DispatchError>>>,
 }
 
 async fn with_host(label: &str, check: impl AsyncFnOnce(&Host)) {
@@ -118,6 +121,9 @@ async fn with_fixture(label: &str, check: impl AsyncFnOnce(&mut Host, &tokio_pos
             reads: Mutex::default(),
             push_urls: Mutex::default(),
             drafts: Mutex::default(),
+            next_item_reply: Mutex::default(),
+            batch_lookups: Mutex::default(),
+            next_update_reply: Mutex::default(),
         };
         check(&mut host, &owner).await;
     })
@@ -356,6 +362,9 @@ impl EwsHost for Host {
             ));
         }
         if let EwsRequest::CreateItem(ref op) = request {
+            if let Some(reply) = self.next_item_reply.lock().unwrap().take() {
+                return reply;
+            }
             if matches!(
                 op,
                 item::Request::CreateItem {
@@ -508,17 +517,47 @@ impl EwsHost for Host {
 
     async fn lookup_batch(
         &self,
-        _: &MutateCapability,
-        _: &items::Request,
+        cap: &MutateCapability,
+        request: &items::Request,
     ) -> Result<batch::Snapshot, DispatchError> {
-        panic!("unexpected batch lookup")
+        assert_eq!(cap.actor(), self.principal.actor());
+        assert_eq!(cap.mailbox(), self.principal.mailbox());
+        assert_eq!(request.mailbox_id(), cap.mailbox().get());
+        assert_eq!(request.operation(), &items::Operation::UpdateItem);
+        *self.batch_lookups.lock().unwrap() += 1;
+        let drafts = self.drafts.lock().unwrap();
+        Ok(batch::Snapshot {
+            mailbox_id: request.mailbox_id(),
+            legal_hold: false,
+            items: drafts
+                .iter()
+                .filter(|d| request.item_ids().any(|id| id == d.item.id))
+                .map(|d| batch::Item {
+                    mailbox_id: d.mailbox.get(),
+                    id: d.item.id.clone(),
+                    change_key: d.item.change_key.clone().unwrap(),
+                    legal_hold: false,
+                })
+                .collect(),
+            destination: None,
+        })
     }
     async fn execute_batch(
         &self,
-        _: &MutateCapability,
-        _: &[items::Mutation<'_>],
+        cap: &MutateCapability,
+        actions: &[items::Mutation<'_>],
     ) -> Result<batch::BatchResults, DispatchError> {
-        panic!("unexpected batch mutation")
+        assert_eq!(actions.len(), 1);
+        let action = &actions[0];
+        assert_eq!(action.mailbox_id, cap.mailbox().get());
+        assert_eq!(action.operation, &items::Operation::UpdateItem);
+        assert_eq!((action.id, action.expected_change_key), ("draft-1", "v1"));
+        assert_eq!(action.updates.unwrap().is_read, Some(true));
+        self.next_update_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected batch mutation")
     }
     async fn subscription(
         &self,
@@ -827,6 +866,148 @@ fn create_draft(folder: i64, from: &str) -> String {
         <t:From><t:Mailbox><t:EmailAddress>{from}</t:EmailAddress></t:Mailbox></t:From>\
         </t:Message></m:Items></m:CreateItem>"
     )
+}
+
+fn assert_write_fault(xml: &str) {
+    assert_eq!(xml.matches("<s:Fault>").count(), 1);
+    assert!(xml.contains("<e:ResponseCode>ErrorInternalServerError</e:ResponseCode>"));
+    for forbidden in ["NoError", "ResponseMessage", "ItemId", "ChangeKey"] {
+        assert!(!xml.contains(forbidden));
+    }
+}
+
+#[tokio::test]
+async fn incomplete_draft_receipts_and_unsupported_sends_never_publish_success() {
+    with_host("ewsitemfault", async |host| {
+        let principal = &host.principal;
+        let draft = create_draft(host.account.label, &host.email);
+        let saved = host.post(principal, &draft, StatusCode::OK).await;
+        let id = r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#;
+        assert!(saved.contains(id));
+        let send =
+            format!("<m:SendItem SaveItemToFolder='true'><m:ItemIds>{id}</m:ItemIds></m:SendItem>");
+        let direct = |mode| {
+            format!(
+                "<m:CreateItem MessageDisposition='{mode}'><m:Items><t:Message>\
+                 <t:ToRecipients><t:Mailbox><t:EmailAddress>recipient@example.test</t:EmailAddress>\
+                 </t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem>"
+            )
+        };
+        for operation in [
+            direct("SendOnly"),
+            direct("SendAndSaveCopy"),
+            send.clone(),
+            send.replace("v1", "stale"),
+            send.replace(r#" ChangeKey="v1""#, ""),
+        ] {
+            *host.next_item_reply.lock().unwrap() = Some(Err(DispatchError::Unavailable));
+            let xml = host
+                .post(principal, &operation, StatusCode::SERVICE_UNAVAILABLE)
+                .await;
+            assert_write_fault(&xml);
+            assert!(host.next_item_reply.lock().unwrap().is_none());
+        }
+        for (operation, reply) in [
+            (draft.clone(), saved.replace(r#" ChangeKey="v1""#, "")),
+            (draft, saved.replace(id, "")),
+            (direct("SendOnly"), saved.clone()),
+            (direct("SendAndSaveCopy"), saved),
+        ] {
+            *host.next_item_reply.lock().unwrap() = Some(Ok(reply));
+            let xml = host
+                .post(principal, &operation, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+            assert_write_fault(&xml);
+            assert!(host.next_item_reply.lock().unwrap().is_none());
+        }
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 0);
+        let drafts = host.drafts.lock().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].item.change_key.as_deref(), Some("v1"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn update_item_checks_keys_before_execution_and_withholds_rolled_back_results() {
+    with_host("ewsupdatefault", async |host| {
+        let principal = &host.principal;
+        let draft = create_draft(host.account.label, &host.email);
+        let saved = host.post(principal, &draft, StatusCode::OK).await;
+        let id = r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#;
+        assert!(saved.contains(id));
+        let change = format!(
+            "<t:ItemChange>{id}<t:Updates><t:SetItemField>\
+             <t:FieldURI FieldURI='message:IsRead'/><t:Message><t:IsRead>true</t:IsRead>\
+             </t:Message></t:SetItemField></t:Updates></t:ItemChange>"
+        );
+        let update = |changes: &str| {
+            format!(
+                "<m:UpdateItem ConflictResolution='NeverOverwrite' MessageDisposition='SaveOnly'>\
+                 <m:ItemChanges>{changes}</m:ItemChanges></m:UpdateItem>"
+            )
+        };
+        for invalid in [
+            update(&change).replace("SaveOnly", "SendOnly"),
+            update(&change).replace("SaveOnly", "SendAndSaveCopy"),
+            update(&change).replace("NeverOverwrite", "AlwaysOverwrite"),
+        ] {
+            let xml = host
+                .post(principal, &invalid, StatusCode::BAD_REQUEST)
+                .await;
+            assert!(xml.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+        }
+        host.post(
+            principal,
+            &update(&change.repeat(101)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await;
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 0);
+
+        let stale = change.replace("v1", "v0");
+        let missing = change.replace(r#" ChangeKey="v1""#, "");
+        let refused = update(&format!("{stale}{missing}"));
+        let xml = host.post(principal, &refused, StatusCode::OK).await;
+        let codes: Vec<_> = xml
+            .split("<m:ResponseCode>")
+            .skip(1)
+            .map(|field| field.split_once("</m:ResponseCode>").unwrap().0)
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "ErrorInvalidChangeKey",
+                "ErrorChangeKeyRequiredForWriteOperations"
+            ]
+        );
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 1);
+
+        // Only one patch is eligible. An aborted write must suppress even
+        // the already planned errors, and must not trigger an implicit retry.
+        let mixed = update(&format!("{stale}{}", change.repeat(99)));
+        *host.next_update_reply.lock().unwrap() = Some(Err(DispatchError::Unavailable));
+        let fault = host
+            .post(principal, &mixed, StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        assert_write_fault(&fault);
+        assert!(host.next_update_reply.lock().unwrap().is_none());
+        let get = GET.replace("<t:ItemId Id='aXRlbTE='/>", id);
+        let read = host.post(principal, &get, StatusCode::OK).await;
+        assert!(read.contains(id));
+
+        // A concurrent writer can invalidate a key after the snapshot.
+        *host.next_update_reply.lock().unwrap() =
+            Some(Ok(batch::BatchResults::Updated(vec![Err(
+                items::ItemError::InvalidChangeKey,
+            )])));
+        let late = host.post(principal, &update(&change), StatusCode::OK).await;
+        assert!(host.next_update_reply.lock().unwrap().is_none());
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 3);
+        assert!(late.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
+        assert!(!late.contains("NoError") && !late.contains("ItemId"));
+    })
+    .await;
 }
 
 #[tokio::test]

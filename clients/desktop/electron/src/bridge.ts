@@ -105,8 +105,9 @@ export function buildBridge(invoke: Invoke) {
       return invoke("open_external", url) as Promise<void>;
     },
 
-    pickFile: async (accept?: string): Promise<File | null> => {
-      const res = (await invoke("pick_file", accept)) as PickedFile | null;
+    pickFile: async (_accept?: string): Promise<File | null> => {
+      // The native picker owns the selection and currently has no filters.
+      const res = (await invoke("pick_file")) as PickedFile | null;
       return res ? reconstructFile(res) : null;
     },
 

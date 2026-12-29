@@ -1586,6 +1586,25 @@ function remoteFileContentConfirmed(
 	return { ok: true, headVersionId, contentSha256, sizeBytes };
 }
 
+// An upload plan records the scanned bytes with the old head. Once the
+// server confirms those bytes on the same file, preserve the local mtime.
+function canRefreshFileHead(
+	entry: NormalizedBaselineEntry,
+	remote: NormalizedRemoteNode,
+): boolean {
+	return (
+		entry.kind === 'file' &&
+		entry.nodeId === remote.nodeId &&
+		entry.relPath === remote.relPath &&
+		entry.headVersionId !== null &&
+		entry.headVersionId !== remote.node.headVersionId &&
+		entry.contentSha256 !== null &&
+		entry.contentSha256 === remote.node.contentSha256 &&
+		entry.sizeBytes !== null &&
+		entry.sizeBytes === remote.node.sizeBytes
+	);
+}
+
 function localMetadataModified(
 	baseline: NormalizedBaselineEntry,
 	local: NormalizedScanEntry,
@@ -3513,29 +3532,31 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 				setTargetTracking(entry.nodeId, trackingFromBaseline(entry));
 				continue;
 			}
-			// Local deleted + remote unchanged -> propagate remote delete.
+			// Even a visible file row cannot confirm a safe delete on a partial or skewed snapshot.
+			if (!listingTrusted) {
+				const detail = listing.listingComplete
+					? 'local deletion deferred because the remote listing failed integrity checks'
+					: 'local deletion deferred because the remote listing is partial';
+				const code = listing.listingComplete ? 'remote_snapshot_integrity' : 'remote_partial_listing';
+				const pendingDescendants = entry.kind === 'folder' && listing.listingComplete;
+				acc.blocked.push({
+					status: 'deferred',
+					relPath: entry.relPath,
+					nodeId: effectiveNodeId,
+					code: pendingDescendants ? 'folder_descendants_pending' : code,
+					detail,
+				});
+				acc.diagnostics.push({
+					code: pendingDescendants ? 'deferred' : code,
+					detail,
+					relPath: entry.relPath,
+					nodeId: effectiveNodeId,
+				});
+				if (entry.kind === 'folder') deferredDeletedFolderKeys.push(entry.key);
+				setTargetTracking(entry.nodeId, trackingFromBaseline(entry));
+				continue;
+			}
 			if (entry.kind === 'folder') {
-				if (!listingTrusted) {
-					const detail = listing.listingComplete
-						? 'folder deletion deferred because the remote listing failed integrity checks; live remote children cannot be ruled out'
-						: 'folder deletion deferred because the remote listing is partial; omitted remote children could be destroyed server-side';
-					acc.blocked.push({
-						status: 'deferred',
-						relPath: entry.relPath,
-						nodeId: effectiveNodeId,
-						code: listing.listingComplete ? 'folder_descendants_pending' : 'remote_partial_listing',
-						detail,
-					});
-					acc.diagnostics.push({
-						code: listing.listingComplete ? 'deferred' : 'remote_partial_listing',
-						detail,
-						relPath: entry.relPath,
-						nodeId: effectiveNodeId,
-					});
-					deferredDeletedFolderKeys.push(entry.key);
-					setTargetTracking(entry.nodeId, trackingFromBaseline(entry));
-					continue;
-				}
 				const remoteNewDescendant = folderRemoteDescendantBlocker(entry, effectiveNodeId);
 				if (remoteNewDescendant !== undefined) {
 					const blockingNode = remoteNewDescendant.node;
@@ -4292,6 +4313,13 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 			setTargetTracking(entry.nodeId, trackingFromBaseline(entry));
 			continue;
 		}
+		if (listingTrusted && canRefreshFileHead(entry, node)) {
+			setTargetTracking(
+				entry.nodeId,
+				trackingFromBaseline(entry, { headVersionId: contentConfirmed.headVersionId }),
+			);
+			continue;
+		}
 		if (remote.pathChanged && !remote.contentChanged) {
 			if (inheritedDestKey !== null && node.key === inheritedDestKey) {
 				// An ancestor folder move already relocates this file locally.
@@ -4567,6 +4595,17 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 				code: 'deferred',
 				detail,
 				relPath: local.relPath,
+			});
+			continue;
+		}
+		// An incomplete scan skipped move detection. Creating a file here could
+		// duplicate a tracked node whose old path was omitted from the scan.
+		if (local.kind === 'file' && !scanTrusted) {
+			acc.blocked.push({
+				status: 'deferred',
+				relPath: local.relPath,
+				code: 'scan_incomplete',
+				detail: 'local upload deferred until a complete scan can distinguish a new file from a move',
 			});
 			continue;
 		}

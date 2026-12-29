@@ -2,7 +2,7 @@
 
 mod support;
 
-use setjoin_office_docx::footnote_ref_integrity::{validate, Counts};
+use setjoin_office_docx::footnote_ref_integrity::{validate, Counts, Error as NoteError};
 use setjoin_office_docx::references::{
     CitationStyle::{Apa, Ieee},
     NoteKind::{Endnote, Footnote},
@@ -102,6 +102,120 @@ fn note_kinds_renumber_independently_without_changing_citations() -> TestResult 
         ]
     );
     Ok(())
+}
+
+#[test]
+fn moving_a_paragraph_forward_renumbers_both_note_kinds_and_grouped_citations() -> TestResult {
+    let input = package_with_body(
+        r#"<w:p><w:fldSimple w:instr="CITATION map"/></w:p>
+           <w:p><w:fldSimple w:instr="CITATION tide \m bay"/></w:p>
+           <w:p><w:fldSimple w:instr="CITATION bay \m map"/></w:p>"#,
+    );
+    let mut doc = ReferenceDocument::open(&input)?;
+    doc.set_style(Ieee)?;
+    doc.upsert_source(&source("bay", "Ali", "Harbor"))?;
+    doc.upsert_source(&source("map", "Li", "Atlas"))?;
+    doc.upsert_source(&source("tide", "Zhu", "Tides"))?;
+    doc.insert_bibliography()?;
+    doc.insert_note(0, Footnote, "Scale")?;
+    doc.insert_note(0, Endnote, "Edition")?;
+    doc.insert_note(1, Footnote, "Datum")?;
+    doc.insert_note(2, Footnote, "Depth")?;
+    doc.insert_note(2, Endnote, "Survey")?;
+
+    // The first mention of map shifts from a standalone field to a group member.
+    doc.move_paragraph(0, 2)?;
+    assert_eq!(
+        doc.bibliography()
+            .iter()
+            .map(|entry| entry.source_id.as_str())
+            .collect::<Vec<_>>(),
+        ["tide", "bay", "map"]
+    );
+    let saved = doc.save()?;
+    assert_eq!(
+        saved_text(&saved),
+        [
+            "[1]; [2]",
+            "[2]; [3]",
+            "[3]",
+            "[1] Zhu, “Tides,” 2025.\n[2] Ali, “Harbor,” 2025.\n[3] Li, “Atlas,” 2025.",
+        ]
+    );
+    let reopened = ReferenceDocument::open(&saved)?;
+    assert_eq!(
+        reopened
+            .notes()
+            .iter()
+            .map(|n| (n.kind, n.id, n.number, n.paragraph, n.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Footnote, 1, 1, 0, "Datum"),
+            (Footnote, 2, 2, 1, "Depth"),
+            (Endnote, 1, 1, 1, "Survey"),
+            (Footnote, 3, 3, 2, "Scale"),
+            (Endnote, 2, 2, 2, "Edition"),
+        ]
+    );
+    assert_eq!(
+        reopened
+            .citations()
+            .iter()
+            .map(|c| (c.paragraph, c.source_id.as_str(), c.display.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "tide", "[1]"),
+            (0, "bay", "[2]"),
+            (1, "bay", "[2]"),
+            (1, "map", "[3]"),
+            (2, "map", "[3]"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_definition_in_the_other_note_part_cannot_resolve_a_dangling_reference() {
+    let body = r#"<w:p><w:r><w:footnoteReference w:id="7"/></w:r>
+        <w:r><w:endnoteReference w:id="7"/></w:r></w:p>"#;
+    for (missing, foot_id, end_id) in [(Footnote, 8, 7), (Endnote, 7, 8)] {
+        let foot = format!(
+            r#"<w:footnotes xmlns:w="{WML}">
+                <w:footnote w:id="{foot_id}"><w:p/></w:footnote>
+            </w:footnotes>"#
+        );
+        let end = format!(
+            r#"<w:endnotes xmlns:w="{WML}">
+                <w:endnote w:id="{end_id}"><w:p/></w:endnote>
+            </w:endnotes>"#
+        );
+        let input = support::package_with_parts(
+            body,
+            &[
+                ("word/footnotes.xml", foot.as_bytes()),
+                ("word/endnotes.xml", end.as_bytes()),
+            ],
+        );
+        assert_eq!(
+            validate(&document_text(&input), Some(&foot), Some(&end)),
+            Err(NoteError::MissingDefinition(missing, 7))
+        );
+        assert!(matches!(
+            ReferenceDocument::open(&input),
+            Err(ReferenceError::Invalid(
+                "missing or repeated note reference"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn grouped_citation_rejects_a_trailing_switch_without_a_source_tag() {
+    let input = package_with_body(r#"<w:p><w:fldSimple w:instr="CITATION map \m "/></w:p>"#);
+    assert!(matches!(
+        ReferenceDocument::open(&input),
+        Err(ReferenceError::Invalid("missing citation tag"))
+    ));
 }
 
 #[test]

@@ -381,7 +381,8 @@ impl Document {
     ///
     /// * An empty paragraph gains one unstyled run.
     /// * A one-run paragraph updates that run and keeps its `w:rPr`.
-    /// * Runs with byte-identical raw `w:rPr` and the same visibility collapse
+    /// * Runs with byte-identical raw `w:rPr` (including any run-local namespace
+    ///   declarations for those properties) and matching visibility collapse
     ///   into the first run with that formatting.
     /// * A paragraph with differently formatted runs returns
     ///   [`EditError::MixedRunStyles`] and is left unchanged; edit those runs
@@ -399,12 +400,10 @@ impl Document {
                 count,
             });
         };
-        if target
-            .runs
-            .windows(2)
-            .any(|pair| pair[0].rpr_raw != pair[1].rpr_raw || pair[0].hidden != pair[1].hidden)
-        {
-            return Err(EditError::MixedRunStyles { paragraph });
+        for pair in target.runs.windows(2) {
+            if !pair[0].can_collapse_with(&pair[1])? {
+                return Err(EditError::MixedRunStyles { paragraph });
+            }
         }
         if let Some(first) = target.runs.first_mut() {
             first.items = items;

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
 import { t, setLocale, registerBundle, localeCode, meta, formatNumber, formatDate, formatRelativeTime, formatMessage, dir } from './index';
 
 describe('i18n framework', () => {
@@ -722,34 +723,73 @@ describe('i18n framework', () => {
 			expect(deLen).toBe(enLen);
 		});
 
-		it('all three bundles keep simple placeholder parity for every key', async () => {
+		function placeholderNames(text: string): string[] {
+			if (!text.includes('{')) return [];
+			const names = new SvelteSet<string>();
+			const icu = text.includes(', plural,') || text.includes(', select,');
+			let depth = 0;
+			for (const brace of text.matchAll(/[{}]/g)) {
+				if (brace[0] === '}') {
+					depth--;
+					continue;
+				}
+				// ICU alternates arguments and branch bodies. In one{Ready}, Ready
+				// is text, but in other{{name}} the inner braces name an argument.
+				// Plain t() replaces {name} even inside {{name}}.
+				if (!icu || depth % 2 === 0) {
+					const argument = /^\{([A-Za-z_]\w*)(?:\}|, (?:plural|select),)/.exec(text.slice(brace.index));
+					if (argument) names.add(argument[1]);
+				}
+				depth++;
+			}
+			return [...names].sort();
+		}
+
+		it('distinguishes ICU arguments from branch text and includes nested placeholders', () => {
+			expect(placeholderNames('{state, select, ready{Ready} other{{name} has {n, plural, one{one} other{#}}}}'))
+				.toEqual(['n', 'name', 'state']);
+			expect(placeholderNames('{{name}} and {{suggestion}}')).toEqual(['name', 'suggestion']);
+		});
+
+		it('all three bundles keep simple and ICU placeholder parity for every key', async () => {
 			const enBundle = (await import('./en')).default as Record<string, string>;
 			const zhBundle = (await import('./zh')).default as Record<string, string>;
 			const deBundle = (await import('./de')).default as Record<string, string>;
-			const simpleParams = (text: string): string[] =>
-				[
-					...new Set(
-						[...text.matchAll(/(?<!\{)\{([A-Za-z_][\w]*)\}(?!\})/g)].map(
-							(match) => match[1]
-						)
-					)
-				].sort();
 			const mismatches: string[] = [];
-			for (const key of Object.keys(enBundle)) {
-				const english = enBundle[key];
-				if (english.includes(', plural,') || english.includes(', select,')) continue;
-				const expected = simpleParams(english);
+			for (const [key, english] of Object.entries(enBundle)) {
+				const expected = placeholderNames(english);
 				for (const [code, bundle] of [
 					['zh', zhBundle],
 					['de', deBundle]
 				] as const) {
-					const actual = simpleParams(bundle[key] ?? '');
-					if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-						mismatches.push(`${code}:${key}`);
+					const translation = bundle[key];
+					if (translation === undefined || (english.trim() && !translation.trim())) {
+						mismatches.push(`${code}:${key} missing translation`);
+						continue;
+					}
+					const actual = placeholderNames(translation);
+					if (actual.join(',') !== expected.join(',')) {
+						mismatches.push(`${code}:${key} expected [${expected}], got [${actual}]`);
 					}
 				}
 			}
 			expect(mismatches).toEqual([]);
+		});
+
+		it('keeps catalog messages free of HTML tags and interpolated tag names', async () => {
+			const catalogs = {
+				en: (await import('./en')).default,
+				zh: (await import('./zh')).default,
+				de: (await import('./de')).default
+			};
+			const markup: string[] = [];
+			for (const [code, bundle] of Object.entries(catalogs)) {
+				for (const [key, text] of Object.entries(bundle)) {
+					// Allow numeric comparisons such as "<1 min".
+					if (/<[a-z!/?{]/i.test(text)) markup.push(`${code}:${key}`);
+				}
+			}
+			expect(markup).toEqual([]);
 		});
 
 		it('resolves #904 interpolations and plural counts in every locale', () => {

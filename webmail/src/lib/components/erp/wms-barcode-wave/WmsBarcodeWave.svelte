@@ -78,7 +78,12 @@
 		event.preventDefault();
 		if (!enabled || !next) return;
 		const input = event.currentTarget.elements.namedItem('barcode');
-		const result = validateScan(barcode, queue);
+		// Only a fresh input event clears the previous pick for another unit.
+		if (feedback && typeof feedback !== 'string') {
+			if (input instanceof HTMLInputElement) input.focus();
+			return;
+		}
+		const result = validateScan(barcode, queue, products);
 		if (!result.ok) {
 			feedback = result.error;
 			if (input instanceof HTMLInputElement) {

@@ -41,6 +41,49 @@ describe('validateScan', () => {
 		expect(validateScan(code, [line])).toEqual({ ok: false, error });
 	});
 
+	it('requires a unique SKU for the normalized GTIN in the supplied catalog', () => {
+		const alias = { ...line, gtin: '00214321700017', sku: 'BOX-12' };
+		for (const catalog of [[], [alias], [line, alias], [alias, line]]) {
+			expect(validateScan(line.gtin, [line], catalog)).toEqual({ ok: false, error: 'mismatch' });
+		}
+		expect(validateScan(line.gtin, [line, alias])).toEqual({ ok: false, error: 'mismatch' });
+		expect(validateScan(line.gtin, [{ ...line, sku: ' ' }])).toEqual({ ok: false, error: 'mismatch' });
+	});
+
+	it('does not restore missing digits on a malformed pick line by padding it', () => {
+		expect(validateScan('02100005', [{ ...line, gtin: '2100005' }]))
+			.toEqual({ ok: false, error: 'mismatch' });
+	});
+
+	it('allows the same untracked SKU in successive bins up to their exact limits', () => {
+		const first = { ...line, picked: 1, lotId: null };
+		const second = { ...line, bin: 'A-02' };
+		const catalog = [{ ...line, gtin: '00214321700017', trackLots: false }];
+		const done = { ...first, picked: 2 };
+		expect(validateScan(line.gtin, [first, second], catalog)).toEqual({ ok: true, index: 0, line: done });
+		expect(validateScan(line.gtin, [done, second], catalog)).toEqual({
+			ok: true, index: 1, line: { ...second, picked: 1 }
+		});
+	});
+
+	it('never credits a lot-bound pick from a product barcode alone', () => {
+		const assigned = { ...line, lotId: '41' };
+		const tracked = { ...line, trackLots: true };
+		expect(validateScan(line.gtin, [assigned], [line])).toEqual({ ok: false, error: 'mismatch' });
+		expect(validateScan(line.gtin, [tracked], [line])).toEqual({ ok: false, error: 'mismatch' });
+		expect(validateScan(line.gtin, [line], [tracked])).toEqual({ ok: false, error: 'mismatch' });
+		expect(validateScan('(01)00214321700017(10)42', [assigned])).toEqual({ ok: false, error: 'format' });
+		expect(assigned.picked).toBe(0);
+	});
+
+	it.each([
+		[-1, 2], [0.5, 2], [3, 2], [0, 0], [1, 1.5], [0, Number.NaN], [0, Number.MAX_SAFE_INTEGER + 1]
+	])('rejects invalid local progress %s / %s without advancing to a later bin', (picked, required) => {
+		const queue = [{ ...line, picked, required }, { ...line, bin: 'A-02' }];
+		expect(validateScan(line.gtin, queue)).toEqual({ ok: false, error: 'mismatch' });
+		expect(queue.map(item => item.picked)).toEqual([picked, 0]);
+	});
+
 	it('never skips an open bin, overpicks or reopens a finished batch', () => {
 		const later = { ...line, sku: 'BOX-12', gtin: '0214321700024', bin: 'B-03', required: 1 };
 		const done = { ...line, picked: 2 };

@@ -44,6 +44,8 @@ export interface FolderMirrorDeps {
 	selection?: RootSession;
 	root: string;
 	spaceId: number;
+	/** Cleanup can run without membership. Uploads require an explicit server mode. */
+	aclMode?: 'acl';
 	http: MirrorHttp;
 	downloadSignal?: AbortSignal;
 	index: SqlMirrorIndex;
@@ -168,7 +170,11 @@ export class FolderMirror implements MirrorContentStore {
 		return false;
 	}
 
-	constructor(private deps: FolderMirrorDeps) {}
+	aclMode: 'acl' | undefined;
+
+	constructor(private deps: FolderMirrorDeps) {
+		this.aclMode = deps.aclMode;
+	}
 
 	// ── path helpers ──────────────────────────────────────────────────────────
 
@@ -1568,6 +1574,10 @@ export class FolderMirror implements MirrorContentStore {
 
 	// ── ContentStore: upload leg ──────────────────────────────────────────────
 
+	private assertUploadMode(): void {
+		if (this.aclMode !== 'acl') throw new Error('Missing or invalid Drive upload ACL mode');
+	}
+
 	private assertResolvedForUpload(relPath: string | null): void {
 		if (relPath !== null ? this.isPathShieldedByRecovery(relPath) : this.hasPendingRecoveryBarrier) {
 			throw new Error('Drive mirror recovery pending; refusing to read unresolved path');
@@ -1610,6 +1620,7 @@ export class FolderMirror implements MirrorContentStore {
 	 *  the original ordinal position isn't preserved) -- ponytail: an extra
 	 *  re-hash per upload; thread ordinals through if this shows up hot. */
 	async pushMissingChunks(nodeId: number, chunks: ChunkRef[]): Promise<void> {
+		this.assertUploadMode();
 		const relPath = await this.resolveDiskRelPath(nodeId);
 		this.assertResolvedForUpload(relPath);
 		if (!relPath) throw new Error(`pushMissingChunks: no relPath known for node ${nodeId}`);
@@ -1618,12 +1629,14 @@ export class FolderMirror implements MirrorContentStore {
 
 	/** P4 Task 17: the path-keyed counterpart (branch sibling uploads). */
 	async pushMissingChunksAtPath(relPath: string, chunks: ChunkRef[]): Promise<void> {
+		this.assertUploadMode();
 		const abs = this.absPath(relPath);
 		const manifest = await hashFile(abs);
 		for (const want of chunks) {
 			const ordinal = manifest.chunks.findIndex((c) => c.sha256 === want.sha256 && c.size === want.size);
 			if (ordinal === -1) throw new Error(`pushMissingChunksAtPath: chunk ${want.sha256} not found in ${relPath}`);
 			const bytes = await readChunk(abs, ordinal, want.size);
+			this.assertUploadMode();
 			await this.deps.http.pushChunk(this.deps.spaceId, want.sha256, bytes);
 		}
 	}
@@ -1636,6 +1649,7 @@ export class FolderMirror implements MirrorContentStore {
 	}
 
 	async hasChunk(sha256: string): Promise<boolean> {
+		this.assertUploadMode();
 		return this.deps.http.headChunk(this.deps.spaceId, sha256);
 	}
 

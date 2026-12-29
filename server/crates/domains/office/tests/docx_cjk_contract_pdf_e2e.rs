@@ -1,4 +1,4 @@
-//! In-memory contract export. The PDF envelope and embedded font evidence are synthetic.
+//! In-memory contract export with viewer fonts and synthetic embedding evidence.
 
 mod support;
 
@@ -16,13 +16,14 @@ use setjoin_office::{
     },
 };
 use setjoin_office_docx::{
+    export_layout_pdf,
     pagination::{
         FontMetricsTable, Layout, LayoutConfig, LayoutDocument, LayoutParagraph, LayoutRun,
         Margins, Orientation, PageStartCause, PaperSize, Section, SYNTHETIC_CJK_FONT,
     },
     redline_review_gate::{evaluate, Access, Blocker},
     review::{Attribution, ReviewDocument, RevisionKind},
-    PageRange,
+    PageRange, PdfExportOptions,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -126,6 +127,60 @@ fn pages(layout: &Layout) -> Vec<Page> {
             }
         })
         .collect()
+}
+
+#[test]
+fn viewer_cjk_font_cannot_earn_a_receipt_after_substitution_is_acknowledged() {
+    let review = ReviewDocument::from_paragraphs(["附录。", "签署", "甲方"]).unwrap();
+    let (source, docx) = pinned_source(&review);
+    let report = evaluate(&review, Access::Editable).unwrap();
+    let doc = contract(&review);
+    let plan = preview(&doc, scope(2)).unwrap();
+    let planned = Pagination {
+        pages: &pages(plan.layout()),
+        signatures: &[signature(&plan)],
+    };
+    let face = Font {
+        requested: SYNTHETIC_CJK_FONT,
+        rendered: "STSong-Light",
+    };
+    let fonts = [face];
+    let gate = preflight(source, &docx, &report, planned, &fonts).unwrap();
+    let warnings = [Warning::FontSubstitution(face)];
+    assert_eq!(gate.warnings(), warnings);
+
+    let options = PdfExportOptions::default();
+    let output = export_layout_pdf(&doc, &options).unwrap();
+    assert_eq!(output.exported_pages, [1, 2]);
+    assert!(output.used_unicode_font);
+    let pdf = String::from_utf8_lossy(&output.bytes);
+    assert!(pdf.contains("/Type /FontDescriptor /FontName /STSong-Light "));
+    assert!(pdf.contains("/ToUnicode "));
+    // This prefix covers /FontFile, /FontFile2 and /FontFile3.
+    assert!(!pdf.contains("/FontFile"));
+    let capture = doc
+        .layout(&options.metrics, &options.layout_config)
+        .unwrap();
+    assert_eq!(
+        plan.verify(scope(2), &IDS, &capture, plan.print_range()),
+        Ok(())
+    );
+    let evidence = PdfEvidence {
+        source,
+        pdf_sha256: Digest(Sha256::digest(&output.bytes).into()),
+        pagination: Pagination {
+            pages: &pages(&capture),
+            signatures: planned.signatures,
+        },
+        fonts: &[ExportedFont {
+            font: face,
+            embedded_bytes: 0,
+        }],
+    };
+    assert_eq!(
+        gate.verify_final(&warnings, &evidence, &output.bytes),
+        Err(GateError::MissingEmbedding)
+    );
 }
 
 #[test]

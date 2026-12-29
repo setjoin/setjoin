@@ -4,8 +4,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet, tick } from 'svelte';
+import { hasActiveEscapeLayer, registerEscapeLayer } from '$lib/actions/focusTrap';
 import { setLocale } from '$lib/i18n';
 import CommandBar from './CommandBar.svelte';
+import Dialog from './Dialog.svelte';
 import type { CommandBarItem } from './commandBar';
 
 function makeItems(overrides: Partial<CommandBarItem>[] = []): CommandBarItem[] {
@@ -18,6 +20,13 @@ function makeItems(overrides: Partial<CommandBarItem>[] = []): CommandBarItem[] 
 		{ id: 'rule', label: 'Create rule', kind: 'button', variant: 'secondary', priority: 1, width: 96, onclick: vi.fn() }
 	];
 	return base.map((b, i) => ({ ...b, ...(overrides[i] ?? {}) }));
+}
+
+function dropdownCommand(kind: 'menu' | 'split'): CommandBarItem {
+	const options = [{ id: 'one', label: 'One' }, { id: 'two', label: 'Two' }];
+	return kind === 'menu'
+		? { id: 'menu', kind, label: 'Options', menuItems: options }
+		: { id: 'split', kind, label: 'Send', menuLabel: 'Options', splitItems: options };
 }
 
 describe('CommandBar', () => {
@@ -87,6 +96,105 @@ describe('CommandBar', () => {
 		// Home -> New
 		await fireEvent.keyDown(btnRule, { key: 'Home' });
 		expect(btnNew).toHaveFocus();
+	});
+
+	it('roves between both halves of a split button inside a dialog with one toolbar Tab stop', async () => {
+		const onClose = vi.fn();
+		render(Dialog, {
+			open: true,
+			title: 'Message',
+			onClose,
+			children: createRawSnippet(() => ({ render: () => '<div data-testid="actions"></div>' }))
+		});
+		render(CommandBar, {
+			target: screen.getByTestId('actions'),
+			props: {
+				label: 'Message actions',
+				items: [
+					{
+						id: 'reply', kind: 'split', label: 'Reply', menuLabel: 'Reply options',
+						splitItems: [{ id: 'all', label: 'Reply all' }]
+					},
+					{ id: 'archive', label: 'Archive' }
+				]
+			}
+		});
+		const toolbar = screen.getByRole('toolbar', { name: 'Message actions' });
+		const primary = screen.getByRole('button', { name: 'Reply' });
+		const trigger = screen.getByRole('button', { name: 'Reply options' });
+		const archive = screen.getByRole('button', { name: 'Archive' });
+		const tabStops = () => Array.from(toolbar.querySelectorAll('[tabindex="0"]'));
+		expect(tabStops()).toEqual([primary]);
+		primary.focus();
+		await fireEvent.keyDown(primary, { key: 'ArrowRight', isComposing: true });
+		expect(primary).toHaveFocus();
+		await fireEvent.keyDown(primary, { key: 'ArrowRight' });
+		expect(trigger).toHaveFocus();
+		expect(tabStops()).toEqual([trigger]);
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		const item = screen.getByRole('menuitem', { name: 'Reply all' });
+		await fireEvent.keyDown(item, { key: 'ArrowRight' });
+		expect(item).toHaveFocus();
+		await fireEvent.keyDown(item, { key: 'Escape' });
+		expect(onClose).not.toHaveBeenCalled();
+		expect(trigger).toHaveFocus();
+		expect(tabStops()).toEqual([trigger]);
+		await fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+		expect(archive).toHaveFocus();
+		expect(tabStops()).toEqual([archive]);
+		await fireEvent.keyDown(archive, { key: 'Tab' });
+		expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('respects composition and Escape ownership for %s items', async (kind) => {
+		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown', keyCode: 229 });
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		const menu = screen.getByRole('menu', { name: 'Options' });
+		const first = screen.getByRole('menuitem', { name: 'One' });
+		expect(first).toHaveFocus();
+		await fireEvent.keyDown(first, { key: 'ArrowDown', isComposing: true });
+		expect(first).toHaveFocus();
+		expect(await fireEvent.keyDown(first, { key: 'Escape', isComposing: true })).toBe(true);
+		expect(await fireEvent.keyDown(first, { key: 'Escape', keyCode: 229 })).toBe(true);
+		const canceled = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+		canceled.preventDefault();
+		await fireEvent(first, canceled);
+		expect(first).toHaveFocus();
+
+		const dismiss = vi.fn();
+		const unregister = registerEscapeLayer(dismiss);
+		try {
+			await fireEvent.keyDown(first, { key: 'Escape' });
+			expect(dismiss).toHaveBeenCalledTimes(1);
+			expect(menu).toBeInTheDocument();
+			expect(trigger).toHaveAttribute('aria-expanded', 'true');
+		} finally {
+			unregister();
+		}
+		await fireEvent.keyDown(first, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(trigger).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('releases the %s Escape layer when actions become unavailable', async (kind) => {
+		const command = dropdownCommand(kind);
+		const { rerender } = render(CommandBar, { label: 'Actions', items: [command] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		await fireEvent.click(trigger);
+		expect(trigger).toHaveAttribute('aria-expanded', 'true');
+		expect(hasActiveEscapeLayer()).toBe(true);
+
+		const unavailable = kind === 'menu' ? { disabled: true } : { splitItems: [] };
+		await rerender({ label: 'Actions', items: [{ ...command, ...unavailable }] });
+		expect(trigger).toBeDisabled();
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(hasActiveEscapeLayer()).toBe(false);
 	});
 
 	it('enforces at most one primary button on the visible toolbar', () => {

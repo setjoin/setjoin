@@ -261,6 +261,39 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
         if name == "people-boolean-filter" {
             directory_contract::domain_filters(&mut socket).await;
         }
+        let target = match name {
+            "compare-true" => Some((9342022_i64, "bob-alias@ldap1.test")),
+            "groups-compare" => Some((9342031, "team@ldap1.test")),
+            "resources-compare" => Some((9342032, "room@ldap1.test")),
+            _ => None,
+        };
+        if let Some((mailbox, mail)) = target {
+            // Keep the original Bind across committed changes. Check hidden and
+            // disabled separately, then ensure visibility can be restored.
+            for (hidden, enabled, visible) in [
+                (false, true, true),
+                (true, true, false),
+                (false, false, false),
+                (false, true, true),
+            ] {
+                let changed = owner
+                    .execute(
+                        "UPDATE mailboxes SET hidden_from_gal=$2, enabled=$3 \
+                         WHERE id=$1 AND domain_id=9342001",
+                        &[&mailbox, &hidden, &enabled],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(changed, 1);
+                directory_contract::mailbox_visibility(
+                    &mut socket,
+                    client::decode(&requests[1]),
+                    mail,
+                    visible,
+                )
+                .await;
+            }
+        }
         if matches!(name, "compare-true" | "groups-compare") {
             let mut bad = client::decode(&requests[1]);
             bad.msgid = 527;

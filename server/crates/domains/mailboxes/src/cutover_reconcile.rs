@@ -5,7 +5,7 @@
 
 use crate::write_fence::{
     FenceCheckpoint, FenceError, FenceScope, FenceVersion, JournalRecord, MailboxFence, Protocol,
-    Sha256Digest, SignedCutover,
+    Sha256Digest, SignedCutover, TargetWrite,
 };
 use serde::Serialize;
 use setjoin_contracts::go_time::parse_rfc3339_jiff;
@@ -286,6 +286,39 @@ pub fn source_checkpoint(
     ))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateImageMismatch {
+    ZeroObjectId,
+    MissingAfter,
+    ZeroAfter,
+    ObjectId,
+    After,
+    ObjectIdAndAfter,
+}
+
+// A PostgreSQL locator and row digest cannot substitute for either logical
+// field. Keep the diagnostic free of identifiers and message contents.
+fn check_create_image(
+    write: &TargetWrite,
+    delivery_id: DeliveryId,
+    logical_image: Sha256Digest,
+) -> Result<(), CreateImageMismatch> {
+    use CreateImageMismatch::*;
+    if write.object_id == [0; 16] {
+        return Err(ZeroObjectId);
+    }
+    let after = write.after.ok_or(MissingAfter)?;
+    if after == [0; 32] {
+        return Err(ZeroAfter);
+    }
+    match (write.object_id == delivery_id, after == logical_image) {
+        (true, true) => Ok(()),
+        (false, true) => Err(ObjectId),
+        (true, false) => Err(After),
+        (false, false) => Err(ObjectIdAndAfter),
+    }
+}
+
 /// Verify the entire cutover at an independently pinned version. Requesting
 /// rollback additionally requires a lossless restored source and an admissible
 /// inverse plan. A successful report grants no live write permission.
@@ -337,14 +370,12 @@ pub fn verify(
         .map_err(Error::Fence)?;
     let messages = inventory(expected.scope, evidence.source.iter().chain(evidence.delta))?;
     for (record, message) in evidence.ledger.iter().zip(evidence.delta) {
-        let write = record.write;
-        if write.protocol != Protocol::Smtp
-            || write.before.is_some()
-            || write.object_id != message.delivery_id
-            || write.after != Some(message.image_sha256()?)
-        {
+        let write = &record.write;
+        if write.protocol != Protocol::Smtp || write.before.is_some() {
             return Err(Error::LedgerMismatch);
         }
+        check_create_image(write, message.delivery_id, message.image_sha256()?)
+            .map_err(|_| Error::LedgerMismatch)?;
     }
     compare(expected.scope, &messages, evidence.destination)?;
     let rollback_permitted = rollback.is_some();

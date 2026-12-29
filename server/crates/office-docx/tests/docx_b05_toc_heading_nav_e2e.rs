@@ -4,7 +4,7 @@ mod support;
 use setjoin_office_docx::toc::{
     Engine, Error, Problem, MAX_ENTRIES, MAX_FIELDS, MAX_HEADINGS, MAX_INSTRUCTION_BYTES,
 };
-use support::{document_text, package_with_body};
+use support::{document_text, package_with_body, WML};
 
 const BEGIN: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#;
 const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
@@ -73,6 +73,102 @@ fn field_selection_and_remapping_leave_the_full_outline_navigable() -> Result<()
         assert_eq!(report.at(0, paragraph), None);
     }
     assert_eq!(report.at(usize::MAX, 3), None);
+    let stable = engine.refresh(&copy.docx)?;
+    assert_eq!(stable.passes, 1);
+    assert_eq!(stable.docx, copy.docx);
+    Ok(())
+}
+
+#[test]
+fn nested_bookmark_end_cannot_validate_a_split_page_reference() -> Result<(), Error> {
+    let misplaced = r#"<w:rPr><w:bookmarkEnd w:id="1"/></w:rPr>"#;
+    let input = package_with_body(&format!(
+        r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>
+            {BEGIN}<w:r><w:instrText>TOC</w:instrText></w:r>{SEPARATE}
+            <w:r><w:t>Intro</w:t><w:tab/></w:r>{BEGIN}
+            <w:r><w:instrText> PAGEREF _Toc</w:instrText></w:r>
+            <w:r><w:instrText>Intro</w:instrText></w:r>
+            <w:r><w:instrText> \h </w:instrText></w:r>{SEPARATE}
+            <w:r><w:t>1</w:t></w:r>{END}{END}</w:p>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+            <w:bookmarkStart w:id="1" w:name="_TocIntro"/>
+            <w:r>{misplaced}<w:t>Intro</w:t></w:r></w:p>"#
+    ));
+    let engine = Engine::default();
+    let before = engine.inspect(&input)?;
+    assert_eq!(before.headings[0].bookmark, None);
+    assert_eq!(before.diagnostics.len(), 1);
+    let broken = &before.diagnostics[0];
+    assert_eq!(broken.problem, Problem::BrokenTarget);
+    assert_eq!(broken.target.as_deref(), Some("_TocIntro"));
+    let original = document_text(&input);
+    assert_eq!(Some(broken.byte), original.find("<w:instrText> PAGEREF"));
+
+    let copy = engine.refresh(&input)?;
+    assert_eq!(copy.input_diagnostics, before.diagnostics);
+    assert!(document_text(&copy.docx).contains(misplaced));
+    let report = engine.inspect(&copy.docx)?;
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.by_bookmark("_TocIntro"), None);
+    assert_eq!(report.headings[0].bookmark.as_deref(), Some("_Toc2"));
+    let entry = &report.fields[0].entries[0];
+    assert_eq!(entry.page_ref, report.headings[0].bookmark);
+    assert_eq!(engine.refresh(&copy.docx)?.docx, copy.docx);
+    Ok(())
+}
+
+#[test]
+fn renamed_and_deleted_headings_refresh_in_nested_namespace_scopes() -> Result<(), Error> {
+    // The cached paragraphs restore w locally. Only a survives their replacement,
+    // and the inner heading control shadows a in turn.
+    let input = package_with_body(&format!(
+        r#"<w:sdt xmlns:a="{WML}"><a:sdtContent xmlns:w="urn:outer">
+          <w:p xmlns:w="{WML}"><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>
+            {BEGIN}<w:r><w:instrText>TOC \h</w:instrText></w:r>{SEPARATE}
+            <w:hyperlink w:anchor="_TocKeep">
+              <w:r><w:t>Old</w:t><w:tab/><w:t>1</w:t></w:r></w:hyperlink>
+          </w:p>
+          <w:p xmlns:w="{WML}"><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>
+            <w:hyperlink w:anchor="_Toc1">
+              <w:r><w:t>Gone</w:t><w:tab/><w:t>1</w:t></w:r></w:hyperlink>
+            {END}</w:p>
+          <b:sdt xmlns:b="{WML}" xmlns:a="urn:inner"><b:sdtContent>
+            <b:p><b:pPr><b:pStyle b:val="Heading1"/></b:pPr>
+              <b:bookmarkStart b:id="7" b:name="_TocKeep"/>
+              <b:r><b:t>New w:title &amp; notes</b:t></b:r><b:bookmarkEnd b:id="7"/></b:p>
+            <b:p><b:pPr><b:pStyle b:val="Heading1"/></b:pPr><b:r><b:t>Replacement</b:t></b:r></b:p>
+          </b:sdtContent></b:sdt>
+        </a:sdtContent></w:sdt>"#
+    ));
+    let engine = Engine::default();
+    let before = engine.inspect(&input)?;
+    assert_eq!(before.diagnostics.len(), 2);
+    let stale = &before.diagnostics[0];
+    assert_eq!(stale.problem, Problem::StaleEntry);
+    assert_eq!(stale.target.as_deref(), Some("_TocKeep"));
+    let broken = &before.diagnostics[1];
+    assert_eq!(broken.problem, Problem::BrokenTarget);
+    assert_eq!(broken.target.as_deref(), Some("_Toc1"));
+    let copy = engine.refresh(&input)?;
+    assert_eq!(copy.input_diagnostics, before.diagnostics);
+    let xml = document_text(&copy.docx);
+    assert!(xml.contains(r#"<a:hyperlink a:anchor="_TocKeep">"#));
+    assert!(xml.contains(r#"<b:bookmarkStart b:id="2" b:name="_Toc2"/>"#));
+    let original_bindings = document_text(&input).matches("xmlns:").count();
+    assert_eq!(xml.matches("xmlns:").count() + 2, original_bindings);
+    assert!(!xml.contains("Gone"));
+    let report = engine.inspect(&copy.docx)?;
+    assert_eq!(report, copy.report);
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.by_bookmark("_Toc1"), None);
+    let entries = &report.fields[0].entries;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].text, "New w:title & notes");
+    assert_eq!(entries[1].text, "Replacement");
+    for (entry, name) in entries.iter().zip(["_TocKeep", "_Toc2"]) {
+        assert_eq!(entry.hyperlink.as_deref(), Some(name));
+        assert_eq!(entry.page_ref, entry.hyperlink);
+    }
     let stable = engine.refresh(&copy.docx)?;
     assert_eq!(stable.passes, 1);
     assert_eq!(stable.docx, copy.docx);

@@ -1,7 +1,8 @@
 //! Preserve the author's headers and all framing, replacing only selected
 //! decoded text leaves. Failure returns no partially rewritten message.
 use crate::{
-    header_split, header_value, parse_media_type, rewrite_parts, TransferEncoding, TransferError,
+    content_id, first_field, header_lines, header_split, header_value, parse_media_type,
+    unfold_headers, walk::rewrite_with_id, MimeLimits, TransferEncoding, TransferError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +33,10 @@ impl std::fmt::Display for RewriteError {
 impl std::error::Error for RewriteError {}
 
 fn validate(headers: &[u8]) -> Result<(), RewriteError> {
-    for (number, line) in headers.split(|b| *b == b'\n').enumerate() {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if headers.is_empty() {
+        return Err(RewriteError::Headers);
+    }
+    for (number, line) in header_lines(headers).enumerate() {
         if line.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127) {
             return Err(RewriteError::Headers);
         }
@@ -66,12 +69,17 @@ pub fn rewrite_text_parts(
     raw: &[u8],
     replace: &mut impl FnMut(TextPart, &[u8]) -> Result<Option<Vec<u8>>, RewriteError>,
 ) -> Result<Vec<u8>, RewriteError> {
+    if raw.len() > MimeLimits::MAX.max_wire_bytes {
+        return Err(RewriteError::Headers);
+    }
     let (end, sep) = header_split(raw).ok_or(RewriteError::Headers)?;
     let headers = &raw[..end];
     validate(headers)?;
     let body = &raw[end + sep..];
-    let content = header_value(headers, "Content-Type");
-    let kind = media(&content)?;
+    let fields = unfold_headers(headers);
+    let id = content_id(&fields).map_err(|_| RewriteError::Headers)?;
+    let content = first_field(&fields, "Content-Type");
+    let kind = media(content)?;
     let mut leaf =
         |headers: &[u8], body: &[u8], kind: &[u8]| -> Result<Option<Vec<u8>>, RewriteError> {
             let part = match kind {
@@ -82,11 +90,17 @@ pub fn rewrite_text_parts(
             let cte = header_value(headers, "Content-Transfer-Encoding");
             let encoding = TransferEncoding::parse(&cte).map_err(RewriteError::Transfer)?;
             let decoded = encoding.decode(body).map_err(RewriteError::Transfer)?;
-            Ok(replace(part, &decoded)?.map(|output| encoding.encode(&output)))
+            let Some(output) = replace(part, &decoded)? else {
+                return Ok(None);
+            };
+            if output.len() > MimeLimits::MAX.max_wire_bytes {
+                return Err(RewriteError::InvalidText);
+            }
+            Ok(Some(encoding.encode(&output)))
         };
     let output = if kind.starts_with(b"multipart/") {
         let mut error = None;
-        let data = rewrite_parts(&content, body, &mut |headers, bytes| {
+        let data = rewrite_with_id(id, content, body, &mut |headers, bytes| {
             if error.is_some() {
                 return None;
             }
@@ -110,5 +124,8 @@ pub fn rewrite_text_parts(
     } else {
         return Ok(raw.to_vec());
     };
+    if output.len() > MimeLimits::MAX.max_wire_bytes - (end + sep) {
+        return Err(RewriteError::InvalidText);
+    }
     Ok([&raw[..end + sep], &output].concat())
 }

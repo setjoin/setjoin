@@ -1,8 +1,8 @@
+import { pdfAdmissionState } from '$lib/components/office/pdf-admission/admission';
 import { envelopeModel, type EnvelopeEvidence } from '$lib/components/pdfset/envelope-status/envelopeModel';
 import type { components } from '$lib/edge/schema';
 import type { Locale } from '$lib/i18n';
-import { redactionStatus } from '$lib/pdf/operations';
-import type { RedactionEvidence, RedactionStatus } from '$lib/pdf/types';
+import type { RedactionEvidence } from '$lib/pdf/types';
 
 type Protection = components['schemas']['Drive.DriveVersionProtection'];
 type CopyEvidence = RedactionEvidence & {
@@ -43,17 +43,6 @@ interface SessionScope {
 	discoveryRevision: number;
 }
 
-function copyStatus(version: PdfPageContext['version']): RedactionStatus {
-	const { redaction, copySha256 } = version;
-	if (redaction?.visualOnly !== undefined && redaction.visualOnly !== false) {
-		return 'rejected_faux_overlay';
-	}
-	const status = redactionStatus(redaction);
-	if (status !== 'verified_zero_text') return status;
-	return typeof copySha256 === 'string' && /^[a-f0-9]{64}$/.test(copySha256) &&
-		redaction?.audit?.copySha256 === copySha256 ? status : 'pending_true_burn';
-}
-
 export function pdfPageState(
 	features: Record<string, unknown> | undefined,
 	session: SessionScope,
@@ -72,19 +61,22 @@ export function pdfPageState(
 		!Number.isSafeInteger(session.discoveryRevision) || context.discoveryRevision !== session.discoveryRevision ||
 		!Number.isSafeInteger(tenantId) || tenantId <= 0 || version?.tenantId !== tenantId ||
 		!Number.isSafeInteger(versionId) || versionId <= 0 || protection?.versionId !== versionId ||
-		version.authorized !== true || typeof version.signed !== 'boolean' ||
-		(version.admission !== 'SafeEditable' && version.admission !== 'ReadOnly') ||
 		typeof protection.deleteProtected !== 'boolean' || typeof protection.legalHoldActive !== 'boolean' ||
 		typeof protection.wormActive !== 'boolean' || typeof protection.effectiveDeleteProtected !== 'boolean') {
 		return { kind: 'unavailable' } as const;
 	}
 
-	const readOnly = version.admission === 'ReadOnly' || version.signed;
+	const checks = pdfAdmissionState(version);
+	if (checks.admission === 'Rejected') return { kind: 'unavailable' } as const;
+	const readOnly = checks.admission === 'ReadOnly';
 	const protectedVersion = protection.deleteProtected || protection.legalHoldActive ||
 		protection.wormActive || protection.effectiveDeleteProtected;
-	const redaction = copyStatus(version);
-	const verifiedCopy = !readOnly && redaction === 'verified_zero_text';
-	const envelope = version.outerEnvelope;
+	const { redaction, copyGatePassed: verifiedCopy } = checks;
+	const evidence = version.signed ? context.envelopeEvidence : undefined;
+	const { status } = envelopeModel({ featureEnabled: features.pdfset, evidence });
+	// Keep failure details, but never show a positive badge without both outer proofs.
+	const envelopeEvidence = checks.envelope === 'preserved' || status === 'tampered' || status === 'wrong_key'
+		? evidence : undefined;
 	const requests: Partial<Record<PdfAction, () => void>> = {};
 	if (!readOnly && !protectedVersion) {
 		requests.deleteVersion = context.request?.deleteVersion;
@@ -96,12 +88,8 @@ export function pdfPageState(
 	}
 	return {
 		kind: 'document', readOnly, protectedVersion, redaction, requests,
-		signed: version.signed,
-		envelopeVerified: version.signed && envelope?.encrypted === true &&
-			envelope.signatureBytesPreserved === true && envelopeModel({
-				featureEnabled: features.pdfset,
-				evidence: context.envelopeEvidence
-			}).status === 'unwrapped_verified'
+		signed: version.signed, envelopeEvidence,
+		envelopeVerified: checks.envelope === 'preserved' && status === 'unwrapped_verified'
 	} as const;
 }
 

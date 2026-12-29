@@ -2025,12 +2025,14 @@ BEGIN
          '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630', 1),
         ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
          'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407', 3),
+        ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
+         '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8', 0),
         ('public.mail_external_approval_decide(bigint,bigint,text,text)',
-         'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7', 0),
+         'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2', 0),
         ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
-         '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba', 0),
+         'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
-         '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2', 5),
+         '1fe5b3b7181f2f8c876a5b0e3bb36261769f13bb7fe76f61b920bf15bfc27e53', 5),
         ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
          '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e', 0),
         ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
@@ -2086,7 +2088,7 @@ BEGIN
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
          OR (p.proname IN ('drive_file_lock','import_message','migration_apply_mail_object_v2','migration_apply_mail_object',
                            'drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
-                           'jmap_email_submission_get','jmap_email_submission_query','mail_external_approval_decide',
+                           'jmap_email_submission_get','jmap_email_submission_query','mail_deliver_attributed_v3','mail_external_approval_decide',
                            'rule_apply_action','send','smtp_submission_reserve','smtp_submission_send','smtp_submit_resolved')
              AND (p.proisstrict OR p.provolatile<>'v'
                   OR p.proretset IS DISTINCT FROM (p.proname IN ('smtp_submission_send','smtp_submit_resolved'))

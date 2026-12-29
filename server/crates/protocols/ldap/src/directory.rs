@@ -372,13 +372,13 @@ fn search_query(
         ),
         "groups" => (
             "SELECT m.display_name,m.email FROM distribution_groups dg \
-             JOIN mailboxes m ON m.id=dg.mailbox_id WHERE TRUE"
+             JOIN mailboxes m ON m.id=dg.mailbox_id WHERE m.enabled AND NOT m.hidden_from_gal"
                 .to_owned(),
             "m.display_name",
         ),
         "resources" => (
             "SELECT display_name,email FROM mailboxes \
-             WHERE resource_type IS NOT NULL AND enabled=TRUE"
+             WHERE resource_type IS NOT NULL AND enabled AND NOT hidden_from_gal"
                 .to_owned(),
             "display_name",
         ),
@@ -722,11 +722,12 @@ impl Server {
             "groups" => {
                 "SELECT LOWER(m.display_name),LOWER(m.email),'','','','' \
                  FROM distribution_groups dg JOIN mailboxes m ON m.id=dg.mailbox_id \
-                 WHERE LOWER(m.display_name)=LOWER($1) LIMIT 1"
+                 WHERE m.enabled AND NOT m.hidden_from_gal \
+                 AND LOWER(m.display_name)=LOWER($1) LIMIT 1"
             }
             "resources" => {
                 "SELECT LOWER(display_name),LOWER(email),'','','','' FROM mailboxes \
-                 WHERE resource_type IS NOT NULL AND enabled=TRUE \
+                 WHERE resource_type IS NOT NULL AND enabled AND NOT hidden_from_gal \
                  AND LOWER(display_name)=LOWER($1) LIMIT 1"
             }
             "contacts" => {

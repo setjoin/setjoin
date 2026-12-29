@@ -1,9 +1,11 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type {
 	PdfCommand, PdfHistory, PdfPageRef, PdfPages, RedactionEvidence, RedactionStatus
 } from './types';
 
 function pageAt(pages: PdfPages, index: number): PdfPageRef {
-	if (!Number.isSafeInteger(index) || index < 0 || index >= pages.length) {
+	if (!Array.isArray(pages) || !Number.isSafeInteger(index) || index < 0 || index >= pages.length ||
+		!Object.hasOwn(pages, index) || !pages[index]) {
 		throw new RangeError('Page index outside the page list');
 	}
 	return pages[index];
@@ -35,18 +37,24 @@ export function toggleDeletePage(pages: PdfPages, index: number): PdfPages {
 }
 
 export function createHistory(pages: PdfPages): PdfHistory {
-	const ids = new Set<string>();
-	const present = Array.from(pages, (page) => {
-		if (!page || typeof page.id !== 'string' || !page.id.trim() || ids.has(page.id)) {
+	if (!Array.isArray(pages)) throw new TypeError('Expected a page list');
+	const ids = new SvelteSet<string>();
+	const present: PdfPageRef[] = [];
+	for (let i = 0; i < pages.length; i++) {
+		if (!Object.hasOwn(pages, i)) throw new TypeError('Missing page');
+		const page: PdfPageRef = pages[i];
+		if (!page) throw new TypeError('Missing page');
+		const { id, sourceIndex, rotationDeg, deleted } = page;
+		if (typeof id !== 'string' || !id.trim() || ids.has(id)) {
 			throw new TypeError('Each page needs a unique non-empty ID');
 		}
-		if (!Number.isSafeInteger(page.sourceIndex) || page.sourceIndex < 0 ||
-			![0, 90, 180, 270].includes(page.rotationDeg) || typeof page.deleted !== 'boolean') {
+		if (!Number.isSafeInteger(sourceIndex) || sourceIndex < 0 ||
+			![0, 90, 180, 270].includes(rotationDeg) || typeof deleted !== 'boolean') {
 			throw new TypeError('Invalid page metadata');
 		}
-		ids.add(page.id);
-		return { ...page };
-	});
+		ids.add(id);
+		present.push({ id, sourceIndex, rotationDeg, deleted });
+	}
 	return { past: [], present, future: [] };
 }
 

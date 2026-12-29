@@ -273,8 +273,14 @@ pub enum Resolution<T> {
 
 use Resolution::*;
 
+#[derive(Clone, Copy)]
+enum Claim {
+    Unique(i64),
+    Disputed([i64; 2]),
+}
+
 pub struct LegacyExchangeDnResolver<'a> {
-    dns: HashMap<(i64, String), Resolution<i64>>,
+    dns: HashMap<(i64, String), Claim>,
     primaries: HashMap<(i64, i64), Option<&'a str>>,
 }
 
@@ -325,8 +331,8 @@ impl<'a> LegacyExchangeDnResolver<'a> {
                 let owners = if is_dn { &mut dns } else { &mut other };
                 let claim = owners
                     .entry((tenant_id, entry.key()))
-                    .or_insert(Resolved(id));
-                if let Resolved(owner) = *claim {
+                    .or_insert(Claim::Unique(id));
+                if let Claim::Unique(owner) = *claim {
                     // The same owner can list its active DN as an X500 proxy.
                     if owner == id {
                         continue;
@@ -338,7 +344,7 @@ impl<'a> LegacyExchangeDnResolver<'a> {
                             claimant: id,
                         });
                     }
-                    *claim = Ambiguous;
+                    *claim = Claim::Disputed([owner, id]);
                 }
             }
         }
@@ -348,6 +354,27 @@ impl<'a> LegacyExchangeDnResolver<'a> {
     /// Look up a bare LegacyExchangeDN, X500 proxy or encapsulated SMTP
     /// address within one tenant. Never fall back to an SMTP alias.
     pub fn resolve(&self, tenant_id: i64, target: &str) -> Result<Resolution<i64>, ProxyError> {
+        Ok(match self.matching_owners(tenant_id, target)? {
+            [] => NotFound,
+            [id] => Resolved(*id),
+            _ => Ambiguous,
+        })
+    }
+
+    /// NSPI counts distinct visible owners, including those without a primary.
+    /// Two suffice to establish ambiguity. Never select the first for delivery.
+    pub fn directory_candidates(
+        &self,
+        tenant_id: i64,
+        target: &str,
+    ) -> Result<impl ExactSizeIterator<Item = Option<&'a str>> + '_, ProxyError> {
+        Ok(self
+            .matching_owners(tenant_id, target)?
+            .iter()
+            .map(move |&id| self.primaries.get(&(tenant_id, id)).copied().flatten()))
+    }
+
+    fn matching_owners(&self, tenant_id: i64, target: &str) -> Result<&[i64], ProxyError> {
         if tenant_id <= 0 {
             return Err(InvalidRecipient);
         }
@@ -371,7 +398,11 @@ impl<'a> LegacyExchangeDnResolver<'a> {
             return Err(InvalidDn);
         };
         let key = legacy_dn(dn)?.to_ascii_lowercase();
-        Ok(self.dns.get(&(tenant_id, key)).copied().unwrap_or(NotFound))
+        Ok(match self.dns.get(&(tenant_id, key)) {
+            None => &[],
+            Some(Claim::Unique(owner)) => std::slice::from_ref(owner),
+            Some(Claim::Disputed(owners)) => owners,
+        })
     }
 
     /// Route only uniquely owned reply targets to a current primary.
@@ -717,6 +748,9 @@ mod tests {
         ];
         let resolver = LegacyExchangeDnResolver::build(&rows)?;
         assert_eq!(resolver.resolve(1, "/o=new/cn=ADA")?, Resolved(7));
+        assert!(resolver
+            .directory_candidates(1, "/o=new/cn=ADA")?
+            .eq([Some("Current@example.org")]));
         assert_eq!(resolver.resolve(2, "/o=new/cn=ADA")?, NotFound);
         for target in [
             format!("x500:  {}  ", DN.to_ascii_uppercase()),
@@ -780,6 +814,7 @@ mod tests {
                 let resolver = LegacyExchangeDnResolver::from_snapshot(snapshot)?;
                 assert_eq!(resolver.resolve(1, DN)?, Ambiguous);
                 assert_eq!(resolver.reply_address_for_x500(1, ADDRESS)?, Ambiguous);
+                assert_eq!(resolver.directory_candidates(1, ADDRESS)?.len(), 2);
             }
             rows.reverse();
         }

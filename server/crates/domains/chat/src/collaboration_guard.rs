@@ -541,15 +541,21 @@ mod tests {
         let first = guard.admit(LOCAL.binding)?;
         let second = guard.admit(LOCAL.binding)?;
         let peer = guard.admit(PEER.binding)?;
-        guard.revoke(LOCAL.binding);
+        let actions = [read(Internal), PostText(Internal)];
+        for session in [&first, &second] {
+            for action in actions {
+                guard.authorize(session, LOCAL.binding, action)?;
+            }
+        }
         guard.revoke(LOCAL.binding);
         for session in [&first, &second] {
+            // Dispatch must stop before either transport observes eviction.
+            for action in actions {
+                assert_eq!(guard.authorize(session, LOCAL.binding, action), Err(Denied));
+            }
             assert_eq!(session.eviction.try_recv(), Err(Disconnected));
-            assert_eq!(
-                guard.authorize(session, LOCAL.binding, read(Internal)),
-                Err(Denied)
-            );
         }
+        guard.revoke(LOCAL.binding);
         assert_eq!(guard.admit(LOCAL.binding).err(), Some(Denied));
         guard.authorize(&peer, PEER.binding, read(SharedWith(8)))?;
         drop(guard);

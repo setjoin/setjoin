@@ -588,6 +588,40 @@ mod tests {
     }
 
     #[test]
+    fn dual_review_resume_keeps_the_outstanding_cursor_until_owner_acknowledges() {
+        let f = Fixture::new(DualReview);
+        let owner = access(&f.grant, OWNER);
+        let reviewer = access(&f.grant, REVIEWER);
+        let mut guard = f.approved();
+        let first = guard.cursor();
+        assert_eq!(guard.draft(owner, first).unwrap().draft.row_index, 2);
+        assert_eq!(guard.acknowledge(owner, first), Ok(true));
+
+        let pending = guard.cursor();
+        assert_eq!(guard.draft(owner, pending).unwrap().draft.row_index, 3);
+        guard.set_paused(owner, pending, true).unwrap();
+        assert_eq!(
+            guard.set_paused(reviewer, pending, false),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            guard.set_paused(owner, first, false),
+            Err(Error::WrongCursor)
+        );
+        assert_eq!(guard.stage(), Stage::Paused);
+        for _ in 0..2 {
+            guard.set_paused(owner, pending, false).unwrap();
+            assert_eq!(guard.cursor(), pending);
+            assert_eq!(guard.acknowledge(owner, first), Ok(false));
+        }
+        // A receipt from before the pause is sufficient without reissuing the draft.
+        assert_eq!(guard.acknowledge(owner, pending), Ok(true));
+        assert_eq!(guard.acknowledge(owner, pending), Ok(false));
+        assert_eq!(guard.cursor().acknowledged(), 2);
+        assert_eq!(guard.stage(), Stage::Complete);
+    }
+
+    #[test]
     fn cap_counts_the_entire_batch_and_never_truncates() {
         let mut f = Fixture::new(SelfConfirm);
         for cap in [0, 1, 1_001, usize::MAX] {

@@ -1,5 +1,5 @@
 import { EDGE_DEFAULT_ALLOW_STATUSES, createEdgeClient, toEdgeProblemError, type components } from '$lib/edge/client';
-import { validTreeVersion, type Attachment, type Mutation, type Note } from './types';
+import { validConflictCopy, validTreeVersion, type Attachment, type Mutation, type Note } from './types';
 
 const edge = createEdgeClient({ cache: 'no-store', timeoutMs: 120_000,
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403] });
@@ -14,13 +14,30 @@ function result<T>({ data, error, response }: Result<T>): T {
 	return data;
 }
 
-function mutation(res: Result<Mutation>): Mutation {
+function saveReceipt(res: Result<Mutation>, pageId: string, baseRevision: number): Mutation {
+	// Only a stale PATCH can commit a sibling. The problem instance omits the /api mount.
 	const problem = res.error;
-	if (res.response.status === 409 && problem && typeof problem === 'object'
-		&& 'conflictCopyId' in problem && typeof problem.conflictCopyId === 'string') {
-		return { outcome: 'conflict_copy', pageId: problem.conflictCopyId };
+	if (res.response.status === 409) {
+		const code = problem && typeof problem === 'object' && 'code' in problem ? problem.code : undefined;
+		if (code === 'notes_tree_conflict' || code === 'notes_idempotency_conflict') {
+			throw toEdgeProblemError(problem, res.response);
+		}
+		if (!problem || typeof problem !== 'object' || code !== 'notes_revision_conflict'
+			|| !('status' in problem) || problem.status !== 409
+			|| !('instance' in problem) || problem.instance !== `/notes/${pageId}`
+			|| !validConflictCopy(problem, pageId, baseRevision)) {
+			// An uncertain outcome must keep the original draft and idempotency key.
+			throw new Error('Invalid note conflict receipt');
+		}
+		const { currentRevision, conflictCopyId, conflictCopyRevision } = problem;
+		return { outcome: 'conflict_copy', pageId: conflictCopyId, conflictCopyId, conflictCopyRevision, currentRevision };
 	}
-	return result(res);
+	const receipt = result(res);
+	if ((receipt?.outcome !== 'saved' && receipt?.outcome !== 'unchanged') || receipt.pageId !== pageId
+		|| receipt.conflictCopyId !== undefined || receipt.conflictCopyRevision !== undefined) {
+		throw new Error('Invalid note save receipt');
+	}
+	return receipt;
 }
 
 function quickReceipt(res: Result<Mutation>, fromMail = false): Mutation {
@@ -77,10 +94,10 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 		}).then(result<components['schemas']['Notes.NoteAttachmentList']>),
 		createBook: (title: string, isShared: boolean) => edge.POST('/api/notes/notebooks', {
 			signal, params: { header }, body: { title, isShared }
-		}).then(mutation),
+		}).then(result<Mutation>),
 		createSection: (id: string, title: string) => edge.POST('/api/notes/notebooks/{id}/sections', {
 			signal, params: { path: { id }, header }, body: { title }
-		}).then(mutation),
+		}).then(result<Mutation>),
 		create: (id: string, body: PageDraft, files: File[]) => {
 			if (files.length && body.parentPageId) throw new Error('Subpages require separate attachment upload');
 			const params = { path: { id }, header };
@@ -89,7 +106,7 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 					signal, params, body: { metadata: body, files }, bodySerializer: () => parts(body, files)
 				})
 				: edge.POST('/api/notes/sections/{id}/pages', { signal, params, body })
-			).then(mutation);
+			).then(result<Mutation>);
 		},
 		move: async (source: MoveSource, body: components['schemas']['Notes.MovePageRequest']) => {
 			const { id: pageId, notebookId, sectionId, parentPageId } = source;
@@ -112,15 +129,15 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 		save: (pageId: string, body: components['schemas']['Notes.SavePageRequest']) =>
 			edge.PATCH('/api/notes/{pageId}', {
 				signal, params: { path: { pageId }, header }, body
-			}).then(mutation),
+			}).then(res => saveReceipt(res, pageId, body.baseRevision)),
 		share: (pageId: string, targetSectionId: string, share: components['schemas']['Notes.NoteShareConfirmation']) =>
 			edge.POST('/api/notes/{pageId}/copy', {
 				signal, params: { path: { pageId }, header }, body: { targetSectionId, share }
-			}).then(mutation),
+			}).then(result<Mutation>),
 		setMember: (id: string, body: components['schemas']['Notes.SetNoteMemberRequest']) =>
 			edge.POST('/api/notes/notebooks/{id}/members', {
 				signal, params: { path: { id }, header }, body
-			}).then(mutation),
+			}).then(result<Mutation>),
 		revoke: (id: string, userId: string, etag: string) =>
 			edge.DELETE('/api/notes/notebooks/{id}/members/{userId}', {
 				signal, params: { path: { id, userId }, header: { ...header, 'If-Match': etag } }
@@ -129,7 +146,7 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 			edge.POST('/api/notes/{pageId}/attachments', {
 				signal, params: { path: { pageId }, header }, body: { metadata: { baseRevision }, files },
 				bodySerializer: () => parts({ baseRevision }, files)
-			}).then(mutation),
+			}).then(result<Mutation>),
 		remove: (pageId: string, attachmentId: string, etag: string) =>
 			edge.DELETE('/api/notes/{pageId}/attachments/{attachmentId}', {
 				signal, params: { path: { pageId, attachmentId }, header: { ...header, 'If-Match': etag } }

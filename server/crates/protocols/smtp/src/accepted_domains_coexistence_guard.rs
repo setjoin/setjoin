@@ -160,6 +160,7 @@ mod tests {
     use crate::{
         accepted_domains::{AcceptedDomain, CoexistenceConnector, DomainKind, RelayHop},
         accepted_domains_router::{AcceptedDomainsRouter, Delivery, DomainRule, Mx, Rejection},
+        envelope::Envelope,
         outbound::tls_connector_profile::{
             RevocationStatus, TlsConnectorProfile, TlsEvidence, TlsMode, TlsSession,
         },
@@ -201,7 +202,7 @@ mod tests {
         }
     }
 
-    const RULES: &[DomainRule<'static>] = &[
+    const RULES: [DomainRule<'static>; 3] = [
         rule("local.mail.example", DomainKind::Authoritative),
         rule("shared.mail.example", DomainKind::InternalRelay),
         rule("remote.mail.example", DomainKind::ExternalRelay),
@@ -215,6 +216,14 @@ mod tests {
 
     impl<'a> Fixture<'a> {
         fn new(connectors: &'a [CoexistenceConnector<'a>]) -> Result<Self, Denial> {
+            Self::with_rules(&RULES, connectors, 2)
+        }
+
+        fn with_rules(
+            rules: &'a [DomainRule<'a>],
+            connectors: &'a [CoexistenceConnector<'a>],
+            max_recipients: usize,
+        ) -> Result<Self, Denial> {
             let entries = [("SMTP", PRIMARY), ("smtp", ALIAS), ("smtp", EXTERNAL)];
             let rows = [(7, 29, Some(PRIMARY), entries.into_iter())];
             let lookup = ProxyAddressLookup::build(7, rows.into_iter(), || {
@@ -223,7 +232,7 @@ mod tests {
             .map_err(|_| Denial::InvalidGrant)?;
             let routes = ProxyRcptRouter::new(
                 BINDING,
-                AcceptedDomainsRouter::new(RULES, connectors),
+                AcceptedDomainsRouter::new(rules, connectors),
                 lookup,
             )
             .map_err(|_| Denial::InvalidGrant)?;
@@ -241,7 +250,7 @@ mod tests {
                     destinations: &["shared.mail.example", "remote.mail.example"],
                 }),
                 allow_ip_literals: false,
-                max_recipients: 2,
+                max_recipients,
                 max_hops: 3,
             })
             .map_err(|_| Denial::InvalidGrant)?;
@@ -342,6 +351,166 @@ mod tests {
 
     fn routing(error: Rejection) -> Denial {
         Denial::Transport(relay::Denial::Routing(proxy_rcpt::Error::Routing(error)))
+    }
+
+    fn authorization(error: rcpt::Rejection) -> Denial {
+        Denial::Transport(relay::Denial::Authorization(error))
+    }
+
+    const LOCAL_DELIVERY: relay::Admission<'static> = relay::Admission {
+        route: RcptRoute::Local {
+            owner: 29,
+            primary: PRIMARY,
+        },
+        relay_hops: None,
+    };
+
+    const VIA_HOST: relay::Admission<'static> = relay::Admission {
+        route: RcptRoute::Relay(Delivery::InternalRelay {
+            connector_id: 23,
+            smart_host: HOST,
+        }),
+        relay_hops: Some(1),
+    };
+
+    #[test]
+    fn mixed_envelope_binds_each_rcpt_to_its_own_delivery() -> Result<(), Denial> {
+        const MX: &str = "mx.remote.example";
+        const REMOTE_MISS: &str = "other@remote.mail.example";
+        const VIA_MX: relay::Admission<'static> = relay::Admission {
+            route: RcptRoute::Relay(Delivery::ExternalRelay {
+                connector_id: 47,
+                mx: MX,
+            }),
+            relay_hops: Some(1),
+        };
+
+        let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned(), MX.to_owned()])
+            .map_err(|_| Denial::InvalidGrant)?
+            .cert;
+        let leaf = cert.der().as_ref();
+        let mut rules = RULES;
+        rules[2].domain.connector_id = Some(47);
+        let internal = connector(leaf);
+        let external = CoexistenceConnector {
+            connector_id: 47,
+            smart_hosts: &[MX],
+            tls_profile: TlsConnectorProfile {
+                mode: TlsMode::DomainValidation { reference: MX },
+                ..internal.tls_profile
+            },
+            ..internal
+        };
+        let connectors = [external, internal];
+        let fixture = Fixture::with_rules(&rules, &connectors, 6)?;
+        let guard = fixture.guard();
+        let smart_host = attempt(leaf);
+        let mx = RelayAttempt {
+            connector_id: 47,
+            host: MX,
+            mx: &[Mx {
+                host: MX,
+                addresses: &[REMOTE],
+            }],
+            ..attempt(leaf)
+        };
+        let mut envelope = Envelope::mail("FROM:<>").expect("null reverse path");
+        let local_only = Trace::Local(&[]);
+        let shared = Trace::Relay(&smart_host);
+        let remote = Trace::Relay(&mx);
+        let wrong_target = routing(Rejection::WrongTarget);
+        let unknown = routing(Rejection::UnknownRecipient);
+        let full = authorization(rcpt::Rejection::TooManyRecipients);
+        // Both connectors cover the wildcard. Even a matching grant and socket
+        // for the adjacent RCPT cannot override the exact domain binding.
+        for (target, trace, grant, expected) in [
+            (PRIMARY, local_only, None, Ok(LOCAL_DELIVERY)),
+            ("other@local.mail.example", shared, Some(23), Err(unknown)),
+            (EXTERNAL, remote, Some(47), Ok(VIA_MX)),
+            (MISS, remote, Some(47), Err(wrong_target)),
+            (ALIAS, shared, Some(23), Ok(LOCAL_DELIVERY)),
+            (MISS, shared, Some(23), Ok(VIA_HOST)),
+            (EXTERNAL, shared, Some(23), Err(wrong_target)),
+            (REMOTE_MISS, remote, Some(47), Ok(VIA_MX)),
+            (ALIAS, local_only, None, Ok(LOCAL_DELIVERY)),
+            (EXTERNAL, remote, Some(47), Err(full)),
+        ] {
+            let recipient = envelope
+                .rcpt(&format!("TO:<{target}> ORCPT=rfc822;{PRIMARY}"))
+                .expect("valid RCPT");
+            let mut request = fixture.request(&recipient.address, trace);
+            request.accepted = envelope.to.len();
+            let live = request.live.as_mut().ok_or(Denial::InvalidGrant)?;
+            live.relay_connector = grant;
+            let result = guard.route(request);
+            assert_eq!(result, expected, "{target}");
+            if result.is_ok() {
+                envelope.accept(recipient);
+            }
+        }
+        assert_eq!(
+            envelope.to,
+            [PRIMARY, EXTERNAL, ALIAS, MISS, REMOTE_MISS, ALIAS]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_envelope_local_admission_never_authorizes_relay() -> Result<(), Denial> {
+        let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()])
+            .map_err(|_| Denial::InvalidGrant)?
+            .cert;
+        let leaf = cert.der().as_ref();
+        let connectors = [connector(leaf)];
+        let fixture = Fixture::new(&connectors)?;
+        let hop = attempt(leaf);
+        let denied = authorization(rcpt::Rejection::RelayDenied);
+        // Let both domains pass the inbound domain check for local delivery.
+        // The final guard must still veto either kind of remote handoff.
+        let names = ["shared.mail.example", "remote.mail.example"];
+        let domains = names.map(|name| rcpt::AcceptedDomain {
+            tenant_id: BINDING.tenant_id,
+            name,
+            verified: true,
+        });
+        let local_only = rcpt::RcptDomainRelayGuard::new(rcpt::Policy {
+            tenant_id: BINDING.tenant_id,
+            generation: BINDING.generation,
+            accepted_domains: &domains,
+            partner: None,
+            allow_ip_literals: false,
+            max_recipients: 2,
+            max_hops: 3,
+        })
+        .map_err(authorization)?;
+        let mut guard = fixture.guard();
+        guard.transport.permissions = &local_only;
+        for tls_active in [false, true] {
+            let mut local = fixture.request(ALIAS, Trace::Local(&[]));
+            local.session.source = Source::Inbound;
+            local.session.tls_active = tls_active;
+            assert_eq!(guard.route(local), Ok(LOCAL_DELIVERY));
+            for target in [MISS, EXTERNAL, "other@unlisted.mail.example"] {
+                let mut next = fixture.request(target, Trace::Relay(&hop));
+                next.accepted = 1;
+                next.session.source = Source::Inbound;
+                next.session.tls_active = tls_active;
+                assert_eq!(guard.route(next), Err(denied), "{target}");
+            }
+        }
+        // Even a verified partner cannot reuse the previous recipient's grant.
+        let partner = fixture.guard();
+        let first = fixture.request(MISS, Trace::Relay(&hop));
+        let grant = first.live;
+        assert_eq!(partner.route(first), Ok(VIA_HOST));
+        let mut next = fixture.request(EXTERNAL, Trace::Relay(&hop));
+        next.accepted = 1;
+        next.live = grant;
+        assert_eq!(partner.route(next), Err(Denial::InvalidGrant));
+        let mut unlisted = fixture.request("other@unlisted.mail.example", Trace::Relay(&hop));
+        unlisted.accepted = 1;
+        assert_eq!(partner.route(unlisted), Err(denied));
+        Ok(())
     }
 
     #[test]

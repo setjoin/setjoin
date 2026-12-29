@@ -9,6 +9,7 @@ pub mod ews_recurrence_canon;
 pub mod recurrence_guard;
 
 const ZERO_UNIX: i64 = -62_135_596_800;
+const INVALID_RRULE: &str = "invalid RRULE";
 
 #[derive(Default, Clone, Debug)]
 pub struct Event {
@@ -24,6 +25,8 @@ pub struct Event {
     pub rrule: String,
     pub sequence: i32,
     pub component: String,
+    /// Explicit VEVENT TRANSP sets free_busy_status to free or busy here.
+    /// An omitted value stays absent, including on detached occurrences.
     pub migration: serde_json::Map<String, serde_json::Value>,
     pub attendees: Vec<serde_json::Value>,
     pub exdates: Vec<i64>,
@@ -135,6 +138,7 @@ pub fn parse_component(data: &str) -> Result<Event, &'static str> {
 }
 
 /// Parse one CalDAV resource, preserving component order for the caller.
+/// The writer calls validate_rrule on the master for detailed wire errors.
 pub fn parse_objects(data: &str) -> Result<Vec<Event>, &'static str> {
     let objects = parse_object_lines(&unfold(data))?;
     let mut masters = objects.iter().filter(|event| event.recurrence_id.is_none());
@@ -299,8 +303,30 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         ev.location = text();
     } else if is("STATUS:") {
         ev.status = strip(line, "STATUS:").to_ascii_lowercase();
-    } else if is("RRULE:") {
-        ev.rrule = strip(line, "RRULE:").to_owned();
+    } else if property == "TRANSP" && ev.component == "VEVENT" {
+        // Omission lets a detached occurrence inherit the saved availability.
+        if ev.migration.contains_key("free_busy_status") {
+            return Err("duplicate TRANSP");
+        }
+        let (_, value) = upper.split_once(unquoted(':')).ok_or("invalid TRANSP")?;
+        let status = match value {
+            "TRANSPARENT" => "free",
+            "OPAQUE" => "busy",
+            _ => return Err("invalid TRANSP"),
+        };
+        ev.migration
+            .insert("free_busy_status".into(), serde_json::json!(status));
+    } else if property == "RRULE" {
+        if !ev.rrule.is_empty() || !is("RRULE:") || is("RRULE:RRULE:") {
+            return Err(INVALID_RRULE);
+        }
+        // Keep an explicit empty property distinguishable from an absent rule
+        // so CalDAV can return the validator's missing-FREQ diagnostic.
+        ev.rrule = line
+            .strip_prefix("RRULE:")
+            .filter(|value| !value.is_empty())
+            .unwrap_or(line)
+            .to_owned();
     } else if is("SEQUENCE:") {
         if let Some((_, value)) = line.split_once(':') {
             if let Ok(n) = value.trim().parse::<i32>() {
@@ -405,41 +431,26 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
             ev.migration
                 .insert("due_at".into(), serde_json::json!(rfc3339(t)));
         }
-    } else if is("DTSTART;VALUE=DATE:") {
-        ev.all_day = true;
-        if let Some(t) = parse_date(strip(line, "DTSTART;VALUE=DATE:")) {
-            ev.start = Some(t);
-        }
-    } else if is("DTSTART;TZID=") {
-        if let Some((name, value)) = line.split_once(':') {
-            let zone = unquote(strip(name, "DTSTART;TZID="));
-            ev.timezone = canonical_tzid(zone).to_owned();
-            if let Some(t) = layout_bare(value).and_then(wall_to_utc(zone)) {
-                ev.start = Some(t);
+    } else if matches!(property, "DTSTART" | "DTEND") {
+        let (name, value) = line.split_once(unquoted(':')).ok_or("invalid endpoint")?;
+        let (date_only, zone) = date_parameters(name, true).ok_or("invalid endpoint parameters")?;
+        let parsed = match (date_only, zone) {
+            (true, Some(_)) => return Err("TZID on DATE"),
+            (true, None) => {
+                ev.all_day = true;
+                parse_date(value)
             }
-        }
-    } else if is("DTSTART:") {
-        if let Some(t) = parse_date_time(strip(line, "DTSTART:")) {
-            ev.start = Some(t);
-        }
-    } else if is("DTEND;VALUE=DATE:") {
-        ev.all_day = true;
-        if let Some(t) = parse_date(strip(line, "DTEND;VALUE=DATE:")) {
-            ev.end = Some(t);
-        }
-    } else if is("DTEND;TZID=") {
-        if let Some((name, value)) = line.split_once(':') {
-            let zone = unquote(strip(name, "DTEND;TZID="));
-            if let Some(t) = layout_bare(value).and_then(wall_to_utc(zone)) {
+            (false, Some(zone)) => layout_bare(value).and_then(wall_to_utc(zone)),
+            (false, None) => parse_date_time(value),
+        };
+        if let Some(t) = parsed {
+            if property == "DTSTART" {
+                ev.timezone = canonical_tzid(zone.unwrap_or("")).to_owned();
+                ev.start = Some(t);
+            } else {
                 ev.end = Some(t);
             }
         }
-    } else if is("DTEND:") {
-        if let Some(t) = parse_date_time(strip(line, "DTEND:")) {
-            ev.end = Some(t);
-        }
-    } else if is("DUE;VALUE=DATE:") {
-        ev.all_day = true;
     }
     // SEQUENCE, ORGANIZER, ATTENDEE, PRIORITY, PERCENT-COMPLETE, COMPLETED and the
     // other DUE forms stay out of subscription JSON.
@@ -726,11 +737,14 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
                 let Ok([event]) = <[Event; 1]>::try_from(objects) else {
                     return (Vec::new(), errors + 1);
                 };
-                if slots != usize::from(event.recurrence_id.is_some()) {
+                if slots != usize::from(event.recurrence_id.is_some())
+                    || (event.component == "VEVENT" && validate_rrule(&event.rrule).is_err())
+                {
                     return (Vec::new(), errors + 1);
                 }
                 events.push(event);
             }
+            Err(INVALID_RRULE) => return (Vec::new(), errors + 1),
             Err(_) if slots > 0 => return (Vec::new(), errors + 1),
             Err(_) => errors += 1,
         }
@@ -880,18 +894,20 @@ fn recurrence_dates(line: &str) -> Option<Vec<i64>> {
         .collect()
 }
 
-fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
+fn date_parameters(name: &str, allow_empty_tzid: bool) -> Option<(bool, Option<&str>)> {
     let (mut form, mut timezone) = (None, None);
     for parameter in name.split(unquoted(';')).skip(1) {
         let (key, value) = parameter.split_once('=')?;
+        let key = key.trim();
         let value = unquote(value.trim());
-        if key.trim().is_empty() || value.is_empty() {
+        let empty_tzid_ok = allow_empty_tzid && key.eq_ignore_ascii_case("TZID");
+        if key.is_empty() || (value.is_empty() && !empty_tzid_ok) {
             return None;
         }
-        if form.is_none() && key.trim().eq_ignore_ascii_case("VALUE") {
+        if form.is_none() && key.eq_ignore_ascii_case("VALUE") {
             form = Some(value);
         }
-        if timezone.is_none() && key.trim().eq_ignore_ascii_case("TZID") {
+        if timezone.is_none() && key.eq_ignore_ascii_case("TZID") {
             timezone = Some(value);
         }
     }
@@ -899,6 +915,11 @@ fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
     if !date_only && form.is_some_and(|value| !value.eq_ignore_ascii_case("DATE-TIME")) {
         return None;
     }
+    Some((date_only, timezone))
+}
+
+fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
+    let (date_only, timezone) = date_parameters(name, false)?;
     let to_utc = wall_to_utc(timezone.unwrap_or(""));
     Some(move |value: &str| {
         if date_only {
@@ -1068,60 +1089,112 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
     if event.uid.is_empty() {
         return Err("missing UID");
     }
+    if event.recurrence_id.is_some() && !event.rrule.is_empty() {
+        return Err("RRULE on detached occurrence");
+    }
+    validate_rrule(&event.rrule).map_err(|_| INVALID_RRULE)?;
     finalize(&mut event);
     Ok(event)
 }
 
-/// Validate that an RFC 5545 RRULE uses only supported frequencies
-/// (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY`), has no duplicate `FREQ=`, and
-/// contains no unsupported sub-day or Easter parts (`BYHOUR`, `BYMINUTE`,
-/// `BYSECOND`, `BYEASTER`). Empty/whitespace-only input is accepted
-/// (non-recurring); an optional leading case-insensitive `RRULE:` prefix is
-/// stripped before parsing (a bare `RRULE:` with no `FREQ` is rejected).
+/// Check date-level wire rules without expanding the series. COUNT and
+/// INTERVAL are positive signed 32-bit integers. COUNT and UNTIL may both
+/// be absent. Blank input means no recurrence. An optional case-insensitive
+/// RRULE: prefix must be followed by a rule with one supported FREQ.
 pub fn validate_rrule(raw: &str) -> Result<(), String> {
-    let mut trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.len() > 4096 {
+        return Err("RRULE exceeds 4096 bytes".to_owned());
+    }
+    if raw.trim().is_empty() {
         return Ok(());
     }
-    if let Some(prefix) = trimmed.get(..6) {
-        if prefix.eq_ignore_ascii_case("RRULE:") {
-            trimmed = trimmed[6..].trim();
-        }
+    if !raw.is_ascii() {
+        return Err("Non-ASCII RRULE".to_owned());
     }
-    let mut freq: Option<String> = None;
-    for segment in trimmed.split(';') {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
+    let upper = raw.to_ascii_uppercase();
+    let body = upper.strip_prefix("RRULE:").unwrap_or(&upper);
+    if body.trim().is_empty() {
+        return Err("RRULE missing required FREQ part".to_owned());
+    }
+    let mut fields = HashMap::new();
+    for segment in body.split(';') {
+        let (key, value) = segment.split_once('=').ok_or("Malformed RRULE part")?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(format!("Invalid RRULE part: {}", key.trim()));
         }
-        let (key_raw, val_raw) = match segment.split_once('=') {
-            Some((k, v)) => (k.trim(), v.trim()),
-            None => (segment, ""),
+        if fields.insert(key, value).is_some() {
+            return Err(format!("Duplicate {key} part in RRULE"));
+        }
+        let valid = match key {
+            "FREQ" => true,
+            "COUNT" | "INTERVAL" => {
+                value.bytes().all(|b| b.is_ascii_digit())
+                    && value.parse::<i32>().is_ok_and(|n| n > 0)
+            }
+            "UNTIL" => {
+                let end = match value.len() {
+                    8 => parse_date(value),
+                    15 => layout_bare(value),
+                    16 => layout_z(value),
+                    _ => None,
+                };
+                end.is_some() && !value.starts_with("0000")
+            }
+            "WKST" => is_weekday(value),
+            "BYDAY" | "BYMONTHDAY" | "BYYEARDAY" | "BYWEEKNO" | "BYMONTH" | "BYSETPOS" => {
+                value.split(',').all(|item| valid_selector(key, item))
+            }
+            _ => return Err(format!("Unsupported RRULE part: {key}")),
         };
-        let key = key_raw.to_ascii_uppercase();
-        match key.as_str() {
-            "FREQ" => {
-                if freq.is_some() {
-                    return Err("Duplicate FREQ part in RRULE".to_owned());
-                }
-                freq = Some(val_raw.to_ascii_uppercase());
-            }
-            "BYHOUR" | "BYMINUTE" | "BYSECOND" | "BYEASTER" => {
-                return Err(format!(
-                    "Unsupported RRULE part: {key} (only DAILY, WEEKLY, MONTHLY, YEARLY \
-                     date-level rules are supported)"
-                ));
-            }
-            _ => {}
+        if !valid {
+            return Err(format!("Invalid RRULE {key}"));
         }
     }
-    match freq.as_deref() {
+    if fields.contains_key("COUNT") && fields.contains_key("UNTIL") {
+        return Err("RRULE cannot contain both COUNT and UNTIL".to_owned());
+    }
+    match fields.get("FREQ").copied() {
         None | Some("") => Err("RRULE missing required FREQ part".to_owned()),
         Some("DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY") => Ok(()),
         Some(other) => Err(format!(
             "Unsupported RRULE frequency: {other} (supported: DAILY, WEEKLY, MONTHLY, YEARLY)"
         )),
     }
+}
+
+fn is_weekday(value: &str) -> bool {
+    matches!(value, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU")
+}
+
+fn valid_selector(key: &str, item: &str) -> bool {
+    let (number, max): (&str, i16) = match key {
+        "BYDAY" => {
+            let Some((ordinal, day)) = item.split_at_checked(item.len().saturating_sub(2)) else {
+                return false;
+            };
+            if ordinal.is_empty() {
+                return is_weekday(day);
+            }
+            if !is_weekday(day) {
+                return false;
+            }
+            (ordinal, 53)
+        }
+        "BYMONTH" => {
+            return item.len() <= 2
+                && item.bytes().all(|b| b.is_ascii_digit())
+                && matches!(item.parse::<u8>(), Ok(1..=12));
+        }
+        "BYMONTHDAY" => (item, 31),
+        "BYWEEKNO" => (item, 53),
+        "BYYEARDAY" | "BYSETPOS" => (item, 366),
+        _ => return false,
+    };
+    let width = if max > 99 { 3 } else { 2 };
+    number.strip_prefix(['+', '-']).unwrap_or(number).len() <= width
+        && number
+            .parse::<i16>()
+            .is_ok_and(|n| n != 0 && (-max..=max).contains(&n))
 }
 
 #[cfg(test)]
@@ -1221,6 +1294,29 @@ mod tests {
         assert_eq!(events[0].title, "Team meeting");
         assert_eq!(events[0].description, "One\tTwo\tThree");
         assert_eq!(events[0].location, "A  B");
+    }
+
+    #[test]
+    fn folded_utf8_preserves_text_at_the_octet_boundary() {
+        // Eight property bytes, 63 ASCII bytes and a four-byte scalar.
+        let prefix = "x".repeat(63);
+        let body = format!(
+            "BEGIN:VEVENT\r\nUID:茶\r\nSUMMARY:{prefix}📅\r\n\t 東\r\n 京\r\nEND:VEVENT\r\n"
+        );
+        let objects = parse_objects(&body).unwrap();
+        let (_, invitation) = parse_itip(&format!("METHOD:REQUEST\r\n{body}")).unwrap();
+        let (feed, errors) = split_and_parse(body.as_bytes());
+        assert_eq!(errors, 0);
+        for event in [&objects[0], &invitation, &feed[0]] {
+            assert_eq!(event.title, format!("{prefix}📅 東京"));
+        }
+
+        // The feed must be valid UTF-8 before unfolding, even after a valid event.
+        let mut bytes = body.into_bytes();
+        bytes.extend_from_slice(b"BEGIN:VEVENT\nUID:b\nSUMMARY:\xc3\r\n \xa9\nEND:VEVENT\n");
+        let (feed, errors) = split_and_parse(&bytes);
+        assert!(feed.is_empty());
+        assert_eq!(errors, 1);
     }
 
     #[test]
@@ -1387,6 +1483,20 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_allows_empty_tzid_as_utc_while_recurrence_rejects_it() {
+        let body = "BEGIN:VEVENT\nUID:empty-tz\nDTSTART:20261202T110000Z\n\
+            DTEND;TZID=;VALUE=DATE-TIME:20261202T120000\nEND:VEVENT\n";
+        let events = parse_objects(body).expect("empty endpoint TZID resolves as UTC");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].end.map(rfc3339).as_deref(),
+            Some("2026-12-02T12:00:00Z")
+        );
+        let bad = "BEGIN:VEVENT\nUID:empty-tz\nRECURRENCE-ID;TZID=:20261202T120000\nEND:VEVENT\n";
+        assert!(parse_objects(bad).is_err());
+    }
+
+    #[test]
     fn outlook_request_preserves_eastern_wall_time_and_moved_slot_in_either_order() {
         let zone = "BEGIN:VTIMEZONE\nTZID:Eastern Standard Time\n\
             BEGIN:STANDARD\nDTSTART:20071104T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\n\
@@ -1413,6 +1523,100 @@ mod tests {
                 "2026-03-09T13:00:00Z"
             );
             assert_eq!(rfc3339(moved.start.unwrap()), "2026-03-09T15:00:00Z");
+        }
+    }
+
+    #[test]
+    fn detached_dst_moves_resolve_each_endpoint_and_original_slot_independently() {
+        for (prior, slot, moved, end, original_utc, moved_utc, end_utc) in [
+            (
+                "20260307T023000",
+                "20260308T023000",
+                "20260308T040000",
+                "20260308T043000",
+                "2026-03-08T07:30:00Z",
+                "2026-03-08T08:00:00Z",
+                "2026-03-08T08:30:00Z",
+            ),
+            (
+                "20261031T013000",
+                "20261101T013000",
+                "20261101T014500",
+                "20261101T021500",
+                "2026-11-01T05:30:00Z",
+                "2026-11-01T05:45:00Z",
+                "2026-11-01T07:15:00Z",
+            ),
+        ] {
+            let body = format!(
+                "BEGIN:VEVENT\r\nUID:dst\r\n\
+                 RECURRENCE-ID;TZID=\"Eastern Standard Time\":{slot}\r\n\
+                 DTSTART;VALUE=DATE-TIME;tzid=\"Eastern Standard Time\":{moved}\r\n\
+                 dtend;tzid=Eastern Standard Time;VALUE=DATE-TIME:{end}\r\nEND:VEVENT\r\n\
+                 BEGIN:VEVENT\r\nUID:dst\r\nDTSTART;TZID=Eastern Standard Time:{prior}\r\n\
+                 RRULE:FREQ=DAILY;COUNT=2\r\nEXDATE;TZID=Eastern Standard Time:{slot}\r\n\
+                 END:VEVENT\r\n"
+            );
+            let objects = parse_objects(&body).unwrap();
+            let (_, master) = parse_itip(&format!("METHOD:REQUEST\r\n{body}")).unwrap();
+            let exceptions = master.detached.as_ref().unwrap();
+            assert_eq!(objects.len(), 2);
+            assert_eq!(exceptions.len(), 1);
+            for event in [&objects[0], &exceptions[0]] {
+                assert_eq!(event.timezone, "America/New_York");
+                assert_eq!(rfc3339(event.recurrence_id.unwrap()), original_utc);
+                assert_eq!(master.exdates, [event.recurrence_id.unwrap()]);
+                assert_eq!(rfc3339(event.start.unwrap()), moved_utc);
+                assert_eq!(rfc3339(event.end.unwrap()), end_utc);
+            }
+        }
+    }
+
+    #[test]
+    fn detached_transparency_preserves_omission_and_ignores_alarms() {
+        let master = MASTER.replace("END:VEVENT", "TRANSP:TRANSPARENT\nEND:VEVENT");
+        for (line, expected) in [
+            ("transp:opAQUE\n", Some("busy")),
+            ("TRANSP:trans\r\n\tparent\n", Some("free")),
+            ("", None),
+        ] {
+            let moved = MOVED.replace(
+                "END:VEVENT",
+                &format!("{line}BEGIN:VALARM\nTRANSP:OPAQUE\nEND:VALARM\nEND:VEVENT"),
+            );
+            let body = format!("{moved}{master}");
+            let objects = parse_objects(&body).unwrap();
+            let (_, series) = parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap();
+            let (feed, errors) = split_and_parse(body.as_bytes());
+            assert_eq!(errors, 0);
+            for (parent, child) in [
+                (&objects[1], &objects[0]),
+                (&series, &series.detached.as_ref().unwrap()[0]),
+                (&feed[0], &feed[0].detached.as_ref().unwrap()[0]),
+            ] {
+                assert_eq!(parent.migration["free_busy_status"], "free");
+                assert_eq!(
+                    child.migration.get("free_busy_status"),
+                    expected.map(serde_json::Value::from).as_ref()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detached_invalid_transparency_rejects_the_series() {
+        for line in [
+            "TRANSP:",
+            "TRANSP:BUSY",
+            "TRANSP:OPAQUE\ntransp:transparent",
+        ] {
+            let moved = MOVED.replace("END:VEVENT", &format!("{line}\nEND:VEVENT"));
+            let body = format!("{MASTER}{moved}");
+            assert!(parse_objects(&body).is_err(), "{line}");
+            assert!(parse_itip(&format!("METHOD:REQUEST\n{body}")).is_err());
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty());
+            assert_eq!(errors, 1);
         }
     }
 
@@ -1605,6 +1809,93 @@ mod tests {
         assert!(validate_rrule("FREQ=MONTHLY;BYDAY=3TU,-3TH;COUNT=3").is_ok());
         assert!(validate_rrule("FREQ=YEARLY;BYYEARDAY=1,-1;BYWEEKNO=20").is_ok());
         assert!(validate_rrule("freq=daily;interval=2;count=5").is_ok());
+    }
+
+    #[test]
+    fn validate_rrule_checks_wire_bounds_without_expansion() {
+        for rule in [
+            "FREQ=DAILY",
+            "COUNT=2147483647;FREQ=DAILY;INTERVAL=2147483647",
+            "FREQ=WEEKLY;UNTIL=20280229",
+            "FREQ=MONTHLY;UNTIL=20280229T235959",
+            "rrule:until=20280229t235959z;freq=yearly",
+        ] {
+            assert!(validate_rrule(rule).is_ok(), "{rule}");
+        }
+        for part in [
+            "",
+            "COUNT",
+            "COUNT=",
+            "COUNT=0",
+            "COUNT=+1",
+            "COUNT=２",
+            "COUNT=2147483648",
+            "COUNT=1;count=2",
+            "COUNT=1;UNTIL=20280229",
+            "INTERVAL=-1",
+            "INTERVAL=0",
+            "INTERVAL=1;interval=2",
+            "INTERVAL=2147483648",
+            "UNTIL=20260229",
+            "UNTIL=20260308T240000Z",
+            "UNTIL=20260308T023000.0Z",
+            "UNTIL=20260308T023000Z;until=20260309",
+            "BYDAY=54MO",
+            "BYDAY=MO,",
+            "BYMONTH=13",
+            "BYMONTHDAY=-32",
+            "BYYEARDAY=0",
+            "BYWEEKNO=54",
+            "BYSETPOS=367",
+            "WKST=XX",
+        ] {
+            let rule = format!("FREQ=YEARLY;{part}");
+            assert!(validate_rrule(&rule).is_err(), "{rule}");
+        }
+        let mut full = "FREQ=DAILY;COUNT=".to_owned();
+        full.push_str(&"0".repeat(4095 - full.len()));
+        full.push('1');
+        assert!(validate_rrule(&full).is_ok());
+        full.push('0');
+        assert!(validate_rrule(&full).is_err());
+    }
+
+    #[test]
+    fn malformed_rrule_bounds_cannot_hide_in_folded_or_repeated_properties() {
+        for rule in [
+            "RRULE:",
+            "RRULE:FREQ=DAILY;COU\r\n NT=0",
+            "RRULE:FREQ=DAILY;COUNT=2;\r\n\tuntil=20260302",
+            "RRULE:FREQ=DAILY;INTERVAL=214748364\r\n 8",
+        ] {
+            let body = format!("BEGIN:VEVENT\r\nUID:u\r\n{rule}\r\nEND:VEVENT\r\n");
+            // CalDAV passes a parsed master's rule to the public validator.
+            let objects = parse_objects(&body).unwrap();
+            assert!(validate_rrule(&objects[0].rrule).is_err(), "{rule:?}");
+            assert_eq!(
+                parse_itip(&format!("METHOD:REQUEST\r\n{body}")).unwrap_err(),
+                "invalid RRULE"
+            );
+            let (feed, errors) = split_and_parse(format!("{MASTER}{body}").as_bytes());
+            assert!(feed.is_empty());
+            assert_eq!(errors, 1);
+        }
+        for rule in [
+            "RRULE:FREQ=DAILY;COUNT=0\r\nrrule:FREQ=DAILY;COUNT=1",
+            "RRULE:rrule:FREQ=DAILY",
+        ] {
+            let body = format!("BEGIN:VEVENT\r\nUID:u\r\n{rule}\r\nEND:VEVENT\r\n");
+            assert_eq!(parse_objects(&body).unwrap_err(), "invalid RRULE");
+            assert!(parse_itip(&format!("METHOD:REQUEST\r\n{body}")).is_err());
+            let (feed, errors) = split_and_parse(format!("{MASTER}{body}").as_bytes());
+            assert!(feed.is_empty());
+            assert_eq!(errors, 1);
+        }
+        let moved = MOVED.replace("END:VEVENT", "RRULE:FREQ=DAILY\nEND:VEVENT");
+        assert_eq!(
+            parse_itip(&format!("METHOD:REQUEST\n{moved}")).unwrap_err(),
+            "RRULE on detached occurrence"
+        );
     }
 
     #[test]

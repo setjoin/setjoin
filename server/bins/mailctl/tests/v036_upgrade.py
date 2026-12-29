@@ -63,6 +63,12 @@ SUBMIT_SET = "public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)"
 SUBMIT_GET = "public.jmap_email_submission_get(bigint,bigint[])"
 SUBMIT_QUERY = "public.jmap_email_submission_query(bigint,jsonb,integer,integer)"
 RULE_ACTION = "public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)"
+DELIVER_V3 = (
+    "public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,"
+    "jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,"
+    "text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,"
+    "timestamptz,bigint,text,text)"
+)
 APPROVE = "public.mail_external_approval_decide(bigint,bigint,text,text)"
 EMAIL_UPDATE = "public.jmap_email_set_update(bigint,jsonb)"
 SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
@@ -2157,15 +2163,18 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
     ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
      true, false, false, false, 3, 'NULL::jsonb, 0, 50',
      'jsonb', 'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407'),
+    ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
+     false, true, false, false, 0, NULL::text,
+     'jsonb', '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8'),
     ('public.mail_external_approval_decide(bigint,bigint,text,text)',
      true, true, false, false, 0, NULL::text,
-     'text', 'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7'),
+     'text', 'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2'),
     ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
      true, false, false, false, 0, NULL::text,
-     'boolean', '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba'),
+     'boolean', 'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81'),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
      true, false, true, false, 5, 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone',
-     'bigint', '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2'),
+     'bigint', '1fe5b3b7181f2f8c876a5b0e3bb36261769f13bb7fe76f61b920bf15bfc27e53'),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
      false, true, true, false, 0, NULL::text,
      'bigint', '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6'),
@@ -2207,16 +2216,17 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
 SUBMISSION_INSTALLED = (
     SUBMISSION_CATALOG
     + """
-SELECT count(*)=12 AND bool_and(valid AND settings) FROM observed
+SELECT count(*)=13 AND bool_and(valid AND settings) FROM observed
 """
 )
 
-# Standalone replay restores these three source declarations before the
+# Standalone replay restores these four source declarations before the
 # operator normalizes paths. The actual definitions and ACLs must still match.
 SUBMISSION_RELOADED = (
     SUBMISSION_CATALOG
     + """
-SELECT count(*)=12 AND bool_and((valid AND CASE
+SELECT count(*)=13 AND bool_and((valid AND CASE
+    WHEN proname='mail_deliver_attributed_v3' THEN proconfig=ARRAY['search_path=pg_catalog, public']
     WHEN proname IN ('jmap_email_submission_query','drain_outbound_hot') THEN proconfig IS NULL
     WHEN proname='send' AND pronargs=22 THEN
         cardinality(proconfig)=2 AND 'search_path=pg_catalog, public'=ANY(proconfig)
@@ -2919,6 +2929,8 @@ def exercise_replay_drift(dsn, owner, run):
             "SELECT * FROM drained ON CONFLICT DO NOTHING;",
         ),
         (RULE_ACTION, "p_received_at=transaction_timestamp()", "true"),
+        (RULE_ACTION, "'rule_target'", "'wrong_target'"),
+        (DELIVER_V3, "'rule_target'", "'wrong_target'"),
         (RESERVE, "Unexpected SMTP transfer metadata", "previous transfer check"),
         (APPROVE, "Invalid SMTP transfer mode", "previous approval check"),
     ):
@@ -3035,6 +3047,7 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
                 (COPY, "pg_monitor", False),
                 (COPY, "setjoin_app", True),
                 (RESERVE, "setjoin_owner", False),
+                (DELIVER_V3, "pg_monitor", False),
                 (
                     "public.smtp_outbound_claim(bigint,bigint,integer,text)",
                     "pg_monitor",
@@ -4108,6 +4121,7 @@ def rehearse(binary, dsn, owner, app, worker):
             "jmap_email.sql",
             "jmap_email_submission.sql",
             "drain_outbound_hot.sql",
+            "mail_deliver_attributed.sql",
             "mail_external_approval_decide.sql",
             "rule_apply_action.sql",
             "send.sql",

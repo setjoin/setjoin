@@ -1,6 +1,11 @@
 //! Strict multipart framing with bounded nesting and byte-preserving rewrites.
-use super::bytes::{find, to_lower, trim_space};
+use super::bytes::find;
 use super::media::parse_media_type;
+use super::multipart_boundary_cap_guard::validate_boundary;
+use super::{
+    checked_fields, content_id, first_field, header_split, is_multipart, strip_eol, MimeLimits,
+};
+use std::collections::HashSet;
 
 pub const MAX_NESTING: usize = 20;
 
@@ -10,9 +15,22 @@ pub struct WalkError;
 
 type Res<T> = Result<T, WalkError>;
 
-struct Segment<'a> {
-    raw: &'a [u8],
-    is_close: bool,
+struct Walk {
+    parts_left: usize,
+    ids: HashSet<Vec<u8>>,
+}
+
+impl Walk {
+    fn register(&mut self, id: Option<&[u8]>) -> Res<()> {
+        if let Some(id) = id {
+            // Match the inline renderer's ASCII folding. Count the brackets too.
+            let max = crate::inline_cid_ref_cap_guard::Policy::MAX.max_id_bytes + 2;
+            if id.is_empty() || id.len() > max || !self.ids.insert(id.to_ascii_lowercase()) {
+                return Err(WalkError);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -89,11 +107,16 @@ fn anchored(body: &[u8], i: usize, eol: &str) -> bool {
     true
 }
 
-fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Res<Vec<Segment<'a>>> {
+fn split_multipart<'a>(
+    body: &'a [u8],
+    boundary: &[u8],
+    parts_left: &mut usize,
+) -> Res<Vec<&'a [u8]>> {
     let mut delim = b"--".to_vec();
     delim.extend_from_slice(boundary);
-    let mut segs: Vec<Segment<'a>> = Vec::new();
-    let (mut start, mut search) = (0usize, 0usize);
+    let mut segs = Vec::new();
+    let mut start = None;
+    let mut search = 0;
     let mut eol = "";
     while let Some(found) = find(&body[search..], &delim) {
         let i = found + search;
@@ -111,12 +134,15 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Res<Vec<Segment<'a>>>
                         return Err(WalkError);
                     }
                 }
-                segs.push(Segment {
-                    raw: &body[start..i],
-                    is_close: false,
-                });
-                start = i + delim.len();
-                search = start;
+                // Charge the opening before retaining a segment. Nested
+                // containers draw from the same budget as their siblings.
+                *parts_left = parts_left.checked_sub(1).ok_or(WalkError)?;
+                if let Some(begin) = start {
+                    segs.push(&body[begin..i]);
+                }
+                search = i + delim.len();
+                search += skip_lwsp(&body[search..]) + conv.len();
+                start = Some(search);
             }
             Delim::Close => {
                 if !conv.is_empty() {
@@ -129,19 +155,12 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Res<Vec<Segment<'a>>>
                         return Err(WalkError);
                     }
                 }
-                segs.push(Segment {
-                    raw: &body[start..i],
-                    is_close: false,
-                });
-                start = i + delim.len();
-                segs.push(Segment {
-                    raw: &body[start..],
-                    is_close: true,
-                });
+                let begin = start.ok_or(WalkError)?;
+                segs.push(&body[begin..i]);
                 return Ok(segs);
             }
             Delim::DecoyClose => {
-                if !segs.is_empty() {
+                if start.is_some() {
                     return Err(WalkError);
                 }
                 search = i + delim.len();
@@ -152,71 +171,41 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Res<Vec<Segment<'a>>>
     Err(WalkError)
 }
 
-fn split_trailing_eol(b: &[u8]) -> &[u8] {
-    if b.ends_with(b"\r\n") {
-        &b[..b.len() - 2]
-    } else if b.ends_with(b"\n") {
-        &b[..b.len() - 1]
-    } else {
-        b
+fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
+    if content_type.len() > crate::header_folding_abuse_guard::MAX_FIELD_BYTES {
+        return Err(WalkError);
     }
+    let (media, mut params) = parse_media_type(content_type).map_err(|_| WalkError)?;
+    if !media.starts_with(b"multipart/") {
+        return Err(WalkError);
+    }
+    let boundary = params.remove(b"boundary".as_slice()).ok_or(WalkError)?;
+    validate_boundary(&boundary).map_err(|_| WalkError)?;
+    Ok(boundary)
 }
 
-/// The earliest double line ending of either convention.
-fn split_part_headers(seg: &[u8]) -> Res<(&[u8], &[u8])> {
-    let crlf = find(seg, b"\r\n\r\n");
-    let lf = find(seg, b"\n\n");
-    match (crlf, lf) {
-        (Some(c), l) if l.is_none_or(|l| c < l) => Ok((&seg[..c], &seg[c + 4..])),
-        (_, Some(l)) => Ok((&seg[..l], &seg[l + 2..])),
-        _ => Err(WalkError),
-    }
-}
-
-/// `(boundary, is_multipart)` of `ExtractBoundaryStrict`.
-fn boundary_strict(content_type: &[u8]) -> Res<Option<Vec<u8>>> {
-    let (media, params) = parse_media_type(content_type).map_err(|_| WalkError)?;
-    if !trim_space(&media).starts_with(b"multipart/") {
-        return Ok(None);
-    }
-    match params.get(b"boundary".as_slice()) {
-        Some(b) if !b.is_empty() => Ok(Some(b.clone())),
-        _ => Err(WalkError),
-    }
-}
-
-/// `multipartChildContentType`: the nested container's Content-Type, if the
-/// part is one.
-fn child_content_type(headers: &[u8]) -> Res<Option<Vec<u8>>> {
-    let raw = super::header_value(headers, "Content-Type");
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    match parse_media_type(&raw) {
-        Err(()) => {
-            if to_lower(trim_space(&raw)).starts_with(b"multipart/") {
-                Err(WalkError)
-            } else {
-                Ok(None)
-            }
-        }
-        Ok((media, params)) => {
-            if !to_lower(&media).starts_with(b"multipart/") {
-                return Ok(None);
-            }
-            if params.get(b"boundary".as_slice()).is_none_or(Vec::is_empty) {
-                return Err(WalkError);
-            }
-            Ok(Some(raw))
-        }
-    }
-}
-
-/// Walk a multipart body, calling `leaf(headers, body)` for each leaf part.
+/// Walk a multipart body, calling the visitor for each leaf part.
 /// Callbacks can run before a later framing error. Commit the result only on success.
 pub fn walk_parts(content_type: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], &[u8])) -> Res<()> {
-    let boundary = boundary_strict(content_type)?.ok_or(WalkError)?;
-    walk(&boundary, body, leaf, 0)
+    walk_with_id(None, content_type, body, leaf)
+}
+
+pub(super) fn walk_with_id(
+    root_id: Option<&[u8]>,
+    content_type: &[u8],
+    body: &[u8],
+    leaf: &mut dyn FnMut(&[u8], &[u8]),
+) -> Res<()> {
+    if body.len() > MimeLimits::MAX.max_wire_bytes {
+        return Err(WalkError);
+    }
+    let boundary = boundary_strict(content_type)?;
+    let mut state = Walk {
+        parts_left: MimeLimits::MAX.max_parts - 1, // root
+        ids: HashSet::new(),
+    };
+    state.register(root_id)?;
+    walk(&boundary, body, leaf, 0, &mut state)
 }
 
 /// Rewrite validated MIME leaves, preserving every header, delimiter and framing
@@ -227,14 +216,44 @@ pub fn rewrite_parts(
     body: &[u8],
     leaf: &mut impl FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
 ) -> Res<Vec<u8>> {
+    rewrite_with_id(None, content_type, body, leaf)
+}
+
+pub(super) fn rewrite_with_id(
+    root_id: Option<&[u8]>,
+    content_type: &[u8],
+    body: &[u8],
+    leaf: &mut impl FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
+) -> Res<Vec<u8>> {
     let mut replacements = Vec::new();
-    walk_parts(content_type, body, &mut |headers, bytes| {
+    let mut replacement_bytes = Some(0usize);
+    walk_with_id(root_id, content_type, body, &mut |headers, bytes| {
+        let Some(total) = replacement_bytes else {
+            return;
+        };
         if let Some(replacement) = leaf(headers, bytes) {
+            replacement_bytes = total
+                .checked_add(replacement.len())
+                .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes);
+            if replacement_bytes.is_none() {
+                return;
+            }
             let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
             replacements.push((start, start + bytes.len(), replacement));
         }
     })?;
+    let retained = replacements
+        .iter()
+        .try_fold(body.len(), |len, (start, end, _)| {
+            len.checked_sub(end - start)
+        })
+        .ok_or(WalkError)?;
+    let size = retained
+        .checked_add(replacement_bytes.ok_or(WalkError)?)
+        .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes)
+        .ok_or(WalkError)?;
     let mut output = Vec::new();
+    output.try_reserve_exact(size).map_err(|_| WalkError)?;
     let mut previous = 0;
     for (start, end, replacement) in replacements {
         if start < previous || end > body.len() {
@@ -248,25 +267,28 @@ pub fn rewrite_parts(
     Ok(output)
 }
 
-fn walk(boundary: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], &[u8]), depth: usize) -> Res<()> {
+fn walk(
+    boundary: &[u8],
+    body: &[u8],
+    leaf: &mut dyn FnMut(&[u8], &[u8]),
+    depth: usize,
+    state: &mut Walk,
+) -> Res<()> {
     if depth >= MAX_NESTING {
         return Err(WalkError);
     }
-    let segs = split_multipart(body, boundary)?;
-    if segs.len() < 2 {
-        return Err(WalkError);
-    }
-    for seg in &segs[1..] {
-        if seg.is_close {
-            return Ok(());
-        }
-        let (headers, part_body) = split_part_headers(seg.raw)?;
-        if let Some(nested) = child_content_type(headers)? {
-            let inner = boundary_strict(&nested)?.ok_or(WalkError)?;
-            walk(&inner, part_body, leaf, depth + 1)?;
+    for seg in split_multipart(body, boundary, &mut state.parts_left)? {
+        let (end, sep) = header_split(seg).ok_or(WalkError)?;
+        let (headers, part_body) = (&seg[..end], &seg[end + sep..]);
+        let fields = checked_fields(headers).map_err(|_| WalkError)?;
+        state.register(content_id(&fields).map_err(|_| WalkError)?)?;
+        let content = first_field(&fields, "Content-Type");
+        if is_multipart(content) {
+            let inner = boundary_strict(content)?;
+            walk(&inner, part_body, leaf, depth + 1, state)?;
             continue;
         }
-        leaf(headers, split_trailing_eol(part_body));
+        leaf(headers, strip_eol(part_body));
     }
     Ok(())
 }

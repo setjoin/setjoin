@@ -25,6 +25,16 @@ describe('validateBom', () => {
 		});
 	});
 
+	it('detects a return to the root after revisiting a finished subassembly', () => {
+		const edges = [
+			edge('A', 'B'), edge('B', 'D'), edge('D', 'E'),
+			edge('A', 'C'), edge('C', 'D'), edge('C', 'F'), edge('F', ' A ')
+		];
+		expect(planWorkOrder(order(edges))).toEqual({
+			ok: false, issue: 'cycle', path: ['A', 'C', 'F', 'A']
+		});
+	});
+
 	it('rejects a cycle outside the selected assembly', () => {
 		const edges = [edge('A', 'B'), edge('Y', 'Z'), edge('Z', 'Y')];
 		expect(planWorkOrder(order(edges))).toEqual({
@@ -84,6 +94,22 @@ describe('planWorkOrder', () => {
 				ok: false, issue: 'range'
 			});
 		}
+	});
+
+	it('counts every occurrence of a shared subassembly toward the preview limit', () => {
+		const edges: BomEdge[] = [];
+		let parent = 'A';
+		for (let i = 1; i <= 9; i++) {
+			const shared = `part-${i}`;
+			edges.push(
+				edge(parent, `left-${i}`), edge(parent, `right-${i}`),
+				edge(`left-${i}`, shared), edge(`right-${i}`, shared)
+			);
+			parent = shared;
+		}
+		// Nine branching levels expand 28 distinct parts into 2,045 occurrences.
+		expect(validateBom(edges).ok).toBe(true);
+		expect(planWorkOrder(order(edges))).toEqual({ ok: false, issue: 'tooLarge', path: [] });
 	});
 
 	it('bounds preview expansion separately from cycle detection', () => {

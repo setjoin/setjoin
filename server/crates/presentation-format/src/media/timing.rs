@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use roxmltree::Node;
 
 use super::{MediaError, SourceDuration, Start, MAX_MEDIA_ITEMS, MAX_TRIM_MS};
-use crate::ooxml::{child, is_el, P14_NS, PM_NS};
+use crate::ooxml::{child, has_non_whitespace_text, is_el, P14_NS, PM_NS};
 use crate::ObjectId;
 
 type Result<T> = std::result::Result<T, MediaError>;
@@ -156,17 +156,32 @@ fn decode(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timing> {
 }
 
 pub(super) fn trim(media: Node<'_, '_>, duration: SourceDuration) -> Result<(u64, u64)> {
-    let mut trims = media.children().filter(|n| is_el(*n, P14_NS, "trim"));
-    let trim = trims.next();
+    let mut trims = media
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "trim");
+    let Some(trim) = trims.next() else {
+        return window(0, None, duration);
+    };
+    // Never interpret a misspelled or qualified bound as an omitted endpoint.
+    if !is_el(trim, P14_NS, "trim")
+        || trim.parent_element() != Some(media)
+        || trims.next().is_some()
+        || trim.children().any(|n| n.is_element())
+        || has_non_whitespace_text(trim)
+        || trim.attributes().any(|attr| {
+            attr.namespace().is_some()
+                || !matches!(attr.name(), "st" | "end")
+                || !attr.value().bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return Err(MediaError::InvalidTrim);
+    }
     let bound = |attr| {
-        trim.and_then(|n| n.attribute(attr))
+        trim.attribute(attr)
             .map(str::parse::<u64>)
             .transpose()
             .map_err(|_| MediaError::InvalidTrim)
     };
-    if trims.next().is_some() {
-        return Err(MediaError::InvalidTrim);
-    }
     window(bound("st")?.unwrap_or(0), bound("end")?, duration)
 }
 
