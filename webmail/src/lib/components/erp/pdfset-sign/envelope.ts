@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 // #1976 · Presentation only. The host supplies fresh, immutable snapshots from
 // the same CompanyTx. A new grant or session must have a new access revision.
 interface Binding {
@@ -76,17 +78,21 @@ function utcMillis(value: string): number {
 	}
 	const time = Date.parse(value);
 	const canonical = value.includes('.') ? value : value.replace('Z', '.000Z');
-	return Number.isFinite(time) && new Date(time).toISOString() === canonical ? time : NaN;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString() === canonical ? time : NaN;
 }
 
 // Never sort or repair a broken chain. Only a contiguous prefix may have signed.
 function signingOrder(signers: readonly Signer[]) {
 	if (!Array.isArray(signers) || signers.length === 0) return null;
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	const steps: Step[] = [];
 	let signedCount = 0;
 	let previous = -Infinity;
-	for (const signer of signers) {
+	// An iterator can omit positions. Require an explicit data entry at every index.
+	for (let index = 0; index < signers.length; index++) {
+		const entry = Object.getOwnPropertyDescriptor(signers, index);
+		if (!entry || !Object.hasOwn(entry, 'value')) return null;
+		const signer = signers[index];
 		if (!fields(signer, 'signerId', 'name', 'order', 'signedAt')) return null;
 		const { signerId, name, order, signedAt } = signer;
 		if (!present(signerId) || seen.has(signerId) || !present(name) || order !== steps.length + 1) {

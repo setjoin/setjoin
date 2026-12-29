@@ -40,6 +40,27 @@ describe('PdfSet signing order', () => {
 	it.each(Object.entries(broken))('refuses %s', (_, signers) => {
 		expect(validateEnvelope(company, { ...envelope, signers })).toEqual({ state: 'invalidOrder' });
 	});
+
+	it('rejects a duplicate signer even when the iterator yields only the signed prefix', () => {
+		const signers = [first, { ...second, signerId: first.signerId }];
+		Object.defineProperty(signers, Symbol.iterator, { value: () => [first].values() });
+		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
+
+	it('rejects an inherited signature in a missing position', () => {
+		const signers = [first];
+		signers.length = 2;
+		Object.setPrototypeOf(signers, [first, done]);
+		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
+
+	it('rejects computed signer positions without reading them', () => {
+		const signers = [first, second];
+		Object.defineProperty(signers, 1, {
+			get(): never { throw new Error('Signer position accessed'); }
+		});
+		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
 });
 
 describe('read-only signed version', () => {
