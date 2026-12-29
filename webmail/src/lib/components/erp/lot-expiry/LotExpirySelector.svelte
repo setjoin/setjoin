@@ -72,15 +72,17 @@
 	});
 
 	let checkedAt = $state.raw(new SvelteDate(Date.now()));
-	let selected = $state.raw<{ scope: StockScope; stock: TrackedStock } | null>(null);
+	let selected = $state.raw<{ scope: StockScope; row: LotChoice } | null>(null);
 	const scope = $derived(stockScope(enabled, activeCompanyId, identityId));
 	const inventory = $derived(scope && scopedLots(stock, scope, checkedAt.toISOString().slice(0, 10)));
 	const choices = $derived(inventory?.choices);
 	const revokedCount = $derived(inventory?.revokedCount ?? 0);
 	const first = $derived(choices?.[0]?.blocked === null ? choices[0] : null);
-	const picked = $derived(selected?.scope === scope
-		? choices?.find(row => row.stock === selected?.stock && !row.blocked)
-		: undefined);
+	const picked = $derived(selected && selected.scope === scope ? eligibleChoice(selected.row) : undefined);
+
+	function eligibleChoice(row: LotChoice) {
+		return choices?.find(current => current.stock === row.stock && current.key === row.key && !current.blocked);
+	}
 
 	$effect.pre(() => {
 		if (selected && !picked) selected = null;
@@ -105,8 +107,8 @@
 		checkedAt = new SvelteDate(Date.now());
 		if (!scope || item.companyId !== scope.companyId || item.identityId !== scope.identityId ||
 			item.revoked !== false || picked?.stock === item) return;
-		if (!choices?.some(current => current.stock === item && !current.blocked)) return;
-		selected = { scope, stock: item };
+		if (!eligibleChoice(row)) return;
+		selected = { scope, row };
 		onPick?.(item);
 	}
 </script>
@@ -133,7 +135,7 @@
 			</p>
 			{#if choices?.length || revokedCount}
 				<ol>
-					{#each choices ?? [] as row, index (row.stock.tracking + ':' + row.stock.number)}
+					{#each choices ?? [] as row, index (JSON.stringify([scope, row.key]))}
 						{@const item = row.stock}
 						{@const available = row.stock.available}
 						{@const name = text[item.tracking] + ' ' + item.number}
