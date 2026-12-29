@@ -188,6 +188,16 @@ describe('T41 — policy impact and lockout', () => {
 		]) expect(promotionReview(confirmed, 409, body)).toBe('incomplete');
 	});
 
+	it('requires the same address for an admin shown in both impact lists', () => {
+		const other = { id: 13, address: 'other@example.test' };
+		expect(promotionReview(confirmed, 409, {
+			...impact, admin_users: [{ ...admin, address: other.address }]
+		})).toBe('incomplete');
+		expect(promotionReview(confirmed, 409, {
+			...impact, would_block_users: 2, total: 2, blocked_users: [{ ...other, is_admin: false }]
+		})).toBe('reviewed');
+	});
+
 	it('cannot acknowledge away self-lockout or missing remaining-admin evidence', () => {
 		for (const remainingAdmins of [null, 0, -1, 0.5, Number.NaN]) {
 			expect(promotionReview({ ...confirmed, remainingAdmins }, 200, zero)).toBe('lockout');

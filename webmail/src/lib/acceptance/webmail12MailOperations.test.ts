@@ -172,6 +172,12 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 		}
 	});
 
+	it('requires an explicit nonblank shared mailbox ID in a grant list', () => {
+		const scalar = '17' as unknown as readonly string[];
+		expect(selectMailView(320, '42', scalar, { kind: 'shared', accountId: '7' })).toBeNull();
+		expect(selectMailView(320, '42', [' '], { kind: 'shared', accountId: ' ' })).toBeNull();
+	});
+
 	it('distinguishes empty folders from filters and retains the original scope for Clear', () => {
 		for (const scope of ['inbox', 'drafts']) {
 			expect(emptyMailView(scope, '', '')).toEqual({ reason: scope, clearTo: null });

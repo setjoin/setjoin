@@ -68,7 +68,10 @@ function statusFlag(value: unknown): boolean | undefined {
 // Project fields in a fixed order so equivalent objects have the same review target.
 function snapshotScope(scope: Partial<ScenarioScope>): ScenarioScope {
 	return Object.freeze(
-		Object.fromEntries(scopeFields.map((field) => [field, scope[field] ?? ''])) as ScenarioScope
+		Object.fromEntries(scopeFields.map((field) => {
+			const value = scope?.[field];
+			return [field, typeof value === 'string' ? value : ''] as const;
+		})) as ScenarioScope
 	);
 }
 
@@ -79,7 +82,7 @@ function snapshotEvidence(row: ScenarioEvidence): ScenarioEvidence {
 		source: row.source,
 		runEnvironment: row.runEnvironment,
 		procedureRef: row.procedureRef,
-		rawResultRef: row.rawResultRef,
+		rawResultRef: typeof row.rawResultRef === 'string' ? row.rawResultRef : '',
 		observedOn: row.observedOn,
 		validThrough: row.validThrough,
 		withdrawn: statusFlag(row.withdrawn),

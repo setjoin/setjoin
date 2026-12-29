@@ -1,6 +1,6 @@
 /** W18 #908. Synthetic acceptance fixtures only. No live authorization or writes. */
 import { SvelteSet } from 'svelte/reactivity';
-import { hasMissingEntry } from './evidenceBounds';
+import { hasGrant, hasMissingEntry } from './evidenceBounds';
 
 export const directoryAdminStage = Object.freeze({
 	stage: 0, enabled: false, liveVerification: 'pending'
@@ -143,6 +143,7 @@ type GuestProfile = Target & Readonly<{
 /** A disabled app leaves its configured options dormant. Native shell access is independent. */
 export function reviewGuestProfile(operator: DirectoryOperator, profile: GuestProfile) {
 	if (!inTenant(operator, profile) || operator.gate !== 'available'
+		|| !Array.isArray(profile.apps) || !Array.isArray(operator.permissions)
 		|| !operator.permissions.some(p => p === 'guests.view' || p === 'guests.manage')) {
 		return Object.freeze({ state: 'unavailable' } as const);
 	}
@@ -204,7 +205,7 @@ function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange
 	if (grants.length !== 1) return null;
 	const [grant] = grants;
 	// Both sides matter: replacing the list can silently remove a more privileged grant.
-	if (hasMissingEntry(grant.permissions) || hasMissingEntry(operator.permissions)
+	if (!Array.isArray(grant.permissions) || hasMissingEntry(grant.permissions) || hasMissingEntry(operator.permissions)
 		|| ![...before, ...after].every(p => validRef(p) && grant.permissions.includes(p)
 		&& operator.permissions.includes(p) && !['roles.manage', 'system.config', 'system.upgrade'].includes(p))) {
 		return null;
@@ -280,7 +281,7 @@ function describeChange(operator: DirectoryOperator, change: DirectoryChange) {
 /** Job state comes from the original scoped submission. A status error never unlocks apply. */
 export function reviewDirectoryChange(operator: DirectoryOperator, change: DirectoryChange) {
 	if (!inTenant(operator, change) || operator.gate !== 'available'
-		|| !operator.permissions.includes(required[change.action])) {
+		|| !hasGrant(operator.permissions, required[change.action])) {
 		return Object.freeze({ state: 'denied' } as const);
 	}
 	if (change.action === 'rename-department' && !change.name.trim()) {
@@ -316,7 +317,7 @@ type Preview = Identity & Pick<SavedPolicy, 'id' | 'updatedAt' | 'template' | 'c
 export function assessPolicyPreview(
 	operator: DirectoryOperator, policy: SavedPolicy, sample: Sample, preview: Preview
 ) {
-	if (operator.gate !== 'available' || !operator.permissions.includes('identity.write')
+	if (operator.gate !== 'available' || !hasGrant(operator.permissions, 'identity.write')
 		|| !inTenant(operator, policy) || !inTenant(operator, sample) || !validId(sample.mailboxId)) {
 		return Object.freeze({ state: 'denied' } as const);
 	}
@@ -396,7 +397,7 @@ export function assessDirectoryOutcome(
 ) {
 	const { audit, review } = confirmed;
 	if (!sameIdentity(operator, review) || operator.gate !== 'available'
-		|| !operator.permissions.includes(required[review.action])) {
+		|| !hasGrant(operator.permissions, required[review.action])) {
 		return Object.freeze({ state: 'ignored' } as const);
 	}
 	if (!receipt || !validRef(receipt.eventRef) || receipt.tenantId !== audit.tenantId

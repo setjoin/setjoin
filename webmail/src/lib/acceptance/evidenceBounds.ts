@@ -1,3 +1,7 @@
+export function hasGrant(grants: readonly string[] | undefined, key: string): boolean {
+	return Array.isArray(grants) && typeof key === 'string' && key.trim() !== '' && grants.includes(key);
+}
+
 export function hasMissingEntry(rows: readonly unknown[]): boolean {
 	for (let i = 0; i < rows.length; i++) {
 		if (!Object.hasOwn(rows, i) || rows[i] == null) return true;

@@ -247,7 +247,9 @@ export function insertVariable(
 	if (!canIncrement(editor.revision)) return blocked('revision-limit');
 	const content = editor.locales[locale];
 	const source = content[field];
-	if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > source.length) {
+	const splitsPair = (offset: number) => (source.codePointAt(offset - 1) ?? 0) > 0xffff;
+	if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > source.length
+		|| splitsPair(start) || splitsPair(end)) {
 		return blocked('invalid-selection');
 	}
 	const chip = `{{${token}}}`;

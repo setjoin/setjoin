@@ -189,7 +189,12 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 			sequence: validId(sequence) ? Math.max(sequence, previous.sequence) : previous.sequence
 		});
 	}
-	if (!validId(sequence) || sequence <= previous.sequence) return previous;
+	if (!validId(sequence)) {
+		return event.type === 'accepted' && previous.state !== 'restricted'
+			&& previous.trackedId === null && previous.start !== 'unconfirmed'
+			? Object.freeze({ ...previous, start: 'unconfirmed' }) : previous;
+	}
+	if (sequence <= previous.sequence) return previous;
 	const validTime = Number.isFinite(instant(at));
 	if (!validTime && event.type !== 'accepted') {
 		if (previous.trackedId !== null && (event.type === 'poll-failed'

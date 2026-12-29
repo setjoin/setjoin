@@ -1,7 +1,7 @@
 /** W12 (#902). Pure Stage-0 transitions over synthetic snapshots and normalized receipts. */
 import { SvelteSet } from 'svelte/reactivity';
 import { LOCATION_ROLES, type LocationRole } from '../stores/tagHelpers';
-import { canIncrement, hasMissingEntry } from './evidenceBounds';
+import { canIncrement, hasGrant, hasMissingEntry } from './evidenceBounds';
 
 export const webmail12 = Object.freeze({
 	enabled: false,
@@ -125,7 +125,7 @@ export function selectMailView(
 		Object.freeze({ navigation, pane: 'list', kind: destination.kind, accountId, scope, current, query });
 	switch (destination.kind) {
 		case 'shared':
-			return allowedShared.includes(destination.accountId)
+			return hasGrant(allowedShared, destination.accountId)
 				? list(destination.accountId, 'inbox', destination.accountId) : null;
 		case 'saved': {
 			const search = destination.search;

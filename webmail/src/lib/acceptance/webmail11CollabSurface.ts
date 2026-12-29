@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { Task } from '../types/jmap';
 import { canIncrement, hasMissingEntry } from './evidenceBounds';
 
@@ -56,10 +57,12 @@ export function projectTasks(
 	const { list, status, search } = filter;
 	const view = list === 'assigned' ? 'table' : filter.view;
 	if (list.startsWith('shared:') && !validId(list.slice(7))) return null;
-	const read = snapshot.read === 'ready' && hasMissingEntry(snapshot.rows) ? 'failed' : snapshot.read;
-	const source = read === 'ready' ? snapshot.rows.filter(row => row.list === list) : [];
+	const complete = snapshot.read === 'ready' && !hasMissingEntry(snapshot.rows);
+	const source = complete ? snapshot.rows.filter(row => row.list === list) : [];
+	const read = snapshot.read === 'ready' && (!complete || source.some(row => !validId(row.id))
+		|| new SvelteSet(source.map(row => row.id)).size !== source.length) ? 'failed' : snapshot.read;
 	const query = search.trim().toLowerCase();
-	const rows = source.filter(row => (status === 'all' || row.status === status)
+	const rows = (read === 'ready' ? source : []).filter(row => (status === 'all' || row.status === status)
 		&& row.title.toLowerCase().includes(query)).map(row => {
 		const actions: TaskAction[] = list === 'assigned' ? [] : ['details'];
 		if (view === 'board' && row.status === 'needs-action') actions.push('start');

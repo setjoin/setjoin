@@ -1,4 +1,4 @@
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	isRecord, readSimulateEvidence, readTraceRows, safePositiveInt
 } from '../components/ca/trace-evidence';
@@ -169,15 +169,15 @@ function isCount(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function impactIds(users: readonly unknown[]): readonly number[] | null {
-	const ids = new Set<number>();
+function impactAddresses(users: readonly unknown[]) {
+	const addresses = new SvelteMap<number, string>();
 	for (const user of users) {
 		if (!isRecord(user) || typeof user.address !== 'string' || !user.address.trim()) return null;
 		const id = safePositiveInt(user.id);
-		if (!id || ids.has(id)) return null;
-		ids.add(id);
+		if (!id || addresses.has(id)) return null;
+		addresses.set(id, user.address);
 	}
-	return Object.freeze([...ids]);
+	return addresses;
 }
 
 /** The remaining-admin check is separate evidence. A zero-impact preview cannot prove reachability. */
@@ -188,19 +188,20 @@ export function promotionReview(check: ImpactCheck, status: number, body: unknow
 		!isCount(body.would_block_users) || !isCount(body.would_block_admins) ||
 		!Array.isArray(body.blocked_users) || !Array.isArray(body.admin_users)) return 'incomplete';
 	const { would_block_users: users, would_block_admins: admins } = body;
-	const blocked = impactIds(body.blocked_users);
-	const privileged = impactIds(body.admin_users);
-	if (!blocked || !privileged || body.total !== users || body.shown !== blocked.length ||
-		privileged.length !== admins || admins > users || blocked.length > users ||
-		new Set([...blocked, ...privileged]).size > users ||
+	const blocked = impactAddresses(body.blocked_users);
+	const privileged = impactAddresses(body.admin_users);
+	if (!blocked || !privileged || body.total !== users || body.shown !== blocked.size ||
+		privileged.size !== admins || admins > users || blocked.size > users ||
+		new SvelteSet([...blocked.keys(), ...privileged.keys()]).size > users ||
 		('status' in body && body.status !== status) ||
-		(users > 0 ? status !== 409 || body.code !== 'policy_impact' || !blocked.length
+		(users > 0 ? status !== 409 || body.code !== 'policy_impact' || !blocked.size
 			: status !== 200 || 'code' in body)) return 'incomplete';
 	for (const row of body.blocked_users as readonly unknown[]) {
 		if (!isRecord(row) || typeof row.id !== 'number' ||
-			row.is_admin !== privileged.includes(row.id)) return 'incomplete';
+			row.is_admin !== privileged.has(row.id) ||
+			(row.is_admin && row.address !== privileged.get(row.id))) return 'incomplete';
 	}
-	if (body.self_locked_out || blocked.includes(check.actorId) || privileged.includes(check.actorId) ||
+	if (body.self_locked_out || blocked.has(check.actorId) || privileged.has(check.actorId) ||
 		!safePositiveInt(check.remainingAdmins)) return 'lockout';
 	if (users > 0 && check.acknowledged !== true) return 'acknowledge';
 	if (admins > 0 && check.typedName !== check.policyName) return 'type-name';

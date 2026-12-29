@@ -73,6 +73,8 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 			hostMeeting: { effective: false }
 		});
 		expect(reviewGuestProfile({ ...viewer, gate: 'feature-off' }, profile)).toEqual({ state: 'unavailable' });
+		expect(reviewGuestProfile(viewer, { ...profile, apps: 'chat-extra' as unknown as typeof profile.apps }))
+			.toEqual({ state: 'unavailable' });
 	});
 
 	it('distinguishes retry, successful empty, no match and per-row unknown scope', () => {
@@ -126,6 +128,13 @@ describe('T39 — least privilege and audit', () => {
 		}
 		const foreign = { tenantId: 2, id: 3, permissions: role.after };
 		expect(reviewDirectoryChange({ ...operator, domains: [foreign] }, role).state).toBe('blocked');
+	});
+
+	it('rejects scalar permissions for the operator and the delegated domain', () => {
+		const permissions = 'roles.manage.extra users.read.extra users.create.extra' as unknown as readonly string[];
+		expect(reviewDirectoryChange({ ...operator, permissions }, role).state).toBe('denied');
+		const domains = [{ ...operator.domains[0], permissions }];
+		expect(reviewDirectoryChange({ ...operator, domains }, role).state).toBe('blocked');
 	});
 
 	it('blocks conflicting grants for the same tenant and domain in either order', () => {
