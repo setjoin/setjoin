@@ -180,6 +180,31 @@ describe('PdfRedactionAuditGate', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent('copy has changed');
 	});
 
+	it('keeps a newly audited revision waiting without announcing the previous save as its own', async () => {
+		const { button, onSave, rerender } = setup(clean);
+		let fail!: (error: Error) => void;
+		onSave.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+		await fireEvent.click(button);
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(currentRevision);
+		expect(button).toHaveAccessibleDescription(/Saving the redacted copy/);
+
+		const revision = 'copy-8';
+		await rerender({ currentRevision: revision, audit: { ...clean, revision } });
+		expect(button).toBeDisabled();
+		expect(button).toHaveAccessibleDescription(/Waiting for the previous save/);
+		expect(screen.getByRole('status')).not.toHaveTextContent('Saving the redacted copy');
+		await fireEvent.click(button);
+		expect(onSave).toHaveBeenCalledOnce();
+
+		fail(new Error('Previous save failed'));
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent(/^$/);
+		expect(button).toBeEnabled();
+		expect(button).not.toHaveAccessibleDescription(/Waiting/);
+		await fireEvent.click(button);
+		expect(onSave).toHaveBeenNthCalledWith(2, revision);
+	});
+
 	it('announces save failures without exposing details and permits a verified retry', async () => {
 		const { button, onSave } = setup(clean);
 		onSave.mockRejectedValueOnce(new Error('backend detail'));

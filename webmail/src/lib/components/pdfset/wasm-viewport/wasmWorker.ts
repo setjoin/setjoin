@@ -10,6 +10,8 @@ export interface WasmWorker extends EventTarget {
 	terminate(): void;
 }
 
+export class WorkerTerminationError extends Error {}
+
 /** Supplied only by the offline host. Each request owns a fresh isolated worker. */
 export interface WasmQualification {
 	readonly input: Render;
@@ -46,7 +48,8 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 			try {
 				worker.terminate();
 			} catch {
-				clean = false;
+				reject(new WorkerTerminationError('Trap'));
+				return false;
 			}
 			if (!clean) reject(new Error('Trap'));
 			return clean;
