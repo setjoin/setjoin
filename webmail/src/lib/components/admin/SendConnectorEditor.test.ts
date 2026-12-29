@@ -231,6 +231,21 @@ describe('SendConnectorEditor', () => {
 		expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();
 	});
 
+	it('keeps a pending edit locked when the parent repeats the original connector', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onsave = vi.fn(() => pending.promise);
+		const { rerender } = render(Editor, { connector: connector(), onsave });
+		await input('Connector name', 'Updated');
+		await save();
+		await rerender({ connector: connector() });
+		expect(field('Connector name')).toHaveValue('Updated');
+		expect(field('Connector name')).toBeDisabled();
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onsave).toHaveBeenCalledOnce();
+		pending.resolve();
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Connector saved.'));
+	});
+
 	it('ignores a late completion after the parent opens another connector', async () => {
 		let finish!: () => void;
 		const pending = new Promise<void>((resolve) => { finish = resolve; });

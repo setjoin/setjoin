@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { t } from '$lib/i18n';
 import RoleEditorDialog from './RoleEditorDialog.svelte';
 
@@ -36,6 +36,25 @@ describe('RoleEditorDialog permission confirmation', () => {
 		await fireEvent.click(save);
 		expect(api.update).not.toHaveBeenCalled();
 		expect(api.create).not.toHaveBeenCalled();
+	});
+
+	it('preserves edits and a single pending update across equivalent role refreshes', async () => {
+		const pending = Promise.withResolvers<void>();
+		api.update.mockReturnValueOnce(pending.promise);
+		api.catalog.mockResolvedValue([{ ...entry, key: 'users.read', isSensitive: false }]);
+		const current = { ...role, permissions: ['users.read'] };
+		const onSaved = vi.fn();
+		const view = render(RoleEditorDialog, { ...props, role: current, onSaved });
+		await fireEvent.input(await screen.findByDisplayValue(role.name), { target: { value: 'Edited' } });
+		await view.rerender({ role: { ...current, memberCount: 2 } });
+		expect(screen.getByDisplayValue('Edited')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: t('common.save') }));
+		await view.rerender({ role: { ...current, permissions: [...current.permissions] } });
+		expect(screen.getByRole('button', { name: t('common.save') })).toBeDisabled();
+		expect(api.catalog).toHaveBeenCalledOnce();
+		expect(api.update).toHaveBeenCalledOnce();
+		pending.resolve();
+		await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
 	});
 
 	it('discards a pending sensitive grant when the edited role changes', async () => {

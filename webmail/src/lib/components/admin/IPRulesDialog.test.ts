@@ -47,6 +47,30 @@ describe('IPRulesDialog', () => {
 		expect(await screen.findByText('delete failed')).toBeInTheDocument();
 	});
 
+	it('does not carry a delete confirmation across sessions with the same permission', async () => {
+		grant();
+		render(IPRulesDialog, { open: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		grant();
+		await fireEvent.click(screen.getByRole('button', { name: 'Yes, delete' }));
+		expect(api.remove).not.toHaveBeenCalled();
+		expect(screen.queryByRole('button', { name: 'Yes, delete' })).toBeNull();
+	});
+
+	it('does not restore a deleted rule from a previous session even with the same permission', async () => {
+		grant();
+		render(IPRulesDialog, { open: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Yes, delete' }));
+		await waitFor(() => expect(api.toast).toHaveBeenCalledWith(
+			expect.any(String), expect.objectContaining({ actionLabel: 'Undo' })
+		));
+		const action: { onAction: () => Promise<void> } = api.toast.mock.calls[0][1];
+		grant();
+		await action.onAction();
+		expect(api.create).not.toHaveBeenCalled();
+	});
+
 	it('reports a failed undo instead of silently leaving the rule deleted', async () => {
 		api.create.mockRejectedValueOnce(new Error('restore failed'));
 		grant();

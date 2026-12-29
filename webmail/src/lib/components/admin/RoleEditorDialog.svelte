@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Input, Textarea, Checkbox, Badge, Select, Button, Spinner, showToast } from '$lib/components/ui';
 	import {
@@ -55,16 +56,20 @@
 	let grouped = $derived(groupByCategory(catalog));
 	const saveBlocked = $derived(!open || loading || saving || (mode === 'edit' && !role) || catalog.length === 0);
 
+	let prevKey = '';
+	onDestroy(() => { generation++; });
 	$effect(() => {
-		if (!open) return;
-		void init(mode, role);
-		return () => {
-			generation++;
-			pendingPayload = null;
-			sensitiveConfirmOpen = false;
-			reasonPromptOpen = false;
-			saving = false;
-		};
+		const key = open ? JSON.stringify([
+			mode, role?.id, role?.name, role?.description, role?.domainScope, role?.permissions
+		]) : '';
+		if (key === prevKey) return;
+		prevKey = key;
+		generation++;
+		pendingPayload = null;
+		sensitiveConfirmOpen = false;
+		reasonPromptOpen = false;
+		saving = false;
+		if (open) void init(mode, role);
 	});
 
 	async function init(editorMode: typeof mode, target: AdminRole | null) {

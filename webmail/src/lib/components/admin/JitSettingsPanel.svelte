@@ -79,6 +79,7 @@
 	}
 
 	async function saveDefaults() {
+		if (savingDefaults || loadState !== 'ready') return;
 		savingDefaults = true;
 		error = '';
 		try {
@@ -118,9 +119,10 @@
 				<strong>{t('admin.jit.defaults_title')}</strong>
 				<span class="jit-settings-desc">{t('admin.jit.defaults_desc')}</span>
 			</div>
-			<Select label={t('admin.jit.policy_max_window')} {options} bind:value={defaultMaxStr} />
+			<Select label={t('admin.jit.policy_max_window')} {options} bind:value={defaultMaxStr} disabled={savingDefaults} />
 			<Switch
 				checked={defaultRequire}
+				disabled={savingDefaults}
 				label={t('admin.jit.policy_require_justif')}
 				onchange={(e) => (defaultRequire = e.currentTarget.checked)}
 			/>
