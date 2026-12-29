@@ -94,7 +94,7 @@ function validId(value: string): boolean {
 	// Reject blank labels and hidden separators without rewriting opaque IDs.
 	return typeof value === 'string' && value.trim() === value &&
 		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
-		!/[\p{Cc}\p{Bidi_Control}\u200B\uFEFF]/u.test(value);
+		!/[\p{Cc}\p{Bidi_Control}\u200B\u2028\u2029\u2060\u2063\uFEFF]/u.test(value);
 }
 
 function validGeneration(value: number): boolean {
