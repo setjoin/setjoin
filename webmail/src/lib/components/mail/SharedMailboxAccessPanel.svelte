@@ -162,7 +162,7 @@
 	const permission = $derived(permissions.find(value => value === draft.permission));
 	const email = $derived(draft.email.trim());
 	function duplicateGrant() {
-		if (!current || !permission) return false;
+		if (!permission || !validMailbox(current)) return false;
 		const key = addressKey(email, permission);
 		return current.grants.some(grant => addressKey(grant.email, grant.permission) === key);
 	}

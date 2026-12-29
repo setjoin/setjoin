@@ -55,6 +55,9 @@
 	let mentionTargets = $state<MailWorkCollaborator[]>([]);
 	let mentionSearching = $state(false);
 	let editingCommentId = $state<string | null>(null);
+	const editUnavailable = $derived(editingCommentId !== null && !activity.some(item =>
+		item.kind === 'comment' && item.id === editingCommentId && !item.tombstoned && item.body
+		&& item.authorUserId === String($user?.userId ?? '')));
 	let retainedMentionIds = $state<string[]>([]);
 	let policy = $state<MailWorkPolicyProjection | null>(null);
 	let policyTimezone = $state('UTC');
@@ -308,7 +311,7 @@
 
 	async function addComment() {
 		const body = commentBody.trim();
-		if (!current() || !body || pending || !canCollaborate) return;
+		if (!current() || !body || pending || !canCollaborate || editUnavailable) return;
 		pending = true; error = '';
 		try {
 			const mentionUserIds = Array.from(new SvelteSet([
@@ -381,9 +384,9 @@
 								<button type="button" disabled={pending} onclick={() => beginEdit(item)}>{t('inbox.work.edit_comment')}</button>
 							{/if}
 						</div>
-						<span>{item.kind === 'comment' ? (item.body ?? t('inbox.work.edited')) : item.eventType}</span>
+						<span>{item.kind === 'comment' ? (item.tombstoned || !item.body ? t('inbox.work.edited') : item.body) : item.eventType}</span>
 						{#if item.kind === 'comment' && item.edited && !item.tombstoned}<small>{t('inbox.work.revised')}</small>{/if}
-						{#if item.kind === 'comment' && (item.mentions?.length ?? 0) > 0}<small>{t('inbox.work.mention_count', { count: String(item.mentions?.length ?? 0) })}</small>{/if}
+						{#if item.kind === 'comment' && !item.tombstoned && (item.mentions?.length ?? 0) > 0}<small>{t('inbox.work.mention_count', { count: String(item.mentions?.length ?? 0) })}</small>{/if}
 					</div>
 				{/each}
 				{#if canCollaborate}
@@ -399,8 +402,9 @@
 						</button>
 					{/each}
 					{#if retainedMentionIds.length > 0}<p>{t('inbox.work.mentions_retained', { count: String(retainedMentionIds.length) })}</p>{/if}
+					{#if editUnavailable && !error}<p class="error" role="alert">{t('inbox.work.conflict')}</p>{/if}
 					<div class="comment-actions">
-						<Button size="sm" variant="primary" disabled={pending || !commentBody.trim()} onclick={addComment}>{editingCommentId ? t('common.save') : t('inbox.work.add_comment')}</Button>
+						<Button size="sm" variant="primary" disabled={pending || editUnavailable || !commentBody.trim()} onclick={addComment}>{editingCommentId ? t('common.save') : t('inbox.work.add_comment')}</Button>
 						{#if editingCommentId}<Button size="sm" variant="ghost" disabled={pending} onclick={cancelEdit}>{t('common.cancel')}</Button>{/if}
 					</div>
 					{#if work && !editingCommentId}

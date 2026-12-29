@@ -306,6 +306,27 @@ describe('DLP override review', () => {
 		expect(props.onConfirm).not.toHaveBeenCalled();
 	});
 
+	it('rechecks the submission and hard blocks changed in place before requesting review', async () => {
+		const props = dialogProps();
+		const submission = { ...request };
+		const finding = { ...findings[0], hardBlock: false };
+		render(DlpOverrideDialog, { ...props, input: { ...input, request: submission }, findings: [finding] });
+		await type(justification(), reason);
+		submission.submissionFingerprint = 'draft-b';
+		await fireEvent.click(confirm());
+		expect(props.onConfirm).not.toHaveBeenCalled();
+		expect(justification()).toHaveValue('');
+		expect(confirm()).toBeDisabled();
+
+		await type(justification(), reason);
+		finding.hardBlock = true;
+		await fireEvent.click(confirm());
+		expect(props.onConfirm).not.toHaveBeenCalled();
+		expect(status()).toHaveTextContent('Hard block');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(confirm()).toBeDisabled();
+	});
+
 	it('prevents duplicate requests and ignores late failure after a submission changes', async () => {
 		const props = dialogProps();
 		const pending = Promise.withResolvers<void>();

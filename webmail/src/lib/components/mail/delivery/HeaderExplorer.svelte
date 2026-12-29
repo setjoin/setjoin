@@ -22,7 +22,7 @@
 		const headerBlock = splitRawMessage(text).headers;
 
 		// Unfold header lines (CRLF/LF followed by whitespace = continuation)
-		const unfolded = headerBlock.replace(/\r?\n([ \t])/g, ' ');
+		const unfolded = headerBlock.replace(/\r?\n(?=[ \t])/g, '');
 
 		const rows: HeaderRow[] = [];
 		for (const line of unfolded.split(/\r?\n/)) {

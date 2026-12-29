@@ -49,12 +49,11 @@
 		return true;
 	}
 
-	const rows = $derived(validFindings(findings) ? findings : []);
 	let justification = $state('');
 	let touched = $state(false);
 	let submitState = $state<'idle' | 'pending' | 'submitted' | 'failed'>('idle');
-	const decision = $derived(evaluateDlpOverridePolicy(input));
-	const restriction = $derived.by(() => {
+	function reviewRestriction(rows: readonly Finding[]) {
+		const decision = evaluateDlpOverridePolicy(input);
 		if (decision.reason === 'policy-disabled' || rows.some(finding => finding.hardBlock)) {
 			return 'Hard block. Policy does not allow an override.';
 		}
@@ -77,13 +76,20 @@
 			return 'A separate authorized DLP reviewer is required.';
 		}
 		return '';
-	});
+	}
 
 	// Replacing the submission, reviewer or policy invalidates even an in-flight response.
-	const draftKey = $derived(open && !restriction ? JSON.stringify([
-		input.request.requestId, input.request.requesterId, input.request.submissionFingerprint,
-		input.policy?.revision, input.policy?.authorizedReviewerId
-	]) : null);
+	function reviewContext() {
+		const rows = validFindings(findings) ? findings : [];
+		const restriction = reviewRestriction(rows);
+		const draftKey = open && !restriction ? JSON.stringify([
+			input.request.requestId, input.request.requesterId, input.request.submissionFingerprint,
+			input.policy?.revision, input.policy?.authorizedReviewerId
+		]) : null;
+		return { rows, restriction, draftKey };
+	}
+	let context = $derived(reviewContext());
+	const { rows, restriction, draftKey } = $derived(context);
 	let previous: string | null = null;
 	let generation = 0;
 	function clearDraft() {
@@ -113,7 +119,12 @@
 	}
 
 	async function requestReview() {
-		if (locked || error || !input.policy) return;
+		if (locked || error) return;
+		const current = reviewContext();
+		if (current.draftKey !== draftKey || !input.policy) {
+			context = current;
+			return;
+		}
 		const attempt = generation;
 		submitState = 'pending';
 		try {

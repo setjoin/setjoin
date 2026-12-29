@@ -233,6 +233,15 @@ describe('DeliveryPanel', () => {
 		expect(screen.getByRole('tabpanel')).toHaveTextContent('From: body-only tail');
 	});
 
+	it('preserves continuation whitespace when unfolding headers', async () => {
+		http.request.mockResolvedValue({ text: async () => 'Subject: First\r\n\tsecond\r\n  third\r\n\r\nBody' });
+		render(DeliveryPanel, { emailId: 'raw', rawUrl: '/messages/raw', open: true, onClose: vi.fn() });
+		await screen.findByRole('list');
+		await fireEvent.click(screen.getByRole('tab', { name: 'Headers' }));
+		await screen.findByText('Subject');
+		expect(screen.getByRole('tabpanel').textContent).toContain('First\tsecond  third');
+	});
+
 	it('loads raw source lazily once and shares it between Headers and Raw tabs', async () => {
 		render(DeliveryPanel, { emailId: 'raw', rawUrl: '/messages/raw', open: true, onClose: vi.fn() });
 		await screen.findByRole('list');

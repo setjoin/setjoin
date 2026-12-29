@@ -297,6 +297,37 @@ describe('ExchangeOofSchedulePanel', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('does not restore an external audience withdrawn in place while editing', async () => {
+		const settings = { ...enabled };
+		const { onChange, rerender } = mountPanel(settings);
+		await input(internal(), 'New internal reply');
+		settings.externalAudience = 'None';
+		settings.externalReply = '';
+		await fireEvent.click(save());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent(/unavailable/);
+		expect(screen.queryByRole('form')).toBeNull();
+		await rerender({ settings: { ...settings } });
+		expect(audience()).toHaveValue('None');
+		expect(save()).toBeDisabled();
+	});
+
+	it('retires the original snapshot after the host confirms a change in place', async () => {
+		const settings: ExchangeOofSettings = { ...enabled, externalAudience: 'None', externalReply: '' };
+		const original = { ...settings };
+		const { onChange } = mountPanel(settings);
+		onChange.mockImplementationOnce(async change => { Object.assign(settings, change); });
+		await select(audience(), 'Known');
+		await input(external(), enabled.externalReply);
+		await fireEvent.click(save());
+		expect(settings).toEqual(enabled);
+		await input(internal(), 'New internal reply');
+		Object.assign(settings, original);
+		await fireEvent.click(save());
+		expect(onChange).toHaveBeenCalledOnce();
+		expect(screen.getByRole('status')).toHaveTextContent(/unavailable/);
+	});
+
 	it('keeps edits and the pending save when only the write callback changes', async () => {
 		const { onChange, rerender } = mountPanel(enabled);
 		const pending = Promise.withResolvers<void>();

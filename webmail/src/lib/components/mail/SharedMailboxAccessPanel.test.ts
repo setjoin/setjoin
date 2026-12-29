@@ -101,6 +101,17 @@ describe('SharedMailboxAccessPanel', () => {
 		expect(grant()).toBeEnabled();
 	});
 
+	it('refuses a grant when an existing address becomes invalid before permission selection', async () => {
+		const grants = mailbox.grants.map(grant => ({ ...grant }));
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'lee@example.test' } });
+		Object.assign(grants[1], { email: null });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'SendAs' } });
+		await fireEvent.click(grant());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not save');
+	});
+
 	it('refuses a duplicate permission added in place before submission', async () => {
 		const grants = mailbox.grants.slice();
 		const { onChange } = mountPanel({ ...mailbox, grants });
