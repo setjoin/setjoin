@@ -209,17 +209,47 @@ pub async fn complete(config: &Config, req: &Request) -> Result<String, Upstream
             return Err(UpstreamError);
         }
     }
-    let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| UpstreamError)?;
+    decode_completion(&raw)
+}
+
+fn decode_completion(raw: &[u8]) -> Result<String, UpstreamError> {
+    let value = setjoin_http_wire::input::parse_json::<serde_json::Value>(raw)
+        .map_err(|_| UpstreamError)?;
     let content = value
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|c| c.first())
-        .ok_or(UpstreamError)?
-        .get("message")
-        .and_then(|m| m.get("content"));
+        .and_then(|choice| choice.get("message"))
+        .and_then(|m| m.get("content"))
+        .ok_or(UpstreamError)?;
     match content {
-        None | Some(serde_json::Value::Null) => Ok(String::new()),
-        Some(serde_json::Value::String(s)) => Ok(s.clone()),
-        Some(_) => Err(UpstreamError),
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s.clone()),
+        _ => Err(UpstreamError),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_completion, UpstreamError};
+
+    #[test]
+    fn completion_requires_unambiguous_first_message_content() -> Result<(), UpstreamError> {
+        for raw in [
+            r#"{"choices":[false]}"#,
+            r#"{"choices":[{}]}"#,
+            r#"{"choices":[{"message":[]}]}"#,
+            r#"{"choices":[{"message":{}}]}"#,
+            r#"{"choices":[{"message":{"content":"a","cont\u0065nt":"b"}}]}"#,
+        ] {
+            assert!(decode_completion(raw.as_bytes()).is_err(), "{raw}");
+        }
+        for (raw, expected) in [
+            (r#"{"choices":[{"message":{"content":"ok"}}]}"#, "ok"),
+            (r#"{"choices":[{"message":{"content":null}}]}"#, ""),
+        ] {
+            assert_eq!(decode_completion(raw.as_bytes())?, expected);
+        }
+        Ok(())
     }
 }

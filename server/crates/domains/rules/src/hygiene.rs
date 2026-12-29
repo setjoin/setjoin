@@ -192,6 +192,18 @@ pub struct Probes {
     mailbox: MailboxId,
     as_of: SystemTime,
     inputs: Vec<RuleReplayInput>,
+    dismissed_senders: BTreeSet<String>,
+}
+
+fn dismissed_senders(mailbox: MailboxId, dismissals: &Dismissals<'_>) -> BTreeSet<String> {
+    dismissals
+        .iter()
+        .filter(|(owner, _)| *owner == mailbox)
+        .filter_map(|(_, key)| match key {
+            Subject::FromAddr(value) | Subject::SenderDomain(value) => Some((*value).to_owned()),
+            Subject::ListId(_) => None,
+        })
+        .collect()
 }
 
 /// Count a message once per shared identifier for the same filing action.
@@ -264,6 +276,7 @@ pub fn triage(
         mailbox: message.mailbox,
         as_of,
         inputs,
+        dismissed_senders: dismissed_senders(message.mailbox, dismissals),
     })
 }
 
@@ -312,6 +325,19 @@ impl Probes {
         &self.inputs
     }
 
+    fn list_respects_dismissals(&self, result: &RuleReplayResult) -> bool {
+        if self.dismissed_senders.is_empty() {
+            return true;
+        }
+        // A shared list can include an opted-out sender beyond the sample cap.
+        usize::try_from(result.match_count).ok() == Some(result.sample_matches.len())
+            && result.sample_matches.iter().all(|row| {
+                !self.dismissed_senders.contains(&row.from_addr)
+                    && sender_domain(&row.from_addr)
+                        .is_some_and(|domain| !self.dismissed_senders.contains(domain))
+            })
+    }
+
     /// Inspect an ordered prefix of completed probes. An invalid result
     /// stops fallback. The returned draft still requires human confirmation.
     pub fn suggestion(&self, reports: &[Replay<'_>]) -> Option<&RuleReplayInput> {
@@ -335,6 +361,8 @@ impl Probes {
             if suggestion.is_none()
                 && report.result.hurt_count == 0
                 && report.result.match_count > 0
+                && (predicate(input)?.0 != "list_id"
+                    || self.list_respects_dismissals(report.result))
             {
                 suggestion = Some(input);
             }

@@ -118,34 +118,51 @@ fn new_session(server: Arc<Server>, io: Io, peer: Option<SocketAddr>) -> Session
     }
 }
 
-/// Split arguments without collapsing spaces inside a quoted password.
-pub(crate) fn split_args(args: &str) -> Vec<&str> {
-    let b = args.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
+/// LOGIN accepts two astrings without literals. Decode quoted escapes once.
+pub(crate) fn split_args(args: &str) -> Result<(String, String), &'static str> {
+    const INVALID: &str = "BAD Invalid arguments";
+    const MISSING: &str = "BAD Missing arguments";
+
+    fn argument(raw: &str) -> Result<(String, &str), &'static str> {
+        if raw.is_empty() {
+            return Err(MISSING);
         }
-        if i >= b.len() {
-            break;
+        let Some(quoted) = raw.strip_prefix('"') else {
+            let (atom, rest) = raw.split_at(raw.find(' ').unwrap_or(raw.len()));
+            if !atom
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\".contains(&b))
+            {
+                return Err(INVALID);
+            }
+            return Ok((atom.to_owned(), rest));
+        };
+        let mut chars = quoted.chars();
+        let mut value = String::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Ok((value, chars.as_str())),
+                '\\' => match chars.next() {
+                    Some(escaped @ ('"' | '\\')) => value.push(escaped),
+                    _ => return Err(INVALID),
+                },
+                '\0' | '\r' | '\n' => return Err(INVALID),
+                _ => value.push(ch),
+            }
         }
-        let start = i;
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += 1;
-            }
-            if i < b.len() {
-                i += 1;
-            }
-        } else {
-            while i < b.len() && b[i] != b' ' && b[i] != b'\t' {
-                i += 1;
-            }
-        }
-        out.push(&args[start..i]);
+        Err(INVALID)
     }
-    out
+
+    let (user, tail) = argument(args.trim_start_matches(' '))?;
+    if tail.is_empty() {
+        return Err(MISSING);
+    }
+    let rest = tail.strip_prefix(' ').ok_or(INVALID)?;
+    let (password, tail) = argument(rest.trim_start_matches(' '))?;
+    if !tail.is_empty() {
+        return Err(INVALID);
+    }
+    Ok((user, password))
 }
 
 pub(crate) fn canonical_mailbox(name: &str) -> String {
@@ -1353,15 +1370,35 @@ mod tests {
 
     #[test]
     fn split_args_retains_quoted_arguments() {
-        assert_eq!(split_args("user pass"), vec!["user", "pass"]);
+        assert_eq!(split_args("user pass"), Ok(("user".into(), "pass".into())));
         assert_eq!(
             split_args("\"a@b\" \"my secret password\""),
-            vec!["\"a@b\"", "\"my secret password\""]
+            Ok(("a@b".into(), "my secret password".into()))
         );
-        assert_eq!(split_args("  "), Vec::<&str>::new());
-        assert_eq!(split_args("\"open"), vec!["\"open"]);
-        assert_eq!(split_args("\"\"\"x\"\"\""), vec!["\"\"", "\"x\"", "\"\""]);
-        assert_eq!(split_args("\u{e9}\"x y\""), vec!["\u{e9}\"x", "y\""]);
+        assert_eq!(split_args("  "), Err("BAD Missing arguments"));
+        assert!(split_args("\"open").is_err());
+        assert!(split_args("\"\"\"x\"\"\"").is_err());
+        assert!(split_args("\u{e9}\"x y\"").is_err());
+    }
+
+    #[test]
+    fn login_decodes_quoted_pairs_and_requires_separate_arguments() {
+        assert_eq!(
+            split_args(r#""a\"b" "x\\  y\"""#),
+            Ok(("a\"b".into(), "x\\  y\"".into()))
+        );
+        for args in [
+            r#""a""b""#,
+            r#""a"b"#,
+            "a\tb",
+            r#"a "b\q""#,
+            r#"a "b\""#,
+            r#"a b\c"#,
+            "a {1}",
+            "a b c",
+        ] {
+            assert_eq!(split_args(args), Err("BAD Invalid arguments"), "{args:?}");
+        }
     }
 
     #[test]

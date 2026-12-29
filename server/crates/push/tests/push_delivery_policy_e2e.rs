@@ -9,6 +9,10 @@ use std::{env, future::Future, process::Command, time::Duration};
 // build() reads process-wide settings. Run the same Rust case in a clean provider
 // environment so parallel cases never mutate or use the operator's credentials.
 fn isolated(name: &str, case: impl Future<Output = ()>) {
+    isolated_with_vapid(name, [7; 32], case);
+}
+
+fn isolated_with_vapid(name: &str, key: [u8; 32], case: impl Future<Output = ()>) {
     const CHILD: &str = "SETJOIN_PUSH_POLICY_CASE";
     if env::var(CHILD).as_deref() == Ok(name) {
         tokio::runtime::Builder::new_current_thread()
@@ -25,7 +29,7 @@ fn isolated(name: &str, case: impl Future<Output = ()>) {
     let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
-        .env("VAPID_PRIVATE_KEY", URL_SAFE_NO_PAD.encode([7; 32]))
+        .env("VAPID_PRIVATE_KEY", URL_SAFE_NO_PAD.encode(key))
         .env("VAPID_SUBJECT", "ops@example.org")
         .env_remove("APNS_CERT_PATH")
         .env_remove("APNS_PRODUCTION")
@@ -58,6 +62,20 @@ async fn refusal(set: &mut Set, device: &str, payload: &[u8]) -> String {
         .await
         .expect("Web Push must be configured")
         .expect_err("delivery must fail closed")
+}
+
+#[test]
+fn invalid_vapid_scalar_cannot_configure_webpush() {
+    isolated_with_vapid(
+        "invalid_vapid_scalar_cannot_configure_webpush",
+        [0; 32],
+        async {
+            let (set, statuses) = build();
+            assert!(!set.any());
+            assert_eq!(statuses[0].provider, "webpush");
+            assert_eq!(statuses[0].state, "invalid");
+        },
+    );
 }
 
 #[test]

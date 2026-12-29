@@ -518,6 +518,8 @@ const FAULT_COMMIT_REFUSED: u8 = 4;
 const FAULT_STALL_STATEMENT: u8 = 5;
 const FAULT_STALL_ROLLBACK: u8 = 6;
 const FAULT_STALL_COMMIT: u8 = 7;
+const FAULT_STALL_ROWS: u8 = 8;
+const FAULT_STALL_SETTING: u8 = 9;
 
 struct BeginFaultProxy {
     addr: SocketAddr,
@@ -561,7 +563,8 @@ impl BeginFaultProxy {
                                 if n == 0 { break; }
                                 let active_mode = mode.load(Ordering::SeqCst);
                                 if matches!(active_mode, FAULT_COMMIT_REFUSED | FAULT_STALL_STATEMENT
-                                    | FAULT_STALL_ROLLBACK | FAULT_STALL_COMMIT)
+                                    | FAULT_STALL_ROLLBACK | FAULT_STALL_COMMIT | FAULT_STALL_ROWS
+                                    | FAULT_STALL_SETTING)
                                 {
                                     const COMMIT_Q: &[u8] = b"Q\x00\x00\x00\x0bCOMMIT\x00";
                                     c2s_pending.extend_from_slice(&cbuf[..n]);
@@ -586,8 +589,10 @@ impl BeginFaultProxy {
                                         }
                                         let frame: Vec<u8> = c2s_pending.drain(..frame_len).collect();
                                         let stall = match active_mode {
-                                            FAULT_STALL_STATEMENT => frame[0] == b'P'
+                                            FAULT_STALL_STATEMENT | FAULT_STALL_ROWS => frame[0] == b'P'
                                                 && frame[5..].starts_with(b"\0SELECT 1::int4\0"),
+                                            FAULT_STALL_SETTING => frame[0] == b'P'
+                                                && frame[5..].starts_with(b"\0SELECT set_config("),
                                             FAULT_STALL_ROLLBACK => frame[0] == b'Q'
                                                 && &frame[5..] == b"ROLLBACK\0",
                                             FAULT_STALL_COMMIT => frame.as_slice() == COMMIT_Q,
@@ -595,6 +600,10 @@ impl BeginFaultProxy {
                                         };
                                         if stall {
                                             mode.store(FAULT_OFF, Ordering::SeqCst);
+                                            if active_mode == FAULT_STALL_ROWS {
+                                                // Complete Parse, Bind and Describe, then withhold the result.
+                                                let _ = cw.write_all(&pg_extended_ok_no_rows()[..15]).await;
+                                            }
                                             let _ = tokio::io::copy(&mut cr, &mut tokio::io::sink()).await;
                                             return;
                                         }
@@ -1956,6 +1965,7 @@ async fn interactive_read_deadline_bounds_query_and_finish() {
 
 #[tokio::test]
 async fn interactive_write_deadlines_bound_stalled_statements() {
+    use futures_util::FutureExt;
     use setjoin_db::lifecycle::LifecycleError;
 
     let Some(fx) = setup_fixture("interactive_statement_deadline").await else {
@@ -2008,12 +2018,30 @@ async fn interactive_write_deadlines_bound_stalled_statements() {
         assert!(err.message.contains("admin write timed out"));
         let err = tx.query("SELECT 2", &[]).await.unwrap_err();
         assert!(err.message.contains("write statement cancelled"));
-        drop(tx);
+        let err = tx
+            .rollback()
+            .now_or_never()
+            .expect("expired admin rollback must not wait for the stalled connection")
+            .unwrap_err();
+        assert!(err.message.contains("admin write timed out"));
         let rows = pool
             .run_user_read_pipelined(&user, "SELECT 7", &[])
             .await
             .unwrap();
         assert_eq!(rows[0].get::<_, i32>(0), 7);
+
+        let env = make_envelope(admin.authority());
+        let tx = pool.begin_admin_write(&env, &admin, limit()).await.unwrap();
+        let audit = AuditEvent::new("test.admin_rollback_deadline", "user").unwrap();
+        let mut tx = tx.record_audit(&audit).await.unwrap();
+        let err = tx.query("SELECT 1 / 0", &[]).await.unwrap_err();
+        assert_eq!(err.sqlstate.as_deref(), Some("22012"));
+        proxy.mode.store(FAULT_STALL_ROLLBACK, Ordering::SeqCst);
+        let out = tokio::time::timeout(Duration::from_secs(2), tx.commit())
+            .await
+            .expect("failed admin commit gave rollback a fresh timeout");
+        assert_eq!(proxy.mode.load(Ordering::SeqCst), FAULT_OFF);
+        assert!(!matches!(out, CommandOutcome::Committed(())));
     })
     .await
     .expect("stalled write held the single pool slot beyond its deadline");
@@ -2075,6 +2103,75 @@ async fn stalled_interactive_commit_and_rollback_quarantine_the_connection() {
         .await
         .unwrap();
     assert_eq!(rows[0].get::<_, i32>(0), 7);
+    proxy._task.abort();
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_tx_bounds_stalled_statements_and_final_replies() {
+    use futures_util::TryStreamExt;
+
+    let Some(fx) = setup_fixture("worker_tx_timeout").await else {
+        return;
+    };
+    let proxy = BeginFaultProxy::start(parse_target_addr(&fx.worker_dsn)).await;
+    let pool = WorkerPool::from_dsn_with(
+        &replace_host_port(&fx.worker_dsn, proxy.addr),
+        1,
+        Timeouts {
+            statement: Duration::from_millis(500),
+            ..Timeouts::default()
+        },
+    )
+    .unwrap();
+    for fault in [
+        FAULT_STALL_STATEMENT,
+        FAULT_STALL_ROWS,
+        FAULT_STALL_SETTING,
+        FAULT_STALL_COMMIT,
+        FAULT_STALL_ROLLBACK,
+    ] {
+        let mut tx = pool.begin_read_write().await.unwrap();
+        proxy.mode.store(fault, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let op = next_op();
+            if fault == FAULT_STALL_COMMIT {
+                assert!(matches!(
+                    tx.commit_outcome(op, ()).await,
+                    CommandOutcome::Unknown { operation } if operation == op
+                ));
+            } else if fault == FAULT_STALL_ROLLBACK {
+                let err = tx.rollback().await.unwrap_err();
+                assert!(err.message.contains("rollback timed out"));
+            } else {
+                if fault == FAULT_STALL_ROWS {
+                    let mut rows = tx.query_stream("SELECT 1::int4", &[]).await.unwrap();
+                    let err = rows.try_next().await.unwrap_err();
+                    assert!(err.message.contains("worker row timed out"));
+                    assert!(rows.try_next().await.unwrap().is_none());
+                } else if fault == FAULT_STALL_SETTING {
+                    let err = tx.set_smtp_dlp_attachments("[]").await.unwrap_err();
+                    assert!(err.message.contains("worker statement timed out"));
+                } else {
+                    let err = tx.query("SELECT 1::int4", &[]).await.unwrap_err();
+                    assert!(err.message.contains("worker statement timed out"));
+                }
+                assert!(matches!(
+                    tx.commit_outcome(op, ()).await,
+                    CommandOutcome::RolledBack(Rejection::Statement(_))
+                ));
+            }
+        })
+        .await
+        .expect("stalled worker transaction retained the lease");
+        assert_eq!(proxy.mode.load(Ordering::SeqCst), FAULT_OFF);
+    }
+    let mut tx = pool
+        .begin_read_write_bounded(Duration::from_secs(5))
+        .await
+        .unwrap();
+    tx.query("SELECT pg_sleep(1.2)::text", &[]).await.unwrap();
+    tx.commit().await.unwrap();
     proxy._task.abort();
     fx.cleanup().await;
 }

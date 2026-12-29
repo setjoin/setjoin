@@ -191,7 +191,8 @@ impl Labels {
             {
                 return Err(Rejection::InvalidLabel);
             }
-            if !seen.insert(label.to_lowercase()) {
+            let name = label.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            if !seen.insert(name.to_lowercase()) {
                 return Err(Rejection::AmbiguousLabel);
             }
         }
@@ -538,6 +539,16 @@ mod tests {
                 Err(Rejection::InaccessibleControls)
             );
         }
+    }
+
+    #[test]
+    fn status_labels_must_remain_distinct_after_accessible_name_whitespace_collapse() {
+        let mut data = bundle();
+        data["en"]["unavailable"] = json!("Live  captions");
+        assert_eq!(
+            check_bundle(data.to_string().as_bytes()),
+            Err(Rejection::AmbiguousLabel)
+        );
     }
 
     #[test]

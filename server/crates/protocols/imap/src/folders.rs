@@ -347,6 +347,7 @@ impl Session {
         };
         let envelope = self.mailbox_envelope(&mutate_cap, b"imap-purge-deleted");
         let (tag_id, mailbox, uid) = (self.tag_id, mutate_cap.mailbox().get(), self.uid_column());
+        let qresync = self.qresync_enabled;
         let outcome = tx_factory
             .run_mailbox_write(
                 &mutate_cap,
@@ -434,7 +435,10 @@ impl Session {
                             current += 1;
                             if purged_set.contains(&id) {
                                 announced.push((current - gone).max(1));
-                                if row_uid > 0 {
+                                if qresync {
+                                    if !valid_uid(row_uid) {
+                                        return Err(failure("invalid VANISHED UID"));
+                                    }
                                     vanished_uids.push(row_uid);
                                 }
                                 gone += 1;

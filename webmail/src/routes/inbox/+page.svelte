@@ -1967,7 +1967,7 @@
 			{/if}
 		</section>
 
-		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
+		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail && store.accountOverride === mbxParam}>
 			{#if store.selectedEmail && store.accountOverride === mbxParam}
 				{@render inboxError()}
 				{#key JSON.stringify([mbxParam ?? accountIdVal, store.selectedEmail.id])}

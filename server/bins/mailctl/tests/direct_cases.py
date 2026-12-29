@@ -143,10 +143,10 @@ def cases():
                 [
                     ({"VAPID_PRIVATE_KEY": "a?"}, {}),
                     ({"VAPID_PRIVATE_KEY": "AA"}, {}),
-                    ({"VAPID_PRIVATE_KEY": "A" * 43}, {}),
+                    ({"VAPID_PRIVATE_KEY": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}, {}),
                     (
                         {
-                            "VAPID_PRIVATE_KEY": "A" * 43,
+                            "VAPID_PRIVATE_KEY": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
                             "VAPID_SUBJECT": "mailto:synthetic@example.test",
                         },
                         {},
@@ -677,7 +677,7 @@ def cases():
                     ["push", "test", "--user", "alice@example.test"],
                     {
                         "DB_ENCRYPTION_KEY": "synthetic",
-                        "VAPID_PRIVATE_KEY": "A" * 43,
+                        "VAPID_PRIVATE_KEY": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
                         "DB_DSN": "",
                     },
                 ),

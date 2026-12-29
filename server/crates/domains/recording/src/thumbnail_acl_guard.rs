@@ -122,8 +122,14 @@ impl ThumbnailAclGuard {
                 .authority
                 .check_current(playback.fence.authority)
                 .is_err()
-            || playback.fence.hold != LegalHold::Clear
             || playback.participant.actor != self.authority.actor
+        {
+            return Err(Denied);
+        }
+
+        // Retain valid withdrawals even when thumbnail delivery is denied.
+        self.advance(playback)?;
+        if playback.fence.hold != LegalHold::Clear
             || !playback.participant.may_view
             || playback.participant.consent != Consent::Granted
             || !current.allow_thumbnails
@@ -131,8 +137,6 @@ impl ThumbnailAclGuard {
             return Err(Denied);
         }
 
-        // Retain valid withdrawals even if the TTL or frame inventory fails.
-        self.advance(playback)?;
         let remaining = current
             .grant_expires_at_secs
             .checked_sub(now_secs)
@@ -371,6 +375,22 @@ mod tests {
             assert_eq!(plan.tiles(), &[Masked]);
             assert_eq!(plan.expires_at_secs(), None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_thumbnails_still_record_withdrawals() -> Result<(), Denied> {
+        let mut guard = guard();
+        let gap = 12..14;
+        let mut disabled = snapshot(SINGLE, from_ref(&gap));
+        disabled.allow_thumbnails = false;
+        assert!(guard.evaluate(1, 1, |_| Some(disabled)).is_err());
+        assert!(guard
+            .evaluate(2, 1, |_| Some(snapshot(SINGLE, &[])))
+            .is_err());
+        let plan = guard.evaluate(3, 1, |_| Some(snapshot(SINGLE, from_ref(&gap))))?;
+        assert_eq!(plan.tiles(), &[Masked]);
+        assert_eq!(plan.expires_at_secs(), None);
         Ok(())
     }
 
