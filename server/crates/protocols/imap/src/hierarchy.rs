@@ -320,6 +320,13 @@ impl Tree {
         })
     }
 
+    pub fn list_delimiter(&self) -> Option<&str> {
+        // Every row carries the same user setting, even with no subscriptions.
+        // The LIST response requires a single QUOTED-CHAR (RFC 9051 §9).
+        let separator = self.entries.first()?.separator.as_str();
+        (valid_component(separator) && separator.chars().count() == 1).then_some(separator)
+    }
+
     pub fn published(&self) -> impl Iterator<Item = &Folder> {
         self.entries.iter().filter(|f| f.visible)
     }
@@ -452,6 +459,26 @@ mod tests {
         assert!(tree.resolve("Reports").is_err());
         assert!(tree.resolve("Crossed").is_err());
         assert_eq!(tree.published().count(), 1);
+    }
+
+    #[test]
+    fn list_delimiter_requires_a_valid_setting_even_with_no_published_folders() {
+        assert_eq!(Tree::build(vec![]).unwrap().list_delimiter(), None);
+        for (separator, expected) in [
+            ("", None),
+            ("::", None),
+            ("\r", None),
+            ("\\", Some("\\")),
+            ("\"", Some("\"")),
+            ("。", Some("。")),
+        ] {
+            let mut folder = node(1, "Unsubscribed", None);
+            folder.visible = false;
+            folder.separator = separator.into();
+            let tree = Tree::build(vec![folder]).unwrap();
+            assert_eq!(tree.published().count(), 0);
+            assert_eq!(tree.list_delimiter(), expected, "{separator:?}");
+        }
     }
 
     #[test]

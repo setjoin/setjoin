@@ -209,6 +209,19 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
                     }
                     "NOOP" => {
                         peer.reply(250, "OK").await;
+                        if let Some(bytes) = step.get("bytes_received") {
+                            let sql = include_str!("../../../oracle/monitor.sql");
+                            let raw: String = owner.query_one(sql, &[]).await.unwrap().get(0);
+                            let snapshot: Value = serde_json::from_str(&raw).unwrap();
+                            assert_eq!(
+                                snapshot["sessions"],
+                                json!([{
+                                    "remote_ip": "127.0.0.1",
+                                    "state": "ehlo",
+                                    "bytes_received": bytes
+                                }])
+                            );
+                        }
                         if step["observe_batch"] == true {
                             scoring::check_batch(
                                 server.spam_stats(),
@@ -267,6 +280,50 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
     }
     stopped.unwrap();
     joined.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn data_size_counts_original_octets_across_envelopes() {
+    // RFC 5321 §§4.5.2 and 4.5.3.1.6 exclude the transparency dot from
+    // the line limit. Keep CRLF and the original dots in the message size.
+    let headers = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Message-Id: <dots@remote.test>\r\nSubject: Dots\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+    );
+    let line = format!(".é{}", "x".repeat(995));
+    assert_eq!(line.len(), 998);
+    let original = format!("{headers}{line}\r\n.\r\n..end\r\n\r\n");
+    let wire = format!("{headers}.{line}\r\n..\r\n...end\r\n\r\n.\r\n");
+    let frame = setjoin_smtp::mail_auth::outbound_data_frame(original.as_bytes());
+    assert_eq!(frame, wire.as_bytes());
+    assert_eq!(unstuff(wire.as_bytes()), original.as_bytes());
+
+    let empty = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Message-Id: <empty@remote.test>\r\nSubject: Empty\r\n\r\n"
+    );
+    let noop = format!("NOOP {}\r\n", "n".repeat(4096 - "NOOP ".len()));
+    let size = original.len();
+    let case = json!({
+        "name": "data-size-and-dot-transparency",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO remote.test\r\n"},
+            {"send": format!("MAIL FROM:<sender@remote.test> BODY=8BITMIME SIZE={size}\r\n")},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": wire},
+            {"send": noop, "bytes_received": size},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{empty}.\r\n")},
+            {"send": "NOOP\r\n", "bytes_received": size + empty.len()},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    run(&case, ACCEPT, false).await;
 }
 
 #[tokio::test]

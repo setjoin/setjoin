@@ -142,14 +142,33 @@ pub fn extract_header(body: &[u8], name: &str) -> Vec<u8> {
     decode_word(&raw).unwrap_or(raw)
 }
 
-/// Live SMTP refuses malformed encoded metadata. A missing field, mixed
-/// text and unsupported charsets keep their unfolded literal bytes.
+// RFC 2047 §6.2 ignores whitespace between adjacent encoded words. Preflight
+// bounds the entire run but allows plain tokens, so decode every token or none.
+fn decode_subject_words(raw: &[u8]) -> Option<Vec<u8>> {
+    use rfc2047_encoded_word_cap_guard::{inspect, Input, Policy};
+
+    let report = inspect(Input::UnfoldedHeader(raw), Policy::MAX).ok()?;
+    let mut decoded = Vec::with_capacity(report.decoded_bytes);
+    for word in raw.split(|byte| matches!(byte, b' ' | b'\t')) {
+        if !word.is_empty() {
+            decoded.extend(decode_word(word).ok()?);
+        }
+    }
+    Some(decoded)
+}
+
+/// Live SMTP refuses malformed single encoded words. Only Subject also decodes
+/// complete runs of supported words. Mixed text, unsupported charsets and
+/// unrecognized runs keep their unfolded literal bytes.
 pub fn checked_header(body: &[u8], name: &str) -> Result<Vec<u8>, WordError> {
     let raw = header_value(body, name);
-    if !raw.starts_with(b"=?")
-        || !raw.ends_with(b"?=")
-        || raw.iter().filter(|b| **b == b'?').count() != 4
-    {
+    if !raw.starts_with(b"=?") || !raw.ends_with(b"?=") {
+        return Ok(raw);
+    }
+    if raw.iter().filter(|b| **b == b'?').count() != 4 {
+        if name.eq_ignore_ascii_case("Subject") {
+            return Ok(decode_subject_words(&raw).unwrap_or(raw));
+        }
         return Ok(raw);
     }
     match decode_word(&raw) {
@@ -313,6 +332,66 @@ impl ImportFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smtp_subject_joins_only_adjacent_encoded_words() {
+        // RFC 2047 §6.2 ignores inter-word folding and whitespace. The space
+        // represented by the underscore is part of the decoded subject.
+        for gap in [" ", " \t  ", "\r\n\t"] {
+            let words = format!("=?ISO-8859-1?Q?Caf=E9_?={gap}=?UTF-8?B?5piO5aSp?=");
+            let wire = format!("sUbJeCt: {words}\r\nContent-Type: {words}\r\n\r\n");
+            let raw = words.replace("\r\n\t", " ").into_bytes();
+            assert_eq!(
+                checked_header(wire.as_bytes(), "subject").unwrap(),
+                "Café 明天".as_bytes()
+            );
+            assert_eq!(
+                checked_header(wire.as_bytes(), "Content-Type").unwrap(),
+                raw
+            );
+            assert_eq!(ImportFields::parse(wire.as_bytes()).subject, raw);
+        }
+    }
+
+    #[test]
+    fn smtp_subject_keeps_the_entire_unrecognized_run_literal() {
+        for value in [
+            "",
+            "=?UTF-8?Q?one?= and =?UTF-8?Q?two?=",
+            "=?UTF-8?Q?one?= =?unknown?Q?two?=",
+            "=?UTF-8?Q?one?= =?UTF-8?Q?bad=G0?=",
+            "=?UTF-8?Q?one?= =?UTF-8?B?YQ?=",
+            "=?UTF-8?Q?=3D?= =?US-ASCII?Q?=3F?=",
+        ] {
+            let wire = format!("Subject: {value}\r\n\r\n");
+            assert_eq!(
+                checked_header(wire.as_bytes(), "Subject").unwrap(),
+                value.as_bytes()
+            );
+        }
+        assert_eq!(
+            checked_header(b"Subject: =?UTF-8?Q?bad=G0?=\r\n\r\n", "Subject"),
+            Err(WordError::Invalid)
+        );
+    }
+
+    #[test]
+    fn smtp_subject_respects_the_encoded_word_limit_across_folds() {
+        let limit = rfc2047_encoded_word_cap_guard::Policy::MAX.max_words;
+        let words = vec!["=?UTF-8?Q?a?="; limit];
+        let wire = format!("Subject: {}\r\n\r\n", words.join("\r\n "));
+        assert_eq!(
+            checked_header(wire.as_bytes(), "Subject").unwrap(),
+            vec![b'a'; limit]
+        );
+
+        let wire = format!("Subject: {}\r\n =?UTF-8?Q?b?=\r\n\r\n", words.join("\r\n "));
+        let literal = format!("{} =?UTF-8?Q?b?=", words.join(" "));
+        assert_eq!(
+            checked_header(wire.as_bytes(), "Subject").unwrap(),
+            literal.as_bytes()
+        );
+    }
 
     #[test]
     fn import_fields_stores_address_in_from_addr_and_display_name_in_from_name() {

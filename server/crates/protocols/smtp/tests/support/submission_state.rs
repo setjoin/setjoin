@@ -176,14 +176,16 @@ impl Expected {
             ),
             First => (3, "First", "body text"),
             Second => (4, "Second", "body text"),
+            Encoded => (3, "Réunion 明天", "body text"),
+            SmtpUtf8 => (4, "已确认 ✓", "body text"),
             Dots => (5, "dots", ".leading dot\r\nlone\rcr"),
         };
         let alias = matches!(message, Alias);
         let from = if alias { "alias@smtp5.test" } else { ALICE };
-        let to = if matches!(message, Second | Alias) {
-            OUTSIDE
-        } else {
-            BOB
+        let to = match message {
+            Second | Alias => OUTSIDE,
+            SmtpUtf8 => "金慧@example.org",
+            _ => BOB,
         };
         let message_id = format!("<{id}@smtp5.test>");
         let mut raw = data
@@ -197,9 +199,14 @@ impl Expected {
         }
         let raw_ref = format!("blobs/{:x}", Sha256::digest(raw.as_bytes()));
         let addresses = |email| json!([{"email":email}]);
+        let to_addrs = match message {
+            Encoded => json!([{"email":to,"name":"Müller, Jo"}]),
+            SmtpUtf8 => json!([{"email":to,"name":"金, 慧"}]),
+            _ => addresses(to),
+        };
         let mut row = json!({
             "mailbox_id":SENT,"message_id":message_id,"subject":subject,"from_addr":from,
-            "from_name":"Alice A","to_addrs":addresses(to),
+            "from_name":"Alice A","to_addrs":to_addrs,
             "cc_addrs":if alias{addresses(BOB)}else{json!([])},
             // The alias script's Bcc header has no matching RCPT TO.
             "bcc_addrs":[],
@@ -208,9 +215,9 @@ impl Expected {
             "is_draft":false,"is_read":true
         });
         self.messages.push(row.clone());
-        if to == OUTSIDE {
+        if to != BOB {
             self.queue.push(
-                json!({"message_id":message_id,"from_addr":from,"rcpt_addrs":[OUTSIDE],
+                json!({"message_id":message_id,"from_addr":from,"rcpt_addrs":[to],
                 "raw_ref":raw_ref,"status":"pending","mailbox_id":SENT}),
             );
         }

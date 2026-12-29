@@ -807,6 +807,8 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
     outcome.expect("wave5 #227 client");
 }
 
+#[path = "idle_reselect.rs"]
+mod idle_reselect;
 #[path = "mailbox_paths.rs"]
 mod mailbox_paths;
 

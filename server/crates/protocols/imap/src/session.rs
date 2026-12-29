@@ -465,8 +465,13 @@ impl Session {
                 "SEARCH" => self.search(tag, false, args).await,
                 "STORE" => self.store(tag, false, args).await,
                 "UID" => self.uid_command(tag, args).await,
-                "LIST" => self.list(tag).await,
+                "LIST" => self.list(tag, args).await,
                 "STATUS" => self.status(tag, args).await,
+                // Neither command takes a mailbox or a sequence set. Ignoring
+                // an argument could purge every mark in the selected folder.
+                "EXPUNGE" | "CLOSE" if !args.is_empty() => {
+                    self.reply(tag, "BAD Invalid arguments");
+                }
                 "EXPUNGE" => self.expunge(tag).await,
                 "CLOSE" => self.close(tag).await,
                 "CREATE" => self.create(tag, args).await,

@@ -1,4 +1,4 @@
-//! Independent socket and committed-state checks for CLOSE, APPEND and FETCH.
+//! Independent socket and committed-state checks for CLOSE, APPEND, SEARCH and FETCH.
 use super::start;
 use crate::common::{peer, serial, server};
 use futures_util::FutureExt;
@@ -190,6 +190,57 @@ async fn assert_deleted_uids(client: &mut peer::Peer, uids: &str) {
 }
 
 #[tokio::test]
+async fn close_and_expunge_reject_arguments_without_losing_marks() {
+    exercise("imap-purge-args", None, async |owner, client| {
+        mark_read_sibling(client).await;
+        client.send("s SELECT INBOX\r\n").await;
+        client.expect("reselect", peer::CLOSED).await;
+        client
+            .expect_all("retained", peer::selected("s", false, 6, 1111, 21))
+            .await;
+        assert_deleted_uids(client, "3,12").await;
+
+        // RFC 3501 §§6.4.2 and 6.4.3 give CLOSE and EXPUNGE no arguments.
+        for command in ["cLoSe Project", "EXPUNGE 3"] {
+            client.send(format!("p {command}\r\n")).await;
+            client.expect(command, "p BAD Invalid arguments").await;
+            assert_deleted_uids(client, "3,12").await;
+            assert_close_effects(owner, false, 0).await;
+        }
+
+        let expunge_audits = owner
+            .query(
+                "SELECT 1 FROM mailbox_audit_log
+                 WHERE mailbox_id = 9345021 AND action = 'imap_expunge'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(expunge_audits.is_empty());
+
+        client.send("u STORE 1 -FLAGS (\\Deleted)\r\n").await;
+        client
+            .expect("restored", "* 1 FETCH (UID 3 FLAGS (\\Seen))")
+            .await;
+        client.expect("restored", "u OK STORE completed").await;
+        assert_deleted_uids(client, "12").await;
+        client.send("r CLOSE  \r\n").await;
+        client.expect("retry", peer::CLOSED).await;
+        client.expect("retry", "r OK CLOSE completed").await;
+        assert_close_effects(owner, true, 1).await;
+
+        client.send("s SELECT INBOX\r\n").await;
+        client
+            .expect_all("reopen", peer::selected("s", false, 5, 1111, 21))
+            .await;
+        client.send("v UID SEARCH ALL\r\n").await;
+        client.expect("survivors", "* SEARCH 3 5 11 14 20").await;
+        client.expect("survivors", "v OK SEARCH completed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn close_and_expunge_roll_back_the_batch_on_immediate_or_silent_delete_refusal() {
     exercise("imap-purge-refused", None, async |owner, client| {
         mark_read_sibling(client).await;
@@ -378,6 +429,70 @@ async fn close_read_only_and_held_messages_survive_without_announcements() {
         client.expect("held", peer::CLOSED).await;
         client.expect("held", "h OK CLOSE completed").await;
         assert_close_effects(owner, false, 1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn search_header_presence_survives_nested_utf8_filters() {
+    exercise("imap-search-header", None, async |owner, client| {
+        // UID 3 lacks a Subject, UID 5 has an empty one. UID 12 is deleted.
+        // UIDs 14 and 20 distinguish literal % and _ from SQL wildcards.
+        for (id, subject) in [
+            (9345101_i64, None),
+            (9345102, Some("")),
+            (9345105, Some("计划 (A) 50%_组")),
+            (9345106, Some("计划 (A) 50%_组")),
+            (9345107, Some("计划 (A) 500_组")),
+            (9345108, Some("计划 (A) 50%X组")),
+        ] {
+            let parent = (id == 9345102).then_some("<mid-3@imap3.test>");
+            let references = (id == 9345105).then_some("<mid-5@imap3.test>");
+            let reply_to = (id == 9345107).then_some("reply@imap3.test");
+            let changed = owner
+                .execute(
+                    "UPDATE messages SET subject = $2, in_reply_to = $3,
+                            references_hdr = $4, reply_to = $5
+                      WHERE mailbox_id = 9345021 AND id = $1",
+                    &[&id, &subject, &parent, &references, &reply_to],
+                )
+                .await
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+        select_inbox(client).await;
+        for (query, expected) in [
+            (r#"SEARCH HEADER Subject """#, "* SEARCH 2 3 4 5 6"),
+            (r#"UID SEARCH NOT HEADER Subject """#, "* SEARCH 3"),
+            (
+                concat!(
+                    "UID SEARCH RETURN (ALL COUNT) CHARSET UTF-8 OR ",
+                    r#"(HEADER "sUbJeCt" "计划 (A) 50%_组" UNDELETED) NOT HEADER Subject """#
+                ),
+                r#"* ESEARCH (TAG "q") UID ALL 3,11 COUNT 2"#,
+            ),
+            (
+                r#"SEARCH CHARSET UTF-8 NOT (OR HEADER Subject "50%" HEADER Subject "500_组")"#,
+                "* SEARCH 1 2",
+            ),
+            (r#"SEARCH HEADER In-Reply-To """#, "* SEARCH 2"),
+            (r#"SEARCH HEADER References """#, "* SEARCH 3"),
+            (r#"SEARCH HEADER Reply-To """#, "* SEARCH 5"),
+            (
+                "UID SEARCH OR HEADER In-Reply-To mid-3 \
+                 OR HEADER References mid-5 HEADER Reply-To reply",
+                "* SEARCH 5 11 14",
+            ),
+            (
+                "SEARCH OR HEADER In-Reply-To mid-5 \
+                 OR HEADER References mid-3 HEADER Reply-To other",
+                "* SEARCH",
+            ),
+        ] {
+            client.send(format!("q {query}\r\n")).await;
+            client.expect(query, expected).await;
+            client.expect(query, "q OK SEARCH completed").await;
+        }
     })
     .await;
 }
@@ -634,6 +749,128 @@ async fn hierarchy_counts_only_primary_memberships_in_membership_uid_mode() {
 #[tokio::test]
 async fn hierarchy_counts_only_primary_memberships_in_message_uid_mode() {
     label_projection(true).await;
+}
+
+#[tokio::test]
+async fn hierarchy_list_delimiter_reloads_settings_and_rejects_invalid_values() {
+    exercise("imap-list-delimiter", None, async |owner, client| {
+        // RFC 5258 §3. A basic empty-name LIST returns only the namespace root.
+        const DEFAULT_ROOT: &str = r#"* LIST (\Noselect) "/" """#;
+        client.send("d LIST \"\" \"\"\r\n").await;
+        client.expect("missing settings", DEFAULT_ROOT).await;
+        client.expect("only the root", "d OK LIST completed").await;
+
+        owner
+            .batch_execute(
+                "INSERT INTO user_imap_settings(user_id,expose_all) VALUES (9345011,true)",
+            )
+            .await
+            .unwrap();
+        let update = "UPDATE user_imap_settings SET folder_separator=$1 WHERE user_id=9345011";
+        for (separator, root) in [
+            ("::", None),
+            ("\r", None),
+            ("\"", Some(r#"* LIST (\Noselect) "\"" """#)),
+            ("", Some(DEFAULT_ROOT)),
+        ] {
+            assert_eq!(owner.execute(update, &[&separator]).await.unwrap(), 1);
+            client.send("r LIST \"\"   \"\"\r\n").await;
+            if let Some(root) = root {
+                client.expect("updated delimiter", root).await;
+                client.expect("only the root", "r OK LIST completed").await;
+            } else {
+                client.expect("no partial LIST", "r NO Server error").await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hierarchy_secondary_list_escapes_delimiter_and_counts_only_published_children() {
+    exercise("imap-secondary-list", None, async |owner, client| {
+        // IMAP DOX, Selection, visibility and synchronization. The leaf sorts
+        // first and is subscribed even when its intermediate parent is not.
+        owner
+            .batch_execute(
+                r#"
+                INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+                VALUES (9345025,9345011,9345001,'branch@imap3.test','Branch','personal',false);
+                INSERT INTO tags(mailbox_id,name,imap_name,sort_order)
+                VALUES (9345025,'Branch','Branch "East"',30);
+                INSERT INTO tags(mailbox_id,parent_id,name,imap_name,sort_order)
+                VALUES (9345025,get_tag_id('Branch',9345025),'Quarter','2026/Q4',20);
+                INSERT INTO tags(mailbox_id,parent_id,name,imap_name,sort_order,imap_uid_validity)
+                VALUES (9345025,get_tag_id('Quarter',9345025),'Review','Team  résumé',10,8181);
+                INSERT INTO user_imap_settings(user_id,folder_separator,exposed_tag_ids)
+                VALUES (9345011,chr(92),ARRAY[get_tag_id('Branch',9345025),
+                                               get_tag_id('Review',9345025)])"#,
+            )
+            .await
+            .unwrap();
+
+        const PATH: &str = r#""Branch \"East\"\\2026/Q4\\Team  résumé""#;
+        client.send("m LIST \"\" \"*\"\r\n").await;
+        client
+            .expect(
+                "no published children",
+                r#"* LIST (\HasNoChildren) "\\" "Branch \"East\"""#,
+            )
+            .await;
+        client.expect("no orphan", "m OK LIST completed").await;
+
+        owner
+            .batch_execute(
+                "UPDATE user_imap_settings
+                    SET exposed_tag_ids = array_append(exposed_tag_ids,get_tag_id('Quarter',9345025))
+                  WHERE user_id = 9345011",
+            )
+            .await
+            .unwrap();
+        client.send("l LIST \"\" \"*\"\r\n").await;
+        client
+            .expect_list(
+                "complete secondary hierarchy",
+                vec![
+                    r#"* LIST (\HasChildren) "\\" "Branch \"East\"""#.into(),
+                    r#"* LIST (\HasChildren) "\\" "Branch \"East\"\\2026/Q4""#.into(),
+                    format!(r#"* LIST (\HasNoChildren) "\\" {PATH}"#),
+                    "l OK LIST completed".into(),
+                ],
+            )
+            .await;
+        client
+            .send(format!("s STATUS {PATH} (UIDVALIDITY MESSAGES)\r\n"))
+            .await;
+        client
+            .expect(
+                "escaped path round trip",
+                &format!("* STATUS {PATH} (UIDVALIDITY 8181 MESSAGES 0)"),
+            )
+            .await;
+        client.expect("status", "s OK STATUS completed").await;
+        client.send(format!("x EXAMINE {PATH}\r\n")).await;
+        client
+            .expect_all("secondary leaf", peer::selected("x", true, 0, 8181, 1))
+            .await;
+
+        owner
+            .batch_execute(
+                "UPDATE user_imap_settings SET exposed_tag_ids = '{}' WHERE user_id = 9345011",
+            )
+            .await
+            .unwrap();
+        client.send("e LIST \"\" \"*\"\r\n").await;
+        client
+            .expect("empty inventory", "e OK LIST completed")
+            .await;
+        client.send("d LIST \"\" \"\"\r\n").await;
+        client
+            .expect("delimiter still available", r#"* LIST (\Noselect) "\\" """#)
+            .await;
+        client.expect("only the root", "d OK LIST completed").await;
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -5,7 +5,10 @@ use crate::{
     session::Session,
     MailboxChange,
 };
-use tokio::sync::broadcast::{error::RecvError, Receiver};
+use tokio::sync::broadcast::{
+    error::{RecvError, TryRecvError},
+    Receiver,
+};
 
 impl Session {
     pub(crate) async fn idle(&mut self, tag: &str) -> bool {
@@ -76,28 +79,52 @@ async fn wait(
             biased;
             line = conn.read_line() => {
                 if line?.trim_ascii().eq_ignore_ascii_case(b"DONE") {
-                    return Ok(());
+                    break;
                 }
             }
-            change = next_change(&mut changes) => {
-                let response = match change {
-                    Ok(MailboxChange::Exists(n)) => format!("* {n} EXISTS\r\n"),
-                    Ok(MailboxChange::Expunge { uid, .. }) if qresync => format!("* VANISHED {uid}\r\n"),
-                    Ok(MailboxChange::Expunge { sequence, .. }) => format!("* {sequence} EXPUNGE\r\n"),
-                    Err(RecvError::Closed) => {
-                        changes = None;
-                        continue;
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        // A missed EXPUNGE invalidates subsequent sequence numbers.
-                        let _ = conn.write_all(b"* BYE Mailbox changes lost, reconnect to resynchronize\r\n").await;
-                        return Err(LineError::Closed);
-                    }
-                };
-                conn.write_all(response.as_bytes()).await.map_err(|_| LineError::Closed)?;
+            change = next_change(&mut changes) => match change {
+                Ok(change) => send_change(conn, change, qresync).await?,
+                Err(RecvError::Closed) => changes = None,
+                Err(RecvError::Lagged(_)) => return lagged(conn).await,
             }
         }
     }
+
+    // DONE can win while removals are queued. Finish just that backlog
+    // before the next FETCH, without letting new arrivals delay completion.
+    if let Some(mut receiver) = changes {
+        for _ in 0..receiver.len() {
+            match receiver.try_recv() {
+                Ok(change) => send_change(conn, change, qresync).await?,
+                Err(TryRecvError::Lagged(_)) => return lagged(conn).await,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn send_change(
+    conn: &mut Conn,
+    change: MailboxChange,
+    qresync: bool,
+) -> Result<(), LineError> {
+    let response = match change {
+        MailboxChange::Exists(n) => format!("* {n} EXISTS\r\n"),
+        MailboxChange::Expunge { uid, .. } if qresync => format!("* VANISHED {uid}\r\n"),
+        MailboxChange::Expunge { sequence, .. } => format!("* {sequence} EXPUNGE\r\n"),
+    };
+    conn.write_all(response.as_bytes())
+        .await
+        .map_err(|_| LineError::Closed)
+}
+
+async fn lagged(conn: &mut Conn) -> Result<(), LineError> {
+    // A missed EXPUNGE invalidates subsequent sequence numbers.
+    let _ = conn
+        .write_all(b"* BYE Mailbox changes lost, reconnect to resynchronize\r\n")
+        .await;
+    Err(LineError::Closed)
 }
 
 async fn next_change(
@@ -115,7 +142,7 @@ mod tests {
     use crate::conn::Io;
     use std::{num::NonZeroU32, time::Duration};
     use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
         sync::{broadcast, watch},
         time::timeout,
@@ -174,6 +201,97 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    // Reproduce DONE and a pending notification being ready on the same
+    // poll. Confirm the entire line is available without consuming it.
+    async fn buffered_done(
+        rx: Receiver<MailboxChange>,
+        qresync: bool,
+    ) -> (Result<(), LineError>, String) {
+        timeout(Duration::from_secs(5), async {
+            let (mut conn, mut client) = pair().await;
+            client
+                .get_mut()
+                .write_all(b"DONE\r\nf FETCH 1 (UID)\r\n")
+                .await
+                .unwrap();
+            let Io::Plain(socket) = &conn.io else {
+                unreachable!()
+            };
+            socket.readable().await.unwrap();
+            let mut done = [0; 6];
+            while socket.peek(&mut done).await.unwrap() < done.len() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(&done, b"DONE\r\n");
+            let result = wait(&mut conn, Some(rx), qresync).await;
+            assert_eq!(
+                conn.read_line().await.ok().as_deref(),
+                Some(&b"f FETCH 1 (UID)\r\n"[..])
+            );
+            drop(conn);
+            let mut replies = String::new();
+            client.read_to_string(&mut replies).await.unwrap();
+            (result, replies)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn done_delivers_pending_removals_before_fetch() {
+        for qresync in [false, true] {
+            let (tx, rx) = broadcast::channel(4);
+            tx.send(MailboxChange::Exists(4)).unwrap();
+            tx.send(MailboxChange::Expunge {
+                sequence: NonZeroU32::new(2).unwrap(),
+                uid: NonZeroU32::new(17).unwrap(),
+            })
+            .unwrap();
+            tx.send(MailboxChange::Exists(3)).unwrap();
+            let (result, replies) = buffered_done(rx, qresync).await;
+            assert!(result.is_ok());
+            assert_eq!(tx.receiver_count(), 0);
+            assert_eq!(
+                replies,
+                if qresync {
+                    "* 4 EXISTS\r\n* VANISHED 17\r\n* 3 EXISTS\r\n"
+                } else {
+                    "* 4 EXISTS\r\n* 2 EXPUNGE\r\n* 3 EXISTS\r\n"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn done_cannot_hide_lag_before_fetch() {
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(MailboxChange::Exists(4)).unwrap();
+        tx.send(MailboxChange::Exists(5)).unwrap();
+        let (result, replies) = buffered_done(rx, false).await;
+        assert!(matches!(result, Err(LineError::Closed)));
+        assert_eq!(tx.receiver_count(), 0);
+        assert_eq!(
+            replies,
+            "* BYE Mailbox changes lost, reconnect to resynchronize\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn done_finishes_empty_feed_and_drains_closed_feed() {
+        let (tx, rx) = broadcast::channel(1);
+        let (result, replies) = buffered_done(rx, false).await;
+        assert!(result.is_ok());
+        assert!(replies.is_empty());
+        assert_eq!(tx.receiver_count(), 0);
+
+        let rx = tx.subscribe();
+        tx.send(MailboxChange::Exists(1)).unwrap();
+        drop(tx);
+        let (result, replies) = buffered_done(rx, false).await;
+        assert!(result.is_ok());
+        assert_eq!(replies, "* 1 EXISTS\r\n");
     }
 
     #[tokio::test]

@@ -46,8 +46,15 @@ fn special_use(name: &str) -> &'static str {
     }
 }
 
+// RFC 5258 §3 distinguishes basic delimiter discovery from extended LIST.
+// The personal namespace has an empty reference and an unnamed root.
+fn list_delimiter_requested(args: &str) -> bool {
+    args.strip_prefix("\"\" ")
+        .is_some_and(|pattern| pattern.trim_start_matches(' ') == "\"\"")
+}
+
 impl Session {
-    pub(crate) async fn list(&mut self, tag: &str) {
+    pub(crate) async fn list(&mut self, tag: &str, args: &str) {
         if !self.authed {
             self.reply(tag, "NO Authentication required");
             return;
@@ -56,6 +63,20 @@ impl Session {
             self.reply(tag, "NO Server error");
             return;
         };
+        if list_delimiter_requested(args) {
+            let Some(delimiter) = tree.list_delimiter() else {
+                self.reply(tag, "NO Server error");
+                return;
+            };
+            let separator = escape(delimiter);
+            self.reply("*", &format!("LIST (\\Noselect) \"{separator}\" \"\""));
+        } else {
+            self.list_folders(&tree);
+        }
+        self.reply(tag, "OK LIST completed");
+    }
+
+    fn list_folders(&mut self, tree: &Tree) {
         let parents: HashSet<_> = tree.published().filter_map(|f| f.parent).collect();
         for folder in tree.published() {
             let mut flags = String::from(if parents.contains(&folder.id) {
@@ -70,7 +91,6 @@ impl Session {
             let path = escape(&folder.path);
             self.reply("*", &format!("LIST ({flags}) \"{separator}\" \"{path}\""));
         }
-        self.reply(tag, "OK LIST completed");
     }
 
     pub(crate) async fn status(&mut self, tag: &str, args: &str) {
@@ -524,6 +544,24 @@ fn validate_purge_result(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn list_delimiter_discovery_is_specific_to_two_empty_arguments() {
+        assert!(list_delimiter_requested("\"\" \"\""));
+        assert!(list_delimiter_requested("\"\"   \"\""));
+        for args in [
+            "",
+            "\"\"",
+            "\"\"\"\"",
+            "\"\" \"*\"",
+            "\"Team\" \"\"",
+            "\"\" (\"\")",
+            "(SUBSCRIBED) \"\" \"\"",
+            "\"\" \"\" RETURN (CHILDREN)",
+        ] {
+            assert!(!list_delimiter_requested(args), "{args}");
+        }
+    }
 
     #[test]
     fn purge_requires_exact_disjoint_results_and_the_committed_state() {

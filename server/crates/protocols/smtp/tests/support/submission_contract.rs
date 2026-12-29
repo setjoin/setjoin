@@ -66,6 +66,8 @@ enum Message {
     First,
     Second,
     Dots,
+    Encoded,
+    SmtpUtf8,
 }
 use Message::*;
 
@@ -414,6 +416,62 @@ async fn malformed_quota_hint_cannot_claim_a_full_mailbox() {
         *setup = setup.replace(r#"{"type":"over_quota"}"#, invalid);
         run(&case, transaction(FAILED)).await;
     }
+}
+
+#[tokio::test]
+async fn international_subjects_and_recipients_round_trip_through_sent() {
+    // RFC 2047 §6.2 drops only the whitespace between adjacent encoded words.
+    // The next envelope uses SMTPUTF8 (RFC 6531) and native UTF-8 headers.
+    let mut case = scripts()["send-two-messages-one-connection"].clone();
+    case.steps[8].send = concat!(
+        "From: alice@smtp5.test\r\n",
+        "To: =?UTF-8?Q?M=C3=BC?=\r\n\t=?US-ASCII?Q?ller=2C_Jo?= <bob@smtp5.test>\r\n",
+        "Subject: =?UTF-8?Q?R=C3=A9union_?=\r\n\t=?UTF-8?B?5piO5aSp?=\r\n",
+        "Message-Id: <3@smtp5.test>\r\n",
+        "Date: Fri, 02 Jan 2026 10:00:00 +0000\r\n\r\nbody text\r\n.\r\n"
+    )
+    .into();
+    case.steps[9].send = "MAIL FROM:<alice@smtp5.test> SMTPUTF8\r\n".into();
+    case.steps[10].send = "RCPT TO:<金慧@example.org>\r\n".into();
+    case.steps[12].send = concat!(
+        "From: alice@smtp5.test\r\n",
+        "To: \"金, 慧\" <金慧@example.org>\r\n",
+        "Subject: 已确认 ✓\r\n",
+        "Message-Id: <4@smtp5.test>\r\n",
+        "Date: Fri, 02 Jan 2026 10:00:00 +0000\r\n\r\nbody text\r\n.\r\n"
+    )
+    .into();
+    run_with_post(
+        &case,
+        session(&[
+            AUTH,
+            OK,
+            OK,
+            SUBMIT,
+            Delivered(Encoded),
+            OK,
+            OK,
+            SUBMIT,
+            Delivered(SmtpUtf8),
+        ]),
+        |db| {
+            Box::pin(async move {
+                let sent = db
+                    .query_one(
+                        "SELECT array_agg(m.subject ORDER BY m.message_id)
+                         FROM messages m
+                         JOIN message_tags mt ON mt.message_id=m.id AND mt.received_at=m.received_at
+                         JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
+                         WHERE m.mailbox_id=9501021 AND t.name='Sent' AND t.exclusive_group='location'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(sent.get::<_, Vec<String>>(0), ["Réunion 明天", "已确认 ✓"]);
+            })
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -468,25 +468,39 @@ fn address_tuple(addr: &str) -> String {
     format!("((NIL NIL {} {}))", quote(local), quote(host))
 }
 
-/// `formatAddrTuples`.
-fn address_tuples(addrs: &[String]) -> String {
+#[derive(Debug, PartialEq, Eq)]
+struct Recipient {
+    email: String,
+    name: String,
+}
+
+fn address_tuples(addrs: &[Recipient]) -> String {
     if addrs.is_empty() {
         return "NIL".into();
     }
     let parts: Vec<String> = addrs
         .iter()
         .map(|a| {
-            let (local, host) = split_address(a);
-            format!("(NIL NIL {} {})", quote(local), quote(host))
+            let (local, host) = split_address(&a.email);
+            format!("({} NIL {} {})", quote(&a.name), quote(local), quote(host))
         })
         .collect();
     format!("({})", parts.join(" "))
 }
 
-/// Leniently decode a jsonb address array: SQL/JSON null or malformed value
-/// yields an empty list, and non-string elements are skipped so one corrupted
-/// row never makes the entire mailbox unreadable (#227).
-fn decode_addresses(text: &str) -> Vec<String> {
+// Cache-only messages have always used bare addresses in their synthetic
+// headers. Display names belong to ENVELOPE and must not shift BODY offsets.
+fn recipient_emails(recipients: &[Recipient]) -> String {
+    recipients
+        .iter()
+        .map(|recipient| recipient.email.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Preserve legacy strings and null slots alongside named recipient objects.
+/// Skip malformed elements without losing the other recipients (#227).
+fn decode_addresses(text: &str) -> Vec<Recipient> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
@@ -494,11 +508,21 @@ fn decode_addresses(text: &str) -> Vec<String> {
         return Vec::new();
     };
     arr.iter()
-        .filter_map(|item| match item {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Object(o) => o.get("email")?.as_str().map(str::to_owned),
-            serde_json::Value::Null => Some(String::new()),
-            _ => None,
+        .filter_map(|item| {
+            let (email, name) = match item {
+                serde_json::Value::String(s) => (s.as_str(), None),
+                serde_json::Value::Object(o) => (
+                    o.get("email")?.as_str()?,
+                    o.get("name").and_then(serde_json::Value::as_str),
+                ),
+                serde_json::Value::Null => ("", None),
+                _ => return None,
+            };
+            let name = name.filter(|s| !email.is_empty() && !s.chars().any(char::is_control));
+            Some(Recipient {
+                email: email.to_owned(),
+                name: name.unwrap_or_default().to_owned(),
+            })
         })
         .collect()
 }
@@ -887,6 +911,8 @@ impl SearchParser {
                     "HEADER" => {
                         let field = self.next_string()?.to_ascii_uppercase();
                         let val = self.next_string()?;
+                        // An empty HEADER term matches even a stored empty value.
+                        // Coalesce the match so NOT includes rows with no such field.
                         match field.as_str() {
                             "MESSAGE-ID" => {
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
@@ -894,7 +920,7 @@ impl SearchParser {
                             }
                             "SUBJECT" => {
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
-                                Ok(format!("COALESCE(m.subject, '') ILIKE ${n} ESCAPE '\\'"))
+                                Ok(format!("COALESCE(m.subject ILIKE ${n} ESCAPE '\\', FALSE)"))
                             }
                             "FROM" => {
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
@@ -915,18 +941,20 @@ impl SearchParser {
                             "IN-REPLY-TO" => {
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
                                 Ok(format!(
-                                    "COALESCE(m.in_reply_to, '') ILIKE ${n} ESCAPE '\\'"
+                                    "COALESCE(m.in_reply_to ILIKE ${n} ESCAPE '\\', FALSE)"
                                 ))
                             }
                             "REFERENCES" => {
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
                                 Ok(format!(
-                                    "COALESCE(m.references_hdr, '') ILIKE ${n} ESCAPE '\\'"
+                                    "COALESCE(m.references_hdr ILIKE ${n} ESCAPE '\\', FALSE)"
                                 ))
                             }
                             "REPLY-TO" => {
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
-                                Ok(format!("COALESCE(m.reply_to, '') ILIKE ${n} ESCAPE '\\'"))
+                                Ok(format!(
+                                    "COALESCE(m.reply_to ILIKE ${n} ESCAPE '\\', FALSE)"
+                                ))
                             }
                             _ => Ok("FALSE".into()),
                         }
@@ -1834,8 +1862,8 @@ pub(crate) struct FetchRow {
     pub(crate) msg: Msg,
     subject: String,
     from: String,
-    to: Vec<String>,
-    cc: Vec<String>,
+    to: Vec<Recipient>,
+    cc: Vec<Recipient>,
     sender: String,
     date: String,
     internal_date: String,
@@ -2446,8 +2474,8 @@ fn synthesize_rfc822(
         ("Date", row.date.as_str()),
         ("From", &row.from),
         ("Sender", &row.sender),
-        ("To", &row.to.join(", ")),
-        ("Cc", &row.cc.join(", ")),
+        ("To", &recipient_emails(&row.to)),
+        ("Cc", &recipient_emails(&row.cc)),
         ("Subject", &row.subject),
         ("Message-ID", &row.message_id),
         ("In-Reply-To", &row.in_reply_to),
@@ -3796,6 +3824,9 @@ async fn store_in_tx(
 }
 
 #[cfg(test)]
+mod forwarded_fetch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4861,12 +4892,16 @@ mod tests {
         assert_eq!(address_tuple("nohost"), "((NIL NIL \"nohost\" NIL))");
         assert_eq!(address_tuple("a@b@c"), "((NIL NIL \"a@b\" \"c\"))");
         assert_eq!(address_tuples(&[]), "NIL");
+        let unnamed = |email: &str| Recipient {
+            email: email.into(),
+            name: String::new(),
+        };
         assert_eq!(
             decode_addresses("[\"a@x\",null]"),
-            vec!["a@x".to_string(), String::new()]
+            vec![unnamed("a@x"), unnamed("")]
         );
-        assert_eq!(decode_addresses("[1,\"b@y\"]"), vec!["b@y".to_string()]);
-        assert_eq!(decode_addresses("null"), Vec::<String>::new());
+        assert_eq!(decode_addresses("[1,\"b@y\"]"), vec![unnamed("b@y")]);
+        assert_eq!(decode_addresses("null"), Vec::<Recipient>::new());
     }
 
     #[test]
