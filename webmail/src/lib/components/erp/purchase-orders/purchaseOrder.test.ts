@@ -111,6 +111,14 @@ describe('purchase order budget checks', () => {
 		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
 	});
 
+	it.each(['\u2800Lin', 'L\u2800in', 'Lin\u2800'])('rejects Braille blank in company and reviewer identities: %s', (identity) => {
+		expect(validatePurchaseOrder({
+			...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+		})).toEqual({ status: 'revoked' });
+		expect(check('1', { tiers: [first, { ...last, approverName: identity }] }))
+			.toEqual({ status: 'invalidPolicy' });
+	});
+
 	it('rejects annotation-only and multiline identities before exposing a preview', () => {
 		for (const identity of ['\ufff9\ufffa\ufffb', 'A\u2028B', 'A\u2029B']) {
 			expect(validatePurchaseOrder({

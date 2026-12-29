@@ -47,8 +47,8 @@ function positiveInteger(value: unknown): boolean {
 
 function validIdentityText(value: unknown): value is string {
 	// A reviewer name shares the live status line with the remaining balance.
-	return typeof value === 'string' && !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(value) &&
-		/[^\s\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
+	return typeof value === 'string' && !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800]/u.test(value) &&
+		/[^\s\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 function validPolicy(policy: PurchaseOrderPolicy): boolean {
