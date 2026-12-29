@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
+import { MailWriteIssue } from './mailWrite';
 import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet, mailboxGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet, mailWriteOnline } from '$lib/jmap/offline-client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
