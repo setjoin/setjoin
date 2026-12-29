@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseStatement } from './statement';
+import { parseStatement, type StatementFormat } from './statement';
 
 const csv = 'id,date,amount,currency';
 const transaction = '<STMTTRN><DTPOSTED>20240229230000.000[-5:EST]<TRNAMT>-12.30<FITID>T1<REFNUM>R8<NAME>Books</STMTTRN>';
@@ -114,6 +114,16 @@ describe('statement parser', () => {
 		expect(parseStatement('CSV', repeated)).toEqual({ ok: false, error: 'duplicate', row: 2 });
 	});
 
+	it.each([
+		['CSV', csv + '\nA,2026-01-01,1,USD\nB\uFFFD,2026-01-02,2,USD'],
+		['CSV', csv + ',reference\nA,2026-01-01,1,USD,R\0X'],
+		['CSV', csv + '\nA\uD800,2026-01-01,1,USD'],
+		['CAMT', camt.replace('A1', 'A\uFFFD')],
+		['CAMT', camt.replace('T1', 'T&#xFFFD;')]
+	] satisfies [StatementFormat, string][])('rejects damaged %s identifiers and references before matching %#', (format, input) => {
+		expect(parseStatement(format, input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
 	it('reads SGML OFX without shifting the posted calendar date', () => {
 		expect(parseStatement('OFX', ofx)).toEqual({
 			ok: true, accountId: 'A1', lines: [{
@@ -134,6 +144,14 @@ describe('statement parser', () => {
 	it('keeps the full amount across a comment in explicitly closed OFX XML', () => {
 		expect(parseStatement('OFX', xmlOfx.replace('17', '1<!--split-->7')))
 			.toMatchObject({ ok: true, lines: [{ amountMinor: 1700n }] });
+	});
+
+	it.each([
+		['OFX', xmlOfx.replace('17</TRNAMT>', '12</TRNAMT>.30')],
+		['CAMT', camt.replace('12.30</Amt>', '12</Amt><![CDATA[.30]]>')],
+		['CAMT', camt.replace('A1</IBAN>', 'A1</IBAN>2')]
+	] satisfies [StatementFormat, string][])('rejects %s values split across a closing tag %#', (format, input) => {
+		expect(parseStatement(format, input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
 	});
 
 	it.each(['0', '+5.5:IST', '+14'])('preserves the OFX posted day with offset %s', zone => {
