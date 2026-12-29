@@ -490,6 +490,19 @@ describe('T54 source reads and save receipts', () => {
 		expect(mocks.startMigration).not.toHaveBeenCalled();
 	});
 
+	it('does not coerce an array into an explicit plaintext IMAP mode', async () => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.source.test', port: 143, tls_mode: ['none'] });
+		await admin.loadSource('imap');
+		addTargets(admin, 1);
+		expect(admin.imapTlsModeValid).toBe(false);
+		expect(admin.canStart).toBe(false);
+		await admin.saveSource('imap');
+		await admin.startMigration();
+		expect(mocks.saveImap).not.toHaveBeenCalled();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+	});
+
 	it('saves and starts tls with canonical tls and only sends none when none is selected', async () => {
 		const { admin, mocks } = makeHarness();
 		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.tls.test', port: 993, tls_mode: 'tls' });
@@ -706,6 +719,24 @@ describe('T54 source reads and save receipts', () => {
 		// Editing one field revokes the Saved receipt for that revision.
 		admin.forms.imap.host = 'imap.other.test';
 		expect(admin.receiptFor('imap').phase).toBe('idle');
+	});
+
+	it('keeps M365 edits made during a save out of the post-save reload', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		admin.forms.m365.clientSecret = 'fixture';
+		const pending = deferred<void>();
+		mocks.saveM365.mockReturnValueOnce(pending.promise);
+		const save = admin.saveSource('m365');
+		expect(admin.receiptFor('m365').phase).toBe('saving');
+		admin.forms.m365.clientId = 'next-client';
+		pending.resolve();
+		await save;
+		await flush();
+		expect(admin.forms.m365.clientId).toBe('next-client');
+		expect(admin.receiptFor('m365').phase).toBe('idle');
+		expect(mocks.getSourceConfig).toHaveBeenCalledTimes(1);
 	});
 
 	it('S1: EWS and M365 save with their own payloads and keep Saved per source', async () => {

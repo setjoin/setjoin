@@ -201,11 +201,15 @@
 	}
 
 	async function runVerify() {
-		if (!channel) return;
+		if (!channel || verifyState === 'verifying') return;
+		const channelId = channel.id;
 		verifyState = 'verifying';
+		verifyResult = null;
 		verifyError = '';
 		try {
-			verifyResult = await adminVerifyChatChannelAudit(channel.id);
+			const result = await adminVerifyChatChannelAudit(channelId);
+			if (result?.channelId !== channelId) throw new Error(t('errors.request_failed'));
+			verifyResult = result;
 			verifyState = 'done';
 		} catch (e) {
 			verifyError = parseError(e).message;

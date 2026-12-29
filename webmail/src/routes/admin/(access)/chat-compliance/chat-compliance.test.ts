@@ -699,6 +699,24 @@ describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => 
 		expect(queryByText('eDiscovery')).toBeNull();
 	});
 
+	it('returns to Overview when the selected eDiscovery tab loses its grant', async () => {
+		const { fn } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		setPerms(true);
+		await view.findByText(en['admin.chatCompliance.overview.lastPurgeNone']);
+		expect(view.queryByText('eDiscovery')).toBeNull();
+		expect(view.queryByText('Case Alpha')).toBeNull();
+		setPerms(true, true);
+		await view.findByText('eDiscovery');
+		expect(view.getByText(en['admin.chatCompliance.overview.lastPurgeNone'])).toBeTruthy();
+		expect(fn.mock.calls.filter(([input]) =>
+			/\/chat-ediscovery\/cases/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(1);
+	});
+
 	it('shows the tab and case picker when chat.ediscovery is granted', async () => {
 		const { fn } = makeFetchMock();
 		vi.stubGlobal('fetch', fn);
@@ -1253,6 +1271,46 @@ describe('the verdict card renders all three outcomes end to end', () => {
 		truncationDetected: false,
 		anchors: [],
 	};
+
+	it('does not show a late verification from a previously opened channel', async () => {
+		const { fn } = makeFetchMock({ channels: [HELD_CHANNEL, DM_CHANNEL] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		const verify = await view.findByText('Verify chain');
+		let finish!: () => void;
+		fn.mockImplementationOnce(() => new Promise(resolve => {
+			finish = () => resolve(jsonRes(base));
+		}));
+		verify.click();
+		verify.click();
+		await waitFor(() => expect(fn.mock.calls.filter(([input]) =>
+			/\/audit\/verify/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(1));
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+		await fireEvent.click(view.getByText('Alice ↔ Bob'));
+		await view.findByText('Verify chain');
+		finish();
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(view.queryByText(/PASS/)).toBeNull();
+		expect(view.queryByRole('alert')).toBeNull();
+	});
+
+	it('withdraws PASS when a retry returns a different channel', async () => {
+		const { fn, state } = makeFetchMock({ channels: [HELD_CHANNEL], verifyResult: base });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		await fireEvent.click(await view.findByText('Verify chain'));
+		await view.findByText(/PASS/);
+		state.verifyResult = { ...base, channelId: DM_CHANNEL.id };
+		await fireEvent.click(view.getByText('Verify chain'));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText(/PASS/)).toBeNull();
+	});
 
 	it('PASS renders ✓ PASS and the reconciled neutral sub-line', async () => {
 		const getByText = await openSheetAndVerify({

@@ -135,6 +135,35 @@ describe('email address policy workflows', () => {
 		})));
 	});
 
+	it('requires an exact integer priority before saving a policy', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit Engineering' }));
+		const editor = within(screen.getByRole('dialog', { name: 'Edit Policy' }));
+		const priority = editor.getByRole('spinbutton');
+		const save = editor.getByRole('button', { name: 'Save' });
+		for (const value of ['', '1.5', '1e2', '9007199254740993']) {
+			await fireEvent.input(priority, { target: { value } });
+			expect(save).toBeDisabled();
+			await fireEvent.click(save);
+		}
+		expect(api.update).not.toHaveBeenCalled();
+		await fireEvent.input(priority, { target: { value: '15' } });
+		await fireEvent.click(save);
+		expect(api.update).toHaveBeenCalledWith(11, expect.objectContaining({ priority: 15 }));
+	});
+
+	it('preserves commas inside saved OU names for match counts and name-only edits', async () => {
+		const condAdOu = ['OU=Engineering,DC=example,DC=test', 'OU=Staff'];
+		api.list.mockResolvedValueOnce([{ ...policies[0], condAdOu }]);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit Engineering' }));
+		const editor = within(screen.getByRole('dialog', { name: 'Edit Policy' }));
+		expect(api.match).toHaveBeenCalledWith(expect.objectContaining({ condAdOu }));
+		await fireEvent.input(editor.getByLabelText('Name'), { target: { value: 'Renamed' } });
+		await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+		expect(api.update).toHaveBeenCalledWith(11, expect.objectContaining({ name: 'Renamed', condAdOu }));
+	});
+
 	it('offers the mailbox types supported by match count, including room and equipment', async () => {
 		await renderPage();
 		await fireEvent.click(screen.getByRole('button', { name: 'New Policy' }));
@@ -396,6 +425,7 @@ describe('email address policy workflows', () => {
 		await Promise.all([createFirst, createSecond]);
 		expect(api.create).toHaveBeenCalledTimes(1);
 		expect(saveButton).toBeDisabled();
+		expect(within(dialog).getByLabelText('Name')).toBeDisabled();
 		createPending.resolve({ id: 13 });
 		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New Policy' })).not.toBeInTheDocument());
 		expect(api.create).toHaveBeenCalledTimes(1);
@@ -410,6 +440,8 @@ describe('email address policy workflows', () => {
 		await Promise.all([updateFirst, updateSecond]);
 		expect(api.update).toHaveBeenCalledTimes(1);
 		expect(saveButton).toBeDisabled();
+		expect(within(dialog).getByLabelText('Name')).toBeDisabled();
+		expect(within(dialog).getByRole('button', { name: 'Apply Now' })).toBeDisabled();
 		updatePending.resolve();
 		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit Policy' })).not.toBeInTheDocument());
 		expect(api.update).toHaveBeenCalledTimes(1);
