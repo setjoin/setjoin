@@ -57,7 +57,12 @@ function present(value: string | undefined): boolean {
 }
 
 function validIds(ids: readonly string[]): boolean {
-	return ids.every(id => present(id) && id === id.trim()) && new Set(ids).size === ids.length;
+	if (!Array.isArray(ids)) return false;
+	// Array.every skips holes, which would let an empty slot count as a first-round ID.
+	for (const id of ids) {
+		if (!present(id) || id !== id.trim()) return false;
+	}
+	return new Set(ids).size === ids.length;
 }
 
 function checklistIds(list: Checklist): ReadonlySet<string> | null {
@@ -128,7 +133,7 @@ export function adjudicateTwelveRoundFamilies(input: TwelveRoundDossier) {
 	const { originals, firstRound, stillUnverified, ownerId } = input;
 	const ids = originals.map(row => row.originalId);
 	const originalById = new Map(originals.map(row => [row.originalId, row]));
-	const firstRoundIds = checklistIds(firstRound);
+	const firstRoundIds = firstRound.originalIds?.length ? checklistIds(firstRound) : null;
 	const unverifiedIds = checklistIds(stillUnverified);
 	const problems: string[] = [];
 	if (ids.length !== 65 || !validIds(ids)) problems.push('expected-65-unique-originals');
@@ -147,6 +152,9 @@ export function adjudicateTwelveRoundFamilies(input: TwelveRoundDossier) {
 	const reviews = Object.freeze(input.reviews.map(snapshotReview));
 	if (!validIds(reviews.map(row => row.originalId))) problems.push('invalid-review-ids');
 	if (reviews.some(row => !originalById.has(row.originalId))) problems.push('unmatched-review');
+	// As in j02_candidate_audit::verify, check the whole batch before applying any decision.
+	const receiptRefs = reviews.flatMap(({ ownerDecision }) => ownerDecision ? [ownerDecision.receiptRef] : []);
+	if (new Set(receiptRefs).size !== receiptRefs.length) problems.push('duplicate-receipt-ref');
 
 	const rows = originals.map(original => {
 		const candidate = Object.freeze({ ...original });

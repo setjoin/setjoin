@@ -67,7 +67,7 @@ function approve(draft: FamilyReview, input = dossier) {
 	const target = findRow(report, draft.originalId).ownerTarget;
 	if (!target) throw new Error('Fixture is not ready for owner review');
 	const ownerDecision = {
-		ownerId: input.ownerId, receiptRef: 'decisions/1', decision: 'approve', target
+		ownerId: input.ownerId, receiptRef: `decisions/${draft.originalId}`, decision: 'approve', target
 	} as const;
 	return { ...draft, ownerDecision };
 }
@@ -105,6 +105,7 @@ describe('J02 synthetic twelve-round review', () => {
 			[{ reviews: [signed, review()] }, 'invalid-review-ids'],
 			[{ reviews: [signed, review({ originalId: 'other' })] }, 'unmatched-review'],
 			[{ firstRound: { sourceRef: ' ', originalIds: [] } }, 'invalid-first-round'],
+			[{ firstRound: { ...dossier.firstRound, sourceRef: ' ' } }, 'invalid-first-round'],
 			[{ stillUnverified: { sourceRef: 'ref', originalIds: ['a', 'a'] } }, 'invalid-unverified-list']
 		];
 		for (const [change, problem] of cases) {
@@ -113,6 +114,57 @@ describe('J02 synthetic twelve-round review', () => {
 			expect(findRow(result).status).toBe('pending');
 			expect(result.commitments).toEqual([]);
 		}
+	});
+
+	it('requires first-round IDs even when the unverified checklist is empty', () => {
+		const signed = approve(review());
+		const input = {
+			...dossier, reviews: [signed],
+			stillUnverified: { ...dossier.stillUnverified, originalIds: [] }
+		};
+		const valid = adjudicate(input);
+		expect(valid.problems).toEqual([]);
+		expect(valid.commitments).toEqual([{ originalId: 'F-001', scope: signed.scope }]);
+
+		for (const originalIds of [[], [''], [' '], Array<string>(1), '123' as unknown as string[]]) {
+			const result = adjudicate({ ...input, firstRound: { ...dossier.firstRound, originalIds } });
+			expect(result.problems).toEqual(['invalid-first-round']);
+			expect(findRow(result)).toMatchObject({
+				inFirstRound: null, status: 'pending', ownerTarget: null, blockers: ['invalid-dossier']
+			});
+			expect(result.commitments).toEqual([]);
+		}
+	});
+
+	it('rejects the entire dossier when different families share a decision receipt', () => {
+		const adopted = approve(review());
+		const reduced = approve(review({ originalId: 'F-002', recommendation: 'accept-downgrade' }));
+		const other = approve(review({ originalId: 'F-019' }));
+		const reused = {
+			...reduced, ownerDecision: { ...reduced.ownerDecision, receiptRef: adopted.ownerDecision.receiptRef }
+		};
+		const returned: FamilyReview = {
+			...reused, ownerDecision: { ...reused.ownerDecision, decision: 'return' }
+		};
+		for (const reviews of [[adopted, other, reused], [reused, other, adopted], [adopted, other, returned]]) {
+			const result = adjudicate({ ...dossier, reviews });
+			expect(result.problems).toEqual(['duplicate-receipt-ref']);
+			expect(result.reviews).toEqual(reviews);
+			for (const { originalId } of reviews) {
+				expect(findRow(result, originalId)).toMatchObject({
+					status: 'pending', ownerTarget: null, blockers: ['invalid-dossier']
+				});
+			}
+			expect(result.commitments).toEqual([]);
+		}
+
+		const corrected = adjudicate({ ...dossier, reviews: [reduced, other, adopted] });
+		expect(corrected.problems).toEqual([]);
+		expect(corrected.commitments).toEqual([
+			{ originalId: 'F-001', scope: adopted.scope },
+			{ originalId: 'F-002', scope: proposal(2).proposal },
+			{ originalId: 'F-019', scope: other.scope }
+		]);
 	});
 
 	it('keeps annotations, duplicates and first-round overlaps out of delivery scope', () => {
