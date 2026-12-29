@@ -87,13 +87,24 @@ export function applyCommand(history: PdfHistory, command: PdfCommand, index: nu
 	return { past: [...past, present], present: next, future: [] };
 }
 
+// Reserve undefined for an omitted optional field. Inherited values and accessors
+// cannot supply evidence or stand in for an absent audit.
+function evidenceField(record: unknown, key: string): unknown {
+	if (record === null || typeof record !== 'object' || Array.isArray(record)) return null;
+	const field = Object.getOwnPropertyDescriptor(record, key);
+	if (!field) return key in record ? null : undefined;
+	return Object.hasOwn(field, 'value') ? field.value : null;
+}
+
 /** Display only. Saving still requires the server's audit of the exact output bytes. */
 export function redactionStatus(evidence?: RedactionEvidence): RedactionStatus {
-	if (!evidence) return 'none';
-	if (evidence.method !== 'true_burn') return 'rejected_faux_overlay';
-	const { audit } = evidence;
-	if (!audit) return 'pending_true_burn';
-	return audit.passed === true && audit.fauxRedactionCount === 0 && audit.recoverableTextCount === 0
+	if (evidence === undefined) return 'none';
+	if (evidenceField(evidence, 'method') !== 'true_burn') return 'rejected_faux_overlay';
+	const audit = evidenceField(evidence, 'audit');
+	if (audit === undefined) return 'pending_true_burn';
+	return evidenceField(audit, 'passed') === true &&
+		evidenceField(audit, 'fauxRedactionCount') === 0 &&
+		evidenceField(audit, 'recoverableTextCount') === 0
 		? 'verified_zero_text'
 		: 'rejected_faux_overlay';
 }

@@ -168,6 +168,35 @@ describe('zero faux redactions', () => {
 		expect(redactionStatus({ method: 'true_burn' })).toBe('pending_true_burn');
 	});
 
+	it.each([null, false, 0, ''])('rejects malformed evidence or audit %j', (value) => {
+		expect(redactionStatus(value as never)).toBe('rejected_faux_overlay');
+		expect(redactionStatus({ method: 'true_burn', audit: value as never })).toBe('rejected_faux_overlay');
+	});
+
+	it('does not verify a burn using inherited evidence or audit defaults', () => {
+		const burn = { method: 'true_burn', audit: clean } as const;
+		const inheritedMethod = Object.create(burn, { audit: { value: clean } });
+		const inheritedAudit = Object.create(burn, { method: { value: 'true_burn' } });
+		const audit = Object.assign(Object.create({ recoverableTextCount: 0 }), {
+			passed: true, fauxRedactionCount: 0
+		});
+		expect(redactionStatus(inheritedMethod)).toBe('rejected_faux_overlay');
+		expect(redactionStatus(inheritedAudit)).toBe('rejected_faux_overlay');
+		expect(redactionStatus({ ...burn, audit })).toBe('rejected_faux_overlay');
+	});
+
+	it('rejects arrays carrying audit fields that would be lost in JSON', () => {
+		const audit = Object.assign([], clean);
+		expect(redactionStatus({ method: 'true_burn', audit })).toBe('rejected_faux_overlay');
+	});
+
+	it('rejects an audit accessor without invoking it', () => {
+		let reads = 0;
+		const audit = { ...clean, get passed() { reads++; return true; } };
+		expect(redactionStatus({ method: 'true_burn', audit })).toBe('rejected_faux_overlay');
+		expect(reads).toBe(0);
+	});
+
 	it('rejects a visual overlay even with an apparently clean audit', () => {
 		expect(redactionStatus({ method: 'overlay' })).toBe('rejected_faux_overlay');
 		expect(redactionStatus({ method: 'overlay', audit: clean })).toBe('rejected_faux_overlay');
