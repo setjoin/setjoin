@@ -92,9 +92,18 @@ pub(crate) async fn send(
     let host = parsed
         .host_str()
         .ok_or("webpush send: missing endpoint host")?;
+    // URL parsing can repair a missing authority or silently rewrite a capability.
+    let raw_authority = endpoint
+        .split_once(':')
+        .and_then(|(_, rest)| rest.strip_prefix("//"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
     if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+        || raw_authority.is_empty()
+        || raw_authority.contains('@')
+        || endpoint
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\\'))
         || parsed.fragment().is_some()
     {
         return Err("webpush send: invalid endpoint".into());

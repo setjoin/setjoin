@@ -108,6 +108,12 @@ fn invalid_endpoint_components_never_reach_transport() {
             "custom://example.invalid:443/channel",
             "https://user@example.invalid/channel",
             "https://example.invalid/channel#fragment",
+            "https://@192.0.2.1/channel",
+            "https:/192.0.2.1/channel",
+            "https:///192.0.2.1/channel",
+            "https://192.0.2.1/chan\nnel",
+            "https://192.0.2.1/chan\\nel",
+            "https://192.0.2.1/channel ",
         ] {
             assert_eq!(
                 refusal(&mut set, &subscription(endpoint), b"").await,
