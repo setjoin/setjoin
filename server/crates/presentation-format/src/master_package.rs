@@ -35,7 +35,6 @@ use crate::ooxml::{
     replace_element_inner, splice, xml_escape_attr, A_NS, PKG_REL_NS, PM_NS,
 };
 use crate::slide;
-use crate::theme_color_resolve::{apply_transforms, ColorTransform as DrawingTransform};
 
 fn invalid_edit(detail: impl Into<String>) -> EditError {
     EditError::InvalidEdit(detail.into())
@@ -350,33 +349,6 @@ fn parse_fill_color(
         source,
         transforms: Vec::new(),
     };
-    let mut hsl = Vec::new();
-    let mut opacity = Vec::new();
-    // ColorRef cannot store non-identity HSL. Resolve only through the last
-    // such operation, using the normal byte evaluator for tint and shade.
-    // Keep adjacent HSL operations together to avoid rounding between them.
-    let mut flush_hsl = |color: &mut ColorRef, ops: &mut Vec<_>| -> Result<(), EditError> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let theme = color_map
-            .theme
-            .ok_or_else(|| invalid_edit("color transform requires a theme"))?;
-        let rgb = theme
-            .model
-            .resolve_color(color)
-            .map_err(|err| invalid_edit(err.to_string()))?
-            .to_rgb();
-        color.source = ColorSource::Rgb(apply_transforms(rgb, ops).to_rgb());
-        ops.clear();
-        opacity.extend(
-            color
-                .transforms
-                .drain(..)
-                .filter(|op| matches!(op, ColorTransform::Alpha(_) | ColorTransform::AlphaMod(_))),
-        );
-        Ok(())
-    };
     // A phClr fill operates on the reference *after* its own transforms.
     for parent in std::iter::once(base).chain(placeholder.then_some(fill)) {
         for node in parent.children().filter(Node::is_element) {
@@ -402,21 +374,17 @@ fn parse_fill_color(
                 if color_map.theme.is_none() {
                     return Err(invalid_edit("color transform requires a theme"));
                 }
-                match (name, val) {
-                    ("lumMod" | "satMod", 100_000) | ("lumOff", 0) => {}
-                    ("lumMod", _) => hsl.push(DrawingTransform::LumMod(val)),
-                    ("lumOff", _) => hsl.push(DrawingTransform::LumOff(val)),
-                    _ => hsl.push(DrawingTransform::SatMod(val)),
-                }
+                color.transforms.push(match name {
+                    "lumMod" => ColorTransform::LumMod(val),
+                    "lumOff" => ColorTransform::LumOff(val),
+                    _ => ColorTransform::SatMod(val),
+                });
                 continue;
             }
             if !(0..=100_000).contains(&val) {
                 return Err(invalid_edit(format!(
                     "a:{name} color transform val {val} outside 0..=100000"
                 )));
-            }
-            if matches!(name, "tint" | "shade") && val != 100_000 {
-                flush_hsl(&mut color, &mut hsl)?;
             }
             color.transforms.push(match name {
                 "tint" => ColorTransform::Tint(val as u32),
@@ -425,11 +393,6 @@ fn parse_fill_color(
                 _ => ColorTransform::AlphaMod(val as u32),
             });
         }
-    }
-    flush_hsl(&mut color, &mut hsl)?;
-    if !opacity.is_empty() {
-        opacity.append(&mut color.transforms);
-        color.transforms = opacity;
     }
     Ok(Some(color))
 }
@@ -2857,6 +2820,46 @@ mod tests {
                 )
                 .expect("switch accent");
             assert_eq!(background(&engine), blue);
+        }
+    }
+
+    #[test]
+    fn nonidentity_hsl_follows_theme_edits_only_for_scheme_colors() {
+        // D02 inheritance uses the current theme for each resolution. Offset
+        // then double lightness to recover 50%, halve saturation and let the
+        // indexed phClr shade halve the resulting (191, 64, 64) channels.
+        for (tag, value, expected) in [
+            ("schemeClr", "accent1", "202060"),
+            ("srgbClr", "FF0000", "602020"),
+        ] {
+            let mut deck = Fixture::standard();
+            deck.replace(THEME_PART, r#"val="2563EB""#, r#"val="FF0000""#);
+            deck.replace(
+                MASTER_PART,
+                r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"/>"#,
+                &format!(
+                    r#"<p:bgRef idx="1003"><a:{tag} val="{value}">
+                    <a:lumOff val="-25000"/><a:alpha val="50000"/><a:lumMod val="200000"/>
+                    <a:satMod val="50000"/></a:{tag}>"#
+                ),
+            );
+            let mut engine = editable(deck.bytes()).inheritance_engine().expect("engine");
+            let background = |engine: &InheritanceEngine| {
+                engine.resolve_background(FIRST).expect("background").color
+            };
+            let before = background(&engine);
+            assert_eq!(before.to_hex_rgb(), "602020");
+            assert_eq!(before.alpha, 128);
+            engine
+                .set_theme_color(
+                    ThemeId(1),
+                    ThemeColorSlot::Accent1,
+                    RgbColor::new(0, 0, 255),
+                )
+                .expect("switch accent");
+            let after = background(&engine);
+            assert_eq!(after.to_hex_rgb(), expected, "{tag}");
+            assert_eq!(after.alpha, 128);
         }
     }
 

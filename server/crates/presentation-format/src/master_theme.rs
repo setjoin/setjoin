@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub use crate::model::{ObjectId, PlaceholderKind, PlaceholderRef, SlideId};
+use crate::theme_color_resolve::{apply_transforms, ColorTransform as DrawingTransform};
 
 /// OOXML percentage transform values use thousandths of a percent:
 /// `100_000` is 100%.
@@ -383,7 +384,8 @@ impl From<RgbColor> for ResolvedColor {
 }
 
 /// One ordered DrawingML color transform. Values are in thousandths of a
-/// percent (`0..=100_000`).
+/// percent. Tint, shade and opacity are bounded by `0..=100_000`. HSL
+/// percentages are signed and clamp the resulting component after each step.
 ///
 /// Semantics follow ECMA-376 Part 1 DrawingML:
 ///
@@ -408,35 +410,40 @@ pub enum ColorTransform {
     /// Multiplicative opacity scale (`0` = transparent, `100_000` = unchanged).
     /// Mirrors ECMA-376 `a:alphaMod`.
     AlphaMod(u32),
+    /// Multiply HSL lightness by this percentage.
+    LumMod(i32),
+    /// Add this percentage to HSL lightness.
+    LumOff(i32),
+    /// Multiply HSL saturation by this percentage.
+    SatMod(i32),
 }
 
 impl ColorTransform {
+    /// Raw 32-bit representation. For signed HSL values use the variant's
+    /// `i32` payload to read the percentage directly.
     pub const fn raw(self) -> u32 {
         match self {
             Self::Tint(value) | Self::Shade(value) | Self::Alpha(value) | Self::AlphaMod(value) => {
                 value
             }
-        }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Tint(_) => "tint",
-            Self::Shade(_) => "shade",
-            Self::Alpha(_) => "alpha",
-            Self::AlphaMod(_) => "alphaMod",
+            Self::LumMod(value) | Self::LumOff(value) | Self::SatMod(value) => {
+                value.cast_unsigned()
+            }
         }
     }
 
     fn validate(self) -> Result<(), Diagnostic> {
-        let value = self.raw();
+        let (name, value) = match self {
+            Self::Tint(value) => ("tint", value),
+            Self::Shade(value) => ("shade", value),
+            Self::Alpha(value) => ("alpha", value),
+            Self::AlphaMod(value) => ("alphaMod", value),
+            Self::LumMod(_) | Self::LumOff(_) | Self::SatMod(_) => return Ok(()),
+        };
         if value > MAX_TRANSFORM_VALUE {
             Err(diag(
                 DiagnosticCode::InvalidColor,
-                format!(
-                    "{} color transform value {value} exceeds {MAX_TRANSFORM_VALUE}",
-                    self.name()
-                ),
+                format!("{name} color transform value {value} exceeds {MAX_TRANSFORM_VALUE}"),
             ))
         } else {
             Ok(())
@@ -526,7 +533,7 @@ pub enum ColorSource {
     Rgb(RgbColor),
 }
 
-/// A theme-slot or explicit RGB color with ordered tint/shade/alpha
+/// A theme-slot or explicit RGB color with ordered HSL, tint, shade and opacity
 /// transforms. Resolution always uses the owning master's current theme.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColorRef {
@@ -915,10 +922,34 @@ impl Theme {
             ColorSource::Rgb(rgb) => rgb,
         };
         let mut resolved = ResolvedColor::opaque(base);
-        for transform in &color.transforms {
+        let mut hsl = Vec::new();
+        for &transform in &color.transforms {
             transform.validate()?;
-            resolved = apply_color_transform(resolved, *transform);
+            match transform {
+                ColorTransform::LumMod(value) => hsl.push(DrawingTransform::LumMod(value)),
+                ColorTransform::LumOff(value) => hsl.push(DrawingTransform::LumOff(value)),
+                ColorTransform::SatMod(value) => hsl.push(DrawingTransform::SatMod(value)),
+                ColorTransform::Alpha(value) => resolved.alpha = alpha_channel(value),
+                ColorTransform::AlphaMod(value) => {
+                    resolved.alpha = scale_channel(resolved.alpha, value);
+                }
+                ColorTransform::Tint(value) | ColorTransform::Shade(value) => {
+                    if value == MAX_TRANSFORM_VALUE {
+                        continue;
+                    }
+                    flush_hsl(&mut resolved, &mut hsl);
+                    let blend = if matches!(transform, ColorTransform::Tint(_)) {
+                        tint_channel
+                    } else {
+                        scale_channel
+                    };
+                    resolved.red = blend(resolved.red, value);
+                    resolved.green = blend(resolved.green, value);
+                    resolved.blue = blend(resolved.blue, value);
+                }
+            }
         }
+        flush_hsl(&mut resolved, &mut hsl);
         Ok(resolved)
     }
 
@@ -940,28 +971,15 @@ impl Theme {
     }
 }
 
-fn apply_color_transform(color: ResolvedColor, transform: ColorTransform) -> ResolvedColor {
-    match transform {
-        ColorTransform::Tint(value) => ResolvedColor {
-            red: tint_channel(color.red, value),
-            green: tint_channel(color.green, value),
-            blue: tint_channel(color.blue, value),
+// Keep consecutive HSL operations at full precision through opacity changes.
+// Only a nonidentity byte blend or the final result needs rounded RGB.
+fn flush_hsl(color: &mut ResolvedColor, transforms: &mut Vec<DrawingTransform>) {
+    if !transforms.is_empty() {
+        *color = ResolvedColor {
             alpha: color.alpha,
-        },
-        ColorTransform::Shade(value) => ResolvedColor {
-            red: scale_channel(color.red, value),
-            green: scale_channel(color.green, value),
-            blue: scale_channel(color.blue, value),
-            alpha: color.alpha,
-        },
-        ColorTransform::Alpha(value) => ResolvedColor {
-            alpha: alpha_channel(value),
-            ..color
-        },
-        ColorTransform::AlphaMod(value) => ResolvedColor {
-            alpha: scale_channel(color.alpha, value),
-            ..color
-        },
+            ..apply_transforms(color.to_rgb(), transforms)
+        };
+        transforms.clear();
     }
 }
 
@@ -2519,15 +2537,8 @@ fn find_master_placeholder<'a>(
 fn color_ref_diagnostics(color: &ColorRef, context: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for transform in &color.transforms {
-        if transform.raw() > MAX_TRANSFORM_VALUE {
-            diagnostics.push(diag(
-                DiagnosticCode::InvalidColor,
-                format!(
-                    "{context}: {} color transform value {} exceeds {MAX_TRANSFORM_VALUE}",
-                    transform.name(),
-                    transform.raw()
-                ),
-            ));
+        if let Err(error) = transform.validate() {
+            diagnostics.push(diag(error.code, format!("{context}: {}", error.detail)));
         }
     }
     diagnostics
