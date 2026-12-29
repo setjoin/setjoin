@@ -182,6 +182,11 @@
 		return ambiguous ? `${action} ${s.alias_email} #${s.id}` : `${action} ${s.alias_email}`;
 	}
 
+	function aliasConflict(signature: Sig): boolean {
+		const alias = signature.alias_email.trim();
+		return sigs.some((s) => s.id !== signature.id && s.alias_email.trim() === alias);
+	}
+
 	async function save() {
 		if (!editing || !canSave) return;
 		const alias = editing.alias_email.trim();
@@ -189,8 +194,7 @@
 			editError = t('settings.signatures.aliasRequired');
 			return;
 		}
-		const aliasChanged = editing.id === 0 || alias !== originalAlias.trim();
-		if (aliasChanged && sigs.some((s) => s.id !== editing?.id && s.alias_email.trim() === alias)) {
+		if (aliasConflict(editing)) {
 			editError = t('settings.signatures.aliasExists');
 			return;
 		}
@@ -234,7 +238,7 @@
 			if (disposed) return;
 			if (editing && !unchanged) {
 				const savedRow = sigs.find((s) => s.alias_email.trim() === alias);
-				if (savedRow) editing.id = savedRow.id;
+				if (savedRow && !aliasConflict(savedRow)) editing.id = savedRow.id;
 			}
 			if (!loadFailed) showToast(t('settings.signatures.saved'));
 		} else {
@@ -257,7 +261,7 @@
 	// Toggle one role for a signature. The two roles are independent choices:
 	// removing new from both leaves reply, removing reply leaves new.
 	async function setDefault(s: Sig, role: 'new' | 'reply') {
-		if (!canSave) return;
+		if (!canSave || aliasConflict(s)) return;
 		const next = nextRole(s.default_for, role);
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT',
@@ -362,7 +366,7 @@
 				{:else}
 					<ul class="sj-sig-list">
 						{#each sigs as s (s.id)}
-							{@const ambiguous = sigs.filter((other) => other.alias_email === s.alias_email).length > 1}
+							{@const ambiguous = aliasConflict(s)}
 							<li class="sj-sig-row">
 								<span class="sj-sig-alias">{s.alias_email}</span>
 								{#if ambiguous}<span class="sj-sig-id">#{s.id}</span>{/if}
@@ -370,14 +374,14 @@
 								<label class="sj-sig-flag">
 									<input type="checkbox" data-testid={`sig-default-new-${s.id}`}
 										checked={holdsRole(s, 'new')}
-										disabled={sigsRes.saving}
+										disabled={sigsRes.saving || ambiguous}
 										onclick={(e) => { e.preventDefault(); void setDefault(s, 'new'); }} />
 									{t('settings.signatures.defaultNew')}
 								</label>
 								<label class="sj-sig-flag">
 									<input type="checkbox" data-testid={`sig-default-reply-${s.id}`}
 										checked={holdsRole(s, 'reply')}
-										disabled={sigsRes.saving}
+										disabled={sigsRes.saving || ambiguous}
 										onclick={(e) => { e.preventDefault(); void setDefault(s, 'reply'); }} />
 									{t('settings.signatures.defaultReply')}
 								</label>

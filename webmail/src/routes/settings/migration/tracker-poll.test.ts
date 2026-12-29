@@ -82,6 +82,30 @@ describe('receipt tracker polling', () => {
     expect(tracker.stale).toBe(false);
     expect(tracker.job).toEqual(terminal);
   });
+  it('does not fall back to legacy resume when a poll loses the job review', async () => {
+    const tracker = makeTracker();
+    const paused: Job = { ...job('paused'), sources: ['ews'] };
+    const checkpoint = { watermark: 9, resumable: false, finished: false, errors: 0, skipped: 0 };
+    const reviewed = { ...paused, progress: { review: { checkpoint } } };
+    await attachWith(tracker, reviewed);
+    read.mockResolvedValue(paused);
+    await tick();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(tracker.job).toEqual(reviewed);
+    await tracker.check();
+    await tracker.control('resume');
+    expect(control).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(3);
+
+    const ready = { ...paused, progress: { review: { checkpoint: { ...checkpoint, resumable: true } } } };
+    read.mockResolvedValueOnce(ready).mockResolvedValueOnce(ready)
+      .mockResolvedValueOnce({ ...ready, status: 'importing' });
+    await tracker.check();
+    await tracker.control('resume');
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(tracker.job?.status).toBe('importing');
+  });
   it('remembers a terminal receipt seen while checking whether a pause is still legal', async () => {
     const tracker = makeTracker();
     await attachWith(tracker, job('fetching'));

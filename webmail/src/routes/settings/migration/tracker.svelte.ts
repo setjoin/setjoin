@@ -50,6 +50,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	let busy = $state(false);
 	let priorTerminalId = '';
 	const terminalIds = new SvelteSet<string>();
+	const reviewedIds = new SvelteSet<string>();
 	let attached = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let request: AbortController | undefined;
@@ -57,8 +58,9 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 
 	async function readReceipt(signal: AbortSignal) {
 		const receipt = await readLatest(signal, reviewOwner);
-		if (!signal.aborted && receipt.status !== 'none' && isTerminal(receipt.status)) {
-			terminalIds.add(receipt.id);
+		if (!signal.aborted && receipt.status !== 'none') {
+			if (isTerminal(receipt.status)) terminalIds.add(receipt.id);
+			if (receipt.progress.review) reviewedIds.add(receipt.id);
 		}
 		return receipt;
 	}
@@ -75,6 +77,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 		createdId = '';
 		priorTerminalId = '';
 		terminalIds.clear();
+		reviewedIds.clear();
 		uploadIssue = false;
 		notice = '';
 		job = null;
@@ -100,6 +103,11 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	}
 
 	function display(current: JobReceipt) {
+		// A missing review must not turn a checkpointed job into a legacy resume.
+		if (current.status === 'paused' && !current.progress.review && reviewedIds.has(current.id)) {
+			block(N.review);
+			return;
+		}
 		job = current;
 		step = 'job';
 		stale = false;

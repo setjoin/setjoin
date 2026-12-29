@@ -103,6 +103,42 @@ describe('Signatures settings card (Task 3)', () => {
 		expect(JSON.parse(writes[1])).toMatchObject({ default_for: 'both', signature_text: 'New text' });
 	});
 
+	it('keeps a draft when a refresh assigns its unchanged alias to another signature', async () => {
+		let rows = SIGS;
+		const writes: string[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/settings/signatures-list') return Response.json(rows);
+			if (init?.method === 'PUT') writes.push(String(init.body));
+			return Response.json({});
+		}));
+		render(SignaturesPage);
+		await screen.findByTestId('sig-default-new-1');
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'My draft' } });
+		rows = [{ ...SIGS[0], id: 3, signature_text: 'Replacement' }, SIGS[1]];
+		await fireEvent.click(screen.getByTestId('sig-default-reply-2'));
+		await screen.findByTestId('sig-default-new-3');
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		expect(screen.getByRole('alert')).toHaveTextContent(t('settings.signatures.aliasExists'));
+		expect(screen.getByLabelText('Signature')).toHaveValue('My draft');
+		expect(writes).toHaveLength(1);
+		expect(JSON.parse(writes[0]).alias_email).toBe(SIGS[1].alias_email);
+	});
+
+	it('blocks alias-only default changes for duplicate aliases but keeps ID-based deletion available', async () => {
+		const rows = [SIGS[0], { ...SIGS[1], alias_email: SIGS[0].alias_email }];
+		const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(rows));
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		const toggle = await screen.findByTestId('sig-default-new-1');
+		expect(toggle).toBeDisabled();
+		expect(screen.getByTestId('sig-default-reply-2')).toBeDisabled();
+		toggle.removeAttribute('disabled');
+		await fireEvent.click(toggle);
+		expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+		expect(screen.getByTestId('sig-delete-2')).toBeEnabled();
+	});
+
 	it('marks the new-mail default', async () => {
 		render(SignaturesPage);
 		await waitFor(() => expect(screen.getByTestId('sig-default-new-1')).toBeInTheDocument());
