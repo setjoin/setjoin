@@ -93,6 +93,12 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 	return {
 		InboxStore: class {
 			view = 'inbox';
+			otherTagId = 'other';
+			focusTab = 'focused';
+			setFocusTab(tab: string) {
+				this.focusTab = tab;
+				this.selectedEmail = null;
+			}
 			network = fromStore(writable(true));
 			get online() { return this.network.current; }
 			set online(value: boolean) { this.network.current = value; }
@@ -313,7 +319,17 @@ it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mai
 	expect(route.loadBundles).toHaveBeenCalledTimes(1);
 });
 
-it.each(['search', 'view mode', 'folder', 'tag'])('does not reopen a thread on push after changing %s', async change => {
+it('withdraws the personal focus action when switching to a shared Inbox', async () => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const list = route.messageList.mock.lastCall?.[0];
+	expect(list.actions.onMoveFocus).toBeTypeOf('function');
+	route.navigate('https://example.test/inbox?mbx=shared');
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(2));
+	expect(route.messageList.mock.lastCall?.[0].actions.onMoveFocus).toBeUndefined();
+});
+
+it.each(['search', 'view mode', 'folder', 'tag', 'focus tab'])('does not reopen a thread on push after changing %s', async change => {
 	if (change === 'view mode') route.url += '?mbx=shared';
 	inbox = mount(Inbox, { target });
 	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
@@ -337,6 +353,9 @@ it.each(['search', 'view mode', 'folder', 'tag'])('does not reopen a thread on p
 		route.tabs.mock.calls[0][0].onChange('flat');
 	} else if (change === 'folder') {
 		route.sidebar.mock.calls[0][0].onSelectView('sent');
+	} else if (change === 'focus tab') {
+		route.messageList.mock.lastCall?.[0].onFocusTab('other');
+		expect(store.focusTab).toBe('other');
 	} else {
 		route.sidebar.mock.calls[0][0].onSelectTag('finance');
 	}
@@ -366,6 +385,21 @@ async function mountLinkedThread() {
 	return store;
 }
 
+it('never mounts the personal selection under the destination mailbox during a switch', async () => {
+	const store = await mountLinkedThread();
+	expect(route.readingPane.mock.lastCall?.[0].accountId).toBe('primary');
+	route.readingPane.mockClear();
+	route.navigate('https://example.test/inbox?mbx=shared');
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(2));
+	await tick();
+	expect(store.selectedEmail).toBeNull();
+	expect(route.readingPane).not.toHaveBeenCalled();
+
+	await route.messageList.mock.lastCall?.[0].actions.onOpen({ id: 'first', mailboxIds: {} });
+	await tick();
+	expect(route.readingPane.mock.lastCall?.[0].accountId).toBe('shared');
+});
+
 it('ignores a push for the closed thread while Back navigation is pending', async () => {
 	const store = await mountLinkedThread();
 	route.readingPane.mock.lastCall?.[0].onBack();
@@ -373,6 +407,26 @@ it('ignores a push for the closed thread while Back navigation is pending', asyn
 	expect(store.selectedEmail).toBeNull();
 	store.onAfterPushReload();
 	expect(store.selectedEmail).toBeNull();
+});
+
+it('keeps a new selection through a push before navigation commits and allows a later return', async () => {
+	const store = await mountLinkedThread();
+	const next = { id: 'second', threadId: 'next', mailboxIds: {} };
+	store.emails.push(next);
+	store.threadList.push({ id: 'next', emails: [next] });
+	const opening = route.messageList.mock.calls[0][0].actions.onOpen(next);
+	expect(route.goto.mock.lastCall?.[0]).toBe('/inbox?t=next');
+	store.onAfterPushReload();
+	await opening;
+	expect(store.selectedEmail?.id).toBe('second');
+	expect(route.open.mock.calls[0][1]()).toBe(true);
+
+	route.navigate('https://example.test/inbox?t=next');
+	await tick();
+	route.navigate(route.url);
+	await tick();
+	store.onAfterPushReload();
+	expect(store.selectedEmail?.id).toBe('first');
 });
 
 it.each([true, false])('keeps a dismissed thread closed across reconnect with folders cached: %s', async cached => {
