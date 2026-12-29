@@ -597,6 +597,48 @@ fn ics3_page_limits_count_changes_and_object_transitions_separately() -> Test {
 }
 
 #[test]
+fn text_scope_cannot_hide_or_duplicate_a_checkpoint() -> Test {
+    let dir = tempfile::tempdir()?;
+    let core = open(&dir)?;
+    let (owner, session) = session(&core, "11")?;
+    let store = Store::new(&session, mapi())?;
+    let first = store.initialize(baseline(), NOW)?;
+    let saved = store.apply(&first, Change::Enqueue(conflict(1)), NOW)?;
+    core.a01_with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "INSERT INTO exchange_sync(owner_id, scope, record)
+                 SELECT owner_id, CAST(scope AS TEXT), record FROM exchange_sync
+                  WHERE owner_id=?1 AND scope=?2",
+                params![owner, store.key],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    assert!(matches!(store.load(NOW), Err(Error::ResetRequired)));
+    assert!(matches!(
+        store.apply(&saved, Change::Resolve(Resolution::KeepServer), NOW),
+        Err(Error::ResetRequired)
+    ));
+    core.a01_with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM exchange_sync WHERE owner_id=?1 AND scope=?2",
+                params![owner, store.key],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    assert!(matches!(
+        store.initialize(baseline(), NOW),
+        Err(Error::ResetRequired)
+    ));
+    Ok(())
+}
+
+#[test]
 fn corrupt_storage_never_becomes_an_empty_stream() -> Test {
     let dir = tempfile::tempdir()?;
     let core = open(&dir)?;

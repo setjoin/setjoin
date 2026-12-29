@@ -293,6 +293,20 @@ fn a02_01_draft_with_attachment_survives_restart_edit_remove_zero_queue_zero_sen
 }
 
 #[test]
+fn a02_mismatched_edit_preserves_both_drafts_and_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, session) = stage_sample(open_core(&dir, "a02-edit-target"));
+    let other = draft_input("other", "mbox-1", &["b@example.test"], "Other", "B", vec![]);
+    session.save_draft(&other, NOW_MS).unwrap();
+    let before = session.list_drafts(NOW_MS).unwrap();
+    assert!(matches!(
+        session.update_draft("sample", &other, NOW_MS + 1),
+        Err(A02Error::InvalidInput(_))
+    ));
+    assert_eq!(session.list_drafts(NOW_MS + 1).unwrap(), before);
+}
+
+#[test]
 fn a02_02_explicit_queue_and_offline_cancel_sends_zero_on_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let core = open_core(&dir, "a02-pass-2");
@@ -2557,6 +2571,46 @@ fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
             );
         }
         assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a02_clock_rollback_cannot_erase_receipt_mismatch_before_queue_time() {
+    for pre_submit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-clock-rollback"));
+        let queued = session.queue_send("sample", "q", NOW_MS + 4).unwrap();
+        let transport = MockTransport::new(None);
+        transport.push_verify(Ok(true));
+        if pre_submit {
+            transport.push_lookup(ReceiptLookup::Committed {
+                receipt_id: "receipt".into(),
+                attachment_digest: "0".repeat(64),
+            });
+        } else {
+            transport.push_lookup(ReceiptLookup::Absent);
+            transport.push_submit(SubmitOutcome::Confirmed {
+                receipt_id: "receipt".into(),
+                attachment_digest: "0".repeat(64),
+            });
+        }
+        assert!(matches!(
+            session.attempt_send_queued("q", &transport, NOW_MS + 1),
+            Err(A02Error::Integrity(_))
+        ));
+        transport.push_verify(Ok(true));
+        transport.push_lookup(ReceiptLookup::Absent);
+        let item = session
+            .reconcile_unconfirmed("q", &transport, NOW_MS + 2)
+            .unwrap();
+        assert_eq!(item.operation_id, queued.operation_id);
+        assert_eq!(item.state, A02OutboxState::Unconfirmed);
+        assert_eq!(item.updated_at, queued.created_at);
+        assert_eq!(
+            item.last_error.as_deref(),
+            Some("receipt_integrity_mismatch")
+        );
+        assert_eq!(transport.submit_count(), usize::from(!pre_submit));
     }
 }
 
