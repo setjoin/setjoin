@@ -1,6 +1,6 @@
 -- #767. Exact reply identity across creation, submission and deferred handoff.
 BEGIN;
-SELECT plan(73);
+SELECT plan(87);
 SELECT mk_account('reply-owner') AS mb, mk_account('reply-other') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id=:mb \gset
 
@@ -10,6 +10,21 @@ RETURNS bigint LANGUAGE sql AS $$
         (SELECT email FROM mailboxes WHERE id=p_mb), '[]', '[]', '[]', 'order',
         NULL, NULL, 'body', NULL, 100, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)
 $$;
+
+-- V001 tags these deliveries for 30 days. Model expiry only for the
+-- selected parent, leaving V029 protection and the policy itself intact.
+CREATE FUNCTION pg_temp.expire_parent_tag(p_mb bigint, p_parent bigint)
+RETURNS bigint LANGUAGE sql AS $$
+    UPDATE message_retention_tags t SET expires_at = now() - interval '1 second'
+      FROM messages m, retention_policies p
+     WHERE m.mailbox_id = p_mb AND m.id = p_parent AND m.received_at = now()
+       AND (t.message_id, t.received_at) = (m.id, m.received_at)
+       AND p.id = t.policy_id AND p.domain_id IS NULL AND p.is_default
+       AND p.action = 'delete' AND p.retain_days = 30
+       AND t.expires_at = m.received_at + interval '30 days' AND t.expires_at > now()
+    RETURNING t.message_id
+$$;
+
 CREATE FUNCTION pg_temp.draft(p_mb bigint, p_from text, p_parent jsonb)
 RETURNS bigint LANGUAGE sql AS $$
     SELECT (jmap_email_set_create(p_mb, jsonb_build_object('reply', jsonb_build_object(
@@ -177,8 +192,22 @@ SELECT pg_temp.receive(:mb,'<replaced@shop.test>') AS gone \gset
 SELECT * FROM smtp_submission_send(:actor,:mb,'raw-replace','<held-reply@shop.test>',:'addr',
     '[{"email":"customer@shop.test"}]','[]','[]','Re: order','<replaced@shop.test>',NULL,
     'Reply',NULL,100,false,NULL,'["customer@shop.test"]');
-DELETE FROM messages WHERE mailbox_id=:mb AND id=:gone;
+SELECT ok((SELECT (payload#>>'{reply_parent,id}')::bigint=:gone
+               AND (payload#>>'{reply_parent,received_at}')::timestamptz=now()
+          FROM approval_requests WHERE requester_user_id=:actor AND status='pending'
+            AND consumer_type='mail.external_send' AND payload->>'p_mailbox_id'=:'mb'
+            AND payload->>'p_message_id'='<held-reply@shop.test>'),
+    'the pending SMTP reply identifies the original parent by ID and receipt time');
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s AND received_at=now()',:mb,:gone),
+    'BZ015','Held mail cannot be purged','active retention prevents removal of the original parent');
+SELECT is(pg_temp.expire_parent_tag(:mb,:gone),:gone::bigint,
+    'the original parent has the active default delete tag before expiry');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:gone AND received_at=now();
 SELECT pg_temp.receive(:mb,'<replaced@shop.test>') AS replacement \gset
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:gone AND received_at=now())
+    AND (SELECT id=:replacement AND received_at=now() FROM messages
+          WHERE mailbox_id=:mb AND message_id='<replaced@shop.test>' AND NOT is_deleted),
+    'the original row is gone and the replacement is the only live header match');
 SELECT mail_external_approval_decide(
     (SELECT id FROM approval_requests WHERE requester_user_id=:actor AND status='pending'),
     :approver,'approve','ok') AS released \gset
@@ -197,7 +226,10 @@ SET LOCAL ROLE setjoin_worker;
 SELECT pg_temp.submit(:mb,:actor,:gone_draft);
 SELECT id AS request FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
 SELECT delete_draft_message(:gone_draft,now(),:mb);
-SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:gone_draft),
+    'the source draft is physically absent before the approval decision');
+SELECT is(mail_external_approval_decide(:request,:approver,'approve','ok'),'applied',
+    'approval releases the reply without its source draft');
 SELECT ok(rule_was_rescued(:mb,:chosen,now(),NULL) AND NOT rule_was_rescued(:mb,:unchosen,now(),NULL)
     AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:gone_draft),
     'the approved JMAP reply retains its exact parent after removal of the source draft');
@@ -222,13 +254,25 @@ $$;
 SELECT pg_temp.receive(:mb,'<held-first@shop.test>') AS first_copy \gset
 SELECT pg_temp.hold_smtp(:mb,:actor,'held-first@shop.test') AS request \gset
 SELECT pg_temp.receive(:mb,'<held-first@shop.test>') AS second_copy \gset
-SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT is(mail_external_approval_decide(:request,:approver,'approve','ok'),'applied',
+    'approval releases the reply after a duplicate arrives');
 SELECT ok(rule_was_rescued(:mb,:first_copy,now(),NULL) AND NOT rule_was_rescued(:mb,:second_copy,now(),NULL),
     'a new duplicate does not displace the sole parent present at SMTP submission');
 
 SELECT pg_temp.hold_smtp(:mb,:actor,'held-first@shop.test') AS request \gset
-DELETE FROM messages WHERE mailbox_id=:mb AND id=:first_copy;
-SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT is((SELECT payload->'reply_parent' FROM approval_requests
+            WHERE id=:request AND requester_user_id=:actor AND status='pending'
+              AND consumer_type='mail.external_send' AND payload->>'p_mailbox_id'=:'mb'),
+    'null'::jsonb,'the ambiguous header is recorded as an explicit null parent');
+SELECT is(pg_temp.expire_parent_tag(:mb,:first_copy),:first_copy::bigint,
+    'the first duplicate has the active default delete tag before expiry');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:first_copy AND received_at=now();
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:first_copy AND received_at=now())
+    AND (SELECT id=:second_copy AND received_at=now() FROM messages
+          WHERE mailbox_id=:mb AND message_id='<held-first@shop.test>' AND NOT is_deleted),
+    'the first duplicate is gone and the second is the only live header match');
+SELECT is(mail_external_approval_decide(:request,:approver,'approve','ok'),'applied',
+    'approval releases the reply after the ambiguous header becomes unique');
 SELECT is(rule_was_rescued(:mb,:second_copy,now(),NULL),false,
     'approval does not resolve a formerly ambiguous SMTP header after one duplicate disappears');
 SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
@@ -267,7 +311,15 @@ SELECT is(rule_was_rescued(:mb,:cancel_parent,now(),NULL),false,'cancelled sched
 SELECT pg_temp.submit(:mb,:actor,:cancel_draft,jsonb_build_object('sendAt',now()+interval '2 hours'));
 UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
     AND status='pending' AND payload->>'message_id'=:'cancel_draft';
-DELETE FROM messages WHERE mailbox_id=:mb AND id=:cancel_draft;
+SELECT ok((SELECT a.fire_at=now() AND a.locked_by IS NULL AND a.locked_until IS NULL
+               AND a.send_handed_off_at IS NULL AND (a.payload->>'received_at')::timestamptz=m.received_at
+          FROM scheduled_actions a JOIN messages m ON m.mailbox_id=a.mailbox_id AND m.id=:cancel_draft
+         WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.status='pending'
+           AND a.payload->>'message_id'=:'cancel_draft' AND m.received_at=now() AND NOT m.is_deleted),
+    'the due action references the live draft before any lease or handoff');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:cancel_draft AND received_at=now();
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:cancel_draft),
+    'the scheduled draft is physically absent before dispatch');
 SELECT is((SELECT scheduled_action_send(a) FROM scheduled_actions a
             WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.status='pending'
               AND a.payload->>'message_id'=:'cancel_draft'),
@@ -487,7 +539,13 @@ SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyPare
 RESET ROLE;
 UPDATE messages SET reply_parent_id = :parent, reply_parent_received_at = now(),
     in_reply_to = '<ambiguous@shop.test>' WHERE mailbox_id = :mb AND id = :reopened_draft;
-UPDATE messages SET is_deleted = true, deleted_at = now() WHERE mailbox_id = :mb AND id = :parent;
+UPDATE messages SET is_deleted = true, deleted_at = now()
+ WHERE mailbox_id = :mb AND id = :parent AND received_at = now();
+SELECT ok(EXISTS (SELECT 1 FROM messages m JOIN recoverable_item_versions h
+              ON h.mailbox_id=m.mailbox_id AND h.message_id=m.id AND h.received_at=m.received_at
+           WHERE m.mailbox_id=:mb AND m.id=:parent AND m.received_at=now() AND m.is_deleted
+             AND h.user_id=:actor AND h.folder='Deletions' AND h.snapshot->>'is_deleted'='false'),
+    'soft deletion preserves the parent row and its live preimage under retention');
 SET LOCAL ROLE setjoin_app;
 SELECT is(jmap_email_get(:mb, ARRAY[:reopened_draft]::bigint[], ARRAY['replyParentId'])#>'{list,0}',
     jsonb_build_object('id', :'reopened_draft'::text), 'a deleted parent is never replaced by another header match');
