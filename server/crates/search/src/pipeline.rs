@@ -631,7 +631,7 @@ where
     ) -> Result<IndexBatchSummary, SearchError> {
         let lease_ref = lease_lost.as_deref();
         // Seamlessly pick up any strictly newer epoch committed on disk by `mailctl search rebuild`.
-        let _ = self.engine.reload_if_disk_epoch_advanced();
+        self.engine.reload_if_disk_epoch_advanced()?;
         let limit = payload
             .batch_limit
             .unwrap_or(DEFAULT_INDEX_BATCH_LIMIT)
@@ -663,6 +663,7 @@ where
         let mut corpus_seqs: HashMap<DocCorpus, Vec<i64>> = HashMap::new();
         let mut processed_seqs: Vec<i64> = Vec::new();
         let mut processed_dirty: Vec<DirtyKeyRef> = Vec::new();
+        let mut pending = Vec::new();
         let mut handled_scheduled_uuids: HashSet<String> = HashSet::new();
 
         for corpus in corpora {
@@ -710,10 +711,16 @@ where
                 if let Some(aid) = &entry.action_id {
                     handled_scheduled_uuids.insert(aid.clone());
                 }
-                self.materialize_outbox_entry(entry, &mut final_ops, &mut summary)
-                    .await?;
             }
+            pending.extend(rows);
             corpus_max_seq.push((corpus, max_seq));
+        }
+
+        // Parent and child corpora can both write the same attachment or version key.
+        pending.sort_unstable_by_key(|entry| entry.seq);
+        for entry in &pending {
+            self.materialize_outbox_entry(entry, &mut final_ops, &mut summary)
+                .await?;
         }
 
         // Backstop sweep for un-triggered pending/enqueued/failed scheduled_actions
@@ -929,14 +936,9 @@ where
             }
             DocCorpus::Drive => {
                 if entry.op == "delete" {
-                    final_ops.insert(
-                        DocumentKey::Drive {
-                            space_id: entry.scope_id,
-                            id: entry.entity_id,
-                        },
-                        FinalOp::Delete,
-                    );
-                    return Ok(());
+                    return self
+                        .delete_drive_docs(entry.scope_id, entry.entity_id, final_ops)
+                        .await;
                 }
                 self.hydrate_drive_doc(entry, final_ops).await
             }
@@ -1554,6 +1556,34 @@ where
         Ok(())
     }
 
+    async fn delete_drive_docs(
+        &self,
+        space_id: i64,
+        id: i64,
+        final_ops: &mut HashMap<DocumentKey, FinalOp>,
+    ) -> Result<(), SearchError> {
+        let params: [Param<'_>; 2] = [(&space_id, Type::INT8), (&id, Type::INT8)];
+        let versions = self
+            .db
+            .query_typed(
+                "SELECT id FROM public.drive_file_versions WHERE space_id = $1 AND file_node_id = $2",
+                &params,
+            )
+            .await?;
+        for row in versions {
+            final_ops.insert(
+                DocumentKey::DriveFile {
+                    space_id,
+                    id,
+                    sub_id: col(&row, 0)?,
+                },
+                FinalOp::Delete,
+            );
+        }
+        final_ops.insert(DocumentKey::Drive { space_id, id }, FinalOp::Delete);
+        Ok(())
+    }
+
     async fn hydrate_drive_doc(
         &self,
         entry: &OutboxEntry,
@@ -1600,18 +1630,7 @@ where
 
         let key = DocumentKey::Drive { space_id, id };
         if purged_at.is_some() {
-            final_ops.insert(key, FinalOp::Delete);
-            if let Some(vid) = head_version_id {
-                final_ops.insert(
-                    DocumentKey::DriveFile {
-                        space_id,
-                        id,
-                        sub_id: vid,
-                    },
-                    FinalOp::Delete,
-                );
-            }
-            return Ok(());
+            return self.delete_drive_docs(space_id, id, final_ops).await;
         }
         let visibility = if deleted_at.is_some() {
             SearchVisibility::ComplianceOnly

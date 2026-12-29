@@ -1284,6 +1284,74 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
         );
     }
 
+    let version = DocumentKey::DriveFile {
+        space_id,
+        id: drive_node_id,
+        sub_id: drive_ver_id,
+    };
+    assert!(engine.contains_doc_key(&version).expect("indexed head"));
+    for (corpus, op, sub_id) in [
+        (DocCorpus::DriveFile, "upsert", drive_ver_id),
+        (DocCorpus::Drive, "delete", 0),
+    ] {
+        enqueue_outbox(
+            worker.as_ref(),
+            corpus,
+            op,
+            space_id,
+            drive_node_id,
+            sub_id,
+            None,
+            None,
+        )
+        .await
+        .expect("enqueue version then node tombstone");
+    }
+    pipeline
+        .run_batch(&SearchIndexBatchPayload::default())
+        .await
+        .expect("apply both corpora in sequence order");
+    assert!(!engine.contains_doc_key(&version).expect("deleted version"));
+
+    let drive_batch = SearchIndexBatchPayload {
+        corpus: Some(DocCorpus::Drive),
+        batch_limit: Some(50),
+    };
+    for purge in [false, true] {
+        if purge {
+            owner
+                .execute(
+                    "UPDATE public.drive_files SET head_version_id = NULL \
+                      WHERE node_id = $1 AND space_id = $2",
+                    &[&drive_node_id, &space_id],
+                )
+                .await
+                .expect("retain non-head version");
+            owner
+                .execute(
+                    "UPDATE public.drive_nodes SET deleted_at = now() - interval '1 day', purged_at = now() \
+                      WHERE id = $1 AND space_id = $2",
+                    &[&drive_node_id, &space_id],
+                )
+                .await
+                .expect("purge node");
+        }
+        enqueue_outbox(
+            worker.as_ref(),
+            DocCorpus::Drive,
+            "upsert",
+            space_id,
+            drive_node_id,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("reindex node");
+        pipeline.run_batch(&drive_batch).await.expect("node batch");
+        assert_eq!(engine.contains_doc_key(&version).expect("version"), !purge);
+    }
+
     // Cancel scheduled Chat via DELETE (with watermarks seeded so V298 trigger emits outbox delete!)
     // and verify next batch evicts the ComplianceOnly document from Tantivy!
     owner

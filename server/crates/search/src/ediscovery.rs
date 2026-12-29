@@ -142,6 +142,18 @@ impl SearchPurgeEvictPayload {
         if keys.iter().any(|key| {
             matches!(
                 key,
+                DocumentKey::Mail { received_at, .. }
+                    | DocumentKey::MailAttachment { received_at, .. }
+                    if received_at.subsec_nanosecond() % 1_000 != 0
+            )
+        }) {
+            return Err(SearchError::Internal(
+                "purge timestamp cannot be represented by the microsecond index key".to_owned(),
+            ));
+        }
+        if keys.iter().any(|key| {
+            matches!(
+                key,
                 DocumentKey::MailAttachment { sub_id, .. } | DocumentKey::DriveFile { sub_id, .. }
                     if *sub_id <= 0
             )
@@ -1125,6 +1137,25 @@ mod tests {
         });
         assert_eq!(batch.into_document_keys()?, keys);
         Ok(())
+    }
+
+    #[test]
+    fn purge_rejects_timestamps_that_would_alias_another_mail_key() {
+        for ts in [
+            "2025-01-01T00:00:00.000000001Z",
+            "1969-12-31T23:59:59.999999999Z",
+        ] {
+            for payload in [
+                json!({"corpus": "mail", "scope_id": 7, "entity_id": 8, "received_at": ts}),
+                json!({"keys": [{"MailAttachment": {
+                    "mailbox_id": 7, "id": 8, "received_at": ts, "sub_id": 9
+                }}]}),
+            ] {
+                let purge = serde_json::from_value::<SearchPurgeEvictPayload>(payload)
+                    .expect("valid timestamp");
+                assert!(purge.into_document_keys().is_err());
+            }
+        }
     }
 
     #[test]

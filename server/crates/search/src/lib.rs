@@ -463,6 +463,48 @@ mod tests {
     }
 
     #[test]
+    fn epoch_pruning_preserves_unpublished_maximum_epoch() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let orphan = engine.epoch_dir_path(u64::MAX);
+        std::fs::create_dir_all(&orphan).expect("unpublished epoch");
+        engine.rebuild_epoch(&[], 1, None).expect("publish");
+        assert!(orphan.is_dir());
+    }
+
+    #[tokio::test]
+    async fn staged_rebuild_cannot_restore_a_concurrent_delete() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(1, 1, "invoice", None, vec![], vec![], false);
+        let docs = std::slice::from_ref(&doc);
+        writer.rebuild_epoch(docs, 1, None).expect("publish");
+        let rebuilder = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let mut staging = rebuilder.begin_rebuild().expect("stage");
+        staging.add_batch(docs).expect("stage original");
+        writer
+            .delete_batch(std::slice::from_ref(&doc.key))
+            .await
+            .expect("delete");
+        assert!(matches!(
+            rebuilder.commit_rebuild_online(staging, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), writer.current_manifest());
+        assert!(!reopened.contains_doc_key(&doc.key).expect("deleted key"));
+    }
+
+    #[test]
     fn epoch_cleanup_preserves_disk_index_when_current_is_unreadable() {
         let dir = TempDir::new().expect("tempdir");
         let cfg = SearchConfig {
@@ -539,6 +581,18 @@ mod tests {
             serde_json::to_vec_pretty(&dirty_manifest).expect("json"),
         )
         .expect("write dirty CURRENT");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("rebuild.lock"))
+            .expect("writer lock");
+        lock.try_lock().expect("simulate active writer");
+        let waiting = TantivySearchEngine::open_or_degraded(cfg.clone());
+        assert!(!waiting.health().is_healthy());
+        assert!(waiting.reload_if_disk_epoch_advanced().is_err());
+        assert!(waiting.current_manifest().is_none());
+        assert!(eng_a.load_snapshot().as_ref().is_none());
+        drop(lock);
         let recovered = TantivySearchEngine::open_or_degraded(cfg);
         let rec_m = recovered.current_manifest().expect("recovered manifest");
         assert!(rec_m.clean_shutdown);

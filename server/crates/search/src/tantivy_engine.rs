@@ -158,6 +158,7 @@ impl Directory for ReadOnlyDirectory {
 /// Drops any uncommitted staging directory automatically if aborted before commit.
 pub struct StagingEpoch {
     min_epoch: u64,
+    base_manifest: Option<EpochManifest>,
     staging_dir: PathBuf,
     fields: SearchFields,
     writer: Option<IndexWriter<TantivyDocument>>,
@@ -455,11 +456,17 @@ impl TantivySearchEngine {
             .as_ref()
             .as_ref()
             .map_or(0, |e| e.manifest.epoch);
+        let _lock = self.state.acquire_rebuild_lock()?;
         let Some(fresh_disk) = self.state.read_disk_manifest() else {
             return Ok(false);
         };
         if fresh_disk.epoch <= current_loaded_epoch {
             return Ok(false);
+        }
+        if !fresh_disk.clean_shutdown {
+            return Err(SearchError::Unavailable(
+                "search epoch needs crash recovery before reload".to_owned(),
+            ));
         }
         if fresh_disk.schema_hash != schema_hash() {
             return Err(SearchError::CorruptIndex(format!(
@@ -525,6 +532,9 @@ impl TantivySearchEngine {
                 current_path.display()
             )));
         }
+        // A live writer marks CURRENT dirty before committing its Tantivy changes.
+        // Read the manifest and open its reader under the same publication lock.
+        let _lock = self.state.acquire_rebuild_lock()?;
         let raw = fs::read(&current_path)
             .map_err(|e| SearchError::CorruptIndex(format!("read CURRENT: {e}")))?;
         let mut manifest: EpochManifest = serde_json::from_slice(&raw)
@@ -542,9 +552,7 @@ impl TantivySearchEngine {
         if !manifest.clean_shutdown {
             manifest.generation = next_counter(manifest.generation)?;
             manifest.clean_shutdown = true;
-            if let Ok(_lock) = self.state.acquire_rebuild_lock() {
-                let _ = self.state.write_manifest_atomic(&manifest);
-            }
+            self.state.write_manifest_atomic(&manifest)?;
         }
         let epoch_dir = self.state.epoch_dir_path(manifest.epoch);
         let loaded = open_loaded_epoch(
@@ -670,7 +678,9 @@ impl TantivySearchEngine {
     /// Load the current atomic `(reader, generation)` snapshot for paired freshness + search,
     /// seamlessly picking up any strictly newer epoch published on disk by online rebuild.
     pub(crate) fn load_snapshot(&self) -> Arc<Option<LoadedEpoch>> {
-        let _ = self.reload_if_disk_epoch_advanced();
+        if self.reload_if_disk_epoch_advanced().is_err() {
+            return Arc::new(None);
+        }
         self.state.loaded.load_full()
     }
 
@@ -809,7 +819,7 @@ impl SharedState {
             if !in_use
                 && num != active_epoch
                 && Some(num) != previous_epoch
-                && num + 1 < active_epoch
+                && num.saturating_add(1) < active_epoch
             {
                 let _ = fs::remove_dir_all(&path);
             }
@@ -936,6 +946,7 @@ impl SharedState {
     }
 
     fn begin_rebuild_sync(&self, min_epoch: u64) -> Result<StagingEpoch, SearchError> {
+        let base_manifest = self.read_disk_manifest();
         // Stage into a unique private directory under `epochs/.staging-...` WITHOUT
         // holding `rebuild.lock` so live writers and concurrent rebuilds never block
         // or collide. Authoritative epoch numbering and atomic rename into
@@ -963,6 +974,7 @@ impl SharedState {
 
         Ok(StagingEpoch {
             min_epoch: min_epoch.max(1),
+            base_manifest,
             staging_dir,
             fields,
             writer: Some(writer),
@@ -995,6 +1007,12 @@ impl SharedState {
         // atomic directory rename into `epochs/index-vNNNNNN`, and `CURRENT` swap.
         let _lock = self.acquire_rebuild_lock()?;
         let disk_manifest = self.read_disk_manifest();
+        // A concurrent delete or purge must not be undone by an older staged snapshot.
+        if disk_manifest != staging.base_manifest {
+            return Err(SearchError::Unavailable(
+                "search index changed during rebuild, retry with a fresh snapshot".to_owned(),
+            ));
+        }
         let disk_epoch = disk_manifest.as_ref().map_or(0, |m| m.epoch);
         let disk_gen = disk_manifest.as_ref().map_or(0, |m| m.generation);
         let loaded_snap = self.loaded.load();

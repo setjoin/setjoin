@@ -504,16 +504,35 @@ impl RemoteSearchEngine {
         let dto: RpcCandidateResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
             SearchError::Unavailable(format!("invalid search leader RPC JSON: {e}"))
         })?;
-        if dto.degraded {
+        dto.into_batch(query)
+    }
+}
+
+impl RpcCandidateResponse {
+    fn into_batch(self, query: &CandidateQuery) -> Result<CandidateBatch, SearchError> {
+        if self.degraded {
             return Err(SearchError::Unavailable(
                 "search leader reported degraded response".to_owned(),
             ));
         }
+        let scope = query.scope_hint.tantivy_scope_keys();
+        if self.keys.len() > query.effective_limit()
+            || self.keys.iter().any(|key| {
+                key.corpus() != query.corpus
+                    || scope
+                        .as_ref()
+                        .is_some_and(|keys| !keys.contains(&key.scope_key()))
+            })
+        {
+            return Err(SearchError::Unavailable(
+                "search leader returned candidates outside the requested scope or limit".to_owned(),
+            ));
+        }
 
         Ok(CandidateBatch {
-            keys: dto.keys,
-            generation: dto.generation,
-            continuation: dto.continuation,
+            keys: self.keys,
+            generation: self.generation,
+            continuation: self.continuation,
             tier: SearchTier::Tier2Tantivy,
             degraded: false,
         })
@@ -552,4 +571,53 @@ fn col<T: for<'a> tokio_postgres::types::FromSql<'a>>(
 ) -> Result<T, SearchError> {
     row.try_get(idx)
         .map_err(|e| SearchError::Database(format!("ha_rpc column {idx} decode failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_batch_must_match_query_scope_corpus_and_limit() {
+        let mut query = CandidateQuery {
+            corpus: DocCorpus::Chat,
+            scope_hint: ScopeHint::Channels(vec![11]),
+            terms: NormalizedQuery::parse("invoice").expect("query"),
+            visibility: SearchVisibility::Live,
+            limit: 2,
+            continuation: None,
+            metadata_only: false,
+            calculate_total: false,
+        };
+        let chat = |channel_id, id| DocumentKey::Chat { channel_id, id };
+        let response = |keys| RpcCandidateResponse {
+            keys,
+            generation: 1,
+            continuation: None,
+            degraded: false,
+        };
+        let valid = response(vec![chat(11, 1), chat(11, 2)]);
+        assert_eq!(
+            valid.clone().into_batch(&query).expect("exact limit").keys,
+            valid.keys
+        );
+        for keys in [
+            vec![chat(11, 1), chat(12, 2)],
+            vec![chat(11, 1), chat(11, 2), chat(11, 3)],
+        ] {
+            assert!(matches!(
+                response(keys).into_batch(&query),
+                Err(SearchError::Unavailable(_))
+            ));
+        }
+        query.scope_hint = ScopeHint::GlobalCompliance;
+        let wrong = DocumentKey::Drive {
+            space_id: 11,
+            id: 1,
+        };
+        assert!(matches!(
+            response(vec![wrong]).into_batch(&query),
+            Err(SearchError::Unavailable(_))
+        ));
+    }
 }
