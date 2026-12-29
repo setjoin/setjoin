@@ -136,6 +136,23 @@ describe('/office/excel', () => {
 		expect(button('Save new version')).toBeDisabled();
 	});
 
+	it.each(['calcCompleted=" false "', 'fullCalcOnLoad=" 1 "', 'forceFullCalc=" true "'])(
+		'keeps the stale result warning after recalculation with %s', async flag => {
+			const contentBase64 = printWorkbook('', {
+				'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+					xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+					<sheets><sheet name="Updated" sheetId="1" r:id="r1"/></sheets><calcPr ${flag}/>
+				</workbook>`
+			});
+			vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+			await show();
+			await fireEvent.click(button('Refresh'));
+			await screen.findByRole('grid', { name: 'Updated' });
+			expect(screen.getByText(/Formula results may be out of date/)).toBeVisible();
+			expect(screen.queryByText(/Recalculation completed/)).toBeNull();
+		}
+	);
+
 	it.each(['deleteProtected', 'legalHoldActive', 'wormActive', 'effectiveDeleteProtected'] as const)(
 		'blocks changes when %s is set on the pinned version', async flag => {
 			vi.mocked(listVersions).mockResolvedValue([driveVersion(24), driveVersion(23, { [flag]: true })]);
@@ -325,6 +342,8 @@ describe('/office/excel', () => {
 		['duplicate views', '<bookViews><workbookView activeTab="0"/></bookViews><bookViews><workbookView activeTab="1"/></bookViews>', ''],
 		['nested views', '<workbookPr><bookViews><workbookView activeTab="0"/></bookViews></workbookPr>', ''],
 		['duplicate calculation settings', '', '<calcPr calcMode="auto"/><calcPr calcMode="manual"/>'],
+		['invalid completion flag', '', '<calcPr calcCompleted="yes"/>'],
+		['invalid iteration flag in manual mode', '', '<calcPr calcMode="manual" iterate=""/>'],
 		['duplicate name lists', '', '<definedNames/><definedNames><definedName name="Total">Grid!$A$1</definedName></definedNames>'],
 		['nested formula', '', '<definedNames><definedName name="Total">Grid!<t>$A$1</t></definedName></definedNames>']
 	])('rejects ambiguous workbook metadata after recalculation (%s)', async (_, before, after) => {
@@ -457,6 +476,9 @@ describe('/office/excel', () => {
 		['duplicate value', '<sheetData><row r="1"><c r="A1"><v>2</v><v>3</v></c></row></sheetData>'],
 		['duplicate formula', '<sheetData><row r="1"><c r="A1"><f>1+1</f><f>1+2</f><v>2</v></c></row></sheetData>'],
 		['nested value', '<sheetData><row r="1"><c r="A1"><f><v>2</v></f></c></row></sheetData>'],
+		['duplicate text', '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>2</t><t>3</t></is></c></row></sheetData>'],
+		['nested text', '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>2<v>3</v></t></is></c></row></sheetData>'],
+		['nested run text', '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><r><t>2<v>3</v></t></r></is></c></row></sheetData>'],
 		['mixed inline value', '<sheetData><row r="1"><c r="A1" t="inlineStr"><v>2</v><is><t>3</t></is></c></row></sheetData>']
 	])('rejects ambiguous worksheet cells after recalculation (%s)', async (_, xml) => {
 		const contentBase64 = printWorkbook('', {
@@ -470,7 +492,7 @@ describe('/office/excel', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
-	it.each(['0x10', '0b11', '   '])('rejects non-decimal numeric cells %j after recalculation', async value => {
+	it.each(['0x10', '0b11', '   ', '1e-400', '-2.5E-999'])('rejects invalid or underflowing numeric cells %j after recalculation', async value => {
 		const contentBase64 = printWorkbook('', {
 			'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 				<sheetData><row r="1"><c r="A1" t="n"><v>${value}</v></c></row></sheetData>
@@ -545,12 +567,13 @@ describe('/office/excel', () => {
 				</definedNames>
 			</workbook>`,
 			'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}">
-				<sheetData><row r="1"><c r="A1"><v>-1.5E+2</v></c></row></sheetData>
+				<sheetData><row r="1"><c r="A1"><v>-1.5E+2</v></c><c r="B1"><v>0.0e-400</v></c></row></sheetData>
 			</worksheet>`
 		});
 		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
 		await show();
 		expect(screen.getByRole('textbox', { name: 'Formula' })).toHaveValue('-150');
+		expect(screen.getByRole('gridcell', { name: 'B1 0' })).toBeVisible();
 		await fireEvent.click(button('Details'));
 		await fireEvent.click(screen.getByRole('tab', { name: 'Defined names' }));
 		expect(screen.getByText('PublicText')).toBeVisible();

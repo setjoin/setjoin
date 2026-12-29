@@ -228,6 +228,19 @@ describe('/office/word', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it('keeps paragraphs, tabs and line breaks between numbers in comments and notes', async () => {
+		const paragraphs = `<w:p><w:r><w:t>12</w:t><w:tab/><w:t>34</w:t></w:r></w:p>
+			<w:p><w:r><w:t>56</w:t><w:br/><w:t>78</w:t></w:r></w:p>`;
+		await openFixture(fixture(undefined, '', {
+			'word/comments.xml': `<w:comments ${ns}><w:comment w:id="1" w:author="Sam" w:date="2026-01-05T12:00:00Z">
+				${paragraphs}</w:comment></w:comments>`,
+			'word/footnotes.xml': `<w:footnotes ${ns}><w:footnote w:id="1">${paragraphs}</w:footnote></w:footnotes>`
+		}));
+		expect(screen.getByText('12 34 56 78')).toBeVisible();
+		await fireEvent.click(button('Notes · Sources'));
+		expect(screen.getByRole('dialog', { name: 'References' })).toHaveTextContent('12 34 56 78');
+	});
+
 	it('includes explicitly normal footnotes and omits separators from References', async () => {
 		await openFixture(fixture(undefined, '', {
 			'word/footnotes.xml': `<w:footnotes ${ns}>
