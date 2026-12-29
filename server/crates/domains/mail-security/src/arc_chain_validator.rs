@@ -278,6 +278,12 @@ fn check_signature(input: &str, instance: usize) -> Result<(), ArcError> {
     if !tags.contains_key("bh") {
         return Err(ArcError::MissingTag);
     }
+    if let (Some(start), Some(end)) = (tags.get("t"), tags.get("x")) {
+        let seconds = |value: &str| value.parse::<u64>().map_err(|_| ArcError::InvalidTag);
+        if seconds(start)? >= seconds(end)? {
+            return Err(ArcError::InvalidTag);
+        }
+    }
     let mut from = false;
     for field in signed.split(':').map(str::trim) {
         if field.is_empty()
@@ -354,11 +360,36 @@ fn check_method(input: &str) -> Result<(), ArcError> {
         || !method
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        || result.trim().is_empty()
+        || !has_result_keyword(result)
     {
         return Err(ArcError::InvalidResults);
     }
     Ok(())
+}
+
+// RFC 8601 allows comments before the result. Neither a comment nor a
+// property assignment can stand in for the method's result keyword.
+fn has_result_keyword(result: &str) -> bool {
+    let mut depth = 0usize;
+    let mut chars = result.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            '\\' if depth > 0 => {
+                chars.next();
+            }
+            ' ' => {}
+            _ if depth > 0 => {}
+            _ => {
+                return ch.is_ascii_alphanumeric()
+                    && chars
+                        .take_while(|&c| !matches!(c, ' ' | '('))
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-');
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -606,6 +637,24 @@ mod tests {
         assert!(validate_arc_chain(&fields).is_ok());
         for method in ["/1", "dkim/", "dkim/one", "dkim/1/2"] {
             let value = format!("i=1; mx.test; spf=pass; {method}=fail");
+            let mut fields = FIRST;
+            fields[2].1 = &value;
+            assert_eq!(validate_arc_chain(&fields).unwrap_err(), InvalidResults);
+        }
+    }
+
+    #[test]
+    fn result_keyword_is_required_after_comments_and_before_properties() {
+        let mut fields = FIRST;
+        fields[2].1 = r"i=1; mx.test; spf=(a (b\); c)) pass smtp.mailfrom=sender.test";
+        assert!(validate_arc_chain(&fields).is_ok());
+        for result in [
+            "(pass)",
+            "=pass",
+            "smtp.mailfrom=sender.test",
+            "(a) reason=missing",
+        ] {
+            let value = format!("i=1; mx.test; spf={result}; dkim=pass");
             let mut fields = FIRST;
             fields[2].1 = &value;
             assert_eq!(validate_arc_chain(&fields).unwrap_err(), InvalidResults);

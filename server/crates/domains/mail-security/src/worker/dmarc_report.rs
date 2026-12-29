@@ -12,6 +12,7 @@ use std::{future::Future, io::Write, net::IpAddr, pin::Pin, time::Duration};
 pub const NAME: &str = "dmarc-report";
 pub const INITIAL_DELAY: Duration = Duration::from_secs(300);
 pub const INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -123,23 +124,30 @@ pub fn records_for_row(
     let mut out = Vec::new();
     let ip = source_ip.to_owned();
     if count_pass > 0 {
-        let (dkim, spf) = if spf_pass > 0 || dkim_pass > 0 {
-            (
-                if dkim_pass > 0 { "pass" } else { "fail" },
-                if spf_pass > 0 { "pass" } else { "fail" },
-            )
-        } else {
-            ("pass", "pass")
-        };
-        out.push(ReportRecord {
-            source_ip: ip.clone(),
-            count: count_pass,
-            disposition: "none",
-            eval_dkim: dkim,
-            eval_spf: spf,
-            auth_dkim: dkim,
-            auth_spf: spf,
-        });
+        // Each DMARC pass needs at least one passing mechanism.
+        if spf_pass < 0 || dkim_pass < 0 || count_pass > spf_pass.saturating_add(dkim_pass) {
+            return out;
+        }
+        let spf_only = count_pass - dkim_pass.min(count_pass);
+        let dkim_only = count_pass - spf_pass.min(count_pass);
+        let both = count_pass - spf_only - dkim_only;
+        for (count, dkim, spf) in [
+            (spf_only, "fail", "pass"),
+            (dkim_only, "pass", "fail"),
+            (both, "pass", "pass"),
+        ] {
+            if count > 0 {
+                out.push(ReportRecord {
+                    source_ip: ip.clone(),
+                    count,
+                    disposition: "none",
+                    eval_dkim: dkim,
+                    eval_spf: spf,
+                    auth_dkim: dkim,
+                    auth_spf: spf,
+                });
+            }
+        }
     }
     if count_fail > 0 {
         out.push(ReportRecord {
@@ -478,10 +486,17 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             if row.total == 0 {
                 continue;
             }
+            if row.begin_epoch < 0
+                || row.begin_epoch >= row.end_epoch
+                || row.end_epoch > MAX_UNIX_SECONDS
+                || row.source_ip.parse::<IpAddr>().is_err()
+            {
+                return None;
+            }
             total_all = total_all.checked_add(row.total)?;
             min_begin = min_begin.min(row.begin_epoch);
             max_end = max_end.max(row.end_epoch);
-            records.extend(records_for_row(
+            let row_records = records_for_row(
                 &row.source_ip,
                 row.total,
                 row.count_none,
@@ -491,7 +506,11 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
                 row.count_permerror,
                 row.spf_pass,
                 row.dkim_pass,
-            ));
+            );
+            if row_records.is_empty() {
+                return None;
+            }
+            records.extend(row_records);
         }
         if total_all == 0 || records.is_empty() {
             return None;
@@ -594,6 +613,28 @@ mod tests {
         assert_eq!(extract_ip("[2001:db8::5]:25"), Some("2001:db8::5".into()));
         assert_eq!(extract_ip("2001:db8::5"), Some("2001:db8::5".into()));
         assert_eq!(extract_ip("mail.example.test"), None);
+    }
+
+    #[test]
+    fn pass_records_preserve_disjoint_and_overlapping_mechanism_counts() {
+        for (spf, dkim, groups) in [(2, 1, 2), (2, 2, 3), (3, 3, 1)] {
+            let records = records_for_row("2001:db8::1", 3, 0, 3, 0, 0, 0, spf, dkim);
+            let xml = aggregate_xml(
+                "example.test",
+                "mx.example.test",
+                "example.test",
+                200,
+                100,
+                200,
+                100,
+                &records,
+            );
+            let summary = crate::dmarc_rua_parser::parse_report(xml.as_bytes()).unwrap();
+            assert_eq!(summary.record_count, groups);
+            assert_eq!((summary.message_count, summary.dmarc_pass), (3, 3));
+            assert_eq!(summary.spf_aligned, spf as u64);
+            assert_eq!(summary.dkim_aligned, dkim as u64);
+        }
     }
 
     #[test]

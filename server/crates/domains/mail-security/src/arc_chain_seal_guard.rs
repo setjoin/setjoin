@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn malformed_optional_ams_tags_stop_verification_even_on_older_sets() {
         let mut valid = chain(2);
-        valid[2].1.push_str("; c=relaxed; l=0");
+        valid[2].1.push_str("; c=relaxed; l=0; x=10; t=9");
         valid[5].1.push_str("; c=simple / relaxed; x=123456789012");
         assert!(validate_arc_chain(&borrow(&valid), |_| Verification::Pass).is_ok());
 
@@ -438,6 +438,8 @@ mod tests {
             "l=-1",
             "x=tomorrow",
             "x=1234567890123",
+            "t=9; x=09",
+            "x=9; t=10",
             &format!("l={}", "1".repeat(77)),
         ] {
             let mut fields = chain(2);

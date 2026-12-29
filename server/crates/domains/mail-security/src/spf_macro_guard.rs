@@ -69,8 +69,13 @@ impl SpfError {
 
 use SpfError::PermError;
 
+struct Child {
+    domain: String,
+    via_redirect: bool,
+}
+
 enum Pending {
-    Policy(String),
+    Policy(Child),
     MxOrPtr,
     Single,
 }
@@ -79,7 +84,8 @@ pub struct SpfGuard {
     local: String,
     origin: String,
     client: IpAddr,
-    path: Vec<String>,
+    path: Vec<Child>,
+    redirected: bool,
     lookups: u8,
     voids: u8,
     addresses_left: Option<u8>,
@@ -117,6 +123,7 @@ impl SpfGuard {
             origin,
             client: client.to_canonical(),
             path: Vec::new(),
+            redirected: false,
             lookups: 0,
             voids: 0,
             addresses_left: None,
@@ -126,7 +133,7 @@ impl SpfGuard {
     }
 
     fn current(&self) -> &str {
-        self.path.last().unwrap_or(&self.origin)
+        self.path.last().map_or(&self.origin, |child| &child.domain)
     }
 
     fn ready(&mut self) -> Result<(), SpfError> {
@@ -161,6 +168,9 @@ impl SpfGuard {
     /// uses the client address. Report the outcome before any other step.
     pub fn begin_lookup(&mut self, term: DnsTerm, spec: &str) -> Result<String, SpfError> {
         self.ready()?;
+        if self.redirected {
+            return self.fail(PermError(Violation::InvalidSequence));
+        }
         let Some(next) = self
             .lookups
             .checked_add(1)
@@ -174,10 +184,13 @@ impl SpfGuard {
             .inspect_err(|&e| self.failure = Some(e))?;
         self.pending = Some(match term {
             DnsTerm::Include | DnsTerm::Redirect => {
-                if target == self.origin || self.path.contains(&target) {
+                if target == self.origin || self.path.iter().any(|child| child.domain == target) {
                     return self.fail(PermError(Violation::Cycle));
                 }
-                Pending::Policy(target.clone())
+                Pending::Policy(Child {
+                    domain: target.clone(),
+                    via_redirect: term == DnsTerm::Redirect,
+                })
             }
             DnsTerm::Mx | DnsTerm::Ptr => Pending::MxOrPtr,
             DnsTerm::A | DnsTerm::Exists => Pending::Single,
@@ -242,9 +255,10 @@ impl SpfGuard {
     /// Unwind one completed child without refunding any lookups.
     pub fn leave_policy(&mut self) -> Result<(), SpfError> {
         self.ready()?;
-        if self.path.pop().is_none() {
+        let Some(child) = self.path.pop() else {
             return self.fail(PermError(Violation::InvalidSequence));
-        }
+        };
+        self.redirected = child.via_redirect;
         self.addresses_left = None;
         Ok(())
     }
@@ -424,6 +438,35 @@ mod tests {
         assert_eq!(g.begin_lookup(Exists, "other.example.org"), Err(error));
         assert_eq!(g.leave_policy(), Err(error));
         assert_eq!(g.finish(), Err(error));
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_finishes_its_parent_but_an_enclosing_include_can_return() -> Result<(), SpfError> {
+        let mut g = guard()?;
+        g.begin_lookup(Include, "one.example.org")?;
+        g.record_result(Answer)?;
+        g.begin_lookup(Redirect, "two.example.org")?;
+        g.record_result(Answer)?;
+        g.leave_policy()?;
+        g.leave_policy()?;
+        assert_eq!(g.begin_lookup(A, "%{d}")?, "example.org");
+        g.record_result(Answer)?;
+        g.finish()?;
+
+        for resume in [false, true] {
+            let mut g = guard()?;
+            g.begin_lookup(Redirect, "two.example.org")?;
+            g.record_result(Answer)?;
+            g.leave_policy()?;
+            if resume {
+                let error = PermError(Violation::InvalidSequence);
+                assert_eq!(g.begin_lookup(A, "%{d}"), Err(error));
+                assert_eq!(g.finish(), Err(error));
+            } else {
+                g.finish()?;
+            }
+        }
         Ok(())
     }
 

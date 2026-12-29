@@ -337,6 +337,8 @@ async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https()
 #[tokio::test]
 async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
     for (total, pass, fail, spf, dkim) in [
+        (2, 2, 0, 0, 0),
+        (2, 2, 0, 1, 0),
         (2, 1, 0, 1, 0),
         (2, 2, 1, 2, 0),
         (2, 3, -1, 2, 1),
@@ -353,6 +355,30 @@ async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
         row.count_fail = fail;
         row.spf_pass = spf;
         row.dkim_pass = dkim;
+        data.rows.push(row);
+        let runner = DmarcReportRunner::new(store, "mx.example.test".into());
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_row_metadata() {
+    for (begin, end, source) in [
+        (-1, 1, "2001:db8::1"),
+        (1_700_000_100, 1_700_000_100, "2001:db8::1"),
+        (1_700_000_101, 1_700_000_100, "2001:db8::1"),
+        (253_402_300_799, 253_402_300_800, "2001:db8::1"),
+        (1_700_000_100, 1_700_000_101, "mx.example.test"),
+        (1_700_000_100, 1_700_000_101, "192.0.2.1:25"),
+    ] {
+        let mut store = dmarc_report_store();
+        let data = store.report_data.get_mut("news.example.com").unwrap();
+        let mut row = data.rows[0].clone();
+        row.begin_epoch = begin;
+        row.end_epoch = end;
+        row.source_ip = source.into();
         data.rows.push(row);
         let runner = DmarcReportRunner::new(store, "mx.example.test".into());
         runner.tick().await;
