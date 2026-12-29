@@ -157,7 +157,7 @@ pub trait ObjectStore: Send + Sync {
         &'a self,
         _key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-        Box::pin(async { Ok(true) })
+        Box::pin(async { Err("object store does not support object_exists".into()) })
     }
     /// Lists `(key, last_modified_unix_secs)` under `prefix` for abandoned staging sweeps (#551).
     fn list_prefix_with_modified<'a>(
@@ -1381,6 +1381,9 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     let mut out = ParsedListVersions::default();
     let mut container = Container::Root;
     let mut field = Field::None;
+    let mut root_fields = Vec::new();
+    let mut entry_fields = Vec::new();
+    let mut truncated = String::new();
     let mut cur_key = String::new();
     let mut cur_vid = String::new();
     let mut cur_mod = String::new();
@@ -1391,15 +1394,24 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if saw_root_end {
+                    return Err("multiple ListObjectVersions roots".into());
+                }
+                if field != Field::None {
+                    return Err("nested ListObjectVersions scalar".into());
+                }
                 depth += 1;
                 let local = e.local_name();
                 let name = local.as_ref();
                 if !root_seen {
                     root_seen = true;
                     out.is_list_versions_result = name == b"ListVersionsResult";
-                    if !out.is_list_versions_result {
-                        return Ok(out);
+                    if !out.is_list_versions_result && name != b"ListBucketResult" {
+                        return Err("unexpected ListObjectVersions root".into());
                     }
+                    continue;
+                }
+                if !out.is_list_versions_result {
                     continue;
                 }
                 match (container, depth, name) {
@@ -1431,17 +1443,24 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     }
                     _ => field = Field::None,
                 }
+                if field != Field::None {
+                    let seen = if container == Container::Root {
+                        &mut root_fields
+                    } else {
+                        &mut entry_fields
+                    };
+                    if seen.contains(&field) {
+                        return Err("duplicate ListObjectVersions field".into());
+                    }
+                    seen.push(field);
+                }
             }
             Ok(Event::Text(e)) => {
                 let text = e
                     .xml10_content()
                     .map_err(|err| format!("decode ListObjectVersions XML text: {err}"))?;
                 match field {
-                    Field::IsTruncated => {
-                        if text.trim().eq_ignore_ascii_case("true") {
-                            out.is_truncated = true;
-                        }
-                    }
+                    Field::IsTruncated => truncated.push_str(&text),
                     Field::NextKeyMarker => out.next_key_marker.push_str(&text),
                     Field::NextVersionIdMarker => out.next_version_id_marker.push_str(&text),
                     Field::Key => cur_key.push_str(&text),
@@ -1470,17 +1489,14 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     Field::Key => cur_key.push_str(&resolved),
                     Field::VersionId => cur_vid.push_str(&resolved),
                     Field::LastModified => cur_mod.push_str(&resolved),
-                    Field::IsTruncated | Field::None => {}
+                    Field::IsTruncated => truncated.push_str(&resolved),
+                    Field::None => {}
                 }
             }
             Ok(Event::CData(e)) => {
                 let text = String::from_utf8_lossy(e.as_ref());
                 match field {
-                    Field::IsTruncated => {
-                        if text.trim().eq_ignore_ascii_case("true") {
-                            out.is_truncated = true;
-                        }
-                    }
+                    Field::IsTruncated => truncated.push_str(&text),
                     Field::NextKeyMarker => out.next_key_marker.push_str(&text),
                     Field::NextVersionIdMarker => out.next_version_id_marker.push_str(&text),
                     Field::Key => cur_key.push_str(&text),
@@ -1492,6 +1508,13 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
             Ok(Event::End(e)) => {
                 let local = e.local_name();
                 let name = local.as_ref();
+                if field == Field::IsTruncated {
+                    out.is_truncated = match truncated.trim() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => return Err("invalid ListObjectVersions IsTruncated".into()),
+                    };
+                }
                 if depth == 2
                     && matches!(
                         (container, name),
@@ -1516,9 +1539,10 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                         last_modified_unix,
                     });
                     cur_mod.clear();
+                    entry_fields.clear();
                     container = Container::Root;
                 }
-                if depth == 1 && name == b"ListVersionsResult" {
+                if depth == 1 {
                     saw_root_end = true;
                 }
                 field = Field::None;
@@ -1529,7 +1553,7 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
             _ => {}
         }
     }
-    if out.is_list_versions_result && !saw_root_end {
+    if !saw_root_end {
         return Err("truncated ListVersionsResult XML".into());
     }
     Ok(out)
@@ -1571,6 +1595,12 @@ fn is_object_lock_xml_error(code: &str, message: &str) -> bool {
         || lm.contains("worm")
         || lm.contains("immutable")
         || lm.contains("legal hold")
+}
+
+fn is_strong_s3_etag(tag: &str) -> bool {
+    tag.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
 }
 
 fn is_non_worm_auth_403_code(code: &str) -> bool {
@@ -1676,7 +1706,7 @@ impl S3Store {
         let mut key_marker: Option<String> = None;
         let mut version_id_marker: Option<String> = None;
 
-        for _page in 0..256u32 {
+        for page in 0..256u32 {
             let mut query: Vec<(&str, &str)> = vec![("versions", ""), ("prefix", prefix)];
             if let Some(km) = key_marker.as_deref() {
                 if !km.is_empty() {
@@ -1691,16 +1721,18 @@ impl S3Store {
             let (status, _headers, body) = self
                 .send_signed_or_unsigned(reqwest::Method::GET, "", &query, &[], timeout)
                 .await?;
-            if status == 404 || status == 501 {
+            if page == 0 && (status == 404 || status == 501) {
                 return Ok(VersionListing::Unversioned);
             }
             let body_str = String::from_utf8_lossy(&body);
             if status != 200 {
                 let err: S3XmlError = quick_xml::de::from_str(&body_str).unwrap_or_default();
-                if matches!(
-                    err.code.as_str(),
-                    "NotImplemented" | "InvalidRequest" | "NoSuchVersion"
-                ) {
+                if page == 0
+                    && matches!(
+                        err.code.as_str(),
+                        "NotImplemented" | "InvalidRequest" | "NoSuchVersion"
+                    )
+                {
                     return Ok(VersionListing::Unversioned);
                 }
                 return Err(format!(
@@ -1709,11 +1741,10 @@ impl S3Store {
                 ));
             }
             let parsed = parse_list_versions_xml(&body_str)?;
-            // Unversioned S3 gateways that ignore `?versions` return `<ListBucketResult>`
-            // instead of `<ListVersionsResult>`. Treat anything other than a genuine
-            // ListVersionsResult as unversioned so we never mistake 0 parsed versions for
-            // an already-absent object and skip deleting it.
             if !parsed.is_list_versions_result {
+                if page != 0 {
+                    return Err("S3 version listing changed format during pagination".into());
+                }
                 return Ok(VersionListing::Unversioned);
             }
             for entry in parsed.entries {
@@ -1857,12 +1888,21 @@ impl S3Store {
         if_match: Option<&str>,
         timeout: std::time::Duration,
     ) -> Result<DeleteVersionOutcome, String> {
+        if key.is_empty() || key.split('/').any(|part| matches!(part, "." | "..")) {
+            return Err("invalid S3 deletion key".into());
+        }
         let mut query: Vec<(&str, &str)> = Vec::new();
-        if let Some(vid) = version_id.filter(|v| !v.is_empty()) {
+        if let Some(vid) = version_id {
+            if vid.trim().is_empty() {
+                return Err("empty S3 deletion version ID".into());
+            }
             query.push(("versionId", vid));
         }
         let mut headers: Vec<(&str, &str)> = Vec::new();
-        if let Some(etag) = if_match.filter(|e| !e.is_empty()) {
+        if let Some(etag) = if_match {
+            if !is_strong_s3_etag(etag) {
+                return Err("S3 delete requires a single strong ETag".into());
+            }
             headers.push(("if-match", etag));
         }
         let (status, resp_headers, body) = self
@@ -1962,11 +2002,7 @@ impl S3Store {
                 let etag = tags
                     .next()
                     .and_then(|v| v.to_str().ok())
-                    .filter(|tag| {
-                        tag.strip_prefix('"')
-                            .and_then(|s| s.strip_suffix('"'))
-                            .is_some_and(|s| !s.is_empty() && !s.contains(['"', ' ', '\t']))
-                    })
+                    .filter(|tag| is_strong_s3_etag(tag))
                     .filter(|_| tags.next().is_none())
                     .ok_or("S3 head missing a single strong ETag")?;
                 Ok(Some(etag.to_owned()))
@@ -2687,9 +2723,10 @@ mod tests {
                 "object store does not support object_retention".into()
             ))
         );
-        // The optional presence probe is conservative, and a store without
-        // enumeration support cannot supply abandoned staging candidates.
-        assert_eq!(store.object_exists(key).await, Ok(true));
+        assert_eq!(
+            store.object_exists(key).await,
+            Err("object store does not support object_exists".into())
+        );
         assert_eq!(
             store.list_prefix_with_modified("stage/").await,
             Ok(Vec::new())
@@ -3469,8 +3506,88 @@ mod tests {
     }
 
     #[test]
+    fn version_listing_requires_an_unambiguous_pagination_flag() {
+        use super::parse_list_versions_xml;
+
+        for value in ["true", "1", "tr&#117;e", "t<![CDATA[ru]]>e", "tr<!-- -->ue"] {
+            let xml = format!(
+                "<ListVersionsResult><IsTruncated>{value}</IsTruncated></ListVersionsResult>"
+            );
+            assert!(parse_list_versions_xml(&xml).unwrap().is_truncated, "{xml}");
+        }
+        for invalid in [
+            "",
+            "<Error><Code>InternalError</Code></Error>",
+            "<ListBucketResult>",
+            "<ListVersionsResult/><ListBucketResult/>",
+            "<ListVersionsResult><IsTruncated/></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>maybe</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false<flag/></IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>0</IsTruncated><IsTruncated>1</IsTruncated></ListVersionsResult>",
+        ] {
+            assert!(parse_list_versions_xml(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn continuation_failure_never_downgrades_a_versioned_listing() {
+        use std::net::Ipv4Addr;
+
+        const FIRST: &str = "<ListVersionsResult><IsTruncated>true</IsTruncated>\
+            <NextKeyMarker>key</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>\
+            <Version><Key>key</Key><VersionId>v1</VersionId></Version></ListVersionsResult>";
+        for (status, body) in [
+            (404u16, ""),
+            (400, "<Error><Code>InvalidRequest</Code></Error>"),
+            (200, "<ListBucketResult/>"),
+        ] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let store = S3Store::new(&endpoint, "mailblobs", "", "")
+                .unwrap()
+                .with_region("us-east-1".into());
+            let peer = async {
+                for (code, xml) in [(200, FIRST), (status, body)] {
+                    let (stream, _) =
+                        tokio::time::timeout(super::DEFAULT_S3_HTTP_TIMEOUT, listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let service = service_fn(|req| {
+                        assert_eq!(req.method(), hyper::Method::GET);
+                        let query = req.uri().query().unwrap();
+                        assert_eq!(query.contains("key-marker=key"), xml != FIRST);
+                        let response = Response::builder()
+                            .status(code)
+                            .body(Full::new(Bytes::from_static(xml.as_bytes())))
+                            .unwrap();
+                        std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                }
+            };
+            let listing = store.list_object_versions_exact("key", super::DEFAULT_S3_HTTP_TIMEOUT);
+            let ((), result) = tokio::join!(peer, listing);
+            assert!(result.is_err(), "{status} {body}: {result:?}");
+        }
+    }
+
+    #[test]
     fn version_listing_rejects_incomplete_identities_before_sweeping() {
         for element in ["Version", "DeleteMarker"] {
+            for duplicate in ["<Key>other</Key>", "<VersionId>2</VersionId>"] {
+                let xml = format!(
+                    "<ListVersionsResult><{element}><Key>key</Key><VersionId>v1</VersionId>\
+                     {duplicate}</{element}></ListVersionsResult>"
+                );
+                assert!(super::parse_list_versions_xml(&xml).is_err(), "{xml}");
+            }
             for entry in [
                 format!("<{element}/>"),
                 format!("<{element}><VersionId>v2</VersionId></{element}>"),
@@ -3547,6 +3664,41 @@ mod tests {
             truncated.is_err_and(|e| e.contains("truncated")),
             "truncated ListVersionsResult XML must fail closed"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_ambiguous_keys_and_invalid_explicit_fences_before_io() {
+        use std::net::Ipv4Addr;
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = S3Store::new(&endpoint, "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        let delete = |key, version, tag| {
+            store.delete_object_version(key, version, tag, super::DEFAULT_S3_HTTP_TIMEOUT)
+        };
+        for key in ["", "tmp/blob-upload/./active", "tmp/blob-upload/../../key"] {
+            assert_eq!(
+                delete(key, None, None).await,
+                Err("invalid S3 deletion key".into())
+            );
+        }
+        for version in ["", " "] {
+            assert_eq!(
+                delete("key", Some(version), None).await,
+                Err("empty S3 deletion version ID".into())
+            );
+        }
+        for tag in ["", "*", "W/\"weak\"", "\"a\", \"b\"", "\"a\rb\""] {
+            assert_eq!(
+                delete("key", None, Some(tag)).await,
+                Err("S3 delete requires a single strong ETag".into())
+            );
+        }
+        assert!(super::is_strong_s3_etag("\"a,b\""));
     }
 
     #[tokio::test]
