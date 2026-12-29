@@ -13,25 +13,28 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
             io::Error::new(io::ErrorKind::InvalidData, "invalid migration filename")
         })?;
         if name.starts_with('V') && name.ends_with(".sql") {
-            if let Some((version, _)) = name[1..].split_once("__") {
-                // Embedded migration bytes must come from the canonical directory.
-                if !path.is_file() || path.canonicalize()? != path {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "migration must be a regular file in sql/dbschema: {}",
-                            path.display()
-                        ),
-                    ));
-                }
-                let number = version.parse::<i32>().map_err(|_| {
+            // A malformed final migration would otherwise leave no gap to detect.
+            let number = name[1..]
+                .split_once("__")
+                .and_then(|(version, _)| version.parse::<i32>().ok())
+                .filter(|number| name.starts_with(&format!("V{number:03}__")))
+                .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid migration version: {name}"),
                     )
                 })?;
-                migrations.push((number, name.to_owned(), path));
+            // Embedded migration bytes must come from the canonical directory.
+            if !path.is_file() || path.canonicalize()? != path {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "migration must be a regular file in sql/dbschema: {}",
+                        path.display()
+                    ),
+                ));
             }
+            migrations.push((number, name.to_owned(), path));
         }
     }
     migrations.sort_by_key(|m| m.0);
