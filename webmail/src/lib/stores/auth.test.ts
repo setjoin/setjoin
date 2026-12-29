@@ -1678,6 +1678,21 @@ describe('auth store — possession proof endpoints', () => {
 		expect(finishBody.operation).toBe('bootstrap.totp.enroll');
 	});
 
+	it('does not submit a passkey assertion returned after the login ends', async () => {
+		const assertion = Promise.withResolvers<ReturnType<typeof fakeAssertion>>();
+		const prompt = vi.fn().mockReturnValueOnce(assertion.promise);
+		vi.stubGlobal('navigator', { credentials: { get: prompt } });
+		const wire = vi.fn().mockResolvedValueOnce(jsonResponse({ publicKey: { challenge: 'YWJj', rpId: 'localhost' } }));
+		vi.stubGlobal('fetch', wire);
+		const proof = provePossessionWebAuthn('webauthn.register');
+		await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce());
+		reset();
+		assertion.resolve(fakeAssertion());
+		await expect(proof).rejects.toMatchObject({ name: 'AbortError' });
+		expect(prompt.mock.calls[0][0].signal.aborted).toBe(true);
+		expect(wire).toHaveBeenCalledOnce();
+	});
+
 	it('provePossessionWebAuthn throws the cancellation message when the gesture is dismissed', async () => {
 		vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockRejectedValue(new DOMException('NotAllowedError')) } });
 		const mockFetch = vi.fn()
@@ -1882,6 +1897,22 @@ describe('auth store 401 draft recovery lifecycle & security fences (A5 #697)', 
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResp({}, 200)));
 		await logout();
 		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+	});
+
+	it('ignores an impersonation reply after login replacement without purging the new drafts', async () => {
+		const reply = Promise.withResolvers<Response>();
+		const wire = vi.fn().mockReturnValueOnce(reply.promise);
+		vi.stubGlobal('fetch', wire);
+		const pending = impersonateUser(2);
+		await vi.waitFor(() => expect(wire).toHaveBeenCalledOnce());
+		reset();
+		seedSnapshot('user:3');
+		const generation = get(authGeneration);
+		reply.resolve(jsonResp({ target_email: 'target@example.test' }));
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(wire).toHaveBeenCalledOnce();
+		expect(get(authGeneration)).toBe(generation);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toContain('user:3');
 	});
 
 	it('impersonateUser() purges snapshot and impersonating===true blocks snapshotting', async () => {

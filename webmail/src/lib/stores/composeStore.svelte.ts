@@ -627,6 +627,8 @@ export class ComposeStore {
 		return lease;
 	}
 
+	#renewalGeneration = 0;
+
 	async renewSharedDraft(current: Current) {
 		const session = this.sharedDraftSession;
 		const accountId = this.sharedAccountId;
@@ -637,16 +639,17 @@ export class ComposeStore {
 		const owned = () => !signal.aborted && login() && current() && !this.sharedDraftReadOnly &&
 			this.sharedAccountId === accountId && this.sharedDraftSession === session && session.leaseEpoch === epoch;
 		if (!owned()) return;
+		const ticket = ++this.#renewalGeneration;
 		try {
 			const renewal = await mailDraftLease({ accountId, session, action: 'renew', reason: 'Active compose editor' });
-			if (!owned()) return;
+			if (ticket !== this.#renewalGeneration || !owned()) return;
 			if (!validLease(renewal, accountId) || renewal.id !== session.id || renewal.leaseEpoch !== epoch ||
 				renewal.contentRevision !== session.contentRevision || renewal.leaseHolderUserId !== session.leaseHolderUserId ||
 				Date.parse(renewal.leaseExpiresAt) <= Date.parse(session.leaseExpiresAt)) throw new MailWriteIssue('rejected');
 			// Lease receipts omit the message tuple and the pinned sender.
 			session.leaseExpiresAt = renewal.leaseExpiresAt;
 		} catch {
-			if (owned()) this.sharedDraftReadOnly = this.sharedDraftConflict = true;
+			if (ticket === this.#renewalGeneration && owned()) this.sharedDraftReadOnly = this.sharedDraftConflict = true;
 		}
 	}
 

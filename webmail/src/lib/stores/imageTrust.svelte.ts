@@ -56,6 +56,7 @@ class ImageTrustStore {
 	// Bumped on optimistic local mutations. A load that started before a mutation
 	// must not overwrite that mutation with its older server snapshot.
 	#mutationEpoch = 0;
+	#additions = new SvelteMap<string, Promise<unknown>>();
 	// Only the latest removal for an address can restore its optimistic row.
 	#removals = new SvelteMap<string, number>();
 
@@ -68,6 +69,7 @@ class ImageTrustStore {
 	reset(): void {
 		this.#generation += 1;
 		this.#mutationEpoch += 1;
+		this.#additions.clear();
 		this.#removals.clear();
 		this.#loading = null;
 		this.senders = [];
@@ -89,7 +91,7 @@ class ImageTrustStore {
 				if (generation !== this.#generation) return;
 				// A local add/remove happened while this read was in flight; keep the
 				// newer local state instead of replacing it with the stale snapshot.
-				if (mutationEpoch !== this.#mutationEpoch || this.#removals.size) return;
+				if (mutationEpoch !== this.#mutationEpoch || this.#removals.size || this.#additions.size) return;
 				if (!isTrustedSenderList(data)) return;
 				this.senders = data.senders;
 				this.loaded = true;
@@ -109,30 +111,36 @@ class ImageTrustStore {
 	async add(sender: string): Promise<void> {
 		const s = sender.trim().toLowerCase();
 		if (!s) return;
-		const generation = this.#generation;
+		const pending = this.#additions.get(s);
+		if (pending) {
+			await pending;
+			return;
+		}
 		this.#removals.delete(s);
 		const had = this.has(s);
+		const request = typedFetch('/api/settings/trusted-senders', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ sender: s }),
+			loginRedirect: null
+		});
 		if (!had) {
 			this.#mutationEpoch += 1;
+			this.#additions.set(s, request);
 			this.senders = [{ sender: s, createdAt: new SvelteDate().toISOString() }, ...this.senders];
 		}
 		try {
-			await typedFetch('/api/settings/trusted-senders', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ sender: s }),
-				loginRedirect: null
-			});
+			await request;
 		} catch (e) {
-			if (
-				!had &&
-				generation === this.#generation &&
-				this.senders.some((r) => r.sender === s)
-			) {
-				this.#mutationEpoch += 1;
+			if (this.#additions.get(s) === request) {
 				this.senders = this.senders.filter((r) => r.sender !== s);
 			}
 			throw e;
+		} finally {
+			if (this.#additions.get(s) === request) {
+				this.#additions.delete(s);
+				this.#mutationEpoch++;
+			}
 		}
 	}
 
@@ -146,6 +154,7 @@ class ImageTrustStore {
 		const s = sender.trim().toLowerCase();
 		// A pending GET may contain this sender even when the cache is empty.
 		const removal = ++this.#mutationEpoch;
+		const unconfirmed = this.#additions.delete(s);
 		this.#removals.set(s, removal);
 		const index = this.senders.findIndex((r) => r.sender === s);
 		const removed = index >= 0 ? this.senders[index] : null;
@@ -160,7 +169,7 @@ class ImageTrustStore {
 			});
 		} catch (e) {
 			if (this.#removals.get(s) === removal) {
-				if (isDefiniteServerRejection(e)) {
+				if (!unconfirmed && isDefiniteServerRejection(e)) {
 					// Restore only this failed row at its original position, so another
 					// concurrent confirmed removal is never resurrected by a stale snapshot.
 					if (removed && !this.senders.some((r) => r.sender === s)) {

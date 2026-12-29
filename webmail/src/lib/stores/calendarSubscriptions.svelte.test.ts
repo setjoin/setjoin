@@ -39,7 +39,7 @@ describe('calendarSubscriptions store', () => {
 	it('load() populates subscriptions from GET /api/calendar/subscriptions', async () => {
 		typedFetch.mockResolvedValueOnce({ subscriptions: [sub()] });
 		await calendarSubscriptions.load();
-		expect(typedFetch).toHaveBeenCalledWith('/api/calendar/subscriptions', { loginRedirect: null });
+		expect(typedFetch).toHaveBeenCalledWith('/api/calendar/subscriptions', { loginRedirect: null, signal: expect.any(AbortSignal) });
 		expect(calendarSubscriptions.subscriptions).toHaveLength(1);
 		expect(calendarSubscriptions.loaded).toBe(true);
 	});
@@ -93,7 +93,7 @@ describe('calendarSubscriptions store', () => {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ url: 'https://ex.test/a.ics', name: 'Team' }),
-			loginRedirect: null
+			loginRedirect: null, signal: expect.any(AbortSignal)
 		});
 		expect(created.calendarId).toBe('cal-7');
 		expect(calendarSubscriptions.subscriptions).toHaveLength(1);
@@ -119,6 +119,7 @@ describe('calendarSubscriptions store', () => {
 		const pending = calendarSubscriptions.subscribe(sub().url);
 		if (phase === 'reload') await vi.waitFor(() => expect(typedFetch).toHaveBeenCalledTimes(2));
 		calendarSubscriptions.reset();
+		for (const [, options] of typedFetch.mock.calls) expect(options.signal.aborted).toBe(true);
 		response.resolve(phase === 'POST' ? sub() : { subscriptions: [sub()] });
 		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
 		expect(typedFetch).toHaveBeenCalledTimes(phase === 'POST' ? 1 : 2);
@@ -146,9 +147,22 @@ describe('calendarSubscriptions store', () => {
 
 		expect(httpRequest).toHaveBeenCalledWith('/api/calendar/subscriptions/3', {
 			method: 'DELETE',
-			loginRedirect: null
+			loginRedirect: null, signal: expect.any(AbortSignal)
 		});
 		expect(calendarSubscriptions.subscriptions).toHaveLength(0);
+	});
+
+	it('aborts both callers of a shared deletion when the login ends', async () => {
+		const reply = Promise.withResolvers<void>();
+		httpRequest.mockReturnValueOnce(reply.promise);
+		const first = calendarSubscriptions.unsubscribe(1);
+		const joined = calendarSubscriptions.unsubscribe(1);
+		auth.teardown!();
+		expect(httpRequest).toHaveBeenCalledOnce();
+		expect(httpRequest.mock.calls[0][1].signal.aborted).toBe(true);
+		reply.resolve();
+		await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(joined).rejects.toMatchObject({ name: 'AbortError' });
 	});
 
 	it('unsubscribe() rolls back the optimistic removal on failure', async () => {

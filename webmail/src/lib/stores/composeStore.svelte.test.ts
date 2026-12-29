@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { JmapMethodResponse, Mailbox } from '$lib/types/jmap';
@@ -2091,6 +2092,24 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		}));
 		expect(emailSet).not.toHaveBeenCalled();
 		c.teardown();
+	});
+
+	it.each(['failure', 'shorter expiry'])('ignores a late %s after a newer renewal of the same lease', async outcome => {
+		const c = new ComposeStore();
+		c.sharedAccountId = '42';
+		c.sharedDraftSession = sharedSession();
+		const older = Promise.withResolvers<ReturnType<typeof sharedSession>>();
+		const expiry = new SvelteDate(Date.now() + 300_000).toISOString();
+		vi.mocked(mailDraftLease).mockReturnValueOnce(older.promise)
+			.mockResolvedValueOnce({ ...sharedSession(), leaseExpiresAt: expiry });
+		const pending = c.renewSharedDraft(() => true);
+		await c.renewSharedDraft(() => true);
+		if (outcome === 'failure') older.reject(new Error('late'));
+		else older.resolve({ ...sharedSession(), leaseExpiresAt: new SvelteDate(Date.now() + 180_000).toISOString() });
+		await pending;
+		expect(c.sharedDraftSession.leaseExpiresAt).toBe(expiry);
+		expect(c.sharedDraftReadOnly).toBe(false);
+		expect(c.sharedDraftConflict).toBe(false);
 	});
 
 	it('ignores a renewal from an older lease epoch and rejects reacquiring a different revision', async () => {

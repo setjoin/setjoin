@@ -126,6 +126,7 @@ export class InboxStore {
 		// Replacing a list row with full detail for the same ID keeps the current thread read.
 		if (this.#selectedEmail?.id !== email?.id) {
 			this.#threadGen++;
+			this.#detailGen++;
 			this.#replyProjection = undefined;
 		}
 		this.#selectedEmail = email;
@@ -158,10 +159,13 @@ export class InboxStore {
 	}
 
 	async loadSelectedEmail(email: Email, current: () => boolean, primaryId?: string) {
-		const flags = this.beginFlagRead();
 		const signal = this.workspaceSignal;
 		const accountId = this.accountOverride ?? primaryId;
-		const stillCurrent = () => !signal.aborted && !this.accessRevoked && current() && this.selectedEmail?.id === email.id;
+		const selected = () => !signal.aborted && !this.accessRevoked && current() && this.selectedEmail?.id === email.id;
+		if (!selected()) return;
+		const ticket = ++this.#detailGen;
+		const stillCurrent = () => ticket === this.#detailGen && selected();
+		const flags = this.beginFlagRead();
 		this.#replyProjection = undefined;
 		try {
 			const rows = await emailGet([email.id], FULL_EMAIL_PROPS, signal,
@@ -325,6 +329,7 @@ export class InboxStore {
 
 	#loadGen = 0;
 	#threadGen = 0;
+	#detailGen = 0;
 	#foldersGen = 0;
 	#bundlesGen = 0;
 	#pageAccount: string | null = null;
@@ -895,9 +900,11 @@ export class InboxStore {
 	async #pushReload(
 		syncExec?: { signal?: AbortSignal; fence?: { assertCommitAllowed(): void } },
 	): Promise<void> {
-		await this.loadEmails(true, syncExec);
+		const reload = this.loadEmails(true, syncExec);
+		const ticket = this.#loadGen;
+		await reload;
 		syncExec?.fence?.assertCommitAllowed();
-		if (syncExec?.signal?.aborted) return;
+		if (syncExec?.signal?.aborted || ticket !== this.#loadGen || !this.listConfirmed) return;
 		this.onAfterPushReload?.();
 	}
 

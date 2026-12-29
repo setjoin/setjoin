@@ -42,7 +42,7 @@ class CalendarSubscriptionsStore {
 		const removed = new SvelteSet<number>();
 		const request: Promise<void> = typedFetch<{ subscriptions: CalendarSubscription[] | null }>(
 			'/api/calendar/subscriptions',
-			{ loginRedirect: null }
+			{ loginRedirect: null, signal: this.#session.signal }
 		).then((data) => {
 			if (this.#loading?.request !== request) return;
 			this.subscriptions = (data.subscriptions ?? []).filter(
@@ -66,7 +66,7 @@ class CalendarSubscriptionsStore {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ url, name }),
-				loginRedirect: null
+				loginRedirect: null, signal
 			}
 		);
 		signal.throwIfAborted();
@@ -88,20 +88,22 @@ class CalendarSubscriptionsStore {
 	}
 
 	async unsubscribe(id: number): Promise<void> {
+		const { signal } = this.#session;
 		const pending = this.#removing.get(id);
 		if (pending) {
 			await pending;
+			signal.throwIfAborted();
 			return;
 		}
-		const { signal } = this.#session;
 		const index = this.subscriptions.findIndex((s) => s.id === id);
 		const removed = this.subscriptions[index];
-		const request = httpRequest(`/api/calendar/subscriptions/${id}`, { method: 'DELETE', loginRedirect: null });
+		const request = httpRequest(`/api/calendar/subscriptions/${id}`, { method: 'DELETE', loginRedirect: null, signal });
 		this.#removing.set(id, request);
 		this.subscriptions = this.subscriptions.filter((s) => s.id !== id);
 		try {
 			await request;
-			if (!signal.aborted) this.#loading?.removed.add(id);
+			signal.throwIfAborted();
+			this.#loading?.removed.add(id);
 		} catch (e) {
 			if (!signal.aborted && removed && !this.subscriptions.some((s) => s.id === id)) {
 				this.subscriptions.splice(index, 0, removed);

@@ -10,6 +10,22 @@ vi.mock('$lib/jmap/client', () => api);
 vi.mock('$lib/offline/mailLogin', () => ({ mailLoginSignal: () => new AbortController().signal }));
 
 describe('reminder writes during refresh', () => {
+	it('coalesces wakeups arriving after a pending read took its snapshot', async () => {
+		const store = new RemindersStore();
+		const stale = Promise.withResolvers<{ id: string }[]>();
+		api.reminderGet.mockReset().mockReturnValueOnce(stale.promise).mockResolvedValueOnce([{ id: 'new' }]);
+		const pending = store.load();
+		await store.load();
+		await store.load();
+		expect(api.reminderGet).toHaveBeenCalledOnce();
+		stale.resolve([{ id: 'old' }]);
+		await pending;
+		expect(api.reminderGet).toHaveBeenCalledTimes(2);
+		expect(store.list).toEqual([{ id: 'new' }]);
+		expect(store.loading).toBe(false);
+		store.dispose();
+	});
+
 	it.each(['dismiss', 'dismissAll', 'snooze'])('retires a read started before %s', async action => {
 		const store = new RemindersStore();
 		const rows = [{ id: 'a' }, { id: 'b' }];

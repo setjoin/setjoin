@@ -109,9 +109,9 @@ describe('fetchTasks and loadTasks isolation', () => {
 		});
 	});
 
-	it('retires pending personal writes, including restore, during discovery on reset', async () => {
+	it.each([['reset', reset], ['logout', endMailLogin]] as const)('retires pending personal writes, including restore, during discovery on %s', async (_, retire) => {
 		const pending = [createTask(mkTask('copy')), updateTask('11', { status: 'completed' }), deleteTask('11')];
-		reset();
+		retire();
 		for (const operation of pending) await expect(operation).rejects.toMatchObject({ name: 'AbortError' });
 		expect(taskSet).not.toHaveBeenCalled();
 	});
@@ -491,12 +491,12 @@ describe('fetchTasks and loadTasks isolation', () => {
 		expect(get(tasks)).toEqual([]);
 	});
 
-	it('ignores a delayed denial from before a reset', async () => {
+	it.each([['reset', reset], ['logout', endMailLogin]] as const)('ignores a delayed denial from before %s', async (_, retire) => {
 		let deny!: (error: unknown) => void;
 		taskQuery.mockReturnValueOnce(new Promise((_, reject) => { deny = reject; }));
 		const prior = loadTasks();
 		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledOnce());
-		reset();
+		retire();
 		tasks.set([mkTask('replacement')]);
 		deny({ jmapType: 'forbidden' });
 		await expect(prior).resolves.toBe(false);

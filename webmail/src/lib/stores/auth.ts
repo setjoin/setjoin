@@ -800,14 +800,16 @@ export async function provePossessionWebAuthn(
 	operation: MFAReauthOperation,
 	opts: PossessionWebAuthnOptions = {}
 ): Promise<PossessionProof> {
+	const signal = mailLoginSignal();
 	const beginBody: { operation: MFAReauthOperation; mfa_token?: string; target_ref?: string } = { operation };
 	if (opts.mfaToken) beginBody.mfa_token = opts.mfaToken;
 	if (operation === 'webauthn.revoke' && opts.targetRef) beginBody.target_ref = opts.targetRef;
 
 	const { data: beginData } = await runAuthCall(
-		() => authEdge.POST('/auth/mfa/possession/webauthn/begin', { body: beginBody }),
+		() => authEdge.POST('/auth/mfa/possession/webauthn/begin', { body: beginBody, signal }),
 		'Passkey verification unavailable'
 	);
+	signal.throwIfAborted();
 	if (!beginData?.publicKey) {
 		throw new Error('Passkey verification unavailable');
 	}
@@ -822,10 +824,12 @@ export async function provePossessionWebAuthn(
 
 	let assertion: PublicKeyCredential | null;
 	try {
-		assertion = await navigator.credentials.get({ publicKey }) as PublicKeyCredential | null;
+		assertion = await navigator.credentials.get({ publicKey, signal }) as PublicKeyCredential | null;
 	} catch {
+		signal.throwIfAborted();
 		throw new Error('Passkey verification cancelled');
 	}
+	signal.throwIfAborted();
 	if (!assertion) throw new Error('Passkey verification cancelled');
 
 	const response = assertion.response as AuthenticatorAssertionResponse;
@@ -858,9 +862,10 @@ export async function provePossessionWebAuthn(
 	if (operation === 'webauthn.revoke' && opts.targetRef) finishBody.target_ref = opts.targetRef;
 
 	const { data } = await runAuthCall(
-		() => authEdge.POST('/auth/mfa/possession/webauthn/finish', { body: finishBody }),
+		() => authEdge.POST('/auth/mfa/possession/webauthn/finish', { body: finishBody, signal }),
 		'Passkey verification failed'
 	);
+	signal.throwIfAborted();
 	if (data?.granted === true) return { scope: 'mfa_pending', granted: true };
 	if (!data?.reauth_token) throw new Error('Passkey verification failed');
 	return { scope: 'session', reauthToken: data.reauth_token, expiresIn: data.expires_in ?? 0 };
@@ -1141,13 +1146,17 @@ export function clearLocalAuthSession(): void {
 }
 
 export async function impersonateUser(userId: number): Promise<string> {
+	const signal = mailLoginSignal();
+	if (mailTeardownPending()) throw new DOMException('Login retired', 'AbortError');
 	const { data } = await runAuthCall(
 		() =>
 			authEdge.POST('/auth/admin/users/{id}/impersonate', {
+				signal,
 				params: { path: { id: userId } }
 			}),
 		'Impersonation failed'
 	);
+	signal.throwIfAborted();
 	if (data === undefined) throw new Error('Impersonation failed');
 	beginForegroundLogin();
 	purgeDraftSnapshot();

@@ -1,4 +1,5 @@
 import { writable, get } from 'svelte/store';
+import { mailLoginGeneration } from '$lib/offline/mailLogin';
 import {
 	taskListGet,
 	taskListSet,
@@ -145,6 +146,7 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 }
 
 let viewLoadSeq = 0;
+mailLoginGeneration.subscribe(reset);
 
 /** Retire both active-view reads and independent per-list refreshes. */
 export function revokeTaskMailLinks(): void {

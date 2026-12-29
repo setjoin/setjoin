@@ -144,6 +144,51 @@ describe('imageTrust store', () => {
 		expect(imageTrust.senders).toEqual([sender('alice@example.test')]);
 	});
 
+	it('does not restore an unconfirmed sender when both the add and removal fail', async () => {
+		const alice = 'alice@example.test';
+		imageTrust.loaded = true;
+		const post = Promise.withResolvers<Response>();
+		const deletion = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(post.promise).mockReturnValueOnce(deletion.promise));
+		const adding = imageTrust.add(alice);
+		expect(imageTrust.has(alice)).toBe(true);
+		const removing = imageTrust.remove(alice);
+		post.resolve(response({}, false, 400));
+		await expect(adding).rejects.toThrow();
+		deletion.resolve(response({}, false, 400));
+		await expect(removing).rejects.toThrow();
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.loaded).toBe(false);
+	});
+
+	it('keeps a confirmed re-add when an earlier add fails late', async () => {
+		const alice = 'alice@example.test';
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({ sender: alice })));
+		const pending = imageTrust.add(alice);
+		await imageTrust.remove(alice);
+		await imageTrust.add(alice);
+		first.resolve(response({}, false, 400));
+		await expect(pending).rejects.toThrow();
+		expect(imageTrust.has(alice)).toBe(true);
+	});
+
+	it('discards a snapshot taken during a pending add even if it arrives after confirmation', async () => {
+		const alice = 'alice@example.test';
+		const post = Promise.withResolvers<Response>();
+		const read = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(post.promise).mockReturnValueOnce(read.promise));
+		const adding = imageTrust.add(alice);
+		const loading = imageTrust.ensureLoaded();
+		post.resolve(response({ sender: alice }));
+		await adding;
+		read.resolve(response({ senders: [] }));
+		await loading;
+		expect(imageTrust.has(alice)).toBe(true);
+		expect(imageTrust.loaded).toBe(false);
+	});
+
 	it('does not restore a sender after a newer removal of the same address succeeded', async () => {
 		const alice = 'alice@example.test';
 		imageTrust.loaded = true;

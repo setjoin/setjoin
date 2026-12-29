@@ -507,6 +507,22 @@ describe('InboxStore — derived reactivity', () => {
 });
 
 describe('InboxStore.handleSyncWakeup & teardown', () => {
+	it('does not restore a personal deep link after a shared mailbox has loaded', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(query.promise);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.onAfterPushReload = vi.fn();
+		const wakeup = s.handleSyncWakeup({ Email: '2' });
+		s.accountOverride = 'shared-1';
+		s.mailboxes = MAILBOXES;
+		await s.loadEmails();
+		expect(s.listConfirmed).toBe(true);
+		query.resolve({ ids: ['old'] });
+		await wakeup;
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
+	});
+
 	it('leaves the active read in control when a cancelled wakeup arrives', async () => {
 		const query = Promise.withResolvers<{ ids: string[] }>();
 		emailQuery.mockReturnValueOnce(query.promise);
@@ -1259,6 +1275,26 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 });
 
 describe('InboxStore follow-up reads', () => {
+	it.each(['reopen', 'refresh'])('discards older detail and reply data after a same-ID %s', async action => {
+		const s = new InboxStore();
+		const row = em('a');
+		const stale = Promise.withResolvers<Email[]>();
+		emailGet.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([em('a', { bodyText: 'current' })]);
+		s.selectedEmail = row;
+		const pending = s.loadSelectedEmail(row, () => true, '41');
+		if (action === 'reopen') {
+			s.selectedEmail = null;
+			s.selectedEmail = row;
+		} else {
+			await s.loadSelectedEmail(row, () => true, '41');
+		}
+		stale.resolve([em('a', { bodyText: 'stale' })]);
+		await pending;
+		const expected = action === 'reopen' ? undefined : 'current';
+		expect(s.selectedEmail?.bodyText).toBe(expected);
+		expect(s.replyProjection?.bodyText).toBe(expected);
+	});
+
 	it.each([true, false])('keeps an unflag when Email/get finishes before confirmation: %s', async readFirst => {
 		const s = new InboxStore();
 		const actions = new EmailActionStore(s);
