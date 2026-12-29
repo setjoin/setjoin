@@ -11,6 +11,7 @@ mod go_exp;
 mod unicode15;
 
 pub const SIZE: usize = 1 << 20;
+const MAX_COEFFICIENT: f64 = f64::MAX / SIZE as f64;
 const WORD: &str = r"[a-zA-Z][a-zA-Z0-9]{2,}";
 static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(WORD).unwrap());
 static EMAIL: LazyLock<Regex> =
@@ -403,10 +404,7 @@ impl Model {
                 *v = f64::from_le_bytes(*chunks.next().unwrap());
                 // A prediction can sum SIZE distinct weights. Leave the
                 // same headroom for z, which feeds the next weight update.
-                if !v.is_finite()
-                    || (i < 2 && v.abs() > f64::MAX / SIZE as f64)
-                    || (i == 2 && *v < 0.)
-                {
+                if !v.is_finite() || (i < 2 && v.abs() > MAX_COEFFICIENT) || (i == 2 && *v < 0.) {
                     return Err("invalid spam model numeric state");
                 }
             }
@@ -438,15 +436,26 @@ impl Model {
             self.predict(&f)
         }
     }
+    fn updated_z(&self, i: usize, g: f64) -> f64 {
+        let sigma = ((self.n[i] + g * g).sqrt() - self.n[i].sqrt()) / 0.1;
+        self.z[i] + (g - sigma * self.w[i])
+    }
     pub fn train(&mut self, raw: &[u8], spam: bool) {
         let f = features(raw, feature_key(self.user));
         if f.is_empty() {
             return;
         }
         let g = self.predict(&f) - if spam { 1. } else { 0. };
+        // Features are unique. Check the whole update before changing any
+        // table so a large sigma cannot make the saved model unreadable.
+        if !f
+            .iter()
+            .all(|&i| self.updated_z(i, g).abs() <= MAX_COEFFICIENT)
+        {
+            return;
+        }
         for i in f {
-            let sigma = ((self.n[i] + g * g).sqrt() - self.n[i].sqrt()) / 0.1;
-            self.z[i] += g - sigma * self.w[i];
+            self.z[i] = self.updated_z(i, g);
             self.n[i] += g * g;
             self.w[i] = if self.z[i].abs() <= 0.01 {
                 0.
@@ -476,6 +485,17 @@ mod tests {
             sealed[offset..offset + 8].fill(0);
         }
         assert!(Model::load(8, &sealed).is_ok());
+    }
+
+    #[test]
+    fn training_preserves_the_entire_model_if_a_late_update_exceeds_the_load_bound() {
+        let mut sealed = Model::new(8).save();
+        let weight = 16 + 8 * feature_index(feature_key(8), b"miss:date");
+        sealed[weight..weight + 8].copy_from_slice(&MAX_COEFFICIENT.to_le_bytes());
+        let mut model = Model::load(8, &sealed).unwrap();
+        // miss:mid precedes miss:date, where g = 1 and sigma = 10.
+        model.train(b"", false);
+        assert!(model.save() == sealed);
     }
 
     #[test]
