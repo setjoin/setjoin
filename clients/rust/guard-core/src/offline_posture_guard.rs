@@ -259,14 +259,17 @@ impl OfflinePostureGuard {
         if now >= self.expires_at {
             return Err(Denial::InvalidSession);
         }
-        let policy = self.tighten(policy.ok_or(Denial::InvalidPolicy)?)?;
+        let policy = policy
+            .ok_or(Denial::InvalidPolicy)
+            .and_then(|p| self.tighten(p));
         let proof = attestation.ok_or(Denial::InvalidAttestation)?;
         if proof.binding != self.binding {
             return Err(Denial::BindingMismatch);
         }
-        if !(self.issued_at..=now).contains(&proof.attested_at)
-            || now - proof.attested_at >= policy.attestation_ttl_secs
-        {
+        // Same-second evidence is current under every valid TTL. Even without
+        // policy it can end grace or revoke, but it can never admit.
+        let ttl = policy.as_ref().map_or(1, |p| p.attestation_ttl_secs);
+        if !(self.issued_at..=now).contains(&proof.attested_at) || now - proof.attested_at >= ttl {
             return Err(Denial::InvalidAttestation);
         }
         // Only a current, session-bound proof can permanently revoke this session.
@@ -274,7 +277,9 @@ impl OfflinePostureGuard {
             self.revoked = true;
             return Err(Denial::Revoked);
         }
-        if proof.os_version < policy.min_os_version
+        if self
+            .floor
+            .is_some_and(|p| proof.os_version < p.min_os_version)
             || !proof.encrypted
             || !proof.screen_lock_enabled
         {
@@ -282,6 +287,7 @@ impl OfflinePostureGuard {
             self.last_online_at = None;
             return Err(Denial::Noncompliant);
         }
+        let policy = policy?;
         if self
             .failed_posture_at
             .is_some_and(|at| proof.attested_at <= at)

@@ -274,6 +274,36 @@ fn changing_the_preamble_cannot_hide_a_retained_revision() {
 }
 
 #[test]
+fn embedded_source_revision_contradicts_a_clean_burn() {
+    let source = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF\n".as_slice();
+    let embedded = [
+        b"%PDF-1.7\n5 0 obj\nstream\n".as_slice(),
+        source,
+        b"endstream\nendobj\n%%EOF\n",
+    ]
+    .concat();
+    let targets = &TARGETS[..1];
+    for (copy, decoded_objects) in [(embedded.as_slice(), b"".as_slice()), (COPY, source)] {
+        let audit = RedactionAudit {
+            source_sha256: sha256(source),
+            copy_sha256: sha256(copy),
+            burned: targets,
+            decoded_objects,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(source),
+                SafeEditable(copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
 fn every_channel_can_contradict_zero_recoverable_text() {
     let mut audit = clean_audit();
     audit.extracted_text = "public iris";
