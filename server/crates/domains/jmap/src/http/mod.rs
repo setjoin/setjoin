@@ -361,7 +361,7 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
 
     let args = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(args)) => args,
-        Ok(Value::Null) => return Ok(()),
+        Ok(Value::Null) if method != "Core/echo" => return Ok(()),
         _ => {
             return Err(ws_request::method_error(
                 "invalidArguments",
@@ -385,19 +385,12 @@ fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
                 ));
             }
         }
-        // Email/get and Mailbox/get already check after account resolution.
-        "Thread/get" | "SearchSnippet/get" | "EmailSubmission/get" | "Identity/get" => {
-            let key = if method == "SearchSnippet/get" {
-                "emailIds"
-            } else {
-                "ids"
-            };
-            if array_len(key) > get::MAX_IDS {
-                return Err(ws_request::method_error(
-                    "requestTooLarge",
-                    "too many ids requested",
-                ));
-            }
+        // The other mail reads report ID limits after account resolution.
+        "EmailSubmission/get" | "Identity/get" if array_len("ids") > get::MAX_IDS => {
+            return Err(ws_request::method_error(
+                "requestTooLarge",
+                "too many ids requested",
+            ));
         }
         _ => {}
     }
@@ -873,6 +866,13 @@ impl JmapCommands {
                 };
             }
             Claimed::Other(request) => {
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &request.raw_account_id)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return ("error".into(), e.json()),
+                };
                 let (read, bad, too_many) = match request.args {
                     other::OtherArgs::Invalid(msg) => {
                         return (
@@ -885,13 +885,6 @@ impl JmapCommands {
                         bad,
                         too_many,
                     } => (read, bad, too_many),
-                };
-                let (_, read_cap) = match self
-                    .resolve_mail_read(authorized, client_ip, method_name, &request.raw_account_id)
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => return ("error".into(), e.json()),
                 };
                 if too_many {
                     return (
@@ -912,7 +905,9 @@ impl JmapCommands {
                 let raw = crate::mailbox::read(tx, &read_cap, &read).await;
                 return match raw {
                     Ok(raw) => {
-                        if let Err(error) = other::check_change_limit(&raw, request.max_changes) {
+                        if let Err(error) =
+                            other::check_change_limit(request.method, &raw, request.max_changes)
+                        {
                             return ("error".into(), error);
                         }
                         match get::add_not_found(&raw, &bad) {
@@ -1546,6 +1541,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn core_echo_requires_an_argument_object() {
+        let invalid = Err(ws_request::method_error(
+            "invalidArguments",
+            "args must be a JSON object",
+        ));
+        for raw in ["null", "[]", "true", "42", r#""text""#] {
+            assert_eq!(validate_resolved_args("Core/echo", raw), invalid, "{raw}");
+        }
+        assert_eq!(
+            validate_resolved_args("Core/echo", r#"{"value":[null,42]}"#),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn resolved_set_limit_counts_all_phases_before_classification() {
         let limit = Err(ws_request::method_error(
             "requestTooLarge",
@@ -1588,16 +1598,30 @@ mod tests {
                 id: "a".into(),
             };
             for (method, key) in [
+                ("Mailbox/get", "#ids"),
                 ("Thread/get", "#ids"),
                 ("SearchSnippet/get", "#emailIds"),
                 ("EmailSubmission/get", "#ids"),
                 ("Identity/get", "#ids"),
             ] {
-                let args = json!({(key):{"name":"Core/echo","resultOf":"a","path":"/ids"}});
+                let args = json!({
+                    "accountId":"12",
+                    (key):{"name":"Core/echo","resultOf":"a","path":"/ids"}
+                });
                 let resolved =
                     ws_request::references(&args.to_string(), std::slice::from_ref(&prior))
                         .unwrap();
                 let result = validate_resolved_args(method, &resolved);
+                if matches!(method, "Mailbox/get" | "Thread/get" | "SearchSnippet/get") {
+                    assert_eq!(result, Ok(()));
+                    let request = other::classify_call(method, &resolved, "b").unwrap();
+                    assert_eq!(request.raw_account_id, "12");
+                    assert!(matches!(
+                        request.args,
+                        other::OtherArgs::Valid { too_many, .. } if too_many == (count > 256)
+                    ));
+                    continue;
+                }
                 if count == 256 {
                     assert_eq!(result, Ok(()));
                 } else {
