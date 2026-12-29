@@ -38,10 +38,41 @@ function own<T extends object, K extends keyof T>(row: T, field: K): T[K] | unde
 	return descriptor && Object.hasOwn(descriptor, 'value') ? row[field] : undefined;
 }
 
-/** Keep individual rows for denial evidence. Only a complete, unique list can supply targets. */
-function readDevices(devices: readonly EasDevice[] | null, rows: EasDevice[]): boolean {
+type Denial = { enrollmentId: string; fence: Fence };
+
+function readDevice(devices: readonly EasDevice[], index: number, evidence: Denial[]): EasDevice | null {
 	try {
-		if (!Array.isArray(devices)) return false;
+		const row = own(devices, index);
+		if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+		const enrollmentId = own(row, 'enrollmentId');
+		if (typeof enrollmentId !== 'string' || !enrollmentId.trim()) return null;
+		// An enrollment can be denied even when its display or grant fields are incomplete.
+		const revoked = own(row, 'revoked');
+		if (revoked === true) evidence.push({ enrollmentId, fence: 'revoked' });
+		const partnership = own(row, 'partnership');
+		if (revoked !== true
+			&& (partnership === 'wipePending' || partnership === 'wipeAcknowledged' || partnership === 'wiped')) {
+			evidence.push({ enrollmentId, fence: partnership });
+		}
+		const deviceId = own(row, 'deviceId');
+		const policyKey = own(row, 'policyKey');
+		const previouslyActive = own(row, 'previouslyActive');
+		const canWipe = own(row, 'canWipe');
+		if (typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId)
+			|| !partnership || !partnerships.includes(partnership) || !policyKey || !policies.includes(policyKey)
+			|| typeof previouslyActive !== 'boolean' || typeof revoked !== 'boolean'
+			|| typeof canWipe !== 'boolean') return null;
+		return { enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe };
+	} catch {
+		return null;
+	}
+}
+
+/** Only a complete, unique list can supply targets. */
+function readDevices(devices: readonly EasDevice[] | null, evidence: Denial[]): EasDevice[] | null {
+	try {
+		if (!Array.isArray(devices)) return null;
+		const rows: EasDevice[] = [];
 		const enrollments = new SvelteSet<string>();
 		const ids = new SvelteSet<string>();
 		const count = devices.length;
@@ -49,28 +80,16 @@ function readDevices(devices: readonly EasDevice[] | null, rows: EasDevice[]): b
 		for (const key of Object.getOwnPropertyNames(devices)) {
 			const i = Number(key);
 			if (!Number.isInteger(i) || i < 0 || i >= count || String(i) !== key) continue;
-			const row = own(devices as readonly EasDevice[], i);
-			if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
-			const enrollmentId = own(row, 'enrollmentId');
-			const deviceId = own(row, 'deviceId');
-			const partnership = own(row, 'partnership');
-			const policyKey = own(row, 'policyKey');
-			const previouslyActive = own(row, 'previouslyActive');
-			const revoked = own(row, 'revoked');
-			const canWipe = own(row, 'canWipe');
-			if (typeof enrollmentId !== 'string' || !enrollmentId.trim()
-				|| typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId)
-				|| !partnership || !partnerships.includes(partnership) || !policyKey || !policies.includes(policyKey)
-				|| typeof previouslyActive !== 'boolean' || typeof revoked !== 'boolean'
-				|| typeof canWipe !== 'boolean') continue;
-			enrollments.add(enrollmentId);
-			ids.add(deviceId);
-			rows.push({ enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe });
+			const row = readDevice(devices, i, evidence);
+			if (!row) continue;
+			enrollments.add(row.enrollmentId);
+			ids.add(row.deviceId);
+			rows.push(row);
 		}
 		return devices.length === count && rows.length === count
-			&& untrack(() => enrollments.size === count && ids.size === count);
+			&& untrack(() => enrollments.size === count && ids.size === count) ? rows : null;
 	} catch {
-		return false;
+		return null;
 	}
 }
 
@@ -90,8 +109,8 @@ export interface State {
 }
 
 export function reconcile(devices: State['rows'], prior?: State, sameHandler = false): State {
-	const evidence: EasDevice[] = [];
-	const rows = readDevices(devices, evidence) ? evidence : null;
+	const evidence: Denial[] = [];
+	const rows = readDevices(devices, evidence);
 	const locks = new SvelteMap(prior?.fences);
 	let flow: Flow = { phase: 'idle' };
 	if (sameHandler && rows && (prior?.flow.phase === 'confirming' || prior?.flow.phase === 'sending')) {
@@ -108,12 +127,10 @@ export function reconcile(devices: State['rows'], prior?: State, sameHandler = f
 	}
 	// Losing the request context cannot establish that the command failed.
 	if (prior?.flow.phase === 'sending' && flow !== prior.flow) locks.set(prior.flow.device.enrollmentId, 'uncertain');
-	for (const row of evidence) {
-		const next = row.revoked ? 'revoked' : row.partnership;
-		if (next !== 'revoked' && next !== 'wipePending' && next !== 'wipeAcknowledged' && next !== 'wiped') continue;
+	for (const { enrollmentId, fence: next } of evidence) {
 		const fence = !rows && next !== 'revoked' ? 'uncertain' : next;
-		const known = untrack(() => locks.get(row.enrollmentId));
-		if (!known || fences.indexOf(fence) > fences.indexOf(known)) locks.set(row.enrollmentId, fence);
+		const known = untrack(() => locks.get(enrollmentId));
+		if (!known || fences.indexOf(fence) > fences.indexOf(known)) locks.set(enrollmentId, fence);
 	}
 	return { rows, fences: locks, flow };
 }
