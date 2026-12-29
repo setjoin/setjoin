@@ -9,20 +9,29 @@
 	import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 	import { jmapCall } from '$lib/jmap/client';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
 	import type { CalendarResource } from '$lib/types/jmap';
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('calendar'));
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived(!checking && $authenticated && $user?.accountType === 'member'
+		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar')
+		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false));
 	const owner = $derived.by(() => {
 		if (!allowed) return null;
-		const accountId = $jmapSession?.primaryAccounts?.[calendars];
-		if (!isPositiveBigIntId(accountId)) return null;
-		const account = $jmapSession?.accounts?.[accountId];
-		if (account?.isPersonal !== true || !account.accountCapabilities
-			|| !Object.hasOwn(account.accountCapabilities, calendars)) return null;
+		const primary = $jmapSession?.primaryAccounts;
+		const accounts = $jmapSession?.accounts;
+		if (!primary || Array.isArray(primary) || !Object.hasOwn(primary, calendars)) return null;
+		const accountId = primary[calendars];
+		if (!isPositiveBigIntId(accountId) || !accounts || Array.isArray(accounts) || !Object.hasOwn(accounts, accountId)) return null;
+		const account = accounts[accountId];
+		if (!account || Array.isArray(account) || !Object.hasOwn(account, 'isPersonal')
+			|| account.isPersonal !== true || !Object.hasOwn(account, 'accountCapabilities')) return null;
+		const grants = account.accountCapabilities;
+		if (!grants || Array.isArray(grants) || !Object.hasOwn(grants, calendars)) return null;
+		const grant = grants[calendars];
+		if (!grant || typeof grant !== 'object' || Array.isArray(grant)) return null;
 		return { accountId, user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() };
 	});
 
@@ -51,7 +60,8 @@
 			[['CalendarEvent/resourceList', { accountId }, '0']], undefined, signal, current
 		);
 		if (!current()) return;
-		if (methodResponses.length !== 1) throw new Error();
+		if (!Array.isArray(methodResponses) || methodResponses.length !== 1
+			|| !Array.isArray(methodResponses[0]) || methodResponses[0].length !== 3) throw new Error();
 		const [method, result, callId] = methodResponses[0];
 		if (method !== 'CalendarEvent/resourceList' || callId !== '0'
 			|| result.type !== undefined || result.accountId !== accountId || !Array.isArray(result.list)) {
@@ -89,7 +99,7 @@
 
 <div class="resources" lang={$locale}>
 	<h1 class="sr-only">{msg('Calendar resources', '日历资源', 'Kalenderressourcen')}</h1>
-	{#if !$sessionResolved}
+	{#if checking}
 		<ListSkeleton label={t('common.loading')} />
 	{:else if !owner || view === 'denied'}
 		<p role="alert">{msg('Calendar resources are unavailable.', '日历资源不可用。', 'Kalenderressourcen sind nicht verfügbar.')}</p>

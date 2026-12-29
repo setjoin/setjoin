@@ -8,10 +8,13 @@ import ResourcesPage from './+page.svelte';
 
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
-	type Account = { userId: number; accountType: 'member' | 'guest' };
+	type Account = { userId: number; accountType?: 'member' | 'guest' };
 	type Discovery = Pick<import('$lib/types/jmap').JmapSession, 'primaryAccounts' | 'accounts'>;
 	return {
 		user: writable<Account | null>(null),
+		authenticated: writable(true),
+		authInitializing: writable(false),
+		impersonating: writable(false),
 		authGeneration: writable(0),
 		discoveryRevision: writable(0),
 		jmapSession: writable<Discovery | null>(null),
@@ -41,6 +44,9 @@ function reply(list: unknown[], accountId = '42'): JmapResponse {
 
 beforeEach(() => {
 	mocks.user.set({ userId: 1, accountType: 'member' });
+	mocks.authenticated.set(true);
+	mocks.authInitializing.set(false);
+	mocks.impersonating.set(false);
 	mocks.sessionResolved.set(true);
 	mocks.isGuestSession.set(false);
 	mocks.effectiveCaps.set({ enabledApps: ['calendar'] });
@@ -152,9 +158,59 @@ describe('/calendar/resources', () => {
 		expect(mocks.jmapCall).toHaveBeenCalledTimes(1);
 	});
 
-	it.each(['signed out', 'guest account', 'guest session', 'calendar off', 'missing account', 'delegated', 'no grant'])(
+	it('waits for authentication even when discovery is already available', async () => {
+		mocks.authInitializing.set(true);
+		render(ResourcesPage);
+		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		mocks.authInitializing.set(false);
+		expect(await screen.findByRole('region', { name: 'Cedar' })).toBeVisible();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		['sign-out before user teardown', () => mocks.authenticated.set(false)],
+		['reauthentication', () => mocks.authInitializing.set(true)],
+		['impersonation', () => mocks.impersonating.set(true)]
+	] as const)('retires a pending read on %s while discovery is unchanged', async (_, change) => {
+		const pending = Promise.withResolvers<JmapResponse>();
+		mocks.jmapCall.mockReturnValueOnce(pending.promise);
+		render(ResourcesPage);
+		const [, , signal, current] = mocks.jmapCall.mock.calls[0];
+		change();
+		await tick();
+		expect(signal?.aborted).toBe(true);
+		expect(current?.()).toBe(false);
+		pending.resolve(reply([room]));
+		await pending.promise;
+		await tick();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		['invalid guest flag', { isGuest: null }],
+		['inherited primary', { primaryAccounts: Object.create(discovery.primaryAccounts) }],
+		['inherited account', { accounts: Object.create(discovery.accounts) }],
+		['array of accounts', { primaryAccounts: { [calendar]: '1' }, accounts: [null, account] }],
+		['inherited account fields', { accounts: { '42': Object.create(account) } }],
+		['null grant', { accounts: { '42': { ...account, accountCapabilities: { [calendar]: null } } } }],
+		['array grant', { accounts: { '42': { ...account, accountCapabilities: { [calendar]: [] } } } }],
+		['boolean grant', { accounts: { '42': { ...account, accountCapabilities: { [calendar]: true } } } }]
+	] as const)('denies malformed discovery before reading the directory (%s)', (_, invalid) => {
+		mocks.jmapSession.set({ ...discovery, ...invalid } as unknown as typeof discovery);
+		render(ResourcesPage);
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+	});
+
+	it.each(['signed out', 'unknown account type', 'guest account', 'guest session', 'calendar off', 'missing account', 'delegated', 'no grant'])(
 		'does not request or display resources for %s', mode => {
 			if (mode === 'signed out') mocks.user.set(null);
+			if (mode === 'unknown account type') mocks.user.set({ userId: 1 });
 			if (mode === 'guest account') mocks.user.set({ userId: 2, accountType: 'guest' });
 			if (mode === 'guest session') mocks.isGuestSession.set(true);
 			if (mode === 'calendar off') mocks.effectiveCaps.set({ enabledApps: [] });
@@ -217,6 +273,18 @@ describe('/calendar/resources', () => {
 		render(ResourcesPage);
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
 		expect(screen.queryByRole('region')).toBeNull();
+	});
+
+	it.each([
+		['array-like object', { 0: reply([room]).methodResponses[0], length: 1 }],
+		['oversized invocation', [[...reply([]).methodResponses[0], 'extra']]]
+	] as const)('rejects a malformed response envelope (%s)', async (_, methodResponses) => {
+		mocks.jmapCall.mockResolvedValueOnce({ methodResponses } as unknown as JmapResponse);
+		render(ResourcesPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByText('No rooms or equipment listed.')).toBeNull();
 	});
 
 	it('offers retry on failure and distinguishes a verified empty directory', async () => {
