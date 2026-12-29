@@ -3,6 +3,7 @@
 //! Keep the engine across deliveries and apply every settings transition.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +121,9 @@ impl<'a> OofEngine<'a> {
             return Err(Suppression::Inactive);
         }
         let to = sender_address(message.reverse_path).ok_or(Suppression::InvalidReversePath)?;
-        if to.eq_ignore_ascii_case(self.mailbox) {
+        let sender = identity(to).ok_or(Suppression::InvalidReversePath)?;
+        let mailbox = identity(self.mailbox).ok_or(Suppression::InvalidReversePath)?;
+        if sender.eq_ignore_ascii_case(&mailbox) {
             return Err(Suppression::SelfSend);
         }
         let mut seen_auto = false;
@@ -147,7 +150,7 @@ impl<'a> OofEngine<'a> {
             return Err(Suppression::EmptyBody);
         }
 
-        let key = to.to_ascii_lowercase();
+        let key = sender.to_ascii_lowercase();
         if self.replied.contains(&key) {
             return Err(Suppression::AlreadyReplied);
         }
@@ -179,6 +182,18 @@ fn sender_address(path: &str) -> Option<&str> {
         return None;
     }
     Some(address)
+}
+
+// RFC 5321 quoted forms compare equally. Keep the original path for delivery.
+fn identity(address: &str) -> Option<Cow<'_, str>> {
+    if !address.starts_with('"') {
+        return Some(Cow::Borrowed(address));
+    }
+    let parsed = crate::mimeutil::parse_address(address.as_bytes()).ok()?;
+    if !parsed.name.is_empty() {
+        return None;
+    }
+    String::from_utf8(parsed.address).ok().map(Cow::Owned)
 }
 
 fn header_suppression(name: &str, value: &str) -> Option<Suppression> {
@@ -332,6 +347,33 @@ mod tests {
             );
         }
         assert!(engine.evaluate(0, incoming("other@example.org")).is_ok());
+    }
+
+    #[test]
+    fn quoted_paths_cannot_bypass_self_or_repeat_suppression() {
+        let mut engine = OofEngine::new(MAILBOX, SETTINGS, 2);
+        assert_eq!(
+            engine.evaluate(0, incoming(r#""OWNER"@example.org"#)),
+            Err(Suppression::SelfSend)
+        );
+        assert_eq!(
+            engine.evaluate(0, incoming(r#""broken@example.net"#)),
+            Err(Suppression::InvalidReversePath)
+        );
+        let first = r#""First"@example.net"#;
+        assert_eq!(
+            engine.evaluate(1, incoming(first)).map(|reply| reply.to),
+            Ok(first)
+        );
+        assert_eq!(
+            engine.evaluate(2, incoming("first@example.net")),
+            Err(Suppression::AlreadyReplied)
+        );
+        assert!(engine.evaluate(3, incoming("second@example.net")).is_ok());
+        assert_eq!(
+            engine.evaluate(4, incoming(r#"<"second"@example.net>"#)),
+            Err(Suppression::AlreadyReplied)
+        );
     }
 
     #[test]

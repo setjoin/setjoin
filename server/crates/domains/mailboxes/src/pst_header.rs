@@ -4,6 +4,12 @@
 
 const ANSI_HEADER_BYTES: usize = 512;
 
+// MS-PST reserves the prefix and fixed AMap and PMap slots in 512-byte layouts.
+const FIRST_AMAP: u64 = 0x4400;
+const AMAP_INTERVAL: u64 = 0x3e000;
+const FIRST_PMAP: u64 = 0x4600;
+const PMAP_INTERVAL: u64 = 0x1f0000;
+
 /// A prefix this long covers the largest supported HEADER, including its
 /// reserved tail. ANSI archives need only the first 512 bytes.
 pub const MAX_HEADER_BYTES: usize = 564;
@@ -161,6 +167,10 @@ pub fn parse_header(prefix: &[u8], file_len: u64) -> Result<PstHeader, Error> {
             && page.offset >= header_len as u64
             && page.offset.is_multiple_of(page_size)
             && page.offset <= ib_file_eof - page_size
+            && (format == Format::Pst4K
+                || (page.offset >= FIRST_PMAP
+                    && !(page.offset - FIRST_AMAP).is_multiple_of(AMAP_INTERVAL)
+                    && !(page.offset - FIRST_PMAP).is_multiple_of(PMAP_INTERVAL)))
     };
     if nbt.bid == bbt.bid || nbt.offset == bbt.offset || !valid_page(nbt) || !valid_page(bbt) {
         return Err(Error::InvalidRoot);
@@ -376,6 +386,25 @@ mod tests {
         h[184..192].copy_from_slice(&(LARGE_EOF - 1).to_le_bytes());
         reseal(&mut h);
         assert_eq!(parse_header(&h, LARGE_EOF), Err(Error::InvalidRoot));
+    }
+
+    #[test]
+    fn roots_cannot_occupy_reserved_prefix_or_allocation_maps() {
+        for offset in [0x4200u32, 0x4400, 0x4600] {
+            let mut h = ansi();
+            h[188..192].copy_from_slice(&offset.to_le_bytes());
+            reseal(&mut h);
+            assert_eq!(parse_header(&h, 65536), Err(Error::InvalidRoot));
+        }
+        for offset in [0x42400u64, 0x1f4600] {
+            let mut h = unicode();
+            h[240..248].copy_from_slice(&offset.to_le_bytes());
+            reseal(&mut h);
+            assert_eq!(parse_header(&h, LARGE_EOF), Err(Error::InvalidRoot));
+            h[240..248].copy_from_slice(&(offset + 512).to_le_bytes());
+            reseal(&mut h);
+            assert!(parse_header(&h, LARGE_EOF).is_ok());
+        }
     }
 
     #[test]
