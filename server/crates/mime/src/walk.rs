@@ -145,17 +145,10 @@ fn split_multipart<'a>(
                 start = Some(search);
             }
             Delim::Close => {
-                if !conv.is_empty() {
-                    if eol.is_empty() {
-                        if conv == "\n" {
-                            search = i + delim.len();
-                            continue;
-                        }
-                    } else if conv != eol {
-                        return Err(WalkError);
-                    }
-                }
                 let begin = start.ok_or(WalkError)?;
+                if !conv.is_empty() && conv != eol {
+                    return Err(WalkError);
+                }
                 segs.push(&body[begin..i]);
                 return Ok(segs);
             }
@@ -171,7 +164,7 @@ fn split_multipart<'a>(
     Err(WalkError)
 }
 
-fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
+pub(super) fn boundary_strict(content_type: &[u8]) -> Res<Vec<u8>> {
     if content_type.len() > crate::header_folding_abuse_guard::MAX_FIELD_BYTES {
         return Err(WalkError);
     }
@@ -266,17 +259,31 @@ pub(super) fn rewrite_with_id(
         .ok_or(WalkError)?;
     let mut output = Vec::new();
     output.try_reserve_exact(size).map_err(|_| WalkError)?;
+    let mut spans = Vec::with_capacity(replacements.len());
     let mut previous = 0;
     for (start, end, replacement, framing) in replacements {
         if start < previous || end > body.len() {
             return Err(WalkError);
         }
         output.extend_from_slice(&body[previous..start]);
+        let offset = output.len();
         output.extend(replacement);
+        spans.push(offset..output.len());
         output.extend_from_slice(framing);
         previous = end;
     }
     output.extend_from_slice(&body[previous..]);
+    if !spans.is_empty() {
+        // A replacement can close an enclosing multipart early and still
+        // parse successfully. Each replacement must remain one complete leaf.
+        let mut expected = spans.into_iter().peekable();
+        walk_with_id(root_id, content_type, &output, &mut |_, bytes| {
+            let _ = expected.next_if(|span| std::ptr::eq(bytes, &output[span.clone()]));
+        })?;
+        if expected.next().is_some() {
+            return Err(WalkError);
+        }
+    }
     Ok(output)
 }
 
