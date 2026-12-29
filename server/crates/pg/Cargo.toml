@@ -13,7 +13,7 @@ path = "src/lib.rs"
 [features]
 default = []
 mint = ["dep:setjoin-pg-mint"]
-worker-pool = []
+worker-pool = ["setjoin-contracts/json"]
 operator = []
 
 [dependencies]

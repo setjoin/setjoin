@@ -509,6 +509,8 @@ and exact parameter arity locally before executing via unnamed
 `setjoin_pg::mint` (`mint` feature) is enabled only on `setjoin-authz` (plus
 `setjoin-pg` `[dev-dependencies]`, `#677`); `WorkerPool` and `WorkerTx`
 (`worker-pool` feature) are restricted to the composition roots and named worker crates.
+The worker feature enables the contracts JSON parser directly so the SMTP
+cutover version check also builds when testing the PostgreSQL crate alone.
 Cargo unifies features across dependencies. The unpublished `setjoin-pg-mint`
 witness is available only to authz and pg, so a normal caller cannot supply
 the witness even when its dependency graph enables `mint`. `scripts/guards/check-rust-family-isolation.py`
