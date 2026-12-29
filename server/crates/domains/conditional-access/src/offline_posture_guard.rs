@@ -233,13 +233,6 @@ impl OfflinePostureGuard {
         if now >= self.expires_at {
             return Err(Denial::InvalidSession);
         }
-        let live = live.ok_or(Denial::Unavailable)?;
-        if live.checked_at != now
-            || live.revocation_watermark < 0
-            || live.password_changed_at.is_some_and(|at| at < 0)
-        {
-            return Err(Denial::Unavailable);
-        }
         let policy = self.tighten(policy.ok_or(Denial::InvalidPolicy)?)?;
         let proof = attestation.ok_or(Denial::InvalidAttestation)?;
         if proof.binding != self.binding {
@@ -261,6 +254,14 @@ impl OfflinePostureGuard {
             self.failed_posture_at = self.failed_posture_at.max(Some(proof.attested_at));
             self.last_online_at = None;
             return Err(Denial::Noncompliant);
+        }
+        // An authority outage cannot erase a verified posture failure or renew grace.
+        let live = live.ok_or(Denial::Unavailable)?;
+        if live.checked_at != now
+            || live.revocation_watermark < 0
+            || live.password_changed_at.is_some_and(|at| at < 0)
+        {
+            return Err(Denial::Unavailable);
         }
         if self
             .failed_posture_at
