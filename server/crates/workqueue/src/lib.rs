@@ -42,7 +42,7 @@ pub use worker::{
 /// `work_dead_letters.last_error` (matching the V290 `CHECK` constraint).
 pub const MAX_ERROR_BYTES: usize = 4096;
 
-#[cfg(any(feature = "worker", feature = "operator"))]
+#[cfg(feature = "worker")]
 const UNDECODABLE_PAYLOAD: &str = "undecodable work payload";
 
 /// Content-free wakeup bus channel for durable work queue notifications.
@@ -415,11 +415,8 @@ pub(crate) fn parse_stats_row(rows: &[Row]) -> Result<WorkQueueStats, WorkQueueE
 pub(crate) fn parse_dead_letter_row(row: &Row) -> Result<DeadLetter, String> {
     let payload_str: String = row.try_get(3).map_err(|e| format!("payload: {e}"))?;
     let last_error: String = row.try_get(8).map_err(|e| format!("last_error: {e}"))?;
-    let payload = match serde_json::from_str(&payload_str) {
-        Ok(value) => value,
-        Err(_) if last_error == UNDECODABLE_PAYLOAD => serde_json::Value::String(payload_str),
-        Err(e) => return Err(format!("parse payload json: {e}")),
-    };
+    let payload = serde_json::from_str(&payload_str)
+        .unwrap_or_else(|_| serde_json::Value::String(payload_str));
     Ok(DeadLetter {
         id: row.try_get(0).map_err(|e| format!("id: {e}"))?,
         work_item_id: row.try_get(1).map_err(|e| format!("work_item_id: {e}"))?,

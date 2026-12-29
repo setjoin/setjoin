@@ -593,6 +593,28 @@ fn a_due_time_must_leave_room_for_the_lease() {
 }
 
 #[test]
+fn a_write_behind_a_pinned_batch_must_leave_room_for_the_next_lease() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = target(&mut db);
+    f.write(&mut db, 9, Side::Target, entry(1), 104)?;
+    let claim = f.claim(&mut db, i64::MAX - 10)?;
+    let before = db.row.clone();
+    assert_eq!(
+        f.write(&mut db, 9, Side::Target, entry(2), i64::MAX - 9),
+        Err(Error::Overflow)
+    );
+    assert_eq!(db.row, before);
+    assert_eq!(db.writes, [(Side::Target, entry(1))]);
+    let mut f = Fence::resume(&mut db, SCOPE)?;
+    assert_eq!(
+        f.checkpoint(&mut db, claim, &[entry(1)], i64::MAX - 1)?,
+        Outcome::Advanced
+    );
+    assert_eq!(f.schedule(i64::MAX)?, Schedule::CaughtUp);
+    Ok(())
+}
+
+#[test]
 fn replay_of_a_delta_after_restart_preserves_subsequent_work() {
     let mut db = Journal::default();
     let mut f = target(&mut db);
