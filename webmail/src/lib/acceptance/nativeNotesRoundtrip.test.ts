@@ -19,21 +19,24 @@ const otherObjects = [
 
 function fixture(source: keyof NativeNotesRoundtripInput['access'] = 'privateOriginal') {
 	const sample = { source, sampleId: 'synthetic-2024-06-15', sha256: 'a'.repeat(64) };
+	const context = {
+		...sample, environmentId: 'lab-1', notebookId: 'book-1',
+		authorizationId: 'permit-1', reviewerId: 'reviewer-1', role: 'editor',
+		language: 'zh', region: 'CN', configurationId: 'config-1', stepsSha256,
+		cloudApprovalId: 'permit-2', cloudEnvironmentId: 'cloud-lab'
+	};
 	return {
 		access: { [source]: true },
 		original: { ...sample, objects: [ink, ...otherObjects] },
-		approval: {
-			...sample, isolatedSynthetic: true, environmentId: 'lab-1', notebookId: 'book-1',
-			authorizationId: 'permit-1', reviewerId: 'reviewer-1', role: 'editor',
-			language: 'zh', region: 'CN', configurationId: 'config-1', stepsSha256,
-			cloudApprovalId: 'permit-2', cloudEnvironmentId: 'cloud-lab'
-		},
+		approval: { ...context, isolatedSynthetic: true },
 		run: {
 			reference: { ...sample, stepsSha256, copyId: 'copy-1', build: 'OneNote-16.0' },
 			candidate: { ...sample, stepsSha256, copyId: 'copy-2', build: 'candidate-1' },
 			savedSha256,
 			evidence: {
-				...sample, stepsSha256, savedSha256, reviewId: 'review-1', reviewAccepted: true,
+				...context, savedSha256, reviewId: 'review-1', reviewAccepted: true,
+				referenceCopyId: 'copy-1', referenceBuild: 'OneNote-16.0',
+				candidateCopyId: 'copy-2', candidateBuild: 'candidate-1',
 				importEditSave: true, reopen: true, reedit: true, nativeSync: true,
 				unknownObjectsPreserved: true, permissionsPreserved: true,
 				objects: [...otherObjects, ink]
@@ -68,7 +71,8 @@ describe('E12 native notes synthetic round trip', () => {
 		});
 		expect(report.binding).toMatchObject({
 			sha256: original.sha256, stepsSha256, savedSha256, reviewId: evidence.reviewId,
-			referenceBuild: run.reference.build, candidateBuild: candidate.build
+			referenceBuild: run.reference.build, candidateBuild: candidate.build,
+			authorizationId: approval.authorizationId, reviewerId: approval.reviewerId
 		});
 		for (const item of [nativeNotesFidelity, report, report.steps, report.originalLookup, report.binding,
 			report.blockers, report.fidelity, ...report.fidelity]) {
@@ -105,6 +109,16 @@ describe('E12 native notes synthetic round trip', () => {
 		}
 	);
 
+	it.each(['sharedCopy', 'mailReference'] as const)(
+		'does not return a %s as the original when private access is also granted', (source) => {
+			const scoped = fixture(source);
+			const report = assess({ ...scoped, access: { ...scoped.access, privateOriginal: true } });
+			expect(report.blockers).toEqual([]);
+			expect(report.binding?.source).toBe(source);
+			expect(report.originalLookup).toBeNull();
+		}
+	);
+
 	it('requires an isolated approved notebook, operator context and reviewer bound to the sample', () => {
 		for (const patch of [
 			{ isolatedSynthetic: false }, { environmentId: '' }, { notebookId: '' }, { reviewerId: ' ' },
@@ -127,6 +141,28 @@ describe('E12 native notes synthetic round trip', () => {
 			const report = assess({ ...input, run: { ...run, candidate: { ...candidate, ...patch } } });
 			expect(report.blockers).toEqual(['invalid-copies']);
 			expect(report.steps.reedit).toBe('unverified');
+		}
+	});
+
+	it('discards observations when a copy, build or approved review context changes', () => {
+		const { reference } = run;
+		const changes = [
+			{ environmentId: 'lab-2' }, { notebookId: 'book-2' }, { authorizationId: 'permit-3' },
+			{ reviewerId: 'reviewer-2' }, { role: 'owner' }, { language: 'en' }, { region: 'US' },
+			{ configurationId: 'config-2' }
+		];
+		for (const report of [
+			assess({ ...input, run: { ...run, reference: { ...reference, copyId: 'copy-3' } } }),
+			assess({ ...input, run: { ...run, reference: { ...reference, build: 'OneNote-16.1' } } }),
+			assess({ ...input, run: { ...run, candidate: { ...candidate, copyId: 'copy-3' } } }),
+			assess({ ...input, run: { ...run, candidate: { ...candidate, build: 'candidate-2' } } }),
+			...changes.map((patch) => assess({ ...input, approval: { ...approval, ...patch } }))
+		]) {
+			expect(report.blockers).toEqual(['unbound-evidence']);
+			expect(report.binding).toBeNull();
+			expect(report.fidelity.every((row) => row.observedSha256 === null)).toBe(true);
+			expect(Object.values(report.steps).every((step) => step === 'unverified')).toBe(true);
+			expect(report.overwriteAllowed).toBe(false);
 		}
 	});
 
@@ -157,6 +193,14 @@ describe('E12 native notes synthetic round trip', () => {
 		expect(report.steps).toMatchObject({ reopen: 'recorded', reedit: 'failed', nativeSync: 'unverified' });
 		expect(report.blockers).toEqual(['missing-cloud-approval', 'incomplete-roundtrip']);
 		expect(observe({ nativeSync: false }).steps.nativeSync).toBe('failed');
+	});
+
+	it('keeps local observations but discards sync evidence from a different cloud approval or environment', () => {
+		for (const patch of [{ cloudApprovalId: 'permit-3' }, { cloudEnvironmentId: 'new-cloud' }]) {
+			const report = assess({ ...input, approval: { ...approval, ...patch } });
+			expect(report.steps).toMatchObject({ reopen: 'recorded', reedit: 'recorded', nativeSync: 'unverified' });
+			expect(report.blockers).toEqual(['missing-cloud-approval', 'incomplete-roundtrip']);
+		}
 	});
 
 	it('never infers a missing stroke from its sibling or accepts duplicate and extra objects', () => {
@@ -193,10 +237,8 @@ describe('E12 native notes synthetic round trip', () => {
 	});
 
 	it('requires explicit preservation evidence even with matching object digests', () => {
-		const partial = {
-			...original, stepsSha256, savedSha256, reviewId: 'review-2', reviewAccepted: true,
-			importEditSave: true, reopen: true, reedit: true, nativeSync: true
-		};
+		const { unknownObjectsPreserved, permissionsPreserved, ...partial } = evidence;
+		expect([unknownObjectsPreserved, permissionsPreserved]).toEqual([true, true]);
 		const report = assess({ ...input, run: { ...run, evidence: partial } });
 		expect(report.blockers).toEqual(['unknown-objects', 'permissions']);
 		expect(report.overwriteAllowed).toBe(false);
