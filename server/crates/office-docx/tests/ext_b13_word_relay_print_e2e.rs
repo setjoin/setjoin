@@ -318,6 +318,25 @@ fn assert_printed_runs(pages: &[&str]) {
     );
 }
 
+fn relay_layout(bytes: &[u8]) -> Result<LayoutDocument, ReviewError> {
+    let story = |text: &str| HeaderFooterBinding::new().with_odd(HeaderFooterContent::text(text));
+    let section = Section::letter()
+        .with_margins(Margins::all(1440))
+        .with_header_footer_distances(720, 720)
+        .with_headers(story("Relay review"))
+        .with_footers(story("Internal draft"));
+    let mut layout = LayoutDocument::new(section);
+    layout.append_paragraph(LayoutParagraph::text(
+        review(&support::unzip(bytes))?.accepted_text(),
+    ));
+    let mut heading = LayoutRun::plain("Handoff");
+    heading.style.bold = true;
+    layout.append_paragraph(LayoutParagraph::new(vec![heading]).with_page_break_before(true));
+    layout.append_paragraph(LayoutParagraph::text("Owner | Day"));
+    layout.append_paragraph(LayoutParagraph::text("Alex | Friday"));
+    Ok(layout)
+}
+
 #[test]
 fn print_ranges_match_the_proof_and_expire_after_reflow() -> Result<(), PdfExportError> {
     let bytes = relay_review_fixture().expect("B13 specimen");
@@ -328,21 +347,7 @@ fn print_ranges_match_the_proof_and_expire_after_reflow() -> Result<(), PdfExpor
     let pages = page_streams(&pdf);
     assert_printed_runs(&pages);
 
-    let story = |text: &str| HeaderFooterBinding::new().with_odd(HeaderFooterContent::text(text));
-    let section = Section::letter()
-        .with_margins(Margins::all(1440))
-        .with_header_footer_distances(720, 720)
-        .with_headers(story("Relay review"))
-        .with_footers(story("Internal draft"));
-    let mut layout = LayoutDocument::new(section);
-    layout.append_paragraph(LayoutParagraph::text(
-        review(&support::unzip(&bytes))?.accepted_text(),
-    ));
-    let mut heading = LayoutRun::plain("Handoff");
-    heading.style.bold = true;
-    layout.append_paragraph(LayoutParagraph::new(vec![heading]).with_page_break_before(true));
-    layout.append_paragraph(LayoutParagraph::text("Owner | Day"));
-    layout.append_paragraph(LayoutParagraph::text("Alex | Friday"));
+    let mut layout = relay_layout(&bytes)?;
     let mut options = PdfExportOptions::default();
     let plan = layout.layout(&options.metrics, &options.layout_config)?;
     assert_eq!(plan.page_count(), 2);
@@ -385,5 +390,170 @@ fn print_ranges_match_the_proof_and_expire_after_reflow() -> Result<(), PdfExpor
     let reflowed = export_layout_pdf(&layout, &options)?;
     assert_eq!(reflowed.total_pages, 1);
     assert_eq!(reflowed.exported_pages, [1]);
+    Ok(())
+}
+
+// Skip the header and its binary marker before decoding the ASCII fixture.
+// Lossy UTF-8 conversion would shift the byte offsets used for the edit.
+fn pdf_body(bytes: &[u8]) -> &str {
+    let body = bytes.splitn(3, |&b| b == b'\n').nth(2).expect("PDF body");
+    assert!(body.is_ascii());
+    std::str::from_utf8(body).expect("ASCII fixture")
+}
+
+fn split_unique<'a>(text: &'a str, marker: &str) -> (&'a str, &'a str) {
+    let (before, after) = text.split_once(marker).expect("missing PDF entry");
+    assert!(!after.contains(marker), "duplicate {marker}");
+    (before, after)
+}
+
+fn reference(dict: &str, key: &str) -> usize {
+    let (_, value) = split_unique(dict, key);
+    let (id, _) = value.split_once(" 0 R").expect("indirect reference");
+    id.parse().expect("object number")
+}
+
+#[derive(Debug, PartialEq)]
+struct RelayPage<'a> {
+    dict: &'a str,
+    fonts: &'a str,
+    stream: &'a str,
+    runs: Vec<(&'a str, &'a str)>,
+}
+
+// Follow the flat page tree and each page's own references. Object order and
+// numbering can differ between the full proof and an individual page export.
+fn relay_pages(bytes: &[u8]) -> Vec<RelayPage<'_>> {
+    let body = pdf_body(bytes);
+    let (records, _) = body.split_once("xref\n").expect("xref table");
+    let mut objects = BTreeMap::new();
+    for record in records.split_terminator("\nendobj\n") {
+        let (id, object) = record.split_once(" 0 obj\n").expect("PDF object");
+        let id = id.parse::<usize>().expect("object number");
+        assert!(objects.insert(id, object).is_none(), "duplicate object {id}");
+    }
+    let (_, tree) = split_unique(records, "/Type /Pages /Kids [");
+    let (kids, count) = tree.split_once("] /Count ").expect("page count");
+    assert!(kids.ends_with(" 0 R"));
+    let mut pages = Vec::new();
+    for kid in kids.split_terminator(" 0 R") {
+        let page_id = kid.trim().parse::<usize>().expect("page reference");
+        let dict = objects[&page_id];
+        assert!(dict.starts_with("<< /Type /Page "));
+        assert!(dict.contains("/MediaBox [0 0 612.000 792.000]"));
+        let (_, resources) = split_unique(dict, "/Resources << /Font << ");
+        let (fonts, _) = resources.split_once(" >> >>").expect("font resources");
+        let content = objects[&reference(dict, "/Contents ")];
+        let (_, payload) = split_unique(content, "\nstream\n");
+        let stream = payload.strip_suffix("\nendstream").expect("stream end");
+        let runs = printed_runs(stream)
+            .into_iter()
+            .map(|(name, text)| {
+                let font = objects[&reference(fonts, &format!("{name} "))];
+                assert!(font.starts_with("<< /Type /Font "));
+                let (_, value) = split_unique(font, "/BaseFont /");
+                let (face, _) = value.split_once(' ').expect("font name");
+                (text, face)
+            })
+            .collect();
+        pages.push(RelayPage {
+            dict,
+            fonts,
+            stream,
+            runs,
+        });
+    }
+    assert!(count.starts_with(&format!("{} >>", pages.len())));
+    pages
+}
+
+fn misbind_heading(bytes: &[u8], page: &RelayPage<'_>) -> Vec<u8> {
+    let regular = reference(page.fonts, "/F1 ").to_string();
+    let bold = reference(page.fonts, "/F2 ").to_string();
+    assert_ne!(regular, bold);
+    assert_eq!(regular.len(), bold.len());
+
+    let body = pdf_body(bytes);
+    let (before_page, _) = split_unique(body, page.dict);
+    let page_start = bytes.len() - body.len() + before_page.len();
+    let (before_id, _) = split_unique(page.dict, "/F2 ");
+    let start = page_start + before_id.len() + "/F2 ".len();
+    let mut copy = bytes.to_vec();
+    let target = &mut copy[start..start + bold.len()];
+    assert_eq!(target, bold.as_bytes());
+    target.copy_from_slice(regular.as_bytes());
+    copy
+}
+
+#[test]
+fn relay_print_resolves_each_run_to_the_expected_face() -> Result<(), PdfExportError> {
+    let bytes = relay_review_fixture().expect("B13 specimen");
+    let original = bytes.clone();
+    let proof = verify_roundtrip(&bytes).expect("two-page proof");
+    let full = proof.bytes.clone();
+    assert_eq!(proof.total_pages, 2);
+    assert_eq!(proof.exported_pages, [1, 2]);
+    let pages = relay_pages(&proof.bytes);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        pages[0].runs,
+        [
+            ("Relay review", "Helvetica"),
+            ("Review delivery on Friday", "Helvetica"),
+            ("Internal draft", "Helvetica"),
+        ]
+    );
+    assert_eq!(
+        pages[1].runs,
+        [
+            ("Relay review", "Helvetica"),
+            ("Handoff", "Helvetica-Bold"),
+            ("Owner | Day", "Helvetica"),
+            ("Alex | Friday", "Helvetica"),
+            ("Internal draft", "Helvetica"),
+        ]
+    );
+
+    let layout = relay_layout(&bytes)?;
+    let export_page = |spec: &str| -> Result<_, PdfExportError> {
+        let options = PdfExportOptions {
+            page_selection: PdfPageSelection::parse(spec)?,
+            ..PdfExportOptions::default()
+        };
+        Ok(export_layout_pdf(&layout, &options)?.bytes)
+    };
+    let singles = [export_page("1")?, export_page("2")?];
+    for (index, single) in singles.iter().enumerate() {
+        let selected = relay_pages(single);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].runs, pages[index].runs);
+    }
+
+    // The old stream and resource-name checks still pass when only the
+    // second page's F2 points to the regular face.
+    {
+        let copy = misbind_heading(&proof.bytes, &pages[1]);
+        assert_eq!(copy.len(), full.len());
+        assert_eq!(
+            pdf_body(&copy).split_once("xref\n").expect("xref").1,
+            pdf_body(&full).split_once("xref\n").expect("xref").1
+        );
+        let changed = relay_pages(&copy);
+        assert_eq!(changed.len(), 2);
+        let streams = [changed[0].stream, changed[1].stream];
+        assert_eq!(streams, [pages[0].stream, pages[1].stream]);
+        assert_printed_runs(&streams);
+        assert_eq!(changed[0].runs, pages[0].runs);
+        let mut expected = pages[1].runs.clone();
+        expected[1] = ("Handoff", "Helvetica");
+        assert_eq!(changed[1].runs, expected);
+    }
+
+    assert_eq!(bytes, original);
+    assert_eq!(proof.bytes, full);
+    assert_eq!(singles, [export_page("1")?, export_page("2")?]);
+    let repeated = verify_roundtrip(&bytes).expect("repeat proof");
+    assert_eq!(repeated, proof);
+    assert_eq!(relay_pages(&repeated.bytes), pages);
     Ok(())
 }
