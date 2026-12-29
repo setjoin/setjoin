@@ -123,6 +123,19 @@ describe('statement parser', () => {
 		});
 	});
 
+	it.each([
+		ofx.replace('-12.30', '-12<!--split-->.30'),
+		ofx.replace('A1', 'A1<![CDATA[2]]>'),
+		ofx.replace('T1', 'T1<?split?>2')
+	])('rejects interrupted SGML values instead of importing only their prefix %#', input => {
+		expect(parseStatement('OFX', input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it('keeps the full amount across a comment in explicitly closed OFX XML', () => {
+		expect(parseStatement('OFX', xmlOfx.replace('17', '1<!--split-->7')))
+			.toMatchObject({ ok: true, lines: [{ amountMinor: 1700n }] });
+	});
+
 	it.each(['0', '+5.5:IST', '+14'])('preserves the OFX posted day with offset %s', zone => {
 		expect(parseStatement('OFX', ofx.replace('-5:EST', zone)))
 			.toMatchObject({ ok: true, lines: [{ date: '2024-02-29' }] });
