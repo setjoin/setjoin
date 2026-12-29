@@ -77,17 +77,29 @@ async fn seed(db: &WorkerPool, reader: &WorkerPool, clone: &str) {
         &[(&JOB.holder_id, Type::INT8), (&JOB.tenant_id, Type::INT8)],
     )
     .await;
-    one(
+    let mailbox = one(
         &mut tx,
-        "INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary,
-             message_copy_for_sent_as_enabled, message_copy_for_send_on_behalf_enabled)
-         SELECT $1,id,domain_id,email,display_name,'personal',true,true,false FROM users
-         WHERE id=$2 AND domain_id=$3 RETURNING id",
+        "INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+         SELECT $1,id,domain_id,email,display_name,'personal',true FROM users
+         WHERE id=$2 AND domain_id=$3
+         RETURNING message_copy_for_sent_as_enabled,message_copy_for_send_on_behalf_enabled",
         &[
             (&JOB.mailbox_id, Type::INT8),
             (&JOB.holder_id, Type::INT8),
             (&JOB.tenant_id, Type::INT8),
         ],
+    )
+    .await;
+    assert!(!mailbox.get::<_, bool>(0) && !mailbox.get::<_, bool>(1));
+    // Only a sharing administrator can change the paired defaults after creation.
+    one(
+        &mut tx,
+        "WITH manager AS (
+           INSERT INTO admin_role_groups(name,permissions,domain_scope)
+           VALUES ('Journey 7 Sent policy',ARRAY['sharing.manage'],$1) RETURNING id)
+         INSERT INTO admin_role_assignments(user_id,role_group_id)
+         SELECT $2,id FROM manager RETURNING id",
+        &[(&JOB.tenant_id, Type::INT8), (&JOB.holder_id, Type::INT8)],
     )
     .await;
     let job: [Param<'_>; 3] = [
@@ -148,17 +160,20 @@ fn properties() -> VerifiedProperties {
 
 async fn sent_policy(db: &WorkerPool, sent_as: bool, behalf: bool) {
     let mut tx = db.begin_read_write().await.unwrap();
+    let patch = json!({
+        "messageCopyForSentAsEnabled": sent_as,
+        "messageCopyForSendOnBehalfEnabled": behalf,
+    })
+    .to_string();
     one(
         &mut tx,
-        "UPDATE mailboxes SET message_copy_for_sent_as_enabled=$4,
-             message_copy_for_send_on_behalf_enabled=$5
-         WHERE id=$1 AND user_id=$2 AND domain_id=$3 RETURNING id",
+        "SELECT public.mail_delegation_policy_set($2,id,$4,'Journey 7 Sent policy')
+         FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3",
         &[
             (&JOB.mailbox_id, Type::INT8),
             (&JOB.holder_id, Type::INT8),
             (&JOB.tenant_id, Type::INT8),
-            (&sent_as, Type::BOOL),
-            (&behalf, Type::BOOL),
+            (&patch, Type::TEXT),
         ],
     )
     .await;
@@ -308,6 +323,8 @@ async fn exercise(worker: url::Url, clone: &str) {
     let db = WorkerPool::from_dsn(worker.as_str(), 1).unwrap();
     let reader = WorkerPool::from_dsn(worker.as_str(), 1).unwrap();
     seed(&db, &reader, clone).await;
+    let approved = (true, false);
+    sent_policy(&db, approved.0, approved.1).await;
     let writer = orchestrator(db);
     let (peer, frozen) = crash_after_publication();
     let source = inventory(&peer.source);
@@ -381,7 +398,6 @@ async fn exercise(worker: url::Url, clone: &str) {
     let mut fence = MailboxFence::restore(frozen.fence, frozen.version, None, &[]).unwrap();
     fence.cutover(frozen.version, signed, now).unwrap();
     assert_eq!(published, fence.version().unwrap());
-    let approved = (true, false);
     observe(&reader, &fence, approved).await;
 
     // Replay the same EWS receipts for every resume, never the new arrivals.
