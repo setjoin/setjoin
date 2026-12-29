@@ -474,6 +474,8 @@ mod fuzz_regressions {
         for declaration in [
             "Content-Type: text/plain\r\ncontent-type: multipart/mixed; boundary=c",
             "Content-Transfer-Encoding: 7bit\r\ncontent-transfer-encoding: base64",
+            "Content-Transfer-Encoding:",
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: \t",
             "Content-Type: multipart/mixed; boundary=c\r\nContent-Transfer-Encoding: base64",
         ] {
             let entity = format!(

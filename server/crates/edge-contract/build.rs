@@ -26,6 +26,16 @@ fn main() -> io::Result<()> {
         "Float64(f64)",
         "Float64(#[serde(serialize_with = \"crate::wire::finite_float\")] f64)",
     )?;
+    for field in [
+        "pub window: Option<RetroWindowInput>",
+        "pub required: Option<bool>",
+    ] {
+        replace_once(
+            &mut source,
+            field,
+            &format!("#[serde(deserialize_with = \"deserialize_optional_non_null\")]\n    {field}"),
+        )?;
+    }
     let bindings = "pub extra: BTreeMap<String, Option<String>>";
     replace_once(
         &mut source,

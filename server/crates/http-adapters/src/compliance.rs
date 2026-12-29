@@ -748,6 +748,13 @@ impl SearchJobs {
     }
 }
 
+fn address_literal(address: &str) -> String {
+    address
+        .replace('\\', r"\\")
+        .replace('%', r"\%")
+        .replace('_', r"\_")
+}
+
 /// Worker-credential eDiscovery search execution (moved out of `setjoin-compliance`
 /// so domain crates never touch `WorkerPool`).
 async fn execute_search_job(
@@ -793,7 +800,7 @@ async fn execute_search_job(
                 ));
             }
             if !query.from_addr.is_empty() {
-                values.push(query.from_addr);
+                values.push(address_literal(&query.from_addr));
                 clauses.push(format!(
                     "m.from_addr ILIKE '%' || ($1::text[])[{}] || '%'",
                     values.len()
@@ -967,6 +974,16 @@ mod tests {
     use super::WormConfig;
     use crate::configuration::Settings;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn non_kql_sender_escapes_ilike_wildcards_and_backslashes() {
+        assert_eq!(
+            super::address_literal(r"sales_50%\_east@example.test"),
+            r"sales\_50\%\\\_east@example.test"
+        );
+        assert_eq!(super::address_literal(r"team\"), r"team\\");
+        assert_eq!(super::address_literal("Ops+Mail"), "Ops+Mail");
+    }
 
     #[test]
     fn worm_config_from_settings_tracks_yaml_and_env_overrides() {

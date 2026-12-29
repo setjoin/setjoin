@@ -229,9 +229,6 @@ impl AcmeAccountKeyGuard {
     }
 
     fn require_current(&self, observed: &Binding) -> Result<(), Denial> {
-        if let Some(reason) = self.terminal {
-            return Err(reason);
-        }
         if !self.current.same_account(observed) {
             return Err(Denial::BindingMismatch);
         }
@@ -241,7 +238,7 @@ impl AcmeAccountKeyGuard {
         if self.current.thumbprint != observed.thumbprint {
             return Err(Denial::BindingMismatch);
         }
-        Ok(())
+        self.terminal.map_or(Ok(()), Err)
     }
 
     /// Recheck before signing. Supply independently authenticated evidence for
@@ -478,6 +475,43 @@ mod tests {
             );
         }
         assert_eq!(guard.check(&pin, Active(RSA), POLICY, 10), Ok(()));
+    }
+
+    #[test]
+    fn only_the_current_binding_receives_the_terminal_reason() {
+        let retired = binding(EC_PIN);
+        let mut guard = AcmeAccountKeyGuard::new(retired.clone(), 9).unwrap();
+        let pin = binding(RSA_PIN);
+        assert_eq!(
+            guard.confirm_rotation(&retired, pin.clone(), RSA, POLICY, 10),
+            Ok(())
+        );
+        assert_eq!(
+            guard.check(&pin, Status::Compromised, POLICY, 10),
+            Err(Denial::Compromised)
+        );
+        assert_eq!(
+            guard.check(&retired, Status::Unknown, POLICY, 11),
+            Err(Denial::RotatedOut)
+        );
+        for other in [
+            Binding::new(8, ACCOUNT, decode(RSA_PIN)).unwrap(),
+            Binding::new(7, [8; 32], decode(RSA_PIN)).unwrap(),
+            Binding::new(7, ACCOUNT, [1; 32]).unwrap(),
+        ] {
+            assert_eq!(
+                guard.check(&other, Status::Unknown, POLICY, 11),
+                Err(Denial::BindingMismatch)
+            );
+            assert_eq!(
+                guard.confirm_rotation(&other, pin.clone(), RSA, POLICY, 11),
+                Err(Denial::BindingMismatch)
+            );
+        }
+        assert_eq!(
+            guard.check(&pin, Active(RSA), POLICY, 11),
+            Err(Denial::Compromised)
+        );
     }
 
     #[test]

@@ -251,6 +251,7 @@ fn malformed_yaml_policies_cannot_silently_select_defaults() {
     for (section, field, valid) in [
         ("crypto", "algorithm_profile", "standard"),
         ("db", "encryption_key", key.as_str()),
+        ("audit", "hmac_key", key.as_str()),
         ("jwt", "mail_attachment_secret", key.as_str()),
         ("jwt", "mail_attachment_previous_secret", key.as_str()),
         ("jwt", "link_protect_token_previous_secret", key.as_str()),
@@ -274,6 +275,28 @@ fn malformed_yaml_policies_cannot_silently_select_defaults() {
             let host = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
             assert_eq!(host.string(&format!("{section}.{field}")), valid);
             host.validate_for(http).unwrap();
+        }
+    }
+}
+
+#[test]
+fn malformed_yaml_cannot_reset_boot_paths_or_drop_the_geoip_pin() {
+    for (section, field, valid) in [
+        ("config", "path", "custom.env".to_owned()),
+        ("geoip", "db_path", "operator.mmdb".to_owned()),
+        ("geoip", "db_sha256", "ab".repeat(32)),
+    ] {
+        let key = format!("{section}.{field}");
+        let name = format!("{section}_{field}").to_ascii_uppercase();
+        let overrides = [(name.clone(), valid.clone())];
+        for bad in ["{value: invalid}", "[invalid]", "null"] {
+            let yaml = format!("{section}:\n  {field}: {bad}\n");
+            assert_eq!(
+                HostConfig::parse_ordered(&yaml, &[]).err(),
+                Some(format!("{name} must be a scalar"))
+            );
+            let host = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
+            assert_eq!(host.explicit(&key).as_ref(), Some(&valid));
         }
     }
 }

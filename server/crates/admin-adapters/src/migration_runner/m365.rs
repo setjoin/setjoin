@@ -53,10 +53,12 @@ impl Scan {
 
 impl Snapshot {
     fn begin_page(&self, scan: &mut Scan, link: &str) -> Result<(), String> {
+        // Only the initial URL is ours. Graph may switch to users('id') on a pinned nextLink.
         if link.len() > 16 * 1024
-            || !link
-                .strip_prefix(self.collection.as_str())
-                .is_some_and(|q| q.starts_with('?'))
+            || (scan.pages.is_empty()
+                && !link
+                    .strip_prefix(self.collection.as_str())
+                    .is_some_and(|q| q.starts_with('?')))
             || scan.pages.len() >= 100_000
             || !scan.pages.insert(Sha256::digest(link.as_bytes()).into())
         {
@@ -870,6 +872,9 @@ fn graph_item(v: &Value, kind: ItemKind) -> Result<SourceItem, String> {
     item.object_id = id.into();
     item.version = optional_str(v, "changeKey")?.unwrap_or_default().into();
     if let Some(removed) = v.get("@removed") {
+        if !item.version.is_empty() {
+            validate_id(&item.version)?;
+        }
         if !matches!(s(removed, "reason"), "deleted" | "changed") {
             return Err("invalid Graph removal".into());
         }
@@ -1306,6 +1311,22 @@ mod tests {
     }
 
     #[test]
+    fn listing_accepts_odata_entity_keys_after_the_initial_page() -> Result<(), String> {
+        let snapshot = Snapshot {
+            collection: "https://graph.microsoft.com/v1.0/users/source/events".into(),
+            versions: BTreeMap::new(),
+        };
+        let first = format!("{}?$top=100", snapshot.collection);
+        let next = "https://graph.microsoft.com/v1.0/users('source')/events?$skiptoken=page2";
+        let mut scan = Scan::default();
+        assert!(snapshot.begin_page(&mut scan, next).is_err());
+        snapshot.begin_page(&mut scan, &first)?;
+        snapshot.begin_page(&mut scan, next)?;
+        assert!(snapshot.begin_page(&mut scan, next).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn listings_restart_and_reconcile_earlier_pages() -> Result<(), String> {
         for (cloud, scope) in [("global", "events"), ("china", "contacts")] {
             let kind = if scope == "events" {
@@ -1597,6 +1618,19 @@ mod tests {
         assert!(item.ics.contains("DTSTART:20250301T120000Z"));
         event["start"]["dateTime"] = json!("2025-02-29T12:00:00");
         assert!(graph_item(&event, ItemKind::Calendar).is_err());
+    }
+
+    #[test]
+    fn graph_removal_validates_supplied_change_keys() -> Result<(), String> {
+        let mut row = json!({"id":"x","@removed":{"reason":"deleted"}});
+        assert!(graph_item(&row, ItemKind::Mail)?.version.is_empty());
+        row["changeKey"] = json!("v1");
+        assert_eq!(graph_item(&row, ItemKind::Mail)?.version, "v1");
+        for key in ["", " v1", "v\n1", ".."] {
+            row["changeKey"] = json!(key);
+            assert!(graph_item(&row, ItemKind::Mail).is_err());
+        }
+        Ok(())
     }
 
     #[test]

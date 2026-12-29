@@ -21,6 +21,8 @@ pub(super) const IDENTITY_SECRET_ENV_KEYS: [&str; 3] = [
     "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
 ];
 
+const BOOT_FILE_ENV_KEYS: [&str; 3] = ["CONFIG_PATH", "GEOIP_DB_PATH", "GEOIP_DB_SHA256"];
+
 const SCOPED_SECRET_ENV_KEYS: [&str; 6] = [
     "MAIL_ATTACHMENT_TOKEN_SECRET",
     "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
@@ -177,6 +179,11 @@ impl HostConfig {
                 return Err("invalid startup environment name or value".into());
             }
             let name = key.replace('.', "_").to_ascii_uppercase();
+            if BOOT_FILE_ENV_KEYS.contains(&name.as_str())
+                && matches!(value, Value::Object(_) | Value::Array(_) | Value::Null)
+            {
+                return Err(format!("{name} must be a scalar"));
+            }
             if file_keys.contains(key) && SCOPED_SECRET_ENV_KEYS.contains(&name.as_str()) {
                 let secret = value.as_str().ok_or("scoped secret must be a string")?;
                 scoped_secrets.insert(name.clone(), secret.to_owned());
@@ -627,6 +634,7 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
             "WORM_RETENTION_DAYS",
             "CRYPTO_ALGORITHM_PROFILE",
             "DB_ENCRYPTION_KEY",
+            "AUDIT_HMAC_KEY",
             "JWT_LINK_PROTECT_TOKEN_VERSION",
             "SANDBOX_FAIL_MODE",
             "SMIME_ENCRYPT_ALGORITHM",
@@ -634,6 +642,7 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
         .contains(&name.as_str())
             || OPTIONAL_JWT_SECRETS.iter().any(|(env, _)| *env == name)
             || IDENTITY_SECRET_ENV_KEYS.contains(&name.as_str())
+            || BOOT_FILE_ENV_KEYS.contains(&name.as_str())
             || SCOPED_SECRET_ENV_KEYS.contains(&name.as_str())
         {
             out.insert(prefix.into(), value.clone());
@@ -715,6 +724,7 @@ impl HostConfig {
             }
             .into());
         }
+        self.policy_scalar("audit.hmac_key")?;
         if auth && profile == "smx" && get("sm2.private_key_file").is_empty() {
             return Err("SM2_PRIVATE_KEY_FILE is required for profile smx".into());
         }

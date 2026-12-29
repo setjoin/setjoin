@@ -126,6 +126,7 @@ struct Inner {
     reliable_open: watch::Receiver<bool>,
     negotiated: AtomicBool,
     negotiate_lock: tokio::sync::Mutex<()>,
+    server_left: AtomicBool,
     closed: CancellationToken,
     events: Arc<dyn RoomEvents>,
 }
@@ -136,6 +137,14 @@ type Sink = futures_util::stream::SplitSink<Socket, Message>;
 struct SignalSink(Arc<tokio::sync::Mutex<Sink>>);
 
 impl SignalSink {
+    async fn leave(&self) -> Result<(), LkError> {
+        self.send(Req::Leave(lk::LeaveRequest {
+            reason: lk::DisconnectReason::ClientInitiated as i32,
+            ..Default::default()
+        }))
+        .await
+    }
+
     async fn send(&self, message: Req) -> Result<(), LkError> {
         let request = lk::SignalRequest {
             message: Some(message),
@@ -251,9 +260,26 @@ async fn build_pc(
     Ok(Arc::new(pc))
 }
 
+fn decode_binary_signal(mut bytes: &[u8]) -> Result<lk::SignalResponse, LkError> {
+    // Prost merges oneof fields, so a later update could erase an earlier Leave.
+    let mut message = None;
+    while !bytes.is_empty() {
+        let (tag, wire) = prost::encoding::decode_key(&mut bytes).map_err(err)?;
+        let mut field = lk::SignalResponse::default();
+        field
+            .merge_field(tag, wire, &mut bytes, Default::default())
+            .map_err(err)?;
+        let Some(next) = field.message else { continue };
+        if message.replace(next).is_some() {
+            return Err(LkError("multiple LiveKit signal messages".into()));
+        }
+    }
+    Ok(lk::SignalResponse { message })
+}
+
 fn decode_signal(message: Message) -> Option<Result<lk::SignalResponse, LkError>> {
     let decoded = match message {
-        Message::Binary(bytes) => lk::SignalResponse::decode(bytes.as_ref()).map_err(err),
+        Message::Binary(bytes) => decode_binary_signal(bytes.as_ref()),
         Message::Text(text) => serde_json::from_str(text.as_str()).map_err(err),
         _ => return None,
     };
@@ -298,6 +324,12 @@ impl Room {
         };
         let half_built = started.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(inner) = half_built {
+            // A Leave during negotiation has no connected Room owner to answer it.
+            if inner.server_left.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout_at(deadline, inner.signal.leave()).await;
+                inner.shutdown().await;
+                return Err(failure);
+            }
             inner.shutdown().await;
         }
         // A diagnostic must not hold a stopping room's slot for another join timeout.
@@ -408,6 +440,7 @@ impl Room {
             reliable_open,
             negotiated: AtomicBool::new(false),
             negotiate_lock: tokio::sync::Mutex::new(()),
+            server_left: AtomicBool::new(false),
             closed: closed.clone(),
             events,
         });
@@ -451,11 +484,7 @@ impl Room {
 
     /// Leave the room (client initiated) and tear everything down.
     pub async fn disconnect(&self) {
-        let leave = Req::Leave(lk::LeaveRequest {
-            reason: lk::DisconnectReason::ClientInitiated as i32,
-            ..Default::default()
-        });
-        let _ = self.inner.signal.send(leave).await;
+        let _ = self.inner.signal.leave().await;
         self.inner.shutdown().await;
     }
 }
@@ -502,11 +531,11 @@ impl Inner {
     async fn wait_connected(&self, which: usize) -> Result<(), LkError> {
         let flag = self.connected[which].clone();
         for _ in 0..500 {
+            if self.closed.is_cancelled() || self.server_left.load(Ordering::SeqCst) {
+                break;
+            }
             if flag.load(Ordering::SeqCst) {
                 return Ok(());
-            }
-            if self.closed.is_cancelled() {
-                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -520,7 +549,10 @@ impl Inner {
         }
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let mut negotiated = false;
-        while tokio::time::Instant::now() < deadline && !self.closed.is_cancelled() {
+        while tokio::time::Instant::now() < deadline
+            && !self.closed.is_cancelled()
+            && !self.server_left.load(Ordering::SeqCst)
+        {
             if self.connected[0].load(Ordering::SeqCst)
                 && *self.lossy_open.borrow()
                 && *self.reliable_open.borrow()
@@ -666,7 +698,6 @@ async fn run_loop(
     participants: Arc<Participants>,
 ) {
     let mut pending = Pending::default();
-    let mut server_left = false;
     loop {
         tokio::select! {
             _ = inner.closed.cancelled() => break,
@@ -683,9 +714,8 @@ async fn run_loop(
                         handle_signal(&inner, &participants, &mut pending, response).await
                     }
                 };
-                if terminal && !server_left {
+                if terminal && !inner.server_left.swap(true, Ordering::SeqCst) {
                     // Keep the signal socket open for the owner's client Leave.
-                    server_left = true;
                     inner.events.on_disconnected();
                     let _ = inner.publisher.close().await;
                     let _ = inner.subscriber.close().await;
@@ -723,7 +753,7 @@ async fn run_loop(
     }
     let was_open = !inner.closed.is_cancelled();
     inner.shutdown().await;
-    if was_open && !server_left {
+    if was_open && !inner.server_left.load(Ordering::SeqCst) {
         inner.events.on_disconnected();
     }
 }
@@ -1029,6 +1059,25 @@ mod tests {
             decode_signal(valid).unwrap().unwrap().message,
             Some(Resp::Leave(_))
         ));
+    }
+
+    #[test]
+    fn binary_signals_allow_extensions_but_reject_multiple_messages() {
+        // Empty length-delimited fields for an extension, Leave and Update.
+        let extension = [0x7a_u8, 0];
+        let leave = [0x42, 0];
+        let update = [0x2a, 0];
+        let valid = Message::binary([extension, leave, extension].concat());
+        assert!(matches!(
+            decode_signal(valid).unwrap().unwrap().message,
+            Some(Resp::Leave(_))
+        ));
+        for fields in [[leave, update], [update, leave], [update, update]] {
+            assert!(matches!(
+                decode_signal(Message::binary(fields.concat())),
+                Some(Err(_))
+            ));
+        }
     }
 
     #[test]

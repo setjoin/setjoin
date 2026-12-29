@@ -426,6 +426,31 @@ impl AuthServer {
         };
         self.oidc_finish(&req, reply)
     }
+    fn oidc_consent_request<E>(
+        lookup: Result<Option<oidc::Authorization>, E>,
+    ) -> Result<oidc::Authorization, Response<Body>> {
+        match lookup {
+            Ok(Some(r)) if r.user().is_none() && !r.done() => Ok(r),
+            Ok(_) => Err(Self::failure(400, "Invalid authorization request", "")),
+            Err(_) => Err(Self::failure(
+                503,
+                "unable to verify authorization request",
+                "",
+            )),
+        }
+    }
+    fn oidc_callback_request<E>(
+        lookup: Result<Option<oidc::Authorization>, E>,
+    ) -> Result<oidc::Authorization, Response<Body>> {
+        match lookup {
+            Ok(Some(r)) => Ok(r),
+            Ok(None) => Err(Self::oidc_plain(400, "auth request not found")),
+            Err(_) => Err(Self::oidc_plain(
+                503,
+                "unable to verify authorization request",
+            )),
+        }
+    }
     fn oidc_callback_error(
         method: &Method,
         request: &oidc::Authorization,
@@ -484,10 +509,10 @@ impl AuthServer {
         let id = fields.get("id").map(String::as_str).unwrap_or("");
         let reply=async {
             if id.is_empty(){return Self::oidc_plain(400,"auth request callback is missing id");}
-            let request=match oidc::request(&self.auth_db,id).await {
-                Ok(Some(r))=>r,
-                Ok(None)=>return Self::oidc_plain(400,"auth request not found"),
-                Err(_)=>return Self::oidc_plain(400,"auth request not found"),
+            let lookup = oidc::request(&self.auth_db, id).await;
+            let request = match Self::oidc_callback_request(lookup) {
+                Ok(r) => r,
+                Err(reply) => return reply,
             };
             if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found");}
             if !request.done(){return Self::oidc_callback_error(req.method(),&request,"interaction_required","Unfortunately, the user may be not logged in and/or additional interaction is required.");}
@@ -600,9 +625,10 @@ impl AuthServer {
                 return invalid();
             }
 
-            let pending = match oidc::request(&self.auth_db, id).await {
-                Ok(Some(r)) if r.user().is_none() && !r.done() => r,
-                _ => return invalid(),
+            let lookup = oidc::request(&self.auth_db, id).await;
+            let pending = match Self::oidc_consent_request(lookup) {
+                Ok(r) => r,
+                Err(reply) => return reply,
             };
             if Self::oidc_reauth_required(&session, &pending).is_some() {
                 return login();
@@ -718,10 +744,10 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
                 )),
             );
         }
-        let pending = match oidc::request(&self.auth_db, id).await {
-            Ok(Some(r)) if r.user().is_none() && !r.done() => r,
-            Ok(_) => return invalid(),
-            Err(_) => return Self::failure(503, "unable to verify authorization request", ""),
+        let lookup = oidc::request(&self.auth_db, id).await;
+        let pending = match Self::oidc_consent_request(lookup) {
+            Ok(r) => r,
+            Err(reply) => return reply,
         };
         if let Some(detail) = Self::oidc_reauth_required(&session, &pending) {
             return Self::failure(401, detail, "");
@@ -892,7 +918,41 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
 
 #[cfg(test)]
 mod authorization_tests {
-    use super::{code_response_mode_error, reauth_reason};
+    use super::{code_response_mode_error, reauth_reason, AuthServer};
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn lookup_failure_is_distinct_from_a_missing_request() -> Result<(), crate::Error> {
+        let fault = || Err("store diagnostic");
+        for (result, content_type) in [
+            (
+                AuthServer::oidc_consent_request(fault()),
+                "application/problem+json",
+            ),
+            (
+                AuthServer::oidc_callback_request(fault()),
+                "text/plain; charset=utf-8",
+            ),
+        ] {
+            let reply = result.err().ok_or("accepted a failed lookup")?;
+            assert_eq!(reply.status(), 503);
+            assert_eq!(reply.headers()["content-type"], content_type);
+            assert!(!reply.headers().contains_key("location"));
+            assert!(!reply.headers().contains_key("set-cookie"));
+            let raw = reply.into_body().collect().await?.to_bytes();
+            let text = std::str::from_utf8(&raw)?;
+            assert!(text.contains("unable to verify authorization request"));
+            assert!(!text.contains("store diagnostic"));
+        }
+        for result in [
+            AuthServer::oidc_consent_request(Ok::<_, ()>(None)),
+            AuthServer::oidc_callback_request(Ok::<_, ()>(None)),
+        ] {
+            let reply = result.err().ok_or("accepted a missing request")?;
+            assert_eq!(reply.status(), 400);
+        }
+        Ok(())
+    }
 
     #[test]
     fn zero_max_age_keeps_fresh_login_valid_through_consent() {

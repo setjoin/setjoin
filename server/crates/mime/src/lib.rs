@@ -173,11 +173,11 @@ fn entity_content_type(fields: &[u8]) -> Result<&[u8], WordError> {
     if types.next().is_some() || encodings.next().is_some() {
         return Err(WordError::Invalid);
     }
-    if is_multipart(content)
-        && encoding.is_some_and(|value| {
-            value.is_empty() || TransferEncoding::parse(value) != Ok(TransferEncoding::Identity)
-        })
-    {
+    if encoding.is_some_and(|value| {
+        value.is_empty()
+            || (is_multipart(content)
+                && TransferEncoding::parse(value) != Ok(TransferEncoding::Identity))
+    }) {
         return Err(WordError::Invalid);
     }
     Ok(content)

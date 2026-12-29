@@ -2470,6 +2470,44 @@ fn main_part_requires_one_recognized_internal_office_relationship() {
         &assess(&duplicate, word_document()),
         AdmissionReason::InvalidXml,
     );
+    let conflicting_id = link(1, REL_NS, "Internal")
+        + &format!(
+            r#"<Relationship Id="rId1" Type="{REL_NS}/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#
+        );
+    assert_blocked(
+        &assess(&conflicting_id, word_document()),
+        AdmissionReason::InvalidXml,
+    );
+}
+
+#[test]
+fn relationships_require_complete_fields_and_unique_ids_per_part() {
+    let assess = |second: &str| {
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}">
+                <Relationship Id="rId1" Type="{REL_NS}/hyperlink" Target="https://example.invalid/a" TargetMode="External"/>
+                <Relationship {second}/>
+            </Relationships>"#
+        );
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", rels.as_bytes())]);
+        run("links.docx", &bytes)
+    };
+    let link = format!(
+        r#"Id="rId2" Type="{REL_NS}/hyperlink" Target="https://example.invalid/b" TargetMode="External""#
+    );
+    // The package root also uses rId1. IDs are local to each relationships part.
+    assert_eq!(assess(&link).outcome, AdmissionOutcome::Editable);
+    for invalid in [
+        link.replace("rId2", "rId1"),
+        link.replace("rId2", "rId&#49;"),
+        link.replace(r#"Id="rId2""#, ""),
+        link.replace("rId2", " "),
+        link.replace(&format!(r#"Type="{REL_NS}/hyperlink""#), ""),
+        link.replace(r#"Target="https://example.invalid/b""#, ""),
+        link.replace("External", "Unknown"),
+    ] {
+        assert_blocked(&assess(&invalid), AdmissionReason::InvalidXml);
+    }
 }
 
 #[test]

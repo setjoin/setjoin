@@ -15,10 +15,12 @@ pub(super) struct Element {
 }
 
 impl Element {
+    pub fn optional_attr(&self, name: &str) -> Option<&str> {
+        self.attrs.get(name).map(String::as_str)
+    }
+
     pub fn attr(&self, name: &str) -> Result<&str, String> {
-        self.attrs
-            .get(name)
-            .map(String::as_str)
+        self.optional_attr(name)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("missing EWS {name} attribute"))
     }
