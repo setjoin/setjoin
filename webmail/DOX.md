@@ -4519,8 +4519,10 @@ is a pure, default-OFF Stage 0 model with [synthetic tests](src/lib/migration/ex
 Every source ID needs a verified export and exactly one disposition. Each
 unmigrated object needs an approved read-only evidence path, unchanged access,
 an owner and a renewal date valid through the review day. An exit request
-also requires stop and recovery receipts within the rollback limit, rejection
-of a late write from an old device and a historical permissions check.
+also requires stop and recovery receipts within the rollback limit and a
+historical permissions check. The rejected write from an old device must occur
+strictly after the stop and before recovery, as in the
+[offline evidence check](../scripts/qualify/migration_exit_drill.py).
 Admin and member reviews can still record observation or rollback after a
 failed drill. No outcome recommends retirement, authorizes writes or retires the source.
 

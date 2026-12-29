@@ -107,6 +107,30 @@ describe('H14 synthetic exit drill and source retention', () => {
 		}
 	});
 
+	it.each([drill.stoppedAt, drill.restoredAt, '2024-06-15T00:01:01Z'])(
+		'blocks exit but preserves observation and rollback for a rejected write outside the stop window at %s',
+		oldDeviceWriteAt => {
+			const input = { ...batch, drill: { ...drill, oldDeviceWriteAt } };
+			expect(build(input, asOf)).toMatchObject({
+				exitBlockers: ['late-write-not-rejected'], reviewTarget: null, syntheticDecision: 'pending'
+			});
+			for (const decision of ['observe', 'rollback'] as const) {
+				const fallback = { ...input, decision };
+				expect(build(fallback, asOf, reviewsFor(fallback))).toMatchObject({
+					exitBlockers: ['late-write-not-rejected'], syntheticDecision: decision,
+					retirementRecommended: false, canRetireSource: false
+				});
+			}
+		}
+	);
+
+	it('allows a rejected write one second inside either boundary', () => {
+		for (const oldDeviceWriteAt of ['2024-06-14T23:59:01Z', '2024-06-15T00:00:59Z']) {
+			const input = { ...batch, drill: { ...drill, oldDeviceWriteAt } };
+			expect(build(input, asOf, reviewsFor(input)).syntheticDecision).toBe('request-source-exit');
+		}
+	});
+
 	it('rejects reversed, impossible, future and over-budget recoveries', () => {
 		for (const change of [
 			{ restoredAt: drill.stoppedAt }, { restoredAt: '2024-06-14T23:58:59Z' },

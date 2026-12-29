@@ -125,7 +125,8 @@ function assessDrill(drill: Partial<ExitDrill>, asOf: string) {
 	const lateWrite = timestamp(drill.oldDeviceWriteAt, asOf);
 	if (stop === null || !identifier(drill.stopReceipt)) issues.push('missing-stop');
 	if (restore === null || !identifier(drill.restoreReceipt)) issues.push('missing-recovery');
-	if (lateWrite === null || stop === null || lateWrite <= stop
+	if (lateWrite === null || stop === null || restore === null
+		|| lateWrite <= stop || lateWrite >= restore
 		|| !identifier(drill.oldDeviceWriteReceipt) || drill.oldDeviceWrite !== 'rejected') {
 		issues.push('late-write-not-rejected');
 	}
