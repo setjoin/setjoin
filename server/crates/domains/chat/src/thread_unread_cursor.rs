@@ -157,7 +157,7 @@ impl UnreadCursor {
 
     /// Keep only the newest version per ID. Deletion wins equal sequences.
     /// Never evict a pending tombstone to make room for another message.
-    pub fn reconcile(&mut self, access: Access, row: Message) -> Result<bool, CursorError> {
+    pub fn reconcile(&mut self, access: Access, mut row: Message) -> Result<bool, CursorError> {
         self.authorize(access)?;
         if row.scope != self.scope {
             return Err(CursorError::Denied);
@@ -169,7 +169,7 @@ impl UnreadCursor {
                     && id != row.message_id
                     && self.scope.thread_root.is_none_or(|root| root == id)
             }
-            Parent::Unavailable => false,
+            Parent::Unavailable => self.scope.thread_root.is_none(),
         };
         if !in_scope || row.message_id <= 0 || !(1..=self.change_seq).contains(&row.seq) {
             return Err(CursorError::InvalidMessage);
@@ -178,8 +178,14 @@ impl UnreadCursor {
             return Ok(false);
         }
         if let Some(old) = self.pending.get(&row.message_id) {
+            // A visible reply can lose its parent projection. Keep any known
+            // parent ID so a later refresh cannot move it to another thread.
             if row.parent != old.parent {
-                return Err(CursorError::InvalidMessage);
+                match (old.parent, row.parent) {
+                    (Parent::ReplyTo(_), Parent::Unavailable) => row.parent = old.parent,
+                    (Parent::Unavailable, Parent::ReplyTo(_)) => {}
+                    _ => return Err(CursorError::InvalidMessage),
+                }
             }
             if row.seq < old.seq || (row.seq == old.seq && (old.deleted || !row.deleted)) {
                 return Ok(false);
@@ -313,6 +319,45 @@ mod tests {
             assert_eq!(counts(&mut cursor, auth)?, (expected.0 - 1, 1));
             assert_eq!(cursor.receipt(auth)?.read_through, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn detached_replies_count_channel_mentions_and_keep_delete_order() -> Result<(), CursorError> {
+        let auth = access(CHANNEL);
+        let mut cursor = UnreadCursor::new(CHANNEL, auth, 0)?;
+        let detached = Message {
+            parent: Parent::Unavailable,
+            ..message(CHANNEL, 11, 8)
+        };
+        assert!(cursor.reconcile(auth, detached)?);
+        assert_eq!(counts(&mut cursor, auth)?, (0, 1));
+        let reply = Message {
+            parent: Parent::ReplyTo(10),
+            seq: 9,
+            ..detached
+        };
+        assert!(cursor.reconcile(auth, reply)?);
+        let deleted = Message {
+            deleted: true,
+            seq: 9,
+            ..detached
+        };
+        assert!(cursor.reconcile(auth, deleted)?);
+        assert!(!cursor.reconcile(auth, reply)?);
+        assert!(!cursor.reconcile(auth, detached)?);
+        for parent in [Parent::Root, Parent::ReplyTo(12)] {
+            let moved = Message {
+                parent,
+                seq: 10,
+                ..reply
+            };
+            assert_eq!(
+                cursor.reconcile(auth, moved),
+                Err(CursorError::InvalidMessage)
+            );
+        }
+        assert_eq!(counts(&mut cursor, auth)?, (0, 0));
         Ok(())
     }
 

@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{timeout, timeout_at, Instant},
@@ -69,6 +69,23 @@ pub struct PeerStream {
     writer: tokio::sync::Mutex<Writer>,
     closed: CancellationToken,
     slot: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+// Count bytes consumed by read_exact, including when its future is cancelled.
+const FRAME_BUDGET: u64 = 4 + wire::MAX_FRAME_LEN as u64;
+
+struct FrameRead<'a> {
+    stream: &'a PeerStream,
+    reader: Take<&'a mut Reader>,
+    complete: bool,
+}
+
+impl Drop for FrameRead<'_> {
+    fn drop(&mut self) {
+        if !self.complete && self.reader.limit() < FRAME_BUDGET {
+            self.stream.close();
+        }
+    }
 }
 
 pub(super) struct FrameWriter<'a> {
@@ -130,12 +147,20 @@ impl PeerStream {
     /// Serialize reads so a second concurrent caller waits.
     pub async fn read_frame(&self) -> Result<Frame, WireError> {
         let mut r = self.reader.lock().await;
+        let mut frame = FrameRead {
+            stream: self,
+            reader: (&mut *r).take(FRAME_BUDGET),
+            complete: false,
+        };
         tokio::select! {
             biased;
             _ = self.closed.cancelled() => {
                 Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()))
             }
-            f = wire::read_frame(&mut *r) => f,
+            f = wire::read_frame(&mut frame.reader) => {
+                frame.complete = f.is_ok();
+                f
+            }
         }
     }
 
@@ -513,7 +538,7 @@ pub async fn listen(
         tokio::spawn(async move {
             let _hs = hs;
             let enabled = || !ctx.is_cancelled() && flags.federation_enabled();
-            let result = accept_with_hello(
+            let handshake = accept_with_hello(
                 conn,
                 tls,
                 &lookup,
@@ -521,8 +546,12 @@ pub async fn listen(
                 db.as_ref(),
                 &scope,
                 &bounds,
-            )
-            .await;
+            );
+            let result = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return,
+                result = handshake => result,
+            };
             match result {
                 Ok(stream) if enabled() => {
                     stream.attach_slot(cs);

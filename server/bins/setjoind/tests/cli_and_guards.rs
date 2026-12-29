@@ -107,17 +107,19 @@ async fn non_unicode_environment_is_refused_without_echoing_input() {
     use std::os::unix::ffi::OsStrExt;
 
     let key = OsStr::new("GATEWAY_MAX_CONNECTIONS");
+    let selector = OsStr::new("SETJOIND_SUBSYSTEMS");
     let invalid = OsStr::from_bytes(b"invalid-marker-\xff");
     for (name, value) in [
         (key, invalid),
         (invalid, key),
+        (selector, invalid),
         (OsStr::new("NOTIFY_SOCKET"), invalid),
         (OsStr::new("LISTEN_PID"), invalid),
         (OsStr::new("LISTEN_FDS"), invalid),
         (OsStr::new("LISTEN_FDNAMES"), invalid),
     ] {
         let mut child = Command::new(common::setjoind_bin())
-            .arg("--subsystems=http")
+            .args((name != selector).then_some("--subsystems=http"))
             .env_clear()
             .env(name, value)
             .stderr(std::process::Stdio::piped())

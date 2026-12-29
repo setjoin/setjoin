@@ -73,15 +73,20 @@ async fn wait(
     mut changes: Option<Receiver<MailboxChange>>,
     qresync: bool,
 ) -> Result<(), LineError> {
-    loop {
+    let result = loop {
         // Conn keeps partial lines in its own buffer across cancelled reads.
         tokio::select! {
             biased;
             line = conn.read_line() => {
-                if line?.strip_suffix(b"\r\n").is_some_and(|text| {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(LineError::TooLong) => break Err(LineError::TooLong),
+                    Err(LineError::Closed) => return Err(LineError::Closed),
+                };
+                if line.strip_suffix(b"\r\n").is_some_and(|text| {
                     text.trim_ascii().eq_ignore_ascii_case(b"DONE")
                 }) {
-                    break;
+                    break Ok(());
                 }
             }
             change = next_change(&mut changes) => match change {
@@ -90,10 +95,10 @@ async fn wait(
                 Err(RecvError::Lagged(_)) => return lagged(conn).await,
             }
         }
-    }
+    };
 
-    // DONE can win while removals are queued. Finish just that backlog
-    // before the next FETCH, without letting new arrivals delay completion.
+    // Both DONE and a recoverable overflow can race queued removals.
+    // Finish just that backlog before accepting the next FETCH.
     if let Some(mut receiver) = changes {
         for _ in 0..receiver.len() {
             match receiver.try_recv() {
@@ -103,7 +108,7 @@ async fn wait(
             }
         }
     }
-    Ok(())
+    result
 }
 
 async fn send_change(
@@ -261,6 +266,54 @@ mod tests {
                     "* 4 EXISTS\r\n* VANISHED 17\r\n* 3 EXISTS\r\n"
                 } else {
                     "* 4 EXISTS\r\n* 2 EXPUNGE\r\n* 3 EXISTS\r\n"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_idle_line_drains_removals_or_closes_on_lag() {
+        for lagged in [false, true] {
+            let (mut conn, mut client) = pair().await;
+            let (tx, rx) = broadcast::channel(1);
+            let mut wire = vec![b'x'; crate::conn::MAX_LINE];
+            wire.extend_from_slice(b"\r\nf FETCH 1 (UID)\r\n");
+            // A short read at EOF leaves the entire pipeline buffered, so the
+            // overflow and the notification are ready on the same poll.
+            let send = async {
+                client.get_mut().write_all(&wire).await.unwrap();
+                client.get_mut().shutdown().await.unwrap();
+            };
+            let ((), read) = tokio::join!(send, conn.read_exact(wire.len() + 1));
+            assert!(matches!(read, Err(LineError::Closed)));
+            if lagged {
+                tx.send(MailboxChange::Exists(2)).unwrap();
+            }
+            tx.send(MailboxChange::Expunge {
+                sequence: NonZeroU32::new(1).unwrap(),
+                uid: NonZeroU32::new(17).unwrap(),
+            })
+            .unwrap();
+            let result = wait(&mut conn, Some(rx), false).await;
+            if lagged {
+                assert!(matches!(result, Err(LineError::Closed)));
+            } else {
+                assert!(matches!(result, Err(LineError::TooLong)));
+                assert_eq!(conn.read_line().await.ok().as_deref(), Some(&b"\r\n"[..]));
+                assert_eq!(
+                    conn.read_line().await.ok().as_deref(),
+                    Some(&b"f FETCH 1 (UID)\r\n"[..])
+                );
+            }
+            drop(conn);
+            let mut replies = String::new();
+            client.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                if lagged {
+                    "* BYE Mailbox changes lost, reconnect to resynchronize\r\n"
+                } else {
+                    "* 1 EXPUNGE\r\n"
                 }
             );
         }

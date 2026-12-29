@@ -193,25 +193,25 @@ impl Activity {
     pub(crate) async fn expired(&self) {
         let mut receiver = self.state.subscribe();
         loop {
-            let deadline = {
-                let state = receiver.borrow_and_update();
-                state
-                    .header
-                    .into_iter()
-                    .chain(state.pending_write)
-                    .chain(
-                        state.requests.values().flat_map(|request| {
+            let deadline =
+                {
+                    let state = receiver.borrow_and_update();
+                    state
+                        .header
+                        .into_iter()
+                        .chain(state.pending_write)
+                        .chain(state.unflushed_write)
+                        .chain(state.requests.values().flat_map(|request| {
                             request.read.into_iter().chain(Some(request.write))
-                        }),
-                    )
-                    .chain(
-                        (state.requests.is_empty()
-                            && (state.pending_write.is_none() || state.unflushed_write.is_none())
-                            && state.header.is_none())
-                        .then_some(deadline(state.idle_since, self.limits.idle)),
-                    )
-                    .min()
-            };
+                        }))
+                        .chain(
+                            (state.requests.is_empty()
+                                && state.unflushed_write.is_none()
+                                && state.header.is_none())
+                            .then_some(deadline(state.idle_since, self.limits.idle)),
+                        )
+                        .min()
+                };
             match deadline {
                 Some(deadline) if deadline <= Instant::now() => return,
                 Some(deadline) => tokio::select! {
@@ -532,6 +532,28 @@ mod tests {
         let activity = Activity::new(limits);
         activity.expired().await;
         assert_eq!(Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_empty_response_keeps_original_deadline_before_first_socket_write() {
+        for idle in [Duration::from_secs(2), Duration::from_secs(30)] {
+            let limits = HttpLimits {
+                write: Duration::from_secs(10),
+                idle,
+                ..HttpLimits::default()
+            };
+            let activity = Activity::new(limits);
+            activity.input(true);
+            let start = Instant::now();
+            let (request, _) = activity.start(true);
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let response = ResponseBody::new(Body::default(), request);
+            assert!(response.is_end_stream());
+
+            activity.expired().await;
+            let budget = limits.write;
+            assert!((budget..=budget + Duration::from_millis(1)).contains(&start.elapsed()));
+        }
     }
 
     #[tokio::test(start_paused = true)]
