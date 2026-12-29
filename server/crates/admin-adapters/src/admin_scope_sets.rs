@@ -164,9 +164,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                 return c.problem(403, "Forbidden", &id);
             };
             if !matches!(what, Action::List | Action::Get)
-                && r.headers()
-                    .get("x-audit-reason")
-                    .is_none_or(|v| v.as_bytes().is_empty())
+                && crate::admin_identity::missing_audit_reason(r.headers())
             {
                 if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                     &factory,

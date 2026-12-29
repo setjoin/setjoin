@@ -492,10 +492,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             | transitions::Op::RollbackPreview
                             | transitions::Op::Retry
                     ))
-            ) && r
-                .headers()
-                .get("x-audit-reason")
-                .is_none_or(|v| v.as_bytes().is_empty())
+            ) && crate::admin_identity::missing_audit_reason(r.headers())
             {
                 if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                     &factory,
@@ -1703,7 +1700,7 @@ pub(crate) fn body_refusal(
 
 /// Go's `identityExpectedGeneration`.
 fn expected_generation(r: &Request<Body>, body: &str) -> Result<i64, (u16, &'static str)> {
-    let Some(value) = body.parse::<i64>().ok().filter(|n| *n > 0) else {
+    let Some(value) = parse_generation(body) else {
         return Err((400, "invalid expectedGeneration"));
     };
     if header_text(r, "if-match").trim() != format!("\"{body}\"") {
@@ -1829,20 +1826,42 @@ pub(crate) fn raw_json_as(
 }
 
 /// Use only canonical positive decimal generations for strong ETags.
-fn positive_generation(raw: &str, key: &str) -> Option<String> {
+pub(crate) fn parse_generation(text: &str) -> Option<i64> {
+    let number = text.parse::<i64>().ok()?;
+    (number > 0 && text == number.to_string()).then_some(number)
+}
+
+pub(crate) fn positive_generation(raw: &str, key: &str) -> Option<String> {
     let value: serde_json::Value = setjoin_http_wire::input::parse_json(raw.as_bytes()).ok()?;
     let generation = value.as_object()?.get(key)?.as_str()?;
-    let number = generation.parse::<i64>().ok()?;
-    (number > 0 && generation == number.to_string()).then(|| generation.to_owned())
+    parse_generation(generation)?;
+    Some(generation.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{raw_json_as, read_secret, SecretError};
+    use super::{expected_generation, raw_json_as, read_secret, SecretError};
     use crate::problems::response_projection::{context, REQUEST_ID};
     use bytes::Bytes;
     use http_body_util::{BodyExt, StreamBody};
     use hyper::{body::Frame, Method, Request};
+
+    #[test]
+    fn generation_fence_rejects_matching_numeric_aliases() -> Result<(), crate::BoxError> {
+        for (body, tag, expected) in [
+            ("7", r#""7""#, Ok(7)),
+            ("07", r#""07""#, Err(400)),
+            ("+7", r#""+7""#, Err(400)),
+            ("7", r#""07""#, Err(412)),
+            ("7", r#"W/"7""#, Err(412)),
+        ] {
+            let req = Request::builder()
+                .header("if-match", tag)
+                .body(Default::default())?;
+            assert_eq!(expected_generation(&req, body).map_err(|e| e.0), expected);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn conditional_reads_match_weak_tags_and_wildcards() -> Result<(), crate::BoxError> {
