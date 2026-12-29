@@ -52,6 +52,8 @@ export function validateEasSync(snapshot: unknown): SyncStatus {
 			if (serverToDevice > 0n) confirmed++;
 			rows.push({ scope, deviceToServer, serverToDevice });
 		}
+		const current = own(snapshot, 'revoked');
+		if (current !== false) return { state: current === true ? 'revoked' : 'unavailable' };
 		return { state: 'reported', rows, confirmed };
 	} catch {
 		// An unreadable field invalidates the entire snapshot.

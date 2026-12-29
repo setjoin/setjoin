@@ -30,6 +30,22 @@ describe('validateEasSync', () => {
 		expect(read).not.toHaveBeenCalled();
 	});
 
+	it('withholds all checkpoints if revocation changes during the last read', () => {
+		const report = {
+			...snapshot,
+			revoked: false,
+			contacts: {
+				deviceToServer: 7,
+				get serverToDevice() {
+					report.revoked = true;
+					return 8;
+				}
+			}
+		};
+
+		expect(validateEasSync(report)).toEqual({ state: 'revoked' });
+	});
+
 	it('requires an explicit own revocation flag and complete own direction pairs', () => {
 		for (const value of [
 			null, undefined, false, {}, [], Object.assign([], snapshot),
