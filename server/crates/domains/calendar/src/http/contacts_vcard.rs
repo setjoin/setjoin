@@ -175,7 +175,17 @@ fn day(s: &str) -> Option<String> {
 
 /// Go's `parseVCard`; `Err` carries the error text.
 pub fn parse(data: &str) -> Result<VCard, String> {
-    parse_lines(unfold(data))
+    parse_for_import(data, false)
+}
+
+fn is_birthday_property(upper_line: &str) -> bool {
+    let name = upper_line.split([';', ':']).next().unwrap_or_default();
+    name.rsplit('.').next() == Some("BDAY")
+}
+
+/// On overwrite an ignored birthday would erase the previously stored date.
+pub(super) fn parse_for_import(data: &str, overwrite: bool) -> Result<VCard, String> {
+    parse_lines(unfold(data), overwrite)
 }
 
 #[derive(PartialEq, Eq)]
@@ -224,11 +234,12 @@ pub(super) fn parse_resource(data: &str) -> Result<VCard, String> {
         return Err("expected one complete vCard".into());
     }
     // Only the fields remain. A group named EMAIL or TEL is not a property.
-    parse_lines(lines)
+    parse_lines(lines, false)
 }
 
-fn parse_lines(lines: impl IntoIterator<Item = String>) -> Result<VCard, String> {
+fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Result<VCard, String> {
     let mut vc = VCard::default();
+    let mut unsupported_birthday = false;
     for line in lines {
         let line = line.as_str();
         let up = upper(line);
@@ -253,7 +264,12 @@ fn parse_lines(lines: impl IntoIterator<Item = String>) -> Result<VCard, String>
         } else if up.starts_with("BDAY:") {
             if let Some(d) = day(after_colon()) {
                 vc.birthday = Some(d);
+            } else if overwrite {
+                unsupported_birthday = true;
             }
+        } else if overwrite && is_birthday_property(&up) {
+            // Grouped or parameterized properties are not read by this importer.
+            unsupported_birthday = true;
         } else if up.starts_with("ANNIVERSARY:") {
             if let Some(d) = day(after_colon()) {
                 vc.anniversary = Some(d);
@@ -299,6 +315,12 @@ fn parse_lines(lines: impl IntoIterator<Item = String>) -> Result<VCard, String>
     }
     if vc.uid.is_empty() {
         return Err("missing UID".into());
+    }
+    if unsupported_birthday {
+        return Err(format!(
+            "contact {}: unsupported birthday (use BDAY:YYYYMMDD)",
+            vc.uid
+        ));
     }
     Ok(vc)
 }
@@ -570,6 +592,45 @@ mod tests {
             }
         );
         assert_eq!(parse("FN:x").unwrap_err(), "missing UID");
+    }
+
+    #[test]
+    fn overwrite_rejects_explicit_birthdays_the_importer_would_drop() {
+        for property in [
+            "BDAY:--0229",
+            "bDa\r\n y:--02\r\n\t29",
+            "BDAY;VALUE=date:--0229",
+            "item1.BDAY:--0229",
+            "item2.bday;VALUE=text:February 29",
+            "BDAY;VALUE=date:20000229",
+            "BDAY:19000229",
+            "BDAY:",
+        ] {
+            let wire = format!("BEGIN:VCARD\r\n{property}\r\nUID:one\r\nFN:Lee\r\nEND:VCARD\r\n");
+            assert_eq!(parse(&wire).unwrap().birthday, None, "{property}");
+            assert_eq!(
+                parse_for_import(&wire, true).unwrap_err(),
+                "contact one: unsupported birthday (use BDAY:YYYYMMDD)",
+                "{property}"
+            );
+        }
+        for properties in [
+            "BDAY:20000229\r\nBDAY:--0229",
+            "BDAY:--0229\r\nBDAY:20000229",
+        ] {
+            let wire = format!("UID:one\r\n{properties}");
+            assert!(parse_for_import(&wire, true).is_err());
+        }
+    }
+
+    #[test]
+    fn overwrite_accepts_supported_or_absent_birthdays() {
+        let card = parse_for_import("UID:one\r\nbDaY:2000\r\n 0229", true).unwrap();
+        assert_eq!(card.birthday.as_deref(), Some("2000-02-29"));
+        let other = "UID:two\r\nX-BDAY:--0229\r\nNOTE:BDAY:--0229\r\nANNIVERSARY:19920304";
+        let card = parse_for_import(other, true).unwrap();
+        assert_eq!(card.birthday, None);
+        assert_eq!(card.anniversary.as_deref(), Some("1992-03-04"));
     }
 
     #[test]

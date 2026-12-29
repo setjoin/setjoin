@@ -558,7 +558,7 @@ async fn import_vcf(
     let (mut imported, mut skipped, mut errors) = (0, 0, Vec::new());
     let mut cards = Vec::new();
     for block in vcard::split(&data) {
-        match vcard::parse(&block) {
+        match vcard::parse_for_import(&block, strategy == "overwrite") {
             Ok(card) => cards.push(card),
             Err(e) => errors.push(format!("vcard parse: {e}")),
         }
