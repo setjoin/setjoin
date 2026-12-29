@@ -39,6 +39,19 @@ function hasDataValue(value: object, key: PropertyKey, expected: unknown): boole
 	return descriptor !== undefined && Object.hasOwn(descriptor, 'value') && descriptor.value === expected;
 }
 
+function readDataProperty(value: object, key: PropertyKey): PropertyDescriptor | undefined {
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	if (!descriptor || !Object.hasOwn(descriptor, 'value')) return undefined;
+	const item: unknown = Reflect.get(value, key);
+	if (item === descriptor.value) return descriptor;
+	// Svelte can wrap a nested object on first read. Its data descriptor must now agree.
+	if (item !== null && typeof item === 'object' && descriptor.value !== null && typeof descriptor.value === 'object') {
+		const wrapped = Object.getOwnPropertyDescriptor(value, key);
+		if (wrapped && Object.hasOwn(wrapped, 'value') && wrapped.value === item) return wrapped;
+	}
+	return undefined;
+}
+
 function matchesRecord(value: unknown, snapshot: object): boolean {
 	const keys = Object.keys(snapshot);
 	try {
@@ -54,11 +67,9 @@ function readRecord(value: unknown, keys: readonly string[]): Record<string, unk
 	const record: Record<string, unknown> = Object.create(null);
 	for (const key of keys) {
 		// A proxy read can change the next property. Check each descriptor immediately before use.
-		const descriptor = Object.getOwnPropertyDescriptor(value, key);
-		if (!descriptor || !Object.hasOwn(descriptor, 'value')) return undefined;
-		const item: unknown = Reflect.get(value, key);
-		if (item !== descriptor.value) return undefined;
-		record[key] = item;
+		const descriptor = readDataProperty(value, key);
+		if (!descriptor) return undefined;
+		record[key] = descriptor.value;
 	}
 	return hasExactKeys(value, keys) ? record : undefined;
 }
@@ -126,9 +137,8 @@ function validateFields(input: unknown): SchemaResult {
 	const seen: Partial<Record<string, true>> = Object.create(null);
 	// Read only dense data entries. Never invoke an input getter or a custom iterator.
 	for (let index = 0; index < count; index++) {
-		const descriptor = Object.getOwnPropertyDescriptor(input, index);
-		if (!descriptor || !Object.hasOwn(descriptor, 'value')) return { ok: false, error: 'invalidField' };
-		if (input[index] !== descriptor.value) return { ok: false, error: 'invalidField' };
+		const descriptor = readDataProperty(input, index);
+		if (!descriptor) return { ok: false, error: 'invalidField' };
 		const row = readRecord(descriptor.value, ['key', 'label', 'type', 'required', 'workflow']);
 		if (!row) return { ok: false, error: 'invalidField' };
 		const { key, label, type, required, workflow: rawWorkflow } = row;

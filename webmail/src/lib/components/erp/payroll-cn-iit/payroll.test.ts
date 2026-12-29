@@ -167,6 +167,53 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
 	});
 
+	it('checks the run and every row against the same active company', () => {
+		const active = { ...scope };
+		const batch = {
+			...run,
+			get employees() {
+				active.companyId = 'company-b';
+				return [{ ...insured, companyId: 'company-b' }];
+			}
+		};
+		expect(validatePayrollRun(active, batch)).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('withholds row diagnostics if access changes during calculation', () => {
+		const active = { ...scope };
+		const employee = {
+			...basic,
+			get grossFen() {
+				active.capabilityGeneration++;
+				return -1n;
+			}
+		};
+		expect(validatePayrollRun(active, { ...run, employees: [employee] })).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('rejects a previously checked row reassigned while reading the next row', () => {
+		const first = { ...basic };
+		const employees = [first, insured];
+		Object.defineProperty(employees, 1, {
+			get() {
+				first.companyId = 'company-b';
+				return insured;
+			}
+		});
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('rejects a batch truncated during the company checks instead of totaling a partial run', () => {
+		const employees = [basic, insured];
+		Object.defineProperty(employees, 0, {
+			get() {
+				employees.length = 1;
+				return basic;
+			}
+		});
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
 	it('calculates only the row that passed the company check', () => {
 		const employees = [basic];
 		let reads = 0;
@@ -174,6 +221,29 @@ describe('payroll run validation', () => {
 			get: () => ++reads === 1 ? basic : { ...insured, companyId: 'company-b' }
 		});
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual(preview(basic));
+	});
+
+	it('checks history against the period captured from the run header', () => {
+		let reads = 0;
+		const batch = {
+			...run, employees: [{ ...insured, prior }],
+			get period() { return ++reads === 1 ? '2026-01' : '2026-03'; }
+		};
+		expect(validatePayrollRun(scope, batch)).toStrictEqual({ status: 'invalidHistory', line: 1 });
+	});
+
+	it('uses the validated gross pay and deductions for withholding', () => {
+		let grossReads = 0;
+		let deductionReads = 0;
+		const employee = {
+			...insured,
+			get grossFen() { return ++grossReads === 1 ? insured.grossFen : 0n; },
+			prior: {
+				...prior,
+				get deductionsFen() { return ++deductionReads === 1 ? prior.deductionsFen : 0n; }
+			}
+		};
+		expect(preview(employee, '2026-03')).toStrictEqual(preview({ ...insured, prior }, '2026-03'));
 	});
 
 	it('rejects malformed run headers, missing IDs and duplicate employees', () => {

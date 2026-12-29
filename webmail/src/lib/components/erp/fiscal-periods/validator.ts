@@ -103,13 +103,27 @@ export function validPeriod(period?: FiscalPeriod): period is FiscalPeriod {
 		['open', 'closing', 'closed'].includes(period.state) && utcDay(period.start) <= utcDay(period.end);
 }
 
-export function snapshotPeriod(period: FiscalPeriod): FiscalPeriod {
-	const { companyId, id, start, end, state } = period;
+function readPeriod(period: FiscalPeriod, companyId: string): FiscalPeriod {
+	const { id, start, end, state } = period;
 	return { companyId, id, start, end, state };
 }
 
-export function canPost(period: FiscalPeriod, postedAt: string, enabled = false, scope?: CompanyScope): boolean {
-	if (enabled !== true || !canAccessPeriod(scope, period) || !validPeriod(period) || period.state !== 'open') {
+export function snapshotPeriod(period: FiscalPeriod): FiscalPeriod {
+	return readPeriod(period, period.companyId);
+}
+
+export function scopedPeriod(scope?: CompanyScope, source?: FiscalPeriod, fx?: FxSnapshot): FiscalPeriod | undefined {
+	const { activeCompanyId, actorId, membership } = scope ?? {};
+	if (!source || !activeCompanyId || !canAccessPeriod({ activeCompanyId, actorId, membership }, source, fx)) {
+		return undefined;
+	}
+	return readPeriod(source, activeCompanyId);
+}
+
+export function canPost(source: FiscalPeriod, postedAt: string, enabled = false, scope?: CompanyScope): boolean {
+	if (enabled !== true) return false;
+	const period = scopedPeriod(scope, source);
+	if (!validPeriod(period) || period.state !== 'open') {
 		return false;
 	}
 	const ms = utcInstant(postedAt);
@@ -128,37 +142,40 @@ function currencyCode(code: string): boolean {
 }
 
 // Keep readonly element types when checking the shape of a supplied snapshot.
-export function hasRateLists(snapshot?: FxSnapshot): snapshot is FxSnapshot {
+export function hasRateLists<T extends Pick<FxSnapshot, 'rates' | 'requiredCurrencies'>>(snapshot?: T): snapshot is T {
 	return !!snapshot && Array.isArray(snapshot.rates) && Array.isArray(snapshot.requiredCurrencies);
 }
 
 /** Check every supplied quote, then check coverage. Base currency needs no quote. */
 export function validateFxRates(snapshot?: FxSnapshot): Issue | null {
-	if (!hasRateLists(snapshot) || !validId(snapshot.companyId) ||
-		!Number.isSafeInteger(snapshot.maxAgeMs) || snapshot.maxAgeMs < 0) {
+	if (!snapshot || !validId(snapshot.companyId)) return { code: 'invalidSnapshot' };
+	const { rates, requiredCurrencies, maxAgeMs, baseCurrency } = snapshot;
+	if (!hasRateLists({ rates, requiredCurrencies }) ||
+		!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0) {
 		return { code: 'invalidSnapshot' };
 	}
 	const asOf = utcInstant(snapshot.asOf);
 	if (!Number.isFinite(asOf)) return { code: 'invalidSnapshot' };
-	if (!currencyCode(snapshot.baseCurrency)) return { code: 'invalidCurrency' };
+	if (!currencyCode(baseCurrency)) return { code: 'invalidCurrency' };
 
 	const seen = new SvelteSet<string>();
-	for (const quote of snapshot.rates) {
-		if (!quote || !currencyCode(quote.currency) || quote.currency === snapshot.baseCurrency) {
+	for (const quote of rates) {
+		const currency = quote?.currency;
+		if (!currencyCode(currency) || currency === baseCurrency) {
 			return { code: 'invalidCurrency' };
 		}
-		const { currency, rate, quotedAt } = quote;
+		const { rate, quotedAt } = quote;
 		if (seen.has(currency)) return { code: 'duplicateRate', currency };
 		if (!positiveRate(rate)) return { code: 'invalidRate', currency };
 		const at = utcInstant(quotedAt);
 		if (!Number.isFinite(at)) return { code: 'invalidQuoteTime', currency };
 		if (at > asOf) return { code: 'futureRate', currency };
-		if (asOf - at > snapshot.maxAgeMs) return { code: 'staleRate', currency };
+		if (asOf - at > maxAgeMs) return { code: 'staleRate', currency };
 		seen.add(currency);
 	}
-	for (const currency of snapshot.requiredCurrencies) {
+	for (const currency of requiredCurrencies) {
 		if (!currencyCode(currency)) return { code: 'invalidCurrency' };
-		if (currency !== snapshot.baseCurrency && !seen.has(currency)) {
+		if (currency !== baseCurrency && !seen.has(currency)) {
 			return { code: 'missingRate', currency };
 		}
 	}
@@ -183,10 +200,10 @@ type Result =
 export const nextState = Object.freeze({ open: 'closing', closing: 'closed', closed: 'open' } as const);
 
 export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
-	const { period, to } = change;
 	if (change.enabled !== true) return { code: 'disabled' };
-	const fx = change.fx;
-	if (!canAccessPeriod(change, period, fx)) return { code: 'unavailable' };
+	const { to, fx } = change;
+	const period = scopedPeriod(change, change.period, fx);
+	if (!period) return { code: 'unavailable' };
 	if (!validPeriod(period)) return { code: 'invalidPeriod' };
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
 	if (to === 'open') {

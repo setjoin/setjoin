@@ -68,6 +68,7 @@
 	const message = $derived(view.state === 'off' ? '' : labels[phase ?? view.state]);
 	let revision = 0;
 	let prevKey: string | null = null;
+	let prevHasCallback = false;
 	$effect.pre(() => {
 		// A restored grant or draft must not accept a completion from its previous lifetime.
 		const key = confirmationKey;
@@ -76,7 +77,8 @@
 			revision++;
 			phase = null;
 		}
-		if (onConfirm ? phase === 'checked' : phase === 'failed') phase = null;
+		prevHasCallback = !!onConfirm;
+		if (prevHasCallback ? phase === 'checked' : phase === 'failed') phase = null;
 	});
 	onDestroy(() => { revision++; });
 
@@ -84,6 +86,8 @@
 		const request = view.request;
 		const send = onConfirm;
 		if (!request || !canSubmit) return;
+		// Props can change before the displayed review and button label update.
+		if (confirmationKey !== prevKey || !!send !== prevHasCallback) return;
 		if (!send) {
 			phase = 'checked';
 			return;

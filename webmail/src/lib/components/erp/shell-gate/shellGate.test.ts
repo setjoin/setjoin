@@ -107,6 +107,19 @@ describe('ERP shell visibility', () => {
 		}
 	});
 
+	it('rejects a proxy that underreports the binding length to hide a revocation', () => {
+		for (const index of [1, 2]) {
+			const rows = [sales];
+			rows[index] = { ...sales, active: false };
+			const bindings = new Proxy(rows, {
+				get(target, key, receiver) {
+					return key === 'length' ? 1 : Reflect.get(target, key, receiver);
+				}
+			});
+			expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+		}
+	});
+
 	it('withholds a grant if reading it deletes a later revocation', () => {
 		const bindings = [
 			{

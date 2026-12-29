@@ -105,13 +105,16 @@ function signingOrder(signers: readonly Signer[]) {
 	const maxArrayLength = 2 ** 32 - 1;
 	if (!Number.isSafeInteger(length) || length < 1 || length > maxArrayLength ||
 		Object.getOwnPropertyDescriptor(signers, 'length')?.value !== length) return null;
-	// A proxy can underreport both length reads while still exposing later positions.
+	// The array's own positions must cover exactly the reported range.
+	let positions = 0;
 	for (const key of Object.getOwnPropertyNames(signers)) {
 		const index = Number(key);
-		if (Number.isInteger(index) && index >= length && index < maxArrayLength && String(index) === key) {
-			return null;
+		if (Number.isInteger(index) && index >= 0 && index < maxArrayLength && String(index) === key) {
+			if (index >= length) return null;
+			positions++;
 		}
 	}
+	if (positions !== length || (length < maxArrayLength && Object.hasOwn(signers, length))) return null;
 	const seen = new SvelteSet<string>();
 	const steps: Step[] = [];
 	let signedCount = 0;
