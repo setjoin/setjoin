@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Input, Textarea, Checkbox, Badge, Select, Button, Spinner, showToast } from '$lib/components/ui';
 	import {
 		adminCreateRole,
@@ -36,10 +37,11 @@
 	let catalog = $state<PermissionCatalogEntry[]>([]);
 	let name = $state('');
 	let description = $state('');
-	let selected = $state<Set<string>>(new Set());
+	let selected = $state(new SvelteSet<string>());
 	// Select uses bind:value (string), so we keep a string representation for the native select.
 	let domainScopeStr = $state('');
 	let loading = $state(true);
+	let generation = 0;
 	let saving = $state(false);
 	let error = $state('');
 	let sensitiveConfirmOpen = $state(false);
@@ -51,42 +53,56 @@
 	let reasonPromptOpen = $state(false);
 
 	let grouped = $derived(groupByCategory(catalog));
+	const saveBlocked = $derived(!open || loading || saving || (mode === 'edit' && !role) || catalog.length === 0);
 
 	$effect(() => {
 		if (!open) return;
-		void init();
+		void init(mode, role);
+		return () => {
+			generation++;
+			pendingPayload = null;
+			sensitiveConfirmOpen = false;
+			reasonPromptOpen = false;
+			saving = false;
+		};
 	});
 
-	async function init() {
+	async function init(editorMode: typeof mode, target: AdminRole | null) {
+		const request = generation;
 		loading = true;
 		error = '';
+		catalog = [];
 		try {
 			// ponytail: fire both in parallel; audit policy failure is non-fatal
-			const [entries] = await Promise.allSettled([
-				catalog.length === 0 ? adminPermissionCatalog() : Promise.resolve(catalog),
-				getAuditPolicy().then((p) => {
-					rolesReasonRequired = p.reasonRequiredAreas.includes('roles');
-				}).catch(() => { /* non-fatal: default = no prompt */ }),
+			const [entries, required] = await Promise.all([
+				adminPermissionCatalog(),
+				getAuditPolicy().then((p) => p.reasonRequiredAreas.includes('roles')).catch(() => false),
 			]);
-			if (entries.status === 'fulfilled') catalog = entries.value;
+			if (request !== generation) return;
+			rolesReasonRequired = required;
 			// Clone copies perms but blanks the name; edit loads everything.
-			const seed = seedEditorForm(mode, role);
+			const seed = seedEditorForm(editorMode, target);
+			const known = new SvelteSet(entries.map((entry) => entry.key));
+			if (!known.size || [...seed.selected].some((key) => !known.has(key))) {
+				error = t('admin.unavailable.service_unavailable.title');
+				return;
+			}
 			name = seed.name;
 			description = seed.description;
-			selected = seed.selected;
-			const scope = role?.domainScope ?? null;
+			selected = new SvelteSet(seed.selected);
+			catalog = entries;
+			const scope = target?.domainScope ?? null;
 			domainScopeStr = scope === null || scope === undefined ? '' : String(scope);
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === generation) loading = false;
 		}
 	}
 
 	function toggle(key: string) {
-		const next = new Set(selected);
-		next.has(key) ? next.delete(key) : next.add(key);
-		selected = next;
+		if (selected.has(key)) selected.delete(key);
+		else selected.add(key);
 	}
 
 	/** Permission keys that are sensitive (from the catalog). */
@@ -104,6 +120,7 @@
 	);
 
 	async function save() {
+		if (saveBlocked || pendingPayload) return;
 		if (!name.trim()) {
 			error = t('admin.roles.name_required');
 			return;
@@ -134,6 +151,9 @@
 	}
 
 	async function doSave(payload: { name: string; description: string; permissions: string[]; domainScope: number | null }, reason?: string) {
+		if (saveBlocked) return;
+		const request = generation;
+		pendingPayload = null;
 		saving = true;
 		error = '';
 		try {
@@ -142,13 +162,14 @@
 			} else {
 				await adminCreateRole(payload, reason);
 			}
+			if (request !== generation) return;
 			showToast(t('admin.roles.saved'));
 			onSaved();
 			onClose();
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			saving = false;
+			if (request === generation) saving = false;
 		}
 	}
 
@@ -161,7 +182,6 @@
 				// pendingPayload is kept for the reason step
 			} else {
 				await doSave(pendingPayload);
-				pendingPayload = null;
 			}
 		}
 	}
@@ -175,7 +195,6 @@
 		reasonPromptOpen = false;
 		if (pendingPayload) {
 			await doSave(pendingPayload, reason);
-			pendingPayload = null;
 		}
 	}
 
@@ -205,6 +224,8 @@
 			<div class="sj-red-loading">
 				<Spinner size={20} label={t('common.loading')} />
 			</div>
+		{:else if error && catalog.length === 0}
+			<div class="sj-alert-danger" role="alert">{error}</div>
 		{:else}
 			{#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
 			<div class="sj-role-form">
@@ -247,7 +268,7 @@
 		{/if}
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="primary" disabled={saving || loading} onclick={save}>{t('common.save')}</Button>
+		<Button variant="primary" disabled={saveBlocked || pendingPayload !== null} onclick={save}>{t('common.save')}</Button>
 		<Button variant="ghost" onclick={onClose}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
