@@ -16,7 +16,9 @@ describe('validateThreeWayMatch', () => {
 		for (const company of [undefined, null, '', ' ', 'C-18', ' C-17']) {
 			expect(validateThreeWayMatch(input, company)).toEqual(unavailable);
 		}
-		for (const company of [' ', '\u0085', '\u200B', '\u034F \uFE0F', 'C-17\u0085', '\u200BC-17']) {
+		for (const company of [
+			' ', '\u0085', '\u200B', '\u034F \uFE0F', 'C-17\u0085', '\u200BC-17', 'C\u0000-17', 'C\uD800-17'
+		]) {
 			input.companyId = company;
 			expect(validateThreeWayMatch(input, company)).toEqual(unavailable);
 		}
@@ -150,6 +152,16 @@ describe('validateThreeWayMatch', () => {
 		expect(validateThreeWayMatch(lines, companyId)).toStrictEqual({
 			result: 'lines', canRelease: false, rows: []
 		});
+	});
+
+	it('rejects a bill ID that reverses its displayed digits while preserving valid Unicode IDs', () => {
+		const input = documents();
+		input.vendorBill.id = 'B-\u202E73\u202C-A';
+		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+			result: 'invalid', canRelease: false, rows: []
+		});
+		input.vendorBill.id = 'B-\u{20000}-37';
+		expect(validateThreeWayMatch(input, companyId).canRelease).toBe(true);
 	});
 
 	it.each(['XXX', 'XTS'])('blocks the reserved code %s even when both documents agree', currency => {
