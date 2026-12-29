@@ -41,7 +41,7 @@ fn content_types(entries: &Entries) -> Result<ContentTypes> {
         } else if is_el(node, CT_NS, "Override") {
             node.attribute("PartName")
                 .filter(|s| s.starts_with('/'))
-                .map(str::to_owned)
+                .map(str::to_ascii_lowercase)
         } else {
             None
         }
@@ -197,7 +197,7 @@ impl Reader<'_> {
             .ok_or_else(|| MediaError::MissingPart(part.clone()))?;
         let mime = self
             .types
-            .get(&format!("/{part}"))
+            .get(&format!("/{part}").to_ascii_lowercase())
             .or_else(|| {
                 self.types
                     .get(&part.rsplit_once('.')?.1.to_ascii_lowercase())
@@ -722,6 +722,21 @@ mod tests {
         );
         assert!(deck.clips().is_empty());
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
+        assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn case_equivalent_media_override_takes_precedence_over_default() {
+        let mut package = mp3_package();
+        package.replace(
+            CONTENT_TYPES_PART,
+            "</Types>",
+            r#"<Override PartName="/ppt/media/CUE.mp3" ContentType="audio/wav"/></Types>"#,
+        );
+        let bytes = package.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(deck.payload(CUE), None);
+        assert_eq!(deck.to_bytes(), Err(MediaError::Unplayable));
         assert_eq!(deck.original_bytes(), bytes);
     }
 
