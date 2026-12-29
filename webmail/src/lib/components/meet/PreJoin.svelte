@@ -245,7 +245,7 @@
 		camOn = false;
 		savePrefs({ micOn, camOn, audioDeviceId, videoDeviceId });
 		stopPreview();
-		onJoin({ micOn: false, camOn: false, codec, audioDeviceId, videoDeviceId, blurEnabled: blurOn });
+		onJoin({ micOn: false, camOn: false, codec, audioDeviceId: null, videoDeviceId: null, blurEnabled: blurOn });
 	}
 </script>
 

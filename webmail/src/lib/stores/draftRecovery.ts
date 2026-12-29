@@ -102,8 +102,9 @@ function utf8ByteLength(value: string): number {
 
 // A numeric local Email ID is meaningful only in its original mailbox.
 // Never reinterpret a header or an incomplete shared scope as a personal reply.
-function keepReply(draft: RecoveredDraft, parent: unknown, account: unknown) {
-	if (!isPositiveBigIntId(parent) || parent === draft.draftId || !isPositiveBigIntId(account) ||
+function keepReply(draft: RecoveredDraft, parent: unknown, account: unknown, storedDraftId?: unknown) {
+	if (!isPositiveBigIntId(parent) || parent === draft.draftId || parent === storedDraftId ||
+		!isPositiveBigIntId(account) ||
 		(draft.accountId !== undefined && draft.accountId !== account)) return;
 	draft.replyTo = parent;
 	draft.replyAccountId = account;
@@ -205,7 +206,8 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 			draft.recoveryDraftAccountId = item.recoveryDraftAccountId;
 		}
 	}
-	if (item.accountId === draft.accountId) keepReply(draft, item.replyTo, item.replyAccountId);
+	// An invalid recovery mailbox can strip the draft ID before the self-reply check.
+	if (item.accountId === draft.accountId) keepReply(draft, item.replyTo, item.replyAccountId, item.draftId);
 	return draft;
 }
 

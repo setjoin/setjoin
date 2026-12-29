@@ -927,7 +927,7 @@ cargo clippy --locked -p setjoin-presentation-format --all-targets -- -D warning
 ## Master, theme and layout inheritance (#1032)
 
 `src/master_theme.rs` adds the pure D02 seam: a theme model (twelve-slot color
-scheme with ordered tint/shade/alpha transforms and major/minor Latin/EA/CS
+scheme with ordered tint, shade, alpha and HSL transforms and major/minor Latin/EA/CS
 font scheme), slide master → layout → slide-element inheritance, and a
 deterministic resolver for effective color, font, background, placeholder
 geometry and visibility. Updating a theme, replacing a master's theme or
@@ -942,7 +942,8 @@ instead of silent fallbacks.
   mirrors `a:alpha` (sets opacity directly) while a separate
   `ColorTransform::AlphaMod` mirrors `a:alphaMod` (multiplicative opacity
   scale). `Shade` keeps `0` = black and `100_000` = unchanged. Out-of-range
-  values are `invalid-color`.
+  values for these transforms are `invalid-color`. In HSL, `LumMod` scales
+  lightness, `LumOff` offsets lightness and `SatMod` scales saturation.
 - **Independent per-script fonts.** `TextStyle.font` remains an all-script
   convenience override and `TextStyle.font_overrides: FontOverride` sets
   `latin`, `east_asian` and `complex_script` independently. Each script is
