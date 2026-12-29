@@ -92,6 +92,15 @@ describe('UTC posting boundaries', () => {
 		expect(canPost(reopen.period, euro.quotedAt, true, scope)).toBe(false);
 	});
 
+	it('does not admit a closed period if a later state read returns open', () => {
+		function changingPeriod(): FiscalPeriod {
+			let reads = 0;
+			return { ...period, get state(): FiscalPeriod['state'] { return reads++ === 0 ? 'closed' : 'open'; } };
+		}
+		expect(canPost(changingPeriod(), euro.quotedAt, true, scope)).toBe(false);
+		expect(validateTransition({ ...change, period: changingPeriod() })).toEqual({ code: 'invalidTransition' });
+	});
+
 	it.each(['2024-02-30', '2023-02-29', '2024-2-1', '2024-02-01T00:00:00Z', '0000-01-01'])(
 		'rejects invalid calendar boundary %s', (end) => {
 			expect(validPeriod({ ...period, start: end, end })).toBe(false);
@@ -188,6 +197,14 @@ describe('period transitions and audit', () => {
 		})).toEqual({ ok: false, issue: { code: 'staleRate', currency: 'EUR' } });
 	});
 
+	it('applies the validated age limit even if a later read would allow stale quotes', () => {
+		let reads = 0;
+		expect(transitionPeriod({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			fx: { ...fx, get maxAgeMs() { return reads++ === 0 ? 1 : fx.maxAgeMs; } }
+		})).toEqual({ ok: false, issue: { code: 'staleRate', currency: 'EUR' } });
+	});
+
 	it('checks quote age on the same snapshot used for company access', () => {
 		const stale = { ...fx, maxAgeMs: 1 };
 		const foreign = { ...fx, companyId: 'company-b' };
@@ -232,6 +249,17 @@ describe('period transitions and audit', () => {
 });
 
 describe('multi-currency FX snapshot', () => {
+	it('checks coverage against the original required list and rejects a changing base quote', () => {
+		let listReads = 0;
+		expect(validateFxRates({
+			...fx, rates: [yen], get requiredCurrencies() { return listReads++ === 0 ? fx.requiredCurrencies : []; }
+		})).toEqual({ code: 'missingRate', currency: 'EUR' });
+
+		let codeReads = 0;
+		const quote = { ...euro, get currency() { return codeReads++ === 0 ? fx.baseCurrency : euro.currency; } };
+		expect(validateFxRates({ ...fx, rates: [quote, yen] })).toEqual({ code: 'invalidCurrency' });
+	});
+
 	it('accepts a quote exactly at the age limit and a simultaneous quote', () => {
 		expect(validateFxRates(fx)).toBeNull();
 		expect(validateFxRates({ ...fx, maxAgeMs: 0, requiredCurrencies: ['JPY'], rates: [yen] })).toBeNull();

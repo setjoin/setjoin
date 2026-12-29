@@ -6,7 +6,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		canAccessPeriod, hasRateLists, nextState, snapshotPeriod, transitionPeriod, utcInstant,
+		hasRateLists, nextState, scopedPeriod, transitionPeriod, utcInstant,
 		validateFxRates, validateTransition, validPeriod
 	} from './validator';
 	import type { AuditEntry, CompanyScope, FiscalPeriod, FxSnapshot } from './validator';
@@ -19,7 +19,7 @@
 	}
 
 	let {
-		enabled = false, activeCompanyId, actorId = '', membership, period, canReopen = false, fx
+		enabled = false, activeCompanyId, actorId = '', membership, period: suppliedPeriod, canReopen = false, fx
 	}: Props = $props();
 
 	const labels = $derived(copy[$locale]);
@@ -34,7 +34,8 @@
 	});
 
 	const scope = $derived({ activeCompanyId, actorId, membership });
-	const authorized = $derived(enabled === true && canAccessPeriod(scope, period, fx));
+	const period = $derived(enabled === true ? scopedPeriod(scope, suppliedPeriod, fx) : undefined);
+	const authorized = $derived(period !== undefined);
 
 	// Only a change in access or period should discard local transitions.
 	// A same-company quote refresh leaves the authorization result unchanged.
@@ -66,7 +67,7 @@
 		]);
 		if (key === lastPreviewKey) return;
 		lastPreviewKey = key;
-		preview = { period: snapshotPeriod(period), actorId, history: [] };
+		preview = { period, actorId, history: [] };
 	});
 	let reason = $state('');
 	let advancing = false;

@@ -158,6 +158,19 @@ describe('FiscalPeriods', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
+	it('keeps the validated closed state when a later read would offer closing again', async () => {
+		let reads = 0;
+		const model = { ...period, get state(): FiscalPeriod['state'] { return reads++ === 0 ? 'closed' : 'open'; } };
+		const component = mount(FiscalPeriods, { target: document.body, props: { ...props, period: model } });
+		try {
+			await tick();
+			expect(screen.getByRole('status')).toHaveTextContent('Closed');
+			expect(screen.getByRole('button', { name: 'Reopen period' })).toBeDisabled();
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('renders inherited period dates and keeps the company scope when closing', async () => {
 		const model = Object.create(period) as FiscalPeriod;
 		render(FiscalPeriods, { ...props, period: model });
