@@ -74,8 +74,9 @@
 			snapshot = value;
 			const next = untrack(() => current);
 			if (next === prevKey) return;
-			prevKey = next;
 			reviewing = false;
+			if (next === undefined) return;
+			prevKey = next;
 			resolved = false;
 		}));
 		function revoke() {

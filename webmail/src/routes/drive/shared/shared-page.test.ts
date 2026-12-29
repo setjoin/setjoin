@@ -179,18 +179,20 @@ describe('/drive/shared', () => {
 		expect(resend).toHaveBeenCalledOnce();
 	});
 
-	it('keeps the same revision blocked after discovery temporarily loses access during resend', async () => {
+	it.each(['discovery', 'member profile'])('keeps the same revision blocked when %s disappears during resend', async source => {
 		const { resend } = mount();
 		const pending = Promise.withResolvers<ShareRef>();
 		resend.mockReturnValueOnce(pending.promise);
 		await openReview();
 		await fireEvent.click(screen.getByRole('checkbox'));
 		await fireEvent.click(button(copy.en.resend));
-		stores.sessionResolved.set(false);
+		if (source === 'discovery') stores.sessionResolved.set(false);
+		else stores.user.set({ userId: 1 });
 		await tick();
 		expect(resend.mock.calls[0][1].aborted).toBe(true);
 		expect(screen.queryByText('Report')).toBeNull();
-		stores.sessionResolved.set(true);
+		if (source === 'discovery') stores.sessionResolved.set(true);
+		else stores.user.set({ accountType: 'member', userId: 1 });
 		await tick();
 		await fireEvent.click(button(copy.en.shares));
 		expect(screen.getByText(copy.en.unknown)).toBeVisible();

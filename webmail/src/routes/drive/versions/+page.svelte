@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import DriveVersionGraphPanel from '$lib/components/drive/DriveVersionGraphPanel.svelte';
 	import DpvProtectionBadge from '$lib/components/drive/dpv-badge/DpvProtectionBadge.svelte';
@@ -60,12 +61,24 @@
 		const { headVersionId } = file;
 		if (headVersionId === null ? versions.data.length > 0 || branches.data.length > 0
 			: !versions.data.some(version => version.id === headVersionId)) return 'failed' as const;
+		const versionsById = Object.groupBy(versions.data, v => v.id);
 		if (versions.data.some(v => !validId(v.id) || (v.parentVersionId !== null && !validId(v.parentVersionId))
 			|| (v.branchId !== null && !validId(v.branchId)))
-			|| Object.keys(Object.groupBy(versions.data, v => v.id)).length !== versions.data.length
+			|| Object.keys(versionsById).length !== versions.data.length
 			|| branches.data.some(b => !validId(b.id) || !validId(b.headVersionId) || !validId(b.forkedFromVersionId))
 			|| Object.keys(Object.groupBy(branches.data, b => b.id)).length !== branches.data.length) {
 			return 'failed' as const;
+		}
+		const visitedFrom = new SvelteMap<number, number>();
+		for (const { id: start } of versions.data) {
+			let cursor: number | null = start;
+			while (cursor !== null) {
+				const previous = visitedFrom.get(cursor);
+				if (previous === start) return 'failed' as const;
+				if (previous !== undefined) break;
+				visitedFrom.set(cursor, start);
+				cursor = versionsById[cursor]?.[0].parentVersionId ?? null;
+			}
 		}
 		return {
 			name: file.name, headVersionId,
