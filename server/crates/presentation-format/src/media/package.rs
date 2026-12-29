@@ -243,7 +243,12 @@ impl Reader<'_> {
                 return Err(MediaError::InvalidRelationship);
             }
         }
-        if timing_node.is_some_and(in_alternate_content) {
+        if timing_node.is_some_and(|node| {
+            in_alternate_content(node)
+                || node
+                    .ancestors()
+                    .any(|n| is_el(n, PM_NS, "extLst") || is_el(n, A_NS, "extLst"))
+        }) {
             return Err(MediaError::InvalidTiming);
         }
         let timing = timing::parse(timing_node, id.object)?;
@@ -822,6 +827,40 @@ mod tests {
                 }]
             );
             assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn extension_timing_cannot_start_embedded_audio() {
+        for prefix in ["p", "a"] {
+            let mut package = mp3_package();
+            package.replace(
+                SLIDE,
+                r#"<p:cTn repeatCount="indefinite"/>"#,
+                r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn>"#,
+            );
+            package.replace(
+                SLIDE,
+                "<p:tnLst>",
+                &format!(r#"<{prefix}:extLst><{prefix}:ext uri="other"><p:tnLst>"#),
+            );
+            package.replace(
+                SLIDE,
+                "</p:tnLst>",
+                &format!("</p:tnLst></{prefix}:ext></{prefix}:extLst>"),
+            );
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(
+                deck.diagnostics(),
+                &[MediaDiagnostic {
+                    id: Some(CUE),
+                    error: MediaError::InvalidTiming,
+                }]
+            );
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTiming));
             assert_eq!(deck.original_bytes(), bytes);
         }
     }

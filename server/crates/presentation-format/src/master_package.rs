@@ -687,17 +687,18 @@ fn placeholder_kinds_compatible(a: PlaceholderKind, b: PlaceholderKind) -> bool 
 
 fn placeholder_nodes<'a, 'input>(
     root: Node<'a, 'input>,
-) -> impl Iterator<Item = (Node<'a, 'input>, Node<'a, 'input>)> {
-    child(root, PM_NS, "cSld")
-        .and_then(|c| child(c, PM_NS, "spTree"))
-        .into_iter()
-        .flat_map(|tree| tree.children())
-        .filter(|shape| is_el(*shape, PM_NS, "sp"))
-        .filter_map(|shape| {
-            let nv = child(shape, PM_NS, "nvSpPr")?;
-            let ph = child(child(nv, PM_NS, "nvPr")?, PM_NS, "ph")?;
-            Some((shape, ph))
-        })
+) -> Result<Vec<(Node<'a, 'input>, Node<'a, 'input>)>, EditError> {
+    let mut nodes = Vec::new();
+    let invalid = |reason: crate::ReadOnlyReason| invalid_edit(reason.detail);
+    let Some(tree) = slide::layout_path(root, &["cSld", "spTree"]).map_err(invalid)? else {
+        return Ok(nodes);
+    };
+    for shape in tree.children().filter(|n| is_el(*n, PM_NS, "sp")) {
+        if let Some(ph) = slide::layout_path(shape, &["nvSpPr", "nvPr", "ph"]).map_err(invalid)? {
+            nodes.push((shape, ph));
+        }
+    }
+    Ok(nodes)
 }
 
 fn parse_placeholder_shapes(
@@ -706,7 +707,7 @@ fn parse_placeholder_shapes(
     color_map: &ColorMap<'_>,
 ) -> Result<Vec<ParsedPlaceholderShape>, EditError> {
     let mut placeholders = Vec::new();
-    for (candidate, ph) in placeholder_nodes(root) {
+    for (candidate, ph) in placeholder_nodes(root)? {
         let idx = parse_placeholder_idx(ph, part)?;
         let Some(kind) = effective_placeholder_kind(ph) else {
             continue;
@@ -1107,7 +1108,7 @@ fn parse_slide_elements_from_root(
 /// (`Body` family).
 pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, EditError> {
     let state = parse_state(entries).map_err(integrity_reason)?;
-    let slide_raw_ids = collect_slide_raw_placeholder_ids(entries, &state.slides);
+    let slide_raw_ids = collect_slide_raw_placeholder_ids(&state.slides);
 
     let presentation_rels = parse_rels(
         entries,
@@ -1666,22 +1667,12 @@ fn allocate_placeholder_id(
     Err(invalid_edit("master placeholder id space is exhausted"))
 }
 
-fn collect_slide_raw_placeholder_ids(entries: &Entries, slides: &[SlideState]) -> BTreeSet<u32> {
-    let mut ids = BTreeSet::new();
-    for slide_state in slides {
-        let Ok(xml) = part_text(entries, &slide_state.part) else {
-            continue;
-        };
-        let Ok(doc) = parse_xml(&slide_state.part, xml) else {
-            continue;
-        };
-        for (_, ph) in placeholder_nodes(doc.root_element()) {
-            if let Ok(idx) = parse_placeholder_idx(ph, &slide_state.part) {
-                ids.insert(idx);
-            }
-        }
-    }
-    ids
+fn collect_slide_raw_placeholder_ids(slides: &[SlideState]) -> BTreeSet<u32> {
+    slides
+        .iter()
+        .flat_map(|slide| &slide.shapes)
+        .filter_map(|shape| shape.placeholder.map(|ph| ph.idx.unwrap_or(0)))
+        .collect()
 }
 
 fn ensure_unique_layout_placeholder_ids(layout: &SlideLayout) -> Result<(), EditError> {
@@ -1816,7 +1807,7 @@ fn unique_placeholder<'a, 'input>(
         return Err(invalid_edit(format!("{part}: empty placeholder selector")));
     }
     let mut matched = None;
-    for (shape, ph) in placeholder_nodes(root) {
+    for (shape, ph) in placeholder_nodes(root)? {
         let idx = parse_placeholder_idx(ph, part)?;
         let Some(kind) = effective_placeholder_kind(ph) else {
             continue;
@@ -2342,7 +2333,7 @@ pub(crate) fn reapply_layout(
     let layout_xml = require_part_root(entries, target_layout_part, PM_NS, "sldLayout")?;
     let target_doc = parse_xml(target_layout_part, &layout_xml).map_err(integrity_reason)?;
     let mut layout_kinds = BTreeMap::new();
-    for (_, ph) in placeholder_nodes(target_doc.root_element()) {
+    for (_, ph) in placeholder_nodes(target_doc.root_element())? {
         let idx = parse_placeholder_idx(ph, target_layout_part)?;
         if let Some(kind) = effective_placeholder_kind(ph) {
             if layout_kinds.insert(idx, kind).is_some() {
@@ -2830,6 +2821,51 @@ mod tests {
         assert_eq!(doc.to_bytes().unwrap(), before);
         doc.set_placeholder_geometry(LAYOUT_PART, selector, Geometry::new(min, max, 0, max))
             .unwrap();
+    }
+
+    #[test]
+    fn duplicate_layout_containers_cannot_select_a_placeholder() {
+        let other = r#"<p:nvPr><p:ph type="title"/></p:nvPr>"#;
+        for (tag, extra) in [
+            ("cSld", "<p:cSld><p:spTree/></p:cSld>".to_owned()),
+            ("spTree", "<p:spTree/>".to_owned()),
+            ("nvPr", other.to_owned()),
+            ("nvSpPr", format!("<p:nvSpPr>{other}</p:nvSpPr>")),
+        ] {
+            let mut deck = Fixture::standard();
+            let end = format!("</p:{tag}>");
+            add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+            deck.replace(LAYOUT_PART, &end, &format!("{end}{extra}"));
+            let mut doc = editable(deck.bytes());
+            let before = doc.to_bytes().unwrap();
+            doc.set_slide_hidden(FIRST, true).unwrap();
+            assert!(doc.undo());
+            assert!(matches!(
+                doc.inheritance_engine(),
+                Err(EditError::InvalidEdit(detail)) if detail.contains(&format!("duplicate p:{tag}"))
+            ));
+            assert!(matches!(
+                doc.set_placeholder_geometry(
+                    LAYOUT_PART,
+                    PlaceholderRef::by_idx(7),
+                    Geometry::new(1, 2, 300, 400),
+                ),
+                Err(EditError::InvalidEdit(_))
+            ));
+            assert!(matches!(
+                doc.reapply_layout(FIRST, LAYOUT_PART),
+                Err(EditError::InvalidEdit(_))
+            ));
+            assert_eq!(doc.to_bytes().unwrap(), before);
+            assert!(doc.redo());
+            doc.add_slide().unwrap();
+            let reopened = editable(doc.to_bytes().unwrap());
+            let snapshot = reopened.snapshot();
+            let added = snapshot.slides.last().unwrap();
+            assert_eq!(added.shapes.len(), 1);
+            assert_eq!(added.shapes[0].name, "TextBox 1");
+            assert_eq!(added.shapes[0].placeholder, None);
+        }
     }
 
     #[test]
