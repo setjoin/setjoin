@@ -309,7 +309,8 @@ async fn round_trip(
     assert_eq!(actor.get(), owner);
     let user = factory.mint_capability_user(actor, "", "").await.unwrap();
     let tenant_id = user.domain_id().unwrap();
-    let held = token_hash(&format!("{}-desktop", launch["launchId"]));
+    let mut held = token_hash(&format!("{}-desktop", launch["launchId"]));
+    held.push_str(&"📝".repeat(4096 - held.len()));
     let outcome = lock(
         &factory, &user, &launch, &first, "LOCK", &held, None, [1; 16],
     )

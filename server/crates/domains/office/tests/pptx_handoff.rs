@@ -403,6 +403,14 @@ async fn pinned_peers_replay_conflict_and_atomic_refusals() {
     let after = json!([head, size + first.size as i64, 2, 1, 0]);
     assert_eq!(file.state().await, after);
     drop(first);
+    let oversized = "a".repeat(4097);
+    for lock in ["", "bad\r\nlock", oversized.as_str()] {
+        let mut retry = request(&owner_token, "main", 22);
+        retry.lock = Some(lock);
+        let outcome = write(&main, &app, &alice, retry, &mut store).await;
+        assert!(matches!(outcome, Outcome::RolledBack(Rejection::Body(_))));
+        assert_eq!(file.state().await, after);
+    }
     let recovered = committed(
         main.save(
             &app,
