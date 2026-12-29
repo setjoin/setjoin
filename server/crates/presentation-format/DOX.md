@@ -300,7 +300,9 @@ read-only in the PPTX slice and are supplied by the caller.
   `reset_timer`; elapsed time saturates instead of overflowing, pauses stop
   accumulation, and a new fullscreen session resets to zero running. The
   presenter frame and `next_preview_index` resolve the next visible slide
-  while skipping hidden slides.
+  while skipping hidden slides. Dual-screen verification checks each preview's
+  index, slide ID and ordered lines against that slide in the trusted deck.
+  The last visible slide must have no preview, even with hidden slides after it.
 - **Typed frames.** `AudienceFrame` contains only an `AudienceDisplay`
   destination, a monotonic sequence and `AudienceContent` (`Blank(reason)` or
   public `AudienceSlide` lines); its field list structurally cannot carry

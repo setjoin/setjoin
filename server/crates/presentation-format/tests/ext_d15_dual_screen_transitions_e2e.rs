@@ -419,6 +419,60 @@ fn matching_frame_numbers_cannot_join_two_fullscreen_sessions() {
 }
 
 #[test]
+fn presenter_only_update_must_preview_the_exact_next_visible_slide() {
+    let source = deck(25);
+    let mut show = controller(&source);
+    let elapsed = Duration::from_millis(1);
+    let trace = [
+        show.enter_fullscreen().unwrap(),
+        show.tick(elapsed),
+        show.next_slide().unwrap(),
+    ];
+    assert!(trace[1].audience_frames.is_empty());
+    assert_eq!(verify(&source, &trace), Ok(()));
+
+    let mut renamed = source.slides().to_vec();
+    renamed[2].lines = vec!["Revised closing title".into()];
+    let mut replaced = source.slides().to_vec();
+    replaced[2].id = SlideId(281);
+    let mut moved = source.slides().to_vec();
+    moved.remove(1);
+    let mut revealed = source.slides().to_vec();
+    revealed[1].hidden = false;
+    let mut missing = source.slides().to_vec();
+    missing[2].hidden = true;
+    for slides in [renamed, replaced, moved, revealed, missing] {
+        let mut other = controller(&SlideshowDeck::new(slides));
+        other.enter_fullscreen().unwrap();
+        let mut mixed = trace.clone();
+        mixed[1].presenter_frames = other.tick(elapsed).presenter_frames;
+        assert_eq!(verify(&source, &mixed), Err(PlaybackError::Presenter));
+    }
+}
+
+#[test]
+fn last_visible_slide_rejects_a_preview_of_a_hidden_continuation() {
+    let mut slides = deck(25).slides().to_vec();
+    slides.push(SlideshowSlide::new(
+        SlideId(320),
+        true,
+        vec!["Appendix".into()],
+        "Backup material",
+    ));
+    let source = SlideshowDeck::new(slides.clone());
+    let mut show = controller(&source);
+    let mut trace = [show.enter_fullscreen().unwrap(), show.next_slide().unwrap()];
+    assert_eq!(trace[1].presenter_frames[0].next_slide_preview(), None);
+    assert_eq!(verify(&source, &trace), Ok(()));
+
+    slides[3].hidden = false;
+    let mut other = controller(&SlideshowDeck::new(slides));
+    other.enter_fullscreen().unwrap();
+    trace[1].presenter_frames = other.next_slide().unwrap().presenter_frames;
+    assert_eq!(verify(&source, &trace), Err(PlaybackError::Presenter));
+}
+
+#[test]
 fn trace_requires_both_frames_on_advance_and_checks_hidden_notes_across_public_slides() {
     let mut source = deck(25);
     let mut show = controller(&source);

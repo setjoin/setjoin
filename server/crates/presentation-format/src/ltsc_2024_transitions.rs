@@ -538,6 +538,7 @@ pub fn verify_dual_screen(
         Ok(())
     };
     let mut session = None;
+    let mut preview_result = Ok(());
     for step in trace {
         let OutputLayout::DualScreen {
             presenter,
@@ -580,6 +581,13 @@ pub fn verify_dual_screen(
             }
             check_sequence(frame.sequence())?;
         }
+        let expected_preview = deck
+            .slides()
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, slide)| !slide.hidden)
+            .map(|(i, slide)| (i, slide.id, slide.lines.as_slice()));
         for frame in &step.presenter_frames {
             let meta = frame.metadata();
             if frame.destination() != presenter
@@ -593,12 +601,19 @@ pub fn verify_dual_screen(
             if session.is_some_and(|id| id != meta.session_serial) {
                 return Err(Sequence);
             }
+            let preview = frame
+                .next_slide_preview()
+                .map(|p| (p.index, p.slide_id, p.lines.as_slice()));
+            if preview != expected_preview {
+                // A later audience mismatch on the same slide takes precedence.
+                preview_result = Err(Presenter);
+            }
             session = Some(meta.session_serial);
             check_sequence(frame.sequence())?;
         }
         previous = Some(step);
     }
-    Ok(())
+    preview_result
 }
 
 #[cfg(test)]

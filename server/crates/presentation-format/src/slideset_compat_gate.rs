@@ -870,6 +870,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_stale_opening_preview_even_when_both_current_slides_match() {
+        Fixture::new().with_capture(|a| {
+            let mut steps = playback(a.deck);
+            assert_eq!(validate(BUILD, a, a, trace(&steps), NOW), Ok(()));
+
+            let mut revised = a.deck.slides().to_vec();
+            revised[2].lines = vec!["Revised ending".into()];
+            let other = playback(&SlideshowDeck::new(revised));
+            steps[0]
+                .presenter_frames
+                .clone_from(&other[0].presenter_frames);
+            assert_eq!(
+                validate(BUILD, a, a, trace(&steps), NOW),
+                Err(PresenterIsolation)
+            );
+        });
+    }
+
+    #[test]
     fn rejects_presenter_frames_from_a_different_revision() {
         Fixture::new().with_capture(|a| {
             let mut other = a.deck.clone();
