@@ -43,7 +43,7 @@ describe('purchase order budget checks', () => {
 			expect(validatePurchaseOrder({ ...context, ...change, policy: stale, total: '1' }))
 				.toEqual({ status: 'revoked' });
 		}
-		for (const companyId of ['', ' ', ' company-a', '\u200b', 'company\u0000a', 'company\u202ea']) {
+		for (const companyId of ['', ' ', ' company-a', '\u200b', '\u2800', 'company\u0000a', 'company\u202ea']) {
 			expect(validatePurchaseOrder({
 				...context, activeCompanyId: companyId, policy: { ...policy, companyId }, total: '1'
 			})).toEqual({ status: 'revoked' });
@@ -103,7 +103,7 @@ describe('purchase order budget checks', () => {
 	});
 
 	it('rejects invisible or direction-controlling reviewers even in an unselected tier', () => {
-		for (const approverName of [' \u200b\u2060 ', 'Lin\u202e', 'Lin\u0000']) {
+		for (const approverName of [' \u200b\u2060 ', '\u2800', 'Lin\u202e', 'Lin\u0000']) {
 			expect(check('1', { tiers: [first, { ...last, approverName }] }))
 				.toEqual({ status: 'invalidPolicy' });
 		}

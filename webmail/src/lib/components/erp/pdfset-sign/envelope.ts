@@ -131,8 +131,18 @@ export function validateEnvelope(
 	company: CompanyTx | null | undefined,
 	envelope: SignEnvelope | null | undefined
 ): EnvelopePreview {
-	if (!company || !fields(company, ...binding, 'authorized') || company.authorized !== true ||
-		!envelope || !fields(envelope, ...binding, 'revoked', 'pdf') || envelope.revoked !== false ||
+	if (!company || !envelope) return { state: 'unavailable' };
+	try {
+		return inspectEnvelope(company, envelope);
+	} catch {
+		// Even inspecting a revoked proxy can throw. Withdraw the entire preview.
+		return { state: 'unavailable' };
+	}
+}
+
+function inspectEnvelope(company: CompanyTx, envelope: SignEnvelope): EnvelopePreview {
+	if (!fields(company, ...binding, 'authorized') || company.authorized !== true ||
+		!fields(envelope, ...binding, 'revoked', 'pdf') || envelope.revoked !== false ||
 		!fields(envelope.pdf, ...binding, 'authorized', 'admission') || envelope.pdf.authorized !== true ||
 		!binding.every(key => present(company[key]) &&
 			company[key] === envelope[key] && company[key] === envelope.pdf[key]) ||

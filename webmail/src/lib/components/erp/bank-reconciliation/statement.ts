@@ -142,8 +142,9 @@ function xml(source: string, root: string): Element {
 }
 
 function children(parent: Element, name: string): Element[] {
-	return Array.from(parent.children).filter(el =>
-		el.localName === name && el.namespaceURI === parent.namespaceURI);
+	const found = Array.from(parent.children).filter(el => el.localName === name);
+	if (found.some(el => el.namespaceURI !== parent.namespaceURI)) throw new InvalidStatement('structure');
+	return found;
 }
 
 function child(parent: Element, name: string): Element | undefined {
@@ -195,8 +196,10 @@ function ofx(source: string) {
 	const root = xml(ofxBody(source), 'OFX');
 	// XML character references can also introduce a replacement character.
 	if (root.textContent?.includes('\uFFFD')) throw new InvalidStatement('structure');
-	const statements = root.getElementsByTagNameNS(root.namespaceURI, 'STMTRS');
-	if (statements.length !== 1) throw new InvalidStatement('structure');
+	const statements = root.getElementsByTagNameNS('*', 'STMTRS');
+	if (statements.length !== 1 || statements[0].namespaceURI !== root.namespaceURI) {
+		throw new InvalidStatement('structure');
+	}
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
 	const account = child(statement, 'BANKACCTFROM');

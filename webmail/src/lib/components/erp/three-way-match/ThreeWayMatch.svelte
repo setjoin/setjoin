@@ -23,11 +23,13 @@
 	const check = $derived(enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null);
 	const details = $derived(check?.rows.length && match?.revoked === false ? match : null);
 	let requestStatus = $state<'requested' | 'unconfirmed' | null>(null);
+	let renderedCheck: typeof check = null;
+	let renderedRelease: typeof onRequestRelease;
 
 	$effect.pre(() => {
 		// Each enabled snapshot, company and release callback owns its own request state.
-		void check;
-		void onRequestRelease;
+		renderedCheck = check;
+		renderedRelease = onRequestRelease;
 		requestStatus = null;
 	});
 
@@ -59,6 +61,7 @@
 		const billId = details?.vendorBill.id;
 		const assessment = check;
 		const send = onRequestRelease;
+		if (assessment !== renderedCheck || send !== renderedRelease) return;
 		if (!assessment?.canRelease || !billId || requestStatus || typeof send !== 'function') return;
 		// A throw can happen after the host accepted the intent. Never replay it here.
 		requestStatus = 'unconfirmed';

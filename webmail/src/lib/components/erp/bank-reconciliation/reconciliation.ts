@@ -61,6 +61,7 @@ function key(line: LedgerEntry | StatementLine): string {
 }
 
 type Result = { ok: true; rows: MatchRow[] }
+	| { ok: false; error: 'duplicate'; row: number }
 	| { ok: false; error: 'scope' | 'ledger' | 'limit' };
 
 /** Rank open entries only. Scores are evidence weights, never permission to post. */
@@ -87,9 +88,12 @@ export function reconcile(
 	}
 
 	const claims = new SvelteMap<string, number>();
+	const statementIds = new SvelteSet<string>();
 	const rows: MatchRow[] = [];
 	let options = 0;
 	for (const line of statement.lines) {
+		if (statementIds.has(line.id)) return { ok: false, error: 'duplicate', row: rows.length + 1 };
+		statementIds.add(line.id);
 		const candidates: Candidate[] = [];
 		const ref = reference(line.reference);
 		const day = Date.parse(line.date);
@@ -126,10 +130,13 @@ export function reconcile(
 export function validateSelection(rows: readonly MatchRow[], selected: readonly string[]): PreviewMatch[] | null {
 	if (rows.length !== selected.length) return null;
 	const used = new SvelteSet<string>();
+	const statementIds = new SvelteSet<string>();
 	const pairs: PreviewMatch[] = [];
 	for (const [index, ledgerId] of selected.entries()) {
-		if (ledgerId === '') continue;
 		const { line, candidates } = rows[index];
+		if (statementIds.has(line.id)) return null;
+		statementIds.add(line.id);
+		if (ledgerId === '') continue;
 		const candidate = candidates.find(item => item.entry.id === ledgerId);
 		if (!candidate || used.has(ledgerId)) return null;
 		used.add(ledgerId);

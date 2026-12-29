@@ -155,6 +155,31 @@ describe('SalesOrderConfirmation', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
 	});
 
+	it('allows submission after a local check but keeps the request locked across callback changes', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
+		const { rerender } = render(SalesOrderConfirmation, draft);
+		await fireEvent.click(screen.getByRole('button', { name: 'Check order' }));
+		await rerender({ onConfirm });
+		await fireEvent.click(screen.getByRole('button', { name: 'Request confirmation' }));
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+
+		await rerender({ onConfirm: undefined });
+		await rerender({ onConfirm });
+		expect(screen.getByRole('status')).toHaveTextContent('Requesting confirmation');
+		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		await rerender({ onConfirm: undefined });
+		await rerender({ onConfirm });
+		expect(screen.getByRole('status')).toHaveTextContent('Confirmation requested.');
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
 	it('keeps a single pending and completed request across equivalent refreshes and line reordering', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onConfirm = vi.fn(() => pending.promise);

@@ -67,6 +67,27 @@ describe('PdfSet signature envelope tampering (#1976)', () => {
 		expectWithheld(container, 'unverified');
 	});
 
+	it('withdraws completion for an unreadable proof and recovers with fresh evidence', async () => {
+		const { container, rerender } = render(PdfSetSignPreview, {
+			enabled: true, company, envelope: complete
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(copy.en.complete);
+		expect(status).toHaveTextContent(copy.en.preserved);
+
+		const { proxy, revoke } = Proxy.revocable(proof, {});
+		const unreadable = { ...complete, pdf: { ...pdf, outerEnvelope: proxy } };
+		revoke();
+		expect(validateEnvelope(company, unreadable)).toStrictEqual({ state: 'unavailable' });
+		await rerender({ envelope: unreadable });
+		expectWithheld(container, 'unavailable');
+
+		await rerender({ envelope: complete });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(copy.en.complete);
+		expect(status).toHaveTextContent(copy.en.preserved);
+	});
+
 	it('hides signer and integrity diagnostics once the linked PDF grant is lost', async () => {
 		const { container, rerender } = render(PdfSetSignPreview, {
 			enabled: true, company, envelope: complete

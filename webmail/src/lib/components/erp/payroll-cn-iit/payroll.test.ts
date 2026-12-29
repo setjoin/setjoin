@@ -135,6 +135,7 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(scope, null)).toEqual(unavailable);
 		for (const change of [
 			{ tenantId: '\u200B' }, { companyId: 'company\u0000-a' }, { identityId: 'viewer\u202E-a' },
+			{ companyId: 'company\u2063-a' },
 			{ companyId: ' ' }, { identityId: ' ' }, { authGeneration: -1 },
 			{ capabilityGeneration: 1.5 }, { capabilityGeneration: Number.MAX_SAFE_INTEGER + 1 }
 		]) {
@@ -169,7 +170,10 @@ describe('payroll run validation', () => {
 	});
 
 	it('rejects blank or control-disguised employee IDs without returning partial payroll', () => {
-		for (const employeeId of ['\u200B', '\u200D \u200C', 'E-\u200B01', 'E-\uFEFF01', 'E-\n01', 'E-\u202E10']) {
+		for (const employeeId of [
+			'\u200B', '\u200D \u200C', 'E-\u200B01', 'E-\uFEFF01', 'E-\n01', 'E-\u202E10',
+			'E-\u202801', 'E-\u202901', 'E-\u206001', 'E-\u206301'
+		]) {
 			expect(validatePayrollRun(scope, { ...run, employees: [basic, { ...insured, employeeId }] }))
 				.toStrictEqual({ status: 'invalidEmployee', line: 2 });
 		}

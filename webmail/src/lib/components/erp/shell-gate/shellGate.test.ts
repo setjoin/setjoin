@@ -53,10 +53,28 @@ describe('ERP shell visibility', () => {
 		expect(validateErpShell({ ...snapshot, bindings: [] })).toEqual({ state: 'denied' });
 	});
 
+	it('ignores an inherited grant at a missing binding index', () => {
+		const bindings = new Array<unknown>(1);
+		Object.setPrototypeOf(bindings, [sales]);
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'denied' });
+	});
+
 	it('denies a role with conflicting activity in either order', () => {
 		const revoked = { ...sales, active: false };
 		for (const bindings of [[sales, revoked], [revoked, sales]]) {
 			expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'denied' });
+		}
+	});
+
+	it('requires explicit activity on every matching binding for the same role', () => {
+		const incomplete = { ...scope, role: 'sales' };
+		const buyer = { ...sales, role: 'buyer' };
+		for (const binding of [incomplete, { __proto__: { active: true }, ...incomplete }]) {
+			for (const bindings of [[sales, binding, buyer], [binding, sales, buyer]]) {
+				expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({
+					state: 'ready', companyName: 'North', asOf: snapshot.asOf, modules: ['purchasing']
+				});
+			}
 		}
 	});
 

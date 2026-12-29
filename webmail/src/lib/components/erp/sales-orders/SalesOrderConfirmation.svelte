@@ -24,7 +24,7 @@
 		);
 		return JSON.stringify([
 			access.tenantId, access.companyId, access.identityKey, access.sessionGeneration,
-			access.canConfirmBelowCost === true, !!onConfirm,
+			access.canConfirmBelowCost === true,
 			orderId, deliveryId, deliveryDate, invoiceId, currency,
 			lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
 		]);
@@ -71,6 +71,9 @@
 		void confirmationKey;
 		phase = null;
 		return () => { revision++; };
+	});
+	$effect.pre(() => {
+		if (onConfirm ? phase === 'checked' : phase === 'failed') phase = null;
 	});
 
 	async function submit() {

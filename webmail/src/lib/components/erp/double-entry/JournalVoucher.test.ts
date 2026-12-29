@@ -78,6 +78,15 @@ describe('journal voucher', () => {
 		expect(field('Account 1')).toHaveValue('1001');
 	});
 
+	it.each([{ account: '10\n01' }, { debit: '1\r25' }, { credit: '\r\n' }])(
+		'withholds a draft when a single-line input would silently change %j', patch => {
+			const lines = [{ ...draft.lines[0], ...patch }, draft.lines[1]];
+			const view = render(JournalVoucher, { props: { ...access, voucher: { ...draft, lines } } });
+			expect(view.container.childElementCount).toBe(0);
+			expect(view.container.textContent).toBe('');
+		}
+	);
+
 	it('withholds malformed postings and clears any selected reversal', async () => {
 		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
 		const sparse = [...posted.lines];

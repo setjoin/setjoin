@@ -142,6 +142,13 @@ describe('statement parser', () => {
 		expect(parseStatement('OFX', input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
 	});
 
+	it.each([
+		xmlOfx.replace('<BANKTRANLIST>', '<BANKACCTFROM xmlns="urn:other"><ACCTID>B</ACCTID></BANKACCTFROM><BANKTRANLIST>'),
+		xmlOfx.replace('</OFX>', '<STMTRS xmlns="urn:other"/></OFX>')
+	])('rejects an OFX account or extra statement hidden by a namespace change %#', input => {
+		expect(parseStatement('OFX', input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
 	it.each(['DELETE', 'REPLACE'])('does not import an OFX %s correction as another movement', action => {
 		const correction = xmlTransaction.replace('A1', 'A2').replace('</STMTTRN>',
 			'<CORRECTFITID>A1</CORRECTFITID><CORRECTACTION>' + action + '</CORRECTACTION></STMTTRN>');
@@ -213,6 +220,13 @@ describe('statement parser', () => {
 	it('accepts a single alternative CAMT account identifier', () => {
 		const input = camt.replace('<IBAN>A1</IBAN>', '<Othr><Id>A2</Id></Othr>');
 		expect(parseStatement('CAMT', input)).toMatchObject({ ok: true, accountId: 'A2' });
+	});
+
+	it.each([
+		camt.replace('<Acct>', '<Acct xmlns="">'),
+		camt.replace('</Stmt>', '</Stmt><Stmt xmlns=""/>')
+	])('rejects a CAMT account or extra statement hidden by a namespace reset %#', input => {
+		expect(parseStatement('CAMT', input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
 	});
 
 	it.each(['23:55:00.123Z', '23:55:00+14:00', '23:55:00-13:59', '23:55:00'])(
