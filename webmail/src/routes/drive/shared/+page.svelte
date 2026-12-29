@@ -34,6 +34,7 @@
 	let review = $state.raw<Row | null>(null);
 	let confirmed = $state(false);
 	let publication: AbortController | undefined;
+	let attemptScope: typeof scope = null;
 	const attempts = new SvelteMap<string, 'sending' | 'sent' | 'unknown'>();
 	const rows = $derived(scope && snapshot ? projectRows(scope, snapshot, filter, now) : []);
 
@@ -54,7 +55,11 @@
 		const session = scope;
 		filter = 'shared';
 		ended = false;
-		attempts.clear();
+		if (!session || !attemptScope || session.accountId !== attemptScope.accountId
+			|| session.authGeneration !== attemptScope.authGeneration || session.login !== attemptScope.login) {
+			attempts.clear();
+		}
+		attemptScope = session;
 		replace(null);
 		if (!session) return;
 		const signal = getAbortSignal();
