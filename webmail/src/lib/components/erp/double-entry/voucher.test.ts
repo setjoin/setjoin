@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { previewReversal, validateVoucher, type Voucher } from './voucher';
+import { previewReversal, validateVoucher, validateVoucherHeader, type Voucher } from './voucher';
 
 const amount = '9007199254740993';
 const debit = Object.freeze({ account: '1001', debit: amount, credit: '' });
@@ -85,6 +85,13 @@ describe('double-entry validation', () => {
 });
 
 describe('posted voucher reversals', () => {
+	it.each([null, undefined])('rejects a missing snapshot %s without throwing', value => {
+		const voucher = value as unknown as Voucher;
+		expect(validateVoucherHeader(voucher)).toBeNull();
+		expect(previewReversal(voucher, 'red-storno')).toBeNull();
+		expect(previewReversal(voucher, 'credit-note')).toBeNull();
+	});
+
 	it.each([
 		{ date: '2026-02-29' }, { date: '2026-04-31' }, { date: '2026-13-01' },
 		{ date: '2026-01' }, { date: '0000-01-01' }, { companyId: ' ' },

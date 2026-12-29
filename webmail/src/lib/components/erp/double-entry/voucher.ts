@@ -33,7 +33,9 @@ export function isNonblank(value: unknown): value is string {
 	return typeof value === 'string' && /[^\s\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
 }
 
-export function validateVoucherHeader({ companyId, reference, currency, date }: Voucher) {
+export function validateVoucherHeader(voucher: Voucher) {
+	if (!voucher) return null;
+	const { companyId, reference, currency, date } = voucher;
 	if (![companyId, reference, currency].every(isNonblank)) return null;
 	if (typeof date !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) || date.startsWith('0000')) {
 		return null;
@@ -91,7 +93,7 @@ export function validateVoucher(lines: readonly VoucherLine[]) {
 
 /** Signed red entries are display-only and never accepted as normal draft inputs. */
 export function previewReversal(voucher: Voucher, method: ReversalMethod) {
-	if (voucher.status !== 'posted' || (method !== 'red-storno' && method !== 'credit-note')) {
+	if (voucher?.status !== 'posted' || (method !== 'red-storno' && method !== 'credit-note')) {
 		return null;
 	}
 	if (validateVoucherHeader(voucher) === null) return null;
