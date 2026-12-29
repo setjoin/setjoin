@@ -1,7 +1,7 @@
 -- ERP M1-M3 (#1940-#1955). Run after role replay and shared fixtures.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(111);
+SELECT plan(113);
 SELECT mk_account('erp32-trade') AS trade_box, mk_account('erp32-admin') AS admin_box,
        mk_account('erp32-stock') AS stock_box, mk_account('erp32-book') AS book_box,
        mk_account('erp32-approver') AS approve_box \gset
@@ -132,6 +132,8 @@ SELECT erp_product_create(:tenant,:ca,'SKU2','Second','ea','avco',100,true) AS s
 SELECT erp_product_create(:tenant,:ca,'BULK','Bulk','kg','standard',1) AS bulk \gset
 SELECT erp_lot_create(:tenant,:ca,:item,'L') AS lot \gset
 SELECT erp_lot_create(:tenant,:ca,:item,'OLD',current_date-1) AS expired \gset
+SELECT throws_ok(format($$SELECT erp_lot_create(%s,%s,%s,'OLD',current_date+10)$$,:tenant,:ca,:item),
+  '23505',NULL,'a later expiry cannot reuse the same product lot code');
 SELECT erp_lot_create(:tenant,:ca,:item,'HOLD',current_date+10) AS blocked \gset
 SELECT erp_lot_create(:tenant,:ca,:second_item,'L') AS second_lot \gset
 RESET ROLE;
@@ -191,6 +193,9 @@ SELECT format($$SELECT erp_stock_move_post(%s,%s,%s,%s,%%s,'delivery',%%s,100,'D
   :tenant,:ca,:item,:wh,:so) AS delivery \gset
 SELECT throws_ok(format(:'delivery',:expired,1000),'42501','ERP access denied','expired lot blocks delivery');
 SELECT throws_ok(format(:'delivery',:blocked,1000),'42501','ERP access denied','blocked lot blocks delivery');
+SELECT is((SELECT count(*) FROM erp_stock_moves WHERE tenant_id=:tenant AND company_id=:ca
+  AND created_by=:stock AND product_id=:item AND move_kind='delivery'),0::bigint,
+  'expired and blocked attempts leave no delivery, including against a substitute lot');
 SELECT throws_ok(format(:'delivery','NULL',1000),'42501','ERP access denied','tracked product requires a lot');
 SELECT throws_ok(format(:'delivery',:second_lot,1000),'42501','ERP access denied','lot belongs to another product');
 SELECT throws_ok(format(:'delivery',:lot,0),'BZ040','Invalid stock quantity or cost','zero quantity rejected');
