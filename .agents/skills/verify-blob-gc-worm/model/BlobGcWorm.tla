@@ -1,272 +1,344 @@
 ---------------------------- MODULE BlobGcWorm ----------------------------
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals
 
-CONSTANTS MaxGen
-
-Workers == {"w1", "w2"}
+\* Paths are expanded in SKILL.md. One SHA and one validated staging key.
+\* worm.rs:630-660, work_queue.sql:340-359. Number the two workers by claim
+\* order. Each keeps its original generation even after a peer takes over.
+CONSTANT MaxGen
+Workers == 1..MaxGen
 
 VARIABLES
-    blobRow,                  \* "present" | "purged"
-    gcState,                  \* "active" | "reclaim_eligible" | "purging" | "none"
-    s3Canonical,              \* BOOLEAN
-    s3Staging,                \* BOOLEAN
-    wormLocked,               \* BOOLEAN (S3 Object Lock state)
-    wormRecorded,             \* BOOLEAN (blob_gc_state.worm_locked_until > now())
-    liveRef,                  \* BOOLEAN (live reference or legal hold)
-    gcPc,                     \* "idle" | "proceed_delete"
-    promoteJob,               \* "none" | "pending" | "leased" | "completed"
-    jobGen,                   \* 0..MaxGen (work_items.claim_generation)
-    jobOwner,                 \* "none" | Workers
-    wPc,                      \* [Workers -> {"idle", "checked_active", "copied", "completed", "done"}]
-    wGen,                     \* [Workers -> 0..MaxGen]
-    staleSettled,             \* BOOLEAN (violation witness: stale worker completed/deleted)
-    stagingDeletedWhileNeeded \* BOOLEAN (violation witness: staging deleted while job active)
+    gcState,       \* blob_gc.sql:173-191,953-972,1070-1075; blob_gc.rs:414-432 (absent includes no row)
+    canonical,     \* promotion.rs:113-126, blob_gc.rs:414-432
+    staging,       \* blob_upload_account.sql:5-7, promotion.rs:137-143, blob_gc.rs:655-668
+    liveRef,       \* blob_gc.sql:436-501 (environment's live-root predicate)
+    wormLocked,    \* worm.rs:212-237 (store protection)
+    wormRecorded,  \* blob_gc.sql:757-767,1124-1148 (unexpired database horizon)
+    gcPc,          \* gc.rs:533-556,610-619,663-691,776-814; blob_gc.rs:332-414,434-492,641-668
+    job,           \* blob_upload_account.sql:121-127, work_queue.sql:342-359,488-494,619-635
+    verify,        \* blob_gc.sql:194-204, worm.rs:630-675, promotion.rs:133-143
+    gen, owner,    \* work_queue.sql:342-347,488-494,741-747
+    first, second, \* worm.rs:643-675,772-787, promotion.rs:104-143 (worker continuations)
+    staleSettled,  \* history of work_queue.sql:488-494 and promotion.rs:134-143 against original claim
+    stagingDeletedWhileNeeded \* history of blob_gc.rs:666 and promotion.rs:142 against worm.rs:859-869
 
-vars == <<blobRow, gcState, s3Canonical, s3Staging, wormLocked, wormRecorded,
-          liveRef, gcPc, promoteJob, jobGen, jobOwner, wPc, wGen,
-          staleSettled, stagingDeletedWhileNeeded>>
+blob == <<gcState, canonical, liveRef, wormLocked, wormRecorded>>
+queue == <<job, gen, owner>>
+workers == <<first, second>>
+stage == <<staging, stagingDeletedWhileNeeded>>
+vars == <<blob, gcPc, queue, verify, workers, stage, staleSettled>>
 
+WorkerStates == {"idle", "claimed", "ready", "cleanup", "done"}
 TypeOK ==
-    /\ blobRow \in {"present", "purged"}
-    /\ gcState \in {"active", "reclaim_eligible", "purging", "none"}
-    /\ s3Canonical \in BOOLEAN
-    /\ s3Staging \in BOOLEAN
-    /\ wormLocked \in BOOLEAN
-    /\ wormRecorded \in BOOLEAN
-    /\ liveRef \in BOOLEAN
-    /\ gcPc \in {"idle", "proceed_delete"}
-    /\ promoteJob \in {"none", "pending", "leased", "completed"}
-    /\ jobGen \in 0..MaxGen
-    /\ jobOwner \in ({"none"} \cup Workers)
-    /\ wPc \in [Workers -> {"idle", "checked_active", "copied", "completed", "done"}]
-    /\ wGen \in [Workers -> 0..MaxGen]
-    /\ staleSettled \in BOOLEAN
-    /\ stagingDeletedWhileNeeded \in BOOLEAN
+    /\ gcState \in {"absent", "active", "eligible", "purging"}
+    /\ canonical \in BOOLEAN /\ staging \in BOOLEAN /\ liveRef \in BOOLEAN
+    /\ wormLocked \in BOOLEAN /\ wormRecorded \in BOOLEAN
+    /\ gcPc \in {"idle", "locked", "denied", "listed", "screened", "cleared",
+                 "excluded", "deferred", "stopped"}
+    /\ job \in {"new", "pending", "leased", "complete", "dead"}
+    /\ verify \in {"none", "pending", "leased", "cleanup"}
+    /\ gen \in 0..MaxGen /\ owner \in 0..MaxGen
+    /\ first \in WorkerStates /\ second \in WorkerStates
+    /\ staleSettled \in BOOLEAN /\ stagingDeletedWhileNeeded \in BOOLEAN
 
+\* blob_upload_account.sql:5-14,68-78. Fresh staging before admission,
+\* with either a new digest or an old, unreferenced deduplication target.
+\* gc.rs:70-81,469-494,507-510,533-556. Only admitted live ticks do work.
 Init ==
-    \* Models state right after sql/reducers/blob_upload_account.sql commits
-    \* with a pending blob.promote_recover job before store.promote completes.
-    /\ blobRow = "present"
-    /\ gcState = "active"
-    /\ s3Canonical = FALSE
-    /\ s3Staging = TRUE
-    /\ wormLocked = FALSE
-    /\ wormRecorded = FALSE
-    /\ liveRef = TRUE
-    /\ gcPc = "idle"
-    /\ promoteJob = "pending"
-    /\ jobGen = 0
-    /\ jobOwner = "none"
-    /\ wPc = [w \in Workers |-> "idle"]
-    /\ wGen = [w \in Workers |-> 0]
-    /\ staleSettled = FALSE
-    /\ stagingDeletedWhileNeeded = FALSE
+    /\ gcState \in {"absent", "active"}
+    /\ canonical = (gcState = "active") /\ staging = TRUE /\ liveRef = FALSE
+    /\ wormLocked = FALSE /\ wormRecorded = FALSE /\ gcPc \in {"idle", "stopped"}
+    /\ job = "new" /\ verify = "none" /\ gen = 0 /\ owner = 0
+    /\ first = "idle" /\ second = "idle"
+    /\ staleSettled = FALSE /\ stagingDeletedWhileNeeded = FALSE
 
-JobActive == promoteJob \in {"pending", "leased"}
+\* blob_gc.sql:757-776,845-856 (other retention gates assumed clear).
+\* For this one-key upload the SHA and exact-key queries see the same jobs
+\* (blob_gc.rs:62-82, worm.rs:852-882), even during delayed delivery.
+JobActive == job \in {"pending", "leased"}
+VerifyActive == verify \in {"pending", "leased"}
+Needed == JobActive \/ VerifyActive
+Held == wormRecorded \/ Needed
+Present == gcState # "absent"
 
-\* Helper: blob_is_held_or_retained() check in sql/reducers/blob_gc.sql
-IsHeld == wormRecorded \/ JobActive
+\* blob_upload_account.sql:61-78,118-127; blob_gc.sql:147-204,247-263;
+\* work_queue.sql:158-175. The SHA advisory lock and row update serialize
+\* with Tx 2B, but a rolled-back 403 has already released those locks.
+AdmitUpload ==
+    /\ job = "new" /\ gcPc # "locked"
+    /\ gcState' = "active" /\ job' = "pending"
+    /\ verify' = IF gcState = "purging" THEN "pending" ELSE "none"
+    /\ UNCHANGED <<canonical, liveRef, wormLocked, wormRecorded, gcPc,
+                   gen, owner, workers, stage, staleSettled>>
 
-\* User drops last live reference / hold.
-UserDropRef ==
-    /\ liveRef
-    /\ liveRef' = FALSE
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, s3Staging, wormLocked, wormRecorded,
-                   gcPc, promoteJob, jobGen, jobOwner, wPc, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+\* blob_gc.sql:436-501,938-950. Environment changes one reference.
+\* Accounting alone does not create a reference (blob_upload_account.sql:106-108).
+AttachReference ==
+    /\ job = "pending" /\ gen = 0 /\ gcState = "active" /\ ~liveRef
+    /\ staging /\ liveRef' = TRUE
+    /\ UNCHANGED <<gcState, canonical, wormLocked, wormRecorded, gcPc,
+                   queue, verify, workers, stage, staleSettled>>
 
-\* S3 Object Lock armed on canonical object (may precede worm_locked_until commit).
+\* blob_gc.sql:436-501,938-940. The last live root disappears.
+DropReference ==
+    /\ liveRef /\ liveRef' = FALSE
+    /\ UNCHANGED <<gcState, canonical, wormLocked, wormRecorded, gcPc,
+                   queue, verify, workers, stage, staleSettled>>
+
+\* worm.rs:181-201,212-237. A successful store call needs canonical bytes
+\* but does not take the database lock. It may race the prepared DELETE.
 ArmWorm ==
-    /\ blobRow = "present"
-    /\ s3Canonical
-    /\ ~wormLocked
-    /\ wormLocked' = TRUE
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, s3Staging, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wPc, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+    /\ Present /\ canonical /\ ~wormLocked /\ wormLocked' = TRUE
+    /\ UNCHANGED <<gcState, canonical, liveRef, wormRecorded, gcPc,
+                   queue, verify, workers, stage, staleSettled>>
 
-\* sql/reducers/blob_gc.sql: blob_gc_mark (Phase 1 Mark)
+\* worm.rs:47-74,275-300; work_queue.sql:488-494; blob_gc.sql:1115-1148.
+\* Only an acknowledged arm claim commits metadata under the SHA lock.
+\* A rejected completion rolls back, leaving store protection alone.
+RecordArm ==
+    /\ Present /\ wormLocked /\ ~wormRecorded /\ gcPc # "locked"
+    /\ wormRecorded' = TRUE /\ gcState' = "active"
+    /\ UNCHANGED <<canonical, liveRef, wormLocked, gcPc, queue, verify,
+                   workers, stage, staleSettled>>
+
+\* gc.rs:597-617; blob_gc.sql:898-899,929-972. After grace, row lock
+\* with SKIP LOCKED, try the SHA lock, then recheck references and holds.
 GcMarkEligible ==
-    /\ gcPc = "idle"
-    /\ blobRow = "present"
-    /\ gcState = "active"
-    /\ ~liveRef
-    /\ ~IsHeld
-    /\ gcState' = "reclaim_eligible"
-    /\ UNCHANGED <<blobRow, s3Canonical, s3Staging, wormLocked, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wPc, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+    /\ gcPc = "idle" /\ gcState = "active" /\ ~liveRef /\ ~Held
+    /\ gcState' = "eligible"
+    /\ UNCHANGED <<canonical, liveRef, wormLocked, wormRecorded, gcPc,
+                   queue, verify, workers, stage, staleSettled>>
 
-\* sql/reducers/blob_gc.sql: blob_gc_claim_purging (Phase 2 Tx 2A)
+\* gc.rs:626-640; blob_gc.rs:280-315; blob_gc.sql:1034-1075.
+\* Tx 2A takes the SHA and both row locks after cooldown, then commits.
 GcClaimPurging ==
-    /\ gcPc = "idle"
-    /\ blobRow = "present"
-    /\ gcState = "reclaim_eligible"
-    /\ ~liveRef
-    /\ ~IsHeld
+    /\ gcPc = "idle" /\ gcState = "eligible" /\ ~liveRef /\ ~Held
     /\ gcState' = "purging"
-    /\ UNCHANGED <<blobRow, s3Canonical, s3Staging, wormLocked, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wPc, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+    /\ UNCHANGED <<canonical, liveRef, wormLocked, wormRecorded, gcPc,
+                   queue, verify, workers, stage, staleSettled>>
 
-\* worker-adapters/src/blob_gc.rs: purge_one (PrepOutcome::Proceed under advisory lock)
+\* gc.rs:644-650,831-833; blob_gc.rs:44-59,332-394,407-414.
+\* Tx 2B re-reads under READ COMMITTED after the SHA lock and FOR UPDATE
+\* on both rows. Assume a valid schedule lease. Hold through store I/O.
 GcPreparePurge ==
-    /\ gcPc = "idle"
-    /\ blobRow = "present"
-    /\ gcState = "purging"
-    /\ ~liveRef
-    /\ ~IsHeld
-    /\ gcPc' = "proceed_delete"
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, s3Staging, wormLocked, wormRecorded,
-                   liveRef, promoteJob, jobGen, jobOwner, wPc, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+    /\ gcPc = "idle" /\ gcState = "purging" /\ ~liveRef /\ ~Held
+    /\ gcPc' = "locked"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
 
-\* worker-adapters/src/blob_gc.rs: purge_one (PrepOutcome::AbortedNeedsCommit)
+\* blob_gc.rs:380-393,407-410; blob_gc.sql:901-927,1055-1064.
 GcAbortReactivated ==
-    /\ gcPc = "idle"
-    /\ blobRow = "present"
-    /\ gcState = "purging"
-    /\ (liveRef \/ IsHeld)
+    /\ gcPc = "idle" /\ gcState \in {"eligible", "purging"} /\ (liveRef \/ Held)
     /\ gcState' = "active"
-    /\ UNCHANGED <<blobRow, s3Canonical, s3Staging, wormLocked, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wPc, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+    /\ UNCHANGED <<canonical, liveRef, wormLocked, wormRecorded, gcPc,
+                   queue, verify, workers, stage, staleSettled>>
 
-\* worker-adapters/src/blob_gc.rs: purge_one (BlobDeleteOutcome::Deleted + DELETE blobs)
+\* gc.rs:294-304; blob_gc.rs:414-432. Successful object and row removal.
 GcDeleteS3AndCommit ==
-    /\ gcPc = "proceed_delete"
-    /\ ~wormLocked
-    /\ s3Canonical' = FALSE
-    /\ blobRow' = "purged"
-    /\ gcState' = "none"
-    /\ gcPc' = "idle"
-    /\ UNCHANGED <<s3Staging, wormLocked, wormRecorded, liveRef, promoteJob,
-                   jobGen, jobOwner, wPc, wGen, staleSettled, stagingDeletedWhileNeeded>>
+    /\ gcPc = "locked" /\ ~wormLocked
+    /\ canonical' = FALSE /\ gcState' = "absent" /\ gcPc' = "idle"
+    /\ UNCHANGED <<liveRef, wormLocked, wormRecorded, queue, verify,
+                   workers, stage, staleSettled>>
 
-\* worker-adapters/src/blob_gc.rs: purge_one (BlobDeleteOutcome::WormLocked403 -> blob_gc_record_worm_lock)
+\* blob_gc.rs:434-445. Roll back before opening the recording transaction.
 GcDeleteS3Worm403 ==
-    /\ gcPc = "proceed_delete"
-    /\ wormLocked
-    /\ wormRecorded' = TRUE
-    /\ gcState' = "active"
-    /\ gcPc' = "idle"
-    /\ UNCHANGED <<blobRow, s3Canonical, s3Staging, wormLocked, liveRef, promoteJob,
-                   jobGen, jobOwner, wPc, wGen, staleSettled, stagingDeletedWhileNeeded>>
+    /\ gcPc = "locked" /\ wormLocked /\ gcPc' = "denied"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
 
-\* worker-adapters/src/blob_gc.rs: delete_staging (checks has_active_staging_intent under tx)
+\* blob_gc.rs:438-492; blob_gc.sql:1115-1148. Fresh lease check and SHA
+\* lock, real retention horizon or fallback of at least one day.
+GcRecord403 ==
+    /\ gcPc = "denied" /\ Present
+    /\ gcState' = "active" /\ wormRecorded' = TRUE /\ gcPc' = "idle"
+    /\ UNCHANGED <<canonical, liveRef, wormLocked, queue, verify,
+                   workers, stage, staleSettled>>
+
+\* gc.rs:455-458,537-543,610-613,646-649,663-691,782-791;
+\* blob_gc.rs:494-496. Budget/cancellation or the threshold error on
+\* a rolled-back purge ends this tick before any further cleanup.
+GcStop ==
+    /\ gcPc \in {"idle", "locked", "listed", "screened"} /\ gcPc' = "stopped"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
+
+\* gc.rs:766-791. One listing for the validated prefix. Even one unknown
+\* or recent timestamp excludes all copies of the key. Otherwise the set
+\* admits it once. Collapse duplicate times into a set, with cutoff 1,
+\* unknown 0 and recent 2. Pre-admission staging is assumed fresh.
+GcListStaging ==
+    /\ gcPc = "idle" /\ staging /\ job # "new"
+    /\ \E times \in {{1}, {0, 1}, {1, 2}} :
+           gcPc' = IF \A t \in times : t > 0 /\ t <= 1
+                   THEN "listed" ELSE "excluded"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
+
+\* gc.rs:766-792; blob_gc.rs:62-82,641-652. All observations old and
+\* positive, committed first intent read, budget still available.
+GcCheckIntent ==
+    /\ gcPc = "listed" /\ ~Needed
+    /\ gcPc' = "screened"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
+
+\* blob_gc.rs:51-82,660-665. The second read and lease check do not
+\* lock a missing work item. Replay may commit before the store call.
+GcRecheckIntent ==
+    /\ gcPc = "screened" /\ ~Needed /\ gcPc' = "cleared"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
+
+\* blob_gc.rs:661-668; gc.rs:792-815. Reappearing intent, error or
+\* staging Object Lock refusal is deferred and reported, never counted.
+GcDeferStaging ==
+    /\ gcPc \in {"listed", "screened", "cleared"} /\ gcPc' = "deferred"
+    /\ UNCHANGED <<blob, queue, verify, workers, stage, staleSettled>>
+
+\* blob_gc.rs:666-668, promotion.rs:140-143. Observe both job kinds at
+\* actual deletion independently of the earlier exact-key check.
+RemoveStage ==
+    /\ staging' = FALSE
+    /\ stagingDeletedWhileNeeded' =
+        (stagingDeletedWhileNeeded \/ (staging /\ (JobActive \/ VerifyActive)))
+
+\* gc.rs:794-798; blob_gc.rs:665-668. No third database read.
 GcSweepStaging ==
-    /\ s3Staging
-    /\ ~JobActive
-    /\ s3Staging' = FALSE
-    /\ stagingDeletedWhileNeeded' = (stagingDeletedWhileNeeded \/ JobActive)
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, wormLocked, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wPc, wGen, staleSettled>>
+    /\ gcPc = "cleared" /\ RemoveStage /\ gcPc' = "stopped"
+    /\ UNCHANGED <<blob, queue, verify, workers, staleSettled>>
 
-\* sql/reducers/work_queue.sql: work_queue_claim
+\* worm.rs:630-675,714-731. Each slot is one captured recovery claim.
+Pc(w) == IF w = 1 THEN first ELSE second
+Move(w, p) ==
+    /\ first' = IF w = 1 THEN p ELSE first
+    /\ second' = IF w = 2 THEN p ELSE second
+
+\* work_queue.sql:340-359; worm.rs:630-658. Due pending row, FOR UPDATE
+\* SKIP LOCKED. Worker two can also service the single verification job.
 WorkerClaim(w) ==
-    /\ promoteJob = "pending"
-    /\ jobGen < MaxGen
-    /\ wPc[w] = "idle"
-    /\ promoteJob' = "leased"
-    /\ jobGen' = jobGen + 1
-    /\ jobOwner' = w
-    /\ wPc' = [wPc EXCEPT ![w] = "checked_active"]
-    /\ wGen' = [wGen EXCEPT ![w] = jobGen + 1]
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, s3Staging, wormLocked, wormRecorded,
-                   liveRef, gcPc, staleSettled, stagingDeletedWhileNeeded>>
+    /\ job = "pending" /\ gen < MaxGen /\ w = gen + 1 /\ Pc(w) = "idle"
+    /\ (w = 1 \/ verify \in {"none", "pending"})
+    /\ job' = "leased" /\ gen' = gen + 1 /\ owner' = w /\ Move(w, "claimed")
+    /\ UNCHANGED <<blob, gcPc, verify, stage, staleSettled>>
 
-\* Lease expires; peer worker w2 reclaims while w1 remains in-flight with stale wGen[w1].
-WorkerLeaseReclaim(w1, w2) ==
-    /\ w1 # w2
-    /\ promoteJob = "leased"
-    /\ jobOwner = w1
-    /\ jobGen < MaxGen
-    /\ wPc[w2] = "idle"
-    /\ jobGen' = jobGen + 1
-    /\ jobOwner' = w2
-    /\ wPc' = [wPc EXCEPT ![w2] = "checked_active"]
-    /\ wGen' = [wGen EXCEPT ![w2] = jobGen + 1]
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, s3Staging, wormLocked, wormRecorded,
-                   liveRef, gcPc, promoteJob, staleSettled, stagingDeletedWhileNeeded>>
+\* work_queue.sql:677-685,740-748. Reap an expired lease below the
+\* attempt limit. Only the next claim advances the generation.
+WorkerLeaseReclaim ==
+    /\ job = "leased" /\ gen < MaxGen
+    /\ job' = "pending" /\ owner' = 0
+    /\ UNCHANGED <<blob, gcPc, gen, verify, workers, stage, staleSettled>>
 
-\* crates/domains/blobs/src/promotion.rs: recover (active_blob check + HEAD + promote_object)
+\* promotion.rs:46-69,97-131; worm.rs:726-746,822-849. Valid recovery
+\* or verification payload only. Inactive skips storage, HEAD hit skips
+\* copy, HEAD miss requires an intact source and a successful copy.
+PrepareBytes ==
+    /\ (gcState \in {"absent", "purging"} \/ canonical \/ staging)
+    /\ canonical' = (canonical \/ (gcState \in {"active", "eligible"} /\ staging))
+
+\* promotion.rs:72-86,110-135. Before loss is observed a stale worker
+\* can still finish object I/O. The queue decides settlement separately.
 WorkerPromoteCopy(w) ==
-    /\ wPc[w] = "checked_active"
-    /\ IF blobRow = "present" /\ gcState # "purging" /\ ~s3Canonical /\ s3Staging
-       THEN s3Canonical' = TRUE
-       ELSE UNCHANGED s3Canonical
-    /\ wPc' = [wPc EXCEPT ![w] = "copied"]
-    /\ UNCHANGED <<blobRow, gcState, s3Staging, wormLocked, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wGen,
-                   staleSettled, stagingDeletedWhileNeeded>>
+    /\ Pc(w) = "claimed" /\ PrepareBytes /\ Move(w, "ready")
+    /\ UNCHANGED <<gcState, liveRef, wormLocked, wormRecorded, gcPc,
+                   queue, verify, stage, staleSettled>>
 
-\* sql/reducers/work_queue.sql: work_queue_complete (fenced by claim_generation and locked_by)
+\* work_queue.sql:477-495; worm.rs:772-783; promotion.rs:133-136.
+\* One fixed recovery item ID. No wall-clock expiry test at completion.
+Accept(w) == job = "leased" /\ owner = w /\ gen = w
+
 WorkerComplete(w) ==
-    /\ wPc[w] = "copied"
-    /\ IF promoteJob = "leased" /\ jobGen = wGen[w] /\ jobOwner = w
-       THEN /\ promoteJob' = "completed"
-            /\ jobOwner' = "none"
-            /\ wPc' = [wPc EXCEPT ![w] = "completed"]
-            /\ UNCHANGED staleSettled
-       ELSE /\ UNCHANGED <<promoteJob, jobOwner>>
-            /\ wPc' = [wPc EXCEPT ![w] = "done"]
-            /\ UNCHANGED staleSettled
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, s3Staging, wormLocked, wormRecorded,
-                   liveRef, gcPc, jobGen, wGen, stagingDeletedWhileNeeded>>
+    /\ Pc(w) = "ready"
+    /\ IF Accept(w)
+       THEN /\ job' = "complete" /\ owner' = 0 /\ Move(w, "cleanup")
+            /\ staleSettled' = (staleSettled \/ job # "leased" \/ owner # w \/ gen # w)
+       ELSE /\ UNCHANGED <<job, owner, staleSettled>> /\ Move(w, "done")
+    /\ UNCHANGED <<blob, gcPc, gen, verify, stage>>
 
-\* crates/domains/blobs/src/promotion.rs: recover (staging_needed check before staging delete)
+\* promotion.rs:133-143; worm.rs:785-787,852-882. Both intents were
+\* created together. In the successful branch neither can reappear.
 WorkerDeleteStaging(w) ==
-    /\ wPc[w] = "completed"
-    /\ IF s3Staging /\ ~JobActive
-       THEN /\ s3Staging' = FALSE
-            /\ stagingDeletedWhileNeeded' = (stagingDeletedWhileNeeded \/ JobActive)
-       ELSE /\ UNCHANGED <<s3Staging, stagingDeletedWhileNeeded>>
-    /\ wPc' = [wPc EXCEPT ![w] = "done"]
-    /\ UNCHANGED <<blobRow, gcState, s3Canonical, wormLocked, wormRecorded, liveRef,
-                   gcPc, promoteJob, jobGen, jobOwner, wGen, staleSettled>>
+    /\ Pc(w) = "cleanup"
+    /\ IF ~Needed /\ staging
+       THEN /\ RemoveStage
+            /\ staleSettled' = (staleSettled \/ job # "complete" \/ gen # w)
+       ELSE UNCHANGED <<stage, staleSettled>>
+    /\ Move(w, "done")
+    /\ UNCHANGED <<blob, gcPc, queue, verify>>
 
-\* No-op terminal step so TLC does not flag valid quiescent end states as deadlocks.
+\* blob_gc.sql:194-204; work_queue.sql:340-359; worm.rs:630-658.
+\* After its delay the sibling uses worker two without a second reclaim.
+VerifyClaim ==
+    /\ verify = "pending" /\ second \in {"idle", "done"}
+    /\ verify' = "leased"
+    /\ UNCHANGED <<blob, gcPc, queue, workers, stage, staleSettled>>
+
+\* promotion.rs:104-136; worm.rs:772-783; work_queue.sql:488-494.
+\* Successful uncontested verification and acknowledged queue deletion.
+VerifyComplete ==
+    /\ verify = "leased" /\ PrepareBytes /\ verify' = "cleanup"
+    /\ UNCHANGED <<gcState, liveRef, wormLocked, wormRecorded, gcPc,
+                   queue, workers, stage, staleSettled>>
+
+\* promotion.rs:137-143; worm.rs:852-882. Recovery may still need this key.
+VerifyCleanup ==
+    /\ verify = "cleanup" /\ verify' = "none"
+    /\ IF ~Needed /\ staging THEN RemoveStage ELSE UNCHANGED stage
+    /\ UNCHANGED <<blob, gcPc, queue, workers, staleSettled>>
+
+\* blob_gc.sql:253-261; promotion.rs:119-130; worm.rs:749-769;
+\* work_queue.sql:604-635,638-655. Separate path with no in-flight
+\* claims. Compress twenty failed copies through the final dead letter.
+\* The old ID is gone, so no generation survives for the next item.
+ExhaustRetries ==
+    /\ job = "pending" /\ gen = 0 /\ verify = "none"
+    /\ gcState = "active" /\ ~canonical /\ staging
+    /\ job' = "dead"
+    /\ UNCHANGED <<blob, gcPc, gen, owner, verify, workers, stage, staleSettled>>
+
+\* work_queue.sql:832-858,929-950,969-974,158-175. First replay with no
+\* conflicting item locks the dead letter, reusing the payload on a new ID.
+\* Replay does not check whether the temporary object still exists.
+ReplayRecovery ==
+    /\ job = "dead" /\ job' = "pending"
+    /\ UNCHANGED <<blob, gcPc, gen, owner, verify, workers, stage, staleSettled>>
+
+\* Model-only stutter at the end of a bounded pass (gc.rs:679-703,
+\* promotion.rs:133-145). A replay with neither copy can only report
+\* copy failure (promotion.rs:117-130), beyond the explicit claim bound.
 Done ==
-    /\ gcPc = "idle"
-    /\ ~JobActive
-    /\ (\A w \in Workers : wPc[w] \in {"idle", "done"})
-    /\ (blobRow = "purged" \/ wormLocked \/ gcState = "active")
+    /\ gcPc \in {"stopped", "excluded", "deferred"}
+    /\ \/ (~Needed /\ verify = "none" /\ first \in {"idle", "done"} /\ second \in {"idle", "done"})
+       \/ (job = "leased" /\ Pc(owner) = "claimed" /\ gcState \in {"active", "eligible"}
+           /\ ~canonical /\ ~staging)
     /\ UNCHANGED vars
 
 Next ==
-    \/ UserDropRef
+    \/ AdmitUpload
+    \/ AttachReference
+    \/ DropReference
     \/ ArmWorm
+    \/ RecordArm
     \/ GcMarkEligible
     \/ GcClaimPurging
     \/ GcPreparePurge
     \/ GcAbortReactivated
     \/ GcDeleteS3AndCommit
     \/ GcDeleteS3Worm403
+    \/ GcRecord403
+    \/ GcStop
+    \/ GcListStaging
+    \/ GcCheckIntent
+    \/ GcRecheckIntent
+    \/ GcDeferStaging
     \/ GcSweepStaging
     \/ \E w \in Workers : WorkerClaim(w)
-    \/ \E w1, w2 \in Workers : WorkerLeaseReclaim(w1, w2)
+    \/ WorkerLeaseReclaim
     \/ \E w \in Workers : WorkerPromoteCopy(w)
     \/ \E w \in Workers : WorkerComplete(w)
     \/ \E w \in Workers : WorkerDeleteStaging(w)
+    \/ VerifyClaim
+    \/ VerifyComplete
+    \/ VerifyCleanup
+    \/ ExhaustRetries
+    \/ ReplayRecovery
     \/ Done
 
-Spec == Init /\ [][Next]_vars
-
-\* --- Safety Invariants ---
-
-\* 1. Whenever a blob is live (active + liveRef), its bytes exist in canonical S3 OR in intact staging.
-NoLiveCanonicalLoss ==
-    (blobRow = "present" /\ liveRef) => (s3Canonical \/ s3Staging)
-
-\* 2. A WORM-locked blob is never purged from canonical S3 or deleted from public.blobs.
-NoWormLockedDeletion ==
-    wormLocked => (blobRow = "present" /\ s3Canonical)
-
-\* 3. Staging is never deleted while an active promote_recover/promote_verify job still needs it.
-NoNeededStagingDeleted ==
-    ~stagingDeletedWhileNeeded
-
-\* 4. A worker whose claim_generation was superseded never settles the queue item or deletes staging.
-NoStaleWorkerSettlement ==
-    ~staleSettled
+NoLiveCanonicalLoss == (Present /\ liveRef) => (canonical \/ staging)
+NoWormLockedDeletion == wormLocked => (Present /\ canonical)
+NoNeededStagingDeleted == ~stagingDeletedWhileNeeded
+NoStaleWorkerSettlement == ~staleSettled
 =============================================================================
