@@ -8,7 +8,7 @@ use serde_json::{value::RawValue, Value};
 use super::args::{decode, Kind};
 use super::seam::{
     self, ics, not_found, parse_id_list, query, read, read_rows, read_sql, rsvp_on_behalf,
-    send_imip, since_state, write, write_sql, ScopedQuery, Type,
+    send_imip, since_state, write, write_sql, Object, ScopedQuery, Type,
 };
 use super::{compact_json, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply};
 
@@ -699,12 +699,13 @@ impl AvailabilityQuery {
             }
             people.push(Some(id));
         }
-        let requested: Vec<RequestedWindow> =
+        let requested: Vec<Object<RequestedWindow>> =
             serde_json::from_str(args.raw("windows").ok_or_else(invalid_availability)?)
                 .map_err(|_| invalid_availability())?;
         if !(1..=7).contains(&requested.len()) {
             return Err(invalid_availability());
         }
+        let requested: Vec<_> = requested.into_iter().map(|Object(w)| w).collect();
         let mut windows: Vec<Period> = Vec::with_capacity(requested.len());
         for w in &requested {
             let span = Period::parse(&w.start, &w.end).ok_or_else(invalid_availability)?;
@@ -737,7 +738,7 @@ impl AvailabilityQuery {
     }
 
     fn verify(&self, mailbox: i64, raw: &str) -> Result<(), MethodError> {
-        let result: AvailabilityResult =
+        let Object(result): Object<AvailabilityResult> =
             seam::parse_json(raw.as_bytes()).map_err(|_| MethodError::server_fail())?;
         if result.account_id != mailbox.to_string()
             || result.duration_minutes != self.minutes
@@ -748,7 +749,7 @@ impl AvailabilityQuery {
             return Err(MethodError::server_fail());
         }
         let mut eligible = BTreeMap::new();
-        for (index, window) in result.windows.iter().enumerate() {
+        for (index, Object(window)) in result.windows.iter().enumerate() {
             if eligible.len() >= MAX_SLOTS
                 || Period::parse(&window.start, &window.end).as_ref() != Some(&self.windows[index])
                 || window.people.len() != self.people.len() + 1
@@ -763,7 +764,7 @@ impl AvailabilityQuery {
             return Err(MethodError::server_fail());
         }
         let mut previous = None;
-        for slot in result.slots {
+        for Object(slot) in result.slots {
             let span =
                 Period::parse(&slot.start, &slot.end).ok_or_else(MethodError::server_fail)?;
             if slot.conflict_count != 0
@@ -793,7 +794,7 @@ impl AvailabilityQuery {
         let bounds = &self.windows[index];
         let mut complete = true;
         let mut blocked = Vec::new();
-        for (ordinal, row) in window.people.iter().enumerate() {
+        for (ordinal, Object(row)) in window.people.iter().enumerate() {
             match row {
                 PersonCoverage::Unknown { index } if *index == ordinal => complete = false,
                 PersonCoverage::Known { index, busy } if *index == ordinal => {
@@ -801,7 +802,7 @@ impl AvailabilityQuery {
                         return Err(MethodError::server_fail());
                     }
                     let mut previous_end = None;
-                    for range in busy {
+                    for Object(range) in busy {
                         let span = Period::parse(&range.start, &range.end)
                             .ok_or_else(MethodError::server_fail)?;
                         if span.start < bounds.start
@@ -847,8 +848,8 @@ impl AvailabilityQuery {
 struct AvailabilityResult {
     account_id: String,
     duration_minutes: i32,
-    windows: Vec<CheckedWindow>,
-    slots: Vec<AvailableSlot>,
+    windows: Vec<Object<CheckedWindow>>,
+    slots: Vec<Object<AvailableSlot>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -856,14 +857,19 @@ struct AvailabilityResult {
 struct CheckedWindow {
     start: String,
     end: String,
-    people: Vec<PersonCoverage>,
+    people: Vec<Object<PersonCoverage>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
 enum PersonCoverage {
-    Known { index: usize, busy: Vec<BusySpan> },
-    Unknown { index: usize },
+    Known {
+        index: usize,
+        busy: Vec<Object<BusySpan>>,
+    },
+    Unknown {
+        index: usize,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -1272,6 +1278,51 @@ mod tests {
             ]
         });
         (query, receipt)
+    }
+
+    #[test]
+    fn calendar_availability_requires_window_objects_before_projection() {
+        let start = "2020-06-16T09:30:00Z";
+        let end = "2020-06-16T10:45:00Z";
+        let mut body = serde_json::json!({
+            "accountId":"41","personIds":[],"durationMinutes":30,"timeZone":"UTC",
+            "windows":[[start,end]]
+        });
+        assert_eq!(
+            AvailabilityQuery::decode(&body.to_string()).err(),
+            Some(invalid_availability())
+        );
+        body["windows"][0] = serde_json::json!({"start":start,"end":end,"extra":true});
+        let query = AvailabilityQuery::decode(&body.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&query.windows_json).unwrap(),
+            serde_json::json!([{"start":start,"end":end}])
+        );
+    }
+
+    #[test]
+    fn calendar_availability_rejects_positional_arrays_in_receipts() {
+        let (query, valid) = availability_fixture();
+        for (path, fields) in [
+            ("", "accountId durationMinutes windows slots"),
+            ("/windows/0", "start end people"),
+            ("/windows/0/people/1", "state index busy"),
+            ("/windows/0/people/1/busy/0", "start end"),
+            (
+                "/slots/0",
+                "windowIndex start end score contiguousFreeMinutes conflictCount",
+            ),
+        ] {
+            let mut bad = valid.clone();
+            let object = bad.pointer_mut(path).unwrap();
+            let values = fields.split_whitespace().map(|key| object[key].clone());
+            *object = Value::Array(values.collect());
+            assert_eq!(
+                query.verify(41, &bad.to_string()),
+                Err(MethodError::server_fail()),
+                "{path}"
+            );
+        }
     }
 
     #[test]

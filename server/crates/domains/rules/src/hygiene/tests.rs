@@ -425,6 +425,15 @@ fn list_opt_out_check_requires_all_hits_but_allows_exact_sender_fallback() {
     );
 }
 
+fn protected_list_hit() -> RuleReplayResult {
+    let mut hit = result(true);
+    hit.sample_matches[0].message_id = 10;
+    hit.hurt_matches[0].message_id = 10;
+    hit.sample_matches[0].from_addr = "editor@example.net".into();
+    hit.hurt_matches[0].from_addr = "editor@example.net".into();
+    hit
+}
+
 #[test]
 fn first_zero_hurt_result_wins_only_after_complete_ordered_probes() {
     let probes = worklist();
@@ -433,14 +442,68 @@ fn first_zero_hurt_result_wins_only_after_complete_ordered_probes() {
     let hurt = result(true);
     assert_eq!(probes.suggestion(&[]), None);
     assert_eq!(probes.suggestion(&[report(&inputs[1], &safe)]), None);
-    for safe_index in 0..=3 {
+    let mut list = safe.clone();
+    list.sample_matches[0].message_id = 11;
+    list.sample_matches[0].from_addr = "other@example.net".into();
+    let protected = protected_list_hit();
+    let miss = no_hits();
+    let mut sibling = safe.clone();
+    sibling.sample_matches[0].from_addr = "other@example.org".into();
+    for (safe_index, results) in [
+        (0, [&list, &hurt, &hurt]),
+        (1, [&protected, &safe, &safe]),
+        (2, [&protected, &miss, &sibling]),
+        (3, [&hurt, &hurt, &hurt]),
+    ] {
         let reports = inputs
             .iter()
-            .enumerate()
-            .map(|(index, input)| report(input, if index == safe_index { &safe } else { &hurt }))
+            .zip(results)
+            .map(|(input, result)| report(input, result))
             .collect::<Vec<_>>();
         assert_eq!(probes.suggestion(&reports), inputs.get(safe_index));
     }
+}
+
+#[test]
+fn conflicting_protection_vetoes_both_a_safe_prefix_and_a_fallback() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let safe = result(false);
+    let hurt = result(true);
+    for (first, second) in [(&safe, &hurt), (&hurt, &safe)] {
+        let list = report(&inputs[0], first);
+        assert_eq!(probes.suggestion(&[list, report(&inputs[1], second)]), None);
+        let reports = [
+            report(&inputs[0], &miss),
+            report(&inputs[1], first),
+            report(&inputs[2], second),
+        ];
+        assert_eq!(probes.suggestion(&reports), None);
+    }
+}
+
+#[test]
+fn protected_sender_hit_cannot_hide_beyond_the_domain_sample_cap() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let hurt = result(true);
+    let mut domain = result(false);
+    domain.match_count = 26;
+    domain.sample_matches = (10..35)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            from_addr: "other@example.org".into(),
+            ..domain.sample_matches[0].clone()
+        })
+        .collect();
+    let reports = [
+        report(&inputs[0], &miss),
+        report(&inputs[1], &hurt),
+        report(&inputs[2], &domain),
+    ];
+    assert_eq!(probes.suggestion(&reports), None);
 }
 
 #[test]
@@ -729,7 +792,7 @@ fn triage_confirmation_uses_the_first_safe_predicate_and_exact_destination() {
     let empty = Dismissals::new();
     let probes = triage(NOW, rows[2], &rows, &empty).unwrap();
     let inputs = probes.inputs();
-    let hurt = result(true);
+    let hurt = protected_list_hit();
     let safe = result(false);
     let reports = [scoped(&inputs[0], &hurt), scoped(&inputs[1], &safe)];
     let current = snapshot();

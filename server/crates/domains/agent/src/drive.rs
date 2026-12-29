@@ -421,7 +421,6 @@ pub async fn drive_read_text(
         .get("contentType")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
         .to_owned();
     let audit_reads = meta
         .get("auditReads")
@@ -665,8 +664,7 @@ fn validate_drive_draft_input(
         ));
     }
 
-    let content_type_opt = non_empty_opt(req.content_type.as_deref());
-    if let Some(ct) = &content_type_opt {
+    if let Some(ct) = req.content_type.as_deref() {
         if !is_allowed_text_file(name_opt.as_deref(), ct) {
             return Err(AgentError::InvalidArgument(
                 "unsupported or executable Drive draft file type".into(),
@@ -680,6 +678,7 @@ fn validate_drive_draft_input(
         }
     }
 
+    let content_type_opt = non_empty_opt(req.content_type.as_deref());
     Ok((node_id_opt, base_version_opt, name_opt, content_type_opt))
 }
 
@@ -1043,9 +1042,25 @@ fn validate_drive_share_input(
     Ok((folder_id_opt, role, grantee_email_opt, req.grantee_user_id))
 }
 
+fn checked_share_folder(
+    requested: Option<i64>,
+    precheck: &Value,
+) -> Result<Option<(&str, &str)>, AgentError> {
+    match (requested, &precheck["folderNodeId"]) {
+        (None, Value::Null) => Ok(None),
+        (Some(id), Value::String(actual)) if actual == &id.to_string() => Ok(Some((
+            actual,
+            precheck["folderName"].as_str().unwrap_or(""),
+        ))),
+        _ => Err(AgentError::Unavailable(
+            "unexpected Drive share target".into(),
+        )),
+    }
+}
+
 fn build_drive_share_summary(
     space_name: &str,
-    folder_name: Option<&str>,
+    folder: Option<(&str, &str)>,
     grantee_email: &str,
     role: &str,
     requires_org_approval: bool,
@@ -1057,10 +1072,16 @@ fn build_drive_share_summary(
     } else {
         ""
     };
-    match folder_name.map(sanitize_plain_text).filter(|s| !s.is_empty()) {
-        Some(clean_folder) => format!(
-            "Share folder \"{clean_folder}\" in Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
-        ),
+    match folder {
+        Some((id, name)) => {
+            let mut clean_folder = sanitize_plain_text(name);
+            if clean_folder.is_empty() {
+                clean_folder = format!("#{id}");
+            }
+            format!(
+                "Share folder \"{clean_folder}\" in Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
+            )
+        }
         None => format!(
             "Share Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
         ),
@@ -1172,14 +1193,7 @@ pub async fn drive_share(
         .get("spaceName")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let folder_node_id = precheck
-        .get("folderNodeId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let folder_name = precheck
-        .get("folderName")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let folder = checked_share_folder(folder_id_opt, &precheck)?;
     let grantee_uid = precheck
         .get("granteeUserId")
         .and_then(Value::as_i64)
@@ -1199,7 +1213,7 @@ pub async fn drive_share(
 
     let summary = build_drive_share_summary(
         space_name,
-        folder_name.as_deref(),
+        folder,
         grantee_email,
         &role,
         requires_org_approval,
@@ -1211,10 +1225,8 @@ pub async fn drive_share(
         "spaceName".into(),
         Value::String(sanitize_plain_text(space_name)),
     );
-    if let Some(fid) = &folder_node_id {
-        payload.insert("folderNodeId".into(), Value::String(fid.clone()));
-    }
-    if let Some(fname) = &folder_name {
+    if let Some((fid, fname)) = folder {
+        payload.insert("folderNodeId".into(), Value::String(fid.to_owned()));
         payload.insert(
             "folderName".into(),
             Value::String(sanitize_plain_text(fname)),
@@ -1598,6 +1610,33 @@ mod tests {
     }
 
     #[test]
+    fn drive_draft_checks_supplied_mime_before_trimming_or_defaulting() {
+        let mut req = AgentDriveWriteDraftRequest {
+            space_id: Some(10),
+            parent_id: None,
+            node_id: None,
+            name: Some("notes.txt".into()),
+            content_type: None,
+            content: "notes".into(),
+            base_version_id: None,
+            note: None,
+        };
+        assert_eq!(validate_drive_draft_input(&req).unwrap().3, None);
+        for mime in ["", "  ", "\r\n", "\ntext/plain", "text/plain\r\n"] {
+            req.content_type = Some(mime.into());
+            assert!(matches!(
+                validate_drive_draft_input(&req),
+                Err(AgentError::InvalidArgument(_))
+            ));
+        }
+        req.content_type = Some(" text/plain ".into());
+        assert_eq!(
+            validate_drive_draft_input(&req).unwrap().3.as_deref(),
+            Some("text/plain")
+        );
+    }
+
+    #[test]
     fn drive_draft_validation_enforces_size_nul_and_text_mime() {
         let valid = AgentDriveWriteDraftRequest {
             space_id: Some(10),
@@ -1645,6 +1684,31 @@ mod tests {
             validate_drive_draft_input(&exec_ext),
             Err(AgentError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn drive_share_confirmation_preserves_the_requested_folder_scope() {
+        let space = json!({"folderNodeId": null});
+        assert_eq!(checked_share_folder(None, &space), Ok(None));
+        let folder = json!({"folderNodeId": "99", "folderName": "\u{200b}"});
+        for (requested, result) in [
+            (Some(99), &space),
+            (Some(99), &json!({})),
+            (Some(99), &json!({"folderNodeId": false})),
+            (None, &folder),
+            (Some(98), &folder),
+        ] {
+            assert!(matches!(
+                checked_share_folder(requested, result),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        let target = checked_share_folder(Some(99), &folder).unwrap();
+        assert_eq!(target, Some(("99", "\u{200b}")));
+        assert_eq!(
+            build_drive_share_summary("Team", target, "bob@example.test", "viewer", false),
+            "Share folder \"#99\" in Drive space \"Team\" with bob@example.test as viewer"
+        );
     }
 
     #[test]

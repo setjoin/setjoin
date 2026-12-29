@@ -360,8 +360,8 @@ impl GuestInviteExpiryGuard {
         now: i64,
     ) -> Result<(), Denied> {
         self.check_live(live, policy, now)?;
-        policy.validate()?;
-        let mailbox = policy.allowed_mailbox(live.email);
+        let validated = policy.validate().map(|()| policy);
+        let mailbox = validated.and_then(|p| p.allowed_mailbox(live.email));
         let token = token_hash(token);
         let mut known_binding = false;
         let mut redeemed = false;
@@ -373,13 +373,13 @@ impl GuestInviteExpiryGuard {
             let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
             let mailbox_matches = mailbox.as_ref().is_ok_and(|hash| entry.mailbox == *hash);
             let credentials = token_matches & mailbox_matches;
-            let within_limits = now < entry.expires_at
-                && entry.ttl_secs <= policy.max_ttl_secs
-                && live
+            let expired = now >= entry.expires_at
+                || validated.is_ok_and(|p| entry.ttl_secs > p.max_ttl_secs)
+                || live
                     .guest_expires_at
-                    .is_none_or(|end| entry.expires_at <= end);
-            redeemed |= bound & credentials & within_limits;
-            !(bound && (credentials || !within_limits))
+                    .is_some_and(|end| entry.expires_at > end);
+            redeemed |= bound & credentials & !expired;
+            !(bound && (credentials || expired))
         });
         if known_binding && mailbox.is_ok() && token.is_ok() {
             self.advance(now);
@@ -817,6 +817,28 @@ mod tests {
         }
         let mut guard = issued();
         assert_eq!(guard.redeem(LIVE, &empty, &token(), 11), Err(Denied));
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
+    }
+
+    #[test]
+    fn malformed_policy_cannot_mask_invite_expiry_or_a_shorter_guest_deadline() {
+        let malformed = TenantPolicy {
+            allowed_domains: &["partner.example", "bad..example"],
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        for (live, now) in [(LIVE, 70), (shortened, 11)] {
+            let mut guard = issued();
+            assert_eq!(guard.redeem(live, &malformed, &token(), now), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &malformed, &token(), 11), Err(Denied));
         assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
     }
 

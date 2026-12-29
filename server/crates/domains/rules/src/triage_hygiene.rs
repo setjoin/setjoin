@@ -496,17 +496,33 @@ mod tests {
         let inputs = pending.probes().value;
         let safe = result(false);
         let hurt = result(true);
+        let mut protected_list = hurt.clone();
+        protected_list.sample_matches[0].message_id = 4;
+        protected_list.hurt_matches[0].message_id = 4;
+        protected_list.sample_matches[0].from_addr = "editor@example.net".into();
+        protected_list.hurt_matches[0].from_addr = "editor@example.net".into();
+        let miss = RuleReplayResult {
+            match_count: 0,
+            sample_matches: vec![],
+            ..safe.clone()
+        };
+        let mut sibling = safe.clone();
+        sibling.sample_matches[0].message_id = 5;
+        sibling.sample_matches[0].from_addr = "other@example.org".into();
         let keys = [
-            Subject::ListId(LIST),
-            Subject::FromAddr(FROM),
-            Subject::SenderDomain("example.org"),
+            (Subject::ListId(LIST), [&safe, &safe, &safe]),
+            (Subject::FromAddr(FROM), [&protected_list, &safe, &safe]),
+            (
+                Subject::SenderDomain("example.org"),
+                [&protected_list, &miss, &sibling],
+            ),
         ];
         assert_eq!(inputs.len(), 3);
-        for (index, key) in keys.into_iter().enumerate() {
+        for (index, (key, results)) in keys.into_iter().enumerate() {
             let reports = inputs
                 .iter()
-                .enumerate()
-                .map(|(i, input)| replay(input, if i < index { &hurt } else { &safe }))
+                .zip(results)
+                .map(|(input, result)| replay(input, result))
                 .collect::<Vec<_>>();
             let offer = pending.suggestion(&reports).unwrap();
             assert_eq!(offer.preview().snapshot, snapshot());

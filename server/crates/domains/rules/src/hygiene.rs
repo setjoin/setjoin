@@ -375,6 +375,23 @@ impl Probes {
         let mut unseen_address = 0;
         for report in reports {
             let (field, value) = predicate(report.input)?;
+            // Protection belongs to the message in this snapshot. A sender
+            // predicate also covers matching collisions beyond its sample cap.
+            if report.result.hurt_count == 0
+                && reports
+                    .iter()
+                    .flat_map(|other| &other.result.hurt_matches)
+                    .any(|hit| match field {
+                        "list_id" => report.result.sample_matches.iter().any(|row| {
+                            row.message_id == hit.message_id && row.received_at == hit.received_at
+                        }),
+                        "from_addr" => hit.from_addr == value,
+                        "sender_domain" => sender_domain(&hit.from_addr) == Some(value),
+                        _ => true,
+                    })
+            {
+                return None;
+            }
             let known = match field {
                 "list_id" => continue,
                 "from_addr" => population

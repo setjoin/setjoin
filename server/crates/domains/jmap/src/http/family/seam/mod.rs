@@ -25,7 +25,7 @@ pub(super) use setjoin_contracts::{
     ids::{parse_nonzero_uuid, parse_uuid},
 };
 pub(super) use setjoin_http_wire::{
-    input::{parse_json, Fields},
+    input::{parse_json, Fields, Object},
     json_string,
 };
 
