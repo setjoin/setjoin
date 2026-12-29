@@ -29,15 +29,15 @@ struct Lease {
 
 #[derive(Default)]
 pub(super) struct SessionFence {
-    // Never reset on lock, failure or switch. Zero denotes the legacy unscoped API.
-    last_generation: i64,
+    // None denotes legacy use. Some(0) blocks downgrade before the first valid generation.
+    last_generation: Option<i64>,
     last_seen_ms: i64,
     active: Option<Lease>,
 }
 
 impl SessionFence {
     pub(super) fn is_scoped(&self) -> bool {
-        self.last_generation > 0
+        self.last_generation.is_some()
     }
 }
 
@@ -78,15 +78,19 @@ impl CapabilitySession {
     ) -> Result<(), SessionError> {
         let now = self.observe_time(clock());
         // Ignore delayed installs without evicting a newer scoped session.
-        if self.fence.is_scoped() && scope.generation <= self.fence.last_generation {
+        if self
+            .fence
+            .last_generation
+            .is_some_and(|last| scope.generation <= last)
+        {
             return Err(SessionError::Locked);
         }
         self.retire();
+        // Even a malformed identity consumes a new generation.
+        self.fence.last_generation = Some(scope.generation.max(0));
         if scope.generation <= 0 {
             return Err(SessionError::Locked);
         }
-        // Even a malformed identity consumes a new generation.
-        self.fence.last_generation = scope.generation;
         if scope.tenant_id <= 0 || scope.owner_id <= 0 || scope.token_id <= 0 {
             return Err(SessionError::Locked);
         }
