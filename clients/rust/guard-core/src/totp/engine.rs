@@ -3,6 +3,9 @@ use totp_rs::TOTP;
 
 // TOTP fields are public, so callers can bypass the URI parser.
 pub(super) fn validate(totp: &TOTP) -> Result<u32, GuardError> {
+    if totp.secret.len() < 16 {
+        return Err(GuardError::InvalidUri("invalid TOTP secret length".into()));
+    }
     if !(6..=8).contains(&totp.digits) {
         return Err(GuardError::InvalidUri("invalid TOTP digits".into()));
     }

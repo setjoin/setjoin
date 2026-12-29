@@ -11,6 +11,30 @@ fn test_parse_otpauth_uri_label() {
 }
 
 #[test]
+fn generation_enforces_the_minimum_seed_length_after_construction() {
+    use guard_core::{totp::engine, GuardError};
+
+    let mut totp = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA256,
+        6,
+        1,
+        30,
+        rand::random::<[u8; 16]>().to_vec(),
+        None,
+        "fixture".into(),
+    )
+    .unwrap();
+    assert!(engine::generate(&totp).is_ok());
+    for len in [15, 0] {
+        totp.secret.truncate(len);
+        assert!(matches!(
+            engine::generate(&totp),
+            Err(GuardError::InvalidUri(_))
+        ));
+    }
+}
+
+#[test]
 fn invalid_periods_are_rejected_before_storage_and_generation() {
     use guard_core::{totp::engine, GuardCore, GuardError};
 
