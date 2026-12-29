@@ -54,9 +54,11 @@
 	const validBatch = $derived(validBatchMetadata(batch));
 	const active = $derived(validBatch && ['staged', 'running', 'paused'].includes(batch.status));
 	const canRun = $derived(active && batch.pendingCount > 0 && validRevision(batch.revision));
-	const conflicts = $derived(active && batch.conflictCount > 0
+	const readableItems = $derived(active && Array.isArray(items) && items.length <= batch.totalItems
+		&& items.every(item => typeof item?.state === 'string'));
+	const conflicts = $derived(readableItems && batch.conflictCount > 0
 		? items.filter(item => item.state === 'conflict_diff') : []);
-	const invalid = $derived(active && batch.invalidCount > 0
+	const invalid = $derived(readableItems && batch.invalidCount > 0
 		? items.filter(item => item.state === 'missing_identity' || item.state === 'invalid_record')
 			.sort((a, b) => a.ordinal - b.ordinal) : []);
 	const identitiesValid = $derived.by(() => {
@@ -85,9 +87,14 @@
 
 	// Only a change to the submitted batch or item can retire its retry key.
 	const batchKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status]));
-	const ambiguousRequest = $derived(!active
-		|| (request?.kind === 'correct' && target?.itemId !== request.itemId)
-		|| (request?.kind === 'resolve' && current?.itemId !== request.itemId));
+	const ambiguousRequest = $derived.by(() => {
+		if (!active) return true;
+		if (request?.kind === 'correct') return !target || target.itemId !== request.itemId || !validRevision(target.revision);
+		if (request?.kind !== 'resolve') return false;
+		if (!current || current.itemId !== request.itemId || !validRevision(current.revision)) return true;
+		return request.body.resolution === 'apply_update' && current.revision === request.body.expectedRevision
+			&& !validRevision(current.pageRevision);
+	});
 	let submittedKey = $state('');
 	function reviewKey(next: OutlookImportRequest) {
 		if (next.kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
@@ -98,6 +105,7 @@
 
 	let prevKey = '';
 	$effect.pre(() => {
+		if (locked && request?.batchId === batch.batchId && !validBatch) return;
 		const batchChanged = prevKey !== batchKey;
 		if (batchChanged) {
 			prevKey = batchKey;
