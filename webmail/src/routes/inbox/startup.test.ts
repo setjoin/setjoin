@@ -9,6 +9,7 @@ const route = vi.hoisted(() => ({
 	discover: vi.fn(),
 	folders: vi.fn(),
 	list: vi.fn(),
+	adapter: vi.fn(),
 	messageList: vi.fn(),
 	tabs: vi.fn(),
 	mailWork: vi.fn(),
@@ -52,7 +53,7 @@ vi.mock('$lib/jmap/client', async importOriginal => ({
 vi.mock('$lib/sync/webmail/runtime.svelte', () => ({
 	getWebmailSyncCoordinator: () => ({ register: () => () => {} }),
 }));
-vi.mock('$lib/sync/webmail/adapters/jmapOnline', () => ({ createInboxSyncAdapter: vi.fn() }));
+vi.mock('$lib/sync/webmail/adapters/jmapOnline', () => ({ createInboxSyncAdapter: route.adapter }));
 vi.mock('$lib/mail/mailWork', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/mail/mailWork')>(),
 	mailWorkGet: route.mailWork,
@@ -169,6 +170,8 @@ it('releases the personal list while the initial shared mailbox work lookup is s
 	}));
 	inbox = mount(Inbox, { target });
 	await vi.waitFor(() => expect(route.mailWork).toHaveBeenCalledWith('shared', ['thread']));
+	await tick();
+	expect(route.messageList.mock.lastCall?.[0].loading).toBe(false);
 	route.navigate('https://example.test/inbox');
 	await vi.waitFor(() => expect(route.list.mock.calls.map(([account]) => account)).toEqual(['shared', null]));
 	await tick();
@@ -265,6 +268,31 @@ it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mai
 	await pending;
 	expect(route.toast).not.toHaveBeenCalled();
 	expect(route.loadBundles).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the opened thread member on push until it leaves the refreshed thread', async () => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const first = { id: 'first', threadId: 'thread', mailboxIds: {} };
+	const second = { id: 'second', threadId: 'thread', mailboxIds: {} };
+	store.emails = [first, second];
+	store.threadList = [{ id: 'thread', emails: store.emails }];
+	await route.messageList.mock.calls[0][0].actions.onOpen(second);
+	expect(route.goto.mock.calls[0][0]).toBe('/inbox?t=thread');
+	route.navigate('https://example.test/inbox?t=thread');
+	await tick();
+
+	const refreshed = { ...second, subject: 'Updated' };
+	store.emails = [first, refreshed];
+	store.threadList = [{ id: 'thread', emails: store.emails }];
+	store.onAfterPushReload();
+	expect(store.selectedEmail).toEqual(refreshed);
+
+	store.emails = [first];
+	store.threadList = [{ id: 'thread', emails: store.emails }];
+	store.onAfterPushReload();
+	expect(store.selectedEmail).toEqual(first);
 });
 
 it('keeps the thread map reactive through expansion and collapse', async () => {
