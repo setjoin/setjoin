@@ -521,6 +521,7 @@ pub fn low_engagement<'a>(
     }
     let mut seen = BTreeMap::new();
     let mut groups = BTreeMap::<_, Group>::new();
+    let mut engaged = BTreeSet::new();
     for row in deliveries {
         let message = row.message;
         if !message.valid(mailbox)
@@ -534,13 +535,12 @@ pub fn low_engagement<'a>(
         if !recent(as_of, message.received_at, NOISE_WINDOW) {
             continue;
         }
-        let exclude = row.opened
-            || row.read
-            || row.replied
-            || row.safe_sender
-            || row.contact
-            || row.vip
-            || message.dismissed(dismissals);
+        let protected =
+            row.opened || row.read || row.replied || row.safe_sender || row.contact || row.vip;
+        if protected {
+            engaged.insert(message.from_addr);
+        }
+        let exclude = protected || message.dismissed(dismissals);
         for subject in message.subjects() {
             let eligible = match subject {
                 Subject::ListId(_) => true,
@@ -552,6 +552,15 @@ pub fn low_engagement<'a>(
             if eligible && !group.excluded && group.matches.len() < NOISE_THRESHOLD {
                 group.matches.insert(message.key());
             }
+        }
+    }
+    for row in deliveries {
+        let message = row.message;
+        let Some(id) = message.list_id else {
+            continue;
+        };
+        if engaged.contains(message.from_addr) && recent(as_of, message.received_at, NOISE_WINDOW) {
+            groups.remove(&Subject::ListId(id));
         }
     }
     groups

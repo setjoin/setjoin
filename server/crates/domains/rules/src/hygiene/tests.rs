@@ -764,6 +764,24 @@ fn changed_owner_tenant_mailbox_or_snapshot_rejects_replay_and_confirmation() {
 }
 
 #[test]
+fn ordinary_mail_engagement_blocks_direct_list_cleanup_through_day_thirty() {
+    let mut rows = [1, 2, 3, 4, 5, 6].map(delivery);
+    rows[5].bulk = false;
+    rows[5].message.list_id = None;
+    rows[5].message.received_at = NOW - NOISE_WINDOW;
+    rows[5].read = true;
+    let empty = Dismissals::new();
+    let offer = |rows: &[Delivery<'_>]| {
+        snapshot().cleanup_offer(Subject::ListId(LIST), rows, &empty, None, None)
+    };
+    assert!(offer(&rows).is_none());
+    rows.reverse();
+    assert!(offer(&rows).is_none());
+    rows[0].message.received_at -= Duration::from_micros(1);
+    assert!(offer(&rows).is_some());
+}
+
+#[test]
 fn cleanup_offers_only_replayed_archive_and_verified_in_group_one_click() {
     let current = snapshot();
     let rows = (1..=5).map(delivery).collect::<Vec<_>>();

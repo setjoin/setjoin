@@ -172,9 +172,18 @@ fn translate(source_index: usize, rule: &ExchangeRule, blocked_stop: bool) -> Ru
     }
     let conditions = RuleConditionProgram::RuleConditionNodeArray(nodes);
     let mut actions = Vec::new();
+    let mut action_names = std::collections::BTreeSet::new();
     for (i, clause) in rule.actions.iter().enumerate() {
-        if let Err(reason) = append_action(&mut actions, clause, rule.kind) {
+        if action_names.contains(&clause.name) {
+            report(
+                Source::Action(i),
+                &clause.name,
+                "resolve repeated Exchange action parameters before migration",
+            );
+        } else if let Err(reason) = append_action(&mut actions, clause, rule.kind) {
             report(Source::Action(i), &clause.name, reason);
+        } else {
+            action_names.insert(&clause.name);
         }
     }
     if rule.actions.is_empty() && !rule.stop_processing_rules {
@@ -389,12 +398,6 @@ fn append_action(
             ));
         }
         (InboxRule, "MoveToFolder") => {
-            if actions
-                .iter()
-                .any(|a| matches!(a.r#type.as_str(), "move_to" | "archive"))
-            {
-                return Err("resolve to one destination folder");
-            }
             let values = strings(&clause.value)?;
             let [folder] = values.as_slice() else {
                 return Err("resolve to one destination folder");
@@ -709,6 +712,24 @@ mod tests {
         assert_eq!(plan[0].remediation[0].source, Source::Predicate(2));
         assert_eq!(plan[0].remediation[0].name, "From");
         assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
+    }
+
+    #[test]
+    fn repeated_action_parameters_block_the_stop_and_later_drafts() {
+        for (name, first, second) in [
+            ("ApplyCategory", json!("Blue"), json!("Green")),
+            ("MarkAsRead", json!(true), json!(true)),
+            ("DeleteMessage", json!(true), json!(true)),
+        ] {
+            let mut stop = rule(InboxRule, 1);
+            stop.actions = vec![clause(name, first), clause(name, second)];
+            let plan = translate_rules(&[rule(InboxRule, 2), stop]);
+            assert!(plan.iter().all(|r| r.translated.is_none()));
+            assert_eq!(plan[0].remediation.len(), 1);
+            assert_eq!(plan[0].remediation[0].source, Source::Action(1));
+            assert_eq!(plan[0].remediation[0].name, name);
+            assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
+        }
     }
 
     #[test]
