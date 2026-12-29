@@ -292,7 +292,7 @@
 	}
 
 	function handleTypeKeydown(e: KeyboardEvent) {
-		if (e.key === 'Enter' && canConfirm && !confirmBlocked) {
+		if (e.key === 'Enter' && !e.isComposing && canConfirm && !confirmBlocked) {
 			e.preventDefault();
 			confirmPromote();
 		}
@@ -360,6 +360,8 @@
 				</div>
 			{:else}
 				<!-- CAUTION or DANGER ARC -->
+				{@const nonAdminUsers = preview.blocked_users.filter((user) => !user.is_admin)}
+				{@const shown = preview.admin_users.length + nonAdminUsers.length}
 
 				{#if isDanger}
 					<!-- DANGER: admins will be blocked -->
@@ -397,7 +399,7 @@
 				</div>
 
 				<!-- Blocked user list — admins pinned to top with Badge (§c) -->
-				{#if preview.blocked_users.length > 0 || preview.admin_users.length > 0}
+				{#if shown > 0}
 					<ul class="promote-user-list" data-testid="promote-user-list">
 						{#each preview.admin_users as user (user.id)}
 							<li class="promote-user promote-user--admin" data-testid="promote-admin-user">
@@ -411,7 +413,7 @@
 								<Badge variant="danger" label="admin" />
 							</li>
 						{/each}
-						{#each preview.blocked_users.filter(u => !u.is_admin) as user (user.id)}
+						{#each nonAdminUsers as user (user.id)}
 							<li class="promote-user" data-testid="promote-blocked-user">
 								<span
 									class="promote-user__addr"
@@ -426,11 +428,11 @@
 				{/if}
 
 				<!-- Overflow footer (§g) -->
-				{#if preview.total > preview.shown}
+				{#if preview.total > shown}
 					<div class="promote-overflow" data-testid="promote-overflow">
 						<span class="promote-overflow__text">
 							{t('admin.ca.promote.showing_n_of_total', {
-								shown: String(preview.shown),
+								shown: String(shown),
 								total: String(preview.total),
 							})}
 						</span>
