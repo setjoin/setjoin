@@ -120,6 +120,10 @@ BEGIN
     ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
     ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
     ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
+    ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)', true, true, true, true, true, NULL),
+    ('public.erp_migration_batch_guard()', false, true, true, false, true, NULL),
+    ('public.erp_migration_mapping_guard()', false, true, true, false, true, NULL),
+    ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true, true, true, true, true, NULL),
     ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)', false, true, true, false, false, NULL),
     ('public.eas_wipe_transition_guard()', false, true, true, false, false, NULL),
     ('public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', false, true, true, false, false, NULL),
@@ -346,6 +350,13 @@ BEGIN
 END;
 $v036_inputs$;
 -- End V036 role inputs.
+
+-- The DDL owner is subject to FORCE RLS. Let the index build validate
+-- all historical rows and serialize new allocations in this transaction.
+-- A duplicate aborts the upgrade. Never choose a winner or edit a receipt.
+CREATE UNIQUE INDEX erp_bank_statement_full_invoice_uidx
+  ON public.erp_bank_statements (tenant_id, company_id, reconciled_invoice_id)
+  WHERE reconciled_invoice_id IS NOT NULL;
 
 -- Quiesce producers and drains before the maintenance window. A rewrite
 -- needs WAL and temporary space for the old heap, indexes and this snapshot.
@@ -2556,6 +2567,140 @@ SET search_path = pg_catalog, public, pg_temp AS $$
       THEN substr(p_scope_key,2)::bigint END
    WHERE c.scope_key=p_scope_key AND c.sha256=p_sha256
      AND ((p_scope_key='g' AND r.until_at IS NOT NULL) OR s.id IS NOT NULL)
+$$;
+
+-- Source: sql/reducers/erp_m4_w4_ops_cn_governance.sql
+
+CREATE OR REPLACE FUNCTION public.erp_bank_statement_import(
+  p_tenant_id bigint, p_company_id bigint, p_external_ref text, p_statement_date date,
+  p_amount_minor bigint, p_currency_code text, p_format_kind text, p_reconciled_invoice_id bigint DEFAULT NULL
+) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_member public.erp_company_memberships := public.erp_accounting_member(p_tenant_id,p_company_id);
+  v_id bigint;
+  v_exact_retry boolean;
+BEGIN
+  IF p_reconciled_invoice_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.erp_invoices
+      WHERE tenant_id=v_member.tenant_id AND company_id=v_member.company_id AND invoice_id=p_reconciled_invoice_id
+        AND currency_code=p_currency_code AND total_minor=abs(p_amount_minor::numeric)
+  ) THEN
+    RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
+  END IF;
+  -- A matching retry can race on both the reference and V036's full-invoice
+  -- index. Let either index stop the insert, then read the winning reference
+  -- in a fresh statement. Never replay by invoice alone.
+  INSERT INTO public.erp_bank_statements
+    (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
+    VALUES (v_member.tenant_id,v_member.company_id,p_external_ref,p_statement_date,p_amount_minor,
+            p_currency_code,p_format_kind,p_reconciled_invoice_id)
+    ON CONFLICT DO NOTHING
+    RETURNING statement_id INTO v_id;
+  IF NOT FOUND THEN
+    SELECT statement_id,
+           (statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
+             IS NOT DISTINCT FROM
+           (p_statement_date,p_amount_minor,p_currency_code,p_format_kind,p_reconciled_invoice_id)
+      INTO v_id,v_exact_retry
+      FROM public.erp_bank_statements
+      WHERE tenant_id=v_member.tenant_id AND company_id=v_member.company_id AND external_ref=p_external_ref;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Conflicting bank allocation' USING ERRCODE='23505';
+    END IF;
+    IF NOT v_exact_retry THEN
+      RAISE EXCEPTION 'Conflicting bank reference' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
+    END IF;
+    RETURN v_id;
+  END IF;
+  PERFORM public.erp_accounting_event(v_member,'bank_statement.import','erp_bank_statement',v_id,
+    jsonb_build_object('amount_minor',p_amount_minor,'currency_code',p_currency_code,'invoice_id',p_reconciled_invoice_id));
+  RETURN v_id;
+END;
+$$;
+
+-- Source: sql/reducers/erp_phase2_migration_consolidation.sql
+
+CREATE OR REPLACE FUNCTION public.erp_migration_batch_guard()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+BEGIN
+  IF (OLD.state='staging' AND NEW.state IN ('frozen','rolled_back'))
+     OR (OLD.state='frozen' AND NEW.state IN ('cutover','rolled_back'))
+     OR (OLD.state='cutover' AND NEW.state='rolled_back') THEN
+    IF NEW.state='rolled_back' THEN
+      RETURN NEW;
+    END IF;
+    -- BEFORE UPDATE holds the batch row against the mapping guard's SHARE lock.
+    -- Recheck on both transitions, including batches frozen before party validation.
+    IF EXISTS (
+      SELECT 1 FROM public.erp_migration_mappings m
+      WHERE m.tenant_id=OLD.tenant_id AND m.company_id=OLD.company_id AND m.batch_id=OLD.batch_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM public.erp_migration_mappings m
+      WHERE m.tenant_id=OLD.tenant_id AND m.company_id=OLD.company_id AND m.batch_id=OLD.batch_id
+        AND m.entity_kind='party' AND NOT EXISTS (
+          SELECT 1 FROM public.erp_parties p
+          WHERE p.tenant_id=m.tenant_id AND p.company_id=m.company_id AND p.party_id=m.target_id
+        )
+    ) THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+  RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.erp_migration_mapping_guard()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+BEGIN
+  -- SHARE conflicts with the state change. A foreign-key key-share lock would not.
+  PERFORM 1 FROM public.erp_migration_batches
+    WHERE tenant_id=NEW.tenant_id AND company_id=NEW.company_id AND batch_id=NEW.batch_id
+      AND NOT write_fenced FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
+  END IF;
+  -- Keep the column constraints' errors for null and nonpositive target IDs.
+  IF NEW.entity_kind='party' AND NEW.target_id>0 AND NOT EXISTS (
+    SELECT 1 FROM public.erp_parties p
+    WHERE p.tenant_id=NEW.tenant_id AND p.company_id=NEW.company_id AND p.party_id=NEW.target_id
+  ) THEN
+    RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.erp_intercompany_elimination_post(
+  p_tenant_id bigint, p_company_id bigint, p_group_id bigint, p_counterparty_company_id bigint,
+  p_reference_key text, p_debit_minor bigint, p_credit_minor bigint
+) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_member public.erp_company_memberships := public.erp_phase2_member(p_tenant_id,p_company_id,'accountant');
+  v_id bigint;
+BEGIN
+  INSERT INTO public.erp_intercompany_eliminations
+    (tenant_id,company_id,group_id,counterparty_company_id,reference_key,debit_minor,credit_minor,created_by)
+    SELECT g.tenant_id,g.company_id,g.group_id,c.company_id,btrim(p_reference_key),
+           p_debit_minor,p_credit_minor,v_member.user_id
+    FROM public.erp_consolidation_groups g
+    JOIN public.erp_companies c ON c.tenant_id=g.tenant_id AND c.company_id=p_counterparty_company_id
+    JOIN public.erp_consolidation_groups peer ON peer.tenant_id=c.tenant_id AND peer.company_id=c.company_id
+      AND peer.group_code=g.group_code AND peer.currency_code=g.currency_code
+    WHERE g.tenant_id=v_member.tenant_id AND g.company_id=v_member.company_id AND g.group_id=p_group_id
+      AND c.company_id <> g.company_id AND c.is_active FOR SHARE OF c
+    RETURNING elimination_id INTO v_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
+  END IF;
+  PERFORM public.erp_accounting_event(v_member,'intercompany_elimination.post','erp_intercompany_elimination',v_id,
+    jsonb_build_object('group_id',p_group_id,'counterparty_company_id',p_counterparty_company_id,
+                       'debit_minor',p_debit_minor,'credit_minor',p_credit_minor));
+  RETURN v_id;
+END;
 $$;
 
 -- Source: sql/reducers/ex13_09_11_ics_eas.sql
@@ -10888,6 +11033,11 @@ DECLARE
   v_stage jsonb;
   v_unprocessed jsonb;
   v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_smtp_plan jsonb;
+  v_smtp_envelope jsonb;
+  v_sender_alias jsonb;
+  v_auto_bcc text;
+  v_approved_payload jsonb;
   v_prev_timeout text := current_setting('statement_timeout',true);
 BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,p_mode,true);
@@ -10922,6 +11072,49 @@ BEGIN
      ) THEN
     RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
+  IF v_smtp AND v_delegated THEN
+    v_smtp_plan := NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb;
+    v_smtp_envelope := NULLIF(current_setting('app.webhook_envelope_rcpts',true),'')::jsonb;
+    v_sender_alias := v_smtp_plan->'sender_alias';
+    -- Custom settings cannot supply a copy destination. Recheck the
+    -- selected alias and its route under the complete reservation.
+    IF jsonb_typeof(v_sender_alias) IS DISTINCT FROM 'object'
+       OR v_smtp_plan IS DISTINCT FROM public.smtp_submission_plan(
+            p_user_id,p_mailbox_id,p_from_addr,p_mode,v_smtp_plan->'envelope')
+       OR (NOT v_approved AND v_smtp_envelope IS DISTINCT FROM v_smtp_plan->'envelope') THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+    END IF;
+    IF v_approved THEN
+      -- This is the same immutable row locked by the deciding worker.
+      -- No pre-upgrade hold can establish which sender alias was selected
+      -- or whether it had a blind destination when the request was made.
+      SELECT a.payload INTO v_approved_payload FROM public.approval_requests a
+       WHERE a.id=NULLIF(current_setting('app.mail_approval_request_id',true),'')::bigint
+         AND a.consumer_type='mail.external_send' AND a.status='approved'
+         AND a.requester_user_id=p_user_id AND a.payload->>'p_mailbox_id'=p_mailbox_id::text
+         AND a.payload->>'p_webhook_origin'='smtp_submission'
+         AND a.payload->'p_webhook_envelope_rcpts'=v_smtp_envelope
+         AND a.payload->'authority'=v_identity AND a.payload->'evidence'=p_context;
+      IF NOT FOUND OR p_context->'sender_alias' IS DISTINCT FROM v_sender_alias
+         OR p_context->'to_addrs' IS DISTINCT FROM p_to_addrs
+         OR p_context->'cc_addrs' IS DISTINCT FROM p_cc_addrs
+         OR p_context->'bcc_addrs' IS DISTINCT FROM p_bcc_addrs THEN
+        RAISE EXCEPTION 'Sender copy authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_dlp_attachments := NULLIF(v_approved_payload->'dlp_attachments','null'::jsonb);
+    END IF;
+    -- Preserve visibility when an explicit RCPT already covers the copy.
+    -- Configured copies use the routing expansion budget, never a client
+    -- RCPT slot or an extra externally visible publication ordinal.
+    v_auto_bcc := v_sender_alias->>'target';
+    IF EXISTS (SELECT FROM jsonb_array_elements(v_smtp_plan->'recipients') r WHERE r->>'email'=v_auto_bcc) THEN
+      v_auto_bcc := NULL;
+    END IF;
+    IF v_approved AND v_auto_bcc IS NOT NULL AND
+       (p_context#>'{effective,bcc_addrs}' @> jsonb_build_array(jsonb_build_object('email',v_auto_bcc))) IS NOT TRUE THEN
+      RAISE EXCEPTION 'Sender copy was not approved' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+  END IF;
   PERFORM set_config('app.smtp_dlp_attachments','',true);
   v_policy := public.mail_policy_fingerprint(p_mailbox_id);
   v_evidence := jsonb_build_object('version',17,'authority',v_identity,
@@ -10932,6 +11125,9 @@ BEGIN
     'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
     'approved',v_approved,'staged_charge',0,
     'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  IF v_sender_alias IS NOT NULL THEN
+    v_evidence := v_evidence || jsonb_build_object('sender_alias',v_sender_alias);
+  END IF;
   -- An owner can detach a reply without changing the wire. Compare all
   -- other fields against the scheduled source, but never use the saved
   -- header as authority for rescue.
@@ -10994,6 +11190,12 @@ BEGIN
     END IF;
   END IF;
   v_unprocessed := v_snapshot;
+  -- Keep the explicit, bounded lists for approval reservation. The selected
+  -- copy participates in transport, policy and the immutable effective list.
+  IF v_auto_bcc IS NOT NULL THEN
+    v_snapshot := jsonb_set(v_snapshot,'{bcc_addrs}',
+      (v_snapshot->'bcc_addrs') || jsonb_build_array(jsonb_build_object('email',v_auto_bcc)));
+  END IF;
   v_dlp_enabled := current_setting('app.skip_dlp',true) IS DISTINCT FROM 'true'
     AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
   IF v_fire AND (p_context ? 'version') AND (
@@ -11048,10 +11250,21 @@ BEGIN
   v_evidence := v_evidence || jsonb_build_object('verdict',v_verdict,'effective',
     jsonb_build_object('to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs,
       'forward',COALESCE(v_snapshot->'forward','[]')));
-  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM (
-    SELECT lower(btrim(r->>'email')) addr,min(n) ord
-    FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
-    GROUP BY lower(btrim(r->>'email'))) x;
+  -- Transport may have changed the recipients. Recompute SMTP keys with
+  -- the same local-domain rule as reservation, including approval replay.
+  -- Keep malformed addresses intact for the validation below.
+  WITH addresses AS (
+    SELECT btrim(r->>'email') AS email,n
+      FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
+  ), recipients AS (
+    SELECT CASE WHEN NOT v_smtp OR d.is_local THEN lower(a.email)
+                ELSE left(a.email,-length(split_part(a.email,'@',-1)))||lower(split_part(a.email,'@',-1))
+           END AS addr,min(n) AS ord
+      FROM addresses a LEFT JOIN public.domains d
+        ON v_smtp AND d.is_local AND lower(d.name)=lower(split_part(a.email,'@',-1))
+     GROUP BY 1
+  )
+  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM recipients;
   IF COALESCE(cardinality(v_rcpts),0)=0 OR EXISTS (SELECT 1 FROM unnest(v_rcpts) addr
       WHERE addr IS NULL OR (addr !~ '^[^@[:space:]]+@[^@[:space:]]+$'
         AND (NOT v_smtp OR public.rule_forwarding_address_valid(to_jsonb(addr)) IS NOT TRUE))) THEN
@@ -11075,33 +11288,28 @@ BEGIN
       v_askip      BOOLEAN;
       v_ttl        INT;
     BEGIN
-      -- First external recipient domain across to/cc/bcc (NULL = all local).
-      -- ponytail: one domain drives the policy match (recipient_domain condition); a
-      -- per-domain fan-out is YAGNI until a policy actually keys on a specific domain.
-      SELECT split_part(addr, '@', 2) INTO v_ext_domain
-      FROM (
-        SELECT (jsonb_array_elements(COALESCE(p_to_addrs,  '[]'::JSONB))->>'email') AS addr
-        UNION ALL
-        SELECT (jsonb_array_elements(COALESCE(p_cc_addrs,  '[]'::JSONB))->>'email')
-        UNION ALL
-        SELECT (jsonb_array_elements(COALESCE(p_bcc_addrs, '[]'::JSONB))->>'email')
-        UNION ALL
-        SELECT value FROM jsonb_array_elements_text(v_snapshot->'forward')
-      ) r
-      WHERE r.addr IS NOT NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM domains d
-          WHERE lower(d.name) = lower(split_part(r.addr, '@', 2)) AND d.is_local
-        )
-      ORDER BY 1
-      LIMIT 1;
-
-      IF v_ext_domain IS NOT NULL THEN
-
-        SELECT * INTO v_match FROM approval_match_policies(
-          'mail.external_send',
-          jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
-        );
+      -- A configured copy must neither bypass review of its own domain
+      -- nor displace the review of a client recipient. Choose one winning
+      -- policy by priority across those destinations. Other submissions
+      -- retain their existing first-domain selection.
+      WITH external_domains AS (
+        SELECT DISTINCT split_part(addr,'@',-1) AS name
+          FROM (
+            SELECT jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs)->>'email' AS addr
+            UNION ALL SELECT jsonb_array_elements_text(v_snapshot->'forward')
+          ) r
+         WHERE r.addr IS NOT NULL AND NOT EXISTS (
+           SELECT FROM public.domains d WHERE d.is_local AND lower(d.name)=lower(split_part(r.addr,'@',-1)))
+         ORDER BY 1 LIMIT CASE WHEN v_sender_alias->>'target' IS NULL THEN 1 END
+      )
+      SELECT d.name,m.* INTO v_match
+        FROM external_domains d
+        CROSS JOIN LATERAL public.approval_match_policies('mail.external_send',
+          jsonb_build_object('external',true,'recipient_domain',d.name)) m
+        LEFT JOIN public.approval_policies ap ON ap.id=m.winner_policy_id AND ap.consumer_type='mail.external_send'
+       ORDER BY m.required DESC,ap.priority,d.name LIMIT 1;
+      IF FOUND THEN
+        v_ext_domain := v_match.name;
 
         IF v_match.required THEN
           SELECT kind, ref, skip INTO v_akind, v_aref, v_askip
@@ -11263,7 +11471,7 @@ BEGIN
   END IF;
   FOREACH v_rcpt IN ARRAY v_rcpts LOOP
     v_ordinal := v_ordinal+1;
-    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
+    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',-1) AND is_local) THEN
       PERFORM public.mail_deliver_attributed_v3(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
         v_identity->>'wire_from',v_identity->>'wire_from_name',v_rcpt,p_to_addrs,p_cc_addrs,'[]',
         p_subject,p_in_reply_to,p_references_hdr,v_snapshot->>'body_text',p_body_html,
@@ -11275,7 +11483,7 @@ BEGIN
     ELSE
       v_external := array_append(v_external,v_rcpt);
     END IF;
-    IF v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
+    IF NOT (v_smtp AND v_delegated) AND v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
       IF v_delegated THEN
         PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
           (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
@@ -11284,6 +11492,13 @@ BEGIN
       END IF;
     END IF;
   END LOOP;
+  IF v_smtp AND v_delegated THEN
+    -- Publish the authenticated envelope, including its original ordinals,
+    -- as the owner wrapper does. Do not disclose an alias archive address.
+    PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
+      (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',r.addr,r.n::integer)
+    FROM jsonb_array_elements_text(v_smtp_envelope) WITH ORDINALITY r(addr,n);
+  END IF;
   IF cardinality(v_external)>0 THEN
     INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
       mailbox_id,message_pk,dedup_key)
@@ -11819,6 +12034,11 @@ SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_identity jsonb;
   v_policy text;
+  v_recipients jsonb;
+  v_sender_mailbox bigint;
+  v_alias jsonb;
+  v_auto_bcc text;
+  v_auto_route jsonb;
   v_routes jsonb;
   v_targets jsonb;
   v_bad boolean;
@@ -11840,6 +12060,43 @@ BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,false);
   SELECT public.mail_sent_policy(m,v_identity->>'mode') INTO STRICT v_policy
     FROM public.mailboxes m WHERE m.id=p_mailbox_id;
+
+  -- RFC 5321 section 2.4. Only a local domain authorizes treating its
+  -- mailbox names as case-insensitive. Both wrappers use these same keys
+  -- for matching visible headers. Keep every original ordinal separately.
+  WITH addresses AS (
+    SELECT btrim(value) AS addr,n FROM jsonb_array_elements_text(p_envelope) WITH ORDINALITY r(value,n)
+  ), recipients AS (
+    SELECT CASE WHEN d.is_local THEN lower(addr)
+                ELSE split_part(addr,'@',1)||'@'||lower(split_part(addr,'@',2)) END AS email,
+           d.is_local IS TRUE AS is_local,min(n) AS ord
+      FROM addresses LEFT JOIN public.domains d ON d.is_local AND lower(d.name)=lower(split_part(addr,'@',2))
+     GROUP BY 1,2
+  )
+  SELECT jsonb_agg(to_jsonb(r) ORDER BY ord) INTO v_recipients FROM recipients r;
+
+  -- The shared From on behalf of a delegate is not the selected identity.
+  -- Resolve the selector only on the mailbox authorized for this mode.
+  -- A missing alias and an alias without a copy policy are distinct facts.
+  v_sender_mailbox := CASE WHEN v_identity->>'mode'='send_on_behalf'
+    THEN (v_identity->>'personal_mailbox_id')::bigint ELSE p_mailbox_id END;
+  IF v_identity->>'mode'<>'owner' THEN
+    SELECT jsonb_build_object('mailbox_id',v_sender_mailbox,'selector',v_identity->>'authorized_from',
+             'id',a.id,'email',a.email,'domain_id',a.domain_id),NULLIF(a.bcc_send,'')
+      INTO v_alias,v_auto_bcc
+      FROM (VALUES (v_sender_mailbox)) s(id)
+      LEFT JOIN public.aliases a ON a.mailbox_id=s.id AND lower(a.email)=v_identity->>'authorized_from';
+    IF v_auto_bcc IS NOT NULL THEN
+      IF public.rule_forwarding_address_valid(to_jsonb(v_auto_bcc)) IS NOT TRUE THEN
+        RAISE EXCEPTION 'Invalid sender copy recipient' USING ERRCODE='BZ005';
+      END IF;
+      IF EXISTS (SELECT FROM public.domains d WHERE d.is_local AND lower(d.name)=lower(split_part(v_auto_bcc,'@',-1))) THEN
+        v_auto_bcc := lower(v_auto_bcc);
+      ELSE
+        v_auto_bcc := left(v_auto_bcc,-length(split_part(v_auto_bcc,'@',-1)))||lower(split_part(v_auto_bcc,'@',-1));
+      END IF;
+    END IF;
+  END IF;
 
   -- Validate configured destinations using the same predicate as the
   -- transport evaluator. A forward_to creates a queue entry only.
@@ -11891,13 +12148,15 @@ BEGIN
         SELECT dest.addr,CASE WHEN w.depth=-1 THEN w.sender ELSE lower(m.email) END,
                NULL::bigint,0,w.depth>=0,NULL::bigint
           FROM LATERAL (
-            SELECT lower(btrim(value)) AS addr FROM jsonb_array_elements_text(p_envelope) WHERE w.depth=-1
+            SELECT value->>'email' AS addr FROM jsonb_array_elements(v_recipients) WHERE w.depth=-1
+            UNION SELECT v_auto_bcc WHERE w.depth=-1 AND v_auto_bcc IS NOT NULL
             -- A delegated From can name a shared mailbox. The reply goes
             -- to the authorized envelope, including a personal alias.
             UNION SELECT lower(v_identity->>'envelope_from') WHERE w.depth>=0
             UNION SELECT CASE WHEN public.rule_forwarding_address_valid(to_jsonb(al.bcc_send))
                               THEN lower(al.bcc_send) END
               FROM public.aliases al WHERE al.mailbox_id=m.id
+              AND (w.depth>=0 OR v_identity->>'mode'='owner')
               AND lower(al.email)=lower(CASE WHEN w.depth=-1 THEN p_selector ELSE m.email END)
               AND NULLIF(al.bcc_send,'') IS NOT NULL
             UNION SELECT t.addr FROM transport t
@@ -11907,7 +12166,7 @@ BEGIN
              AND v.enabled AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
              AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)))
       ) e
-      LEFT JOIN public.domains d ON lower(d.name)=lower(split_part(e.addr,'@',2))
+      LEFT JOIN public.domains d ON lower(d.name)=lower(split_part(e.addr,'@',-1))
       LEFT JOIN public.aliases a ON lower(a.email)=lower(e.addr)
         AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)<>'rejecting'
       LEFT JOIN public.mailboxes b ON lower(b.email)=lower(e.addr)
@@ -11928,6 +12187,26 @@ BEGIN
     RAISE serialization_failure USING MESSAGE='Unsupported SMTP routing expansion';
   END IF;
 
+  IF v_alias IS NOT NULL THEN
+    -- A local archive alias may itself be reassigned between hold and
+    -- release. Bind its resolved destination as well as its spelling.
+    IF v_auto_bcc IS NOT NULL THEN
+      SELECT r INTO v_auto_route FROM jsonb_array_elements(v_routes) r
+        WHERE r->>'addr'=v_auto_bcc AND r->>'member' IS NULL AND r->>'vacation'='false';
+      -- A disabled archive must not silently turn into delivery to the
+      -- domain's catch-all. Ordinary RCPT routing remains unchanged.
+      IF v_auto_route IS NULL OR (v_auto_route->>'is_local'='true' AND (
+          v_auto_route->>'mailbox_id' IS NULL
+          OR EXISTS (SELECT FROM public.mailboxes m WHERE lower(m.email)=v_auto_bcc
+             AND public.mailbox_lifecycle_delivery_mode(m.id)='rejecting')
+          OR EXISTS (SELECT FROM public.aliases a WHERE lower(a.email)=v_auto_bcc
+             AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)='rejecting'))) THEN
+        RAISE EXCEPTION 'Sender copy recipient unavailable' USING ERRCODE='BZ007';
+      END IF;
+    END IF;
+    v_alias := v_alias || jsonb_build_object('target',v_auto_bcc,'route',v_auto_route);
+  END IF;
+
   WITH ids AS (
     SELECT p_mailbox_id AS id
     UNION SELECT id FROM public.mailboxes WHERE user_id=p_user_id AND is_primary
@@ -11938,7 +12217,7 @@ BEGIN
            'user_id',m.user_id,'email',m.email,'group_id',g.id,
            'auto_bcc',(SELECT COALESCE(jsonb_agg(jsonb_build_array(a.id,a.bcc_send) ORDER BY a.id),'[]'::jsonb)
              FROM public.aliases a WHERE a.mailbox_id=m.id AND NULLIF(a.bcc_send,'') IS NOT NULL
-               AND (lower(a.email)=lower(m.email) OR (m.id=p_mailbox_id AND lower(a.email)=lower(p_selector)))),
+               AND (lower(a.email)=lower(m.email) OR (m.id=v_sender_mailbox AND lower(a.email)=lower(p_selector)))),
            'delivery',public.mailbox_lifecycle_delivery_mode(m.id)) ORDER BY m.id),
          bool_or(m.id<=0 OR m.domain_id<=0 OR m.user_id<=0)
     INTO v_targets,v_bad
@@ -11949,7 +12228,7 @@ BEGIN
   END IF;
   RETURN jsonb_build_object('authority',v_identity,'sent_policy',v_policy,
     'policy',public.mail_policy_fingerprint(p_mailbox_id),'envelope',p_envelope,
-    'targets',v_targets,'routes',v_routes);
+    'recipients',v_recipients,'sender_alias',v_alias,'targets',v_targets,'routes',v_routes);
 END;
 $$;
 
@@ -12241,24 +12520,22 @@ BEGIN
   v_plan := public.smtp_submission_reserve(
     p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts,p_raw_ref);
 
-  -- Only RCPT TO authorizes delivery. Keep the first envelope spelling and
+  -- Only RCPT TO authorizes delivery. Keep the first local spelling and
   -- use headers for display names and visibility, preferring To over Cc.
-  WITH recipients AS (
-    SELECT DISTINCT ON (lower(btrim(addr))) btrim(addr) AS email, n AS ord
-    FROM jsonb_array_elements_text(p_envelope_rcpts) WITH ORDINALITY AS r(addr,n)
-    ORDER BY lower(btrim(addr)), n
-  ), headers AS (
-    SELECT DISTINCT ON (lower(btrim(item->>'email')))
-      lower(btrim(item->>'email')) AS email, priority, item
+  WITH headers AS (
+    SELECT btrim(item->>'email') AS email, priority, item, n
     FROM (VALUES (1,p_to_addrs),(2,p_cc_addrs),(3,p_bcc_addrs)) AS h(priority,addrs)
     CROSS JOIN LATERAL jsonb_array_elements(
       CASE WHEN jsonb_typeof(addrs) = 'array' THEN addrs ELSE '[]'::jsonb END
     ) WITH ORDINALITY AS a(item,n)
-    ORDER BY lower(btrim(item->>'email')), priority, n
   ), resolved AS (
-    SELECT r.ord, COALESCE(h.priority,3) AS priority,
-           COALESCE(h.item,'{}'::jsonb) || jsonb_build_object('email',r.email) AS recipient
-    FROM recipients r LEFT JOIN headers h ON h.email=lower(r.email)
+    SELECT DISTINCT ON (r.ord) r.ord, COALESCE(h.priority,3) AS priority,
+           COALESCE(h.item,'{}'::jsonb) || jsonb_build_object('email',
+             CASE WHEN r.is_local THEN btrim(p_envelope_rcpts->>(r.ord-1)) ELSE r.email END) AS recipient
+    FROM jsonb_to_recordset(v_plan->'recipients') r(email text,is_local boolean,ord integer)
+    LEFT JOIN headers h ON lower(h.email)=lower(r.email)
+      AND (r.is_local OR split_part(h.email,'@',1)=split_part(r.email,'@',1))
+    ORDER BY r.ord,h.priority,h.n
   )
   SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=1),'[]'),
          COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=2),'[]'),
@@ -12333,21 +12610,20 @@ BEGIN
   END IF;
   -- SMTP RCPT TO is authoritative. Preserve recipient display names only for
   -- addresses that were actually present on the corresponding visible header.
-  WITH recipients AS (
-    SELECT lower(btrim(addr)) email,min(n) ord
-    FROM jsonb_array_elements_text(p_envelope) WITH ORDINALITY r(addr,n) GROUP BY lower(btrim(addr))
-  ), headers AS (
-    SELECT DISTINCT ON (lower(btrim(item->>'email')))
-      lower(btrim(item->>'email')) AS email,priority,item
+  WITH headers AS (
+    SELECT btrim(item->>'email') AS email,priority,item,n
     FROM (VALUES (1,p_to),(2,p_cc)) AS h(priority,addrs)
     CROSS JOIN LATERAL jsonb_array_elements(
       COALESCE(NULLIF(addrs,'null'::jsonb),'[]'::jsonb)
     ) WITH ORDINALITY AS a(item,n)
-    ORDER BY lower(btrim(item->>'email')),priority,n
   ), resolved AS (
-    SELECT r.ord,COALESCE(h.priority,3) AS priority,
-           COALESCE(h.item,jsonb_build_object('email',r.email)) AS recipient
-      FROM recipients r LEFT JOIN headers h ON h.email=r.email
+    SELECT DISTINCT ON (r.ord) r.ord,COALESCE(h.priority,3) AS priority,
+           CASE WHEN r.is_local AND h.item IS NOT NULL THEN h.item
+                ELSE COALESCE(h.item,'{}'::jsonb)||jsonb_build_object('email',r.email) END AS recipient
+      FROM jsonb_to_recordset(v_plan->'recipients') r(email text,is_local boolean,ord integer)
+      LEFT JOIN headers h ON lower(h.email)=lower(r.email)
+        AND (r.is_local OR split_part(h.email,'@',1)=split_part(r.email,'@',1))
+     ORDER BY r.ord,h.priority,h.n
   )
   SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=1),'[]'::jsonb),
          COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=2),'[]'::jsonb),
@@ -13104,11 +13380,90 @@ BEGIN
   END IF;
   -- End V036 IMAP APPEND target.
 
+  -- V036 ERP allocation and migration. Keep the full FK index as well as
+  -- the two independent uniqueness rules. Never rebuild indexes on a retry.
+  IF NOT (
+    (SELECT count(*)=7 AND bool_and(
+             c.relkind='r' AND c.relpersistence='p' AND c.relowner='setjoin_owner'::regrole
+             AND c.relrowsecurity AND c.relforcerowsecurity
+             AND pg_catalog.has_table_privilege('setjoin_app',c.oid,'SELECT')
+             AND NOT pg_catalog.has_table_privilege('setjoin_app',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+             AND NOT pg_catalog.has_any_column_privilege('setjoin_app',c.oid,'INSERT,UPDATE,REFERENCES'))
+       FROM pg_catalog.pg_class c
+      WHERE c.oid IN (pg_catalog.to_regclass('public.erp_bank_statements'),
+                      pg_catalog.to_regclass('public.erp_invoices'),
+                      pg_catalog.to_regclass('public.erp_parties'),
+                      pg_catalog.to_regclass('public.erp_migration_batches'),
+                      pg_catalog.to_regclass('public.erp_migration_mappings'),
+                      pg_catalog.to_regclass('public.erp_consolidation_groups'),
+                      pg_catalog.to_regclass('public.erp_intercompany_eliminations')))
+    AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('public.erp_statement_invoice_idx', false),
+        ('public.erp_bank_statement_full_invoice_uidx', true)
+      ) expected(name,full_match)
+      LEFT JOIN pg_catalog.pg_index i ON i.indexrelid=pg_catalog.to_regclass(expected.name)
+      WHERE i.indexrelid IS NULL OR i.indrelid<>pg_catalog.to_regclass('public.erp_bank_statements')
+         OR NOT (i.indisready AND i.indisvalid AND i.indislive) OR i.indisprimary OR i.indisexclusion
+         OR i.indisunique<>expected.full_match OR (expected.full_match AND NOT i.indimmediate)
+         OR i.indnkeyatts<>3 OR i.indnatts<>3 OR i.indexprs IS NOT NULL
+         OR pg_catalog.pg_get_indexdef(i.indexrelid,1,false)<>'tenant_id'
+         OR pg_catalog.pg_get_indexdef(i.indexrelid,2,false)<>'company_id'
+         OR pg_catalog.pg_get_indexdef(i.indexrelid,3,false)<>'reconciled_invoice_id'
+         OR pg_catalog.pg_get_expr(i.indpred,i.indrelid) IS DISTINCT FROM
+            CASE WHEN expected.full_match THEN '(reconciled_invoice_id IS NOT NULL)' END
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_index i ON i.indexrelid=k.conindid
+       WHERE k.conrelid=pg_catalog.to_regclass('public.erp_bank_statements')
+         AND k.contype='u' AND k.convalidated AND NOT k.condeferrable
+         AND i.indisunique AND i.indimmediate AND i.indisready AND i.indisvalid AND i.indislive
+         AND i.indnkeyatts=3 AND i.indexprs IS NULL AND i.indpred IS NULL
+         AND pg_catalog.pg_get_indexdef(i.indexrelid,1,false)='tenant_id'
+         AND pg_catalog.pg_get_indexdef(i.indexrelid,2,false)='company_id'
+         AND pg_catalog.pg_get_indexdef(i.indexrelid,3,false)='external_ref'
+    )
+    AND (SELECT count(*)=2 AND bool_and((
+           t.tgenabled='O' AND NOT t.tgisinternal AND t.tgqual IS NULL AND t.tgnargs=0
+           AND t.tgconstraint=0 AND (
+             (t.tgname='erp_migration_batch_guard' AND t.tgtype=19
+              AND t.tgrelid=pg_catalog.to_regclass('public.erp_migration_batches')
+              AND t.tgfoid=pg_catalog.to_regprocedure('public.erp_migration_batch_guard()')
+              AND t.tgattr::text=(SELECT a.attnum::text FROM pg_catalog.pg_attribute a
+                                  WHERE a.attrelid=t.tgrelid AND a.attname='state' AND NOT a.attisdropped))
+             OR (t.tgname='erp_migration_mapping_guard' AND t.tgtype=7 AND t.tgattr::text=''
+                 AND t.tgrelid=pg_catalog.to_regclass('public.erp_migration_mappings')
+                 AND t.tgfoid=pg_catalog.to_regprocedure('public.erp_migration_mapping_guard()'))
+           )) IS TRUE)
+      FROM pg_catalog.pg_trigger t
+     WHERE t.tgfoid IN (pg_catalog.to_regprocedure('public.erp_migration_batch_guard()'),
+                        pg_catalog.to_regprocedure('public.erp_migration_mapping_guard()')))
+  ) THEN
+    RAISE EXCEPTION 'V036 requires the ERP allocation indexes, isolation and migration guards';
+  END IF;
+  -- End V036 ERP allocation and migration.
+
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.
   IF NOT (
     NOT EXISTS (
       SELECT FROM (VALUES
+        ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)',
+         '424e879850aba8895e6c944d56279022f8415e8aa8882845d000305aa949f69b', 1),
+        ('public.erp_migration_batch_guard()',
+         'ca05a59df63309de9400751afe7c5914f8e94ba559c5d5b7848df9e3db81c371', 0),
+        ('public.erp_migration_mapping_guard()',
+         'aa315e3ad6210eddb5fa6ab4da0cb82d475d33b593f7e46324beac0a6a54b454', 0),
+        ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
+         'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
+        ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
+         'c71160de1b7d19b8414c930ea2e3df683bbf88b275b61db7a4f19e9917f3f883', 0),
+        ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
+         '3bee98a0d55020e66fccc2732d1b7421a9b2cc9fae07df5e8d8a931468bab3d6', 0),
+        ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
+         '0bfc1e26cff88c150ddab26cc8f39d0a9a0ade6f9a662721809e03efaf00932d', 0),
+        ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
+         '115157d37acff520684f0f7ac726409da9f77f9179ee21255da0b793dfc85a95', 0),
         ('public.chat_channel_set_classification(bigint,bigint,text)',
          'ce05f5171b4a47dc92f70f64e50b8cd4c97711fb44416c90bba4541b330a1c8e', 0),
         ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)',

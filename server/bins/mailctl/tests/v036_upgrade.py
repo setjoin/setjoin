@@ -50,6 +50,11 @@ EAS_SHAPE_FAILURE = "V036 requires exact EAS enrollment and activation constrain
 APPEND_FAILURE = (
     "V036 IMAP APPEND Message-ID metadata differs from the installed ledger"
 )
+BANK_IMPORT = (
+    "public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)"
+)
+ALLOCATION_INDEX = "erp_bank_statement_full_invoice_uidx"
+ERP_FAILURE = "V036 requires the ERP allocation indexes, isolation and migration guards"
 DRIVE_FAILURE = "V036 requires isolated Drive data and exact retention triggers"
 ACL_FAILURE = "V036 unexpected owner, settings or privileges"
 QUEUE_FAILURE = (
@@ -167,6 +172,54 @@ SELECT t.id,l.uid,l.entity,now(),false,now(),l.modseq FROM (VALUES
     ('Sent',107,73907,5)
 ) l(folder,uid,entity,modseq)
 JOIN public.tags t ON t.mailbox_id=73613 AND t.name=l.folder;
+
+-- An existing send-as selector may have a different external blind copy
+-- from the visible envelope recipient, even with the same lowercased address.
+INSERT INTO public.mailboxes
+    (id,user_id,domain_id,email,display_name,type,is_primary,message_copy_for_sent_as_enabled,
+     message_copy_for_send_on_behalf_enabled)
+VALUES (74501,NULL,73600,'shared@v036.invalid','Shared','personal',false,true,true);
+INSERT INTO public.mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (74501,73601,'send_as',73602);
+INSERT INTO public.aliases(mailbox_id,domain_id,email,bcc_send)
+VALUES (74501,73600,'as@v036.invalid','Archive@Z.TEST');
+
+-- Two companies share a statement reference but never an invoice. Leave
+-- the tenant disabled across the actual migration and all role replays.
+INSERT INTO public.erp_tenant_settings(tenant_id) VALUES (73600);
+INSERT INTO public.erp_companies(tenant_id,company_id,code,name,currency_code)
+VALUES (73600,74401,'A','Company A','CNY'),(73600,74402,'B','Company B','CNY');
+INSERT INTO public.erp_company_memberships(tenant_id,company_id,user_id,role_key,granted_by)
+VALUES (73600,74401,73601,'company_admin',73602);
+INSERT INTO public.erp_parties
+    (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+VALUES (73600,74401,74411,'P','A customer',true,false,'CNY'),
+       (73600,74402,74412,'P','B customer',true,false,'CNY');
+INSERT INTO public.erp_invoices
+    (tenant_id,company_id,invoice_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+VALUES (73600,74401,74421,'I1','customer_invoice',74411,'CNY',100,'posted'),
+       (73600,74401,74422,'I2','customer_invoice',74411,'CNY',100,'posted'),
+       (73600,74402,74423,'I1','customer_invoice',74412,'CNY',100,'posted');
+INSERT INTO public.erp_bank_statements
+    (tenant_id,company_id,statement_id,external_ref,statement_date,amount_minor,currency_code,
+     format_kind,reconciled_invoice_id)
+VALUES (73600,74401,74431,'R1','2024-03-01',100,'CNY','csv',74421),
+       (73600,74401,74432,'R2','2024-03-01',100,'CNY','csv',74422),
+       (73600,74402,74433,'R1','2024-03-01',100,'CNY','csv',74423),
+       (73600,74401,74434,'R3','2024-03-01',100,'CNY','csv',NULL),
+       (73600,74401,74435,'R4','2024-03-01',100,'CNY','csv',NULL);
+-- V035 permitted an empty frozen batch and a mapping to a nonlocal party.
+-- They must survive intact but cannot progress into cutover.
+INSERT INTO public.erp_migration_batches(tenant_id,company_id,batch_id,source_ref,created_by)
+VALUES (73600,74401,74441,'empty',73601),(73600,74401,74442,'wrong-party',73601);
+INSERT INTO public.erp_migration_mappings(tenant_id,company_id,batch_id,entity_kind,legacy_id,target_id)
+VALUES (73600,74401,74442,'party','P',74412);
+UPDATE public.erp_migration_batches SET state='frozen'
+ WHERE tenant_id=73600 AND company_id=74401 AND batch_id IN (74441,74442);
+INSERT INTO public.erp_consolidation_groups
+    (tenant_id,company_id,group_id,group_code,currency_code,owner_user_id)
+VALUES (73600,74401,74451,'FX','CNY',73601),(73600,74402,74452,'FX','USD',73602),
+       (73600,74401,74453,'MAIN','CNY',73601),(73600,74402,74454,'MAIN','CNY',73602);
 
 INSERT INTO public.outbound_queue_hot
     (mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref,dedup_key)
@@ -425,7 +478,27 @@ def snapshot(dsn):
                FROM public.imap_membership_uid_ledger l JOIN public.tags t ON t.id=l.tag_id
               WHERE t.mailbox_id=73613),
             (SELECT jsonb_build_array(m.jmap_email_state,m.used_bytes)
-               FROM public.mailboxes m WHERE m.id=73613 AND m.user_id=73603))
+               FROM public.mailboxes m WHERE m.id=73613 AND m.user_id=73603),
+            (SELECT jsonb_agg(b ORDER BY statement_id) FROM public.erp_bank_statements b
+              WHERE tenant_id=73600 AND company_id IN (74401,74402)),
+            (SELECT jsonb_agg(i ORDER BY invoice_id) FROM public.erp_invoices i
+              WHERE tenant_id=73600 AND company_id IN (74401,74402)),
+            (SELECT jsonb_agg(b ORDER BY batch_id) FROM public.erp_migration_batches b
+              WHERE tenant_id=73600 AND company_id=74401),
+            (SELECT jsonb_agg(m ORDER BY mapping_id) FROM public.erp_migration_mappings m
+              WHERE tenant_id=73600 AND company_id=74401),
+            (SELECT jsonb_agg(g ORDER BY group_id) FROM public.erp_consolidation_groups g
+              WHERE tenant_id=73600 AND company_id IN (74401,74402)),
+            (SELECT jsonb_agg(e ORDER BY elimination_id) FROM public.erp_intercompany_eliminations e
+              WHERE tenant_id=73600 AND company_id IN (74401,74402)),
+            (SELECT erp_enabled FROM public.erp_tenant_settings WHERE tenant_id=73600),
+            (SELECT count(*) FROM public.admin_audit_log WHERE user_id=73601 AND action LIKE 'erp.%'),
+            (SELECT count(*) FROM public.notify_intents WHERE channel IN ('erp:73600:74401','erp:73600:74402')),
+            (SELECT jsonb_agg(jsonb_build_array(i.indexrelid,pg_get_indexdef(i.indexrelid))
+                              ORDER BY i.indexrelid)
+               FROM pg_index i LEFT JOIN pg_constraint k ON k.conindid=i.indexrelid AND k.contype='u'
+              WHERE i.indrelid='public.erp_bank_statements'::regclass
+                AND (i.indexrelid=to_regclass('public.erp_statement_invoice_idx') OR k.oid IS NOT NULL)))
     """,
     )
 
@@ -487,9 +560,16 @@ def check_preserved(before, after):
         "missing recovery journal, retained memberships or historical retirement records",
     )
     require(
-        actual[12:] == expected[12:],
+        actual[12:15] == expected[12:15],
         "V036 changed a stored locator, retirement, mailbox state or quota",
     )
+    require(
+        [len(rows) for rows in expected[15:20]] == [5, 3, 2, 1, 4]
+        and expected[20:24] == [None, False, 0, 0]
+        and len(expected[24]) == 2,
+        "missing V035 allocation, migration, consolidation or disabled-tenant evidence",
+    )
+    require(actual[15:] == expected[15:], "V036 edited ERP records or activated ERP")
     legacy = expected[10]
     require(
         [(e["policy_status"], e["policy_key"], e["wipe_state"]) for e in legacy]
@@ -567,6 +647,7 @@ def check_state(dsn, worker, *, upgraded):
                 f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
                AND to_regclass('public.smtp_outbound_claims') IS NULL
+               AND to_regclass('public.{ALLOCATION_INDEX}') IS NULL
                AND NOT EXISTS (SELECT FROM pg_attribute
                     WHERE attrelid='public.messages'::regclass AND NOT attisdropped
                       AND attname='imap_append_message_id')
@@ -617,6 +698,8 @@ DEFINERS = """
         ('public.drive_worm_pending(bigint)', true),
         ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)', true),
         ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', true),
+        ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)', true),
+        ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true),
         ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
         ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
         ('public.meeting_join_request_create(text,text,bigint)', true),
@@ -1247,6 +1330,8 @@ def exercise_eas_contract(app, worker):
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
+        (BANK_IMPORT, "pg_monitor", False),
+        ("public.erp_migration_mapping_guard()", "pg_monitor", False),
         (RECOVER, "pg_monitor", False),
         (VANISHED, "setjoin_app", True),
         (CONTACT, "PUBLIC", False),
@@ -1511,6 +1596,201 @@ def live_claim(dsn):
     )
 
 
+def exercise_duplicate_allocation(dsn, owner, run):
+    """A forced-RLS owner cannot use a row query to find every duplicate."""
+    prior = refusal_state(dsn, False)
+    # This disposable fixture has two invoices with matching amounts. The
+    # recorded mapping of R2 to I2 is the independent correction authority.
+    sql(
+        dsn,
+        """
+        UPDATE public.erp_bank_statements SET reconciled_invoice_id=74421
+         WHERE tenant_id=73600 AND company_id=74401 AND statement_id=74432
+           AND external_ref='R2' AND reconciled_invoice_id=74422
+    """,
+    )
+    try:
+        duplicate = refusal_state(dsn, False)
+        count = """
+            SELECT count(*) FROM public.erp_bank_statements
+             WHERE tenant_id=73600 AND company_id=74401 AND reconciled_invoice_id=74421
+        """
+        require(sql(dsn, count) == "2", "missing historical duplicate allocation")
+        require(sql(owner, count) == "0", "migration owner unexpectedly bypassed RLS")
+        for _ in range(2):
+            run(failure="(SQLSTATE 23505)")
+            require(
+                refusal_state(dsn, False) == duplicate,
+                "index rejection changed historical ERP receipts or other evidence",
+            )
+            require(
+                sql(owner, f"SELECT to_regclass('public.{ALLOCATION_INDEX}') IS NULL")
+                == "t",
+                "a failed allocation build left an index behind",
+            )
+    finally:
+        sql(
+            dsn,
+            """
+            UPDATE public.erp_bank_statements b SET reconciled_invoice_id=i.invoice_id
+              FROM public.erp_invoices i
+             WHERE b.tenant_id=73600 AND b.company_id=74401 AND b.statement_id=74432
+               AND b.external_ref='R2' AND b.reconciled_invoice_id=74421
+               AND i.tenant_id=b.tenant_id AND i.company_id=b.company_id
+               AND i.invoice_id=74422 AND i.invoice_number='I2'
+               AND i.currency_code=b.currency_code AND i.total_minor=abs(b.amount_minor)
+        """,
+        )
+    require(
+        refusal_state(dsn, False) == prior,
+        "fixture correction changed more than the independently verified invoice link",
+    )
+
+
+def exercise_erp_drift(dsn, owner, run):
+    index = f"public.{ALLOCATION_INDEX}"
+    table = "public.erp_bank_statements"
+    columns = "(tenant_id,company_id,reconciled_invoice_id)"
+    create = f"CREATE UNIQUE INDEX {ALLOCATION_INDEX} ON {table} {columns}"
+    original = f"{create} WHERE reconciled_invoice_id IS NOT NULL"
+    for damaged in (
+        f"{create} WHERE reconciled_invoice_id>0",
+        original.replace("UNIQUE ", ""),
+        original.replace(columns, "(company_id,tenant_id,reconciled_invoice_id)"),
+    ):
+        reject_drift(
+            dsn,
+            owner,
+            run,
+            f"DROP INDEX {index}; {damaged}",
+            f"DROP INDEX {index}; {original}",
+            ERP_FAILURE,
+            upgraded=True,
+        )
+    reject_drift(
+        dsn,
+        owner,
+        run,
+        "ALTER INDEX public.erp_statement_invoice_idx RENAME TO v036_missing_fk_index",
+        "ALTER INDEX public.v036_missing_fk_index RENAME TO erp_statement_invoice_idx",
+        ERP_FAILURE,
+        upgraded=True,
+    )
+    for relation, trigger in (
+        ("erp_migration_batches", "erp_migration_batch_guard"),
+        ("erp_migration_mappings", "erp_migration_mapping_guard"),
+    ):
+        reject_drift(
+            dsn,
+            owner,
+            run,
+            f"ALTER TABLE public.{relation} DISABLE TRIGGER {trigger}",
+            f"ALTER TABLE public.{relation} ENABLE TRIGGER {trigger}",
+            ERP_FAILURE,
+            upgraded=True,
+        )
+
+
+def exercise_erp_contract(dsn, app):
+    # The migration and all committed fixtures leave ERP disabled. Opt in
+    # only inside this rollback transaction to test the app's actual grants.
+    sql(
+        app,
+        """
+        BEGIN;
+        SET LOCAL app.current_user_id='73601';
+        DO $disabled$
+        BEGIN
+            BEGIN
+                PERFORM public.erp_company_tx_enter(73600,74401);
+                RAISE EXCEPTION 'upgrade activated ERP';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+        END;
+        $disabled$;
+        ROLLBACK;
+    """,
+    )
+    sql(
+        dsn,
+        """
+        BEGIN;
+        UPDATE public.erp_tenant_settings SET erp_enabled=true WHERE tenant_id=73600 AND NOT erp_enabled;
+        SET LOCAL ROLE setjoin_app;
+        SET LOCAL app.current_user_id='73601';
+        DO $erp$
+        DECLARE v_batch bigint; v_old bigint;
+        BEGIN
+            IF public.erp_company_tx_enter(73600,74401) IS DISTINCT FROM ARRAY['company_admin'] THEN
+                RAISE EXCEPTION 'missing active CompanyTx';
+            END IF;
+            IF public.erp_bank_statement_import(73600,74401,'R1','2024-03-01',100,'CNY','csv',74421)<>74431
+               OR public.erp_bank_statement_import(73600,74401,'R3','2024-03-01',100,'CNY','csv')<>74434 THEN
+                RAISE EXCEPTION 'allocation retry lost historical identity';
+            END IF;
+            BEGIN
+                PERFORM public.erp_bank_statement_import(73600,74401,'R5','2024-03-01',100,'CNY','csv',74421);
+                RAISE EXCEPTION 'second full allocation was accepted';
+            EXCEPTION WHEN unique_violation THEN
+                IF SQLERRM<>'Conflicting bank allocation' THEN RAISE; END IF;
+            END;
+            BEGIN
+                PERFORM public.erp_bank_statement_import(73600,74401,'R1','2024-03-01',100,'CNY','csv',74422);
+                RAISE EXCEPTION 'changed-reference retry was accepted';
+            EXCEPTION WHEN SQLSTATE 'BZ040' THEN NULL;
+            END;
+            IF (SELECT count(*) FROM public.erp_bank_statements WHERE tenant_id=73600 AND company_id=74401)<>4
+               OR EXISTS (SELECT FROM public.erp_bank_statements WHERE tenant_id=73600 AND company_id=74402) THEN
+                RAISE EXCEPTION 'allocation conflict changed a receipt or exposed another company';
+            END IF;
+            FOREACH v_old IN ARRAY ARRAY[74441,74442] LOOP
+                BEGIN
+                    PERFORM public.erp_migration_batch_transition(73600,74401,v_old,'cutover');
+                    RAISE EXCEPTION 'unverified legacy batch reached cutover';
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END;
+                PERFORM public.erp_migration_batch_transition(73600,74401,v_old,'rolled_back');
+            END LOOP;
+            v_batch := public.erp_migration_batch_create(73600,74401,'new-batch');
+            BEGIN
+                PERFORM public.erp_migration_batch_transition(73600,74401,v_batch,'frozen');
+                RAISE EXCEPTION 'empty migration was frozen';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.erp_migration_mapping_add(73600,74401,v_batch,'party','P',74412);
+                RAISE EXCEPTION 'foreign party accepted';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+            PERFORM public.erp_migration_mapping_add(73600,74401,v_batch,'party','P',74411);
+            PERFORM public.erp_migration_batch_transition(73600,74401,v_batch,'frozen');
+            PERFORM public.erp_migration_batch_transition(73600,74401,v_batch,'cutover');
+            BEGIN
+                PERFORM public.erp_intercompany_elimination_post(73600,74401,74451,74402,'FX',100,100);
+                RAISE EXCEPTION 'mixed-currency elimination accepted';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END;
+            PERFORM public.erp_intercompany_elimination_post(73600,74401,74453,74402,'MAIN',100,100);
+        END;
+        $erp$;
+        RESET ROLE;
+        DO $effects$
+        BEGIN
+            IF EXISTS (SELECT FROM public.admin_audit_log WHERE user_id=73601 AND action='erp.bank_statement.import')
+               OR EXISTS (SELECT FROM public.notify_intents WHERE channel='erp:73600:74401'
+                             AND payload::jsonb->>'event'='bank_statement.import')
+               OR NOT EXISTS (SELECT FROM public.erp_intercompany_eliminations
+                               WHERE tenant_id=73600 AND company_id=74401 AND group_id=74453
+                                 AND counterparty_company_id=74402 AND reference_key='MAIN') THEN
+                RAISE EXCEPTION 'unexpected allocation or consolidation side effect';
+            END IF;
+        END;
+        $effects$;
+        ROLLBACK;
+    """,
+    )
+
+
 def exercise_recovery_journal(app):
     """Exercise both UID namespaces from the pre-reload upgrade, then roll back."""
     sql(
@@ -1591,6 +1871,80 @@ def exercise_recovery_journal(app):
                ) THEN RAISE EXCEPTION 'replay repeated a state change, quota charge or retirement'; END IF;
         END;
         $recovery$;
+        ROLLBACK;
+    """,
+    )
+
+
+def exercise_smtp_recipients(worker):
+    # RFC 5321 section 2.4 preserves remote local-part case. Neither
+    # transaction reaches an external server or commits queue rows.
+    sql(
+        worker,
+        """
+        BEGIN;
+        SET LOCAL app.current_user_id='73601';
+        DO $owner$
+        DECLARE
+            envelope jsonb := '["A@X.test","a@x.TEST","A@x.test","Blind@X.TEST"]';
+            plan jsonb;
+            sent bigint;
+        BEGIN
+            plan := public.smtp_submission_plan(73601,73611,'sender@v036.invalid','owner',
+                envelope || '["JOURNAL@V036.INVALID","journal@v036.invalid"]'::jsonb);
+            IF (SELECT jsonb_agg(jsonb_build_array(r->>'email',r->'ord') ORDER BY (r->>'ord')::int)
+                  FROM jsonb_array_elements(plan->'recipients') r)
+                IS DISTINCT FROM '[["A@x.test",1],["a@x.test",2],["Blind@x.test",4],["journal@v036.invalid",5]]'::jsonb
+               OR jsonb_array_length(plan->'envelope') IS DISTINCT FROM 6 THEN
+                RAISE EXCEPTION 'SMTP recipient reservation lost case or publication ordinals';
+            END IF;
+            SELECT message_id INTO STRICT sent FROM public.smtp_submission_send(
+                73601,73611,'v036-owner-case','<owner-case@v036.invalid>','sender@v036.invalid',
+                '[{"email":"A@X.TEST","name":"First"},{"email":"blind@x.test"}]',
+                '[{"email":"a@x.test"}]','[]','owner-case',NULL,NULL,'body',NULL,4,false,NULL,envelope);
+            IF NOT EXISTS (
+                SELECT FROM public.messages m JOIN public.outbound_queue_hot q
+                  ON q.message_pk=m.id AND q.mailbox_id=m.mailbox_id
+                 WHERE m.mailbox_id=73611 AND m.id=sent AND m.raw_ref='v036-owner-case'
+                   AND m.to_addrs='[{"email":"A@x.test","name":"First"}]'
+                   AND m.cc_addrs='[{"email":"a@x.test"}]' AND m.bcc_addrs='[{"email":"Blind@x.test"}]'
+                   AND q.rcpt_addrs=ARRAY['A@x.test','a@x.test','Blind@x.test']
+            ) THEN RAISE EXCEPTION 'owner send lost visibility or remote case'; END IF;
+        END;
+        $owner$;
+        ROLLBACK;
+    """,
+    )
+    sql(
+        worker,
+        """
+        BEGIN;
+        SET LOCAL app.current_user_id='73601';
+        DO $delegate$
+        DECLARE grant_id text; sent bigint; plan jsonb;
+        BEGIN
+            SELECT grant_instance::text INTO STRICT grant_id FROM public.mailbox_delegates
+             WHERE mailbox_id=74501 AND user_id=73601 AND permission='send_as';
+            plan := public.smtp_submission_plan(
+                73601,74501,'as@v036.invalid','send_as','["archive@z.test"]');
+            IF plan#>>'{sender_alias,mailbox_id}' IS DISTINCT FROM '74501'
+               OR plan#>>'{sender_alias,target}' IS DISTINCT FROM 'Archive@z.test'
+               OR plan#>>'{sender_alias,route,addr}' IS DISTINCT FROM 'Archive@z.test' THEN
+                RAISE EXCEPTION 'sender alias copy missing from reservation';
+            END IF;
+            SELECT message_id INTO STRICT sent FROM public.smtp_submit_resolved(
+                73601,74501,'v036-delegate-case','<delegated@v036.invalid>','as@v036.invalid',
+                '[{"email":"archive@z.test"}]','[]','delegate-case',NULL,NULL,'body',NULL,4,false,
+                '["archive@z.test"]','send_as','as@v036.invalid','sender@v036.invalid',grant_id);
+            IF NOT EXISTS (
+                SELECT FROM public.outbound_queue_hot WHERE mailbox_id=74501 AND message_pk=sent
+                  AND raw_ref='v036-delegate-case' AND rcpt_addrs=ARRAY['archive@z.test','Archive@z.test']
+            ) OR (SELECT count(DISTINCT mailbox_id) FROM public.messages
+                   WHERE mailbox_id IN (74501,73611) AND raw_ref='v036-delegate-case'
+                     AND to_addrs='[{"email":"archive@z.test"}]' AND bcc_addrs='[{"email":"Archive@z.test"}]')<>2
+            THEN RAISE EXCEPTION 'delegated submission lost the selected blind copy'; END IF;
+        END;
+        $delegate$;
         ROLLBACK;
     """,
     )
@@ -1703,6 +2057,8 @@ def rehearse(binary, dsn, owner, app, worker):
                 proc.returncode == 1 and failure in proc.stderr,
                 f"expected {action} refusal {failure} ({proc.returncode}) {proc.stderr}",
             )
+            if failure == "(SQLSTATE 23505)":
+                require(ALLOCATION_INDEX in proc.stderr, "unexpected unique index")
             if action == "apply" and not (current or preflight):
                 require(
                     f"{CATALOG[35][1]} failed (rolled back, schema unchanged)"
@@ -1781,6 +2137,9 @@ def rehearse(binary, dsn, owner, app, worker):
         sql(dsn, repair)
         require(snapshot(dsn) == before, "failed to restore the queue fault fixture")
 
+    exercise_duplicate_allocation(dsn, owner, run)
+    check_state(dsn, worker, upgraded=False)
+
     # Fail only after the migration itself has installed its DDL and grants.
     sql(
         owner,
@@ -1844,9 +2203,12 @@ def rehearse(binary, dsn, owner, app, worker):
     check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
     exercise_recovery_journal(app)
+    exercise_erp_contract(dsn, app)
+    exercise_smtp_recipients(worker)
     exercise_reducers(app, worker)
     inspect_target(owner, True)
     exercise_queue_drift(dsn, owner, run, upgraded=True)
+    exercise_erp_drift(dsn, owner, run)
     exercise_eas_contract(app, worker)
     exercise_append_drift(dsn, owner, run, upgraded=True)
     exercise_eas_drift(dsn, owner, run, upgraded=True)
@@ -1887,7 +2249,8 @@ def rehearse(binary, dsn, owner, app, worker):
         f"""
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY}, {CHAT}, {EAS_TRANSITION} TO setjoin_app;
-        REVOKE EXECUTE ON FUNCTION {EAS_BOUND} FROM setjoin_app;
+        REVOKE EXECUTE ON FUNCTION {EAS_BOUND}, {BANK_IMPORT} FROM setjoin_app;
+        GRANT EXECUTE ON FUNCTION public.erp_migration_batch_guard() TO setjoin_app;
         GRANT EXECUTE ON FUNCTION {SEEN} TO setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {REFCOUNT} FROM setjoin_app;
         GRANT EXECUTE ON FUNCTION public.imap_store_deleted(bigint,bigint,bigint[],boolean) TO setjoin_worker;
@@ -1930,6 +2293,8 @@ def rehearse(binary, dsn, owner, app, worker):
     )
     check_state(dsn, worker, upgraded=True)
     exercise_recovery_journal(app)
+    exercise_erp_contract(dsn, app)
+    exercise_smtp_recipients(worker)
     check_parameter_bootstrap(dsn, owner)
 
 

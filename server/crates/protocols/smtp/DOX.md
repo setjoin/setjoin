@@ -236,7 +236,12 @@ To, Cc and Bcc lists as empty arrays in stored and approved submissions.
 Header-only Bcc recipients receive nothing. Configured alias auto-BCC and
 transport BCC or redirects participate in reservation. Queue-only forwarding
 uses the same address validator. Limit the plan to 4,096 routes, counting
-overlapping group paths and possible vacation replies. Group fan-out skips
+overlapping group paths and possible vacation replies. Keep original RCPT
+ordinals for publication. Match [external local parts](../../../../sql/tests/smtp_recipient_case.pg)
+exactly and fold the domain. A [delegated alias copy](../../../../sql/tests/smtp_sender_copy.pg)
+participates in reservation, policy and approved delivery without adding
+a public recipient ordinal. A matching explicit recipient retains its
+original visibility. Group fan-out skips
 only a member's `BZ001` or `BZ007`.
 
 The V036 SQL and Rust interfaces must agree on these details.

@@ -194,6 +194,10 @@ BEGIN
     ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
     ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
     ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
+    ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)', true, true, true, true, true, NULL),
+    ('public.erp_migration_batch_guard()', false, true, true, false, true, NULL),
+    ('public.erp_migration_mapping_guard()', false, true, true, false, true, NULL),
+    ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true, true, true, true, true, NULL),
     ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)', false, true, true, false, false, NULL),
     ('public.eas_wipe_transition_guard()', false, true, true, false, false, NULL),
     ('public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', false, true, true, false, false, NULL),
@@ -1891,11 +1895,90 @@ BEGIN
     RAISE EXCEPTION 'V036 requires cluster GRANT SET ON PARAMETER % TO setjoin_owner before schema apply or repair',
       v_missing_settings USING ERRCODE = '42501';
   END IF;
+  -- V036 ERP allocation and migration. Keep the full FK index as well as
+  -- the two independent uniqueness rules. Never rebuild indexes on a retry.
+  IF NOT (
+    (SELECT count(*)=7 AND bool_and(
+             c.relkind='r' AND c.relpersistence='p' AND c.relowner='setjoin_owner'::regrole
+             AND c.relrowsecurity AND c.relforcerowsecurity
+             AND pg_catalog.has_table_privilege('setjoin_app',c.oid,'SELECT')
+             AND NOT pg_catalog.has_table_privilege('setjoin_app',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+             AND NOT pg_catalog.has_any_column_privilege('setjoin_app',c.oid,'INSERT,UPDATE,REFERENCES'))
+       FROM pg_catalog.pg_class c
+      WHERE c.oid IN (pg_catalog.to_regclass('public.erp_bank_statements'),
+                      pg_catalog.to_regclass('public.erp_invoices'),
+                      pg_catalog.to_regclass('public.erp_parties'),
+                      pg_catalog.to_regclass('public.erp_migration_batches'),
+                      pg_catalog.to_regclass('public.erp_migration_mappings'),
+                      pg_catalog.to_regclass('public.erp_consolidation_groups'),
+                      pg_catalog.to_regclass('public.erp_intercompany_eliminations')))
+    AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('public.erp_statement_invoice_idx', false),
+        ('public.erp_bank_statement_full_invoice_uidx', true)
+      ) expected(name,full_match)
+      LEFT JOIN pg_catalog.pg_index i ON i.indexrelid=pg_catalog.to_regclass(expected.name)
+      WHERE i.indexrelid IS NULL OR i.indrelid<>pg_catalog.to_regclass('public.erp_bank_statements')
+         OR NOT (i.indisready AND i.indisvalid AND i.indislive) OR i.indisprimary OR i.indisexclusion
+         OR i.indisunique<>expected.full_match OR (expected.full_match AND NOT i.indimmediate)
+         OR i.indnkeyatts<>3 OR i.indnatts<>3 OR i.indexprs IS NOT NULL
+         OR pg_catalog.pg_get_indexdef(i.indexrelid,1,false)<>'tenant_id'
+         OR pg_catalog.pg_get_indexdef(i.indexrelid,2,false)<>'company_id'
+         OR pg_catalog.pg_get_indexdef(i.indexrelid,3,false)<>'reconciled_invoice_id'
+         OR pg_catalog.pg_get_expr(i.indpred,i.indrelid) IS DISTINCT FROM
+            CASE WHEN expected.full_match THEN '(reconciled_invoice_id IS NOT NULL)' END
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_index i ON i.indexrelid=k.conindid
+       WHERE k.conrelid=pg_catalog.to_regclass('public.erp_bank_statements')
+         AND k.contype='u' AND k.convalidated AND NOT k.condeferrable
+         AND i.indisunique AND i.indimmediate AND i.indisready AND i.indisvalid AND i.indislive
+         AND i.indnkeyatts=3 AND i.indexprs IS NULL AND i.indpred IS NULL
+         AND pg_catalog.pg_get_indexdef(i.indexrelid,1,false)='tenant_id'
+         AND pg_catalog.pg_get_indexdef(i.indexrelid,2,false)='company_id'
+         AND pg_catalog.pg_get_indexdef(i.indexrelid,3,false)='external_ref'
+    )
+    AND (SELECT count(*)=2 AND bool_and((
+           t.tgenabled='O' AND NOT t.tgisinternal AND t.tgqual IS NULL AND t.tgnargs=0
+           AND t.tgconstraint=0 AND (
+             (t.tgname='erp_migration_batch_guard' AND t.tgtype=19
+              AND t.tgrelid=pg_catalog.to_regclass('public.erp_migration_batches')
+              AND t.tgfoid=pg_catalog.to_regprocedure('public.erp_migration_batch_guard()')
+              AND t.tgattr::text=(SELECT a.attnum::text FROM pg_catalog.pg_attribute a
+                                  WHERE a.attrelid=t.tgrelid AND a.attname='state' AND NOT a.attisdropped))
+             OR (t.tgname='erp_migration_mapping_guard' AND t.tgtype=7 AND t.tgattr::text=''
+                 AND t.tgrelid=pg_catalog.to_regclass('public.erp_migration_mappings')
+                 AND t.tgfoid=pg_catalog.to_regprocedure('public.erp_migration_mapping_guard()'))
+           )) IS TRUE)
+      FROM pg_catalog.pg_trigger t
+     WHERE t.tgfoid IN (pg_catalog.to_regprocedure('public.erp_migration_batch_guard()'),
+                        pg_catalog.to_regprocedure('public.erp_migration_mapping_guard()')))
+  ) THEN
+    RAISE EXCEPTION 'V036 requires the ERP allocation indexes, isolation and migration guards';
+  END IF;
+  -- End V036 ERP allocation and migration.
+
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.
   IF NOT (
     NOT EXISTS (
       SELECT FROM (VALUES
+        ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)',
+         '424e879850aba8895e6c944d56279022f8415e8aa8882845d000305aa949f69b', 1),
+        ('public.erp_migration_batch_guard()',
+         'ca05a59df63309de9400751afe7c5914f8e94ba559c5d5b7848df9e3db81c371', 0),
+        ('public.erp_migration_mapping_guard()',
+         'aa315e3ad6210eddb5fa6ab4da0cb82d475d33b593f7e46324beac0a6a54b454', 0),
+        ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)',
+         'cfa24fdca669d080b982b32334c9e70614014efb7ca7cc414559744a58f98227', 0),
+        ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
+         'c71160de1b7d19b8414c930ea2e3df683bbf88b275b61db7a4f19e9917f3f883', 0),
+        ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
+         '3bee98a0d55020e66fccc2732d1b7421a9b2cc9fae07df5e8d8a931468bab3d6', 0),
+        ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
+         '0bfc1e26cff88c150ddab26cc8f39d0a9a0ade6f9a662721809e03efaf00932d', 0),
+        ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
+         '115157d37acff520684f0f7ac726409da9f77f9179ee21255da0b793dfc85a95', 0),
         ('public.chat_channel_set_classification(bigint,bigint,text)',
          'ce05f5171b4a47dc92f70f64e50b8cd4c97711fb44416c90bba4541b330a1c8e', 0),
         ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)',

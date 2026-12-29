@@ -21,6 +21,17 @@ lock. Reject a changed plan or unreserved write. Approval replay defers on
 contention because it may already hold a decision row. The immediate queue
 and Sent effects commit together, including any protected journal writes.
 
+Validate every RCPT before deduplication. Fold external domains only,
+preserve distinct external local parts and fold local mailbox names.
+Choose the first matching To header before Cc, then retain any remaining
+envelope recipient as blind. Keep every original ordinal for publication.
+For send-as, bind the selector to the submitting mailbox. On-behalf uses
+the actor's personal alias. Recheck the exact alias and copy route before
+dispatch, including approval replay. A configured recipient already present
+in the envelope keeps its visibility and receives one copy. Only client
+recipients produce publication ordinals. An older delegated approval that
+cannot prove the original alias must fail closed.
+
 Inbound SMTP passes a verified reverse path only when `p_suppress_vacation`
 is JSON false. Local submission uses the authorized envelope sender.
 Condemned mail and legacy holds without a verdict cannot trigger a reply.

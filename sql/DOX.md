@@ -24,6 +24,17 @@ and COPY and the Drive length comparison scoped to authenticated authority.
 The [operator](../server/crates/pg/DOX.md) checks installed grants and queue
 persistence after repair. The V035 evidence restrictions still apply.
 
+For [SMTP submission](reducers/smtp_submission_reserve.sql), keep the original
+envelope order for publication. Fold external domains while preserving their
+local parts. Deduplicate local mailbox names case-insensitively. The selected
+delegated alias and its configured blind copy participate in reservation and
+approval. Exclude the configured copy from recipient publication.
+
+[ERP allocation and migration](erp.DOX.md#v036-allocation-and-migration) keep
+ERP disabled by default. The transactional unique index validates historical
+full-invoice links. An unresolved duplicate aborts the upgrade without editing
+receipts. CompanyTx still controls every import and cutover.
+
 The optional `messages.imap_append_message_id` stores the validated outer
 Message-ID of a new IMAP APPEND, including brackets and original case.
 It may repeat. [COPY](reducers/imap_batch_copy.sql) carries that value from
@@ -79,6 +90,8 @@ for an unknown remote outcome.
 
 Run the [populated rehearsal](../server/bins/mailctl/tests/v036_upgrade.py)
 and fresh installation with two provisioning passes. Check [reservation](tests/smtp_submission_reservation.pg),
+[recipient case](tests/smtp_recipient_case.pg), [delegated copies](tests/smtp_sender_copy.pg),
+[bank allocation](tests/erp_1934_bank_allocation.pg), [migration](tests/erp_phase2_migration_consolidation.pg),
 [vacation responses](tests/vacation_delivery.pg),
 [settlement](tests/smtp_outbound_settle.pg), [recovery](tests/smtp_outbound_recover.pg),
 [durability](tests/smtp_queue_durability.pg), [direct grants](tests/rls_role_model.pg),

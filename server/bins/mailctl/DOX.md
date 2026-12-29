@@ -484,6 +484,12 @@ in-flight checkpoint across repeated provisioning. Inspect the target
 without repairing it first. Exercise extra direct grants and grant options
 on invokers and definers. Compare the ledger, data, definitions, grants and
 queue state after rejected upgrades, standalone grants and operator retries.
+Exercise SMTP recipient case and delegated blind copies on the worker.
+The ERP fixture demonstrates that the owner cannot see historical duplicates
+under forced RLS. The unique index build refuses both attempts and the
+fixture restores its independently verified invoice link before retrying.
+Check migration fences, scoped parties and counterparty group currency with
+CompanyTx in a separate rollback transaction. Keep ERP disabled on commit.
 The rehearsal waits for a concurrent worker acknowledgement on a shared
 Drive key and checks the restored deadline, newly pending compliance locks,
 untouched controls and rejected trigger changes. Later provisioning must

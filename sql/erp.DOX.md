@@ -1,5 +1,38 @@
 # ERP CompanyTx, accounting and operations
 
+## V036 allocation and migration
+
+[V036](dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql)
+retains V033's external-reference constraint and full invoice FK index.
+`erp_bank_statement_full_invoice_uidx` admits one non-null allocation per
+tenant, company and invoice. The transactional index build checks every
+historical row, including receipts hidden from the FORCE RLS migration owner.
+Leave imports paused during the build. A duplicate aborts the whole upgrade
+with `23505`. Preserve both receipts, obtain an approved correction from
+the company's accounting evidence and repeat the owner upgrade. Role repair
+cannot select a winner, relink a statement or recreate a missing index.
+
+The [importer](reducers/erp_m4_w4_ops_cn_governance.sql) checks the live
+CompanyTx and full local invoice match before every attempt. Exact retries
+by external reference return the original statement ID with no new audit
+or notification. A changed request under that reference fails with `BZ040`.
+A second reference for an allocated invoice fails with `23505`. Distinct
+unmatched statements remain valid.
+
+The [migration guards](reducers/erp_phase2_migration_consolidation.sql)
+require at least one mapping to freeze or cut over. Check each party
+against its tenant and company at insertion and again at both transitions.
+Existing invalid or empty batches may still roll back without losing their
+mapping history. An elimination requires the same group code and reporting
+currency at the active counterparty. Keep rollout OFF and retain the separate
+source reconciliation and approval requirements before any real cutover.
+
+Run [allocation](tests/erp_1934_bank_allocation.pg),
+[phase 2](tests/erp_phase2_migration_consolidation.pg) and the
+[populated upgrade](../server/bins/mailctl/tests/v036_upgrade.py) after
+checking the [V036 guard](../scripts/guards/check-v036-mail-integrity.sh)
+with `--self-test`.
+
 ## ERP migration and consolidation V034
 
 [V034](dbschema/V034__erp_phase2_migration_consolidation.sql) adds eight
@@ -22,7 +55,8 @@ legacy ID and target ID occurs at most once per company, batch and entity kind.
 
 Each company registers its own group row. Group code and currency identify
 the reporting scope within the tenant. An elimination references the local
-group and a different active company of the same tenant. Amounts are positive,
+group and a different active company of the same tenant. V036 also verifies
+the [counterparty group](#v036-allocation-and-migration). Amounts are positive,
 equal and in group currency. The trigger rejects edits and deletes.
 
 Use a read-only CompanyTx for group totals. The stable reducer checks V030

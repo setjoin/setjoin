@@ -194,6 +194,54 @@ def check(files):
             copy_digest, "WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN",
             "a.attname='imap_append_message_id'", "ELSE true END")
 
+    allocation = between(ddl, "-- V036 ERP allocation and migration.",
+                         "-- End V036 ERP allocation and migration.")
+    require(allocation in local, "ERP allocation checks differ in provisioning")
+    indexes = " ".join(between(allocation, "  IF NOT (\n", "\n  ) THEN").split())
+    require(indexes in " ".join(files[ownership].split()), "ERP operator checks differ")
+    ordered(indexes, "c.relrowsecurity AND c.relforcerowsecurity",
+            "('public.erp_statement_invoice_idx', false)",
+            "('public.erp_bank_statement_full_invoice_uidx', true)",
+            "i.indisready AND i.indisvalid AND i.indislive", "i.indisunique<>expected.full_match",
+            "i.indnkeyatts<>3 OR i.indnatts<>3 OR i.indexprs IS NOT NULL",
+            "pg_get_indexdef(i.indexrelid,1,false)<>'tenant_id'",
+            "pg_get_indexdef(i.indexrelid,2,false)<>'company_id'",
+            "pg_get_indexdef(i.indexrelid,3,false)<>'reconciled_invoice_id'",
+            "CASE WHEN expected.full_match THEN '(reconciled_invoice_id IS NOT NULL)' END",
+            "k.contype='u' AND k.convalidated AND NOT k.condeferrable",
+            "pg_get_indexdef(i.indexrelid,3,false)='external_ref'",
+            "t.tgenabled='O'", "t.tgname='erp_migration_batch_guard' AND t.tgtype=19",
+            "a.attname='state'", "t.tgname='erp_migration_mapping_guard' AND t.tgtype=7")
+    unique = ("CREATE UNIQUE INDEX erp_bank_statement_full_invoice_uidx "
+              "ON public.erp_bank_statements (tenant_id, company_id, reconciled_invoice_id) "
+              "WHERE reconciled_invoice_id IS NOT NULL;")
+    ordered(" ".join(ddl.split()), "-- End V036 role inputs.", unique,
+            "CREATE OR REPLACE FUNCTION public.erp_bank_statement_import(")
+    require("CREATE UNIQUE INDEX erp_bank_statement_full_invoice_uidx" not in local,
+            "role replay must not touch the full-allocation index")
+    require(not re.search(r"\b(?:UPDATE|DELETE FROM|INSERT INTO|FROM)\s+public\.erp_bank_statements\b",
+                          preamble, re.I), "index build must validate duplicates without modifying receipts")
+    ordered(installed["erp_bank_statement_import"][0],
+            "tenant_id=v_member.tenant_id AND company_id=v_member.company_id AND invoice_id=p_reconciled_invoice_id",
+            "currency_code=p_currency_code AND total_minor=abs(p_amount_minor::numeric)",
+            "ON CONFLICT DO NOTHING", "RETURNING statement_id INTO v_id",
+            "IS NOT DISTINCT FROM", "tenant_id=v_member.tenant_id AND company_id=v_member.company_id",
+            "external_ref=p_external_ref", "'Conflicting bank allocation' USING ERRCODE='23505'",
+            "'Conflicting bank reference' USING ERRCODE='BZ040'", "RETURN v_id;",
+            "public.erp_accounting_event(")
+    ordered(installed["erp_migration_batch_guard"][0], "IF NEW.state='rolled_back' THEN",
+            "IF EXISTS (", "m.tenant_id=OLD.tenant_id AND m.company_id=OLD.company_id AND m.batch_id=OLD.batch_id",
+            "AND NOT EXISTS (", "m.entity_kind='party'", "p.tenant_id=m.tenant_id",
+            "p.company_id=m.company_id AND p.party_id=m.target_id")
+    ordered(installed["erp_migration_mapping_guard"][0], "AND NOT write_fenced FOR SHARE",
+            "IF NEW.entity_kind='party' AND NEW.target_id>0 AND NOT EXISTS (",
+            "p.tenant_id=NEW.tenant_id AND p.company_id=NEW.company_id AND p.party_id=NEW.target_id")
+    ordered(installed["erp_intercompany_elimination_post"][0],
+            "peer.tenant_id=c.tenant_id AND peer.company_id=c.company_id",
+            "peer.group_code=g.group_code AND peer.currency_code=g.currency_code",
+            "g.tenant_id=v_member.tenant_id AND g.company_id=v_member.company_id",
+            "c.company_id <> g.company_id AND c.is_active FOR SHARE OF c")
+
     # A historical guard body is required for the history-only update.
     # New functions run only after every legacy row has been checked.
     previous = between(files[predecessor], "CREATE OR REPLACE FUNCTION public.eas_wipe_transition_guard()",
@@ -267,8 +315,14 @@ def check(files):
     for name in ("chat_channel_set_classification", "ex13_lock_mailbox", "eas_wipe_transition_guard",
                  "eas_partnership_transition", "eas_partnership_apply", "eas_partnership_apply_bound",
                  "drive_file_put_version", "trg_drive_vc_refcount_inc_fn", "drive_worm_policy",
-                 "imap_vanished_uids_since", "jmap_email_recover"):
-        statement = installed[name][0]
+                 "imap_vanished_uids_since", "jmap_email_recover", "erp_bank_statement_import",
+                 "erp_migration_batch_guard", "erp_migration_mapping_guard", "erp_intercompany_elimination_post",
+                 "smtp_submission_plan", "smtp_submission_send", "smtp_submit_resolved", "send"):
+        candidates = installed[name]
+        if name == "send":
+            candidates = [s for s in candidates if "p_mode text," in s.split("$$", 1)[0]]
+        require(len(candidates)==1, f"ambiguous body verification for {name}")
+        statement = candidates[0]
         header, body, _ = statement.split("$$", 2)
         digest = hashlib.sha256(body.encode()).hexdigest()
         defaults = len(re.findall(r"\bDEFAULT\b", header, re.I))
@@ -394,12 +448,20 @@ def check(files):
     require(definer_names == {"blob_live_catalog", "chat_channel_set_classification",
             "eas_partnership_apply", "eas_partnership_apply_bound", "drive_bound_chunk_size_matches",
             "drive_member_grant", "drive_share_approval_decide", "drive_worm_pending",
+            "erp_bank_statement_import", "erp_intercompany_elimination_post",
             "guest_set_status", "imap_batch_copy", "meeting_join_request_create",
             "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
             "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
     require({sig for sig,app in definers if app=="false"} ==
             {"public.blob_live_catalog()", "public.chat_channel_set_classification(bigint,bigint,text)",
              "public.trg_drive_worm_policy_fn()"}, "unexpected app grant on a V036 private definer")
+    for signature in ("erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)",
+                      "erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)"):
+        require(f"('public.{signature}', true, true, true, true, true, NULL)" in values,
+                f"{signature} must remain a UTC worker definer")
+    for name in ("erp_migration_batch_guard", "erp_migration_mapping_guard"):
+        require(f"('public.{name}()', false, true, true, false, true, NULL)" in values,
+                f"{name} must remain a private UTC worker invoker")
     bound_args = "bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric"
     for signature in ("eas_wipe_transition_guard()", "ex13_lock_mailbox(bigint,bigint,boolean,boolean)",
                       f"eas_partnership_transition({bound_args})"):
@@ -504,6 +566,25 @@ def check(files):
             "ORDER BY %s, ce.id LIMIT $6 OFFSET $7")
     require("color = CASE WHEN v_patch ? 'color' THEN v_patch->>'color' ELSE ce.color END"
             in installed["jmap_calendar_event_set_update"][0], "event color clear lost")
+    ordered(installed["smtp_submission_plan"][0],
+            "CASE WHEN d.is_local THEN lower(addr)", "split_part(addr,'@',1)||'@'||lower(split_part(addr,'@',2))",
+            "min(n) AS ord", "v_sender_mailbox := CASE WHEN v_identity->>'mode'='send_on_behalf'",
+            "a.mailbox_id=s.id AND lower(a.email)=v_identity->>'authorized_from'",
+            "rule_forwarding_address_valid(to_jsonb(v_auto_bcc))",
+            "UNION SELECT v_auto_bcc WHERE w.depth=-1", "'target',v_auto_bcc,'route',v_auto_route",
+            "'envelope',p_envelope", "'recipients',v_recipients,'sender_alias',v_alias")
+    for name in ("smtp_submission_send", "smtp_submit_resolved"):
+        ordered(installed[name][0], "SELECT DISTINCT ON (r.ord)", "jsonb_to_recordset(v_plan->'recipients')",
+                "r.is_local OR split_part(h.email,'@',1)=split_part(r.email,'@',1)", "ORDER BY r.ord,h.priority,h.n")
+    extended = [s for s in installed["send"] if "p_mode text," in s.split("$$", 1)[0]]
+    require(len(extended)==1, "extended send missing")
+    ordered(extended[0], "v_sender_alias := v_smtp_plan->'sender_alias'",
+            "v_smtp_plan IS DISTINCT FROM public.smtp_submission_plan(",
+            "a.requester_user_id=p_user_id AND a.payload->>'p_mailbox_id'=p_mailbox_id::text",
+            "p_context->'sender_alias' IS DISTINCT FROM v_sender_alias", "Sender copy authority unavailable",
+            "v_auto_bcc := v_sender_alias->>'target'", "v_smtp_plan->'recipients'", "v_auto_bcc := NULL",
+            "Sender copy was not approved", "jsonb_build_object('sender_alias',v_sender_alias)",
+            "v_snapshot := jsonb_set(v_snapshot,'{bcc_addrs}'")
     for name in ("smtp_submission_plan", "smtp_submission_reserve", "smtp_submission_assert_target"):
         require(re.search(rf"'public\.{name}\([^']+\)', false, true, true, false, true, NULL", values),
                 f"{name} must be a UTC worker-only invoker")
@@ -578,6 +659,16 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (migration, "CREATE UNIQUE INDEX erp_bank_statement_full_invoice_uidx", "CREATE INDEX erp_bank_statement_full_invoice_uidx"),
+        (migration, "WHERE reconciled_invoice_id IS NOT NULL;", "WHERE reconciled_invoice_id > 0;"),
+        (migration, "ON CONFLICT DO NOTHING\n    RETURNING statement_id", "ON CONFLICT (external_ref) DO NOTHING\n    RETURNING statement_id"),
+        (migration, "peer.currency_code=g.currency_code", "peer.currency_code=peer.currency_code"),
+        (provision, "erp_migration_mapping_guard()', false, true, true", "erp_migration_mapping_guard()', true, true, true"),
+        (ownership, "i.indisunique<>expected.full_match", "false"),
+        (ownership, "t.tgname='erp_migration_batch_guard' AND t.tgtype=19", "t.tgtype=19"),
+        (migration, "WHEN d.is_local THEN lower(addr)", "WHEN true THEN lower(addr)"),
+        (migration, "p_context->'sender_alias' IS DISTINCT FROM v_sender_alias", "false"),
+        (migration, "r.is_local OR split_part(h.email,'@',1)=split_part(r.email,'@',1)", "true"),
         (migration, "^(inbound|blobs)/[0-9a-f]{64}$", "^blobs/"),
         (migration, "parts.total = parts.live", "parts.total >= parts.live"),
         (migration, "v_removed_tags[v_idx], v_legacy_uids[v_idx]", "NULL, v_legacy_uids[v_idx]"),

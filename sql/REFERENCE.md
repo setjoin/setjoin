@@ -597,7 +597,12 @@ runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
    keys. Use the locked recovery path for eligible roots. Escalate missing,
    malformed or purging objects without manufacturing MIME or replaying mail.
 3. Apply [V036](dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql)
-   as the direct migration owner. It validates both queue layouts and shared
+   as the direct migration owner. Pause bank imports for the
+   [full-invoice index build](erp.DOX.md#v036-allocation-and-migration).
+   A duplicate allocation aborts the transaction. Preserve the records and
+   reconcile them against independent evidence before retrying. The existing
+   reference constraint and full invoice FK index must both remain intact.
+   The migration validates both queue layouts and shared
    ID defaults, rejects collisions and compares every hot row before and
    after `SET LOGGED`. Hot staging accepts only pending or deferred rows.
    Resolve incompatible states before retrying a rejected migration. The cold

@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(20);
+SELECT plan(22);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -108,6 +108,8 @@ WITH expected(signature, app_entry) AS (VALUES
   ('public.drive_worm_pending(bigint)', true),
   ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)', true),
   ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', true),
+  ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)', true),
+  ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true),
   ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
   ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
   ('public.meeting_join_request_create(text,text,bigint)', true),
@@ -253,6 +255,50 @@ SELECT ok(
     LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND NOT a.attisdropped
       AND a.attname='imap_append_message_id'),
   'the optional APPEND header has no default, uniqueness or direct column grants on any partition');
+
+-- ARCH-049 keeps transition guards private to the worker. SMTP planning
+-- uses the same execution boundary and UTC session contract.
+WITH expected(signature) AS (VALUES
+  ('public.erp_migration_batch_guard()'),
+  ('public.erp_migration_mapping_guard()'),
+  ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)')
+)
+SELECT is(
+  (SELECT count(*) FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE p.proowner='setjoin_worker'::regrole AND NOT p.prosecdef
+      AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+      AND EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc')
+      AND cardinality(p.proconfig)=2
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND (SELECT count(*)=1 AND bool_and(g.grantee=p.proowner AND g.grantor=p.proowner
+                     AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+           FROM aclexplode(p.proacl) g)),
+  (SELECT count(*) FROM expected),
+  'ERP migration guards and SMTP planning retain worker-only invoker grants');
+
+SELECT ok(
+  (SELECT c.relrowsecurity AND c.relforcerowsecurity AND c.relowner='setjoin_owner'::regrole
+      AND has_table_privilege('setjoin_app',c.oid,'SELECT')
+      AND NOT has_any_column_privilege('setjoin_app',c.oid,'INSERT,UPDATE,REFERENCES')
+      AND NOT has_table_privilege('setjoin_app',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+      AND NOT has_table_privilege('setjoin_worker',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+      AND has_column_privilege('setjoin_worker',c.oid,'reconciled_invoice_id','INSERT')
+      AND NOT has_column_privilege('setjoin_worker',c.oid,'statement_id','INSERT')
+      AND EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid
+                   AND i.indexrelid='public.erp_statement_invoice_idx'::regclass
+                   AND i.indisvalid AND i.indpred IS NULL AND NOT i.indisunique)
+      AND EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='u'
+                   AND pg_get_constraintdef(k.oid)='UNIQUE (tenant_id, company_id, external_ref)')
+      AND EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid
+                   AND i.indexrelid='public.erp_bank_statement_full_invoice_uidx'::regclass
+                   AND i.indisvalid AND i.indisunique AND i.indimmediate AND i.indnkeyatts=3
+                   AND pg_get_indexdef(i.indexrelid,1,false)='tenant_id'
+                   AND pg_get_indexdef(i.indexrelid,2,false)='company_id'
+                   AND pg_get_indexdef(i.indexrelid,3,false)='reconciled_invoice_id'
+                   AND pg_get_expr(i.indpred,c.oid)='(reconciled_invoice_id IS NOT NULL)')
+    FROM pg_class c WHERE c.oid='public.erp_bank_statements'::regclass),
+  'one allocation per invoice preserves the reference constraint, FK index and scoped writes');
 
 SELECT * FROM finish();
 ROLLBACK;

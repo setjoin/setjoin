@@ -58,6 +58,11 @@ can invoke their shared transition directly. Provisioning rejects stale
 enrollment, retention and recovery bodies and never reconstructs historical
 keys. The Email/recover and VANISHED invokers retain both callers. Check
 their installed bodies and argument defaults together.
+For [ERP allocation](../../../sql/erp.DOX.md#v036-allocation-and-migration),
+verify the partial unique invoice index, the full FK index, the independent
+external-reference constraint and both migration triggers. Provisioning
+also checks the SMTP owner and delegated wrappers, routing plan and
+extended send overload against the embedded definitions.
 The Drive check verifies forced RLS and both trigger bindings, including
 the exact policy columns and condition. Keep app execution for the existing
 refcount trigger and deny it for the policy trigger. Verification also
