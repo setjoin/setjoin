@@ -85,6 +85,11 @@ export function createMigrationCancellation(deps: CancelDeps) {
 		return { id: job.id, userId: job.user_id, sourceType: job.source_type, status: job.status };
 	}
 
+	function stillCancellable(current: JobRow | null, reviewed: CancelJobSnapshot | CancelItemResult): boolean {
+		return current !== null && current.id === reviewed.id && current.user_id === reviewed.userId
+			&& current.source_type === reviewed.sourceType && canCancel(current.status);
+	}
+
 	function record(result: CancelItemResult) {
 		const existing = results.find((entry) => entry.id === result.id);
 		if (existing?.status === 'confirmed' && result.status !== 'confirmed') return;
@@ -195,7 +200,7 @@ export function createMigrationCancellation(deps: CancelDeps) {
 				continue;
 			}
 			const current = currentJob(job.id);
-			if (!current || !canCancel(current.status)) {
+			if (!stillCancellable(current, job)) {
 				record({
 					id: job.id,
 					userId: job.userId,
@@ -309,14 +314,14 @@ export function createMigrationCancellation(deps: CancelDeps) {
 				retryRefreshFailed = true;
 				return;
 			}
-			const eligible: number[] = [];
+			const snapshots: CancelJobSnapshot[] = [];
 			for (const id of pendingIds) {
 				const job = currentJob(id);
-				if (job && canCancel(job.status)) {
-					eligible.push(id);
+				const previous = resultFor(id);
+				if (job && previous && stillCancellable(job, previous)) {
+					snapshots.push(snapshotJob(job));
 					continue;
 				}
-				const previous = resultFor(id);
 				record({
 					id,
 					userId: previous?.userId ?? job?.user_id ?? 0,
@@ -326,12 +331,6 @@ export function createMigrationCancellation(deps: CancelDeps) {
 					skipReason: 'changed',
 					httpStatus: null,
 				});
-			}
-			if (eligible.length === 0) return;
-			const snapshots: CancelJobSnapshot[] = [];
-			for (const id of eligible) {
-				const job = currentJob(id);
-				if (job) snapshots.push(snapshotJob(job));
 			}
 			if (snapshots.length === 0) return;
 			batch = makeBatch(snapshots);

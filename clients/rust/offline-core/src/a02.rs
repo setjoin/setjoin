@@ -1298,6 +1298,9 @@ impl A02Session {
         now_ms: i64,
     ) -> Result<A02Draft, A02Error> {
         self.require_unlocked()?;
+        if draft_id != input.draft_id {
+            return Err(A02Error::InvalidInput("draft_id mismatch".into()));
+        }
         let to_addrs_json = serde_json::to_string(&input.to_addrs)?;
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -1500,7 +1503,7 @@ impl A02Session {
             }
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
-                    SET state = 'cancelled', updated_at = ?1
+                    SET state = 'cancelled', updated_at = MAX(updated_at, ?1)
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                     AND state = 'queued'",
                 params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1564,7 +1567,7 @@ impl A02Session {
                 )?;
                 let _ = tx.execute(
                     "UPDATE a02_outbox_items
-                        SET state = 'rejected', last_error = 'auth_revoked', updated_at = ?1
+                        SET state = 'rejected', last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                       WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                         AND state = 'queued'",
                     params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1629,7 +1632,7 @@ impl A02Session {
                             "UPDATE a02_outbox_items
                                 SET state = 'unconfirmed',
                                     last_error = 'receipt_integrity_mismatch',
-                                    updated_at = ?1
+                                    updated_at = MAX(updated_at, ?1)
                               WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                 AND state = 'queued'",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1673,7 +1676,7 @@ impl A02Session {
             }
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
-                    SET state = 'submitting', updated_at = ?1
+                    SET state = 'submitting', updated_at = MAX(updated_at, ?1)
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                     AND operation_id = ?5 AND state = 'queued'",
                 params![
@@ -1749,7 +1752,7 @@ impl A02Session {
                                 SET state = 'confirmed',
                                     receipt_id = ?1,
                                     last_error = NULL,
-                                    updated_at = ?2
+                                    updated_at = MAX(updated_at, ?2)
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                                 AND state = 'submitting'",
                             params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
@@ -1760,7 +1763,7 @@ impl A02Session {
                             "UPDATE a02_outbox_items
                                 SET state = 'unconfirmed',
                                     last_error = 'receipt_integrity_mismatch',
-                                    updated_at = ?1
+                                    updated_at = MAX(updated_at, ?1)
                               WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                 AND state = 'submitting'",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1778,7 +1781,7 @@ impl A02Session {
                         "UPDATE a02_outbox_items
                             SET state = 'unconfirmed',
                                 last_error = 'lost_response',
-                                updated_at = ?1
+                                updated_at = MAX(updated_at, ?1)
                           WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                             AND state = 'submitting'",
                         params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1790,7 +1793,7 @@ impl A02Session {
                         "UPDATE a02_outbox_items
                             SET state = 'rejected',
                                 last_error = ?1,
-                                updated_at = ?2
+                                updated_at = MAX(updated_at, ?2)
                           WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                             AND state = 'submitting'",
                         params![reason, now_ms, self.owner_id, self.account_id, queue_id],

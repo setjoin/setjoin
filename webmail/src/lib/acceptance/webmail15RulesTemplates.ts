@@ -84,12 +84,12 @@ export function ruleControls(rule: Rule, writable: boolean) {
 	const complete = rule.actions.length > 0 && [...rule.actions].every(Boolean);
 	const sends = rule.actions.some(action => delivery.includes(action?.type));
 	const supported = rule.conditions !== null && complete && rule.actions.every(action => organizing.includes(action.type));
-	const reason = !writable ? 'permission' : sends ? 'delivery-action'
-		: !supported || !rule.flatEditorLossless ? 'cannot-round-trip' : null;
+	const reason = writable !== true ? 'permission' : sends ? 'delivery-action'
+		: !supported || rule.flatEditorLossless !== true ? 'cannot-round-trip' : null;
 	return snapshot({
 		toggleLabel: `Enable rule ${rule.name} #${rule.id}`, checked: rule.enabled,
-		canToggle: writable && (rule.enabled || (complete && !sends)), reason,
-		canRestore: writable && rule.restoreVerified && supported && rule.name.trim() !== '',
+		canToggle: writable === true && (rule.enabled || (complete && !sends)), reason,
+		canRestore: writable === true && rule.restoreVerified === true && supported && rule.name.trim() !== '',
 		conditions: rule.conditions, actions: rule.actions
 	});
 }
@@ -185,7 +185,7 @@ export function simulateChange(
 			kind: editor.kind, name: target ? nameOf(target) : '', id
 		});
 	if (incomplete || duplicate || (typeof id === 'number' && !Number.isSafeInteger(id))
-		|| !target || target.kind !== editor.kind || target.id !== id || !editor.writable
+		|| !target || target.kind !== editor.kind || target.id !== id || editor.writable !== true
 		|| editor.phase === 'failed' || editor.phase === 'loading') return finish('blocked');
 	if (decision === 'cancel') return finish('cancelled');
 	if (operation === 'save') {
@@ -210,7 +210,7 @@ export function simulateChange(
 	} else if (existing || target.kind !== 'rule' || !ruleControls(target, true).canRestore) {
 		return finish('blocked');
 	}
-	if (!receipt?.ok || receipt.operation !== operation || receipt.kind !== target.kind || receipt.id !== id) {
+	if (receipt?.ok !== true || receipt.operation !== operation || receipt.kind !== target.kind || receipt.id !== id) {
 		return finish('failed');
 	}
 	const rows = editor.rows.filter(row => row.id !== id);
@@ -241,7 +241,7 @@ export function insertVariable(
 ) {
 	const { locale, field, start, end } = selection;
 	const blocked = (reason: string) => snapshot({ editor, reason, focus: null });
-	if (!editor.writable) return blocked('permission');
+	if (editor.writable !== true) return blocked('permission');
 	if (locale !== editor.active) return blocked('inactive-locale');
 	if (!field) return blocked('unsupported-field');
 	if (!canIncrement(editor.revision)) return blocked('revision-limit');
@@ -275,7 +275,7 @@ export function welcomePreview(editor: WelcomeEditor, samples: Readonly<Record<T
 }
 
 export function beginWelcome(editor: WelcomeEditor, operation: WelcomeOperation): WelcomeEditor {
-	if (!editor.writable || editor.pending || (operation === 'save' && !editor.dirty)) return snapshot(editor);
+	if (editor.writable !== true || editor.pending || (operation === 'save' && !editor.dirty)) return snapshot(editor);
 	if (!canIncrement(editor.sequence) || (operation === 'load' && !canIncrement(editor.revision))) return snapshot(editor);
 	return snapshot({
 		...editor, sequence: editor.sequence + 1,
@@ -297,14 +297,14 @@ export function finishWelcome(editor: WelcomeEditor, receipt: WelcomeReceipt) {
 		return finish(editor, 'ignored');
 	}
 	const next = { ...editor, pending: null };
-	if (!editor.writable) return finish(next, 'ignored');
+	if (editor.writable !== true) return finish(next, 'ignored');
 	const changed = pending.revision !== editor.revision;
 	if (receipt.operation === 'load') {
 		if (!receipt.locales) return finish(next, 'failed');
 		if (editor.dirty || changed) return finish(next, 'preserved');
 		return finish({ ...next, locales: receipt.locales, revision: editor.revision + 1 }, 'success');
 	}
-	if (!receipt.ok) return finish(next, 'failed');
+	if (receipt.ok !== true) return finish(next, 'failed');
 	if (receipt.operation === 'test') return finish(next, 'success');
 	return changed ? finish(next, 'preserved') : finish({ ...next, dirty: false }, 'success');
 }

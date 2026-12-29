@@ -239,7 +239,11 @@
 		sheetOpen = true;
 	}
 
-	function onChannelChanged() {
+	function onChannelChanged(channelId: number) {
+		if (sheetChannel?.id === channelId) {
+			sheetOpen = false;
+			sheetChannel = null;
+		}
 		void loadChannels();
 	}
 

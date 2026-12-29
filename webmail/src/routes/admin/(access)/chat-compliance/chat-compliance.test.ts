@@ -1402,8 +1402,8 @@ describe('a shortening per-channel retention override opens ConfirmDestructive; 
 		await waitFor(() => expect(queryByText(/no grace on a per-channel override/)).toBeTruthy());
 	});
 
-	it('lengthening does not open a confirm — it saves directly', async () => {
-		const { fn, state: _state } = makeFetchMock({ channels: [DM_CHANNEL] });
+	it('saves a longer override directly and requires confirmation to shorten it again', async () => {
+		const { fn, state } = makeFetchMock({ channels: [DM_CHANNEL] });
 		vi.stubGlobal('fetch', fn);
 		const { getByText, getAllByLabelText, queryByText } = await renderPage(true);
 		await fireEvent.click(getByText('Channels'));
@@ -1413,10 +1413,22 @@ describe('a shortening per-channel retention override opens ConfirmDestructive; 
 
 		const input = getAllByLabelText('Retention override (days)')[0] as HTMLInputElement;
 		await fireEvent.input(input, { target: { value: '200' } }); // 200 > 90 -> lengthening
+		state.channels = [{ ...DM_CHANNEL, retentionDays: 200, effectiveRetentionDays: 200 }];
 		await fireEvent.click(getByText('Save override'));
 
 		// No confirm dialog copy should appear.
 		expect(queryByText(/no grace on a per-channel override/)).toBeNull();
+		await waitFor(() => expect(queryByText('Save override')).toBeNull());
+		await waitFor(() => expect(getByText('Alice ↔ Bob')).toBeTruthy());
+		await fireEvent.click(getByText('Alice ↔ Bob'));
+		const reopened = getAllByLabelText('Retention override (days)')[0] as HTMLInputElement;
+		expect(reopened.value).toBe('200');
+		await fireEvent.input(reopened, { target: { value: '120' } });
+		await fireEvent.click(getByText('Save override'));
+		await waitFor(() => expect(queryByText(/no grace on a per-channel override/)).toBeTruthy());
+		expect(fn.mock.calls.filter(([input]) =>
+			/\/chat-channels\/10\/retention/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(1);
 	});
 });
 

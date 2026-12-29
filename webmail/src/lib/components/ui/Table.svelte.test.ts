@@ -164,6 +164,23 @@ describe('Table', () => {
 		expect(batchBar.querySelector('[data-bulk-btn="true"]')?.textContent).toContain('Bulk (1, page)');
 	});
 
+	it('drops positional selection when a different row takes the same index but keeps stable IDs', async () => {
+		const onSelectionChange = vi.fn();
+		const props = { columns, selectable: true, onSelectionChange };
+		const { rerender } = render(Table, {
+			...props, rows: [{ name: 'first.txt' }, rows[0]]
+		});
+		await fireEvent.click(screen.getByRole('checkbox', { name: /select all rows on this page/i }));
+		expect([...onSelectionChange.mock.calls[0][0]]).toEqual(['0', 'b-001']);
+
+		await rerender({ ...props, rows: [{ name: 'next.txt' }, { ...rows[0] }] });
+		expect(screen.getByRole('checkbox', { name: /next\.txt/i })).not.toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /alpha\.txt/i })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /select all rows on this page/i })).toBePartiallyChecked();
+		expect(onSelectionChange).toHaveBeenCalledTimes(2);
+		expect(onSelectionChange).toHaveBeenLastCalledWith(new SvelteSet(['b-001']), 'page');
+	});
+
 	it('keeps an empty page from clearing cross-page selection through the header', async () => {
 		const onSelectionChange = vi.fn();
 		const { rerender } = render(Table, {

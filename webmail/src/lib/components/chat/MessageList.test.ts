@@ -86,6 +86,13 @@ afterEach(() => {
 });
 
 describe('MessageList', () => {
+	it('omits a message whose channel disagrees with the active timeline', () => {
+		chatStore.messagesByChannel[1] = [msg(), msg({ messageId: 2, channelId: 2, body: 'other channel' })];
+		render(MessageList, { channelId: 1 });
+		expect(screen.getByText('hello')).toBeTruthy();
+		expect(screen.queryByText('other channel')).toBeNull();
+	});
+
 	it('skips an invalid timestamp without losing the message or formatting a divider', () => {
 		chatStore.messagesByChannel[1] = [msg({ createdAt: 'invalid' })];
 		const { container } = render(MessageList, { channelId: 1 });

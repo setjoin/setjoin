@@ -1,14 +1,8 @@
 <svelte:options runes={true} />
 
-<script lang="ts" module>
-	import { SvelteSet } from 'svelte/reactivity';
-
-	const pendingActions = new SvelteSet<number>();
-</script>
-
 <script lang="ts">
 	import { getContext } from 'svelte';
-	import { toasts, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
+	import { toasts, pendingActions, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
@@ -36,7 +30,8 @@
 		return t('toast.action_failed');
 	}
 
-	async function runAction(id: number, onAction?: () => void | Promise<void>) {
+	async function runAction(id: number) {
+		const onAction = toasts.find((item) => item.id === id)?.onAction;
 		if (!onAction || pendingActions.has(id)) return;
 		pendingActions.add(id);
 		pauseToast(id, 'action');
@@ -44,6 +39,7 @@
 			await onAction();
 			dismissToast(id);
 		} catch (err) {
+			if (!pendingActions.has(id)) return;
 			resumeToast(id, 'action');
 			showToast(actionErrorMessage(err), { variant: 'danger' });
 		} finally {
@@ -71,7 +67,7 @@
 				class="sj-toast__action"
 				disabled={pendingActions.has(toast.id)}
 				aria-busy={pendingActions.has(toast.id)}
-				onclick={() => runAction(toast.id, toast.onAction)}
+				onclick={() => runAction(toast.id)}
 			>
 				{toast.actionLabel}
 			</button>

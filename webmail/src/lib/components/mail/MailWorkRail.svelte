@@ -198,11 +198,21 @@
 		if (!background) {
 			loading = true;
 			workLoaded = false;
+			activity = [];
+			preferences = [];
+			metrics = null;
+			policy = null;
 			error = '';
 		}
 		try {
 			const projection = await mailWorkGet(accountId, threadId);
 			if (!live()) return;
+			if (projection?.accountId !== accountId || !Array.isArray(projection.list)
+				|| projection.list.length > 1 || (projection.list.length === 1 && projection.list[0]?.threadId !== threadId)) {
+				workLoaded = false;
+				error = t('inbox.work.error');
+				return;
+			}
 			const next = projection.list[0] ?? null;
 			if (!background || work?.generation !== next?.generation || dueLocal === savedDeadline) {
 				dueLocal = localDeadline(next?.dueAt) ?? '';
@@ -224,11 +234,13 @@
 				const from = new SvelteDate(to.getTime()); from.setUTCDate(from.getUTCDate() - 29);
 				const result = await mailWorkMetricsGet(accountId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10));
 				if (!current()) return;
+				if (result.accountId !== accountId) throw new Error();
 				metrics = result;
 			}
 			if (!background) {
 				const result = await mailWorkPolicyGet(accountId);
 				if (!current()) return;
+				if (result.accountId !== accountId) throw new Error();
 				policy = result;
 				policyTimezone = policy.policy.timezone;
 				policyWeekdayMask = policy.policy.weekdayMask;
@@ -254,7 +266,7 @@
 		const holidays = Array.from(new SvelteSet(policyHolidays.split(',').map((value) => value.trim()).filter(Boolean)));
 		pending = true; error = '';
 		try {
-			policy = await mailWorkPolicySet({ accountId,
+			await mailWorkPolicySet({ accountId,
 				expectedGeneration: policy.policy.generation ?? '0', timezone: policyTimezone.trim(),
 				weekdayMask: policyWeekdayMask, workdayStart: policyStart, workdayEnd: policyEnd,
 				holidays, slaMinutes: policySlaMinutes });

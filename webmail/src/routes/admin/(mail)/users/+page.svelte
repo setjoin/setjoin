@@ -46,6 +46,7 @@
 	} from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
+	import { parseAdminId } from '../../adminId';
 
 	interface AppPasswordRecord {
 		id: number;
@@ -88,9 +89,11 @@
 	let searchDebounce: ReturnType<typeof setTimeout> | undefined;
 
 	let showCreate = $state(false);
+	let creating = $state(false);
 	let createForm = $state({ email: '', displayName: '', password: '', isLocalAdmin: false });
 
 	let showImport = $state(false);
+	let importing = $state(false);
 	let importFile = $state<File | null>(null);
 	let importResult = $state<{ created: number; failed: Array<{ row: number; email: string; error: string }> } | null>(null);
 
@@ -209,7 +212,7 @@
 	let retainedError = $state('');
 	let retainedLoaded = $state(false);
 	let retainedSeq = 0;
-	let retainedTarget = $state<RetainedMailbox | null>(null);
+	let retainedTarget = $state<(RetainedMailbox & { numericId: number }) | null>(null);
 	let retainedActionError = $state('');
 	let lifecycleReason = $state('');
 	let reconnectUserId = $state<number | null>(null);
@@ -455,7 +458,7 @@
 		lifecycleBusy = true;
 		retainedActionError = '';
 		try {
-			await adminMailboxLifecycleTransition(Number(target.mailboxId), 'reconnect', target.generation,
+			await adminMailboxLifecycleTransition(target.numericId, 'reconnect', target.generation,
 				reason, { targetUserId: String(targetUserId), evidenceKind: 'local_user' });
 			if (seq !== lifecycleMutationSeq || retainedTarget !== target) return;
 			resetRetainedDialog();
@@ -478,8 +481,12 @@
 		lifecycleBusy = true;
 		retainedActionError = '';
 		try {
-			const preview = await adminMailboxLifecyclePreview(Number(target.mailboxId));
+			const preview = await adminMailboxLifecyclePreview(target.numericId);
 			if (seq !== lifecycleMutationSeq || retainedTarget !== target) return;
+			if (preview.state.mailboxId !== target.mailboxId || preview.state.binding !== 'retained') {
+				retainedActionError = t('admin.mailbox_lifecycle.retained_load_failed');
+				return;
+			}
 			if (
 				purgeApproverId !== approverId ||
 				approverSelected?.id !== approverId ||
@@ -489,7 +496,7 @@
 				retainedActionError = t('admin.mailbox_lifecycle.approver_eligibility_hint');
 				return;
 			}
-			await adminMailboxPurgeSchedule(Number(target.mailboxId), preview.state.generation,
+			await adminMailboxPurgeSchedule(target.numericId, preview.state.generation,
 				preview.previewDigest, approverId, reason);
 			if (seq !== lifecycleMutationSeq || retainedTarget !== target) return;
 			resetRetainedDialog();
@@ -524,12 +531,10 @@
 	}
 
 	function openRetained(mailbox: RetainedMailbox) {
-		retainedTarget = mailbox;
-		lifecycleReason = '';
-		reconnectUserId = null;
-		purgeApproverId = null;
+		const numericId = parseAdminId(mailbox.mailboxId);
+		if (numericId === null) return;
 		resetRetainedDialog();
-		retainedTarget = mailbox;
+		retainedTarget = { ...mailbox, numericId };
 		void loadReconnectCandidates('');
 		void loadApproverCandidates('');
 	}
@@ -548,6 +553,9 @@
 		retainedSeq += 1;
 		deptsSeq += 1;
 		if (clearLists) {
+			search = '';
+			error = '';
+			retainedError = '';
 			users = [];
 			retainedMailboxes = [];
 			depts = [];
@@ -612,9 +620,12 @@
 		lifecycleError = '';
 		resetRetainedDialog();
 		showCreate = false;
+		creating = false;
+		createForm = { email: '', displayName: '', password: '', isLocalAdmin: false };
 		createServerError = '';
 		createErrors = {};
 		showImport = false;
+		importing = false;
 		importFile = null;
 		importResult = null;
 		importErrors = {};
@@ -750,6 +761,7 @@
 	}
 
 	async function createUser() {
+		if (creating || !showCreate || !hasPermission($adminPermissions, 'users.create')) return;
 		createErrors = {};
 		createServerError = '';
 		const cResult = validate({
@@ -758,6 +770,8 @@
 			displayName: [maxLength(128)],
 		}, { email: normalize(createForm.email), password: normalize(createForm.password), displayName: normalize(createForm.displayName) });
 		if (!cResult.valid) { createErrors = cResult.errors; return; }
+		const epoch = authScopeEpoch;
+		creating = true;
 		try {
 			await adminUserCreate({
 				email: createForm.email,
@@ -765,15 +779,25 @@
 				password: createForm.password,
 				isLocalAdmin: createForm.isLocalAdmin
 			});
+			if (epoch !== authScopeEpoch) return;
 			showCreate = false;
 			createForm = { email: '', displayName: '', password: '', isLocalAdmin: false };
-			await refreshUsers();
-		} catch (e) { createServerError = parseError(e).message; }
+			void refreshUsers();
+		} catch (e) {
+			if (epoch === authScopeEpoch) createServerError = parseError(e).message;
+		} finally {
+			if (epoch === authScopeEpoch) creating = false;
+		}
 	}
 
 	async function toggleEnabled(u: AdminUser) {
-		try { await adminUserUpdate(u.id, { enabled: !u.enabled }); await refreshUsers(); }
-		catch (e) { error = parseError(e).message; }
+		const epoch = authScopeEpoch;
+		try {
+			await adminUserUpdate(u.id, { enabled: !u.enabled });
+			if (epoch === authScopeEpoch) await refreshUsers();
+		} catch (e) {
+			if (epoch === authScopeEpoch) error = parseError(e).message;
+		}
 	}
 
 	function requestToggleAdmin(u: AdminUser, input?: HTMLInputElement) {
@@ -1150,14 +1174,23 @@
 	}
 
 	async function doImport() {
-		if (!importFile) return;
+		if (importing || !showImport || !importFile || !hasPermission($adminPermissions, 'users.create')) return;
 		importErrors = {};
 		if (!importFile.name.endsWith('.csv')) { importErrors.file = 'File must be a .csv file'; return; }
 		if (importFile.size > 10 * 1024 * 1024) { importErrors.file = 'File must be less than 10MB'; return; }
+		const epoch = authScopeEpoch;
+		importing = true;
+		importResult = null;
 		try {
-			importResult = await adminUserImportCSV(importFile);
-			if (importResult.created > 0) await refreshUsers();
-		} catch (e) { error = parseError(e).message; }
+			const result = await adminUserImportCSV(importFile);
+			if (epoch !== authScopeEpoch) return;
+			importResult = result;
+			if (result.created > 0) void refreshUsers();
+		} catch (e) {
+			if (epoch === authScopeEpoch) error = parseError(e).message;
+		} finally {
+			if (epoch === authScopeEpoch) importing = false;
+		}
 	}
 
 	const COLUMNS: TableColumn[] = [
@@ -1322,7 +1355,7 @@
 					{#each retainedMailboxes as mailbox, i (`${mailbox.email}-${i}`)}
 						<li>
 							<div><strong>{mailbox.displayName || mailbox.email}</strong><span>{mailbox.email} · {t('admin.mailbox_lifecycle.retained_until')} {new Date(mailbox.retentionUntil).toLocaleDateString()}</span></div>
-							<Button variant="secondary" size="sm" disabled={!!retainedError || retainedLoading} onclick={() => openRetained(mailbox)}>{t('admin.mailbox_lifecycle.manage')}</Button>
+							<Button variant="secondary" size="sm" disabled={!!retainedError || retainedLoading || parseAdminId(mailbox.mailboxId) === null} onclick={() => openRetained(mailbox)}>{t('admin.mailbox_lifecycle.manage')}</Button>
 						</li>
 					{/each}
 				</ul>
@@ -1331,38 +1364,38 @@
 	</section>
 
 	{#if showCreate}
-	<Dialog open={showCreate} title="Create user" onClose={() => { showCreate = false; createServerError = ''; }}>
+	<Dialog open={showCreate} title="Create user" onClose={creating ? undefined : () => { showCreate = false; createServerError = ''; }}>
 		{#snippet children()}
 			<div class="sj-dialog-form">
-				<Input label="Email" type="email" placeholder="user@domain.com" value={createForm.email}
+				<Input label="Email" type="email" placeholder="user@domain.com" value={createForm.email} disabled={creating}
 					oninput={(e) => createForm.email = (e.target as HTMLInputElement).value}
 					error={createErrors.email} maxlength={254} required={true} />
-				<Input label="Display name" placeholder="Display name" value={createForm.displayName}
+				<Input label="Display name" placeholder="Display name" value={createForm.displayName} disabled={creating}
 					oninput={(e) => createForm.displayName = (e.target as HTMLInputElement).value}
 					error={createErrors.displayName} maxlength={128} />
-				<Input label="Password" type="password" placeholder="Password" value={createForm.password}
+				<Input label="Password" type="password" placeholder="Password" value={createForm.password} disabled={creating}
 					oninput={(e) => createForm.password = (e.target as HTMLInputElement).value}
 					error={createErrors.password} maxlength={128} minlength={8} />
-				<Checkbox checked={createForm.isLocalAdmin} label="Local admin"
+				<Checkbox checked={createForm.isLocalAdmin} label="Local admin" disabled={creating}
 					onchange={(e) => createForm.isLocalAdmin = (e.target as HTMLInputElement).checked} />
 				{#if createServerError}<p class="sj-dialog-error" role="alert">{createServerError}</p>{/if}
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={createUser} disabled={!hasPermission($adminPermissions, 'users.create')}>Create</Button>
-			<Button variant="ghost" onclick={() => showCreate = false}>Cancel</Button>
+			<Button variant="primary" onclick={createUser} disabled={creating || !hasPermission($adminPermissions, 'users.create')}>Create</Button>
+			<Button variant="ghost" disabled={creating} onclick={() => showCreate = false}>Cancel</Button>
 		{/snippet}
 	</Dialog>
 	{/if}
 
 	{#if showImport}
-	<Dialog open={showImport} title="Import users from CSV" onClose={() => { showImport = false; importResult = null; }}>
+	<Dialog open={showImport} title="Import users from CSV" onClose={importing ? undefined : () => { showImport = false; importResult = null; }}>
 		{#snippet children()}
 			<p class="sj-hint">Columns: email, password (required); optional: display_name, is_local_admin, department_id, quota_bytes</p>
 			<div class="form-group">
 				<label for="import-csv">CSV file</label>
-				<input id="import-csv" type="file" accept=".csv"
-					onchange={(e) => { importFile = (e.target as HTMLInputElement).files?.[0] ?? null; importErrors = {}; }} />
+				<input id="import-csv" type="file" accept=".csv" disabled={importing}
+					onchange={(e) => { importFile = (e.target as HTMLInputElement).files?.[0] ?? null; importErrors = {}; importResult = null; }} />
 			</div>
 			{#if importResult}
 				<div class="sj-import-result">
@@ -1379,8 +1412,8 @@
 			{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={doImport} disabled={!importFile || !hasPermission($adminPermissions, 'users.create')}>Import</Button>
-			<Button variant="ghost" onclick={() => { showImport = false; importResult = null; }}>Close</Button>
+			<Button variant="primary" onclick={doImport} disabled={importing || !importFile || !hasPermission($adminPermissions, 'users.create')}>Import</Button>
+			<Button variant="ghost" disabled={importing} onclick={() => { showImport = false; importResult = null; }}>Close</Button>
 		{/snippet}
 	</Dialog>
 	{/if}

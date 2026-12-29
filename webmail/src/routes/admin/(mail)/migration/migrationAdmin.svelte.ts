@@ -952,9 +952,9 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				}
 				return;
 			}
-			const receipt = parseStartReceipt(body);
-			if (receipt) {
-				const partial = receipt.ids.length !== snapshot.length;
+			const receipt = res.status === 201 ? parseStartReceipt(body) : null;
+			if (receipt && receipt.ids.length <= snapshot.length) {
+				const partial = receipt.ids.length < snapshot.length;
 				lastAccepted = { ids: receipt.ids, expected: snapshot.length, partial };
 				start = {
 					...idleStart(),
@@ -989,10 +989,11 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	 */
 	async function checkTasks() {
 		if (disposed || start.phase !== 'unconfirmed' || checkingTasks) return;
+		const seq = startSeq;
 		checkingTasks = true;
 		try {
 			const outcome = await refreshJobs();
-			if (disposed || start.phase !== 'unconfirmed') return;
+			if (disposed || seq !== startSeq || start.phase !== 'unconfirmed') return;
 			if (outcome === 'loaded') {
 				start.checked = true;
 				start.checkFailed = false;

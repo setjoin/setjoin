@@ -164,6 +164,27 @@ fn first_scoped_open_retires_legacy_cores_even_on_invalid_input() {
 }
 
 #[test]
+fn invalid_first_generation_blocks_legacy_unlock_without_consuming_generation_one() {
+    for generation in [i64::MIN, -1, 0] {
+        let mut session = CapabilitySession::default();
+        let invalid = SessionScope {
+            generation,
+            ..FIRST
+        };
+        assert!(matches!(
+            open(&mut session, invalid),
+            Err(SessionError::Locked)
+        ));
+        assert!(matches!(
+            session.open_keystore(":memory:".into(), &FakeSecureStore::new(), "open"),
+            Err(SessionError::Locked)
+        ));
+        open(&mut session, FIRST).unwrap();
+        assert!(session.scoped_guard(FIRST).is_ok());
+    }
+}
+
+#[test]
 fn scoped_mode_blocks_unscoped_handles_and_cannot_be_downgraded() {
     let mut session = CapabilitySession::default();
     let old = cached(&mut session);

@@ -100,6 +100,9 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 		const policy = { tenantId: 1, id: 9, name: 'Archive', action: 'delete-retention', exposedChannels: 0 } as const;
 		for (const change of [peer, invite, policy]) {
 			expect(confirmDirectoryChange(operator, change, { state: 'cancel' })).toEqual({ state: 'unchanged' });
+			expect(confirmDirectoryChange(operator, change, {
+				...audit, state: undefined as unknown as 'confirm', reviewed: review(change)
+			})).toEqual({ state: 'unchanged' });
 			expect(reviewDirectoryChange({ ...operator, gate: 'feature-off' }, change).state).toBe('denied');
 		}
 		expect(reviewDirectoryChange(operator, { ...peer, enabled: true }).state).toBe('blocked');
@@ -303,6 +306,9 @@ describe('T49 — department and saved policy changes', () => {
 		expect(reviewDirectoryChange(operator, { ...assign, destination: { ...destination, tenantId: 2 } }).state)
 			.toBe('blocked');
 		const confirmed = confirm(assign);
+		expect(assessDirectoryOutcome(operator, confirmed, {
+			...confirmed.audit, eventRef: 'event-6', outcome: 'unknown' as unknown as 'conflict'
+		})).toMatchObject({ state: 'uncertain', next: 'reconcile' });
 		expect(assessDirectoryOutcome(operator, confirmed, { ...confirmed.audit, eventRef: 'event-6', outcome: 'conflict' }))
 			.toMatchObject({ location: 'original-row', next: 'restore-confirmed-and-retry',
 				review: { targetId: 501, details: { current: 'unassigned', proposed: destination.path } } });

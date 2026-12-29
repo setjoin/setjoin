@@ -491,6 +491,25 @@ describe('ChannelSettingsSheet — Pillar C2 Task 7: bind-to-federation + Q13 ar
 		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
 	});
 
+	it.each(['mentions', 'all'])('retries a failed policy save with notifications set to %s', async (level) => {
+		updateChannel.mockRejectedValueOnce(new Error('Policy update failed'));
+		const onClose = vi.fn();
+		render(ChannelSettingsSheet, { ...baseProps, canManage: true, onClose });
+		await fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: 'mentions' } });
+		await fireEvent.change(screen.getByLabelText('Who can post'), { target: { value: 'admins' } });
+		await fireEvent.click(screen.getByText('Save'));
+		await waitFor(() => expect(updateChannel).toHaveBeenCalledTimes(1));
+		expect(setChannelNotif).toHaveBeenCalledExactlyOnceWith(5, 'mentions');
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: level } });
+		await fireEvent.click(screen.getByText('Save'));
+		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+		expect(updateChannel).toHaveBeenCalledTimes(2);
+		expect(setChannelNotif).toHaveBeenCalledTimes(level === 'all' ? 2 : 1);
+		expect(setChannelNotif).toHaveBeenLastCalledWith(5, level);
+	});
+
 	it('preserves an untouched permission refreshed during a pending save', async () => {
 		const pending = deferred<void>();
 		setChannelNotif.mockReturnValueOnce(pending.promise);

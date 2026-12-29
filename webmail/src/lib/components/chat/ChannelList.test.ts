@@ -203,6 +203,23 @@ describe('ChannelList', () => {
 		expect(screen.queryByText('Bob')).toBeNull();
 	});
 
+	it('does not publish a pending presence lookup after the list unmounts', async () => {
+		const late = Promise.withResolvers<Record<string, boolean>>();
+		getPresence.mockReturnValueOnce(late.promise);
+		const onPresenceChange = vi.fn();
+		const view = render(ChannelList, {
+			conversations: [conv({ channelId: 2, kind: 'dm', name: 'Bob', memberIds: [42, 43] })],
+			activeChannelId: null, selfUserId: 42, onPresenceChange,
+			onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+		});
+		await waitFor(() => expect(getPresence).toHaveBeenCalledWith([43]));
+		view.unmount();
+		late.resolve({ '43': true });
+		await late.promise;
+		await tick();
+		expect(onPresenceChange).not.toHaveBeenCalled();
+	});
+
 	it('shows an accessible 5-state presence badge for an online local DM counterpart and offline when absent', async () => {
 		listMembers.mockResolvedValue([member({ userId: 42, displayName: 'Me' }), member({ userId: 43, displayName: 'Bob' })]);
 		getPresence.mockResolvedValue({ '43': true });

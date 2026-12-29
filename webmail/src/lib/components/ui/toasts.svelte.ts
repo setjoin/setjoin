@@ -28,6 +28,7 @@ export interface ToastHandle {
 }
 
 export const toasts: ToastItem[] = $state([]);
+export const pendingActions = new SvelteSet<number>();
 
 type PauseReason = 'manual' | 'hover' | 'focus' | 'action';
 
@@ -91,5 +92,6 @@ export function resumeToast(id: number, reason: PauseReason = 'manual'): void {
 }
 
 export function clearToasts(): void {
+	pendingActions.clear();
 	for (const t of [...toasts]) dismissToast(t.id);
 }

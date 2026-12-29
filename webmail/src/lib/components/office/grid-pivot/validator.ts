@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 export const aggregations = ['SUM', 'COUNT', 'AVERAGE', 'MIN', 'MAX'] as const;
 
 export interface PivotWorkbook {
@@ -150,9 +152,12 @@ export function validateGridPivot(workbook: PivotWorkbook, draft: GridPivotConfi
 	});
 	if (matches.length !== 1) return fail('source', 'unknownSource');
 	const headers = matches[0].fields;
-	if (headers.length !== width || headers.some(name => !name.trim())
-		|| new Set(headers.map(name => name.trim().toLowerCase())).size !== width) {
-		return fail('source', 'headers');
+	if (!Array.isArray(headers) || headers.length !== width) return fail('source', 'headers');
+	const names = new SvelteSet<string>();
+	for (const header of headers) {
+		const name = typeof header === 'string' ? header.trim().toLowerCase() : '';
+		if (!name || names.has(name)) return fail('source', 'headers');
+		names.add(name);
 	}
 	fields = headers;
 
@@ -160,7 +165,7 @@ export function validateGridPivot(workbook: PivotWorkbook, draft: GridPivotConfi
 	if (!output) return fail('output', 'broken');
 	if (intersects(output, source)) return fail('output', 'circular');
 
-	const used = new Set<string>();
+	const used = new SvelteSet<string>();
 	for (const key of ['row', 'column', 'filter', 'value'] as const) {
 		const field = draft[key];
 		if (!field && (key === 'column' || key === 'filter')) continue;

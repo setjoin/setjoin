@@ -33,9 +33,11 @@
 		for (const row of entries) {
 			if ('status' in row && !canInsert(row)) continue;
 			if (row.kind !== 'built-in' && row.kind !== 'legacy-alias') continue;
-			const name = row.name.trim().toUpperCase();
+			const spelling = row.name.trim();
+			if (!/^[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*$/.test(spelling)) continue;
+			const name = spelling.toUpperCase();
 			const category = row.category?.trim();
-			if (!category || seen.has(name) || !/^[A-Z][A-Z0-9]*(?:\.[A-Z0-9]+)*$/.test(name)) continue;
+			if (!category || seen.has(name)) continue;
 			seen.add(name);
 			functions.push({ name, category });
 		}

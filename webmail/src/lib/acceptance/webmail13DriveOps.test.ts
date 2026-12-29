@@ -85,6 +85,8 @@ describe('W13 T23 · files, folders and receipts', () => {
 		expect(read(next, failed)).toMatchObject({ status: 'error', target: next, data: null });
 		expect(submitOperation(read(next, failed), review, 'confirm')).toBeNull();
 		expect(reviewOperation(read(folder, { ...listing, writable: false }), upload, true)).toBeNull();
+		const malformed = read(folder, { ...listing, writable: 'false' as unknown as boolean });
+		expect(reviewOperation(malformed, upload, true)).toBeNull();
 		const revoked = finishDriveRead(view, required(view.target), { kind: 'revoked' });
 		expect(revoked.data).toBeNull();
 		expect(submitOperation(revoked, review, 'confirm')).toBeNull();
@@ -149,6 +151,11 @@ describe('W13 T23 · files, folders and receipts', () => {
 			action: 'restore', irreversible: false, status: 'pending',
 		});
 		const destroy = { action: 'permanent-delete', item: current } as const;
+		type Operation = Parameters<typeof reviewOperation>[1];
+		for (const malformed of [{ action: 'permanent-delete', name: current.name }, { action: 'permanent-delete' }]) {
+			expect(reviewOperation(view, malformed as unknown as Operation, true)).toBeNull();
+		}
+		expect(reviewOperation(trash, { action: 'upload', item: current } as unknown as Operation, true)).toBeNull();
 		const conflicting = { ...destroy, name: 'Other folder' };
 		expect(reviewOperation(trash, conflicting, true)).toBeNull();
 		expect(reviewOperation(trash, destroy, false)).toBeNull();
@@ -211,6 +218,12 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(reviewRevoke(drawer({ capabilities: ['preview'] }), '31')).toBeNull();
 		expect(nodeAccessDrawer(drawer({ nodeId: '13' }))).toBeNull();
 		expect(nodeAccessDrawer(drawer({ traverseOnly: true }))).toBeNull();
+		expect(nodeAccessDrawer(drawer({ traverseOnly: undefined }))).toBeNull();
+		for (const flag of ['canManage', 'writesEnabled'] as const) {
+			const malformed = drawer({ [flag]: 'false' as unknown as boolean });
+			expect(reviewRevoke(malformed, '31')).toBeNull();
+			expect(startGrantSearch(malformed, 'Alex')).toBeNull();
+		}
 	});
 
 	it('evicts ready drawer data, drafts, picker and review on revocation and rejects late success', () => {
@@ -283,6 +296,7 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(downloadStatus(view, draft, preview, { draft, requestId: '90', status: 'pending' })).toBe('requested');
 		expect(nodeAccessDrawer(view)?.self?.capabilities).not.toContain('download');
 		expect(downloadRequest(drawer({ governanceEnabled: false }), '12345678')).toBeNull();
+		expect(downloadRequest(drawer({ governanceEnabled: 'false' as unknown as boolean }), '12345678')).toBeNull();
 		expect(downloadRequest(drawer({ nodeKind: 'folder' }), '12345678')).toBeNull();
 	});
 
@@ -295,7 +309,10 @@ describe('W13 T24 · node access and explicit audiences', () => {
 			...node, epoch: '8', requestedBreak: true, currentBreak: false, changed: true,
 			affectedNodeCount: 5, affectedPrincipalCount: 2, currentManagerSourceCount: 1, mayRemoveOfflineContent: true,
 		};
-		for (const mismatch of [{ nodeId: '99' }, { epoch: '7' }, { requestedBreak: false }, { affectedNodeCount: -1 }]) {
+		for (const mismatch of [
+			{ nodeId: '99' }, { epoch: '7' }, { requestedBreak: false }, { affectedNodeCount: -1 },
+			{ changed: 'false' as unknown as boolean },
+		]) {
 			const stale = reviewInheritance(view, true, { ...impact, ...mismatch });
 			expect(confirmAccessChange(view, stale, 'confirm')).toBe(false);
 		}
@@ -355,6 +372,7 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		const fresh = required(current.data.rows[0]);
 		expect(verifiedLock(current, selected, true, now)).toBeNull();
 		expect(verifiedLock(current, fresh, false, now)).toBeNull();
+		expect(verifiedLock(current, fresh, 'false' as unknown as boolean, now)).toBeNull();
 		expect(verifiedLock(current, fresh, true, now + 0.5)).toBeNull();
 		expect(verifiedLock(current, fresh, true, Date.parse(lock.expiresAt))).toBeNull();
 		for (const change of [
@@ -407,10 +425,13 @@ describe('W13 T38 · space locks and sharing administration', () => {
 			const fallback = ownerScope === 'org' ? 'none' : 'org freebusy';
 			const view = read(rule, { kind: 'default', fallback });
 			expect(removalStatus(view, false, 'confirm')).toBeNull();
+			expect(removalStatus(view, 'false' as unknown as boolean, 'confirm')).toBeNull();
 			expect(removalStatus(view, true, 'cancel')).toBeNull();
 			expect(removalStatus(view, true, 'review')).toMatchObject({ rule, fallback, submit: false });
 			expect(removalStatus(view, true, 'confirm')).toMatchObject({ submit: true, status: 'needs-reread' });
 			const reread = { target: required(view.target), removed: true, effective: fallback };
+			const malformed = { ...reread, removed: 'false' as unknown as boolean };
+			expect(removalStatus(view, true, 'confirm', malformed)?.status).toBe('needs-reread');
 			expect(removalStatus(view, true, 'confirm', { ...reread, effective: null })?.status).toBe('needs-reread');
 			expect(removalStatus(view, true, 'confirm', { ...reread, target: rule })?.status).toBe('needs-reread');
 			expect(removalStatus(view, true, 'confirm', reread)).toMatchObject({ submit: false, status: 'verified' });

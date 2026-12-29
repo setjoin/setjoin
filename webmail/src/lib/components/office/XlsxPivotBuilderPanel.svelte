@@ -62,7 +62,8 @@
 	let pending = $state.raw<PendingRequest | null>(null);
 	let list = $state<HTMLDivElement>();
 
-	const fields = $derived(source?.fields.map((name) => name.trim()) ?? []);
+	const fields = $derived(source && Array.isArray(source.fields)
+		? Array.from(source.fields, name => typeof name === 'string' ? name.trim() : '') : []);
 	const original = $derived.by((): Placement[] => {
 		if (!initialLayout) return [];
 		const placements: Placement[] = [];

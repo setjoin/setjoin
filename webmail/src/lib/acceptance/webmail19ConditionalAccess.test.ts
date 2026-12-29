@@ -139,6 +139,8 @@ describe('T40 — device lookup and waiting queue', () => {
 
 	it('keeps the matching count separate from the queue total', () => {
 		expect(queueCount(8, 100, false).queueTotal).toBe(8);
+		expect(queueCount(8, 100, false, 20)).toEqual({ matches: 8, possiblyTruncated: true, queueTotal: 20 });
+		expect(queueCount(8, 100, true, 20)).toEqual({ matches: 8, possiblyTruncated: false, queueTotal: 20 });
 		for (const total of [7, Number.MAX_SAFE_INTEGER + 1]) {
 			expect(queueCount(8, 100, false, total)).toMatchObject({ possiblyTruncated: true, queueTotal: null });
 		}

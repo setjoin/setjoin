@@ -158,6 +158,16 @@ describe('Online archive search', () => {
 		expect(status()).toHaveTextContent('Archive data changed');
 	});
 
+	it.each(['', 'tax'])('rejects an archive folder ID colliding with an existing tab %j', async id => {
+		const folders = [...batch.folders, { id, name: 'Other' }];
+		render(OnlineArchiveSearchPanel, { session, batch: { ...batch, folders } });
+		expect(query()).toBeDisabled();
+		await fireEvent.submit(screen.getByRole('search'));
+		expect(status()).toHaveTextContent('Online archive unavailable');
+		expect(screen.queryByRole('tablist')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+	});
+
 	it('declines a valid primary mailbox even when its rows would match', async () => {
 		const primary = { ...source, scope: 'primary', mailboxId: 'main' } as const;
 		render(OnlineArchiveSearchPanel, {
@@ -255,6 +265,27 @@ describe('DLP override review', () => {
 		expect(status()).toHaveTextContent('Sending remains blocked');
 		expect(confirm()).toBeDisabled();
 		expect(props.onConfirm).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ id: findings[0].id },
+		{ severity: 'unknown' },
+		{ hardBlock: 0 },
+	])('withdraws the review draft for invalid findings %o', async invalid => {
+		const props = dialogProps();
+		const view = render(DlpOverrideDialog, props);
+		await type(justification(), reason);
+		expect(confirm()).toBeEnabled();
+		const malformed = [findings[0], { ...findings[1], ...invalid }] as unknown as typeof findings;
+		await view.rerender({ findings: malformed });
+		expect(status()).toHaveTextContent('findings or submission are unavailable');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(confirm()).toBeDisabled();
+		await fireEvent.click(confirm());
+		expect(props.onConfirm).not.toHaveBeenCalled();
+		await view.rerender({ findings });
+		expect(justification()).toHaveValue('');
 	});
 
 	it('discards justification on policy revision and prevents self-review', async () => {

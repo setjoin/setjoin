@@ -409,8 +409,9 @@ impl<'a> Store<'a> {
         // still returns NULL so it cannot be mistaken for a vacant stream.
         let mut stmt = conn
             .prepare(
-                "SELECT CASE WHEN typeof(record)='blob' AND length(record)<=?3 THEN record END
-                   FROM exchange_sync WHERE owner_id=?1 AND scope=?2",
+                "SELECT CASE WHEN typeof(scope)='blob' AND typeof(record)='blob'
+                                  AND length(record)<=?3 THEN record END
+                   FROM exchange_sync WHERE owner_id=?1 AND scope IN (?2, CAST(?2 AS TEXT))",
             )
             .map_err(OfflineError::from)?;
         let mut rows = stmt

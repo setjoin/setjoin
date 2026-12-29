@@ -352,8 +352,8 @@ export type DirectoryDecision =
 export function confirmDirectoryChange(
 	operator: DirectoryOperator, change: DirectoryChange, decision: DirectoryDecision
 ) {
-	if (decision.state === 'cancel') return Object.freeze({ state: 'unchanged' } as const);
 	if (decision.state === 'busy') return Object.freeze({ state: 'busy' } as const);
+	if (decision.state !== 'confirm') return Object.freeze({ state: 'unchanged' } as const);
 	const current = reviewDirectoryChange(operator, change);
 	if (current.state !== 'review') return current;
 	if (JSON.stringify(decision.reviewed) !== JSON.stringify(current)) {
@@ -403,7 +403,8 @@ export function assessDirectoryOutcome(
 	if (!receipt || !validRef(receipt.eventRef) || receipt.tenantId !== audit.tenantId
 		|| receipt.actorId !== audit.actorId || receipt.action !== audit.action || receipt.targetId !== audit.targetId
 		|| receipt.relatedId !== audit.relatedId || receipt.reasonRef !== audit.reasonRef
-		|| receipt.requestRef !== audit.requestRef) {
+		|| receipt.requestRef !== audit.requestRef
+		|| (receipt.outcome !== 'applied' && receipt.outcome !== 'conflict' && receipt.outcome !== 'rejected')) {
 		return Object.freeze({ state: 'uncertain', next: 'reconcile', review } as const);
 	}
 	if (receipt.outcome === 'applied') {

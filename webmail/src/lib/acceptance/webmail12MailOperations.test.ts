@@ -96,6 +96,13 @@ describe('W12 T19 · move to Trash only', () => {
 
 	it('requires a grant and a unique destination and never invents a successful receipt', () => {
 		expect(moveToTrash(mail, target, false, ['bin'], moved).write).toBeNull();
+		for (const result of [
+			moveToTrash(mail, target, 'false' as unknown as boolean, ['bin'], moved),
+			moveToTrash(mail, target, true, 'x' as unknown as string[], moved),
+			moveToTrash(mail, target, true, [42] as unknown as string[], moved),
+		]) {
+			expect(result).toMatchObject({ outcome: 'hidden', write: null, items: mail });
+		}
 		for (const ids of [[], ['bin', 'other']]) {
 			expect(moveToTrash(mail, target, true, ids, moved).write).toBeNull();
 		}

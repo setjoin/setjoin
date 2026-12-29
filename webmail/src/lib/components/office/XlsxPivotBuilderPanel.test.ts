@@ -171,8 +171,11 @@ describe('XlsxPivotBuilderPanel', () => {
 		[null, 'Select a valid worksheet range or table.'],
 		[{ ...source, valid: false }, 'Select a valid worksheet range or table.'],
 		[{ ...source, fields: [] }, 'Select a source with headers and data rows.'],
+		[{ ...source, fields: 'Sales' as unknown as string[] }, 'Select a source with headers and data rows.'],
 		[{ ...source, rowCount: 0 }, 'Select a source with headers and data rows.'],
 		[{ ...source, rowCount: 100_001 }, 'Select a smaller source'],
+		[{ ...source, fields: ['Sales'].concat(Array<string>(1)) }, 'unique, non-empty header'],
+		[{ ...source, fields: ['Sales', null as unknown as string] }, 'unique, non-empty header'],
 		[{ ...source, fields: ['Sales', ' sales '] }, 'unique, non-empty header'],
 		[{ ...source, fields: ['Sales', ' '] }, 'unique, non-empty header']
 	])('guards an unavailable or invalid source %#', (invalid, message) => {

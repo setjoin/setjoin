@@ -1118,6 +1118,34 @@ describe('T48 account administration review', () => {
 		await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
 	});
 
+	it.each(['9007199254740993', '8.8e1', '0'])('blocks retained mailbox actions for an inexact or invalid id %s', async (mailboxId) => {
+		api.retained.mockResolvedValue([makeRetained({ mailboxId })]);
+		await renderPage();
+		const manage = await screen.findByRole('button', { name: 'Manage' });
+		expect(manage).toBeDisabled();
+		await fireEvent.click(manage);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it.each([
+		{ mailboxId: '89', binding: 'retained' },
+		{ mailboxId: '88', binding: 'bound' },
+	])('does not schedule a purge with a mismatched preview for $mailboxId ($binding)', async (state) => {
+		api.retained.mockResolvedValue([makeRetained()]);
+		api.lifecyclePreview.mockResolvedValue({ state: { ...state, generation: '2' }, previewDigest: 'b'.repeat(64) });
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Manage' }));
+		const dialog = within(await screen.findByRole('dialog', { name: /Retained mailbox/ }));
+		const approver = dialog.getByLabelText('Independent purge approver');
+		await within(approver).findByText('Alice — alice@example.test');
+		await fireEvent.change(approver, { target: { value: '5' } });
+		await fireEvent.input(dialog.getByLabelText('Audit reason'), { target: { value: 'Retention period elapsed' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Request permanent purge' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('Could not load retained mailboxes.');
+		expect(api.lifecyclePreview).toHaveBeenCalledWith(88);
+		expect(api.purgeSchedule).not.toHaveBeenCalled();
+	});
+
 	it('selects reconnect and approver candidates, preserves selections across searches, and submits exact reconnect and purge payloads', async () => {
 		const mailbox = makeRetained();
 		const purgePreview = {
@@ -1780,6 +1808,78 @@ describe('T48 account administration review', () => {
 		expect(alert).toHaveTextContent(/No changes were made/);
 	});
 
+	it('retires the creation draft and pending write when the operator changes', async () => {
+		const pending = deferred<void>();
+		api.create.mockReturnValueOnce(pending.promise);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Add user' }));
+		const first = within(screen.getByRole('dialog'));
+		await fireEvent.input(first.getByLabelText(/Email/), { target: { value: 'first@example.test' } });
+		await fireEvent.input(first.getByLabelText('Display name'), { target: { value: 'First' } });
+		await fireEvent.input(first.getByLabelText('Password'), { target: { value: 'x'.repeat(12) } });
+		await fireEvent.click(first.getByLabelText('Local admin'));
+		const create = first.getByRole('button', { name: 'Create' });
+		await fireEvent.click(create);
+		expect(create).toBeDisabled();
+		await fireEvent.click(create);
+		expect(api.create).toHaveBeenCalledTimes(1);
+
+		actor.set({ userId: 17, email: 'next@example.test', isAdmin: true, hasMailbox: true });
+		await flushPromises();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Add user' }));
+		const next = within(screen.getByRole('dialog'));
+		expect(next.getByLabelText(/Email/)).toHaveValue('');
+		expect(next.getByLabelText('Display name')).toHaveValue('');
+		expect(next.getByLabelText('Password')).toHaveValue('');
+		expect(next.getByLabelText('Local admin')).not.toBeChecked();
+		await fireEvent.input(next.getByLabelText('Display name'), { target: { value: 'Second' } });
+		const reads = api.list.mock.calls.length;
+		pending.resolve();
+		await flushPromises();
+		expect(screen.getByLabelText('Display name')).toHaveValue('Second');
+		expect(next.getByRole('button', { name: 'Create' })).toBeEnabled();
+		expect(api.list).toHaveBeenCalledTimes(reads);
+	});
+
+	it('discards pending CSV receipts and refreshes across logins', async () => {
+		const pending = deferred<{ created: number; failed: { row: number; email: string; error: string }[] }>();
+		api.importCSV.mockReturnValueOnce(pending.promise);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Import CSV' }));
+		const file = new File(['email'], 'users.csv', { type: 'text/csv' });
+		await fireEvent.change(screen.getByLabelText('CSV file'), { target: { files: [file] } });
+		const submit = screen.getByRole('button', { name: 'Import' });
+		await fireEvent.click(submit);
+		expect(submit).toBeDisabled();
+		await fireEvent.click(submit);
+		expect(api.importCSV).toHaveBeenCalledTimes(1);
+
+		authGeneration.update(n => n + 1);
+		await flushPromises();
+		await fireEvent.click(screen.getByRole('button', { name: 'Import CSV' }));
+		const reads = api.list.mock.calls.length;
+		pending.resolve({ created: 1, failed: [{ row: 2, email: 'old@example.test', error: 'duplicate' }] });
+		await flushPromises();
+		expect(screen.queryByText(/old@example.test/)).not.toBeInTheDocument();
+		expect(screen.queryByText('Created: 1')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('CSV file')).toBeEnabled();
+		expect(api.list).toHaveBeenCalledTimes(reads);
+	});
+
+	it('does not show an account status rejection from a previous login', async () => {
+		const pending = deferred<void>();
+		api.update.mockReturnValueOnce(pending.promise);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('switch', { name: 'Account enabled for alice@example.test' }));
+		expect(api.update).toHaveBeenCalledWith(5, { enabled: false });
+		authGeneration.update(n => n + 1);
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		pending.reject(new Error('Previous account update rejected'));
+		await flushPromises();
+		expect(screen.queryByText('Previous account update rejected')).not.toBeInTheDocument();
+	});
+
 	it('ignores a stale user-list response after an auth-generation change', async () => {
 		const staleList = deferred<TestUser[]>();
 		let listCalls = 0;
@@ -1802,6 +1902,8 @@ describe('T48 account administration review', () => {
 		authGeneration.update((n) => n + 1);
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+		expect(api.list).toHaveBeenLastCalledWith(undefined);
+		expect(filter).toHaveValue('');
 		await fireEvent.keyDown(filter, { key: 'Enter' });
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(4));
 		await waitFor(() => expect(screen.getByText('Bob')).toBeInTheDocument());

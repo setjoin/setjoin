@@ -85,6 +85,7 @@ describe('T18 task controls', () => {
 		const review = required(activateTask(scope, first, 'delete', 'click'));
 		expect(review.action).toBe('review-delete');
 		expect(confirmTaskDelete(scope, review, false)).toBeNull();
+		expect(confirmTaskDelete(scope, review, 'false' as unknown as boolean)).toBeNull();
 		expect(confirmTaskDelete(other, review, true)).toBeNull();
 		expect(confirmTaskDelete(scope, review, true)).toMatchObject({ list: 'personal', id: '1', action: 'delete' });
 	});
@@ -161,6 +162,7 @@ describe('T18 task controls', () => {
 		const removal = required(confirmTaskDelete(scope, review, true));
 		const receipt = { scope, list: row.list, deletedId: row.id, kind: 'restore', copyId: 'copy' } as const;
 		expect(taskReceipt(scope, removal, { ...receipt, copyId: row.id }, text)).toBeNull();
+		expect(taskReceipt(scope, removal, { ...receipt, kind: 'failed' as unknown as 'restore' }, text)).toBeNull();
 		expect(taskReceipt(scope, removal, { ...receipt, scope: other }, text)).toBeNull();
 		expect(taskReceipt(scope, removal, { ...receipt, list: 'assigned' }, text)).toBeNull();
 		for (const language of ['zh', 'en']) {
@@ -288,6 +290,9 @@ describe('T21 personal approvals', () => {
 				checkRequired: true, comment: 'keep', outcome: outcome === 'failed' ? 'failed' : 'unknown',
 			});
 			expect(submit(result, 'approve')).toBe(result);
+			expect(approvalStep(scope, result, {
+				scope, type: 'loaded', token: null as unknown as number, requests,
+			})).toBe(result);
 			expect(submit(refresh(result), 'approve').rows[0].pending).not.toBeNull();
 		}
 	});
@@ -321,6 +326,24 @@ const local = { scope, action: 'local', entries: [' TEAM@EXAMPLE.TEST '] } as co
 const channels = [{ id: 10, name: 'General' }, { id: 11, name: 'Design' }];
 
 describe('T22 reviewed conversations', () => {
+	it('rejects mixed drafts that could bypass participant review after switching actions', () => {
+		const mixed = { ...local, entries: ['missing@example.test'], value: 'peer@remote.test' };
+		const add = { ...mixed, action: 'add', existing: [lee.id] } as const;
+		const external = { ...mixed, action: 'external' } as const;
+		for (const draft of [mixed, add, external]) {
+			expect(reviewChat(access, directory, draft)).toBeNull();
+		}
+	});
+
+	it('ignores null receipt tokens when no send, reconciliation or channel query is pending', () => {
+		const review = required(reviewChat(access, directory, local));
+		const edited = required(chatStep(access, null, { scope, type: 'edit', review }));
+		const token = null as unknown as number;
+		expect(chatStep(access, edited, { scope, type: 'sent', token, status: 200, channelId: 12 })).toBe(edited);
+		expect(chatStep(access, edited, { scope, type: 'reconciled', token })).toBe(edited);
+		expect(chatStep(access, edited, { scope, type: 'loaded', token, channels })).toBe(edited);
+	});
+
 	it('requires complete directory and participant lists before resolving an address', () => {
 		const people = [lee];
 		people.length = 2;

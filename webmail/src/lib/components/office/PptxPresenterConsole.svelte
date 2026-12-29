@@ -260,7 +260,7 @@
 					<button type="button" onclick={() => picking = false}>Close</button>
 				</div>
 				<div class="grid">
-					{#each visible as i (slides[i].id)}
+					{#each visible as i (i)}
 						<button type="button" data-slide={i} aria-current={i === index ? 'step' : undefined}
 							onclick={() => goTo(i)}>
 							<strong>Slide {i + 1}</strong>

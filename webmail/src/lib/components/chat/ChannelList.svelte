@@ -140,7 +140,10 @@
 		return isFederatedConversation(c) || !!c.hasExternalMembers;
 	}
 
+	let presenceRevision = 0;
 	async function pollPresence() {
+		const revision = ++presenceRevision;
+		const generation = $authGeneration;
 		const ids = new SvelteSet<number>();
 		for (const c of conversations) {
 			if (c.kind === 'channel') continue;
@@ -149,6 +152,7 @@
 		}
 		if (ids.size === 0) return;
 		const result = await chatApi.getPresence([...ids]);
+		if (revision !== presenceRevision || generation !== $authGeneration) return;
 		const next: Record<number, boolean> = {};
 		const mapped: Record<number, LocalPresence> = {};
 		for (const id of ids) {
@@ -163,6 +167,7 @@
 	// #389: jittered steady-state poll (>=60s) + full-jitter exponential backoff on errors.
 	const presencePoller = createPresencePoller(pollPresence);
 	onDestroy(() => {
+		presenceRevision++;
 		presencePoller.stop();
 		dmTitles.clear();
 	});

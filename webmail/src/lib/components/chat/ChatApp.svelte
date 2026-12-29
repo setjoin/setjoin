@@ -73,20 +73,24 @@
 	// typing list / optimistic authorId (Task 12/15). Root fix: read it
 	// straight off the session. The displayName-matching fallback below is
 	// kept ONLY for an old gateway that hasn't shipped the `user_id` field
-	// yet — a rare duplicate-displayName org would otherwise get a wrong
-	// (cosmetic-only) match on THAT path, same as before this fix.
-	async function resolveSelfUserId() {
-		if (chatStore.selfUserId != null) return;
+	// yet, and only for a unique match in the current session.
+	async function resolveSelfUserId(current: () => boolean) {
 		if ($user?.userId != null) {
 			chatStore.selfUserId = $user.userId;
 			return;
 		}
+		const actor = $user;
+		if (chatStore.selfUserId != null || !actor?.displayName?.trim()) return;
+		const generation = $authGeneration;
 		const dm = chatStore.conversations.find((c) => c.kind !== 'channel' && c.memberIds.length > 0);
 		if (!dm) return;
 		try {
 			const roster = await chatApi.listMembers(dm.channelId);
-			const me = roster.find((m) => m.displayName === $user?.displayName);
-			if (me) chatStore.selfUserId = me.userId;
+			if (!current() || generation !== $authGeneration || actor !== $user || chatStore.selfUserId != null) return;
+			const matches = roster.filter((m) => m.displayName === actor.displayName);
+			if (matches.length === 1 && !matches[0].removed && dm.memberIds.includes(matches[0].userId)) {
+				chatStore.selfUserId = matches[0].userId;
+			}
 		} catch {
 			// best-effort — leave null, retried next time conversations change
 		}
@@ -135,7 +139,9 @@
 
 	$effect(() => {
 		chatStore.conversations;
-		void resolveSelfUserId();
+		let current = true;
+		void resolveSelfUserId(() => current);
+		return () => { current = false; };
 	});
 
 	function selectChannel(channelId: number) {
@@ -404,7 +410,7 @@
 				retireActions();
 				member = next;
 			});
-		const teardown = registerAuthSessionTeardown(retireActions);
+		const teardown = registerAuthSessionTeardown(retireSession);
 		return () => {
 			unsubscribe();
 			teardown();
@@ -600,8 +606,20 @@
 	let conversationsRead: AbortController | null = null;
 	let refreshFailed = $state(false);
 
-	function expireSession() {
+	function retireSession() {
 		retireActions();
+		mainView = 'conversation';
+		searchInitialQuery = '';
+		searchInitialChannelId = null;
+		presenceByUserId = {};
+		openThreadId = null;
+		showPinsPanel = false;
+		showSettingsSheet = false;
+		showFederationSheet = false;
+	}
+
+	function expireSession() {
+		retireSession();
 		chatStore.reset();
 	}
 

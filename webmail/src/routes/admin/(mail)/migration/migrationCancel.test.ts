@@ -160,6 +160,16 @@ describe('T55 batch confirmation and execution', () => {
 		expect(byId[3].status).toBe('confirmed');
 	});
 
+	it('skips changed users or sources even when the job id is still cancellable', async () => {
+		const h = makeHarness([job(1), job(2), job(3)]);
+		h.admin.open([1, 2, 3]);
+		h.setJobs([job(1, 'pending', 201), job(2, 'pending', 102, 'ews'), job(3, 'fetching')]);
+		await h.admin.confirm();
+		expect(h.cancelJob.mock.calls).toEqual([[3]]);
+		expect(h.admin.resultFor(1)).toMatchObject({ status: 'skipped_changed', userId: 101 });
+		expect(h.admin.resultFor(2)).toMatchObject({ status: 'skipped_changed', sourceType: 'imap' });
+	});
+
 	it('re-checks current jobs before each item, so a terminal transition mid-batch is not POSTed', async () => {
 		const h = makeHarness([job(1), job(2)]);
 		h.cancelJob.mockImplementation(async (id: number) => {
@@ -212,6 +222,20 @@ describe('T55 batch confirmation and execution', () => {
 });
 
 describe('T55 retry remaining', () => {
+	it('does not offer a retry for a replacement job with the same id', async () => {
+		const h = makeHarness([job(1)]);
+		h.cancelJob.mockRejectedValueOnce(httpError(409));
+		h.admin.open([1]);
+		await h.admin.confirm();
+		h.admin.close();
+		h.setJobs([job(1, 'pending', 201)]);
+		await h.admin.retryRemaining();
+		expect(h.admin.batch).toBeNull();
+		expect(h.admin.resultFor(1)).toMatchObject({ status: 'skipped_changed', userId: 101 });
+		expect(h.admin.remainingIds).toEqual([]);
+		expect(h.cancelJob).toHaveBeenCalledTimes(1);
+	});
+
 	it('re-reads jobs before a retry, posts only still-cancellable unconfirmed ids, never re-posts confirmed ones', async () => {
 		const h = makeHarness([job(1), job(2)]);
 		let failSecond = true;

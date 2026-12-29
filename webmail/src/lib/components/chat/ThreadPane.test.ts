@@ -98,6 +98,23 @@ describe('ThreadPane', () => {
 		expect(screen.queryByText(/late root|other channel|other thread/)).toBeNull();
 	});
 
+	it('rejects a reply posing as the root and live rows from another channel', async () => {
+		threadMessages.mockResolvedValue([
+			msg({ messageId: 3, parentMessageId: 1, body: 'wrong root' }),
+			msg({ messageId: 4, parentMessageId: 3, body: 'valid reply' }),
+		]);
+		render(ThreadPane, { parentId: 3, channelId: 1, onClose: vi.fn() });
+		await screen.findByText('valid reply');
+		expect(screen.queryByText('wrong root')).toBeNull();
+		chatStore.messagesByChannel[1] = [
+			msg({ messageId: 3, parentMessageId: 3, body: 'self parent' }),
+			msg({ messageId: 4, parentMessageId: 3, channelId: 2, seq: 2, body: 'wrong channel' }),
+		];
+		await tick();
+		expect(screen.getByText('valid reply')).toBeTruthy();
+		expect(screen.queryByText(/self parent|wrong channel/)).toBeNull();
+	});
+
 	it('does not grant author actions to a remote sender when self is unresolved', async () => {
 		threadMessages.mockResolvedValue([msg({ authorId: null, federatedSenderAddr: 'peer@example.test' })]);
 		render(ThreadPane, { parentId: 1, channelId: 1, onClose: vi.fn() });

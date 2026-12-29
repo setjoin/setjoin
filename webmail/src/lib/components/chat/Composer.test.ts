@@ -189,6 +189,21 @@ describe('Composer', () => {
 		expect(chatStore.send).toHaveBeenCalledWith('@Bob hi', null, [43], null);
 	});
 
+	it('dismisses a stale suggestion without editing the draft or mentioning anyone after a caret move', async () => {
+		searchMembers.mockResolvedValue([member()]);
+		render(Composer, { channelId: 1 });
+		const ta = getTextarea();
+		await fireEvent.input(ta, { target: { value: 'keep @bo' } });
+		await screen.findByText('@Bob');
+		ta.setSelectionRange(0, 0);
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(ta).toHaveValue('keep @bo');
+		expect(screen.queryByRole('listbox')).toBeNull();
+		expect(chatStore.send).not.toHaveBeenCalled();
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(chatStore.send).toHaveBeenCalledExactlyOnceWith('keep @bo', null, [], null);
+	});
+
 	it('drops a removed mention even if its name is typed again as plain text', async () => {
 		searchMembers.mockResolvedValue([member()]);
 		render(Composer, { channelId: 1 });
@@ -362,6 +377,18 @@ describe('Composer — Chat A2 Task 8 attachments', () => {
 		render(Composer, { channelId: 1 });
 		expect(screen.queryByLabelText('Attach files')).toBeNull();
 		expect(screen.queryByRole('list', { name: 'Attachments' })).toBeNull();
+	});
+
+	it('ignores files chosen for a previous thread after the composer switches drafts', async () => {
+		const view = render(Composer, { channelId: 1, parentId: 9 });
+		const oldInput = screen.getByTestId('composer-file-input');
+		await fireEvent.click(screen.getByLabelText('Attach files'));
+		await view.rerender({ parentId: 10 });
+		const file = new File(['x'], 'report.pdf');
+		await fireEvent.change(oldInput, { target: { files: [file] } });
+		expect(chatStore.addAttachments).not.toHaveBeenCalled();
+		await fireEvent.change(screen.getByTestId('composer-file-input'), { target: { files: [file] } });
+		expect(chatStore.addAttachments).toHaveBeenCalledExactlyOnceWith(1, 10, [file]);
 	});
 
 	it('clicking the attach button opens the hidden file input; picking files calls store.addAttachments', async () => {

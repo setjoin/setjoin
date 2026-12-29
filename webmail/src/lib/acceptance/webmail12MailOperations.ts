@@ -270,8 +270,9 @@ export function moveToTrash(
 	items: readonly MailItem[], target: Target, writable: boolean,
 	trashIds: readonly string[], receipt: MailReceipt | null,
 ) {
+	if (writable !== true || !Array.isArray(trashIds) || trashIds.length !== 1) return report(items, 'hidden');
 	const [id] = trashIds;
-	if (!writable || trashIds.length !== 1 || !id?.trim()) return report(items, 'hidden');
+	if (typeof id !== 'string' || !id.trim()) return report(items, 'hidden');
 	return move(items, target, { id, role: 'trash' }, receipt, null);
 }
 

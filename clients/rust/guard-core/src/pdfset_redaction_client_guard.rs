@@ -88,7 +88,7 @@ pub fn verify_redacted_copy<'a>(
         return Err(Denial::InvalidPdf);
     };
     let source_revision = check_pdf(source)?;
-    check_pdf(copy)?;
+    let copy_revision = check_pdf(copy)?;
     let audit = audit.ok_or(Denial::MissingAudit)?;
     if !audit.passed || audit.source_sha256 != sha256(source) || audit.copy_sha256 != sha256(copy) {
         return Err(Denial::AuditMismatch);
@@ -100,7 +100,7 @@ pub fn verify_redacted_copy<'a>(
         return Err(Denial::RecoverableText);
     }
     if audit.revision_count != 1
-        || copy.starts_with(source_revision)
+        || copy_revision.starts_with(source_revision)
         || !(1..=MAX_TARGETS).contains(&targets.len())
         || targets.len() != audit.burned.len()
     {
@@ -174,7 +174,7 @@ fn check_pdf(bytes: &[u8]) -> Result<&[u8], Denial> {
         return Err(Denial::InvalidPdf);
     }
     let trailing = trailer.len() - end.len();
-    Ok(&bytes[..bytes.len() - trailing])
+    Ok(&bytes[start..bytes.len() - trailing])
 }
 
 #[cfg(test)]
