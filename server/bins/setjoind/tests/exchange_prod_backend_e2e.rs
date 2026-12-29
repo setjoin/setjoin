@@ -549,6 +549,145 @@ async fn check_get_item(
     Ok(projected)
 }
 
+async fn unsent_draft(owner: &Pg, own: &Account, recipient: &str) -> Result<i64, BoxError> {
+    let row = owner
+        .query_one(
+            "SELECT m.id, m.to_addrs::text,
+                    (SELECT count(*) FROM mailbox_audit_log a
+                      WHERE a.mailbox_id = mb.id AND a.actor_user_id = mb.user_id
+                        AND a.action = 'email_set' AND a.details ? 'operation'),
+                    EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id = mb.id)
+                    OR EXISTS (SELECT FROM outbound_queue WHERE mailbox_id = mb.id)
+                    OR EXISTS (SELECT FROM scheduled_actions
+                                WHERE mailbox_id = mb.id AND action_kind = 'send')
+                    OR EXISTS (SELECT FROM approval_requests
+                                WHERE requester_user_id = mb.user_id AND consumer_type = 'mail.external_send')
+               FROM mailboxes mb JOIN messages m ON m.mailbox_id = mb.id
+               JOIN tags t ON t.mailbox_id = mb.id AND t.id = m.folder_id
+               JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+                                   AND mt.tag_id = t.id AND mt.is_primary
+              WHERE mb.id = $1 AND mb.user_id = $2 AND mb.domain_id = $3
+                AND t.name = 'Drafts' AND t.tag_type = 'system' AND t.exclusive_group = 'location'
+                AND m.is_draft AND NOT m.is_deleted AND m.submission_handed_off IS FALSE
+                AND m.from_addr = mb.email AND m.subject = 'EWS draft' AND m.body_text = 'private-body'
+                AND m.cc_addrs = '[]'::jsonb AND m.bcc_addrs = '[]'::jsonb",
+            &[&own.mailbox, &own.user, &own.domain],
+        )
+        .await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(row.try_get(1)?)?,
+        json!([{"name": "Local recipient", "email": recipient}])
+    );
+    assert_eq!(row.try_get::<_, i64>(2)?, 1, "expected one draft audit");
+    assert!(!row.try_get::<_, bool>(3)?, "unexpected submission work");
+    Ok(row.try_get(0)?)
+}
+
+// #1548 and V025 distinguish draft mutation from submission. This HTTPS
+// host has only the request pool. A decoded SendItem must fail closed until
+// a submission transaction can bind the draft version and replay receipt.
+async fn check_save_only_and_send_item(
+    client: &Client,
+    base: &str,
+    token: &str,
+    owner: &Pg,
+    own: &Account,
+    foreign: &Account,
+) -> Result<(String, i64), BoxError> {
+    use ews_soap::Operation::{CreateItem, SendItem};
+    let post = |xml: &str| ews_post(client, base, token, xml);
+    // Both accounts are local disposable fixtures in distinct tenants.
+    let recipient = email(owner, foreign).await?;
+    let recipient_before = fixture::snapshot(owner, foreign.mailbox).await?;
+    let before = fixture::snapshot(owner, own.mailbox).await?;
+    let create = ews_xml(&format!(
+        "<m:CreateItem MessageDisposition='SaveOnly'><m:Items><t:Message>\
+         <t:Subject>EWS draft</t:Subject><t:Body BodyType='Text'>private-body</t:Body>\
+         <t:ToRecipients><t:Mailbox><t:Name>Local recipient</t:Name>\
+         <t:EmailAddress>{recipient}</t:EmailAddress></t:Mailbox></t:ToRecipients>\
+         </t:Message></m:Items></m:CreateItem>"
+    ));
+    let foreign_from = create.replace(
+        "<t:ToRecipients>",
+        &format!(
+            "<t:From><t:Mailbox><t:EmailAddress>{recipient}</t:EmailAddress></t:Mailbox></t:From>\
+             <t:ToRecipients>"
+        ),
+    );
+    let fault = operation_reply(post(&foreign_from), StatusCode::FORBIDDEN, CreateItem).await?;
+    assert!(fault.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+    assert_eq!(fixture::snapshot(owner, own.mailbox).await?, before);
+
+    let saved = operation_reply(post(&create), StatusCode::OK, CreateItem).await?;
+    let id = unsent_draft(owner, own, &recipient).await?;
+    let committed = fixture::snapshot(owner, own.mailbox).await?;
+    let revision = committed.email_state;
+    assert_eq!(revision, before.email_state + 1);
+    assert_eq!(committed.is_read.len(), before.is_read.len() + 1);
+    assert!(committed.journal.contains(&fixture::JournalRow {
+        datatype: "email".into(),
+        state_seq: revision,
+        entity_id: id,
+        op: "created".into(),
+    }));
+    let item = format!(r#"<t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/>"#);
+    assert_eq!(saved.matches("<m:CreateItemResponseMessage ").count(), 1);
+    assert!(saved.contains(&format!(
+        "<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>{item}</t:Message></m:Items>"
+    )));
+    let old_item = format!(
+        "<t:ItemId Id='{id}' ChangeKey='{id}-{}'/>",
+        before.email_state
+    );
+    // Verify the keys independently using the mounted read path.
+    let current = ews_reply(post(&get_item(&item, SUBJECT)), StatusCode::OK).await?;
+    assert!(current.contains(&format!("{item}<t:Subject>EWS draft</t:Subject>")));
+    let old = ews_reply(post(&get_item(&old_item, SUBJECT)), StatusCode::OK).await?;
+    assert!(old.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
+    assert!(!old.contains("<m:Items>"));
+
+    let send = |ids: &str| {
+        ews_xml(&format!(
+            "<m:SendItem SaveItemToFolder='true'><m:ItemIds>{ids}</m:ItemIds></m:SendItem>"
+        ))
+    };
+    let valid = send(&item);
+    denied(
+        post(&valid).header("x-anchormailbox", &recipient),
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    // Malformed batches fail at the codec. Valid, stale and missing keys
+    // currently reach the same unsupported host operation, even on replay.
+    let malformed = send(&format!("{item}<t:ItemId/>"));
+    let stale = send(&old_item);
+    let unkeyed = send(&format!("<t:ItemId Id='{id}'/>"));
+    let no_copy = valid.replace("SaveItemToFolder='true'", "SaveItemToFolder='false'");
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "ErrorInternalServerError");
+    for (xml, (status, code)) in [
+        (
+            &malformed,
+            (StatusCode::BAD_REQUEST, "ErrorSchemaValidation"),
+        ),
+        (&valid, unavailable),
+        (&valid, unavailable),
+        (&stale, unavailable),
+        (&unkeyed, unavailable),
+        (&no_copy, unavailable),
+    ] {
+        let fault = operation_reply(post(xml), status, SendItem).await?;
+        assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        assert!(!fault.contains("SendItemResponseMessage") && !fault.contains("ChangeKey="));
+        assert_eq!(unsent_draft(owner, own, &recipient).await?, id);
+        assert_eq!(fixture::snapshot(owner, own.mailbox).await?, committed);
+        assert_eq!(
+            fixture::snapshot(owner, foreign.mailbox).await?,
+            recipient_before
+        );
+    }
+    Ok((valid, id))
+}
+
 async fn vacation_snapshot(owner: &Pg, own: &Account) -> Result<(Option<String>, i64), BoxError> {
     let row = owner
         .query_one(
@@ -719,6 +858,9 @@ async fn exercise(
     check_discovery(client, base, &token, &address, &other, true).await?;
     let projected = check_get_item(client, base, &token, owner, own, foreign).await?;
     check_oof_headers(client, base, &token, owner, own, &address).await?;
+    let (send_item, draft_id) =
+        check_save_only_and_send_item(client, base, &token, owner, own, foreign).await?;
+    let submit = || ews_post(client, base, &token, &send_item);
     let read_subject = || ews_post(client, base, &token, &projected);
     let audits = get_audits(owner, own).await?;
     // The disabled mount is handled by the gateway's plain 404 before
@@ -990,6 +1132,7 @@ async fn exercise(
         .await?;
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
     denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+    denied(submit(), StatusCode::UNAUTHORIZED).await?;
     owner
         .execute(
             "UPDATE user_app_entitlements SET enabled = true WHERE user_id = $1 AND app = 'mail'",
@@ -1021,6 +1164,7 @@ async fn exercise(
         let id: i64 = row.try_get(0)?;
         denied(authorized(), StatusCode::UNAUTHORIZED).await?;
         denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+        denied(submit(), StatusCode::UNAUTHORIZED).await?;
         assert_eq!(
             owner
                 .execute(
@@ -1068,6 +1212,8 @@ async fn exercise(
     assert_eq!(revoked, 1);
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
     denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+    denied(submit(), StatusCode::UNAUTHORIZED).await?;
+    assert_eq!(unsent_draft(owner, own, &other).await?, draft_id);
     assert_eq!(get_audits(owner, own).await?, audits);
     denied(connect(own), StatusCode::UNAUTHORIZED).await?;
     denied_session(client, base, &token).await?;
@@ -1096,7 +1242,9 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
                     AND row_security_active('public.messages')
                     AND row_security_active('public.mailbox_audit_log')
                     AND row_security_active('public.oauth_tokens')
-                    AND row_security_active('public.session_revocations')
+                    AND row_security_active('public.session_revocations'),
+                    has_function_privilege(current_user,
+                        'public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)', 'EXECUTE')
                FROM pg_catalog.pg_roles WHERE rolname = current_user",
             &[],
         )
@@ -1109,6 +1257,10 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     assert_eq!(role.try_get::<_, &str>(1)?, "setjoin_app");
     assert!(!role.try_get::<_, bool>(2)?);
     assert!(role.try_get::<_, bool>(3)?);
+    assert!(
+        !role.try_get::<_, bool>(4)?,
+        "submission must remain worker-only"
+    );
     let factory = TxFactory::new(pool);
     let keys = common::fake_upstream(|request| async move {
         assert_eq!(request.uri().path(), "/.well-known/jwks.json");
