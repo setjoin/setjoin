@@ -66,6 +66,11 @@ function own<T extends object, K extends keyof T>(record: T, field: K): T[K] | u
 	return Object.hasOwn(record, field) ? record[field] : undefined;
 }
 
+function matchesKey(ref: SearchRef, key: string): boolean {
+	const identity = itemKey(ref);
+	return identity?.explicit === true && identity.key === key;
+}
+
 function canSearchScope(scopeKey: string, page: SearchPage, acl: SearchAclSnapshot): boolean {
 	return own(acl, 'scopeKey') === scopeKey && own(acl, 'canSearch') === true
 		&& own(page, 'scopeKey') === scopeKey;
@@ -126,6 +131,7 @@ export function projectScopedFacets(
 
 	const rows: VisibleHit[] = [];
 	const counts = new SvelteMap<SearchKind, number>();
+	const grantChecks: (() => boolean)[] = [];
 	for (const [i, hit] of hitSnapshot.entries()) {
 		if (!hit || !hasOwnRef(hit)) continue;
 		const identity = itemKey(hit);
@@ -133,8 +139,13 @@ export function projectScopedFacets(
 		const { key, kind } = identity;
 		const grant = grants.get(key);
 		if (!grant || grant.version !== own(hit, 'version')) continue;
-		const rowIsCurrent = () => scopeIsCurrent() && own(hits, i) === hit
-			&& own(decisions, grant.index) === snapshot[grant.index];
+		const decision = snapshot[grant.index];
+		const readSnippet = grant.canReadSnippet && kind !== 'folder';
+		const grantIsCurrent = () => matchesKey(decision, key) && own(decision, 'version') === grant.version
+			&& own(decision, 'canReadTitle') === true
+			&& (!readSnippet || own(decision, 'canReadSnippet') === true);
+		const rowIsCurrent = () => matchesKey(hit, key) && grantIsCurrent()
+			&& scopeIsCurrent() && own(hits, i) === hit && own(decisions, grant.index) === decision;
 		if (!rowIsCurrent()) return { rows: [], facets: [] };
 		const title = own(hit, 'title');
 		if (typeof title !== 'string' || !title.trim()) continue;
@@ -142,17 +153,18 @@ export function projectScopedFacets(
 		// Consume each grant once. Never copy raw hits, counts or denied fields.
 		grants.delete(key);
 		let snippet: string | undefined;
-		if (grant.canReadSnippet && kind !== 'folder') {
-			if (!rowIsCurrent()) return { rows: [], facets: [] };
+		if (readSnippet) {
+			if (own(hit, 'version') !== grant.version || !rowIsCurrent()) return { rows: [], facets: [] };
 			snippet = own(hit, 'snippet');
 		}
+		grantChecks.push(grantIsCurrent);
 		rows.push({
 			key, kind, title,
 			...(typeof snippet === 'string' && snippet.trim() ? { snippet } : {}),
 		});
 		counts.set(kind, (counts.get(kind) ?? 0) + 1);
 	}
-	if (!snapshotIsCurrent()) return { rows: [], facets: [] };
+	if (!grantChecks.every((check) => check()) || !snapshotIsCurrent()) return { rows: [], facets: [] };
 
 	// Preserve search rank for rows. Equal counts use a locale-independent key.
 	const facets = Array.from(counts, ([kind, count]) => ({ kind, count }));
