@@ -573,12 +573,24 @@ impl S3Store {
                     .map_err(|_| BlobReadError::Incomplete)?,
             );
         }
-        let response = ReqwestRequest::new(&bucket, key, s3::command::Command::GetObject)
-            .await
-            .map_err(|_| BlobReadError::Incomplete)?
-            .response()
-            .await
-            .map_err(|_| BlobReadError::Incomplete)?;
+        let get = || async {
+            ReqwestRequest::new(&bucket, key, s3::command::Command::GetObject)
+                .await?
+                .response()
+                .await
+        };
+        let mut response = get().await;
+        let status = match &response {
+            Ok(reply) => reply.status().as_u16(),
+            Err(s3::error::S3Error::HttpFailWithBody(status, _)) => *status,
+            Err(_) => return Err(BlobReadError::Incomplete),
+        };
+        if matches!(status, 408 | 429 | 500..=599) {
+            drop(response);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            response = get().await;
+        }
+        let response = response.map_err(|_| BlobReadError::Incomplete)?;
         if let Some((start, end)) = range {
             if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
                 || !matches_content_range(response.headers(), start, end)
@@ -1646,6 +1658,13 @@ fn is_object_lock_xml_error(code: &str, message: &str) -> bool {
         || lm.contains("legal hold")
 }
 
+fn validate_deletion_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err("invalid S3 deletion key".into());
+    }
+    Ok(())
+}
+
 fn is_strong_s3_etag(tag: &str) -> bool {
     tag.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
@@ -1965,9 +1984,7 @@ impl S3Store {
         if_match: Option<&str>,
         timeout: std::time::Duration,
     ) -> Result<DeleteVersionOutcome, String> {
-        if key.is_empty() || key.split('/').any(|part| matches!(part, "." | "..")) {
-            return Err("invalid S3 deletion key".into());
-        }
+        validate_deletion_key(key)?;
         let mut query: Vec<(&str, &str)> = Vec::new();
         if let Some(vid) = version_id {
             if vid.trim().is_empty() {
@@ -2201,6 +2218,7 @@ impl S3Store {
         key: &str,
         timeout: std::time::Duration,
     ) -> Result<BlobDeleteOutcome, String> {
+        validate_deletion_key(key)?;
         match self.list_object_versions_exact(key, timeout).await? {
             VersionListing::Versioned(entries) => {
                 if entries.is_empty() {
@@ -2257,6 +2275,7 @@ impl S3Store {
         key: &str,
         timeout: Option<std::time::Duration>,
     ) -> Result<(), String> {
+        validate_deletion_key(key)?;
         if let Some(client) = &self.unsigned {
             let _ = self.bucket().await?;
             let mut req = client.delete(self.object_url(key)?);
@@ -3781,6 +3800,8 @@ mod tests {
 
     #[tokio::test]
     async fn delete_rejects_ambiguous_keys_and_invalid_explicit_fences_before_io() {
+        use super::{ObjectStore, DEFAULT_S3_HTTP_TIMEOUT};
+        use futures_util::FutureExt;
         use std::net::Ipv4Addr;
 
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -3795,8 +3816,18 @@ mod tests {
         };
         for key in ["", "tmp/blob-upload/./active", "tmp/blob-upload/../../key"] {
             assert_eq!(
-                delete(key, None, None).await,
-                Err("invalid S3 deletion key".into())
+                delete(key, None, None).now_or_never(),
+                Some(Err("invalid S3 deletion key".into()))
+            );
+            assert_eq!(
+                store.remove(key).now_or_never(),
+                Some(Err("invalid S3 deletion key".into()))
+            );
+            assert_eq!(
+                store
+                    .delete_blob_checked(key, DEFAULT_S3_HTTP_TIMEOUT)
+                    .now_or_never(),
+                Some(Err("invalid S3 deletion key".into()))
             );
         }
         for version in ["", " "] {
@@ -4253,6 +4284,71 @@ mod tests {
             "Mon, 2 Nov 26 25:00:00.999 GMT",
         ] {
             assert!(!super::valid_s3_object_date(bad), "should reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_blob_retries_one_transient_get_before_opening_the_body() {
+        use http_body_util::BodyExt;
+        use std::net::Ipv4Addr;
+
+        for (statuses, range, succeeds) in [
+            (&[408u16, 200][..], None, true),
+            (&[429, 206][..], Some((2, 4)), true),
+            (&[503, 206][..], Some((2, 4)), true),
+            (&[500, 503][..], None, false),
+            (&[503, 206][..], Some((1, 3)), false),
+            (&[403][..], None, false),
+            (&[404][..], Some((2, 4)), false),
+            (&[200][..], Some((2, 4)), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let store = S3Store::new(&endpoint, "mailblobs", "", "")
+                .unwrap()
+                .with_region("us-east-1".into());
+            let peer = async {
+                for &status in statuses {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let service = service_fn(|req| {
+                        assert_eq!(req.method(), hyper::Method::GET);
+                        assert_eq!(req.uri().path(), "/mailblobs/key");
+                        let expected = range.map(|(a, b)| format!("bytes={a}-{b}"));
+                        assert_eq!(
+                            req.headers().get("range").map(|v| v.to_str().unwrap()),
+                            expected.as_deref()
+                        );
+                        let mut reply = Response::builder().status(status);
+                        if status == 206 {
+                            reply = reply.header("content-range", "bytes 2-4/8");
+                        }
+                        let bytes = if status >= 400 { b"err" } else { b"xyz" };
+                        let reply = reply.body(Full::new(Bytes::from_static(bytes))).unwrap();
+                        std::future::ready(Ok::<_, std::convert::Infallible>(reply))
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                }
+            };
+            let read = async {
+                let result = store.stream_blob("key", 3, range).await;
+                if succeeds {
+                    let body = result.map_err(|_| "stream failed").unwrap();
+                    assert_eq!(body.collect().await.unwrap().to_bytes(), &b"xyz"[..]);
+                } else {
+                    assert!(matches!(result, Err(super::BlobReadError::Incomplete)));
+                }
+            };
+            tokio::time::timeout(super::DEFAULT_S3_HTTP_TIMEOUT, async {
+                tokio::join!(peer, read);
+            })
+            .await
+            .unwrap();
         }
     }
 
