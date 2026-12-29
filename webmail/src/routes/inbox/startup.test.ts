@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
+import { composeStore } from '$lib/stores/compose';
+import { EmailActionStore } from '$lib/stores/emailActionStore.svelte';
 import type { Email } from '$lib/types/jmap';
 import Inbox from './+page.svelte';
 
@@ -155,6 +157,7 @@ beforeEach(() => {
 	route.mailWork.mockResolvedValue({ list: [] });
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	if (inbox) await unmount(inbox);
 	inbox = undefined;
 	target.remove();
@@ -272,6 +275,43 @@ it('rejects missing, mismatched and ambiguous newsletter rows before navigation'
 	expect(route.goto).not.toHaveBeenCalled();
 });
 
+it('opens a trashed draft found by search in the reading pane and keeps an ordinary draft editable', async () => {
+	const compose = vi.spyOn(composeStore, 'open').mockReturnValue(null);
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	store.mailboxes = [{ id: 'bin', name: 'Trash', role: 'trash' }];
+	store.rawSearch = 'in:trash';
+	const { onOpen } = route.messageList.mock.lastCall?.[0].actions;
+	const draft = { id: 'deleted', keywords: { $draft: true }, mailboxIds: { bin: true } };
+	await onOpen(draft);
+	await tick();
+	expect(compose).not.toHaveBeenCalled();
+	expect(route.readingPane.mock.lastCall?.[0].email.id).toBe('deleted');
+
+	store.rawSearch = 'is:draft';
+	await onOpen({ ...draft, id: 'editable', mailboxIds: {} });
+	expect(compose).toHaveBeenCalledWith(expect.objectContaining({ draftId: 'editable' }));
+});
+
+it('checks the Trash action against its own row when a trashed message is selected', async () => {
+	const dispatch = vi.spyOn(EmailActionStore.prototype, 'dispatch').mockImplementation(vi.fn());
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	store.mailboxes = [{ id: 'bin', name: 'Trash', role: 'trash' }];
+	store.selectedEmail = { id: 'deleted', mailboxIds: { bin: true } };
+	store.selectedRole = 'trash';
+	const { onTrash } = route.messageList.mock.lastCall?.[0].actions;
+	await onTrash(store.selectedEmail);
+	await onTrash({ id: 'also-deleted', mailboxIds: { bin: true } });
+	expect(dispatch).not.toHaveBeenCalled();
+	const row = { id: 'other', mailboxIds: {} };
+	await onTrash(row);
+	expect(dispatch).toHaveBeenCalledTimes(1);
+	expect(dispatch).toHaveBeenCalledWith({ type: 'trash', email: row }, expect.any(Function));
+});
+
 it('binds receipt consent to the opened message and retires the request on a mailbox switch', async () => {
 	inbox = mount(Inbox, { target });
 	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
@@ -319,6 +359,26 @@ it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mai
 	await pending;
 	expect(route.toast).not.toHaveBeenCalled();
 	expect(route.loadBundles).toHaveBeenCalledTimes(1);
+});
+
+it('retires the focus action while search results remain after clearing the input', async () => {
+	const dispatch = vi.spyOn(EmailActionStore.prototype, 'dispatch').mockImplementation(vi.fn());
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const list = route.messageList.mock.lastCall?.[0];
+	const move = list.actions.onMoveFocus;
+	expect(move).toBeTypeOf('function');
+	store.rawSearch = 'in:trash';
+	await tick();
+	expect(list.actions.onMoveFocus).toBeUndefined();
+	store.appliedSearch = store.rawSearch;
+	store.rawSearch = '';
+	await tick();
+	expect(list.onFocusTab).toBeUndefined();
+	expect(list.actions.onMoveFocus).toBeUndefined();
+	await move({ id: 'first', mailboxIds: {} }, true);
+	expect(dispatch).not.toHaveBeenCalled();
 });
 
 it('withdraws the personal focus action when switching to a shared Inbox', async () => {

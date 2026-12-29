@@ -538,7 +538,7 @@
 	// Focused/Other split tabs (V078): plain Inbox view only (no tag/search), and only
 	// once the account actually has an Other tag (absent on e.g. journal mailboxes).
 	let showFocusTabs = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch && !!store.otherTagId,
+		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch && !store.appliedSearch && !!store.otherTagId,
 	);
 
 	let newsletterSenders = $derived(
@@ -605,6 +605,12 @@
 
 	let detailRead: { epoch: number; read: Promise<void> } | undefined;
 
+	function inTrash(email: Email) {
+		return store.mailboxes.some(
+			(mailbox) => mailbox.role === 'trash' && email.mailboxIds?.[mailbox.id] === true,
+		);
+	}
+
 	async function openEmail(email: Email) {
 		if (cacheUnavailable || !mountedLogin() || store.accessRevoked || store.accountOverride !== mbxParam) return;
 		bundleEpoch++;
@@ -612,7 +618,7 @@
 		const isDraft = email.keywords?.['$draft'] === true || store.mailboxes.some(
 			(mailbox) => mailbox.role === 'drafts' && email.mailboxIds?.[mailbox.id] === true,
 		);
-		if (isDraft && sharedCanMutate && !localInbox && !store.isScheduled && store.view !== 'trash') {
+		if (isDraft && sharedCanMutate && !localInbox && !store.isScheduled && store.view !== 'trash' && !inTrash(email)) {
 			const source = composeSource(email.id, store) ?? email;
 			if (!isCiphertext(source) && messagePolicy(source).kind === 'advisory') {
 				// A minimized editor may have unsaved changes and a new ID after autosave.
@@ -806,7 +812,7 @@
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
 		if (!guardMutate()) return;
-		if (store.selectedRole === 'trash') {
+		if (inTrash(target) || (store.selectedEmail?.id === target.id && store.selectedRole === 'trash')) {
 			store.error = trashReviewMessage('already_in_trash');
 			return;
 		}
@@ -1202,6 +1208,7 @@
 	// Move a row between the Focused and Other piles (V078). Optimistic + reload lives
 	// in the action store; the gateway also learns a per-sender override.
 	async function moveFocus(email: Email, focused: boolean) {
+		if (!showFocusTabs) return;
 		await mutate({ type: 'focus', email, focused },
 			() => showToast(focused ? 'Moved to Focused' : 'Moved to Other'));
 	}
@@ -1238,7 +1245,7 @@
 		onCancelScheduled: store.isScheduled ? cancelScheduledEmail : undefined,
 		// Move-to-Focused/Other is an Inbox-view action (covers both tabs); other views
 		// (sent/trash/archive/search) have no focus split, so it's omitted there.
-		onMoveFocus: !inSharedContext && store.view === 'inbox' ? moveFocus : undefined,
+		onMoveFocus: showFocusTabs ? moveFocus : undefined,
 		// Swipe-tray Snooze (QoL #2) — same snoozeEmail the reading pane uses,
 		// just given the swiped row's own email instead of the selected one.
 		onSnooze: (email, date) => snoozeEmail(date, email),
