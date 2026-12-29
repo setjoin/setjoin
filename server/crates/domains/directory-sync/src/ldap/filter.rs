@@ -184,11 +184,17 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
         if c == ')' {
             break;
         }
+        if matches!(c, '(' | '\0') || (c == '*' && kind != Some(Kind::Eq)) {
+            return None;
+        }
         match state {
             State::Attr => {
-                if c == ':' && rest.starts_with(":dn:=") {
+                let dn_prefix = rest
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(":dn:"));
+                if dn_prefix && rest.as_bytes().get(4) == Some(&b'=') {
                     (kind, dn, state, pos) = (Some(Kind::Ext), true, State::Condition, pos + 5);
-                } else if c == ':' && rest.starts_with(":dn:") {
+                } else if dn_prefix {
                     (kind, dn, state, pos) = (Some(Kind::Ext), true, State::Rule, pos + 4);
                 } else if c == ':' && rest.starts_with(":=") {
                     (kind, state, pos) = (Some(Kind::Ext), State::Condition, pos + 2);
@@ -208,8 +214,10 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
                 }
             }
             State::Rule => {
-                if c == ':' && rest.starts_with(":=") {
+                if rest.starts_with(":=") && !rule.is_empty() {
                     (state, pos) = (State::Condition, pos + 2);
+                } else if matches!(c, ':' | '=') {
+                    return None;
                 } else {
                     rule.push(c);
                     pos += c.len_utf8();
@@ -222,7 +230,8 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
             }
         }
     }
-    if pos == filter.len() {
+    if pos == filter.len() || state != State::Condition || (attribute.is_empty() && rule.is_empty())
+    {
         return None;
     }
     let kind = kind?;
@@ -323,6 +332,36 @@ mod tests {
             "(=)x",
         ] {
             assert!(compile(f).is_none(), "{f}");
+        }
+    }
+
+    #[test]
+    fn malformed_leaves_are_rejected_before_canonicalization() {
+        for invalid in [
+            "(=x)",
+            "(:=x)",
+            "(:dn:=x)",
+            "(cn:2.5.13.5)",
+            "(cn:dn:2.5.13.5=x)",
+            "(cn::=x)",
+            "(cn:dn::=x)",
+            "(&(cn=*)(sn:rule))",
+            "(cn=a(b)",
+            "(cn=a\0b)",
+            "(cn>=*)",
+        ] {
+            assert_eq!(compile(invalid), None, "{invalid:?}");
+            assert!(crate::ldap::admit_filter(invalid).is_err(), "{invalid:?}");
+        }
+        for valid in [
+            "(cn:=)",
+            "(:2.5.13.5:=x)",
+            "(cn:dn:=x)",
+            "(cn:DN:2.5.13.5:=x)",
+            r"(cn>=\2a)",
+        ] {
+            assert!(compile(valid).is_some(), "{valid}");
+            assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
         }
     }
 

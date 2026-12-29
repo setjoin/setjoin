@@ -182,10 +182,6 @@ pub enum GroupStep {
     Remove(Vec<String>),
 }
 
-fn external_ids(members: Vec<wire::Member>) -> Vec<String> {
-    members.into_iter().map(|m| m.value).collect()
-}
-
 /// Validate every step before executing the group mutation.
 pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
     let path = lower(&op.path);
@@ -194,14 +190,7 @@ pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
             "displayname" => Ok(GroupStep::Rename(
                 wire::raw_string(op.value.as_ref()).map_err(|_| invalid("displayName"))?,
             )),
-            "members" => {
-                let members = match &op.value {
-                    None => Err(()),
-                    Some(v) => wire::members(v),
-                }
-                .map_err(|_| invalid("members"))?;
-                Ok(GroupStep::Replace(external_ids(members)))
-            }
+            "members" => group_member_ids(op.value.as_ref(), true).map(GroupStep::Replace),
             _ => Err(http(
                 400,
                 format!("Unsupported PATCH path: {}", op.path),
@@ -225,7 +214,7 @@ pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
                     )
                 });
             }
-            let ids = group_member_ids(op.value.as_ref())?;
+            let ids = group_member_ids(op.value.as_ref(), false)?;
             Ok(if remove {
                 GroupStep::Remove(ids)
             } else {
@@ -240,15 +229,26 @@ pub fn group_step(op: &Op) -> Result<GroupStep, HttpError> {
     }
 }
 
-fn group_member_ids(value: Option<&serde_json::Value>) -> Result<Vec<String>, HttpError> {
-    let bad = || http(400, "Invalid value for members", "invalidValue");
-    let value = value.ok_or_else(bad)?;
-    if let Ok(list) = wire::members(value) {
-        return Ok(external_ids(list));
-    }
-    wire::member(value)
-        .map(|m| vec![m.value])
-        .map_err(|_| bad())
+fn group_member_ids(
+    value: Option<&serde_json::Value>,
+    replace: bool,
+) -> Result<Vec<String>, HttpError> {
+    use serde_json::Value;
+    let items = match value {
+        Some(Value::Array(items)) if replace || !items.is_empty() => items.as_slice(),
+        Some(item @ Value::Object(_)) if !replace => std::slice::from_ref(item),
+        _ => return Err(invalid("members")),
+    };
+    items
+        .iter()
+        .map(|item| {
+            let id = wire::member(item).map_err(|_| invalid("members"))?.value;
+            if id.trim().is_empty() {
+                return Err(invalid("members"));
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -289,6 +289,35 @@ mod tests {
         );
         assert_eq!(user.active, Some(false));
         assert_eq!(user.enterprise.unwrap().department, "Sales");
+    }
+
+    #[test]
+    fn only_an_explicit_empty_replacement_can_clear_members() {
+        for action in ["replace", "add", "remove"] {
+            let mut op = Op {
+                op: action.into(),
+                path: "members".into(),
+                value: Some(json!([])),
+            };
+            if action == "replace" {
+                assert!(matches!(group_step(&op), Ok(GroupStep::Replace(ids)) if ids.is_empty()));
+            } else {
+                assert!(group_step(&op).is_err());
+            }
+            for value in [
+                json!(null),
+                json!([{"value": "alice"}, null]),
+                json!([{"display": "Alice"}]),
+                json!([{"value": " "}]),
+            ] {
+                op.value = Some(value);
+                assert!(matches!(
+                    group_step(&op),
+                    Err(e) if e.status == 400 && e.scim_type == "invalidValue"
+                        && e.detail == "Invalid value for members"
+                ));
+            }
+        }
     }
 
     #[test]

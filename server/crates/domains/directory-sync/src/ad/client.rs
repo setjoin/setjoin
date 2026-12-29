@@ -287,6 +287,9 @@ impl AdClient {
         } else {
             vec![override_host.to_owned()]
         };
+        if hosts.is_empty() || hosts.iter().any(|host| host.trim().is_empty()) {
+            return Err(format!("AD discovery failed for {domain}: invalid server list"));
+        }
         Ok(Self {
             base_dn: domain_to_base_dn(domain),
             bind_dn: bind_dn.into(),
@@ -722,6 +725,24 @@ pub fn known_manager_subjects(users: &mut [AdUser]) -> (HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_requires_a_server_target() {
+        struct Targets(Vec<String>);
+        impl SrvResolver for Targets {
+            fn lookup<'a>(
+                &'a self,
+                _domain: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+                Box::pin(std::future::ready(Ok(self.0.clone())))
+            }
+        }
+
+        for targets in [vec![], vec![".".into()]] {
+            let result = AdClient::new("example.test", "", "", "", &Targets(targets)).await;
+            assert!(matches!(result, Err(e) if e.starts_with("AD discovery failed")));
+        }
+    }
 
     #[test]
     fn ambiguous_ad_anchor_cursor_and_disable_flag_abort_the_entry() {

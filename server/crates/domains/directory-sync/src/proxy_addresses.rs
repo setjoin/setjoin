@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-const MAX_SMTP_BYTES: usize = 254;
+pub(crate) const MAX_SMTP_BYTES: usize = 254;
 const MAX_DN_BYTES: usize = 1024;
 const MAX_PROXY_BYTES: usize = MAX_DN_BYTES + "X500:".len();
 const IMCEAEX: &str = "IMCEAEX-";
@@ -193,7 +193,7 @@ impl<'a> ProxyAddresses<'a> {
     }
 }
 
-fn is_imceaex(value: &str) -> bool {
+pub(crate) fn is_imceaex(value: &str) -> bool {
     value
         .get(..IMCEAEX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(IMCEAEX))

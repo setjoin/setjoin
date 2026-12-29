@@ -12,6 +12,7 @@
 use crate::ad_diff_planner::{MAX_ADDRESS_BYTES, MAX_PROXIES_PER_USER, MAX_TOTAL_PROXIES};
 pub use crate::dirsync_anchor_immutable_pin_guard::{Binding, Fence, Protection};
 pub use crate::dirsync_delta_cursor_guard::MAX_TTL_SECONDS;
+use crate::proxy_addresses::{is_imceaex, MAX_SMTP_BYTES};
 pub use crate::upn_suffix_allow_guard::MAX_DOMAINS;
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation};
@@ -231,14 +232,29 @@ struct Address {
     domain: Key,
 }
 
+enum Field {
+    Upn,
+    Mail,
+    Proxy,
+    Reserved,
+}
+
 impl Address {
-    fn parse(raw: &str, proxy: bool) -> Result<Self, Denial> {
+    fn parse(raw: &str, field: Field) -> Result<Self, Denial> {
         let canonical = lowercase(raw)?;
-        let value = if proxy {
-            canonical.strip_prefix("smtp:").unwrap_or(&canonical)
-        } else {
-            &canonical
+        let bare = canonical.as_str();
+        let (value, smtp) = match field {
+            Field::Upn => (bare, false),
+            Field::Mail => (bare, true),
+            Field::Proxy => (bare.strip_prefix("smtp:").unwrap_or(bare), true),
+            Field::Reserved => match bare.strip_prefix("smtp:") {
+                Some(address) => (address, true),
+                None => (bare, false),
+            },
         };
+        if smtp && (value.len() > MAX_SMTP_BYTES || is_imceaex(value)) {
+            return Err(InvalidAddress);
+        }
         let (local, domain) = value.split_once('@').ok_or(InvalidAddress)?;
         if local.len() > 64
             || local.split('.').any(|part| {
@@ -278,15 +294,18 @@ impl Floor {
             .checked_add(2)
             .ok_or(ProxyLimit)?;
         claims.try_reserve(capacity).map_err(|_| AllocationFailed)?;
-        let upn = Address::parse(request.upn, false)?;
+        let upn = Address::parse(request.upn, Field::Upn)?;
         if !self.domains.contains(&upn.domain) {
             return Err(UnverifiedDomain);
         }
         claims.insert(upn.key);
-        let mail = request.mail.into_iter().map(|raw| (raw, false));
-        let proxies = request.proxy_addresses.iter().map(|&raw| (raw, true));
-        for (raw, proxy) in mail.chain(proxies) {
-            let address = Address::parse(raw, proxy)?;
+        let mail = request.mail.into_iter().map(|raw| (raw, Field::Mail));
+        let proxies = request
+            .proxy_addresses
+            .iter()
+            .map(|&raw| (raw, Field::Proxy));
+        for (raw, field) in mail.chain(proxies) {
+            let address = Address::parse(raw, field)?;
             if !self.domains.contains(&address.domain)
                 || (!self.allow_cross_domain && address.domain != upn.domain)
             {
@@ -299,7 +318,7 @@ impl Floor {
         // Stream the trusted snapshot. It can contain unrelated domains,
         // and no owner, including the caller, gets a collision exception.
         for raw in reserved {
-            let address = Address::parse(raw, true).map_err(|err| match err {
+            let address = Address::parse(raw, Field::Reserved).map_err(|err| match err {
                 InvalidAddress => InvalidInventory,
                 other => other,
             })?;
@@ -1149,6 +1168,26 @@ mod tests {
     }
 
     #[test]
+    fn smtp_limits_do_not_reclassify_login_keys() {
+        let label = "b".repeat(63);
+        let long = format!("{}@{label}.{label}.{}", "a".repeat(64), "c".repeat(62));
+        for raw in ["imceaex-bad@example.test", long.as_str()] {
+            assert!(Address::parse(raw, Field::Upn).is_ok());
+            assert!(Address::parse(raw, Field::Reserved).is_ok());
+            for field in [Field::Mail, Field::Proxy] {
+                assert!(matches!(Address::parse(raw, field), Err(InvalidAddress)));
+            }
+            let prefixed = format!("SmTp:{raw}");
+            for field in [Field::Proxy, Field::Reserved] {
+                assert!(matches!(
+                    Address::parse(&prefixed, field),
+                    Err(InvalidAddress)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn inclusive_limits_and_zero_proxy_floor_hold_at_the_clock_boundary() {
         let mut g = guard();
         let now = MAX_UNIX_SECONDS;
@@ -1231,9 +1270,12 @@ mod tests {
         ]);
         for c in invalid {
             for raw in [format!("x{c}@example.test"), format!("x@exam{c}ple.test")] {
-                assert!(matches!(Address::parse(&raw, false), Err(InvalidAddress)));
                 assert!(matches!(
-                    Address::parse(&format!("smtp:{raw}"), true),
+                    Address::parse(&raw, Field::Upn),
+                    Err(InvalidAddress)
+                ));
+                assert!(matches!(
+                    Address::parse(&format!("smtp:{raw}"), Field::Proxy),
                     Err(InvalidAddress)
                 ));
             }

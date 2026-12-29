@@ -13,6 +13,7 @@ use crate::ad_diff_planner::{
 };
 pub use crate::dirsync_delta_cursor_guard::{Binding, Protection, MAX_TTL_SECONDS};
 pub use crate::dirsync_upn_collision_ban_guard::VerifiedDomain;
+use crate::proxy_addresses::{is_imceaex, MAX_SMTP_BYTES};
 pub use crate::upn_suffix_allow_guard::MAX_DOMAINS;
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation};
@@ -247,7 +248,9 @@ impl Floor {
         };
         let canonical = lowercase(address)?;
         let (local, domain) = canonical.split_once('@').ok_or(InvalidAddress)?;
-        if local.len() > 64
+        if address.len() > MAX_SMTP_BYTES
+            || is_imceaex(address)
+            || local.len() > 64
             || local.split('.').any(|part| {
                 part.is_empty()
                     || !part.bytes().all(|b| {
@@ -981,6 +984,39 @@ mod tests {
         };
         assert_eq!(check(&mut g, LIVE, NEW, conflict, 0), Err(Quarantined));
         assert!(g.spent.is_empty());
+    }
+
+    #[test]
+    fn smtp_claims_exclude_encapsulated_names_and_oversized_mailboxes() -> Result<(), Denial> {
+        let mut g = guard();
+        let primary = "SMTP:user@example.test";
+        assert_eq!(
+            submit(&mut g, &["SMTP:iMcEaEx-bad@example.test"]),
+            Err(InvalidAddress)
+        );
+        assert_eq!(
+            submit(&mut g, &[primary, "smtp:IMCEAEX-bad@example.test"]),
+            Err(InvalidAddress)
+        );
+        assert!(g.spent.is_empty());
+        assert_eq!(submit(&mut g, &[primary]), Ok(()));
+
+        let label = "b".repeat(63);
+        let host = format!("{label}.{label}.{}", "c".repeat(62));
+        let domain = VerifiedDomain {
+            name: &host,
+            sha256: Sha256::digest(host.as_bytes()).into(),
+            ..DOMAIN
+        };
+        let policy = Policy {
+            accepted_domains: &[domain],
+            ..POLICY
+        };
+        let floor = Floor::new(BINDING.tenant_id, policy)?;
+        let address = |n| format!("SMTP:{}@{host}", "x".repeat(n));
+        assert!(floor.proxy(&address(63)).is_ok());
+        assert!(matches!(floor.proxy(&address(64)), Err(InvalidAddress)));
+        Ok(())
     }
 
     #[test]
