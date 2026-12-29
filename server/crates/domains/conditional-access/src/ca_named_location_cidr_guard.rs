@@ -840,7 +840,10 @@ mod tests {
             g.match_peer(live, 0, PEER, 1, authorized),
             Err(InvalidLocation)
         );
-        assert_eq!(g.match_peer(LIVE, 1, PEER, 0, authorized), Err(InvalidClock));
+        assert_eq!(
+            g.match_peer(LIVE, 1, PEER, 0, authorized),
+            Err(InvalidClock)
+        );
         assert_eq!(g.match_peer(LIVE, 1, PEER, 1, authorized), Err(NotTrusted));
         assert_eq!(g.install(LIVE, &[SITE], 1, authorized), Err(InvalidCidr));
     }

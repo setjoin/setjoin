@@ -106,7 +106,9 @@ impl HoldManager {
     ) -> impl Iterator<Item = &Hold> {
         self.holds.values().filter(move |hold| {
             hold.binding.scope.mailbox_id == mailbox_id
-                && hold.release.is_none_or(|r| r.released_at_unix_seconds > now)
+                && hold
+                    .release
+                    .is_none_or(|r| r.released_at_unix_seconds > now)
         })
     }
 

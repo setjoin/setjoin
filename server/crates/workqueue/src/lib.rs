@@ -477,7 +477,10 @@ mod tests {
         let cap = Duration::from_secs(3600);
         let policy = BackoffPolicy::new(Duration::from_millis(1), cap);
         assert_eq!(policy.uncapped_base_delay(i32::MIN), policy.base);
-        assert_eq!(policy.uncapped_base_delay(22), Duration::from_millis(1 << 21));
+        assert_eq!(
+            policy.uncapped_base_delay(22),
+            Duration::from_millis(1 << 21)
+        );
         assert_eq!(policy.uncapped_base_delay(23), cap);
         assert_eq!(policy.uncapped_base_delay(i32::MAX), cap);
 

@@ -404,10 +404,9 @@ mod tests {
             ..fence()
         };
         let segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
-        let foreign = build_segment_manifest(other.recording, other.authority, &segments, |_| {
-            Some(other)
-        })
-        .unwrap();
+        let foreign =
+            build_segment_manifest(other.recording, other.authority, &segments, |_| Some(other))
+                .unwrap();
         let mut guard = guard();
         warm(&mut guard, &list);
         for name in [FIRST, SECOND] {
