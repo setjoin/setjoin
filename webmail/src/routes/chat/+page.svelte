@@ -24,7 +24,11 @@
 			if (!target) return;
 			deepLinkChannel = target.channelId;
 			deepLinkSeq = target.seq;
-			void goto(stripChatDeepLinkParams($page.url), { replaceState: true, keepFocus: true, noScroll: true });
+			void goto(stripChatDeepLinkParams($page.url), {
+				replaceState: true, keepFocus: true, noScroll: true
+			}).catch(() => {
+				// Cleanup can be cancelled by another navigation. Keep the jump and don't retry.
+			});
 		} catch {
 			/* $page/navigation may not be available in test */
 		}
