@@ -258,6 +258,33 @@ describe('Irreversible MX cutover', () => {
 		expect(button('Start wave 2')).toBeEnabled();
 	});
 
+	it('keeps MX cutover locked while another domain starts a wave', async () => {
+		const { onMxCutover, onStartBatch, rerender } = setup();
+		let resolve!: () => void;
+		onMxCutover.mockReturnValueOnce(new Promise<void>(done => { resolve = done; }));
+		await fireEvent.click(review());
+		await typeDomain();
+		await fireEvent.click(button('Confirm MX cutover'));
+
+		const other = { ...plan, domain: 'other.example.org', mxFlipAfter: 2 };
+		await rerender({ plan: other });
+		await fireEvent.click(button('Start wave 2'));
+		expect(onStartBatch).toHaveBeenCalledExactlyOnceWith({
+			domain: other.domain, revision: other.revision, wave: 2, batchId: staff.id
+		});
+		await rerender({ plan });
+		expect(screen.getByRole('status')).toHaveTextContent('Submitting');
+		expect(review()).toBeDisabled();
+
+		resolve();
+		expect(await screen.findByText(/Request submitted/)).toBeInTheDocument();
+		await rerender({ plan: { ...plan, domain: plan.domain.toUpperCase(), revision: 8 } });
+		expect(review()).toBeDisabled();
+		await rerender({ plan: other });
+		expect(button('Start wave 2')).toBeDisabled();
+		expect(onMxCutover).toHaveBeenCalledTimes(1);
+	});
+
 	it('restores the opener on Escape and cancel and forgets the typed domain', async () => {
 		const { onMxCutover } = setup();
 		await fireEvent.click(review());
@@ -303,6 +330,8 @@ describe('Irreversible MX cutover', () => {
 		expect(screen.queryByText(/private detail/)).toBeNull();
 		await rerender({ plan: { ...plan, revision: 8 } });
 		expect(review()).toBeDisabled();
+		await rerender({ plan });
+		expect(review()).toBeDisabled();
 		await rerender({ plan: { ...plan, revision: 9 } });
 		expect(review()).toBeEnabled();
 		expect(onMxCutover).toHaveBeenCalledTimes(1);
@@ -313,6 +342,8 @@ describe('Irreversible MX cutover', () => {
 		let reject!: () => void;
 		onStartBatch.mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail; }));
 		await fireEvent.click(button('Start wave 2'));
+		const earlyPoll = { ...plan, mxFlipAfter: 2, revision: 8 };
+		await rerender({ plan: earlyPoll });
 		await rerender({ plan: { ...plan, domain: 'other.example.org' } });
 		review().focus();
 		reject();
@@ -320,6 +351,11 @@ describe('Irreversible MX cutover', () => {
 		expect(review()).toHaveFocus();
 		expect(review()).toBeEnabled();
 		expect(screen.getByRole('status')).toHaveTextContent('Review the domain');
+		await rerender({ plan: earlyPoll });
+		expect(button('Start wave 2')).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('Request unconfirmed');
+		await rerender({ plan: { ...earlyPoll, revision: 9 } });
+		expect(button('Start wave 2')).toBeEnabled();
 	});
 
 	it('switches an open review and the wave list between formal Chinese and German', async () => {

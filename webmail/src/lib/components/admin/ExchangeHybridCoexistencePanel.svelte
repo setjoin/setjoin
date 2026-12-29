@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
 
 	const phases = ['planned', 'ready', 'migrating', 'blocked', 'completed'] as const;
@@ -117,7 +118,7 @@
 			if (batch.phase === 'completed') completed++;
 			rows.push({ id: batch.id, wave: batch.wave, name, mailboxCount: batch.mailboxCount, phase: batch.phase });
 		}
-		if (new Set(rows.map(row => row.id)).size !== rows.length) return 'invalid';
+		if (new SvelteSet(rows.map(row => row.id)).size !== rows.length) return 'invalid';
 		return { rows, completed, next: rows.at(completed) };
 	}
 
@@ -162,16 +163,26 @@
 		return { domain, revision, mxFlipAfter, mxTarget };
 	});
 
-	type Result = 'pending' | 'sent' | 'failed';
-	let operation = $state.raw<Checkpoint & { batchId?: string; result: Result }>();
+	type Operation = { revision: number; batchId?: string; result: 'pending' | 'sent' | 'failed' };
+	const operations = new SvelteMap<string, Operation>();
+	// Retain the highest pre-response revision even if the operator switches domains.
+	$effect.pre(() => {
+		if (!checkpoint) return;
+		const operation = operations.get(checkpoint.domain.toLowerCase());
+		if (operation?.result === 'pending' && checkpoint.revision > operation.revision) {
+			operation.revision = checkpoint.revision;
+		}
+	});
 	const result = $derived.by(() => {
-		if (!operation || operation.domain !== checkpoint?.domain || typeof waves === 'string') return;
+		if (!checkpoint || typeof waves === 'string') return;
+		const operation = operations.get(checkpoint.domain.toLowerCase());
+		if (!operation) return;
 		if (operation.result === 'pending') return 'pending';
 		// A new revision alone does not establish that the requested transition occurred.
 		const unchanged = operation.batchId
 			? waves.next?.id === operation.batchId && waves.next.phase === 'ready'
 			: checkpoint.mxTarget === 'exchange';
-		if (unchanged && (operation.result === 'sent' || operation.revision === checkpoint.revision)) {
+		if (unchanged && (operation.result === 'sent' || checkpoint.revision <= operation.revision)) {
 			return operation.result;
 		}
 	});
@@ -211,16 +222,18 @@
 	});
 
 	async function request(current: Checkpoint, send: () => void | Promise<void>, batchId?: string) {
-		const pending = { domain: current.domain, revision: current.revision, batchId, result: 'pending' } as const;
-		operation = pending;
+		const key = current.domain.toLowerCase();
+		const pending: Operation = { revision: current.revision, batchId, result: 'pending' };
+		operations.set(key, pending);
 		void tick().then(() => status?.focus());
 		try {
 			await send();
-			if (operation === pending) operation = { ...pending, result: 'sent' };
+			operations.set(key, { ...pending, result: 'sent' });
 		} catch {
 			// A refresh received before the failure cannot reconcile an uncertain request.
-			const revision = checkpoint?.domain === pending.domain ? checkpoint.revision : pending.revision;
-			if (operation === pending) operation = { ...pending, revision, result: 'failed' };
+			const revision = checkpoint?.domain.toLowerCase() === key
+				? Math.max(checkpoint.revision, pending.revision) : pending.revision;
+			operations.set(key, { ...pending, revision, result: 'failed' });
 		}
 	}
 

@@ -199,6 +199,37 @@ describe('Dual signoff', () => {
 		expect(review()).toBeDisabled();
 	});
 
+	it.each([{ runId: 'run-18' }, { authorityEpoch: 43 }])(
+		'keeps cutover locked across a fence request at another checkpoint %o',
+		async (change) => {
+			const { onCutover, onFenceChange, rerender } = setup();
+			let resolve!: () => void;
+			onCutover.mockReturnValueOnce(new Promise<void>((done) => { resolve = done; }));
+			await fireEvent.click(review());
+			await sign();
+			await fireEvent.click(button('Confirm cutover'));
+
+			const other = { ...snapshot, ...change };
+			await rerender({ snapshot: other });
+			await fireEvent.click(screen.getByRole('switch', { name: 'DAV' }));
+			expect(onFenceChange).toHaveBeenCalledExactlyOnceWith({
+				runId: other.runId, authorityEpoch: other.authorityEpoch, protocol: 'DAV', fenced: false
+			});
+			await rerender({ snapshot: { ...snapshot } });
+			expect(screen.getByRole('status')).toHaveTextContent('Waiting for confirmation');
+			expect(review()).toBeDisabled();
+			expect(screen.getByRole('switch', { name: 'DAV' })).toBeDisabled();
+
+			resolve();
+			expect(await screen.findByText(/Cutover requested/)).toBeInTheDocument();
+			await rerender({ snapshot: { ...other } });
+			expect(review()).toBeEnabled();
+			await rerender({ snapshot: { ...snapshot } });
+			expect(review()).toBeDisabled();
+			expect(onCutover).toHaveBeenCalledTimes(1);
+		}
+	);
+
 	it('requires fresh evidence after a rejected cutover and never retries automatically', async () => {
 		const { onCutover, rerender } = setup();
 		let reject!: () => void;
@@ -253,11 +284,20 @@ describe('Dual signoff', () => {
 		await fireEvent.click(review());
 		await sign();
 		await fireEvent.click(button('Confirm cutover'));
+		const earlyPoll = { ...snapshot };
+		// Reuse the same snapshot identity without creating a fresh Svelte proxy on each assignment.
+		Object.setPrototypeOf(earlyPoll, null);
+		await rerender({ snapshot: earlyPoll });
 		await rerender({ snapshot: { ...snapshot, runId: 'run-18' } });
 		reject();
 		await tick();
 		expect(review()).toBeEnabled();
 		expect(screen.getByRole('status')).toHaveTextContent('Two approvals');
+		await rerender({ snapshot: earlyPoll });
+		expect(screen.getByRole('status')).toHaveTextContent('Change unconfirmed');
+		expect(review()).toBeDisabled();
+		await rerender({ snapshot: { ...snapshot } });
+		expect(review()).toBeEnabled();
 	});
 
 	it('updates the table, phase and open dialog with the active locale', async () => {

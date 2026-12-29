@@ -104,6 +104,7 @@
 </script>
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Button, Dialog, Input, Switch } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 
@@ -140,16 +141,22 @@
 	const signed = $derived(customer.trim() !== '' && release.trim() !== '' && !duplicate);
 
 	type Result = 'pending' | 'failed' | 'refresh' | 'sent';
-	let operation = $state.raw<Checkpoint & { snapshot: MigrationSnapshot; result: Result }>();
+	const operations = new SvelteMap<string, { result: Result; snapshots: WeakSet<MigrationSnapshot> }>();
+	const checkpoint = $derived(validRun ? `${authorityEpoch}:${runId}` : undefined);
+	// A poll observed before settlement cannot reconcile the write, even after switching runs.
+	$effect.pre(() => {
+		if (!checkpoint) return;
+		const operation = operations.get(checkpoint);
+		if (operation?.result === 'pending') operation.snapshots.add(snapshot);
+	});
 	const result = $derived.by(() => {
-		if (!operation || phase !== 'Shadow' || operation.runId !== runId || operation.authorityEpoch !== authorityEpoch) {
-			return undefined;
-		}
+		if (!checkpoint || phase !== 'Shadow') return;
+		const operation = operations.get(checkpoint);
 		// Polling the same checkpoint must not allow a second request during or after a transfer.
-		if (operation.result === 'pending' || operation.result === 'sent' || operation.snapshot === snapshot) {
+		if (!operation) return;
+		if (operation.result === 'pending' || operation.result === 'sent' || operation.snapshots.has(snapshot)) {
 			return operation.result;
 		}
-		return undefined;
 	});
 	const blocker = $derived.by(() => {
 		if (result) return text[result];
@@ -172,15 +179,18 @@
 	}
 
 	async function request(change: () => Promise<void>, success: 'sent' | 'refresh') {
-		const current = { snapshot, runId, authorityEpoch, result: 'pending' } as const;
-		operation = current;
+		const key = checkpoint;
+		if (!key || result) return;
+		const snapshots = new WeakSet([snapshot]);
+		operations.set(key, { result: 'pending', snapshots });
+		let outcome: Result = success;
 		try {
 			await change();
-			if (operation === current) operation = { ...current, snapshot, result: success };
 		} catch {
-			// A poll that arrived before the failure cannot resolve an uncertain write.
-			if (operation === current) operation = { ...current, snapshot, result: 'failed' };
+			outcome = 'failed';
 		}
+		if (checkpoint === key) snapshots.add(snapshot);
+		operations.set(key, { result: outcome, snapshots });
 	}
 
 	function changeFence(protocol: Protocol, fenced: boolean) {
