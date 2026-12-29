@@ -515,7 +515,7 @@ fn inspect_zip<'a>(
         if file.encrypted() {
             return Err(MailMergeError::EncryptedEntry(name));
         }
-        if !names.insert(name.clone()) {
+        if !names.insert(name.to_ascii_lowercase()) {
             return Err(MailMergeError::DuplicateEntry(name));
         }
         declared_total = declared_total.checked_add(file.size()).ok_or(
@@ -752,6 +752,12 @@ fn parse_rels_dom(
                 part: WORKBOOK_RELS_PART.to_string(),
                 detail: "relationship without Id".to_string(),
             })?;
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return Err(MailMergeError::InvalidXml {
+                part: WORKBOOK_RELS_PART.to_string(),
+                detail: "invalid relationship Id".to_string(),
+            });
+        }
         let rel_type = child
             .attribute("Type")
             .ok_or_else(|| MailMergeError::InvalidXml {
@@ -3008,6 +3014,30 @@ mod tests {
                 limit: 10,
             }
         );
+    }
+
+    #[test]
+    fn workbook_relationship_ids_cannot_be_empty_or_contain_whitespace() {
+        for id in ["", "r Id1"] {
+            let xml = standard_rels("worksheet", "worksheets/data.xml", None).replace("rId1", id);
+            let doc = XmlDocument::parse(&xml).expect("relationship XML");
+            assert!(matches!(
+                parse_rels_dom(&doc),
+                Err(MailMergeError::InvalidXml { detail, .. }) if detail == "invalid relationship Id"
+            ));
+        }
+    }
+
+    #[test]
+    fn workbook_parts_cannot_differ_only_by_ascii_case() {
+        let bytes = build_zip(&[
+            ("xl/workbook.xml", b"first"),
+            ("XL/Workbook.xml", b"second"),
+        ]);
+        assert!(matches!(
+            inspect_zip(&bytes, &TableLimits::default()),
+            Err(MailMergeError::DuplicateEntry(name)) if name == "XL/Workbook.xml"
+        ));
     }
 
     #[test]

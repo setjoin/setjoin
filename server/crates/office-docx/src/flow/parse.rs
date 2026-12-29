@@ -445,6 +445,9 @@ fn table(n: Node<'_, '_>, budget: &mut Budget<'_>) -> Result<Table> {
 // Moving a raw paragraph out of a row or cell can silently rebind a
 // property prefix, including the one on vanish. Refuse those transfers.
 fn local_bindings(node: Node<'_, '_>) -> bool {
+    if node.has_attribute(("http://www.w3.org/XML/1998/namespace", "space")) {
+        return true;
+    }
     node.document()
         .input_text()
         .get(node.range())

@@ -777,13 +777,12 @@ fn inspect_relationships(
             continue;
         }
         let id = child.attribute("Id").unwrap_or_default();
-        if (package || images.is_some())
-            && (id.is_empty()
-                || id.len() > 256
-                || (package && id.contains(char::is_whitespace))
-                || !ids.insert(id))
+        if id.is_empty()
+            || id.contains(char::is_whitespace)
+            || ((package || images.is_some()) && id.len() > 256)
+            || !ids.insert(id)
         {
-            if !package {
+            if !package && images.is_some() {
                 return Err(OpenError::InvalidDocument(
                     "invalid or duplicate relationship Id".into(),
                 ));

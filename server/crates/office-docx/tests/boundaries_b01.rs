@@ -622,6 +622,28 @@ fn package_main_relationship_requires_one_internal_binding_and_unique_ids() {
 }
 
 #[test]
+fn document_relationship_ids_must_be_present_distinct_and_whitespace_free() {
+    for replacement in ["", r#"Id="""#, r#"Id="rId1""#, r#"Id="r Id2""#] {
+        let links = document_rels().replace(r#"Id="rId2""#, replacement);
+        let bytes = package_with_parts(
+            "<w:p/>",
+            &[("word/_rels/document.xml.rels", links.as_bytes())],
+        );
+        assert_read_only(
+            &bytes,
+            "unsupported_structure",
+            "word/_rels/document.xml.rels",
+        );
+        assert!(matches!(
+            setjoin_office_docx::flow::FlowDocument::open(&bytes),
+            Err(setjoin_office_docx::flow::FlowError::Open(
+                OpenError::InvalidDocument(_)
+            ))
+        ));
+    }
+}
+
+#[test]
 fn document_relationships_must_bind_the_parts_used_by_editors() {
     for (kind, target, xml) in [
         ("styles", "stylesWithEffects.xml", support::styles_xml()),
