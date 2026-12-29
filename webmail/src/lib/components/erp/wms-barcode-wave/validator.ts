@@ -38,6 +38,10 @@ function untracked(product: Product): boolean {
 	return product.trackLots === undefined || product.trackLots === false;
 }
 
+function validBin(bin: string): boolean {
+	return typeof bin === 'string' && bin.trim().length > 0;
+}
+
 /** Check one unit against the next open line of the selected batch. */
 export function validateScan(
 	raw: string, queue: readonly PickLine[], catalog: readonly Product[] = queue
@@ -65,11 +69,13 @@ export function validateScan(
 	// A GTIN alone cannot identify a lot or disambiguate two SKUs.
 	const gtin14 = code.padStart(14, '0');
 	if (!matchesGtin(next, gtin14) || typeof next.sku !== 'string' || !next.sku.trim()
-		|| !untracked(next) || (next.lotId !== undefined && next.lotId !== null)) {
+		|| !validBin(next.bin) || !untracked(next) || (next.lotId !== undefined && next.lotId !== null)) {
 		return { ok: false, error: 'mismatch' };
 	}
-	const matches = catalog.filter(product => matchesGtin(product, gtin14));
-	if (!matches.length || matches.some(product => product.sku !== next.sku || !untracked(product))) {
+	const conflicts = (product: Product) => matchesGtin(product, gtin14)
+		&& (product.sku !== next.sku || !untracked(product));
+	if (!catalog.some(product => matchesGtin(product, gtin14)) || catalog.some(conflicts)
+		|| (catalog !== queue && queue.some(conflicts))) {
 		return { ok: false, error: 'mismatch' };
 	}
 	return { ok: true, index, line: { ...next, picked: next.picked + 1 } };
@@ -96,7 +102,8 @@ export function previewPutaway(
 		return { kind: 'invalidQuantity' };
 	}
 
-	const fits = rules.filter(rule => rule.available >= units);
+	const fits = rules.filter(rule => validBin(rule.bin)
+		&& Number.isSafeInteger(rule.available) && rule.available >= units);
 	const exact = fits.find(rule => 'sku' in rule.match && rule.match.sku === product.sku);
 	if (exact) return { kind: 'bySku', bin: exact.bin, available: exact.available };
 
