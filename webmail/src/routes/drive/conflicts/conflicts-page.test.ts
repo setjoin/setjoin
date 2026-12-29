@@ -239,6 +239,7 @@ describe('/drive/conflicts', () => {
 		pending.resolve();
 		await pending.promise;
 		await tick();
+		await tick();
 		expect(screen.queryByRole('dialog')).toBeNull();
 		queue.set({ ...scope, current });
 		await tick();
@@ -342,6 +343,7 @@ describe('/drive/conflicts', () => {
 		expect(screen.getByRole('dialog')).toBe(dialog);
 		pending.resolve();
 		await pending.promise;
+		await tick();
 		await tick();
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});

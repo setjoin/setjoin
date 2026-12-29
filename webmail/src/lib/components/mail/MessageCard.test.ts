@@ -287,6 +287,8 @@ describe('MessageCard tracker banner (U3 Item A)', () => {
 			if (scenario === 'logout before receipt') endMailLogin();
 			approval.resolve();
 			await approval.promise;
+			await Promise.resolve();
+			await tick();
 			if (scenario === 'logout before receipt') {
 				expect(showToast).not.toHaveBeenCalled();
 				return;

@@ -249,6 +249,7 @@ describe('XLSX print area and PDF export', () => {
 		expect(submit).toBeDisabled();
 		if (outcome === 'success') pending.resolve();
 		else pending.reject(new Error('Previous sheet'));
+		await pending.promise.catch(() => {});
 		await tick();
 		expect(screen.getByRole('dialog')).toBeVisible();
 		expect(screen.queryByRole('alert')).toBeNull();

@@ -30,11 +30,14 @@
 		]);
 	}
 	let prevKey: string | undefined;
+	let prevConfig: GridPivotConfig | undefined;
 	let submission = $state.raw<{
 		binding: string;
 		phase: 'applying' | 'applied' | 'failed';
 	} | null>(null);
 	$effect.pre(() => {
+		if (config === prevConfig) return;
+		prevConfig = config;
 		const key = configKey(config);
 		const current = untrack(() => submission);
 		if (current?.binding === key && current.phase === 'failed') submission = null;

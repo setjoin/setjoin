@@ -105,12 +105,9 @@
 		findings !== null && (!findings.hasErrors || approved === review));
 
 	let prevKey: string | undefined;
-	let prevSheet: string | undefined;
 	$effect(() => {
 		const key = revoked ? 'revoked' : readOnly ? 'readOnly' : 'editable';
-		const sheetChanged = prevSheet !== undefined && activeSheet !== prevSheet;
-		prevSheet = activeSheet;
-		if (key === prevKey && !sheetChanged) return;
+		if (key === prevKey) return;
 		prevKey = key;
 		if (readOnly || revoked) approved = undefined;
 		if (revoked) {
@@ -118,9 +115,6 @@
 			customArea = '';
 			areaTouched = false;
 			headers = '';
-			failedReview = undefined;
-		} else if (sheetChanged) {
-			activeExport = undefined;
 			failedReview = undefined;
 		}
 	});
