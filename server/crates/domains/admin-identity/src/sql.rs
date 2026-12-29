@@ -2055,7 +2055,8 @@ pub const IDV2_INVENTORY_SECRETS: SqlContract = SqlContract {
     domain: "admin-identity",
     sql: "SELECT * FROM (WITH secret_rows AS (SELECT CASE WHEN starts_with(key, 'ad_sync_') THEN 'ad' WHEN starts_with(key, 'ldap_sync_') THEN 'ldap' END AS connector, \
           CASE WHEN value IS NULL OR value = 'null'::jsonb OR value = '\"\"'::jsonb THEN 'unset' \
-          WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' AND value ? 'ciphertext' THEN 'encrypted' \
+          WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' \
+          AND jsonb_typeof(value->'ciphertext') = 'string' AND value->>'ciphertext' ~ '[^[:space:]]' THEN 'encrypted' \
           ELSE 'attention_required' END AS state FROM public.system_config \
           WHERE right(key, 4) = '_enc' AND (starts_with(key, 'ad_sync_') OR starts_with(key, 'ldap_sync_'))), \
           connector_states AS (SELECT connector, CASE WHEN bool_or(state = 'attention_required') THEN 'attention_required' \
