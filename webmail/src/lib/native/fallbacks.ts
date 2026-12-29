@@ -59,8 +59,8 @@ async function share(p: SharePayload): Promise<void> {
 		await nav.share({ title: p.title, text: p.text, url: p.url });
 		return;
 	}
-	const text = [p.text, p.url].filter(Boolean).join(' ');
-	if (nav?.clipboard?.writeText) await nav.clipboard.writeText(text);
+	const text = [p.text, p.url].filter(value => value?.trim()).join(' ') || p.title;
+	if (text?.trim() && nav?.clipboard?.writeText) await nav.clipboard.writeText(text);
 }
 
 async function notify(p: NotifyPayload): Promise<void> {

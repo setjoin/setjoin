@@ -39,6 +39,19 @@ describe('web fallbacks', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('copies a title-only share and leaves the clipboard intact for empty shares', async () => {
+		const writeText = vi.fn().mockResolvedValue(undefined);
+		vi.stubGlobal('navigator', { clipboard: { writeText } });
+		try {
+			await webFallbacks.share({ title: 'Report' });
+			await webFallbacks.share({});
+			await webFallbacks.share({ title: ' ', text: '\t' });
+			expect(writeText.mock.calls).toEqual([['Report']]);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('pushRegister() returns null on web (no native push)', async () => {
 		expect(await webFallbacks.pushRegister()).toBeNull();
 	});

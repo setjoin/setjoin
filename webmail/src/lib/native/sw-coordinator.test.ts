@@ -132,15 +132,17 @@ describe('service worker generation coordinator', () => {
 		coordinator.dispose();
 	});
 
-	it('keeps watching the ready registration when an earlier lookup returns empty', async () => {
+	it.each(['returns empty', 'rejects'])('keeps watching the ready registration when an earlier lookup %s', async (outcome) => {
 		const page = setupPage();
-		page.getRegistration.mockResolvedValueOnce(undefined);
+		if (outcome === 'rejects') page.getRegistration.mockRejectedValueOnce(new Error('registration unavailable'));
+		else page.getRegistration.mockResolvedValueOnce(undefined);
 		stubCandidate();
 		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
 		try {
 			coordinator.setSafeToActivate(true);
 			expect(page.getRegistration).toHaveBeenCalledOnce();
 			await Promise.resolve();
+			expect(fetch).not.toHaveBeenCalled();
 
 			const installing = new EventTarget();
 			page.registration.installing = installing;

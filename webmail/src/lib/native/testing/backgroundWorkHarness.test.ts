@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { MAIL_SCHEMA_VERSION } from '$lib/offline/migrations';
-import { auditE5TransferTerminals, auditTransferLifecycle, createContractBridge } from './backgroundWorkHarness';
+import {
+	auditE5CrossedNetworkAttachment, auditE5GroupAnnouncer, auditE5NeverUnknown,
+	auditE5TransferTerminals, auditTransferLifecycle, createContractBridge,
+} from './backgroundWorkHarness';
+
+it('requires distinct nonblank freshness labels after trimming', () => {
+	const valid = { neverSyncedKey: 'never', unknownKey: 'unknown', unknownProjectedIdle: true, committedPairsAgree: true };
+	expect(auditE5NeverUnknown(valid).ok).toBe(true);
+	for (const unknownKey of [' ', ' never\t']) {
+		expect(auditE5NeverUnknown({ ...valid, unknownKey })).toMatchObject({
+			ok: false, cause: expect.stringContaining('freshness-keys-collapsed'),
+		});
+	}
+});
 
 describe('transfer terminal audit', () => {
 	const valid = {
@@ -16,10 +29,13 @@ describe('transfer terminal audit', () => {
 
 	it('requires distinct nonblank labels even when the available actions are correct', () => {
 		expect(auditE5TransferTerminals(valid).ok).toBe(true);
+		expect(auditE5TransferTerminals({ ...valid, expiredKey: ' expired ' }).ok).toBe(true);
 		for (const change of [
 			{ expiredKey: valid.unavailableKey },
 			{ verificationFailedKey: valid.expiredKey },
 			{ unavailableKey: valid.verificationFailedKey },
+			{ expiredKey: ' unavailable\t' },
+			{ unavailableKey: ' failed', verificationFailedKey: 'failed ' },
 			{ verificationFailedKey: ' ' },
 		]) {
 			expect(auditE5TransferTerminals({ ...valid, ...change })).toMatchObject({
@@ -33,6 +49,28 @@ describe('transfer terminal audit', () => {
 			ok: false, cause: expect.stringContaining('pause-reasons-collapsed'),
 		});
 	});
+});
+
+it('rejects duplicate announcements even for a single changed child and rejects invalid counts', () => {
+	const valid = { announcementCount: 1, changedChildren: 1, intraBandChunkAnnounced: false, phaseChangeAnnounced: true };
+	expect(auditE5GroupAnnouncer(valid).ok).toBe(true);
+	expect(auditE5GroupAnnouncer({ ...valid, announcementCount: 2 })).toMatchObject({
+		ok: false, cause: expect.stringContaining('burst-announcements'),
+	});
+	for (const count of [-1, 0.5, NaN, Infinity]) {
+		expect(auditE5GroupAnnouncer({ ...valid, announcementCount: count }).ok).toBe(false);
+		expect(auditE5GroupAnnouncer({ ...valid, changedChildren: count }).ok).toBe(false);
+	}
+});
+
+it('requires a whole count of at least four explained network and attachment combinations', () => {
+	const valid = { combinationsExplained: 4, promisedTotalDisablement: false, scopedControlsKeptSeparate: true };
+	expect(auditE5CrossedNetworkAttachment(valid).ok).toBe(true);
+	for (const combinationsExplained of [3, 4.5, NaN, Infinity]) {
+		expect(auditE5CrossedNetworkAttachment({ ...valid, combinationsExplained })).toMatchObject({
+			ok: false, cause: expect.stringContaining('positive-oracle-missing'),
+		});
+	}
 });
 
 it.each(['HTTP', 'HtTpS'])('rejects a persisted transfer URL with scheme %s without copying it into the receipt', (scheme) => {
