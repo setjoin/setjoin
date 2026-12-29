@@ -128,6 +128,19 @@ describe('Purchasing live approval', () => {
 		expect(container.childElementCount).toBe(0);
 	});
 
+	it.each(['poId', 'idempotencyKey'])('withholds approval for blank or non-string %s', async key => {
+		const data = purchasing();
+		const { rerender } = render(Page, { props: { data } });
+		expect(approve()).toBeEnabled();
+		for (const value of [' ', true]) {
+			const approval = { ...data.approval, request: { ...request } };
+			Reflect.set(key === 'poId' ? approval.request : approval, key, value);
+			await rerender({ data: { ...data, approval } });
+			expectStale();
+		}
+		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
 	it('dispatches the scoped command only once and waits for the unit response', async () => {
 		const data = purchasing();
 		const pending = Promise.withResolvers<void>();
@@ -374,6 +387,20 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender({ data: { ...data, activeCompanyId: null } });
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+	});
+
+	it.each(['raw', 'reactive'])('rejects a cyclic %s panel without rejecting shared records', async kind => {
+		const match = documents();
+		const panel = { activeCompanyId: companyId, match };
+		const cycle = { ...panel };
+		Reflect.set(cycle, 'self', cycle);
+		const data = { enabled: true, threeWayMatch: cycle };
+		const { rerender } = render(Page, { props: { data: kind === 'reactive' ? proxy(data) : data } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+
+		const shared = { ...panel, copy: match };
+		await rerender({ data: proxy({ enabled: true, threeWayMatch: shared }) });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
 	});
 
 	it.each(['revoked', 'snapshot'])('withholds inline documents when an explicit %s is unreadable', async key => {

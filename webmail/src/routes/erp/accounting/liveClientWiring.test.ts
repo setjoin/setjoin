@@ -131,6 +131,9 @@ describe('Accounting live client', () => {
 		expect(options?.signal?.aborted).toBe(false);
 		expect(options?.stillCurrent?.()).toBe(true);
 		await rerender({ data: { ...scoped(), liveClient } });
+		await rerender({ data: { ...scoped(), liveClient: { fiscalPeriodTransition } } });
+		expect(options?.signal?.aborted).toBe(false);
+		expect(options?.stillCurrent?.()).toBe(true);
 		expect(screen.getByRole('status')).toHaveTextContent('Submitting period change');
 		expect(start()).toBeDisabled();
 		await fireEvent.click(start());
@@ -139,6 +142,7 @@ describe('Accounting live client', () => {
 		await waitFor(() => {
 			expect(screen.getByRole('status')).toHaveTextContent('Closing started.');
 		});
+		await rerender({ data });
 		expect(start()).toBeDisabled();
 		await rerender({ data: { ...scoped('22', '42'), liveClient } });
 		expect(screen.getByRole('status')).toHaveTextContent('Open');

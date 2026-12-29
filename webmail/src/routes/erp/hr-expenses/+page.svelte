@@ -157,10 +157,10 @@
 		const { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor } = request;
 		if (tenantId !== context.tenantId || companyId !== context.companyId) return null;
 		if ([grossMinor, socialMinor, taxMinor, netMinor].some(
-			value => typeof value === 'number' && !Number.isSafeInteger(value)
+			value => typeof value !== 'bigint' && !Number.isSafeInteger(value)
 		)) return null;
 		return {
-			identityId, scopeKey, capabilityKey, idempotencyKey, client, send: client.payrollRunPrepare,
+			identityId, scopeKey, capabilityKey, idempotencyKey, send: client.payrollRunPrepare,
 			controller: new AbortController(),
 			request: { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor }
 		};
@@ -172,7 +172,7 @@
 		function comparable(value: unknown) {
 			return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value;
 		}
-		return a.client === b.client && a.send === b.send && a.identityId === b.identityId &&
+		return a.send === b.send && a.identityId === b.identityId &&
 			a.scopeKey === b.scopeKey && a.capabilityKey === b.capabilityKey && a.idempotencyKey === b.idempotencyKey &&
 			fields.every(key => key.endsWith('Minor')
 				? Object.is(comparable(a.request[key]), comparable(b.request[key]))
@@ -195,13 +195,13 @@
 
 	async function prepare() {
 		const current = action;
-		if (!current || (status !== 'idle' && status !== 'failed')) return;
+		if (!current || !client || (status !== 'idle' && status !== 'failed')) return;
 		const { signal } = current.controller;
 		const stillCurrent = () => !signal.aborted && action === current && sameAction(current, candidate);
 		if (!stillCurrent()) return;
 		status = 'pending';
 		try {
-			const id = await current.send.call(current.client, current.request, {
+			const id = await current.send.call(client, current.request, {
 				enabled: true, idempotencyKey: current.idempotencyKey, signal, stillCurrent
 			});
 			if (!stillCurrent()) return;
@@ -250,8 +250,8 @@
 			</section>
 		{/if}
 		<HrLeavePreview enabled snapshot={directory} />
-		<ExpenseClaimPreview enabled context={previewsAgree ? context : null} />
 		{#key directoryOwner}
+			<ExpenseClaimPreview enabled context={previewsAgree ? context : null} />
 			<ProjectTimesheets enabled scope={directoryOwner ? scope : null} {project} />
 		{/key}
 	</div>

@@ -116,8 +116,8 @@
 
 	// A new grant gets a new lifetime even when switching back to the same company.
 	const denied = new SvelteSet<string>();
-	const live = $derived(client && typeof bomEdgeAdd === 'function' && bomScope && consumptionScope && !denied.has(bomScope)
-		? { client, bomEdgeAdd, bomScope, controller: new AbortController() } : null);
+	const live = $derived(typeof bomEdgeAdd === 'function' && bomScope && consumptionScope && !denied.has(bomScope)
+		? { bomEdgeAdd, bomScope, controller: new AbortController() } : null);
 	let phase = $state<'idle' | 'pending' | 'saved' | 'failed' | 'invalid'>('idle');
 	let parent = $state('');
 	let component = $state('');
@@ -140,7 +140,7 @@
 	async function addComponent(event: SubmitEvent) {
 		event.preventDefault();
 		const current = live;
-		if (!current || busy || phase === 'saved') return;
+		if (!current || !client || busy || phase === 'saved') return;
 		if (![parent, component, quantity].every(positiveInteger) || parent === component) {
 			phase = 'invalid';
 			return;
@@ -153,7 +153,7 @@
 		const stillCurrent = () => !signal.aborted && current === live;
 		phase = 'pending';
 		try {
-			const result = await current.bomEdgeAdd.call(current.client, request, { enabled: true, signal, stillCurrent });
+			const result = await current.bomEdgeAdd.call(client, request, { enabled: true, signal, stillCurrent });
 			if (stillCurrent()) phase = result === null ? 'saved' : 'failed';
 		} catch (error) {
 			if (!stillCurrent()) return;

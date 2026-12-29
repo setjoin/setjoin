@@ -133,9 +133,11 @@ describe('manufacturing live client', () => {
 	it('submits one exact command only on request and waits for confirmation', async () => {
 		const pending = Promise.withResolvers<null>();
 		bomEdgeAdd.mockReturnValue(pending.promise);
-		render(Page, { props: { data } });
+		const { rerender } = render(Page, { props: { data } });
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 		await submit();
+		await rerender({ data: { ...data, liveClient: { bomEdgeAdd } } });
+		expect(screen.getByLabelText('Parent product ID')).toHaveValue(request.parentProductId);
 		expect(save()).toBeDisabled();
 		expect(screen.getByText('Saving component…')).toBeVisible();
 		await fireEvent.click(save());
@@ -147,6 +149,7 @@ describe('manufacturing live client', () => {
 		expect(options?.stillCurrent?.()).toBe(true);
 		await act(() => pending.resolve(null));
 		expect(await screen.findByText(/Component saved/)).toBeVisible();
+		await rerender({ data });
 		expect(save()).toBeDisabled();
 	});
 

@@ -43,10 +43,10 @@
 	});
 	const scopeKey = $derived(hasScope(scope) ? JSON.stringify(scopeFields.map(key => scope[key])) : null);
 	const denied = new SvelteSet<string>();
+	const journalCreate = $derived(ownValue(client, 'journalCreate'));
 	const live = $derived.by(() => {
-		if (!client || !scopeKey || denied.has(scopeKey)) return null;
-		const journalCreate = ownValue(client, 'journalCreate');
-		return typeof journalCreate === 'function' ? { journalCreate: journalCreate.bind(client), scopeKey } : null;
+		if (!scopeKey || denied.has(scopeKey)) return null;
+		return typeof journalCreate === 'function' ? { journalCreate, scopeKey } : null;
 	});
 
 	const copy = $derived({
@@ -89,7 +89,7 @@
 
 	async function createJournal() {
 		const current = live;
-		if (!current || !hasScope(scope) || pending || !code.trim() || !name.trim()) return;
+		if (!current || !client || !hasScope(scope) || pending || !code.trim() || !name.trim()) return;
 		const request: JournalCreateRequest = {
 			tenantId: scope.tenantId, companyId: scope.companyId,
 			code: code.trim(), name: name.trim(), journalKind: 'bank'
@@ -100,7 +100,7 @@
 		const stillCurrent = () => !signal.aborted && pending === controller && current === live;
 		phase = 'pending';
 		try {
-			const id = await current.journalCreate(request, { enabled: true, signal, stillCurrent });
+			const id = await current.journalCreate.call(client, request, { enabled: true, signal, stillCurrent });
 			if (!stillCurrent()) return;
 			if (typeof id !== 'string' || !id.trim()) {
 				phase = 'error';

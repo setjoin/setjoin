@@ -114,6 +114,15 @@ describe('Sales live confirmation', () => {
 		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
 	});
 
+	it('withholds confirmation for a cyclic order panel', () => {
+		const data = liveSales();
+		Reflect.set(data.salesOrder, 'self', data.salesOrder);
+		const { container } = render(Page, { props: { data } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
 	it.each(['revoked', 'snapshot'])('withdraws a pending inline order when %s becomes an accessor', async key => {
 		const data = liveSales();
 		const pending = Promise.withResolvers<void>();

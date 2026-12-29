@@ -152,10 +152,10 @@
 	]) : null);
 	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
 	let lifetime: AbortSignal;
+	let prevKey: { context: typeof context; transition: typeof transition } | undefined;
 	$effect.pre(() => {
-		void context;
-		void client;
-		void transition;
+		if (prevKey && prevKey.context === context && prevKey.transition === transition) return;
+		prevKey = { context, transition };
 		lifetime = getAbortSignal();
 		status = 'idle';
 	});
@@ -169,7 +169,7 @@
 		const scopeKey = view.scopeKey;
 		const source = context;
 		const signal = lifetime;
-		const stillCurrent = () => !signal.aborted && client === sender && transition === send && context === source;
+		const stillCurrent = () => !signal.aborted && transition === send && context === source;
 		const request: FiscalPeriodTransitionRequest = {
 			tenantId, companyId: view.period.companyId, periodId: view.period.id, state: 'closing'
 		};

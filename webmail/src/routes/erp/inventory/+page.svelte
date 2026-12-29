@@ -126,7 +126,7 @@
 
 		const move = own(host, 'liveMove');
 		const idempotencyKey = own(move, 'idempotencyKey');
-		if (!idempotencyKey || own(move, 'actorId') !== actorId
+		if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || own(move, 'actorId') !== actorId
 			|| own(move, 'identityId') !== identityId) return null;
 		const request = record(own(move, 'request'), 'tenantId', 'companyId', 'productId', 'warehouseId',
 			'lotId', 'moveKind', 'qtyMilli', 'unitCostMinor', 'referenceKey');
@@ -134,7 +134,7 @@
 
 		const { tenantId, companyId, productId, warehouseId, lotId, moveKind,
 			qtyMilli, unitCostMinor, referenceKey } = request;
-		if ([qtyMilli, unitCostMinor].some(value => typeof value === 'number' && !Number.isSafeInteger(value))) return null;
+		if ([qtyMilli, unitCostMinor].some(value => typeof value !== 'bigint' && !Number.isSafeInteger(value))) return null;
 		const payload: StockMovePostRequest = {
 			tenantId, companyId, productId, warehouseId, lotId, moveKind, qtyMilli, unitCostMinor, referenceKey
 		};
