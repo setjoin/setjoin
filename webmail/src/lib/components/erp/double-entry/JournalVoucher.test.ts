@@ -64,6 +64,19 @@ describe('journal voucher', () => {
 		expect(view.container.textContent).toBe('');
 	});
 
+	it('withholds the snapshot for blank Unicode scope and discards prior edits', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
+		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
+		await view.rerender({ company: { ...company, identityId: ' \u0085 ' } });
+		expect(view.container.childElementCount).toBe(0);
+		await view.rerender({ company });
+		expect(field('Account 1')).toHaveValue('1001');
+
+		const companyId = '\u200b';
+		await view.rerender({ company: { ...company, companyId }, voucher: { ...draft, companyId } });
+		expect(view.container.childElementCount).toBe(0);
+	});
+
 	it('drops the preview on an invalid calendar day and restores only the original draft', async () => {
 		const voucher = { ...draft, date: '2024-02-29' };
 		const view = render(JournalVoucher, { props: { ...access, voucher } });

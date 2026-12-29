@@ -7,7 +7,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
 	import {
-		hasLineFields, previewReversal, validateVoucher, validateVoucherHeader,
+		hasLineFields, isNonblank, previewReversal, validateVoucher, validateVoucherHeader,
 		type CompanyAccess, type ReversalMethod, type Voucher, type VoucherLine
 	} from './voucher';
 
@@ -24,8 +24,7 @@
 	const companyId = $derived(company?.status === 'active' ? company.companyId : null);
 	const identityId = $derived(company?.status === 'active' ? company.identityId : null);
 	const session = $derived.by(() => {
-		if (enabled !== true || typeof companyId !== 'string' || !companyId.trim()) return null;
-		if (typeof identityId !== 'string' || !identityId.trim()) return null;
+		if (enabled !== true || !isNonblank(companyId) || !isNonblank(identityId)) return null;
 		if (!voucher || voucher.companyId !== companyId) return null;
 		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
 		const day = validateVoucherHeader(voucher);
