@@ -21,10 +21,7 @@ pub async fn send(
     token: &str,
 ) -> bool {
     let Some(store) = store else { return false };
-    let Ok(addresses) = mailparse::addrparse(&invite.email) else {
-        return false;
-    };
-    if addresses.len() != 1 {
+    if !single_address(&invite.from) || !single_address(&invite.email) {
         return false;
     }
     let Some((_, domain)) = invite.from.rsplit_once('@') else {
@@ -56,12 +53,7 @@ pub async fn send(
             .replace('\r', "\n")
             .replace('\n', " ")
     };
-    let name = normalize(&invite.org);
-    let name = if name.is_ascii() {
-        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        qencode(&name)
-    };
+    let from = sender(&normalize(&invite.org), &invite.from);
     let subject = qencode(&normalize(&format!(
         "You've been invited to {}",
         invite.org
@@ -78,7 +70,7 @@ pub async fn send(
             .replace('\n', "\r\n")
             + "\r\n"),
     );
-    let mime=format!("From: {name} <{}>\r\nTo: <{}>\r\nSubject: {subject}\r\nMessage-ID: {message}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{body}",invite.from,invite.email,jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%a, %d %b %Y %H:%M:%S +0000"));
+    let mime=format!("From: {from}\r\nTo: <{}>\r\nSubject: {subject}\r\nMessage-ID: {message}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{body}",invite.email,jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%a, %d %b %Y %H:%M:%S +0000"));
     use sha2::{Digest, Sha256};
     let key = format!(
         "invite/{}.eml",
@@ -150,16 +142,58 @@ pub async fn put_retrying(
     }
     false
 }
+pub(crate) fn single_address(value: &str) -> bool {
+    if value.contains(['\r', '\n']) {
+        return false;
+    }
+    match mailparse::addrparse(value) {
+        Ok(list) if list.len() == 1 => matches!(&list[0], mailparse::MailAddr::Single(info)
+            if info.addr == value && info.display_name.is_none()),
+        _ => false,
+    }
+}
+
+pub(crate) fn sender(name: &str, address: &str) -> String {
+    if name.is_empty() {
+        return format!("<{address}>");
+    }
+    if name.is_ascii() {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        return format!("\"{quoted}\" <{address}>");
+    }
+    let encoded = qencode(name);
+    let last = encoded
+        .rsplit_once("\r\n")
+        .map_or("From: ".len() + encoded.len(), |(_, line)| line.len());
+    if last + 3 + address.len() > 76 {
+        format!("{encoded}\r\n <{address}>")
+    } else {
+        format!("{encoded} <{address}>")
+    }
+}
+
 pub fn qencode(value: &str) -> String {
     if value.bytes().all(|b| (32..127).contains(&b)) {
         return value.to_owned();
     }
+    // RFC 2047: allow for "Subject: " on the first line and folding whitespace
+    // thereafter. Each word must contain complete UTF-8 characters.
     let mut out = String::from("=?utf-8?q?");
-    for b in value.bytes() {
-        match b {
-            b' ' => out.push('_'),
-            33..=126 if !matches!(b, b'=' | b'?' | b'_') => out.push(b as char),
-            _ => out.push_str(&format!("={b:02X}")),
+    let mut remaining = 76 - "Subject: ".len() - 12;
+    for ch in value.chars() {
+        let literal = ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '!' | '*' | '+' | '-' | '/');
+        let size = if literal { 1 } else { 3 * ch.len_utf8() };
+        if size > remaining {
+            out.push_str("?=\r\n =?utf-8?q?");
+            remaining = 75 - 12;
+        }
+        remaining -= size;
+        if literal {
+            out.push(if ch == ' ' { '_' } else { ch });
+        } else {
+            for b in ch.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("={b:02X}"));
+            }
         }
     }
     out.push_str("?=");
@@ -181,4 +215,38 @@ pub fn expiry(value: &str) -> Option<String> {
     }
     out.push('Z');
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_headers_require_one_bare_address() {
+        assert!(single_address("member@example.org"));
+        for invalid in [
+            "Member <member@example.org>",
+            "group: member@example.org;",
+            "one@example.org, two@example.org",
+            "member@example.org\r\nBcc: other@example.org",
+        ] {
+            assert!(!single_address(invalid));
+        }
+    }
+
+    #[test]
+    fn guest_encoded_words_fold_without_splitting_utf8() {
+        let name = "東京, 研究部 📨_?=".repeat(3);
+        let subject = format!("Subject: {}", qencode(&name));
+        let from = format!("From: {}", sender(&name, "member@example.org"));
+        for header in [&subject, &from] {
+            assert!(header.contains("\r\n "));
+            assert!(header.split("\r\n").all(|line| line.len() <= 76));
+            assert!(header.contains("=2C"));
+        }
+        assert!(sender("東京東京東京", "member@example.org").ends_with("\r\n <member@example.org>"));
+        let (header, _) = mailparse::parse_header(subject.as_bytes()).unwrap();
+        assert_eq!(header.get_value(), name);
+        assert_eq!(qencode("plain subject"), "plain subject");
+    }
 }

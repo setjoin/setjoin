@@ -459,8 +459,9 @@ impl ScheduleRunner {
                 });
             }
         }
-        while set.join_next().await.is_some() {}
-        Ok(count)
+        let mut result = Ok(());
+        join_schedules(&mut set, &mut result).await;
+        result.map(|()| count)
     }
 
     /// Run continuously until `ctx.cancel` fires, draining in-flight tasks cleanly
@@ -474,17 +475,20 @@ impl ScheduleRunner {
         }
 
         let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut result = Ok(());
         let mut ticker = tokio::time::interval(self.config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             while let Some(res) = in_flight.try_join_next() {
-                let _ = res;
+                record_schedule_exit(res, &mut result);
             }
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => break,
-                Some(_) = in_flight.join_next(), if !in_flight.is_empty() => continue,
+                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    record_schedule_exit(res, &mut result);
+                }
                 _ = ticker.tick() => {
                     if ctx.cancel.is_cancelled() {
                         break;
@@ -523,15 +527,30 @@ impl ScheduleRunner {
         // lease release can hand them off immediately.
         tokio::select! {
             biased;
-            _ = async {
-                while in_flight.join_next().await.is_some() {}
-            } => {}
+            _ = join_schedules(&mut in_flight, &mut result) => {}
             _ = ctx.abort_inflight.cancelled() => {
                 in_flight.abort_all();
-                while in_flight.join_next().await.is_some() {}
+                join_schedules(&mut in_flight, &mut result).await;
             }
         }
-        Ok(())
+        result
+    }
+}
+
+async fn join_schedules(tasks: &mut JoinSet<()>, result: &mut Result<(), String>) {
+    while let Some(joined) = tasks.join_next().await {
+        record_schedule_exit(joined, result);
+    }
+}
+
+fn record_schedule_exit(
+    joined: Result<(), tokio::task::JoinError>,
+    result: &mut Result<(), String>,
+) {
+    let Err(error) = joined else { return };
+    if error.is_panic() {
+        eprintln!("worker_schedules task {} failed to join", error.id());
+        *result = Err("scheduled task failed to join".into());
     }
 }
 
@@ -979,6 +998,28 @@ fn next_due_or_retry(spec: &str, now_utc: Timestamp) -> Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn schedule_join_reports_panics_and_drains_siblings() {
+        let mut tasks = JoinSet::<()>::new();
+        tasks.spawn(async { panic!("failed schedule") });
+        let finished = CancellationToken::new();
+        let sibling = finished.clone();
+        tasks.spawn(async move {
+            tokio::task::yield_now().await;
+            sibling.cancel();
+        });
+        let mut result = Ok(());
+        join_schedules(&mut tasks, &mut result).await;
+        assert_eq!(result, Err("scheduled task failed to join".into()));
+        assert!(finished.is_cancelled());
+
+        tasks.spawn(std::future::pending());
+        tasks.abort_all();
+        let mut aborted = Ok(());
+        join_schedules(&mut tasks, &mut aborted).await;
+        assert_eq!(aborted, Ok(()));
+    }
 
     fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
         jiff::tz::Offset::UTC
