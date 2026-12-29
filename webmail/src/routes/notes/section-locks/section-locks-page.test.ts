@@ -11,8 +11,9 @@ import Page from './+page.svelte';
 import source from './+page.svelte?raw';
 
 function openPage() {
-	return renderAsUser(Page, {}, { userId: 1, accountType: 'member' }, {
-		effectiveCapabilities: { apps: { notes: true }, features: {} }
+	const email = 'member@example.test';
+	return renderAsUser(Page, {}, { userId: 1, email, accountType: 'member' }, {
+		username: email, effectiveCapabilities: { apps: { notes: true }, features: {} }
 	});
 }
 
@@ -89,6 +90,7 @@ describe('/notes/section-locks', () => {
 		['guest session', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['impersonation', () => impersonating.set(true)],
 		['missing discovery', () => jmapSession.set(null)],
+		['mismatched discovery', () => jmapSession.update(s => s && { ...s, username: 'other@example.test' })],
 		['missing capabilities', () => jmapSession.update(s => s && { ...s, effectiveCapabilities: undefined })],
 		['unrelated grant', () => jmapSession.update(s => s && {
 			...s, effectiveCapabilities: { apps: { mail: true }, features: {} }

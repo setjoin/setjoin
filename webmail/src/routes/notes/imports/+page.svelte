@@ -9,21 +9,27 @@
 	import { Button, Card, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import { createEdgeClient, type components } from '$lib/edge/client';
 	import { formatDateTime, locale, t } from '$lib/i18n';
-	import { authGeneration, user } from '$lib/stores/auth';
-	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
+	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
+	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 
 	type Batch = components['schemas']['Notes.ImportBatch'];
 	type Item = components['schemas']['Notes.ImportItem'];
 	type Review = { batch: Batch; items: Item[] };
 	const edge = createEdgeClient({ cache: 'no-store', timeoutMs: 120_000 });
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('notes'));
-	const owner = $derived(allowed
-		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision } : null);
+	const allowed = $derived(!$authInitializing && $authenticated && $sessionResolved
+		&& !$isGuestSession && !$impersonating && $user?.accountType === 'member'
+		&& $jmapSession?.username === $user.email && $effectiveCaps.enabledApps.includes('notes'));
+	const candidate = $derived(allowed
+		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() } : null);
+	let endedLogin = $state.raw<AbortSignal>();
+	const owner = $derived(candidate && !candidate.login.aborted && candidate.login !== endedLogin
+		? candidate : null);
 
 	let batches = $state.raw<Batch[]>([]);
 	let nextCursor = $state<string | null>(null);
+	const cursors = new SvelteSet<string>();
 	let review = $state.raw<Review>();
 	let loading = $state(false);
 	let failure = $state<'read' | 'refresh'>();
@@ -50,12 +56,13 @@
 	}
 
 	function validBatch(batch: Batch) {
-		return !!batch.batchId && Number.isFinite(Date.parse(batch.createdAt))
+		return typeof batch.batchId === 'string' && !!batch.batchId && batch.batchId.trim() === batch.batchId
+			&& typeof batch.createdAt === 'string' && Number.isFinite(Date.parse(batch.createdAt))
 			&& Number.isSafeInteger(batch.revision) && batch.revision > 0
 			&& Number.isSafeInteger(batch.totalItems) && batch.totalItems > 0 && batch.totalItems <= 500
-			&& Number.isSafeInteger(batch.pendingCount) && batch.pendingCount >= 0
-			&& Number.isSafeInteger(batch.invalidCount) && batch.invalidCount >= 0
-			&& Number.isSafeInteger(batch.conflictCount) && batch.conflictCount >= 0
+			&& [batch.pendingCount, batch.invalidCount, batch.conflictCount, batch.importedCount,
+				batch.duplicateCount, batch.resolvedCount, batch.skippedCount]
+				.every(count => Number.isSafeInteger(count) && count >= 0 && count <= batch.totalItems)
 			&& batch.conflictCount + batch.invalidCount + batch.pendingCount <= batch.totalItems;
 	}
 
@@ -64,6 +71,7 @@
 		session = undefined;
 		batches = [];
 		nextCursor = null;
+		cursors.clear();
 		review = undefined;
 		failure = undefined;
 		loading = false;
@@ -78,6 +86,12 @@
 
 	$effect.pre(() => {
 		if (!owner) return;
+		const { login } = owner;
+		const end = () => {
+			endedLogin = login;
+			clear();
+		};
+		login.addEventListener('abort', end, { once: true });
 		untrack(reload);
 		const off = getWebmailSyncCoordinator('member').onNotesInvalidated(reload);
 		const restore = (event: PageTransitionEvent) => {
@@ -87,6 +101,7 @@
 		window.addEventListener('pageshow', restore);
 		return () => {
 			off();
+			login.removeEventListener('abort', end);
 			window.removeEventListener('pagehide', clear);
 			window.removeEventListener('pageshow', restore);
 			clear();
@@ -103,10 +118,14 @@
 			});
 			if (!current(signal)) return;
 			if (!data || !Array.isArray(data.items) || !data.items.every(validBatch)) throw new Error();
+			const cursor = data.nextCursor;
+			if (cursor !== null && (!data.items.length || typeof cursor !== 'string'
+				|| !cursor.trim() || cursor.trim() !== cursor || cursors.has(cursor))) throw new Error();
 			const rows = [...batches, ...data.items];
 			if (new SvelteSet(rows.map(row => row.batchId)).size !== rows.length) throw new Error();
+			if (cursor !== null) cursors.add(cursor);
 			batches = rows;
-			nextCursor = data.nextCursor;
+			nextCursor = cursor;
 		} catch {
 			if (current(signal)) failure = 'read';
 		} finally {
@@ -207,7 +226,7 @@
 </script>
 
 <h1 class="sr-only">{msg('Outlook note imports', 'Outlook 便笺导入', 'Importe von Outlook-Notizen')}</h1>
-{#if allowed}
+{#if owner}
 	<div class="imports">
 		<Card title={msg('Outlook imports', 'Outlook 导入记录', 'Outlook-Importe')}>
 			{#snippet actions()}

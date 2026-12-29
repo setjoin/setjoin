@@ -8,11 +8,12 @@
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import {
-		discoveryRevision, effectiveCaps, isGuestSession, sessionResolved
+		discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved
 	} from '$lib/stores/session';
 
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
+		&& $jmapSession?.username === $user.email
 		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('notes'));
 	const owner = $derived(!checking && allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
