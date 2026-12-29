@@ -50,6 +50,13 @@ when the request includes an Inbox tag. The [V010 filter](../../../../sql/DOX.md
 applies archive, trash, spam and quarantine rules before computing total and
 page IDs. The exact Inbox shortcut remains limited to its supported shape.
 
+Pinned messages sort first. Within each group, break `receivedAt` ties by
+message ID in the same sort direction across pages. `Email/query` reports
+`canCalculateChanges` as false. The separate [query changes guard](src/jmap_query_changes_cap_guard.rs)
+counts removals and additions against one limit and requires increasing
+absolute insertion indexes. Oversized or misordered pages leave the cursor
+unchanged.
+
 `Email/changes` and the shared entity changes reducer return decimal ID
 strings. Each ID consumes a slot on its first appearance. Page at whole
 state boundaries before collapsing the selected changes. SQLSTATE
@@ -75,6 +82,21 @@ Limit snoozes to 128 per call before taking locks. Each
 exception block. Missing messages and past dates become `notUpdated` entries.
 A missing system tag or unexpected database failure aborts the batch.
 Map deterministic reducer errors through `failure::classify`.
+
+For ordinary updates the [handler](src/http/set.rs) excludes keys outside
+PostgreSQL `bigint` syntax or range before the reducer sorts IDs. After the
+state check, each rejected key gets `invalidArguments` in `notUpdated` under
+its original spelling. Valid siblings proceed. Malformed dates still fail
+the method. A call with only these rejected updates returns an empty `updated`
+object and equal states. It writes one audit row without a journal entry or push.
+
+Archive an Inbox message by setting `mailboxIds/<Inbox ID>` to null. A
+surviving label can become primary. Undo sets the same path to true,
+restoring Inbox as the primary IMAP folder while keeping intervening label
+edits. [Repeating either patch](../../../../sql/tests/jmap_email_noop_update.pg)
+on unchanged membership still returns the ID in `updated`. It preserves IMAP
+UIDs and state and emits no journal entry or push. If a whole-map Archive
+left no primary, a repeated removal leaves that label arrangement intact.
 
 `Email/recover` and `Email/purge` each use one reducer statement with the
 matching mailbox audit and `details.operation`. Use `read_paged` for

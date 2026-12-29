@@ -29,6 +29,14 @@ An unregistered method has no required capability. Its `unknownMethod`
 error and other method errors, such as invalid result references, stay
 in the ordered response and preserve earlier successful changes.
 
+HTTP and WebSocket [resolve `#argument`](src/http/ws_request.rs) within one
+request. Require strings for `resultOf`, `name` and `path`. Find the first
+earlier response with that ID, then match its name. An empty `resultOf`
+matches an empty ID. An empty `path` selects the whole result. A missing or
+null field, empty name, mismatch or unresolved path yields a per-call
+`invalidResultReference`. Supplying both `argument` and `#argument` yields
+`invalidArguments`.
+
 HTTP and WebSocket check the verified actor's `mail` entitlement on each
 mail, submission, vendor mail and message-attachment Blob call (#1527).
 Guests, denial and lookup failure yield a per-call `forbidden` before
@@ -173,6 +181,16 @@ when explicitly requested. Other mailbox reads require `read` or `full_access`.
 These grants and ownership confer [`maySetSeen`](methods.DOX.md#mail-command-contracts).
 Only ownership or `full_access` grants `maySetKeywords`.
 HTTP/1.1 responses larger than 2 KiB use chunked framing.
+
+In `Mailbox/query`, omitting `filter.parentId` includes all matching levels.
+An ID selects direct children. Both use the numeric mailbox counter.
+An explicit null selects only roots and returns `state` as `root1-<counter>`,
+including `root1-0`. For the same root filter, `Mailbox/queryChanges`
+returns empty `added` and `removed` lists only when `sinceQueryState` matches
+the current token exactly. A stale root token or a numeric token from before the
+[V036 upgrade](../../../bins/mailctl/tests/v036_upgrade.py) raises `BZ011`
+even at the same counter. On `cannotCalculateChanges`, rerun `Mailbox/query`
+to replace the cached list.
 
 `Mailbox/set` takes the mailbox lock and compares a non-null `ifInState`
 to the exact mailbox state token before calling `jmap_mailbox_set_batch`

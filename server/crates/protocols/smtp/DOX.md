@@ -140,9 +140,22 @@ ownership from the envelope, including direct addresses, aliases and catch-all
 recipients. Sort recipients by mailbox ID and apply the seven delivery feature
 settings transaction-locally. Commit all recipients in one transaction. A
 failure rolls back every copy, counter, journal row, audit row and notification.
-With audit enabled, `smtp_inbound_deliver` writes `message_delivered`.
+With audit enabled, `smtp_inbound_deliver_v2` writes `message_delivered`
+for a surviving direct delivery.
 `reducer_reply` translates typed SQLSTATE and validated HINT fields to fixed
 public replies. Never infer a business error from diagnostic prose.
+
+[Inbound routing](src/delivery.rs) compares the envelope plan across three
+READ COMMITTED snapshots taken before locking, after locking and after the
+reducers. Each check starts with `DIRECT_ROUTES`, one row per RCPT including
+duplicates. If any row is missing, discard the partial result and run
+`EXPANDED_ROUTES` on the entire envelope in a fresh snapshot. This includes
+mixed envelopes with groups or with vacation enabled for both the worker
+and a mailbox. Both queries verify alias, primary and catch-all precedence,
+lifecycle and ownership. A changed target, group member or vacation route
+allows one retry after confirmed rollback. Keep the initial 30-second
+statement and idle timeouts, three-second lock timeout and one-second
+statement timeout set by the [rule engine](../../../../sql/reducers/rule_engine_or.sql).
 
 Each accepted DATA or BDAT LAST transaction records one opaque operation in
 `rust_operation_receipts`. The worker validates one complete result from
@@ -307,6 +320,15 @@ image. [Inputs](oracle/) hold peer scripts, SQL and synthetic credentials.
 audit and notifications. [Inbound DATA](tests/support/inbound/mail.rs) checks
 that session byte counts accumulate across envelopes, including CRLF and
 original dots but excluding transparency dots and the terminator.
+
+Run `routing_rechecks_each_address_and_expands_the_whole_envelope` with
+`REQUIRE_DB=1` for stale aliases, duplicate recipients, nested groups and
+vacation suppression. In `suite_misc`, [reducer faults](tests/support/inbound/rejections.rs)
+check SQLSTATE mapping, mailbox order, malformed results and missing receipts.
+Verify the exact reply within the [eight-second peer timeout](tests/support/smtp_peer.rs)
+and no committed mailbox changes, publications, notification intents or
+receipts. Restore the live reducer even after an assertion fails.
+
 [Submission tests](tests/support/submission_contract.rs) cover counters,
 policy, queues, mailbox effects, repeated Message-IDs, receipt failures and
 both COMMIT cuts. `international_subjects_and_recipients_round_trip_through_sent`

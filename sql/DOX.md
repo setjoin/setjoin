@@ -57,16 +57,29 @@ blocks the transaction. The initial administrative load of an empty V035
 catalog removes first-load PUBLIC defaults. Only two historical Meet invokers
 can have that default when V036 itself runs. Every worker-owned definer
 requires a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`,
-`chat_channel_set_classification` or `trg_drive_worm_policy_fn`.
+`chat_channel_set_classification`, `identity_source_batch_begin` or `trg_drive_worm_policy_fn`.
 Preserve its existing grant on the worker-owned
 manifest refcount trigger. Only the app may invoke the scoped Seen command.
 Repair ordinary app and worker grants and restore the pinned function settings.
 The final matrix checks every direct grant and rejects extra settings.
 
+[Identity batch staging](REFERENCE.md#identity-batch-retries-in-v036) moves
+from app and worker access to worker-only direct execution. The SCIM wrapper
+still calls begin with five arguments. Each retry must match the entire
+accepted page, even during a partial drain. Begin never republishes a pending
+cursor on replay.
+
+For [Email/set](REFERENCE.md#jmap-email-rfc-8621-4), Archive removes the
+location and Undo restores it as primary over surviving labels. Repeating
+either patch on unchanged memberships preserves IMAP UIDs and state.
+
 The [mailbox hierarchy](REFERENCE.md#jmap-mailbox-rfc-8621-2) and
 [calendar event queries](REFERENCE.md#jmap-calendar-rfc-8621-calendar-extension)
 run under caller privileges. Validate every proposed parent after locking
-the mailbox. For bounded calendar searches, resolve the series inside
+the mailbox. Only explicit `"parentId":null` requests roots with a
+`root1-` token. A numeric token for that query requires a refresh
+(`BZ011`). Omitted and concrete parents retain numeric comparison.
+For bounded calendar searches, resolve the series inside
 the owning calendar before counting and paging masters. [ContactCard/query](reducers/jmap_contact.sql)
 orders a mailbox's contacts by display name and then numeric ID before paging.
 [Chat replay](reducers/chat_message.sql) verifies the member before rejecting
@@ -95,6 +108,8 @@ and fresh installation with two provisioning passes. Check [reservation](tests/s
 [vacation responses](tests/vacation_delivery.pg),
 [settlement](tests/smtp_outbound_settle.pg), [recovery](tests/smtp_outbound_recover.pg),
 [durability](tests/smtp_queue_durability.pg), [direct grants](tests/rls_role_model.pg),
+[identity retries](tests/identity_connector_pipeline.pg), [SCIM](tests/scim_reducers.pg),
+[mailbox queries](tests/jmap_mailbox_query_tree.pg), [Archive and Undo](tests/jmap_email_noop_update.pg),
 [contact paging](tests/jmap_contact.pg), [Seen](tests/jmap_email_set_seen.pg),
 [Chat cursors](tests/chat_seq_cursor.pg), [Drive retention](tests/drive_worm_global.pg),
 [mixed Chat attachments](tests/chat_mixed_worm.pg), [EAS policy](tests/eas_bound_policy.pg),

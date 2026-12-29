@@ -581,6 +581,12 @@ First verify the [cluster parameter grants](../docs/guides/UPGRADE.md#function-s
 for `setjoin_owner`. Keep function declarations, dispatch settings and
 runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
 
+In the [populated rehearsal](../server/bins/mailctl/tests/v036_upgrade.py),
+check the [identity batch grants and retries](#identity-batch-retries-in-v036)
+before reducer reload. Cover a partially applied page, a completed page
+and the SCIM wrapper. Verify that a cached numeric [root query](#jmap-mailbox-rfc-8621-2)
+requires a refresh even at the same mailbox counter.
+
 1. Pause submission, queue drains, scheduled release, Webcal fetches, EAS
    enrollment and wipe writers, Drive writes, Object Lock workers and
    destructive blob cleanup. Keep
@@ -844,7 +850,20 @@ Apply V011 through the direct schema runner on the standard V010 ledger (`[1..10
 - **`jmap_email_query()`** — filter: [`inAllMail`](#all-mail-v010), `inMailbox`, `text`, `from`, `to`, `cc`, `bcc`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `before`, `after`, `minSize`, `maxSize`. Sortable; paginated. Total order (#223): the sort key, then `id` in the same direction (`tests/jmap_email_query_tiebreak.pg`, 12; the Rust inbox-list read in `server/crates/domains/jmap/src/email_list.rs` uses the same order, held equal by the conformance `email_list` oracle).
 - **`jmap_email_changes(p_mailbox_id, p_since_state, p_max_changes)`** (offline #3 Part B) — real delta: queries `jmap_changes_journal` for rows newer than `p_since_state`, collapses create+update+destroy into minimal `created`/`updated`/`destroyed` sets (last-op-wins per `message_id`), applies soft `maxChanges` paging (returns `hasMoreChanges=true` when over limit — callers page forward). Raises **BZ011** (`cannotCalculateChanges`) when `p_since_state` < oldest retained row (pruned) or `p_since_state` > current (out of range), or when a `'resync'` sentinel is in the range (coarse-counter-only path forces full resync). Raises **BZ006** (`accountNotFound`) on unknown mailbox. `p_max_changes DEFAULT NULL` → no limit. `-- deps: jmap_changes_journal`.
 - **`jmap_email_set_create()`** — creates draft messages with full RFC 5322 raw message generation.
-- **`jmap_email_set_update()`** — updates keywords (`$seen`, `$flagged`, etc.) and `mailboxIds` (tag assignment). Ownership enforced in every statement. No-op means no effect (#219): a message joins the post-loop batch (one `jmap_email_state` bump + `updated` journal row + one push) only if a field or its label set actually changed; a no-op is still listed in `updated`, and an unchanged `mailboxIds` leaves `message_tags` untouched.
+- **`jmap_email_set_update()`** checks mailbox ownership for keyword and
+  `mailboxIds` changes. From Inbox, Archive sets `mailboxIds/<Inbox ID>` to
+  JSON null. A surviving user label can become primary. Undo sets that path
+  to `true`. The newly added `location` wins over the label as the primary
+  IMAP folder and restores `messages.folder_id`. Both patches use the live
+  memberships, so Undo keeps labels added since Archive and leaves removed
+  labels absent.
+  If the tags and primary flags are unchanged (#219), the reducer leaves
+  `message_tags`, IMAP UIDs and counters intact. Repeating the removal
+  after an older whole-map Archive leaves a missing primary unset.
+  The reducer acknowledges the message in `updated`. If no other field
+  changed, it contributes no state bump, journal row or push. A batch
+  with changes advances Email state once, journals each changed message and
+  sends one push. See [Archive and Undo tests](tests/jmap_email_noop_update.pg).
 - **`jmap_email_set_destroy()`** — two-step: move to Trash first; if already in Trash, soft-delete (`is_deleted = TRUE`).
 - **`jmap_email_query_deleted()`** — lists soft-deleted messages for recovery UI with pagination.
 - **`jmap_email_recover()`** — restores soft-deleted messages to Inbox with quota re-check.
@@ -899,7 +918,10 @@ synthetic databases. Keep the original [hold regression](tests/purge_deleted_mes
 ### JMAP Mailbox (RFC 8621 §2)
 
 - **`jmap_mailbox_get()`** — tag/mailbox objects with roles, rights, unread counts, share permissions.
-- **`jmap_mailbox_changes(p_mailbox_id, p_since_state, p_max_changes)`** (offline #3 Part B) — raises **BZ011** / **BZ006** correctly (pre-#3 it raised bare strings with no `USING ERRCODE`, breaking the `cannotCalculateChanges → full-resync` fallback on the mailbox path). Returns empty `created`/`updated`/`destroyed` (the coarse `'resync'` sentinel in the journal triggers BZ011 which drives a folder full-resync on the client — real folder delta is deferred). Same soft `maxChanges` paging as `jmap_email_changes`.
+- **`jmap_mailbox_changes(p_mailbox_id, p_since_state)`** uses the numeric
+  mailbox counter. An equal counter yields empty `created`, `updated` and
+  `destroyed` arrays. A different counter raises `BZ011` and an unknown
+  mailbox raises `BZ006`.
 - Mailbox/set takes the mailbox lock before changing tags. For a non-null
   `parentId`, [`jmap_mailbox_parent_valid`](reducers/jmap_mailbox.sql) requires
   an acyclic chain to a root in that mailbox. The limit is 64 levels including
@@ -907,8 +929,19 @@ synthetic databases. Keep the original [hold regression](tests/purge_deleted_mes
   detaches the tag and can repair a cycle. Rejected moves alone cause no
   state bump or notification. Destroy locks the tag before testing live
   memberships and children. See [hierarchy tests](tests/jmap_mailbox_hierarchy.pg).
-- **`jmap_mailbox_query()`** — filter by parentId, name, role, hasAnyRole, isSubscribed; sortable + paginated.
-- **`jmap_mailbox_query_changes()`** — query-state delta.
+- **`jmap_mailbox_query()`** applies `name`, `role`, `hasAnyRole` and
+  `isSubscribed` alongside the parent filter before counting and paging.
+  Omitting `parentId` allows all levels. A concrete ID selects direct
+  children. Both use numeric state, as do null and empty filters.
+  Only an explicit `"parentId":null` selects roots and returns `state` as
+  `root1-<mailbox counter>`, including `root1-0` at zero.
+- **`jmap_mailbox_query_changes()`** returns empty `added` and `removed`
+  arrays only for a matching state. Root queries require the exact current
+  token. A missing, malformed, stale or legacy numeric root token raises
+  `BZ011` (`cannotCalculateChanges`). Refresh the listing even at the same
+  counter because older root results could include descendants. Other
+  queries compare counters numerically and raise `BZ011` on mismatch.
+  See [tree queries and state checks](tests/jmap_mailbox_query_tree.pg).
 All in `reducers/jmap_mailbox.sql`.
 
 ### JMAP Thread (RFC 8621 §3)
@@ -1717,9 +1750,48 @@ All auth cases run through `sql/tests/*.pg` with the shared fixtures. They cover
 - **Journal reports** (`migrations/V030__journal_reports.sql`) — DMARC/TLS-RPT aggregate report tables.
 - **Admin audit log** (`migrations/V050__admin_audit_log.sql`) — append-only log for all admin actions.
 
+### Identity batch retries in V036
+
+V036 removes direct `setjoin_app` execution of
+[`identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)`](reducers/identity_source_batch_begin.sql).
+The only runtime role with direct access is `setjoin_worker`, which owns
+this `SECURITY DEFINER` function. Keep `PUBLIC` access revoked and the
+search path at `pg_catalog, public, pg_temp` through reload and role repair.
+The [SCIM wrapper](reducers/identity_source_scim_apply.sql) passes five
+arguments to the same function. The sixth argument defaults to `NULL::uuid`.
+The app cannot call `identity_source_batch_begin` directly with either five
+or six arguments. AD and LDAP must supply the current lease holder's UUID,
+including on retries.
+
+Begin locks the active source and verifies its generation. A fresh batch
+stores up to 500 distinct objects and a cursor of at most 4,096 bytes.
+Only the first begin publishes `pending_cursor` and its digest. For a
+`staged`, `draining`, `blocked` or `completed` batch, a begin retry must
+include the entire page under the same source and batch UUID. Order may
+change. The generation, cursor digest and count must match.
+Each stored `objectKey` must appear
+once with the original `immutableSubject` and sanitized JSON payload.
+Every entry in a completed batch must be `applied` or `quarantined`.
+
+An exact retry returns `replayed=true` without rewriting inbox rows,
+progress or either cursor. Changed membership, conflicting input or a
+different unfinished batch raises `BZ240`. Malformed entries raise
+`BZ228`. A stale source generation or lost discovery lease raises `BZ229`.
+[Resume](reducers/identity_source_batch_resume.sql) returns only pending
+keys. [Finish](reducers/identity_source_batch_finish.sql) commits the
+cursor and clears the pending cursor once all entries are terminal.
+Replaying finish returns the historical receipt and leaves a newer
+committed cursor intact. See [connector tests](tests/identity_connector_pipeline.pg).
+
 ### SCIM provisioning
 
-- **`identity_source_scim_apply()`** ([reducer](reducers/identity_source_scim_apply.sql)) applies a person under the enabled source, expected generation, request ID and external subject. A guest collision returns a blocked candidate (BZ231) without a link or new mailbox. Direct provisioning still rejects this collision with BZ221. [V006](#v006-identity-entry-points) removes the unscoped predecessor.
+- **`identity_source_scim_apply()`** ([reducer](reducers/identity_source_scim_apply.sql))
+  uses the enabled source, expected generation, request ID, external subject
+  and payload. It stages a [single-entry batch](#identity-batch-retries-in-v036)
+  keyed by the request ID, applies the entry and finishes on success in one
+  transaction. A guest collision returns a blocked candidate (BZ231) without
+  a link or new mailbox. Direct provisioning still rejects this collision
+  with BZ221. [V006](#v006-identity-entry-points) removes the unscoped predecessor.
 - **`scim_upsert_group()`** (`reducers/scim_upsert_group.sql`) — idempotent distribution group upsert: creates a `personal`-type mailbox plus a `distribution_groups` row (the satellite row is the sole group signal; the `type` column carries no role information).
 - **`scim_apply_group_members()`** (`reducers/scim_apply_group_members.sql`) — set-replace SCIM-sourced memberships (delete removed + insert new) in a single transaction.
 - **`scim_disable_user()`** (`reducers/scim_disable_user.sql`) — soft-disable a user by external id (`enabled=FALSE`). Session revocation is the **Go gateway's** job (`revokeSessions` → authserver `POST /auth/scim/disable`), not an in-DB notify — fired by both the DELETE-soft and the SCIM PATCH `active=false` paths (the shared `disableUserByID` seam).
@@ -2625,6 +2697,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
+- [V036 reducers](reducers/README.md#mail-integrity-v036) cover direct batch staging,
+  mailbox query states and the primary IMAP folder after Archive and Undo.
 - [Backup recovery](reducers/README.md#backup-recovery) covers installation identity and operator evidence.
 - [Approval governance](reducers/README.md#approval-governance) covers policy contracts, permissions and consumer-specific execution.
 - [Drive version checkouts](#drive-version-checkouts) cover per-ref saves, hard-lock rejection and soft-lock branching.
