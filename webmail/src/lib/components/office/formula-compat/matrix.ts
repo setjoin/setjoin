@@ -1,3 +1,5 @@
+import { SvelteMap } from 'svelte/reactivity';
+
 // Function packs in server/crates/spreadsheet/DOX.md. Issue numbers are not consecutive.
 export const familyIds = [
 	'X01', 'X02', 'X03', 'X04', 'X05', 'X06', 'X07', 'X08', 'X09', 'X10',
@@ -31,6 +33,10 @@ function isReport(value: unknown): value is FamilyReport {
 	if (keys.length !== 5 || !['id', 'status', 'total', 'passed', 'failed'].every(k => keys.includes(k))) {
 		return false;
 	}
+	for (const key of keys) {
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (!field || !('value' in field)) return false;
+	}
 	const { id, status, total, passed, failed } = value as Record<string, unknown>;
 	if (!familyIds.some(key => key === id) || !isCount(total) || !isCount(passed) ||
 		!isCount(failed) || passed + failed > total) return false;
@@ -49,7 +55,7 @@ function isReport(value: unknown): value is FamilyReport {
 /** An absent family has unknown counts. A malformed report invalidates the entire snapshot. */
 export function parseMatrix(input: unknown) {
 	if (!Array.isArray(input) || input.length > familyIds.length) return null;
-	const reports = new Map<FamilyId, FamilyReport>();
+	const reports = new SvelteMap<FamilyId, FamilyReport>();
 	for (const item of input) {
 		if (!isReport(item) || reports.has(item.id)) return null;
 		reports.set(item.id, item);

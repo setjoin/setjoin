@@ -23,6 +23,7 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { commentReplyTargets } from './DocxCommentThreadPanel.svelte';
+	import { uniqueRevisionIds } from './uniqueBindings';
 
 	let { items, canReview, onReview }: {
 		items: readonly DocxReviewItem[];
@@ -52,6 +53,7 @@
 	let writable = $derived(canReview && !!onReview);
 	let disabled = $derived(!writable || pending !== null);
 	const replyTargets = $derived(commentReplyTargets(items.filter(item => item.kind === 'comment')));
+	const revisions = $derived(uniqueRevisionIds(items.filter(item => item.kind !== 'comment').map(item => item.id)));
 	let visible = $derived(items.filter(item => {
 		switch (filter) {
 			case 'open': return item.kind === 'comment' && !item.resolved;
@@ -89,8 +91,14 @@
 		event.preventDefault();
 	}
 
+	function itemKey(item: DocxReviewItem, index: number) {
+		const bound = item.kind === 'comment' ? replyTargets !== undefined : revisions.has(item.id);
+		return `${item.kind}-${item.id}` + (bound ? '' : `-${index}`);
+	}
+
 	async function submit(action: DocxReviewAction, index: number) {
 		if (disabled || !onReview) return;
+		if ('revisionId' in action ? !revisions.has(action.revisionId) : !replyTargets) return;
 		pending = action;
 		failure = '';
 		notice = '';
@@ -176,7 +184,7 @@
 	{:else}
 		<button
 			type="button"
-			id="{uid}-reply-{message.id}"
+			id={allowed ? `${uid}-reply-${message.id}` : undefined}
 			class="btn btn--ghost"
 			aria-label="Reply to {message.author}"
 			disabled={disabled || !allowed}
@@ -209,8 +217,8 @@
 	</header>
 
 	<ol bind:this={list} aria-label="Review items" aria-busy={pending !== null}>
-		{#each visible as item, index (`${item.kind}-${item.id}`)}
-			{@const key = `${item.kind}-${item.id}`}
+		{#each visible as item, index (itemKey(item, index))}
+			{@const key = itemKey(item, index)}
 			{@const label = item.kind === 'comment'
 				? item.resolved ? 'Resolved comment' : 'Open comment'
 				: item.kind === 'insertion' ? 'Insertion' : 'Deletion'}
@@ -240,7 +248,7 @@
 						{#if item.replies.length}
 							{@const authors = Object.fromEntries(item.replies.map(r => [r.id, r.author]))}
 							<ol class="replies" aria-label="Replies to {item.author}">
-								{#each item.replies as child (child.id)}
+								{#each item.replies as child, i (replyTargets ? child.id : i)}
 									<li>
 										{@render attribution(child)}
 										{#if child.parentId !== item.id}
@@ -253,7 +261,7 @@
 							</ol>
 						{/if}
 						<div class="actions">
-							<button type="button" class="btn btn--secondary" {disabled}
+							<button type="button" class="btn btn--secondary" disabled={disabled || !replyTargets}
 								onclick={() => void submit({ type: item.resolved ? 'reopen' : 'resolve', commentId: item.id }, index)}>
 								{item.resolved ? 'Reopen' : 'Resolve'}
 							</button>
@@ -264,9 +272,9 @@
 							{#if item.kind === 'insertion'}<ins>{item.text}</ins>{:else}<del>{item.text}</del>{/if}
 						</p>
 						<div class="actions">
-							<button type="button" class="btn btn--secondary" {disabled}
+							<button type="button" class="btn btn--secondary" disabled={disabled || !revisions.has(item.id)}
 								onclick={() => void submit({ type: 'accept', revisionId: item.id }, index)}>Accept</button>
-							<button type="button" class="btn btn--ghost" {disabled}
+							<button type="button" class="btn btn--ghost" disabled={disabled || !revisions.has(item.id)}
 								onclick={() => void submit({ type: 'reject', revisionId: item.id }, index)}>Reject</button>
 						</div>
 					{/if}

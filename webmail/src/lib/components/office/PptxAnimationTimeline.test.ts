@@ -162,6 +162,16 @@ describe('PPTX animation timeline', () => {
 		expect(onChange).not.toHaveBeenCalled();
 	});
 
+	it.each([{ trigger: ['on-click'] }, { effect: ['entrance'] }])(
+		'blocks preview and publication of a coerced animation key %o', async change => {
+			const { onChange } = setup([title, { ...chart, ...change } as unknown as AnimationStep]);
+			expect(button('Preview sequence')).toBeDisabled();
+			expect(rows()[1]).toHaveTextContent('Check step');
+			await fireEvent.input(duration(), { target: { value: '600' } });
+			expect(onChange).not.toHaveBeenCalled();
+		}
+	);
+
 	it('withholds ambiguous animation targets until their IDs are unique again', async () => {
 		const { rerender, onChange } = setup();
 		await rerender({ targets: [...targets, { id: title.targetId, label: 'Other title' }] });

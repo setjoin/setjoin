@@ -247,6 +247,24 @@ describe('DOCX mail merge', () => {
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
+	it('invalidates a confirmed batch when its source ID becomes ambiguous', async () => {
+		const { rerender, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		const other = { ...csv, rows: [{ rowIndex: 2, cells: ['other@example.org', 'Other', ''] }] };
+		await rerender({ sources: [csv, other] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(button('Preview recipients')).toBeDisabled();
+		await rerender({ sources: [csv, other, xlsx] });
+		expect(screen.getByLabelText('Data source')).toHaveValue(xlsx.id);
+	});
+
 	it.each(['Email', 'name', ' '])('blocks ambiguous column %j even when the preview values would match', async header => {
 		const { rerender, onPrepare, onDispatch } = setup();
 		await prepare();

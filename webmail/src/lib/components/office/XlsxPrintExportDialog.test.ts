@@ -240,6 +240,34 @@ describe('XLSX print area and PDF export', () => {
 		expect(onCancel).toHaveBeenCalledOnce();
 	});
 
+	it.each(['success', 'failure'])('ignores a late export %s after the active sheet changes', async outcome => {
+		const { submit, form, onExport, rerender } = show();
+		const pending = Promise.withResolvers<void>();
+		onExport.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(submit);
+		await rerender({ activeSheet: 'Costs' });
+		expect(submit).toBeDisabled();
+		if (outcome === 'success') pending.resolve();
+		else pending.reject(new Error('Previous sheet'));
+		await tick();
+		expect(screen.getByRole('dialog')).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(form).toHaveAttribute('aria-busy', 'false');
+		expect(submit).toBeEnabled();
+		await fireEvent.click(submit);
+		expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ activeSheet: 'Costs' }));
+	});
+
+	it('clears a failed export when another sheet becomes active', async () => {
+		const { submit, onExport, rerender } = show();
+		onExport.mockRejectedValueOnce(new Error('Previous sheet'));
+		await fireEvent.click(submit);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Try again');
+		await rerender({ activeSheet: 'Costs' });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(submit).toBeEnabled();
+	});
+
 	it('keeps the revocation alert open when a pending export succeeds', async () => {
 		const { submit, form, onExport, rerender } = show();
 		const pending = Promise.withResolvers<void>();

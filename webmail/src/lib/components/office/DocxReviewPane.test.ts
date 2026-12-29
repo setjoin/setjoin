@@ -115,6 +115,34 @@ describe('DOCX review pane', () => {
 		expect(filter).toHaveFocus();
 	});
 
+	it('checks revision IDs across filters independently of comment IDs', async () => {
+		const { filter, rerender, onReview } = setup();
+		await rerender({ items: [thread, insertion, { ...deletion, id: insertion.id }] });
+		expect(button('Resolve')).toBeEnabled();
+		await fireEvent.change(filter, { target: { value: 'insertions' } });
+		for (const name of ['Accept', 'Reject']) {
+			expect(button(name)).toBeDisabled();
+			await fireEvent.click(button(name));
+		}
+		await rerender({ items: [insertion, { ...insertion, text: 'Another change' }] });
+		expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(2);
+		await rerender({ items: [{ ...insertion, id: -1 }] });
+		expect(button('Accept')).toBeDisabled();
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ items });
+		expect(button('Accept')).toBeEnabled();
+	});
+
+	it('blocks root decisions when a reply shares the root ID', async () => {
+		const { rerender, onReview } = setup();
+		await rerender({ items: [thread, { ...resolved, id: thread.replies[0].id }] });
+		expect(button('Reopen')).toBeDisabled();
+		await fireEvent.click(button('Reopen'));
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ items });
+		expect(button('Reopen')).toBeEnabled();
+	});
+
 	it('resolves and reopens the root without detaching its replies', async () => {
 		const { onReview, rerender, status } = setup();
 		await fireEvent.click(button('Resolve'));

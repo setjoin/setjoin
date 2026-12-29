@@ -117,6 +117,21 @@ describe('OfficeReviewToolbar', () => {
 		expect(button('Comments 0')).toHaveAttribute('tabindex', '0');
 	});
 
+	it('withholds decisions and navigation to repeated revision IDs until the list is unambiguous', async () => {
+		const { onReview, rerender } = setup({ revisionIds: [0, 0, 8] });
+		expect(status()).toHaveTextContent('Select a change');
+		expect(button('Accept change')).toBeDisabled();
+		expect(button('Reject change')).toBeDisabled();
+		await fireEvent.keyDown(button('Comments 3'), { altKey: true, key: 'a' });
+		await rerender({ currentRevisionId: 8 });
+		expect(button('Previous change')).toBeDisabled();
+		expect(button('Accept change')).toBeEnabled();
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ revisionIds: [0, 8] });
+		await fireEvent.click(button('Previous change'));
+		expect(onReview).toHaveBeenCalledExactlyOnceWith({ type: 'previous', revisionId: 0 });
+	});
+
 	it('keeps navigation and comments available in read-only mode while blocking decisions', async () => {
 		const { onReview } = setup({ readOnly: true });
 		expect(status()).toHaveTextContent('Read-only');

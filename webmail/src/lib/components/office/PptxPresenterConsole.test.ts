@@ -74,6 +74,14 @@ describe('PPTX presenter console', () => {
 		expect(onSlideChange).toHaveBeenCalledExactlyOnceWith(2);
 	});
 
+	it('keeps jump targets distinct by deck index when slide IDs repeat', async () => {
+		const { onSlideChange } = setup({ slides: [slides[0], { ...slides[2], id: slides[0].id }] });
+		await fireEvent.click(button('Jump to slide'));
+		await fireEvent.click(button('Slide 2 Results'));
+		expect(onSlideChange).toHaveBeenCalledExactlyOnceWith(1);
+		expect(current()).toHaveTextContent('Results');
+	});
+
 	it('navigates visible slides by deck index, updates notes and stops at both ends', async () => {
 		const { onSlideChange } = setup();
 		expect(button('Previous')).toBeDisabled();

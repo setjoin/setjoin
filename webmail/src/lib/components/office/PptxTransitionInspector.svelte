@@ -108,8 +108,12 @@
 
 	const validSlide = $derived(typeof slideId === 'string' ? !!slideId && slideId === slideId.trim()
 		: Number.isSafeInteger(slideId) && slideId > 0);
-	const source = $derived(validSlide && value !== 'unknown' && Object.hasOwn(effects, value.effect)
-		&& Object.hasOwn(effects[value.effect].variants, value.variant) ? value : null);
+	const source = $derived(validSlide && value !== 'unknown' && value != null
+		&& typeof value.effect === 'string' && Object.hasOwn(effects, value.effect)
+		&& typeof value.variant === 'string' && Object.hasOwn(effects[value.effect].variants, value.variant)
+		&& Number.isInteger(value.durationMs) && (value.advanceAfterMs === null || Number.isInteger(value.advanceAfterMs))
+		&& (value.sound === 'none' || value.sound === 'stopPrevious' ||
+			(typeof value.sound === 'object' && typeof value.sound?.relId === 'string')) ? value : null);
 	const incoming = $derived(revoked || !source ? null : $state.snapshot(source));
 
 	function sameTransition(a: PptxTransition | null, b: PptxTransition | null) {

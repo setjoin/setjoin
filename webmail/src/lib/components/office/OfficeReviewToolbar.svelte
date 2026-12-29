@@ -56,6 +56,7 @@
 	import { tick } from 'svelte';
 	import { locale } from '$lib/i18n';
 	import { Badge, Button, Spinner, nextToolbarIndex } from '$lib/components/ui';
+	import { uniqueRevisionIds } from './uniqueBindings';
 
 	interface Props {
 		family: 'word' | 'sheet';
@@ -79,7 +80,9 @@
 
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	const position = $derived(currentRevisionId === null ? -1 : revisionIds.indexOf(currentRevisionId));
+	const revisions = $derived(uniqueRevisionIds(revisionIds));
+	const position = $derived(currentRevisionId !== null && revisions.has(currentRevisionId)
+		? revisionIds.indexOf(currentRevisionId) : -1);
 	const comments = $derived(Number.isSafeInteger(commentCount) && commentCount >= 0 ? commentCount : 0);
 	const findings = $derived.by(() => {
 		const counts = { circular: 0, unresolved: 0, volatile: 0 };
@@ -116,7 +119,7 @@
 		if (readOnly && (type === 'accept' || type === 'reject')) return null;
 		const target = position + (type === 'previous' ? -1 : type === 'next' ? 1 : 0);
 		const revisionId = revisionIds[target];
-		return Number.isSafeInteger(revisionId) && revisionId >= 0 ? { type, revisionId } : null;
+		return revisions.has(revisionId) ? { type, revisionId } : null;
 	}
 
 	const commands = $derived((family === 'word' ? wordCommands : sheetCommands).map(type => ({

@@ -314,8 +314,11 @@ describe('LTSC 2024 function picker', () => {
 		});
 		const { fx, editor } = setup({ formula: '', catalog: [
 			...rows,
-			{ name: 'STDEV.S', category: 'Statistical', kind: 'built-in' },
+			{ name: 'stdev.s', category: 'Statistical', kind: 'built-in' },
 			{ name: 'STDEV', category: 'Statistical', kind: 'legacy-alias' },
+			{ name: 'ſum', category: 'Other', kind: 'built-in' },
+			{ name: 'ıf', category: 'Other', kind: 'legacy-alias' },
+			{ name: 'ß', category: 'Other', kind: 'built-in' },
 			{ name: 'PREVIEW', category: 'Other', kind: 'preview' },
 			{ name: 'CLOUD', category: 'Other', kind: 'm365-only' },
 			{ name: 'BAD()+1', category: 'Other', kind: 'built-in' }

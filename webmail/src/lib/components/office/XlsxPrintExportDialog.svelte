@@ -81,7 +81,6 @@
 	let headings = $state(false);
 	let activeExport = $state<symbol>();
 	const exporting = $derived(activeExport !== undefined);
-	let failed = $state(false);
 
 	const locked = $derived(readOnly || revoked || exporting);
 	const printArea = $derived(scope === 'custom' ? parseArea(customArea)
@@ -99,19 +98,24 @@
 	});
 
 	// Tie approval to this check and range, including replacements with the same error count.
-	const review = $derived({ activeSheet, scope, printArea, repeatHeaderRows, findings });
+	const review = $derived({ activeSheet, scope, printArea, repeatHeaderRows, findings, readOnly });
 	let approved = $state.raw<typeof review>();
+	let failedReview = $state.raw<typeof review>();
 	const canExport = $derived(open && !locked && !invalidArea && !invalidRows &&
 		findings !== null && (!findings.hasErrors || approved === review));
 
+	let prevKey: string | undefined;
 	$effect(() => {
+		const key = revoked ? 'revoked' : readOnly ? 'readOnly' : 'editable';
+		if (key === prevKey) return;
+		prevKey = key;
 		if (readOnly || revoked) approved = undefined;
 		if (revoked) {
 			activeExport = undefined;
 			customArea = '';
 			areaTouched = false;
 			headers = '';
-			failed = false;
+			failedReview = undefined;
 		}
 	});
 
@@ -146,16 +150,17 @@
 		if (scope === 'custom' && !locked) touchArea();
 		if (!canExport) return;
 		const request = Symbol();
+		const submitted = review;
 		activeExport = request;
-		failed = false;
+		failedReview = undefined;
 		try {
 			await onExport({
 				scope, activeSheet, printArea, repeatHeaderRows, scaling, orientation, gridlines, headings,
 				formulaErrorsAcknowledged: approved === review
 			});
-			if (activeExport === request && !revoked) open = false;
+			if (activeExport === request && !revoked && review === submitted) open = false;
 		} catch {
-			if (activeExport === request && !revoked) failed = true;
+			if (activeExport === request && !revoked && review === submitted) failedReview = submitted;
 		} finally {
 			if (activeExport === request) activeExport = undefined;
 		}
@@ -238,7 +243,7 @@
 						onchange={event => { approved = event.currentTarget.checked ? review : undefined; }} />
 				</div>
 			{/if}
-			{#if failed}
+			{#if failedReview === review}
 				<p role="alert">The PDF could not be exported. Try again.</p>
 			{/if}
 		{/if}

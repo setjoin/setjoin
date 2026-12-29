@@ -275,6 +275,19 @@ describe('PptxTransitionInspector', () => {
 		expect(button('Save')).toBeEnabled();
 	});
 
+	it.each([
+		{ effect: ['fade'] }, { variant: ['smooth'] }, { durationMs: '1200' }, { advanceAfterMs: undefined },
+		{ sound: 'play:rId8' }, { sound: { relId: ['rId8'] } }, { sound: null }
+	])('preserves malformed transition fields instead of coercing them into a draft %o', change => {
+		render(PptxTransitionInspector, {
+			slideId: 3, value: { ...fade, ...change } as unknown as PptxTransition,
+			sounds: [{ relId: 'rId8', name: 'Chime' }], onSave: vi.fn()
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('will be preserved');
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Apply to all' })).toBeNull();
+	});
+
 	it('requires a unique nonblank relationship for an embedded sound', async () => {
 		const onSave = vi.fn();
 		const sound = { relId: 'rId8', name: 'Chime' };

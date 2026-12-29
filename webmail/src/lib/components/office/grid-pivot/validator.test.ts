@@ -63,6 +63,15 @@ describe('pivot source and layout', () => {
 			.toMatchObject({ ok: false, field: 'value', code: 'missingField' });
 	});
 
+	it('rejects a missing or non-text header even when the column is unused', () => {
+		const fields = [...workbook.sources[0].fields];
+		Reflect.deleteProperty(fields, 3);
+		const sources = [{ range: config.source, fields }];
+		expect(validate({ filter: '' }, { sources })).toMatchObject({ ok: false, code: 'headers' });
+		Reflect.set(fields, 3, null);
+		expect(validate({ filter: '' }, { sources })).toMatchObject({ ok: false, code: 'headers' });
+	});
+
 	it('charges only body rows and checks source limits before looking up headers', () => {
 		const source = 'Rates!A1:E100001';
 		const fields = [...workbook.sources[0].fields, 'Currency'];

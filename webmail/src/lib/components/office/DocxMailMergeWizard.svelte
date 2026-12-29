@@ -44,6 +44,7 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { uniqueBindings } from './uniqueBindings';
 	import { Button, Checkbox, Dialog, pageCount, Pagination, Progress, Select, Table } from '$lib/components/ui';
 
 	let {
@@ -92,7 +93,8 @@
 	// Forget recipients on revocation without reopening an uncertain dispatch.
 	const attemptedDigests = new SvelteSet<string>();
 	const locked = $derived(readOnly || revoked || busy);
-	const source = $derived(sources.find(item => item.id === sourceId) ?? sources[0]);
+	const availableSources = $derived(uniqueBindings(sources, item => item.id));
+	const source = $derived(availableSources.find(item => item.id === sourceId) ?? availableSources[0]);
 	$effect.pre(() => {
 		if (sourceId && source?.id !== sourceId) sourceId = '';
 	});
@@ -100,7 +102,7 @@
 		return item.format === 'csv' ||
 			(item.format === 'xlsx' && typeof item.sheet === 'string' && !!item.sheet.trim());
 	}
-	const options = $derived(sources.map(item => ({
+	const options = $derived(availableSources.map(item => ({
 		value: item.id,
 		label: !supported(item) ? `${item.name} · Unsupported source`
 			: item.format === 'xlsx' ? `${item.name} · XLSX · ${item.sheet}` : `${item.name} · CSV`

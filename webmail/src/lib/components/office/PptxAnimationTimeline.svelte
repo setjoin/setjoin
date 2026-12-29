@@ -84,7 +84,8 @@
 
 	function valid(step: AnimationStep) {
 		return objects.some(t => t.id === step.targetId)
-			&& Object.hasOwn(effects, step.effect) && Object.hasOwn(triggers, step.trigger)
+			&& typeof step.effect === 'string' && Object.hasOwn(effects, step.effect)
+			&& typeof step.trigger === 'string' && Object.hasOwn(triggers, step.trigger)
 			&& timing.every(field => validTime(step[field.key], field));
 	}
 

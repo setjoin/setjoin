@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
 import { copy } from './copy';
 import { familyIds, parseMatrix, statuses, visibleRows, type FamilyReport, type MatrixView } from './matrix';
 
@@ -54,6 +55,13 @@ describe('formula qualification', () => {
 			[{ ...partial, rate: 1 }], [{ ...partial, total: 3 }],
 			[verified, { ...pending, total: Number.MAX_SAFE_INTEGER }]
 		]) expect(parseMatrix(input)).toBeNull();
+	});
+
+	it('rejects a computed qualification that changes after validation', () => {
+		let reads = 0;
+		const report = { ...unsupported, get status() { return reads++ === 0 ? 'unsupported' : 'verified'; } };
+		expect(parseMatrix([report])).toBeNull();
+		expect(reads).toBe(0);
 	});
 
 	it('rejects inconsistent qualifications and unsupported claims of calculated parity', () => {
@@ -112,7 +120,7 @@ describe('matrix views', () => {
 	it.each(['en', 'zh', 'de'] as const)('localizes every family and status in %s', language => {
 		const { names, status } = copy[language];
 		expect(Object.keys(names)).toEqual(familyIds);
-		expect(new Set(Object.values(names)).size).toBe(29);
+		expect(new SvelteSet(Object.values(names)).size).toBe(29);
 		expect(Object.keys(status)).toEqual(statuses);
 		for (const label of [...Object.values(names), ...Object.values(status)]) {
 			expect(label.trim()).not.toBe('');
