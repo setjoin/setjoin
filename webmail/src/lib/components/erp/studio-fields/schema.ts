@@ -53,9 +53,12 @@ function sameRecordData(before: unknown, after: unknown, keys: readonly string[]
 	});
 }
 
-function readDataProperty(value: object, key: PropertyKey): PropertyDescriptor | undefined {
-	const descriptor = Object.getOwnPropertyDescriptor(value, key);
-	if (!descriptor || !Object.hasOwn(descriptor, 'value')) return undefined;
+function readDataProperty(
+	value: object, key: string | number, initial: Record<string, PropertyDescriptor>
+): PropertyDescriptor | undefined {
+	if (!Object.hasOwn(initial, key)) return undefined;
+	const descriptor = initial[key];
+	if (!Object.hasOwn(descriptor, 'value') || !hasDataValue(value, key, descriptor.value)) return undefined;
 	const item: unknown = Reflect.get(value, key);
 	if (item === descriptor.value) return descriptor;
 	// Svelte can wrap rows and workflows on first read without changing their data.
@@ -79,10 +82,11 @@ function matchesRecord(value: unknown, snapshot: object): boolean {
 
 function readRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
 	if (!hasRecordShape(value, keys)) return undefined;
+	const initial = Object.getOwnPropertyDescriptors(value);
 	const record: Record<string, unknown> = Object.create(null);
 	for (const key of keys) {
 		// A proxy read can change the next property. Check each descriptor immediately before use.
-		const descriptor = readDataProperty(value, key);
+		const descriptor = readDataProperty(value, key, initial);
 		if (!descriptor) return undefined;
 		record[key] = descriptor.value;
 	}
@@ -144,7 +148,9 @@ function denseLength(input: readonly unknown[]): number | undefined {
 function validateFields(input: unknown): SchemaResult {
 	if (!Array.isArray(input)) return { ok: false, error: 'invalidField' };
 	const count = denseLength(input);
-	if (count === undefined || input.length !== count || !hasDataValue(input, 'length', count)) {
+	if (count === undefined) return { ok: false, error: 'invalidField' };
+	const initial = Object.getOwnPropertyDescriptors(input);
+	if (readDataProperty(input, 'length', initial)?.value !== count || !hasDataValue(input, 'length', count)) {
 		return { ok: false, error: 'invalidField' };
 	}
 	const fields: StudioField[] = [];
@@ -153,7 +159,7 @@ function validateFields(input: unknown): SchemaResult {
 	const seen: Partial<Record<string, true>> = Object.create(null);
 	// Read only dense data entries. Never invoke an input getter or a custom iterator.
 	for (let index = 0; index < count; index++) {
-		const descriptor = readDataProperty(input, index);
+		const descriptor = readDataProperty(input, index, initial);
 		if (!descriptor) return { ok: false, error: 'invalidField' };
 		const row = readRecord(descriptor.value, fieldKeys);
 		if (!row) return { ok: false, error: 'invalidField' };

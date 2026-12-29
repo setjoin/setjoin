@@ -149,6 +149,18 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it('rejects a sparse array truncated on the first length read', () => {
+		const rows = [field];
+		rows.length = 2;
+		const input = new Proxy(rows, {
+			get(target, key) {
+				if (key === 'length') target.length = 1;
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it.each([1, 2])('rejects company metadata in place of an array index on key scan %i', (scan) => {
 		const rows = Object.assign([field], { companyId: 'other' });
 		let reads = 0;
@@ -181,6 +193,17 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it('rejects a duplicate replaced while reading an earlier field', () => {
+		const rows: unknown[] = [];
+		rows.push(new Proxy(field, {
+			get(target, key) {
+				if (key === 'key') rows[1] = { ...field, key: 'reference' };
+				return Reflect.get(target, key);
+			}
+		}), field);
+		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it('rejects an already-read array entry replaced without changing the length', () => {
 		const rows: unknown[] = [field];
 		rows.push(new Proxy({ ...field, key: 'reference' }, {
@@ -201,6 +224,31 @@ describe('Studio schema validation', () => {
 			}
 		});
 		expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('rejects an approval workflow removed while reading the field key', () => {
+		const row = new Proxy({ ...field }, {
+			get(target, key) {
+				if (key === 'key') Reflect.set(target, 'workflow', null);
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('rejects an approval changed to a notification while reading the trigger', () => {
+		function workflow() {
+			return new Proxy({ ...field.workflow }, {
+				get(target, key) {
+					if (key === 'trigger') Reflect.set(target, 'action', 'notifyOwner');
+					return Reflect.get(target, key);
+				}
+			});
+		}
+		expect(isWorkflow(workflow())).toBe(false);
+		expect(validateSchema([{ ...field, workflow: workflow() }])).toStrictEqual({
+			ok: false, error: 'invalidWorkflow'
+		});
 	});
 
 	it('rejects a workflow action replaced by an accessor while reading the trigger', () => {

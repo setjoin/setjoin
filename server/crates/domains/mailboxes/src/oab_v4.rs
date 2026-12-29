@@ -193,6 +193,8 @@ fn validate_blocks(
         if !(1..=MAX_BLOCK_BYTES).contains(&encoded)
             || !(1..=block_max).contains(&decoded)
             || (stored && encoded != decoded)
+            // A compressed Full block needs at least the 3-bit type and 24-bit length.
+            || (source_left.is_none() && !stored && encoded < 4)
         {
             return Err(Error::InvalidBlock);
         }
@@ -928,6 +930,19 @@ mod tests {
         assert!(patch(12, 12).is_ok());
         assert_eq!(patch(13, 12), Err(Error::InvalidBlock));
         assert_eq!(patch(12, 13), Err(Error::InvalidBlock));
+    }
+
+    #[test]
+    fn compressed_full_block_must_fit_an_lzx_header() {
+        for encoded in 1..=3 {
+            let mut bytes = words(&[3, 1, 32, 12, 1, encoded, 12, 0]);
+            bytes.resize(bytes.len() + encoded as usize, 0);
+            assert_eq!(parse_lzx_header(&bytes), Err(Error::InvalidBlock));
+            assert_eq!(
+                build_manifest(7, &list(&bytes, &[])),
+                Err(Error::InvalidBlock)
+            );
+        }
     }
 
     #[test]

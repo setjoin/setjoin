@@ -270,6 +270,28 @@ describe('SalesOrderConfirmation', () => {
 		}
 	});
 
+	it('relabels a local check before a callback added to plain props can run', async () => {
+		const onConfirm = vi.fn();
+		let attached = false;
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body,
+			props: { ...draft, get onConfirm() { return attached ? onConfirm : undefined; } }
+		});
+		try {
+			await tick();
+			const check = screen.getByRole('button', { name: 'Check order' });
+			attached = true;
+			await fireEvent.click(check);
+			expect(onConfirm).not.toHaveBeenCalled();
+			await fireEvent.click(screen.getByRole('button', { name: 'Request confirmation' }));
+			expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+				orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+			});
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('allows submission after a local check but keeps the request locked across callback changes', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onConfirm = vi.fn(() => pending.promise);

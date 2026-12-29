@@ -5,7 +5,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
-	import { validateSalesOrder, type ConfirmationRequest, type SalesOrderInput } from './salesOrder';
+	import { reviewSalesOrder, type ConfirmationRequest, type SalesOrderInput } from './salesOrder';
 
 	interface Props extends SalesOrderInput {
 		/** Omit for a local review. Only a validated reference set leaves the component. */
@@ -17,24 +17,8 @@
 	let validationRevision = $state(0);
 	const view = $derived.by(() => {
 		void validationRevision;
-		const input = { enabled, access, order, fulfillment };
-		const result = validateSalesOrder(input);
-		if (!result.request || !result.review || !input.access || !input.order) {
-			return { ...result, confirmationKey: null };
-		}
-		// A grant change must refresh the review and its submission key together.
-		const { orderId, deliveryId, deliveryDate, invoiceId, currency } = result.review;
-		// Line IDs are unique. A different presentation order is still the same request.
-		const lines = input.order.lines.slice().sort((a, b) =>
-			a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0
-		);
-		const confirmationKey = JSON.stringify([
-			input.access.tenantId, input.access.companyId, input.access.identityKey, input.access.sessionGeneration,
-			input.access.canConfirmBelowCost === true,
-			orderId, deliveryId, deliveryDate, invoiceId, currency,
-			lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
-		]);
-		return { ...result, confirmationKey };
+		const { result, confirmationKey } = reviewSalesOrder({ enabled, access, order, fulfillment });
+		return { ...result, onConfirm, confirmationKey };
 	});
 	const labels = $derived(copy[$locale]);
 	const display = $derived.by(() => {
@@ -83,7 +67,7 @@
 			revision++;
 			phase = null;
 		}
-		prevHasCallback = !!onConfirm;
+		prevHasCallback = !!view.onConfirm;
 		if (prevHasCallback ? phase === 'checked' : phase === 'failed') phase = null;
 	});
 	onDestroy(() => { revision++; });
@@ -93,7 +77,7 @@
 		// Plain props can change in place without invalidating the cached review.
 		validationRevision++;
 		const request = view.request;
-		const send = onConfirm;
+		const send = view.onConfirm;
 		if (!request) return;
 		// Props can change before the displayed review and button label update.
 		if (view.confirmationKey !== prevKey || !!send !== prevHasCallback) return;
@@ -156,7 +140,7 @@
 							disabled={!canSubmit}
 							onclick={() => void submit()}
 						>
-							{onConfirm ? labels.submit : labels.check}
+							{view.onConfirm ? labels.submit : labels.check}
 						</Button>
 					{/if}
 				</div>

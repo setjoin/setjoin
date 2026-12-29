@@ -4,7 +4,7 @@
 	import { SvelteDate } from 'svelte/reactivity';
 	import { t, locale, localeCode } from '$lib/i18n';
 	import type { AvailabilityInterval, AvailabilityResult, AvailabilitySlot, AvailabilityWindow } from '$lib/types/jmap';
-	import { MINUTE, span as availabilitySpan } from './freebusy-grid/grid';
+	import { MAX_PEOPLE, MAX_WINDOW, MINUTE, span as availabilitySpan } from './freebusy-grid/grid';
 
 	let {
 		result,
@@ -28,8 +28,10 @@
 		void $locale;
 		return localeCode();
 	});
-	const windows = $derived(Array.isArray(result.windows) && result.windows.every(window => availabilitySpan(window))
-		? result.windows.map((window) => ({ ...window, people: orderedPeople(window) })) : []);
+	const windows = $derived(Array.isArray(result.windows) && result.windows.length <= 7 && result.windows.every(window => {
+		const range = availabilitySpan(window);
+		return range && range.end - range.start <= MAX_WINDOW;
+	}) ? result.windows.map((window) => ({ ...window, people: orderedPeople(window) })) : []);
 	const hasUnknown = $derived(!windows.length || !Array.isArray(result.slots) || windows.some((window) =>
 		!window.people.length || window.people.length !== windows[0].people.length ||
 		window.people.some((person) => person.state === 'unknown')
@@ -159,7 +161,7 @@
 
 	// Status, conflicts and gaps must all describe the same checked window.
 	function orderedPeople(window: AvailabilityWindow): AvailabilityWindow['people'] {
-		if (!Array.isArray(window.people) || window.people.length < labels.length ||
+		if (!Array.isArray(window.people) || window.people.length > MAX_PEOPLE || window.people.length < labels.length ||
 			window.people.some(person => !person)) return [];
 		const people = window.people.map((person) => {
 			if (person.state !== 'known' || !Array.isArray(person.busy)) {

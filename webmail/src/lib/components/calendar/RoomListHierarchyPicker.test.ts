@@ -82,6 +82,19 @@ describe('RoomListHierarchyPicker', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('No rooms match these filters.');
 	});
 
+	it('withholds malformed room details without losing valid neighbors', async () => {
+		const malformed = [
+			{ bookingPolicy: ['manual'] }, { bookingPolicy: 'other' }, { availability: ['available'] },
+			{ equipment: null }, { equipment: ['other'] }
+		].map((details, index) => ({ ...cedar, id: `invalid-${index}`, ...details })) as unknown as Room[];
+		const { results, onSelect } = setup([{
+			...buildings[0],
+			floors: [{ ...buildings[0].floors[0], rooms: [...malformed, cedar] }]
+		}]);
+		await fireEvent.click(results.getByRole('button'));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(cedar);
+	});
+
 	it('omits available rooms without a usable resource ID', () => {
 		const { results } = setup([{
 			...buildings[0],

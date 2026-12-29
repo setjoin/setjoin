@@ -92,6 +92,29 @@ describe('PdfSet WASM host startup', () => {
 		}
 	});
 
+	it.each(['authorized', 'admission', 'pageCount', 'deleteProtected', 'legalHold', 'worm', 'signed', 'metadata'])(
+		'rejects a document getter for %s without invoking it during startup', field => {
+			const read = vi.fn(() => undefined);
+			const document = Object.defineProperty({ ...options.document }, field, { enumerable: true, get: read });
+			expect(() => createWasmHostAdapter({ ...options, document })).toThrow('Rejected');
+			expect(read).not.toHaveBeenCalled();
+		}
+	);
+
+	it('rejects an undefined data property replaced by a getter during budget reads', () => {
+		const document = { ...options.document, metadata: undefined };
+		const read = vi.fn(() => undefined);
+		const budget = {
+			...options.budget,
+			get timeoutMs() {
+				Object.defineProperty(document, 'metadata', { get: read });
+				return options.budget.timeoutMs;
+			}
+		};
+		expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it.each(['ReadOnly', 'Rejected'] as const)('rejects a downgrade to %s while reading the tile', admission => {
 		const document = { ...options.document };
 		const tile = {

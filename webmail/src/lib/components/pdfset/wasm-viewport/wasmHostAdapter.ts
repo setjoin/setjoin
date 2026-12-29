@@ -57,6 +57,13 @@ function requireRendererPolicy(options: WasmHostOptions) {
 	if (!zeroEgress(Object.getOwnPropertyDescriptor(options, 'rendererCsp')?.value)) throw new Error('InvalidCsp');
 }
 
+function hasOnlyDataProperties(document: object): boolean {
+	return Reflect.ownKeys(document).every(key => {
+		const field = Object.getOwnPropertyDescriptor(document, key);
+		return field !== undefined && Object.hasOwn(field, 'value');
+	});
+}
+
 /**
  * Offline qualification only. The trusted dispatcher must bind this memory as
  * the module's sole linear memory and listen for channelSignal until close.
@@ -65,8 +72,9 @@ function requireRendererPolicy(options: WasmHostOptions) {
 export function createWasmHostAdapter(options: WasmHostOptions = { enabled: false }) {
 	requireRendererPolicy(options);
 	const { document } = options;
+	if (!document || typeof document !== 'object' || !hasOnlyDataProperties(document)) throw new Error('Rejected');
 	const { admission } = pdfAdmissionState(document);
-	if (!document || admission === 'Rejected') throw new Error('Rejected');
+	if (admission === 'Rejected') throw new Error('Rejected');
 	const version = { ...document, admission };
 	const { budget, wasmPath, integrity, tile, textLayer } = options;
 	const view = viewportModel({ enabled: true, wasmPath, integrity, tile, textLayer });
@@ -74,7 +82,8 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	if (!budget) throw new Error('InvalidBudget');
 	const { memoryPages, timeoutMs } = budget;
 	// Reading viewport inputs and copying the version can synchronously change policy or grants.
-	if (options.document !== document || pdfAdmissionState(document).admission !== admission
+	if (options.document !== document || !hasOnlyDataProperties(document)
+		|| pdfAdmissionState(document).admission !== admission
 		|| Object.getOwnPropertyDescriptor(document, 'authorized')?.value !== true
 		|| VERSION_FIELDS.some(key => !Object.is(
 			Object.getOwnPropertyDescriptor(document, key)?.value,
