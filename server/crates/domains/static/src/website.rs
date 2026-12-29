@@ -175,12 +175,11 @@ pub struct Representation {
 }
 
 fn encoding_weight(parameter: &str) -> f64 {
-    let Some((key, value)) = parameter.split_once('=') else {
+    let Some(value) = parameter.trim_matches([' ', '\t']).strip_prefix("q=") else {
         return 0.;
     };
-    let value = value.trim();
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if key.trim() != "q" || fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return 0.;
     }
     match whole {
