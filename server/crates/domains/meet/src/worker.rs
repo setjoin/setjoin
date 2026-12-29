@@ -41,7 +41,7 @@ const RECORDING_BYTES: std::ops::RangeInclusive<u64> = 1..=i64::MAX as u64;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ReconcileRecording {
     pub id: i64,
     pub state: String,
@@ -298,6 +298,7 @@ pub struct MeetReconcileRunner<DB, S> {
     pub store: Option<S>,
     absent: Mutex<HashMap<String, BreakoutAssignment>>,
     untimed_egress: Mutex<HashMap<String, Instant>>,
+    empty_staging: Mutex<HashMap<ReconcileRecording, Instant>>,
 }
 
 fn warn(what: &str, error: impl std::fmt::Display) {
@@ -366,6 +367,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             store,
             absent: Mutex::new(HashMap::new()),
             untimed_egress: Mutex::new(HashMap::new()),
+            empty_staging: Mutex::new(HashMap::new()),
         }
     }
 
@@ -489,6 +491,10 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 
     async fn reconcile_egress(&self) {
+        // Only consecutive, confirmed empty observations carry grace forward.
+        let previous_empty = std::mem::take(
+            &mut *self.empty_staging.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         let live = match self.livekit.list_egress().await {
             Ok(l) => l,
             Err(()) => return warn("ListEgress failed", "twirp"),
@@ -508,6 +514,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             Err(e) => return warn("reconcile query failed", e),
         };
         let mut known = HashSet::new();
+        let mut empty = HashMap::new();
         for row in &rows {
             known.insert(row.egress_id.clone());
             if row.state == "stopping" && active.contains(row.egress_id.as_str()) {
@@ -529,6 +536,14 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                     }
                 };
                 let info = match size {
+                    Some(0) => {
+                        let Some(failure) =
+                            empty_staging_failure(row, &previous_empty, &mut empty, observed)
+                        else {
+                            continue;
+                        };
+                        failure
+                    }
                     Some(n) if !RECORDING_BYTES.contains(&n) => {
                         warn("invalid staging recording size", row.id);
                         continue;
@@ -550,6 +565,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 }
             }
         }
+        *self.empty_staging.lock().unwrap_or_else(|e| e.into_inner()) = empty;
         let orphans = overdue_egress(
             &live,
             &known,
@@ -1004,6 +1020,24 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 }
 
+fn empty_staging_failure(
+    row: &ReconcileRecording,
+    previous: &HashMap<ReconcileRecording, Instant>,
+    empty: &mut HashMap<ReconcileRecording, Instant>,
+    observed: Instant,
+) -> Option<String> {
+    // Start at the first empty HEAD, but require a fresh ListEgress after grace.
+    let first = previous.get(row).copied();
+    empty.insert(row.clone(), first.unwrap_or_else(Instant::now));
+    if observed.duration_since(first?) < Duration::from_secs(REQUESTED_GRACE as u64) {
+        return None;
+    }
+    Some(
+        r#"{"status":"EGRESS_FAILED","error":"staging object remained empty after egress ended"}"#
+            .to_owned(),
+    )
+}
+
 fn overdue_egress<'a>(
     live: &'a [(String, bool, i64)],
     known: &HashSet<String>,
@@ -1082,6 +1116,33 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_empty_staging_fails_only_after_grace_for_the_same_recording() {
+        let row = ReconcileRecording {
+            id: 42,
+            state: "stopping".into(),
+            egress_id: "EG_recording".into(),
+            staging_key: Some("meet-egress/42-room.mp4".into()),
+            room_name: "room".into(),
+        };
+        let mut empty = HashMap::new();
+        let previous = HashMap::new();
+        assert!(empty_staging_failure(&row, &previous, &mut empty, Instant::now()).is_none());
+        let deadline = empty[&row] + Duration::from_secs(120);
+        let previous = std::mem::take(&mut empty);
+        let before = deadline - Duration::from_nanos(1);
+        assert!(empty_staging_failure(&row, &previous, &mut empty, before).is_none());
+
+        let previous = std::mem::take(&mut empty);
+        let mut rebound = row.clone();
+        rebound.egress_id = "EG_replacement".into();
+        assert!(empty_staging_failure(&rebound, &previous, &mut empty, deadline).is_none());
+        let failure = empty_staging_failure(&row, &previous, &mut empty, deadline).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&failure).unwrap();
+        assert_eq!(event["status"], "EGRESS_FAILED");
+        assert!(event.get("fileResults").is_none());
+    }
 
     #[test]
     fn refreshing_egress_timestamps_cannot_extend_binding_grace() {
