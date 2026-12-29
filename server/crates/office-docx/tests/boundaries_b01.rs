@@ -622,6 +622,37 @@ fn package_main_relationship_requires_one_internal_binding_and_unique_ids() {
 }
 
 #[test]
+fn document_relationships_must_bind_the_parts_used_by_editors() {
+    for (kind, target, xml) in [
+        ("styles", "stylesWithEffects.xml", support::styles_xml()),
+        (
+            "settings",
+            "webSettings.xml",
+            settings_xml("<w:writeProtection/>"),
+        ),
+        (
+            "numbering",
+            "fontTable.xml",
+            format!("<w:numbering xmlns:w='{WML}'/>"),
+        ),
+    ] {
+        let links = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="part" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>
+            </Relationships>"#
+        );
+        let bytes = package_with_parts(
+            "<w:p><w:r><w:t>text</w:t></w:r></w:p>",
+            &[
+                ("word/_rels/document.xml.rels", links.as_bytes()),
+                (&format!("word/{target}"), xml.as_bytes()),
+            ],
+        );
+        assert_read_only(&bytes, "unsupported_structure", target);
+    }
+}
+
+#[test]
 fn package_requires_manifest_attributes_on_their_declaring_elements() {
     for link in [
         r#"<r:Relationship Id="main" Target="word/document.xml"/>"#.to_owned(),

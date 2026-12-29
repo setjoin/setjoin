@@ -471,8 +471,12 @@ pub(crate) fn inspect(
     let (mut archive, names) = checked_archive(bytes, limits)?;
     let mut reasons = Vec::new();
     let mut stories = Vec::new();
+    let mut part_names = BTreeSet::new();
     for name in archive.file_names() {
         let name = name.map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+        if !part_names.insert(name.to_ascii_lowercase()) {
+            return Err(OpenError::DuplicateEntry(name.into_owned()));
+        }
         if toc && header_footer_part(&name) {
             stories.push(name.into_owned());
             continue;
@@ -809,6 +813,20 @@ fn inspect_relationships(
             );
             continue;
         };
+        let expected = match rel_type.rsplit('/').next() {
+            Some("styles") => Some("word/styles.xml"),
+            Some("settings") => Some(SETTINGS_PART),
+            Some("numbering") => Some("word/numbering.xml"),
+            _ => None,
+        };
+        if expected.is_some_and(|part| resolved != part) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: unexpected target for {rel_type}: {resolved}"
+                )),
+            );
+        }
         if package && rel_type == OFFICE_DOCUMENT_REL {
             main_count += 1;
             if resolved != DOCUMENT_PART {

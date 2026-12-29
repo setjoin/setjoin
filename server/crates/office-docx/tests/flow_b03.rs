@@ -656,11 +656,16 @@ fn malformed_tables_and_adversarial_sizes_fail_closed() {
         )),
         base.replace(HEAD, "<w:gridBefore w:val='1'/>"),
         base.replace(HEAD, "<w:gridAfter w:val='1'/>"),
+        base.replace("<w:tblGrid>", &format!("{}<w:tblGrid>", row("", "early"))),
+        base.replace("<w:tblPr>", &format!("{}<w:tblPr>", row("", "early"))),
         base.replace("<w:trPr>", "<w:tc><w:p/></w:tc><w:trPr>")
             .replace("w:val=\"3\"", "w:val=\"2\""),
         base.replace("<w:tcPr>", "<w:p/><w:tcPr>"),
         table(&(merged(START, "a") + &row("", "x").replace("</w:tcPr>", "<w:vMerge/></w:tcPr>"))),
         base.replace(HEAD, "<w:tblHeader w:val=\"maybe\"/>"),
+        base.replace(HEAD, "<w:tblHeader val='0'/>"),
+        base.replace(HEAD, "<w:cantSplit xmlns:x='urn:other' x:val='off'/>"),
+        base.replace(HEAD, "<w:tblHeader><w:val>0</w:val></w:tblHeader>"),
         base.replace(HEAD, "<w:tblHeader/><w:tblHeader/>"),
         base.replace("w:val=\"3\"", "w:val=\"0\""),
         base.replace("w:val=\"3\"", "w:val=\"2\""),
@@ -831,6 +836,20 @@ fn hidden_runs_do_not_shift_picture_offsets_or_source_text_indices() {
         "<w:r><w:rPr><w:vanish/></w:rPr><w:drawing>",
     );
     assert!(FlowDocument::open(&package(&concealed, REL)).is_err());
+}
+
+#[test]
+fn media_part_names_cannot_differ_only_by_ascii_case() {
+    use setjoin_office_docx::OpenError;
+
+    let bytes = support::package_with_parts(
+        "<w:p/>",
+        &[("word/media/logo.png", b"a"), ("word/media/Logo.PNG", b"b")],
+    );
+    assert!(matches!(
+        FlowDocument::open(&bytes),
+        Err(FlowError::Open(OpenError::DuplicateEntry(_)))
+    ));
 }
 
 #[test]

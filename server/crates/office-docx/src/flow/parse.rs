@@ -50,6 +50,13 @@ fn number<T: std::str::FromStr>(node: Node<'_, '_>, attr: &str) -> Result<T> {
 }
 
 fn flag(node: Node<'_, '_>) -> Result<bool> {
+    if node.children().any(|n| n.is_element() || n.is_text())
+        || node
+            .attributes()
+            .any(|a| a.name() == "val" && a.namespace() != Some(W))
+    {
+        return Err(Invalid("invalid switch"));
+    }
     match node.attribute((W, "val")) {
         None | Some("true" | "1" | "on") => Ok(true),
         Some("false" | "0" | "off") => Ok(false),
@@ -368,7 +375,14 @@ impl Table {
 }
 
 fn table(n: Node<'_, '_>, budget: &mut Budget<'_>) -> Result<Table> {
-    let table_style = one(n, W, "tblPr")?
+    let props = one(n, W, "tblPr")?;
+    let columns = required(n, W, "tblGrid")?;
+    if props.is_some_and(|p| p.prev_sibling_element().is_some())
+        || columns.prev_sibling_element() != props
+    {
+        return Err(Invalid("misplaced table properties or grid"));
+    }
+    let table_style = props
         .map(|props| one(props, W, "tblStyle"))
         .transpose()?
         .flatten()
@@ -385,7 +399,6 @@ fn table(n: Node<'_, '_>, budget: &mut Budget<'_>) -> Result<Table> {
         .toggle(Kind::Table, table_style)
         .map_err(Invalid)?;
     let fixed = fixed_properties(n)?;
-    let columns = required(n, W, "tblGrid")?;
     let mut grid = Grid {
         widths: Vec::new(),
         fixed: fixed.is_some(),
