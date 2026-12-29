@@ -11,9 +11,10 @@ export type SetjoinPerformanceMark =
  * or mailbox data.
  */
 export function markProductReady(name: SetjoinPerformanceMark): void {
-	if (typeof performance === 'undefined' || typeof performance.mark !== 'function') return;
-	if (performance.getEntriesByName(name, 'mark').length > 0) return;
-	performance.mark(name);
+	const timing = globalThis.performance;
+	if (typeof timing?.mark !== 'function' || typeof timing.getEntriesByName !== 'function') return;
+	if (timing.getEntriesByName(name, 'mark').length > 0) return;
+	timing.mark(name);
 }
 
 /** Record interactivity after the browser has had one opportunity to paint. */
@@ -22,6 +23,12 @@ export function markProductInteractive(name: SetjoinPerformanceMark): () => void
 		markProductReady(name);
 		return () => {};
 	}
-	const frame = requestAnimationFrame(() => markProductReady(name));
-	return () => cancelAnimationFrame(frame);
+	let cancelled = false;
+	const frame = requestAnimationFrame(() => {
+		if (!cancelled) markProductReady(name);
+	});
+	return () => {
+		cancelled = true;
+		if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+	};
 }
