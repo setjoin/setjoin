@@ -51,7 +51,10 @@ COPY accepts app or worker calls with authenticated tenant and mailbox
 scope. It rechecks the grant and up to 4,096 aligned live source locators
 against the effective UID (membership UID when ready, message UID
 otherwise). Even same-folder and repeated copies get fresh IDs, UIDs and
-attachment rows. Copies share immutable content and retain the original
+attachment rows. COPY preserves the internal `message_id` and nullable
+`imap_append_message_id` independently from each locked source row.
+IMAP search and display use the validated outer header when present.
+Older rows keep their stored fallback. Copies share immutable content and retain the original
 receipt time and stronger hold or retention protection. The quota charge,
 ordered mappings, one batch audit and one created change per copy
 succeed or fail together.

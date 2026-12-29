@@ -140,6 +140,51 @@ def check(files):
                         f"incomplete function from {path}")
                 installed.setdefault(match[2], []).append(statement.strip())
 
+    # The APPEND header is nullable display metadata. V036 must not infer
+    # it from stored MIME or introduce a second message identity.
+    field = "imap_append_message_id"
+    addition = f"ALTER TABLE public.messages ADD COLUMN {field} text;"
+    ordered(ddl, "-- V036 IMAP APPEND source.", addition, "CREATE OR REPLACE FUNCTION public.imap_batch_copy(",
+            "-- V036 IMAP APPEND target.", "INSERT INTO public.schema_migrations (version) VALUES (36);")
+    require(ddl.count(addition)==1 and len(re.findall(rf"\b{field}\b", ddl))==5,
+            "APPEND requires exactly one nullable column and one COPY projection")
+    preamble = ddl.split("-- Source: sql/reducers/", 1)[0].replace(addition, "")
+    require(not re.search(r"\b(?:FROM|JOIN|UPDATE|INTO|ALTER TABLE)\s+(?:ONLY\s+)?(?:public\.)?messages\b",
+                          preamble, re.I), "APPEND DDL may inspect catalogs only")
+    require({name for name, bodies in installed.items() if any(field in body for body in bodies)}
+            == {"imap_batch_copy"}, "an unrelated reducer reads the APPEND header")
+    copy = installed["imap_batch_copy"][0]
+    ordered(copy, "public.ex13_lock_ics_mailbox(p_mailbox_id, true)",
+            "ORDER BY m.id, m.received_at FOR UPDATE OF m",
+            "SELECT m.* INTO STRICT v_message FROM public.messages m",
+            "m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at",
+            "INSERT INTO public.messages (", "received_at, message_id, subject",
+            "submission_handed_off, imap_append_message_id", ") VALUES (",
+            "v_uid, source_received_at, v_message.message_id,", "v_message.body_text, v_message.body_html",
+            "v_message.smime_issuer_cn, false, v_message.imap_append_message_id",
+            "RETURNING id, received_at INTO STRICT destination_id, destination_received_at")
+    copy_digest = hashlib.sha256(copy.split("$$", 2)[1].encode()).hexdigest()
+    for stage in ("source", "target"):
+        contract = between(ddl, f"-- V036 IMAP APPEND {stage}.", f"-- End V036 IMAP APPEND {stage}.")
+        proof = " ".join(between(contract, "  IF NOT (\n", "\n  ) THEN").split())
+        require(proof in " ".join(local.split()) and proof in " ".join(files[ownership].split()),
+                f"APPEND {stage} differs in provisioning or inspection")
+        ordered(proof, "id.attname='message_id'", "m.relkind='p'", "m.relrowsecurity AND m.relforcerowsecurity",
+                "id.atttypid='text'::regtype AND id.attnotnull",
+                "pg_catalog.pg_partition_tree(m.oid)", "a.attname='imap_append_message_id' AND NOT a.attisdropped")
+        if stage == "target":
+            ordered(proof, "a.attnum IS NULL", "a.atttypid<>'text'::regtype",
+                    "a.atttypmod <> -1 OR a.attcollation<>id.attcollation",
+                    "a.attnotnull OR a.atthasdef OR a.atthasmissing", "a.attidentity<>'' OR a.attgenerated<>''",
+                    "a.attnum=ANY(k.conkey)", "i.indisunique OR i.indisexclusion",
+                    "a.attnum=ANY(i.indkey)", "d.objid=i.indexrelid", "d.refobjsubid=a.attnum",
+                    "pg_catalog.aclexplode(a.attacl)", "public.imap_batch_copy(", copy_digest)
+    ordered(local, "-- V036 IMAP APPEND target.", "-- V036 IMAP APPEND source.",
+            "-- End V036 role inputs.", "ON ALL TABLES IN SCHEMA public")
+    ordered(files[ownership], "CASE WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 36) THEN",
+            copy_digest, "WHEN EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN",
+            "a.attname='imap_append_message_id'", "ELSE true END")
+
     # A historical guard body is required for the history-only update.
     # New functions run only after every legacy row has been checked.
     previous = between(files[predecessor], "CREATE OR REPLACE FUNCTION public.eas_wipe_transition_guard()",
@@ -493,6 +538,11 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (migration, "ADD COLUMN imap_append_message_id text;", "ADD COLUMN imap_append_message_id text DEFAULT '';"),
+        (migration, "false, v_message.imap_append_message_id", "false, v_message.message_id"),
+        (provision, "a.attnotnull OR a.atthasdef OR a.atthasmissing", "a.attnotnull"),
+        (ownership, "i.indisunique OR i.indisexclusion", "i.indisexclusion"),
+        (ownership, "a.atttypmod <> -1 OR a.attcollation<>id.attcollation", "a.atttypmod <> -1"),
         (migration, "WHERE e.policy_key >= 2", "WHERE e.policy_key >= 3"),
         (migration, "ADD COLUMN has_been_active boolean NOT NULL DEFAULT false",
                     "ADD COLUMN has_been_active boolean NOT NULL DEFAULT true"),

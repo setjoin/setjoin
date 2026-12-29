@@ -218,6 +218,26 @@ BEGIN
     ('public.trg_outbound_queue_status_guard()', true, true, false, false, false, NULL)
   ) AS expected(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting);
 
+  -- V036 IMAP APPEND source.
+  IF NOT (
+    EXISTS (
+      SELECT FROM pg_catalog.pg_class m
+        JOIN pg_catalog.pg_attribute id ON id.attrelid=m.oid AND id.attname='message_id'
+       WHERE m.oid=pg_catalog.to_regclass('public.messages') AND m.relkind='p'
+         AND m.relrowsecurity AND m.relforcerowsecurity
+         AND NOT pg_catalog.pg_has_role('setjoin_app',m.relowner,'MEMBER')
+         AND NOT id.attisdropped AND id.atttypid='text'::regtype AND id.attnotnull
+         AND NOT EXISTS (
+           SELECT FROM pg_catalog.pg_partition_tree(m.oid) tree
+             JOIN pg_catalog.pg_attribute a ON a.attrelid=tree.relid
+            WHERE a.attname='imap_append_message_id' AND NOT a.attisdropped
+         )
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 IMAP APPEND Message-ID metadata differs from the installed ledger';
+  END IF;
+  -- End V036 IMAP APPEND source.
+
   -- V036 EAS evidence. Verify before any blanket grants or column changes.
   IF NOT (
     EXISTS (
@@ -599,6 +619,10 @@ END;
 $webcal$;
 SET LOCAL ROLE NONE;
 ALTER TABLE public.eas_device_partnerships VALIDATE CONSTRAINT eas_activation_history;
+
+-- Existing message identities and MIME remain untouched. The validated
+-- outer Message-ID is optional IMAP metadata and can repeat across rows.
+ALTER TABLE public.messages ADD COLUMN imap_append_message_id text;
 
 -- Source: sql/reducers/blob_gc.sql
 
@@ -3600,7 +3624,7 @@ BEGIN
             sensitivity, read_receipt_requested, delivery_receipt_requested, vote_options, vote_response,
             is_external, sender_display_name, is_name_spoof, is_first_time,
             list_unsubscribe, list_id, smime_status, smime_signer_email, smime_signer_cn,
-            smime_issuer_cn, submission_handed_off
+            smime_issuer_cn, submission_handed_off, imap_append_message_id
         ) VALUES (
             p_mailbox_id, p_destination_tag_id, v_uid, source_received_at, v_message.message_id,
             v_message.subject, v_message.from_addr, v_message.from_name, v_message.sender_addr,
@@ -3615,7 +3639,7 @@ BEGIN
             v_message.vote_options, v_message.vote_response, v_message.is_external, v_message.sender_display_name,
             v_message.is_name_spoof, v_message.is_first_time, v_message.list_unsubscribe,
             v_message.list_id, v_message.smime_status, v_message.smime_signer_email,
-            v_message.smime_signer_cn, v_message.smime_issuer_cn, false
+            v_message.smime_signer_cn, v_message.smime_issuer_cn, false, v_message.imap_append_message_id
         ) RETURNING id, received_at INTO STRICT destination_id, destination_received_at;
 
         INSERT INTO public.message_tags (message_id, received_at, tag_id, added_by, is_primary, imap_uid)
@@ -12762,6 +12786,50 @@ BEGIN
     RAISE EXCEPTION 'V036 requires persistent queues, matching defaults and an available outbound ID';
   END IF;
   -- End V036 queue defaults and sequence.
+
+  -- V036 IMAP APPEND target.
+  IF NOT (
+    EXISTS (
+      SELECT FROM pg_catalog.pg_class m
+        JOIN pg_catalog.pg_attribute id ON id.attrelid=m.oid AND id.attname='message_id'
+       WHERE m.oid=pg_catalog.to_regclass('public.messages') AND m.relkind='p'
+         AND m.relrowsecurity AND m.relforcerowsecurity
+         AND NOT pg_catalog.pg_has_role('setjoin_app',m.relowner,'MEMBER')
+         AND NOT id.attisdropped AND id.atttypid='text'::regtype AND id.attnotnull
+         AND NOT EXISTS (
+           SELECT FROM pg_catalog.pg_partition_tree(m.oid) tree
+             LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=tree.relid
+               AND a.attname='imap_append_message_id' AND NOT a.attisdropped
+            WHERE a.attnum IS NULL OR a.attnum<=0 OR a.atttypid<>'text'::regtype
+               OR a.atttypmod <> -1 OR a.attcollation<>id.attcollation
+               OR a.attnotnull OR a.atthasdef OR a.atthasmissing
+               OR a.attidentity<>'' OR a.attgenerated<>''
+               OR EXISTS (SELECT FROM pg_catalog.pg_constraint k
+                           WHERE k.conrelid=tree.relid AND a.attnum=ANY(k.conkey))
+               OR EXISTS (
+                 SELECT FROM pg_catalog.pg_index i
+                  WHERE i.indrelid=tree.relid AND (i.indisunique OR i.indisexclusion)
+                    AND (a.attnum=ANY(i.indkey) OR EXISTS (
+                      SELECT FROM pg_catalog.pg_depend d
+                       WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=i.indexrelid
+                         AND d.refclassid='pg_catalog.pg_class'::regclass
+                         AND d.refobjid=tree.relid AND d.refobjsubid=a.attnum))
+               )
+               OR EXISTS (SELECT FROM pg_catalog.aclexplode(a.attacl) g WHERE g.grantee<>m.relowner)
+         )
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_proc p
+       WHERE p.oid=pg_catalog.to_regprocedure(
+               'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])')
+         AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+               pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') =
+             'd887f09b331cb5458940d59b472e166e6a4d1981505d19990d70bcd1c35a6565'
+    )
+  ) THEN
+    RAISE EXCEPTION 'V036 IMAP APPEND Message-ID metadata differs from the installed ledger';
+  END IF;
+  -- End V036 IMAP APPEND target.
 
   -- V036 enrollment and retention bodies. A grants retry cannot replace
   -- stale executable code. Compare prosrc across LF and CRLF reloads.

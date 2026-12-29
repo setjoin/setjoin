@@ -349,6 +349,72 @@ BEGIN
     -- End V036 queue defaults and sequence.
   END IF;
 
+  IF EXISTS (SELECT FROM public.schema_migrations WHERE version = 36) THEN
+    -- V036 IMAP APPEND target.
+    IF NOT (
+      EXISTS (
+        SELECT FROM pg_catalog.pg_class m
+          JOIN pg_catalog.pg_attribute id ON id.attrelid=m.oid AND id.attname='message_id'
+         WHERE m.oid=pg_catalog.to_regclass('public.messages') AND m.relkind='p'
+           AND m.relrowsecurity AND m.relforcerowsecurity
+           AND NOT pg_catalog.pg_has_role('setjoin_app',m.relowner,'MEMBER')
+           AND NOT id.attisdropped AND id.atttypid='text'::regtype AND id.attnotnull
+           AND NOT EXISTS (
+             SELECT FROM pg_catalog.pg_partition_tree(m.oid) tree
+               LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=tree.relid
+                 AND a.attname='imap_append_message_id' AND NOT a.attisdropped
+              WHERE a.attnum IS NULL OR a.attnum<=0 OR a.atttypid<>'text'::regtype
+                 OR a.atttypmod <> -1 OR a.attcollation<>id.attcollation
+                 OR a.attnotnull OR a.atthasdef OR a.atthasmissing
+                 OR a.attidentity<>'' OR a.attgenerated<>''
+                 OR EXISTS (SELECT FROM pg_catalog.pg_constraint k
+                             WHERE k.conrelid=tree.relid AND a.attnum=ANY(k.conkey))
+                 OR EXISTS (
+                   SELECT FROM pg_catalog.pg_index i
+                    WHERE i.indrelid=tree.relid AND (i.indisunique OR i.indisexclusion)
+                      AND (a.attnum=ANY(i.indkey) OR EXISTS (
+                        SELECT FROM pg_catalog.pg_depend d
+                         WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=i.indexrelid
+                           AND d.refclassid='pg_catalog.pg_class'::regclass
+                           AND d.refobjid=tree.relid AND d.refobjsubid=a.attnum))
+                 )
+                 OR EXISTS (SELECT FROM pg_catalog.aclexplode(a.attacl) g WHERE g.grantee<>m.relowner)
+           )
+      )
+      AND EXISTS (
+        SELECT FROM pg_catalog.pg_proc p
+         WHERE p.oid=pg_catalog.to_regprocedure(
+                 'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])')
+           AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+                 pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') =
+               'd887f09b331cb5458940d59b472e166e6a4d1981505d19990d70bcd1c35a6565'
+      )
+    ) THEN
+      RAISE EXCEPTION 'V036 IMAP APPEND Message-ID metadata differs from the installed ledger';
+    END IF;
+    -- End V036 IMAP APPEND target.
+  ELSE
+    -- V036 IMAP APPEND source.
+    IF NOT (
+      EXISTS (
+        SELECT FROM pg_catalog.pg_class m
+          JOIN pg_catalog.pg_attribute id ON id.attrelid=m.oid AND id.attname='message_id'
+         WHERE m.oid=pg_catalog.to_regclass('public.messages') AND m.relkind='p'
+           AND m.relrowsecurity AND m.relforcerowsecurity
+           AND NOT pg_catalog.pg_has_role('setjoin_app',m.relowner,'MEMBER')
+           AND NOT id.attisdropped AND id.atttypid='text'::regtype AND id.attnotnull
+           AND NOT EXISTS (
+             SELECT FROM pg_catalog.pg_partition_tree(m.oid) tree
+               JOIN pg_catalog.pg_attribute a ON a.attrelid=tree.relid
+              WHERE a.attname='imap_append_message_id' AND NOT a.attisdropped
+           )
+      )
+    ) THEN
+      RAISE EXCEPTION 'V036 IMAP APPEND Message-ID metadata differs from the installed ledger';
+    END IF;
+    -- End V036 IMAP APPEND source.
+  END IF;
+
   -- V036 EAS evidence. Verify before any blanket grants or column changes.
   IF NOT (
     EXISTS (

@@ -45,6 +45,9 @@ EAS_APPLY = "public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)"
 EAS_SOURCE_FAILURE = "V036 requires the V035 partnership status and wipe guard"
 EAS_EVIDENCE_FAILURE = "V036 requires intact EAS evidence, grants and isolation"
 EAS_SHAPE_FAILURE = "V036 requires exact EAS enrollment and activation constraints"
+APPEND_FAILURE = (
+    "V036 IMAP APPEND Message-ID metadata differs from the installed ledger"
+)
 DRIVE_FAILURE = "V036 requires isolated Drive data and exact retention triggers"
 ACL_FAILURE = "V036 unexpected owner, settings or privileges"
 QUEUE_FAILURE = (
@@ -261,6 +264,24 @@ INSERT INTO public.message_attachments
 SELECT id,received_at,repeat('f',64),'sample.txt','text/plain',10 FROM public.messages
 WHERE mailbox_id=73611 AND message_id='v036-source';
 
+-- An old APPEND retained a valid outer Message-ID only in its raw MIME.
+-- Neither that header nor the body decoy may be projected during upgrade.
+WITH legacy(wire) AS (VALUES (
+    E'From: sender@v036.invalid\\r\\nTo: reader@v036.invalid\\r\\n' ||
+    E'Date: Mon, 01 Jan 2024 09:00:00 +0000\\r\\nSubject: Before upgrade\\r\\n' ||
+    E'Message-ID: <Legacy.Outer@v036.invalid>\\r\\nMIME-Version: 1.0\\r\\n' ||
+    E'Content-Type: text/plain; charset=UTF-8\\r\\n\\r\\nMessage-ID: <Body@v036.invalid>\\r\\n'
+))
+INSERT INTO public.messages
+    (mailbox_id,folder_id,imap_uid,message_id,from_addr,thread_id,raw_ref,body_text,subject,size_bytes)
+SELECT 73611,t.id,8,'<append-8@setjoin.local>','','append-73611-'||t.id||'-8',
+       'append-73611-'||t.id||'-8',legacy.wire,'Before upgrade',octet_length(legacy.wire)
+  FROM legacy CROSS JOIN public.tags t
+ WHERE t.mailbox_id=73611 AND t.id=public.get_tag_id('Inbox',73611);
+INSERT INTO public.message_tags (message_id,received_at,tag_id,is_primary,imap_uid)
+SELECT id,received_at,folder_id,true,imap_uid FROM public.messages
+ WHERE mailbox_id=73611 AND message_id='<append-8@setjoin.local>';
+
 INSERT INTO public.migration_jobs (user_id,target_mailbox_id,source_type,status)
 VALUES (73602,73612,'ews','completed');
 INSERT INTO public.ews_cutover_heads
@@ -358,7 +379,11 @@ def snapshot(dsn):
                FROM public.addressbooks b JOIN public.contacts c ON c.addressbook_id=b.id
               WHERE (b.mailbox_id,b.id) IN ((73611,73631),(73612,73632))),
             (SELECT jsonb_agg(e ORDER BY e.device_id) FROM public.eas_device_partnerships e
-              WHERE e.tenant_id=73600 AND e.mailbox_id=73611 AND e.user_id=73601))
+              WHERE e.tenant_id=73600 AND e.mailbox_id=73611 AND e.user_id=73601),
+            (SELECT jsonb_agg(jsonb_build_array(m,t) ORDER BY m.id,t.tag_id)
+               FROM public.messages m JOIN public.message_tags t
+                 ON (t.message_id,t.received_at)=(m.id,m.received_at)
+              WHERE m.mailbox_id=73611 AND m.message_id='<append-8@setjoin.local>'))
     """,
     )
 
@@ -396,6 +421,24 @@ def check_preserved(before, after):
     )
     subscription.update(
         etag=None, last_modified=None, updated_at=new_subscription["updated_at"]
+    )
+    require(len(expected[11]) == 1, "missing V035 APPEND and Inbox membership")
+    appended = expected[11][0][0]
+    require(
+        appended["message_id"] == "<append-8@setjoin.local>"
+        and appended["imap_uid"] == 8
+        and appended["size_bytes"] == len(appended["body_text"].encode())
+        and "\r\nMessage-ID: <Legacy.Outer@v036.invalid>\r\n" in appended["body_text"]
+        and "\r\n\r\nMessage-ID: <Body@v036.invalid>\r\n" in appended["body_text"],
+        "invalid historical APPEND fixture",
+    )
+    # The only permissible difference for either message is the new NULL.
+    for message in (appended, expected[3][0][0]):
+        require("imap_append_message_id" not in message, "APPEND column predates V036")
+        message["imap_append_message_id"] = None
+    require(
+        actual[11] == expected[11] and actual[3] == expected[3],
+        "V036 rewrote message identity, MIME, flags, membership or attachment evidence",
     )
     legacy = expected[10]
     require(
@@ -474,6 +517,9 @@ def check_state(dsn, worker, *, upgraded):
                 f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
                AND to_regclass('public.smtp_outbound_claims') IS NULL
+               AND NOT EXISTS (SELECT FROM pg_attribute
+                    WHERE attrelid='public.messages'::regclass AND NOT attisdropped
+                      AND attname='imap_append_message_id')
                AND to_regprocedure('{EAS_BOUND}') IS NULL AND to_regprocedure('{EAS_TRANSITION}') IS NULL
                AND NOT EXISTS (SELECT FROM pg_attribute
                     WHERE attrelid='public.eas_device_partnerships'::regclass AND NOT attisdropped
@@ -700,6 +746,10 @@ def refusal_state(dsn, upgraded):
               WHERE p.polrelid='public.eas_device_partnerships'::regclass),
             (SELECT jsonb_agg(a ORDER BY a.attnum) FROM pg_attribute a
               WHERE a.attrelid='public.eas_device_partnerships'::regclass AND a.attnum>0),
+            (SELECT jsonb_agg(a ORDER BY a.attrelid)
+               FROM pg_partition_tree('public.messages') tree
+               JOIN pg_attribute a ON a.attrelid=tree.relid
+              WHERE a.attname='imap_append_message_id' AND NOT a.attisdropped),
             (SELECT nspacl FROM pg_namespace WHERE nspname='public'),
             (SELECT jsonb_agg(a ORDER BY a.oid) FROM pg_default_acl a),
             (SELECT jsonb_build_array(last_value,is_called,log_cnt) FROM public.outbound_queue_id_seq),
@@ -717,18 +767,18 @@ def refusal_state(dsn, upgraded):
     return snapshot(dsn), catalog, claims, drive_state(dsn)
 
 
-def inspect_target(owner, valid):
-    # Exercise the read-only target query independently of the repair path.
+def inspect_target(owner, valid, *, append_valid=True, source=False):
+    # The column contract applies even when ordinary role repair is allowed.
+    grants = "false" if source else "true"
     flags = sql(
         owner,
-        f"PREPARE inspect_target(boolean) AS {INSPECT}; EXECUTE inspect_target(true)",
+        f"PREPARE probe(boolean) AS {INSPECT}; EXECUTE probe({grants})",
     )
-    require(
-        flags.splitlines()[-1].split("|") == ["t"] * 5 + ["t" if valid else "f"], flags
-    )
+    expected = ["t"] * 5 + ["t" if valid else "f", "t" if append_valid else "f"]
+    require(flags.splitlines()[-1].split("|") == expected, flags)
 
 
-def standalone(owner, failure=None):
+def standalone(owner, failure=None, *, source=GRANTS):
     result = subprocess.run(
         [
             "psql",
@@ -740,7 +790,7 @@ def standalone(owner, failure=None):
             "-f",
             "-",
         ],
-        input=GRANTS,
+        input=source,
         env=pg_env(owner),
         capture_output=True,
         text=True,
@@ -877,6 +927,78 @@ def exercise_drive_drift(dsn, owner, run, *, upgraded):
         DRIVE_FAILURE,
         upgraded=True,
     )
+
+
+def exercise_append_drift(dsn, owner, run, *, upgraded):
+    """An unexpected column or stale COPY requires a deliberate repair."""
+    table = "public.messages"
+    column = "imap_append_message_id"
+    old = f"ALTER TABLE {table} ADD COLUMN {column}"
+    drop = f"ALTER TABLE {table} DROP COLUMN {column}"
+    if not upgraded:
+        cases = [(f"{old} text", drop), (f"{old} varchar(80)", drop)]
+    else:
+        leaf = sql(
+            owner,
+            """
+            SELECT t.relid FROM pg_partition_tree('public.messages') t
+              JOIN pg_class c ON c.oid=t.relid
+             WHERE t.isleaf AND c.relnamespace='public'::regnamespace
+             ORDER BY t.relid::oid LIMIT 1
+            """,
+        )
+        require(leaf, "missing physical message partition")
+        restore = f"ALTER TABLE {table} RENAME COLUMN v036_saved_mid TO {column}"
+        rename = f"ALTER TABLE {table} RENAME COLUMN {column} TO v036_saved_mid"
+        original = sql(owner, f"SELECT pg_get_functiondef('{COPY}'::regprocedure)")
+        stale = original.replace("v_message.imap_append_message_id", "NULL::text", 1)
+        require(stale != original, "COPY fixture lacks the APPEND source value")
+        cases = [
+            (rename, restore),
+            (f"{rename}; {old} varchar", f"{drop}; {restore}"),
+            (
+                f"ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT ''",
+                f"ALTER TABLE {table} ALTER COLUMN {column} DROP DEFAULT",
+            ),
+            (
+                f"ALTER TABLE ONLY {leaf} ALTER COLUMN {column} SET DEFAULT ''",
+                f"ALTER TABLE ONLY {leaf} ALTER COLUMN {column} DROP DEFAULT",
+            ),
+            (
+                f"CREATE UNIQUE INDEX v036_unique_mid ON {leaf} (lower({column}))",
+                "DROP INDEX public.v036_unique_mid",
+            ),
+            (stale, original),
+        ]
+    for damage, repair in cases:
+        sql(owner, damage)
+        try:
+            before = refusal_state(dsn, upgraded)
+            inspect_target(owner, True, append_valid=False, source=True)
+            if upgraded:
+                inspect_target(owner, True, append_valid=False)
+                run("provision-roles", failure=APPEND_FAILURE)
+                require(
+                    refusal_state(dsn, True) == before, "grant repair hid column drift"
+                )
+            # Source inspection fails before the runner opens a migration
+            # transaction. Exercise the embedded SQL path separately below.
+            run(failure=APPEND_FAILURE, preflight=True)
+            require(refusal_state(dsn, upgraded) == before, "apply hid column drift")
+            standalone(owner, APPEND_FAILURE)
+            require(
+                refusal_state(dsn, upgraded) == before, "role pass hid column drift"
+            )
+            if not upgraded:
+                migration = ROOT / "sql/dbschema" / CATALOG[35][1]
+                standalone(owner, APPEND_FAILURE, source=migration.read_text("utf-8"))
+                require(
+                    refusal_state(dsn, False) == before,
+                    "V036 failed to roll back a preexisting column",
+                )
+        finally:
+            sql(owner, repair)
+        inspect_target(owner, True, source=not upgraded)
 
 
 def exercise_eas_drift(dsn, owner, run, *, upgraded):
@@ -1394,6 +1516,8 @@ def exercise_reducers(app, worker):
                 JOIN public.message_attachments a ON (a.message_id,a.received_at)=(m.id,m.received_at)
                 WHERE m.mailbox_id=73611 AND m.id=copied.destination_id
                   AND m.received_at=src.received_at AND m.received_at=copied.destination_received_at
+                  AND m.message_id=src.message_id AND m.imap_append_message_id IS NULL
+                  AND m.raw_ref=src.raw_ref AND m.body_text IS NOT DISTINCT FROM src.body_text
                   AND t.tag_id=dst AND t.imap_uid=copied.destination_uid
                   AND a.blob_sha256=repeat('f',64)
             ) THEN RAISE EXCEPTION 'invalid independent COPY mapping'; END IF;
@@ -1428,7 +1552,7 @@ def rehearse(binary, dsn, owner, app, worker):
     }
     env["DB_OWNER_DSN"] = owner
 
-    def run(action="apply", *, failure=None, current=False):
+    def run(action="apply", *, failure=None, current=False, preflight=False):
         proc = subprocess.run(
             [binary, "schema", action, "--yes"],
             env=env,
@@ -1442,7 +1566,7 @@ def rehearse(binary, dsn, owner, app, worker):
                 proc.returncode == 1 and failure in proc.stderr,
                 f"expected {action} refusal {failure} ({proc.returncode}) {proc.stderr}",
             )
-            if action == "apply" and not current:
+            if action == "apply" and not (current or preflight):
                 require(
                     f"{CATALOG[35][1]} failed (rolled back, schema unchanged)"
                     in proc.stderr,
@@ -1472,6 +1596,7 @@ def rehearse(binary, dsn, owner, app, worker):
     require(snapshot(dsn) == before, "operator lock refusal changed the ledger or rows")
     check_state(dsn, worker, upgraded=False)
 
+    exercise_append_drift(dsn, owner, run, upgraded=False)
     exercise_eas_drift(dsn, owner, run, upgraded=False)
     exercise_drive_drift(dsn, owner, run, upgraded=False)
     exercise_grant_drift(dsn, owner, run, upgraded=False)
@@ -1585,6 +1710,7 @@ def rehearse(binary, dsn, owner, app, worker):
     inspect_target(owner, True)
     exercise_queue_drift(dsn, owner, run, upgraded=True)
     exercise_eas_contract(app, worker)
+    exercise_append_drift(dsn, owner, run, upgraded=True)
     exercise_eas_drift(dsn, owner, run, upgraded=True)
     exercise_drive_drift(dsn, owner, run, upgraded=True)
     exercise_authority_drift(dsn, owner, run)

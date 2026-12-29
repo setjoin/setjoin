@@ -45,7 +45,11 @@ antiphish materialized view, and reapplies the [V036 matrix](../../../sql/DOX.md
 after the broad grants. The owner pass checks for unexpected grantees,
 grant options and PUBLIC execution before those grants. A failed repair
 rolls back the whole pass. Source inspection permits repair of ordinary
-app and worker grants. Target verification compares all direct EXECUTE
+app and worker grants. Both source and target inspection check the IMAP
+APPEND header column against the installed ledger. V035 requires absence.
+V036 requires nullable text without a default or uniqueness on the parent
+and all its partitions, plus the matching COPY implementation. These checks
+read catalogs only. Target verification compares all direct EXECUTE
 grants, including each worker definer's explicit `setjoin_owner` grant.
 For [EAS](../../../sql/DOX.md#provision-and-remote-wipe), check the immutable
 wipe evidence, application read policy, trigger bindings and new enrollment

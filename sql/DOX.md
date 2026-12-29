@@ -24,6 +24,13 @@ and COPY and the Drive length comparison scoped to authenticated authority.
 The [operator](../server/crates/pg/DOX.md) checks installed grants and queue
 persistence after repair. The V035 evidence restrictions still apply.
 
+The optional `messages.imap_append_message_id` stores the validated outer
+Message-ID of a new IMAP APPEND, including brackets and original case.
+It may repeat. [COPY](reducers/imap_batch_copy.sql) carries that value from
+the locked source. Legacy rows stay null, even if their stored MIME has a
+valid header. Keep `messages.message_id` for delivery reports, reply links,
+tracking and audit. The new field has no default or independent grant.
+
 Run each standalone role pass with `psql -X -v ON_ERROR_STOP=1 --single-transaction -f`.
 Before replacing functions or granting broad access, inspect existing grants.
 An unknown grantee, PUBLIC execution or grant option on a protected function

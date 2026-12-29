@@ -606,6 +606,11 @@ runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
    envelope and diagnostic. Avoid automatic resend, bounce or deletion.
    V036 leaves historical multi-tag messages intact.
    Reconcile suspected historic COPY loss from independent evidence.
+   Allow for the `ALTER TABLE` lock on `messages` and its partitions.
+   The optional IMAP APPEND Message-ID requires a new nullable text column
+   without a default. The upgrade neither scans message bodies nor rewrites
+   previously stored IDs. A pre-existing column, even one of the same type,
+   stops the upgrade. Resolve the unexpected schema before retrying.
    The migration also requests an exclusive lock on `eas_device_partnerships`
    and validates its [policy and wipe protections](DOX.md#provision-and-remote-wipe).
    While forced RLS and the V035 guard remain active, the migration worker

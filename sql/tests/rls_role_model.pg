@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(19);
+SELECT plan(20);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -234,6 +234,23 @@ SELECT ok(
              FROM pg_policy WHERE polrelid=c.oid)
     FROM pg_class c WHERE oid='public.drive_upload_authorizations'::regclass),
   'the manifest trigger consumes proofs without introducing an app write policy');
+
+-- APPEND and COPY share the parent table's existing mailbox authority.
+-- A default on even one leaf could invent headers for unrelated deliveries.
+SELECT ok(
+  (SELECT count(*)>0 AND bool_and((
+      a.attnum IS NOT NULL AND a.atttypid='text'::regtype AND a.atttypmod = -1
+      AND NOT (a.attnotnull OR a.atthasdef OR a.atthasmissing)
+      AND a.attidentity='' AND a.attgenerated=''
+      AND NOT EXISTS (SELECT FROM aclexplode(a.attacl) g WHERE g.grantee<>c.relowner)
+      AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid
+                       AND i.indisunique AND a.attnum=ANY(i.indkey))
+      AND (p.level>0 OR (c.relkind='p' AND c.relrowsecurity AND c.relforcerowsecurity))
+    ) IS TRUE)
+    FROM pg_partition_tree('public.messages') p JOIN pg_class c ON c.oid=p.relid
+    LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND NOT a.attisdropped
+      AND a.attname='imap_append_message_id'),
+  'the optional APPEND header has no default, uniqueness or direct column grants on any partition');
 
 SELECT * FROM finish();
 ROLLBACK;
