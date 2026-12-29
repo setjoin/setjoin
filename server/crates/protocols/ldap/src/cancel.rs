@@ -43,6 +43,7 @@ pub fn target(value: Option<&[u8]>) -> Result<i64, String> {
 use ldap3_proto::proto::{LdapMsg, LdapOp, LdapResultCode};
 use std::{
     collections::HashMap,
+    io,
     sync::{Arc, Mutex},
 };
 #[derive(Default)]
@@ -64,23 +65,30 @@ impl Registry {
     pub fn register(
         self: &Arc<Self>,
         message: &LdapMsg,
-    ) -> (Registration, tokio::sync::watch::Receiver<bool>) {
-        let noncancelable = matches!(
+    ) -> io::Result<(Registration, tokio::sync::watch::Receiver<bool>)> {
+        let noncancelable = !matches!(
             message.op,
-            LdapOp::BindRequest(_) | LdapOp::AbandonRequest(_)
-        ) || matches!(&message.op,LdapOp::ExtendedRequest(r) if r.name==OID||r.name=="1.3.6.1.4.1.1466.20037");
-        let (sender, receiver) = tokio::sync::watch::channel(false);
-        self.0
+            LdapOp::SearchRequest(_) | LdapOp::CompareRequest(_)
+        );
+        let mut entries = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(message.msgid, (noncancelable, sender));
-        (
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if message.msgid <= 0 || entries.contains_key(&message.msgid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or outstanding LDAP message ID",
+            ));
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        entries.insert(message.msgid, (noncancelable, sender));
+        Ok((
             Registration {
                 registry: self.clone(),
                 id: message.msgid,
             },
             receiver,
-        )
+        ))
     }
     pub fn cancel(&self, id: i64) -> LdapResultCode {
         let Ok(id) = i32::try_from(id) else {
@@ -96,7 +104,44 @@ impl Registry {
         if *noncancelable {
             return LdapResultCode::CannotCancel;
         }
-        let _ = sender.send(true);
-        LdapResultCode::Canceled
+        let already_canceled = *sender.borrow();
+        if already_canceled || sender.send(true).is_err() {
+            return LdapResultCode::NoSuchOperation;
+        }
+        LdapResultCode::Success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ldap3_proto::proto::LdapCompareRequest;
+
+    #[test]
+    fn only_one_live_registration_can_receive_cancel_for_an_id() -> io::Result<()> {
+        let registry = Arc::new(Registry::default());
+        let mut message = LdapMsg {
+            msgid: 0,
+            op: LdapOp::CompareRequest(LdapCompareRequest {
+                dn: "cn=a,ou=People,dc=example,dc=test".into(),
+                atype: "cn".into(),
+                val: b"a".to_vec(),
+            }),
+            ctrl: vec![],
+        };
+        assert!(registry.register(&message).is_err());
+        message.msgid = 1;
+        let (registration, receiver) = registry.register(&message)?;
+        assert!(registry.register(&message).is_err());
+        assert_eq!(registry.cancel(1), LdapResultCode::Success);
+        assert!(*receiver.borrow());
+        assert_eq!(registry.cancel(1), LdapResultCode::NoSuchOperation);
+        drop(registration);
+        let (_next, next_receiver) = registry.register(&message)?;
+        assert!(!*next_receiver.borrow());
+        drop(next_receiver);
+        assert_eq!(registry.cancel(1), LdapResultCode::NoSuchOperation);
+        assert!(registry.register(&message).is_err());
+        Ok(())
     }
 }

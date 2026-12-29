@@ -377,7 +377,7 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
             let LdapOp::SearchRequest(search) = &mut next.op else {
                 panic!("expected search")
             };
-            if name == "paged-offset" {
+            let expected = if name == "paged-offset" {
                 let mut abandon = client::decode(&requests[1]);
                 abandon.msgid = 529;
                 abandon.ctrl = vec![ldap3_proto::control::LdapControl::SimplePagedResults {
@@ -396,12 +396,14 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
                     size: 50,
                     cookie: vec![],
                 }];
+                "size-limit"
             } else {
                 // An unknown attribute remains Undefined under NOT.
                 search.filter =
                     ldap3_proto::proto::LdapFilter::Not(Box::new(search.filter.clone()));
-            }
-            let replies = directory_contract::replies(name, 1, next.clone(), extra);
+                name
+            };
+            let replies = directory_contract::replies(expected, 1, next.clone(), extra);
             client::send(&mut socket, next).await;
             for reply in replies {
                 assert_eq!(
@@ -1022,14 +1024,11 @@ async fn cancel_stops_an_active_directory_query() {
         .encode(request, &mut bytes)
         .unwrap();
     socket.write_all(&bytes).await.unwrap();
-    let mut cancel_code = None;
-    for _ in 0..2 {
-        socket.read_exact(&mut response).await.unwrap();
-        if response[5] == 0x78 {
-            cancel_code = Some(response[9]);
-            break;
-        }
-    }
+    let mut replies = [
+        client::receive(&mut socket).await,
+        client::receive(&mut socket).await,
+    ];
+    replies.sort_by_key(|reply| reply.msgid);
 
     let mut cancelled = false;
     for _ in 0..100 {
@@ -1048,9 +1047,14 @@ async fn cancel_stops_an_active_directory_query() {
         .await
         .unwrap();
     assert_eq!(
-        cancel_code,
-        Some(118),
-        "Cancel must find the in-flight directory operation"
+        replies,
+        [
+            client::message(
+                1,
+                LdapOp::SearchResultDone(client::result(LdapResultCode::Canceled, ""))
+            ),
+            client::message(2, client::extended(LdapResultCode::Success, "")),
+        ]
     );
     assert!(observed, "test did not reach the blocked real query");
     assert!(
@@ -1201,6 +1205,7 @@ struct InterleavedBinds {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     failed: tokio::sync::Notify,
+    tarpit_post_auth: std::sync::atomic::AtomicBool,
 }
 impl setjoin_threat::ThreatGate for InterleavedBinds {
     fn intercept<'a>(
@@ -1230,7 +1235,18 @@ impl setjoin_threat::ThreatGate for InterleavedBinds {
         &'a self,
         _: &'a mut setjoin_threat::ConnectionMeta,
     ) -> futures_util::future::BoxFuture<'a, (setjoin_threat::ThreatAction, String)> {
-        Box::pin(async { (setjoin_threat::ThreatAction::Allow, String::new()) })
+        use setjoin_threat::ThreatAction;
+        Box::pin(async move {
+            let action = if self
+                .tarpit_post_auth
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                ThreatAction::Tarpitted
+            } else {
+                ThreatAction::Allow
+            };
+            (action, String::new())
+        })
     }
 }
 
@@ -1260,6 +1276,7 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
         entered: Default::default(),
         release: Default::default(),
         failed: Default::default(),
+        tarpit_post_auth: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1331,6 +1348,30 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
             "failed pipelined Bind left an authenticated principal: {:?}",
             reply.op
         );
+
+        // The same valid credentials now receive a non-Allow post-auth decision.
+        gate.tarpit_post_auth
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+        let mut socket = socket.into_inner();
+        client::exchange(
+            &mut socket,
+            "post-auth tarpit",
+            &people["steps"][0],
+            vec![client::bind(LdapResultCode::InvalidCredentials)],
+        )
+        .await;
+        assert!(!gate
+            .tarpit_post_auth
+            .load(std::sync::atomic::Ordering::SeqCst));
+        let denied = client::result(LdapResultCode::InsufficentAccessRights, "");
+        client::exchange(
+            &mut socket,
+            "post-auth tarpit",
+            &people["steps"][1],
+            vec![LdapOp::SearchResultDone(denied)],
+        )
+        .await;
     })
     .catch_unwind()
     .await;
@@ -1424,6 +1465,7 @@ async fn disconnect_during_bind_releases_connection_admission() {
         entered: Default::default(),
         release: Default::default(),
         failed: Default::default(),
+        tarpit_post_auth: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

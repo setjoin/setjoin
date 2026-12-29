@@ -370,7 +370,11 @@ fn search(name: &str, r: &LdapSearchRequest, extra: bool) -> Vec<LdapOp> {
         | "filter-substring"
         | "filter-approx" => vec![person(r, "Bob", extra)],
         "filter-not" => vec![person(r, "Alice", extra), person(r, "Foreign", extra)],
-        "size-limit" | "paged-offset" => {
+        "paged-offset" => {
+            code = UnwillingToPerform;
+            vec![]
+        }
+        "size-limit" => {
             // No continuation support. The page size bounds the result and
             // the client receives SizeLimitExceeded without a response cookie.
             code = SizeLimitExceeded;

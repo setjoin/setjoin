@@ -105,6 +105,13 @@ pub(crate) struct BoundPrincipal {
     pub(crate) mailbox: Option<MailboxPrincipal>,
 }
 
+type Batch = (
+    Vec<LdapMsg>,
+    tokio::sync::OwnedSemaphorePermit,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+    cancel::Registration,
+);
+
 /// Disabled is an explicit unwired configuration; listeners refuse to serve it.
 #[derive(Clone, Default)]
 pub enum ThreatPolicy {
@@ -365,7 +372,7 @@ impl Server {
                 .await;
             if let Some((user, _)) = result {
                 meta.user_id = user;
-                if gate.evaluate_post_auth(&mut meta).await.0 == ThreatAction::Reject {
+                if gate.evaluate_post_auth(&mut meta).await.0 != ThreatAction::Allow {
                     return Err((Some(user), LdapResultCode::InvalidCredentials));
                 }
             }
@@ -433,11 +440,6 @@ impl Server {
         peer: &str,
     ) -> io::Result<()> {
         use futures_util::{stream::FuturesUnordered, FutureExt};
-        type Batch = (
-            Vec<LdapMsg>,
-            tokio::sync::OwnedSemaphorePermit,
-            Option<tokio::sync::OwnedSemaphorePermit>,
-        );
         let framed = Framed::new(
             socket,
             wire::Codec(LdapCodec::new(Some((1 << 20) + 6), Some(40))),
@@ -445,7 +447,7 @@ impl Server {
         let (mut sink, mut stream) = framed.split();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Batch>(16);
         let writer = async {
-            while let Some((responses, _connection, _global)) = rx.recv().await {
+            while let Some((responses, _connection, _global, _registration)) = rx.recv().await {
                 for response in responses {
                     tokio::time::timeout(std::time::Duration::from_secs(30), sink.send(response))
                         .await
@@ -537,7 +539,7 @@ impl Server {
                             }
                         }
                         if let Some(batch) = responses {
-                            tx.send(batch).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
+                            tx.send(batch?).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
                         }
                     }
                 }
@@ -553,28 +555,29 @@ impl Server {
         connection: tokio::sync::OwnedSemaphorePermit,
         registry: &Arc<cancel::Registry>,
         peer: &str,
-    ) -> (
-        Vec<LdapMsg>,
-        tokio::sync::OwnedSemaphorePermit,
-        Option<tokio::sync::OwnedSemaphorePermit>,
-    ) {
-        let (_registration, mut cancelled) = registry.register(&message);
-        match self.inflight.clone().try_acquire_owned() {
+    ) -> io::Result<Batch> {
+        let (registration, mut cancelled) = registry.register(&message)?;
+        Ok(match self.inflight.clone().try_acquire_owned() {
             Ok(global) => {
                 let id = message.msgid;
-                let cancelled_op = if matches!(message.op, LdapOp::CompareRequest(_)) {
-                    LdapOp::CompareResult(result(LdapResultCode::NoSuchAttribute))
-                } else {
-                    LdapOp::SearchResultDone(result(LdapResultCode::OperationsError))
-                };
+                let compare = matches!(message.op, LdapOp::CompareRequest(_));
                 let responses = tokio::select! {
+                    biased;
+                    Ok(()) = cancelled.changed() => {
+                        let res = result(LdapResultCode::Canceled);
+                        let op = if compare {
+                            LdapOp::CompareResult(res)
+                        } else {
+                            LdapOp::SearchResultDone(res)
+                        };
+                        vec![LdapMsg { msgid: id, op, ctrl: vec![] }]
+                    }
                     response=self.operation(message,secure,bound,registry,peer)=>response,
-                    _=cancelled.changed()=>vec![LdapMsg{msgid:id,op:cancelled_op,ctrl:vec![]}],
                 };
-                (responses, connection, Some(global))
+                (responses, connection, Some(global), registration)
             }
-            Err(_) => (vec![busy(message)], connection, None),
-        }
+            Err(_) => (vec![busy(message)], connection, None, registration),
+        })
     }
     async fn operation(
         &self,

@@ -361,16 +361,16 @@ fn search_limit(
         1000
     };
     let mut pages = controls.iter().filter_map(|control| match control {
-        LdapControl::SimplePagedResults { size, .. } => Some(*size),
+        LdapControl::SimplePagedResults { size, cookie } => Some((*size, cookie)),
         _ => None,
     });
-    if let Some(size) = pages.next() {
+    if let Some((size, cookie)) = pages.next() {
         // RFC 4511 section 4.1.11 and RFC 2696 allow one size in 0..maxInt.
         if pages.next().is_some() || !(0..=2_147_483_647).contains(&size) {
             return Err(LdapResultCode::ProtocolError);
         }
-        // Zero abandons a cursor. This listener has no continuation state.
-        if size == 0 {
+        // Without continuation state we can neither abandon nor resume a cursor.
+        if size == 0 || !cookie.is_empty() {
             return Err(LdapResultCode::UnwillingToPerform);
         }
         limit = limit.min(size.min(1000) as usize);
@@ -1002,7 +1002,11 @@ mod tests {
             );
         }
         assert_eq!(search_limit(&r, &[page(2_147_483_647, vec![])]), Ok(1000));
-        assert_eq!(search_limit(&r, &[page(1, vec![1])]), Ok(1));
+        assert_eq!(search_limit(&r, &[page(1, vec![])]), Ok(1));
+        assert_eq!(
+            search_limit(&r, &[page(1, vec![1])]),
+            Err(UnwillingToPerform)
+        );
     }
 
     #[test]
