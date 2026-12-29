@@ -45,6 +45,26 @@ describe('tour store — request signal', () => {
 		consumeRequest();
 		expect(tourRequest.pending).toBe(false);
 	});
+
+	it('keeps the replay trigger when duplicate automatic landings arrive, then releases it', () => {
+		const trigger = document.createElement('button');
+		document.body.append(trigger);
+		try {
+			trigger.focus();
+			requestTour(true);
+			requestFromShell(false);
+			requestFromShell(false);
+			expect(tourRequest.trigger).toBe(trigger);
+			expect(tourRequest.force).toBe(true);
+			consumeRequest();
+			expect(tourRequest.trigger).toBeNull();
+			requestFromShell(false);
+			expect(tourRequest).toMatchObject({ pending: true, force: false, trigger: null });
+		} finally {
+			consumeRequest();
+			trigger.remove();
+		}
+	});
 });
 
 describe('tour store — shouldAutoRequestTour', () => {

@@ -21,6 +21,9 @@ import { registerShortcut } from '$lib/hooks/useKeyboard.svelte';
 import * as deferredViews from '$lib/components/deferredViews';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
+import { riskRemediation } from '$lib/stores/riskRemediation';
+import { requestTour, tourRequest } from '$lib/onboarding/request.svelte';
+import { hasSeenTour, markTourSeen, seenKey } from '$lib/onboarding/tour.svelte';
 import { Toast, showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
@@ -1395,6 +1398,9 @@ describe('main landmark ownership (#893)', () => {
 
 describe('Signed-in shell overlays', () => {
 	afterEach(() => {
+		touRemediation.set({ pending: false });
+		riskRemediation.set({ pending: false });
+		localStorage.removeItem(seenKey('alice@test.local'));
 		vi.restoreAllMocks();
 	});
 
@@ -1415,15 +1421,211 @@ describe('Signed-in shell overlays', () => {
 		expect(queryByRole('dialog')).toBeNull();
 	});
 
-	function delayOverlays() {
+	function delayOverlays(fail = false) {
 		const loadActual = deferredViews.loadShellOverlays;
 		const waiting = Promise.withResolvers<void>();
 		vi.spyOn(deferredViews, 'loadShellOverlays').mockImplementationOnce(async () => {
 			await waiting.promise;
+			if (fail) throw new Error('untrusted chunk URL');
 			return loadActual();
 		});
 		return waiting.resolve;
 	}
+
+	it('replaces pending help with one palette and returns focus to the original trigger', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		try {
+			trigger.focus();
+			await fireEvent.keyDown(trigger, { key: '?' });
+			const pending = await findByRole('dialog', { name: t('common.loading') });
+			await fireEvent.keyDown(pending, { key: 'k', ctrlKey: true });
+			expect(pending).toHaveFocus();
+		} finally {
+			release();
+		}
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(getByRole('dialog')).toBe(palette);
+		const input = within(palette).getByRole('combobox');
+		await waitFor(() => expect(input).toHaveFocus());
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(queryByRole('dialog')).toBeNull();
+		expect(trigger).toHaveFocus();
+	});
+
+	it('ignores IME, handled and repeating shortcuts before and during loading', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		async function ignoredKeys(target: HTMLElement) {
+			const expected = target === trigger ? null : target;
+			for (const shortcut of [{ key: '?' }, { key: 'k', metaKey: true }]) {
+				for (const ignored of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+					await fireEvent.keyDown(target, { ...shortcut, ...ignored });
+					expect(queryByRole('dialog')).toBe(expected);
+				}
+				target.addEventListener('keydown', event => event.preventDefault(), { once: true });
+				await fireEvent.keyDown(target, shortcut);
+				expect(queryByRole('dialog')).toBe(expected);
+			}
+		}
+		try {
+			await ignoredKeys(trigger);
+			await fireEvent.keyDown(trigger, { key: '?' });
+			const pending = getByRole('dialog', { name: t('common.loading') });
+			await ignoredKeys(pending);
+		} finally {
+			release();
+		}
+		expect(await findByRole('dialog', { name: 'Keyboard shortcuts' })).toHaveFocus();
+	});
+
+	it.each([
+		['risk', false], ['risk', true], ['terms', false], ['terms', true],
+	] as const)('keeps %s in charge of focus when a pending import settles (failure=%s)', async (kind, fail) => {
+		const release = delayOverlays(fail);
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const title = kind === 'risk' ? t('risk_rem.title') : 'AUP';
+		try {
+			await fireEvent.keyDown(document, { key: 'k', ctrlKey: true });
+			expect(getByRole('dialog', { name: t('common.loading') })).toHaveFocus();
+			if (kind === 'risk') {
+				riskRemediation.set({ pending: true });
+			} else {
+				vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
+					url.includes('/terms/pending')
+						? [{ id: 1, name: title, version: 1, body_md: 'Terms', require_scroll: true }]
+						: {}
+				)));
+				touRemediation.set({ pending: true, touId: 1 });
+			}
+			const mandatory = await findByRole('dialog', { name: title });
+			expect(mandatory.contains(document.activeElement)).toBe(true);
+		} finally {
+			release();
+		}
+		await tick();
+		await vi.dynamicImportSettled();
+		const mandatory = getByRole('dialog', { name: title });
+		expect(getByRole('dialog')).toBe(mandatory);
+		for (const key of [{ key: '?' }, { key: 'k', ctrlKey: true }, { key: 'Escape' }]) {
+			await fireEvent.keyDown(document.activeElement!, key);
+			expect(getByRole('dialog')).toBe(mandatory);
+			expect(mandatory.contains(document.activeElement)).toBe(true);
+		}
+		riskRemediation.set({ pending: false });
+		touRemediation.set({ pending: false });
+		await tick();
+		expect(queryByRole('dialog')).toBeNull();
+	});
+
+	function renderTourInbox() {
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
+		const view = render(Layout, {
+			props: {
+				children: createRawSnippet(() => ({
+					render: () => '<div><button data-tour="compose">Write</button><input data-tour="search"></div>'
+				})),
+			},
+		});
+		async function settleTour() {
+			await vi.dynamicImportSettled();
+			await tick();
+			// Let the host measure the first anchor set, then cross the real
+			// three-second fallback for an Inbox with unresolved readiness.
+			await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+			clock.mockReturnValue(3001);
+			return view.findByRole('region', { name: 'Switch between your apps' });
+		}
+		return { ...view, settleTour };
+	}
+
+	it('keeps auto-start silent but offers retry for an explicit replay, even when already seen', async () => {
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays')
+			.mockRejectedValueOnce(new Error('untrusted chunk URL'));
+		setAuthenticated();
+		markTourSeen('alice@test.local');
+		const { getByRole, queryByRole, findByRole, settleTour } = renderTourInbox();
+		await tick();
+		expect(queryByRole('dialog')).toBeNull();
+		const trigger = getByRole('button', { name: 'Menu' });
+		trigger.focus();
+		requestTour(true);
+		const retry = await findByRole('button', { name: 'Retry' });
+		expect(getByRole('dialog')).toHaveFocus();
+		await fireEvent.click(retry);
+		const tour = await settleTour();
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(queryByRole('dialog')).toBeNull();
+		const next = within(tour).getByRole('button', { name: 'Next' });
+		await waitFor(() => expect(next).toHaveFocus());
+		await fireEvent.keyDown(next, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
+	it('cancels pending replay on Escape and drops a later replay on shell exit', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		try {
+			const trigger = getByRole('button', { name: 'Menu' });
+			trigger.focus();
+			requestTour(true);
+			const pending = await findByRole('dialog', { name: t('common.loading') });
+			await fireEvent.keyDown(pending, { key: 'Escape' });
+			expect(trigger).toHaveFocus();
+			expect(tourRequest.pending).toBe(false);
+			requestTour(true);
+			await tick();
+			expect(getByRole('dialog')).toHaveFocus();
+			setUnauthenticated();
+			await tick();
+			expect(tourRequest).toMatchObject({ pending: false, force: false, trigger: null });
+			setGuestAuthenticated();
+			await tick();
+		} finally {
+			release();
+		}
+		await vi.dynamicImportSettled();
+		expect(queryByRole('dialog')).toBeNull();
+		expect(tourRequest.pending).toBe(false);
+	});
+
+	it('gives the quick command drawer Escape ahead of an active welcome tour', async () => {
+		setAuthenticated();
+		const member = { email: 'alice@test.local', isAdmin: false, hasMailbox: true, userId: 7 };
+		user.set(member);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: member });
+		jmapSession.set({
+			username: member.email, apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: 's1',
+			accounts: { '42': { name: member.email, isPersonal: true, accountCapabilities: {} } },
+			primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' }, capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
+		const { getByRole, queryByRole, findByRole, settleTour } = renderTourInbox();
+		const tour = await settleTour();
+		const trigger = getByRole('button', { name: 'Customize quick commands' });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const drawer = getByRole('dialog', { name: 'Customize quick commands' });
+		expect(drawer).toHaveFocus();
+		expect(tour).not.toBeInTheDocument();
+		await fireEvent.keyDown(drawer, { key: 'k', ctrlKey: true });
+		expect(getByRole('dialog')).toBe(drawer);
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		expect(queryByRole('dialog')).toBeNull();
+		expect(trigger).toHaveFocus();
+		expect(hasSeenTour(member.email)).toBe(false);
+		const resumed = await findByRole('region', { name: 'Write a new message' });
+		await fireEvent.keyDown(trigger, { key: 'Escape' });
+		expect(resumed).not.toBeInTheDocument();
+		expect(hasSeenTour(member.email)).toBe(true);
+	});
 
 	it('keeps first-use focus, dismisses pending work and opens only the latest request', async () => {
 		const release = delayOverlays();

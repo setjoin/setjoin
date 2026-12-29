@@ -660,6 +660,23 @@ describe('CommandPalette welcome-tour command', () => {
 		jmapSession.set(MEMBER_CAPS_SESSION);
 	});
 
+	afterEach(() => {
+		tour.consumeRequest();
+		jmapSession.set(null);
+	});
+
+	it('keeps explicit replay through the first Inbox auto-request', async () => {
+		const navigation = Promise.withResolvers<void>();
+		gotoMock.mockReturnValueOnce(navigation.promise);
+		render(CommandPalette, { open: true, onclose: vi.fn() });
+		await fireEvent.click(screen.getByText('Show welcome tour'));
+		expect(tour.tourRequest.pending).toBe(true);
+		tour.requestTour(false);
+		navigation.resolve();
+		await tick();
+		expect(tour.tourRequest).toMatchObject({ pending: true, force: true });
+	});
+
 	it('runs requestTour(true) and navigates to /inbox', async () => {
 		gotoMock.mockClear();
 		tour.consumeRequest();

@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import { t } from '$lib/i18n';
 	import { Button, showToast } from '$lib/components/ui';
 	import { resolveVisibleSteps, resolveTarget } from '$lib/onboarding/steps';
@@ -358,7 +359,8 @@
 		};
 		const handleKeydown = (event: KeyboardEvent) => {
 			recordActivity();
-			if (event.key === 'Escape' && run.state.phase === 'active' && escapeAllowed) {
+			if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+			if (event.key === 'Escape' && run.state.phase === 'active' && escapeAllowed && !hasActiveEscapeLayer()) {
 				event.preventDefault();
 				event.stopPropagation();
 				skip();

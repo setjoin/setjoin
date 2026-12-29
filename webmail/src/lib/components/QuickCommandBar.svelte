@@ -1,12 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { getContext, type Snippet } from 'svelte';
 	import { blockDialogShortcuts } from '$lib/actions/blockDialogShortcuts';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { t } from '$lib/i18n';
 	import { APP_PATHS } from '$lib/nav/navConfig';
+	import { TOUR_HOST_CONTEXT, type TourHostContext } from '$lib/onboarding/host';
 	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
 	import { QuickCommands, quickCommandAccess, type QuickCommand } from '$lib/stores/quickCommands.svelte';
 	import { Button, CommandBar, Drawer, Spinner, showToast, type CommandBarItem } from '$lib/components/ui';
@@ -27,6 +28,14 @@
 	const preferences = $derived(owner ? forOwner(owner) : null);
 	let editing = $state<QuickCommands | null>(null);
 	let editorAttempt = $state(0);
+	const host = getContext<TourHostContext | undefined>(TOUR_HOST_CONTEXT);
+
+	// Bind to the drawer, including its loading and retry states. Losing
+	// access removes the keyed drawer without invoking its close button.
+	function reportDrawer() {
+		host?.setQuickCommandsOpen(true);
+		return { destroy: () => host?.setQuickCommandsOpen(false) };
+	}
 
 	function label(id: QuickCommand) {
 		return t(id === 'compose' ? 'compose.title' : `app.${id}`);
@@ -112,7 +121,7 @@
 		<CommandBar {items} label={t('quickCommands.title')} size="md" />
 	</div>
 	<Drawer open={editing === prefs} mode="overlay" title={t('quickCommands.edit')} onClose={() => editing = null}>
-		<div use:blockDialogShortcuts use:preserveFocus>
+		<div use:reportDrawer use:blockDialogShortcuts use:preserveFocus>
 			{#key editorAttempt}
 				{#await loadQuickCommandEditor()}
 					<Spinner label={t('common.loading')} />

@@ -8,7 +8,7 @@
 	import { page } from '$app/state';
 	import { t } from '$lib/i18n';
 	import { getDelegatedAccounts } from '$lib/jmap/client';
-	import { requestTour } from '$lib/onboarding/tour.svelte';
+	import { replayTour } from '$lib/onboarding/replay';
 	import { focusTrap } from '$lib/actions/focusTrap';
 	import { adminConsoles as adminConsolesStore, adminPermissions, user } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -315,10 +315,7 @@
 				shortcut: '',
 				category: 'settings',
 				keywords: ['tour', 'welcome', 'onboarding', 'guide', '欢迎引导', '引导', 'willkommenstour', 'tour'],
-				action: () => {
-					void goto('/inbox');
-					requestTour(true);
-				},
+				action: () => void replayTour(),
 			});
 		}
 

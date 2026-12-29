@@ -6,6 +6,9 @@ export const tourRequest = $state<{
 }>({ pending: false, force: false, trigger: null });
 
 export function requestTour(force = false): void {
+	// A first Inbox landing can occur between choosing Replay and the
+	// deferred host mounting. It must not downgrade the user's request.
+	if (!force && tourRequest.pending && tourRequest.force) return;
 	tourRequest.force = force;
 	tourRequest.trigger =
 		force && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -16,6 +19,8 @@ export function requestTour(force = false): void {
 
 export function consumeRequest(): void {
 	tourRequest.pending = false;
+	tourRequest.force = false;
+	tourRequest.trigger = null;
 }
 
 export function shouldAutoRequestTour(o: {

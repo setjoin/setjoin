@@ -3,9 +3,8 @@
 <script lang="ts">
 	import { t } from '$lib/i18n';
 	import { effectiveCaps } from '$lib/stores/session';
-	import { goto } from '$app/navigation';
 	import { Button, Card, showToast } from '$lib/components/ui';
-	import { requestTour } from '$lib/onboarding/tour.svelte';
+	import { replayTour } from '$lib/onboarding/replay';
 	import { applyTheme as applyThemeShared, applyDensity as applyDensityShared } from '$lib/theme/apply';
 
 	type ThemeMode = 'system' | 'dark' | 'light';
@@ -60,10 +59,6 @@
 		showToast(t('settings.saved'));
 	}
 
-	async function replayTour() {
-		await goto('/inbox');
-		requestTour(true);
-	}
 </script>
 
 <div class="sj-appearance-page">

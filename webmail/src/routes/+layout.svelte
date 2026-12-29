@@ -46,7 +46,7 @@
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
   import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
-  import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/request.svelte';
+  import { consumeRequest, requestTour, shouldAutoRequestTour, tourRequest } from '$lib/onboarding/request.svelte';
   import {
     TOUR_HOST_CONTEXT,
     type InboxReadiness,
@@ -76,12 +76,15 @@
   let { children } = $props();
 
   // Shell state
-  let drawerOpen = $state(false);
+  let quickCommandsOpen = $state(false);
   let tourRequestedFor = $state<string | null>(null);
   let inboxReadiness = $state<InboxReadiness>('inactive');
   setContext<TourHostContext>(TOUR_HOST_CONTEXT, {
     setInboxReadiness(readiness) {
       inboxReadiness = readiness;
+    },
+    setQuickCommandsOpen(open) {
+      quickCommandsOpen = open;
     },
   });
   setContext(TOAST_HOST_CONTEXT, true);
@@ -98,15 +101,9 @@
     }
     prevComposeCount = n;
   });
-  let showCommandPalette = $state(false);
-  let showShortcutsDialog = $state(false);
+  // One request owns the loading dialog and its eventual replacement.
+  let overlay = $state<'drawer' | 'palette' | 'shortcuts' | null>(null);
   let overlayAttempt = $state(0);
-  const overlayRequested = $derived(drawerOpen || showCommandPalette || showShortcutsDialog);
-  function dismissOverlays() {
-    drawerOpen = false;
-    showCommandPalette = false;
-    showShortcutsDialog = false;
-  }
   let loggingOut = $state(false);
   // Keep the live region mounted when the authenticated shell disappears.
   let hadSession = $state(false);
@@ -157,12 +154,25 @@
 		!page.url.pathname.startsWith('/meet') &&
 		!page.url.pathname.startsWith('/drive')
 	);
-  let tourHostBlocked = $derived(
-    overlayRequested ||
-    composeSurfaceOpen ||
-    (touPendingList !== null && touPendingList.length > 0) ||
-    $riskRemediation.pending
+  const overlayBlocked = $derived(quickCommandsOpen || !!touPendingList?.length || $riskRemediation.pending);
+  const tourHostBlocked = $derived(overlayBlocked || overlay !== null || composeSurfaceOpen);
+  // Only explicit replay needs a loading/error dialog. The loaded tour
+  // waits for the Inbox anchors without blocking its own resolution.
+  const replayPending = $derived(
+    !guestSession && tourRequest.pending && tourRequest.force && page.url.pathname.startsWith('/inbox')
   );
+  const overlayRequested = $derived(!overlayBlocked && (overlay !== null || (replayPending && !composeSurfaceOpen)));
+
+  function dismissOverlays() {
+    overlay = null;
+    if (replayPending) consumeRequest();
+  }
+
+  // Retire an interrupted modal before a late chunk can install a new
+  // focus trap above a mandatory dialog or the quick command editor.
+  $effect.pre(() => {
+    if (overlayBlocked) overlay = null;
+  });
 
   $effect(() => {
 		swGenerationCoordinator?.setSafeToActivate(swActivationSafe);
@@ -612,23 +622,22 @@
 
     // Cmd+K / Ctrl+K & ? keyboard shortcuts
     function onKeydown(e: KeyboardEvent) {
-      if (!$authenticated) return;
+      if (!showAuthenticatedShell || overlayBlocked || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        if (showCommandPalette || !isTypingTarget(e.target as HTMLElement | null)) {
+        if (overlay === 'palette' || !isTypingTarget(e.target as HTMLElement | null)) {
           e.preventDefault();
-          showCommandPalette = !showCommandPalette;
+          overlay = overlay === 'palette' ? null : 'palette';
         }
         return;
       }
       if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (
-          !showCommandPalette &&
-          !drawerOpen &&
+          (overlay === null || overlay === 'shortcuts') &&
           !isTypingTarget(e.target as HTMLElement | null) &&
           !isTypingTarget(document.activeElement as HTMLElement | null)
         ) {
           e.preventDefault();
-          showShortcutsDialog = !showShortcutsDialog;
+          overlay = overlay === 'shortcuts' ? null : 'shortcuts';
         }
       }
     }
@@ -774,9 +783,16 @@
     !isOwnedPublicMainRoute
   );
 
-  // A late import must not reopen a previous shell's request after sign-out.
-  $effect(() => {
-    if (!showAuthenticatedShell) dismissOverlays();
+  // Retain intent across member navigation, never across shell lifetimes.
+  const shellOwner = $derived(showAuthenticatedShell && $user ? authIdentity($user) : null);
+  $effect.pre(() => {
+    void shellOwner;
+    void guestSession;
+    return () => {
+      overlay = null;
+      tourRequestedFor = null;
+      consumeRequest();
+    };
   });
 
   // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
@@ -898,8 +914,8 @@
       <AppTopbar
         title={appTitle()}
         showBurger={true}
-        onBurger={() => (drawerOpen = true)}
-        onCommandPalette={() => (showCommandPalette = true)}
+        onBurger={() => { if (!overlayBlocked) overlay = 'drawer'; }}
+        onCommandPalette={() => { if (!overlayBlocked) overlay = 'palette'; }}
       />
 
       {#if recoverableDraftsSnapshot && !retiringMail && !guestSession && !$impersonating}
@@ -999,7 +1015,7 @@
       </Dialog>
     {:then Overlays}
       <Overlays.GlobalDrawer
-        open={drawerOpen}
+        open={overlay === 'drawer'}
         enabledApps={shellEnabledApps}
         appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
         activeApp={activeApp}
@@ -1012,30 +1028,32 @@
         onNavigate={(path) => goto(path)}
         onToggleTheme={toggleTheme}
         onSignOut={doLogout}
-        onClose={() => (drawerOpen = false)}
+        onClose={() => (overlay = null)}
       />
       <Overlays.CommandPalette
-        open={showCommandPalette}
+        open={overlay === 'palette'}
         guest={guestSession}
         enabledApps={shellEnabledApps}
         adminConsoles={adminConsoleIds}
-        onclose={() => (showCommandPalette = false)}
-        onShowShortcuts={() => (showShortcutsDialog = true)}
+        onclose={() => { if (overlay === 'palette') overlay = null; }}
+        onShowShortcuts={() => (overlay = 'shortcuts')}
       />
       <Overlays.KeyboardShortcutsDialog
-        open={showShortcutsDialog}
+        open={overlay === 'shortcuts'}
         guest={guestSession}
         enabledApps={shellEnabledApps}
-        onclose={() => (showShortcutsDialog = false)}
+        onclose={() => (overlay = null)}
       />
       {#if !guestSession}
-        <Overlays.WelcomeTour
-          userEmail={$user?.email ?? ''}
-          pathname={page.url.pathname}
-          hostBlocked={tourHostBlocked}
-          escapeAllowed={!tourHostBlocked}
-          inboxReadiness={inboxReadiness}
-        />
+        {#key shellOwner}
+          <Overlays.WelcomeTour
+            userEmail={$user?.email ?? ''}
+            pathname={page.url.pathname}
+            hostBlocked={tourHostBlocked}
+            escapeAllowed={!tourHostBlocked}
+            inboxReadiness={inboxReadiness}
+          />
+        {/key}
       {/if}
     {:catch}
       <Dialog open={overlayRequested} title={t('errors.boundary.title')} onClose={dismissOverlays}>

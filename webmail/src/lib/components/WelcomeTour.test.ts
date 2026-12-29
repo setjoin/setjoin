@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { flushSync, tick } from 'svelte';
 import WelcomeTour from './WelcomeTour.svelte';
+import { registerEscapeLayer } from '$lib/actions/focusTrap';
 import {
 	requestTour,
 	consumeRequest,
@@ -146,6 +147,25 @@ describe('WelcomeTour', () => {
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		expect(screen.queryByRole('region')).toBeNull();
 		expect(hasSeenTour('a@x.test')).toBe(true);
+	});
+
+	it('lets IME and a newly opened Escape layer handle Escape before the tour', async () => {
+		renderTour();
+		await start();
+		const dismiss = vi.fn();
+		const unregister = registerEscapeLayer(dismiss);
+		try {
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(dismiss).toHaveBeenCalledOnce();
+			expect(screen.getByRole('region')).toBeInTheDocument();
+		} finally {
+			unregister();
+		}
+		await fireEvent.keyDown(document, { key: 'Escape', isComposing: true });
+		await fireEvent.keyDown(document, { key: 'Escape', keyCode: 229 });
+		expect(screen.getByRole('region')).toBeInTheDocument();
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(screen.queryByRole('region')).toBeNull();
 	});
 
 	it('non-forced request is suppressed once seen', async () => {
