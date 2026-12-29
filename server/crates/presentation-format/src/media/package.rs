@@ -898,6 +898,9 @@ mod tests {
             format!("{target}{target}"),
             r#"<p:tgtEl><p:spTgt spid="5"/><p:spTgt spid="2"/></p:tgtEl>"#.to_owned(),
             r#"<p:tgtEl><p:sldTgt/><p:spTgt spid="5"/></p:tgtEl>"#.to_owned(),
+            r#"<p:tgtEl><p:spTgt spid="5"><p:subSp spid="6"/></p:spTgt></p:tgtEl>"#.to_owned(),
+            r#"<p:tgtEl>other<p:spTgt spid="5"/></p:tgtEl>"#.to_owned(),
+            r#"<p:tgtEl><p:spTgt spid="5">other</p:spTgt></p:tgtEl>"#.to_owned(),
         ] {
             let mut package = mp3_package();
             package.replace(SLIDE, target, &replacement);
@@ -951,6 +954,7 @@ mod tests {
             r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst><p:cond evt="onClick"/></p:stCondLst></p:cTn>"#,
             r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst/></p:cTn>"#,
             r#"<p:cTn><p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:sldTgt/><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:spTgt spid="2"><p:txEl><p:pRg st="0" end="0"/></p:txEl></p:spTgt></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
             r#"<p:cTn><p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:sldTgt/></p:tgtEl><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
             r#"<p:cTn><p:stCondLst><p:cond delay="indefinite"><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
         ] {
