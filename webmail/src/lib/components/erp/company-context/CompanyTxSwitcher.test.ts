@@ -246,6 +246,28 @@ describe('CompanyTxSwitcher', () => {
 		expect(company('Company B')).not.toBeChecked();
 	});
 
+	it.each([100, undefined])('rejects stale grants on return to a user (checkedAtMs=%s)', async (checkedAtMs) => {
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const input = { ...props, children: draft };
+		const view = render(CompanyTxSwitcher, {
+			props: { ...input, checkedAtMs: 200, memberships: [revoked, b] },
+		});
+		await view.rerender({
+			...input, userId: 'other', checkedAtMs: 50, memberships: [{ ...a, userId: 'other' }],
+		});
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('textbox')).toBeInTheDocument();
+
+		await view.rerender({ ...input, checkedAtMs });
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender({ ...input, checkedAtMs: 300 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
 	it('blocks stale grants after a downgrade and requires a fresh choice on recovery', async () => {
 		const input = { ...props, checkedAtMs: 100, children: draft };
 		const view = render(CompanyTxSwitcher, { props: input });
