@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export type CompanyRole = 'cfo' | 'sales' | 'group_consolidation';
 
 export interface CompanyMembership {
@@ -29,7 +31,7 @@ export function companyTxScopeKey(tx: CompanyTx): string {
 		tx.activeCompanyId,
 		tx.targetCompanyId,
 		tx.readOnly,
-		[...new Set(tx.roles)].sort(),
+		[...new SvelteSet(tx.roles)].sort(),
 	]);
 }
 
@@ -49,8 +51,11 @@ function validId(id: unknown): id is string {
 
 function validRoles(roles: unknown): roles is readonly CompanyRole[] {
 	if (!Array.isArray(roles) || !roles.length) return false;
+	const seen = new SvelteSet<CompanyRole>();
 	for (const role of roles) {
 		if (role !== 'cfo' && role !== 'sales' && role !== 'group_consolidation') return false;
+		if (seen.has(role)) return false;
+		seen.add(role);
 	}
 	return true;
 }
@@ -59,7 +64,7 @@ function validRoles(roles: unknown): roles is readonly CompanyRole[] {
 export function companyMatrix({ enabled, userId, memberships }: CompanyContext): CompanyMembership[] {
 	if (enabled !== true || !validId(userId) || !Array.isArray(memberships)) return [];
 
-	const rows = new Map<string, CompanyMembership | null>();
+	const rows = new SvelteMap<string, CompanyMembership | null>();
 	for (const row of memberships) {
 		if (row?.userId !== userId || !validId(row.companyId)) continue;
 		const usable =

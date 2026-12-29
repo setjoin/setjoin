@@ -197,6 +197,28 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.queryByText('Company content')).toBeNull();
 	});
 
+	it('drops the report draft and selection when the target refresh repeats a role', async () => {
+		const input = { ...props, memberships: [group, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'b' } });
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+
+		await view.rerender({ ...input, memberships: [group, { ...b, roles: ['sales', 'sales'] }] });
+		expect(editor).not.toBeInTheDocument();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Access denied');
+
+		await view.rerender(input);
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'b' } });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
 	it('denies an open group view if the target disappears or the group role is removed', async () => {
 		const input = { ...props, memberships: [group, b] };
 		const view = render(CompanyTxSwitcher, { props: input });
