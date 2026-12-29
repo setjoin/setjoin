@@ -34,6 +34,7 @@ describe('PdfSet signing order', () => {
 		'blank signer': [{ ...first, signerId: ' ' }],
 		'skipped signer': [pending, done],
 		'non-UTC time': [{ ...first, signedAt: '2026-12-28T00:15:42' }],
+		'year zero in an HTML time value': [{ ...first, signedAt: '0000-01-01T00:00:00Z' }],
 		'impossible date': [{ ...first, signedAt: '2026-02-30T00:00:00Z' }],
 		'decreasing time': [first, { ...done, signedAt: '2026-12-27T23:59:59Z' }]
 	};
