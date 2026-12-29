@@ -498,6 +498,65 @@ describe('MirrorService', () => {
 		}
 	});
 
+	it.each(['refresh', 'membership', 'visibility'])(
+		'ignores a late Windows %s denial after a handoff with identical bearer bytes', async (probe) => {
+			const entered = deferred<void>();
+			const response = deferred<Response>();
+			const base = fakeFetch([{ id: 1, name: 'Team' }]);
+			const windowsRoots = new WindowsRoots(userDataDir, {
+				choose: async () => mirrorBase, review: async () => true, failed: async () => {},
+			});
+			vi.spyOn(windowsRoots, 'select').mockImplementation(async ({ http }) => ({
+				root: mirrorBase, includes: () => true, check: async () => {},
+				async refresh() { await http.visibilitySnapshot(1, '0', null); },
+			}));
+			const denied = () => probe === 'visibility' ? jsonResponse({}, 403) : jsonResponse([]);
+			let nextReply: Promise<Response> | undefined;
+			const svc = new MirrorService({
+				native: fakeNative(), userDataDir, mirrorBase, windowsRoots, revokeMinIntervalMs: 0,
+				deviceLabel: 'test-device', locale: 'en', openPath: () => {},
+				fetchFn: async (input, init) => {
+					const endpoint = new URL(input).pathname;
+					if (nextReply && endpoint.endsWith(probe === 'visibility' ? '/visibility-snapshot' : '/spaces')) {
+						const reply = nextReply;
+						nextReply = undefined;
+						entered.resolve();
+						return reply;
+					}
+					if (endpoint.endsWith('/visibility-snapshot')) return jsonResponse({}, 404);
+					return base(input, init);
+				},
+			});
+			const refresh = () => svc.refreshToken(fakeJwt(1), '2099-01-01T00:00:00Z');
+			const checkAccess = () => probe === 'refresh' ? refresh() :
+				svc.notifyScopeRevoked({ scopeKind: 'space', scopeId: '1' });
+			try {
+				await svc.setPaused(true);
+				await svc.configure({
+					serverOrigin: 'https://drive.example.test',
+					spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }],
+				});
+				await refresh();
+				expect(svc.activeRoot(1)).toBe(mirrorBase);
+				nextReply = response.promise;
+				const pending = checkAccess();
+				await entered.promise;
+				await refresh();
+				response.resolve(denied());
+				await pending;
+				await svc.flushSyncCoordinator();
+				expect(svc.activeRoot(1)).toBe(mirrorBase);
+				expect((await svc.status()).perSpace[0].state).toBe('idle');
+				nextReply = Promise.resolve(denied());
+				await checkAccess();
+				await svc.flushSyncCoordinator();
+				expect(svc.activeRoot(1)).toBeUndefined();
+			} finally {
+				await svc.stop();
+			}
+		},
+	);
+
 	it.each(['default', 'Windows'])('forwards the upload ACL mode and blocks stale requests on %s roots', async (kind) => {
 		const space = { id: 1, name: 'Team', role: 'manager', classification: 'regular', changeSeq: 0, aclEpoch: 0 };
 		const fetchFn = vi.fn(async () => jsonResponse([{ ...space, aclMode: 'acl' }]));

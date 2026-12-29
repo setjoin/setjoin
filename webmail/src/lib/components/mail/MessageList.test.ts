@@ -567,6 +567,31 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		expect(container.querySelector('[data-vindex="300"]')).not.toBeNull();
 	});
 
+	it('keeps the tab stop and keyboard origin on the same message after reordering', async () => {
+		const threads = makeLargeList(3);
+		const props = { ...baseProps, threads, selectedId: 'e-1', onOpen: vi.fn() };
+		const { container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await rerender({ ...props, threads: [threads[1], threads[0], threads[2]] });
+		expect(rowAt(grid, 0).querySelector('.sj-mailrow__subject')).toHaveAttribute('tabindex', '0');
+		grid.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+		expect(props.onOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'e-0' }));
+		await rerender({ ...props, selectedId: 'e-0' });
+		await tick();
+		expect(rowAt(grid, 0).querySelector('.sj-mailrow__subject')).toHaveFocus();
+	});
+
+	it.each(['loading', 'empty'])('drops the active row when the grid is retired for %s', async phase => {
+		const props = { ...baseProps, threads: makeLargeList(3), onOpen: vi.fn() };
+		const { container, rerender } = render(MessageList, props);
+		const tabStop = () => container.querySelector('.sj-mailrow__subject[tabindex="0"]');
+		await fireEvent.keyDown(container.querySelector<HTMLElement>('[role="grid"]')!, { key: 'ArrowDown' });
+		expect(tabStop()).toHaveAccessibleName(/Message 1/);
+		await rerender(phase === 'loading' ? { ...props, loading: true } : baseProps);
+		await rerender(props);
+		expect(tabStop()).toHaveAccessibleName(/Message 0/);
+	});
+
 	it('syncs scroll position when selectedId changes externally to an off-screen row', async () => {
 		const threads = makeLargeList(500);
 		const { container, rerender } = render(MessageList, {

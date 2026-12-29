@@ -114,8 +114,9 @@
 
 	const activeSelectedKeys = $derived(selectedKeys ?? internalSelected);
 	const pageKeys = $derived(rows.map((row, idx) => getRowKey(row, idx)));
+	const ambiguousKeys = $derived(selectable && new SvelteSet(pageKeys).size !== pageKeys.length);
 	const selectAllState = $derived(
-		selectable && pageKeys.length > 0
+		selectable && !ambiguousKeys && pageKeys.length > 0
 			? allMatchingSelected
 				? 'all'
 				: computeSelectAllState(pageKeys, activeSelectedKeys)
@@ -127,7 +128,9 @@
 			? totalCount
 			: undefined
 	);
-	const displaySelectedCount = $derived(allMatchingSelected ? matchingCount : activeSelectedKeys.size);
+	const displaySelectedCount = $derived(
+		ambiguousKeys ? undefined : allMatchingSelected ? matchingCount : activeSelectedKeys.size
+	);
 	const hasSelection = $derived(selectable && (allMatchingSelected || activeSelectedKeys.size > 0));
 	const selectionLabel = $derived(
 		hasSelection && displaySelectedCount != null
@@ -136,9 +139,7 @@
 	);
 	const showToolbarSlot = $derived(Boolean(toolbar) || selectable);
 	const showCrossPageBanner = $derived(
-		selectable &&
-			(allMatchingSelected || selectAllState === 'all') &&
-			rows.length > 0 &&
+		selectAllState === 'all' &&
 			matchingCount != null &&
 			matchingCount > rows.length &&
 			Boolean(onSelectAllMatching)
@@ -285,7 +286,7 @@
 					<th class="sj-table__select-col" aria-label={t('table.selectAllPage')}>
 						<div class="sj-table__select-wrap" bind:this={headerSelectWrap}>
 							<Checkbox
-								disabled={pageKeys.length === 0}
+								disabled={ambiguousKeys || pageKeys.length === 0}
 								checked={selectAllState === 'all'}
 								indeterminate={selectAllState === 'some'}
 								ariaLabel={t('table.selectAllPage')}
@@ -318,9 +319,9 @@
 			</tr>
 		</thead>
 		<tbody>
-			{#each rows as row, i (rowKey ? rowKey(row) : selectable ? getRowKey(row, i) : i)}
-				{@const key = getRowKey(row, i)}
-				{@const selected = selectable && (allMatchingSelected || activeSelectedKeys.has(key))}
+			{#each rows as row, i ((rowKey || selectable) && !ambiguousKeys ? pageKeys[i] : i)}
+				{@const key = pageKeys[i]}
+				{@const selected = selectable && !ambiguousKeys && (allMatchingSelected || activeSelectedKeys.has(key))}
 				{@const extraClass = rowClass?.(row) || ''}
 				<tr
 					class={extraClass || undefined}
@@ -330,6 +331,7 @@
 					{#if selectable}
 						<td class="sj-table__select-col">
 							<Checkbox
+								disabled={ambiguousKeys}
 								checked={selected}
 								ariaLabel={t('table.selectRow', { label: getRowLabel(row, i) })}
 								onchange={(e) => handleToggleRow(key, e)}

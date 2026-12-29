@@ -33,6 +33,7 @@
 	let loading = $state(true);
 	let error = $state('');
 	let query = $state('');
+	const canSearch = $derived([...query.trim()].length >= 2);
 	let results = $state<DirectoryMember[]>([]);
 	let selected = $state<DirectoryMember | null>(null);
 	let searching = $state(false);
@@ -40,6 +41,7 @@
 	let saving = $state(false);
 	let ready = $state(false);
 	let generation = 0;
+	let pendingLeave: number | undefined;
 	let searchGeneration = 0;
 	let inviteRole = $state('viewer');
 
@@ -95,6 +97,7 @@
 	async function revoke(userId: number, leaving = false) {
 		if (!open || spaceId === null || !ready || saving || (!leaving && !isManager)) return;
 		const current = generation;
+		if (leaving) pendingLeave = current;
 		saving = true;
 		try {
 			await api.revokeMember(spaceId, userId);
@@ -108,6 +111,7 @@
 		} catch (e) {
 			if (generation === current) error = driveErrorMessage(e);
 		} finally {
+			if (pendingLeave === current) pendingLeave = undefined;
 			if (generation === current) saving = false;
 		}
 	}
@@ -135,7 +139,7 @@
 		selected = null;
 		const generation = ++searchGeneration;
 		const trimmed = query.trim();
-		if (trimmed.length < 2) {
+		if (!canSearch) {
 			results = [];
 			searching = false;
 			searchError = '';
@@ -197,7 +201,7 @@
 	}
 </script>
 
-<Dialog {open} title={t('drive.members.title')} onClose={close}>
+<Dialog {open} title={t('drive.members.title')} onClose={() => { if (pendingLeave !== generation) close(); }}>
 	{#if error}
 		<p class="ms__error" role="alert">{error}</p>
 	{/if}
@@ -229,7 +233,7 @@
 							<span>{t('drive.members.searching')}</span>
 						{:else if searchError}
 							<span class="ms__search-error" role="alert">{searchError}</span>
-						{:else if ready && query.trim().length >= 2 && available.length === 0}
+						{:else if ready && canSearch && available.length === 0}
 							<span>{t('drive.members.noResults')}</span>
 						{/if}
 					</div>

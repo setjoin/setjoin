@@ -343,6 +343,7 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 	const key = owner(current);
 	if (!key || key !== owner(directory.scope) || key !== owner(draft.scope) || current.member !== true) return null;
 	const { action } = draft;
+	if (action === 'add' ? !Array.isArray(draft.existing) : 'existing' in draft) return null;
 	const issues: Issue[] = [];
 	const targets: Participant[] = [];
 	let inputs: string[];
@@ -353,7 +354,7 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 		inputs = [draft.value];
 		destination = action === 'external' ? address(draft.value) : draft.value.trim();
 		if (!destination) issues.push('invalid');
-	} else {
+	} else if (action === 'local' || action === 'add') {
 		if ('value' in draft || current.directory !== true || !Array.isArray(draft.entries) ||
 			hasMissingEntry(draft.entries)) return null;
 		inputs = [...draft.entries];
@@ -379,7 +380,7 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 			else if (targets.some(person => person.id === target.id)) issues.push('duplicate');
 			else targets.push(target);
 		}
-	}
+	} else return null;
 	return Object.freeze({
 		owner: key, action, inputs: Object.freeze(inputs), destination,
 		targets: Object.freeze(issues.length ? [] : targets), issues: Object.freeze(issues),

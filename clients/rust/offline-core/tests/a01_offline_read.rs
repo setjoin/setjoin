@@ -1087,16 +1087,19 @@ fn tied_sync_replay_cannot_clear_an_interrupted_or_failed_attempt() {
         interrupted.last_error = error.into();
         core.a01_set_sync_status(&interrupted).unwrap();
         core.a01_set_sync_status(&clean).unwrap();
+        let tied = session.search("absent", 1, 0, now).unwrap();
+        assert_eq!(tied.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!(tied.coverage.running, running);
         assert_eq!(
-            session.search("absent", 1, 0, now).unwrap().state,
-            A01SearchState::NoLocalMatchWithUncached
+            tied.coverage.last_error.as_deref(),
+            (!error.is_empty()).then_some(error)
         );
         clean.updated_at += 1;
         core.a01_set_sync_status(&clean).unwrap();
-        assert_eq!(
-            session.search("absent", 1, 0, now).unwrap().state,
-            A01SearchState::NoLocalMatch
-        );
+        let recovered = session.search("absent", 1, 0, now).unwrap();
+        assert_eq!(recovered.state, A01SearchState::NoLocalMatch);
+        assert_eq!(recovered.coverage.running, "idle");
+        assert!(recovered.coverage.last_error.is_none());
     }
 }
 

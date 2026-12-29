@@ -1958,10 +1958,13 @@ impl A02Session {
                                 AND state IN ('unconfirmed', 'returned_to_draft')",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
-                        assert_single_change(
-                            changed,
-                            "reconcile_unconfirmed recheck auth_revoked",
-                        )?;
+                        // A concurrent receipt can already have confirmed this operation.
+                        if changed != 0 {
+                            assert_single_change(
+                                changed,
+                                "reconcile_unconfirmed recheck auth_revoked",
+                            )?;
+                        }
                         tx.commit()?;
                         return Err(A02Error::AuthRevoked);
                     }

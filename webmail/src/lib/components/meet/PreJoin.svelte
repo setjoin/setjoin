@@ -86,7 +86,7 @@
 	let blurSupported = $derived(isBlurAvailable(codec));
 	let localVideoTrack = $state<LocalVideoTrack | null>(null);
 	let pendingBlur = $state.raw<LocalVideoTrack | null>(null);
-	const joinDisabled = $derived(joining || (pendingBlur !== null && pendingBlur === localVideoTrack));
+	const joinDisabled = $derived(joining || pendingBlur !== null);
 	let previewGeneration = 0;
 	let blurGeneration = 0;
 	let disposed = false;
@@ -98,6 +98,7 @@
 
 	async function refreshBlurPreview(): Promise<void> {
 		const generation = ++blurGeneration;
+		pendingBlur = null;
 		releaseBlur(localVideoTrack);
 		localVideoTrack = null;
 		if (!blurSupported) return;
@@ -105,6 +106,7 @@
 			const rawTrack = previewStream?.getVideoTracks()[0];
 			if (!rawTrack) return;
 			const lvt = new LocalVideoTrack(rawTrack);
+			if (blurOn) pendingBlur = lvt;
 			const applied = !blurOn || await setBlur(lvt, true);
 			if (generation !== blurGeneration) {
 				releaseBlur(lvt);
@@ -120,6 +122,8 @@
 			// srcObject path (videoEl's $effect, when localVideoTrack is null)
 			// keeps the preview working regardless.
 			if (generation === blurGeneration) blurOn = false;
+		} finally {
+			if (generation === blurGeneration) pendingBlur = null;
 		}
 	}
 
@@ -168,6 +172,7 @@
 	function stopPreview(): void {
 		previewGeneration++;
 		blurGeneration++;
+		pendingBlur = null;
 		releaseBlur(localVideoTrack);
 		localVideoTrack = null;
 		previewStream?.getTracks().forEach((tr) => tr.stop());

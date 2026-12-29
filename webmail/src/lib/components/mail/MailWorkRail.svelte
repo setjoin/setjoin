@@ -207,13 +207,14 @@
 		try {
 			const projection = await mailWorkGet(accountId, threadId);
 			if (!live()) return;
+			const next = projection?.list?.[0] ?? null;
 			if (projection?.accountId !== accountId || !Array.isArray(projection.list)
-				|| projection.list.length > 1 || (projection.list.length === 1 && projection.list[0]?.threadId !== threadId)) {
+				|| projection.list.length > 1 || (projection.list.length === 1 &&
+					(!next || next.threadId !== threadId || typeof next.generation !== 'string' || !next.generation.trim()))) {
 				workLoaded = false;
 				error = t('inbox.work.error');
 				return;
 			}
-			const next = projection.list[0] ?? null;
 			if (!background || work?.generation !== next?.generation || dueLocal === savedDeadline) {
 				dueLocal = localDeadline(next?.dueAt) ?? '';
 			}
@@ -262,7 +263,7 @@
 		policySlaMinutes >= 1 && policySlaMinutes <= 525600);
 
 	async function savePolicy() {
-		if (!current() || !policy?.canManage || pending || !validPolicy) return;
+		if (!current() || policy?.canManage !== true || pending || !validPolicy) return;
 		const holidays = Array.from(new SvelteSet(policyHolidays.split(',').map((value) => value.trim()).filter(Boolean)));
 		pending = true; error = '';
 		try {
@@ -456,7 +457,7 @@
 			<section class="policy" aria-label={t('inbox.work.policy')}>
 				<h3>{t('inbox.work.policy')}</h3>
 				<p>{t('inbox.work.policy_summary', { timezone: policy.policy.timezone, minutes: String(policy.policy.slaMinutes) })}</p>
-				{#if policy.canManage}
+				{#if policy.canManage === true}
 					<label>{t('inbox.work.policy_timezone')}<input maxlength="64" bind:value={policyTimezone} disabled={pending} /></label>
 					<fieldset>
 						<legend>{t('inbox.work.policy_days')}</legend>
@@ -481,7 +482,7 @@
 			{#if analyticsEnabled && metrics}
 			<section class="metrics" aria-label={t('inbox.work.analytics')}>
 				<h3>{t('inbox.work.analytics')}</h3>
-					{#if metrics.available}
+					{#if metrics.available === true}
 						<p>{t('inbox.work.analytics_available')} · {metrics.list?.length ?? 0} {t('inbox.work.days')}</p>
 						<div class="metric-table" role="table" aria-label={t('inbox.work.analytics')}>
 							<div class="metric-row metric-head" role="row">

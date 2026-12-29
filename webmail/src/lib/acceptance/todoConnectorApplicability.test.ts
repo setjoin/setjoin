@@ -69,6 +69,15 @@ describe('Microsoft To Do connector applicability (#1059)', () => {
 		});
 	});
 
+	it('keeps malformed build evidence pending without interrupting revocation', () => {
+		const build = 42 as unknown as string;
+		const evidence = { ...approved, approvedBuild: build, observedBuild: build };
+		expect(evaluate(evidence, pull)).toMatchObject({
+			syntheticRoundTrip: 'pending', missing: ['approvedBuild', 'observedBuild'], pull: 'not-checked',
+		});
+		expect(evaluate({ ...evidence, consent: 'revoked' }, pull).syntheticRoundTrip).toBe('revoked');
+	});
+
 	const denials: readonly TodoConnectorEvidence[] = [
 		{ isolatedEnvironmentApproved: false },
 		{ observedBuild: 'fixture-2024-06-15-preview' },
@@ -144,6 +153,16 @@ describe('Microsoft To Do connector applicability (#1059)', () => {
 		const other = { ...local, source: { ...source, listId: 'list-b' } };
 		const result = evaluate(approved, { ...pull, localTasks: [local, other, { ...local }, { ...local }] });
 		expect(result).toMatchObject({ ...safeDefaults, pull: 'duplicate', duplicateCount: 2 });
+	});
+
+	it('does not infer a status match from absent or blank observations', () => {
+		for (const value of [undefined, ' ']) {
+			const status = value as unknown as SyntheticTodoPull['status'];
+			const localTasks = [{ ...local, status }];
+			for (const incomplete of [{ ...pull, status }, { ...pull, localTasks }, { ...pull, status, localTasks }]) {
+				expect(evaluate(approved, incomplete)).toMatchObject({ pull: 'not-checked', duplicateCount: null });
+			}
+		}
 	});
 
 	it('leaves conflicting statuses unresolved and preserves the source', () => {

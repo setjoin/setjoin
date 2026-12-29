@@ -173,7 +173,7 @@
 	let scrollTop = $state(0);
 	let viewportHeight = $state(0);
 	let viewportWidth = $state(0);
-	let activeIndex = $state(-1);
+	let activeRow = $state.raw<{ index: number; key: string } | null>(null);
 	let measureVersion = $state(0);
 
 	let jumpTarget = $state.raw<{ index: number; key: string; align: ScrollAlign } | null>(null);
@@ -241,12 +241,11 @@
 	const visibleItems = $derived(virtualItems.slice(startIndex, endIndex));
 
 	const effectiveActiveIndex = $derived.by(() => {
-		if (
-			activeIndex >= 0 &&
-			activeIndex < virtualItems.length &&
-			isNavigableItem(virtualItems[activeIndex])
-		) {
-			return activeIndex;
+		if (activeRow) {
+			const { index, key } = activeRow;
+			if (virtualItems[index]?.key === key) return index;
+			const moved = virtualItems.findIndex(item => item.key === key);
+			if (moved >= 0) return moved;
 		}
 		if (selectedId) {
 			const sel = findItemIndexByEmailId(virtualItems, selectedId);
@@ -424,8 +423,12 @@
 	});
 
 	// Both initial loads and empty results retire the grid. Pagination keeps it mounted.
+	let previousGridVisible: boolean | undefined;
 	$effect(() => {
+		if (previousGridVisible === gridVisible) return;
+		previousGridVisible = gridVisible;
 		if (!gridVisible) {
+			activeRow = null;
 			jumpTarget = null;
 			scrollTop = 0;
 			viewportHeight = 0;
@@ -495,7 +498,7 @@
 		const idx = findItemIndexByEmailId(virtualItems, selectedId);
 		if (idx < 0) return;
 		lastSyncedSelectedId = selectedId;
-		activeIndex = idx;
+		activeRow = { index: idx, key: virtualItems[idx].key };
 		scrollToIndex(idx, 'nearest');
 	});
 
@@ -511,10 +514,12 @@
 		captureAnchor(next);
 	}
 
-	function focusRowAtIndex(targetIdx: number) {
+	function focusRow(key: string) {
 		const seq = ++focusSeq;
 		void tick().then(() => {
 			if (seq !== focusSeq || !scrollEl) return;
+			const targetIdx = effectiveActiveIndex;
+			if (virtualItems[targetIdx]?.key !== key) return;
 			const target = scrollEl.querySelector<HTMLElement>(
 				`[data-vindex="${targetIdx}"] .sj-mailrow__subject, [data-vindex="${targetIdx}"] .sj-msglist__thread-header`,
 			);
@@ -580,7 +585,7 @@
 			e.stopPropagation();
 		}
 
-		activeIndex = nextIdx;
+		activeRow = { index: nextIdx, key: virtualItems[nextIdx].key };
 		scrollToIndex(nextIdx, 'nearest');
 
 		const item = virtualItems[nextIdx];
@@ -588,7 +593,7 @@
 			lastSyncedSelectedId = item.email.id;
 			onOpen(item.email);
 		}
-		focusRowAtIndex(nextIdx);
+		focusRow(item.key);
 	}
 
 	/** A row is "Other" (Focused/Other split) when its mailboxIds carry the Other tag. */
@@ -725,7 +730,7 @@
 								tabindex={item.index === tabbableIndex ? 0 : -1}
 								aria-expanded={item.thread.expanded}
 								onclick={() => {
-									activeIndex = item.index;
+									activeRow = { index: item.index, key: item.key };
 									scrollToIndex(item.index);
 									onToggleThread(item.thread.id);
 								}}
@@ -789,7 +794,7 @@
 								auxiliaryTabIndex={auxiliaryTabIndexFor(item.index)}
 								tour={item.kind === 'row' ? item.tour : undefined}
 								onOpen={() => {
-									activeIndex = item.index;
+									activeRow = { index: item.index, key: item.key };
 									scrollToIndex(item.index);
 									lastSyncedSelectedId = item.email.id;
 									onOpen(item.email);

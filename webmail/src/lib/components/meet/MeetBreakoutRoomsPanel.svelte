@@ -55,7 +55,7 @@
 
 	function validMessage(text: string): boolean {
 		return text.length <= maxBytes && text.trim().length > 0
-			&& !/[\p{Cc}<>\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(text)
+			&& !/[\p{Cc}\p{Cs}<>\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(text)
 			&& new TextEncoder().encode(text).length <= maxBytes;
 	}
 

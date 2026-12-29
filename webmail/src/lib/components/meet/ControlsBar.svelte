@@ -173,10 +173,13 @@
 		&& participants.some((p) => p.identity === showKickConfirm?.identity && p.role !== 'host'));
 
 	// Retire open confirmations when a live update withdraws the action.
+	let prevKey: MeetRoom | undefined;
 	$effect.pre(() => {
-		if (!isHost) showEndConfirm = false;
-		if (!canStartRecording) showRecordConfirm = false;
-		if (!canKickTarget) showKickConfirm = null;
+		const changedRoom = prevKey !== room;
+		prevKey = room;
+		if (!isHost || changedRoom) showEndConfirm = false;
+		if (!canStartRecording || changedRoom) showRecordConfirm = false;
+		if (!canKickTarget || changedRoom) showKickConfirm = null;
 	});
 	/** B3 Task 15: in-flight disable on the START leg only — Stop is
 	 *  idempotent server-side (D8) and MeetApp's own doStopCaptions guards

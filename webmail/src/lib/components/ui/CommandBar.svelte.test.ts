@@ -437,7 +437,11 @@ describe('CommandBar', () => {
 		expect(print.onclick).toHaveBeenCalledTimes(1);
 		expect(onclick).not.toHaveBeenCalled();
 
-		await rerender({ items: [menu] });
+		await rerender({ maxVisibleWidth: 88 });
+		expect(screen.getByRole('button', { name: 'Print' })).toHaveAttribute('tabindex', '0');
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+
+		await rerender({ items: [menu], maxVisibleWidth: 32 });
 		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
 		await rerender({ items: [print], maxVisibleWidth: 88, overflowItems: [menu] });
 		expect(screen.getByRole('button', { name: 'Print' })).toBeInTheDocument();

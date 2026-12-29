@@ -23,10 +23,18 @@
 	let heading: HTMLHeadingElement;
 
 	let checkedAt = $state(0);
-	const view = $derived(recapView(scope, snapshot, Math.max(checkedAt, Date.now())));
+	let invalidClock = $state(false);
+	const view = $derived(recapView(scope, snapshot, invalidClock ? NaN : readClock(checkedAt)));
+
+	function readClock(floor: number) {
+		const now = Date.now();
+		return Number.isSafeInteger(now) && now >= 0 ? Math.max(floor, now) : NaN;
+	}
 
 	function refresh() {
-		checkedAt = Math.max(checkedAt, Date.now());
+		const now = readClock(checkedAt);
+		invalidClock = Number.isNaN(now);
+		if (!invalidClock) checkedAt = now;
 	}
 
 	// Recheck even without a parent refresh. Long retention periods exceed

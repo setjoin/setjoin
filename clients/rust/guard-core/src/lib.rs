@@ -378,12 +378,15 @@ impl GuardCore {
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
-        let _tx = self.active_transaction(&conn)?;
+        // The offline store may be the first encrypted data for a raw-key vault.
+        let tx = self.encrypted_write(&conn)?;
         // self.key is the vault key unwrapped from the platform secure element
         // (Secure Enclave / DPAPI / freedesktop Secret Service).
         // Derive a per-appKey subkey via HKDF-SHA256 so 'mail' and 'drive' are
         // independently keyed and neither reveals the vault root.
-        Ok(derive_subkey(&self.key, app_key.as_bytes()))
+        let key = Zeroizing::new(derive_subkey(&self.key, app_key.as_bytes()));
+        tx.commit()?;
+        Ok(*key)
     }
 
     fn valid_alias(alias: &str) -> bool {

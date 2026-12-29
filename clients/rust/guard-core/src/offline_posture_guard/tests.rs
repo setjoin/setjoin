@@ -523,6 +523,39 @@ fn unavailable_authority_cannot_mask_current_posture_failures() {
 }
 
 #[test]
+fn policy_failure_cannot_mask_same_second_posture_failures() {
+    let mut c = check(101);
+    c.policy.attestation_ttl_secs = 0;
+    for policy in [None, Some(c.policy)] {
+        let evaluate = |g: &mut OfflinePostureGuard, proof| {
+            let c = check(101);
+            g.evaluate(c.actor, Some(c.live), policy, Some(proof), Offline, 101)
+        };
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        assert_eq!(evaluate(&mut g, c.proof), Err(InvalidPolicy));
+        let mut proof = c.proof;
+        proof.compromised = true;
+        proof.attested_at = 100;
+        assert_eq!(evaluate(&mut g, proof), Err(InvalidAttestation));
+        assert_eq!(check(101).run(&mut g, Offline), Ok(()));
+        proof.attested_at = 101;
+        assert_eq!(evaluate(&mut g, proof), Err(Revoked));
+        assert_eq!(check(102).run(&mut g, Offline), Err(Revoked));
+        assert_eq!(check(102).run(&mut g, Online), Err(Revoked));
+
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        proof = c.proof;
+        proof.encrypted = false;
+        assert_eq!(evaluate(&mut g, proof), Err(Noncompliant));
+        assert_eq!(check(101).run(&mut g, Online), Err(InvalidAttestation));
+        assert_eq!(check(102).run(&mut g, Offline), Err(OfflineExpired));
+        assert_eq!(check(102).run(&mut g, Online), Ok(()));
+    }
+}
+
+#[test]
 fn compromise_wins_even_without_prior_grace_but_requires_current_evidence() {
     let mut g = guard();
     for at in [ISSUED - 1, ISSUED, 121] {

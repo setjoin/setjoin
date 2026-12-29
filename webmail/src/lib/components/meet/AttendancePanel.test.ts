@@ -40,6 +40,18 @@ describe('AttendancePanel', () => {
 		expect(screen.getAllByText('—').length).toBeGreaterThan(0);
 	});
 
+	it('leaves an ended session duration unknown in the table and CSV without a departure', async () => {
+		vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-07-16T10:00:00Z'));
+		const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+		vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+		render(AttendancePanel, { attendance: [row({ leftAt: null })] });
+		expect(screen.getAllByRole('cell').at(-1)).toHaveTextContent('—');
+		await fireEvent.click(screen.getByText('Export CSV'));
+		const text = await (create.mock.calls[0][0] as Blob).text();
+		expect(text.split('\n')[1]).toBe('Alice,host,false,2026-07-15T10:00:00Z,,—');
+	});
+
 	it('a guest row shows the guest Badge', () => {
 		render(AttendancePanel, { attendance: [row({ identity: 'g:1', displayName: 'Gary Guest', isGuest: true })] });
 		expect(screen.getByText('Guest')).toBeTruthy();

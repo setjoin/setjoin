@@ -68,8 +68,9 @@
 	}
 
 	const staticOverflow = $derived(overflowItems.filter(hasOverflowAction));
+	const toolbarItems = $derived(items.filter((item) => item.kind === 'separator' || hasOverflowAction(item)));
 	const partitioned = $derived(
-		partitionCommandItems(items, effectiveWidth, {
+		partitionCommandItems(toolbarItems, effectiveWidth, {
 			gap: 4,
 			overflowButtonWidth: 32,
 			hasStaticOverflow: staticOverflow.length > 0,
@@ -78,7 +79,7 @@
 	);
 
 	const visibleItems = $derived(partitioned.visible);
-	const allOverflowItems = $derived([...partitioned.overflow.filter(hasOverflowAction), ...staticOverflow]);
+	const allOverflowItems = $derived([...partitioned.overflow, ...staticOverflow]);
 	const hasOverflow = $derived(allOverflowItems.length > 0);
 	const firstEndAlignIndex = $derived(visibleItems.findIndex((item) => item.align === 'end'));
 

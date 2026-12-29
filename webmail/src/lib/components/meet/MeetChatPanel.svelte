@@ -164,7 +164,8 @@
 			return;
 		}
 		expandedQuestionId = messageId;
-		if (repliesByQuestion[messageId] || threadLoading.has(messageId)) return;
+		if (threadLoading.has(messageId)) return;
+		delete repliesByQuestion[messageId];
 		const generation = channelGeneration;
 		threadLoading.add(messageId);
 		try {

@@ -113,6 +113,7 @@ describe('T40 — device lookup and waiting queue', () => {
 		expect(deviceLookup('11', '11', 'loading')).toBe('loading');
 		expect(deviceLookup('11', '11', 'failed')).toBe('failed');
 		expect(deviceLookup('11', '11', [other])).toBe('failed');
+		expect(deviceLookup('11', '11', [{ ...device, user_id: '11' as unknown as number }])).toBe('failed');
 		expect(deviceLookup('11', '11', new Array<typeof device>(1))).toBe('failed');
 		expect(deviceLookup('11', '11', [{ ...device, id: Number.MAX_SAFE_INTEGER + 1 }])).toBe('failed');
 		const overflow = String(Number.MAX_SAFE_INTEGER + 1);
@@ -127,6 +128,11 @@ describe('T40 — device lookup and waiting queue', () => {
 		const done = deviceRevocation(device, [device], waiting, 200, receipt);
 		expect(done.byUser).toEqual([{ ...device, enroll_state: 'revoked' }]);
 		expect(done.waiting).toEqual([other]);
+		for (const user_id of [0, Number.MAX_SAFE_INTEGER + 1]) {
+			const invalid = { ...device, user_id };
+			expect(deviceRevocation(invalid, [invalid], [invalid], 200, receipt))
+				.toMatchObject({ confirmed: false, byUser: [invalid], waiting: [invalid] });
+		}
 		expect(Object.isFrozen(done.byUser[0])).toBe(true);
 		for (const failed of [
 			deviceRevocation(device, [device], waiting, 409, receipt),
@@ -247,6 +253,9 @@ describe('T41 — diagnostics, templates and recovery', () => {
 			{ ...target, state: 'report_only' }, { ...trashed, id: 8 }
 		]);
 		expect(policy).toMatchObject({ phase: 'restored', name: 'Office', id: 7, state: 'report_only' });
+		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [
+			{ ...target, state: 'unknown' as 'off' }
+		]).phase).toBe('unconfirmed');
 		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [
 			{ ...target, state: 'off' }, { ...target, id: 8 }, { ...trashed, id: 8 }
 		]).phase).toBe('unconfirmed');

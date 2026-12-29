@@ -181,6 +181,38 @@ describe('Table', () => {
 		expect(onSelectionChange).toHaveBeenLastCalledWith(new SvelteSet(['b-001']), 'page');
 	});
 
+	it.each([false, true])('blocks ambiguous row selection when an ID matches a fallback index (all matching: %s)', async (allMatchingSelected) => {
+		const onSelectionChange = vi.fn();
+		const batchActions = createRawSnippet((params: () => { count: number }) => ({
+			render: () => `<button type="button">Bulk (${params().count})</button>`,
+		}));
+		const { container, rerender } = render(Table, {
+			columns, rows: [{ name: 'first.txt' }, { id: 0, name: 'second.txt' }],
+			selectable: true, selectedKeys: new SvelteSet(['0']), allMatchingSelected,
+			totalCount: 50, onSelectAllMatching: vi.fn(), onSelectionChange, batchActions
+		});
+
+		expect(screen.getByText('first.txt')).toBeInTheDocument();
+		expect(screen.getByText('second.txt')).toBeInTheDocument();
+		const boxes = screen.getAllByRole('checkbox');
+		expect(boxes).toHaveLength(3);
+		for (const box of boxes) {
+			expect(box).toBeDisabled();
+			expect(box).not.toBeChecked();
+			await fireEvent.click(box);
+		}
+		expect(onSelectionChange).not.toHaveBeenCalled();
+		expect(screen.queryByRole('button', { name: /Bulk/ })).toBeNull();
+		expect(container.querySelector('[data-cross-page-banner]')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+		expect(onSelectionChange).toHaveBeenCalledWith(new SvelteSet<string>(), 'page');
+
+		await rerender({ rows, selectedKeys: new SvelteSet(['b-001']), allMatchingSelected: false });
+		expect(screen.getByRole('button', { name: 'Bulk (1)' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('checkbox', { name: /select all rows on this page/i }));
+		expect([...onSelectionChange.mock.calls[1][0]]).toEqual(['b-001', 'b-002']);
+	});
+
 	it('keeps an empty page from clearing cross-page selection through the header', async () => {
 		const onSelectionChange = vi.fn();
 		const { rerender } = render(Table, {

@@ -1,4 +1,5 @@
 /** W14 (#904). Synthetic Stage-0 observations and transitions only. */
+import { SvelteSet } from 'svelte/reactivity';
 import type { OfflineWindow } from '../offline/window';
 import { hasMissingEntry } from './evidenceBounds';
 
@@ -87,8 +88,8 @@ function localMinute(value: string): boolean {
 }
 
 function validDelegate(row: Delegate): boolean {
-	return /^[1-9]\d*$/.test(row.id) && Number.isSafeInteger(Number(row.id))
-		&& !!row.name.trim() && !!row.email.trim();
+	return typeof row.id === 'string' && /^[1-9]\d*$/.test(row.id) && Number.isSafeInteger(Number(row.id))
+		&& typeof row.name === 'string' && !!row.name.trim() && typeof row.email === 'string' && !!row.email.trim();
 }
 
 type Field = 'delegate' | 'duration' | 'start' | 'end' | 'dndDays' | 'dndStart' | 'dndEnd';
@@ -191,6 +192,7 @@ export function finishSearch(
 	const current = form.directory;
 	if (!current || current !== request.directory || current.status !== 'loading') return form;
 	const rows = results !== 'failed' && !hasMissingEntry(results) && results.every(validDelegate)
+		&& new SvelteSet(results.map(row => row.id)).size === results.length
 		? results.map(row => Object.freeze({ ...row })) : null;
 	const directory: Lookup = Object.freeze({
 		query: current.query, status: !rows ? 'failed' : rows.length ? 'found' : 'empty',
@@ -366,7 +368,7 @@ export function settingsNavigation(
 	function guidance(action: Help) {
 		const access = help[action];
 		if (access === 'managed') return 'contact-organization';
-		return access.allowed && access.destinationAction === action ? 'manage' : 'hidden';
+		return access.allowed === true && access.destinationAction === action ? 'manage' : 'hidden';
 	}
 	return Object.freeze({
 		home, commands, replay: mail ? '/inbox' : '/apps',

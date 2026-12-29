@@ -218,7 +218,7 @@ describe('Host intents', () => {
 
 	it('checks raw UTF-8 size and rejects markup, controls, separators and bidi overrides', async () => {
 		const { onBroadcast } = setup();
-		for (const text of ['   ', '<tag>', 'a\u0001b', 'a\u2028b', 'a\u202eb', '界'.repeat(171), ' '.repeat(512) + 'a']) {
+		for (const text of ['   ', '<tag>', 'a\u0001b', 'a\u2028b', 'a\u202eb', 'a\ud800b', '界'.repeat(171), ' '.repeat(512) + 'a']) {
 			await enter(message(), text);
 			expect(message()).toHaveAttribute('aria-invalid', 'true');
 			expect(message()).toHaveAccessibleDescription(/512 bytes/);

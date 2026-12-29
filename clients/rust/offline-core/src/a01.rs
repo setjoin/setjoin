@@ -175,7 +175,7 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
         || rest.contains('#')
         || rest.contains('@')
         || rest.contains('|')
-        || rest.contains(['\\', '<', '>', '^'])
+        || rest.contains(['\\', '<', '>', '^', '%'])
         || rest.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(OfflineError::Database(
@@ -820,8 +820,16 @@ impl OfflineCore {
                      THEN 1
                      ELSE excluded.incomplete
                    END,
-                   running = excluded.running,
-                   last_error = excluded.last_error,
+                   running = CASE
+                     WHEN excluded.updated_at = a01_sync_status.updated_at
+                       AND excluded.running = 'idle' AND excluded.last_error = ''
+                     THEN a01_sync_status.running ELSE excluded.running
+                   END,
+                   last_error = CASE
+                     WHEN excluded.updated_at = a01_sync_status.updated_at
+                       AND excluded.running = 'idle' AND excluded.last_error = ''
+                     THEN a01_sync_status.last_error ELSE excluded.last_error
+                   END,
                    updated_at = excluded.updated_at
                  WHERE excluded.updated_at >= a01_sync_status.updated_at
                    AND NOT (
@@ -2448,6 +2456,8 @@ mod tests {
             "https://mail.example.test#frag",
             "https://mail.example.test\\path",
             "https://mail.example.test\0",
+            "https://mail%2Fexample.test",
+            "https://mail%00example.test",
             "https://[bogus]",
             "https://mail.example.test]",
             "http://mail.example.test",

@@ -32,16 +32,24 @@
 			|| !Array.isArray(value.grants)
 			|| (value.sentCopyMode !== undefined && value.sentCopyMode !== 'delegate_only'
 				&& !modes.includes(value.sentCopyMode))) return false;
+		const byAddress = new SvelteSet<string>();
 		for (const grant of value.grants) {
 			if (typeof grant?.email !== 'string' || !grant.email.trim()
 				|| !Number.isSafeInteger(grant.userId) || grant.userId <= 0
 				|| !permissions.includes(grant.permission)) return false;
+			const key = addressKey(grant.email, grant.permission);
+			if (byAddress.has(key)) return false;
+			byAddress.add(key);
 		}
 		return new SvelteSet(value.grants.map(grantKey)).size === value.grants.length;
 	}
 
 	function grantKey(grant: Grant) {
 		return grant.userId + '-' + grant.permission;
+	}
+
+	function addressKey(email: string, permission: Permission) {
+		return permission + ':' + email.trim().toLowerCase();
 	}
 
 	const en = {
@@ -152,8 +160,12 @@
 	const disabled = $derived(!draft.writable || busy);
 	const permission = $derived(permissions.find(value => value === draft.permission));
 	const email = $derived(draft.email.trim());
-	const duplicate = $derived(current?.grants.some(grant =>
-		grant.email.toLowerCase() === email.toLowerCase() && grant.permission === permission));
+	function duplicateGrant() {
+		if (!current || !permission) return false;
+		const key = addressKey(email, permission);
+		return current.grants.some(grant => addressKey(grant.email, grant.permission) === key);
+	}
+	const duplicate = $derived(duplicateGrant());
 	function reviewedGrant() {
 		const reviewed = draft.revoke;
 		return reviewed && current?.grants.some(grant => grant.userId === reviewed.userId
@@ -199,6 +211,10 @@
 		event.preventDefault();
 		if (event.currentTarget instanceof HTMLFormElement && event.currentTarget.checkValidity()
 			&& current && permission && email && !duplicate && !disabled) {
+			if (!validMailbox(current) || duplicateGrant()) {
+				draft.status = 'failed';
+				return;
+			}
 			void save({ mailboxId: current.id, type: 'grant', email, permission });
 		}
 	}

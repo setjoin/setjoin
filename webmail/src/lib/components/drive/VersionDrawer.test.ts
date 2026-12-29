@@ -971,6 +971,32 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
 	});
 
+	it('retires history and branch reads when the same file is closed and reopened', async () => {
+		const old = Promise.withResolvers<never>();
+		const onAccessLost = vi.fn();
+		history.mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+			items: [], hasMore: false, nextCursor: null, generatedAt: '2026-07-10T02:00:01Z',
+			coverage: { mode: 'complete', freshnessSeconds: 0, coveredSources: [], omissions: [] },
+		});
+		listBranches.mockResolvedValue([]);
+		const { rerender } = render(VersionDrawer, {
+			open: false, node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: false, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop, onAccessLost,
+		});
+		expect(history).not.toHaveBeenCalled();
+		expect(listBranches).not.toHaveBeenCalled();
+		await rerender({ open: true });
+		await rerender({ open: false });
+		await rerender({ open: true });
+		expect(history).toHaveBeenCalledTimes(2);
+		expect(listBranches).toHaveBeenCalledTimes(2);
+		const tab = await screen.findByRole('tab', { name: 'Timeline' });
+		old.reject({ status: 404, code: 'BZ139' });
+		await tick();
+		expect(onAccessLost).not.toHaveBeenCalled();
+		expect(tab).toBeInTheDocument();
+	});
+
 	it('hides history tabs when the endpoint is not available', async () => {
 		listBranches.mockResolvedValue([]);
 		history.mockRejectedValue({ status: 404 });

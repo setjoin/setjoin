@@ -151,7 +151,10 @@
 		try {
 			const nextAccess = await api.getNodeAccess(targetNodeId);
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
-			if (nextAccess.nodeId !== String(targetNodeId)) throw new Error(t('drive.access.changedWhileEditing'));
+			if (nextAccess.nodeId !== String(targetNodeId) ||
+				nextAccess.grants.some(grant => grant.relation === 'direct' && grant.anchorNodeId !== nextAccess.nodeId)) {
+				throw new Error(t('drive.access.changedWhileEditing'));
+			}
 			const target = revokeTarget;
 			if (target && (!nextAccess.canManage || !nextAccess.writesEnabled || nextAccess.spaceId !== access?.spaceId ||
 				!nextAccess.grants.some(grant => grant.relation === 'direct' && grant.anchorNodeId === nextAccess.nodeId &&

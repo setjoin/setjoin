@@ -440,13 +440,16 @@ fn migrate_cached_attachments(tx: &Transaction<'_>) -> Result<(), OfflineError> 
                        WHERE NOT EXISTS (SELECT 1 FROM oc_recovery_blobs b WHERE b.sha256=c.sha256))
              OR EXISTS(SELECT 1 FROM oc_recovery_blobs b WHERE
                  NOT EXISTS(SELECT 1 FROM attachment_transfers t
-                    WHERE t.account_id<>'' AND t.blob_sha256=b.sha256
+                    WHERE typeof(t.account_id)='text' AND t.account_id<>''
+                      AND t.blob_sha256=b.sha256
                       AND t.expected_sha256=b.sha256 AND t.expected_size=b.size
                       AND t.state='complete' AND t.committed_bytes=b.size)
                  AND NOT EXISTS(SELECT 1 FROM recovery_artifact_items i
                     JOIN recovery_artifacts a USING(artifact_identity)
-                    WHERE a.account_id<>'' AND i.role IN ('attachment','inline')
-                      AND i.item_id<>'raw' AND i.sha256=b.sha256 AND i.size=b.size))",
+                    WHERE typeof(a.account_id)='text' AND a.account_id<>''
+                      AND i.role IN ('attachment','inline')
+                      AND typeof(i.item_id)='text' AND i.item_id NOT IN ('','raw')
+                      AND i.sha256=b.sha256 AND i.size=b.size))",
         [],
         |r| r.get(0),
     )?;

@@ -88,7 +88,7 @@ pub fn verify_redacted_copy<'a>(
         return Err(Denial::InvalidPdf);
     };
     let source_revision = check_pdf(source)?;
-    let copy_revision = check_pdf(copy)?;
+    check_pdf(copy)?;
     let audit = audit.ok_or(Denial::MissingAudit)?;
     if !audit.passed || audit.source_sha256 != sha256(source) || audit.copy_sha256 != sha256(copy) {
         return Err(Denial::AuditMismatch);
@@ -100,15 +100,32 @@ pub fn verify_redacted_copy<'a>(
         return Err(Denial::RecoverableText);
     }
     if audit.revision_count != 1
-        || copy_revision.starts_with(source_revision)
         || !(1..=MAX_TARGETS).contains(&targets.len())
         || targets.len() != audit.burned.len()
     {
         return Err(Denial::IncompleteBurn);
     }
 
-    let mut previous = 0;
     let mut budget = 4 * MAX_PDF_BYTES;
+    let channels = [copy, audit.extracted_text.as_bytes(), audit.decoded_objects];
+    // A complete source revision can survive inside a stream even when its
+    // text is encoded. Charge full comparisons only at PDF headers.
+    for bytes in channels {
+        let candidates = bytes.windows(source_revision.len());
+        budget = budget
+            .checked_sub(candidates.len())
+            .ok_or(Denial::ScanLimit)?;
+        for candidate in candidates.filter(|w| w.starts_with(b"%PDF-")) {
+            budget = budget
+                .checked_sub(source_revision.len())
+                .ok_or(Denial::ScanLimit)?;
+            if candidate == source_revision {
+                return Err(Denial::IncompleteBurn);
+            }
+        }
+    }
+
+    let mut previous = 0;
     for (target, burned) in targets.iter().zip(audit.burned) {
         if target.object <= previous
             || !(1..=MAX_PROBE_BYTES).contains(&target.probe.len())
@@ -117,7 +134,7 @@ pub fn verify_redacted_copy<'a>(
             return Err(Denial::IncompleteBurn);
         }
         previous = target.object;
-        for bytes in [copy, audit.extracted_text.as_bytes(), audit.decoded_objects] {
+        for bytes in channels {
             check_probe(bytes, target.probe, &mut budget)?;
         }
     }

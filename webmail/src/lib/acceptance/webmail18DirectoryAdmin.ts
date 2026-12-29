@@ -108,8 +108,8 @@ export function assessDirectoryRead(
 			next: 'retry-read' } as const);
 	}
 	const rows = reply.rows.filter(row => {
-		if (row.surface === 'rebind') return row.manageable && row.mailboxId === null;
-		if (row.surface === 'approvers') return row.manageable;
+		if (row.surface === 'rebind') return row.manageable === true && row.mailboxId === null;
+		if (row.surface === 'approvers') return row.manageable === true;
 		return true;
 	}).map(displayRow);
 	if (!rows.length) {
@@ -216,9 +216,10 @@ function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange
 
 function accountReview(operator: DirectoryOperator, change: AccountChange & Target) {
 	const { name, email } = change;
-	if (!change.manageable || operator.actorId === change.id || !name.trim() || !email.trim()) return null;
+	if (change.manageable !== true || operator.actorId === change.id || !name.trim() || !email.trim()) return null;
 	switch (change.action) {
 		case 'local-admin':
+			if (typeof change.grant !== 'boolean') return null;
 			return { name, email, impact: change.grant ? 'grant-local-admin' : 'remove-local-admin' };
 		case 'impersonate':
 			return { name, email, impact: 'switch-identity', banner: 'show-identity-and-exit' };
@@ -242,7 +243,7 @@ function accountReview(operator: DirectoryOperator, change: AccountChange & Targ
 		}
 		case 'assign-department': {
 			const to = change.destination;
-			if (to && (!inTenant(operator, to) || !to.path.trim())) return null;
+			if (to !== null && (!to || !inTenant(operator, to) || !to.path.trim())) return null;
 			return { name, email, current: change.currentPath ?? 'unassigned', destinationId: to?.id ?? null,
 				proposed: to?.path ?? 'unassigned', impact: 'change-membership' };
 		}
@@ -254,14 +255,14 @@ function describeChange(operator: DirectoryOperator, change: DirectoryChange) {
 		case 'edit-role':
 			return roleReview(operator, change);
 		case 'delete-department':
-			return change.empty && change.path.trim() ? { path: change.path, impact: 'delete-empty-department' } : null;
+			return change.empty === true && change.path.trim() ? { path: change.path, impact: 'delete-empty-department' } : null;
 		case 'rename-department':
 			return change.path.trim() && change.name.trim()
 				? { path: change.path, name: change.name.trim(), impact: 'rename-department' } : null;
 		case 'delete-peer':
 			return change.enabled === false && change.domain.trim() ? { domain: change.domain, impact: 'remove-peer' } : null;
 		case 'revoke-invite':
-			return change.pending && change.recipient.trim() && validRef(change.inviteId)
+			return change.pending === true && change.recipient.trim() && validRef(change.inviteId)
 				? { recipient: change.recipient, inviteId: change.inviteId, impact: 'invalidate-invite' } : null;
 		case 'delete-retention':
 			if (!change.name.trim() || !Number.isSafeInteger(change.exposedChannels) || change.exposedChannels < 0) return null;
@@ -289,10 +290,11 @@ export function reviewDirectoryChange(operator: DirectoryOperator, change: Direc
 	}
 	if (change.action === 'apply-policy') {
 		const { job } = change;
-		if (job === 'enqueue-unknown' || (job && (!inTenant(operator, job) || job.policyId !== change.id))) {
-			return Object.freeze({ state: 'uncertain', next: 'reconcile' } as const);
-		}
-		if (job) {
+		if (job !== null) {
+			if (!job || job === 'enqueue-unknown' || !inTenant(operator, job) || job.policyId !== change.id
+				|| !['running', 'status-unknown', 'failed', 'completed'].includes(job.state)) {
+				return Object.freeze({ state: 'uncertain', next: 'reconcile' } as const);
+			}
 			return Object.freeze({ state: job.state, jobId: job.id,
 				next: job.state === 'running' || job.state === 'status-unknown' ? 'read-status' : 'review-result'
 			} as const);

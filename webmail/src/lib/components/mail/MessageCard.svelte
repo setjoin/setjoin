@@ -742,7 +742,7 @@
 							label={t('inbox.add_to_contacts')}
 							variant="ghost"
 							size="sm"
-							disabled={addingContactBlobId === att.blobId}
+							disabled={addingContactBlobId !== null}
 							onclick={() => addToContacts(att)}
 						>
 							<Icon name="UserPlus" size={16} strokeWidth={1.75} />

@@ -2176,10 +2176,30 @@ describe('MEET-DP1 presentation caller lifetimes', () => {
 		await fireEvent.click(await screen.findByTestId('picker-prepare'));
 	}
 
+	it.each([true, false])('falls back to screen sharing without stopping an existing share (active = %s)', async (active) => {
+		const { owner, checkpoint } = await connectedPresentationApp();
+		const live = {
+			presentationId: 19, status: 'ACTIVE' as const, checkpointSeq: 2, presenterGeneration: 1,
+			presenterParticipantId: 7, pageIndex: 0, manifestGeneration: 1, manifestDigest: 'digest',
+			driveNodeId: 12, driveVersionId: 3, myParticipantId: 7, amPresenter: true,
+		};
+		checkpoint.mockResolvedValue(live);
+		owner.presentation.bind(42, () => live);
+		await owner.presentation.sync();
+		const room = owner.room!;
+		Object.defineProperty(room, 'screenSharing', { configurable: true, writable: true, value: active });
+		const toggle = vi.spyOn(room, 'toggleScreenShare');
+		const endPresentation = vi.spyOn(owner.presentation, 'end');
+		await fireEvent.click(await screen.findByTestId('stage-fallback'));
+		expect(endPresentation).toHaveBeenCalledOnce();
+		expect(toggle).toHaveBeenCalledTimes(active ? 0 : 1);
+	});
+
 	it('whiteboard return permits the first preparation and retains its READY preview', async () => {
 		const { owner, api } = await connectedPresentationApp();
 		const prepare = vi.spyOn(api, 'prepare').mockResolvedValue({ presentationId: 19, status: 'READY', checkpointSeq: 1 });
 		await fireEvent.click(screen.getByLabelText('Whiteboard'));
+		expect(screen.queryByTestId('present-document')).toBeNull();
 		await owner.presentation.prepare(12, 3);
 		expect(prepare).not.toHaveBeenCalled();
 		await fireEvent.click(screen.getByLabelText('Whiteboard'));

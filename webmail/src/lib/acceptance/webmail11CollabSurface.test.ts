@@ -330,7 +330,11 @@ describe('T22 reviewed conversations', () => {
 		const mixed = { ...local, entries: ['missing@example.test'], value: 'peer@remote.test' };
 		const add = { ...mixed, action: 'add', existing: [lee.id] } as const;
 		const external = { ...mixed, action: 'external' } as const;
-		for (const draft of [mixed, add, external]) {
+		const stale = { ...local, existing: [peer.id] };
+		const switched = { scope, action: 'external', value: mixed.value, existing: [peer.id] } as const;
+		const incomplete = { ...local, action: 'add', existing: undefined as unknown as number[] } as const;
+		const unknown = { ...local, action: 'unknown' as 'local' };
+		for (const draft of [mixed, add, external, stale, switched, incomplete, unknown]) {
 			expect(reviewChat(access, directory, draft)).toBeNull();
 		}
 	});

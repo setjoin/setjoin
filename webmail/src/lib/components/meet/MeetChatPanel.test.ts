@@ -271,6 +271,31 @@ describe('MeetChatPanel — Q&A tab (Meet B3 Task 8)', () => {
 		expect(screen.queryByText(/other channel|other thread|deleted|Answered/)).toBeNull();
 	});
 
+	it('refreshes answers on re-expansion and drops a deleted host reply', async () => {
+		listMembers.mockResolvedValue([HOST, MEMBER]);
+		listMessages.mockResolvedValue([fixtureMessage({ messageId: 10, seq: 1, msgType: 'question', authorId: 2 })]);
+		const reply = fixtureMessage({ messageId: 11, seq: 2, parentMessageId: 10, body: 'Host answer' });
+		threadMessages.mockResolvedValueOnce([]).mockResolvedValueOnce([reply])
+			.mockResolvedValueOnce([
+				{ ...reply, deletedAt: '2026-07-16' },
+				fixtureMessage({ messageId: 12, seq: 3, parentMessageId: 10, authorId: 2, body: 'Follow-up' }),
+			]);
+		render(MeetChatPanel, { channelId: 501 });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Q&A' }));
+		const toggle = await screen.findByTestId('qa-item-10-toggle');
+		await fireEvent.click(toggle);
+		expect(screen.queryByText('Answered')).toBeNull();
+		await fireEvent.click(toggle);
+		await fireEvent.click(toggle);
+		await screen.findByText('Host answer');
+		expect(screen.getByText('Answered')).toBeTruthy();
+		await fireEvent.click(toggle);
+		await fireEvent.click(toggle);
+		await screen.findByText('Follow-up');
+		expect(threadMessages.mock.calls).toEqual([[10], [10], [10]]);
+		expect(screen.queryByText(/Host answer|Answered/)).toBeNull();
+	});
+
 	it('updates the Answered badge when the roster arrives after the thread', async () => {
 		const roster = Promise.withResolvers<RosterMember[]>();
 		listMembers.mockReturnValueOnce(roster.promise);

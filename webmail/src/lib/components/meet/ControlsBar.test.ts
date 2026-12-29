@@ -117,6 +117,25 @@ describe('ControlsBar', () => {
 		expect(onEndForAll).toHaveBeenCalled();
 	});
 
+	it.each(['end-for-all', 'start-recording', 'kick'])('retires the %s confirmation on room replacement', async (action) => {
+		const props = {
+			...baseProps, selfRole: 'host' as const, recordingEnabled: true,
+			participants: [{ identity: 'u:2', displayName: 'Alice', role: 'member' as const }],
+		};
+		const { rerender } = render(ControlsBar, props);
+		if (action === 'kick') {
+			await fireEvent.click(screen.getByLabelText('Participants'));
+			await fireEvent.click(screen.getByText('Remove'));
+		} else if (action === 'start-recording') {
+			await fireEvent.click(screen.getByLabelText('Start recording'));
+		} else {
+			await fireEvent.click(screen.getByTestId('end-for-all'));
+		}
+		expect(screen.getByTestId(action + '-confirm')).toBeTruthy();
+		await rerender({ room: fakeRoom() });
+		expect(screen.queryByTestId(action + '-confirm')).toBeNull();
+	});
+
 	it('retires end-for-all confirmation when the host loses the role', async () => {
 		const props = { ...baseProps, selfRole: 'host' as const, onEndForAll: vi.fn() };
 		const { rerender } = render(ControlsBar, props);

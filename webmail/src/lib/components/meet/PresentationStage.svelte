@@ -90,7 +90,8 @@
 	 *  focus — the handler lives on the stage region, never on window, so
 	 *  typing anywhere else is unaffected by construction. */
 	function handleKeydown(e: KeyboardEvent): void {
-		if (isTypingTarget(e.target)) return;
+		if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+			|| isTypingTarget(e.target)) return;
 		if (controller) {
 			if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
 				e.preventDefault();
