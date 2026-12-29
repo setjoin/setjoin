@@ -48,7 +48,7 @@ export function dnsInput(input: string, selector: string | null): DnsState {
 }
 
 export function startDns(current: DnsState, action: DnsAction, permitted: boolean): DnsState {
-	if (!permitted || current.status === 'busy' || domainNameProblem(current.input)) return current;
+	if (permitted !== true || current.status === 'busy' || domainNameProblem(current.input)) return current;
 	return Object.freeze({ ...dnsInput(current.input, current.selector), action, status: 'busy' });
 }
 
@@ -95,9 +95,9 @@ type Policy = Readonly<{ enforce_domains: readonly string[]; skip_domains: reado
 
 export function policyEntry(input: string, list: PolicyList, read: Read<Policy>, canWrite: boolean) {
 	const domain = normalizePolicyDomain(input);
-	const state = read.state === 'verified' && !canWrite ? 'restricted' : read.state;
+	const state = read.state === 'verified' && canWrite !== true ? 'restricted' : read.state;
 	const base = { input, domain, list, state, retry: state === 'failed' || state === 'unverified' };
-	if (read.state !== 'verified' || !canWrite) {
+	if (read.state !== 'verified' || canWrite !== true) {
 		return Object.freeze({ ...base, problem: 'unavailable', location: null });
 	}
 	if (hasMissingEntry(read.data.enforce_domains) || hasMissingEntry(read.data.skip_domains)) {
@@ -283,7 +283,7 @@ export function entryList(read: Read<readonly string[] | null>) {
 }
 
 export function dmarcPoll(enabled: boolean) {
-	return enabled ? Object.freeze(['live', 'trend', 'failures'] as const) : Object.freeze([]);
+	return enabled === true ? Object.freeze(['live', 'trend', 'failures'] as const) : Object.freeze([]);
 }
 
 // T58. Revisions identify both the sample and the pattern set, without
@@ -339,7 +339,7 @@ type Outcome =
 /** Confirmation evidence only. An interrupted write requires a read before retry. */
 export function changeReview(change: Change, outcome: Outcome, canWrite: boolean) {
 	const { action, target, impact } = change;
-	const allowed = canWrite && Boolean(target.trim() && impact.trim());
+	const allowed = canWrite === true && Boolean(target.trim() && impact.trim());
 	const state = allowed ? outcome.state : 'blocked';
 	return Object.freeze({
 		action, target, impact, state,
@@ -356,7 +356,7 @@ export function tlsReview(
 ) {
 	const pending = Boolean(savedRevision?.trim() && savedRevision !== verifiedServedRevision);
 	return Object.freeze({
-		canSave: canWrite && config.state === 'verified' && Boolean(config.data.trim()),
+		canSave: canWrite === true && config.state === 'verified' && Boolean(config.data.trim()),
 		retry: config.state === 'failed' || config.state === 'unverified',
 		pendingRestart: pending,
 		verify: pending ? 'check-served-certificate-after-restart' : null

@@ -36,6 +36,21 @@ describe('W23 T62 registry and preset review', () => {
 	];
 	const plan = required(previewPreset(view, targets, 'preset-button'));
 
+	it('blocks unrecognized categories and nonboolean switches before preset review', () => {
+		const malformed = 'false' as unknown as boolean;
+		expect(registry('ready' as unknown as Feature[], admin.permissions))
+			.toMatchObject({ status: 'failed', canEdit: false, canEnforce: false });
+		for (const change of [
+			{ category: 'other' as Feature['category'] }, { name: null as unknown as string }, { storedEnabled: malformed },
+			{ defaultEnabled: malformed }, { gatewayEffective: malformed }
+		]) {
+			expect(registry([{ ...imap, ...change }], admin.permissions))
+				.toMatchObject({ status: 'failed', rows: [], canEdit: false, canEnforce: false });
+		}
+		expect(previewPreset(view, [{ key: imap.key, enabled: false }, { key: smtp.key, enabled: malformed }], 'button'))
+			.toBeNull();
+	});
+
 	it('rejects scalar permissions at both preset review and confirmation', () => {
 		const permissions = 'system.config.extra' as unknown as Decision['permissions'];
 		expect(registry(rows, permissions)).toMatchObject({ canEdit: false, canEnforce: false });
@@ -61,7 +76,7 @@ describe('W23 T62 registry and preset review', () => {
 	});
 
 	it('discards the entire registry when a key is blank or duplicated', () => {
-		for (const key of [' ', imap.key]) {
+		for (const key of [' ', imap.key, 1 as unknown as string]) {
 			const failed = registry([imap, { ...smtp, key }], admin.permissions);
 			expect(failed).toEqual({
 				status: 'failed', rows: [], canRetry: true, canEdit: false, canEnforce: false
@@ -291,6 +306,9 @@ describe('W23 T66 synthetic webhook operations', () => {
 	it('does not infer activation from creation or include credentials in the review', () => {
 		const busy = submitWebhook(reviewWebhook(list, create), admin);
 		const request = required(busy.pending);
+		const eventTypes = undefined as unknown as string[];
+		expect(settleWebhook(busy, request, { ...receipt, reloaded: { ...newRow, eventTypes } }).result)
+			.toBe('unconfirmed');
 		for (const reloaded of [null, b, { ...newRow, eventTypes: ['mail.sent'] }]) {
 			expect(settleWebhook(busy, request, { ...receipt, reloaded }).result).toBe('unconfirmed');
 		}
@@ -328,6 +346,7 @@ describe('W23 T66 synthetic webhook operations', () => {
 		expect(receiveLog(retry, required(retry.log), []).log?.status).toBe('never-delivered');
 		const revoked = openLog(retry, a.id, false);
 		expect(receiveLog(revoked, required(retry.log), [delivery]).log).toBeNull();
+		expect(openLog(retry, a.id, 'false' as unknown as boolean).log).toBeNull();
 	});
 
 	it('previews consequences and keeps the subscription on cancellation or failure', () => {

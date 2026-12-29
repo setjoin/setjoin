@@ -1414,6 +1414,20 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		c.teardown();
 	});
 
+	it.each(['preparing', 'uploading', 'failed'] as const)('keeps the original draft while an attachment is %s', async status => {
+		const c = restoredReply();
+		c.attachments = [{ name: 'report.pdf', type: 'application/pdf', size: 12, blobId: '', status }];
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		await expect(c.saveDraft(null)).resolves.toBe('skipped');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'busy' });
+		expect(c.draftSaved).toBe(false);
+		expect(c.editingDraftId).toBe('81');
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
 	it('refuses to replace or send an ordinary draft after the primary changes', async () => {
 		const c = restoredReply();
 		c.inReplyTo = '';
@@ -1425,6 +1439,38 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(emailSubmissionSet).not.toHaveBeenCalled();
 		expect(c.editingDraftId).toBe('81');
 		c.teardown();
+	});
+
+	it.each(['ordinary', 'reply', 'shared'])('stops a %s draft save when connectivity changes during discovery', async kind => {
+		const c = restoredReply();
+		if (kind === 'ordinary') {
+			c.inReplyTo = '';
+			c.replyAccountId = null;
+		} else if (kind === 'shared') {
+			c.switchSenderMailbox('42');
+			c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: '42' }));
+			c.fromEmail = 'team@example.test';
+			c.sharedDraftSession = sharedSession('81');
+		}
+		const previous = offline.workOffline;
+		vi.mocked(loadSession).mockImplementationOnce(async () => {
+			if (kind === 'ordinary') offline.setWorkOffline(true);
+			else vi.mocked(mailWriteOnline).mockReturnValue(false);
+			return personalDiscovery('71');
+		});
+		try {
+			await expect(c.saveDraft(null)).resolves.toBe('failed');
+			expect(loadSession).toHaveBeenCalledOnce();
+			if (kind === 'ordinary') expect(mailWriteOnline).not.toHaveBeenCalled();
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(mailDraftReplace).not.toHaveBeenCalled();
+			expect(c.editingDraftId).toBe('81');
+			expect(c.draftSaveError).toBe(true);
+			expect(c.sharedDraftConflict).toBe(false);
+		} finally {
+			offline.setWorkOffline(previous);
+			c.teardown();
+		}
 	});
 
 	it.each([false, true])('fails offline saves before discovery and keeps Send queue-only (reply: %s)', async reply => {

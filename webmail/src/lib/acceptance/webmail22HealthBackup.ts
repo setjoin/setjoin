@@ -222,6 +222,7 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 		case 'poll':
 			if (event.row.id !== previous.trackedId) return previous;
 	}
+	if (event.type === 'list' && hasMissingEntry(event.rows)) return Object.freeze({ ...next, state: 'failed' });
 	const incoming = event.type === 'list' ? [...event.rows] : [event.row];
 	const ids = new SvelteSet(incoming.map(row => row?.id));
 	const byId = new SvelteMap(previous.rows.map(entry => [entry.row.id, entry.row] as const));
@@ -275,7 +276,7 @@ export function runView(list: RunList, selectedId: number | null, canWrite: bool
 	return Object.freeze({
 		state: list.state, start: list.start, history, busy, interrupted: list.interrupted,
 		empty: list.state === 'ready' && !busy && history.length === 0,
-		canStart: canWrite && list.state === 'ready' && !busy,
+		canStart: canWrite === true && list.state === 'ready' && !busy,
 		recheck: list.state === 'failed' || list.interrupted || ambiguous || list.start === 'unconfirmed',
 		pollId: list.trackedId, current: history.find(row => row.id === list.trackedId) ?? null,
 		selected: history.find(row => row.id === selectedId) ?? null
@@ -356,7 +357,7 @@ export function deploymentView(
 	const activeJob = phase === 'deploying' || phase === 'verifying';
 	const reported = value?.steps ?? [];
 	const incomplete = hasMissingEntry(reported);
-	const mayStart = options.mounted && options.canUpgrade && !incomplete && !meta.stale && meta.state === 'ready'
+	const mayStart = options.mounted === true && options.canUpgrade === true && !incomplete && !meta.stale && meta.state === 'ready'
 		&& (phase === 'empty' || phase === 'done' || phase === 'failed');
 	const steps = Object.freeze((incomplete ? [] : reported).map(step => Object.freeze({
 		name: step.name, status: step.status, error: step.error ?? null
@@ -368,14 +369,14 @@ export function deploymentView(
 	return Object.freeze({
 		...meta, retry: meta.retry || (incomplete && next === 'retry'), phase, next, mayStart, steps,
 		failedStep: steps.find(step => step.status === 'failed') ?? null,
-		poll: options.mounted && activeJob, cancel: activeJob ? options.cancel : 'none'
+		poll: options.mounted === true && activeJob, cancel: activeJob ? options.cancel : 'none'
 	});
 }
 
 export function hostingView(phase: string, remedy: string | null, canViewOffice: boolean) {
 	return Object.freeze({
 		historicalPhase: phase, remedy, runtime: 'unconfirmed', managedInstallEnabled: false,
-		officeLink: canViewOffice ? '/admin/office' : null
+		officeLink: canViewOffice === true ? '/admin/office' : null
 	});
 }
 
@@ -386,7 +387,7 @@ type Selection =
 	| Readonly<{ kind: 'delete'; record: ReturnType<typeof runView>['selected'] }>;
 
 export function reviewSelection(selection: Selection, permitted: boolean) {
-	if (!permitted) return Object.freeze({ kind: 'restricted' } as const);
+	if (permitted !== true) return Object.freeze({ kind: 'restricted' } as const);
 	switch (selection.kind) {
 		case 'deploy': {
 			if (hasMissingEntry(selection.hosts)) return Object.freeze({ kind: 'missing-host' } as const);
@@ -397,11 +398,13 @@ export function reviewSelection(selection: Selection, permitted: boolean) {
 				Object.freeze({ host, role: i === 0 ? 'primary' : 'standby' })));
 			return Object.freeze({ kind: 'deploy', nodes } as const);
 		}
-		case 'import':
-			if (!selection.valid || !selection.name.trim() || !selection.target.trim()) {
+		case 'import': {
+			const { kind, name, target, scope, valid } = selection;
+			if (valid !== true || !name.trim() || !target.trim()) {
 				return Object.freeze({ kind: 'invalid-file' } as const);
 			}
-			return Object.freeze({ ...selection });
+			return Object.freeze({ kind, name, target, scope, valid });
+		}
 		case 'delete': {
 			const record = selection.record;
 			if (!record?.created || (record.status !== 'completed' && record.status !== 'failed')) {
@@ -439,7 +442,7 @@ export function decide(previous: Confirmation, event: Decision | MockReceipt): C
 		return Object.freeze({ ...previous, state: 'pending', mockSubmissions: previous.mockSubmissions + 1 });
 	}
 	if (state !== 'pending') return previous;
-	if (review.kind === 'import' && typeof event === 'object'
+	if (review.kind === 'import' && event !== null && typeof event === 'object'
 		&& count(event.imported) !== null && count(event.skipped) !== null) {
 		return Object.freeze({
 			...previous, imported: event.imported, skipped: event.skipped,

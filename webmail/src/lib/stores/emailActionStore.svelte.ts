@@ -82,6 +82,9 @@ export type EmailAction =
 	| { type: 'sendReply'; email: Email; text: string; selfEmail: string; sourceAccount?: string; paneCurrent?: Current }
 	| { type: 'cancelScheduled'; emailId: string };
 
+// A reactive wrapper can change the snapshot's identity, but not its function key.
+const undoKey = Symbol('undo');
+
 /**
  * Inverse-patch record returned by undoable mutations. The page captures it and,
  * on the toast's Undo, calls `store.undo(snapshot)`.
@@ -90,6 +93,7 @@ export type EmailAction =
  * - Archive restores only the removed location. Mute restores the prior sets.
  */
 export interface Snapshot {
+	readonly [undoKey]?: Current;
 	emailId: string;
 	prevMailboxIds?: Record<string, boolean>;
 	archived?: { location: string; ids: string[] };
@@ -169,8 +173,7 @@ function requireCancellation(receipt: JmapMethodResponse, emailId: string, accou
 }
 
 export class EmailActionStore {
-	#undoScopes = new WeakMap<Snapshot, Scope>();
-	#usedUndo = new WeakSet<Snapshot>();
+	#undoScopes = new WeakMap<Current, Scope>();
 	#initialMailbox: Current;
 	#active = new SvelteMap<string, Current>();
 	#host: ActionHost;
@@ -222,7 +225,10 @@ export class EmailActionStore {
 		try {
 			const result = await this.perform(action, scope);
 			requireCurrent(scope.current);
-			if (result && 'emailId' in result) this.#undoScopes.set(result, scope);
+			if (result && 'emailId' in result) {
+				Object.defineProperty(result, undoKey, { value: scope.current });
+				this.#undoScopes.set(scope.current, scope);
+			}
 			return result;
 		} catch (e) {
 			if (scope.account && scope.current() && sharedWriteDenied(e)) {
@@ -272,10 +278,13 @@ export class EmailActionStore {
 
 	/** Replay the inverse JMAP patch for a captured snapshot (the toast's Undo). */
 	async undo(snap: Snapshot, onError?: (error: unknown) => void): Promise<void | PendingEdit> {
+		const key = snap[undoKey];
+		const original = key && this.#undoScopes.get(key);
+		if (key && !original) return;
 		try {
-			if (this.#usedUndo.has(snap)) return;
-			this.#usedUndo.add(snap);
-			const scope = this.#undoScopes.get(snap) ?? this.capture(() => true);
+			const scope = original ?? this.capture(this.#initialMailbox);
+			if (key) this.#undoScopes.delete(key);
+			else Object.defineProperty(snap, undoKey, { value: scope.current });
 			requireCurrent(scope.current);
 			const update: Record<string, unknown> = Object.create(null);
 			if (snap.archived) {
@@ -293,7 +302,7 @@ export class EmailActionStore {
 			requireCurrent(scope.current);
 			await this.host.loadEmails();
 		} catch (error) {
-			if (this.#undoScopes.get(snap)?.current()) onError?.(error);
+			if (original?.current()) onError?.(error);
 		}
 	}
 
@@ -302,6 +311,8 @@ export class EmailActionStore {
 	async cancelReply(submissionId: string, allowed: Current = this.#initialMailbox, sourceAccount?: string): Promise<boolean> {
 		try {
 			const scope = this.capture(allowed);
+			if (sourceAccount !== undefined && (!isPositiveBigIntId(sourceAccount) ||
+				(scope.account !== null && sourceAccount !== scope.account))) return false;
 			const account = sourceAccount ?? scope.account;
 			const receipt = await emailSubmissionCancel(submissionId, account);
 			requireCurrent(scope.current);

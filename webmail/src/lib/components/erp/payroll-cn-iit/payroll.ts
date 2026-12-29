@@ -187,12 +187,15 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	const employees: PayrollLine[] = [];
 	const count = rows.length;
 	for (let index = 0; index < count; index++) {
+		// Track missing slots on reactive arrays and reject inherited rows.
+		if (!(index in rows) || !Object.hasOwn(rows, index)) return { status: 'unavailable' };
 		const employee: PayrollLine = rows[index];
 		if (!matches(active, employee)) return { status: 'unavailable' };
 		employees.push(employee);
 	}
 	const result = previewEmployees(run, employees);
-	if (rows.length !== count || employees.some(employee => !matches(active, employee)) ||
+	if (rows.length !== count ||
+		employees.some((employee, index) => !Object.hasOwn(rows, index) || !matches(active, employee)) ||
 		!matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
 	return result;
 }

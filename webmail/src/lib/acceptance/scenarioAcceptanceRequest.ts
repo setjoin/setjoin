@@ -146,8 +146,9 @@ function signed(
  */
 export function evaluateScenarioAcceptanceRequest(request: ScenarioAcceptanceRequest, asOf: string) {
 	const scope = snapshotScope(request.scope);
+	const runs: readonly ScenarioEvidence[] = Array.isArray(request.evidence) ? request.evidence : [];
 	const evidence = Object.freeze(
-		request.evidence.filter(row => row != null).map(snapshotEvidence)
+		runs.filter(row => row != null).map(snapshotEvidence)
 			.sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer))
 	);
 	const ownerSignOff = snapshotReceipt(request.ownerSignOff);
@@ -173,7 +174,7 @@ export function evaluateScenarioAcceptanceRequest(request: ScenarioAcceptanceReq
 			for (const problem of evidenceProblems(row, scope, asOf)) blockers.push(`${layer}:${problem}`);
 		}
 	}
-	if (evidence.length !== request.evidence.length || evidence.some((row) => !layers.includes(row.layer))) {
+	if (evidence.length !== runs.length || evidence.some((row) => !layers.includes(row.layer))) {
 		blockers.push('unknown-layer');
 	}
 	if (new SvelteSet(evidence.map((row) => row.rawResultRef?.trim())).size !== evidence.length) {

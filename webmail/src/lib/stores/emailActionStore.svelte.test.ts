@@ -355,6 +355,26 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 		expect(emailSet).not.toHaveBeenCalled();
 	});
 
+	it('shares one Undo across the original thread snapshot and its proxy', async () => {
+		const { store, archive } = conversation(2);
+		const snap = asSnap(await archive())!;
+		await store.undo(new Proxy(snap, {}));
+		await store.undo(snap);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSet).toHaveBeenLastCalledWith(null, {
+			e1: { 'mailboxIds/mb-inbox': true },
+			e2: { 'mailboxIds/mb-inbox': true },
+		}, null, 'shared-1', { current: expect.any(Function) });
+	});
+
+	it('keeps a proxied Undo bound to the original mailbox after a switch', async () => {
+		const { host, store, archive } = conversation(2);
+		const snap = asSnap(await archive())!;
+		host.accountOverride = 'next';
+		await store.undo(new Proxy(snap, {}));
+		expect(emailSet).toHaveBeenCalledOnce();
+	});
+
 	it('does not restore a thread in another mailbox session', async () => {
 		const { host, store, archive } = conversation(2);
 		const snap = asSnap(await archive());
@@ -1014,6 +1034,14 @@ describe('EmailActionStore.dispatch — sendReply', () => {
 });
 
 describe('EmailActionStore.cancelReply', () => {
+	it.each([
+		[null, ''], [null, '01'], [null, '9223372036854775808'], ['42', '41'],
+	] as const)('refuses an incompatible cancellation source in workspace %s (source %s)', async (accountOverride, source) => {
+		const store = new EmailActionStore(makeHost({ accountOverride }));
+		await expect(store.cancelReply('eReply', () => true, source)).resolves.toBe(false);
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		[{ cancelled: true, messageId: 'eReply', accountId: '41' }, true],
 		[{ cancelled: true, messageId: 'eReply' }, true],

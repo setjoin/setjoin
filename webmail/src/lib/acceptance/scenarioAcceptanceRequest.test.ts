@@ -126,6 +126,16 @@ describe('per-scenario controlled acceptance', () => {
 		expectPending(draft({ rawResultRef: synthetic.rawResultRef }), 'reused-result');
 	});
 
+	it('keeps an already signed request pending if the run list is missing or malformed', () => {
+		const request = reviewed();
+		for (const value of [undefined, null, {}]) {
+			const evidence = value as unknown as ScenarioEvidence[];
+			expect(expectPending({ ...request, evidence }, 'synthetic:missing')).toMatchObject({
+				evidence: [], ownerTarget: null, reviewTarget: null
+			});
+		}
+	});
+
 	it('withholds both signature targets when a run slot is empty', () => {
 		const evidence = [...draft().evidence];
 		evidence.length += 1;

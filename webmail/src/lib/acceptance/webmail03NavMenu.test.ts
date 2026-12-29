@@ -238,6 +238,22 @@ const phone = {
 describe('W03 synthetic layout and feedback', () => {
 	const nav = project(admin);
 
+	it('requires boolean evidence for navigation, focus and feedback', () => {
+		const failed = 'false' as unknown as boolean;
+		const global = { ...globalDrawer, focusEntered: failed, tabContained: failed };
+		const table = { ...region.table, selectionScopePreserved: failed };
+		expect(assess(nav, {
+			...phone, navigationEndReachable: failed, skipFocusedMain: failed,
+			drawers: { ...phone.drawers, global },
+			assist: { ...assist, forcedColorsUsable: failed, focusRestored: failed },
+			notification: { visible: 1, announcements: 1, undoOffered: failed, undoTabStops: 1 },
+			scrollRegions: [{ ...region, keyboardReachedEnd: failed, touchReachedEnd: failed, canExit: failed, table }],
+		})).toEqual([
+			'navigation-clipped', 'drawer-focus', 'assist-readability', 'assist-feedback',
+			'main-focus', 'notification', 'scroll-region', 'table-actions',
+		]);
+	});
+
 	it('reports missing layout measurements even when the other entries pass', () => {
 		const headingLevels = [1];
 		headingLevels.length = 2;

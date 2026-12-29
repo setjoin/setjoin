@@ -144,6 +144,8 @@ type GuestProfile = Target & Readonly<{
 export function reviewGuestProfile(operator: DirectoryOperator, profile: GuestProfile) {
 	if (!inTenant(operator, profile) || operator.gate !== 'available'
 		|| !Array.isArray(profile.apps) || !Array.isArray(operator.permissions)
+		|| [profile.canPost, profile.allowDownload, profile.allowMeetCreate, profile.allowMeetHost,
+			profile.allowNativeShell].some(value => typeof value !== 'boolean')
 		|| !operator.permissions.some(p => p === 'guests.view' || p === 'guests.manage')) {
 		return Object.freeze({ state: 'unavailable' } as const);
 	}

@@ -232,7 +232,8 @@ export function folderStatus(
 ) {
 	const current = sameMailbox(scope, reply);
 	const valid = current && reply.folders
-		&& [...reply.folders].every(f => f?.mailboxId === scope.mailboxId && positive(f.id))
+		&& [...reply.folders].every(f => f?.mailboxId === scope.mailboxId && positive(f.id)
+			&& typeof f.path === 'string' && f.path.trim() !== '')
 		&& new SvelteSet(reply.folders.map(f => f.id)).size === reply.folders.length;
 	const folders = Object.freeze(valid && reply.folders
 		? reply.folders.map(({ id, path }) => Object.freeze({ id, path })) : []);
@@ -324,7 +325,8 @@ export function cancelReview(
 	list: List, batchId: number, selected: Selection, allowed: boolean,
 	alreadyConfirmed: readonly number[] = []
 ) {
-	const complete = !hasMissingEntry(alreadyConfirmed) && (selected === 'all' || !hasMissingEntry(selected));
+	const complete = !hasMissingEntry(alreadyConfirmed) && alreadyConfirmed.every(positive)
+		&& (selected === 'all' || (!hasMissingEntry(selected) && selected.every(positive)));
 	const confirmed = new SvelteSet(complete ? alreadyConfirmed : []);
 	const selection = !complete || selected === 'all' ? null : new SvelteSet(selected);
 	const rows = list.rows.map(({ id, userId, source, status }) => {
@@ -364,8 +366,9 @@ export function cancellationStatus(
 	for (const result of results) {
 		if (!result || result.batchId !== batchId) continue;
 		const previous = outcomes.get(result.id);
-		outcomes.set(result.id, previous !== undefined && previous !== result.status
-			? 'unconfirmed' : result.status);
+		const status = result.status === 'confirmed' || result.status === 'rejected' || result.status === 'skipped_changed'
+			? result.status : 'unconfirmed';
+		outcomes.set(result.id, previous !== undefined && previous !== status ? 'unconfirmed' : status);
 	}
 	const items = phase !== 'finished' ? [] : targets.map(target => {
 		return Object.freeze({ id: target.id, status: outcomes.get(target.id) ?? 'unconfirmed' });

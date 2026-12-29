@@ -79,6 +79,20 @@ describe('PartyMaster', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
 	});
 
+	it.each([
+		['\u200B', props.identityId],
+		[props.companyId, '\u2060']
+	])('hides matching records for a visually blank scope (%j, %j)', (companyId, identityId) => {
+		const { container } = render(PartyMaster, {
+			...props, companyId, identityId, membership: { ...membership, companyId, identityId },
+			party: { ...party, companyId }, sequence: { ...sequence, companyId }
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(container.innerHTML).not.toMatch(/Linden|DE123456789|INV/);
+	});
+
 	it('discards the entire draft and preview on partner replacement without allowing rollback', async () => {
 		const { rerender } = render(PartyMaster, props);
 		await fireEvent.input(screen.getByLabelText('Tax ID (optional)'), { target: { value: '987654' } });
@@ -319,6 +333,22 @@ describe('PartyMaster', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
 		await fireEvent.click(screen.getByRole('button'));
 		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
+	});
+
+	it('blocks an invisible name without consuming a preview and allows embedded join controls', async () => {
+		render(PartyMaster, props);
+		const name = screen.getByLabelText('Partner name');
+		const button = screen.getByRole('button');
+		const status = screen.getByRole('status');
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-42');
+		await fireEvent.input(name, { target: { value: ' \u200B\u2800\uFE0F ' } });
+		expect(status).toHaveTextContent('Please enter the partner’s name.');
+		expect(button).toBeDisabled();
+		await fireEvent.click(button);
+		await fireEvent.input(name, { target: { value: 'نیک\u200Cنام' } });
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-43');
 	});
 
 	it('announces validation and increments without advancing on failed edits', async () => {

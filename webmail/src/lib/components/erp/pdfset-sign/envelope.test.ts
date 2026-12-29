@@ -83,6 +83,17 @@ describe('PdfSet signing order', () => {
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
 		const truncated = new Proxy(signers, { ownKeys: () => ['0', 'length'] });
 		expect(validateEnvelope(company, { ...envelope, signers: truncated })).toStrictEqual({ state: 'invalidOrder' });
+		const masked = new Proxy(truncated, {
+			getOwnPropertyDescriptor(target, key) {
+				return key === '1' ? undefined : Reflect.getOwnPropertyDescriptor(target, key);
+			}
+		});
+		expect(validateEnvelope(company, { ...envelope, signers: masked })).toStrictEqual({ state: 'invalidOrder' });
+		const hidden = new Proxy(masked, {
+			has: (target, key) => key !== '1' && Reflect.has(target, key)
+		});
+		expect(hidden[1]).toBe(second);
+		expect(validateEnvelope(company, { ...envelope, signers: hidden })).toStrictEqual({ state: 'invalidOrder' });
 	});
 
 	it('rejects a signed replacement for a stored pending signer or timestamp', () => {

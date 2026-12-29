@@ -246,6 +246,10 @@ describe('T59 and T64 – run receipts', () => {
 		expect(failed.start).toBe('unconfirmed');
 		const mismatched = receiveRuns(failed, 4, later, { type: 'list', rows: [scan] });
 		expect(mismatched.start).toBe('unconfirmed');
+		const malformed = receiveRuns(mismatched, 5, later, { type: 'list', rows: '' as unknown as typeof backup[] });
+		expect(runView(malformed, null, true, context)).toMatchObject({
+			state: 'failed', start: 'unconfirmed', canStart: false, recheck: true
+		});
 		const incomplete = [{ ...backup, status: 'completed' } as const];
 		incomplete.length = 2;
 		expect(receiveRuns(mismatched, 5, later, { type: 'list', rows: incomplete }))
@@ -329,6 +333,17 @@ describe('T61 – hosting history and deployment receipts', () => {
 	const options = { mounted: true, canUpgrade: true, cancel: 'none' } as const;
 	const job = { status: '', steps: null };
 
+	it('requires explicit permissions and mount state for backup and deployment controls', () => {
+		const denied = 'false' as unknown as boolean;
+		const loaded = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		expect(runView(loaded, null, denied, context).canStart).toBe(false);
+		expect(hostingView('installed', null, denied).officeLink).toBeNull();
+		expect(deploymentView(read(job), context, { ...options, canUpgrade: denied }).mayStart).toBe(false);
+		const detached = { ...options, mounted: denied };
+		expect(deploymentView(read(job), context, detached).mayStart).toBe(false);
+		expect(deploymentView(read({ ...job, status: 'deploying' }), context, detached).poll).toBe(false);
+	});
+
 	it('keeps retired hosting disabled and separates empty, interrupted and unconfirmed jobs', () => {
 		expect(hostingView('installed', 'review', false)).toMatchObject({
 			runtime: 'unconfirmed', managedInstallEnabled: false, officeLink: null
@@ -391,6 +406,12 @@ describe('T61 – hosting history and deployment receipts', () => {
 describe('T64 – synthetic reviews and branding', () => {
 	it('counts only explicit, single-flight import submissions and preserves partial results', () => {
 		const file = { kind: 'import', name: 'fixture.json', target: 'lab', scope: 'settings', valid: true } as const;
+		const denied = 'false' as unknown as boolean;
+		for (const blocked of [reviewSelection(file, denied), reviewSelection({ ...file, valid: denied }, true)]) {
+			expect(decide(preview(blocked), 'confirm').mockSubmissions).toBe(0);
+		}
+		const upload = { ...file, payload: 'fixture contents' };
+		expect(reviewSelection(upload, true)).toEqual(file);
 		const invalid = reviewSelection({ ...file, valid: false }, true);
 		expect(invalid.kind).toBe('invalid-file');
 		expect(decide(preview(invalid), 'confirm').mockSubmissions).toBe(0);
@@ -400,6 +421,7 @@ describe('T64 – synthetic reviews and branding', () => {
 		expect(decide(decide(selected, 'cancel'), 'confirm').mockSubmissions).toBe(0);
 		const pending = decide(selected, 'confirm');
 		expect(decide(pending, 'confirm')).toBe(pending);
+		expect(decide(pending, null as unknown as Parameters<typeof decide>[1]).state).toBe('failed');
 		const failed = decide(pending, 'failed');
 		expect(failed).toMatchObject({ state: 'failed', review: file });
 		expect(decide(pending, { imported: 2, skipped: 1 }))
