@@ -52,7 +52,7 @@ async function installShellMocks(page: Page, density: 'comfortable' | 'compact')
 					'urn:setjoin:params:jmap:mail': {
 						admin: {
 							consoles: ['access', 'logs'],
-							permissions: ['roles.manage', 'audit.read'],
+							permissions: ['roles.manage', 'audit.read', 'access.policy_read', 'access.policy_write'],
 						},
 					},
 				},
@@ -551,9 +551,9 @@ async function installInboxCommandBarMocks(
 			} else if (name === 'MailWork/get' && options.extendedInbox) {
 				methodResponses.push([name, { accountId: _args.accountId, list: [] }, callId]);
 			} else if (name === 'Email/query') {
-				methodResponses.push([name, { ids: ['e-739'], total: 1, position: 0 }, callId]);
+				methodResponses.push([name, { accountId: _args.accountId, ids: ['e-739'], total: 1, position: 0 }, callId]);
 			} else if (name === 'Email/get') {
-				methodResponses.push([name, { list: [mockedEmail], state: 's1' }, callId]);
+				methodResponses.push([name, { accountId: _args.accountId, list: [mockedEmail], state: 's1' }, callId]);
 			} else {
 				methodResponses.push([name, {}, callId]);
 			}
@@ -1861,7 +1861,7 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		expect(writes).toEqual([]);
 	});
 
-	test('protects two live drafts, saves the first and opens the confirmed draft in the reading pane', async ({ page }) => {
+	test('protects two live drafts, saves the first and reopens the confirmed draft in compose', async ({ page }) => {
 		await page.setViewportSize({ width: 1280, height: 844 });
 		const { writes, drafts } = await installInboxCommandBarMocks(page, { extendedInbox: true });
 		const subject = 'Synthetic draft persistence';
@@ -1924,7 +1924,8 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		const savedRow = page.getByText(subject, { exact: true }).first();
 		await expect(savedRow).toBeVisible();
 		await savedRow.click();
-		await expect(page.locator('.sj-inbox__reading').getByText(body, { exact: true })).toBeVisible();
+		await expect(restoredCompose.getByLabel('Subject')).toHaveValue(subject);
+		await expect(restoredCompose.locator('.tiptap-editor')).toHaveText(body);
 		expect(writes).toEqual(['Email/set']);
 	});
 

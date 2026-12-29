@@ -71,6 +71,9 @@ async function aliceComposeAndSend(
     await alicePage.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
     await expect(alicePage).toHaveURL(/inbox/);
     await composeAndSend(alicePage, opts);
+    // The delegate's view uses manual refresh. Finish delivery before its first read.
+    await alicePage.locator('.sj-mail-sidebar').getByRole('button', { name: 'Sent', exact: true }).click();
+    await expect(alicePage.getByText(opts.subject, { exact: true })).toBeVisible({ timeout: 15000 });
   } finally {
     await alicePage.close();
   }
@@ -124,19 +127,21 @@ test.describe('Shared-mailbox use surface @user', () => {
     }
   });
 
-  test('full_access: sidebar → read → download attachment → send-as → shared Sent → revoke → access removed', async ({
-    page,
-    request,
-    baseURL,
-  }) => {
+  test.beforeEach(async ({ context, baseURL }) => {
     // Exercise both real send-undo flows using the supported five-second preference
     // across both Alice's isolated arrange page and the delegate's page.
     const appOrigin = new URL('/', baseURL).origin;
-    await page.context().addInitScript((origin) => {
+    await context.addInitScript((origin) => {
       if (location.origin === origin) {
         localStorage.setItem('sj-undo-window', '5');
       }
     }, appOrigin);
+  });
+
+  test('full_access: sidebar → read → download attachment → send-as → shared Sent → revoke → access removed', async ({
+    page,
+    request,
+  }) => {
     const readSubject = `E2E shared-mailbox read ${ts}`;
     const sendAsSubject = `E2E shared-mailbox send-as ${ts}`;
     const fileName = `shared-e2e-${ts}.txt`;

@@ -44,6 +44,7 @@ test.describe('Send quota surfaces to the sender @user', () => {
   });
 
   test('over-quota send shows quota copy, keeps the compose, and orphans nothing on retry', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('sj-undo-window', '5'));
     await loginAs(page, TEST_USERS.bob.email, TEST_USERS.bob.password);
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
     await expect(page).toHaveURL(/inbox/);
@@ -54,13 +55,14 @@ test.describe('Send quota surfaces to the sender @user', () => {
     await page.getByRole('textbox', { name: 'Subject' }).fill(SUBJECT_OK);
     await page.locator('.ProseMirror').click();
     await page.keyboard.type('within quota');
-    const ack = page.waitForResponse(
+    const submission = () => page.waitForResponse(
       (r) => r.url().includes('/jmap') && r.request().method() === 'POST' &&
         (r.request().postData() ?? '').includes('EmailSubmission/set'),
       { timeout: 15000 },
     );
+    const ack = submission();
     await page.getByRole('button', { name: 'Send', exact: true }).click();
-    await ack;
+    expect((await ack).ok()).toBe(true);
     await expect(page.getByRole('button', { name: /undo/i })).toBeVisible({ timeout: 10000 });
     // Let send-1's undo window drain fully — the "Sending in Ns…" toast
     // physically overlaps the compose footer and intercepts the next Send
@@ -69,6 +71,9 @@ test.describe('Send quota surfaces to the sender @user', () => {
     // where the Send click landed — under the toast — pinning it alive.
     await page.mouse.move(0, 0);
     await expect(page.getByText(/Sending in/)).toHaveCount(0, { timeout: 45000 }); // toast + aria-live twin
+    // Scheduled acceptance does not consume quota until dispatch.
+    await page.getByRole('button', { name: /^sent/i }).click();
+    await expect(page.getByText(SUBJECT_OK, { exact: true })).toBeVisible({ timeout: 15000 });
 
     // Send 2 — over quota. The quota copy must appear (role=alert), NOT the
     // generic "try again" the flattened classification used to produce.
@@ -77,7 +82,17 @@ test.describe('Send quota surfaces to the sender @user', () => {
     await page.getByRole('textbox', { name: 'Subject' }).fill(SUBJECT_BLOCKED);
     await page.locator('.ProseMirror').click();
     await page.keyboard.type('over quota');
-    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    // Custom filing submits immediately, so the rejection reaches this editor.
+    await page.getByLabel('Save sent copy in', { exact: true }).selectOption({ label: 'Inbox' });
+    const expectQuotaRejection = async () => {
+      const response = submission();
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const result = await (await response).json();
+      expect(result.methodResponses).toContainEqual(['EmailSubmission/set', expect.objectContaining({
+        notCreated: { 'sub-1': expect.objectContaining({ type: 'overQuota' }) },
+      }), '0']);
+    };
+    await expectQuotaRejection();
 
     const alert = page.getByRole('alert');
     await expect(alert).toBeVisible({ timeout: 15000 });
@@ -96,7 +111,7 @@ test.describe('Send quota surfaces to the sender @user', () => {
     // Retry: the count must NOT GROW — pre-fix, every retry staged another
     // orphaned message row. Poll: attempt #1's alert is still on screen, so
     // the visible-alert signal can fire before the retry's cleanup lands.
-    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expectQuotaRejection();
     await expect(page.getByRole('alert')).toBeVisible({ timeout: 15000 });
     await expect.poll(() => Number(psql(STAGED_COUNT_SQL)), { timeout: 10000 }).toBeLessThanOrEqual(afterFail);
   });

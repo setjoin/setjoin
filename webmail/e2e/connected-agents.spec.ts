@@ -101,6 +101,9 @@ async function installShellMocks(
 	await page.route(/\/api\/auth\/webauthn\/credentials(?:\?|$)|\/auth\/webauthn\/credentials(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
 	);
+	await page.route(/\/api\/user\/notification-preferences(?:\?|$)/, (route) =>
+		route.fulfill({ json: { preferences: [] } }),
+	);
 	await page.route(/\/api\/user\/vip-senders(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '{"list":[]}' }),
 	);
