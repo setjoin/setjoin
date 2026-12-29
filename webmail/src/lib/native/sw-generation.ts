@@ -1,7 +1,7 @@
 import { isSensitivePath } from './sw-strategy';
 
 export const SHELL_PROTOCOL_VERSION = 1 as const;
-export const SHELL_MANIFEST_PATH = '/critical-shell.v1.json';
+export { SHELL_MANIFEST_PATH } from './sw-strategy';
 export const SHELL_CACHE_PREFIX = 'setjoin-shell-v1-';
 export const SHELL_STATE_CACHE = 'setjoin-shell-state-v1';
 export const SHELL_STATE_KEY = '/__setjoin/service-worker-generation-state-v1';
@@ -95,8 +95,6 @@ export function validateCriticalShellManifest(
 		if (
 			!path ||
 			isSensitivePath(path) ||
-			path === SHELL_MANIFEST_PATH ||
-			path === '/service-worker.js' ||
 			seen.has(path) ||
 			!Number.isSafeInteger(member.identityBytes) ||
 			(member.identityBytes ?? -1) < 0 ||
@@ -171,11 +169,14 @@ export function candidateExpired(state: ShellGenerationState, nowMs: number, tim
 
 export function retainedMemberBuilds(state: ShellGenerationState, path: string): string[] {
 	const normalized = normalizePublicPath(path);
-	if (!normalized) return [];
+	if (!normalized || isSensitivePath(normalized)) return [];
 	return [state.candidateBuildId, state.currentBuildId, state.previousBuildId]
 		.filter((id): id is string => Boolean(id))
 		.filter((id, index, ids) => ids.indexOf(id) === index)
-		.filter((id) => state.generations[id]?.members.includes(normalized));
+		.filter((id) => {
+			const generation = state.generations[id];
+			return generation?.buildId === id && Array.isArray(generation.members) && generation.members.includes(normalized);
+		});
 }
 
 export function retainedCacheNames(state: ShellGenerationState): Set<string> {

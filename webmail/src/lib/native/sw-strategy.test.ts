@@ -28,6 +28,10 @@ describe('chooseStrategy', () => {
 	it('does not let a malformed public manifest override sensitive route classes', () => {
 		const poisoned = new Set(['/api/me/approvals', '/jmap/download/x', '/blobs/x']);
 		poisoned.add('/downloads').add('/downloads/desktop');
+		for (const path of ['/%61pi/me', '/auth%2Fme', '/mail%2Dattachment/file', '/bad%', '/service-worker.js', '/critical-shell.v1.json']) {
+			poisoned.add(path);
+			expect(chooseStrategy(new URL('https://h' + path), 'GET', poisoned)).toBe('network-only');
+		}
 		expect(chooseStrategy(new URL('https://h/downloads'), 'GET', poisoned)).toBe('network-only');
 		expect(chooseStrategy(new URL('https://h/downloads/desktop'), 'GET', poisoned)).toBe('network-only');
 		expect(chooseStrategy(new URL('https://h/api/me/approvals'), 'GET', poisoned)).toBe('network-only');

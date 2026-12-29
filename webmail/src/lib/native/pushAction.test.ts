@@ -46,6 +46,20 @@ describe('native push actions', () => {
 		expect(consumePendingPushAction()).toBeNull();
 	});
 
+	it('clears its archive on disposal without deleting a replacement callback', () => {
+		dispose = installPushActionHandler();
+		bridge.__setjoinPushAction!('archive', 'a');
+		const replacement = vi.fn();
+		bridge.__setjoinPushAction = replacement;
+		try {
+			dispose();
+			expect(bridge.__setjoinPushAction).toBe(replacement);
+			expect(consumePendingPushAction()).toBeNull();
+		} finally {
+			delete bridge.__setjoinPushAction;
+		}
+	});
+
 	it('scopes pending actions and cleanup to the installed handler', () => {
 		const oldDispose = installPushActionHandler();
 		const oldHandler = bridge.__setjoinPushAction!;

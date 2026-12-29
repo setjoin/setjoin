@@ -56,6 +56,25 @@ describe('attachDeviceProofHeaders', () => {
 		expect([...headers]).toEqual([]);
 	});
 
+	it.each(['read', 'sign'])('drops a proof when the same bridge loses its capability during %s', async (stage) => {
+		const capabilities = ['deviceProof'];
+		const deviceProof = vi.fn(async () => {
+			if (stage === 'sign') capabilities.length = 0;
+			return { hmac: 'abc123' };
+		});
+		(window as unknown as { setjoinNative: unknown }).setjoinNative = {
+			version: 2, capabilities, deviceProof,
+			secureStore: { get: async () => {
+				if (stage === 'read') capabilities.length = 0;
+				return 'dev-7';
+			} },
+		};
+		const headers = new Headers();
+		await attachDeviceProofHeaders(headers);
+		expect(deviceProof).toHaveBeenCalledTimes(stage === 'read' ? 0 : 1);
+		expect([...headers]).toEqual([]);
+	});
+
 	it('swallows vault errors and attaches no headers (vault corruption resilience)', async () => {
 		(window as unknown as { setjoinNative: unknown }).setjoinNative = {
 			version: 2,

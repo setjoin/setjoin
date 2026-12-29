@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
 import { readOwnDeviceId } from './deviceId';
+import { webFallbacks } from './fallbacks';
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -34,6 +35,23 @@ describe('readOwnDeviceId', () => {
 	it('returns null on a plain browser (no made-up identity)', async () => {
 		vi.stubGlobal('window', {});
 		expect(await readOwnDeviceId()).toBeNull();
+	});
+
+	it('rejects the browser store even when exposed through a distinct bridge', async () => {
+		const get = vi.spyOn(webFallbacks.secureStore, 'get').mockResolvedValue('browser-id');
+		vi.stubGlobal('window', { setjoinNative: { ...webFallbacks } });
+		await expect(readOwnDeviceId()).resolves.toBeNull();
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('discards a valid identity if the shell changes before the read resolves', async () => {
+		const shell = { capabilities: ['secureStore'], secureStore: { get: async () => 'old-id' } };
+		const host = { setjoinNative: shell };
+		vi.stubGlobal('window', host);
+		const pending = readOwnDeviceId();
+		host.setjoinNative = { ...shell, secureStore: { get: async () => 'new-id' } };
+		await expect(pending).resolves.toBeNull();
+		await expect(readOwnDeviceId()).resolves.toBe('new-id');
 	});
 
 	it.each(['', '   ', ' dev-7', 'dev\n7', 7])('rejects a malformed device identity %j', async (value) => {

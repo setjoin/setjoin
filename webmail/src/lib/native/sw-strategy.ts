@@ -1,4 +1,5 @@
 export type Strategy = 'cache-first' | 'network-only' | 'passthrough';
+export const SHELL_MANIFEST_PATH = '/critical-shell.v1.json';
 
 const SENSITIVE_PREFIXES = [
 	'/api/',
@@ -27,7 +28,13 @@ function matchesPrefix(pathname: string, prefix: string): boolean {
 }
 
 export function isSensitivePath(pathname: string): boolean {
-	return SENSITIVE_PREFIXES.some((prefix) => matchesPrefix(pathname, prefix));
+	try {
+		const decoded = decodeURIComponent(pathname);
+		if (decoded === SHELL_MANIFEST_PATH || decoded === '/service-worker.js' || /%2f|%5c/i.test(pathname)) return true;
+		return SENSITIVE_PREFIXES.some((prefix) => matchesPrefix(decoded, prefix));
+	} catch {
+		return true;
+	}
 }
 
 /**

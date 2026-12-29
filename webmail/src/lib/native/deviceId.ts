@@ -1,5 +1,5 @@
 import { webFallbacks } from './fallbacks';
-import { getNative } from './index';
+import { getNative, type SetjoinNativeBridge } from './index';
 
 /**
  * This device's canonical lifecycle identity: the native secure store's
@@ -18,12 +18,15 @@ import { getNative } from './index';
  * degrade honestly and fail closed; a missing device identity is a state,
  * never a made-up constant.
  */
-export async function readOwnDeviceId(): Promise<string | null> {
+export async function readOwnDeviceId(expectedBridge?: SetjoinNativeBridge): Promise<string | null> {
 	try {
 		const native = getNative();
-		if (native === webFallbacks) return null;
-		const raw = await native.secureStore.get('device_id');
-		return typeof raw === 'string' && /^[\x21-\x7e]+$/.test(raw) ? raw : null;
+		if (native === webFallbacks || (expectedBridge && native !== expectedBridge)) return null;
+		const store = native.secureStore;
+		if (store === webFallbacks.secureStore) return null;
+		const raw = await store.get('device_id');
+		if (typeof raw !== 'string' || !/^[\x21-\x7e]+$/.test(raw)) return null;
+		return getNative() === native && native.secureStore === store ? raw : null;
 	} catch {
 		return null;
 	}
