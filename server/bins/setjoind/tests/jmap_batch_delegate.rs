@@ -1769,6 +1769,80 @@ wave1_case!(
     }
 );
 
+// Same-person admission allows an alias to repeat the primary address.
+// RFC 8621 §7.3 still distinguishes the two Identity/get IDs.
+wave1_case!(
+    submission_identity_distinguishes_alias_at_primary_address,
+    |e| {
+        let mailbox = e.a.mailbox.to_string();
+        let primary = format!("i{}", e.a.user);
+        let alias_id: i64 = e
+            .owner
+            .query_one(
+                "INSERT INTO aliases(mailbox_id,domain_id,email,is_primary)
+                 SELECT id,domain_id,email,false FROM mailboxes
+                 WHERE id=$1 AND user_id=$2 AND is_primary RETURNING id",
+                &[&e.a.mailbox, &e.a.user],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let alias = format!("a{alias_id}");
+        let named_alias =
+            schedule_identity(&e, &e.a, false, &alias, true, "2099-01-01T00:00:00Z").await;
+        let named_primary =
+            schedule_identity(&e, &e.a, true, &primary, true, "2099-01-02T00:00:00Z").await;
+        let omitted =
+            schedule_identity(&e, &e.a, true, &alias, false, "2099-01-03T00:00:00Z").await;
+        let scope = identity_scope(&e);
+        for websocket in [false, true] {
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
+            let replies = method_responses(
+                &e,
+                websocket,
+                json!([
+                    ["Identity/get",{"accountId":mailbox,"ids":[primary,alias],"properties":["email"]},"same"],
+                    ["EmailSubmission/get",{"accountId":mailbox,"ids":[named_alias,named_primary,omitted],
+                        "properties":["identityId"]},"get"],
+                    ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[alias]}},"alias"],
+                    ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary]},
+                        "position":1,"limit":1},"primary"]
+                ]),
+            )
+            .await;
+            let same = replies[0][1]["list"].as_array().unwrap();
+            assert_eq!(same.len(), 2);
+            assert_eq!(same[0]["id"], primary);
+            assert_eq!(same[1]["id"], alias);
+            assert!(same[0]["email"].is_string());
+            assert_eq!(same[0]["email"], same[1]["email"]);
+            assert_eq!(
+                replies[1][1]["list"],
+                json!([
+                    {"id":named_alias,"identityId":alias},
+                    {"id":named_primary,"identityId":primary},
+                    {"id":omitted,"identityId":primary}
+                ])
+            );
+            assert_eq!(replies[1][1]["notFound"], json!([]));
+            assert_eq!(replies[2][1]["total"], 1);
+            assert_eq!(replies[2][1]["ids"], json!([named_alias]));
+            assert_eq!(replies[3][1]["total"], 2);
+            assert_eq!(replies[3][1]["position"], 1);
+            assert_eq!(replies[3][1]["ids"], json!([omitted]));
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+    }
+);
+
 wave1_case!(
     submission_alias_identity_survives_replacement_on_both_transports,
     |e| {

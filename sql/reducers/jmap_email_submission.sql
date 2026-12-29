@@ -137,14 +137,18 @@ BEGIN
       -- mail_submit_identity locked the actor, mailbox and selected alias.
       v_identity_id := NULL;
       IF v_identity->>'mode' = 'owner' THEN
-        IF v_identity->>'personal_mailbox_id' = p_mailbox_id::text AND EXISTS (
-          SELECT 1 FROM public.users u WHERE u.id = p_user_id AND u.enabled
-            AND lower(u.email) = v_identity->>'authorized_from'
-        ) THEN
+        -- A personal alias can repeat the primary address. Omission
+        -- prefers the primary, while an explicit selector must match exactly.
+        IF (NOT (v_sub ? 'identityId') OR v_sub->'identityId' = to_jsonb('i' || p_user_id::text))
+           AND v_identity->>'personal_mailbox_id' = p_mailbox_id::text AND EXISTS (
+             SELECT 1 FROM public.users u WHERE u.id = p_user_id AND u.enabled
+               AND lower(u.email) = v_identity->>'authorized_from'
+           ) THEN
           v_identity_id := 'i' || p_user_id::text;
         ELSE
           SELECT 'a' || a.id::text INTO v_identity_id FROM public.aliases a
            WHERE a.mailbox_id = p_mailbox_id AND lower(a.email) = v_identity->>'authorized_from'
+             AND (NOT (v_sub ? 'identityId') OR v_sub->'identityId' = to_jsonb('a' || a.id::text))
            FOR SHARE;
         END IF;
       END IF;
@@ -538,7 +542,8 @@ BEGIN
                'authority',jsonb_build_object('mode','owner','actor_user_id',a.owner_id,
                                                'submission_mailbox_id',p_mailbox_id))
              AND jsonb_typeof(sa.payload->'jmap_identity_id') = 'string'
-             AND (sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+             AND ((sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+                   AND sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id))
                   OR (sa.payload->>'jmap_identity_id' ~ '^a[1-9][0-9]{0,18}$'
                       AND pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')))
              THEN sa.payload->>'jmap_identity_id' END AS identity_id
@@ -644,7 +649,8 @@ BEGIN
                'authority',jsonb_build_object('mode','owner','actor_user_id',a.owner_id,
                                                'submission_mailbox_id',p_mailbox_id))
              AND jsonb_typeof(sa.payload->'jmap_identity_id') = 'string'
-             AND (sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+             AND ((sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+                   AND sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id))
                   OR (sa.payload->>'jmap_identity_id' ~ '^a[1-9][0-9]{0,18}$'
                       AND pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')))
              THEN sa.payload->>'jmap_identity_id' END AS identity_id
