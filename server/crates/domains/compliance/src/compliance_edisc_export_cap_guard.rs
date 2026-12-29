@@ -384,13 +384,13 @@ impl ExportCapGuard {
             .filter(|&end| end <= MAX_UNIX_SECONDS)
             .ok_or(Denial::InvalidTime)?;
         authorize(self.binding, self.actor)?;
-        if live.state == State::Quarantined {
-            return Err(Denial::Quarantined);
-        }
         // Preserve a valid floor even on a refused plaintext attempt.
         if live.held {
             self.held_floor = true;
             self.last_now = now;
+        }
+        if live.state == State::Quarantined {
+            return Err(Denial::Quarantined);
         }
         export.preflight(live, self.actor, policy)?;
         if self.held_floor && !live.encrypted_at_rest {
@@ -1057,6 +1057,32 @@ mod tests {
             (0, false, 0, 1)
         );
         assert!(f.admit(&mut g, &mut slots, 0).is_ok());
+    }
+
+    #[test]
+    fn quarantine_preserves_the_held_storage_floor_without_consuming_a_slot() {
+        let f = Fixture::new(KEY, Format::Eml);
+        let mut g = guard(KEY);
+        let mut slots = pool();
+        let held = Live {
+            state: State::Quarantined,
+            held: true,
+            ..f.live()
+        };
+        assert_eq!(
+            g.admit_with(held, f.export(), &mut slots, 2, allow),
+            Err(Quarantined)
+        );
+        assert_eq!(f.admit(&mut g, &mut slots, 1), Err(InvalidTime));
+        assert_eq!(f.admit(&mut g, &mut slots, 3), Err(EncryptionRequired));
+        assert!(slots.slots.is_empty());
+        let encrypted = Live {
+            encrypted_at_rest: true,
+            ..f.live()
+        };
+        assert!(g
+            .admit_with(encrypted, f.export(), &mut slots, 3, allow)
+            .is_ok());
     }
 
     #[test]
