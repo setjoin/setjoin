@@ -790,6 +790,44 @@ pub struct WorkScheduledActionConsumer {
     listen_hub: Option<ListenHub>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConsumerWake {
+    Shutdown,
+    Reclaim,
+    Drain,
+    Disconnected,
+}
+
+async fn next_consumer_wake<F: std::future::Future>(
+    shutdown: &CancellationToken,
+    reclaim: F,
+    poll: F,
+    notification: impl std::future::Future<Output = Option<ListenEvent>>,
+    just_reclaimed: bool,
+) -> ConsumerWake {
+    // A slow reclaim can outlast its own interval. Give ready work a turn
+    // before another reclaim, even when every reclaim tick is overdue.
+    let reclaim = (reclaim, ConsumerWake::Reclaim);
+    let poll = (poll, ConsumerWake::Drain);
+    let ((first, on_first), (second, on_second)) = if just_reclaimed {
+        (poll, reclaim)
+    } else {
+        (reclaim, poll)
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => ConsumerWake::Shutdown,
+        _ = first => on_first,
+        event = notification => match event {
+            Some(ListenEvent::Notification(_) | ListenEvent::ResyncRequired { .. }) => {
+                ConsumerWake::Drain
+            }
+            None => ConsumerWake::Disconnected,
+        },
+        _ = second => on_second,
+    }
+}
+
 impl WorkScheduledActionConsumer {
     pub fn new(
         queue: WorkQueue,
@@ -880,29 +918,30 @@ impl WorkScheduledActionConsumer {
         let mut reclaim = tokio::time::interval(self.config.reclaim_interval);
         reclaim.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut just_reclaimed = false;
         loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = reclaim.tick() => {
+            let notification = async {
+                match sub.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let wake = next_consumer_wake(
+                &shutdown,
+                reclaim.tick(),
+                poll.tick(),
+                notification,
+                just_reclaimed,
+            )
+            .await;
+            just_reclaimed = wake == ConsumerWake::Reclaim;
+            match wake {
+                ConsumerWake::Shutdown => return,
+                ConsumerWake::Reclaim => {
                     let _ = self.queue.reclaim_expired(self.config.batch).await;
                 }
-                ev = async {
-                    match sub.as_mut() {
-                        Some(s) => s.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match ev {
-                        Some(ListenEvent::Notification(_)) | Some(ListenEvent::ResyncRequired { .. }) => {
-                            let _ = self.drain_once_until(&shutdown).await;
-                        }
-                        None => {
-                            sub = None;
-                        }
-                    }
-                }
-                _ = poll.tick() => {
+                ConsumerWake::Disconnected => sub = None,
+                ConsumerWake::Drain => {
                     let _ = self.drain_once_until(&shutdown).await;
                 }
             }
@@ -976,4 +1015,44 @@ fn parse_fail_outcome(rows: &[Row]) -> Result<FailOutcome, WorkQueueError> {
         },
         _ => FailOutcome::LeaseLost,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn overdue_reclaims_cannot_starve_ready_work() {
+        async fn tick(due: bool) {
+            if !due {
+                pending::<()>().await;
+            }
+        }
+
+        let shutdown = CancellationToken::new();
+        let wake = |just_reclaimed, poll_due| {
+            next_consumer_wake(
+                &shutdown,
+                tick(true),
+                tick(poll_due),
+                pending(),
+                just_reclaimed,
+            )
+        };
+        assert_eq!(wake(false, true).await, ConsumerWake::Reclaim);
+        assert_eq!(wake(true, true).await, ConsumerWake::Drain);
+        assert_eq!(wake(true, false).await, ConsumerWake::Reclaim);
+
+        let bell = ListenEvent::Notification(setjoin_pg::ListenNotification {
+            channel: WORK_WAKEUP_CHANNEL.into(),
+            payload: "job.bell".into(),
+        });
+        assert_eq!(
+            next_consumer_wake(&shutdown, tick(true), tick(false), ready(Some(bell)), true).await,
+            ConsumerWake::Drain
+        );
+        shutdown.cancel();
+        assert_eq!(wake(true, true).await, ConsumerWake::Shutdown);
+    }
 }
