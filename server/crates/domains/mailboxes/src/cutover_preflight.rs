@@ -111,11 +111,14 @@ pub fn evaluate(mut input: Preflight<'_>) -> PreflightReport {
     } else {
         blockers.insert(Blocker::MissingReceipt);
     }
-    if input
-        .permissions
-        .iter()
-        .any(|report| !report.remediations.is_empty())
-    {
+    if input.permissions.first().is_some_and(|first| {
+        first.mailbox_id <= 0
+            || input.permissions.iter().any(|report| {
+                report.mailbox_id != first.mailbox_id
+                    || report.user_id <= 0
+                    || !report.remediations.is_empty()
+            })
+    }) {
         blockers.insert(Blocker::PermissionRemediation);
     }
     PreflightReport { blockers }
@@ -319,6 +322,26 @@ mod tests {
         blocked(evidence.input(), Blocker::InvalidSignature);
         evidence.checkpoint.evidence_sha256 = [0; 32];
         blocked(evidence.input(), Blocker::InvalidCheckpoint);
+    }
+
+    #[test]
+    fn empty_rights_still_require_valid_trustees_for_one_mailbox() {
+        let evidence = Evidence::signed();
+        for (mailbox, user) in [(0, 1), (9, 0), (-1, 1), (9, -1)] {
+            let permissions = [map_permissions(mailbox, user, &[])];
+            let mut input = evidence.input();
+            input.permissions = &permissions;
+            blocked(input, Blocker::PermissionRemediation);
+        }
+        let mut permissions = [map_permissions(9, 1, &[]), map_permissions(9, 2, &[])];
+        let mut input = evidence.input();
+        input.permissions = &permissions;
+        assert!(evaluate(input).is_ready());
+
+        permissions[1] = map_permissions(8, 2, &[]);
+        let mut input = evidence.input();
+        input.permissions = &permissions;
+        blocked(input, Blocker::PermissionRemediation);
     }
 
     #[test]
