@@ -1613,8 +1613,8 @@ fn local_name(raw: &[u8]) -> &[u8] {
     }
 }
 
-fn attributes(element: &BytesStart<'_>) -> Result<Vec<(String, String)>, ()> {
-    let mut out = Vec::new();
+fn attributes(element: &BytesStart<'_>) -> Result<HashMap<String, String>, ()> {
+    let mut out = HashMap::new();
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|_| ())?;
         let key = std::str::from_utf8(local_name(attribute.key.as_ref())).map_err(|_| ())?;
@@ -1623,7 +1623,16 @@ fn attributes(element: &BytesStart<'_>) -> Result<Vec<(String, String)>, ()> {
         // keeps `unescape_value()` as a deprecated alias of `normalized_value`.
         #[allow(deprecated)]
         let value = attribute.unescape_value().map_err(|_| ())?;
-        out.push((key.to_ascii_lowercase(), value.into_owned()));
+        let raw = attribute.key.as_ref();
+        if raw == b"xmlns" || raw.starts_with(b"xmlns:") {
+            continue;
+        }
+        if out
+            .insert(key.to_ascii_lowercase(), value.into_owned())
+            .is_some()
+        {
+            return Err(());
+        }
     }
     Ok(out)
 }
@@ -1638,11 +1647,8 @@ fn reference_value(reference: &BytesRef<'_>) -> Result<String, ()> {
         .ok_or(())
 }
 
-fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
+fn attr<'a>(attrs: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    attrs.get(name).map(String::as_str)
 }
 
 fn truthy(value: Option<&str>) -> bool {
@@ -1764,12 +1770,14 @@ fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
                 .trim()
                 .trim_start_matches('.')
                 .to_ascii_lowercase();
-            if key.is_empty() {
+            if key.is_empty()
+                || content_types
+                    .defaults
+                    .insert(key, content_type.trim().to_ascii_lowercase())
+                    .is_some()
+            {
                 return Err(());
             }
-            content_types
-                .defaults
-                .insert(key, content_type.trim().to_ascii_lowercase());
         }
         Ok(())
     })?;

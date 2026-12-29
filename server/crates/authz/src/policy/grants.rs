@@ -228,6 +228,24 @@ pub(super) fn dispatch(p: &Value, c: &Context, s: &Snapshot) -> Result {
             r.step_up_methods = default_step_up_methods();
         }
     }
-    r.limited_web = r.decision == "allow" && grants.iter().any(|g| g["type"] == "limited_web");
+    r.limited_web = matches!(r.decision.as_str(), "allow" | "notify")
+        && grants.iter().any(|g| g["type"] == "limited_web");
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_grants_preserve_limited_web_with_notify_in_either_order() {
+        for (first, second) in [("notify", "limited_web"), ("limited_web", "notify")] {
+            let policy = json!({"actions": {
+                "operator": "all", "grants": [{"type": first}, {"type": second}]
+            }});
+            let result = dispatch(&policy, &Context::default(), &Snapshot::default());
+            assert_eq!(result.decision, "notify");
+            assert!(result.limited_web);
+        }
+    }
 }

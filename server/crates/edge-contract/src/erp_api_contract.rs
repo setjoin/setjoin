@@ -63,10 +63,11 @@ mod optional_id {
     }
 }
 
-// A derived struct also accepts positional arrays. Require named arguments
+// A derived struct also accepts positional arrays. Require named fields
 // before handing the original map to Serde for field and duplicate checks.
-macro_rules! reducer_request {
-    ($name:ident { $($fields:tt)* }) => {
+macro_rules! reducer_object {
+    ($expected:literal, $(#[$attr:meta])* $name:ident { $($fields:tt)* }) => {
+        $(#[$attr])*
         #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
         #[serde(rename_all = "camelCase")]
         pub struct $name {
@@ -83,7 +84,7 @@ macro_rules! reducer_request {
                     type Value = $name;
 
                     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a reducer request object")
+                        f.write_str($expected)
                     }
 
                     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$name, A::Error> {
@@ -101,6 +102,12 @@ macro_rules! reducer_request {
                 deserializer.deserialize_map(RequestVisitor)
             }
         }
+    };
+}
+
+macro_rules! reducer_request {
+    ($($request:tt)*) => {
+        reducer_object!("a reducer request object", $($request)*);
     };
 }
 
@@ -442,14 +449,15 @@ company_request!(IntercompanyEliminationPostRequest {
     pub credit_minor: i64,
 });
 
-/// SUM(bigint) returns numeric. Decimal text preserves totals beyond i64.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ConsolidationTotal {
-    pub currency_code: String,
-    pub debit_minor: String,
-    pub credit_minor: String,
-}
+reducer_object!(
+    "a consolidation total object",
+    /// SUM(bigint) returns numeric. Decimal text preserves totals beyond i64.
+    ConsolidationTotal {
+        pub currency_code: String,
+        pub debit_minor: String,
+        pub credit_minor: String,
+    }
+);
 
 company_request!(GroupConsolidationTotalsRequest {
     #[serde(with = "decimal_id")]
@@ -784,6 +792,24 @@ mod tests {
             "tenantId":"1", "companyId":"2", "batchId":"3",
             "entityKind":"party", "legacyId":"0004", "targetId":"5"
         }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn consolidation_totals_require_named_rows() -> Result<(), serde_json::Error> {
+        type Totals = <GroupConsolidationTotalsRequest as ReducerRequest>::Response;
+        for wire in [
+            r#"[["CNY","125","75"]]"#,
+            r#"[{"currencyCode":"CNY","debitMinor":"125","debitMinor":"75","creditMinor":"0"}]"#,
+            r#"[{"currencyCode":"CNY","debitMinor":"125","creditMinor":"75","extra":"0"}]"#,
+        ] {
+            assert!(serde_json::from_str::<Totals>(wire).is_err(), "{wire}");
+        }
+        let rows: Totals = serde_json::from_str(
+            r#"[{"creditMinor":"75","currencyCode":"CNY","debitMinor":"125"}]"#,
+        )?;
+        assert_eq!(rows[0].debit_minor, "125");
+        assert_eq!(rows[0].credit_minor, "75");
         Ok(())
     }
 

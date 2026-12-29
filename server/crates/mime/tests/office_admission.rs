@@ -1705,6 +1705,33 @@ fn enforced_and_recommended_protection_is_read_only_and_keeps_the_original() {
 }
 
 #[test]
+fn namespace_declarations_cannot_mask_word_protection() {
+    let bytes = docx_with_settings(
+        r#"<w:documentProtection xmlns:enforcement="urn:example" w:enforcement="1"/>"#,
+    );
+    let report = run("protected.docx", &bytes);
+    assert_eq!(report.outcome, AdmissionOutcome::ReadOnly);
+    assert!(report
+        .protection
+        .iter()
+        .any(|finding| finding.kind == ProtectionKind::EditRestricted));
+    assert!(!report.writeback.permitted);
+}
+
+#[test]
+fn ambiguous_protection_attributes_are_blocked_in_either_order() {
+    for attributes in [
+        r#"x:enforcement="0" w:enforcement="1""#,
+        r#"w:enforcement="1" x:enforcement="0""#,
+    ] {
+        let bytes = docx_with_settings(&format!(
+            r#"<w:documentProtection xmlns:x="urn:example" {attributes}/>"#
+        ));
+        assert_blocked(&run("ambiguous.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn protected_chart_and_dialog_sheets_are_read_only() {
     let chart = format!(
         r#"<?xml version="1.0"?><chartsheet xmlns="{SHEET_NS}"><sheetProtection content="1"/></chartsheet>"#
@@ -2327,6 +2354,22 @@ fn malformed_secondary_xml_and_duplicate_content_type_overrides_are_blocked() {
         &run("duplicate-types.docx", &duplicate_package),
         AdmissionReason::InvalidXml,
     );
+}
+
+#[test]
+fn duplicate_content_type_defaults_cannot_hide_active_content() {
+    let active = ("bin", "application/vnd.ms-office.vbaProject");
+    let generic = ("BIN", "application/octet-stream");
+    for defaults in [[active, generic], [generic, active], [generic, generic]] {
+        let types = content_types_with_defaults(&[("word/document.xml", WORD_CT)], &defaults);
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+            ("word/payload.bin".to_owned(), b"synthetic".to_vec()),
+        ]);
+        assert_blocked(&run("defaults.docx", &bytes), AdmissionReason::InvalidXml);
+    }
 }
 
 #[test]
