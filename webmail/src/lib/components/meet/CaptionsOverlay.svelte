@@ -23,8 +23,8 @@
 	// forever with nothing to show for it — so once ON, a 15s window with no
 	// NEW attested frame (interim or final; `segments` is reassigned to a
 	// fresh array reference on every #addCaption call, so depending on the
-	// array reference itself, not just its length, catches an in-place
-	// interim replace too) flips `degraded`. Members (fadeOnDegrade=false,
+	// array reference itself catches a revision even at the same ring
+	// length) flips `degraded`. Members (fadeOnDegrade=false,
 	// default) keep the chip visible with the meet.captions.unavailable
 	// status line — they have a push rail that will correct this the moment
 	// the worker's reconcile arm actually detects and fixes a crash. Guests
@@ -84,7 +84,7 @@
 
 	$effect(() => {
 		const on = captionsOn;
-		void segments; // reactive dependency: a NEW array reference == a new attested frame (append or in-place replace both reassign)
+		void segments; // Each new frame or interim revision supplies a fresh array.
 		void lastAttestedCcAt; // a heartbeat-only tick (no segment change) is ALSO a live "still alive" signal
 		if (!on) {
 			degraded = false;
@@ -101,16 +101,22 @@
 		return participantNames[identity] ?? identity;
 	}
 
-	// The styled transcript layer: reduce the ring to ONE line per sid (the
-	// LATEST update wins — an interim replace-in-place keeps one entry per
-	// sid; a later final for the same sid is a second, later array entry, so
-	// "last write per sid" naturally resolves to it) — this is what makes
-	// "interim segments replace in place; finals persist briefly" true
-	// visually without room.svelte.ts's own ring needing to change.
+	// Older callers supply one sid per utterance. MeetRoom assigns a local
+	// lineId because the bot's wire sid identifies a reusable audio track.
+	function lineKey(seg: CaptionSegment): string {
+		return seg.lineId ?? seg.sid;
+	}
+
 	let displaySegments = $derived.by(() => {
-		const bySid = new Map<string, CaptionSegment>();
-		for (const seg of segments) bySid.set(seg.sid, seg);
-		return [...bySid.values()];
+		const byLine = new Map<string, CaptionSegment>();
+		for (const seg of segments) {
+			const key = lineKey(seg);
+			// A final supersedes its interim at the final's ring position,
+			// even when other speakers have filled both visible lines.
+			byLine.delete(key);
+			byLine.set(key, seg);
+		}
+		return [...byLine.values()];
 	});
 	const VISIBLE_LINES = 2;
 	let visibleLines = $derived(displaySegments.slice(-VISIBLE_LINES));
@@ -123,14 +129,10 @@
 
 <!-- B2 D-5: always mounted, content-only toggle, sr-only (never takes visual
      space — the styled chip/transcript below is the sighted equivalent).
-     B3 retro fix (eng #13 / D7-break): reads finalsLog — a SEPARATE,
-     append-only source keyed by sid (a stable per-utterance identity, not
-     array INDEX) — so an unrelated interim append evicting an old entry
-     from the small VISUAL ring (segments) never mutates or re-keys this
-     region's own rows (the SR re-announcement flood the index-key used to
-     cause). -->
+     D7: the separate, append-only finalsLog is keyed by utterance. A
+     visual ring eviction leaves the live region's rows untouched. -->
 <div class="captions-overlay__log" role="log" aria-live="polite">
-	{#each finalsLog as seg (seg.sid)}
+	{#each finalsLog as seg (lineKey(seg))}
 		<div>{nameFor(seg.identity)}: {seg.text}</div>
 	{/each}
 </div>
@@ -143,7 +145,7 @@
 		</div>
 		{#if !hideTranscript && visibleLines.length > 0}
 			<div class="captions-overlay__transcript" aria-hidden="true">
-				{#each visibleLines as seg (seg.sid)}
+				{#each visibleLines as seg (lineKey(seg))}
 					<p class="captions-overlay__line" class:captions-overlay__line--interim={!seg.final}>
 						<span class="captions-overlay__speaker">{nameFor(seg.identity)}</span>
 						{seg.text}

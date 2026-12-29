@@ -348,6 +348,41 @@ describe('DriveApp', () => {
 		expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 32, deleted: false });
 	});
 
+	it('keeps the shared folder title and active breadcrumb together across a rename and retry', async () => {
+		const shared = { nodeId: '32', spaceId: '7', nodeKind: 'folder' };
+		const access = { ...shared, capabilities: ['traverse', 'list_children'] };
+		const child = { ...folder, id: 33, parentId: 32, name: 'Sketches' };
+		h.listDriveQuickView.mockResolvedValue([{ ...shared, kind: 'shared', name: 'Old design', spaceName: space.name }]);
+		h.getNodeAccess.mockResolvedValueOnce({ ...access, nodeName: 'Design' })
+			.mockResolvedValueOnce({ ...access, nodeName: 'Design team' })
+			.mockResolvedValueOnce({ ...access, nodeName: 'Design 设计' });
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
+		h.tree.mockResolvedValueOnce([child])
+			.mockResolvedValueOnce([{ ...file, id: 34, parentId: child.id, name: 'Outline.docx' }])
+			.mockRejectedValueOnce(new Error('offline'))
+			.mockResolvedValueOnce([]);
+		await fireEvent.click(await screen.findByRole('button', { name: /Old design/ }));
+		const row = await screen.findByRole('button', { name: child.name });
+		expect(screen.getByText('Shared with me › Design')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Design' })).toHaveAttribute('aria-current', 'page');
+
+		await fireEvent.click(row);
+		await screen.findByText('Outline.docx');
+		await fireEvent.click(screen.getByRole('button', { name: 'Design' }));
+		await screen.findByText(/Could not open "Design team"/);
+		expect(screen.getByRole('button', { name: child.name })).toHaveAttribute('aria-current', 'page');
+		expect(screen.getByText('Shared with me › Design')).toBeInTheDocument();
+		expect(screen.getByText('Outline.docx')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await screen.findByText('This folder is empty');
+		expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 32, deleted: false });
+		expect(screen.getByRole('button', { name: 'Design 设计' })).toHaveAttribute('aria-current', 'page');
+		expect(screen.getByText('Shared with me › Design 设计')).toBeInTheDocument();
+	});
+
 	it('discards the previous listing before opening a shared folder', async () => {
 		h.listDriveQuickView.mockResolvedValue([{
 			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Design', spaceName: 'Product', nodeKind: 'folder',

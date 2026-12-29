@@ -140,6 +140,8 @@ describe('ChatStore', () => {
 		listMessages.mockReset();
 		sinceMessages.mockReset();
 		sendMessage.mockReset();
+		editMessage.mockReset();
+		deleteMessage.mockReset();
 		markRead.mockReset();
 		ensureSpace.mockReset();
 		headChunk.mockReset();
@@ -281,6 +283,94 @@ describe('ChatStore', () => {
 		expect(store.messagesByChannel[10]).toHaveLength(1);
 	});
 
+	it.each(['incremental', 'replacement'])('keeps one replayed row when a send receipt arrives after %s replay', async (mode) => {
+		const receipt = deferred<{ messageId: number; seq: number }>();
+		sendMessage.mockReturnValueOnce(receipt.promise);
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		store.selfUserId = 99;
+		const previous = msg({ messageId: 41, seq: 6, body: 'same text' });
+		store.replaceChannelSnapshot(10, [previous]);
+		store.setAtBottom(false);
+		const sending = store.send('same text');
+		const echo = msg({ messageId: 42, seq: 7, body: 'same text' });
+		store.applyIncrementalReplay(10, replay([echo]));
+		expect(store.messagesByChannel[10].filter((r) => r.messageId === 42)).toEqual([{ ...echo, status: 'sent' }]);
+		expect(store.unseenBelow).toBe(1);
+
+		const edited = { ...echo, seq: 8, body: 'updated', editedAt: '2026-07-11T00:01:00Z' };
+		if (mode === 'replacement') store.replaceChannelSnapshot(10, [previous, edited]);
+		else store.applyIncrementalReplay(10, replay([edited]));
+		receipt.resolve({ messageId: 42, seq: 7 });
+		await sending;
+		expect(store.unseenBelow).toBe(1);
+		expect(store.messagesByChannel[10]).toEqual([
+			{ ...previous, status: 'sent' },
+			{ ...edited, status: 'sent' },
+		]);
+		expect(store.getReplayCursor(10)).toBe(8);
+		deleteMessage.mockResolvedValueOnce({ seq: 9 });
+		await store.deleteMessage(10, 42);
+		expect(store.unseenBelow).toBe(0);
+	});
+
+	it('keeps a replayed deletion after a history prepend and a late send receipt', async () => {
+		const receipt = deferred<{ messageId: number; seq: number }>();
+		sendMessage.mockReturnValueOnce(receipt.promise);
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		store.selfUserId = 99;
+		const earlier = msg({ messageId: 40, seq: 5 });
+		const previous = msg({ messageId: 41, seq: 6 });
+		store.replaceChannelSnapshot(10, [previous]);
+		store.setAtBottom(false);
+		const sending = store.send('draft');
+		const echo = msg({ messageId: 42, seq: 7, body: 'draft' });
+		store.applyIncrementalReplay(10, replay([echo]));
+		expect(store.unseenBelow).toBe(1);
+		listMessages.mockResolvedValueOnce([earlier]);
+		expect(await store.loadOlderMessages(10, 6)).toBe(1);
+		const removed = { ...echo, seq: 8, body: '', deletedAt: '2026-07-11T00:01:00Z' };
+		store.applyIncrementalReplay(10, replay([removed]));
+		expect(store.unseenBelow).toBe(0);
+		receipt.resolve({ messageId: 42, seq: 7 });
+		await sending;
+		expect(store.messagesByChannel[10].map((r) => r.messageId)).toEqual([40, 41, 42]);
+		expect(store.messagesByChannel[10][2]).toEqual({ ...removed, status: 'sent' });
+		expect(store.unseenBelow).toBe(0);
+	});
+
+	it('keeps a failed send retryable after a snapshot replaces the array with a similar server row', async () => {
+		const receipt = deferred<never>();
+		sendMessage.mockReturnValueOnce(receipt.promise).mockResolvedValueOnce({ messageId: 42, seq: 7 });
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		store.selfUserId = 99;
+		const sending = store.send('same text');
+		const clientId = store.messagesByChannel[10][0].clientId!;
+		store.replaceChannelSnapshot(10, [msg({ messageId: 41, seq: 6, body: 'same text' })]);
+		receipt.reject(new Error('network down'));
+		await expect(sending).rejects.toThrow('network down');
+		expect(store.messagesByChannel[10][1]).toMatchObject({ clientId, status: 'failed', body: 'same text' });
+		await store.retry(clientId);
+		expect(store.messagesByChannel[10].map((row) => row.messageId)).toEqual([41, 42]);
+	});
+
+	it.each(['reload', 'reset'])('ignores a receipt when the pending row is absent after %s', async (mode) => {
+		const receipt = deferred<{ messageId: number; seq: number }>();
+		sendMessage.mockReturnValueOnce(receipt.promise);
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		const sending = store.send('earlier session');
+		if (mode === 'reset') store.reset();
+		const current = msg({ messageId: 42, seq: 1, body: 'current session' });
+		listMessages.mockResolvedValueOnce([current]);
+		await store.openChannel(10);
+		receipt.resolve({ messageId: 42, seq: 7 });
+		await sending;
+		expect(store.messagesByChannel[10]).toEqual([{ ...current, status: 'sent' }]);
+	});
+
 	// Design F4/F13: a failed send keeps status='failed' and the composed body is
 	// retained on the row itself (the "restored buffer") for Retry/Discard.
 	it('a failed send() sets status=failed and preserves the body', async () => {
@@ -384,7 +474,8 @@ describe('ChatStore', () => {
 		store.activeChannelId = 10;
 		store.messagesByChannel = { 10: [{ ...msg(), status: 'sent' }] };
 		store.atBottom = false;
-		store.unseenBelow = 4;
+		store.applyIncrementalReplay(10, replay([2, 3, 4, 5].map((seq) => msg({ messageId: seq, seq }))));
+		expect(store.unseenBelow).toBe(4);
 		store.selfUserId = 99;
 		store.pendingAttachments = { '10:root': [] };
 		store.focusedMessageId = 1;
@@ -412,6 +503,12 @@ describe('ChatStore', () => {
 		expect(store.scheduled).toEqual([]);
 		vi.advanceTimersByTime(5000);
 		expect(store.typingUsers).toEqual([]);
+
+		// A null active channel alone hides the count even if old IDs survived.
+		store.activeChannelId = 10;
+		store.setAtBottom(false);
+		store.replaceChannelSnapshot(10, [2, 3, 4, 5].map((seq) => msg({ messageId: seq, seq })));
+		expect(store.unseenBelow).toBe(0);
 	});
 
 	it('reset drops in-flight and queued old-session replay, then a reused channel starts from cursor zero', async () => {
@@ -615,6 +712,111 @@ describe('ChatStore', () => {
 		expect(store.unseenBelow).toBe(1);
 
 		store.setAtBottom(true);
+		expect(store.unseenBelow).toBe(0);
+		store.setAtBottom(false);
+		expect(store.unseenBelow).toBe(0);
+	});
+
+	// chat_read.sql counts live roots only. The jump pill is scoped further
+	// to new rows below the reader, even when replay also brings back history.
+	it.each(['edit first', 'replay first'])('counts a new root past the last visible row with a hidden reply edit (%s)', async (order) => {
+		const page = deferred<ChatReplay>();
+		const receipt = deferred<{ seq: number }>();
+		sinceMessages.mockReturnValueOnce(page.promise);
+		editMessage.mockReturnValueOnce(receipt.promise);
+		const store = new ChatStore();
+		displayChannel(store);
+		store.activeChannelId = 10;
+		store.selfUserId = 99;
+		const reply = msg({ messageId: 5, seq: 5, parentMessageId: 4 });
+		store.applyIncrementalReplay(10, replay([msg({ messageId: 4, seq: 4 }), reply]));
+		store.setAtBottom(false);
+
+		const loading = store.backfillSince(10);
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledWith(10, 5, expect.any(AbortSignal), expect.anything()));
+		const editing = store.editMessage(10, 5, 'revision');
+		const root = msg({ messageId: 6, seq: 6, authorId: 88 });
+		const edited = { ...reply, seq: 7, body: 'revision', editedAt: '2026-07-11T00:01:00Z' };
+		const delta = replay([root, edited]);
+		if (order === 'edit first') {
+			receipt.resolve({ seq: 7 });
+			await editing;
+			page.resolve(delta);
+			await loading;
+		} else {
+			page.resolve(delta);
+			await loading;
+			receipt.resolve({ seq: 7 });
+			await editing;
+		}
+		expect(store.unseenBelow).toBe(1);
+		store.applyIncrementalReplay(10, delta);
+		expect(store.unseenBelow).toBe(1);
+		expect(store.getReplayCursor(10)).toBe(7);
+		store.applyIncrementalReplay(10, replay([{ ...root, seq: 8, body: '', deletedAt: '2026-07-11T00:02:00Z' }]));
+		expect(store.unseenBelow).toBe(0);
+	});
+
+	it.each([null, '2026-07-11T00:02:00Z'])('excludes history before a hidden reply and a later root (deletedAt=%s)', (deletedAt) => {
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		const reply = msg({ messageId: 5, seq: 7, parentMessageId: 4 });
+		const tail = msg({ messageId: 8, seq: 8, deletedAt, body: deletedAt ? '' : 'visible tail' });
+		store.applyIncrementalReplay(10, replay([msg({ messageId: 4, seq: 4 }), reply, tail]));
+		store.setAtBottom(false);
+		store.applyIncrementalReplay(10, replay([msg({ messageId: 6, seq: 6 }), reply, tail]));
+		expect(store.messagesByChannel[10].map((row) => row.messageId)).toEqual([4, 6, 5, 8]);
+		expect(store.unseenBelow).toBe(0);
+	});
+
+	it('counts live arrivals once across edits, older replay and a removed last message', async () => {
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		store.messagesByChannel[10] = [{ ...msg({ messageId: 5, seq: 5 }), status: 'sent' }];
+		store.setAtBottom(false);
+		const root = msg({ messageId: 6, seq: 6 });
+		const reply = msg({ messageId: 7, seq: 7, parentMessageId: 6 });
+		const removed = msg({ messageId: 8, seq: 9, deletedAt: '2026-07-11T00:01:00Z', body: '' });
+		store.applyIncrementalReplay(10, replay([msg(), root, reply, removed]));
+		expect(store.unseenBelow).toBe(1);
+
+		const edited = { ...reply, seq: 10, editedAt: '2026-07-11T00:02:00Z', body: 'changed' };
+		const last = msg({ messageId: 9, seq: 11 });
+		store.applyIncrementalReplay(10, replay([edited, last]));
+		store.applyIncrementalReplay(10, replay([edited, last]));
+		expect(store.unseenBelow).toBe(2);
+
+		const tombstone = { ...last, seq: 12, deletedAt: '2026-07-11T00:03:00Z', body: '' };
+		store.applyIncrementalReplay(10, replay([tombstone]));
+		store.applyIncrementalReplay(10, replay([tombstone]));
+		expect(store.unseenBelow).toBe(1);
+		expect(store.getReplayCursor(10)).toBe(12);
+
+		store.applyIncrementalReplay(10, replay([
+			{ ...root, seq: 13, editedAt: '2026-07-11T00:04:00Z', body: 'edited root' },
+		]));
+		expect(store.unseenBelow).toBe(1);
+		deleteMessage.mockResolvedValueOnce({ seq: 14 });
+		await store.deleteMessage(10, root.messageId);
+		expect(store.unseenBelow).toBe(0);
+	});
+
+	it('keeps only surviving arrivals after a replacement and never counts a history prepend', async () => {
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		store.setAtBottom(false);
+		const older = msg();
+		const latest = msg({ messageId: 2, seq: 2 });
+		store.applyIncrementalReplay(10, replay([older, latest]));
+		store.applyIncrementalReplay(11, replay([msg({ channelId: 11, messageId: 3 })]));
+		expect(store.unseenBelow).toBe(2);
+
+		store.replaceChannelSnapshot(10, [latest]);
+		expect(store.unseenBelow).toBe(1);
+		listMessages.mockResolvedValueOnce([older]);
+		expect(await store.loadOlderMessages(10, 2)).toBe(1);
+		expect(store.unseenBelow).toBe(1);
+		store.replaceChannelSnapshot(10, []);
 		expect(store.unseenBelow).toBe(0);
 	});
 

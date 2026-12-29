@@ -102,8 +102,8 @@
 	// composer is the SAME store, a different parentId).
 	let pendingKeyStr = $derived(pendingKey(channelId, parentId));
 	let pending = $derived(chatStore.pendingAttachments[pendingKeyStr] ?? []);
-	let uploading = $derived(pending.some((p) => p.status === 'hashing' || p.status === 'uploading'));
-	let hasReadyAttachment = $derived(pending.some((p) => p.status === 'ready'));
+	let uploading = $derived(chatStore.attachmentsEnabled && pending.some((p) => p.status === 'hashing' || p.status === 'uploading'));
+	let hasReadyAttachment = $derived(chatStore.attachmentsEnabled && pending.some((p) => p.status === 'ready'));
 	let uploadAnnouncement = $derived.by(() => {
 		if (!uploading) return '';
 		const total = pending.length;
@@ -215,14 +215,13 @@
 
 	// ── voice recording (A3 QoL Task 15) — the recorded clip rides the SAME
 	// composer attachment/pending-list machinery above (one audio/* file
-	// through addAttachments), so the chunk-upload rail, cap, and chip UI
-	// are all reused verbatim; only the eventual send differs (sendVoice,
-	// not send) — voiceClientId/voiceDurationMs is how submit() tells them
-	// apart. ────────────────────────────────────────────────────────────
+	// through addAttachments). Only a recording needs a ready chip to send.
+	// A failed ordinary file still permits a text-only message.
 	let recording = $state(false);
 	let recordingElapsedMs = $state(0);
-	let voiceDurationMs = $state<number | null>(null);
-	let voiceClientId = $state<string | null>(null);
+	let voiceClip = $derived(chatStore.attachmentsEnabled ? pending.find((p) => p.voiceDurationMs != null) : undefined);
+	let submitting = $state(false);
+	let sendDisabled = $derived(submitting || uploading || recording || voiceClip?.status === 'failed');
 	let mediaRecorder: MediaRecorder | null = null;
 	let mediaStream: MediaStream | null = null;
 	let recordedChunks: BlobPart[] = [];
@@ -306,13 +305,7 @@
 		const blob = new Blob(recordedChunks, { type: recordedMimeType });
 		const ext = recordedMimeType.includes('webm') ? 'webm' : 'm4a';
 		const file = new File([blob], `voice-${new Date().toISOString().replace(/[:.]/g, '-')}.${ext}`, { type: recordedMimeType });
-		chatStore.addAttachments(channelId, parentId, [file]);
-		// addAttachments pushes its new chip synchronously (before any await),
-		// so the just-added entry is reliably the last row for this key.
-		const rows = chatStore.pendingAttachments[pendingKeyStr] ?? [];
-		const added = rows[rows.length - 1];
-		voiceClientId = added?.clientId ?? null;
-		voiceDurationMs = durationMs;
+		chatStore.addAttachments(channelId, parentId, [file], { durationMs });
 	}
 
 	function formatElapsed(ms: number): string {
@@ -547,30 +540,29 @@
 	}
 
 	async function submit(): Promise<void> {
-		if (uploading || recording) return; // send-while-uploading/recording is disabled at the button too
-		// A3 QoL Task 15: a recorded voice clip takes over the send entirely —
-		// voice messages are attachment-only (empty body, msgType='voice'),
-		// same shape as an attachment-only text send but routed through
-		// sendVoice so the store stamps msgType/payload correctly.
-		if (voiceDurationMs != null) {
-			const durationMs = voiceDurationMs;
-			voiceDurationMs = null;
-			voiceClientId = null;
-			await chatStore.sendVoice(durationMs, parentId ?? null);
-			void tick().then(() => taEl?.focus());
-			return;
-		}
+		if (sendDisabled || chatStore.activeChannelId !== channelId) return;
 		const body = value.trim();
-		// Design C2 (Grill decision 9): attachment-only messages are legal — an
-		// empty body sends fine as long as at least one attachment is ready.
 		if (!body && !hasReadyAttachment) return;
-		const mentionIds = mentions.map((m) => m.userId);
-		const bc = broadcast;
-		value = '';
-		mentions = [];
-		broadcast = null;
-		await chatStore.send(body, parentId ?? null, mentionIds, bc);
-		void tick().then(() => taEl?.focus());
+		submitting = true;
+		try {
+			if (voiceClip?.voiceDurationMs != null) {
+				// A voice message owns just its recording. Keep the typed draft
+				// and any other queued attachments for the next send.
+				await chatStore.sendVoice(voiceClip.voiceDurationMs, parentId, voiceClip.clientId);
+			} else {
+				const mentionIds = mentions.map((m) => m.userId);
+				const bc = broadcast;
+				value = '';
+				mentions = [];
+				broadcast = null;
+				await chatStore.send(body, parentId, mentionIds, bc);
+			}
+		} catch {
+			// The failed optimistic row owns the submitted content and Retry.
+		} finally {
+			submitting = false;
+			void tick().then(() => taEl?.focus());
+		}
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {
@@ -660,14 +652,16 @@
 				{/each}
 			</ul>
 		{/if}
-		{#if chatStore.attachmentsEnabled && pending.length > 0}
+		{#if pending.length > 0}
 			<ul class="composer__attachments" role="list" aria-label={t('chat.attach.list')}>
 				{#each pending as p (p.clientId)}
 					<li class="composer__attachment" class:composer__attachment--failed={p.status === 'failed'}>
 						<Icon name="FileText" size={16} />
 						<span class="composer__attachment-name">{p.name}</span>
 						<span class="composer__attachment-size">{formatBytes(p.size)}</span>
-						{#if p.status === 'failed'}
+						{#if !chatStore.attachmentsEnabled}
+							<span class="composer__attachment-error">{t('chat.attach.unavailable')}</span>
+						{:else if p.status === 'failed'}
 							<span class="composer__attachment-error">{p.error}</span>
 							<button
 								type="button"
@@ -678,22 +672,18 @@
 								<Icon name="RotateCcw" size={14} />
 							</button>
 						{:else if p.status !== 'ready'}
-							<Progress value={p.progress} max={p.size} label={t('chat.attach.uploading', { done: String(p.progress), total: String(p.size) })} />
+							<Progress
+								value={p.progress}
+								max={p.size}
+								indeterminate={p.status === 'hashing'}
+								label={t('compose.uploadProgressOf', { name: p.name })}
+							/>
 						{/if}
 						<button
 							type="button"
 							class="composer__attachment-btn"
 							aria-label={t('chat.attach.remove', { name: p.name })}
-							onclick={() => {
-								// A3 QoL Task 15: removing the voice chip specifically must
-								// also drop the pending voice-send intent, or Send would
-								// route into sendVoice() for an attachment that no longer exists.
-								if (p.clientId === voiceClientId) {
-									voiceClientId = null;
-									voiceDurationMs = null;
-								}
-								chatStore.removeAttachment(channelId, parentId, p.clientId);
-							}}
+							onclick={() => chatStore.removeAttachment(channelId, parentId, p.clientId)}
 						>
 							<Icon name="X" size={14} />
 						</button>
@@ -812,8 +802,8 @@
 					type="button"
 					class="composer__send"
 					aria-label={uploading ? uploadAnnouncement : t('chat.composer.send')}
-					disabled={uploading || recording}
-					aria-disabled={uploading || recording}
+					disabled={sendDisabled}
+					aria-disabled={sendDisabled}
 					onclick={() => void submit()}
 				>
 					<Icon name="Send" size={16} />

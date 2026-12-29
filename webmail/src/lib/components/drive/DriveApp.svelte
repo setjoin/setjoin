@@ -68,6 +68,12 @@
 	let currentFolderId = $state<number | null>(null);
 	let currentFolderCapabilities = $state<api.DriveCapability[]>([]);
 	let confirmedFolderTrail = $state<Array<{ id: number; name: string }>>([]);
+	let sharedFolderName = $derived.by(() => {
+		const anchor = virtualAnchor;
+		if (anchor?.nodeKind !== 'folder' || Number(anchor.spaceId) !== selectedSpaceId) return;
+		const id = Number(anchor.nodeId);
+		return confirmedFolderTrail.find((entry) => entry.id === id)?.name;
+	});
 	let pendingFolderTarget = $state<{
 		id: number | null;
 		name: string;
@@ -603,7 +609,7 @@
 					if (nodeAccess.nodeName) {
 						resolvedName = nodeAccess.nodeName;
 						resolvedTrail = targetTrail.map((entry) =>
-							entry.id === id && entry.name === String(id) ? { ...entry, name: resolvedName } : entry
+							entry.id === id ? { ...entry, name: resolvedName } : entry
 						);
 					}
 				} catch (capErr) {
@@ -1320,7 +1326,7 @@
 			{#if selectedSpace}
 				<div class="drive-app__main">
 					<div class="drive-app__toolbar">
-						<span class="drive-app__space-name">{quickView ? t(`drive.quick.${quickView}`) : virtualAnchor ? `${t('drive.quick.shared')} › ${virtualAnchor.name}` : selectedSpace.name}</span>
+						<span class="drive-app__space-name">{quickView ? t(`drive.quick.${quickView}`) : virtualAnchor ? `${t('drive.quick.shared')} › ${sharedFolderName ?? virtualAnchor.name}` : selectedSpace.name}</span>
 						{#if virtualAnchor}<Button data-drive-back variant="ghost" size="sm" onclick={() => selectQuickView(virtualAnchor?.kind === 'share' ? 'shares' : 'shared')}><Icon name="ArrowLeft" size={14} />{t('drive.quick.back')}</Button>{/if}
 						{#if !quickView}<div class="drive-app__search">
 							<Input

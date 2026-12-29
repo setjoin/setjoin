@@ -88,7 +88,7 @@
 	// ── "New" divider — frozen at the lastReadSeq this session started with ──
 	let frozenLastReadSeq = $state(0);
 	let dividerMessageId = $derived.by(() => {
-		const idx = messages.findIndex((m) => m.seq > frozenLastReadSeq);
+		const idx = messages.findIndex((m) => m.deletedAt == null && m.seq > frozenLastReadSeq);
 		return idx === -1 ? null : messages[idx].messageId;
 	});
 

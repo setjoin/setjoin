@@ -4,6 +4,7 @@
 // `joining` prop (never on the probe itself resolving).
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { Room } from 'livekit-client';
 import PreJoin from './PreJoin.svelte';
 
 const { FakeLocalVideoTrack } = vi.hoisted(() => {
@@ -49,6 +50,8 @@ function fakeStream() {
 afterEach(() => {
 	vi.clearAllMocks();
 	vi.unstubAllGlobals();
+	localStorage.removeItem('meet.devicePrefs');
+	vi.mocked(Room.getLocalDevices).mockReset();
 	isBlurAvailable.mockReturnValue(false);
 });
 
@@ -126,6 +129,37 @@ describe('PreJoin', () => {
 		const joinBtn = screen.getByText('Join').closest('button')!;
 		await fireEvent.click(joinBtn);
 		expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ blurEnabled: true }));
+	});
+
+	it('locks the submitted media controls and cannot restart the stopped preview while joining', async () => {
+		const devices = (kind: MediaDeviceKind): MediaDeviceInfo[] =>
+			['desk', 'laptop'].map((id) => ({ kind, deviceId: id, label: id, groupId: '', toJSON: () => ({}) }));
+		vi.mocked(Room.getLocalDevices)
+			.mockResolvedValueOnce(devices('audioinput'))
+			.mockResolvedValueOnce(devices('videoinput'));
+		isBlurAvailable.mockReturnValue(true);
+		const stream = fakeStream();
+		const acquire = vi.fn(async () => stream);
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: acquire } });
+		const onJoin = vi.fn();
+		const { rerender } = render(PreJoin, { onJoin });
+		const mic = await screen.findByRole('combobox', { name: 'Microphone' });
+		const camera = screen.getByRole('combobox', { name: 'Camera' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Unmute' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Start video' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		await rerender({ onJoin, joining: true });
+
+		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ micOn: true, camOn: true }));
+		for (const name of ['Mute', 'Stop video', 'Background blur off']) {
+			expect(screen.getByRole('button', { name })).toBeDisabled();
+		}
+		for (const select of [mic, camera]) {
+			expect(select).toBeDisabled();
+			await fireEvent.change(select, { target: { value: 'laptop' } });
+		}
+		expect(acquire).toHaveBeenCalledOnce();
+		for (const track of stream.getTracks()) expect(track.stop).toHaveBeenCalledOnce();
 	});
 
 	it('stops every track if a device prompt resolves after closing the preview', async () => {

@@ -6,7 +6,7 @@
 	import type { DriveBranch, DriveVersion } from '$lib/drive/api';
 	import { versionProtection, type ProtectionVersion } from '$lib/drive/versionProtection';
 	import VersionProtection from './VersionProtection.svelte';
-	import { locale, type Locale } from '$lib/i18n';
+	import { locale, t, type Locale } from '$lib/i18n';
 
 	type Version = ProtectionVersion & Pick<DriveVersion, 'parentVersionId' | 'branchId' | 'note' | 'authorName'> & {
 		/** Optional second parent for a merge commit. */
@@ -244,8 +244,12 @@
 						<div class="line">
 							<strong>#{v.id}</strong>
 							<span class="badge">{v.branchId == null ? labels.main : lane?.name ?? `${labels.branch} #${v.branchId}`}</span>
-							{#if v.id === headVersionId || lane?.headVersionId === v.id}
+							{#if lane?.headVersionId === v.id || (v.branchId == null && v.id === headVersionId)}
 								<Badge variant="accent" label={labels.head} dot />
+							{/if}
+							<!-- A fast-forward moves Main without changing the version's original branch. -->
+							{#if v.branchId != null && v.id === headVersionId}
+								<span class="badge">{labels.main} · {labels.head}</span>
 							{/if}
 							{#each heads[v.id] ?? [] as ref (ref.id)}
 								{#if ref.id !== v.branchId}<span class="badge">{ref.name} · {labels.head}</span>{/if}
@@ -254,7 +258,7 @@
 						{#if v.note}<p>{v.note}</p>{/if}
 						<VersionProtection protection={versionProtection(v)} />
 						<div class="line meta">
-							{#if v.authorName}<span>{v.authorName}</span>{/if}
+							<span>{v.authorName?.trim() || t('drive.history.unknownAuthor')}</span>
 							{#each row.edges as edge (edge.id)}
 								<span>{labels[edge.kind]} #{edge.id}{graph.index[edge.id] ? '' : ` · ${labels.missing}`}</span>
 							{:else}

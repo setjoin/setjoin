@@ -133,6 +133,59 @@ describe('/drive/versions', () => {
 		expect(request).toHaveBeenCalledTimes(3);
 	});
 
+	it('shows a trimmed name or a localized fallback on every version row', async () => {
+		const history = [
+			{ ...versions[0], authorName: null },
+			{ ...versions[1], authorName: '  周文  ' },
+			{ ...versions[2], authorName: '   ' }
+		];
+		request.mockResolvedValueOnce(Response.json([file])).mockResolvedValueOnce(Response.json(history));
+		render(VersionsPage);
+		const proposal = (await screen.findByText('Proposal')).closest('li');
+		expect(proposal).toHaveTextContent('Unknown author');
+		expect(screen.getByText('周文').textContent).toBe('周文');
+		expect(screen.getByText('#1').closest('li')).toHaveTextContent('Unknown author');
+		setLocale('zh');
+		await tick();
+		expect(proposal).toHaveTextContent('作者未知');
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+
+	it('shows both heads after a fast-forward and moves only Main on a later restore', async () => {
+		const merged = [{ ...branches[0], status: 'merged', forkedFromVersionId: 3 }];
+		const history = [{ ...versions[0], parentVersionId: 3 }, ...versions.slice(1)];
+		request.mockResolvedValueOnce(Response.json([{ ...file, headVersionId: 9, branchCount: 0 }]))
+			.mockResolvedValueOnce(Response.json(history)).mockResolvedValueOnce(Response.json(merged));
+		const { unmount } = render(VersionsPage);
+		const tip = (await screen.findByText('Proposal')).closest('li');
+		expect(tip).toHaveAttribute('aria-current', 'true');
+		expect(tip).toHaveTextContent('Review');
+		expect(tip).toHaveTextContent('Main · Head');
+		expect(tip).toHaveTextContent('Forked from #3');
+		expect(screen.queryByRole('combobox')).toBeNull();
+		setLocale('de');
+		await tick();
+		expect(tip).toHaveTextContent('Hauptzweig · Spitze');
+		expect(request).toHaveBeenCalledTimes(3);
+		unmount();
+
+		setLocale('en');
+		const restore = { id: 10, parentVersionId: 9, branchId: null, note: 'Restore as new version' };
+		request.mockResolvedValueOnce(Response.json([{ ...file, headVersionId: 10, branchCount: 0 }]))
+			.mockResolvedValueOnce(Response.json([restore, ...history])).mockResolvedValueOnce(Response.json(merged));
+		render(VersionsPage);
+		const current = (await screen.findByText(restore.note)).closest('li');
+		expect(current).toHaveAttribute('aria-current', 'true');
+		expect(current).toHaveTextContent('Main');
+		expect(current).toHaveTextContent('Parent #9');
+		expect(current).toHaveTextContent('Unknown author');
+		const prior = screen.getByText('Proposal').closest('li');
+		expect(prior).not.toHaveAttribute('aria-current');
+		expect(prior).toHaveTextContent('Head');
+		expect(prior).not.toHaveTextContent('Main');
+		expect(request).toHaveBeenCalledTimes(6);
+	});
+
 	it.each([{ nodeId: 7 }, { kind: 'folder' }, { deletedAt: '2026-01-01' }, { traverseOnly: true }, { capabilities: [] }])(
 		'stops at inaccessible or mismatched metadata %j', async override => {
 			request.mockResolvedValueOnce(Response.json([{ ...file, ...override }]));

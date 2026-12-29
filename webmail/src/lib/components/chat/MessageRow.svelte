@@ -32,7 +32,7 @@
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
-	import { Avatar, Badge, Dialog, Button, showToast, type LocalPresence } from '$lib/components/ui';
+	import { Avatar, Badge, Dialog, Button, Spinner, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, formatDateTime, localeCode, locale } from '$lib/i18n';
 	import MessageBodyPoll from './MessageBodyPoll.svelte';
@@ -78,6 +78,7 @@
 	let editing = $state(false);
 	let draft = $state('');
 	let reactPopoverOpen = $state(false);
+	let reactionPending = $state(false);
 	let moreOpen = $state(false);
 	let rootEl = $state<HTMLDivElement | undefined>();
 
@@ -405,8 +406,21 @@
 	}
 
 	async function react(emoji: string): Promise<void> {
+		// A rollback restores every reaction on this row, so other emoji must wait too.
+		if (reactionPending) return;
+		reactionPending = true;
 		reactPopoverOpen = false;
-		await chatStore.toggleReaction(channelId, message.messageId, emoji);
+		try {
+			await chatStore.toggleReaction(channelId, message.messageId, emoji);
+		} catch (err) {
+			if (!rootEl?.isConnected) return;
+			// A lost toggle receipt can mean the change was already applied.
+			const guidance = t('chat.row.reactionUnconfirmed');
+			const reason = err instanceof chatApi.ChatError ? chatErrorReason(err.code) : undefined;
+			showToast(reason ? `${guidance} ${reason}` : guidance, { variant: 'danger' });
+		} finally {
+			reactionPending = false;
+		}
 	}
 
 	function retry(): void {
@@ -594,6 +608,8 @@
 					type="button"
 					class="mrow__pill"
 					class:mine={r.mine}
+					aria-pressed={r.mine}
+					disabled={reactionPending}
 					onclick={() => react(r.emoji)}
 				>
 					{r.emoji} {r.count}
@@ -653,14 +669,20 @@
 						type="button"
 						class="mrow__action"
 						aria-label={t('chat.row.react')}
+						aria-busy={reactionPending}
+						disabled={reactionPending}
 						onclick={() => (reactPopoverOpen = !reactPopoverOpen)}
 					>
-						<Icon name="Smile" size={14} />
+						{#if reactionPending}
+							<Spinner size={16} label={t('common.loading')} />
+						{:else}
+							<Icon name="Smile" size={14} />
+						{/if}
 					</button>
 					{#if reactPopoverOpen}
 						<div class="mrow__react-popover" role="menu">
 							{#each COMMON_EMOJI as emoji (emoji)}
-								<button type="button" class="mrow__emoji-btn" role="menuitem" onclick={() => react(emoji)}>{emoji}</button>
+								<button type="button" class="mrow__emoji-btn" role="menuitem" disabled={reactionPending} onclick={() => react(emoji)}>{emoji}</button>
 							{/each}
 						</div>
 					{/if}
@@ -879,6 +901,11 @@
 	.mrow__action:hover,
 	.mrow__btn:hover {
 		background: var(--surface-hover);
+	}
+	.mrow__pill:disabled,
+	.mrow__action:disabled,
+	.mrow__emoji-btn:disabled {
+		cursor: wait;
 	}
 	.mrow__react-wrap {
 		position: relative;

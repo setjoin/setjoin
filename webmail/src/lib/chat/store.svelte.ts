@@ -16,6 +16,7 @@
 // history floor). #upsertMessage is keyed on
 // messageId, so replaying the same event twice (or a reconcile racing an
 // already-applied optimistic-send ack) is a no-op merge, never a duplicate row.
+import { SvelteSet } from 'svelte/reactivity';
 import * as chatApi from './api';
 import { ChatReplayScopes } from '$lib/sync/webmail/adapters/chatOnline';
 import type { HttpOptions } from '$lib/http';
@@ -155,6 +156,8 @@ export interface PendingAttachment {
 	size: number;
 	name: string;
 	contentType: string;
+	/** Present only for a clip created by the recorder, including after upload retry. */
+	voiceDurationMs?: number;
 	sha256?: string;
 	manifest?: ChunkRef[];
 	/** Localized (driveErrorMessage) reason, set only when status === 'failed'. */
@@ -189,8 +192,18 @@ export class ChatStore {
 	messagesByChannel = $state<Record<number, StoreMessage[]>>({});
 	/** Set by the MessageList scroll handler (Task 14) — gates autoscroll vs. the jump pill. */
 	atBottom = $state(true);
-	/** Count behind the "New messages ↓" jump pill while scrolled up (Design F2). */
-	unseenBelow = $state(0);
+	// The jump pill tracks arrivals by ID because an edit changes the row's seq.
+	// Count only rows still live in the active timeline, including after resync.
+	#unseenBelowIds = new SvelteSet<number>();
+	unseenBelow = $derived.by(() => {
+		const id = this.activeChannelId;
+		if (id == null || this.atBottom || this.#unseenBelowIds.size === 0) return 0;
+		let count = 0;
+		for (const row of this.messagesByChannel[id] ?? []) {
+			if (row.deletedAt == null && row.parentMessageId == null && this.#unseenBelowIds.has(row.messageId)) count++;
+		}
+		return count;
+	});
 	/** channelId-scoped (Task 14 — MessageList renders only its own channel's
 	 *  typers; without channelId a signal from a background channel would show
 	 *  up as a ghost typing row in whichever channel happens to be open). */
@@ -245,6 +258,8 @@ export class ChatStore {
 	#markReadTimer: ReturnType<typeof setTimeout> | null = null;
 	/** One ensureSpace() call per channel, however many files get attached. */
 	#spaceIdByChannel = new Map<number, Promise<number>>();
+	/** An upload selected before a Drive capability change needs a fresh submit. */
+	#attachmentEpoch = 0;
 	/** Lets send() await an in-flight upload before deciding ready-vs-not,
 	 *  and lets removeAttachment() cancel one still in flight. */
 	#uploadTasks = new Map<string, Promise<void>>();
@@ -319,7 +334,7 @@ export class ChatStore {
 		this.activeChannelId = null;
 		this.messagesByChannel = {};
 		this.atBottom = true;
-		this.unseenBelow = 0;
+		this.#unseenBelowIds.clear();
 		this.typingUsers = [];
 		this.selfUserId = null;
 		this.pendingAttachments = {};
@@ -341,6 +356,7 @@ export class ChatStore {
 			}
 		}
 		this.conversations = env.conversations;
+		if (this.attachmentsEnabled !== env.attachmentsEnabled) this.#attachmentEpoch++;
 		this.attachmentsEnabled = env.attachmentsEnabled;
 	}
 
@@ -349,7 +365,7 @@ export class ChatStore {
 		const revEpoch = this.#channelRevocationEpoch.get(channelId) ?? 0;
 		this.activeChannelId = channelId;
 		this.atBottom = true;
-		this.unseenBelow = 0;
+		this.#unseenBelowIds.clear();
 		const rows = await chatApi.listMessages(channelId);
 		if (
 			generation !== this.#sessionGeneration ||
@@ -369,7 +385,7 @@ export class ChatStore {
 	/** MessageList calls this on every scroll tick (Task 14); entering "at bottom" clears the pill. */
 	setAtBottom(atBottom: boolean): void {
 		this.atBottom = atBottom;
-		if (atBottom) this.unseenBelow = 0;
+		if (atBottom) this.#unseenBelowIds.clear();
 	}
 
 	/** Jump-to-message substrate (Task 10's `aroundSeq` window) — the
@@ -387,7 +403,7 @@ export class ChatStore {
 		const revEpoch = this.#channelRevocationEpoch.get(channelId) ?? 0;
 		this.activeChannelId = channelId;
 		this.atBottom = false;
-		this.unseenBelow = 0;
+		this.#unseenBelowIds.clear();
 		const rows = await chatApi.listMessages(channelId, { aroundSeq: seq });
 		if (
 			generation !== this.#sessionGeneration ||
@@ -418,15 +434,12 @@ export class ChatStore {
 		const channelId = this.activeChannelId;
 		if (channelId == null) return;
 		const key = pendingKey(channelId, parentId);
-		// Ternary, not an `if`/early-`await` — when nothing is pending for this
-		// composer the right side is a plain `[]`, no `await` is ever reached,
-		// and this whole function runs synchronously up to the push below
-		// (Design C3's "never blocks text-only send", and the pre-existing
-		// "optimistic row is visible synchronously" contract both rely on this).
-		const attachmentPayload = this.pendingAttachments[key]?.length
-			? await this.#collectReadyAttachments(key, generation)
-			: [];
+		// Keep the optimistic text row synchronous, including when Drive is off.
+		const selection = this.#selectAttachments(key);
+		if (selection?.waiting) await selection.waiting;
 		if (generation !== this.#sessionGeneration) return;
+		const attachmentPayload = selection ? selection.takeReady() : [];
+		if (!attachmentPayload || (!body.trim() && attachmentPayload.length === 0)) return;
 		const clientId = crypto.randomUUID();
 		// Never mutate the right side of a `??=`-style assignment directly — the
 		// assignment expression evaluates to the plain value assigned, not the
@@ -485,15 +498,24 @@ export class ChatStore {
 	 *  is no accompanying caption in v1. Reuses the SAME pending-attachment
 	 *  key/collection machinery send() does (the recorded clip rides the A2
 	 *  chunk-upload rail exactly like any other composer attachment). */
-	async sendVoice(durationMs: number, parentId?: number | null): Promise<void> {
+	async sendVoice(durationMs: number, parentId?: number | null, clipId?: string): Promise<void> {
 		const generation = this.#sessionGeneration;
 		const channelId = this.activeChannelId;
 		if (channelId == null) return;
 		const key = pendingKey(channelId, parentId);
-		const attachmentPayload = this.pendingAttachments[key]?.length
-			? await this.#collectReadyAttachments(key, generation)
-			: [];
+		const pending = this.pendingAttachments[key];
+		// A composer names its recording explicitly. The original two-argument
+		// caller can only identify a clip when it is the sole audio attachment.
+		const clip = clipId != null
+			? pending?.find((p) => p.clientId === clipId && p.voiceDurationMs != null)
+			: pending?.length === 1 && pending[0].contentType.startsWith('audio/') ? pending[0] : undefined;
+		if (!clip) return;
+		const selection = this.#selectAttachments(key, clip.clientId);
+		if (!selection) return;
+		if (selection.waiting) await selection.waiting;
 		if (generation !== this.#sessionGeneration) return;
+		const attachmentPayload = selection.takeReady();
+		if (attachmentPayload?.length !== 1) return;
 		const clientId = crypto.randomUUID();
 		if (!this.messagesByChannel[channelId]) this.messagesByChannel[channelId] = [];
 		const rows = this.messagesByChannel[channelId];
@@ -515,7 +537,7 @@ export class ChatStore {
 			mentionsMe: false,
 			replyCount: 0,
 			lastReplyAt: null,
-			payload: { durationMs },
+			payload: { durationMs: clip.voiceDurationMs ?? durationMs },
 			attachments: attachmentPayload.map((a, i) => ({
 				id: -(i + 1),
 				fileNodeId: 0,
@@ -540,7 +562,12 @@ export class ChatStore {
 	 *  caller that wants to know when a batch has settled) can await them.
 	 *  Reuses $lib/drive/upload.ts's splitManifest + drive/api.ts's
 	 *  headChunk/putChunk — never re-implements the chunk rail. */
-	addAttachments(channelId: number, parentId: number | null | undefined, files: File[]): Promise<void>[] {
+	addAttachments(
+		channelId: number,
+		parentId: number | null | undefined,
+		files: File[],
+		recording?: { durationMs: number },
+	): Promise<void>[] {
 		const generation = this.#sessionGeneration;
 		const key = pendingKey(channelId, parentId);
 		if (!this.pendingAttachments[key]) this.pendingAttachments[key] = [];
@@ -551,6 +578,7 @@ export class ChatStore {
 			rows.push({
 				clientId,
 				file,
+				voiceDurationMs: recording?.durationMs,
 				status: 'hashing',
 				progress: 0,
 				size: file.size,
@@ -658,29 +686,42 @@ export class ChatStore {
 		return p;
 	}
 
-	/** Awaits every chip's in-flight upload, then hands back the wire payload
-	 *  for the 'ready' ones (send() awaits this only when something is
-	 *  pending — see the ternary there). 'failed' chips are left in
-	 *  pendingAttachments as removable/retryable, not silently dropped. */
-	async #collectReadyAttachments(key: string, generation: number): Promise<AttachmentPayload[]> {
-		const rows = this.pendingAttachments[key] ?? [];
-		await Promise.allSettled(rows.map((r) => this.#uploadTasks.get(r.clientId)));
-		// reset() replaces the public map and advances the session generation.
-		// Both checks matter: generation rejects an old identity outright; array
-		// identity prevents an older collector in the SAME generation from
-		// deleting/replacing a newer composer-owned list at the reused key.
-		if (generation !== this.#sessionGeneration || this.pendingAttachments[key] !== rows) return [];
-		const ready = rows.filter((r) => r.status === 'ready');
-		const remaining = rows.filter((r) => r.status !== 'ready');
-		if (remaining.length > 0) this.pendingAttachments[key] = remaining;
-		else delete this.pendingAttachments[key];
-		return ready.map((r) => ({
-			sha256: r.sha256!,
-			size: r.size,
-			name: r.name,
-			contentType: r.contentType,
-			manifest: (r.manifest ?? []).map((c) => ({ sha256: c.sha256, size: c.size })),
-		}));
+	/** Snapshot the intended files before waiting. Retry replaces a row but
+	 *  preserves its clientId. Appends to the same array belong to a later send.
+	 *  Take ready files synchronously with creation of their optimistic row,
+	 *  so a cancelled submit never leaves files without an owner. */
+	#selectAttachments(key: string, clipId?: string) {
+		const rows = this.pendingAttachments[key];
+		if (!this.attachmentsEnabled || !rows?.length) return;
+		const epoch = this.#attachmentEpoch;
+		const selected = rows.filter((r) => clipId == null ? r.voiceDurationMs == null : r.clientId === clipId);
+		if (selected.length === 0) return;
+		const ids = selected.map((r) => r.clientId);
+		const tasks = selected
+			.filter((r) => r.status === 'hashing' || r.status === 'uploading')
+			.map((r) => this.#uploadTasks.get(r.clientId));
+		return {
+			waiting: tasks.length ? Promise.allSettled(tasks) : undefined,
+			takeReady: (): AttachmentPayload[] | undefined => {
+				// Removal, revocation or an earlier submit replaces the list.
+				if (!this.attachmentsEnabled || epoch !== this.#attachmentEpoch || this.pendingAttachments[key] !== rows) return;
+				const isReady = (r: PendingAttachment) => ids.includes(r.clientId) && r.status === 'ready';
+				const ready = rows.filter(isReady);
+				const payload = ready.map((r) => ({
+					sha256: r.sha256!,
+					size: r.size,
+					name: r.name,
+					contentType: r.contentType,
+					manifest: (r.manifest ?? []).map((c) => ({ sha256: c.sha256, size: c.size })),
+				}));
+				if (ready.length > 0) {
+					const remaining = rows.filter((r) => !isReady(r));
+					if (remaining.length > 0) this.pendingAttachments[key] = remaining;
+					else delete this.pendingAttachments[key];
+				}
+				return payload;
+			},
+		};
 	}
 
 	/** Re-attempts a 'failed' optimistic row in place, same clientId. */
@@ -762,8 +803,8 @@ export class ChatStore {
 
 	async #doSend(channelId: number, clientId: string, generation: number): Promise<void> {
 		if (generation !== this.#sessionGeneration) return;
-		const rows = this.messagesByChannel[channelId];
-		const row = rows.find((r) => r.clientId === clientId);
+		const isPending = (r: StoreMessage) => r.clientId === clientId && r.status === 'sending';
+		const row = this.messagesByChannel[channelId]?.find(isPending);
 		if (!row) return;
 		try {
 			const res = await chatApi.sendMessage(
@@ -780,17 +821,20 @@ export class ChatStore {
 				row.payload ?? undefined,
 			);
 			if (generation !== this.#sessionGeneration) return;
-			// Known race, not fixed here (ponytail): if a `message_created` push for this
-			// same send arrives BEFORE this response, applyEvent's reconcile will have
-			// already appended a second, non-clientId row for the real messageId (the
-			// event payload carries no clientId to correlate against) — a duplicate that
-			// self-heals on the next full reload/backfillSince. Fixing it needs the server
-			// to echo clientId back, which is a wire-contract change outside Task 12.
-			const i = rows.findIndex((r) => r.clientId === clientId);
-			if (i >= 0) rows[i] = { ...rows[i], messageId: res.messageId, seq: res.seq, status: 'sent' };
+			// A prepend or replacement can move the pending row into a new array.
+			// Replay may already carry a newer edit or removal for this receipt.
+			const rows = this.messagesByChannel[channelId] ?? [];
+			const i = rows.findIndex(isPending);
+			if (i < 0) return;
+			if (rows.some((r) => r.status === 'sent' && r.messageId === res.messageId)) {
+				rows.splice(i, 1);
+			} else {
+				rows[i] = { ...rows[i], messageId: res.messageId, seq: res.seq, status: 'sent' };
+			}
 		} catch (err) {
 			if (generation !== this.#sessionGeneration) throw err;
-			const i = rows.findIndex((r) => r.clientId === clientId);
+			const rows = this.messagesByChannel[channelId] ?? [];
+			const i = rows.findIndex(isPending);
 			if (i >= 0) {
 				rows[i] = { ...rows[i], status: 'failed', errorCode: err instanceof chatApi.ChatError ? err.code : undefined };
 			}
@@ -822,7 +866,12 @@ export class ChatStore {
 		const stored: StoreMessage = { ...msg, status: 'sent' };
 		if (insertAt === -1) rows.push(stored);
 		else rows.splice(insertAt, 0, stored);
-		if (channelId === this.activeChannelId && !this.atBottom) this.unseenBelow++;
+		if (channelId !== this.activeChannelId || this.atBottom || msg.parentMessageId != null || msg.deletedAt != null) return;
+		// An edited reply can follow a new root in the array while remaining
+		// invisible in MessageList. Every parentless row occupies a visible slot.
+		if (insertAt === -1 || rows.findLastIndex((r) => r.parentMessageId == null) === insertAt) {
+			this.#unseenBelowIds.add(msg.messageId);
+		}
 	}
 
 	/** Highest CONFIRMED seq this store has seen for a channel — optimistic
@@ -907,6 +956,11 @@ export class ChatStore {
 			...this.messagesByChannel,
 			[channelId]: [...serverRows, ...localPending],
 		};
+		if (channelId === this.activeChannelId) {
+			for (const id of this.#unseenBelowIds) {
+				if (!serverIds.has(id)) this.#unseenBelowIds.delete(id);
+			}
+		}
 		const rowMax = serverRows.reduce((max, m) => (m.seq > max ? m.seq : max), 0);
 		const safeCursor = cursor !== undefined ? this.#safeCursorValue(cursor) : 0;
 		const nextCursor = Math.max(safeCursor, rowMax);
@@ -966,7 +1020,7 @@ export class ChatStore {
 		if (this.activeChannelId === channelId) {
 			this.activeChannelId = null;
 			this.atBottom = true;
-			this.unseenBelow = 0;
+			this.#unseenBelowIds.clear();
 		}
 
 		// 4. Evict typingUsers & timers for this channel.

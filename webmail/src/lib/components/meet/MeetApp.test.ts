@@ -373,6 +373,46 @@ describe('MeetApp signed-in join lifetime', () => {
 		},
 	);
 
+	it.each([
+		{ name: 'NotAllowedError', micOn: true, camOn: false },
+		{ name: 'NotFoundError', micOn: false, camOn: true },
+	])('preserves the submitted inputs across a failed join and retry after $name', async ({ name, micOn, camOn }) => {
+		localStorage.setItem('meet.devicePrefs', JSON.stringify({ ...devices, micOn, camOn }));
+		const acquire = vi.fn()
+			.mockRejectedValueOnce(Object.assign(new Error('Preview unavailable'), { name }))
+			.mockResolvedValueOnce(fakeStream());
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: acquire } });
+		const pending = Promise.withResolvers<typeof grant>();
+		join.mockReturnValueOnce(pending.promise);
+		await toPreJoin(m);
+		const receiveOnly = await screen.findByRole('button', { name: 'Join without camera or mic' });
+		await clickPreJoinJoin();
+		// DOX Meet accepts one submission. A second action must not overwrite
+		// the next preview's preferences before the store ignores the duplicate.
+		await fireEvent.click(receiveOnly);
+		expect(receiveOnly).toBeDisabled();
+		pending.reject(new MeetError({ status: 503, code: '', detail: 'Join unavailable' }));
+		await screen.findByText('Join unavailable');
+		expect(join).toHaveBeenCalledExactlyOnceWith(m.meetingId);
+		expect(roomState.lastRoom).toBeUndefined();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		await fireEvent.input(screen.getByPlaceholderText('Paste a meeting link or code'), { target: { value: m.slug } });
+		await fireEvent.click(screen.getByText('Join by link'));
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: micOn ? 'Mute' : 'Unmute' })).toBeEnabled());
+		expect(screen.getByRole('button', { name: camOn ? 'Stop video' : 'Start video' })).toBeEnabled();
+		join.mockResolvedValueOnce(grant);
+		await clickPreJoinJoin();
+		await screen.findByTestId('leave');
+		const retry = roomState.lastRoom!;
+		expect(retry.switchActiveDevice.mock.calls).toEqual([
+			['audioinput', devices.audioDeviceId, true], ['videoinput', devices.videoDeviceId, true],
+		]);
+		expect(retry.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(micOn);
+		expect(retry.localParticipant.setCameraEnabled).toHaveBeenCalledWith(camOn);
+		expect(join).toHaveBeenCalledTimes(2);
+	});
+
 	it('disconnects a live room when logout starts, before the logout response', async () => {
 		join.mockResolvedValueOnce(grant);
 		openLink();

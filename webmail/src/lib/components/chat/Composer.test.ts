@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { SyncCoordinator } from '$lib/sync/core/coordinator';
 import Composer from './Composer.svelte';
@@ -406,21 +407,27 @@ describe('Composer — A3 QoL Task 15: voice recording', () => {
 		expect(screen.getByText('Recording voice message')).toBeTruthy();
 	});
 
-	it('stopping recording adds the clip as a pending attachment chip; Send calls chatStore.sendVoice (not the text send)', async () => {
-		chatStore.addAttachments = vi.fn((cid: number, pid: number | null, files: File[]) => {
+	function stageClip(status: 'ready' | 'failed'): void {
+		chatStore.addAttachments = vi.fn((cid: number, pid: number | null, files: File[], recording?: { durationMs: number }) => {
 			const key = pendingKey(cid, pid);
-			const list = chatStore.pendingAttachments[key] ?? (chatStore.pendingAttachments[key] = []);
-			list.push({
+			if (!chatStore.pendingAttachments[key]) chatStore.pendingAttachments[key] = [];
+			chatStore.pendingAttachments[key].push({
 				clientId: 'voice-1',
 				file: files[0],
-				status: 'ready',
-				progress: files[0].size,
+				voiceDurationMs: recording?.durationMs,
+				status,
+				error: status === 'failed' ? 'Quota exceeded' : undefined,
+				progress: status === 'ready' ? files[0].size : 0,
 				size: files[0].size,
 				name: files[0].name,
 				contentType: files[0].type,
 			});
 			return [];
 		});
+	}
+
+	it('stopping recording adds the clip as a pending attachment chip; Send calls chatStore.sendVoice (not the text send)', async () => {
+		stageClip('ready');
 		render(Composer, { channelId: 1 });
 		await fireEvent.click(screen.getByLabelText('Record voice message'));
 		await waitFor(() => expect(screen.getByLabelText('Stop recording')).toBeTruthy());
@@ -433,6 +440,82 @@ describe('Composer — A3 QoL Task 15: voice recording', () => {
 		await fireEvent.keyDown(getTextarea(), { key: 'Enter' });
 		expect(chatStore.sendVoice).toHaveBeenCalledTimes(1);
 		expect(chatStore.send).not.toHaveBeenCalled();
+	});
+
+	it('keeps a failed recording in its thread through retry and leaves the typed draft for a separate send', async () => {
+		vi.useFakeTimers();
+		stageClip('failed');
+		const key = pendingKey(1, 9);
+		const thread = render(Composer, { channelId: 1, parentId: 9 });
+		await fireEvent.click(screen.getByLabelText('Record voice message'));
+		await vi.advanceTimersByTimeAsync(1250);
+		await fireEvent.click(screen.getByLabelText('Stop recording'));
+		const rows = chatStore.pendingAttachments[key];
+		const clip = rows[0];
+		expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+
+		await thread.rerender({ channelId: 1, parentId: 10 });
+		expect(screen.queryByText(clip.name)).toBeNull();
+		await fireEvent.keyDown(getTextarea(), { key: 'Enter' });
+		expect(chatStore.sendVoice).not.toHaveBeenCalled();
+		thread.unmount();
+		render(Composer, { channelId: 1, parentId: 9 });
+		const ta = getTextarea();
+		await fireEvent.input(ta, { target: { value: 'Keep this draft' } });
+		const send = screen.getByRole('button', { name: 'Send' });
+		expect(send).toBeDisabled();
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(chatStore.sendVoice).not.toHaveBeenCalled();
+		expect(chatStore.send).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByLabelText(`Retry ${clip.name}`));
+		expect(chatStore.retryAttachment).toHaveBeenCalledWith(1, 9, clip.clientId);
+		// The store replaces the row at each stage, retaining the original File.
+		rows[0] = { ...clip, status: 'hashing', progress: clip.size, error: undefined };
+		await tick();
+		expect(screen.queryByText('Quota exceeded')).toBeNull();
+		const bar = screen.getByRole('progressbar', { name: `Uploading ${clip.name}` });
+		expect(bar).not.toHaveAttribute('aria-valuenow');
+		expect(send).toBeDisabled();
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+
+		rows[0] = { ...clip, status: 'uploading', progress: 0, error: undefined };
+		await tick();
+		expect(bar).toHaveAttribute('aria-valuenow', '0');
+		expect(send).toBeDisabled();
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(ta.value).toBe('Keep this draft');
+		expect(chatStore.sendVoice).not.toHaveBeenCalled();
+		expect(chatStore.send).not.toHaveBeenCalled();
+
+		rows[0] = { ...clip, status: 'ready', progress: clip.size, error: undefined };
+		await tick();
+		expect(screen.queryByRole('progressbar')).toBeNull();
+		expect(send).toBeEnabled();
+		await fireEvent.click(send);
+		expect(chatStore.sendVoice).toHaveBeenCalledTimes(1);
+		expect(chatStore.sendVoice).toHaveBeenCalledWith(1250, 9, clip.clientId);
+		expect(chatStore.send).not.toHaveBeenCalled();
+		expect(ta.value).toBe('Keep this draft');
+
+		delete chatStore.pendingAttachments[key];
+		await tick();
+		await fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(chatStore.send).toHaveBeenCalledWith('Keep this draft', 9, [], null);
+		expect(ta.value).toBe('');
+	});
+
+	it('a failed audio file picked as an attachment still permits a text-only send', async () => {
+		const file = new File(['clip'], 'voice-original.webm', { type: 'audio/webm' });
+		chatStore.pendingAttachments[pendingKey(1, null)] = [
+			pending({ file, name: file.name, contentType: file.type, status: 'failed', error: 'Quota exceeded' }),
+		];
+		render(Composer, { channelId: 1 });
+		await fireEvent.input(getTextarea(), { target: { value: 'Text first' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+		expect(chatStore.send).toHaveBeenCalledWith('Text first', null, [], null);
+		expect(chatStore.sendVoice).not.toHaveBeenCalled();
+		expect(screen.getByLabelText(`Retry ${file.name}`)).toBeTruthy();
 	});
 
 	it('a getUserMedia denial shows an inline toast (never silent) and never enters the recording state', async () => {

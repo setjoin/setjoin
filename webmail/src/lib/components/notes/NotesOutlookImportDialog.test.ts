@@ -115,6 +115,30 @@ describe('Outlook import batches', () => {
 });
 
 describe('Outlook conflict review', () => {
+	it('keeps marked columns on one line and repeated tasks on separate lines', async () => {
+		const task = { type: 'taskItem', attrs: { checked: true }, content: [
+			{ type: 'paragraph', content: [] },
+			{ type: 'text', text: '茶    ' },
+			{ type: 'text', text: '2' }
+		] };
+		const content = { type: 'doc', content: [
+			{ type: 'orderedList', attrs: { start: 3 }, content: [{ type: 'listItem', content: [
+				{ type: 'paragraph', content: [{ type: 'text', text: 'Order' }] },
+				{ type: 'text', text: '品名    ', marks: [{ type: 'bold' }] },
+				{ type: 'text', text: '数量', marks: [{ type: 'italic' }] },
+				{ type: 'taskList', content: [task, task] }
+			] }] }
+		] };
+		setup({ items: [{ ...conflict, rawPayload: { ...conflict.rawPayload, content } }, second] });
+		const expected = 'Order\n品名    数量\n\n茶    2\n\n茶    2';
+		expect(screen.getByText(/品名/).textContent).toBe(expected);
+		const select = screen.getByRole('combobox', { name: 'Review conflict' });
+		await fireEvent.change(select, { target: { value: 'second' } });
+		expect(screen.getByText('Agenda')).toBeVisible();
+		await fireEvent.change(select, { target: { value: 'first' } });
+		expect(screen.getByText(/品名/).textContent).toBe(expected);
+	});
+
 	it.each([
 		['Keep existing', 'keep_existing'], ['Save as copy', 'save_as_copy'], ['Apply update', 'apply_update']
 	])('sends the exact V021 body for %s', async (label, resolution) => {

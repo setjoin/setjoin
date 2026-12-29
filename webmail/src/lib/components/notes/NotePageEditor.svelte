@@ -6,7 +6,7 @@
 	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
 	import { quickCategory } from '$lib/notes/categories';
 	import type { NotesStore } from '$lib/notes/store.svelte';
-	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
+	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteDisplayBlocks, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
 	import { localeCode, t } from '$lib/i18n';
 	import { outline, parentOptions } from '$lib/notes/outline';
 	import MoveNotePage from './MoveNotePage.svelte';
@@ -136,7 +136,9 @@
 				checked={node.attrs?.checked ?? false}
 				onchange={e => { node.attrs = { checked: e.currentTarget.checked }; }} />
 		{/if}
-		{#each node.content ?? [] as child, i (child)}
+		{@const children = node.content ?? []}
+		{@const blocks = canEdit ? children : noteDisplayBlocks(node.type, children)}
+		{#each blocks as child, i (child)}
 			{@const item = child.type === 'listItem' || child.type === 'taskItem'}
 			<div class="block">
 				{#if node.type === 'orderedList'}{(node.attrs?.start ?? 1) + i}.

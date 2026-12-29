@@ -225,6 +225,30 @@ describe('Note editor', () => {
 		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
 	});
 
+	it.each([['bulletList', 'listItem'], ['taskList', 'taskItem']])(
+		'keeps adjacent marked runs on one line for each repeated %s row', (list, item) => {
+			const { store } = fixture('viewer');
+			const row = { type: item, content: [
+				{ type: 'paragraph', content: [] },
+				{ type: 'text', text: 'Tea    ', marks: [{ type: 'bold' }] },
+				{ type: 'text', text: '2', marks: [
+					{ type: 'italic' }, { type: 'link', attrs: { href: 'https://example.test/tea' } }
+				] },
+				{ type: 'paragraph', content: [{ type: 'text', text: 'Total' }] }
+			] };
+			const content = { type: 'doc', content: [{ type: list, content: [row, structuredClone(row)] }] };
+			const original = structuredClone(content);
+			store.page = { ...store.page!, content };
+			render(NotePageEditor, { store });
+
+			const links = screen.getAllByRole('link', { name: '2' });
+			expect(links.map(link => link.parentElement?.textContent?.trim())).toEqual(['Tea    2', 'Tea    2']);
+			expect(links[0].parentElement).not.toBe(links[1].parentElement);
+			expect(screen.getAllByText('Total')).toHaveLength(2);
+			expect(store.page?.content).toEqual(original);
+		}
+	);
+
 	it('renders and edits direct list and task text without wrapping or dropping marks', async () => {
 		const marks = [{ type: 'link', attrs: { href: 'https://example.test' } }];
 		const list = { type: 'text', text: 'List', marks };

@@ -25,7 +25,8 @@
 	let title = $state('');
 	let category = $state('');
 	const categoryFilter = $derived(quickCategory(category));
-	let search = $state('');
+	// Typing overrides the submitted query until the store clears or restores it.
+	let search = $derived(store.query);
 	const locked = $derived(store.blocked || store.dirty);
 
 	function reset(refresh = true) {

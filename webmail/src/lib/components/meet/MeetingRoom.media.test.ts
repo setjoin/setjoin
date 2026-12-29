@@ -142,6 +142,7 @@ function fixture(count: number, pollPresence = false) {
 				get mediaRevision() { return room.mediaRevision; },
 				get dominantSpeakerId() { return room.dominantSpeakerId; },
 				get connectionQuality() { return room.connectionQuality; },
+				get raisedHands() { return room.raisedHands; },
 				get view() { return view.current; },
 				presenceByIdentity: pollPresence ? undefined : {},
 			},
@@ -407,6 +408,80 @@ describe('MeetingRoom inbound media', () => {
 		f.expectActive(unaffected);
 		expect(track.attach).toHaveBeenCalledTimes(1);
 		expect(unaffected.attach).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['reconnect', 'participant disconnect'])('clears stale speaker selection and tile indicators after %s', async (event) => {
+		const f = fixture(12);
+		const [first] = f.remotes;
+		const speaker = f.remotes[11];
+		const mic = f.add(first, Microphone);
+		const hand = new TextEncoder().encode(JSON.stringify({ t: 'hand', v: true }));
+		const tile = (peer: Peer) => screen.getByTestId('tile-' + peer.identity);
+		await f.start();
+		f.sdk.emit(RoomEvent.ActiveSpeakersChanged, [speaker]);
+		f.sdk.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Poor, speaker);
+		f.sdk.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Good, first);
+		f.sdk.emit(RoomEvent.DataReceived, hand, speaker);
+		f.sdk.emit(RoomEvent.DataReceived, hand, first);
+		await tick();
+		expect(screen.getByTestId('gallery-overflow')).toHaveTextContent('+1');
+		expect(screen.queryByTestId('tile-u:13')).toBeNull();
+
+		f.view.current = 'speaker';
+		await tick();
+		expect(screen.getByTestId('filmstrip')).not.toContainElement(tile(speaker));
+		expect(within(tile(speaker)).getByLabelText('Raise hand')).toBeInTheDocument();
+		expect(within(tile(speaker)).getByRole('img', { name: 'Connection: poor' })).toBeInTheDocument();
+
+		if (event === 'reconnect') f.sdk.emit(RoomEvent.Reconnecting);
+		f.sdk.remoteParticipants.delete(speaker.identity);
+		if (event === 'reconnect') f.sdk.emit(RoomEvent.Reconnected);
+		else f.sdk.emit(RoomEvent.ParticipantDisconnected, speaker);
+		f.view.current = 'gallery';
+		await tick();
+		expect(screen.queryByTestId('gallery-overflow')).toBeNull();
+		expect(screen.getByTestId('gallery').lastElementChild).toBe(tile(f.local));
+
+		const returning = new Peer(speaker.identity);
+		f.sdk.remoteParticipants.set(returning.identity, returning);
+		f.sdk.emit(RoomEvent.ParticipantConnected, returning);
+		f.view.current = 'speaker';
+		await tick();
+		expect(screen.getByTestId('filmstrip')).toContainElement(tile(returning));
+		expect(screen.getByTestId('filmstrip')).not.toContainElement(tile(first));
+		expect(within(tile(returning)).queryByLabelText('Raise hand')).toBeNull();
+		expect(within(tile(returning)).getByRole('img', { name: 'Connection: unknown' })).toBeInTheDocument();
+		expect(within(tile(first)).getByLabelText('Raise hand')).toBeInTheDocument();
+		expect(within(tile(first)).getByRole('img', { name: 'Connection: good' })).toBeInTheDocument();
+
+		f.sdk.emit(RoomEvent.ActiveSpeakersChanged, [returning]);
+		f.sdk.emit(RoomEvent.DataReceived, hand, returning);
+		f.sdk.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Excellent, returning);
+		await tick();
+		expect(screen.getByTestId('filmstrip')).not.toContainElement(tile(returning));
+		expect(within(tile(returning)).getByLabelText('Raise hand')).toBeInTheDocument();
+		expect(within(tile(returning)).getByRole('img', { name: 'Connection: excellent' })).toBeInTheDocument();
+		f.expectActive(mic);
+		expect(mic.attach).toHaveBeenCalledOnce();
+	});
+
+	it('keeps local speaker and quality through an empty reconnect roster and the next join', async () => {
+		const f = fixture(1);
+		f.view.current = 'speaker';
+		await f.start();
+		f.sdk.emit(RoomEvent.ActiveSpeakersChanged, [f.local]);
+		f.sdk.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Poor, f.local);
+		f.sdk.emit(RoomEvent.Reconnecting);
+		f.sdk.remoteParticipants.clear();
+		f.sdk.emit(RoomEvent.Reconnected);
+		await tick();
+		expect(screen.getAllByTestId(/^tile-/)).toEqual([screen.getByTestId('tile-u:1')]);
+		const newcomer = new Peer('u:3');
+		f.sdk.remoteParticipants.set(newcomer.identity, newcomer);
+		f.sdk.emit(RoomEvent.ParticipantConnected, newcomer);
+		await tick();
+		expect(screen.getByTestId('filmstrip')).toContainElement(screen.getByTestId('tile-u:3'));
+		expect(within(screen.getByTestId('tile-u:1')).getByRole('img', { name: 'Connection: poor' })).toBeInTheDocument();
 	});
 
 	it('reconciles replaced tracks on reconnect and ignores further callbacks after disconnect', async () => {

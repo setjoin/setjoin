@@ -105,8 +105,8 @@ async function authorize({ bridge, store }: ReturnType<typeof nativeStore>) {
 	});
 }
 
-async function fixture() {
-	const { sqlite, bridge, store, controls, batches } = nativeStore();
+async function fixture(path = ':memory:') {
+	const { sqlite, bridge, store, controls, batches } = nativeStore(path);
 	const jobs = createDurableJobPersistence(bridge, { nowUtcMs: () => 1_000 });
 	await jobs.enqueueJob({ ...job });
 	const fence = (await jobs.claimLease(job.jobId, 'owner', 1_000))!;
@@ -140,6 +140,59 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 		}, null, 2));
 		// Unchanged checkpoint still matches one SQLite UPDATE; page effects are not the oracle.
 		expect(await f.page.commit(result.checkpoint)).toEqual({ kind: 'committed' });
+	});
+
+	it('keeps labels per message when a thread update is retried and the cache reopens', async () => {
+		// Gmail-style labels belong to each message. A shared thread and receivedAt
+		// must neither duplicate an Inbox row nor admit its unlabelled sibling.
+		const dir = mkdtempSync(join(tmpdir(), 'setjoin-mail-labels-'));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const path = join(dir, 'mail.db');
+		const f = await fixture(path);
+		const original = { ...email('1', ['inbox', 'work']), threadId: 'shared', subject: 'Minutes' };
+		const first = await f.runWindow([
+			{ ...email('2', ['inbox', 'travel']), threadId: 'shared', subject: 'Minutes' },
+			original,
+			{ ...email('3', []), threadId: 'shared', subject: 'Minutes' },
+		]);
+		expect(await f.page.commit(first.checkpoint)).toEqual({ kind: 'committed' });
+
+		const revised = { ...original, threadId: 'split', subject: 'Agenda' };
+		const reply = { ...email('4', ['inbox', 'travel']), threadId: 'split', subject: 'Re: Agenda' };
+		const step = createSyncDeltaStep({
+			emailChanges: async () => ({ newState: '10', hasMoreChanges: false, created: ['4'], updated: ['1'], destroyed: [] }),
+			emailGet: async ({ ids }) => ({ list: [revised, reply].filter(m => ids.includes(m.id)), state: '10' }),
+		}, { nowMonoMs: () => 0 });
+		const update = await step({
+			store: f.page.store, accountId: job.accountId, signal: new AbortController().signal,
+			budget: { maxRecords: 64, maxBytes: 2 * 1024 * 1024, deadlineMonoMs: 5_000 },
+			checkpoint: { version: 1, cursor: 'delta:state:9' },
+		});
+		f.controls.failCommit = true;
+		await expect(f.page.commit(update.checkpoint)).rejects.toThrow('injected commit failure');
+		expect(await f.store.listInbox!('inbox', 10, 0, 'Minutes')).toMatchObject([
+			{ id: '1', threadId: 'shared' }, { id: '2', threadId: 'shared' },
+		]);
+		expect(await f.store.listInbox!('inbox', 10, 0, 'Agenda')).toEqual([]);
+		expect(await f.store.getMessage('4')).toBeNull();
+		expect((await f.jobs.readJob(job.jobId))?.checkpoint).toEqual(first.checkpoint);
+
+		delete f.controls.failCommit;
+		expect(await f.page.commit(update.checkpoint)).toEqual({ kind: 'committed' });
+		f.sqlite.close();
+		databases.splice(databases.indexOf(f.sqlite), 1);
+		const { store, bridge } = nativeStore(path, true);
+		await store.init();
+		expect(await store.listInbox!('inbox', 10, 0, 'Minutes')).toMatchObject([{ id: '2', threadId: 'shared' }]);
+		expect(await store.listInbox!('inbox', 10, 0, 'Agenda')).toMatchObject([
+			{ id: '1', threadId: 'split' }, { id: '4', threadId: 'split' },
+		]);
+		expect((await store.getMessage('1'))?.tagIds.sort()).toEqual(['inbox', 'work']);
+		expect((await store.getMessage('2'))?.tagIds.sort()).toEqual(['inbox', 'travel']);
+		expect(await store.getMessage('3')).toMatchObject({ threadId: 'shared', tagIds: [] });
+		expect((await store.getMessage('4'))?.tagIds.sort()).toEqual(['inbox', 'travel']);
+		const jobs = createDurableJobPersistence(bridge, { nowUtcMs: () => 1_002 });
+		expect((await jobs.readJob(job.jobId))?.checkpoint).toEqual({ version: 1, cursor: 'delta:state:10' });
 	});
 
 	it.each(['generation', 'lease', 'expiry', 'account', 'terminal'] as const)('refuses all effects if %s moves at the commit seam', async (change) => {

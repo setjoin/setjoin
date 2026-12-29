@@ -60,6 +60,7 @@
 
 	type DeviceState = 'checking' | 'granted' | 'denied' | 'nodevice';
 	let deviceState = $state<DeviceState>('checking');
+	const controlsDisabled = $derived(joining || deviceState !== 'granted');
 	let audioInputs = $state<MediaDeviceInfo[]>([]);
 	let videoInputs = $state<MediaDeviceInfo[]>([]);
 	let previewStream = $state<MediaStream | null>(null);
@@ -271,12 +272,12 @@
 		<div class="prejoin__notice" role="alert">
 			<p>{t('meet.prejoin.deniedTitle')}</p>
 			<p class="prejoin__notice-hint">{t('meet.prejoin.deniedHint')}</p>
-			<Button variant="secondary" onclick={joinReceiveOnly}>{t('meet.prejoin.joinReceiveOnly')}</Button>
+			<Button variant="secondary" onclick={joinReceiveOnly} disabled={joining}>{t('meet.prejoin.joinReceiveOnly')}</Button>
 		</div>
 	{:else if deviceState === 'nodevice'}
 		<div class="prejoin__notice" role="alert">
 			<p>{t('meet.prejoin.nodeviceTitle')}</p>
-			<Button variant="secondary" onclick={joinReceiveOnly}>{t('meet.prejoin.joinReceiveOnly')}</Button>
+			<Button variant="secondary" onclick={joinReceiveOnly} disabled={joining}>{t('meet.prejoin.joinReceiveOnly')}</Button>
 		</div>
 	{/if}
 
@@ -285,7 +286,7 @@
 			variant={micOn ? 'secondary' : 'ghost'}
 			aria-pressed={micOn}
 			onclick={toggleMic}
-			disabled={deviceState !== 'granted'}
+			disabled={controlsDisabled}
 		>
 			<Icon name={micOn ? 'Mic' : 'MicOff'} size={16} />
 			{micOn ? t('meet.controls.micOn') : t('meet.controls.micOff')}
@@ -294,7 +295,7 @@
 			variant={camOn ? 'secondary' : 'ghost'}
 			aria-pressed={camOn}
 			onclick={toggleCam}
-			disabled={deviceState !== 'granted'}
+			disabled={controlsDisabled}
 		>
 			<Icon name={camOn ? 'Video' : 'VideoOff'} size={16} />
 			{camOn ? t('meet.controls.camOn') : t('meet.controls.camOff')}
@@ -304,7 +305,7 @@
 				variant={blurOn ? 'secondary' : 'ghost'}
 				aria-pressed={blurOn}
 				onclick={toggleBlur}
-				disabled={deviceState !== 'granted'}
+				disabled={controlsDisabled}
 			>
 				<Icon name="Sparkles" size={16} />
 				{blurOn ? t('meet.prejoin.blurOn') : t('meet.prejoin.blurOff')}
@@ -317,9 +318,11 @@
 			{#if audioInputs.length > 1}
 				<Select
 					label={t('meet.prejoin.microphone')}
+					disabled={joining}
 					value={audioDeviceId ?? ''}
 					options={audioInputs.map((d, i) => ({ value: d.deviceId, label: d.label || `Microphone ${i + 1}` }))}
 					onchange={(e) => {
+						if (joining) return;
 						audioDeviceId = (e.currentTarget as HTMLSelectElement).value || null;
 						void acquirePreview();
 					}}
@@ -328,9 +331,11 @@
 			{#if videoInputs.length > 1}
 				<Select
 					label={t('meet.prejoin.camera')}
+					disabled={joining}
 					value={videoDeviceId ?? ''}
 					options={videoInputs.map((d, i) => ({ value: d.deviceId, label: d.label || `Camera ${i + 1}` }))}
 					onchange={(e) => {
+						if (joining) return;
 						videoDeviceId = (e.currentTarget as HTMLSelectElement).value || null;
 						void acquirePreview();
 					}}

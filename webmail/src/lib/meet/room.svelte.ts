@@ -50,7 +50,7 @@ import {
 	type ScalabilityMode,
 	type VideoCodec,
 } from 'livekit-client';
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { MeetCodec } from './codecProbe';
 import { isBlurAvailable, setBlur } from './blur';
 // MEET plan M0: the frozen `t:'presentation'` family contract — validation,
@@ -73,13 +73,13 @@ export interface FloatingReaction {
 }
 const REACTION_TTL_MS = 4000;
 
-/** B3 Task 6: a single caption line. `sid` is the ASR engine's per-utterance
- *  segment id — interim updates for the same sid replace in place; a final
- *  update always appends (see #addCaption). `identity` is the SPEAKING
- *  participant's LiveKit identity (asrbot's wire `p` field) — for per-
- *  speaker attribution, NOT the data-channel sender (always the bot). */
+/** The bot reuses the LiveKit track `sid` across utterances. The room
+ *  assigns a local lineId shared by one utterance's interims and final.
+ *  `identity` is the speaking participant (asrbot's wire `p` field).
+ *  The bot is the sender of every frame. */
 export interface CaptionSegment {
 	sid: string;
+	lineId?: string;
 	identity: string;
 	text: string;
 	final: boolean;
@@ -323,6 +323,7 @@ export class MeetRoom {
 	disconnectReason = $state<string | null>(null);
 	/** B3 Task 6: the caption overlay's data (F8-filtered, ring-capped). */
 	captionSegments = $state<CaptionSegment[]>([]);
+	#captionLine = 0;
 	/** B3 retro fix (eng #13 / D7-break): the sr-only role="log" region's OWN
 	 *  append-only source — see FINALS_LOG_CAP above. Never evicted by the
 	 *  small visual ring's own turnover. */
@@ -448,7 +449,21 @@ export class MeetRoom {
 	 *  frames are unaffected — #handleData reads straight off the
 	 *  RoomEvent.DataReceived callback, not off this filtered list. */
 	#syncParticipants(): void {
-		this.participants = Array.from(this.room.remoteParticipants.values()).filter(
+		const remotes = this.room.remoteParticipants;
+		// Reconnect can reveal a departure without a ParticipantDisconnected
+		// event. A later join under the same identity must not reclaim the
+		// stage or old tile indicators. Keep names separately for re-admit.
+		const speaker = this.dominantSpeakerId;
+		if (speaker !== null && speaker !== this.room.localParticipant.identity && !remotes.has(speaker)) {
+			this.dominantSpeakerId = null;
+		}
+		for (const id of Object.keys(this.connectionQuality)) {
+			if (id !== 'local' && !remotes.has(id)) delete this.connectionQuality[id];
+		}
+		const hands = [...this.raisedHands].filter((id) => remotes.has(id));
+		if (hands.length !== this.raisedHands.size) this.raisedHands = new SvelteSet(hands);
+
+		this.participants = Array.from(remotes.values()).filter(
 			(p) => !p.identity.startsWith('cc:'),
 		);
 		for (const p of this.participants) {
@@ -557,29 +572,29 @@ export class MeetRoom {
 		this.#reactionTimers.set(id, timer);
 	}
 
-	/** Interim (final:false) segments replace the existing entry with the
-	 *  same sid, or append if this sid is new. A final segment always
-	 *  appends a fresh entry (the finalized line joins the transcript log;
-	 *  it does not retroactively collapse its own interim history). Ring
-	 *  capped at CAPTION_RING regardless of which branch fired.
+	/** Only replace an open interim on this track. After its final, the
+	 *  next frame starts a new line even if the speaker and text repeat.
+	 *  A final always appends, keeping the earlier interim in the visual ring.
 	 *
 	 *  B3 retro fix (eng #13 / D7-break): a final ALSO appends to finalsLog
 	 *  (capped separately, far higher — FINALS_LOG_CAP) so the sr-only
 	 *  region has its own append-only source, immune to the visual ring's
 	 *  own turnover on a later INTERIM append. */
-	#addCaption(seg: CaptionSegment): void {
+	#addCaption(frame: CaptionSegment): void {
+		const idx = this.captionSegments.findLastIndex((s) => s.sid === frame.sid);
+		const open = idx >= 0 && !this.captionSegments[idx].final;
+		const lineId = open ? this.captionSegments[idx].lineId : `${frame.sid}:${++this.#captionLine}`;
+		const seg = { ...frame, lineId };
+		const next = [...this.captionSegments];
 		if (seg.final) {
 			this.finalsLog = capRing([...this.finalsLog, seg], FINALS_LOG_CAP);
-		} else {
-			const idx = this.captionSegments.findIndex((s) => s.sid === seg.sid);
-			if (idx >= 0) {
-				const next = [...this.captionSegments];
-				next[idx] = seg;
-				this.captionSegments = capRing(next, CAPTION_RING);
-				return;
-			}
+		} else if (open) {
+			// Keep the same line key but move the revision back into the
+			// two most recent lines when other speakers have intervened.
+			next.splice(idx, 1);
 		}
-		this.captionSegments = capRing([...this.captionSegments, seg], CAPTION_RING);
+		next.push(seg);
+		this.captionSegments = capRing(next, CAPTION_RING);
 	}
 
 	/** Reassembles a chunked wb_sync answer. Tolerates out-of-order parts

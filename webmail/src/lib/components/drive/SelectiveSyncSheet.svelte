@@ -1,13 +1,32 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { getAbortSignal } from 'svelte';
 	import * as api from '$lib/drive/api';
 	import { mirrorBridge } from '$lib/drive/mirrorBridge.svelte';
 	import { Dialog, Button, Checkbox, EmptyState, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 
 	let { open, onClose }: { open: boolean; onClose: () => void } = $props();
+
+	const failure = $derived({
+		en: {
+			load: 'Could not load Drive spaces and folders. Try again.',
+			folders: 'Could not load the folders in this space. Try again.',
+			recheck: 'Could not re-check the files in this space. Try again.',
+		},
+		zh: {
+			load: '无法加载云盘空间和文件夹，请重试。',
+			folders: '无法加载此空间中的文件夹，请重试。',
+			recheck: '无法重新检查此空间中的文件，请重试。',
+		},
+		de: {
+			load: 'Drive-Bereiche und Ordner konnten nicht geladen werden. Versuchen Sie es erneut.',
+			folders: 'Die Ordner in diesem Bereich konnten nicht geladen werden. Versuchen Sie es erneut.',
+			recheck: 'Die Dateien in diesem Bereich konnten nicht erneut geprüft werden. Versuchen Sie es erneut.',
+		},
+	}[$locale]);
 
 	interface SpaceRow {
 		id: number;
@@ -16,12 +35,16 @@
 		excludes: string[];
 		folders: string[];
 		foldersLoaded: boolean;
+		sheet: AbortSignal;
+		inclusion?: 'pending' | 'failed';
+		recheck?: { recovering: boolean; error?: 'recheck' | 'folders' };
 		aclMode: 'acl';
 		acceptUnmanagedAclRisk: boolean;
 	}
 
 	let rows = $state<SpaceRow[]>([]);
 	let loading = $state(false);
+	let failedLoad = $state.raw<AbortSignal | null>(null);
 
 	/** kebab-case -> camelCase, matching every SyncIssue code / mirror status
 	 *  state to its `drive.sync.{issues,status}.<key>` i18n suffix. */
@@ -30,15 +53,19 @@
 	}
 
 	$effect(() => {
-		if (open) void loadSpaces();
+		if (open) void loadSpaces(getAbortSignal());
 	});
 
-	async function loadSpaces(): Promise<void> {
+	async function loadSpaces(signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return;
 		loading = true;
+		failedLoad = null;
+		rows = [];
 		try {
 			const spaces = await api.listSpaces();
+			if (signal.aborted) return;
 			const configured = new Map(mirrorBridge.status.perSpace.map((p) => [p.spaceId, p]));
-			rows = spaces.map((s) => {
+			const next: SpaceRow[] = spaces.map((s) => {
 				const current = configured.get(s.id);
 				return {
 					id: s.id,
@@ -47,27 +74,97 @@
 					excludes: [],
 					folders: [],
 					foldersLoaded: false,
+					sheet: signal,
 					aclMode: 'acl',
 					acceptUnmanagedAclRisk: current?.unmanagedAclRiskAccepted === true,
 				};
 			});
-			for (const row of rows) {
+			for (const row of next) {
+				if (signal.aborted) return;
 				if (row.included) await loadFolders(row);
 			}
+			if (!signal.aborted) rows = next;
+		} catch {
+			if (!signal.aborted) failedLoad = signal;
 		} finally {
-			loading = false;
+			if (!signal.aborted) loading = false;
 		}
 	}
 
-	async function loadFolders(row: SpaceRow): Promise<void> {
+	async function loadFolders(row: SpaceRow, current?: () => boolean): Promise<void> {
 		const children = await api.tree(row.id, { parent: null });
+		if (row.sheet.aborted || (current && !current())) return;
 		row.folders = children.filter((c) => c.kind === 'folder').map((c) => c.name);
 		row.foldersLoaded = true;
 	}
 
+	function isCurrent(row: SpaceRow): boolean {
+		return open && !row.sheet.aborted && rows.includes(row);
+	}
+
+	// Paused mirrors can retain auth-expired after handoff until a manual pass.
+	// Only a fresh pass can recover that row. Expiry retires earlier work.
+	function recheckMode(row: SpaceRow) {
+		if (!open || !row.included || !mirrorBridge.available) return null;
+		const state = statusFor(row.id)?.state;
+		if (state === 'idle' || state === 'syncing' || state === 'error') return 'ready';
+		return state === 'auth-expired' && mirrorBridge.status.paused ? 'recover' : null;
+	}
+
+	$effect.pre(() => {
+		for (const row of rows) {
+			const attempt = row.recheck;
+			if (!attempt) continue;
+			const mode = recheckMode(row);
+			if (!mode || (mode === 'recover' && !attempt.recovering)) row.recheck = undefined;
+			else if (mode === 'ready') attempt.recovering = false;
+		}
+	});
+
+	async function recheck(row: SpaceRow): Promise<void> {
+		const mode = recheckMode(row);
+		if (!mode || !isCurrent(row) || (row.recheck && !row.recheck.error)) return;
+		row.recheck = { recovering: mode === 'recover' };
+		const attempt = row.recheck;
+		const current = () => {
+			const next = recheckMode(row);
+			return row.recheck === attempt && isCurrent(row) &&
+				(next === 'ready' || (next === 'recover' && attempt.recovering));
+		};
+		let step: 'recheck' | 'folders' = 'recheck';
+		try {
+			await mirrorBridge.resync(row.id);
+			if (!current()) return;
+			if (recheckMode(row) !== 'ready') {
+				attempt.error = 'recheck';
+				return;
+			}
+			attempt.recovering = false;
+			// Status has no folder exclusions. Refresh only the folder choices.
+			step = 'folders';
+			await loadFolders(row, current);
+			if (current()) row.recheck = undefined;
+		} catch {
+			if (current()) attempt.error = step;
+		}
+	}
+
 	async function toggleIncluded(row: SpaceRow): Promise<void> {
+		if (!isCurrent(row) || row.inclusion === 'pending') return;
+		row.recheck = undefined;
+		if (!row.included && !row.foldersLoaded) {
+			// A pending first inclusion must not enter another row's configuration.
+			row.inclusion = 'pending';
+			try {
+				await loadFolders(row);
+			} catch {
+				if (isCurrent(row)) row.inclusion = 'failed';
+				return;
+			}
+			if (!isCurrent(row)) return;
+			row.inclusion = undefined;
+		}
 		row.included = !row.included;
-		if (row.included && !row.foldersLoaded) await loadFolders(row);
 		await saveConfig();
 	}
 
@@ -98,13 +195,29 @@
 
 <Dialog {open} title={t('drive.sync.sheet.title')} onClose={onClose} wide>
 	{#if loading}
-		<div class="dss-loading"><Spinner /></div>
+		<div class="dss-loading"><Spinner label={t('common.loading')} /></div>
+	{:else if failedLoad}
+		<div class="dss-list">
+			<span class="dss-error" role="alert">{failure.load}</span>
+			<Button variant="secondary" onclick={() => { if (failedLoad) void loadSpaces(failedLoad); }}>
+				{t('common.retry')}
+			</Button>
+		</div>
 	{:else}
 		<div class="dss-list">
 			{#each rows as row (row.id)}
 				{@const st = statusFor(row.id)}
-				<div class="dss-space">
-					<Checkbox checked={row.included} label={row.name} onchange={() => void toggleIncluded(row)} />
+				<div class="dss-space" role="group" aria-label={row.name}>
+					<Checkbox checked={row.included || row.inclusion === 'pending'} label={row.name}
+						disabled={row.inclusion === 'pending'} onchange={() => void toggleIncluded(row)} />
+					{#if row.inclusion === 'pending'}
+						<Spinner size={16} label={t('common.loading')} />
+					{:else if row.inclusion === 'failed'}
+						<span class="dss-error" role="alert">{row.name} · {failure.folders}</span>
+						<Button variant="secondary" size="sm" onclick={() => void toggleIncluded(row)}>
+							{t('common.retry')}
+						</Button>
+					{/if}
 					{#if row.included}
 						<div class="dss-risk" role="note">
 							<Icon name="AlertTriangle" size={16} />
@@ -135,9 +248,21 @@
 									<Icon name="Folder" size={14} />
 									{t('drive.sync.sheet.openFolder')}
 								</Button>
-								<Button variant="ghost" size="sm" onclick={() => void mirrorBridge.resync(row.id)}>
-									<Icon name="RefreshCw" size={14} />
-									{t('drive.sync.sheet.resync')}
+							{/if}
+							{#if recheckMode(row)}
+								{@const error = row.recheck?.error}
+								{@const pending = !!row.recheck && !error}
+								{#if error}
+									<span class="dss-error" role="alert">{row.name} · {t('drive.sync.status.error')} · {failure[error]}</span>
+								{/if}
+								<Button variant="ghost" size="sm" aria-busy={pending} aria-disabled={pending}
+									onclick={() => void recheck(row)}>
+									{#if pending}
+										<Spinner size={16} label={t('drive.sync.status.syncing')} />
+									{:else}
+										<Icon name="RefreshCw" size={14} />
+									{/if}
+									{error || st?.state === 'auth-expired' ? t('common.retry') : t('drive.sync.sheet.resync')}
 								</Button>
 							{/if}
 						</div>
@@ -216,6 +341,10 @@
 	}
 	.dss-space__state {
 		font-weight: var(--weight-medium);
+	}
+	.dss-error {
+		color: var(--danger-fg);
+		font-size: var(--text-sm);
 	}
 	.dss-risk {
 		display: flex;

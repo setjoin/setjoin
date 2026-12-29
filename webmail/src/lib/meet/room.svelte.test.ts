@@ -4,6 +4,8 @@
 // fake EventEmitter that lets tests fire the exact RoomEvent callbacks
 // #wireEvents() registers.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render } from '@testing-library/svelte/svelte5';
+import CaptionsOverlay from '$lib/components/meet/CaptionsOverlay.svelte';
 
 type Handler = (...args: unknown[]) => void;
 
@@ -307,6 +309,72 @@ describe('MeetRoom — live captions (F8 attested-sender rule)', () => {
 		lastRoom!.emit('dataReceived', encode({ t: 'cc', sid: 's1', p: 'u:7', text: 'Hello world', final: true }), bot);
 		expect(mr.captionSegments).toHaveLength(2);
 		expect(mr.captionSegments[1]).toMatchObject({ text: 'Hello world', final: true, identity: 'u:7' });
+	});
+
+	it('keeps separate utterances when the bot reuses one microphone track', () => {
+		const mr = new MeetRoom('vp8', 'cc:42');
+		const say = (text: string, final: boolean) => lastRoom!.emit(
+			'dataReceived', encode({ t: 'cc', sid: 'TR_alice_mic', p: 'u:7', text, final }), { identity: 'cc:42' },
+		);
+		say('Y', false);
+		say('Yes', true);
+		say('Y', false);
+		say('Ye', false);
+		expect(mr.captionSegments.map((s) => s.text)).toEqual(['Y', 'Yes', 'Ye']);
+		expect(mr.finalsLog).toHaveLength(1);
+
+		say('Yes', true);
+		say('Yes', true); // A final can arrive without an interim.
+		const ids = mr.finalsLog.map((s) => s.lineId);
+		expect(ids).toHaveLength(3);
+		expect(ids.every(Boolean)).toBe(true);
+		expect(new Set(ids).size).toBe(3);
+		expect(mr.captionSegments.map((s) => s.lineId)).toEqual([ids[0], ids[0], ids[1], ids[1], ids[2]]);
+		expect(mr.finalsLog.every((s) => s.sid === 'TR_alice_mic' && s.text === 'Yes')).toBe(true);
+	});
+
+	it('brings a revised interim back into view after two utterances on another track', async () => {
+		const mr = new MeetRoom('vp8', 'cc:42');
+		const say = (p: string, text: string, final: boolean) => lastRoom!.emit(
+			'dataReceived', encode({ t: 'cc', sid: `TR_${p}_mic`, p, text, final }), { identity: 'cc:42' },
+		);
+		const props = () => ({ captionsOn: true, segments: mr.captionSegments, finalsLog: mr.finalsLog });
+		say('A', 'Meet', false);
+		const lineId = mr.captionSegments[0].lineId;
+		const overlay = render(CaptionsOverlay, props());
+		try {
+			say('B', 'Yes', true);
+			say('B', 'And', false);
+			await overlay.rerender(props());
+			const log = overlay.getByRole('log');
+			const yes = log.children[0];
+			expect(yes).toHaveTextContent('B: Yes');
+			expect(overlay.queryByText('Meet')).toBeNull();
+
+			say('A', 'Meet at noon', false);
+			await overlay.rerender(props());
+			const draft = overlay.getByText('Meet at noon');
+			expect(draft).toBeVisible();
+			expect(overlay.getByText('And')).toBeVisible();
+			expect(overlay.queryByText('Yes')).toBeNull();
+			expect(mr.captionSegments).toHaveLength(3);
+			expect(mr.captionSegments[2].lineId).toBe(lineId);
+			expect(log.children).toHaveLength(1);
+			expect(log.children[0]).toBe(yes);
+			expect(log).toHaveTextContent(/^B: Yes$/);
+
+			say('A', 'Meet at noon.', true);
+			await overlay.rerender(props());
+			expect(overlay.getByText('Meet at noon.')).toBe(draft);
+			expect(overlay.queryByText('Meet at noon')).toBeNull();
+			expect(overlay.getByText('And')).toBeVisible();
+			expect(log.children).toHaveLength(2);
+			expect(log.children[0]).toBe(yes);
+			expect(log.children[1]).toHaveTextContent('A: Meet at noon.');
+		} finally {
+			overlay.unmount();
+			mr.disconnect();
+		}
 	});
 
 	it('caps the ring at 6 segments, dropping the oldest', () => {

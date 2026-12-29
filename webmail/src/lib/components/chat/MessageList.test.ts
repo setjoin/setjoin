@@ -77,16 +77,11 @@ beforeEach(() => {
 	// any scroll event whose scrollTop happens to land near 0 — tests that
 	// don't care about pagination shouldn't have to know that.
 	listMessages.mockResolvedValue([]);
-	chatStore.messagesByChannel = {};
-	chatStore.conversations = [];
-	chatStore.atBottom = true;
-	chatStore.unseenBelow = 0;
-	chatStore.typingUsers = [];
-	chatStore.selfUserId = null;
-	chatStore.activeChannelId = null;
+	chatStore.reset();
 });
 
 afterEach(() => {
+	chatStore.reset();
 	vi.clearAllMocks();
 });
 
@@ -125,18 +120,44 @@ describe('MessageList', () => {
 	it('an append while scrolled away from bottom pins the scroll position (no autoscroll) — jump pill reads store.unseenBelow', async () => {
 		chatStore.conversations = [conv()];
 		chatStore.messagesByChannel[1] = [msg({ messageId: 1, seq: 1 })];
-		chatStore.atBottom = false;
-		chatStore.unseenBelow = 3;
+		chatStore.activeChannelId = 1;
+		chatStore.setAtBottom(false);
 		const { container } = render(MessageList, { channelId: 1 });
 		const scroller = container.querySelector('[data-testid="message-list-scroll"]') as HTMLElement;
 		stubScrollMetrics(scroller, { clientHeight: 300, scrollTop: 10 });
 
-		chatStore.messagesByChannel[1] = [...chatStore.messagesByChannel[1], msg({ messageId: 2, seq: 2 })];
+		chatStore.applyIncrementalReplay(1, {
+			messages: [2, 3, 4].map((seq) => msg({ messageId: seq, seq })),
+			cursor: 4,
+		});
 		await tick();
 		await tick();
 
 		expect(scroller.scrollTop).toBe(10); // pinned, not moved
 		expect(screen.getByText('New messages ↓ (3)')).toBeTruthy();
+	});
+
+	it('skips edited replies and removes both new-message cues when the last live arrival disappears', async () => {
+		chatStore.activeChannelId = 1;
+		chatStore.conversations = [conv({ lastReadSeq: 2 })];
+		chatStore.messagesByChannel[1] = [msg({ replyCount: 1 })];
+		chatStore.setAtBottom(false);
+		render(MessageList, { channelId: 1 });
+		await tick();
+
+		const reply = msg({ messageId: 2, parentMessageId: 1, seq: 3, editedAt: '2026-07-11T00:01:00Z' });
+		const root = msg({ messageId: 3, seq: 4, body: 'new root' });
+		chatStore.applyIncrementalReplay(1, { messages: [reply, root], cursor: 4 });
+		await tick();
+		expect(screen.getByTestId('jump-pill').textContent).toContain('(1)');
+		expect(screen.getByTestId('new-divider').nextElementSibling?.textContent).toContain('new root');
+
+		const removed = { ...root, seq: 5, deletedAt: '2026-07-11T00:02:00Z', body: '' };
+		chatStore.applyIncrementalReplay(1, { messages: [removed], cursor: 5 });
+		await tick();
+		expect(screen.getByTestId('msg-3')).toBeTruthy();
+		expect(screen.queryByTestId('jump-pill')).toBeNull();
+		expect(screen.queryByTestId('new-divider')).toBeNull();
 	});
 
 	it('renders a sticky "New" divider at the first message past lastReadSeq, frozen for the session', async () => {

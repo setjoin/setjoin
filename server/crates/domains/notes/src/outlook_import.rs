@@ -13,6 +13,8 @@ use sha2::{Digest as _, Sha256};
 
 pub const IMPORT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_ITEMS: usize = 500;
+const MAX_JSON_DEPTH: usize = 16;
+const CONTENT_DEPTH: usize = 4;
 const MAX_RECORD_BYTES: usize = 262_144;
 const MAX_RUN_CHUNK: i32 = 50;
 
@@ -50,7 +52,7 @@ pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> 
 
 fn check_value(value: &Value, depth: usize, part: Part) -> Result<(), NotesError> {
     use Part::*;
-    if depth > 16 {
+    if depth > MAX_JSON_DEPTH {
         return Err(NotesError::InvalidDocument);
     }
     let next = depth.checked_add(1).ok_or(NotesError::InvalidDocument)?;
@@ -119,8 +121,9 @@ fn charge_record(item: &Value, remaining: &mut usize) -> Result<(), NotesError> 
 
 // V021 rejects controls even in text leaves. Use the editor's paragraph
 // representation, retaining marks on each run and empty lines between runs.
-fn split_paragraph(
+fn format_runs(
     leaves: &[Value],
+    mut as_paragraphs: bool,
     blocks: &mut Vec<Value>,
     budget: &mut usize,
 ) -> Result<(), NotesError> {
@@ -135,6 +138,8 @@ fn split_paragraph(
             line.push(leaf.clone());
             continue;
         }
+        // A real line break always requires paragraph boundaries.
+        as_paragraphs |= text.contains(['\r', '\n']);
         // The preceding run already emitted the CR break. Consume exactly
         // one adjacent LF, keeping the remaining text under this run's marks.
         let text = if previous_cr {
@@ -179,11 +184,15 @@ fn split_paragraph(
             }
         }
     }
-    blocks.push(json!({"type":"paragraph","content":line}));
+    if as_paragraphs {
+        blocks.push(json!({"type":"paragraph","content":line}));
+    } else {
+        blocks.extend(line);
+    }
     Ok(())
 }
 
-fn format_blocks(node: &mut Value, budget: &mut usize) -> Result<(), NotesError> {
+fn format_blocks(node: &mut Value, depth: usize, budget: &mut usize) -> Result<(), NotesError> {
     let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) else {
         return Ok(());
     };
@@ -194,7 +203,7 @@ fn format_blocks(node: &mut Value, budget: &mut usize) -> Result<(), NotesError>
                 children.push(child);
                 continue;
             };
-            split_paragraph(leaves, children, budget)?;
+            format_runs(leaves, true, children, budget)?;
         } else if child["type"] == "text" {
             // Direct list/task text can also split a CRLF across runs.
             // A structural child ends the run, even if its text starts with LF.
@@ -207,12 +216,21 @@ fn format_blocks(node: &mut Value, budget: &mut usize) -> Result<(), NotesError>
                     .as_str()
                     .is_some_and(|s| s.chars().any(char::is_control))
             }) {
-                split_paragraph(&runs, children, budget)?;
+                // Preserve the historical paragraph for duplicate detection and search.
+                // Wrapping adds content / paragraph / content / text / value below this
+                // item. At the depth limit, only keep direct runs when the item end
+                // or an empty paragraph already supplies the trailing search break.
+                let keep_direct = depth + 5 > MAX_JSON_DEPTH
+                    && source.peek().is_none_or(|next| {
+                        next["type"] == "paragraph"
+                            && next["content"].as_array().is_none_or(Vec::is_empty)
+                    });
+                format_runs(&runs, !keep_direct, children, budget)?;
             } else {
                 children.extend(runs);
             }
         } else {
-            format_blocks(&mut child, budget)?;
+            format_blocks(&mut child, depth + 2, budget)?;
             children.push(child);
         }
     }
@@ -243,9 +261,9 @@ pub(super) fn prepare_record(record: &mut Value, staging: bool) -> Result<(), No
     let mut formatted = content.clone();
     let mut budget = MAX_RECORD_BYTES;
     let result = canonical::validate_content(content)
-        .and_then(|()| format_blocks(&mut formatted, &mut budget))
+        .and_then(|()| format_blocks(&mut formatted, CONTENT_DEPTH, &mut budget))
         .and_then(|()| canonical::validate_content(&formatted))
-        .and_then(|()| check_value(&formatted, 4, Part::Other));
+        .and_then(|()| check_value(&formatted, CONTENT_DEPTH, Part::Other));
     match result {
         Ok(()) => *content = formatted,
         // Keep an invalid document recoverable as escaped source JSON. A
