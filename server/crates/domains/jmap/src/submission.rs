@@ -277,6 +277,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn alias_only_filter_stays_distinct_from_the_primary_identity() {
+        let owner = ActorId::new(17).ok();
+        for id in ["a42", "a17", "i17"] {
+            let mut filter = json!({"identityIds": [id]});
+            retain_identity_ids(&mut filter, owner);
+            assert_eq!(filter, json!({"identityIds": [id]}));
+
+            retain_identity_ids(&mut filter, None);
+            assert_eq!(filter, json!({"identityIds": []}));
+        }
+    }
+
+    #[test]
     fn primary_and_alias_selectors_reach_the_reducer_unchanged() {
         let mut filter = json!({
             "identityIds": ["i17", "a42", "i17", "i42", "42", "a7\u{0}", "a9223372036854775807"],
