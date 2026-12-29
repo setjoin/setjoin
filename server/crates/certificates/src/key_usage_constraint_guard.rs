@@ -334,6 +334,12 @@ fn strong_signature(algorithm: &AlgorithmIdentifier<'_>) -> bool {
                 mgf.mgf == oid! {1.2.840.113549.1.1.8} && mgf.hash == *pss.hash_algorithm_oid()
             });
     }
+    sha2_rsa_pkcs1_or_ecdsa(algorithm)
+}
+
+// RFC 4055 §5 permits absent or NULL parameters on receipt for RSA.
+// RFC 5758 §3.2 requires absent parameters for ECDSA.
+pub(crate) fn sha2_rsa_pkcs1_or_ecdsa(algorithm: &AlgorithmIdentifier<'_>) -> bool {
     if [
         ids::OID_PKCS1_SHA256WITHRSA,
         ids::OID_PKCS1_SHA384WITHRSA,

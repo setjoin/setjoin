@@ -386,6 +386,9 @@ fn extensions(reader: &mut SliceReader<'_>) -> Result<(Number, Option<Number>), 
             [0x55, 0x1d, 20] if current.is_none() && !critical => current = Some(number(value)?),
             [0x55, 0x1d, 27] if base.is_none() && critical => base = Some(number(value)?),
             [0x55, 0x1d, 20 | 27] => return Err(Denial::InvalidNumber),
+            // issuingDistributionPoint can declare an indirect or partial CRL.
+            // RFC 5280 §5.2.5 requires it to be critical, which we do not support.
+            [0x55, 0x1d, 28] => return Err(Denial::Malformed),
             _ if critical => return Err(Denial::Malformed),
             _ => {}
         }
@@ -865,6 +868,26 @@ mod tests {
         der.push(0);
         assert_eq!(check(&mut g, &der, POLICY, 0), Err(Malformed));
         assert_eq!(check(&mut g, &crl(1, None, 0, 100, &[]), POLICY, 0), Ok(()));
+    }
+
+    #[test]
+    fn indirect_crl_cannot_advance_the_direct_list_number() {
+        let mut g = guard();
+        let times = [utc(0), utc(100)].concat();
+        let number = extension(20, false, &[1]);
+        for critical in [false, true] {
+            let mut idp = vec![6, 3, 0x55, 0x1d, 28];
+            if critical {
+                idp.extend([1, 1, 0xff]);
+            }
+            // IssuingDistributionPoint with indirectCRL [4] TRUE.
+            idp.extend(wrap(Tag::OctetString, b"\x30\x03\x84\x01\xff"));
+            let extensions = [number.clone(), wrap(Tag::Sequence, &idp)].concat();
+            let der = list(&times, &[], &extensions);
+            assert_eq!(check(&mut g, &der, POLICY, 0), Err(Malformed));
+        }
+        let direct = list(&times, &[], &number);
+        assert_eq!(check(&mut g, &direct, POLICY, 0), Ok(()));
     }
 
     #[test]

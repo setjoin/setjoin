@@ -236,15 +236,7 @@ fn strong_signature(algorithm: &AlgorithmIdentifier<'_>) -> bool {
                 mgf.mgf == oid! {1.2.840.113549.1.1.8} && mgf.hash == *pss.hash_algorithm_oid()
             });
     }
-    [
-        ids::OID_PKCS1_SHA256WITHRSA,
-        ids::OID_PKCS1_SHA384WITHRSA,
-        ids::OID_PKCS1_SHA512WITHRSA,
-        ids::OID_SIG_ECDSA_WITH_SHA256,
-        ids::OID_SIG_ECDSA_WITH_SHA384,
-        ids::OID_SIG_ECDSA_WITH_SHA512,
-    ]
-    .contains(&algorithm.algorithm)
+    crate::key_usage_constraint_guard::sha2_rsa_pkcs1_or_ecdsa(algorithm)
 }
 
 #[cfg(test)]
@@ -551,6 +543,24 @@ mod tests {
         assert_eq!(
             profile(&spki, &signature),
             Err(TrustError::WeakOrUnsupportedKey)
+        );
+    }
+
+    #[test]
+    fn matching_pins_still_require_valid_signature_parameters() {
+        let spki = rsa_spki(&[0xff; 256]);
+        for suffix in [2, 3, 4] {
+            let ec = id(&format!("1.2.840.10045.4.3.{suffix}"));
+            assert_eq!(profile(&spki, &seq(&[&ec])), Ok(MatchedPin::Current));
+            assert_eq!(
+                profile(&spki, &seq(&[&ec, b"\x05\x00"])),
+                Err(TrustError::WeakOrUnsupportedSignature)
+            );
+        }
+        let rsa = id("1.2.840.113549.1.1.12");
+        assert_eq!(
+            profile(&spki, &seq(&[&rsa, b"\x02\x01\x01"])),
+            Err(TrustError::WeakOrUnsupportedSignature)
         );
     }
 
