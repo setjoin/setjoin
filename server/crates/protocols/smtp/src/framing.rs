@@ -405,8 +405,12 @@ pub async fn data<R: AsyncBufRead + Unpin>(
 }
 
 pub fn long_line(bytes: &[u8]) -> Option<String> {
-    for (i, line) in bytes.split(|&c| c == b'\n').enumerate() {
-        let len = line.strip_suffix(b"\r").unwrap_or(line).len();
+    for (i, line) in bytes.split_inclusive(|&c| c == b'\n').enumerate() {
+        let len = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line)
+            .len();
         if len > 998 {
             return Some(format!(
                 "550 Line too long: line {} exceeds 998 characters ({len})\r\n",
@@ -446,6 +450,22 @@ mod tests {
             assert_eq!(auth.next(), expected);
             assert_eq!(auth.next(), None);
         }
+    }
+
+    #[test]
+    fn bdat_counts_a_final_bare_cr_as_content() {
+        let mut body = Body::default();
+        body.bytes.extend_from_slice(b"Subject: test\r\n\r\n");
+        body.bytes.extend([b'x'; 998]);
+        assert_eq!(body.line_error(false), None);
+        body.bytes.push(b'\r');
+        assert_eq!(
+            body.line_error(false).as_deref(),
+            Some("550 Line too long: line 3 exceeds 998 characters (999)\r\n")
+        );
+        assert_eq!(body.line_error(true), None);
+        body.bytes.push(b'\n');
+        assert_eq!(body.line_error(false), None);
     }
 
     #[test]

@@ -207,8 +207,12 @@ async fn read_hello<R: AsyncRead + Unpin>(r: &mut R) -> Result<Hello, FedError> 
             f.kind
         )));
     }
-    Hello::decode(f.payload.as_deref())
-        .map_err(|e| FedError::other(format!("unmarshal hello: {e}")))
+    let hello = Hello::decode(f.payload.as_deref())
+        .map_err(|e| FedError::other(format!("unmarshal hello: {e}")))?;
+    if hello.from_domain.is_empty() {
+        return Err(FedError::DomainMismatch("empty peer domain".into()));
+    }
+    Ok(hello)
 }
 
 /// `federation_peer_authorize`: the local allow-list and scope gate, run after
@@ -243,6 +247,18 @@ pub async fn accept_stream(
     tls: Arc<rustls::ServerConfig>,
     lookup: &AnchorLookup,
     hello: &Hello,
+    db: &dyn FedDb,
+    scope: &str,
+    bounds: &Bounds,
+) -> Result<PeerStream, FedError> {
+    accept_with_hello(conn, tls, lookup, || Some(hello), db, scope, bounds).await
+}
+
+async fn accept_with_hello<'a>(
+    conn: TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    lookup: &AnchorLookup,
+    hello: impl FnOnce() -> Option<&'a Hello>,
     db: &dyn FedDb,
     scope: &str,
     bounds: &Bounds,
@@ -301,6 +317,7 @@ pub async fn accept_stream(
         Ok(r) => r?,
     }
 
+    let hello = hello().ok_or(FedError::Disabled)?;
     timeout_at(
         hello_deadline,
         wire::write_frame(&mut tls_conn, &hello.frame()),
@@ -325,6 +342,9 @@ pub async fn dial(
 ) -> Result<PeerStream, FedError> {
     if !flags.federation_enabled() {
         return Err(FedError::Disabled);
+    }
+    if endpoint.domain.is_empty() {
+        return Err(FedError::DomainMismatch("empty peer domain".into()));
     }
     let cfg = identity
         .client_config(anchor, &endpoint.domain)
@@ -361,6 +381,9 @@ pub async fn dial(
             Ok(r) => r?,
         },
     };
+    if !flags.federation_enabled() {
+        return Err(FedError::Disabled);
+    }
     if peer_hello.from_domain != endpoint.domain {
         return Err(FedError::DomainMismatch(format!(
             "federation: peer domain does not match the asserted/expected identity: expected {}, got {}",
@@ -436,6 +459,9 @@ pub async fn listen(
                 return Err(FedError::other(format!("federation: accept: {e}")));
             }
         };
+        if !flags.federation_enabled() {
+            continue;
+        }
         let Ok(hs) = handshake_slots.clone().try_acquire_owned() else {
             drop(conn);
             log.warn("federation: in-flight handshake bound reached — dropping connection");
@@ -457,13 +483,27 @@ pub async fn listen(
             log.clone(),
             on_stream.clone(),
         );
+        let flags = flags.clone();
+        let ctx = ctx.clone();
         tokio::spawn(async move {
             let _hs = hs;
-            match accept_stream(conn, tls, &lookup, &hello, db.as_ref(), &scope, &bounds).await {
-                Ok(stream) => {
+            let enabled = || !ctx.is_cancelled() && flags.federation_enabled();
+            let result = accept_with_hello(
+                conn,
+                tls,
+                &lookup,
+                || enabled().then_some(&hello),
+                db.as_ref(),
+                &scope,
+                &bounds,
+            )
+            .await;
+            match result {
+                Ok(stream) if enabled() => {
                     stream.attach_slot(cs);
                     on_stream(stream);
                 }
+                Ok(stream) => stream.close(),
                 Err(e) => log.warn(format!("federation: inbound stream rejected: {e}")),
             }
         });

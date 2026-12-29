@@ -311,13 +311,7 @@ impl OutboundWorker {
                 || (session.tls
                     && session.dane
                     && session.dane_still_matches(host, &self.trust, policy.as_deref()));
-            if (session.tls || !require_tls)
-                && dane_ok
-                && lease
-                    .io(session.command("RSET"))
-                    .await?
-                    .is_ok_and(|s| s.starts_with('2'))
-            {
+            if (session.tls || !require_tls) && dane_ok && lease.io(session.reset()).await? {
                 match lease.send(&mut session, host, to, raw).await {
                     Ok(reply) => {
                         self.put(host, session).await;

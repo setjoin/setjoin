@@ -255,6 +255,9 @@ fn weekday(token: &str) -> Result<Weekday, ExpansionError> {
 }
 
 fn positive(value: &str) -> Result<usize, ExpansionError> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ExpansionError::InvalidRule);
+    }
     value
         .parse::<usize>()
         .ok()
@@ -263,6 +266,15 @@ fn positive(value: &str) -> Result<usize, ExpansionError> {
 }
 
 fn number(value: &str, min: i16, max: i16) -> Result<i16, ExpansionError> {
+    let digits = if min < 0 {
+        value.strip_prefix(['+', '-']).unwrap_or(value)
+    } else {
+        value
+    };
+    let width = if max < 100 { 2 } else { 3 };
+    if digits.len() > width || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ExpansionError::InvalidRule);
+    }
     value
         .parse::<i16>()
         .ok()
@@ -466,6 +478,15 @@ impl Rule {
                     .take(length)
                     .filter(|&d| self.matches_date(d, anchor)),
             );
+            if !self.positions.is_empty() && series.policy.gap == GapPolicy::Skip {
+                dates.retain(|date| {
+                    let wall = date.to_datetime(series.dtstart.time());
+                    !matches!(
+                        series.zone.to_ambiguous_timestamp(wall).offset(),
+                        AmbiguousOffset::Gap { .. }
+                    )
+                });
+            }
             for (pos, &date) in dates.iter().enumerate() {
                 if date < anchor || date > through {
                     continue;
@@ -771,6 +792,31 @@ mod tests {
     }
 
     #[test]
+    fn skipped_gap_does_not_occupy_a_bysetpos_position() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let mut s = series(
+            &ny,
+            "2026-02-08T02:30",
+            "FREQ=MONTHLY;BYDAY=SU;BYSETPOS=2;COUNT=2",
+        );
+        let from = "2026-03-01T00:00Z";
+        let to = "2026-05-01T00:00Z";
+        assert_eq!(starts(&s, from, to), [ts("2026-03-08T07:30Z")]);
+        s.policy.gap = GapPolicy::Skip;
+        let second = ts("2026-03-15T06:30Z");
+        assert_eq!(starts(&s, from, to), [second]);
+        s.exdates = std::slice::from_ref(&second);
+        assert!(starts(&s, from, to).is_empty());
+
+        let mut s = series(&ny, "2026-02-01T02:30", "FREQ=MONTHLY;BYDAY=SU;BYSETPOS=-4");
+        s.policy.gap = GapPolicy::Skip;
+        assert_eq!(
+            starts(&s, from, "2026-03-02T00:00Z"),
+            [ts("2026-03-01T07:30Z")]
+        );
+    }
+
+    #[test]
     fn by_lists_are_sorted_and_unique_after_parsing() {
         let rule = Rule::parse(
             "FREQ=YEARLY;BYMONTH=12,3,03;BYMONTHDAY=31,-1,1,-1;\
@@ -790,6 +836,27 @@ mod tests {
             ]
         );
         assert_eq!(rule.positions, [-1, 1, 2]);
+    }
+
+    #[test]
+    fn expansion_rejects_signs_on_unsigned_parts_and_overlong_selectors() {
+        for part in [
+            "COUNT=+1",
+            "INTERVAL=+1",
+            "BYMONTH=+1",
+            "BYMONTH=001",
+            "BYMONTHDAY=-001",
+            "BYDAY=+001TH",
+            "BYDAY=TH;BYSETPOS=0001",
+        ] {
+            let rule = format!("FREQ=YEARLY;{part}");
+            let s = series(&UTC, "2026-01-01T09:00", &rule);
+            assert_eq!(
+                s.expand(ts("2026-01-01T00:00Z")..ts("2026-01-02T00:00Z"), 1),
+                Err(ExpansionError::InvalidRule),
+                "{rule}"
+            );
+        }
     }
 
     #[test]

@@ -298,6 +298,70 @@ async fn listen_refuses_locally_unauthorized_peer() {
     h.ctx.cancel();
 }
 
+async fn dial_alpha(h: &Harness, flags: &dyn Flags, origin: &str) -> Result<PeerStream, FedError> {
+    dial(
+        &h.ctx,
+        flags,
+        &endpoint(h.addr, "zulu.test"),
+        &identity("alpha"),
+        anchor("zulu"),
+        &Hello::new(origin),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn empty_peer_domain_cannot_skip_the_san_check() {
+    let h = serve(lookup_of(vec![("", "alpha")]), Bounds::default(), false).await;
+    assert!(dial_alpha(&h, h.flags.as_ref(), "").await.is_err());
+    assert!(matches!(
+        dial_as(&h, "alpha", "", "zulu").await,
+        Err(FedError::DomainMismatch(_))
+    ));
+    assert!(h.streams.lock().unwrap().is_empty());
+    h.ctx.cancel();
+}
+
+#[tokio::test]
+async fn listener_rechecks_disable_during_lookup_and_on_next_accept() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let disable = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
+    let flag = disable.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookups = calls.clone();
+    let lookup: AnchorLookup = Arc::new(move |_| {
+        lookups.fetch_add(1, Relaxed);
+        flag.get().unwrap().store(false, Relaxed);
+        Box::pin(async { Ok(Some(anchor("alpha"))) })
+    });
+    let h = serve(lookup, Bounds::default(), false).await;
+    disable.set(h.flags.clone()).unwrap();
+    for _ in 0..2 {
+        let result = dial_alpha(&h, &AtomicBool::new(true), "alpha.test").await;
+        assert!(matches!(result, Err(FedError::Other(_))));
+        assert!(!h.flags.federation_enabled());
+        assert!(h.streams.lock().unwrap().is_empty());
+    }
+    assert_eq!(calls.load(Relaxed), 1);
+    h.ctx.cancel();
+}
+
+#[tokio::test]
+async fn dial_rechecks_disable_during_hello_exchange() {
+    let enabled = Arc::new(AtomicBool::new(true));
+    let flag = enabled.clone();
+    let lookup: AnchorLookup = Arc::new(move |_| {
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { Ok(Some(anchor("alpha"))) })
+    });
+    let h = serve(lookup, Bounds::default(), false).await;
+    let result = dial_alpha(&h, enabled.as_ref(), "alpha.test").await;
+    assert!(matches!(result, Err(FedError::Disabled)));
+    h.ctx.cancel();
+}
+
 #[tokio::test]
 async fn disabled_feature_is_a_noop_for_dial_and_listen() {
     let h = serve(lookup_of(vec![]), Bounds::default(), false).await;

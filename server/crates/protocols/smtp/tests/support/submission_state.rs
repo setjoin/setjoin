@@ -102,9 +102,12 @@ impl Expected {
             }
             if verdict == Rate {
                 self.rate.insert("auth:smtp:127.0.0.1".into(), 21);
-                return (421, "Too many authentication attempts — try again later");
+                return (
+                    454,
+                    "4.7.0 Too many authentication attempts, try again later",
+                );
             }
-            return (421, "Authentication temporarily unavailable");
+            return (454, "4.7.0 Authentication temporarily unavailable");
         }
 
         for key in [format!("ip:{IP}"), format!("acct:{email}")] {

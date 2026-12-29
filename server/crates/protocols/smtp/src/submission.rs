@@ -385,12 +385,10 @@ impl Submission {
     // ---- AUTH ----------------------------------------------------------
 
     async fn auth(&self, c: &mut State, arg: &str) -> io::Result<()> {
-        let mut fields = arg.split_ascii_whitespace();
-        let Some(mech) = fields.next() else {
-            return c.reply(501, "Syntax error").await;
-        };
-        let response = fields.next();
-        if fields.next().is_some() {
+        let mut fields = arg.split(' ');
+        let mech = fields.next().unwrap_or_default();
+        let response = fields.next().filter(|s| !s.is_empty());
+        if mech.is_empty() || fields.next().is_some() || arg.chars().any(char::is_control) {
             return c.reply(501, "Syntax error").await;
         }
         match mech.to_ascii_uppercase().as_str() {
@@ -526,14 +524,15 @@ impl Submission {
             protocol: "smtp".into(),
             ..ConnectionMeta::default()
         };
-        const TOO_MANY: &str = "Too many authentication attempts \u{2014} try again later";
+        const TOO_MANY: &str = "4.7.0 Too many authentication attempts, try again later";
+        const UNAVAILABLE: &str = "4.7.0 Authentication temporarily unavailable";
         if let Some(gate) = self.gate.clone() {
             let (action, delay) = gate.intercept(&meta).await;
             match action {
                 ThreatAction::Reject => {
                     self.log_event(c, None, "login_failed", "threat", email, &ip)
                         .await;
-                    return c.reply(421, "Authentication temporarily unavailable").await;
+                    return c.reply(454, UNAVAILABLE).await;
                 }
                 ThreatAction::Tarpitted => {
                     if !delay.is_zero() {
@@ -541,12 +540,12 @@ impl Submission {
                     }
                     self.log_event(c, None, "login_failed", "threat", email, &ip)
                         .await;
-                    return c.reply(421, "Authentication temporarily unavailable").await;
+                    return c.reply(454, UNAVAILABLE).await;
                 }
                 ThreatAction::RateLimited => {
                     self.log_event(c, None, "login_failed", "rate_limit", email, &ip)
                         .await;
-                    return c.reply(421, TOO_MANY).await;
+                    return c.reply(454, TOO_MANY).await;
                 }
                 ThreatAction::Allow => {}
             }
@@ -564,11 +563,11 @@ impl Submission {
             return c.reply(454, "4.7.0 Temporary authentication failure").await;
         };
         if !matches!(rows.as_slice(), [row] if row.try_get::<_, bool>(0).ok() == Some(true)) {
-            return c.reply(421, TOO_MANY).await;
+            return c.reply(454, TOO_MANY).await;
         }
 
         if !email.is_empty() && !self.account_allowed(c, email).await {
-            return c.reply(421, TOO_MANY).await;
+            return c.reply(454, TOO_MANY).await;
         }
 
         let oauth = match credential {
@@ -597,7 +596,7 @@ impl Submission {
                     && (!self.account_allowed(c, &meta.username).await
                         || gate.check_account_lockout(&meta).await.0 != ThreatAction::Allow)
                 {
-                    return c.reply(421, TOO_MANY).await;
+                    return c.reply(454, TOO_MANY).await;
                 }
                 id.user_id
             }

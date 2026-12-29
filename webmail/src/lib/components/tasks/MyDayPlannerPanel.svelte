@@ -90,7 +90,7 @@
 	}) ?? []);
 
 	$effect(() => {
-		if (!view || editState?.base !== planner) editState = undefined;
+		if (revoked || editState?.base !== planner) editState = undefined;
 		if (!view) {
 			selected = 0;
 			notice = undefined;

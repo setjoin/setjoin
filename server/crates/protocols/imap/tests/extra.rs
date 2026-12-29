@@ -790,6 +790,19 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
                 "x BAD Invalid sequence number\r\n"
             );
         }
+        for (request, reason) in [
+            ("UID STORE 3 FLAG\u{17f} ()", "Unknown STORE operator"),
+            ("STORE 1 -FLAGS (\\\u{17f}een)", "Unsupported flag"),
+            ("UID STORE\u{a0}3 FLAGS ()", "Unknown UID command"),
+            ("STORE 1\tFLAGS ()", "Invalid STORE arguments"),
+            ("UID STORE 3 FLAGS ( )", "Invalid flag list"),
+        ] {
+            let wire = format!("x {request}\r\n");
+            assert_eq!(
+                say(&mut s, &wire, "x ").await,
+                format!("x BAD {reason}\r\n")
+            );
+        }
         // 1. FETCH honors requested items only and has no trailing space before CRLF.
         let f_flags = say(&mut s, "f1 FETCH 1 (FLAGS)\r\n", "f1 ").await;
         assert_eq!(
@@ -1231,6 +1244,10 @@ mod bearer_idle {
             )
             .await;
         }
+        peer.send("x STARTTLS extra\r\ny LOGOUT extra\r\n").await;
+        peer.expect("no upgrade", "x BAD Invalid arguments").await;
+        peer.expect("still connected", "y BAD Invalid arguments")
+            .await;
         peer.send("t STARTTLS\r\n").await;
         peer.expect("upgrade", "t OK Begin TLS negotiation now")
             .await;
@@ -1327,7 +1344,10 @@ mod bearer_idle {
         peer.expect("complete", "u OK IDLE completed").await;
         peer.expect_all("selected", peer::selected("s", false, 0, 1111, 7))
             .await;
-        peer.send("b IDLE extra\r\nn NOOP\r\n").await;
+        peer.send("v UNSELECT extra\r\nb IDLE extra\r\nn NOOP\r\n")
+            .await;
+        peer.expect("still selected", "v BAD Invalid arguments")
+            .await;
         peer.expect("no continuation", "b BAD Invalid arguments")
             .await;
         peer.expect("still in command mode", "n OK NOOP completed")

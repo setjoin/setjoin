@@ -199,6 +199,39 @@ describe('My Day planner', () => {
 		expect(planner.taskIds).toEqual(['a', 'b']);
 	});
 
+	it('keeps local additions blocked on missing details until recovery and drops them on revocation', async () => {
+		const onChange = vi.fn();
+		const { rerender } = render(MyDayPlannerPanel, { planner: plan(atMs), tasks, atMs, onChange });
+		await fireEvent.click(button('Add to My Day — Review brief'));
+		await rerender({ tasks: tasks.slice(1) });
+		expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(status().textContent).toBe('');
+
+		await rerender({ tasks });
+		expect(checkbox('Complete — Review brief')).toBeEnabled();
+		await rerender({ revoked: true });
+		await rerender({ revoked: false });
+		expect(button('Add to My Day — Review brief')).toBeEnabled();
+		expect(onChange).toHaveBeenCalledOnce();
+	});
+
+	it('does not restore yesterday’s writable plan when the clock moves back after Start fresh', async () => {
+		const planner = plan(atMs - 1, 'a');
+		const onChange = vi.fn();
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs, onChange });
+		await fireEvent.click(button('Start fresh'));
+		await rerender({ atMs: atMs - 1 });
+		expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+		expect(screen.queryByRole('checkbox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+
+		await rerender({ atMs });
+		expect(screen.queryByRole('group')).toBeNull();
+		expect(button('Add to My Day — Review brief')).toBeEnabled();
+		expect(onChange).toHaveBeenCalledOnce();
+	});
+
 	it('rejects invalid dates, duplicate identities and missing or invalid sources before rendering rows', async () => {
 		const planner = plan(atMs, 'a');
 		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs });

@@ -130,6 +130,15 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it('rejects grants and hits inherited through sparse array slots', () => {
+		const grants = new Array<SearchGrant>(1);
+		const hits = new Array<SearchHit>(1);
+		Object.setPrototypeOf(grants, [grant(file)]);
+		Object.setPrototypeOf(hits, [file]);
+		expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits }, acl)).toStrictEqual(empty);
+	});
+
 	it('requires explicit item identity on both the hit and its grant', () => {
 		const allow = grant(file);
 		for (const field of ['kind', 'id', 'version'] as const) {

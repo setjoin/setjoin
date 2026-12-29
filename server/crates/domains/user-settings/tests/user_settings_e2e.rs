@@ -91,8 +91,12 @@ fn offline_sync_distinguishes_opt_in_only_from_complete_preferences() {
     assert!(!update.valid());
     update.prefetch = Some("always".into());
     assert!(update.valid());
-    update.window_days = Some(-1);
-    assert!(!update.valid());
+    update.window_days = Some(i64::from(i32::MAX));
+    assert!(update.valid());
+    for days in [-1, i64::from(i32::MAX) + 1, 4_294_967_326, i64::MAX] {
+        update.window_days = Some(days);
+        assert!(!update.valid(), "window_days = {days}");
+    }
     update.window_days = None;
     assert!(!update.valid());
     update.opt_in = None;

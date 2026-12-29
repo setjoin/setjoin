@@ -578,6 +578,17 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
             .filter(|r| token.eq_ignore_ascii_case(r.name()))
             .map(|r| r.name())
             .unwrap_or(&upper);
+        let malformed = match command {
+            "EHLO" | "HELO" => {
+                arg.is_empty() || arg.chars().any(|c| c.is_control() || c.is_whitespace())
+            }
+            "STARTTLS" | "RSET" | "DATA" | "QUIT" => token.len() != line.len(),
+            _ => false,
+        };
+        if malformed {
+            io.get_mut().write_all(b"501 Syntax error\r\n").await?;
+            continue;
+        }
         let reply = match command {
             "EHLO" | "HELO" => {
                 phase = Phase::Ehlo;

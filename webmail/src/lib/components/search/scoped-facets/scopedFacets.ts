@@ -81,14 +81,18 @@ export function projectScopedFacets(
 
 	// A conflicting decision must never be resolved by grant order.
 	const grants = new SvelteMap<string, SearchGrant | null>();
-	for (const grant of decisions) {
+	for (let i = 0; i < decisions.length; i++) {
+		if (!Object.hasOwn(decisions, i)) return { rows: [], facets: [] };
+		const grant = decisions[i];
 		const key = itemKey(grant);
 		if (key) grants.set(key, grants.has(key) || !hasOwnRef(grant) ? null : grant);
 	}
 
 	const rows: VisibleHit[] = [];
 	const counts = new SvelteMap<SearchKind, number>();
-	for (const hit of hits) {
+	for (let i = 0; i < hits.length; i++) {
+		if (!Object.hasOwn(hits, i)) return { rows: [], facets: [] };
+		const hit = hits[i];
 		const key = itemKey(hit);
 		if (!key || !hasOwnRef(hit)) continue;
 		const grant = grants.get(key);

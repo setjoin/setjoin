@@ -128,7 +128,7 @@ impl OfflineSync {
     /// against older and equal sequences in either arrival order. A strictly
     /// newer live version can restore the message.
     pub fn reconcile(&mut self, id: i64, seq: i64, content: Content) -> bool {
-        if seq <= 0 {
+        if id <= 0 || seq <= 0 {
             return false;
         }
         if let Some(old) = self.messages.get(&id) {
@@ -251,6 +251,19 @@ mod tests {
         assert_eq!(sync.unread_count(), 0);
         assert!(sync.reconcile(2, 21, root("new")));
         assert_eq!(sync.watermark(), 21);
+        assert_eq!(sync.unread_count(), 1);
+    }
+
+    #[test]
+    fn invalid_message_ids_cannot_advance_the_read_boundary() {
+        let mut sync = OfflineSync::new(0);
+        assert!(sync.reconcile(1, 7, root("first")));
+        assert!(!sync.reconcile(0, i64::MAX, root("invalid")));
+        assert!(!sync.reconcile(-1, i64::MAX, Content::Tombstone));
+        assert_eq!(sync.watermark(), 7);
+        sync.mark_read(i64::MAX);
+        assert_eq!(sync.read_through(), 7);
+        assert!(sync.reconcile(2, 8, root("next")));
         assert_eq!(sync.unread_count(), 1);
     }
 

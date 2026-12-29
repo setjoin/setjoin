@@ -176,23 +176,28 @@ impl Sender {
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.wake();
-        let out = loop {
-            tokio::select! {
-                _ = ctx.cancelled() => break Err(FedError::other("context canceled")),
-                r = &mut reader => {
-                    break match r {
-                        Ok(r) => r,
-                        Err(e) => Err(FedError::other(format!("federation: read loop: {e}"))),
-                    };
+        let mut writer = std::pin::pin!(async {
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = self.wake.notified() => {}
                 }
-                _ = ticker.tick() => {
-                    if let Err(e) = self.drain().await { break Err(e); }
-                }
-                _ = self.wake.notified() => {
-                    if let Err(e) = self.drain().await { break Err(e); }
+                if let Err(error) = self.drain().await {
+                    break Err(error);
                 }
             }
+        });
+        let out = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(FedError::other("context canceled")),
+            r = &mut reader => match r {
+                Ok(r) => r,
+                Err(e) => Err(FedError::other(format!("federation: read loop: {e}"))),
+            },
+            result = &mut writer => result,
         };
+        // An interrupted drain may already have written part of a frame.
+        self.stream.close();
         reader.abort();
         out
     }
@@ -741,6 +746,60 @@ mod tests {
         assert_eq!(sender.apply_replay_req(1), Ok(false));
         assert_eq!(tokens(), REPLAY_BUCKET - 1.0);
         assert!(sender.apply_replay_req(4).is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_drain_stops_on_cancellation_or_reader_failure() {
+        struct BlockedDb(CancellationToken);
+        impl FedDb for BlockedDb {
+            fn query<'a>(
+                &'a self,
+                _sql: &'a str,
+                _params: &'a [setjoin_pg::Param<'a>],
+            ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+                Box::pin(async {
+                    self.0.cancel();
+                    std::future::pending().await
+                })
+            }
+        }
+
+        for cancel in [true, false] {
+            let stream = Arc::new(PeerStream::new(
+                "peer.test",
+                wire::Hello::new("peer.test"),
+                PendingReader,
+                tokio::io::sink(),
+            ));
+            let ctx = CancellationToken::new();
+            let stop = CancellationToken::new();
+            let interrupt = if cancel { ctx.clone() } else { stop.clone() };
+            let db = Arc::new(BlockedDb(interrupt));
+            let flags = Arc::new(AtomicBool::new(true));
+            let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+            let sender = Sender::new(
+                db,
+                flags,
+                "peer.test",
+                stream.clone(),
+                receiver,
+                Logger::discard(),
+            );
+            let reader = tokio::spawn(async move {
+                stop.cancelled().await;
+                Err(FedError::other("reader failed"))
+            });
+            let result = tokio::time::timeout(Duration::from_secs(2), sender.drive(&ctx, reader))
+                .await
+                .unwrap();
+            let reason = if cancel {
+                "context canceled"
+            } else {
+                "reader failed"
+            };
+            assert_eq!(result, Err(FedError::other(reason)));
+            assert!(stream.is_closed());
+        }
     }
 
     #[tokio::test]

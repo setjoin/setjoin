@@ -174,6 +174,15 @@ pub async fn cycle(
     cycle_for(exec, session.user(), presented).await
 }
 
+fn cycle_read_refusal(status: &str) -> Option<&'static str> {
+    match status {
+        "evaluate" => None,
+        "locked" => Some("locked"),
+        "invalid" => Some("invalid"),
+        _ => Some("bookkeeping"),
+    }
+}
+
 /// Recovery can call this only after its server-side credential lookup.
 pub(crate) async fn cycle_for(
     exec: &AuthDb,
@@ -199,9 +208,9 @@ pub(crate) async fn cycle_for(
                 .ok_or_else(bad)?
                 .try_get(0)
                 .map_err(|_| bad())?;
-            if outcome != "evaluate" {
+            if let Some(refusal) = cycle_read_refusal(&outcome) {
                 return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
-                    .bind(outcome, Type::TEXT));
+                    .bind(refusal.to_owned(), Type::TEXT));
             }
             let secret: Option<String> = rows
                 .first()
@@ -877,6 +886,18 @@ mod fail_closed {
         let at = (mac[19] & 15) as usize;
         let binary = u32::from_be_bytes(mac[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
         format!("{:06}", binary % 1_000_000)
+    }
+
+    #[test]
+    fn cycle_read_cannot_report_factor_acceptance() {
+        use super::cycle_read_refusal;
+        assert_eq!(cycle_read_refusal("evaluate"), None);
+        for status in ["invalid", "locked", "bookkeeping"] {
+            assert_eq!(cycle_read_refusal(status), Some(status));
+        }
+        for status in ["accepted", "", "unknown"] {
+            assert_eq!(cycle_read_refusal(status), Some("bookkeeping"));
+        }
     }
 
     #[test]

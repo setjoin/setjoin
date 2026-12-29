@@ -434,12 +434,12 @@ fn component(
     } else {
         let start = date(event, "start_at", "%Y%m%dT%H%M%SZ");
         if start != "00010101T000000Z" {
-            if kind == "VTODO" && all_day(event) {
+            if kind == "VTODO" && (all_day(event) || !text(event, "rrule").is_empty()) {
                 write_dt(
                     out,
                     "DTSTART",
                     text(event, "start_at"),
-                    true,
+                    all_day(event),
                     timezone,
                     false,
                 );
@@ -742,6 +742,25 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn recurring_task_keeps_its_local_start_across_dst() {
+        let mut task = json!({
+            "uid": "weekly-task", "component_type": "VTODO",
+            "timezone": "America/New_York", "start_at": "2026-03-02T14:00:00Z",
+            "rrule": "FREQ=WEEKLY;COUNT=3", "exdate": ["2026-03-09T13:00:00Z"]
+        });
+        let ics = render(&task, &[], &[]);
+        let (_, todo) = ics.split_once("BEGIN:VTODO\r\n").unwrap();
+        assert!(todo.contains("DTSTART;TZID=America/New_York:20260302T090000\r\n"));
+        assert!(todo.contains("RRULE:FREQ=WEEKLY;COUNT=3\r\n"));
+        assert!(todo.contains("EXDATE:20260309T130000Z\r\n"));
+
+        task["start_at"] = json!("2026-11-01T06:30:00Z");
+        task["exdate"] = json!([]);
+        let ics = render(&task, &[], &[]);
+        assert!(ics.contains("DTSTART:20261101T063000Z\r\n"));
     }
 
     #[test]

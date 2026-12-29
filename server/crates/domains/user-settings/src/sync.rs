@@ -19,7 +19,9 @@ impl SyncPut {
             return self.opt_in.is_some() && self.window_days.is_none();
         }
         self.opt_in.is_some() == self.window_days.is_some()
-            && self.window_days.is_none_or(|days| days >= 0)
+            && self
+                .window_days
+                .is_none_or(|days| (0..=i64::from(i32::MAX)).contains(&days))
             && self.background.is_some()
             && matches!(self.network.as_deref(), Some("never" | "unmetered" | "any"))
             && matches!(
@@ -91,7 +93,6 @@ pub async fn put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let mailbox = cap.mailbox().get();
-    let window_days = p.window_days.map(|days| days as i32);
     let env = mailbox_envelope(
         cap,
         operation,
@@ -118,7 +119,7 @@ pub async fn put(
                 &mailbox,
                 &device,
                 &p.opt_in,
-                &window_days,
+                &p.window_days,
                 &p.background,
                 &p.network,
                 &p.prefetch,

@@ -330,7 +330,7 @@ struct Delta {
 /// `parseStoreFlags`: returns the delta and whether `.SILENT` was given,
 /// rejecting unknown STORE operators with `BAD` (#227).
 fn parse_store_flags(op: &str, flags: &str) -> Result<(Delta, bool), &'static str> {
-    let op = op.to_uppercase();
+    let op = op.to_ascii_uppercase();
     let silent = op.ends_with(".SILENT");
     let op = op.strip_suffix(".SILENT").unwrap_or(&op);
     let mut d = Delta::default();
@@ -345,11 +345,11 @@ fn parse_store_flags(op: &str, flags: &str) -> Result<(Delta, bool), &'static st
     } else {
         flags
     };
-    if flags.contains(['(', ')']) {
+    if flags.contains(['(', ')']) || flags.starts_with(' ') || flags.ends_with(' ') {
         return Err("BAD Invalid flag list");
     }
     for f in flags.split_ascii_whitespace() {
-        match f.to_uppercase().as_str() {
+        match f.to_ascii_uppercase().as_str() {
             "\\SEEN" => d.seen = true,
             "\\FLAGGED" => d.flagged = true,
             "\\ANSWERED" => d.answered = true,
@@ -667,7 +667,6 @@ fn parse_imap_date(raw: &str) -> Option<String> {
 
 /// RFC 9051 sequence-set with positive numbers and the wildcard.
 fn sequence_set(raw: &str) -> Option<Vec<Range>> {
-    let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
@@ -785,6 +784,14 @@ impl SearchParser {
         };
         self.pos += 1;
         Ok(s.to_string())
+    }
+
+    fn next_atom(&mut self) -> Result<&str, &'static str> {
+        let Some(SearchTok::Atom(atom)) = self.tokens.get(self.pos) else {
+            return Err("BAD Expected atom in SEARCH");
+        };
+        self.pos += 1;
+        Ok(atom)
     }
 
     fn parse_and_list(&mut self, stop_at_rparen: bool) -> Result<String, &'static str> {
@@ -974,8 +981,7 @@ impl SearchParser {
                         }
                     }
                     "LARGER" | "SMALLER" => {
-                        let raw = self.next_string()?;
-                        let Some(sz) = parse_number64(&raw) else {
+                        let Some(sz) = parse_number64(self.next_atom()?) else {
                             return Err("BAD Invalid size in SEARCH");
                         };
                         let n = self.push_param(sz.to_string());
@@ -1003,8 +1009,7 @@ impl SearchParser {
                         Ok(format!("{col} {op} ${n}::date"))
                     }
                     "UID" => {
-                        let raw = self.next_string()?;
-                        let Some(ranges) = sequence_set(&raw) else {
+                        let Some(ranges) = sequence_set(self.next_atom()?) else {
                             return Err("BAD Invalid UID set in SEARCH");
                         };
                         self.headers.ranges += ranges.len();
@@ -1016,12 +1021,12 @@ impl SearchParser {
                         self.has_modseq = true;
                         if matches!(self.tokens.get(self.pos), Some(SearchTok::Quoted(_))) {
                             self.pos += 1;
-                            let kind = self.next_string()?.to_ascii_uppercase();
+                            let kind = self.next_atom()?.to_ascii_uppercase();
                             if !matches!(kind.as_str(), "ALL" | "PRIV" | "SHARED") {
                                 return Err("BAD Invalid MODSEQ entry type");
                             }
                         }
-                        let Some(val) = parse_number64(&self.next_string()?) else {
+                        let Some(val) = parse_number64(self.next_atom()?) else {
                             return Err("BAD Invalid MODSEQ value in SEARCH");
                         };
                         let n = self.push_param(val.to_string());
@@ -1246,11 +1251,11 @@ impl Session {
         }
         // Only peel off the subcommand. Whitespace inside quoted mailbox
         // names and search values belongs to the command-specific parser.
-        let Some((command, rest)) = args.trim_start().split_once(char::is_whitespace) else {
+        let Some((command, rest)) = args.split_once(' ') else {
             self.reply(tag, "BAD Missing arguments");
             return;
         };
-        let rest = rest.trim_start();
+        let rest = rest.trim_start_matches(' ');
         if rest.is_empty() {
             self.reply(tag, "BAD Missing arguments");
             return;
@@ -3465,6 +3470,9 @@ struct StoreRequest {
 }
 
 fn parse_store_args(args: &str) -> Result<StoreRequest, &'static str> {
+    if args.chars().any(|c| c != ' ' && c.is_whitespace()) {
+        return Err("BAD Invalid STORE arguments");
+    }
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 3 {
         return Err("BAD Missing arguments");
@@ -4628,6 +4636,21 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn search_requires_unquoted_numbers_and_uid_sets() {
+        for query in [
+            r#"UID "1:*""#,
+            "UID \u{a0}1:*",
+            r#"LARGER "1""#,
+            r#"SMALLER "1""#,
+            r#"MODSEQ "/flags/test" "all" 1"#,
+            r#"MODSEQ "/flags/test" all "1""#,
+        ] {
+            assert!(parse_search_query(query, 3).is_err(), "{query}");
+        }
+        assert!(parse_search_query(r#"UID 1:* SMALLER 10 MODSEQ "/flags/test" all 1"#, 3).is_ok());
     }
 
     #[test]

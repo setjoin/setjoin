@@ -20,6 +20,13 @@ const impact = {
 };
 
 describe('ImpactCard evidence', () => {
+	it('does not display a pending read as measured zero', async () => {
+		request.mockResolvedValueOnce(response(impact, 202));
+		render(ImpactCard, { props: { policyId: 8, fetchData: true } });
+		expect(await screen.findByTestId('impact-error')).toBeTruthy();
+		expect(screen.queryByTestId('impact-zero-note')).toBeNull();
+	});
+
 	it.each([
 		{ matched: undefined }, { would_block: -1 }, { would_step_up: 0.5 },
 		{ distinct_users: '3' }, { would_block_admins: 1 }, { window: '30d' }
@@ -69,14 +76,26 @@ function confirmButton() {
 	return screen.getByTestId('promote-confirm-btn') as HTMLButtonElement;
 }
 
+it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('does not request impact or promotion for policy %s', async (policyId) => {
+	render(ImpactCard, { props: { policyId, fetchData: true } });
+	render(PromoteDialog, { props: { ...dialogProps(), policyId } });
+	screen.getByTestId('promote-check-impact').click();
+	expect(await screen.findByTestId('impact-error')).toBeTruthy();
+	expect(await screen.findByTestId('promote-impact-error')).toBeTruthy();
+	expect(confirmButton().disabled).toBe(true);
+	expect(request).not.toHaveBeenCalled();
+});
+
 describe('PromoteDialog impact gate', () => {
 	it.each<[number, unknown]>([
 		[200, { ...preview, would_block_users: -1, total: -1 }],
 		[200, { ...preview, shown: 0.5 }],
 		[200, { ...preview, would_block_admins: -1 }],
 		[200, { ...preview, total: 1 }],
+		[200, danger],
 		[202, preview],
 		[409, preview],
+		[409, { ...danger, blocked_users: [{ ...admin, address: 'other@example.test' }] }],
 		[409, { ...danger, would_block_admins: 0, admin_users: [] }],
 		[409, { ...danger, blocked_users: [{ id: 2, address: 'user@example.test', is_admin: false }] }],
 		[409, { ...danger, blocked_users: [{ ...admin, is_admin: 'false' }] }],
@@ -88,6 +107,19 @@ describe('PromoteDialog impact gate', () => {
 		screen.getByTestId('promote-check-impact').click();
 		expect(await screen.findByTestId('promote-impact-error')).toBeTruthy();
 		expect(screen.queryByTestId('promote-safe-banner')).toBeNull();
+		expect(confirmButton().disabled).toBe(true);
+		confirmButton().click();
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it('cannot satisfy typed confirmation with an empty policy name', async () => {
+		request.mockResolvedValueOnce(response(danger, 409));
+		render(PromoteDialog, { props: { ...dialogProps(), policyName: '' } });
+		screen.getByTestId('promote-check-impact').click();
+		const ack = await screen.findByRole('checkbox');
+		ack.click();
+		await tick();
+		expect((ack as HTMLInputElement).checked).toBe(true);
 		expect(confirmButton().disabled).toBe(true);
 		confirmButton().click();
 		expect(request).toHaveBeenCalledTimes(1);
@@ -139,6 +171,44 @@ describe('PromoteDialog impact gate', () => {
 		expect(confirmButton().disabled).toBe(true);
 		confirmButton().click();
 		expect(request).toHaveBeenCalledTimes(2);
+	});
+
+	it('uses the first nonblank error string when a promotion is denied', async () => {
+		request.mockResolvedValueOnce(response(preview)).mockImplementationOnce(async (_path, options) => {
+			const { onError } = options as { onError: (res: Response) => Promise<string> };
+			const denied = response({ hint: {}, detail: '   ', message: 'Policy denied' }, 403);
+			throw new Error(await onError(denied));
+		});
+		const props = dialogProps();
+		render(PromoteDialog, { props });
+		screen.getByTestId('promote-check-impact').click();
+		await screen.findByTestId('promote-safe-banner');
+		confirmButton().click();
+		expect((await screen.findByTestId('promote-error')).textContent).toContain('Policy denied');
+		expect(props.onEnforced).not.toHaveBeenCalled();
+		expect(confirmButton().disabled).toBe(true);
+	});
+
+	it('requires a fresh preview after losing the promotion response', async () => {
+		request.mockResolvedValueOnce(response(preview))
+			.mockRejectedValueOnce(new Error('Response lost'))
+			.mockResolvedValueOnce(response(danger, 409));
+		const props = dialogProps();
+		render(PromoteDialog, { props });
+		screen.getByTestId('promote-check-impact').click();
+		await screen.findByTestId('promote-safe-banner');
+		confirmButton().click();
+		expect(await screen.findByTestId('promote-error')).toBeTruthy();
+		expect(props.onEnforced).not.toHaveBeenCalled();
+		expect(confirmButton().disabled).toBe(true);
+		confirmButton().click();
+		expect(request).toHaveBeenCalledTimes(2);
+		screen.getByTestId('promote-check-impact').click();
+		expect(await screen.findByTestId('promote-danger-admins')).toBeTruthy();
+		expect(request).toHaveBeenLastCalledWith('/admin/conditional-access/policies/8/promote',
+			expect.objectContaining({ body: JSON.stringify({ confirm: false }) }));
+		expect(screen.queryByTestId('promote-error')).toBeNull();
+		expect(confirmButton().disabled).toBe(true);
 	});
 
 	it('does not apply a late promotion completion to a different actor', async () => {

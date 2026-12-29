@@ -595,12 +595,12 @@ pub const SYNC_PUT: SqlContract = SqlContract {
     id: "user_settings.sync_put",
     domain: "user-settings",
     sql: "SELECT offline_device_set_preferences($1::bigint, \
-          $2::bigint, $3::boolean, $4::int, $5::boolean, $6::text, $7::text)::text",
+          $2::bigint, $3::boolean, $4::bigint::int, $5::boolean, $6::text, $7::text)::text",
     params: &[
         Type::INT8,
         Type::INT8,
         Type::BOOL,
-        Type::INT4,
+        Type::INT8,
         Type::BOOL,
         Type::TEXT,
         Type::TEXT,
