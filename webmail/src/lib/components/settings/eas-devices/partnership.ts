@@ -38,17 +38,19 @@ function own<T extends object, K extends keyof T>(row: T, field: K): T[K] | unde
 	return descriptor && Object.hasOwn(descriptor, 'value') ? row[field] : undefined;
 }
 
-/** Copy just the display and decision fields. Never choose between ambiguous targets. */
-function readDevices(devices: readonly EasDevice[] | null): EasDevice[] | null {
+/** Keep individual rows for denial evidence. Only a complete, unique list can supply targets. */
+function readDevices(devices: readonly EasDevice[] | null, rows: EasDevice[]): boolean {
 	try {
-		if (!Array.isArray(devices)) return null;
+		if (!Array.isArray(devices)) return false;
 		const enrollments = new SvelteSet<string>();
 		const ids = new SvelteSet<string>();
-		const rows: EasDevice[] = [];
 		const count = devices.length;
-		for (let i = 0; i < count; i++) {
+		// Visit present slots even after a bad row, without walking holes in a sparse array.
+		for (const key of Object.getOwnPropertyNames(devices)) {
+			const i = Number(key);
+			if (!Number.isInteger(i) || i < 0 || i >= count || String(i) !== key) continue;
 			const row = own(devices as readonly EasDevice[], i);
-			if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+			if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
 			const enrollmentId = own(row, 'enrollmentId');
 			const deviceId = own(row, 'deviceId');
 			const partnership = own(row, 'partnership');
@@ -60,16 +62,15 @@ function readDevices(devices: readonly EasDevice[] | null): EasDevice[] | null {
 				|| typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId)
 				|| !partnership || !partnerships.includes(partnership) || !policyKey || !policies.includes(policyKey)
 				|| typeof previouslyActive !== 'boolean' || typeof revoked !== 'boolean'
-				|| typeof canWipe !== 'boolean') return null;
-			// Keep temporary lookups out of the panel's reactive dependencies.
-			if (untrack(() => enrollments.has(enrollmentId) || ids.has(deviceId))) return null;
+				|| typeof canWipe !== 'boolean') continue;
 			enrollments.add(enrollmentId);
 			ids.add(deviceId);
 			rows.push({ enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe });
 		}
-		return devices.length === count ? rows : null;
+		return devices.length === count && rows.length === count
+			&& untrack(() => enrollments.size === count && ids.size === count);
 	} catch {
-		return null;
+		return false;
 	}
 }
 
@@ -89,7 +90,8 @@ export interface State {
 }
 
 export function reconcile(devices: State['rows'], prior?: State, sameHandler = false): State {
-	const rows = readDevices(devices);
+	const evidence: EasDevice[] = [];
+	const rows = readDevices(devices, evidence) ? evidence : null;
 	const locks = new SvelteMap(prior?.fences);
 	let flow: Flow = { phase: 'idle' };
 	if (sameHandler && rows && (prior?.flow.phase === 'confirming' || prior?.flow.phase === 'sending')) {
@@ -106,11 +108,12 @@ export function reconcile(devices: State['rows'], prior?: State, sameHandler = f
 	}
 	// Losing the request context cannot establish that the command failed.
 	if (prior?.flow.phase === 'sending' && flow !== prior.flow) locks.set(prior.flow.device.enrollmentId, 'uncertain');
-	for (const row of rows ?? []) {
+	for (const row of evidence) {
 		const next = row.revoked ? 'revoked' : row.partnership;
 		if (next !== 'revoked' && next !== 'wipePending' && next !== 'wipeAcknowledged' && next !== 'wiped') continue;
+		const fence = !rows && next !== 'revoked' ? 'uncertain' : next;
 		const known = untrack(() => locks.get(row.enrollmentId));
-		if (!known || fences.indexOf(next) > fences.indexOf(known)) locks.set(row.enrollmentId, next);
+		if (!known || fences.indexOf(fence) > fences.indexOf(known)) locks.set(row.enrollmentId, fence);
 	}
 	return { rows, fences: locks, flow };
 }
