@@ -33,6 +33,7 @@ const reverse = {
 } as const;
 const pickB = { ...pick, actionId: 'pick-b', lineId: 'b', quantity: 2 } as const;
 const shipB = { ...ship, actionId: 'ship-b', lineId: 'b', quantity: 2 } as const;
+const cancelB = { ...cancel, actionId: 'cancel-b', lineId: 'b', quantity: 3 } as const;
 const lifecycle = [
 	[pick, 0, 0], [ship, -3, -3], [cancel, -2, 0], [reverse, 0, 2], [pickB, 0, 0], [shipB, -2, -2]
 ] as const satisfies readonly Step[];
@@ -55,10 +56,10 @@ function projected(input: ErpCardT41Scenario) {
 	return result.projection;
 }
 
-function reject(input: ErpCardT41Scenario) {
+function reject(input: ErpCardT41Scenario, reason?: 'quantity' | 'receipt') {
 	const result = modelErpCardT41(input);
 	expect(result).toStrictEqual({
-		...erpCardT41, status: 'blocked', reason: expect.stringMatching(/^[a-z]+$/), projection: null
+		...erpCardT41, status: 'blocked', reason: reason ?? expect.stringMatching(/^[a-z]+$/), projection: null
 	});
 	expect(Object.isFrozen(result)).toBe(true);
 }
@@ -163,6 +164,46 @@ describe('T41.AC2 picking, shipment, cancellation and independent returns', () =
 			({ actionId, lineId, receiptId })));
 	});
 
+	it('blocks double allocation of the last two units even with distinct accepted receipts', () => {
+		const shared = { ...stock, links: [linkA, { ...linkB, reserved: 1 }] };
+		const reserveA = { ...pick, kind: 'reserve', actionId: 'reserve-a', quantity: 2 } as const;
+		const reserveB = { ...pickB, kind: 'reserve', actionId: 'reserve-b' } as const;
+		for (const [first, second] of [[reserveA, reserveB], [reserveB, reserveA]] as const) {
+			const single = projected({ ...scenario([[first, 2, 0]]), stock: shared });
+			expect(single.stock).toStrictEqual([{ dimensions, opening: 8, free: 0 }]);
+			reject({ ...scenario([[first, 2, 0], [second, 2, 0]]), stock: shared }, 'quantity');
+		}
+	});
+
+	it('blocks a second reservation for fully covered demand even with stock left', () => {
+		const reserve = { ...pick, kind: 'reserve', actionId: 'reserve-a', quantity: 2 } as const;
+		const steps = [[cancelB, -3, 0], [reserve, 2, 0]] as const satisfies readonly Step[];
+		const result = projected(scenario(steps));
+		expect(result.lines[0]).toMatchObject({ pending: 7, reserved: 7 });
+		expect(result.stock[0].free).toBe(1);
+		const extra = { ...reserve, actionId: 'reserve-again', quantity: 1 };
+		reject(scenario([...steps, [extra, 1, 0]]), 'quantity');
+	});
+
+	it('releases only held units once when cancelling every line of a partially reserved order', () => {
+		const cancelA = { ...cancel, quantity: 7 };
+		const steps = [[pick, 0, 0], [cancelA, -5, 0], [cancelB, -3, 0]] as const satisfies readonly Step[];
+		const result = projected(scenario(steps));
+		expect(result.lines).toMatchObject([
+			{ lineId: 'a', pending: 0, reserved: 0, picked: 0, cancelled: 7 },
+			{ lineId: 'b', pending: 0, reserved: 0, picked: 0, cancelled: 3 }
+		]);
+		expect(result.movements.slice(1)).toMatchObject([
+			{ reservationId: 'hold-a', reservationDelta: -5, onHandDelta: 0 },
+			{ reservationId: 'hold-b', reservationDelta: -3, onHandDelta: 0 }
+		]);
+		expect(result.stock).toStrictEqual([{ dimensions, opening: 8, free: 8 }]);
+		reject(scenario([...steps, [{ ...cancelB, actionId: 'cancel-b-again' }, -3, 0]]), 'quantity');
+		for (const delta of [-4, -7]) {
+			reject(scenario([steps[0], [cancelA, delta, 0], steps[2]]), 'receipt');
+		}
+	});
+
 	it('can reserve released stock on another line, only after the release', () => {
 		const reserve = { ...pickB, kind: 'reserve', actionId: 'reserve-b' } as const;
 		const limited = {
@@ -207,7 +248,7 @@ describe('T41.AC2 picking, shipment, cancellation and independent returns', () =
 		reject(scenario([[{ ...pick, kind: 'other' } as unknown as Action, 0, 0]]));
 	});
 
-	it.each([NaN, Infinity, -Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])('rejects unsafe quantity %s', quantity => {
+	it.each([NaN, Infinity, -Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid quantity %s', quantity => {
 		const input = scenario();
 		reject(scenario([[{ ...pick, quantity }, 0, 0]]));
 		reject({ ...input, order: { ...order, lines: [{ ...lineA, ordered: quantity }, lineB] } });
