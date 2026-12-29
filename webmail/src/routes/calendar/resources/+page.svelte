@@ -15,7 +15,8 @@
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const allowed = $derived(!checking && $authenticated && $user?.accountType === 'member'
+	const allowed = $derived(!checking && $authenticated
+		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
 		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar')
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false));
 	const owner = $derived.by(() => {
@@ -42,7 +43,10 @@
 	type Resource = Omit<CalendarResource, 'email'>;
 
 	function readResource(value: unknown): Resource {
-		if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+		if (!value || typeof value !== 'object' || Array.isArray(value)
+			|| !Object.hasOwn(value, 'id') || !Object.hasOwn(value, 'name')
+			|| !Object.hasOwn(value, 'resourceType') || !Object.hasOwn(value, 'bookingPolicy')
+			|| ('capacity' in value && !Object.hasOwn(value, 'capacity'))) throw new Error();
 		const { id, name: rawName, resourceType, bookingPolicy, capacity } = value as Record<string, unknown>;
 		const name = typeof rawName === 'string' ? rawName.replace(/\p{Bidi_Control}/gu, '').trim() : '';
 		if (!isPositiveBigIntId(id) || !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(name)
@@ -56,18 +60,22 @@
 
 	// listResources() cannot forward cancellation or distinguish a missing list from an empty one.
 	async function loadResources(accountId: string, signal: AbortSignal, current: () => boolean) {
-		const { methodResponses } = await jmapCall(
+		const response = await jmapCall(
 			[['CalendarEvent/resourceList', { accountId }, '0']], undefined, signal, current
 		);
 		if (!current()) return;
+		if (!Object.hasOwn(response, 'methodResponses')) throw new Error();
+		const { methodResponses } = response;
 		if (!Array.isArray(methodResponses) || methodResponses.length !== 1
 			|| !Array.isArray(methodResponses[0]) || methodResponses[0].length !== 3) throw new Error();
 		const [method, result, callId] = methodResponses[0];
 		if (method !== 'CalendarEvent/resourceList' || callId !== '0'
+			|| !result || typeof result !== 'object' || Array.isArray(result)
+			|| !Object.hasOwn(result, 'accountId') || !Object.hasOwn(result, 'list')
 			|| result.type !== undefined || result.accountId !== accountId || !Array.isArray(result.list)) {
 			throw new Error();
 		}
-		const resources = result.list.map(readResource);
+		const resources = Array.from(result.list, readResource);
 		if (new SvelteSet(resources.map(resource => resource.id)).size !== resources.length) throw new Error();
 		return { resources, nowMs: Date.now() };
 	}

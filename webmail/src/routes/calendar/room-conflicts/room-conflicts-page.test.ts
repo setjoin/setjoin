@@ -110,6 +110,11 @@ describe('/calendar/room-conflicts', () => {
 		['sign-out', () => authenticated.set(false)],
 		['missing user', () => user.set(null)],
 		['missing account type', () => user.update(u => u && { ...u, accountType: undefined })],
+		['inherited member type', () => user.update(u => {
+			if (!u) return u;
+			const { accountType, ...own } = u;
+			return Object.assign(Object.create({ accountType }), own);
+		})],
 		['guest account', () => user.update(u => u && { ...u, accountType: 'guest' })],
 		['guest session', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['malformed guest flag', () => jmapSession.update(s => s && { ...s, isGuest: null as unknown as boolean })],

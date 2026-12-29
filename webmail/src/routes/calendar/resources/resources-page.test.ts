@@ -197,6 +197,13 @@ describe('/calendar/resources', () => {
 		expect(mocks.jmapCall).toHaveBeenCalledOnce();
 	});
 
+	it('does not read the directory with an inherited member type', () => {
+		mocks.user.set(Object.assign(Object.create({ accountType: 'member' }), { userId: 1 }));
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+	});
+
 	it.each(['primaryAccounts', 'accounts'] as const)('does not read the directory with inherited %s', field => {
 		const { [field]: inherited, ...own } = discovery;
 		mocks.jmapSession.set(Object.assign(Object.create({ [field]: inherited }), own));
@@ -280,13 +287,26 @@ describe('/calendar/resources', () => {
 		expect(mocks.jmapCall).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(['id', 'name', 'resourceType', 'bookingPolicy', 'capacity'] as const)(
+		'rejects the entire directory when a resource inherits %s', async field => {
+			const { [field]: inherited, ...own } = room;
+			const invalid = Object.assign(Object.create({ [field]: inherited }), own);
+			mocks.jmapCall.mockResolvedValueOnce(reply([device, invalid]));
+			render(ResourcesPage);
+			expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
+			expect(screen.queryByRole('region')).toBeNull();
+		}
+	);
+
 	it.each([
 		reply([room], '99'), reply([room, room]), reply([room, null]),
+		reply(Object.assign([room], { length: 2 })),
 		reply([{ ...room, name: ' \u2066 \u2069 ' }]),
 		reply([device, { ...room, name: '\u200b \u200d' }]),
 		reply([device, { ...room, name: '\ufff9\ufffa\ufffb' }]),
 		reply([{ ...room, bookingPolicy: 'unknown' }]), reply([{ ...room, capacity: -1 }]),
 		{ methodResponses: [] },
+		Object.create(reply([room])) as JmapResponse,
 		{ methodResponses: [['CalendarEvent/resourceList', { accountId: '42' }, '0']] },
 		{ methodResponses: [['CalendarEvent/resourceList', { accountId: '42', list: [room] }, '1']] }
 	] satisfies JmapResponse[])('rejects an unverified reply %# without partial results', async response => {
@@ -298,6 +318,9 @@ describe('/calendar/resources', () => {
 
 	it.each([
 		['array-like object', { 0: reply([room]).methodResponses[0], length: 1 }],
+		['inherited account ID', [['CalendarEvent/resourceList', Object.assign(Object.create({ accountId: '42' }), { list: [room] }), '0']]],
+		['inherited list', [['CalendarEvent/resourceList', Object.assign(Object.create({ list: [room] }), { accountId: '42' }), '0']]],
+		['array result', [['CalendarEvent/resourceList', Object.assign([], { accountId: '42', list: [room] }), '0']]],
 		['oversized invocation', [[...reply([]).methodResponses[0], 'extra']]]
 	] as const)('rejects a malformed response envelope (%s)', async (_, methodResponses) => {
 		mocks.jmapCall.mockResolvedValueOnce({ methodResponses } as unknown as JmapResponse);
