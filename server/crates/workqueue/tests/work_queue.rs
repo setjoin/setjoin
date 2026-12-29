@@ -415,7 +415,7 @@ async fn execute_scheduled_action_and_complete_tx_same_tx_atomicity() {
     let Some(db) = Db::for_case("workqueue-sa-atomicity") else {
         return;
     };
-    let owner = db.connect().await.expect("owner connect");
+    let mut owner = db.connect().await.expect("owner connect");
     clean_tables(&owner).await;
 
     let acct = setjoin_conformance::fixture::account(&owner, "wq-sa-atomic")
@@ -546,6 +546,70 @@ async fn execute_scheduled_action_and_complete_tx_same_tx_atomicity() {
         sa_status_expired, "enqueued",
         "expired lease must not invoke handler"
     );
+
+    // Keep the action locked so even a handler that would later roll back
+    // cannot finish. Release only the work row once its live lease lapses.
+    {
+        owner
+            .execute(
+                "UPDATE public.work_items SET lease_expires_at = clock_timestamp() + interval '3 seconds' \
+                 WHERE id = $1 AND locked_by = 'w-atomic' AND claim_generation = $2",
+                &[&item.id, &item.claim_generation],
+            )
+            .await
+            .expect("set short lease");
+        let mut action = owner.transaction().await.expect("action transaction");
+        action
+            .query_one(
+                "SELECT 1 FROM public.scheduled_actions WHERE id = $1::text::uuid FOR UPDATE",
+                &[&sa_id],
+            )
+            .await
+            .expect("lock fixture action");
+        let lock = action.transaction().await.expect("work row savepoint");
+        lock.query_one(
+            "SELECT 1 FROM public.work_items WHERE id = $1 FOR UPDATE",
+            &[&item.id],
+        )
+        .await
+        .expect("lock work row without updating it");
+        let release = async {
+            loop {
+                let waiting: bool = lock
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await
+                    .expect("observe worker lock wait")
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            lock.query_one(
+                "SELECT pg_sleep_until(lease_expires_at) FROM public.work_items WHERE id = $1",
+                &[&item.id],
+            )
+            .await
+            .expect("wait for database expiry");
+            lock.rollback().await.expect("release only the work row");
+        };
+        let backoff = BackoffPolicy::default();
+        let execute = queue.execute_scheduled_action_and_settle(item, "w-atomic", &backoff);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(execute, release)
+        })
+        .await
+        .expect("worker must reject the expired lease before touching the locked action");
+        assert_eq!(
+            result.expect("post-lock fence"),
+            ScheduledActionOutcome::LeaseLost
+        );
+        action.rollback().await.expect("release fixture action");
+    }
     owner
         .execute(
             "UPDATE public.work_items SET lease_expires_at = clock_timestamp() + interval '60 seconds' WHERE id = $1",

@@ -518,10 +518,11 @@ impl WorkQueue {
             .and_then(serde_json::Value::as_str);
 
         // Bind the handler inputs to the locked claim before execution or DLQ.
+        // A lock-only wait can outlast the lease without changing the row.
         let mut tx = self.pool.begin_read_write().await?;
         let live = tx
             .query(
-                "SELECT COALESCE(pg_catalog.pg_input_is_valid($4, 'uuid'), false) \
+                "WITH locked AS MATERIALIZED (SELECT lease_expires_at \
                  FROM public.work_items \
                  WHERE id = $1 \
                    AND status = 'leased' \
@@ -531,7 +532,9 @@ impl WorkQueue {
                              THEN payload->>'scheduled_action_id' END) IS NOT DISTINCT FROM $4 \
                    AND kind = $5 AND attempts = $6 AND max_attempts = $7 \
                    AND lease_expires_at > clock_timestamp() \
-                 FOR UPDATE",
+                 FOR UPDATE) \
+                 SELECT COALESCE(pg_catalog.pg_input_is_valid($4, 'uuid'), false) \
+                 FROM locked WHERE lease_expires_at > clock_timestamp()",
                 &[
                     (&item.id, Type::INT8),
                     (&worker_id, Type::TEXT),
