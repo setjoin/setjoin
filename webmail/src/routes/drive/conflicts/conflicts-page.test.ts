@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { writable } from 'svelte/store';
@@ -303,8 +303,8 @@ describe('/drive/conflicts', () => {
 		expect(button('Review conflict')).toBeDisabled();
 
 		pending.reject(new Error('Merge failed'));
-		await tick();
-		expect(button('Review conflict')).toBeEnabled();
+		await expect(pending.promise).rejects.toThrow('Merge failed');
+		await waitFor(() => expect(button('Review conflict')).toBeEnabled());
 	});
 
 	it('aborts a pending merge on Escape and ignores its late success', async () => {

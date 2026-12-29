@@ -110,7 +110,14 @@
 
 	// Late results belong to the original row. Keep outstanding commands locked across refreshes.
 	const snapshot = $derived(devices);
-	const rows = $derived(validDevices(snapshot) ? snapshot.map(makeRow) : null);
+	let cachedSnapshot: readonly ExchangeMobileDevice[] | null | undefined;
+	let cachedRows: Row[] | null = null;
+	const rows = $derived.by(() => {
+		if (snapshot === cachedSnapshot) return cachedRows;
+		cachedSnapshot = snapshot;
+		cachedRows = validDevices(snapshot) ? snapshot.map(makeRow) : null;
+		return cachedRows;
+	});
 	const pending = new SvelteSet<string>();
 	let selection = $state.raw<{ row: Row; command: Command } | null>(null);
 	const selected = $derived(selection && selection.command === onWipe && rows?.includes(selection.row)

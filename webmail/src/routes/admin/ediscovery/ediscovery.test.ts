@@ -277,8 +277,9 @@ describe('admin eDiscovery', () => {
 	);
 
 	it('does not list cases without an eligible mail-console grant', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grant(['compliance.write', 'mail.export']);
+		await renderAsUser(Page, {}, { isAdmin: true }, {
+			capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['compliance.write', 'mail.export'] } } }
+		});
 		expect(await screen.findByText(/permission/i)).toBeInTheDocument();
 		expect(api.fetch).not.toHaveBeenCalled();
 	});

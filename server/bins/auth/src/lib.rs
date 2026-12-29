@@ -2738,8 +2738,15 @@ mod unit_tests {
         builder.set_subject_name(&name).unwrap();
         builder.set_issuer_name(&name).unwrap();
         builder.set_pubkey(&pkey).unwrap();
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
         builder
-            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .set_not_before(&Asn1Time::from_unix(now - 60).unwrap())
             .unwrap();
         builder
             .set_not_after(&Asn1Time::days_from_now(365).unwrap())
