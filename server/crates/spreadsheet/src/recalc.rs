@@ -484,6 +484,7 @@ enum RuntimeDependency {
 
 #[derive(Clone, Default)]
 struct NameExpansion {
+    reference_only: bool,
     runtime: RuntimeDependency,
     uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
@@ -503,6 +504,7 @@ struct Collected {
     caller: Option<(usize, CellAddr)>,
     in_if_result: bool,
     requires_self: bool,
+    reference_only: bool,
     runtime: RuntimeDependency,
     uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
@@ -1123,7 +1125,10 @@ impl ExpansionContext<'_> {
             let is_lambda =
                 matches!(program, Expr::Call { name, .. } if name.eq_ignore_ascii_case("LAMBDA"));
             self.name_stack.push((name_id, is_lambda));
-            let mut collected = Collected::default();
+            let mut collected = Collected {
+                reference_only: matches!(program, Expr::Reference(_) | Expr::Name(_)),
+                ..Collected::default()
+            };
             let program_base = depth + 1;
             let caller = std::mem::take(&mut self.locals);
             self.collect_expression(program, context_sheet, program_base, &mut collected)?;
@@ -1145,6 +1150,7 @@ impl ExpansionContext<'_> {
                 None
             };
             let expansion = Rc::new(NameExpansion {
+                reference_only: collected.reference_only,
                 runtime: collected.runtime,
                 uses_sheet_layout: collected.uses_sheet_layout,
                 regions: collected.regions,
@@ -1197,6 +1203,7 @@ impl ExpansionContext<'_> {
         output.max_depth = output
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
+        output.reference_only &= expansion.reference_only;
         output.name_cycle |= expansion.name_cycle;
         output.volatile |= expansion.volatile;
         output.runtime = output.runtime.max(expansion.runtime);
@@ -1212,7 +1219,7 @@ impl ExpansionContext<'_> {
             .saturating_mul(2);
         self.collector.charge(merge_cost.max(1))?;
         for &region in &expansion.regions {
-            if output.in_if_result && matches!(program, Expr::Reference(_)) {
+            if output.in_if_result && expansion.reference_only {
                 output.regions.insert(region);
             } else {
                 output.record_region(region);
@@ -3219,6 +3226,32 @@ mod tests {
         book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
         assert!(!book.recalculate_incremental()?.has_cycles());
         book.set_formula(0, addr("A1"), "=IF(B1,Here,42)+Here")?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
+        Ok(())
+    }
+
+    #[test]
+    fn if_defers_self_reads_through_reference_aliases() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_defined_name("Here", "=$A$1")?;
+        book.set_defined_name("Alias", "=Here")?;
+        book.set_defined_name("IndirectAlias", "=Alias")?;
+        book.set_formula(0, addr("A1"), "=IF(B1,IndirectAlias,42)")?;
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate()?.has_cycles());
+        let cycle = CellLocation {
+            sheet_index: 0,
+            address: addr("A1"),
+        };
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(true))?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Number(42.0))
+        );
+        book.set_formula(0, addr("A1"), "=IF(B1,IndirectAlias,42)+Alias")?;
         assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
         Ok(())
     }

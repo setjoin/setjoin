@@ -42,7 +42,8 @@ pub(crate) use crate::date::parse_iso_date;
 use crate::date::ExcelDate;
 use crate::eval::{self, Expr, RefShape};
 use crate::format::HorizontalAlignment;
-use crate::model::{Sheet, Workbook};
+use crate::formula_security_guard::is_suspicious_literal;
+use crate::model::{Sheet, Workbook, MAX_FORMULA_CHARS};
 use crate::pivot::PivotSnapshot;
 use crate::receipt::{hex_lower, Sha256};
 use crate::value::CellValue;
@@ -989,7 +990,6 @@ fn parse_numeric_text(raw: &str) -> NumericText {
 }
 
 const SAFE_INTEGER_LIMIT: u64 = 9_007_199_254_740_991;
-const MAX_FORMULA_CHARS: usize = 8_192;
 
 enum NumericText {
     NotNumber,
@@ -997,14 +997,6 @@ enum NumericText {
     PrecisionLost,
     Integer(i64),
     Decimal(f64),
-}
-
-fn is_suspicious_literal(raw: &str) -> bool {
-    if raw.starts_with('\t') {
-        return true;
-    }
-    let trimmed = raw.trim_start_matches([' ', '\t', '\r', '\n']);
-    matches!(trimmed.chars().next(), Some('=' | '+' | '-' | '@'))
 }
 
 fn literal_text_warning(raw: &str, allow_formulas: bool) -> Option<(ImportWarningKind, String)> {
@@ -1174,7 +1166,7 @@ fn classify_cell(
                 "formula is empty after the leading '='",
             ));
         }
-        if raw.chars().count() > MAX_FORMULA_CHARS {
+        if crate::formula::normalize_formula(raw).chars().count() > MAX_FORMULA_CHARS {
             return Err(csv_diagnostic(
                 row,
                 column,

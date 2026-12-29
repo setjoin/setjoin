@@ -83,6 +83,12 @@ fn child_named<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a
         .find(|child| child.tag_name().name() == name)
 }
 
+fn read_rgb(node: Node<'_, '_>, matchable: &mut bool) -> Option<Rgb> {
+    let color = attr_value(node, "rgb").and_then(Rgb::from_hex);
+    *matchable &= color.is_some() && node.attributes().len() == 1;
+    color
+}
+
 fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
     let mut style = CfStyle::default();
     let mut matchable = true;
@@ -93,13 +99,7 @@ fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
                     match fchild.tag_name().name() {
                         "b" => style.bold = Some(bool_attr(fchild, "val").unwrap_or(true)),
                         "i" => style.italic = Some(bool_attr(fchild, "val").unwrap_or(true)),
-                        "color" => {
-                            if let Some(rgb) = attr_value(fchild, "rgb").and_then(Rgb::from_hex) {
-                                style.font_color = Some(rgb);
-                            } else {
-                                matchable = false;
-                            }
-                        }
+                        "color" => style.font_color = read_rgb(fchild, &mut matchable),
                         _ => matchable = false,
                     }
                 }
@@ -118,8 +118,7 @@ fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
                 if let Some(pattern) = child_named(child, "patternFill") {
                     let color = child_named(pattern, "bgColor")
                         .or_else(|| child_named(pattern, "fgColor"))
-                        .and_then(|c| attr_value(c, "rgb"))
-                        .and_then(Rgb::from_hex);
+                        .and_then(|c| read_rgb(c, &mut matchable));
                     if color.is_none() {
                         matchable = false;
                     }
@@ -320,18 +319,7 @@ impl StyleTable {
                         }
                     }
                     "name" => desc.name = attr_value(child, "val").map(str::to_owned),
-                    "color" => match attr_value(child, "rgb") {
-                        Some(rgb) => match Rgb::from_hex(rgb) {
-                            Some(color) => desc.color = Some(color),
-                            None => desc.matchable = false,
-                        },
-                        None => {
-                            desc.color = None;
-                            if attr_value(child, "indexed").is_some() {
-                                desc.matchable = false;
-                            }
-                        }
-                    },
+                    "color" => desc.color = read_rgb(child, &mut desc.matchable),
                     // Properties the slice neither sets nor interprets are
                     // preserved in the original `font` XML. Marking the font
                     // unmatchable keeps append-only reuse from silently
@@ -362,11 +350,7 @@ impl StyleTable {
                 desc.matchable = true;
                 if attr_value(child, "patternType") == Some("solid") {
                     if let Some(color_node) = child_named(child, "fgColor") {
-                        if let Some(rgb) = attr_value(color_node, "rgb").and_then(Rgb::from_hex) {
-                            desc.solid_rgb = Some(rgb);
-                        } else {
-                            desc.matchable = false;
-                        }
+                        desc.solid_rgb = read_rgb(color_node, &mut desc.matchable);
                     }
                 }
             }
@@ -1363,6 +1347,52 @@ mod tests {
             error.to_string(),
             "invalid spreadsheet package: xl/styles.xml cellXf references a missing font, fill, border or style xf"
         );
+    }
+
+    #[test]
+    fn register_format_does_not_inherit_theme_or_tint() -> Result<()> {
+        let fonts = concat!(
+            r#"<fonts count="3"><font/><font><b/><color theme="4"/></font>"#,
+            r#"<font><color rgb="FFFF0000" tint="0.5"/></font></fonts>"#
+        );
+        let fills = concat!(
+            r#"<fills count="2"><fill><patternFill patternType="none"/></fill>"#,
+            r#"<fill><patternFill patternType="solid"><fgColor rgb="FFFF0000" tint="0.5"/>"#,
+            "</patternFill></fill></fills>"
+        );
+        let dxfs = concat!(
+            r#"<dxfs count="2"><dxf><font><color rgb="FFFF0000" tint="0.5"/></font></dxf>"#,
+            r#"<dxf><fill><patternFill patternType="solid"><bgColor rgb="FFFF0000" tint="0.5"/>"#,
+            "</patternFill></fill></dxf></dxfs>"
+        );
+        let xml = style_sheet(&format!(
+            "{fonts}{fills}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}{dxfs}"
+        ));
+        let mut table = StyleTable::parse(Some(&xml))?;
+        let bold = table.register_format(&CellFormat::general().with_bold())?;
+        assert_eq!(table.xfs[bold as usize].font_id, 3);
+        let red = Rgb::new(255, 0, 0);
+        let plain = table.register_format(
+            &CellFormat::general()
+                .with_font_color(red)
+                .with_fill_color(red),
+        )?;
+        let xf = &table.xfs[plain as usize];
+        assert_eq!((xf.font_id, xf.fill_id), (4, 2));
+        let font = CfStyle {
+            font_color: Some(red),
+            ..CfStyle::default()
+        };
+        let fill = CfStyle {
+            fill_color: Some(red),
+            ..CfStyle::default()
+        };
+        assert_eq!(table.register_dxf(&font)?, 2);
+        assert_eq!(table.register_dxf(&fill)?, 3);
+        let rendered = table.render()?;
+        assert!(rendered.contains(r#"<color theme="4"/>"#));
+        assert_eq!(rendered.matches(r#"tint="0.5""#).count(), 4);
+        Ok(())
     }
 
     #[test]
