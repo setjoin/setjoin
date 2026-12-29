@@ -250,7 +250,7 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 			failures.add('assist-obstruction');
 		}
 		if (!assist.forcedColorsUsable || !atLeast(assist.fontPx, 13)
-			|| !atLeast(assist.lightContrast, 4.5) || !atLeast(assist.darkContrast, 4.5)) {
+			|| ![assist.lightContrast, assist.darkContrast].every(ratio => atLeast(ratio, 4.5) && ratio <= 21)) {
 			failures.add('assist-readability');
 		}
 		const [reply, error] = assist.announcements;

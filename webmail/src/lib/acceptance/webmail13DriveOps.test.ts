@@ -136,6 +136,8 @@ describe('W13 T23 · files, folders and receipts', () => {
 			action: 'restore', irreversible: false, status: 'pending',
 		});
 		const destroy = { action: 'permanent-delete', item: current } as const;
+		const conflicting = { ...destroy, name: 'Other folder' };
+		expect(reviewOperation(trash, conflicting, true)).toBeNull();
 		expect(reviewOperation(trash, destroy, false)).toBeNull();
 		expect(reviewOperation(trash, { ...destroy, item: firstItem(view) }, true)).toBeNull();
 		const review = required(reviewOperation(trash, destroy, true));
@@ -333,7 +335,16 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		const fresh = required(current.data.rows[0]);
 		expect(verifiedLock(current, selected, true, now)).toBeNull();
 		expect(verifiedLock(current, fresh, false, now)).toBeNull();
+		expect(verifiedLock(current, fresh, true, now + 0.5)).toBeNull();
 		expect(verifiedLock(current, fresh, true, Date.parse(lock.expiresAt))).toBeNull();
+		for (const change of [
+			{ acquiredAt: '2024-02-30T09:00:00Z' }, { expiresAt: '2025-02-29T11:00:00Z' },
+			{ acquiredAt: '2024-06-15T10:00:00.000001Z' }
+		]) {
+			const invalid = read(a.target, { ...reply, rows: [{ ...lock, ...change }] });
+			if (invalid.data?.kind !== 'locks') throw new Error('Expected lock observations');
+			expect(verifiedLock(invalid, required(invalid.data.rows[0]), true, now)).toBeNull();
+		}
 		expect(verifiedLock(current, fresh, true, now)).toEqual({ spaceId: '8', nodeId: 12, holderId: 22 });
 	});
 

@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 // #905 Stage 0. All IDs, capabilities, snapshots and receipts are synthetic.
 export const webmail15 = Object.freeze({ enabled: false, mode: 'preview-only' } as const);
 
@@ -78,14 +80,14 @@ const organizing: readonly string[] = ['move_to', 'flag', 'mark_read', 'categori
 const delivery: readonly string[] = ['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'];
 
 export function ruleControls(rule: Rule, writable: boolean) {
-	const sends = rule.actions.some(action => delivery.includes(action.type));
-	const supported = rule.conditions !== null && rule.actions.length > 0
-		&& rule.actions.every(action => organizing.includes(action.type));
+	const complete = rule.actions.length > 0 && [...rule.actions].every(Boolean);
+	const sends = rule.actions.some(action => delivery.includes(action?.type));
+	const supported = rule.conditions !== null && complete && rule.actions.every(action => organizing.includes(action.type));
 	const reason = !writable ? 'permission' : sends ? 'delivery-action'
 		: !supported || !rule.flatEditorLossless ? 'cannot-round-trip' : null;
 	return snapshot({
 		toggleLabel: `Enable rule ${rule.name} #${rule.id}`, checked: rule.enabled,
-		canToggle: writable && (rule.enabled || !sends), reason,
+		canToggle: writable && (rule.enabled || (complete && !sends)), reason,
 		canRestore: writable && rule.restoreVerified && supported && rule.name.trim() !== '',
 		conditions: rule.conditions, actions: rule.actions
 	});
@@ -137,8 +139,8 @@ export type Editor = Readonly<{
 }>;
 
 export function readList(editor: Editor, result: 'loading' | 'failed' | readonly Item[]) {
-	const valid = typeof result !== 'string' && result.every(row => row.kind === editor.kind)
-		&& new Set(result.map(row => row.id)).size === result.length;
+	const valid = typeof result !== 'string' && [...result].every(row => row?.kind === editor.kind)
+		&& new SvelteSet(result.map(row => row.id)).size === result.length;
 	const rows = valid ? [...result].sort(compare) : editor.rows;
 	const phase: Editor['phase'] = valid ? (rows.length ? 'ready' : 'empty') : result === 'loading' ? 'loading' : 'failed';
 	return snapshot({ editor: { ...editor, rows, phase }, retry: phase === 'failed', showCreate: phase === 'empty' });
@@ -186,7 +188,8 @@ export function simulateChange(
 		if (!nameOf(target).trim()) return finish('blocked');
 		if (existing?.kind === 'rule' && ruleControls(existing, true).reason) return finish('blocked');
 		if (target.kind === 'rule' && ruleControls(target, true).reason) return finish('blocked');
-		if (target.kind === 'step' && (!target.actions.length || stepSummary(target).actions.some(a => !a.valid))) {
+		if (target.kind === 'step' && (!target.actions.length || ![...target.actions].every(Boolean)
+			|| stepSummary(target).actions.some(a => !a.valid))) {
 			return finish('blocked');
 		}
 		// EmailTemplate/set upserts by name. Never silently replace another row.
@@ -309,10 +312,11 @@ export function welcomeLayout(observation: Readonly<{
 	const { width, dirty, bodyBottom, caretBottom, test, save, discard } = observation;
 	const controls = [test, save, discard];
 	const clipped = controls.filter(c => ![c.left, c.top, c.width, c.height, c.textWidth].every(Number.isFinite)
-		|| c.width <= 0 || c.height <= 0 || c.left < 0 || c.left + c.width > width
+		|| c.width <= 0 || c.height <= 0 || c.textWidth < 0 || c.left < 0 || c.left + c.width > width
 		|| c.width < c.textWidth || !c.label.trim()).map(c => c.label);
 	const unreachable = (dirty ? controls : [test]).filter(c => !c.reachable).map(c => c.label);
-	const overlaps = controls.some((a, index) => a.top < Math.max(bodyBottom, caretBottom)
+	const bottom = Math.max(bodyBottom, caretBottom);
+	const overlaps = ![bodyBottom, caretBottom].every(Number.isFinite) || controls.some((a, index) => a.top < bottom
 		|| controls.slice(index + 1).some(b => a.left < b.left + b.width && b.left < a.left + a.width
 			&& a.top < b.top + b.height && b.top < a.top + a.height));
 	return snapshot({ clipped: [...clipped], unreachable: [...unreachable], overlaps });

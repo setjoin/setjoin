@@ -317,6 +317,15 @@ describe('T22 reviewed conversations', () => {
 		expect(reviewChat(access, ambiguous, local)?.issues).toEqual(['unavailable']);
 	});
 
+	it('blocks a unique address when its member ID identifies two people', () => {
+		const conflicting = { scope, people: [lee, { ...peer, id: lee.id }] };
+		const review = required(reviewChat(access, conflicting, { ...local, entries: [lee.primary] }));
+		expect(review.issues).toEqual(['unavailable']);
+		expect(review.targets).toEqual([]);
+		const edited = required(chatStep(access, null, { scope, type: 'edit', review }));
+		expect(chatStep(access, edited, { scope, type: 'send' })).toBe(edited);
+	});
+
 	it('refuses mixed or restricted selections without exposing the unavailable record', () => {
 		for (const entry of ['self', 'hidden', 'away', 'guest', 'missing', '123']) {
 			const input = entry === '123' ? entry : entry + '@example.test';

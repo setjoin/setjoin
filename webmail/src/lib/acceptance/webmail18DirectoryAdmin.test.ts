@@ -46,6 +46,16 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 		expect(assessDirectoryRead({ ...identity, tenantId: 2 }, 'available', current, loaded).state).toBe('denied');
 	});
 
+	it('rejects an overflowing page range even when the offset itself is representable', () => {
+		const row = { tenantId: 1, id: 1, subjectId: 23, surface: 'guests', label: 'Guest' } as const;
+		const page = (offset: number) => {
+			const current = { ...request('guests'), offset };
+			return assessDirectoryRead(identity, 'available', current, { request: current, state: 'loaded', rows: [row] });
+		};
+		expect(page(Number.MAX_SAFE_INTEGER - 1)).toMatchObject({ state: 'ready', last: Number.MAX_SAFE_INTEGER });
+		expect(page(Number.MAX_SAFE_INTEGER)).toMatchObject({ state: 'failed', next: 'retry-read' });
+	});
+
 	it('distinguishes configured guest options from effective access for read-only viewers', () => {
 		const profile = { tenantId: 1, id: 3, apps: ['chat'], canPost: true, allowDownload: true,
 			allowMeetCreate: false, allowMeetHost: true, allowNativeShell: false } as const;

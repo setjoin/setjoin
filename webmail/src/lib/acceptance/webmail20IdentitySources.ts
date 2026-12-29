@@ -243,12 +243,12 @@ export function transitionInput(
 ) {
 	const matches = visible.filter(person => person.userId === userId);
 	const person = matches.length === 1 ? matches[0] : undefined;
+	const to = target?.sourceKey ?? 'local';
 	if (!person || !nonblank(userId) || !nonblank(person.sourceKey) || !nonblank(reason) ||
-		(target && (!nonblank(target.sourceKey) || !nonblank(target.linkId) ||
-			target.sourceKey === person.sourceKey))) return null;
+		to === person.sourceKey || (target && (!nonblank(target.sourceKey) || !nonblank(target.linkId)))) return null;
 	return Object.freeze({
 		userId, displayName: person.displayName, reason, from: person.sourceKey,
-		to: target?.sourceKey ?? 'local', targetLinkId: target?.linkId ?? null
+		to, targetLinkId: target?.linkId ?? null
 	});
 }
 

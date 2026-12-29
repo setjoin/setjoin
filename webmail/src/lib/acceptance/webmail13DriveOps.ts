@@ -4,6 +4,7 @@ import type {
 	DriveLockRow, DriveNodeAccess, DrivePreset,
 } from '../drive/api';
 import { effectiveAudience, type ShareRef, type ShareSnapshot } from '../drive/shareAudience';
+import { compareInstants } from './evidenceTime';
 
 export const webmail13 = Object.freeze({ enabled: false } as const);
 
@@ -288,9 +289,9 @@ export function removalStatus(
 }
 
 export function verifiedLock(view: DriveView, selection: Lock, canBreak: boolean, now: number) {
-	if (!canBreak || view.data?.kind !== 'locks' || !view.data.rows.includes(selection) ||
+	if (!canBreak || !Number.isSafeInteger(now) || view.data?.kind !== 'locks' || !view.data.rows.includes(selection) ||
 		!Number.isSafeInteger(selection.nodeId) || selection.nodeId <= 0 ||
-		!(Date.parse(selection.acquiredAt) <= now && now < Date.parse(selection.expiresAt))) return null;
+		!(compareInstants(selection.acquiredAt, now) <= 0 && compareInstants(selection.expiresAt, now) > 0)) return null;
 	return Object.freeze({ spaceId: view.data.spaceId, nodeId: selection.nodeId, holderId: selection.holderId });
 }
 
@@ -312,6 +313,7 @@ type Dialog = Readonly<{
 export function reviewOperation(view: DriveView, operation: Operation, permitted: boolean): Dialog | null {
 	if (!permitted || view.status !== 'ready') return null;
 	const { action } = operation;
+	if ('item' in operation && 'name' in operation) return null;
 	const item = 'item' in operation ? operation.item : null;
 	const name = 'name' in operation ? operation.name : operation.item.name;
 	if (!name.trim()) return null;

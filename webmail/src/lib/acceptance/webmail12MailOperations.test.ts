@@ -245,6 +245,11 @@ describe('W12 T73 · synthetic notification archive', () => {
 
 	it('refuses ambiguous locations, snooze conflicts, duplicate tag IDs and duplicate messages', () => {
 		expect(validMailTags([inbox, ...preserved])).toBe(true);
+		const incomplete = [inbox];
+		incomplete.length = 2;
+		expect(validMailTags(incomplete)).toBe(false);
+		expect(archive([{ ...target, tags: incomplete }], session, archived))
+			.toMatchObject({ outcome: 'invalid', write: null });
 		for (const tags of [
 			[inbox, trash], [inbox, ...preserved, { id: 'scheduled', role: 'scheduled' }],
 			[inbox, { id: 'i', role: null }],
@@ -296,6 +301,18 @@ describe('W12 T73 · synthetic notification archive', () => {
 				write: 'archive', focus: '/inbox?t=m1',
 			});
 		}
+	});
+
+	it('rejects unpaired surrogates without archiving or breaking valid focus links', () => {
+		for (const event of [
+			{ action: 'open', threadId: '\uD800' }, { action: 'archive', messageId: '\uDFFF' }
+		] as const) {
+			expect(notificationClick(mail, event, [], origin, session, archived)).toEqual({
+				items: mail, outcome: 'invalid', write: null, focus: '/inbox?t=',
+			});
+		}
+		const paired = { action: 'reply', threadId: '\uD83D\uDCE8' } as const;
+		expect(notificationClick(mail, paired, [], origin, null, null).focus).toBe('/inbox?t=%F0%9F%93%A8');
 	});
 
 	it('trims message IDs before encoding focus links and leaves blank IDs empty', () => {

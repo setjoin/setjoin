@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	isRecord, readSimulateEvidence, readTraceRows, safePositiveInt
 } from '../components/ca/trace-evidence';
@@ -15,10 +16,10 @@ type Receipt = RiskTarget & Readonly<{ kind: ResetKind; status: number | null }>
 
 /** Snapshot the reviewed selection before the first request. Never expand a filter to new IDs. */
 export function reviewRiskBatch(selection: readonly RiskTarget[], canWrite: boolean) {
-	const ids = new Set(selection.map(row => row.user_id));
-	if (canWrite !== true || !selection.length || ids.size !== selection.length ||
-		selection.some(row => !safePositiveInt(row.user_id) || !row.updated_at.trim() ||
-			!['low', 'medium', 'high'].includes(row.level))) return null;
+	if (canWrite !== true || !selection.length ||
+		[...selection].some(row => !row || !safePositiveInt(row.user_id) || !row.updated_at.trim() ||
+			!['low', 'medium', 'high'].includes(row.level)) ||
+		new SvelteSet(selection.map(row => row.user_id)).size !== selection.length) return null;
 	const targets = selection.map(({ user_id, updated_at, level }) =>
 		Object.freeze({ user_id, updated_at, level }));
 	return Object.freeze({ targets: Object.freeze(targets) });
@@ -58,7 +59,8 @@ export function riskDisposition(
 		succeeded: ids('success'),
 		failed: ids('failed', 'not_found', 'denied'),
 		unconfirmed: ids('unknown', 'skipped'),
-		accessLost: receipts.some(row => row.kind === 'denied')
+		// A misplaced denial still retires the batch, even when it cannot identify a receipt.
+		accessLost: attempts.some(attempt => resetKind(attempt?.status ?? null) === 'denied')
 	});
 }
 
@@ -87,7 +89,8 @@ export function deviceLookup(
 	if (!query && submitted === null) return 'initial';
 	if (!query || query !== submitted) return 'unsubmitted';
 	if (typeof result === 'string') return result;
-	if (!/^[1-9]\d*$/.test(query) || result.some(row => String(row.user_id) !== query)) return 'failed';
+	if (!/^[1-9]\d*$/.test(query) || !safePositiveInt(Number(query)) ||
+		result.some(row => String(row.user_id) !== query)) return 'failed';
 	return result.length ? 'results' : 'empty';
 }
 

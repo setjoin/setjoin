@@ -71,6 +71,9 @@ describe('T28 and T64 – independent status and version observations', () => {
 		expect(firstPage.summary.platforms.map(row => row.count)).toEqual([43, 10, null]);
 		expect(firstPage.summary).toMatchObject({ total: 53, dataAt: { dateTime: first } });
 		expect(firstPage.devices).toMatchObject({ first: 1, last: 50, nextOffset: 50 });
+		const overflow = { ...page, offset: Number.MAX_SAFE_INTEGER - 49 };
+		expect(fleetView(read(summary), read(overflow), context).devices)
+			.toMatchObject({ first: null, last: null, nextOffset: null });
 		const tail = fleetView(read(summary, 'failed'), read({ offset: 50, deviceIds: [51, 52, 53] }), context);
 		expect(tail.summary.retry).toBe(true);
 		expect(tail.devices).toMatchObject({ first: 51, last: 53, nextOffset: null, retry: false });
@@ -161,10 +164,19 @@ describe('T59 and T64 – run receipts', () => {
 			start: 'unconfirmed', busy: true, canStart: false, pollId: null, recheck: true
 		});
 		expect(receiveRuns(unknown, 1, first, { type: 'list', rows: [] })).toBe(unknown);
+		for (const event of [{ type: 'start-failed' }, { type: 'accepted', id: 7 }] as const) {
+			const duplicate = receiveRuns(unknown, 3, later, event);
+			expect(duplicate).toBe(unknown);
+			expect(runView(duplicate, null, true, context).canStart).toBe(false);
+		}
 		const failed = receiveRuns(unknown, 3, later, { type: 'list-failed' });
 		expect(failed.start).toBe('unconfirmed');
 		const mismatched = receiveRuns(failed, 4, later, { type: 'list', rows: [scan] });
 		expect(mismatched.start).toBe('unconfirmed');
+		const incomplete = [{ ...backup, status: 'completed' } as const];
+		incomplete.length = 2;
+		expect(receiveRuns(mismatched, 5, later, { type: 'list', rows: incomplete }))
+			.toMatchObject({ state: 'failed', start: 'unconfirmed' });
 		for (const rows of [[], [{ ...backup, status: 'completed' }]] as const) {
 			const refreshed = receiveRuns(mismatched, 5, later, { type: 'list', rows });
 			expect(runView(refreshed, null, true, context)).toMatchObject({
@@ -226,6 +238,11 @@ describe('isolated restore evidence', () => {
 
 	it('warns only beyond 90 days and never enables a live restore', () => {
 		const boundary = { ...proof, provedAt: '2024-03-17T17:00:00Z' };
+		const next = '2024-06-15T19:00:00.000000001+02:00';
+		expect(restoreView(set, { ...proof, provedAt: next }, first, context).status).toBe('unverified');
+		expect(restoreView(set, boundary, next, context).status).toBe('stale');
+		expect(restoreView(set, { ...boundary, provedAt: '2024-03-17T17:00:00.000001Z' }, next, context)
+			.status).toBe('passed');
 		expect(restoreView(set, boundary, first, context))
 			.toMatchObject({ status: 'passed', drillPassed: true, liveRestoreEnabled: false });
 		expect(restoreView(set, boundary, later, context))

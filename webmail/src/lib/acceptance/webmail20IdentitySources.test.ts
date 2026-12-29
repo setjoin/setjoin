@@ -317,6 +317,9 @@ describe('W20 T44 transition preview and browser handoff', () => {
 		expect(transitionInput([bo], alex.userId, 'Move Alex')).toBeNull();
 		expect(transitionInput([alex, alex], alex.userId, 'Move Alex')).toBeNull();
 		expect(transitionInput([alex], alex.userId, '  ')).toBeNull();
+		const local = { ...alex, sourceKey: 'local' };
+		expect(transitionInput([local], local.userId, 'Move Alex')).toBeNull();
+		expect(transitionInput([alex], alex.userId, 'Move Alex', { sourceKey: 'east', linkId: 'l1' })).toBeNull();
 		const move = transitionInput([alex], alex.userId, 'Move Alex', { sourceKey: 'west', linkId: 'l2' });
 		expect(move).toMatchObject({ from: 'east', to: 'west', targetLinkId: 'l2' });
 		if (!move) throw new Error('Expected a source target');

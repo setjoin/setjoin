@@ -355,7 +355,8 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 		for (const input of inputs) {
 			const email = address(input);
 			const matches = people.filter(person => person.addresses.includes(email));
-			if (matches.length !== 1) {
+			if (matches.length !== 1 || people.some(person =>
+				person !== matches[0] && person.target.id === matches[0].target.id)) {
 				issues.push('unavailable');
 				continue;
 			}

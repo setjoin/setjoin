@@ -114,6 +114,14 @@ describe('per-scenario controlled acceptance', () => {
 		expectPending(draft({ rawResultRef: synthetic.rawResultRef }), 'reused-result');
 	});
 
+	it('withholds both signature targets when a run slot is empty', () => {
+		const evidence = [...draft().evidence];
+		evidence.length += 1;
+		expect(expectPending({ scope, evidence }, 'unknown-layer')).toMatchObject({
+			ownerTarget: null, reviewTarget: null
+		});
+	});
+
 	// #960 testing decision 6 and #1056 require current, repeatable evidence at every layer.
 	it.each([synthetic, device, representative])('rejects a withdrawn or retried $layer run after review', ({ layer }) => {
 		const request = reviewed();

@@ -402,7 +402,7 @@ export function accessFindings(
 	// Monday is bit zero. January 1, 2024 was a Monday.
 	if (!view.groupLabel.trim() || view.weekdays.length !== 7
 		|| !Number.isInteger(dndDays) || dndDays < 0 || dndDays > 127
-		|| view.weekdays.some((day, index) => !day.keyboard
+		|| [...view.weekdays].some((day, index) => day?.keyboard !== true
 			|| day.name !== full.format(Date.UTC(2024, 0, index + 1))
 			|| day.pressed !== Boolean(dndDays & (1 << index)))) issues.push('weekdays');
 	if (view.soundLocale !== active || view.mailLocale !== active) issues.push('option-language');

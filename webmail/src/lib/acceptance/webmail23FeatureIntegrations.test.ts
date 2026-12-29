@@ -164,6 +164,16 @@ describe('W23 T63 Office setup and activation', () => {
 		expect(reviewActivation(updated, 'q1', check, now).target).toBeNull();
 	});
 
+	it('rejects generation overflow on save and activation', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		const last = required(reviewOffice({ ...draft, expectedGeneration: max - 1 }));
+		const final = required(saveOffice(last, manager, { ...configured, generation: max }));
+		expect(saveOffice(required(reviewOffice(final.edit)), manager, { ...configured, generation: max + 1 })).toBeNull();
+		const next = required(reviewActivation(final, 'q1', { ...check, providerGeneration: max }, now).target);
+		expect(required(activateOffice(next, manager, now, { ...receipt, generation: max + 1 },
+			{ ...active, generation: max + 1 })).enabled).toBe(false);
+	});
+
 	it('requires the current passed qualification and checks expiry again at confirmation', () => {
 		expect(reviewActivation(saved, null, null, now)).toEqual({ status: 'pending', target: null });
 		for (const status of ['pending', 'failed', 'expired'] as const) {
@@ -171,7 +181,14 @@ describe('W23 T63 Office setup and activation', () => {
 		}
 		expect(reviewActivation(saved, 'q2', check, now).status).toBe('stale');
 		expect(reviewActivation(saved, 'q1', { ...check, configSha256: 'other' }, now).target).toBeNull();
-		expect(reviewActivation(saved, 'q1', { ...check, expiresAt: 'invalid' }, now).target).toBeNull();
+		for (const expiresAt of ['invalid', '2025-02-29T12:00:00Z', '2025-03-01', '2025-03-01T12:00:00']) {
+			expect(reviewActivation(saved, 'q1', { ...check, expiresAt }, now).target).toBeNull();
+			expect(activateOffice({ ...target, expiresAt }, manager, now, receipt, active)).toBeNull();
+		}
+		const expiresAt = '2024-06-15T01:00:00.000001+01:00';
+		expect(reviewActivation(saved, 'q1', { ...check, expiresAt }, now).status).toBe('passed');
+		expect(reviewActivation(saved, 'q1', check, now + 0.5).target).toBeNull();
+		expect(activateOffice(target, manager, now + 0.5, receipt, active)).toBeNull();
 		expect(activateOffice(target, manager, Date.parse(check.expiresAt), receipt, active)).toBeNull();
 	});
 
