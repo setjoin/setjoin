@@ -415,6 +415,56 @@ mod tests {
     }
 
     #[test]
+    fn inserted_row_repeats_both_headers_only_if_the_kept_row_fits() -> Result<()> {
+        fn check(flow: FlowLayout, expected: &[&[usize]]) -> Result<()> {
+            assert_eq!(flow.pages.len(), expected.len());
+            for (page, &indices) in expected.iter().enumerate() {
+                let fragments = &flow.pages[page].fragments;
+                assert_eq!(fragments.len(), indices.len());
+                for (fragment, &index) in fragments.iter().zip(indices) {
+                    let Fragment::Row(row) = fragment else {
+                        return Err(Invalid("expected a table row"));
+                    };
+                    assert_eq!(row.row, index);
+                    assert_eq!(row.repeated, page > 0 && index < 2);
+                    assert!(!row.continued && !row.continues);
+                    if index == 3 {
+                        assert_eq!(texts(&row.cells[0]), ["X"]);
+                    }
+                    if index == 4 {
+                        assert_eq!(row.rect.height_twips, 420);
+                        assert_eq!(texts(&row.cells[0]), ["B", "C"]);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        // Exercise both uniform rows and the per-line planner at the same height.
+        let separate = paragraph(210, "B") + &paragraph(210, "C");
+        for tail in [separate, paragraph(210, "B\nC")] {
+            let rows = format!(
+                "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p/></w:tc></w:tr>\
+                 <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p/></w:tc></w:tr>\
+                 <w:tr><w:tc>{}</w:tc></w:tr>\
+                 <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>{tail}</w:tc></w:tr>",
+                paragraph(210, "A")
+            );
+            let mut doc = document("", &[1800], &rows)?;
+            assert_eq!(paginate(&doc, 1050)?.pages.len(), 1);
+            doc.insert_row(0, 3, &["X"])?;
+            check(paginate(&doc, 1050)?, &[&[0, 1, 2, 3], &[0, 1, 4]])?;
+
+            // One twip less than two headers plus the intact row must
+            // suppress the entire prefix, never leave a page of copies.
+            check(paginate(&doc, 840)?, &[&[0, 1, 2, 3], &[0, 1, 4]])?;
+            check(paginate(&doc, 839)?, &[&[0, 1, 2], &[0, 1, 3], &[4]])?;
+            assert_eq!(doc.xml().matches("<w:tblHeader/>").count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fixed_grid_wraps_and_carries_merged_text_after_edits() -> Result<()> {
         let right = paragraph(240, "x");
         let rows = row(
