@@ -2618,8 +2618,14 @@ fn calculate(
                     }
                     EvalOutput::Array { rows, cols, values } => {
                         run.check_spill(anchor, rows, cols)?;
-                        if let Some(forced_diag) = forced_overlap_losers.get(&(sheet_index, anchor))
+                        // A newly discovered ghost input can resize this spill.
+                        if forced_overlap_losers
+                            .get(&node.key)
+                            .is_some_and(|d| (d.target_rows, d.target_cols) != (rows, cols))
                         {
+                            forced_overlap_losers.remove(&node.key);
+                        }
+                        if let Some(forced_diag) = forced_overlap_losers.get(&node.key) {
                             next_spill.record_blocked(forced_diag.clone());
                             CellValue::Error("#SPILL!".to_owned())
                         } else {
@@ -2976,6 +2982,20 @@ fn calculate(
             continue;
         }
 
+        // An earlier spill can itself lose a later wave. Retry the evicted
+        // anchor if its recorded crossing no longer has an earlier owner.
+        let forced_count = forced_overlap_losers.len();
+        charge_scan(&mut scan_work, forced_count)?;
+        forced_overlap_losers.retain(|&(sheet, anchor), diag| {
+            diag.blockers
+                .first()
+                .and_then(|&addr| next_spill.ghost_to_anchor.get(&(sheet, addr)))
+                .is_some_and(|&owner| owner < anchor)
+        });
+        if forced_overlap_losers.len() != forced_count {
+            continue;
+        }
+
         for id in blocked {
             let consumers = &dyn_dependents[id];
             let anchor = graph.nodes[id].key;
@@ -3014,8 +3034,10 @@ fn calculate(
     if run.strict() && !final_cycle_cells.is_empty() {
         return Err(RecalcError::Cycle(final_cycle_cells));
     }
-    if graph.nodes.iter().any(|node| node.volatile) {
+    if !final_assignments.is_empty() {
         workbook.invalidate_recalculated_pivots(&final_assignments, &final_spill);
+    }
+    if graph.nodes.iter().any(|node| node.volatile) {
         if let Some(seed) = &mut workbook.calc.random_seed {
             *seed = seed.wrapping_add(1);
         }
@@ -3228,6 +3250,61 @@ mod tests {
             let mut book = Workbook::new();
             book.set_formula(0, addr("A1"), formula)?;
             assert!(book.recalculate()?.has_cycles(), "{formula}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evicted_spill_rechecks_shape_after_discovering_a_ghost_input() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("D1"), "=F4+{1;2;1}")?;
+        book.set_formula(0, addr("F4"), "=0")?;
+        // Initially spans B2:D2. Once D1 spills, D3 shortens it to B2:C2.
+        book.set_formula(0, addr("B2"), "=SEQUENCE(1,3-D3)")?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(book.spill_anchor_of(0, addr("D2")), Some(addr("D1")));
+        assert_eq!(book.spill_anchor_of(0, addr("C2")), Some(addr("B2")));
+        assert_eq!(
+            book.effective_value(0, addr("C2")),
+            Some(&CellValue::Number(2.0))
+        );
+        assert!(book.spill_diagnostic(0, addr("B2")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn evicted_spill_recovers_when_its_blocker_also_loses() -> Result<()> {
+        let mut book = Workbook::new();
+        // The dependencies make B3, C2 and D1 ready in reverse priority.
+        // C2 contests C3 with B3, then loses D2 to D1.
+        for (cell, formula) in [
+            ("D1", "=F4+{1;2}"),
+            ("C2", "=E4+{3,4;5,6}"),
+            ("B3", "={7,8}"),
+            ("E4", "=0"),
+            ("F4", "=0"),
+            ("G4", "=C3+1"),
+        ] {
+            book.set_formula(0, addr(cell), formula)?;
+        }
+        for reopen in [false, true] {
+            if reopen {
+                book = Workbook::from_bytes(&book.to_bytes()?)?;
+            }
+            assert!(!book.recalculate()?.has_cycles());
+            assert_eq!(book.spill_anchor_of(0, addr("D2")), Some(addr("D1")));
+            let blocked = book.spill_diagnostic(0, addr("C2")).unwrap();
+            assert_eq!(blocked.kind, SpillBlockerKind::Overlap);
+            assert_eq!(blocked.blockers, [addr("D2")]);
+            assert!(book.spill_diagnostic(0, addr("B3")).is_none());
+            assert_eq!(book.spill_anchor_of(0, addr("C3")), Some(addr("B3")));
+            for (cell, n) in [("B3", 7.0), ("C3", 8.0), ("G4", 9.0)] {
+                assert_eq!(
+                    book.effective_value(0, addr(cell)),
+                    Some(&CellValue::Number(n))
+                );
+            }
+            assert_eq!(book.recalculate_incremental()?.recalculated, 0);
         }
         Ok(())
     }

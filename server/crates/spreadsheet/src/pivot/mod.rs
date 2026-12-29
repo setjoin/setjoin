@@ -598,8 +598,8 @@ impl Workbook {
         }
     }
 
-    // Volatile recalculation can change inputs or spill into a report without
-    // an edit. Use the pending spill state before it replaces the old one.
+    // Volatile inputs and iteration settings can change results without a
+    // cell edit. Compare pending values and spills before replacing the old ones.
     pub(crate) fn invalidate_recalculated_pivots(
         &mut self,
         assignments: &[((usize, CellAddr), CellValue)],
@@ -1034,6 +1034,43 @@ mod tests {
             .ok_or_else(|| invalid("missing sales chart"))?;
         assert_eq!(chart.version, current(book)?.version);
         Ok(chart)
+    }
+
+    #[test]
+    fn iteration_change_withholds_unlinked_pivot_until_refresh() -> Result<()> {
+        let mut book = charted_sales()?;
+        let input = CellAddr::from_a1("B2")?;
+        book.set_formula(0, input, "B2*0+5")?;
+        let mut other = book.pivot("Sales").unwrap().definition().clone();
+        other.name = "Unlinked".into();
+        other.anchor = CellAddr::from_a1("A6")?;
+        book.add_pivot(other)?;
+        book.refresh_pivot("Unlinked")?;
+        let first = book.pivot("Unlinked").unwrap().current().unwrap().clone();
+        assert_eq!(first.records[0][1], CellValue::Error("#VALUE!".into()));
+
+        book.set_iteration_settings(crate::IterationSettings {
+            iterate: true,
+            ..Default::default()
+        })?;
+        book.recalculate_incremental()?;
+        assert_eq!(book.effective_value(0, input), Some(&Number(5.0)));
+        assert_eq!(
+            sales_chart(&book)?.series[0].points[0].value,
+            PlotValue::Number(25.0)
+        );
+        let pivot = book.pivot("Unlinked").unwrap();
+        assert!(pivot.stale() && pivot.current().is_none());
+        assert_eq!(pivot.previous(), Some(&first));
+        assert_eq!(pivot.version(), first.version);
+        assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+
+        book.refresh_pivot("Unlinked")?;
+        let fresh = book.pivot("Unlinked").unwrap().current().unwrap();
+        assert_eq!(fresh.grid[&(vec![], vec![])], [Number(25.0)]);
+        assert_eq!(fresh.version, sales_chart(&book)?.version);
+        book.to_bytes()?;
+        Ok(())
     }
 
     #[test]

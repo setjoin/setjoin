@@ -73,11 +73,24 @@ pub(super) fn group(book: &Workbook, v: &CellValue, group: Option<&Grouping>) ->
     }
     let n = number(v).ok_or_else(|| invalid("non-numeric grouped item"))?;
     if let Grouping::Numeric { origin, width } = g {
-        let index = ((n - origin) / width).floor();
-        if !index.is_finite() || index.abs() > 9_007_199_254_740_991.0 {
+        const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
+        let mut index = ((n - origin) / width).floor();
+        if !index.is_finite() || index.abs() > MAX_INDEX {
             return Err(invalid("bucket overflow"));
         }
-        return Item::new(CellValue::Number(index.mul_add(*width, *origin)));
+        let edge = |i: f64| i.mul_add(*width, *origin);
+        // Subtraction or division can round across an integer boundary.
+        // Check membership against the same endpoints used as bucket keys.
+        if n < edge(index) {
+            index -= 1.0;
+        } else if n >= edge(index + 1.0) {
+            index += 1.0;
+        }
+        let lower = edge(index);
+        if index.abs() > MAX_INDEX || !(lower <= n && n < edge(index + 1.0)) {
+            return Err(invalid("bucket overflow"));
+        }
+        return Item::new(CellValue::Number(lower));
     }
     let (year, month, day) = book.serial_day(n)?;
     let s = match g {
@@ -85,10 +98,15 @@ pub(super) fn group(book: &Workbook, v: &CellValue, group: Option<&Grouping>) ->
         Grouping::Quarter => format!("{year}-Q{}", (month - 1) / 3 + 1),
         Grouping::Month => format!("{year}-{month:02}"),
         Grouping::Day => format!("{year}-{month:02}-{day:02}"),
-        Grouping::Hour => format!(
-            "{year}-{month:02}-{day:02} {:02}",
-            ((n.fract() * 86_400.0).round() as u32 % 86_400) / 3600
-        ),
+        Grouping::Hour => {
+            let seconds = (n.fract() * 86_400.0).round() as u32;
+            if seconds == 86_400 {
+                let (y, m, d) = book.serial_day(n.floor() + 1.0)?;
+                format!("{y}-{m:02}-{d:02} 00")
+            } else {
+                format!("{year}-{month:02}-{day:02} {:02}", seconds / 3600)
+            }
+        }
         Grouping::Numeric { .. } => return Err(invalid("numeric grouping")),
     };
     Item::new(CellValue::Text(s))
@@ -460,6 +478,40 @@ mod tests {
         );
         assert_eq!(a.result(Function::Count), CellValue::Number(5.));
         assert_eq!(a.result(Function::CountNums), CellValue::Number(3.));
+    }
+
+    #[test]
+    fn numeric_bins_respect_half_open_edges_after_rounding() -> Result<()> {
+        let book = Workbook::new();
+        for (origin, width) in [(-1.0, 1.0), (0.0, 2.0)] {
+            let bin = Grouping::Numeric { origin, width };
+            for (input, expected) in [(-f64::from_bits(1), -width), (-0.0, 0.0), (0.0, 0.0)] {
+                let item = group(&book, &CellValue::Number(input), Some(&bin))?;
+                assert_eq!(item.value(), &CellValue::Number(expected));
+            }
+        }
+        let bin = Grouping::Numeric {
+            origin: 0.0,
+            width: 0.1,
+        };
+        // The displayed lower bound must map back to its own bucket.
+        let edge = CellValue::Number(4.3);
+        assert_eq!(group(&book, &edge, Some(&bin))?.value(), &edge);
+        Ok(())
+    }
+
+    #[test]
+    fn rounded_hour_carries_midnight_into_the_next_serial_day() -> Result<()> {
+        let book = Workbook::new();
+        for (serial, expected) in [
+            (59.999_99, "1900-02-28 23"),
+            (59.999_999, "1900-02-29 00"),
+            (60.999_999, "1900-03-01 00"),
+        ] {
+            let item = group(&book, &CellValue::Number(serial), Some(&Grouping::Hour))?;
+            assert_eq!(item.caption(), expected);
+        }
+        Ok(())
     }
 
     #[test]
