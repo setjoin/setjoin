@@ -635,8 +635,18 @@ fn choose_visual_line_end(
     kinsoku: bool,
     tab_interval: Option<i32>,
 ) -> usize {
+    let wrap = |line: &[Glyph]| {
+        let mut end = choose_line_end(line, 0, available, kinsoku);
+        // An oversized glyph or Kinsoku extension can stop before hanging
+        // spaces. Keep them and any attached marks on this line so they
+        // cannot create a whitespace-only continuation page.
+        while end < line.len() && (line[end].is_space || is_combining_kana_mark(line[end].ch)) {
+            end += 1;
+        }
+        end
+    };
     let Some(interval) = tab_interval else {
-        return choose_line_end(glyphs, 0, available, kinsoku);
+        return wrap(glyphs);
     };
     let mut x = 0i64;
     let mut advance = |glyph: &mut Glyph| {
@@ -649,7 +659,7 @@ fn choose_visual_line_end(
     let overflow = glyphs.iter_mut().position(|glyph| {
         advance(glyph) > available && !glyph.is_space && !is_combining_kana_mark(glyph.ch)
     });
-    let end = choose_line_end(glyphs, 0, available, kinsoku);
+    let end = wrap(glyphs);
     // Kinsoku can extend past the first overflowing glyph.
     if let Some(index) = overflow {
         for glyph in glyphs[..end].iter_mut().skip(index + 1) {
