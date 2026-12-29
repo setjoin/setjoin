@@ -126,7 +126,7 @@ fn unreserved(b: u8) -> bool {
 }
 
 // Restricted URI components. Reject incomplete escapes and encoded control bytes.
-fn component(value: &str) -> bool {
+fn scan_component(value: &str, mut emit: impl FnMut(char)) -> bool {
     let mut bytes = value.bytes();
     while let Some(b) = bytes.next() {
         if b == b'%' {
@@ -134,14 +134,26 @@ fn component(value: &str) -> bool {
             let (Some(high), Some(low)) = (digit(), digit()) else {
                 return false;
             };
-            if !(0x20..=0x7e).contains(&(high * 16 + low)) {
+            let decoded = high * 16 + low;
+            if !(0x20..=0x7e).contains(&decoded) {
                 return false;
             }
-        } else if !unreserved(b) {
+            emit(char::from(decoded as u8));
+        } else if unreserved(b) {
+            emit(char::from(b));
+        } else {
             return false;
         }
     }
     !value.is_empty()
+}
+
+fn component(value: &str) -> bool {
+    scan_component(value, |_| {})
+}
+
+fn valid_port(port: &str) -> bool {
+    port.bytes().all(|b| b.is_ascii_digit()) && matches!(port.parse::<u16>(), Ok(1..))
 }
 
 fn valid_host(host: &str) -> bool {
@@ -181,13 +193,13 @@ fn valid_postgres_uri(text: &str) -> bool {
     } else {
         authority
     };
-    let host = if let Some((host, port)) = endpoint.split_once(':') {
-        if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..)) {
+    let (host, mut has_port) = if let Some((host, port)) = endpoint.split_once(':') {
+        if !valid_port(port) {
             return false;
         }
-        host
+        (host, true)
     } else {
-        endpoint
+        (endpoint, false)
     };
     if !valid_host(host) {
         return false;
@@ -195,11 +207,33 @@ fn valid_postgres_uri(text: &str) -> bool {
     let Some((database, query)) = path.split_once('?') else {
         return component(path);
     };
-    component(database)
-        && query.split('&').all(|pair| {
-            pair.split_once('=')
-                .is_some_and(|(name, value)| component(name) && component(value))
-        })
+    if !component(database) {
+        return false;
+    }
+    let mut decoded = Zeroizing::new(String::with_capacity(query.len()));
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        decoded.clear();
+        if !scan_component(name, |ch| decoded.push(ch.to_ascii_lowercase())) {
+            return false;
+        }
+        match decoded.as_str() {
+            "host" | "hostaddr" => return false,
+            "port" if has_port => return false,
+            "port" => {
+                decoded.clear();
+                if !scan_component(value, |ch| decoded.push(ch)) || !valid_port(&decoded) {
+                    return false;
+                }
+                has_port = true;
+            }
+            _ if !component(value) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Only the current generation and at most one retiring generation are retained.
