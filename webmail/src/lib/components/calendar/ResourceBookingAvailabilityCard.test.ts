@@ -213,6 +213,20 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(screen.getByRole('radio', { name: /10:00:00\.250.*10:00:00\.750/ })).toBeEnabled();
 	});
 
+	it('withholds endpoints that would be truncated in the room clock', async () => {
+		const exact = { ...first, id: 'exact', start: '2026-12-03T09:00:00.250000Z' };
+		const { onSelect } = setup([
+			{ ...first, start: '2026-12-03T09:00:00.250001Z' },
+			{ ...second, end: '2026-12-03T10:30:00.0000001Z' },
+			exact
+		]);
+		const invalid = screen.getAllByRole('radio', { name: /Invalid time.*Unknown/ });
+		expect(invalid).toHaveLength(2);
+		for (const radio of invalid) expect(radio).toBeDisabled();
+		await fireEvent.click(screen.getByRole('radio', { name: /09:00:00\.250.*Available/ }));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(exact);
+	});
+
 	it('distinguishes the two local times during a daylight saving fallback', () => {
 		setup([
 			{ ...first, start: '2027-11-07T05:00:00Z', end: '2027-11-07T05:30:00Z' },

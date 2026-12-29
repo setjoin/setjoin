@@ -23,8 +23,9 @@
 	export type BookingStatus = 'available' | 'tentative' | 'conflict' | 'approval_required' | 'declined';
 
 	function parseInstant(value: string): number {
+		// Date.parse drops sub-millisecond digits that would still be sent on selection.
 		if (typeof value !== 'string' ||
-			!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return NaN;
+			!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3}0*)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return NaN;
 		// Check the written day before applying its offset. Date.parse rolls February 30 into March.
 		const day = value.slice(0, 10);
 		const midnight = Date.parse(day);

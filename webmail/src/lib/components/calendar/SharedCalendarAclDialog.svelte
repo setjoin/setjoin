@@ -17,7 +17,7 @@
 		open = false,
 		calendarName = '',
 		entries,
-		canManage,
+		canManage: managementGrant,
 		onSave,
 		onClose
 	}: {
@@ -29,6 +29,7 @@
 		onClose: () => void;
 	} = $props();
 
+	const canManage = $derived(managementGrant === true);
 	const copy = $derived({
 		en: {
 			limited: 'Limited details',

@@ -263,6 +263,19 @@ describe('AvailabilityResults', () => {
 		expect(screen.getAllByRole('button')).toHaveLength(2);
 	});
 
+	it('withholds suggestions when every window omits the last named participant', async () => {
+		const window = result.windows[0];
+		const people = [window.people[0], { ...window.people[0], index: 1 }];
+		const { rerender } = render(AvailabilityResults, {
+			result: { ...result, windows: [{ ...window, people }] },
+			labels: ['Organizer', 'Peer'], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		expect(screen.getAllByRole('button')).toHaveLength(2);
+		await rerender({ result });
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it('withholds suggestions when a result collection is missing', async () => {
 		const { rerender } = render(AvailabilityResults, {
 			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
