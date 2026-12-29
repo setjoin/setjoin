@@ -141,6 +141,10 @@ pub fn valid_offline_window(value: &str) -> bool {
     matches!(value, "7d" | "30d" | "90d" | "180d" | "365d" | "all")
 }
 
+fn view_payload(prefs: &str) -> String {
+    format!("view.put:{prefs}")
+}
+
 /// Store the validated preferences document in the actor's row.
 pub async fn view_put(
     factory: &TxFactory,
@@ -149,7 +153,7 @@ pub async fn view_put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let env = user_envelope(user, operation, prefs);
+    let env = user_envelope(user, operation, &view_payload(prefs));
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -240,6 +244,10 @@ pub async fn newsletter_get(
     )))
 }
 
+fn newsletter_payload(patch: &str) -> String {
+    format!("newsletter.put:{patch}")
+}
+
 pub async fn newsletter_put(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -247,7 +255,7 @@ pub async fn newsletter_put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let env = user_envelope(user, operation, patch);
+    let env = user_envelope(user, operation, &newsletter_payload(patch));
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -362,7 +370,15 @@ pub async fn signature_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{signature_payload, undo_delay_int};
+    use super::{newsletter_payload, signature_payload, undo_delay_int, view_payload};
+
+    #[test]
+    fn view_replacement_and_newsletter_merge_bind_distinct_commands() {
+        let document = r#"{"bundleNewsletters":false}"#;
+        assert_ne!(view_payload(document), newsletter_payload(document));
+        assert_ne!(view_payload(document), view_payload("{}"));
+        assert_ne!(newsletter_payload(document), newsletter_payload("{}"));
+    }
 
     #[test]
     fn signature_payload_distinguishes_html_and_text_edits() {

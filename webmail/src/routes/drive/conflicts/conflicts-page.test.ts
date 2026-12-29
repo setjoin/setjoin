@@ -282,6 +282,33 @@ describe('/drive/conflicts', () => {
 		expect(onResolve).toHaveBeenCalledOnce();
 	});
 
+	it('keeps both completed copies locked on a reused head until the queue confirms it is empty', async () => {
+		const { queue, current, onResolve } = mountQueue();
+		const names = [current.copyName, 'Notes (3).txt'];
+		for (const name of names) {
+			current.copyName = name;
+			queue.set({ ...scope, current });
+			await tick();
+			await fireEvent.click(button('Review conflict'));
+			expect(screen.getByRole('dialog')).toHaveTextContent(name);
+			await fireEvent.click(button('Save a copy'));
+			expect(button('Review conflict')).toBeDisabled();
+		}
+		for (const name of names) {
+			current.copyName = name;
+			queue.set({ ...scope, current });
+			await tick();
+			expect(button('Review conflict')).toBeDisabled();
+		}
+		expect(onResolve).toHaveBeenCalledTimes(2);
+
+		queue.set({ ...scope, current: null });
+		await tick();
+		queue.set({ ...scope, current });
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+	});
+
 	it.each(['discovery', 'authentication'])('keeps a completed copy locked across a gap in %s', async event => {
 		const { queue, current, onResolve } = mountQueue();
 		await fireEvent.click(button('Review conflict'));

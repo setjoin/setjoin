@@ -1,6 +1,9 @@
 use futures_util::future::BoxFuture;
 use hickory_resolver::{lookup::Lookup, net::NetError, proto::rr::RData, TokioResolver};
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnsType {
     Txt,
@@ -21,6 +24,14 @@ pub trait Dns: Send + Sync {
         kind: DnsType,
         name: &'a str,
     ) -> BoxFuture<'a, Result<Vec<String>, DnsError>>;
+
+    /// SPF exists (RFC 7208 §5.7) requires an A record even for IPv6 clients.
+    fn has_a_record<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+        Box::pin(async move {
+            let addresses = self.lookup(DnsType::Ip, name).await?;
+            Ok(addresses.iter().any(|v| v.parse::<Ipv4Addr>().is_ok()))
+        })
+    }
 }
 pub struct SystemDns {
     resolver: TokioResolver,
@@ -62,6 +73,21 @@ impl SystemDns {
     }
 }
 impl Dns for SystemDns {
+    fn has_a_record<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+        Box::pin(async move {
+            let name = format!("{}.", name.trim_end_matches('.'));
+            let lookup = self.resolver.ipv4_lookup(name);
+            match tokio::time::timeout(Self::LOOKUP_TIMEOUT, lookup).await {
+                Ok(Ok(records)) => Ok(records
+                    .answers()
+                    .iter()
+                    .any(|r| matches!(r.data, RData::A(_)))),
+                Ok(Err(e)) if e.is_no_records_found() => Ok(false),
+                _ => Err(DnsError::Temporary),
+            }
+        })
+    }
+
     fn lookup<'a>(
         &'a self,
         kind: DnsType,

@@ -135,6 +135,8 @@
 		// Polling needs both credentials. An expired lobby also needs a new key to restart.
 		if (!Number.isSafeInteger(res?.requestId) || res.requestId <= 0 || res.requestId === previousId
 			|| typeof res.secret !== 'string' || !res.secret.trim()
+			// Headers can preserve control bytes forbidden in HTTP field values (RFC 9110 §5.5).
+			|| /[^\t\x20-\x7e\x80-\xff]/u.test(res.secret)
 			|| new Headers({ [meetApi.LOBBY_SECRET_HEADER]: res.secret }).get(meetApi.LOBBY_SECRET_HEADER) !== res.secret) {
 			throw new Error('Invalid guest join response');
 		}

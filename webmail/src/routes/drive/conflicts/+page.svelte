@@ -59,8 +59,10 @@
 	let reviewing = $state(false);
 	let completed = $state.raw<{
 		session: NonNullable<typeof session>;
-		head: WeakRef<NonNullable<DriveConflictSnapshot['current']>>;
-		target: Pick<NonNullable<DriveConflictSnapshot['current']>, 'kind' | 'fileName' | 'copyName'>;
+		targets: {
+			head: WeakRef<NonNullable<DriveConflictSnapshot['current']>>;
+			target: Pick<NonNullable<DriveConflictSnapshot['current']>, 'kind' | 'fileName' | 'copyName'>;
+		}[];
 	}>();
 	let revoked = $state(false);
 
@@ -107,11 +109,13 @@
 	const current = $derived(session && snapshot && session.owner === snapshot.owner
 		&& session.generation === snapshot.authGeneration && session.revision === snapshot.discoveryRevision
 		? snapshot.current : undefined);
-	// Read each publication even when the host reuses the same mutable head.
-	const resolved = $derived(!!current && !!completed && !!session && session.login === completed.session.login
+	const completedTargets = $derived(completed && session && session.login === completed.session.login
 		&& session.owner === completed.session.owner && session.generation === completed.session.generation
-		&& snapshot?.current === completed.head.deref() && current.kind === completed.target.kind
-		&& current.fileName === completed.target.fileName && current.copyName === completed.target.copyName);
+		? completed.targets : []);
+	// Read each publication even when the host reuses the same mutable head.
+	const resolved = $derived(!!current && completedTargets.some(({ head, target }) =>
+		snapshot?.current === head.deref() && current.kind === target.kind
+		&& current.fileName === target.fileName && current.copyName === target.copyName));
 </script>
 
 <div class="conflicts">
@@ -144,7 +148,9 @@
 								const target = { kind: head.kind, fileName: head.fileName, copyName: head.copyName };
 								await head.onResolve(resolution, signal);
 								if (!signal.aborted && reviewing && session === active && head === current) {
-									completed = { session: active, head: new WeakRef(head), target };
+									const targets = completedTargets.filter(entry => entry.head.deref() !== undefined);
+									targets.push({ head: new WeakRef(head), target });
+									completed = { session: active, targets };
 								}
 							}}
 							onClose={() => reviewing = false}

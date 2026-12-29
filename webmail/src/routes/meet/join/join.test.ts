@@ -692,6 +692,8 @@ describe('guest waiting controls (#897)', () => {
 		{ requestId: 1, secret: null },
 		{ requestId: 1, secret: '  ' },
 		{ requestId: 1, secret: '1\n2' },
+		{ requestId: 1, secret: '1\u001f2' },
+		{ requestId: 1, secret: '1\u007f2' },
 		{ requestId: 1, secret: '1 ' },
 	])('keeps the form editable without polling for invalid join response %#', async (invalid) => {
 		guestJoinRequest.mockResolvedValueOnce(invalid).mockResolvedValueOnce(request(2));
@@ -709,7 +711,7 @@ describe('guest waiting controls (#897)', () => {
 		expect(guestPoll).toHaveBeenCalledOnce();
 	});
 
-	it.each([request(1), { requestId: 2, secret: '' }, { requestId: 2, secret: '2\r3' }])(
+	it.each([request(1), { requestId: 2, secret: '' }, { requestId: 2, secret: '2\r3' }, { requestId: 2, secret: '2\u007f3' }])(
 		'keeps the expired lobby retryable after an unusable replacement %#', async (invalid) => {
 			guestJoinRequest.mockResolvedValueOnce(request(1)).mockResolvedValueOnce(invalid)
 				.mockResolvedValueOnce(request(3));
