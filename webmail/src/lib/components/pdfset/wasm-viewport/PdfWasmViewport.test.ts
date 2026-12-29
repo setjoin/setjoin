@@ -70,6 +70,18 @@ describe('viewport admission', () => {
 		expect(viewportModel({ ...ready, textLayer }).status).toBe('invalid');
 	});
 
+	it('rejects a text layer that grows past the run limit during validation', () => {
+		const textLayer = Array.from({ length: 2048 }, () => run);
+		textLayer[0] = {
+			...run,
+			get text() {
+				textLayer.push(run);
+				return run.text;
+			}
+		};
+		expect(viewportModel({ ...ready, textLayer }).status).toBe('invalid');
+	});
+
 	it.each([
 		{ true_burn: false }, { true_burn: 1 }, { true_burn: 'true' },
 		{ faux_redaction_count: 1 }, { faux_redaction_count: -1 }, { faux_redaction_count: '0' },
