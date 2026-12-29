@@ -91,6 +91,9 @@ impl Intercept for OfficeRoute {
                 return problem(404, "file not found", &c, request_id.clone());
             }
             if r.method() == Method::POST && contents {
+                if !put_file_override(r.headers()) {
+                    return problem(400, "invalid PutFile override", &c, request_id);
+                }
                 let token = token.to_owned();
                 return put_file(r, c, factory, p, token, store).await;
             }
@@ -327,6 +330,11 @@ impl hyper::body::Body for ChunkBody {
             .as_mut()
             .poll_next(cx)
     }
+}
+
+fn put_file_override(headers: &hyper::HeaderMap) -> bool {
+    let mut values = headers.get_all("x-wopi-override").iter();
+    values.next().is_some_and(|value| value == "PUT") && values.next().is_none()
 }
 
 async fn put_file(
@@ -1035,10 +1043,28 @@ fn provider_id(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::put_file_response;
+    use super::{put_file_override, put_file_response};
     use http_body_util::BodyExt;
     use hyper::StatusCode;
     use serde_json::{json, Value};
+
+    #[test]
+    fn put_file_requires_one_unambiguous_put_override() {
+        use hyper::{header::HeaderValue, HeaderMap};
+        let mut headers = HeaderMap::new();
+        assert!(!put_file_override(&headers));
+        for value in ["", "LOCK", "PUT, LOCK"] {
+            headers.insert("x-wopi-override", HeaderValue::from_static(value));
+            assert!(!put_file_override(&headers));
+        }
+        headers.insert("x-wopi-override", HeaderValue::from_static("PUT"));
+        assert!(put_file_override(&headers));
+        for extra in ["PUT", "LOCK"] {
+            let mut duplicate = headers.clone();
+            duplicate.append("x-wopi-override", HeaderValue::from_static(extra));
+            assert!(!put_file_override(&duplicate));
+        }
+    }
 
     #[tokio::test]
     async fn branched_save_and_replay_keep_the_receipt_without_advertising_a_version() {

@@ -445,6 +445,7 @@ async fn process<'a>(
         // Only an unambiguous successful Provision ACK may consume a wipe.
         // Other commands never need to buffer their bodies while blocked.
         let action = if provisioning {
+            let _ = crate::eas_handler::policy_header(&request)?;
             read(&mut request, provision::MAX_PROVISION_BYTES)
                 .await
                 .and_then(|bytes| provision::Request::decode(&bytes).map_err(|_| BAD))
@@ -1079,6 +1080,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provision_validates_headers_without_denying_a_device_seeking_renewal() -> TestResult {
+        use provision::{PolicyStatus::Applied, Request::*, Response::*};
+        let mut device = active()?;
+        for (keys, status) in [(&["02"][..], 400), (&["2", "2"], 403)] {
+            let mut request = post("Provision", "")?;
+            request.headers_mut().remove("x-ms-policykey");
+            for &key in keys {
+                request
+                    .headers_mut()
+                    .append("x-ms-policykey", HeaderValue::from_static(key));
+            }
+            let reply = ON
+                .handle(
+                    crate::eas_handler::unread(request),
+                    Some(session(&mut device)),
+                    unexpected,
+                )
+                .await;
+            assert!(body(reply, status).await?.is_empty());
+            assert_eq!(device.state(), provision::State::Active);
+        }
+
+        let mut context = session(&mut device);
+        context.evidence.encrypted = Some(false);
+        let offer = RequestPolicy.encode().map_err(diagnostic)?;
+        let reply = ON
+            .handle(post("Provision", offer)?, Some(context), unexpected)
+            .await;
+        assert_eq!(
+            provision::Response::decode(&body(reply, 200).await?),
+            Ok(PolicyOffer(PolicyKey(3), POLICY.provision))
+        );
+        assert_eq!(device.state(), provision::State::TempPolicyKey);
+        let ack = AckPolicy(PolicyKey(3), Applied).encode().map_err(diagnostic)?;
+        let request = post("Provision", ack)?;
+        let reply = ON
+            .handle(request, Some(session(&mut device)), unexpected)
+            .await;
+        assert_eq!(
+            provision::Response::decode(&body(reply, 200).await?),
+            Ok(Provisioned(PolicyKey(4)))
+        );
+        assert_eq!(device.state(), provision::State::Active);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wipe_preempts_missing_key_and_bad_body_until_explicit_ack() -> TestResult {
         let mut device = active()?;
         let mut context = session(&mut device);
@@ -1090,6 +1138,18 @@ mod tests {
             provision::Response::decode(&body(reply, 200).await?),
             Ok(provision::Response::RemoteWipe)
         );
+        let ack = provision::Request::AckRemoteWipe { success: true }
+            .encode()
+            .map_err(diagnostic)?;
+        let mut request = post("Provision", ack)?;
+        request
+            .headers_mut()
+            .append("x-ms-policykey", HeaderValue::from_static("3"));
+        let reply = ON
+            .handle(request, Some(session(&mut device)), unexpected)
+            .await;
+        assert!(body(reply, 403).await?.is_empty());
+        assert_eq!(device.state(), provision::State::WipePending);
         for (success, expected) in [
             (false, provision::Response::RemoteWipe),
             (true, provision::Response::WipeAcked),
