@@ -147,6 +147,42 @@ fn transitive_licenses_are_checked_even_for_allowlisted_packages() {
 }
 
 #[test]
+fn office_inventory_and_ticket_1521_apache_only_diagnostic_are_distinct() {
+    // OFFICE.md § PdfSet Phase B documents the current MIT-compatible guard.
+    // #1521's literal Apache-2.0-only reading is a diagnostic pending a decision.
+    // The Python guard exercises these same rows in --self-test. Each row
+    // includes two resolutions of the same normalized transitive package.
+    let cases: Vec<(&str, [String; 3])> =
+        serde_json::from_str(include_str!("pdf_wasm_license_cases.json")).expect("license cases");
+    let mut outcomes = std::collections::BTreeSet::new();
+    let names = [CORE.name, "pdf-font", "PDF_FONT"];
+    for (outcome, licenses) in cases {
+        outcomes.insert(outcome);
+        let graph = [0, 1, 2].map(|i| ResolvedDependency {
+            name: names[i],
+            spdx: &licenses[i],
+            ..CORE
+        });
+        let expected = if outcome == "office_only" {
+            Ok(())
+        } else {
+            Err(DependencyError::License)
+        };
+        assert_eq!(
+            validate_dependencies(&names[..2], &graph).map(|_| ()),
+            expected,
+            "{licenses:?}"
+        );
+        let apache_only = graph.iter().all(|dep| dep.spdx == "Apache-2.0");
+        assert_eq!(apache_only, outcome == "ticket_only", "{licenses:?}");
+    }
+    assert_eq!(
+        outcomes,
+        std::collections::BTreeSet::from(["office_only", "ticket_only", "neither"])
+    );
+}
+
+#[test]
 fn even_an_approved_build_requires_explicit_phase_b_opt_in() {
     let policy = HostConfig::default().validate().expect("offline policy");
     let editable = PdfAdmissionOutcome::SafeEditable;
