@@ -361,7 +361,7 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
         if !scheme.eq_ignore_ascii_case(u.scheme())
             || authority.is_empty()
             || authority.contains(['@', '\\'])
-            || uri.chars().any(char::is_control)
+            || uri.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return None;
         }
@@ -440,6 +440,24 @@ mod tests {
         assert!(redirect_error(&client, &format!("{callback}#section"), "code").is_some());
         let client = registered(true, "http://localhost/cb?tag=%23#section");
         assert!(redirect_error(&client, callback, "code").is_some());
+    }
+
+    #[test]
+    fn pathless_loopback_redirects_reject_trailing_spaces() {
+        use super::{redirect_error, Client};
+
+        let registered = |uri: &str| Client {
+            id: "native".into(),
+            redirects: vec![uri.into()],
+            scopes: vec![],
+            grants: vec![],
+            public: true,
+        };
+        let client = registered("http://localhost");
+        let callback = "http://localhost:3456";
+        assert_eq!(redirect_error(&client, callback, "code"), None);
+        assert!(redirect_error(&client, "http://localhost:3456 ", "code").is_some());
+        assert!(redirect_error(&registered("http://localhost "), callback, "code").is_some());
     }
 
     #[test]
