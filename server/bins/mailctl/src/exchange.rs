@@ -370,9 +370,9 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             .as_i64()
             .is_some_and(|g| generation.checked_add(1).is_some_and(|next| g >= next));
         if artifact.get("error").is_some()
-            || artifact
-                .get("runId")
-                .is_some_and(|v| v.as_i64() != Some(id))
+            || ["runId", "run_id"]
+                .into_iter()
+                .any(|key| artifact.get(key).is_some_and(|v| v.as_i64() != Some(id)))
             || artifact
                 .get("stored")
                 .is_some_and(|v| v.as_bool() != Some(true))

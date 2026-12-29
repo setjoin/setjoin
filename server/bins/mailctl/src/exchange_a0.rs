@@ -137,9 +137,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let kind = f.get("kind");
         let decision = f.get("decision");
-        if (kind == "handling" && !matches!(decision, "accepted" | "rejected"))
-            || (kind == "decision-use" && !matches!(decision, "go" | "no-go" | "defer"))
-        {
+        if !valid_decision(kind, decision) {
             return Err("invalid receipt kind or decision".into());
         }
         if !text(f.get("organization"), 256)
@@ -201,14 +199,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let raw = crate::offline::bounded(f.get("receipt"), 16 << 20)?;
         let mut receipt: Receipt = decode(&raw).map_err(|e| format!("decode A0 receipt: {e}"))?;
-        let valid_decision = (receipt.receipt_kind == "handling"
-            && matches!(receipt.decision.as_str(), "accepted" | "rejected"))
-            || (receipt.receipt_kind == "decision-use"
-                && matches!(receipt.decision.as_str(), "go" | "no-go" | "defer"));
         if receipt.schema_version != "setjoin.exchange.a0.receipt/v0"
             || receipt.importable
             || receipt.signature_status != "unsigned_customer_attestation"
-            || !valid_decision
+            || !valid_decision(&receipt.receipt_kind, &receipt.decision)
             || !crate::identity_checks::hex(&receipt.receipt_id, 64)
             || !crate::identity_checks::hex(&receipt.report_digest, 64)
             || !text(&receipt.organization, 256)
@@ -277,6 +271,12 @@ fn raw_facts<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Box<serde_json::value::RawValue>>, D::Error> {
     <Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(d).map(Some)
+}
+fn valid_facts(facts: Option<&serde_json::value::RawValue>) -> bool {
+    // Report serialization checks the raw facts inside the document, rows array and row.
+    facts.is_some_and(|v| {
+        crate::offline::strict_at_depth::<serde_json::Value>(v.get().as_bytes(), 3).is_ok()
+    })
 }
 fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
     // Preserve signed facts in their original key order. A0
@@ -359,7 +359,7 @@ fn input(path: &str) -> Result<(Input, String), Failure> {
                 return Err(format!("invalid status {:?} for {}", p.status, p.capability_id).into())
             }
         }
-        if p.facts.is_none() {
+        if !valid_facts(p.facts.as_deref()) {
             return Err(format!("probe {} facts must be valid JSON", p.capability_id).into());
         }
     }
@@ -576,6 +576,12 @@ struct Receipt {
     signature_status: String,
     importable: bool,
 }
+fn valid_decision(kind: &str, decision: &str) -> bool {
+    matches!(
+        (kind, decision),
+        ("handling", "accepted" | "rejected") | ("decision-use", "go" | "no-go" | "defer")
+    )
+}
 fn valid_report(r: &Report) -> Result<(), Failure> {
     let registry: serde_json::Value = serde_json::from_slice(REGISTRY).unwrap();
     let caps = registry["capabilities"].as_array().unwrap();
@@ -631,7 +637,7 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
             )
             .into());
         }
-        if row.facts.is_none() {
+        if !valid_facts(row.facts.as_deref()) {
             return Err(format!("invalid report row facts for {}", row.capability_id).into());
         }
     }

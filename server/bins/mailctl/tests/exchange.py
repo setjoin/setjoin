@@ -155,6 +155,46 @@ def upload(case, got, raw, doc):
 
 def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
+    attest = fixtures["c-exchange-a0-attest"]
+    args = attest["args"]
+    kind = args.index("--kind")
+    for replacement in ([], ["--kind", "unknown"], ["--kind", "decision-use"]):
+        invalid_args = [*args[:kind], *replacement, *args[kind + 2 :]]
+        failed(
+            observe(binary, dict(attest, args=invalid_args)),
+            "invalid receipt kind or decision",
+            files={"receipt.json": None},
+        )
+    decision_args = args.copy()
+    decision_args[kind + 1] = "decision-use"
+    decision_args[args.index("--decision") + 1] = "defer"
+    decision = dict(attest, args=decision_args)
+    a0(decision, observe(binary, decision))
+
+    def with_facts(case, facts):
+        ((name, raw),) = case["files"].items()
+        raw = compact(json.loads(raw))
+        assert raw.count('{"servers":2}') == 1
+        return dict(case, files={name: raw.replace('{"servers":2}', facts)})
+
+    report = fixtures["c-exchange-a0-report"]
+    for facts in ('{"servers":2,"servers":3}', "[" * 62 + "0" + "]" * 62):
+        for action in ("validate", "report"):
+            case = with_facts(fixtures[f"c-exchange-a0-{action}"], facts)
+            failed(
+                observe(binary, case),
+                "probe EX-A0-TOPOLOGY facts must be valid JSON",
+                files=dict.fromkeys(case.get("capture_files", [])) or None,
+            )
+        failed(
+            observe(binary, with_facts(attest, facts)),
+            "receipt requires a valid non-importable A0/v0 report",
+            files={"receipt.json": None},
+        )
+    for facts in ('{"z":null,"a":2}', "[" * 61 + "0" + "]" * 61):
+        case = with_facts(report, facts)
+        a0(case, observe(binary, case))
+
     for action, usage in (
         ("preflight", "[--offline] [--doctor] [--json] [--write-config <new-file>]"),
         ("sample", "--output <new-dir> [--json]"),
@@ -200,7 +240,13 @@ def check_assessment_boundaries(binary, observe, cases):
         code=10,
     )
     artifact = {"runId": receipt["id"], "runGeneration": generation + 1}
-    for committed in (artifact, dict(artifact, runGeneration=generation + 2)):
+    reducer_artifact = {"run_id": receipt["id"], "runGeneration": generation + 1}
+    for committed in (
+        artifact,
+        reducer_artifact,
+        dict(artifact, run_id=receipt["id"]),
+        dict(artifact, runGeneration=generation + 2),
+    ):
         imported = dict(case, responses=[run, {"body": compact(committed)}])
         upload(imported, observe(binary, imported), raw, json.loads(raw))
     invalid = "IMPORT-004: server returned an invalid artifact receipt"
@@ -216,6 +262,11 @@ def check_assessment_boundaries(binary, observe, cases):
         (compact(dict(artifact, error="denied")), 10, invalid),
         (compact(dict(artifact, stored=False)), 10, invalid),
         (compact(dict(artifact, runId=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(reducer_artifact, run_id=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(reducer_artifact, run_id=str(receipt["id"]))), 10, invalid),
+        (compact(dict(reducer_artifact, run_id=None)), 10, invalid),
+        (compact(dict(artifact, run_id=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(reducer_artifact, runId=receipt["id"] + 1)), 10, invalid),
         (compact(dict(artifact, runGeneration=generation)), 10, invalid),
         (compact(dict(artifact, runGeneration=generation - 1, stored=True)), 10, invalid),
         (compact(dict(artifact, runGeneration=str(generation + 1))), 10, invalid),

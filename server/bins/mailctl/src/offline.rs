@@ -141,6 +141,13 @@ pub(super) fn utc_second(s: &str) -> bool {
 }
 
 pub(super) fn strict<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    strict_at_depth(raw, 0)
+}
+
+pub(super) fn strict_at_depth<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    depth: usize,
+) -> Result<T, String> {
     use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
     struct Depth(usize);
     impl<'de> DeserializeSeed<'de> for Depth {
@@ -191,7 +198,7 @@ pub(super) fn strict<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, St
         }
     }
     let mut d = serde_json::Deserializer::from_slice(raw);
-    Depth(0)
+    Depth(depth)
         .deserialize(&mut d)
         .map_err(|e| json_diagnostic(&e))?;
     d.end().map_err(|_| "multiple JSON values".to_owned())?;
