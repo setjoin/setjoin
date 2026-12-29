@@ -1043,11 +1043,7 @@ fn preview_response(
         };
         size = size.saturating_add(chunk_size);
     }
-    let range = r
-        .headers()
-        .get("range")
-        .and_then(|h| h.to_str().ok())
-        .filter(|s| !s.is_empty());
+    let range = crate::routes::get_range(r);
     let bounds = if let Some(raw) = range {
         match single_range(raw, size) {
             Some(v) => v,
@@ -1130,7 +1126,9 @@ fn preview_response(
         },
     );
     let mut out = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    *out.body_mut() = PreviewStream(std::sync::Mutex::new(Box::pin(stream))).boxed();
+    if r.method() == hyper::Method::GET {
+        *out.body_mut() = PreviewStream(std::sync::Mutex::new(Box::pin(stream))).boxed();
+    }
     out.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/pdf"),
@@ -1235,6 +1233,50 @@ mod response_projection {
     use crate::response_projection::*;
     use serde_json::json;
     use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[tokio::test]
+    async fn preview_ignores_range_on_head_only() -> Result<(), crate::BoxError> {
+        use hyper::body::Body as _;
+        use hyper::{Method, Request, StatusCode};
+
+        let store = std::sync::Arc::new(crate::blob_store::S3Store::new(
+            "https://storage.invalid",
+            "preview",
+            "fixture",
+            "fixture",
+        )?);
+        let preview = json!({"manifest":[{"storageRef":"part","size":8}]});
+        let reply = |method: Method, range: &'static str| {
+            let mut request = Request::new(crate::Body::default());
+            *request.method_mut() = method;
+            request
+                .headers_mut()
+                .insert("range", hyper::header::HeaderValue::from_static(range));
+            super::preview_response(
+                &request,
+                &preview,
+                store.clone(),
+                &context(),
+                REQUEST_ID.into(),
+            )
+        };
+        for range in ["bytes=2-3", "bytes=9-"] {
+            let head = reply(Method::HEAD, range);
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers()["content-length"], "8");
+            assert!(!head.headers().contains_key("content-range"));
+            assert!(head.body().is_end_stream());
+        }
+        let get = reply(Method::GET, "bytes=2-3");
+        assert_eq!(get.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(get.headers()["content-range"], "bytes 2-3/8");
+        assert_eq!(get.headers()["content-length"], "2");
+        assert_eq!(
+            reply(Method::GET, "bytes=9-").status(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn chunk_upload_preserves_the_acl_retry_code() {

@@ -138,10 +138,7 @@ pub(super) async fn serve(
     let range = if consuming {
         None
     } else {
-        r.headers()
-            .get("range")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
+        crate::routes::get_range(&r)
     };
     let (start, end, ranged) = if let Some(range) = range {
         match single_range(range, size) {
@@ -175,15 +172,8 @@ pub(super) async fn serve(
     if let Ok(v) = length.to_string().parse() {
         response.headers_mut().insert("content-length", v);
     }
-    let mut body = stream(store, &vm["manifest"], start, end, ranged);
-    if r.method() == hyper::Method::HEAD {
-        while let Some(frame) = body.frame().await {
-            if frame.is_err() {
-                break;
-            }
-        }
-    } else {
-        *response.body_mut() = body;
+    if r.method() == hyper::Method::GET {
+        *response.body_mut() = stream(store, &vm["manifest"], start, end, ranged);
     }
     response
 }

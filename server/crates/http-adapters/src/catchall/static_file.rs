@@ -31,11 +31,9 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
     };
-    let Some(selected) = website::choose(
-        &asset,
-        header("accept-encoding"),
-        !header("range").is_empty(),
-    ) else {
+    let mut range = crate::routes::get_range(r).unwrap_or_default();
+    let Some(selected) = website::choose(&asset, header("accept-encoding"), !range.is_empty())
+    else {
         let mut reply = plain(r, c, 406, "");
         reply.headers_mut().remove("content-type");
         return reply;
@@ -138,7 +136,6 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         );
     }
     let total = meta.len();
-    let mut range = header("range");
     if !header("if-range").is_empty()
         && !(header("if-range") == etag
             || date("if-range").is_some_and(|date| secs(date) == secs(modified)))

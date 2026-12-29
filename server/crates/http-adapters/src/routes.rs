@@ -13,6 +13,18 @@ use crate::Body;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+pub(crate) fn get_range(request: &Request<Body>) -> Option<&str> {
+    if request.method() != hyper::Method::GET {
+        return None;
+    }
+    request
+        .headers()
+        .get(hyper::header::RANGE)?
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 /// Attach the route's worker credential and retain its runtime membership listener.
 pub fn with_admin_worker(
     factory: &setjoin_authz::principals::TxFactory,

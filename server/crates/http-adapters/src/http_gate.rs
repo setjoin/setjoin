@@ -48,6 +48,14 @@ pub(crate) fn has_all_device_proof_headers(headers: &HeaderMap) -> bool {
         .all(|h| headers.contains_key(*h))
 }
 
+pub(crate) fn duplicate_authorization(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .nth(1)
+        .is_some()
+}
+
 /// Restores already-observed frames and errors ahead of an unconsumed remainder
 /// stream so a `proof_body` probe never truncates or drops trailers/errors (B6).
 struct ChainedBody {
@@ -319,6 +327,9 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
         requires_session: bool,
     ) -> BoxFuture<'a, Result<Option<GateAdmission>, Response<Body>>> {
         Box::pin(async move {
+            if duplicate_authorization(req.headers()) {
+                return Err(unauthorized_challenge(req.headers(), &ctx.identity));
+            }
             let token = token::presented(req.headers());
             if token.is_none() && !req.headers().contains_key(header::AUTHORIZATION) {
                 if requires_session {
@@ -970,5 +981,19 @@ mod tests {
             )
             .await
             .is_none());
+
+        let mut duplicate = req;
+        duplicate.headers_mut().append(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer fixture"),
+        );
+        for required in [false, true] {
+            let result = adapter
+                .admit_http(&mut duplicate, &ctx, ProtocolSurface::Http, required)
+                .await;
+            assert!(matches!(result, Err(response)
+                if response.status() == hyper::StatusCode::UNAUTHORIZED
+                    && response.headers().contains_key(header::WWW_AUTHENTICATE)));
+        }
     }
 }

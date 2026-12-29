@@ -239,6 +239,9 @@ impl DavBasicAuth {
         r: &mut Request<Body>,
         c: &RequestContext,
     ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+        if crate::http_gate::duplicate_authorization(r.headers()) {
+            return Err((GateDenial::InvalidCredential, None));
+        }
         let body_bytes = capture_device_proof_body(r).await;
         let full_path = r
             .uri()
@@ -747,16 +750,25 @@ mod tests {
         };
         let req = Request::get("/dav/cal")
             .header(hyper::header::AUTHORIZATION, "Basic dXNlcjpzZWNyZXQ=")
-            .body(http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed())
+            .body(
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|n| match n {})
+                    .boxed(),
+            )
             .unwrap();
         let denials = vec![
-            GateDenial::ThreatRejected { delay: std::time::Duration::ZERO },
+            GateDenial::ThreatRejected {
+                delay: std::time::Duration::ZERO,
+            },
             GateDenial::InvalidCredential,
             GateDenial::SessionRevoked,
             GateDenial::DenylistUnavailable,
             GateDenial::TokenBindingFailed,
             GateDenial::SignInFrequencyExpired,
-            GateDenial::DeviceComplianceFailed { title: "noncompliant", detail: "update" },
+            GateDenial::DeviceComplianceFailed {
+                title: "noncompliant",
+                detail: "update",
+            },
             GateDenial::DeviceRevoked,
             GateDenial::DeviceLockdown,
             GateDenial::PolicyBlocked {
@@ -765,7 +777,10 @@ mod tests {
                 terms_id: 1,
                 correlation_id: None,
             },
-            GateDenial::StepUpRequired { reason: "mfa".into(), correlation_id: None },
+            GateDenial::StepUpRequired {
+                reason: "mfa".into(),
+                correlation_id: None,
+            },
             GateDenial::EntitlementDenied("calendar".into()),
             GateDenial::CsrfOrOriginRejected,
             GateDenial::EdgeRateLimited,
@@ -778,7 +793,8 @@ mod tests {
             GateDenial::GuestRefused,
         ];
         for d in denials {
-            let r1 = map_dav_denial(ProtocolSurface::CalDav, &tx, &req, &ctx, d.clone(), None).await;
+            let r1 =
+                map_dav_denial(ProtocolSurface::CalDav, &tx, &req, &ctx, d.clone(), None).await;
             assert!(r1.status().as_u16() >= 400);
             let r2 = map_drive_native_denial(&req, &ctx, d.clone(), true).await;
             assert!(r2.status().as_u16() >= 400);
@@ -807,6 +823,20 @@ mod tests {
             threat: None,
             kerberos: Some(Arc::new(NoKrb)),
         };
-        let _gate = dav.build_gate(&tx, Arc::new(NoKeys), "https://iss.test");
+        let gate = dav.build_gate(&tx, Arc::new(NoKeys), "https://iss.test");
+        let mut duplicate = req;
+        duplicate
+            .headers_mut()
+            .append(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
+        for surface in [
+            ProtocolSurface::CalDav,
+            ProtocolSurface::CardDav,
+            ProtocolSurface::DriveNativeToken,
+        ] {
+            let result = dav
+                .run_surface_gate(&gate, Some(&tx), surface, &mut duplicate, &ctx)
+                .await;
+            assert!(matches!(result, Err((GateDenial::InvalidCredential, None))));
+        }
     }
 }
