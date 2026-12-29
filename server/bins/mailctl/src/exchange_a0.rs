@@ -1,6 +1,10 @@
 //! Non-importable concierge evidence; no backend is constructed.
 use crate::client::Failure;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use setjoin_contracts::json::Object;
 const REGISTRY: &[u8] = include_bytes!("exchange_a0_registry_v0.json");
+pub(super) const INVALID_RETENTION: &str = "--retention-days must be an integer in 0..3650";
 pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "registry" {
         let f = crate::flags::parse("exchange-a0 registry", args, &["output"], &[], false);
@@ -148,14 +152,17 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
                 "organization, actor, or purpose contains invalid or excessive text".into(),
             );
         }
+        if !f.set("retention-days") {
+            return Err("--retention-days is required".into());
+        }
         let days = f
             .get("retention-days")
             .parse::<i64>()
-            .map_err(|_| "--retention-days is required")?;
-        if !crate::offline::utc_second(f.get("issued-at")) || !(0..=3650).contains(&days) {
-            return Err(
-                "issued-at must be canonical UTC RFC3339 and retention-days must be 0..3650".into(),
-            );
+            .ok()
+            .filter(|days| (0..=3650).contains(days))
+            .ok_or(INVALID_RETENTION)?;
+        if !crate::offline::utc_second(f.get("issued-at")) {
+            return Err("issued-at must be canonical UTC RFC3339".into());
         }
         let raw = crate::offline::bounded(f.get("report"), 16 << 20)?;
         let report: Report = decode(&raw).map_err(|e| format!("decode A0 report: {e}"))?;
@@ -264,7 +271,9 @@ struct Input {
     collector_version: String,
     registry_digest: String,
     collected_at: String,
+    #[serde(deserialize_with = "object_source")]
     source: Source,
+    #[serde(deserialize_with = "object_records")]
     probes: Option<Vec<Probe>>,
 }
 fn text(s: &str, max: usize) -> bool {
@@ -281,15 +290,41 @@ fn valid_facts(facts: Option<&serde_json::value::RawValue>) -> bool {
         crate::offline::strict_at_depth::<serde_json::Value>(v.get().as_bytes(), 3).is_ok()
     })
 }
+fn object_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Source, D::Error> {
+    let raw = <&RawValue>::deserialize(d)?;
+    decode(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+}
+fn object_records<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    Option::<Vec<&RawValue>>::deserialize(d)?
+        .map(|records| {
+            records
+                .into_iter()
+                .map(|raw| decode(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+                .collect()
+        })
+        .transpose()
+}
 fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
-    // Preserve signed facts in their original key order. A0
-    // permits duplicate typed fields (last wins), unlike its V1 successor.
-    if let Ok(value) = serde_json::from_slice(raw) {
+    if let Ok(Object(value)) = serde_json::from_slice::<Object<T>>(raw) {
         return Ok(value);
     }
-    let value: serde_json::Value =
+    // A0 permits duplicate typed fields (last wins). Collapse only this object's
+    // fields so facts keep their original order and duplicate keys for validation.
+    let fields: std::collections::BTreeMap<String, &RawValue> =
         serde_json::from_slice(raw).map_err(|e| crate::offline::json_diagnostic(&e))?;
-    serde_json::from_value(value).map_err(|e| crate::offline::json_diagnostic(&e))
+    let normalized = serde_json::to_vec(&fields).map_err(|e| e.to_string())?;
+    serde_json::from_slice::<Object<T>>(&normalized)
+        .map(|Object(value)| value)
+        .map_err(|e| {
+            let message = crate::offline::json_diagnostic(&e);
+            message
+                .split(" at line ")
+                .next()
+                .unwrap_or(&message)
+                .to_owned()
+        })
 }
 fn input(path: &str) -> Result<(Input, String), Failure> {
     let raw = crate::offline::bounded(path, 16 << 20)?;
@@ -393,9 +428,11 @@ struct Report {
     input_digest: String,
     row_set_digest: String,
     generated_at: String,
+    #[serde(deserialize_with = "object_source")]
     source: Source,
     complete: i64,
     expected: i64,
+    #[serde(deserialize_with = "object_records")]
     rows: Option<Vec<Row>>,
 }
 #[derive(serde::Serialize)]
