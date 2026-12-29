@@ -1049,6 +1049,23 @@ fn resource_limits_fail_closed_before_editing_and_without_output() {
 }
 
 #[test]
+fn drive_prefixed_entries_are_rejected_before_part_lookup() {
+    use setjoin_office_docx::mail_merge::{parse_xlsx, MailMergeError, XlsxOptions};
+
+    for path in ["X:/item.xml", "x:item.xml"] {
+        let package = raw_stored_zip(&[(path.to_owned(), b"<x/>".to_vec())]);
+        assert!(matches!(
+            Document::open(&package),
+            Err(OpenError::UnsafeEntryName(name)) if name == path
+        ));
+        assert!(matches!(
+            parse_xlsx(&package, &XlsxOptions::new("Sheet1")),
+            Err(MailMergeError::UnsafeEntryName(name)) if name == path
+        ));
+    }
+}
+
+#[test]
 fn duplicate_unsafe_and_zip_container_details_are_rejected() {
     // Duplicate entry names: the normal writer refuses them, so craft a
     // stored-entry ZIP; the reader must reject the ambiguity instead of picking one.
