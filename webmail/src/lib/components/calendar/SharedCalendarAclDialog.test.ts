@@ -287,6 +287,22 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: sam, role: 'free_busy' }]);
 	});
 
+	it('keeps a saved removal through unrelated rerenders and the next full-list save', async () => {
+		const { onSave, rerender } = setup();
+		onSave.mockImplementationOnce(async () => { await rerender({ onClose: vi.fn() }); });
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await fireEvent.click(button('Remove access'));
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Saved');
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([]);
+		await rerender({ onClose: vi.fn() });
+		expect(screen.queryByRole('listitem')).toBeNull();
+		await addPerson(sam);
+		await rerender({ onClose: vi.fn() });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenNthCalledWith(2, [{ email: sam, role: 'free_busy' }]);
+	});
+
 	it('does not replay a pre-save refresh when a later edit is undone', async () => {
 		const { entries, onSave, rerender } = setup();
 		onSave.mockImplementationOnce(async () => { await rerender({ entries: [...entries] }); });
@@ -297,6 +313,22 @@ describe('SharedCalendarAclDialog', () => {
 		await fireEvent.change(roleFor(alex), { target: { value: 'write' } });
 		expect(roleFor(alex)).toHaveValue('write');
 		expect(screen.queryByText('Unsaved changes')).toBeNull();
+	});
+
+	it('keeps a fresh revocation even when it restores the pre-save grant list', async () => {
+		const { onSave, rerender } = setup(true, []);
+		onSave.mockImplementationOnce(async next => {
+			await rerender({ entries: next });
+			await rerender({ entries: [] });
+		});
+		await addPerson(alex);
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Saved');
+		await rerender({ onClose: vi.fn() });
+		await addPerson(sam);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledOnce();
+		expect(screen.getByRole('status')).toHaveTextContent('Calendar access changed');
 	});
 
 	it('does not replay a revoked grant when saving an unrelated draft addition', async () => {

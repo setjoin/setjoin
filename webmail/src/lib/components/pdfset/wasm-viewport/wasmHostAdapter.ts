@@ -92,6 +92,15 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		throw new Error('Rejected');
 	}
 	requireRendererPolicy(options);
+	if (Object.getOwnPropertyDescriptor(options, 'wasmPath')?.value !== wasmPath
+		|| Object.getOwnPropertyDescriptor(options, 'integrity')?.value !== integrity) {
+		throw new Error('InvalidViewport');
+	}
+	if (Object.getOwnPropertyDescriptor(options, 'budget')?.value !== budget
+		|| Object.getOwnPropertyDescriptor(budget, 'memoryPages')?.value !== memoryPages
+		|| Object.getOwnPropertyDescriptor(budget, 'timeoutMs')?.value !== timeoutMs) {
+		throw new Error('InvalidBudget');
+	}
 	const bridge = openWasmViewport(version, { memoryPages, timeoutMs }, 'wasmQualification');
 	const size = Object.freeze(view.tile);
 	const initial = Math.ceil(size.width * size.height * 4 / PAGE_BYTES);

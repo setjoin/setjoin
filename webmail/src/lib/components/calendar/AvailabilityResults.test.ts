@@ -309,6 +309,25 @@ describe('AvailabilityResults', () => {
 		}
 	});
 
+	it('withholds inconsistent free blocks and invalid rankings until a valid refresh', async () => {
+		const onPick = vi.fn();
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: 'UTC', onPick
+		});
+		for (const invalid of [
+			{ contiguousFreeMinutes: 29 }, { contiguousFreeMinutes: NaN }, { score: Infinity }
+		]) {
+			await rerender({ result: { ...result, slots: [{ ...edtSlot, ...invalid }, estSlot] } });
+			expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		await rerender({ result: { ...result, durationMinutes: 0, slots: [] } });
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+		await rerender({ result });
+		await fireEvent.click(screen.getAllByRole('button')[0]);
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(edtSlot);
+	});
+
 	it('checks a suggested time against busy evidence in overlapping windows', async () => {
 		const availability = (start: string): AvailabilityResult => ({
 			...result,

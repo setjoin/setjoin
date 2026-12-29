@@ -72,6 +72,38 @@ describe('envelopeModel', () => {
 		});
 	});
 
+	it('blocks a truncation getter substituted during the digest read without invoking it', () => {
+		const read = vi.fn(() => true);
+		const evidence = {
+			...opened,
+			get unwrappedSha256() {
+				Object.defineProperty(this, 'truncated', { get: read });
+				return digest;
+			}
+		};
+		expect(envelopeModel({ featureEnabled: true, evidence })).toEqual({
+			status: 'signature_unverified', canExport: false
+		});
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ change: { featureEnabled: false }, status: 'disabled' },
+		{ change: { evidence: null }, status: 'signature_unverified' }
+	])('blocks export if the host withdraws %j during verification', ({ change, status }) => {
+		const props: EnvelopeProps = {
+			featureEnabled: true,
+			evidence: {
+				...opened,
+				get unwrappedSha256() {
+					Object.assign(props, change);
+					return digest;
+				}
+			}
+		};
+		expect(envelopeModel(props)).toEqual({ status, canExport: false });
+	});
+
 	it('returns the exact signed digest only after verifying the opened copy', () => {
 		expect(evaluate({})).toEqual({
 			status: 'unwrapped_verified', canExport: true, signedSha256: digest

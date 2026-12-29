@@ -32,13 +32,15 @@
 		const range = availabilitySpan(window);
 		return range && range.end - range.start <= MAX_WINDOW;
 	}) ? result.windows.map((window) => ({ ...window, people: orderedPeople(window) })) : []);
-	const hasUnknown = $derived(!windows.length || !Array.isArray(result.slots) || windows.some((window) =>
+	const hasUnknown = $derived(!Number.isSafeInteger(result.durationMinutes) || result.durationMinutes < 1 ||
+		!windows.length || !Array.isArray(result.slots) || windows.some((window) =>
 		!window.people.length || window.people.length !== windows[0].people.length ||
 		window.people.some((person) => person.state === 'unknown')
 	) || result.slots.some((slot) => {
 		const time = availabilitySpan(slot);
 		if (!time || !Number.isInteger(slot.windowIndex) || slot.conflictCount !== 0 ||
-			!Number.isSafeInteger(result.durationMinutes) ||
+			!Number.isFinite(slot.score) || !Number.isSafeInteger(slot.contiguousFreeMinutes) ||
+			slot.contiguousFreeMinutes < result.durationMinutes ||
 			time.end - time.start !== BigInt(result.durationMinutes) * MINUTE) return true;
 		const window = windows[slot.windowIndex];
 		return !window || compareInstants(window.start, slot.start) > 0 || compareInstants(slot.end, window.end) > 0 ||

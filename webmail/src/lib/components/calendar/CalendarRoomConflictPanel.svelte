@@ -139,7 +139,10 @@
 
 	let panel: HTMLElement;
 	const text = $derived(copy[$locale]);
-	const view = $derived(snapshot(conflicts));
+	const currentConflicts = $derived(conflicts);
+	const selectHandler = $derived(onSelect);
+	const retryHandler = $derived(onRetry);
+	const view = $derived(snapshot(currentConflicts));
 	const formats = $derived.by(() => {
 		void $locale;
 		const language = localeCode();
@@ -159,7 +162,7 @@
 
 	// Replacing the snapshot or its active callback isolates feedback from earlier requests.
 	const feedback = $derived.by(() => {
-		void (view ? onSelect : onRetry);
+		void (view ? selectHandler : retryHandler);
 		const state = $state({ pending: false, failed: false });
 		return state;
 	});

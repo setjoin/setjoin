@@ -213,13 +213,15 @@ describe('CalendarRoomConflictPanel', () => {
 		const request = Promise.withResolvers<void>();
 		const onSelect = vi.fn(() => request.promise);
 		const retry = fromStore(writable<() => void>(() => {}));
-		render(CalendarRoomConflictPanel, { props: {
+		const { rerender } = render(CalendarRoomConflictPanel, { props: {
 			conflicts, onSelect, get onRetry() { return retry.current; }
 		} });
 		const button = screen.getByRole('button');
 		await fireEvent.click(button);
 		retry.current = vi.fn();
 		await tick();
+		expect(button).toBeDisabled();
+		await rerender({ onRetry: vi.fn() });
 		expect(button).toBeDisabled();
 		await fireEvent.click(button);
 		expect(onSelect).toHaveBeenCalledOnce();
@@ -231,7 +233,6 @@ describe('CalendarRoomConflictPanel', () => {
 
 	it('clears pending selection feedback when the callback is revoked without a new snapshot', async () => {
 		const request = Promise.withResolvers<void>();
-		// A full rerender also invalidates the snapshot. Change only the callback.
 		const select = fromStore(writable<(() => Promise<void>) | undefined>(() => request.promise));
 		render(CalendarRoomConflictPanel, { props: { conflicts, get onSelect() { return select.current; } } });
 		const status = screen.getByRole('status');
@@ -254,6 +255,8 @@ describe('CalendarRoomConflictPanel', () => {
 		const status = screen.getByRole('status');
 		const button = screen.getByRole('button');
 		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		await rerender({ onSelect: vi.fn() });
 		expect(button).toBeDisabled();
 		await rerender({ onRetry: () => current.promise });
 		expect(button).toBeEnabled();
@@ -285,7 +288,7 @@ describe('CalendarRoomConflictPanel', () => {
 		expect(screen.getByRole('status')).not.toHaveTextContent(/failed/);
 	});
 
-	it('switches formal copy in place and preserves focus until the slot becomes unsafe', async () => {
+	it('switches formal copy in place and preserves focus until attendance exceeds capacity', async () => {
 		const { rerender } = setup();
 		const button = screen.getByRole('button');
 		button.focus();

@@ -43,8 +43,13 @@ export function envelopeModel(props: EnvelopeProps = {}): EnvelopeState {
 	}
 
 	// A live digest getter can change which fields the receipt owns between reads.
-	const read = <K extends keyof EnvelopeEvidence>(key: K) =>
-		Object.hasOwn(evidence, key) ? evidence[key] : undefined;
+	const getters: Partial<Record<keyof EnvelopeEvidence, () => unknown>> = {};
+	const read = <K extends keyof EnvelopeEvidence>(key: K) => {
+		const field = Object.getOwnPropertyDescriptor(evidence, key);
+		if (!field) return undefined;
+		if (field.get) getters[key] = field.get;
+		return evidence[key];
+	};
 
 	const result = read('result');
 	const truncated = read('truncated');
@@ -69,12 +74,16 @@ export function envelopeModel(props: EnvelopeProps = {}): EnvelopeState {
 		|| signedByteLength <= 0 || unwrappedByteLength == null) {
 		return blocked('signature_unverified');
 	}
+	if (props.evidence !== evidence) return blocked('signature_unverified');
+	if (props.featureEnabled !== true) return blocked('disabled');
 	const verified = {
 		result, truncated, signatureVerified: true, signedSha256, unwrappedSha256, signedByteLength, unwrappedByteLength
 	};
 	for (const key of fields) {
 		const field = Object.getOwnPropertyDescriptor(evidence, key);
-		if (!field || (Object.hasOwn(field, 'value') && field.value !== verified[key])) {
+		if (!field || (Object.hasOwn(field, 'value')
+			? field.value !== verified[key]
+			: !field.get || field.get !== getters[key])) {
 			return blocked('signature_unverified');
 		}
 	}

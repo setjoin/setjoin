@@ -101,7 +101,9 @@
 
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
-	const rows = $derived(snapshot(report));
+	const currentReport = $derived(report);
+	const refreshHandler = $derived(onRefresh);
+	const rows = $derived(snapshot(currentReport));
 	const format = $derived.by(() => {
 		void $locale;
 		const language = localeCode();
@@ -117,9 +119,9 @@
 
 	// Each report and callback pair owns its feedback, including late completions.
 	const action = $derived.by(() => {
-		if (!rows || typeof onRefresh !== 'function') return null;
+		if (!rows || typeof refreshHandler !== 'function') return null;
 		const feedback = $state({ pending: false, failed: false });
-		return { handler: onRefresh, feedback };
+		return { handler: refreshHandler, feedback };
 	});
 	const pending = $derived(action?.feedback.pending ?? false);
 	const status = $derived.by(() => {

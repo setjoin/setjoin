@@ -103,10 +103,16 @@
 	// Parent updates to entries, including during onSave, belong to the same session.
 	let session: { open: boolean; calendarName: string; canManage: boolean } | undefined;
 	let deferred: { baseline: CalendarAclEntry[]; entries: CalendarAclEntry[] } | undefined;
+	const sourceEntries = $derived(entries);
+	const readable = $derived(open && validEntries);
+	const snapshot = $derived(readable ? sourceEntries.map(entry => ({ ...entry })) : []);
+	let previous: CalendarAclEntry[] | undefined;
 	$effect(() => {
 		const starting = !session || session.open !== open
 			|| session.calendarName !== calendarName || session.canManage !== canManage;
-		const incoming = open && validEntries ? entries.map(entry => ({ ...entry })) : [];
+		const incoming = snapshot;
+		if (!starting && previous === incoming) return;
+		previous = incoming;
 		if (!validEntries) {
 			removal = null;
 			announcement = '';

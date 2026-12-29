@@ -138,7 +138,7 @@ describe('Refresh action', () => {
 	it('keeps focus and blocks duplicate activations, redacts failures and permits retry', async () => {
 		const task = Promise.withResolvers<void>();
 		const onRefresh = vi.fn().mockReturnValueOnce(task.promise);
-		render(Panel, { report, onRefresh });
+		const { rerender } = render(Panel, { report, onRefresh });
 		const button = screen.getByRole('button', { name: 'Refresh limits' });
 		const status = screen.getByRole('status');
 		expect(button).toHaveAttribute('aria-describedby', status.id);
@@ -150,6 +150,8 @@ describe('Refresh action', () => {
 		expect(button).toHaveAttribute('aria-busy', 'true');
 		expect(button).toHaveFocus();
 		expect(status).toHaveTextContent('Refreshing booking limits…');
+		await rerender({ onRefresh });
+		expect(button).toHaveAttribute('aria-busy', 'true');
 		await fireEvent.click(button);
 		expect(onRefresh.mock.calls).toEqual([[]]);
 		task.reject(new Error('guest@example.org'));

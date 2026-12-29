@@ -129,10 +129,13 @@
 	} = $props();
 
 	const text = $derived(copy[$locale]);
-	const view = $derived(snapshot(policy));
+	const currentPolicy = $derived(policy);
+	const editHandler = $derived(onEdit);
+	const retryHandler = $derived(onRetry);
+	const view = $derived(snapshot(currentPolicy));
 	// Keep feedback with its snapshot so late results cannot affect a replacement.
 	const action = $derived.by(() => {
-		const handler = view ? onEdit : onRetry;
+		const handler = view ? editHandler : retryHandler;
 		if (typeof handler !== 'function') return null;
 		const status = $state({ pending: false, failed: false });
 		return { handler, status };

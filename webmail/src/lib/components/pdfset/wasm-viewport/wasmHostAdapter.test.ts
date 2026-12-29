@@ -196,6 +196,29 @@ describe('PdfSet WASM host startup', () => {
 		expect(() => createWasmHostAdapter(config)).toThrow('InvalidCsp');
 	});
 
+	it.each([
+		{ change: { memoryPages: 1 }, error: 'InvalidBudget' },
+		{ change: { timeoutMs: 1 }, error: 'InvalidBudget' },
+		{ change: { budget: { memoryPages: 1, timeoutMs: 1 } }, error: 'InvalidBudget' },
+		{ change: { wasmPath: '/assets/pdf/replacement.wasm' }, error: 'InvalidViewport' },
+		{ change: { integrity: '' }, error: 'InvalidViewport' }
+	])('rejects stale limits or pins after a final document read changes %j', ({ change, error }) => {
+		let reads = 0;
+		const config = {
+			...options,
+			tile: { width: 256, height: 128 },
+			budget: { ...options.budget },
+			get document() {
+				if (++reads === 2) {
+					const target = 'memoryPages' in change || 'timeoutMs' in change ? this.budget : this;
+					Object.assign(target, change);
+				}
+				return options.document;
+			}
+		};
+		expect(() => createWasmHostAdapter(config)).toThrow(error);
+	});
+
 	it('rejects missing, non-integral and out-of-range limits before dispatch', () => {
 		expect(() => createWasmHostAdapter({ ...options, budget: undefined })).toThrow('InvalidBudget');
 		for (const field of ['memoryPages', 'timeoutMs']) {
