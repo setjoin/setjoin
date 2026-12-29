@@ -566,6 +566,22 @@ fn assert_single_change(changed: usize, context: &str) -> Result<(), A02Error> {
     Ok(())
 }
 
+// A concurrent lookup can settle this operation while we are in transport.
+// Accept only an exact receipt replay.
+fn verify_confirmation(
+    settled: A02OutboxItem,
+    receipt_id: &str,
+    attachment_digest: &str,
+) -> Result<A02OutboxItem, A02Error> {
+    if settled.state != A02OutboxState::Confirmed
+        || settled.receipt_id.as_deref() != Some(receipt_id)
+        || settled.attachment_digest != attachment_digest
+    {
+        return Err(A02Error::Integrity("conflicting receipt".into()));
+    }
+    Ok(settled)
+}
+
 fn check_access(
     conn: &Connection,
     owner_id: &str,
@@ -1579,25 +1595,32 @@ impl A02Session {
                 return self.with_store(|conn| {
                     let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     if !receipt_id.trim().is_empty() && attachment_digest == expected_digest {
+                        // Another attempt may have lost its response during this lookup.
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
                                 SET state = 'confirmed',
                                     receipt_id = ?1,
                                     last_error = NULL,
-                                    updated_at = ?2
+                                    updated_at = MAX(updated_at, ?2)
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
-                                AND state = 'queued'",
+                                AND state IN ('queued', 'unconfirmed', 'returned_to_draft')",
                             params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
-                        assert_single_change(changed, "attempt_send_queued pre-submit confirm")?;
+                        if changed != 0 {
+                            assert_single_change(
+                                changed,
+                                "attempt_send_queued pre-submit confirm",
+                            )?;
+                        }
                         tx.commit()?;
-                        self.read_settlement(
+                        let settled = self.read_settlement(
                             conn,
                             queue_id,
                             &operation_id,
                             now_ms,
                             &sender_mailbox_id,
-                        )
+                        )?;
+                        verify_confirmation(settled, &receipt_id, &attachment_digest)
                     } else {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
@@ -1889,15 +1912,7 @@ impl A02Session {
                         now_ms,
                         &sender_mailbox_id,
                     )?;
-                    // A concurrent lookup can settle this operation while we
-                    // are in transport. Accept only an exact receipt replay.
-                    if settled.state != A02OutboxState::Confirmed
-                        || settled.receipt_id.as_ref() != Some(&receipt_id)
-                        || settled.attachment_digest != attachment_digest
-                    {
-                        return Err(A02Error::Integrity("conflicting receipt".into()));
-                    }
-                    return Ok(settled);
+                    return verify_confirmation(settled, &receipt_id, &attachment_digest);
                 }
                 other => {
                     let _active = self.unlocked_guard()?;

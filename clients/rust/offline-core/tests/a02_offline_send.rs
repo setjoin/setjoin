@@ -2325,6 +2325,66 @@ impl A02Transport for RetiringTransport<'_> {
 }
 
 #[test]
+fn a02_presubmit_lookup_settles_an_overlapping_send_only_for_the_same_receipt() {
+    for (state, conflict) in [
+        (A02OutboxState::Unconfirmed, false),
+        (A02OutboxState::ReturnedToDraft, false),
+        (A02OutboxState::Confirmed, false),
+        (A02OutboxState::Confirmed, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-overlap-send"));
+        let inbox = SyntheticInbox::default();
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let receipt = format!("received-{}", queued.operation_id);
+        let send = || {
+            let lost = session
+                .attempt_send_queued("q", &inbox, NOW_MS + 2)
+                .unwrap();
+            assert_eq!(lost.state, A02OutboxState::Unconfirmed);
+            if state == A02OutboxState::ReturnedToDraft {
+                session
+                    .return_unconfirmed_to_draft("q", "copy", true, NOW_MS + 3)
+                    .unwrap();
+            } else if state == A02OutboxState::Confirmed {
+                session
+                    .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+                    .unwrap();
+            }
+        };
+        let slower = RetiringTransport {
+            retire: &send,
+            deny_verify: false,
+            retire_on_lookup: Some(ReceiptLookup::Committed {
+                receipt_id: if conflict {
+                    "other".into()
+                } else {
+                    receipt.clone()
+                },
+                attachment_digest: queued.attachment_digest,
+            }),
+        };
+        let result = session.attempt_send_queued("q", &slower, NOW_MS + 1);
+        let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
+        assert_eq!(stored.operation_id, queued.operation_id);
+        assert_eq!(stored.state, A02OutboxState::Confirmed);
+        assert_eq!(stored.receipt_id.as_ref(), Some(&receipt));
+        let latest = if state == A02OutboxState::Unconfirmed {
+            NOW_MS + 2
+        } else {
+            NOW_MS + 3
+        };
+        assert_eq!(stored.updated_at, latest);
+        assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+        if conflict {
+            assert!(matches!(result, Err(A02Error::Integrity(_))));
+        } else {
+            assert_eq!(result, Ok(stored));
+        }
+    }
+}
+
+#[test]
 fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
     for matching in [true, false] {
         let dir = tempfile::tempdir().unwrap();
