@@ -2,7 +2,7 @@
 
 use setjoin_conditional_access::first_round_candidate_audit::{
     verify_roster, Audit, AuditError, Candidate, ClassicDates, ClassicLifecycle, Disposition,
-    Evidence, OwnerSignOff, Review, FIRST_ROUND_SIZE,
+    Evidence, Original, OwnerSignOff, Review, FIRST_ROUND_SIZE,
 };
 
 const TENANT: i64 = 17;
@@ -55,6 +55,145 @@ fn roster(ids: &[String]) -> Vec<Review<'_>> {
 
 fn audit<'a>(reviews: &'a [Review<'a>]) -> Result<Audit<'a>, AuditError> {
     verify_roster(TENANT, AS_OF, &CLASSIC, reviews)
+}
+
+// A separate synthetic extract. It has no owner verdicts or signatures.
+fn originals(ids: &[String; 68]) -> [Original<'_>; 68] {
+    ids.each_ref().map(|id| Original {
+        tenant_id: TENANT,
+        original_id: id,
+        app: "Mail",
+        requirement: "Preserve the selected folder after reconnect",
+        source_url: "https://example.invalid/guide#reconnect",
+        source_date: "2024-02-29",
+        product_version: "fixture-v1",
+        applicability: "Desktop client after offline use",
+        evidence_url: "https://example.invalid/comparison?run=1",
+        evidence: Evidence::SyntheticComparison,
+        expected: "Selected folder",
+        actual: "Inbox",
+        difference: "Selection reset on reconnect",
+        classic_lifecycle: ClassicLifecycle::Unrelated,
+        duplicate_of: None,
+    })
+}
+
+#[test]
+fn a_matching_signature_cannot_fill_another_originals_place() -> Result<(), AuditError> {
+    let labels = ids();
+    let mut reviews = roster(&labels);
+    let mut extract = originals(&labels);
+    let draft = audit(&reviews)?;
+    assert_eq!(draft.complete_for(&extract), Ok(true));
+    extract.reverse();
+    assert_eq!(draft.complete_for(&extract), Ok(true));
+    let last = reviews[67].candidate;
+    for original_id in ["round1:69", "round1:068", "ROUND1:68"] {
+        reviews[67] = reviewed(Candidate {
+            original_id,
+            ..last
+        });
+        assert_eq!(
+            audit(&reviews)?.complete_for(&extract),
+            Err(AuditError::OriginalMismatch)
+        );
+    }
+    reviews[67] = reviewed(Candidate {
+        proposed: Disposition::KeepAsEvidence,
+        ..last
+    });
+    assert_eq!(audit(&reviews)?.complete_for(&extract), Ok(true));
+    reviews[0].sign_off = None;
+    assert_eq!(audit(&reviews)?.complete_for(&extract), Ok(false));
+    reviews[67] = reviewed(Candidate {
+        evidence_url: "https://example.invalid/comparison?run=2",
+        ..last
+    });
+    assert_eq!(
+        audit(&reviews)?.complete_for(&extract),
+        Err(AuditError::OriginalMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn completion_requires_a_complete_distinct_tenant_extract() -> Result<(), AuditError> {
+    let labels = ids();
+    let reviews = roster(&labels);
+    let draft = audit(&reviews)?;
+    let mut extract = originals(&labels).to_vec();
+    assert_eq!(draft.complete_for(&[]), Err(AuditError::WrongCount));
+    assert_eq!(
+        draft.complete_for(&extract[..67]),
+        Err(AuditError::WrongCount)
+    );
+    let first = extract[0];
+    extract.push(first);
+    assert_eq!(draft.complete_for(&extract), Err(AuditError::WrongCount));
+    extract[67] = first;
+    assert_eq!(
+        draft.complete_for(&extract[..68]),
+        Err(AuditError::DuplicateId)
+    );
+    extract[67].original_id = " ";
+    assert_eq!(
+        draft.complete_for(&extract[..68]),
+        Err(AuditError::InvalidId)
+    );
+    extract[67].original_id = "round1:68";
+    extract[67].tenant_id = TENANT + 1;
+    assert_eq!(
+        draft.complete_for(&extract[..68]),
+        Err(AuditError::InvalidTenant)
+    );
+    Ok(())
+}
+
+#[test]
+fn original_facts_survive_repeated_review_and_classic_stays_pending() -> Result<(), AuditError> {
+    let labels = ids();
+    let mut reviews = roster(&labels);
+    let mut extract = originals(&labels);
+    let current = reviews[0].candidate;
+    let reject = |change: fn(&mut Candidate<'_>)| -> Result<(), AuditError> {
+        let mut changed = current;
+        change(&mut changed);
+        let mut submitted = roster(&labels);
+        submitted[0] = reviewed(changed);
+        assert_eq!(
+            audit(&submitted)?.complete_for(&extract),
+            Err(AuditError::OriginalMismatch),
+            "{changed:?}"
+        );
+        Ok(())
+    };
+    reject(|c| c.app = "Notes")?;
+    reject(|c| c.requirement = "A different requirement")?;
+    reject(|c| c.source_url = "https://example.invalid/other")?;
+    reject(|c| c.source_date = "2024-02-28")?;
+    reject(|c| c.product_version = "fixture-v2")?;
+    reject(|c| c.applicability = "Mobile")?;
+    reject(|c| c.evidence_url = "https://example.invalid/other")?;
+    reject(|c| c.evidence = Evidence::Document)?;
+    reject(|c| c.expected = "New target")?;
+    reject(|c| c.actual = "New observation")?;
+    reject(|c| c.difference = "New difference")?;
+    reject(|c| c.classic_lifecycle = ClassicLifecycle::Conflict)?;
+    reject(|c| {
+        c.proposed = Disposition::Merge;
+        c.duplicate_of = Some("existing:91");
+    })?;
+    extract[0].app = "Outlook Classic";
+    extract[0].classic_lifecycle = ClassicLifecycle::Conflict;
+    reviews[0] = reviewed(Candidate {
+        app: "Outlook Classic",
+        classic_lifecycle: ClassicLifecycle::Conflict,
+        ..current
+    });
+    let draft = audit(&reviews)?;
+    assert_eq!(draft.complete_for(&extract), Ok(false));
+    assert_eq!(draft.classic, &CLASSIC);
+    Ok(())
 }
 
 #[test]

@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-	adjudicateFirstRound, type FirstRoundCandidate, type FirstRoundReview
+	adjudicateFirstRound, type FirstRoundCandidate, type FirstRoundOriginal, type FirstRoundReview
 } from './firstRoundCandidateAdjudication';
 
 const asOf = '2024-06-15';
-const candidate: FirstRoundCandidate = {
+const original: FirstRoundOriginal = {
 	originalId: 'fixture-1',
 	app: 'Excel',
 	requirement: 'Retain the named range on reopen',
@@ -21,9 +21,20 @@ const candidate: FirstRoundCandidate = {
 	minimumSample: null,
 	classicLifecycle: 'unrelated',
 	currentRetirementDate: null,
-	proposedVerdict: 'new',
 	duplicateOf: null
 };
+const candidate: FirstRoundCandidate = { ...original, proposedVerdict: 'new' };
+
+// Fictional source extract. Keep it independent of submitted rows and owner decisions.
+const originals = Array.from({ length: 68 }, (_, i) => ({
+	...original, originalId: `fixture-${i + 1}`, app: i % 2 === 0 ? 'Excel' : 'Word'
+}));
+
+function submissions() {
+	return Array.from({ length: 68 }, (_, i) => signed({
+		originalId: `fixture-${i + 1}`, app: i % 2 === 0 ? 'Excel' : 'Word'
+	}));
+}
 
 function signed(change: Partial<FirstRoundCandidate> = {}, signedOn = asOf, ownerId = 'owner-1'): FirstRoundReview {
 	const snapshot = { ...candidate, ...change };
@@ -38,11 +49,10 @@ function result(review: FirstRoundReview, day = asOf) {
 
 describe('J01 first-round candidate review', () => {
 	it('counts 68 distinct original IDs across apps without granting adoption or rollout', () => {
-		const reviews = Array.from({ length: 68 }, (_, i) => signed({
-			originalId: `fixture-${i + 1}`, app: i % 2 === 0 ? 'Excel' : 'Word'
-		}));
-		const report = adjudicateFirstRound(reviews, asOf);
+		const reviews = submissions();
+		const report = adjudicateFirstRound(reviews, asOf, [...originals].reverse());
 		expect(report).toMatchObject({
+			rosterStatus: 'matched', missingOriginalIds: [],
 			expected: 68, reviewed: 68, missing: 0, complete: true, comparison: 'untested', rolloutEnabled: false
 		});
 		expect(report.byApp.map(({ app, candidates, pending }) => [app, candidates.length, pending]))
@@ -54,7 +64,89 @@ describe('J01 first-round candidate review', () => {
 				});
 			}
 		}
-		expect(adjudicateFirstRound([...reviews, signed({ originalId: 'extra' })], asOf).complete).toBe(false);
+		expect(adjudicateFirstRound([...reviews, signed({ originalId: 'extra' })], asOf, originals).complete).toBe(false);
+		expect(adjudicateFirstRound(reviews, asOf, originals)).toEqual(report);
+		expect(adjudicateFirstRound(reviews, asOf)).toMatchObject({
+			rosterStatus: 'not-provided', missingOriginalIds: null, complete: false
+		});
+	});
+
+	it('keeps the original place missing when a different candidate has its own matching signature', () => {
+		for (const originalId of ['fixture-69', 'fixture-068', 'FIXTURE-68']) {
+			const rows = submissions();
+			rows[67] = signed({ originalId, app: 'Word' });
+			const report = adjudicateFirstRound(rows, asOf, originals);
+			expect(report).toMatchObject({
+				rosterStatus: 'mismatch', missingOriginalIds: ['fixture-68'], missing: 1, reviewed: 67, complete: false
+			});
+			expect(Object.isFrozen(report.missingOriginalIds)).toBe(true);
+			expect(report.byApp[1]?.candidates[33]).toMatchObject({
+				blockers: ['unexpected-id'], verdict: null, disposition: 'needs-decision', canAssignImplementation: false
+			});
+		}
+	});
+
+	it('checks re-signed facts against the original record even when all IDs are present', () => {
+		const changes: readonly Partial<FirstRoundCandidate>[] = [
+			{ app: 'Word' }, { requirement: 'Another requirement' }, { sourceUrl: 'https://example.invalid/other' },
+			{ sourceDate: '2024-03-01' }, { version: 'fixture-v2' }, { applicability: 'Web' },
+			{ evidenceUrl: 'https://example.invalid/evidence/2' }, { basis: 'document' },
+			{ expected: 'Other target' }, { actual: 'Other result' }, { difference: 'Other difference' },
+			{ deviceCheck: 'required' }, { minimumSample: 'Another fixture' }, { classicLifecycle: 'conflict' },
+			{ currentRetirementDate: '2025-01-01' }, { proposedVerdict: 'duplicate', duplicateOf: 'existing-12' }
+		];
+		for (const change of changes) {
+			const reviews = submissions();
+			reviews[0] = signed(change);
+			const report = adjudicateFirstRound(reviews, asOf, originals);
+			expect(report).toMatchObject({ rosterStatus: 'mismatch', missing: 0, reviewed: 67, complete: false });
+			const row = report.byApp[0]?.candidates[0];
+			expect(row?.blockers).toContain('original-mismatch');
+			expect(row).toMatchObject({ verdict: null, retirementDate: null, canAssignImplementation: false });
+		}
+	});
+
+	it('rejects incomplete, duplicate and invalid original extracts even with 68 signed reviews', () => {
+		const reviews = submissions();
+		for (const invalid of [
+			[], originals.slice(0, 67), [...originals, { ...original, originalId: 'fixture-69' }],
+			[...originals.slice(0, 67), { ...original, app: 'Word' }],
+			[{ ...original, currentRetirementDate: '2024-02-30' }, ...originals.slice(1)],
+			...[' ', '-_:.', 'x'.repeat(129)].map(originalId => [{ ...original, originalId }, ...originals.slice(1)])
+		]) {
+			const report = adjudicateFirstRound(reviews, asOf, invalid);
+			expect(report).toMatchObject({ rosterStatus: 'invalid', reviewed: 0, complete: false });
+			expect(report.byApp[0]?.candidates[0]?.blockers).toEqual(['invalid-roster']);
+		}
+	});
+
+	it('rejects submitted proposals passed back as a source extract at runtime', () => {
+		const reviews = submissions();
+		const copies = reviews.map(row => ({ ...row.candidate })) as unknown as FirstRoundOriginal[];
+		expect(adjudicateFirstRound(reviews, asOf, copies)).toMatchObject({
+			rosterStatus: 'invalid', reviewed: 0, complete: false
+		});
+	});
+
+	it('keeps owner review and Classic conflicts pending even with a matching extract', () => {
+		const rows = submissions();
+		rows[0] = { candidate, ownerSignOff: null };
+		expect(adjudicateFirstRound(rows, asOf, originals)).toMatchObject({
+			rosterStatus: 'matched', reviewed: 67, complete: false
+		});
+		const classic = {
+			...original, app: 'Outlook Classic', classicLifecycle: 'conflict', currentRetirementDate: '2026-04-01'
+		} as const;
+		const roster = [classic, ...originals.slice(1)];
+		rows[0] = signed(classic);
+		const pending = adjudicateFirstRound(rows, asOf, roster);
+		expect(pending).toMatchObject({ rosterStatus: 'matched', reviewed: 67, complete: false });
+		expect(pending.byApp[0]?.candidates[0]?.blockers).toEqual(['classic-lifecycle-conflict']);
+		rows[0] = signed({ ...classic, classicLifecycle: 'unrelated', currentRetirementDate: '2024-01-01' });
+		expect(adjudicateFirstRound(rows, asOf, roster).byApp[0]?.candidates[0]).toMatchObject({
+			retirementDate: '2026-04-01', candidate: { currentRetirementDate: '2024-01-01' },
+			verdict: null, blockers: ['original-mismatch']
+		});
 	});
 
 	it('keeps absent rows and unsigned proposals pending even when the roster has 68 entries', () => {
