@@ -142,10 +142,15 @@
 		resetGrant();
 	}
 
-	async function load(keepDraft = false) {
+	async function load(conflict?: 'grant' | 'revoke' | 'inheritance') {
 		const targetNodeId = node.id;
 		const reqId = ++accessRequestSeq;
 		const currentNodeGen = nodeGen;
+		if (conflict !== 'inheritance') {
+			inheritancePreview = null;
+			inheritancePreviewRequestedBreak = null;
+			inheritanceError = '';
+		}
 		loading = true;
 		error = '';
 		try {
@@ -169,7 +174,7 @@
 				requestOpen = false;
 				requestReason = '';
 			}
-			if (!keepDraft) resetGrant();
+			if (!conflict) resetGrant();
 		} catch (e) {
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			access = null;
@@ -329,7 +334,7 @@
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			const message = driveErrorMessage(e);
 			if (e instanceof api.DriveError && e.status === 409) {
-				await load(true);
+				await load('grant');
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 				reviewedGrant = null;
 				mutationError = t('drive.access.changedWhileEditing');
@@ -357,7 +362,7 @@
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (e instanceof api.DriveError && e.status === 409) {
-				await load(true);
+				await load('revoke');
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 				mutationError = t('drive.access.changedWhileEditing');
 			} else mutationError = driveErrorMessage(e);
@@ -371,7 +376,8 @@
 		if (!access?.canManage || !access.writesEnabled || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
 			preview.epoch !== access.epoch || preview.requestedBreak !== requestedBreak ||
 			preview.currentBreak !== access.inheritanceBroken || requestedBreak === access.inheritanceBroken ||
-			preview.changed !== true || ![preview.affectedNodeCount, preview.affectedPrincipalCount]
+			preview.changed !== true || typeof preview.mayRemoveOfflineContent !== 'boolean' ||
+			![preview.affectedNodeCount, preview.affectedPrincipalCount]
 				.every(count => Number.isSafeInteger(count) && count >= 0)) {
 			throw new Error(t('drive.access.changedWhileEditing'));
 		}
@@ -381,16 +387,17 @@
 	async function previewInheritance(value: boolean) {
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
+		const accessRead = accessRequestSeq;
 		inheritanceBusy = true;
 		inheritanceError = '';
 		inheritancePreview = null;
 		inheritancePreviewRequestedBreak = value;
 		try {
 			const preview = await checkedPreview(targetNodeId, value);
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || accessRead !== accessRequestSeq) return;
 			inheritancePreview = preview;
 		} catch (e) {
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || accessRead !== accessRequestSeq) return;
 			inheritancePreview = null;
 			inheritanceError = driveErrorMessage(e, 'drive.access.inheritancePreviewFailed');
 		} finally {
@@ -418,8 +425,8 @@
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (e instanceof api.DriveError && e.status === 409) {
 				const requestedBreak = preview.requestedBreak;
-				await load(true);
-				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+				await load('inheritance');
+				if (currentNodeGen !== nodeGen || node.id !== targetNodeId || inheritancePreview !== preview) return;
 				if (!access?.canManage || !access.writesEnabled) {
 					inheritancePreview = null;
 					announce = t('drive.access.changedWhileEditing');
@@ -427,10 +434,10 @@
 				}
 				try {
 					const refreshed = await checkedPreview(targetNodeId, requestedBreak);
-					if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+					if (currentNodeGen !== nodeGen || node.id !== targetNodeId || inheritancePreview !== preview) return;
 					inheritancePreview = refreshed;
 				} catch {
-					if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+					if (currentNodeGen !== nodeGen || node.id !== targetNodeId || inheritancePreview !== preview) return;
 					inheritancePreview = null;
 				}
 				inheritanceError = t('drive.access.changedWhileEditing');

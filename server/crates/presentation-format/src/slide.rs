@@ -1167,6 +1167,23 @@ pub(crate) fn new_slide_xml(slide_width: i64, slide_height: i64) -> String {
     )
 }
 
+pub(crate) fn layout_path<'a, 'input>(
+    mut node: Node<'a, 'input>,
+    path: &[&str],
+) -> Result<Option<Node<'a, 'input>>, ReadOnlyReason> {
+    for &name in path {
+        let mut matches = node.children().filter(|n| is_el(*n, PM_NS, name));
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(slide_reason(format!("duplicate p:{name} in layout")));
+        }
+        node = first;
+    }
+    Ok(Some(node))
+}
+
 /// Text placeholders of a slide layout, in `p:spTree` order, when
 /// every placeholder in the layout can be represented as a text `p:sp` on a
 /// new slide. Returns `None` when the layout has a non-text placeholder
@@ -1180,8 +1197,7 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
     if !is_el(root, PM_NS, "sldLayout") {
         return None;
     }
-    let c_sld = child(root, PM_NS, "cSld")?;
-    let sp_tree = child(c_sld, PM_NS, "spTree")?;
+    let sp_tree = layout_path(root, &["cSld", "spTree"]).ok()??;
     let mut seeds = Vec::new();
     for candidate in element_children(sp_tree) {
         if is_el(candidate, PM_NS, "nvGrpSpPr") || is_el(candidate, PM_NS, "grpSpPr") {
@@ -1193,8 +1209,7 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
             }
             continue;
         }
-        let Some(nv_pr) = child(candidate, PM_NS, "nvSpPr").and_then(|nv| child(nv, PM_NS, "nvPr"))
-        else {
+        let Some(nv_pr) = layout_path(candidate, &["nvSpPr", "nvPr"]).ok()? else {
             continue;
         };
         let mut ph_node: Option<Node<'_, '_>> = None;
@@ -1233,19 +1248,14 @@ pub(crate) fn layout_text_placeholders(
     if !is_el(root, PM_NS, "sldLayout") {
         return Err(slide_reason("slideLayout: root element is not p:sldLayout"));
     }
-    let c_sld =
-        child(root, PM_NS, "cSld").ok_or_else(|| slide_reason("slideLayout: missing p:cSld"))?;
-    let sp_tree = child(c_sld, PM_NS, "spTree")
-        .ok_or_else(|| slide_reason("slideLayout: missing p:spTree"))?;
+    let sp_tree = layout_path(root, &["cSld", "spTree"])?
+        .ok_or_else(|| slide_reason("slideLayout: missing p:cSld/p:spTree"))?;
     let mut seeds = Vec::new();
     for candidate in element_children(sp_tree) {
         if !is_el(candidate, PM_NS, "sp") {
             continue;
         }
-        let Some(ph_node) = child(candidate, PM_NS, "nvSpPr")
-            .and_then(|nv| child(nv, PM_NS, "nvPr"))
-            .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
-        else {
+        let Some(ph_node) = layout_path(candidate, &["nvSpPr", "nvPr", "ph"])? else {
             continue;
         };
         if ph_node

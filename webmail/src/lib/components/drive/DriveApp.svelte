@@ -385,10 +385,7 @@
 			if (pickedLocation) initialUploads.start(pickedLocation, file, note);
 		},
 		onHeadChanged: (head) => {
-			// Invalidate any listing started before the receipt. A conflict or
-			// replay can name a different version from the live main head.
-			listingGen++;
-			listingLoading = false;
+			invalidateFileListing();
 			if (selectedFile) selectedFile.headVersionId = head ?? undefined;
 		},
 		onSessionExpired: handleSessionExpired,
@@ -544,7 +541,15 @@
 	}
 
 	let listingGen = 0;
+	let folderNavigationGen: number | undefined;
 	const spaceRevocationEpoch = new SvelteMap<number, number>();
+
+	function invalidateFileListing() {
+		// A pending navigation owns the listing for its destination folder.
+		if (folderNavigationGen === listingGen) return;
+		listingGen++;
+		listingLoading = false;
+	}
 
 	function bumpSpaceRevocationEpoch(spaceId: number): void {
 		initialUploads.clear(spaceId);
@@ -617,6 +622,7 @@
 		if (targetSpaceId === null) return;
 		retireSpaceActions();
 		const gen = ++listingGen;
+		if (id !== currentFolderId) folderNavigationGen = gen;
 		const revEpoch = spaceRevocationEpoch.get(targetSpaceId) ?? 0;
 		const isStale = (): boolean =>
 			gen !== listingGen ||
@@ -692,6 +698,7 @@
 			pendingFolderTarget = { id, name: resolvedName, trail: resolvedTrail };
 			folderNavError = t('drive.tree.folderLoadFailed', { name: resolvedName });
 		} finally {
+			if (folderNavigationGen === gen) folderNavigationGen = undefined;
 			if (gen === listingGen) listingLoading = false;
 		}
 	}
@@ -778,8 +785,7 @@
 		inAppRenderer.close();
 		void focusAccessError();
 		fileVersionGen++;
-		listingGen++;
-		listingLoading = false;
+		invalidateFileListing();
 		if (selectedFile) listing = listing.filter(row => row.id !== selectedFile?.id);
 		fileTrigger = null;
 		selectedFile = null;
@@ -886,7 +892,7 @@
 		} finally {
 			if (gen === fileVersionGen) versionsLoading = false;
 		}
-		if (!shared && selectedSpaceId === targetSpaceId) await loadListing({ background: true });
+		if (!shared && selectedSpaceId === targetSpaceId && folderNavigationGen !== listingGen) await loadListing({ background: true });
 	}
 
 	$effect(() => { void loadSpaces(); });

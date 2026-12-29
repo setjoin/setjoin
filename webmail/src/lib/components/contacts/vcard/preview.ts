@@ -18,8 +18,8 @@ export type CardResult =
 const cardMime = /^text\/(?:x-)?vcard(?: *; *charset *= *(?:utf-8|"utf-8"))?$/i;
 const disallowedText = /[\p{Bidi_Control}\p{Cs}\uFFFD]/u;
 
-export function hasVisibleText(text: string): boolean {
-	return /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text);
+export function hasVisibleText(text: unknown): boolean {
+	return typeof text === 'string' && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(text);
 }
 
 function externalHost(host: string): boolean {

@@ -34,6 +34,16 @@ describe('PdfSet P01 admission', () => {
 		}
 	});
 
+	it('uses the supplied denial even when a proxy reports access on property reads', () => {
+		const denied = new Proxy({ ...version, authorized: false }, {
+			get: (target, key) => key === 'authorized' ? true : Reflect.get(target, key)
+		});
+		expect(pdfAdmissionState(denied)).toEqual(pdfAdmissionState(null));
+		const revoked = Proxy.revocable(version, {});
+		revoked.revoke();
+		expect(pdfAdmissionState(revoked.proxy)).toEqual(pdfAdmissionState(null));
+	});
+
 	it('keeps a passing audit separate from read-only and signed restrictions', () => {
 		expect(pdfAdmissionState(version)).toEqual({
 			admission: 'SafeEditable', redaction: 'verified_zero_text', envelope: null, copyGatePassed: true
@@ -72,6 +82,15 @@ describe('redacted copy gate', () => {
 				redaction: 'rejected_faux_overlay', copyGatePassed: false
 			});
 		}
+	});
+
+	it('does not let a proxy hide recoverable text from the copy gate', () => {
+		const receipt = new Proxy({ ...audit, recoverableTextCount: 1 }, {
+			get: (target, key) => key === 'recoverableTextCount' ? 0 : Reflect.get(target, key)
+		});
+		expect(pdfAdmissionState({ ...version, redaction: { ...burn, audit: receipt } })).toMatchObject({
+			redaction: 'rejected_faux_overlay', copyGatePassed: false
+		});
 	});
 
 	it('requires a complete audit of this exact copy with canonical digests', () => {

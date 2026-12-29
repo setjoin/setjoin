@@ -11,6 +11,7 @@
 	import {
 		discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved
 	} from '$lib/stores/session';
+	import { hasCalendarAppGrant } from '../calendarAppGrant';
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const personalCalendar = $derived.by(() => {
@@ -32,7 +33,8 @@
 	const allowed = $derived($authenticated && $sessionResolved
 		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
-		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
+		&& !$isGuestSession && !$impersonating && hasCalendarAppGrant($jmapSession)
+		&& $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
 	const owner = $derived(!checking && allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
 		: null);

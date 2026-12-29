@@ -129,7 +129,7 @@ describe(path, () => {
 		expectDenied();
 	});
 
-	it.each(['primaryAccounts', 'accounts'] as const)('withdraws the panel on inherited %s', async field => {
+	it.each(['primaryAccounts', 'accounts', 'effectiveCapabilities'] as const)('withdraws the panel on inherited %s', async field => {
 		await openPage();
 		expect(panel()).toBeVisible();
 		jmapSession.update(s => {

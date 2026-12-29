@@ -34,7 +34,8 @@ export function isNonblank(value: unknown): value is string {
 }
 
 export function validateVoucherHeader(voucher: Voucher) {
-	if (!voucher) return null;
+	if (!voucher || !['companyId', 'reference', 'currency', 'date', 'status', 'lines']
+		.every(field => Object.hasOwn(voucher, field))) return null;
 	const { companyId, reference, currency, date } = voucher;
 	if (![companyId, reference, currency].every(isNonblank)) return null;
 	if (typeof date !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) || date.startsWith('0000')) {
@@ -51,8 +52,9 @@ export function hasLineFields(lines: readonly VoucherLine[]) {
 	for (let index = 0; index < lines.length; index++) {
 		if (!Object.hasOwn(lines, index)) return false;
 		const line = lines[index];
-		if (typeof line?.account !== 'string' || typeof line.debit !== 'string'
-			|| typeof line.credit !== 'string') return false;
+		if (!line || !Object.hasOwn(line, 'account') || typeof line.account !== 'string'
+			|| !Object.hasOwn(line, 'debit') || typeof line.debit !== 'string'
+			|| !Object.hasOwn(line, 'credit') || typeof line.credit !== 'string') return false;
 	}
 	return true;
 }

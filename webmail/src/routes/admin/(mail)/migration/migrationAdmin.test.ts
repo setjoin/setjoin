@@ -1044,6 +1044,86 @@ describe('T54 M365 disconnect and recheck', () => {
 		expect(admin.forms.m365.clientSecret).toBe('');
 	});
 
+	async function failedDisconnect() {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		mocks.deleteSource.mockRejectedValueOnce(statusError(503));
+		await admin.disconnectM365();
+		return { admin, mocks };
+	}
+
+	it('keeps edits made while a disconnect recheck waits for a 404', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const recheck = admin.recheckM365();
+		admin.forms.m365.clientId = 'next-client';
+		pending.resolve(null);
+		await recheck;
+
+		expect(admin.forms.m365.clientId).toBe('next-client');
+		expect(admin.disconnect).toMatchObject({ phase: 'failed', errorKey: 'disconnect.recheck_failed' });
+		expect(admin.disconnectBusy).toBe(false);
+		await admin.recheckM365();
+		expect(admin.disconnect.phase).toBe('still_connected');
+	});
+
+	it('ignores an older recheck even if a newer M365 read confirms the same draft', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const recheck = admin.recheckM365();
+		admin.switchSource('imap');
+		admin.switchSource('m365');
+		await flush();
+		expect(admin.sourceRead.phase).toBe('loaded');
+
+		pending.resolve({ ...sourceConfigs.m365, tenant_id: 'older-tenant' });
+		await recheck;
+		expect(admin.forms.m365.tenantId).toBe('tenant-id');
+		expect(admin.disconnect.phase).toBe('failed');
+	});
+
+	it('retires a pending M365 tab read when a newer recheck confirms the connection', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const load = admin.loadSource();
+		await admin.recheckM365();
+		pending.resolve({ ...sourceConfigs.m365, tenant_id: 'older-tenant' });
+		await load;
+
+		expect(admin.forms.m365.tenantId).toBe('tenant-id');
+		expect(admin.disconnect.phase).toBe('still_connected');
+		expect(admin.sourceRead.phase).not.toBe('loading');
+	});
+
+	it('cannot confirm a disconnect from a recheck overlapping a save of the same draft', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		admin.forms.m365.clientSecret = 'fixture';
+		const pending = deferred<unknown>();
+		const saving = deferred<void>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		mocks.saveM365.mockReturnValueOnce(saving.promise);
+		const recheck = admin.recheckM365();
+		const save = admin.saveSource();
+		pending.resolve(null);
+		await recheck;
+		expect(admin.disconnect.phase).toBe('failed');
+		expect(admin.forms.m365.tenantId).toBe('tenant-id');
+		expect(admin.saveReceipt.phase).toBe('saving');
+
+		mocks.getSourceConfig.mockClear();
+		await admin.recheckM365();
+		expect(mocks.getSourceConfig).not.toHaveBeenCalled();
+		saving.resolve();
+		await save;
+		await flush();
+		expect(admin.saveReceipt.phase).toBe('saved');
+		expect(admin.m365Connected).toBe(true);
+	});
+
 	it('D1: retry DELETE clears only after the 2xx arrives', async () => {
 		const { admin, mocks } = connected();
 		mocks.deleteSource.mockRejectedValueOnce(new TypeError('network down'));

@@ -1890,6 +1890,11 @@ fn parse_workbook_xml(
         )));
     }
     ensure_unprefixed_root(xml, root, "workbook", WORKBOOK_PART)?;
+    if has_relationship_attr(root) {
+        return Err(Error::Unsupported(format!(
+            "{WORKBOOK_PART}: unexpected relationship reference on <workbook>"
+        )));
+    }
     let mut meta = WorkbookMeta {
         root_attrs: preserve_root_attrs(root, WORKBOOK_PART)?,
         ..WorkbookMeta::default()
@@ -1901,6 +1906,15 @@ fn parse_workbook_xml(
     for child in element_children(root) {
         require_main_element(child, WORKBOOK_PART)?;
         let name = child.tag_name().name();
+        if matches!(
+            name,
+            "fileVersion" | "workbookPr" | "definedNames" | "calcPr"
+        ) && has_relationship_attr_deep(child)
+        {
+            return Err(Error::Unsupported(format!(
+                "{WORKBOOK_PART}: unexpected relationship reference in <{name}>"
+            )));
+        }
         match name {
             "fileVersion" => {
                 if meta.file_version.is_some() {
@@ -3070,6 +3084,28 @@ mod tests {
                 Workbook::from_bytes(&bytes),
                 Err(Error::Invalid(message)) if message.starts_with(&prefix)
             ));
+        }
+    }
+
+    #[test]
+    fn workbook_metadata_rejects_dangling_relationships_by_namespace() {
+        let sheet = r#"<sheets><sheet name="First" sheetId="1" r:id="rId1"/></sheets>"#;
+        let attr = format!(r#"xmlns:link="{OFFICE_REL_NS}" link:id="missing""#);
+        for xml in [
+            workbook_xml(sheet).replacen("<workbook ", &format!("<workbook {attr} "), 1),
+            workbook_xml(&format!("<fileVersion {attr}/>{sheet}")),
+            workbook_xml(&format!(
+                r#"<fileVersion><x r:embed="missing"/></fileVersion>{sheet}"#
+            )),
+            workbook_xml(&format!(r#"<workbookPr date1904="1" {attr}/>{sheet}"#)),
+            workbook_xml(&format!("{sheet}<definedNames {attr}/>")),
+            workbook_xml(&format!("{sheet}<calcPr {attr}/>")),
+        ] {
+            let bytes = package_with_part(WORKBOOK_PART, xml.as_bytes());
+            assert!(
+                matches!(Workbook::from_bytes(&bytes), Err(Error::Unsupported(_))),
+                "{xml}"
+            );
         }
     }
 

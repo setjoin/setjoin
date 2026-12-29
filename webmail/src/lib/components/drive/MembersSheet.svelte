@@ -70,6 +70,11 @@
 		try {
 			const rows = await api.listMembers(spaceId);
 			if (generation !== current) return;
+			if (rows.some(row => !Number.isSafeInteger(row.userId) || row.userId <= 0) ||
+				new SvelteSet(rows.map(row => row.userId)).size !== rows.length) {
+				error = t('drive.members.invalidSelection');
+				return;
+			}
 			members = rows;
 			ready = true;
 			error = '';

@@ -2143,6 +2143,8 @@ fn html_to_text(html: &str) -> String {
     let chars: Vec<char> = html.chars().collect();
     let mut i = 0;
     let mut last_space = false;
+    let starts_markup = |&ch: &char| ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?');
+    let tag_boundary = |&ch: &char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>');
     let push_char = |out: &mut String, last_space: &mut bool, ch: char| {
         if ch.is_whitespace() {
             if !*last_space && !out.is_empty() {
@@ -2155,7 +2157,8 @@ fn html_to_text(html: &str) -> String {
         }
     };
     while i < chars.len() {
-        if chars[i] == '<' {
+        // A literal comparison such as "2 < 3" does not start markup.
+        if chars[i] == '<' && chars.get(i + 1).is_some_and(starts_markup) {
             // Comments can contain both quotes and tag delimiters.
             if chars[i..].starts_with(&['<', '!', '-', '-']) {
                 i += 4;
@@ -2174,6 +2177,9 @@ fn html_to_text(html: &str) -> String {
                 .take_while(|c| c.is_ascii_alphanumeric())
                 .collect::<String>()
                 .to_ascii_lowercase();
+            let raw_text = start == i
+                && matches!(tag.as_str(), "style" | "script")
+                && chars.get(start + tag.len()).is_some_and(tag_boundary);
             // A quoted attribute may contain '>' without ending the tag.
             let mut quote = None;
             while i < chars.len() {
@@ -2185,6 +2191,24 @@ fn html_to_text(html: &str) -> String {
                     None if ch == '>' => break,
                     _ => {}
                 }
+            }
+            // CSS and scripts can contain '<'. Resume at the matching end
+            // tag so their contents never become search terms or snippets.
+            if raw_text {
+                while i < chars.len() {
+                    let end = i + 2 + tag.len();
+                    if chars[i..].starts_with(&['<', '/'])
+                        && chars.get(end).is_some_and(tag_boundary)
+                        && chars[i + 2..end]
+                            .iter()
+                            .map(char::to_ascii_lowercase)
+                            .eq(tag.chars())
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
             }
             if matches!(
                 tag.as_str(),
@@ -2493,6 +2517,28 @@ mod tests {
         for origin in ["http://[::2]", "http://[::1]:0", "http://[::1]extra"] {
             assert!(make_owner_id_dev_loopback(origin, 7, "101").is_err());
         }
+    }
+
+    #[test]
+    fn html_search_text_preserves_literal_less_than_and_following_words() {
+        assert_eq!(
+            html_to_text("<p>2 < 3 and <b>more</b></p>"),
+            "2 < 3 and more"
+        );
+        assert_eq!(html_to_text("cost <50 预算<"), "cost <50 预算<");
+    }
+
+    #[test]
+    fn html_search_text_skips_style_and_script_contents() {
+        assert_eq!(
+            html_to_text(
+                r#"<STYLE media="print">.hidden { color: red }</style>
+                   bud<script>if (a < b) log("</scripted>");</ScRiPt >get"#
+            ),
+            "budget"
+        );
+        assert_eq!(html_to_text("<style-note>visible</style-note>"), "visible");
+        assert_eq!(html_to_text("visible<style>hidden"), "visible");
     }
 
     #[test]

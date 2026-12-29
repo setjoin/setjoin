@@ -149,15 +149,15 @@
 	async function openOnline(choice: api.OfficeChoice): Promise<void> {
 		if (!open || !canWrite || !node.headVersionId || officeLoading) return;
 		officeLoading = true;
-		const request = officeRequestSeq;
+		const request = { seq: officeRequestSeq, baseVersionId: node.headVersionId };
 		try {
 			const launch = await api.officeLaunch(node.id, {
-				baseVersionId: node.headVersionId,
+				baseVersionId: request.baseVersionId,
 				providerId: choice.providerId,
 				deviceId: crypto.randomUUID(),
 				cohortKey: `file-${node.id}`,
 			});
-			if (request !== officeRequestSeq || !open || !canWrite) return;
+			if (request.seq !== officeRequestSeq || request.baseVersionId !== node.headVersionId || !open || !canWrite) return;
 			const form = document.createElement('form');
 			form.method = 'POST';
 			form.action = launch.editorUrl;
@@ -177,11 +177,11 @@
 				form.remove();
 			}
 		} catch (e) {
-			if (request === officeRequestSeq) {
+			if (request.seq === officeRequestSeq && request.baseVersionId === node.headVersionId) {
 				launchError = { action: 'online-' + choice.providerId, message: editorErrorKey(e) };
 			}
 		} finally {
-			if (request === officeRequestSeq) officeLoading = false;
+			if (request.seq === officeRequestSeq) officeLoading = false;
 		}
 	}
 

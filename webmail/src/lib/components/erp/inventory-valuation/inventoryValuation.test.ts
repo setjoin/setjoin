@@ -288,6 +288,16 @@ describe('perpetual journal check', () => {
 		expect(checkPostingBalance([{ ...entries[1], lines }]).balanced).toBe(false);
 	});
 
+	it.each([0, 1])('discards all totals when required posting %i is removed', (index) => {
+		const { entries } = calculate('standard', [receipt('2', '120'), issue('1')], '100');
+		for (const movement of entries) {
+			const lines = movement.lines.filter((_, i) => i !== index);
+			expect(checkPostingBalance([entries[0], { ...movement, lines }])).toEqual({
+				balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+			});
+		}
+	});
+
 	it('rejects empty, one-sided and negative postings', () => {
 		const malformed = { length: 1 } as unknown as JournalEntry[];
 		expect(checkPostingBalance(malformed).balanced).toBe(false);

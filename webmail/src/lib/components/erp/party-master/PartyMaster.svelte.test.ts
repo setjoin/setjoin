@@ -82,6 +82,9 @@ describe('PartyMaster', () => {
 	it.each([
 		['\u200B', props.identityId],
 		[props.companyId, '\u2060'],
+		['no\u200Brth', props.identityId],
+		[props.companyId, 'member-\u2060a'],
+		['no\u034Frth', props.identityId],
 		['\u0301', props.identityId],
 		[props.companyId, '\u0301'],
 		['no\u0000rth', props.identityId],

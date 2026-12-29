@@ -24,38 +24,44 @@ export interface PdfAdmissionState {
 }
 
 // As in the viewport bridge, never accept inherited or computed evidence.
-function dataFields<T extends object>(value: T, ...keys: (keyof T)[]): boolean {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null) return false;
-	return keys.every(key => {
-		if (!(key in value)) return true;
-		const field = Object.getOwnPropertyDescriptor(value, key);
-		return field !== undefined && 'value' in field;
-	});
+function dataFields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick<T, K> | null {
+	try {
+		if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype !== Object.prototype && prototype !== null) return null;
+		const snapshot = Object.create(null) as Pick<T, K>;
+		for (const key of keys) {
+			const present = key in value;
+			const field = Object.getOwnPropertyDescriptor(value, key);
+			if (!present && !field) continue;
+			if (!present || !field || !('value' in field)) return null;
+			snapshot[key] = field.value;
+		}
+		return snapshot;
+	} catch {
+		return null;
+	}
 }
 
-function checkCopy({ redaction, copySha256 }: PdfAdmissionVersion): RedactionStatus {
-	if (!redaction) return 'none';
-	if (!dataFields(redaction, 'method', 'visualOnly', 'audit') ||
+function checkCopy({ redaction: evidence, copySha256 }: PdfAdmissionVersion): RedactionStatus {
+	if (!evidence) return 'none';
+	const redaction = dataFields(evidence, 'method', 'visualOnly', 'audit');
+	if (!redaction ||
 		(redaction.visualOnly !== undefined && redaction.visualOnly !== false)) {
 		return 'rejected_faux_overlay';
 	}
-	const { audit } = redaction;
-	if (audit && !dataFields(audit, 'passed', 'fauxRedactionCount', 'recoverableTextCount', 'copySha256')) {
-		return 'rejected_faux_overlay';
-	}
-	const status = redactionStatus(redaction);
+	const audit = redaction.audit && dataFields(redaction.audit, 'passed', 'fauxRedactionCount', 'recoverableTextCount', 'copySha256');
+	if (audit === null) return 'rejected_faux_overlay';
+	const status = redactionStatus({ ...redaction, audit });
 	if (status !== 'verified_zero_text') return status;
 	return typeof copySha256 === 'string' && /^[a-f0-9]{64}$/.test(copySha256) &&
 		audit?.copySha256 === copySha256 ? status : 'pending_true_burn';
 }
 
 /** Presentation only. The server rechecks access and the exact output before saving. */
-export function pdfAdmissionState(version?: PdfAdmissionVersion | null): PdfAdmissionState {
-	if (!version ||
-		!dataFields(version, 'authorized', 'admission', 'signed', 'outerEnvelope', 'redaction', 'copySha256') ||
-		version.authorized !== true || typeof version.signed !== 'boolean' ||
+export function pdfAdmissionState(input?: PdfAdmissionVersion | null): PdfAdmissionState {
+	const version = input && dataFields(input, 'authorized', 'admission', 'signed', 'outerEnvelope', 'redaction', 'copySha256');
+	if (!version || version.authorized !== true || typeof version.signed !== 'boolean' ||
 		(version.admission !== 'SafeEditable' && version.admission !== 'ReadOnly') ||
 		(!version.signed && version.outerEnvelope !== undefined)) {
 		return { admission: 'Rejected', redaction: 'none', envelope: null, copyGatePassed: false };
@@ -63,8 +69,8 @@ export function pdfAdmissionState(version?: PdfAdmissionVersion | null): PdfAdmi
 
 	const { signed, outerEnvelope } = version;
 	const admission = signed ? 'ReadOnly' : version.admission;
-	const preserved = outerEnvelope && dataFields(outerEnvelope, 'encrypted', 'signatureBytesPreserved') &&
-		outerEnvelope.encrypted === true && outerEnvelope.signatureBytesPreserved === true;
+	const envelope = outerEnvelope && dataFields(outerEnvelope, 'encrypted', 'signatureBytesPreserved');
+	const preserved = envelope?.encrypted === true && envelope.signatureBytesPreserved === true;
 	const redaction = checkCopy(version);
 	return {
 		admission,

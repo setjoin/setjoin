@@ -102,6 +102,10 @@ fn dns_name(host: &str) -> bool {
         })
 }
 
+fn ends_with_escape(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
 fn split_unescaped(input: &str, delimiter: char) -> Option<(&str, &str)> {
     let mut escaped = false;
     input.split_once(|c| {
@@ -121,6 +125,22 @@ fn mail_target(raw: &str) -> bool {
         split_unescaped(inner, '>').map_or(inner, |(url, _)| url)
     } else {
         raw.split_whitespace().next().unwrap_or_default()
+    };
+    // CommonMark permits escaped punctuation in destinations. Interpret it
+    // only for redaction, leaving link admission on the original spelling.
+    let mut unescaped = String::new();
+    let url = if url.contains('\\') {
+        let mut chars = url.chars().peekable();
+        while let Some(c) = chars.next() {
+            unescaped.push(if c == '\\' {
+                chars.next_if(char::is_ascii_punctuation).unwrap_or(c)
+            } else {
+                c
+            });
+        }
+        unescaped.as_str()
+    } else {
+        url
     };
     url.split([':', '/', '?', '=', '#', '&']).any(|part| {
         part.eq_ignore_ascii_case("mail-refs")
@@ -275,7 +295,13 @@ impl Export {
         Ok(())
     }
 
-    fn link(&mut self, label: &str, url: &str, image: bool) -> Result<(), NotesError> {
+    fn link(
+        &mut self,
+        label: &str,
+        url: &str,
+        image: bool,
+        escaped: bool,
+    ) -> Result<(), NotesError> {
         if mail_target(url) {
             return Ok(());
         }
@@ -284,6 +310,13 @@ impl Export {
             || label.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
         {
             return self.text(label);
+        }
+        if escaped {
+            self.text("[")?;
+            self.text(label)?;
+            self.text("](")?;
+            self.text(url)?;
+            return self.text(")");
         }
         match self.format {
             Format::Markdown => {
@@ -324,7 +357,7 @@ impl Export {
                 input = rest;
                 continue;
             };
-            let escaped = prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+            let escaped = ends_with_escape(prefix);
             let end = label_end(after, escaped)?;
             let (label, rest) = after
                 .split_at_checked(end)
@@ -342,9 +375,9 @@ impl Export {
                 continue;
             };
             let (url, remaining) = destination(target)?;
-            let image = prefix.strip_suffix('!');
+            let image = prefix.strip_suffix('!').filter(|s| !ends_with_escape(s));
             self.text(image.unwrap_or(prefix))?;
-            self.link(label, url, image.is_some())?;
+            self.link(label, url, image.is_some(), escaped)?;
             input = remaining;
         }
         self.text(input)
@@ -516,6 +549,37 @@ mod tests {
     }
 
     #[test]
+    fn escaped_link_opener_cannot_create_a_link() -> Result<(), NotesError> {
+        let raw = r"\[note](https://example.org/note)";
+        assert_eq!(
+            render(raw, Format::Markdown)?,
+            "&#92;&#91;note&#93;(https&#58;//example.org/note)"
+        );
+        assert_eq!(render(raw, Format::Html)?, format!("<p>{raw}</p>"));
+        let private = r"\[subject](EmailReference:id)";
+        assert_eq!(render(private, Format::Markdown)?, "&#92;");
+        assert_eq!(render(private, Format::Html)?, r"<p>\</p>");
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_image_marker_keeps_an_ordinary_link() -> Result<(), NotesError> {
+        let raw = r"\![note](https://example.org/note)";
+        assert_eq!(
+            render(raw, Format::Markdown)?,
+            "&#92;&#33;[note](https://example.org/note)"
+        );
+        assert_eq!(
+            render(raw, Format::Html)?,
+            r#"<p>\!<a rel="noreferrer noopener" href="https://example.org/note">note</a></p>"#
+        );
+        let paired = r"\\![note](https://example.org/note)";
+        assert!(render(paired, Format::Markdown)?.contains("![note]("));
+        assert!(render(paired, Format::Html)?.contains("<img "));
+        Ok(())
+    }
+
+    #[test]
     fn rejected_targets_leave_only_the_escaped_label() {
         for target in [
             "JaVaScRiPt:alert(1)",
@@ -628,6 +692,24 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    #[test]
+    fn escaped_destination_punctuation_only_affects_mail_redaction() -> Result<(), NotesError> {
+        for target in [
+            r"EmailReference\:id",
+            r"setjoin\:\/\/mail/id",
+            r"https://example.org/api/notes/page/mail\-refs/42",
+            r#"<https://example.org/api/notes/by\-mail> "title""#,
+        ] {
+            let raw = format!("a[subject]({target})![name]({target})b");
+            assert_eq!(render(&raw, Format::Markdown)?, "ab");
+            assert_eq!(render(&raw, Format::Html)?, "<p>ab</p>");
+        }
+        let public = r"[note](https\://example.org/note)";
+        assert_eq!(render(public, Format::Markdown)?, "note");
+        assert_eq!(render(public, Format::Html)?, "<p>note</p>");
+        Ok(())
     }
 
     #[test]

@@ -218,6 +218,10 @@ pub struct SavedEvent {
     pub etag: String,
 }
 
+pub(crate) fn valid_etag(tag: &str) -> bool {
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
+}
+
 async fn stored_etag(
     tx: &mut UserTx<ReadWrite>,
     id: i64,
@@ -227,7 +231,7 @@ async fn stored_etag(
         .query_contract(&crate::sql::DAV_EVENT_ETAG, &[&id, &user])
         .await?;
     let etag = crate::decode_text0(&rows)?;
-    if etag.is_empty() {
+    if !valid_etag(&etag) {
         return Err(invalid());
     }
     Ok(etag)

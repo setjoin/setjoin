@@ -189,6 +189,22 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		expect(props.onRename).not.toHaveBeenCalled();
 	});
 
+	it('keeps rename open across metadata updates but cannot undo a concurrent rename on blur', async () => {
+		const props = {
+			nodes: [node()], loading: false, deletedView: false, onOpenFolder: noop, onSelectFile: noop,
+			onRename: vi.fn(), onTrash: noop, onRestore: noop, onDestroy: noop,
+		};
+		const { rerender } = render(FileList, props);
+		await fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+		const input = screen.getByRole('textbox', { name: 'Rename' });
+		await rerender({ nodes: [node({ branchCount: 2 })] });
+		expect(input).toHaveFocus();
+		await rerender({ nodes: [node({ name: 'revised.xlsx' })] });
+		await fireEvent.blur(input);
+		expect(props.onRename).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'revised.xlsx' })).toBeTruthy();
+	});
+
 	it('renders ListSkeleton instead of a centered spinner while loading', () => {
 		const { container } = render(FileList, {
 			nodes: [],

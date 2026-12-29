@@ -328,6 +328,33 @@ describe('NodeAccessDrawer', () => {
 		expect(screen.getByText('Current parent access now applies.')).toBeTruthy();
 	});
 
+	it.each(['open', 'pending'])('retires the %s inheritance preview when a concurrent grant reloads access', async state => {
+		const grant = Promise.withResolvers<void>();
+		const impact = Promise.withResolvers<void>();
+		h.grant.mockReturnValueOnce(grant.promise);
+		h.get.mockResolvedValueOnce(detail()).mockResolvedValueOnce(detail({ epoch: '9' }));
+		h.previewInheritance.mockReturnValueOnce(impact.promise.then(() => ({
+			nodeId: '12', spaceId: '7', epoch: '8', requestedBreak: true, currentBreak: false,
+			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, mayRemoveOfflineContent: true,
+		})));
+		await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grant access' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop inheriting' }));
+		expect(h.previewInheritance).toHaveBeenCalledOnce();
+		if (state === 'open') {
+			impact.resolve();
+			await screen.findByRole('dialog', { name: 'Stop inheriting' });
+		}
+		grant.resolve();
+		await vi.waitFor(() => expect(h.get).toHaveBeenCalledTimes(2));
+		if (state === 'pending') impact.resolve();
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Stop inheriting' })).toBeEnabled());
+		expect(screen.queryByRole('dialog', { name: 'Stop inheriting' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(h.setInheritance).not.toHaveBeenCalled();
+	});
+
 	it('refreshes access and re-previews inheritance impact after an epoch conflict', async () => {
 		h.setInheritance.mockRejectedValueOnce(new DriveError({ status: 409, code: 'BZ254', detail: 'epoch conflict' }));
 		render(NodeAccessDrawer, { node, onClose: vi.fn() });
@@ -524,11 +551,12 @@ describe('NodeAccessDrawer', () => {
 
 	it.each([
 		{ nodeId: '13' }, { epoch: '12' }, { currentBreak: true }, { changed: false },
+		{ mayRemoveOfflineContent: undefined }, { mayRemoveOfflineContent: null },
 		{ affectedNodeCount: -1 }, { affectedPrincipalCount: 1.5 }, { affectedNodeCount: Number.MAX_SAFE_INTEGER + 1 }
 	])('rejects a stale or invalid inheritance preview %o', async (override) => {
 		h.previewInheritance.mockResolvedValueOnce({
 			nodeId: '12', spaceId: '7', requestedBreak: true, epoch: '8', currentBreak: false,
-			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, ...override
+			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, mayRemoveOfflineContent: true, ...override
 		});
 		render(NodeAccessDrawer, { node, onClose: vi.fn() });
 		await fireEvent.click(await screen.findByRole('button', { name: 'Stop inheriting' }));

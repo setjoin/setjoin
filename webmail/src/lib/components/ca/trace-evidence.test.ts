@@ -212,6 +212,19 @@ describe('trace-evidence', () => {
 		expect(enforced?.trace[1].matched).toBe(true);
 	});
 
+	it('distinguishes an unknown first report-only decision from an explicit would_allow', () => {
+		const simulate = (outcome: string) => readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [
+				{ policy_id: 1, name: 'First', priority: 1, outcome },
+				{ policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' }
+			]
+		});
+		expect(simulate('would_')).toBeNull();
+		expect(simulate('would_throttle')).toBeNull();
+		expect(simulate('would_allow')).toMatchObject({ reportOnly: null });
+	});
+
 	it('never derives a simulation from a truncated trace', () => {
 		const result = { matched_policy: null, decision: 'applied' };
 		const later = { policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' };
@@ -322,6 +335,19 @@ describe('trace-evidence', () => {
 				matched_policy: 2, decision: 'block', evaluated: [row, { ...row, outcome }]
 			})).toBeNull();
 		}
+	});
+
+	it.each(['allow', 'block', 'step_up', 'notify'])('rejects decision verb %s as a trace outcome', (outcome) => {
+		const evaluated = [{ policy_id: 1, name: 'Policy', priority: 1, outcome }];
+		expect(readSimulateEvidence({ matched_policy: null, decision: 'applied', evaluated })).toBeNull();
+		expect(readSimulateEvidence({ matched_policy: 1, decision: 'allow', evaluated })).toBeNull();
+	});
+
+	it.each(['would_block', 'would_allow', 'skipped', 'excluded'])('rejects trace outcome %s as an enforced decision', (decision) => {
+		expect(readSimulateEvidence({
+			matched_policy: 1, decision,
+			evaluated: [{ policy_id: 1, name: 'Enforced', priority: 1, outcome: 'applied' }]
+		})).toBeNull();
 	});
 
 	it('treats contradictory matched_policy/decision evidence as incomplete', () => {

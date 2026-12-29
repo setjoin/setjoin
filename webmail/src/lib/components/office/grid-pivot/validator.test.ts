@@ -45,6 +45,16 @@ describe('pivot source and layout', () => {
 		expect(validate({ [field]: input })).toMatchObject({ ok: false, field, code });
 	});
 
+	it('rejects non-text optional fields instead of treating them as empty or throwing', () => {
+		for (const field of ['column', 'filter', 'chartCategories'] as const) {
+			const draft = { ...config, grouping: 'none' as const };
+			Reflect.set(draft, field, null);
+			expect(validate(draft)).toMatchObject({
+				ok: false, field, code: field === 'chartCategories' ? 'broken' : 'missingField'
+			});
+		}
+	});
+
 	it('requires a column for month grouping and a supported aggregation', () => {
 		expect(validate({ column: '' })).toMatchObject({ ok: false, field: 'grouping', code: 'invalidGrouping' });
 		expect(validate({ aggregation: 'MEDIAN' as GridPivotConfig['aggregation'] }))

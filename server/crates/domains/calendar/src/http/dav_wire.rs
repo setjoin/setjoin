@@ -30,8 +30,7 @@ pub(super) const SYNC_TOKEN: &str = "https://setjoin.invalid/ns/sync/";
 
 // Legacy rows may lack validators. Never advertise a shared empty tag.
 pub(super) fn quoted_etag(tag: &str) -> Option<String> {
-    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
-        .then(|| format!("\"{tag}\""))
+    crate::dav::valid_etag(tag).then(|| format!("\"{tag}\""))
 }
 
 /// CalDAV and CardDAV use the same collection reducer. A resync demand

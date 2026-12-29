@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Input, Select } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { copy } from './copy';
@@ -31,9 +32,11 @@
 	let prevKey: string | undefined;
 	$effect.pre(() => {
 		const key = configKey(config);
+		const current = untrack(() => submission);
+		if (current?.binding === key && current.phase === 'failed') submission = null;
 		if (key === prevKey) return;
 		prevKey = key;
-		if (submission?.binding !== key) submission = null;
+		if (current?.binding !== key) submission = null;
 		draft = { ...config };
 	});
 	const result = $derived(validateGridPivot(workbook, draft));

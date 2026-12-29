@@ -64,6 +64,13 @@ pub struct Edit {
     edited_sheets: Option<Value>,
 }
 
+pub(super) fn valid_filename(name: &str) -> bool {
+    !name.contains(['/', '\\', '\0'])
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.trim().is_empty() && ext.eq_ignore_ascii_case("xlsx"))
+}
+
 fn identity(book: &Workbook) -> Value {
     let sheets: Vec<_> = book
         .sheets()
@@ -246,12 +253,7 @@ impl Edit {
         if p["canWrite"] != true || positive("versionId")? != expected_base_version_id {
             return Err(Refusal::InvalidLaunch);
         }
-        if p["contentType"] != CONTENT_TYPE
-            || !p["name"].as_str().is_some_and(|name| {
-                name.rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xlsx"))
-            })
-        {
+        if p["contentType"] != CONTENT_TYPE || !p["name"].as_str().is_some_and(valid_filename) {
             return Err(Refusal::WrongFormat);
         }
         let source_content_sha256 = token_hash_bytes(bytes);

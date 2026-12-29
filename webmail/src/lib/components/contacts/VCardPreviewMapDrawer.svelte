@@ -86,8 +86,14 @@
 		: [contact.firstName, contact.lastName]
 			.filter((part) => typeof part === 'string' && hasVisibleText(part))
 			.join(' ').trim() || labels.unnamed);
-	const emails = $derived(contact.emails?.length ? contact.emails
-		: contact.email ? [{ type: '', address: contact.email }] : []);
+	const emails = $derived.by(() => {
+		const entries = Array.isArray(contact.emails)
+			? contact.emails.filter((email) => hasVisibleText(email?.address)) : [];
+		if (entries.length) return entries;
+		return hasVisibleText(contact.email) ? [{ type: '', address: contact.email }] : [];
+	});
+	const phones = $derived(Array.isArray(contact.phones)
+		? contact.phones.filter((phone) => hasVisibleText(phone?.number)) : []);
 	const addresses = $derived(Array.isArray(contact.postalAddresses)
 		? contact.postalAddresses.filter(isValidPostalAddress) : []);
 	const provider = $derived(parseProvider(mapProviderUrl));
@@ -164,7 +170,7 @@
 		</div>
 	</div>
 
-	{#if emails.length || contact.phones?.length || addresses.length}
+	{#if emails.length || phones.length || addresses.length}
 		<dl>
 			{#if emails.length}
 				<dt>{t('contacts.editor.emails')}</dt>
@@ -172,9 +178,9 @@
 					<dd><bdi>{email.address}</bdi> <span>{email.type}</span></dd>
 				{/each}
 			{/if}
-			{#if contact.phones?.length}
+			{#if phones.length}
 				<dt>{t('contacts.editor.phones')}</dt>
-				{#each contact.phones as phone, i (i)}
+				{#each phones as phone, i (i)}
 					<dd><bdi>{phone.number}</bdi> <span>{phone.type}</span></dd>
 				{/each}
 			{/if}

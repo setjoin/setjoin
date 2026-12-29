@@ -12,6 +12,7 @@ use std::collections::HashSet;
 enum FilterError {
     Invalid,
     Unsupported,
+    UnsupportedCondition,
 }
 
 #[derive(Default)]
@@ -19,6 +20,19 @@ struct QueryFilters {
     after: String,
     before: String,
     components: Vec<String>,
+    uid: Option<String>,
+}
+
+impl QueryFilters {
+    fn matches(&self, event: &serde_json::Value) -> bool {
+        let kind = super::ical::text(event, "component_type");
+        let kind = if kind.is_empty() { "VEVENT" } else { kind };
+        (self.components.is_empty() || self.components.iter().any(|wanted| wanted == kind))
+            && self
+                .uid
+                .as_deref()
+                .is_none_or(|uid| uid == super::ical::text(event, "uid"))
+    }
 }
 
 fn bounds(range: &xml::Input) -> Result<(String, String), FilterError> {
@@ -64,7 +78,10 @@ fn query_filters(root: &xml::Input) -> Result<QueryFilters, FilterError> {
         .iter()
         .filter(|n| n.name == "filter" && n.ns == xml::CAL)
     {
-        extract_query_filters(filter, &mut range, &mut filters.components)?;
+        extract_query_filters(filter, &mut range, &mut filters)?;
+    }
+    if filters.uid.is_some() && filters.components.len() != 1 {
+        return Err(FilterError::UnsupportedCondition);
     }
     if let Some(range) = range {
         (filters.after, filters.before) = bounds(range)?;
@@ -125,16 +142,57 @@ fn invalid_token(c: &RequestContext<'_>, id: String) -> Response<Body> {
     )
 }
 
+fn uid_match(property: &xml::Input) -> Result<String, FilterError> {
+    let [condition] = property.children.as_slice() else {
+        return Err(FilterError::UnsupportedCondition);
+    };
+    if !property.attr("name").eq_ignore_ascii_case("UID")
+        || property
+            .attrs
+            .iter()
+            .any(|(key, _)| key != "name" && key != "xmlns" && !key.starts_with("xmlns:"))
+        || !property.text.trim().is_empty()
+        || condition.ns != xml::CAL
+        || condition.name != "text-match"
+        || !condition.children.is_empty()
+    {
+        return Err(FilterError::UnsupportedCondition);
+    }
+    for (key, value) in &condition.attrs {
+        let supported = match key.as_str() {
+            "negate-condition" => value == "no",
+            "match-type" => value == "equals",
+            "collation" => matches!(
+                value.to_ascii_lowercase().as_str(),
+                "i;octet" | "i;ascii-casemap" | "i;unicode-casemap"
+            ),
+            _ => key == "xmlns" || key.starts_with("xmlns:"),
+        };
+        if !supported {
+            return Err(FilterError::UnsupportedCondition);
+        }
+    }
+    if condition.text.is_empty() || condition.text.contains('\0') {
+        return Err(FilterError::Invalid);
+    }
+    Ok(condition.text.clone())
+}
+
 /// Recursively extract one `<C:time-range>` inside nested `<C:comp-filter>`
 /// elements (e.g. `<filter><comp-filter name="VCALENDAR"><comp-filter name="VEVENT"><time-range .../>`)
 /// plus any non-VCALENDAR component filter names (#302).
 fn extract_query_filters<'a>(
     node: &'a xml::Input,
     time_range: &mut Option<&'a xml::Input>,
-    comp_types: &mut Vec<String>,
+    filters: &mut QueryFilters,
 ) -> Result<(), FilterError> {
+    let component =
+        node.name == "comp-filter" && !node.attr("name").trim().eq_ignore_ascii_case("VCALENDAR");
     for child in &node.children {
         if child.ns != xml::CAL {
+            if child.name == "prop-filter" {
+                return Err(FilterError::Invalid);
+            }
             continue;
         }
         if child.name == "time-range" {
@@ -146,10 +204,17 @@ fn extract_query_filters<'a>(
             if comp.is_empty() {
                 return Err(FilterError::Invalid);
             }
-            if comp != "VCALENDAR" && !comp_types.contains(&comp) {
-                comp_types.push(comp);
+            if component || comp == "VALARM" {
+                return Err(FilterError::UnsupportedCondition);
             }
-            extract_query_filters(child, time_range, comp_types)?;
+            if comp != "VCALENDAR" && !filters.components.contains(&comp) {
+                filters.components.push(comp);
+            }
+            extract_query_filters(child, time_range, filters)?;
+        } else if child.name == "prop-filter" && component && filters.uid.is_none() {
+            filters.uid = Some(uid_match(child)?);
+        } else {
+            return Err(FilterError::UnsupportedCondition);
         }
     }
     Ok(())
@@ -249,11 +314,16 @@ pub(super) async fn handle(
             match query_filters(&root) {
                 Ok(filters) => filters,
                 Err(FilterError::Invalid) => return reply(400, String::new(), None, c.scheme, id),
-                Err(FilterError::Unsupported) => {
+                Err(error) => {
+                    let description = if error == FilterError::UnsupportedCondition {
+                        "Use a top-level calendar component with an optional exact UID match."
+                    } else {
+                        "Use one time-range with both start and end."
+                    };
                     return reply(
                         403,
                         format!(
-                            r#"{}<D:error xmlns:D="DAV:" xmlns:C="{}"><C:supported-filter/><D:responsedescription>Use one time-range with both start and end.</D:responsedescription></D:error>"#,
+                            r#"{}<D:error xmlns:D="DAV:" xmlns:C="{}"><C:supported-filter/><D:responsedescription>{description}</D:responsedescription></D:error>"#,
                             xml::HEADER,
                             xml::CAL
                         ),
@@ -400,24 +470,24 @@ async fn query_events(
     filters: QueryFilters,
 ) -> Result<Vec<xml::Element>, StatementFailure> {
     let req = xml::requested(Some(root));
-    let QueryFilters {
-        after,
-        before,
-        components: comp_types,
-    } = filters;
     let calendars = match target {
         Some(cal) => vec![cal],
         None => crate::dav::calendars(tx, user).await?,
     };
     let mut responses = vec![];
     for cal in calendars {
-        for event in crate::dav::events(tx, user, cal.id, &after, &before, None).await? {
-            if !comp_types.is_empty() {
-                let kind = super::ical::text(&event, "component_type");
-                let kind = if kind.is_empty() { "VEVENT" } else { kind };
-                if !comp_types.iter().any(|wanted| wanted == kind) {
-                    continue;
-                }
+        let events = match filters.uid.as_deref() {
+            Some(uid) if filters.after.is_empty() => crate::dav::event(tx, user, cal.id, uid)
+                .await?
+                .into_iter()
+                .collect(),
+            _ => {
+                crate::dav::events(tx, user, cal.id, &filters.after, &filters.before, None).await?
+            }
+        };
+        for event in events {
+            if !filters.matches(&event) {
+                continue;
             }
             let href = format!("/{}/{}.ics", cal.id, super::ical::text(&event, "uid"));
             responses.push(super::event_props(tx, user, &href, req.as_deref(), &event).await?);
@@ -517,12 +587,90 @@ mod tests {
         )
         .unwrap();
         let mut range = None;
-        let mut comps = Vec::new();
-        extract_query_filters(doc.child("filter").unwrap(), &mut range, &mut comps).unwrap();
+        let mut filters = QueryFilters::default();
+        extract_query_filters(doc.child("filter").unwrap(), &mut range, &mut filters).unwrap();
         let range = range.expect("nested time-range must be found");
         assert_eq!(range.attr("start"), "20261201T000000Z");
         assert_eq!(range.attr("end"), "20261202T000000Z");
-        assert_eq!(comps, vec!["VEVENT"]);
+        assert_eq!(filters.components, vec!["VEVENT"]);
+    }
+
+    #[test]
+    fn event_by_uid_matches_only_the_exact_uid_and_component() {
+        let doc = xml::parse(
+            br#"<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">
+                <D:prop><D:getetag/><C:calendar-data/></D:prop>
+                <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">
+                  <C:prop-filter name="UID">
+                    <C:text-match collation="i;octet" negate-condition="no">cal4-client</C:text-match>
+                  </C:prop-filter>
+                </C:comp-filter></C:comp-filter></C:filter>
+            </C:calendar-query>"#,
+        )
+        .unwrap();
+        let filters = query_filters(&doc).unwrap();
+        let matches = |uid: &str, kind: &str| {
+            filters.matches(&serde_json::json!({"uid": uid, "component_type": kind}))
+        };
+        assert!(matches("cal4-client", "VEVENT"));
+        assert!(!matches("cal4-client", "VTODO"));
+        for other in ["cal4-client-2", "CAL4-client", "cal4", " cal4-client"] {
+            assert!(!matches(other, "VEVENT"), "{other}");
+        }
+    }
+
+    fn event_filters(condition: &str) -> Result<QueryFilters, FilterError> {
+        let doc = format!(
+            r#"<calendar-query xmlns="{}"><filter><comp-filter name="VCALENDAR">
+            <comp-filter name="VEVENT">{condition}</comp-filter>
+            </comp-filter></filter></calendar-query>"#,
+            xml::CAL
+        );
+        query_filters(&xml::parse(doc.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn uid_match_preserves_xml_text_and_time_range() {
+        let filters = event_filters(
+            r#"<time-range start="20261201T000000Z" end="20261202T000000Z"/>
+            <prop-filter name="UID"><text-match> a&amp;b </text-match></prop-filter>"#,
+        )
+        .unwrap();
+        assert_eq!(filters.after, "2026-12-01T00:00:00Z");
+        assert_eq!(filters.before, "2026-12-02T00:00:00Z");
+        assert!(filters.matches(&serde_json::json!({"uid": " a&b ", "component_type": "VEVENT"})));
+        assert!(!filters.matches(&serde_json::json!({"uid": "a&b", "component_type": "VEVENT"})));
+    }
+
+    #[test]
+    fn query_never_drops_conditions_or_treats_a_nested_alarm_as_an_alternative() {
+        let uid = r#"<prop-filter name="UID"><text-match>one</text-match></prop-filter>"#;
+        for condition in [
+            r#"<prop-filter name="SUMMARY"><text-match>review</text-match></prop-filter>"#,
+            "<is-not-defined/>",
+            r#"<comp-filter name="VALARM"/>"#,
+            r#"<prop-filter name="UID"><is-not-defined/></prop-filter>"#,
+            r#"<prop-filter name="UID" test="anyof"><text-match>x</text-match></prop-filter>"#,
+            r#"<prop-filter name="UID"><text-match negate-condition="yes">x</text-match></prop-filter>"#,
+            r#"<prop-filter name="UID"><text-match match-type="contains">x</text-match></prop-filter>"#,
+            r#"<prop-filter name="UID"><text-match collation="unknown">x</text-match></prop-filter>"#,
+            r#"<prop-filter name="UID"><text-match xmlns="DAV:">x</text-match></prop-filter>"#,
+            r#"<prop-filter name="UID"><text-match>a<b/>c</text-match></prop-filter>"#,
+            &uid.repeat(2),
+            &format!("{uid}<is-not-defined/>"),
+        ] {
+            assert_eq!(
+                event_filters(condition).err(),
+                Some(FilterError::UnsupportedCondition),
+                "{condition}"
+            );
+        }
+        for condition in [
+            r#"<prop-filter name="UID"><text-match/></prop-filter>"#,
+            r#"<prop-filter xmlns="DAV:" name="UID"><text-match>x</text-match></prop-filter>"#,
+        ] {
+            assert_eq!(event_filters(condition).err(), Some(FilterError::Invalid));
+        }
     }
 
     #[test]
@@ -630,10 +778,10 @@ mod tests {
          </c:filter>"#,
         )
         .unwrap();
-        let mut components = Vec::new();
+        let mut filters = QueryFilters::default();
         let mut range = None;
-        extract_query_filters(&doc, &mut range, &mut components).unwrap();
-        assert_eq!(components, ["VTODO"]);
+        extract_query_filters(&doc, &mut range, &mut filters).unwrap();
+        assert_eq!(filters.components, ["VTODO"]);
         assert!(range.is_none());
     }
 

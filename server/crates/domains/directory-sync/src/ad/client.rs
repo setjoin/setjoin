@@ -622,13 +622,19 @@ fn raw_value(entry: &SearchEntry, name: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn all_values(entry: &SearchEntry, name: &str) -> Vec<String> {
-    entry
-        .attrs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default()
+fn all_values(entry: &SearchEntry, name: &str) -> Result<Vec<String>, ClientError> {
+    let mut sets = entry.attrs.iter().filter(|(key, _)| {
+        key.split(';')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case(name))
+    });
+    match (sets.next(), sets.next()) {
+        (None, None) => Ok(Vec::new()),
+        (Some((key, values)), None) if key.eq_ignore_ascii_case(name) => Ok(values.clone()),
+        _ => Err(ClientError::Search(format!(
+            "AD: incomplete or ambiguous {name}"
+        ))),
+    }
 }
 
 /// Go `immutableSubject`: `objectGUID` as GUID text, `msDS-ConsistencyGuid` as
@@ -648,8 +654,11 @@ fn immutable_subject(entry: &SearchEntry, attribute: &str) -> String {
 /// (logged and skipped, #183) and an unparsable `userAccountControl` is a logged fail-closed error.
 fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool), ClientError> {
     crate::ldap::client::validate_text(entry, Some(attribute))?;
-    for name in [attribute, "uSNChanged", "userAccountControl"] {
-        validate_scalar(entry, name)?;
+    validate_scalar(entry, attribute)?;
+    for name in USER_ATTRS {
+        if name != "proxyAddresses" {
+            validate_scalar(entry, name)?;
+        }
     }
     let get = |name: &str| first_value(entry, name);
     let mut user = AdUser {
@@ -665,7 +674,7 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
         title: get("title"),
         manager_dn: get("manager"),
         phone: get("telephoneNumber"),
-        proxy_addresses: all_values(entry, "proxyAddresses"),
+        proxy_addresses: all_values(entry, "proxyAddresses")?,
         ..Default::default()
     };
     if let Some(uac) = text_value(entry, "userAccountControl") {
@@ -740,6 +749,10 @@ mod tests {
         for (key, values) in [
             ("uSNChanged", ["1", "2"]),
             ("userAccountControl", ["512", "514"]),
+            ("mail", ["a@example.org", "b@example.org"]),
+            ("userPrincipalName", ["a@example.org", "b@example.org"]),
+            ("sAMAccountName", ["alice", "bob"]),
+            ("manager", ["cn=Alice", "cn=Bob"]),
         ] {
             entry
                 .attrs
@@ -757,6 +770,27 @@ mod tests {
             user_from_entry(&entry, SUBJECT_ATTRIBUTE),
             Err(ClientError::Search(_))
         ));
+    }
+
+    #[test]
+    fn ad_proxy_addresses_require_one_complete_attribute() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let decode = |entry: &SearchEntry| user_from_entry(entry, SUBJECT_ATTRIBUTE);
+        let key = "PROXYADDRESSES;range=0-1499";
+        let alias = "smtp:a@example.org";
+        entry.attrs.insert(key.into(), vec![alias.into()]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+        entry.attrs.insert("proxyAddresses".into(), vec![]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+        entry.attrs.remove(key);
+        entry
+            .attrs
+            .insert("PROXYADDRESSES".into(), vec![alias.into()]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
     }
 
     #[test]
