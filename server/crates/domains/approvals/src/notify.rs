@@ -61,13 +61,15 @@ impl ApprovalNotify {
                     user,
                     email,
                     subject,
+                    revision,
+                    expiry,
                     expiration,
                     link("approve")?,
                     link("deny")?,
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for (user, email, subject, expiration, approve, deny) in recipients {
+        for (user, email, subject, revision, expiry, expiration, approve, deny) in recipients {
             let text=format!("You have an approval request pending action.\n\nRequest: {subject}\n\nApprove: {approve}\n\nDeny: {deny}\n\nThis link expires at {expiration}.");
             let escaped = subject
                 .replace('&', "&amp;")
@@ -101,24 +103,32 @@ impl ApprovalNotify {
             let raw = format!("system:approval-notify:{request}:{user}");
             let to = serde_json::json!([{"email":email,"name":""}]).to_string();
             let size = (text.len() + html.len()) as i64;
-            let title = format!("Approval required: {subject}");
             // The reducer owns delivery. Do not retry an unknown commit.
             let delivery = client
                 .query_typed(
                     crate::sql::NOTIFY_DELIVER.sql,
                     &[
+                        (&request, Type::INT8),
+                        (&user, Type::INT8),
+                        (&revision, Type::INT8),
+                        (consumer, Type::TEXT),
+                        (&expiry, Type::INT8),
                         (&raw, Type::TEXT),
                         (&message, Type::TEXT),
                         (&from, Type::TEXT),
                         (&email, Type::TEXT),
                         (&to, Type::TEXT),
-                        (&title, Type::TEXT),
+                        (&subject, Type::TEXT),
                         (&text, Type::TEXT),
                         (&html, Type::TEXT),
                         (&size, Type::INT8),
                     ],
                 )
                 .await?;
+            if delivery.is_empty() {
+                // The prepared notification is no longer current for this reviewer.
+                continue;
+            }
             let [row] = delivery.as_slice() else {
                 return Err("unexpected approval delivery result".into());
             };
