@@ -147,6 +147,81 @@ fn space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
+// Actors are literal identifiers. Validate the original spelling within the
+// envelope budget, without repairing a URL or resolving a host.
+fn valid_oof_actor(actor: &str) -> bool {
+    let Some((scheme, rest)) = actor.split_once(':') else {
+        return false;
+    };
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        || rest.is_empty()
+    {
+        return false;
+    }
+    let path_query = if let Some(hierarchical) = rest.strip_prefix("//") {
+        let end = hierarchical.find(['/', '?']).unwrap_or(hierarchical.len());
+        let (authority, tail) = hierarchical.split_at(end);
+        if !valid_actor_authority(authority) {
+            return false;
+        }
+        tail
+    } else {
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || rest.starts_with('?')
+        {
+            return false;
+        }
+        rest
+    };
+    let mut bytes = path_query.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            let (Some(hi), Some(lo)) = (bytes.next().and_then(digit), bytes.next().and_then(digit))
+            else {
+                return false;
+            };
+            let escaped = (hi * 16 + lo) as u8;
+            if escaped.is_ascii_control() || escaped == b'\\' {
+                return false;
+            }
+        } else if !b.is_ascii_alphanumeric() && !b"-._~!$'()*+,;=:@/?".contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_actor_authority(authority: &str) -> bool {
+    let suffix = if let Some(literal) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = literal.split_once(']') else {
+            return false;
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        suffix
+    } else {
+        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~!$'()*+,;=".contains(&b))
+        {
+            return false;
+        }
+        suffix
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n != 0)
+        })
+}
+
 fn valid_references(value: &str) -> bool {
     value.split('&').skip(1).all(|part| {
         let Some((reference, _)) = part.split_once(';') else {
@@ -392,12 +467,7 @@ impl<'a> Reader<'a> {
             match (expanded, value) {
                 ((SOAP, "mustUnderstand"), "1") => mandatory = true,
                 ((SOAP, "mustUnderstand"), "0") => {}
-                ((SOAP, "actor"), actor)
-                    if !actor.is_empty()
-                        && !actor
-                            .chars()
-                            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '&') =>
-                {
+                ((SOAP, "actor"), actor) if valid_oof_actor(actor) => {
                     targeted = actor == "http://schemas.xmlsoap.org/soap/actor/next";
                 }
                 ((_, "actor" | "mustUnderstand"), _) => valid_oof_header = false,
@@ -582,6 +652,102 @@ mod tests {
         envelope(&format!(
             "<s:Header xmlns:t='{TYPES}'>{header}</s:Header><s:Body><m:{operation}/></s:Body>"
         ))
+    }
+
+    #[test]
+    fn oof_actor_requires_a_complete_absolute_uri_before_skipping_a_header() {
+        for actor in [
+            "urn:other",
+            "urn:example:relay%2Fone",
+            "https://relay.test",
+            "HTTPS://relay.test:65535/a%20b/%23?x=%2f",
+            "http://192.0.2.5:1/path",
+            "https://[2001:db8::1]:443/a%2Fb",
+            "http://[::ffff:192.0.2.1]?q=%E2%82%AC",
+            "x+y.v-2:relay@domain.test",
+        ] {
+            assert!(valid_oof_actor(actor), "{actor:?}");
+        }
+        for actor in [
+            "",
+            "relative",
+            "/some/path",
+            "//authority",
+            ":path",
+            "0scheme:path",
+            "bad_scheme:value",
+            "urn:",
+            "urn:?x",
+            "http:relay",
+            "HtTpS:/relay",
+            "http://",
+            "http://?query",
+            "https:///path",
+            "https://:443",
+            "https://user@host",
+            "https://a@b@c",
+            "https://host:",
+            "http://host:+80",
+            "http://host:0",
+            "http://host:65536",
+            "https://host:80:443",
+            "https://host:abc",
+            "https://[]",
+            "https://[::",
+            "https://[::1]tail",
+            "https://host]",
+            "https://[::1]:",
+            "https://[::1]:65536",
+            "https://[192.0.2.1]",
+            "https://[2001:db8:::1]/",
+            "http://2001:db8::1/",
+            "http://host%xy",
+            "https://relay.test/a%",
+            "https://relay.test/a%2",
+            "urn:bad%GG",
+            "https://relay.test/x?q=%2g",
+            "urn:bad%00",
+            "urn:bad%0D",
+            "urn:bad%7f",
+            "urn:bad%5c",
+            "urn:bad\\path",
+            "urn:bad#fragment",
+            "https://relay.test/#",
+            "urn:bad value",
+            "urn:bad\tvalue",
+            "urn:bad\u{7f}",
+            "urn:bad\u{a0}",
+            "urn:bad{value}",
+            "urn:bad|value",
+            "urn:bad[value]",
+            "urn:bad&amp;value",
+        ] {
+            assert!(!valid_oof_actor(actor), "{actor:?}");
+        }
+
+        // The actor is bounded by the original XML entity. Even a malformed
+        // final escape after a long valid prefix must prevent dispatch.
+        let xml = with_header(
+            "<t:Remote s:actor='urn:%2F' s:mustUnderstand='1'/>",
+            "GetUserOofSettings",
+        );
+        let exact = xml.replace(
+            "%2F",
+            &format!("{}%2F", "a".repeat(MAX_BODY_BYTES - xml.len())),
+        );
+        assert_eq!(exact.len(), MAX_BODY_BYTES);
+        assert_eq!(
+            classify_request(exact.as_bytes()),
+            Ok(Operation::GetUserOofSettings)
+        );
+        assert_eq!(
+            classify_request(exact.replace("%2F", "%2").as_bytes()),
+            Err(SoapError::InvalidEnvelope)
+        );
+        assert_eq!(
+            classify_request(format!("{exact} ").as_bytes()),
+            Err(SoapError::TooLarge)
+        );
     }
 
     #[test]

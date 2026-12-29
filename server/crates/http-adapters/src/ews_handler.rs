@@ -929,6 +929,12 @@ pub(super) mod tests {
                 "<x:Unknown s:mustUnderstand='true'/>",
                 "<x:Unknown x:mustUnderstand='1'/>",
                 "<x:Unknown s:mustUnderstand='1' x:actor='urn:other'/>",
+                "<x:Unknown s:mustUnderstand='1' s:actor='relative'/>",
+                "<x:Unknown s:actor='https://[not-an-ip]/' s:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='0' s:actor='http:///missing'/>",
+                "<x:Unknown s:actor='https://host:65536/'/>",
+                "<x:Other s:mustUnderstand='1' s:actor='urn:other'/><x:Late s:actor='urn:bad%2'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:actor='https://relay.test/#bad'/>",
                 "<t:RequestServerVersion Version='Exchange2016' s:mustUnderstand='2'/>",
             ] {
                 let reply = handle_authenticated(
@@ -946,6 +952,9 @@ pub(super) mod tests {
             for block in [
                 "<x:Optional s:mustUnderstand='0'/>",
                 "<x:Other s:actor='urn:other' s:mustUnderstand='1'/>",
+                "<x:Other s:actor='https://[2001:db8::1]:443/relay%2Fblue' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='https://relay.test:65535/route%20name' s:mustUnderstand='0'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/>",
                 "<t:RequestServerVersion Version='Exchange2016' s:mustUnderstand='1'/>",
             ] {
                 let xml = request(block);

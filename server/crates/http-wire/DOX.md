@@ -31,6 +31,12 @@ Only a valid `t:RequestServerVersion` can be mandatory for this recipient
 (no actor or the SOAP `next` actor). Optional and other-actor extensions
 may be ignored. Reject misqualified controls, malformed actors and
 `mustUnderstand` values outside the literal `0` and `1`.
+Validate every supplied actor before ignoring a block, including optional
+blocks. Actors are absolute ASCII URIs without fragments or user information.
+HTTP and HTTPS require a nonempty authority. Accept bracketed IPv6 literals
+and optional decimal ports from 1 through 65535. Preserve URNs and valid
+percent escapes in paths and queries. Reject malformed escapes, controls
+and backslashes. Compare the literal actor without URL repair or network access.
 
 [GetStreamingEvents](src/ews_streaming_notify.rs) accepts 1–100 distinct
 subscription IDs in 16 KiB and a 1–30 minute timeout capped by lease expiry.

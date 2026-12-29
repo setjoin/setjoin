@@ -766,6 +766,8 @@ mod tests {
             xml.replace("Exchange2016", "Exchange9999"),
             xml.replace(" Version=", " s:mustUnderstand='true' Version="),
             xml.replace("<t:MailboxCulture>", "<t:MailboxCulture s:mustUnderstand='1'>"),
+            xml.replace("</s:Header>", "<t:Unknown s:actor='https://[broken]' s:mustUnderstand='1'/></s:Header>"),
+            xml.replace("</s:Header>", "<t:Unknown s:actor='urn:bad%1' s:mustUnderstand='0'/></s:Header>"),
             xml.replace("</s:Header>", "<t:Unknown s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/></s:Header>"),
             xml.replace("</s:Header>", "<t:ExchangeImpersonation/></s:Header>"),
             xml.replace("t:Mailbox>", "m:Mailbox>"),

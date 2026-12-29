@@ -802,6 +802,8 @@ mod tests {
                 "<x:Optional s:mustUnderstand='0'/>",
                 "<x:Outer><x:Nested s:mustUnderstand='1'/></x:Outer>",
                 "<x:Remote s:mustUnderstand='1' s:actor='urn:another-service'/>",
+                "<x:Remote s:actor='https://[2001:db8::1]:8443/relay%2Fblue' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='https://relay.test/route%20name?lang=de' s:mustUnderstand='0'/>",
                 "<t:RequestServerVersion s:mustUnderstand='1' Version='Exchange2016'/>",
                 "<t:RequestServerVersion q:mustUnderstand='1' Version='Exchange2016' \
                  q:actor='http://schemas.xmlsoap.org/soap/actor/next' \
@@ -817,6 +819,12 @@ mod tests {
                 "<x:Required s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/>",
                 "<x:Required s:mustUnderstand='1' x:actor='urn:elsewhere'/>",
                 "<x:Required s:mustUnderstand='1' s:actor=''/>",
+                "<x:Required s:mustUnderstand='1' s:actor='relative'/>",
+                "<x:Required s:actor='https://[not-an-ip]/' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='http:///missing' s:mustUnderstand='0'/>",
+                "<x:Optional s:actor='urn:bad%2'/>",
+                "<x:Remote s:mustUnderstand='1' s:actor='urn:other'/><x:Late s:actor='http://host:65536'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:actor='https://:443'/>",
                 "<x:Required s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/n&#101;xt'/>",
                 "<x:Required x:mustUnderstand='1'/>",
                 "<x:Required mustUnderstand='1'/>",

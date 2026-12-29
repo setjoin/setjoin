@@ -621,6 +621,9 @@ async fn check_oof_headers(
                 "<x:Unknown s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/next'/>",
                 "<x:Unknown s:mustUnderstand='true'/>",
                 "<x:Unknown x:mustUnderstand='1'/>",
+                "<x:Unknown s:actor='https://[broken]/' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='https://relay.test:65536/' s:mustUnderstand='0'/>",
+                "<x:Remote s:actor='urn:other' s:mustUnderstand='1'/><x:Late s:actor='urn:bad%2'/>",
             ] {
                 let fault = operation_reply(
                     post(op, suffix, invalid, "Rejected reply"),
@@ -642,6 +645,30 @@ async fn check_oof_headers(
         assert!(get.contains(&format!("<t:Message>{text}</t:Message>")));
         assert_eq!(vacation_snapshot(owner, own).await?, before);
     }
+    // A refused suffix leaves the same session able to commit a valid SET.
+    let remote =
+        "<x:Remote s:actor='https://[2001:db8::1]:8443/relay%2Fblue' s:mustUnderstand='1'/>";
+    let set = operation_reply(
+        post(SetUserOofSettings, "Request", remote, "Final reply"),
+        StatusCode::OK,
+        SetUserOofSettings,
+    )
+    .await?;
+    assert!(set.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+    let after = vacation_snapshot(owner, own).await?;
+    assert_eq!(after.1, audits + 1);
+    assert!(after
+        .0
+        .as_deref()
+        .is_some_and(|row| row.contains("Final reply")));
+    let get = operation_reply(
+        post(GetUserOofSettings, "", remote, ""),
+        StatusCode::OK,
+        GetUserOofSettings,
+    )
+    .await?;
+    assert!(get.contains("<t:Message>Final reply</t:Message>"));
+    assert_eq!(vacation_snapshot(owner, own).await?, after);
     Ok(())
 }
 
