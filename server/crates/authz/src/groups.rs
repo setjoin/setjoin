@@ -278,6 +278,9 @@ impl LruCache {
         if self.capacity == 0 || self.ttl.is_zero() {
             return;
         }
+        let Some(expires_at) = now.checked_add(self.ttl) else {
+            return;
+        };
         if let Some(old) = self.entries.remove(&user_id) {
             self.lru.remove(&old.order);
         }
@@ -294,7 +297,7 @@ impl LruCache {
             user_id,
             CacheEntry {
                 value,
-                expires_at: now + self.ttl,
+                expires_at,
                 order,
             },
         );
@@ -682,6 +685,17 @@ mod tests {
             DistributionGroupId::new(9).map(DistributionGroupId::get),
             Some(9)
         );
+    }
+
+    #[test]
+    fn unrepresentable_ttl_skips_insertion_before_eviction() {
+        let mut cache = LruCache::new(1, Duration::from_secs(60));
+        let now = Instant::now();
+        cache.insert(1, Arc::new(GroupMembership::default()), now);
+        cache.ttl = Duration::MAX;
+        cache.insert(2, Arc::new(GroupMembership::default()), now);
+        assert!(cache.get(1, now).is_some());
+        assert!(cache.get(2, now).is_none());
     }
 
     #[test]

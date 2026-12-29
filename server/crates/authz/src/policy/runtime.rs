@@ -268,6 +268,8 @@ fn enforcing(actions: &serde_json::Value) -> bool {
                 return true;
             }
         }
+    } else {
+        return !matches!(text(actions, "action"), "allow" | "notify");
     }
     false
 }
@@ -340,6 +342,33 @@ mod tests {
         state.cache_roles_if_current(state.role_epoch, 7, &[42]);
         state.cache_roles_if_current(before, 7, &[]);
         assert_eq!(state.roles[&7].1, [42]);
+    }
+
+    #[test]
+    fn evaluation_failure_preserves_empty_grant_denials() {
+        for (actions, decision, fallback) in [
+            (json!({}), "block", "block"),
+            (json!({"operator": "all"}), "block", "block"),
+            (json!({"action": "unknown"}), "block", "block"),
+            (json!({"action": "allow"}), "allow", "allow"),
+            (json!({"action": "notify"}), "notify", "allow"),
+            (json!({"grants": [{"type": "allow"}]}), "allow", "allow"),
+        ] {
+            let snapshot = Snapshot {
+                policies: vec![Policy::from_document(json!({
+                    "id": 1, "state": "on", "scope_type": "global", "actions": actions
+                }))],
+                ..Default::default()
+            };
+            let result = evaluate(&snapshot, &Context::default());
+            assert_eq!(result.decision, decision, "{actions}");
+            let cached = State {
+                loaded: true,
+                cache: Some((Instant::now(), Arc::new(snapshot))),
+                ..Default::default()
+            };
+            assert_eq!(failure(&cached).decision, fallback, "{actions}");
+        }
     }
 
     #[test]
