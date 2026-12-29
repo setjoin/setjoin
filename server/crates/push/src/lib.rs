@@ -326,12 +326,12 @@ async fn fcm_send(
         .await
         .map_err(|e| format!("fcm send: {}", scrub(&e.to_string())))?;
     let status = response.status().as_u16();
-    let error = if status == 404 {
+    let body = if matches!(status, 200 | 404) {
         response.bytes().await.ok()
     } else {
         None
     };
-    fcm_result(token, status, error.as_deref().unwrap_or_default())
+    fcm_result(token, status, body.as_deref().unwrap_or_default())
 }
 fn fcm_result(token: &mut Option<Token>, status: u16, body: &[u8]) -> Result<(), String> {
     if status == 401 {
@@ -353,6 +353,21 @@ fn fcm_result(token: &mut Option<Token>, status: u16, body: &[u8]) -> Result<(),
     }
     if status != 200 {
         return Err(format!("fcm: HTTP {status}"));
+    }
+    // HTTP v1 acknowledges a send with the assigned message resource name.
+    let response: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "fcm: invalid response")?;
+    let valid_id = |id: &str| {
+        !id.is_empty() && !id.contains(|c: char| c == '/' || c.is_control() || c.is_whitespace())
+    };
+    if response.get("error").is_some()
+        || !response["name"]
+            .as_str()
+            .and_then(|name| name.strip_prefix("projects/"))
+            .and_then(|name| name.split_once("/messages/"))
+            .is_some_and(|(project, message)| valid_id(project) && valid_id(message))
+    {
+        return Err("fcm: invalid response".into());
     }
     Ok(())
 }
@@ -567,6 +582,27 @@ mod tests {
             assert!(cache.is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn fcm_requires_a_message_name_before_acknowledging_delivery() {
+        let mut cache = None;
+        for body in [
+            "",
+            "{",
+            "{}",
+            r#"{"name":"projects//messages/123"}"#,
+            r#"{"name":"projects/demo/messages/"}"#,
+            r#"{"name":"projects/demo/messages/a/b"}"#,
+            r#"{"name":"projects/demo/messages/123","error":{"status":"UNREGISTERED"}}"#,
+        ] {
+            assert_eq!(
+                fcm_result(&mut cache, 200, body.as_bytes()),
+                Err("fcm: invalid response".into())
+            );
+        }
+        let body = br#"{"name":"projects/demo/messages/0:123%abcd"}"#;
+        assert_eq!(fcm_result(&mut cache, 200, body), Ok(()));
     }
 
     #[test]
