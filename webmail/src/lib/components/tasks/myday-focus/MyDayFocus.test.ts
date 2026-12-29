@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { locale } from '$lib/i18n';
-import { createMyDayPlanner } from '$lib/tasks/myDayPlanner';
+import { createMyDayPlanner, updateMyDayPlanner } from '$lib/tasks/myDayPlanner';
 import MyDayFocus from './MyDayFocus.svelte';
 import type { Completion } from './planner';
 
@@ -49,6 +49,36 @@ describe('My Day focus', () => {
 		expect(screen.queryByText('Review brief')).toBeNull();
 		expect(screen.getByText('Carried over')).toBeVisible();
 		expect(onComplete).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['before', 'after'])('allows a reopened task when the receipt arrives %s the planner refresh', async timing => {
+		const response = Promise.withResolvers<Completion>();
+		const onComplete = vi.fn(() => response.promise);
+		const initial = snapshot();
+		const { rerender } = render(MyDayFocus, { ...initial, onComplete });
+		await fireEvent.click(submit());
+		if (timing === 'before') {
+			response.resolve(receipt);
+			expect(await screen.findByText('Completed')).toBeVisible();
+		}
+
+		const planner = updateMyDayPlanner(initial.planner, {
+			accountId: 'personal', atMs, type: 'complete', taskId: 'a',
+		});
+		await rerender({ planner });
+		expect(screen.getByRole('status')).toHaveTextContent('1 of 2 complete');
+		await rerender(snapshot());
+		if (timing === 'after') {
+			expect(button('Saving… — Review brief')).toBeDisabled();
+			response.resolve(receipt);
+			await response.promise;
+			await tick();
+		}
+		expect(screen.getByRole('status')).toHaveTextContent('0 of 2 complete');
+		expect(submit()).toBeEnabled();
+		await rerender({ atMs: atMs + 1 });
+		await fireEvent.click(submit());
+		expect(onComplete.mock.calls).toEqual([[receipt], [receipt]]);
 	});
 
 	it('keeps one in-flight submission across midnight', async () => {

@@ -18,7 +18,7 @@
 		onComplete?: (request: Completion) => Promise<Completion>;
 	}
 
-	type Action = 'pending' | 'failed' | { completedOn: string };
+	type Action = 'pending' | 'superseded' | 'failed' | { completedOn: string };
 
 	let { planner, tasks, atMs, readOnly = false, revoked = false, onComplete }: Props = $props();
 	const uid = $props.id();
@@ -40,6 +40,17 @@
 	});
 	const completed = $derived(rows.filter(row => row.done).length);
 
+	$effect(() => {
+		if (!view || !actions?.size) return;
+		// Once the planner confirms a terminal state, only the in-flight lock survives.
+		for (const { id, status } of planner.sourceTasks) {
+			if (status !== 'completed' && status !== 'cancelled') continue;
+			const action = actions.get(id);
+			if (action === 'pending') actions.set(id, 'superseded');
+			else if (action && action !== 'superseded') actions.delete(id);
+		}
+	});
+
 	async function complete(taskId: string, button: HTMLButtonElement) {
 		const locks = actions;
 		if (!locks || !accountId || !view || !onComplete || readOnly) return;
@@ -52,14 +63,17 @@
 		locks.set(taskId, 'pending');
 		// Keep keyboard focus in this row when the native button becomes disabled.
 		if (document.activeElement === button) button.closest('li')?.focus();
+		let result: Action;
 		try {
 			const receipt = await onComplete(request);
 			const confirmed = receipt.accountId === request.accountId && receipt.taskId === taskId
 				&& receipt.status === 'completed';
-			locks.set(taskId, confirmed ? { completedOn: day } : 'failed');
+			result = confirmed ? { completedOn: day } : 'failed';
 		} catch {
-			locks.set(taskId, 'failed');
+			result = 'failed';
 		}
+		if (locks.get(taskId) === 'superseded') locks.delete(taskId);
+		else locks.set(taskId, result);
 	}
 </script>
 
@@ -81,7 +95,7 @@
 			<ol aria-labelledby="{uid}-title">
 				{#each rows as row (row.id)}
 					{@const title = row.title || labels.untitled}
-					{@const pending = row.action === 'pending'}
+					{@const pending = row.action === 'pending' || row.action === 'superseded'}
 					{@const failed = row.action === 'failed'}
 					{@const action = pending ? labels.pending : failed ? labels.retry : labels.complete}
 					<li tabindex="-1">
