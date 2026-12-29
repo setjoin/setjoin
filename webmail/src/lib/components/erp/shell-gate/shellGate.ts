@@ -40,6 +40,12 @@ function ownField(value: unknown, field: string): unknown {
 	return Reflect.get(value, field);
 }
 
+function hasDataSlot(bindings: readonly unknown[], index: number): boolean {
+	// An index getter could change another slot during capture or comparison.
+	const descriptor = Object.getOwnPropertyDescriptor(bindings, index);
+	return descriptor !== undefined && Object.hasOwn(descriptor, 'value');
+}
+
 function identifier(value: unknown): value is string {
 	return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value);
 }
@@ -85,11 +91,14 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	// A getter can remove a later revocation or add a grant, even in a sparse array.
 	const length = bindings.length;
 	const keys = Object.getOwnPropertyNames(bindings);
+	const entries: [number, unknown][] = [];
 	for (const key of keys) {
 		const index = Number(key);
 		if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
-		if (!Object.hasOwn(bindings, index)) return { state: 'unavailable' };
-		const binding: unknown = bindings[index];
+		if (!hasDataSlot(bindings, index)) return { state: 'unavailable' };
+		entries.push([index, bindings[index]]);
+	}
+	for (const [, binding] of entries) {
 		if (
 			ownField(binding, 'tenantId') === tenantId &&
 			ownField(binding, 'companyId') === companyId &&
@@ -106,6 +115,11 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	const currentKeys = Object.getOwnPropertyNames(bindings);
 	if (keys.length !== currentKeys.length || keys.some((key, i) => key !== currentKeys[i])) {
 		return { state: 'unavailable' };
+	}
+	for (const [index, binding] of entries) {
+		if (!hasDataSlot(bindings, index) || !Object.is(bindings[index], binding)) {
+			return { state: 'unavailable' };
+		}
 	}
 	const modules = navigation
 		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.get(role) === true))
