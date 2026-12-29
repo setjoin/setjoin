@@ -6,11 +6,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/asrbot/src/registry.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/auth/src/captcha.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -281,11 +276,6 @@
       "expect": 4,
       "panic": 0
     },
-    "server/crates/config-secret/src/sm4.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/contracts/src/go_quote.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -309,11 +299,6 @@
     "server/crates/domains/directory-sync/src/scim/wire.rs": {
       "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/crates/domains/drive/src/watch.rs": {
-      "unwrap": 1,
-      "expect": 0,
       "panic": 0
     },
     "server/crates/domains/identity/src/bootstrap.rs": {
@@ -357,7 +342,7 @@
       "panic": 0
     },
     "server/crates/domains/identity/src/rp.rs": {
-      "unwrap": 2,
+      "unwrap": 1,
       "expect": 0,
       "panic": 0
     },
@@ -658,21 +643,6 @@
     },
     "server/crates/protocols/smtp/src/smime.rs": {
       "unwrap": 28,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/crates/push/src/apns.rs": {
-      "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/crates/push/src/lib.rs": {
-      "unwrap": 1,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/crates/push/src/webpush.rs": {
-      "unwrap": 2,
       "expect": 0,
       "panic": 0
     },
