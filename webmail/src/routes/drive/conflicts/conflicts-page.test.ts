@@ -183,6 +183,37 @@ describe('/drive/conflicts', () => {
 		expect(onResolve).not.toHaveBeenCalled();
 	});
 
+	it('requires a fresh review when the host changes the copy target in place', async () => {
+		const { queue, current, onResolve } = mountQueue();
+		await fireEvent.click(button('Review conflict'));
+		expect(screen.getByRole('dialog')).toHaveTextContent('Notes (2).txt');
+		current.copyName = 'Notes (3).txt';
+		queue.set({ ...scope, current });
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onResolve).not.toHaveBeenCalled();
+		await fireEvent.click(button('Review conflict'));
+		expect(screen.getByRole('dialog')).toHaveTextContent('Notes (3).txt');
+	});
+
+	it('retires a pending copy when the host replaces its resolver on the same head', async () => {
+		const { queue, current, onResolve } = mountQueue();
+		const pending = Promise.withResolvers<void>();
+		onResolve.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Save a copy'));
+		current.onResolve = vi.fn<Conflict['onResolve']>();
+		queue.set({ ...scope, current });
+		await tick();
+		expect(onResolve.mock.calls[0][1].aborted).toBe(true);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+		expect(current.onResolve).not.toHaveBeenCalled();
+	});
+
 	it('keeps revoked files dismissal-only', async () => {
 		const { onResolve } = mountQueue('RevokedWipe');
 		await fireEvent.click(button('Review conflict'));

@@ -133,6 +133,21 @@ describe('/drive/shared', () => {
 		expect(screen.getByText(copy.en.empty)).toBeVisible();
 	});
 
+	it('withdraws recipients when the feed republishes a revocation in place at the same time', async () => {
+		vi.useFakeTimers();
+		const { feed, snapshot, sharing, resend } = mount();
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		Object.assign(sharing.current, { link: null });
+		feed.set(snapshot);
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('Partner')).toBeNull();
+		expect(screen.getByText(copy.en.revoked)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+		expect(resend).not.toHaveBeenCalled();
+	});
+
 	it('closes an open review exactly at the deadline', async () => {
 		vi.useFakeTimers();
 		const { resend } = mount();
