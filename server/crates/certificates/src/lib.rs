@@ -108,10 +108,11 @@ fn pem_decode(data: &[u8]) -> Option<(Block, &[u8])> {
         rest = &rest[end_trailer as usize..];
         let end_index = find(rest, END)? as isize;
         end_trailer = end_index + END.len() as isize;
-        let begin = match rfind(&rest[..end_index as usize], &START[1..]) {
-            Some(0) if rest.len() == data.len() => 0,
-            Some(b) if b > 0 && rest[b - 1] == b'\n' => b,
-            _ => continue,
+        let before_end = &rest[..end_index as usize];
+        let begin = match rfind(before_end, START) {
+            Some(b) => b + 1,
+            None if rest.len() == data.len() && before_end.starts_with(&START[1..]) => 0,
+            None => continue,
         };
         let skip = begin + START.len() - 1;
         rest = &rest[skip..];
