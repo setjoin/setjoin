@@ -5,6 +5,7 @@
 // while the legacy UI fixture used { policy_name, scope_type, first_failed_key }.
 // Why and simulate both consume this module so their wire mapping cannot drift
 // apart again. This is display-only normalisation: it never decides a policy.
+import { SvelteSet } from 'svelte/reactivity';
 import type { TraceRow } from './PolicyTraceRow.svelte';
 import { OUTCOME_LEGEND } from '../admin/signin-trace';
 
@@ -92,7 +93,7 @@ export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): Tr
 		const name = typeof item.name === 'string' ? item.name : item.policy_name;
 		const outcome = item.outcome;
 		if (policyId === undefined) continue;
-		if (typeof priority !== 'number' || !Number.isFinite(priority)) continue;
+		if (typeof priority !== 'number' || !Number.isSafeInteger(priority)) continue;
 		if (typeof name !== 'string' || typeof outcome !== 'string' || !outcome.trim()) continue;
 
 		const row: TraceRow = {
@@ -239,9 +240,8 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	// Dropping a row can change the first would_* decision or fabricate an empty trace.
 	if (trace.length !== value.evaluated.length) return null;
 	if (trace.some((row) => row.outcome === 'applied' && row.policy_id !== matchedPolicyId)) return null;
-	const matchedRows = trace.filter((row) => row.policy_id === matchedPolicyId);
-	if (matchedRows.length > 1) return null;
-	const matchedRow = matchedRows[0];
+	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;
+	const matchedRow = trace.find((row) => row.policy_id === matchedPolicyId);
 	if (matchedRow && (matchedRow.outcome === 'skipped' || matchedRow.outcome === 'excluded' ||
 		matchedRow.outcome.startsWith('would_'))) return null;
 	return {
