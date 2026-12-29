@@ -310,7 +310,11 @@ async fn accepted_recipient_enforces_frame_size_and_completion() {
                     OK,
                     READ,
                     Code(550, "Line too long: line 1 exceeds 998 characters (999)"),
-                    NEED_EHLO,
+                    // SMTP DOX allows MAIL immediately after this 550. The
+                    // new envelope needs a fresh recipient before DATA.
+                    OK,
+                    NO_RCPT,
+                    NEED_EHLO, // Nested MAIL before RSET.
                     OK,
                     OK,
                     BYE,

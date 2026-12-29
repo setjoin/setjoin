@@ -86,12 +86,14 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
     let name = case["name"].as_str().unwrap();
     eprintln!("SMTP delivery {name}");
     let db = Db::for_case("smtp-delivery").expect("test database");
-    let owner = db.connect().await.unwrap();
+    let mut owner = db.connect().await.unwrap();
     const AUTH_RESET: &str = include_str!("../../../oracle/auth-cleanup.sql");
     owner.batch_execute(AUTH_RESET).await.unwrap();
     owner.batch_execute(CLEANUP).await.unwrap();
     owner.batch_execute(SEED).await.unwrap();
-    if let Some(sql) = case["setup_sql"].as_str() {
+    if name == warnings::CONTACT_HISTORY {
+        warnings::seed_contact_history(&mut owner, case).await;
+    } else if let Some(sql) = case["setup_sql"].as_str() {
         owner.batch_execute(sql).await.unwrap();
     }
     if let Some(key) = policy.arc_key {
@@ -275,6 +277,9 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
     }
     owner.batch_execute(AUTH_RESET).await.unwrap();
     owner.batch_execute(CLEANUP).await.unwrap();
+    if name == warnings::CONTACT_HISTORY {
+        warnings::refresh_after_cleanup(&owner).await;
+    }
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }

@@ -24,6 +24,12 @@
         "send": "MAIL FROM:<sender@remote.test>\r\n"
       },
       {
+        "send": "DATA\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
         "send": "RSET\r\n"
       },
       {

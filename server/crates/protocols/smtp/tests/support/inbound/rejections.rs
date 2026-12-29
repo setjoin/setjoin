@@ -8,6 +8,36 @@ const SENDING_LIMIT: Reply = Code(552, "5.2.2 Sending quota exceeded");
 const POLICY: Reply = Code(550, "5.7.1 Message rejected by policy");
 const MISSING: Reply = Code(550, "5.1.1 Recipient address rejected: no such user");
 
+const ERRORS: &str = include_str!("../../../oracle/errors-requests.json");
+
+// The listener reads all seven columns from sql/reducers/smtp_inbound_deliver.sql.
+// The four-column compatibility wrapper is never called by these conversations.
+fn reducer_sql(body: &str) -> String {
+    format!(
+        "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver_v2(
+            p_params jsonb, p_envelope_from text, p_envelope_to text)
+         RETURNS TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint,
+                       publication_enrolled boolean, outcome text, received_at timestamptz,
+                       delivery_evidence jsonb)
+         LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public
+         AS $smtp1$ BEGIN {body} END $smtp1$;"
+    )
+}
+
+fn fault_cases(input: &str, names: &[&str]) -> Vec<Value> {
+    let mut scripts = cases(input, names);
+    for case in &mut scripts {
+        assert_eq!(case["restore_reducer"], true);
+        case["setup_sql"] = json!(reducer_sql(case["fault_sql"].as_str().unwrap()));
+    }
+    scripts
+}
+
+fn direct_case(name: &str) -> Value {
+    let scripts: Vec<Value> = serde_json::from_str(ERRORS).unwrap();
+    json!({"name": name, "steps": scripts[0]["steps"], "restore_reducer": true})
+}
+
 #[tokio::test]
 async fn mapped_and_unmapped_delivery_failures() {
     // Hints disambiguate codes used by unrelated reducers. An unknown
@@ -51,7 +81,7 @@ async fn mapped_and_unmapped_delivery_failures() {
         );
     }
     let names = members.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
-    let scripts = cases(include_str!("../../../oracle/errors-requests.json"), &names);
+    let scripts = fault_cases(ERRORS, &names);
     for (case, (name, status)) in scripts.iter().zip(members) {
         eprintln!("SMTP reducer {name}");
         let sqlstate = name.split_once('-').unwrap().0;
@@ -89,7 +119,7 @@ async fn failure_for_first_mailbox_rolls_back_the_entire_envelope() {
             MAILBOX_FULL,
         ),
     ];
-    let cases = cases(
+    let cases = fault_cases(
         include_str!("../../../oracle/fanout-requests.json"),
         &plans.map(|(name, _)| name),
     );
@@ -103,40 +133,102 @@ async fn failure_for_first_mailbox_rolls_back_the_entire_envelope() {
     }
 }
 
+// Start from one real delivery with Alice's seeded ownership. A broken fixture
+// must return 552, distinct from the expected malformed-result deferral.
+const DELIVER: &str = "
+    delivery_evidence := public.deliver_json_internal_v2(p_params, p_envelope_to);
+    outcome := delivery_evidence->>'outcome';
+    message_id := (delivery_evidence#>>'{leaves,0,message_id}')::bigint;
+    received_at := (delivery_evidence#>>'{leaves,0,received_at}')::timestamptz;
+    SELECT w.publication_enrolled, w.subject_user_id, w.subject_mailbox_id
+      INTO STRICT publication_enrolled, subject_user_id, subject_mailbox_id
+      FROM public.webhook_mail_committed_publish(
+          message_id, 'mail.received', 'smtp_inbound', p_envelope_from, p_envelope_to, 1) w;
+    IF outcome IS DISTINCT FROM 'delivered' OR publication_enrolled IS NOT TRUE
+       OR subject_user_id IS DISTINCT FROM 9348011 OR subject_mailbox_id IS DISTINCT FROM 9348021
+       OR NOT EXISTS (
+          SELECT 1 FROM public.messages m
+          JOIN public.webhook_publications w ON w.subject_mailbox_id=m.mailbox_id
+           AND w.subject_user_id=9348011 AND w.event_id='mail-received-'||m.id
+           AND w.event_type='mail.received' AND w.payload->>'to'=p_envelope_to
+          WHERE m.mailbox_id=9348021 AND m.id=smtp_inbound_deliver_v2.message_id
+            AND m.received_at=smtp_inbound_deliver_v2.received_at
+            AND m.raw_ref=p_params->>'p_raw_ref'
+       ) THEN RAISE EXCEPTION 'expected a real delivery and publication'; END IF;";
+
+async fn expect_invalid_result(body: &str) {
+    let mut case = direct_case("invalid delivery result");
+    case["setup_sql"] = json!(reducer_sql(&format!(
+        "{body} EXCEPTION WHEN OTHERS THEN
+             RAISE EXCEPTION 'invalid fixture' USING ERRCODE='BZ009';"
+    )));
+    conversation(
+        &case,
+        one(&[HELLO, Capabilities, OK, OK, READ, RETRY, BYE, End]),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn invalid_delivery_result_rolls_back_the_message_and_receipt() {
-    let cases: Vec<Value> =
-        serde_json::from_str(include_str!("../../../oracle/errors-requests.json")).unwrap();
-    let mut case = cases[0].clone();
-    for result in [
-        "SELECT v_id,NULL::bigint,NULL::bigint,NULL::boolean",
-        "SELECT v_id,1::bigint,NULL::bigint,false",
-        "SELECT v_id,NULL::bigint,1::bigint,true",
-        "SELECT v_id,NULL::bigint,NULL::bigint,false FROM generate_series(1,2)",
-        "SELECT v_id,NULL::bigint,NULL::bigint,false WHERE false",
+    for fault in [
+        "publication_enrolled := NULL; RETURN NEXT;",
+        "subject_mailbox_id := NULL; RETURN NEXT;",
+        "subject_user_id := NULL; RETURN NEXT;",
+        "RETURN NEXT; RETURN NEXT;",
+        "RETURN;",
+        "outcome := NULL; RETURN NEXT;",
+        "received_at := NULL; RETURN NEXT;",
+        "delivery_evidence := '[]'::jsonb; RETURN NEXT;",
+        "delivery_evidence := jsonb_set(delivery_evidence, '{leaves}', '[]'); RETURN NEXT;",
     ] {
-        case["setup_sql"] = json!(format!(
-            "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(
-            p_params jsonb, p_envelope_from text, p_envelope_to text)
-            RETURNS TABLE (message_id bigint, subject_user_id bigint, subject_mailbox_id bigint,
-                           publication_enrolled boolean)
-            LANGUAGE plpgsql AS $$ DECLARE v_id bigint; BEGIN
-            v_id := deliver_json(p_params);
-            RETURN QUERY {result}; END $$;"
-        ));
-        conversation(
-            &case,
-            one(&[HELLO, Capabilities, OK, OK, READ, RETRY, BYE, End]),
-        )
-        .await;
+        eprintln!("SMTP invalid delivery result {fault}");
+        expect_invalid_result(&format!("{DELIVER} {fault}")).await;
     }
 }
 
 #[tokio::test]
+async fn delivered_claim_without_a_copy_or_publication_defers() {
+    // A positive identity and matching leaf cannot stand in for a committed copy.
+    expect_invalid_result(
+        "message_id := 9348099;
+         subject_user_id := 9348011;
+         subject_mailbox_id := 9348021;
+         publication_enrolled := true;
+         outcome := 'delivered';
+         received_at := transaction_timestamp();
+         delivery_evidence := jsonb_build_object(
+             'outcome', outcome, 'envelope_to', p_envelope_to,
+             'leaves', jsonb_build_array(jsonb_build_object(
+                 'outcome', outcome, 'envelope_to', p_envelope_to,
+                 'subject_user_id', subject_user_id, 'subject_mailbox_id', subject_mailbox_id,
+                 'message_id', message_id, 'received_at', received_at)));
+         RETURN NEXT;",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn assertion_failure_restores_the_live_reducer() {
+    use futures_util::FutureExt;
+    let marker = "deliberate SMTP script length mismatch";
+    let mut case = direct_case(marker);
+    case["setup_sql"] = json!(reducer_sql("RAISE EXCEPTION 'must be restored';"));
+    let error = std::panic::AssertUnwindSafe(conversation(&case, vec![]))
+        .catch_unwind()
+        .await
+        .expect_err("the empty reply script must fail");
+    assert!(error
+        .downcast_ref::<String>()
+        .is_some_and(|message| message.contains(marker)));
+
+    // The unmodified listener must commit the same single DATA and its receipt.
+    mail::run(&direct_case("after restore"), mail::ACCEPT, false).await;
+}
+
+#[tokio::test]
 async fn suppressed_receipt_rolls_back_the_message() {
-    let cases: Vec<Value> =
-        serde_json::from_str(include_str!("../../../oracle/errors-requests.json")).unwrap();
-    let mut case = cases[0].clone();
+    let mut case = direct_case("suppressed receipt");
     case["setup_sql"] = json!(crate::SUPPRESS_RECEIPT);
     case["teardown_sql"] = json!(crate::RESTORE_RECEIPT);
     conversation(
