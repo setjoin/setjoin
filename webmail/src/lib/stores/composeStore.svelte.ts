@@ -103,9 +103,9 @@ export type RecipientVisibility = 'local' | 'org' | 'members';
 type RecipientField = 'to' | 'cc' | 'bcc' | 'replyTo';
 type RecipientEdit = { target: RecipientField; value: string; start: number; end: number };
 
-function checkWriteAccount(response: JmapMethodResponse, account: string | null, replyAccountId: string | null) {
+function checkWriteAccount(response: JmapMethodResponse, account: string | null, personalAccountId: string | null) {
 	checkAccount(response, account);
-	if (replyAccountId !== null && response.accountId !== replyAccountId) throw new MailWriteIssue('unknown');
+	if (personalAccountId !== null && response.accountId !== personalAccountId) throw new MailWriteIssue('unknown');
 }
 
 function singleAddress(email: string): boolean {
@@ -655,12 +655,15 @@ export class ComposeStore {
 
 	// A committed replacement advances the lease even if the user typed
 	// during the request. Only a matching content snapshot can be marked clean.
-	#captureWrite(allowed: Current) {
+	#captureWrite(allowed: Current, operation: 'save' | 'send', copy: ComposeSentCopy | null = null) {
 		const login = captureMailLogin();
 		const account = this.sharedAccountId;
 		const folder = this.getDraftsId();
 		const replyAccountId = this.replyAccountId;
 		const primary = this.primaryId;
+		// Explicit Sent destinations and shared writes already supply an account override.
+		const personalAccountId = replyAccountId ?? (account === null && !copy ? primary || null : null);
+		const queueOnly = operation === 'send' && personalAccountId !== null && !mailWriteOnline();
 		const fingerprint = () => JSON.stringify([
 			this.#hydrationGeneration, this.#hydrationFingerprint(),
 			this.fromEmail, this.sendTags, this.plainTextOnly, this.smimeSign,
@@ -677,7 +680,7 @@ export class ComposeStore {
 		const ownsDraft = () => !this.#closed && login() && allowed() && !this.sharedDraftReadOnly &&
 			!this.provisionalDraftId && this.#hydrationGeneration === generation && this.fromEmail === sender &&
 			this.sharedAccountId === account && (!folder || this.getDraftsId() === folder) &&
-			(replyAccountId === null || this.primaryId === primary) &&
+			(personalAccountId === null || this.primaryId === primary) && (!queueOnly || !mailWriteOnline()) &&
 			this.editingDraftId === draft && this.sharedDraftSession === shared &&
 			(!shared || (shared.leaseEpoch === epoch && shared.contentRevision === baseRevision)) &&
 			(!account || !draft || shared?.messageId === draft);
@@ -711,25 +714,30 @@ export class ComposeStore {
 				throw error;
 			}
 		};
-		const verifySession = (discovery: Awaited<ReturnType<typeof loadSession>> | null, queueOnly = false) => {
+		const verifySession = (discovery: Awaited<ReturnType<typeof loadSession>> | null) => {
 			requireCurrent(current);
-			if (replyAccountId !== null && (account !== null || !this.inReplyTo ||
-				primary !== replyAccountId || (!queueOnly && (!discovery || personalPrimary(discovery) !== replyAccountId)))) {
+			if (replyAccountId !== null && (account !== null || !this.inReplyTo || !replyAccountId || primary !== replyAccountId)) {
+				throw new MailWriteIssue('stale');
+			}
+			if (personalAccountId === null || queueOnly) return;
+			if (!discovery || discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] !== personalAccountId ||
+				discovery.accounts?.[personalAccountId]?.isPersonal !== true ||
+				(replyAccountId !== null && personalPrimary(discovery) !== replyAccountId)) {
 				throw new MailWriteIssue('stale');
 			}
 		};
 		this.#activeWrite = ticket;
-		return { current, ownsDraft, account, draft, shared, ticket, setDraft, replace, replyAccountId, verifySession };
+		return { current, ownsDraft, account, draft, shared, ticket, setDraft, replace, personalAccountId, queueOnly, verifySession };
 	}
 
 	// Cleanup is best effort and strictly online. A lost first receipt must
 	// never turn a later retry into an unexpected permanent deletion.
-	async #cleanup(id: string, account: string | null, current: Current, steps: 1 | 2, replyAccountId: string | null) {
+	async #cleanup(id: string, account: string | null, current: Current, steps: 1 | 2, personalAccountId: string | null) {
 		try {
 			for (let step = 0; step < steps && current(); step++) {
-				const result = await emailSet(null, null, [id], account ?? replyAccountId, { onlineOnly: true, current });
+				const result = await emailSet(null, null, [id], account ?? personalAccountId, { onlineOnly: true, current });
 				if (result.kind !== 'online') return;
-				checkWriteAccount(result.response, account, replyAccountId);
+				checkWriteAccount(result.response, account, personalAccountId);
 				const { type, destroyed, created, updated, notCreated, notUpdated, notDestroyed } = result.response;
 				if (type !== undefined || !Array.isArray(destroyed) || destroyed.length !== 1 || destroyed[0] !== id) return;
 				// Only an unambiguous first destroy permits the permanent second one.
@@ -766,23 +774,22 @@ export class ComposeStore {
 		}
 		// Only the offline writer can confirm a personal lease. A reconnect
 		// retires this attempt before it can become an unchecked online send.
-		const queueOnly = this.replyAccountId !== null && !mailWriteOnline();
-		const { ticket, current, account: sender, draft, shared, replace, replyAccountId, verifySession } = this.#captureWrite(
-			() => !this.expandingGroup && allowed() && (!queueOnly || !mailWriteOnline())
+		const { ticket, current, account: sender, draft, shared, replace, personalAccountId, queueOnly, verifySession } = this.#captureWrite(
+			() => !this.expandingGroup && allowed(), 'send', copy
 		);
 		const account = copy?.accountId ?? sender;
 		const inline = delegation?.submitOnly;
 		const options = {
 			current,
 			...(inline || copy || this.encryptionMode !== 'standard' ? { onlineOnly: true } : {}),
-			...(replyAccountId && account === null ? { personalAccountId: replyAccountId } : {}),
+			...(personalAccountId && account === null ? { personalAccountId } : {}),
 		};
 		let staged: string | null = null;
 		// Preempt optional sync before discovery and keep it paused through draft cleanup.
 		const activity = getSharedCriticalActivity().begin('interactive-send');
 		try {
 			if (queueOnly && options.onlineOnly) throw new MailWriteIssue('unavailable');
-			verifySession(queueOnly ? null : await loadSession(replyAccountId ? { fresh: true, stillCurrent: current } : undefined), queueOnly);
+			verifySession(queueOnly ? null : await loadSession(personalAccountId ? { fresh: true, stillCurrent: current } : undefined));
 			if (delegation && (!sender || sender !== account || !this.fromEmail)) throw new MailWriteIssue('stale');
 			if (!inline && !this.getDraftsId()) throw new Error('Drafts folder not found');
 			const msg = this.buildMsg(editor, userEmail);
@@ -805,7 +812,7 @@ export class ComposeStore {
 				}
 				if (!created.kind) throw new MailWriteIssue('unavailable');
 				if (created.kind !== 'online') throw new MailWriteIssue('unknown');
-				checkWriteAccount(created.response, account, replyAccountId);
+				checkWriteAccount(created.response, account, personalAccountId);
 				emailId = createdItem(created.response, 'email-1', 'Failed to create email').id;
 				if (emailId === draft) throw new MailWriteIssue('unknown');
 				requireCurrent(current);
@@ -846,7 +853,7 @@ export class ComposeStore {
 				}
 				if (!sent.kind) throw new MailWriteIssue('unavailable');
 				if (sent.kind !== 'online') throw new MailWriteIssue('unknown');
-				checkWriteAccount(sent.response, account, replyAccountId);
+				checkWriteAccount(sent.response, account, personalAccountId);
 				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission',
 					entry => new SubmissionMarkerError(entry.type, entry.addresses));
 				if (inline) {
@@ -874,12 +881,12 @@ export class ComposeStore {
 				}
 			} catch (error) {
 				if (staged && current() && (error instanceof SentCopyUnavailable || error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
-					await this.#cleanup(staged, account, current, 2, replyAccountId);
+					await this.#cleanup(staged, account, current, 2, personalAccountId);
 				}
 				throw error;
 			}
 
-			if (draft && !shared) await this.#cleanup(draft, account, current, 1, replyAccountId);
+			if (draft && !shared) await this.#cleanup(draft, account, current, 1, personalAccountId);
 			requireCurrent(current);
 			this.editingDraftId = null;
 			this.sharedDraftSession = null;
@@ -1758,13 +1765,13 @@ export class ComposeStore {
 		if (this.provisionalDraftId || this.expandingGroup || this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
 			(this.sharedAccountId && this.editingDraftId && this.sharedDraftSession?.messageId !== this.editingDraftId) ||
 			this.sharedDraftReadOnly || !allowed()) return 'skipped';
-		const { current, ownsDraft, account, ticket, draft, shared, setDraft, replace, replyAccountId, verifySession } =
-			this.#captureWrite(allowed);
+		const { current, ownsDraft, account, ticket, draft, shared, setDraft, replace, personalAccountId, verifySession } =
+			this.#captureWrite(allowed, 'save');
 		this.draftSaving = true;
 		this.draftSaved = false;
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
-			verifySession(await loadSession(replyAccountId ? { fresh: true, stillCurrent: current } : undefined));
+			verifySession(await loadSession(personalAccountId ? { fresh: true, stillCurrent: current } : undefined));
 			// A group pick can start during discovery without changing the address text.
 			if (this.expandingGroup) return 'skipped';
 			if (!this.getDraftsId()) throw new MailWriteIssue('unavailable');
@@ -1776,11 +1783,11 @@ export class ComposeStore {
 				// Never queue a destroy-before-create replacement. Only a proven
 				// replacement may trigger separate cleanup of the captured old ID.
 				const result = await emailSet({ 'draft-1': msg }, null, null, account, {
-					onlineOnly: true, current, ...(replyAccountId ? { personalAccountId: replyAccountId } : {}),
+					onlineOnly: true, current, ...(personalAccountId ? { personalAccountId } : {}),
 				});
 				if (result.kind === 'unknown') throw new MailWriteIssue('unknown');
 				if (result.kind !== 'online') throw new MailWriteIssue('unavailable');
-				checkWriteAccount(result.response, account, replyAccountId);
+				checkWriteAccount(result.response, account, personalAccountId);
 				const id = createdItem(result.response, 'draft-1', 'Failed to save draft').id;
 				if (id === draft) throw new MailWriteIssue('unknown');
 				requireCurrent(account && this.sharedDraftsEnabled ? ownsDraft : current);
@@ -1793,7 +1800,7 @@ export class ComposeStore {
 					session = await this.openSharedDraft(id, created.receivedAt, this.fromEmail, ownsDraft, actor);
 				}
 				setDraft(id, session);
-				if (draft && draft !== id) await this.#cleanup(draft, account, current, 1, replyAccountId);
+				if (draft && draft !== id) await this.#cleanup(draft, account, current, 1, personalAccountId);
 			}
 			if (!current()) return 'skipped';
 			this.draftSaveError = false;

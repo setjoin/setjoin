@@ -294,12 +294,26 @@ describe('EmailActionStore.dispatch — archive', () => {
 		expect(host.loadEmails).toHaveBeenCalledTimes(1);
 	});
 
+	it('shares a single Undo across wrappers and rejects a snapshot issued by a different store', async () => {
+		const host = makeHost();
+		const store = new EmailActionStore(host);
+		const snap = asSnap(await store.dispatch({ type: 'archive', email: inboxMember('e1') }))!;
+		const wrapped = new Proxy(snap, {});
+		await new EmailActionStore(makeHost({ accountOverride: 'team' })).undo(wrapped);
+		expect(emailSet).toHaveBeenCalledTimes(1);
+		await store.undo(wrapped);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		await store.undo(snap);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+	});
+
 	it('ignores Undo once the original workspace has closed, even with the same account ID', async () => {
 		const host = makeHost({ accountOverride: 'team' });
 		const store = new EmailActionStore(host);
 		let active = true;
 		const snap = asSnap(await store.dispatch({ type: 'archive', email: inboxMember('e1') }, () => active));
 		active = false;
+		await store.undo(new Proxy(snap!, {}));
 		await store.undo(snap!);
 		expect(emailSet).toHaveBeenCalledTimes(1);
 		expect(host.loadEmails).toHaveBeenCalledTimes(1);
@@ -864,6 +878,28 @@ describe('EmailActionStore.dispatch — recall', () => {
 });
 
 describe('EmailActionStore.dispatch — sendReply', () => {
+	it('keeps both inline writes on the personal account captured before discovery', async () => {
+		const action = {
+			type: 'sendReply' as const, email: em('source'), text: 'Thanks', selfEmail: 'me@example.test', sourceAccount: '41',
+		};
+		loadSession.mockResolvedValueOnce({
+			username: action.selfEmail, primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+			accounts: { '41': { isPersonal: true } },
+		});
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: {
+			accountId: '41', created: { 'reply-1': { id: 'stage' } },
+		} });
+		emailSubmissionSet.mockResolvedValueOnce({ kind: 'online', response: {
+			accountId: '41', created: { 'sub-1': { id: 'sent', emailId: 'stage' } },
+		} });
+		const reply = new EmailActionStore(makeHost()).dispatch(action);
+		action.sourceAccount = '42';
+		await expect(reply).resolves.toEqual({ reply: { submissionId: null, offline: false } });
+		const options = { current: expect.any(Function), personalAccountId: '41' };
+		expect(emailSet).toHaveBeenCalledWith(expect.any(Object), null, null, null, options);
+		expect(emailSubmissionSet).toHaveBeenCalledWith({ 'sub-1': expect.objectContaining({ emailId: 'stage' }) }, null, options);
+	});
+
 	it.each(['actor', 'mailbox', 'delegated', 'receipt'])('stops inline preparation when the %s changes', async changed => {
 		const target = em('source', { replyTo: [{ email: 'desk@example.test' }] });
 		const store = new EmailActionStore(makeHost({ selectedEmail: target }));

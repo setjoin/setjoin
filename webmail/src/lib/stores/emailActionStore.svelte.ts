@@ -81,6 +81,8 @@ export type EmailAction =
 	| { type: 'sendReply'; email: Email; text: string; selfEmail: string; sourceAccount?: string; paneCurrent?: Current }
 	| { type: 'cancelScheduled'; emailId: string };
 
+const undoTarget = Symbol('undoTarget');
+
 /**
  * Inverse-patch record returned by undoable mutations. The page captures it and,
  * on the toast's Undo, calls `store.undo(snapshot)`.
@@ -89,6 +91,7 @@ export type EmailAction =
  * - Archive restores only the removed location. Mute restores the prior sets.
  */
 export interface Snapshot {
+	readonly [undoTarget]?: () => Snapshot;
 	emailId: string;
 	prevMailboxIds?: Record<string, boolean>;
 	archived?: { location: string; ids: string[] };
@@ -221,7 +224,11 @@ export class EmailActionStore {
 		try {
 			const result = await this.perform(action, scope);
 			requireCurrent(scope.current);
-			if (result && 'emailId' in result) this.#undoScopes.set(result, scope);
+			if (result && 'emailId' in result) {
+				// Reactive wrappers must share the original workspace and one-shot guard.
+				Object.defineProperty(result, undoTarget, { value: () => result });
+				this.#undoScopes.set(result, scope);
+			}
 			return result;
 		} catch (e) {
 			if (scope.account && scope.current() && sharedWriteDenied(e)) {
@@ -272,6 +279,10 @@ export class EmailActionStore {
 	/** Replay the inverse JMAP patch for a captured snapshot (the toast's Undo). */
 	async undo(snap: Snapshot, onError?: (error: unknown) => void): Promise<void | PendingEdit> {
 		try {
+			if (snap[undoTarget]) {
+				snap = snap[undoTarget]();
+				if (!this.#undoScopes.has(snap)) return;
+			}
 			if (this.#usedUndo.has(snap)) return;
 			this.#usedUndo.add(snap);
 			const scope = this.#undoScopes.get(snap) ?? this.capture(() => true);
@@ -767,7 +778,7 @@ export class EmailActionStore {
 	}
 
 	private async sendReply(scope: Scope, action: Extract<EmailAction, { type: 'sendReply' }>): Promise<ReplyResult> {
-		const { email, text, selfEmail, paneCurrent } = action;
+		const { email, text, selfEmail, paneCurrent, sourceAccount } = action;
 		// A closed pane may not initiate a new submission. Once submitted,
 		// settle the original mailbox's receipt independently of selection.
 		const preparing = () => scope.current() && (paneCurrent?.() ?? true);
@@ -779,9 +790,10 @@ export class EmailActionStore {
 
 		const discovery = await loadSession({ stillCurrent: preparing });
 		requireCurrent(preparing);
-		if (action.sourceAccount && (scope.account !== null || discovery.username !== selfEmail ||
-			discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] !== action.sourceAccount ||
-			discovery.accounts?.[action.sourceAccount]?.isPersonal !== true)) throw new MailWriteIssue('stale');
+		if (sourceAccount !== undefined && (!sourceAccount?.trim() || scope.account !== null || discovery.username !== selfEmail ||
+			discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] !== sourceAccount ||
+			discovery.accounts?.[sourceAccount]?.isPersonal !== true)) throw new MailWriteIssue('stale');
+		const personal = sourceAccount ? { personalAccountId: sourceAccount } : {};
 		// Inline replies contain only the author's new text, never a source quote.
 		const policy = messagePolicy(email);
 		const msg: Partial<Email> & Record<string, unknown> = {
@@ -794,14 +806,14 @@ export class EmailActionStore {
 			bodyValues: { text: { value: text, partId: 'text' } },
 			textBody: [{ partId: 'text', type: 'text/plain' }],
 		};
-		const created = await emailSet({ 'reply-1': msg }, null, null, scope.account, { current: preparing });
+		const created = await emailSet({ 'reply-1': msg }, null, null, scope.account, { current: preparing, ...personal });
 		requireCurrent(preparing);
 		if (created.kind === 'queued' && created.operation === 'create') {
 			return { submissionId: null, offline: true, queued: 'create' };
 		}
 		if (!created.kind) throw new MailWriteIssue('unavailable');
 		if (created.kind !== 'online') throw new MailWriteIssue('unknown');
-		const account = action.sourceAccount ?? scope.account;
+		const account = sourceAccount ?? scope.account;
 		checkAccount(created.response, account);
 		const replyId = createdItem(created.response, 'reply-1', 'Failed to create reply').id;
 		// Ordinary personal delivery requires a future sendAt to create the
@@ -818,7 +830,7 @@ export class EmailActionStore {
 				onSendUndoWindowSeconds: undoSeconds,
 				sendAt: new SvelteDate(undoUntil).toISOString(),
 			},
-		}, scope.account, { current: scope.current });
+		}, scope.account, { current: scope.current, ...personal });
 		if (submitted.kind === 'unknown') throw new MailWriteIssue('unknown');
 		requireCurrent(scope.current);
 		if (submitted.kind === 'queued' && submitted.operation === 'submission') {

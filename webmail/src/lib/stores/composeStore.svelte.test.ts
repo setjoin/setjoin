@@ -1381,6 +1381,13 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		return c;
 	}
 
+	function ordinaryDraft() {
+		const c = restoredReply();
+		c.replyAccountId = null;
+		c.inReplyTo = '';
+		return c;
+	}
+
 	function personalDiscovery(primary: string): Awaited<ReturnType<typeof loadSession>> {
 		const name = 'owner@example.test';
 		return {
@@ -1420,8 +1427,8 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		}
 	});
 
-	it('allows only the pinned personal queue while offline and invalidates the write on reconnect', async () => {
-		const c = restoredReply();
+	it.each([restoredReply, ordinaryDraft])('pins the offline queue and invalidates the write on reconnect (%#)', async makeDraft => {
+		const c = makeDraft();
 		vi.mocked(mailWriteOnline).mockReturnValue(false);
 		vi.mocked(emailSet).mockImplementationOnce(async (_create, _update, _destroy, account, options) => {
 			expect(account).toBeNull();
@@ -1435,7 +1442,7 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(c.editingDraftId).toBe('81');
 		c.teardown();
 
-		const reconnected = restoredReply();
+		const reconnected = makeDraft();
 		vi.mocked(emailSet).mockImplementationOnce(async (_create, _update, _destroy, _account, options) => {
 			vi.mocked(mailWriteOnline).mockReturnValue(true);
 			expect(options?.current?.()).toBe(false);
@@ -1446,6 +1453,40 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(emailSubmissionSet).not.toHaveBeenCalled();
 		expect(reconnected.editingDraftId).toBe('81');
 		reconnected.teardown();
+	});
+
+	it('pins ordinary draft replacement, staging, submission and cleanup to the captured primary', async () => {
+		const c = ordinaryDraft();
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('72'));
+		await expect(c.saveDraft(null)).resolves.toBe('failed');
+		await expect(c.createAndSubmit(null, '', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		expect(loadSession).toHaveBeenCalledTimes(2);
+		for (const [options] of vi.mocked(loadSession).mock.calls) {
+			expect(options).toMatchObject({ fresh: true, stillCurrent: expect.any(Function) });
+		}
+
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'draft-1': { id: '82' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', destroyed: ['81'] } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'email-1': { id: '83' } } } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: '72', created: { 'sub-1': { id: '84' } } },
+		});
+		await expect(c.saveDraft(null)).resolves.toBe('saved');
+		expect(emailSet).toHaveBeenNthCalledWith(1, expect.any(Object), null, null, null, { ...guarded, personalAccountId: '71' });
+		expect(emailSet).toHaveBeenNthCalledWith(2, null, null, ['81'], '71', guarded);
+		await expect(c.createAndSubmit(null, '', 'now', 5)).rejects.toMatchObject({ reason: 'unknown' });
+		const options = { current: expect.any(Function), personalAccountId: '71' };
+		expect(emailSet).toHaveBeenNthCalledWith(3, expect.any(Object), null, null, null, options);
+		expect(emailSubmissionSet).toHaveBeenCalledWith({ 'sub-1': expect.objectContaining({ emailId: '83' }) }, null, options);
+		expect(emailSet).toHaveBeenCalledTimes(3);
+		expect(c.editingDraftId).toBe('82');
+		expect(c.pendingDelivery).toBe('unknown');
+		c.teardown();
 	});
 
 	it.each(['changed', 'missing', 'nonpersonal'] as const)('refuses a %s primary at Save and Send and retries only in the original mailbox', async reason => {
