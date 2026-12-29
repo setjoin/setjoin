@@ -340,11 +340,11 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
         {
             return Err(InvalidArc);
         }
-        // RFC 8617 forbids h= on a seal, even when the verifier reports success.
-        if name.eq_ignore_ascii_case("ARC-Seal") && key.eq_ignore_ascii_case("h") {
-            return Err(InvalidArc);
-        }
-        if key == "h" {
+        if key.eq_ignore_ascii_case("h") {
+            // RFC 8617 forbids h= on a seal, even when the verifier reports success.
+            if key != "h" || name.eq_ignore_ascii_case("ARC-Seal") {
+                return Err(InvalidArc);
+            }
             // Each AMS inherits RFC 6376's From requirement, including older
             // instances for which only the seal chain was verified.
             for field in body.split(':') {
@@ -818,6 +818,7 @@ mod tests {
             ("s=mail", Err(InvalidArc)),
             ("h=subject:x-from", Err(InvalidArc)),
             ("h=from::subject", Err(InvalidArc)),
+            ("H=subject; h=from", Err(InvalidArc)),
             ("h=subject : FrOm : date", Ok(Trust::InternalRelayArc)),
         ] {
             let original = arc_set(1).replace("h=from", signed);
@@ -872,6 +873,7 @@ mod tests {
             arc_set(2).replace("cv=pass;", "cv=pass; h=from;"),
             arc_set(2).replace("cv=pass;", "cv=pass; d=other.example;"),
             arc_set(2).replace("h=from", "h=from; h = subject"),
+            arc_set(2).replace("h=from", "h=from; H = subject"),
             arc_set(2).replace("h=from", "h=from; bad key=value"),
             arc_set(2).replace("cv=pass;", ""),
             arc_set(2).replace("relay.example; spf=pass", "relay.example"),
