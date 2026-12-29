@@ -173,6 +173,30 @@ describe('settings offline storage card', () => {
 		await vi.waitFor(() => expect(get(jmapSession)?.effectiveCapabilities?.offline).toEqual(deviceCaps(true, true)));
 		expect(page.getByText(/offline mail on/i)).toBeVisible();
 	});
+	it.each(['before', 'during'])('reverts the switch if the device changes %s the opt-in write', async (when) => {
+		let deviceId = '4242';
+		Object.defineProperty(window, 'setjoinNative', { configurable: true, value: {
+			version: 2, capabilities: ['secureStore'], secureStore: { get: async () => deviceId }
+		} });
+		const write = vi.spyOn(client, 'offlineOptIn').mockImplementation(async () => {
+			deviceId = '4243';
+			return { effectiveCapabilities: { apps: {}, features: {}, offline: deviceCaps(false, false) } };
+		});
+		const session = get(jmapSession);
+		const page = render(SettingsPage, { __bridgePresent: true } as never);
+		const toggle = page.getByRole('switch', { name: /cache mail on this device/i });
+		await vi.waitFor(() => expect(toggle).toBeEnabled());
+		expect(toggle).toBeChecked();
+		if (when === 'before') deviceId = '4243';
+		await fireEvent.click(toggle);
+
+		expect(await page.findByRole('alert')).toBeVisible();
+		expect(toggle).toBeChecked();
+		expect(toggle).toBeEnabled();
+		expect(write).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+		expect(get(jmapSession)).toBe(session);
+	});
+
 	it('ALLOWED: BZ100/409 opt-in error surfaces inline alert + reverts switch', async () => {
 		vi.spyOn(client, 'offlineOptIn').mockRejectedValue(new Error('conflict'));
 		const { getByRole, findByRole } = render(SettingsPage, {

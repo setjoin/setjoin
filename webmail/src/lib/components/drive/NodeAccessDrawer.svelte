@@ -160,6 +160,10 @@
 				announce = t('drive.access.changedWhileEditing');
 			}
 			access = nextAccess;
+			if (!nextAccess.governanceEnabled) {
+				requestOpen = false;
+				requestReason = '';
+			}
 			if (!keepDraft) resetGrant();
 		} catch (e) {
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
@@ -317,7 +321,7 @@
 			announce = t('drive.access.grantSuccess', { name: selectedLabel });
 			addOpen = false;
 			await load();
-			onChanged?.();
+			if (currentNodeGen === nodeGen && node.id === targetNodeId) onChanged?.();
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			const message = driveErrorMessage(e);
@@ -346,7 +350,7 @@
 			announce = t('drive.access.revokeSuccess', { name: target.subjectLabel });
 			revokeTarget = null;
 			await load();
-			onChanged?.();
+			if (currentNodeGen === nodeGen && node.id === targetNodeId) onChanged?.();
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (e instanceof api.DriveError && e.status === 409) {
@@ -406,7 +410,7 @@
 			inheritancePreview = null;
 			inheritancePreviewRequestedBreak = null;
 			await load();
-			onChanged?.();
+			if (currentNodeGen === nodeGen && node.id === targetNodeId) onChanged?.();
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (e instanceof api.DriveError && e.status === 409) {
@@ -434,9 +438,10 @@
 	}
 
 	async function submitRequest() {
-		if (!access || !$user?.userId || requesting || !reasonValid) return;
+		if (!access?.governanceEnabled || loading || !$user?.userId || requesting || !reasonValid) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
+		const accessRead = accessRequestSeq;
 		const reason = trimmedRequestReason;
 		const userId = String($user.userId);
 		requesting = true;
@@ -448,7 +453,8 @@
 				reason,
 			};
 			const preview = await api.previewDriveAccessRequest(targetNodeId, body);
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || String($user?.userId) !== userId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || String($user?.userId) !== userId ||
+				accessRead !== accessRequestSeq) return;
 			if (preview.requestable !== true) throw new Error(t('drive.access.notRequestable'));
 			await api.createDriveAccessRequest(targetNodeId, { ...body, idempotencyKey: crypto.randomUUID() });
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;

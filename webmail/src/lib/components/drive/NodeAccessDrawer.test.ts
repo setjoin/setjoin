@@ -195,6 +195,23 @@ describe('NodeAccessDrawer', () => {
 		expect(screen.getByText('Access removed from Alice.')).toBeTruthy();
 	});
 
+	it('does not reload the parent listing after the drawer closes during a revoke refresh', async () => {
+		const refresh = Promise.withResolvers<DriveNodeAccess>();
+		h.get.mockResolvedValueOnce(detail()).mockReturnValueOnce(refresh.promise);
+		const onChanged = vi.fn();
+		const view = render(NodeAccessDrawer, { node, onClose: vi.fn(), onChanged });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Remove access' }));
+		const dialog = within(screen.getByRole('dialog', { name: 'Remove access' }));
+		await fireEvent.input(dialog.getByLabelText(/type Alice to confirm/i), { target: { value: 'Alice' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Remove access' }));
+		await vi.waitFor(() => expect(h.get).toHaveBeenCalledTimes(2));
+		await view.unmount();
+		refresh.resolve(detail({ epoch: '9', grants: [] }));
+		await refresh.promise;
+		await Promise.resolve();
+		expect(onChanged).not.toHaveBeenCalled();
+	});
+
 	it('keeps the destructive confirmation open and authority unchanged when revoke fails', async () => {
 		const onChanged = vi.fn();
 		h.revoke.mockRejectedValueOnce(new DriveError({ status: 503, code: 'BZ100', detail: 'temporarily unavailable' }));
@@ -308,6 +325,28 @@ describe('NodeAccessDrawer', () => {
 		pending.resolve({ requestable: true });
 		await pending.promise;
 		expect(h.createRequest).not.toHaveBeenCalled();
+	});
+
+	it('retires the request form and its pending preview when an access refresh disables requests', async () => {
+		const pending = Promise.withResolvers<{ requestable: boolean }>();
+		h.previewRequest.mockReturnValueOnce(pending.promise);
+		h.get.mockResolvedValueOnce(detail()).mockResolvedValueOnce(detail({ governanceEnabled: false, epoch: '9' }));
+		await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Request access' }));
+		await fireEvent.input(screen.getByLabelText('Business reason'), { target: { value: 'Quarterly review' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Submit request' }));
+		expect(h.previewRequest).toHaveBeenCalledOnce();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Grant access' }));
+		await vi.waitFor(() => expect(h.get).toHaveBeenCalledTimes(2));
+		await screen.findByRole('button', { name: 'Add people' });
+		pending.resolve({ requestable: true });
+		await pending.promise;
+		expect(h.createRequest).not.toHaveBeenCalled();
+		expect(screen.queryByRole('button', { name: 'Request access' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Submit request' })).toBeNull();
+		expect(screen.queryByLabelText('Business reason')).toBeNull();
 	});
 
 	it('previews and submits a bounded self download request', async () => {

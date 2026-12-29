@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { SvelteDate } from 'svelte/reactivity';
+	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
 	import { quickCategory } from '$lib/notes/categories';
 	import type { NotesStore } from '$lib/notes/store.svelte';
@@ -37,6 +37,7 @@
 	const original = noteText(page?.content);
 	const draft = draftDocument(page?.content ?? plainDocument(''));
 	const initial = JSON.stringify(draft);
+	const emptyBeforeFormat = new SvelteMap<NoteNode, NoteNode>();
 	let doc = $state(draft);
 	let rich = $state(!!page && hasRichText(page));
 	let parent = $state('');
@@ -59,6 +60,12 @@
 	function format() {
 		if (!rich) {
 			doc = draftDocument(plainDocument(text));
+			if (text !== original) {
+				doc.content?.forEach((node, i) => {
+					const before = draft.content?.[i];
+					if (before && !before.content?.length && node.content?.length) emptyBeforeFormat.set(node, before);
+				});
+			}
 			rich = true;
 		}
 	}
@@ -84,7 +91,7 @@
 	}
 
 	function leafEditor(node: NoteNode, initialLeaf: NoteNode | undefined) {
-		const originalContent = node.content;
+		const originalContent = (emptyBeforeFormat.get(node) ?? node).content;
 		const originalMarks = initialLeaf?.marks;
 		const originalLink = originalMarks?.find(mark => mark.type === 'link')?.attrs?.href ?? '';
 		return (leaf: NoteNode | undefined, field: 'text' | 'link', value: string) => {

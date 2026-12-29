@@ -216,6 +216,27 @@ describe('DriveApp', () => {
 		await vi.waitFor(() => expect(h.createSpace).toHaveBeenCalledWith({ name: 'Regulated', classification: 'gxp' }));
 	});
 
+	it.each(['trash view', 'removed row'])('closes live sharing controls on %s', async change => {
+		h.tree.mockResolvedValue([file]);
+		h.getNodeAccess.mockResolvedValue({
+			nodeId: String(file.id), spaceId: String(space.id), epoch: '8', canManage: true,
+			writesEnabled: true, grants: [], sources: [], capabilities: ['manage_acl'], presets: ['viewer'],
+		});
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Properties and permissions' }));
+		const add = await screen.findByRole('button', { name: 'Add people' });
+		if (change === 'trash view') {
+			await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+			await screen.findByRole('button', { name: 'Restore' });
+		} else {
+			h.tree.mockResolvedValue([{ ...file, id: 13, name: 'Other.docx' }]);
+			await fireEvent.click(screen.getByRole('button', { name: 'Move to trash' }));
+			await screen.findByText('Other.docx');
+		}
+		expect(add).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Add people' })).toBeNull();
+	});
+
 	it('switches to deleted items, restores with notice, and confirms permanent deletion before calling destroyNode', async () => {
 		render(DriveApp);
 		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
@@ -310,6 +331,19 @@ describe('DriveApp', () => {
 		expect(current).toBeInTheDocument();
 		expect(current).toBeEnabled();
 		expect(screen.queryByText(/Restored as a new version/)).toBeNull();
+	});
+
+	it.each([403, 404])('discards the previous snapshot and restore action after historical access loss (%s)', async status => {
+		h.spaceAsOf.mockResolvedValueOnce({ items: [{ ...file, name: 'Earlier draft', versionId: 18, liveNow: true }] })
+			.mockRejectedValueOnce({ status });
+		render(DriveApp);
+		await applySnapshot('2024-06-15T12:00');
+		await screen.findByRole('button', { name: 'Restore this version' });
+		await applySnapshot('2024-06-16T12:00');
+		await screen.findByRole('alert');
+		expect(screen.queryByText('Earlier draft')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Restore this version' })).toBeNull();
+		expect(h.restoreVersion).not.toHaveBeenCalled();
 	});
 
 	it('removes the previous snapshot when a historical read reports session expiry', async () => {

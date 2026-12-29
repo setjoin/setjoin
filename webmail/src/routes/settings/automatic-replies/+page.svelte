@@ -66,7 +66,8 @@
 	let loaded = $state(false);
 	let loadInFlight = false;
 	let loadError = $state('');
-	let saving = $state(false);
+	let submittedSnapshot = $state<string | null>(null);
+	const saving = $derived(submittedSnapshot !== null);
 	let error = $state('');
 	let showErrors = $state(false);
 	const bounds = $derived(duration === 'range' ? validateDateWindow(startDate, endDate) : null);
@@ -90,7 +91,8 @@
 		});
 	}
 
-	const isDirty = $derived(loaded && savedSnapshot !== null && snapshot() !== savedSnapshot);
+	const isDirty = $derived(loaded && savedSnapshot !== null &&
+		(snapshot() !== savedSnapshot || (saving && submittedSnapshot !== savedSnapshot)));
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	const durationOptions = $derived([
@@ -191,9 +193,8 @@
 			return;
 		}
 
-		saving = true;
 		showErrors = false;
-		const submittedSnapshot = snapshot();
+		submittedSnapshot = snapshot();
 		const target = externalAudience(enabled, audience);
 		const body: AutoReplyWire = {
 			enabled,
@@ -227,7 +228,7 @@
 			error = parseError(e).message;
 			logger.error('settings/automatic-replies: failed to save', e);
 		} finally {
-			saving = false;
+			submittedSnapshot = null;
 		}
 	}
 </script>

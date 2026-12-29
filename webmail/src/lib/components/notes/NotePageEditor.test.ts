@@ -230,6 +230,24 @@ describe('Note editor', () => {
 		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
 	});
 
+	it('restores an empty line after undoing plain text and a link across the editor switch', async () => {
+		const { store } = fixture('editor');
+		store.page = { ...store.page!, content: plainDocument('Keep\n') };
+		render(NotePageEditor, { store });
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: 'Keep\nTemporary' } });
+		await click('Edit links');
+		const link = screen.getAllByLabelText('Link URL')[1];
+		await fireEvent.input(link, { target: { value: 'https://example.test/' } });
+		await fireEvent.input(screen.getByDisplayValue('Temporary'), { target: { value: '' } });
+		expect(store.dirty).toBe(true);
+		expect(link).toHaveValue('https://example.test/');
+		await fireEvent.input(link, { target: { value: '' } });
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.write).not.toHaveBeenCalled();
+	});
+
 	it('restores sparse paragraphs and implicit task state after undoing rich edits', async () => {
 		const { store, api } = fixture('editor');
 		const content = { type: 'doc', content: [

@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
@@ -72,7 +73,8 @@
 	let loading = $state(true);
 	let loaded = $state(false);
 	let loadInFlight = false;
-	let saving = $state(false);
+	let submittedSnapshot = $state<string | null>(null);
+	const saving = $derived(submittedSnapshot !== null);
 	let error = $state('');
 	let loadError = $state('');
 	let savedSnapshot = $state<string | null>(null);
@@ -91,7 +93,8 @@
 		return snapshotOf({ enabled, delegateId, startsAt, endsAt });
 	}
 
-	const isDirty = $derived(loaded && savedSnapshot !== null && snapshot() !== savedSnapshot);
+	const isDirty = $derived(loaded && savedSnapshot !== null &&
+		(snapshot() !== savedSnapshot || (saving && submittedSnapshot !== savedSnapshot)));
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 	const searchResultCount = $derived(
 		!searching && !searchError && results.length > 0
@@ -112,6 +115,7 @@
 		savedSnapshot = null;
 		try {
 			await loadSession();
+			if (lifecycle.signal.aborted) return;
 			setDirectoryAccountId('-1');
 			const raw = await typedFetch<unknown>('/api/user/approval-delegation', {
 				signal: lifecycle.signal
@@ -160,7 +164,8 @@
 		try {
 			const found = await directorySearch(trimmed, 8);
 			if (seq !== searchSeq) return;
-			if (!Array.isArray(found) || !found.every(isDirectoryMember)) {
+			if (!Array.isArray(found) || !found.every(isDirectoryMember) ||
+				new SvelteSet(found.map(member => member.id)).size !== found.length) {
 				throw new Error('invalid directory search response');
 			}
 			results = found;
@@ -238,8 +243,7 @@
 		}
 
 		const disabling = !enabled;
-		saving = true;
-		const submittedSnapshot = snapshot();
+		submittedSnapshot = snapshot();
 		const body: DelegationWire = {
 			enabled,
 			delegate_user_id: enabled ? delegateId : 0,
@@ -289,7 +293,7 @@
 			error = parseError(e).message;
 			logger.error('settings/approval-delegation: failed to save', e);
 		} finally {
-			saving = false;
+			submittedSnapshot = null;
 		}
 	}
 

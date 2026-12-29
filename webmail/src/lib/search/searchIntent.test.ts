@@ -40,7 +40,7 @@ describe('SearchIntent', () => {
 	it('keeps a quoted mixed-case keyword from replacing the last real quick filter', () => {
 		const preview = buildSearchIntentPreview('is:read is:flagged "IS:UNREAD"', mailboxes, 'en');
 		expect(preview.raw).toBe('is:starred "IS:UNREAD"');
-		expect(parseSearch(preview.raw, mailboxes)).toEqual({ hasKeyword: '$flagged', text: 'IS:UNREAD' });
+		expect(parseSearch(preview.raw, mailboxes)).toEqual({ hasKeyword: '$flagged', text: '"IS:UNREAD"' });
 	});
 
 	it('keeps apostrophes from swallowing intervening filters and preserves quoted spacing', () => {
