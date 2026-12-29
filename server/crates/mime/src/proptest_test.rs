@@ -237,6 +237,18 @@ mod fuzz_regressions {
     }
 
     #[test]
+    fn unfold_headers_resets_field_state_on_blank_line() {
+        assert_eq!(
+            unfold_headers(b"From: a@example.test\n\n cont"),
+            b"From: a@example.test\n cont"
+        );
+        assert_eq!(
+            unfold_headers(b"Auto-Submitted: auto-replied\r\n\r\n\tevil"),
+            b"Auto-Submitted: auto-replied\n evil"
+        );
+    }
+
+    #[test]
     fn single_words_enforce_wire_length_and_reject_malformed_or_hidden_controls() {
         let valid = format!("=?UTF-8?Q?{}?=", "a".repeat(63));
         assert_eq!(valid.len(), 75);

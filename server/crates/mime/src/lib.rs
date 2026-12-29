@@ -114,15 +114,23 @@ pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut unfolded = Vec::with_capacity(headers.len());
+    let mut in_field = false;
     for line in header_lines(headers) {
-        if matches!(line.first(), Some(b' ' | b'\t')) {
+        if line.is_empty() {
+            in_field = false;
+        } else if matches!(line.first(), Some(b' ' | b'\t')) {
+            if !in_field && !unfolded.is_empty() {
+                unfolded.push(b'\n');
+            }
             unfolded.push(b' ');
             unfolded.extend_from_slice(line.trim_ascii());
-        } else if !line.is_empty() {
+            in_field = true;
+        } else {
             if !unfolded.is_empty() {
                 unfolded.push(b'\n');
             }
             unfolded.extend_from_slice(line);
+            in_field = true;
         }
     }
     unfolded
