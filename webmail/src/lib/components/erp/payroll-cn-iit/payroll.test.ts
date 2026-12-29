@@ -134,6 +134,7 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(null, run)).toEqual(unavailable);
 		expect(validatePayrollRun(scope, null)).toEqual(unavailable);
 		for (const change of [
+			{ tenantId: '\u200B' }, { companyId: 'company\u0000-a' }, { identityId: 'viewer\u202E-a' },
 			{ companyId: ' ' }, { identityId: ' ' }, { authGeneration: -1 },
 			{ capabilityGeneration: 1.5 }, { capabilityGeneration: Number.MAX_SAFE_INTEGER + 1 }
 		]) {
@@ -165,6 +166,14 @@ describe('payroll run validation', () => {
 		expect(preview({ ...basic, employeeId: ' ' })).toEqual({ status: 'invalidEmployee', line: 1 });
 		expect(validatePayrollRun(scope, { ...run, employees: [basic, basic] }))
 			.toEqual({ status: 'duplicate', line: 2 });
+	});
+
+	it('rejects blank or control-disguised employee IDs without returning partial payroll', () => {
+		for (const employeeId of ['\u200B', '\u200D \u200C', 'E-\u200B01', 'E-\uFEFF01', 'E-\n01', 'E-\u202E10']) {
+			expect(validatePayrollRun(scope, { ...run, employees: [basic, { ...insured, employeeId }] }))
+				.toStrictEqual({ status: 'invalidEmployee', line: 2 });
+		}
+		expect(calculate({ ...basic, employeeId: '员工-01' }).employeeId).toBe('员工-01');
 	});
 
 	it('rejects stale, impossible or negative year-to-date input and requires a January reset', () => {
