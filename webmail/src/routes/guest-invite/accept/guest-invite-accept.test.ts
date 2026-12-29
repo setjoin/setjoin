@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { SvelteDate } from 'svelte/reactivity';
 import GuestInviteAcceptPage from './+page.svelte';
 
 const { mockGoto, mockState } = vi.hoisted(() => ({
@@ -174,6 +175,34 @@ describe('Guest invite acceptance page', () => {
 		expect((screen.getByRole('button', { name: 'Activate guest account' }) as HTMLButtonElement).disabled).toBe(true);
 	});
 
+	it('labels the invitation while loading and offers retry when offline', async () => {
+		const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('offline'));
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+
+		const heading = screen.getByRole('heading', { level: 1 });
+		expect(heading).toHaveTextContent(/\S/);
+		expect(screen.getByRole('region')).toHaveAttribute('aria-labelledby', heading.id);
+		expect(await screen.findByRole('button', { name: 'Try again' })).toBeEnabled();
+		expect(screen.queryByLabelText('Create password')).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ org_name: null },
+		{ org_name: '   ' },
+		{ invited_email: '   ' },
+		{ channels: ['Project Alpha', {}] }
+	])('rejects malformed disclosure fields %j before requesting policy', async (fields) => {
+		const fetchMock = vi.fn().mockResolvedValueOnce(response({ ...disclosure, ...fields }));
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+
+		expect(await screen.findByRole('button', { name: 'Try again' })).toBeEnabled();
+		expect(screen.queryByLabelText('Create password')).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
 	it('offers a retry for transient disclosure failures without exposing the credential', async () => {
 		const fetchMock = vi.fn()
 			.mockResolvedValueOnce(response({ error: 'temporary failure' }, 503))
@@ -189,6 +218,21 @@ describe('Guest invite acceptance page', () => {
 		await waitFor(() => expect(screen.getByRole('heading', { name: 'Join Example Org' })).toBeTruthy());
 		expect(container.textContent).not.toContain('secret-invite-token');
 	});
+
+	it.each(['token=&token=second', 'token=first&token=second', 'token=%20%20'])(
+		'scrubs and rejects ambiguous or blank credentials without a request (%s)',
+		async (query) => {
+			mockState.url.search = query;
+			const fetchMock = vi.fn();
+			vi.stubGlobal('fetch', fetchMock);
+			render(GuestInviteAcceptPage);
+
+			expect(await screen.findByRole('heading', { name: 'Invitation unavailable' })).toBeVisible();
+			expect(history.replaceState).toHaveBeenCalledWith(history.state, '', '/guest-invite/accept');
+			expect(fetchMock).not.toHaveBeenCalled();
+			expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+		}
+	);
 
 	it('shows the same terminal message for a missing or rejected credential', async () => {
 		mockState.url = new URL('https://mail.example.com/guest-invite/accept');
@@ -293,12 +337,27 @@ describe('Guest invite acceptance page', () => {
 		const time = screen.getByText('Invitation expires').parentElement!;
 		const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 		expect(time).toHaveTextContent(zone);
-		expect(time).toHaveTextContent(String(new Date(expiresAt).getFullYear()));
+		expect(time).toHaveTextContent(String(new SvelteDate(expiresAt).getFullYear()));
 		if (zone === 'Asia/Shanghai') expect(time).toHaveTextContent(/Jan 1, 2027.*02:30/);
 		if (zone === 'America/Los_Angeles') expect(time).toHaveTextContent(/Dec 31, 2026.*10:30/);
 		expect(screen.getByText(text)).toBeVisible();
 		expect(consent()).not.toBeChecked();
 	});
+
+	it.each([{ maxBytes: 73 }, { minLength: 13, maxBytes: 12 }])(
+		'keeps the form closed for invalid password bounds %j',
+		async (bounds) => {
+			const fetchMock = vi.fn()
+				.mockResolvedValueOnce(response(disclosure))
+				.mockResolvedValueOnce(response({ ...passwordPolicy, ...bounds }));
+			vi.stubGlobal('fetch', fetchMock);
+			render(GuestInviteAcceptPage);
+
+			expect(await screen.findByRole('button', { name: 'Try again' })).toBeEnabled();
+			expect(screen.queryByLabelText('Create password')).toBeNull();
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+		}
+	);
 
 	it('fails closed when policy is unavailable and retries just the read path', async () => {
 		const fetchMock = vi.fn()
