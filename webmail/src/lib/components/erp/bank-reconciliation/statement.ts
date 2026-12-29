@@ -36,7 +36,7 @@ export function validDate(date: string): boolean {
 
 export function validId(id: string): boolean {
 	return typeof id === 'string' && !!id && id.length <= 128 && id === id.trim()
-		&& !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id);
+		&& !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\uFFFD]/u.test(id);
 }
 
 class InvalidStatement extends Error {
@@ -160,6 +160,13 @@ function child(parent: Element, name: string): Element | undefined {
 	return found[0];
 }
 
+function statementAccount(statement: Element, name: 'BANKACCTFROM' | 'Acct') {
+	for (let parent = statement.parentElement; parent; parent = parent.parentElement) {
+		if (child(parent, name)) throw new InvalidStatement('structure');
+	}
+	return child(statement, name);
+}
+
 function optionalValue(parent: Element | undefined, name: string): string | undefined {
 	const node = parent && child(parent, name);
 	if (node?.childElementCount) throw new InvalidStatement('structure');
@@ -210,7 +217,7 @@ function ofx(source: string) {
 	}
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
-	const account = child(statement, 'BANKACCTFROM');
+	const account = statementAccount(statement, 'BANKACCTFROM');
 	const accountId = value(account, 'ACCTID');
 	if (account && !validId(accountId)) throw new InvalidStatement('structure');
 	const list = child(statement, 'BANKTRANLIST');
@@ -245,7 +252,7 @@ function camt(source: string) {
 	const report = child(root, 'BkToCstmrStmt');
 	const statement = report && child(report, 'Stmt');
 	if (!statement) throw new InvalidStatement('structure');
-	const account = child(statement, 'Acct');
+	const account = statementAccount(statement, 'Acct');
 	const identifier = account && child(account, 'Id');
 	const iban = optionalValue(identifier, 'IBAN');
 	const other = identifier && child(identifier, 'Othr');

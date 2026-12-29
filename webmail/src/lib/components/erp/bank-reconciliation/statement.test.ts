@@ -185,6 +185,14 @@ describe('statement parser', () => {
 	});
 
 	it.each([
+		['OFX', xmlOfx.replace('<STMTRS>', '<BANKACCTFROM><ACCTID>B</ACCTID></BANKACCTFROM><STMTRS>')],
+		['CAMT', camt.replace('<Stmt><Acct>', '<Acct>').replace('</Acct>', '</Acct><Stmt>')],
+		['CAMT', camt.replace('</Stmt>', '</Stmt><Acct><Id><IBAN>B</IBAN></Id></Acct>')]
+	] satisfies [StatementFormat, string][])('rejects a %s account outside the statement %#', (format, input) => {
+		expect(parseStatement(format, input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it.each([
 		xmlOfx.replace('<BANKTRANLIST>', '<BANKACCTFROM xmlns="urn:other"><ACCTID>B</ACCTID></BANKACCTFROM><BANKTRANLIST>'),
 		xmlOfx.replace('</OFX>', '<STMTRS xmlns="urn:other"/></OFX>')
 	])('rejects an OFX account or extra statement hidden by a namespace change %#', input => {
