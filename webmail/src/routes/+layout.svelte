@@ -3,6 +3,7 @@
 <script lang="ts">
   import '../app.css';
   import { beforeNavigate, goto } from '$app/navigation';
+  import { blockDialogShortcuts } from '$lib/actions/blockDialogShortcuts';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import {
     buildLoginHrefWithReturnTo,
@@ -991,7 +992,9 @@
   {#key overlayAttempt}
     {#await import('$lib/components/shellOverlays')}
       <Dialog open={overlayRequested} title={t('common.loading')} onClose={dismissOverlays}>
-        <Spinner size={20} label={t('common.loading')} />
+        <div use:blockDialogShortcuts={true}>
+          <Spinner size={20} label={t('common.loading')} />
+        </div>
       </Dialog>
     {:then Overlays}
       <Overlays.GlobalDrawer
@@ -1035,7 +1038,9 @@
       {/if}
     {:catch}
       <Dialog open={overlayRequested} title={t('errors.boundary.title')} onClose={dismissOverlays}>
-        <Button onclick={() => overlayAttempt++}>{t('common.retry')}</Button>
+        <div use:blockDialogShortcuts={true}>
+          <Button onclick={() => overlayAttempt++}>{t('common.retry')}</Button>
+        </div>
       </Dialog>
     {/await}
   {/key}

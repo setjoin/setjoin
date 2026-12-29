@@ -37,12 +37,19 @@ const toolbar = () => screen.getByRole('toolbar', { name: 'Quick commands' });
 const edit = 'Customize quick commands';
 const order = () => within(toolbar()).getAllByRole('button').map(b => b.getAttribute('aria-label'));
 
+async function openEditor(trigger = button(edit)) {
+	await fireEvent.click(trigger);
+	expect(screen.getByRole('dialog', { name: edit })).toHaveFocus();
+	await screen.findByRole('button', { name: 'Restore default commands' });
+}
+
 beforeEach(() => {
 	signIn();
 	vi.mocked(goto).mockClear();
 });
 
 afterEach(() => {
+	vi.doUnmock('./QuickCommandEditor.svelte');
 	vi.restoreAllMocks();
 	page.url.searchParams.delete('mbx');
 	authenticated.set(false);
@@ -75,12 +82,60 @@ describe('personal quick commands in AppTopbar', () => {
 		expect(open).toHaveBeenCalledOnce();
 	});
 
-	it('keeps focus on the edited command or its neighbor, including boundaries and empty lists', async () => {
+	it('loads the editor only on demand and drops a pending editor when the owner changes', async () => {
+		const waiting = Promise.withResolvers<void>();
+		const load = vi.fn(async () => {
+			await waiting.promise;
+			return vi.importActual<typeof import('./QuickCommandEditor.svelte')>('./QuickCommandEditor.svelte');
+		});
+		vi.doMock('./QuickCommandEditor.svelte', load);
+		mount();
+		expect(order()).toEqual(['New message', 'Calendar', edit]);
+		expect(load).not.toHaveBeenCalled();
+		const action = vi.fn();
+		const releaseShortcut = registerShortcut('e', action);
+		try {
+			await fireEvent.click(button(edit));
+			const dialog = screen.getByRole('dialog', { name: edit });
+			expect(dialog).toHaveFocus();
+			expect(within(dialog).getByRole('status')).toBeInTheDocument();
+			await fireEvent.keyDown(dialog, { key: 'e' });
+			expect(action).not.toHaveBeenCalled();
+			signIn(member, '43');
+			await tick();
+			expect(screen.queryByRole('dialog')).toBeNull();
+		} finally {
+			waiting.resolve();
+			releaseShortcut();
+		}
+		await vi.dynamicImportSettled();
+		expect(load).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(order()).toEqual(['New message', 'Calendar', edit]);
+	});
+
+	it('recovers a failed editor import inside the original focus trap', async () => {
+		vi.doMock('./QuickCommandEditor.svelte', () => { throw new Error('private URL'); });
 		mount();
 		const trigger = button(edit);
 		trigger.focus();
 		await fireEvent.click(trigger);
-		expect(screen.getByRole('dialog', { name: edit })).toHaveFocus();
+		const dialog = screen.getByRole('dialog', { name: edit });
+		const retry = await within(dialog).findByRole('button', { name: 'Retry' });
+		expect(within(dialog).getByRole('alert')).not.toHaveTextContent('private URL');
+		vi.doUnmock('./QuickCommandEditor.svelte');
+		await fireEvent.click(retry);
+		await within(dialog).findByRole('button', { name: 'Pin Contacts' });
+		expect(screen.getByRole('dialog', { name: edit })).toBe(dialog);
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
+	it('keeps focus on the edited command or its neighbor, including boundaries and empty lists', async () => {
+		mount();
+		const trigger = button(edit);
+		trigger.focus();
+		await openEditor(trigger);
 		await fireEvent.click(button('Pin Contacts'));
 		expect(button('Unpin Contacts')).toHaveFocus();
 		await fireEvent.click(button('Move Contacts up'));
@@ -109,7 +164,7 @@ describe('personal quick commands in AppTopbar', () => {
 		const cleanups = ['e', '#'].map(key => registerShortcut(key, action));
 		try {
 			mount();
-			await fireEvent.click(button(edit));
+			await openEditor();
 			for (const target of [screen.getByRole('dialog'), button('Close'), button('Pin Contacts')]) {
 				target.focus();
 				await fireEvent.keyDown(target, { key: 'e' });
@@ -131,7 +186,7 @@ describe('personal quick commands in AppTopbar', () => {
 
 	it('isolates both users and primary accounts and reloads only the active order', async () => {
 		const view = mount();
-		await fireEvent.click(button(edit));
+		await openEditor();
 		await fireEvent.click(button('Move Calendar up'));
 		const read = vi.spyOn(localStorage, 'getItem');
 		signIn({ ...member, userId: 8, email: 'bob@example.test' });
@@ -140,14 +195,14 @@ describe('personal quick commands in AppTopbar', () => {
 		expect(read).toHaveBeenCalledWith('sj-quick-commands:v1:8:42');
 		expect(read).not.toHaveBeenCalledWith(key);
 		expect(order()).toEqual(['New message', 'Calendar', edit]);
-		await fireEvent.click(button(edit));
+		await openEditor();
 		await fireEvent.click(button('Unpin New message'));
 		signIn(member, '43');
 		await tick();
 		expect(read).toHaveBeenCalledWith('sj-quick-commands:v1:7:43');
 		expect(read).not.toHaveBeenCalledWith(key);
 		expect(order()).toEqual(['New message', 'Calendar', edit]);
-		await fireEvent.click(button(edit));
+		await openEditor();
 		await fireEvent.click(button('Pin Contacts'));
 		view.unmount();
 		signIn();
@@ -190,7 +245,7 @@ describe('personal quick commands in AppTopbar', () => {
 		mount();
 		const compose = button('New message');
 		const calendar = button('Calendar');
-		await fireEvent.click(button(edit));
+		await openEditor();
 		const remove = button('Unpin Calendar');
 		const reset = button('Restore default commands');
 		const open = vi.spyOn(composeStore, 'open');
@@ -219,7 +274,7 @@ describe('personal quick commands in AppTopbar', () => {
 
 	it('removes revoked entries in both the toolbar and the open editor', async () => {
 		mount();
-		await fireEvent.click(button(edit));
+		await openEditor();
 		const limited = session();
 		limited.accounts['42'].isReadOnly = true;
 		limited.effectiveCapabilities = { apps: { mail: true }, features: {} };
@@ -255,7 +310,7 @@ describe('personal quick commands in AppTopbar', () => {
 		await tick();
 		expect(goto).not.toHaveBeenCalled();
 		expect(order()).toEqual(['New message', edit]);
-		await fireEvent.click(button(edit));
+		await openEditor();
 		await fireEvent.click(button('Pin Mail'));
 		await fireEvent.click(button('Move Mail up'));
 		expect(button('Move Mail down')).toHaveFocus();
@@ -281,7 +336,7 @@ describe('personal quick commands in AppTopbar', () => {
 
 	it('reports failed persistence and keeps the changed order usable', async () => {
 		mount();
-		await fireEvent.click(button(edit));
+		await openEditor();
 		vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw new Error('quota'); });
 		await fireEvent.click(button('Pin Contacts'));
 		expect(screen.getByRole('status')).toHaveTextContent('could not be saved');
@@ -292,7 +347,7 @@ describe('personal quick commands in AppTopbar', () => {
 
 	it('updates command and editor labels in place across languages', async () => {
 		mount();
-		await fireEvent.click(button(edit));
+		await openEditor();
 		const up = button('Move Calendar up');
 		up.focus();
 		setLocale('zh');

@@ -4,7 +4,7 @@
  * DOM-level checks only — a real screen reader must still confirm exact
  * utterance counts.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
 import RemindersWindow from './RemindersWindow.svelte';
@@ -63,6 +63,55 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		offline.capsAllowed = false;
 		offline.workOffline = false;
 		offline.setLockState('unlocked');
+	});
+
+	afterEach(() => {
+		vi.doUnmock('./ReminderRows.svelte');
+	});
+
+	it('does not publish delayed rows after lock and keeps the live region in place', async () => {
+		const waiting = Promise.withResolvers<void>();
+		const loadRows = vi.fn(async () => {
+			await waiting.promise;
+			return vi.importActual<typeof import('./ReminderRows.svelte')>('./ReminderRows.svelte');
+		});
+		vi.doMock('./ReminderRows.svelte', loadRows);
+		h.reminderGet.mockResolvedValueOnce([]);
+		const { container } = render(RemindersWindow);
+		await settled();
+		const live = screen.getByRole('status');
+		expect(loadRows).not.toHaveBeenCalled();
+		try {
+			await h.refresh!();
+			await vi.waitFor(() => expect(loadRows).toHaveBeenCalledOnce());
+			expect(live).toHaveTextContent(first.title);
+			expect(screen.queryByRole('button', { name: /Prepare launch/ })).toBeNull();
+			setPrivacyLock(true);
+			await settled();
+		} finally {
+			waiting.resolve();
+		}
+		await vi.dynamicImportSettled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(container.textContent).not.toContain(first.title);
+		expect(container.textContent).not.toContain(first.body);
+		expect(screen.queryByRole('button', { name: /Prepare launch/ })).toBeNull();
+	});
+
+	it('retries row rendering without repeating a read or replacing the announcement', async () => {
+		vi.doMock('./ReminderRows.svelte', () => { throw new Error('private URL'); });
+		render(RemindersWindow);
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		const live = screen.getByRole('status');
+		const announcement = live.firstChild;
+		expect(live).toHaveTextContent(first.title);
+		expect(screen.getByRole('alert')).not.toHaveTextContent('private URL');
+		vi.doUnmock('./ReminderRows.svelte');
+		await fireEvent.click(retry);
+		expect(await screen.findByText(first.title)).toBeVisible();
+		expect(h.reminderGet).toHaveBeenCalledOnce();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.firstChild).toBe(announcement);
 	});
 
 	it.each(['switch', 'sign-out'])('withdraws flagged mail and live text on %s despite a late refresh', async boundary => {
@@ -125,7 +174,7 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		await stale;
 		await settled();
 		expect(screen.queryByText('Prepare launch')).toBeNull();
-		expect(screen.getByText('Board review')).toBeVisible();
+		expect(await screen.findByText('Board review')).toBeVisible();
 		h.reminderGet.mockResolvedValue([third]);
 		await h.refresh!();
 		await screen.findByText('Notify support');
@@ -365,7 +414,7 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 
 		offline.setLockState('unlocked');
 		await settled();
-		expect(screen.getByText(first.title)).toBeVisible();
+		expect(await screen.findByText(first.title)).toBeVisible();
 		expect(live).toHaveTextContent(third.title);
 		expect(live).not.toHaveTextContent(first.title);
 	});
@@ -392,7 +441,7 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		expect(live.textContent).toContain('Prepare launch');
 		expect(live.textContent).toContain('Start the release checklist');
 		expect(live.textContent).toContain('Board review');
-		expect(screen.getByText('Prepare launch')).toBeInTheDocument();
+		expect(await screen.findByText('Prepare launch')).toBeInTheDocument();
 	});
 
 	it('re-announces an identical re-fired reminder with a fresh DOM update inside the persistent live region', async () => {

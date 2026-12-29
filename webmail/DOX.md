@@ -370,6 +370,15 @@ the shared dialog keeps focus and accepts Escape. Import failure offers
 Retry. Leaving the shell clears pending requests. Guest restrictions still
 apply when the views mount. See the [layout tests](src/routes/layout.test.ts).
 
+The topbar uses the same [palette shortcut](src/lib/shortcuts/format.ts)
+as the full registry. The shell and tour share one [pending request](src/lib/onboarding/request.svelte.ts).
+The [quick command bar](src/lib/components/QuickCommandBar.svelte) opens its
+drawer immediately and loads the [editor](src/lib/components/QuickCommandEditor.svelte)
+inside it. The drawer owns focus and shortcut handling throughout loading,
+retry and editing. The editor and the shell's loading and retry dialogs
+[block single-key inbox shortcuts](src/lib/actions/blockDialogShortcuts.ts).
+Changing accounts retires the open editor.
+
 On an authenticated guest visit to exactly `/meet`, keep the requested link
 while session discovery is pending. Mount the route child only when the existing
 guest app list includes Meet. Denied or unresolved access after discovery uses
@@ -1494,6 +1503,11 @@ recurrence behavior, and rejection of old sessions.
 ---
 
 ### Reminders (`src/lib/components/RemindersWindow.svelte`, A6)
+
+The window loads the [visual rows](src/lib/components/ReminderRows.svelte)
+only for an unlocked, nonempty list. The window keeps its subscription and
+live region while the rows load. Retrying a failed import keeps the current
+list and announcement. Locking or clearing the list retires pending rows.
 
 - The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. Reminder wakeups refresh the panel. A scope change clears cached rows, fences old reads and reloads remaining sources. Only login teardown or unmount disposes the store. The panel keeps up to 500 seen `${id}:${snoozedUntil ?? firedAt ?? fireAt}` keys in tab-scoped `sessionStorage` under `setjoin.reminders.seen.${userId}`. Reloading the tab as the same user preserves them. Logout, an account switch or scope revocation clears them. While the vault is locked, including after reconnect or unsuccessful unlock, the panel is absent and the live region is empty. Lock clears tab storage but the mounted window keeps previously announced firing keys in memory so only new firings are announced on unlock. Successful unlock restores those keys to tab storage even if the list is empty or unchanged. Login generations stay in memory. A snoozed reminder that fires again gets a new key. Same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
 
