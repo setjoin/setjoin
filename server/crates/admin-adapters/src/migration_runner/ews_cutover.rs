@@ -1861,6 +1861,98 @@ mod tests {
     }
 
     #[test]
+    fn resume_signed_cutover_rechecks_same_epoch_arrivals_before_mx() -> Result<(), Error> {
+        // ARCH-048 Journey 7. A delivery after resume can invalidate the
+        // retained journal before confirmation without changing either epoch.
+        let source = snapshot();
+        let target = snapshot();
+        let evidence = CutoverEvidence {
+            source: inventory(&source),
+            target: inventory(&target),
+            mapping: &Mapping::default(),
+        };
+        let (mut fence, _, retained) = sign_and_crash(&evidence)?;
+        let signed = retained.signed();
+        let envelope = signed_envelope(signed)?;
+        let first = fence.append(fence.version()?, arrival())?;
+        let previous = fence.records().to_vec();
+        let resumed = MailboxTarget {
+            scope: SCOPE,
+            expected: fence.version()?,
+            signed,
+            records: &previous,
+        };
+        let mut engine = replay(false)?;
+        let key = engine.current();
+        check_signed_snapshot(&engine, &properties(), &evidence, signed)?;
+        published(&resumed, &fence, &envelope)?;
+
+        let next = TargetWrite {
+            operation_id: [3; 16],
+            object_id: [4; 16],
+            after: Some([7; 32]),
+            ..arrival()
+        };
+        let second = fence.append(resumed.expected, next)?;
+        let current = fence.version()?;
+        assert_eq!(first.sequence, 1);
+        assert_eq!(second.sequence, 2);
+        assert_eq!(current.fence_epoch, resumed.expected.fence_epoch);
+        assert_ne!(current.sha256, resumed.expected.sha256);
+        let journal = fence.records().to_vec();
+        let reversed = [journal[1], journal[0]];
+        for (expected, records, error) in [
+            (
+                resumed.expected,
+                previous.as_slice(),
+                FenceError::JournalMismatch,
+            ),
+            (current, previous.as_slice(), FenceError::JournalMismatch),
+            (current, reversed.as_slice(), FenceError::JournalMismatch),
+            (
+                resumed.expected,
+                journal.as_slice(),
+                FenceError::EpochMismatch,
+            ),
+        ] {
+            let proof = MailboxTarget {
+                expected,
+                records,
+                ..resumed
+            };
+            assert_eq!(
+                complete_mx_flip(&mut engine, published(&proof, &fence, &envelope)),
+                Err(Error::Fence(error))
+            );
+            assert_eq!(engine.current(), key);
+            assert_eq!(engine.receipt(key), None);
+            assert_eq!(
+                engine.apply(key, Step::AdvanceTo(Phase::Completed)),
+                Err(EngineError::MxUnconfirmed)
+            );
+        }
+
+        // Resume with the complete journal, keeping the original pre-MX
+        // inventories and approval. Neither arrival is a new EWS page.
+        let latest = MailboxTarget {
+            expected: current,
+            records: &journal,
+            ..resumed
+        };
+        check_signed_snapshot(&engine, &properties(), &evidence, signed)?;
+        published(&latest, &fence, &envelope)?;
+        let completed = complete_mx_flip(&mut engine, published(&latest, &fence, &envelope))?;
+        assert!(completed.cutover.mx_flip_confirmed);
+        assert_eq!(completed.cutover.resulting_phase, Phase::Completed);
+        assert_eq!((completed.sync.pages, completed.sync.applied), (3, 1));
+        assert_eq!(engine.receipt(key), Some(completed));
+        assert_eq!(fence.version()?, current);
+        assert_eq!(fence.records(), journal);
+        assert_eq!(fence.check_source_commit(current), Err(FenceError::Frozen));
+        Ok(())
+    }
+
+    #[test]
     fn resume_signed_cutover_requires_original_snapshots_pages_and_proofs() -> Result<(), Error> {
         let source = snapshot();
         let target = snapshot();
