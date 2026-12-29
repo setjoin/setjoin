@@ -11,7 +11,8 @@ export async function attachDeviceProofHeaders(headers: Headers): Promise<void> 
 	try {
 		const native = getNative();
 		if (!native.capabilities.includes('deviceProof')) return;
-		const canProve = () => getNative() === native && native.capabilities.includes('deviceProof');
+		const store = native.secureStore;
+		const canProve = () => getNative() === native && native.secureStore === store && native.capabilities.includes('deviceProof');
 		const deviceId = await readOwnDeviceId(native);
 		if (!deviceId || !canProve()) return;
 		const timestamp = String(Math.floor(Date.now() / 1000));

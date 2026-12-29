@@ -56,6 +56,22 @@ describe('attachDeviceProofHeaders', () => {
 		expect([...headers]).toEqual([]);
 	});
 
+	it('drops a proof when the same bridge switches secure stores during signing', async () => {
+		const bridge = {
+			version: 2, capabilities: ['deviceProof'],
+			secureStore: { get: async () => 'dev-7' },
+			deviceProof: vi.fn(async () => {
+				bridge.secureStore = { get: async () => 'dev-8' };
+				return { hmac: 'abc123' };
+			}),
+		};
+		(window as unknown as { setjoinNative: unknown }).setjoinNative = bridge;
+		const headers = new Headers();
+		await attachDeviceProofHeaders(headers);
+		expect(bridge.deviceProof).toHaveBeenCalledWith({ deviceId: 'dev-7', timestamp: expect.any(String) });
+		expect([...headers]).toEqual([]);
+	});
+
 	it.each(['read', 'sign'])('drops a proof when the same bridge loses its capability during %s', async (stage) => {
 		const capabilities = ['deviceProof'];
 		const deviceProof = vi.fn(async () => {

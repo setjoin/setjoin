@@ -339,6 +339,7 @@ export function createContractBridge(options: {
 		let bytes = 0;
 		const admitted: NativeBatchStatement[] = [];
 		for (const statement of statements) {
+			if (budget && admitted.length >= budget.maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
 			const sql = statement.sql;
 			const refusal = engineRefusal(sql, budget !== undefined);
 			if (refusal !== null) {
@@ -354,6 +355,7 @@ export function createContractBridge(options: {
 				admitted.push({ sql, params });
 			} else admitted.push(statement);
 		}
+		if (budget && admitted.length === 0) refuse('transactionBatch', appKey, 'empty-batch');
 		// Crash injection models a native rollback: the whole batch applies
 		// nothing. A crash before commit exposes neither page nor checkpoint.
 		if (fault.crashBatchAtStatement !== undefined && admitted.length > fault.crashBatchAtStatement) {
