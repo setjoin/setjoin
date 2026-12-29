@@ -182,10 +182,15 @@ fn sender_address(path: &str) -> Option<&str> {
 }
 
 fn header_suppression(name: &str, value: &str) -> Option<Suppression> {
-    if name.eq_ignore_ascii_case("List-Id") {
+    if name
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("List-"))
+        || name.eq_ignore_ascii_case("Mailing-List")
+        || name.eq_ignore_ascii_case("X-Mailing-List")
+    {
         return Some(Suppression::MailingList);
     } else if name.eq_ignore_ascii_case("Precedence") {
-        if has_token(value, &["bulk", "list", "junk"]) {
+        if has_token(value, &["bulk", "list", "junk", "auto_reply"]) {
             return Some(Suppression::Precedence);
         }
     } else if name.eq_ignore_ascii_case("X-Auto-Response-Suppress")
@@ -362,8 +367,13 @@ mod tests {
             ("Precedence", "  BuLk ", Precedence),
             ("precedence", "list", Precedence),
             ("PRECEDENCE", "junk", Precedence),
+            ("Precedence", "normal, Auto_Reply", Precedence),
             ("list-ID", "", MailingList),
             ("List-Id", "<list.example.org>", MailingList),
+            ("lIsT-Post", "<mailto:list@example.org>", MailingList),
+            ("List-Unsubscribe", "", MailingList),
+            ("Mailing-List", "list", MailingList),
+            ("X-Mailing-List", "yes", MailingList),
             ("X-Auto-Response-Suppress", "ALL", ResponseSuppressed),
             (
                 "x-auto-response-suppress",

@@ -58,9 +58,9 @@
 		const ids = new SvelteMap<string, number>();
 		const addresses = new SvelteMap<string, number>();
 		for (const room of rooms) {
-			if (!validId(room?.id)) continue;
-			ids.set(room.id, (ids.get(room.id) ?? 0) + 1);
-			const email = address(room);
+			const hasId = validId(room?.id);
+			if (hasId) ids.set(room.id, (ids.get(room.id) ?? 0) + 1);
+			const email = hasId ? address(room) : room?.email ?? '';
 			if (validId(email)) addresses.set(email.toLowerCase(), (addresses.get(email.toLowerCase()) ?? 0) + 1);
 		}
 		return rooms.filter(room => room?.resourceType === 'room' && ids.get(room.id) === 1 &&

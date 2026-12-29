@@ -284,11 +284,11 @@ impl MailboxDelegateAclCapGuard {
         authorize: impl FnOnce() -> Result<Option<Votes>, Denial>,
         check_reach: impl FnOnce(ActorId, Mailbox) -> bool,
     ) -> Result<(), Denial> {
-        self.observe(live)?;
         let binding = self.binding;
         if request.binding != binding {
             return Err(Denial::InvalidScope);
         }
+        self.observe(live)?;
         if !(self.last_now..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -854,19 +854,21 @@ mod tests {
             };
             assert_eq!(g.observe(&foreign), Err(InvalidScope));
             assert_eq!(g.observe(&s), Ok(()));
-            assert_eq!(
-                g.check(
-                    &s,
-                    Request {
-                        binding: other,
-                        ..request(Read)
-                    },
-                    0,
-                    || unreachable!(),
-                    allow
-                ),
-                Err(InvalidScope)
-            );
+            let mismatched = Request {
+                binding: other,
+                ..request(Read)
+            };
+            let held = Snapshot {
+                hold: Some(Hold::Discovery),
+                ..s
+            };
+            for live in [&s, &held] {
+                assert_eq!(
+                    g.check(live, mismatched, 0, || unreachable!(), allow),
+                    Err(InvalidScope)
+                );
+            }
+            assert_eq!(g.observe(&s), Ok(()));
             let policy = Policy {
                 binding: other,
                 max_delegates: 1,
@@ -887,6 +889,10 @@ mod tests {
                 Err(Locked)
             );
             assert_eq!(closed.observe(&foreign), Err(InvalidScope));
+            assert_eq!(
+                closed.check(&s, mismatched, 0, || unreachable!(), allow),
+                Err(InvalidScope)
+            );
             assert_eq!(closed.observe(&s), Err(Locked));
         }
     }

@@ -207,6 +207,17 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('requires an explicit management grant before exposing edit controls', async () => {
+		const { rerender, onSave } = setup();
+		await addPerson(sam);
+		await rerender({ canManage: 'false' as unknown as boolean });
+		expect(screen.getByText('Read-only')).toBeVisible();
+		expect(screen.queryByText(sam)).toBeNull();
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button', { name: /remove|save|add/i })).toBeNull();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('prevents duplicate saves, preserves a failed draft and allows retry', async () => {
 		const { onSave } = setup();
 		const pending = Promise.withResolvers<void>();

@@ -148,6 +148,55 @@ describe('ERP shell visibility', () => {
 		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
 	});
 
+	it('rejects in-place edits that turn a later revocation into a grant', () => {
+		for (const restore of [false, true]) {
+			const revoked = { ...sales, active: false };
+			const grant = {
+				...sales,
+				get active() {
+					revoked.active = true;
+					return true;
+				}
+			};
+			const bindings = [grant, revoked];
+			if (restore) bindings.push({
+				...sales,
+				get active() {
+					revoked.active = false;
+					return true;
+				}
+			});
+			expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+		}
+	});
+
+	it('withholds a preview if a binding changes the company of an earlier grant or session', () => {
+		for (const target of ['grant', 'session']) {
+			const session = { ...snapshot.session };
+			const grant = { ...sales };
+			const binding = {
+				...sales, role: 'buyer',
+				get active() {
+					(target === 'grant' ? grant : session).companyId = 'south';
+					return false;
+				}
+			};
+			expect(validateErpShell({ ...snapshot, session, bindings: [grant, binding] }))
+				.toStrictEqual({ state: 'unavailable' });
+		}
+	});
+
+	it('rejects a grant that replaces the snapshot binding list during validation', () => {
+		const input = { ...snapshot, bindings: [{
+			...sales,
+			get active(): boolean {
+				input.bindings = [];
+				return true;
+			}
+		}] };
+		expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('rejects a reversal that would read the same grant twice and skip its revocation', () => {
 		const bindings = [
 			{

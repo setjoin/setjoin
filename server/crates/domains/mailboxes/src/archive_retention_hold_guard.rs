@@ -245,10 +245,10 @@ impl ArchiveRetentionHoldGuard {
         now: i64,
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<Decision, Denial> {
-        self.observe(live)?;
         if batch.binding != self.binding {
             return Err(Denial::InvalidScope);
         }
+        self.observe(live)?;
         if !(self.last_now..=MAX_TIME).contains(&now)
             || !(0..=now).contains(&batch.youngest_retention_start)
         {
@@ -429,24 +429,30 @@ mod tests {
                 ..live()
             };
             assert_eq!(guard.observe(&held), Err(Denial::InvalidScope));
-            assert_eq!(
-                guard.check(
-                    &live(),
-                    Batch {
-                        binding: other,
-                        ..batch()
-                    },
-                    DUE,
-                    no_lookup
-                ),
-                Err(Denial::InvalidScope)
-            );
+            let mismatched = Batch {
+                binding: other,
+                ..batch()
+            };
+            let local_hold = Snapshot {
+                binding: binding(),
+                ..held
+            };
+            for snapshot in [live(), local_hold] {
+                assert_eq!(
+                    guard.check(&snapshot, mismatched, DUE, no_lookup),
+                    Err(Denial::InvalidScope)
+                );
+            }
             assert!(guard.check(&live(), batch(), DUE, allow).is_ok());
             let revoked = Snapshot {
                 state: State::Revoked,
                 ..live()
             };
             assert_eq!(guard.observe(&revoked), Err(Denial::Revoked));
+            assert_eq!(
+                guard.check(&live(), mismatched, DUE, no_lookup),
+                Err(Denial::InvalidScope)
+            );
             assert_eq!(
                 guard.check(&held, batch(), -1, no_lookup),
                 Err(Denial::InvalidScope)

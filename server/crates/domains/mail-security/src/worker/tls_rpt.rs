@@ -58,7 +58,7 @@ pub trait TlsRptStore: Send + Sync {
 fn is_safe_header_token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b',' | b'\\'))
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
 }
 
 pub fn is_valid_domain(domain: &str) -> bool {
@@ -66,13 +66,13 @@ pub fn is_valid_domain(domain: &str) -> bool {
 }
 
 pub fn is_valid_email(email: &str) -> bool {
-    if !is_safe_header_token(email) {
+    if email.len() > 254 {
         return false;
     }
     let Some((local, host)) = email.split_once('@') else {
         return false;
     };
-    !local.is_empty() && is_valid_domain(host)
+    local.len() <= 64 && local.split('.').all(is_safe_header_token) && is_valid_domain(host)
 }
 
 pub fn parse_size_limit(spec: &str) -> Result<usize, String> {
@@ -459,6 +459,20 @@ mod tests {
         assert!(parse_mailto_target("a@x.test?subject=report").is_err());
         assert!(parse_mailto_target("missing-at.test").is_err());
         assert!(parse_mailto_target("@x.test").is_err());
+    }
+
+    #[test]
+    fn mailto_recipient_requires_a_bounded_dot_atom() {
+        for local in [".ops", "ops.", "ops..tls", "ops:tls", "ops(tls)"] {
+            assert!(parse_mailto_target(&format!("{local}@x.test!10m")).is_err());
+        }
+        assert!(parse_mailto_target("Ops.team+tls@x.test!10m").is_ok());
+        assert!(!is_valid_email(&format!("{}@x.test", "a".repeat(65))));
+        let local = "a".repeat(64);
+        let label = "b".repeat(63);
+        let host = format!("{label}.{label}.{}", "c".repeat(61));
+        assert!(is_valid_email(&format!("{local}@{host}")));
+        assert!(!is_valid_email(&format!("{local}@{host}d")));
     }
 
     #[test]

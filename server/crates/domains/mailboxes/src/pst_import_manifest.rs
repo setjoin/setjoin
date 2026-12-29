@@ -318,6 +318,15 @@ impl Manifest {
         &self,
         existing: &[MailboxMessage],
     ) -> Result<HashMap<i64, [u8; 32]>, Error> {
+        let mut imported = HashSet::new();
+        for entry in self.items().values() {
+            let ItemState::Imported { dest_message_id } = entry.state else {
+                continue;
+            };
+            if !imported.insert(dest_message_id) {
+                return Err(Error::InvalidDestination);
+            }
+        }
         let saved = self.items().values().filter_map(|entry| {
             entry
                 .state
@@ -632,6 +641,29 @@ mod tests {
         assert_eq!(
             manifest.plan_resume(&HEADER, &[first])?["b"],
             ResumeAction::Import
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_destination_cannot_count_as_two_imports() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 1)])?;
+        for key in ["a", "b"] {
+            manifest.record_outcome(
+                key,
+                ItemState::Imported {
+                    dest_message_id: 23,
+                },
+            )?;
+        }
+        assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[]),
+            Err(Error::InvalidDestination)
+        );
+        assert_eq!(
+            Manifest::restore(&HEADER, &manifest.canonical_bytes()?, manifest.digest()?).err(),
+            Some(Error::InvalidDestination)
         );
         Ok(())
     }
