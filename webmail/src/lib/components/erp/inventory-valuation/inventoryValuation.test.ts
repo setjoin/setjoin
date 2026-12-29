@@ -214,6 +214,14 @@ describe('perpetual journal check', () => {
 			.toEqual({ ...balance, balanced: false });
 	});
 
+	it.each(['debit', 'credit'] as const)('rejects a zero price variance on the %s side of a matching receipt', (side) => {
+		const malformed = entry(100n, 100n);
+		malformed.lines = [...malformed.lines, { account: 'priceVariance', side, amountMinor: 0n }];
+		expect(checkPostingBalance([entry(2n, 2n), malformed])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
 	it('rejects offsetting price variances that inflate both totals on one receipt', () => {
 		const malformed = entry(100n, 100n);
 		malformed.lines = [
