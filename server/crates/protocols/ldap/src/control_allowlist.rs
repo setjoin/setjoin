@@ -230,7 +230,13 @@ pub fn validate_controls<'a>(
 
 // RFC 4511 LDAPOID requires numeric arcs with a valid ASN.1 root.
 pub(super) fn numeric_oid(oid: &str) -> bool {
-    if crate::schema_attr_validator::validate_oid(oid).is_err() {
+    if oid.len() > MAX_OID_BYTES
+        || !oid.split('.').all(|arc| {
+            !arc.is_empty()
+                && (arc.len() == 1 || !arc.starts_with('0'))
+                && arc.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
         return false;
     }
     let mut arcs = oid.split('.');
