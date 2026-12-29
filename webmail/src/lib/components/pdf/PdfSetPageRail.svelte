@@ -19,6 +19,14 @@
 	const hintId = $props.id();
 	let rail: HTMLOListElement;
 	let pendingFocus: { button: HTMLButtonElement; targetId: string; reordering: boolean } | undefined;
+	let prevKey: string[] = [];
+
+	$effect.pre(() => {
+		const ids = pages.map((page) => page.id);
+		if (ids.length === prevKey.length && ids.every((id, i) => id === prevKey[i])) return;
+		prevKey = ids;
+		if (pendingFocus) pendingFocus.reordering = true;
+	});
 
 	function handleBlur(event: FocusEvent) {
 		if (!pendingFocus || pendingFocus.button !== event.currentTarget) return;
@@ -49,8 +57,7 @@
 			} else {
 				onSelect(next.id);
 			}
-			const reordering = shiftKey || (pendingFocus?.button === button && pendingFocus.reordering);
-			const request = { button, targetId, reordering };
+			const request = { button, targetId, reordering: false };
 			pendingFocus = request;
 			// Reinsertion can drop focus to the body. Respect a newer selection or focus change.
 			void tick().then(() => {
