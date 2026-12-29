@@ -8,15 +8,16 @@
 #   - READ_ONLY: functions with zero DML across all overloads (an explicit
 #     `-- audit: READ_ONLY` on a mutating overload fails READ_ONLY-MUTATES).
 #   - MUST: functions where any overload invokes PERFORM/SELECT audit_write(
-#     or carry `-- audit: MUST [core|routine]`; EVERY overload must contain a
+#     or carry `-- audit: MUST [core|routine]`; each overload must contain a
 #     live (non-comment, non-string-literal) audit_write() call, and explicit
-#     tier annotations must match the call's tier argument.
+#     tier annotations must match the call's tier argument. Only V023's exact
+#     single-pass chat purge wrapper uses channel receipts for implicit MUST.
 #   - EXEMPT: remaining mutating functions; mutating any high-sensitivity
 #     authority/governance table without audit_write() requires an explicit
 #     in-source `-- audit: EXEMPT <reason>` directive (or internal-helper entry).
 #
 # Env overrides (self-test harness):
-#   AUDIT_REDUCERS_ROOT       default sql/reducers
+#   AUDIT_REDUCERS_ROOT       default sql/reducers, with sibling dbschema/
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -28,6 +29,7 @@ if [ ! -d "$REDUCERS_ROOT" ]; then
 fi
 
 python3 - "$ROOT" "$REDUCERS_ROOT" <<'PYEOF'
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -241,19 +243,119 @@ def extract_file_functions(src: str, fname: str):
     return out
 
 
-sql_files = sorted(reducers_root.glob("*.sql"))
+# Exact MUST-NO-CALL ratchet. The two-argument entry passes drain=false.
+# Destruction (including scheduled-only rows) writes purge.execute per channel.
+# Only a non-preview drain writes one global chat.purge_run, even for zero rows.
+# See sql/tests/chat_purge.pg. Review both paths before changing this pin.
+PURGE_FILE = "chat_purge_expired.sql"
+PURGE_MIGRATION = "V023__drive_delete_protected_version.sql"
+PURGE_SHA256 = "8dbe73b76381d0fe86c15f59f5938b8627d1bde48173bf454cc09ca1a3fd2853"
+PURGE_DDL = re.compile(
+    r"\b(?:(?:CREATE(?:\s+OR\s+REPLACE)?|ALTER|DROP)\s+"
+    r"(?:FUNCTION|PROCEDURE|ROUTINE)(?:\s+IF\s+EXISTS)?|RENAME\s+TO)\b\s*"
+    r'(?:(?:(?:U&)?"(?:[^"]|"")*"|[\w$]+)\s*\.\s*)*'
+    r'(?:(?:U&)?")?(chat_purge_expired|chat_purge_run)\b',
+    re.I,
+)
 
-if not sql_files:
+
+def read_sql_files(directory, optional=False):
+    try:
+        paths = sorted(directory.iterdir())
+    except FileNotFoundError:
+        if optional:
+            return {}
+        raise
+    files = {}
+    for path in paths:
+        if path.suffix.lower() != ".sql":
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise OSError(f"expected a regular SQL file at {path}")
+        try:
+            # read_text would also normalize a lone CR, weakening the pin.
+            files[path.name] = path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        except UnicodeError as exc:
+            raise OSError(f"{path}: {exc}") from exc
+    return files
+
+
+def verify_purge_occurrence(reducers, migrations):
+    reducer = reducers.get(PURGE_FILE)
+    migration = migrations.get(PURGE_MIGRATION)
+    for folder, files, owner in (
+        ("reducers", reducers, PURGE_FILE),
+        ("dbschema", migrations, PURGE_MIGRATION),
+    ):
+        for name, sql in files.items():
+            if name == owner or "chat_purge_" not in sql.lower():
+                continue
+            # Check both entry points outside the pinned pair, including
+            # schema-qualified, quoted and case-folded shadow definitions.
+            shadow = PURGE_DDL.search(mask_comments_keep_len(sql))
+            if shadow:
+                raise ValueError(f"{folder}/{name}: ambiguous definition of {shadow.group(1)}")
+
+    # Only the isolated no-purge self-test fixtures may omit both files.
+    if (
+        reducer is None and migration is None
+        and reducers_root.resolve() != (repo_root / "sql/reducers").resolve()
+    ):
+        return False
+    if reducer is None or migration is None:
+        raise ValueError(f"require both reducers/{PURGE_FILE} and dbschema/{PURGE_MIGRATION}")
+    if sum(name.lower().startswith("v023__") for name in migrations) != 1:
+        raise ValueError(f"ambiguous migration version for {PURGE_MIGRATION}")
+    marker = f"-- Source: sql/reducers/{PURGE_FILE}\n"
+    boundary = "\n-- Source: sql/reducers/agent_drive_write.sql (agent_drive_write_draft)\n"
+    if migration.count(marker) != 1 or migration.count(boundary) != 1:
+        raise ValueError(f"{PURGE_MIGRATION}: missing or duplicate {PURGE_FILE} source boundaries")
+    prefix, _, tail = migration.partition(marker)
+    block, end, _ = tail.partition(boundary)
+    if not prefix.endswith("\n\n") or not end:
+        raise ValueError(f"{PURGE_MIGRATION}: invalid {PURGE_FILE} source boundaries")
+    for name, sql in ((PURGE_FILE, reducer), (PURGE_MIGRATION, block)):
+        if hashlib.sha256(sql.encode("utf-8")).hexdigest() != PURGE_SHA256:
+            raise ValueError(f"{name}: expected reviewed {PURGE_FILE} SHA-256 {PURGE_SHA256}")
+
+    # Bind the live declarations to this block. Counting names alone could
+    # accept a commented-out block together with replacements elsewhere.
+    start = len(prefix) + len(marker)
+    stop = start + len(block)
+    masked = mask_comments_keep_len(migration)
+    if masked[start:stop] != mask_comments_keep_len(reducer):
+        raise ValueError(f"{PURGE_MIGRATION}: masked {PURGE_FILE} block")
+    if PURGE_DDL.search(masked[:start]) or PURGE_DDL.search(masked[stop:]):
+        raise ValueError(f"{PURGE_MIGRATION}: chat purge redefined outside {PURGE_FILE}")
+    return True
+
+
+# Verify the same bytes we classify, even when the global call has disappeared
+# and the ordinary any_audit test would no longer infer MUST.
+try:
+    reducers = read_sql_files(reducers_root)
+    migrations = read_sql_files(reducers_root.parent / "dbschema", optional=True)
+    purge_verified = verify_purge_occurrence(reducers, migrations)
+except OSError as exc:
+    print(f"audit-coverage guard FAILED — PURGE-DRIFT: cannot verify SQL inputs: {exc}")
+    sys.exit(2)
+except ValueError as exc:
+    # Keep reporting ordinary MUST and direct-INSERT findings on readable SQL.
+    purge_verified = False
+    die(f"PURGE-DRIFT: {exc}. Review the single-pass and drain audit contract.")
+
+if not reducers:
     die(f"EMPTY-UNIVERSE: no .sql files found under {reducers_root}")
 
 source = {}  # fn -> (relpath, fname, bodies, directives)
-for f in sql_files:
+for filename, sql in reducers.items():
+    f = reducers_root / filename
     try:
         relpath = f.relative_to(repo_root).as_posix()
     except ValueError:
         relpath = f"{f.parent.name}/{f.name}"
     try:
-        found = extract_file_functions(f.read_text(encoding="utf-8"), relpath)
+        found = extract_file_functions(sql, relpath)
     except UnsupportedSyntax as exc:
         die(f"UNPARSEABLE: {relpath}: {exc} — extend the guard before landing it")
         continue
@@ -331,13 +433,18 @@ for fn, (relpath, fname, bodies, directives) in sorted(source.items()):
             die(f"CONFLICTING-DIRECTIVE: {fname}:{fn} annotated EXEMPT but calls audit_write()")
             continue
         ok = True
-        for body in bodies:
+        for index, body in enumerate(bodies):
             body_no_lits = re.sub(r"'(?:[^']|'')*'", "''", body)
             if not re.search(
                 r"\b(?:PERFORM|SELECT)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?audit_write\s*\(",
                 body_no_lits,
                 re.I,
             ):
+                if (
+                    purge_verified and eff_kind is None and fname == PURGE_FILE
+                    and fn == "chat_purge_expired" and len(bodies) == 2 and index == 0
+                ):
+                    continue
                 die(
                     f"MUST-NO-CALL: {fname}:{fn} requires audit_write() across all "
                     "overloads (a sibling's, a comment's, or a string literal's occurrence does not count)"

@@ -8,20 +8,20 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 GUARD="$ROOT/scripts/guards/check-audit-coverage.sh"
-SBX="$(mktemp -d /tmp/audit-coverage-selftest.XXXXXX)"
+SBX="$(mktemp -d /tmp/audit-coverage-selftest.XXXXXX)" || exit 1
 trap 'rm -rf "$SBX"' EXIT
 mkdir -p "$SBX/reducers"
 
 fail() {
-  echo "SELFTEST FAIL: $1" >&2
+  echo "SELFTEST FAIL: $*" >&2
   exit 1
 }
-expect_fire() { # <label> <expected-substring>
+expect_fire() { # <label> <expected-substring> [reducers root]
   local label="$1" want="$2"
   local out rc
-  out=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" bash "$GUARD" 2>&1)
+  out=$(AUDIT_REDUCERS_ROOT="${3:-$SBX/reducers}" bash "$GUARD" 2>&1)
   rc=$?
-  if [ $rc -eq 0 ]; then fail "$label — guard passed, expected it to fire"; fi
+  if [ $rc -ne 2 ]; then fail "$label — expected guard exit 2, got $rc" $'\n'"$out"; fi
   if ! grep -q "$want" <<<"$out"; then
     fail "$label — fired but did not name the planted defect ($want):" $'\n'"$out"
   fi
@@ -30,7 +30,7 @@ expect_fire() { # <label> <expected-substring>
 expect_clean() {
   local label="$1"
   local out rc
-  out=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" bash "$GUARD" 2>&1)
+  out=$(AUDIT_REDUCERS_ROOT="${2:-$SBX/reducers}" bash "$GUARD" 2>&1)
   rc=$?
   if [ $rc -ne 0 ]; then fail "$label — guard failed on the clean fixture:" $'\n'"$out"; fi
   echo "  ✓ $label"
@@ -312,5 +312,114 @@ CREATE OR REPLACE FUNCTION stringbody(p_id bigint) RETURNS void
   LANGUAGE sql AS 'UPDATE things SET x = 1 WHERE id = p_id';
 SQL
 expect_fire "unparseable body fails closed" "UNPARSEABLE.*stringbody"
+
+# (16) The real tree must carry both inputs even if the whole pair disappears.
+reset
+mkdir -p "$SBX/checkout/scripts/guards" "$SBX/checkout/sql/reducers" || fail "create checkout"
+cp "$GUARD" "$SBX/checkout/scripts/guards/" || fail "copy guard"
+cp "$SBX/reducers/audit_write.sql" "$SBX/checkout/sql/reducers/" || fail "copy sink"
+GUARD="$SBX/checkout/scripts/guards/check-audit-coverage.sh" \
+  expect_fire "missing both files in a checkout" "PURGE-DRIFT.*require both" "$SBX/checkout/sql/reducers"
+
+# (17) Mutate the real pair only inside isolated fixtures. An independent
+# digest must reject identical edits to both files, even with valid-looking SQL.
+python3 - "$ROOT" "$SBX" <<'PYEOF' || fail "prepare chat purge fixtures"
+import sys
+from pathlib import Path
+
+root, sandbox = map(Path, sys.argv[1:])
+source = "reducers/chat_purge_expired.sql"
+schema = "dbschema/V023__drive_delete_protected_version.sql"
+purge = (root / "sql" / source).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+v023 = (root / "sql" / schema).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+sink = (sandbox / "reducers/audit_write.sql").read_text(encoding="utf-8")
+
+
+def plant(label, reducer=purge, migration=v023, *, extra=None, want="PURGE-DRIFT"):
+    case = sandbox / "purge" / label
+    inputs = {"reducers/audit_write.sql": sink, source: reducer, schema: migration}
+    inputs.update(extra or {})
+    for name, text in inputs.items():
+        if text is None:
+            continue
+        path = case / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    (case / "expected").write_text(want, encoding="utf-8")
+
+
+def changed(text, old, new):
+    if text.count(old) != 1 or old == new:
+        raise ValueError(f"expected exactly one mutation site for {old!r}")
+    return text.replace(old, new)
+
+
+def statement(start):
+    offset = purge.index(start)
+    return purge[offset:purge.index(";", offset) + 1]
+
+
+plant("reviewed pair", want="clean")
+plant("CRLF pair", purge.replace("\n", "\r\n"), v023.replace("\n", "\r\n"), want="clean")
+plant("missing reducer", reducer=None)
+plant("missing V023", migration=None)
+plant("invalid input encoding", migration=b"\xff", want="PURGE-DRIFT.*cannot verify")
+plant("bare CR", reducer=purge.replace("\n", "\r", 1))
+marker = f"-- Source: sql/{source}\n"
+plant("duplicate block marker", migration=v023 + marker)
+plant("missing block marker", migration=changed(v023, marker, ""))
+plant("duplicate block", migration=v023 + marker + purge)
+plant("duplicate migration version", extra={"dbschema/V023__other.sql": "SELECT 1;"})
+plant("masked block plus replacement", migration=changed(v023, marker, "/*\n\n" + marker) + "\n*/\n" + purge)
+plant("migration-only comment", migration=changed(v023, purge, "-- changed\n" + purge))
+plant("reducer-only comment", reducer="-- changed\n" + purge)
+
+wrapper = statement("RETURN QUERY SELECT * FROM public.chat_purge_expired")
+channel = statement("PERFORM chat_access_audit")
+global_call = statement("PERFORM public.audit_write")
+for label, old, new in (
+    ("wrapper changes drain flag", wrapper, wrapper.replace("false", "true")),
+    ("extra wrapper statement", wrapper, "PERFORM 1; " + wrapper),
+    ("wrong default", "p_batch_size INT DEFAULT 1000", "p_batch_size INT DEFAULT 5"),
+    ("wrong arity", "p_dry_run    BOOLEAN DEFAULT FALSE", "p_dry_run BOOLEAN DEFAULT FALSE, extra INT DEFAULT 0"),
+    ("wrong callee signature", "p_drain boolean\n)", "p_drain int\n)"),
+    ("conditional wrapper", wrapper, "IF false THEN " + wrapper + " END IF;"),
+    ("missing channel audit", channel, "NULL;"),
+    ("conditional channel lookalike", channel, "IF false THEN " + channel + " END IF;"),
+    ("altered channel event", channel, channel.replace("'purge.execute'", "'other'")),
+    ("missing global audit", global_call, "NULL;"),
+    ("commented global audit", global_call, "/* " + global_call + " */ NULL;"),
+    ("conditional global lookalike", global_call, "IF false THEN " + global_call + " END IF;"),
+    ("wrong audit header", global_call, global_call.replace("'chat.purge_run'", "'other'")),
+    ("missing drain gate", "IF p_drain AND p_dry_run IS NOT TRUE THEN", "IF true THEN"),
+    ("altered cron entry", "chat_purge_expired(5000, false, true)", "chat_purge_expired(5000, false, false)"),
+    ("wrong grants", "TO setjoin_app, setjoin_worker, setjoin_owner;", "TO PUBLIC;"),
+):
+    mutant = changed(purge, old, new)
+    plant(label, mutant, changed(v023, purge, mutant))
+
+shadow = 'CrEaTe OR REPLACE FUNCTION "public" /* schema */ . "CHAT_PURGE_EXPIRED"() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;'
+plant("quoted shadow in another reducer", extra={"reducers/other.sql": shadow})
+plant("mixed case shadow in migration", migration=v023 + "\n" + shadow)
+plant("later migration redefines drain", extra={"dbschema/V999__shadow.sql": shadow.replace('"CHAT_PURGE_EXPIRED"', 'Chat_Purge_Run')})
+plant("extra overload", reducer=purge + shadow)
+other = purge.replace("chat_purge_expired", "other_expired").replace("chat_purge_run", "other_run")
+plant("unrelated forwarding wrapper still fires", extra={"reducers/other.sql": other},
+      want="MUST-NO-CALL.*other_expired")
+plant("explicit MUST still fires", "-- audit: MUST core\n" + purge, want="MUST-NO-CALL.*chat_purge_expired")
+insert = "INSERT INTO admin_audit_log DEFAULT VALUES; "
+plant("wrapper direct insert still fires", changed(purge, wrapper, insert + wrapper),
+      want="UNAUTHORIZED-AUDIT-INSERT.*chat_purge_expired")
+PYEOF
+
+for fixture in "$SBX"/purge/*; do
+  label="${fixture##*/}"
+  want=$(<"$fixture/expected") || fail "read expectation for $label"
+  if [ "$want" = clean ]; then
+    expect_clean "$label" "$fixture/reducers"
+  else
+    expect_fire "$label" "$want" "$fixture/reducers"
+  fi
+done
 
 echo "check-audit-coverage self-test: all cases green."
