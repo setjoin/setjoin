@@ -38,7 +38,7 @@ Electron `driveMirror` sub-shape v3 adds installed-editor choices and controlled
 open for Microsoft Office, WPS Office, LibreOffice and Collabora Office. The
 renderer supplies only `(spaceId,nodeId,appId)`. `MirrorService` resolves the
 path from its encrypted mirror index, rejects root escapes/symlinks/non-Office
-files, rechecks the live server `/office/choices?platform=electron` policy with
+files, rechecks the live server `POST /api/drive/files/{nodeId}/office/local-open` policy with
 its scoped Drive bearer, then launches an allowlisted executable with
 `shell:false`. No WOPI/Drive token or renderer-controlled filesystem path is
 passed to the editor. Plain web and mobile do not advertise offline editing.
