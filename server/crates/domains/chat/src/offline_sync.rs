@@ -138,6 +138,12 @@ impl OfflineSync {
             if seq <= old.seq && !delete_wins_tie {
                 return false;
             }
+            if matches!(
+                (&old.content, &content),
+                (Content::Root(_), Content::Reply(_)) | (Content::Reply(_), Content::Root(_))
+            ) {
+                return false;
+            }
         }
         self.observe_seq(seq);
         self.messages.insert(id, Message { seq, content });
@@ -265,6 +271,22 @@ mod tests {
         assert_eq!(sync.read_through(), 7);
         assert!(sync.reconcile(2, 8, root("next")));
         assert_eq!(sync.unread_count(), 1);
+    }
+
+    #[test]
+    fn edits_cannot_move_messages_into_or_out_of_the_channel_badge() {
+        let mut sync = OfflineSync::new(0);
+        assert!(sync.reconcile(1, 7, Content::Reply("reply".into())));
+        assert!(!sync.reconcile(1, 10, root("promoted")));
+        assert_eq!(sync.unread_count(), 0);
+        assert_eq!(sync.watermark(), 7);
+        assert!(sync.reconcile(2, 8, root("root")));
+        assert!(!sync.reconcile(2, 11, Content::Reply("demoted".into())));
+        assert_eq!(sync.unread_count(), 1);
+        assert_eq!(sync.watermark(), 8);
+        assert!(sync.reconcile(1, 9, Content::Reply("edited".into())));
+        assert!(sync.reconcile(2, 10, Content::Tombstone));
+        assert_eq!(sync.unread_count(), 0);
     }
 
     #[test]

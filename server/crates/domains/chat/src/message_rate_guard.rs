@@ -124,7 +124,9 @@ fn validate_mentions(body: &str, limit: usize, can_broadcast: bool) -> Result<()
         }
         for name in names.split('@').filter(|name| !name.is_empty()) {
             if !can_broadcast
-                && (name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case("channel"))
+                && (name.eq_ignore_ascii_case("all")
+                    || name.eq_ignore_ascii_case("channel")
+                    || name.eq_ignore_ascii_case("here"))
             {
                 return Err(PolicyError::Denied);
             }
@@ -407,6 +409,10 @@ mod tests {
                 ..TEXT
             },
             Message {
+                body: "@one@HeRe!",
+                ..TEXT
+            },
+            Message {
                 body: "@one@all",
                 ..TEXT
             },
@@ -435,7 +441,7 @@ mod tests {
             assert_eq!(message.validate(USER, Some(MODERATOR)), Err(Denied));
         }
         let ordinary = Message {
-            body: "user@all.example @allison @channel_ops",
+            body: "user@all.example @allison @channel_ops @here_now",
             ..TEXT
         };
         assert_eq!(ordinary.validate(USER, Some(MEMBER)), Ok(()));
