@@ -526,6 +526,87 @@ async fn file_fixture(a: &Client, owner: i64) -> File {
     }
 }
 
+async fn delegate_commands_reject_a_demoted_mailbox(a: &Client, owner: i64, member: i64) {
+    use setjoin_drive::sql;
+    checked(
+        a.batch_execute(
+            "BEGIN;
+             CREATE TEMP TABLE mailboxes(id bigint PRIMARY KEY, user_id bigint, is_primary bool)
+             ON COMMIT DROP",
+        )
+        .await,
+    );
+    run(
+        a,
+        (
+            "INSERT INTO pg_temp.mailboxes VALUES (1,$1,true),(2,$1,false)",
+            &[owner],
+        ),
+    )
+    .await;
+    let original = id(a, sql::PRIMARY_MAILBOX.sql, &[owner]).await;
+    assert_eq!(original, 1);
+    run(
+        a,
+        (
+            "UPDATE pg_temp.mailboxes SET is_primary=(id=2) WHERE user_id=$1",
+            &[owner],
+        ),
+    )
+    .await;
+    assert_eq!(id(a, sql::PRIMARY_MAILBOX.sql, &[owner]).await, 2);
+    let grant = checked(
+        a.query(
+            sql::DELEGATE_GRANT.sql,
+            &[
+                &owner,
+                &original,
+                &"dpv-member@dpv-concurrency.test",
+                &"read",
+            ],
+        )
+        .await,
+    );
+    assert!(grant.is_empty());
+    let revoke = run(a, (sql::DELEGATE_REVOKE.sql, &[owner, original, member])).await;
+    assert!(revoke.is_empty());
+    checked(a.batch_execute("ROLLBACK").await);
+}
+
+async fn sharing_audit_pages_break_timestamp_ties(a: &Client, domain: i64, owner: i64) {
+    checked(
+        a.batch_execute(
+            "BEGIN;
+             CREATE TEMP TABLE admin_audit_log ON COMMIT DROP AS
+             SELECT * FROM public.admin_audit_log WITH NO DATA",
+        )
+        .await,
+    );
+    run(
+        a,
+        (
+            "INSERT INTO pg_temp.admin_audit_log(id,occurred_at,user_id,action)
+             SELECT n,now(),$1,'mailbox_delegate_granted' FROM generate_series(1,3) n",
+            &[owner],
+        ),
+    )
+    .await;
+    for offset in 0..3 {
+        let rows = run(
+            a,
+            (
+                setjoin_drive::sql::ADMIN_SHARING_AUDIT.sql,
+                &[owner, 1, offset, domain],
+            ),
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        let event: serde_json::Value = serde_json::from_str(rows[0].get(0)).unwrap();
+        assert_eq!(event["id"], 3 - offset);
+    }
+    checked(a.batch_execute("ROLLBACK").await);
+}
+
 async fn admin_reads_respect_domain_scope(a: &Client, b: &Client, domain: i64, owner: i64) {
     use setjoin_drive::sql;
     let other = id(
@@ -756,6 +837,68 @@ async fn group_batch_race(a: &Client, b: &Client, owner: i64) {
     assert_eq!(busy.code().map(|code| code.code()), Some("40001"));
     checked(b.batch_execute("ROLLBACK").await);
     checked(a.batch_execute("COMMIT").await);
+}
+
+async fn tree_pages_count_nodes_across_checkouts(a: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let sibling = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'file','z.bin')",
+        &[owner, f.space],
+    )
+    .await;
+    let branch = id(
+        a,
+        "SELECT drive_branch_create($1,$2,'review',$3)",
+        &[owner, f.node, f.version],
+    )
+    .await;
+    let page = async |offset: i64| {
+        let row = checked(
+            a.query_one(
+                setjoin_drive::sql::SPACE_TREE.sql,
+                &[&owner, &f.space, &None::<i64>, &false, &1_i32, &offset],
+            )
+            .await,
+        );
+        serde_json::from_str::<serde_json::Value>(row.get(0)).unwrap()
+    };
+    run(
+        a,
+        (
+            "SELECT drive_file_lock($1,$2,'soft',$3)",
+            &[owner, f.node, branch],
+        ),
+    )
+    .await;
+    assert_eq!(page(0).await["nodes"][0]["lock"]["branchId"], branch);
+    run(
+        a,
+        (
+            "SELECT drive_file_lock($1,$2,'hard',NULL)",
+            &[owner, f.node],
+        ),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_file_locks WHERE node_id=$1 AND expires_at>now()",
+            &[f.node],
+        )
+        .await,
+        2
+    );
+    let first = page(0).await;
+    assert_eq!(first["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(first["nodes"][0]["id"], f.node);
+    assert_eq!(first["nodes"][0]["lock"]["mode"], "hard");
+    assert_eq!(
+        first["nodes"][0]["lock"].get("branchId"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(first["hasMore"].as_bool(), Some(true));
+    assert_eq!(page(1).await["nodes"][0]["id"], sibling);
 }
 
 async fn branch_and_audit_races(a: &Client, b: &Client, owner: i64) {
@@ -1708,9 +1851,12 @@ async fn exercise(config: Config) {
     hold_races(&a, &b, owner, case_id).await;
     restore_and_worm_races(&a, &b, owner, member).await;
     mixed_chat_worm_races(&a, &b, owner).await;
+    tree_pages_count_nodes_across_checkouts(&a, owner).await;
     lock_watch_requires_the_nodes_space(&a, &b, owner).await;
     watch_list_after_revocation(&a, &b, owner, member).await;
     admin_reads_respect_domain_scope(&a, &b, domain, owner).await;
+    delegate_commands_reject_a_demoted_mailbox(&a, owner, member).await;
+    sharing_audit_pages_break_timestamp_ties(&a, domain, owner).await;
     preview_rechecks_chat_history(&a, &b, owner).await;
 }
 

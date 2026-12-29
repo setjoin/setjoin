@@ -116,7 +116,7 @@ pub const ADMIN_SHARING_AUDIT: SqlContract = SqlContract {
     id: "drive.admin_sharing_audit",
     domain: "drive",
     sql: r#"SELECT item::text FROM (
-      SELECT al.occurred_at,jsonb_build_object('id',al.id,'occurredAt',to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'userEmail',coalesce(u.email,'system'),'action',al.action)
+      SELECT al.occurred_at,al.id,jsonb_build_object('id',al.id,'occurredAt',to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'userEmail',coalesce(u.email,'system'),'action',al.action)
       || CASE WHEN al.user_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('userId',al.user_id) END
       || CASE WHEN al.target_type IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('targetType',al.target_type) END
       || CASE WHEN al.target_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('targetId',al.target_id) END
@@ -125,7 +125,7 @@ pub const ADMIN_SHARING_AUDIT: SqlContract = SqlContract {
       FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id
       WHERE al.action=ANY(ARRAY['mailbox_delegate_granted','mailbox_delegate_revoked','sharing_default_set','sharing_default_cleared']) AND ($1::bigint IS NULL OR al.user_id=$1)
         AND ($4::bigint IS NULL OR u.domain_id=$4)
-      ORDER BY al.occurred_at DESC LIMIT $2 OFFSET $3) t ORDER BY occurred_at DESC"#,
+      ORDER BY al.occurred_at DESC,al.id DESC LIMIT $2 OFFSET $3) t ORDER BY occurred_at DESC,id DESC"#,
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
@@ -248,7 +248,7 @@ pub const ACTOR_DOMAIN: SqlContract = SqlContract {
 pub const DELEGATE_GRANT: SqlContract = SqlContract {
     id: "drive.delegate_grant",
     domain: "drive",
-    sql: "SELECT mailbox_delegate_grant($1,$2,$3,$4) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1)",
+    sql: "SELECT mailbox_delegate_grant($1,$2,$3,$4) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1 AND is_primary FOR NO KEY UPDATE)",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
@@ -259,7 +259,7 @@ pub const DELEGATE_GRANT: SqlContract = SqlContract {
 pub const DELEGATE_REVOKE: SqlContract = SqlContract {
     id: "drive.delegate_revoke",
     domain: "drive",
-    sql: "SELECT mailbox_delegate_revoke($1,$2,$3) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1)",
+    sql: "SELECT mailbox_delegate_revoke($1,$2,$3) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1 AND is_primary FOR NO KEY UPDATE)",
     params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
@@ -441,7 +441,8 @@ pub const SPACE_TREE: SqlContract = SqlContract {
  AND(drive_runtime_has_node_capability($1,n.id,'read_metadata') OR drive_runtime_has_node_capability($1,n.id,'traverse'))
  ORDER BY n.kind DESC,n.name,n.id LIMIT $5 OFFSET $6) n LEFT JOIN drive_files f ON f.node_id=n.id
  LEFT JOIN LATERAL(SELECT count(*) AS branch_count FROM drive_file_branches b WHERE b.file_node_id=n.id AND b.status IN('open','review'))bc ON true
- LEFT JOIN LATERAL(SELECT lk.user_id AS holder_id,m.display_name AS holder_name,lk.mode,lk.branch_id,lk.acquired_at,lk.expires_at FROM drive_file_locks lk LEFT JOIN mailboxes m ON m.user_id=lk.user_id AND m.is_primary WHERE lk.node_id=n.id AND lk.expires_at>now())l ON true
+ LEFT JOIN LATERAL(SELECT lk.user_id AS holder_id,m.display_name AS holder_name,lk.mode,lk.branch_id,lk.acquired_at,lk.expires_at FROM drive_file_locks lk LEFT JOIN mailboxes m ON m.user_id=lk.user_id AND m.is_primary WHERE lk.node_id=n.id AND lk.expires_at>now()
+ ORDER BY lk.branch_id NULLS FIRST LIMIT 1)l ON true
  ),'[]'::jsonb) AS items) page)
  ELSE 'null'::jsonb END::text"#,
     params: &[
