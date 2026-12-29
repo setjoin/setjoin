@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { createV031AccountingClient, JournalCreateRequest } from '$lib/api/erp/v031Accounting';
+import { AccountingError, type createV031AccountingClient, type JournalCreateRequest } from '$lib/api/erp/v031Accounting';
 import type { LedgerEntry } from '$lib/components/erp/bank-reconciliation/reconciliation';
+import { copy } from '$lib/components/erp/shell-gate/copy';
 import { setLocale } from '$lib/i18n';
 import Page from './+page.svelte';
 
@@ -184,6 +185,16 @@ describe('/erp/banking live client', () => {
 		expect(container).not.toHaveTextContent(/Bank journal created|9223372036854775807/);
 	});
 
+	it('keeps the journal draft when creation returns a blank ID', async () => {
+		journalCreate.mockResolvedValueOnce(' ');
+		const { container } = render(Page, { props: { data } });
+		await submit();
+		expect(await screen.findByText(/Could not confirm creation/)).toBeVisible();
+		expect(container).not.toHaveTextContent('Bank journal created');
+		expect(codeField()).toHaveValue(' BK ');
+		expect(nameField()).toHaveValue(' Operating ');
+	});
+
 	it('reports an unconfirmed outcome without leaking errors and clears it on company change', async () => {
 		journalCreate.mockRejectedValueOnce(new Error('internal detail'));
 		const { container, rerender } = render(Page, { props: { data } });
@@ -196,6 +207,22 @@ describe('/erp/banking live client', () => {
 		expect(codeField()).toHaveValue('');
 		expect(nameField()).toHaveValue('');
 	});
+
+	it.each([new AccountingError({ status: 403 }), { status: 401 }])(
+		'withdraws journal creation after denial until the grant rotates (%s)', async error => {
+			journalCreate.mockRejectedValueOnce(error);
+			const { rerender } = render(Page, { props: { data } });
+			await submit();
+			expect(await screen.findByText(copy.en.unavailable)).toBeVisible();
+			expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+			await rerender({ data: { ...data, scope: { ...scope }, liveClient: { journalCreate } } });
+			expect(screen.queryByRole('button', { name: 'Create bank journal' })).toBeNull();
+			expect(journalCreate).toHaveBeenCalledOnce();
+			await rerender({ data: { ...data, scope: { ...scope, capabilityKey: 'grant-2' } } });
+			expect(codeField()).toHaveValue('');
+			expect(createButton()).toBeDisabled();
+		}
+	);
 
 	it('aborts on company change and ignores a late success while the new request is pending', async () => {
 		const first = Promise.withResolvers<string>();

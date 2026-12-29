@@ -223,6 +223,21 @@ describe('trace-evidence', () => {
 		expect(readSimulateEvidence({ ...result, evaluated: [{ ...later, outcome: ' ' }] })).toBeNull();
 	});
 
+	it('rejects conflicting report-only outcomes for the same policy before choosing the first', () => {
+		const first = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'would_allow' };
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [first, { ...first, outcome: 'would_block' }]
+		})).toBeNull();
+	});
+
+	it.each([1.5, Number.MAX_SAFE_INTEGER + 1])('rejects a simulation with priority %s', (priority) => {
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [{ policy_id: 2, name: 'Policy', priority, outcome: 'would_block' }]
+		})).toBeNull();
+	});
+
 	it('rejects an enforced match that contradicts the evaluated outcome', () => {
 		const row = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'applied' };
 		expect(readSimulateEvidence({

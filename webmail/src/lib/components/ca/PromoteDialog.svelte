@@ -8,6 +8,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Spinner, Badge } from '$lib/components/ui';
 	import { Checkbox } from '$lib/components/ui';
@@ -67,7 +68,7 @@
 		if (typeof b.self_locked_out !== 'boolean') return null;
 		if (!Array.isArray(b.blocked_users) || !b.blocked_users.every(isBlockedUser)) return null;
 		if (!Array.isArray(b.admin_users) || !b.admin_users.every(isBlockedUser)) return null;
-		if (typeof b.window !== 'string' || !b.window.trim()) return null;
+		if (b.window !== '7d') return null;
 		if (b.shown > b.total || b.total !== b.would_block_users || b.would_block_admins > b.total) return null;
 		if (b.admin_users.length !== b.would_block_admins || b.blocked_users.length !== b.shown) return null;
 		// The sample can overlap the uncapped admin list. Neither list may
@@ -177,15 +178,15 @@
 	// promote step at would_block==0, so opening the dialog (then Cancel) could
 	// enforce a report_only policy. The preview now loads ONLY from the explicit
 	// "Check impact" action; this effect just resets to a clean idle slate.
+	let prevKey: string | null = null;
 	$effect(() => {
-		if (!open) return;
 		// A preview and its acknowledgements belong only to this target and actor.
-		void policyId;
-		void policyName;
-		void effectiveActorAddress;
+		const key = open ? JSON.stringify([policyId, policyName, effectiveActorAddress]) : null;
+		if (key === prevKey) return;
+		prevKey = key;
 		resetToIdle();
-		return () => { previewGeneration++; };
 	});
+	onDestroy(() => { previewGeneration++; });
 
 	function resetToIdle() {
 		previewGeneration++; // invalidate any in-flight preview writes

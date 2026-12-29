@@ -208,6 +208,15 @@ describe('HR expenses live client', () => {
 		expect(panel().queryByText(/709|2026-01/)).toBeNull();
 	});
 
+	it('keeps payroll unconfirmed when the run ID is blank', async () => {
+		prepare.mockResolvedValueOnce(' ');
+		render(Page, { props: { data } });
+		await fireEvent.click(button());
+		expect(panel().getByRole('alert')).toHaveTextContent('Payroll preparation could not be confirmed');
+		expect(panel().queryByText(/Payroll run prepared/)).toBeNull();
+		expect(button()).toBeEnabled();
+	});
+
 	it('redacts errors, reuses the request key on retry and withdraws the action on denial', async () => {
 		prepare.mockRejectedValueOnce(new Error('internal detail'))
 			.mockRejectedValueOnce(new V034RequestError({ cause: { status: 403 } }));

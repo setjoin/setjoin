@@ -13,7 +13,7 @@
 	import SuiteBindingsPanel from '$lib/components/erp/suite-bindings/SuiteBindingsPanel.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { ownData as ownValue, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as ownValue, routeEnabled } from '../ownData';
 
 	type OperationsData = {
 		enabled?: boolean;
@@ -74,7 +74,7 @@
 		const { scope, record } = host;
 		if (!record || record.access !== 'granted') return true;
 		if (!scope) return !scopeRequired && !Object.hasOwn(data, 'scope');
-		return record.tenantId === scope.tenantId && record.companyId === scope.companyId;
+		return scope.revoked === false && record.tenantId === scope.tenantId && record.companyId === scope.companyId;
 	});
 
 	// Only a host-supplied row can identify a live target. Preview events stay local.
@@ -121,9 +121,7 @@
 			if (!stillCurrent()) return;
 			// The transport can reject before the V033 client receives a problem response.
 			const failure = error instanceof V033ProblemError ? error.problem : error;
-			const httpStatus = failure && typeof failure === 'object' && 'status' in failure
-				? ownValue(failure, 'status') : undefined;
-			status = httpStatus === 401 || httpStatus === 403 ? 'stale' : 'error';
+			status = isAccessDenied(failure) ? 'stale' : 'error';
 		}
 	}
 </script>

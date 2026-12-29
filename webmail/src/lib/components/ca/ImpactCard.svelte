@@ -87,9 +87,15 @@
 	}
 
 	// Fetch on mount / whenever the target policy changes (opt-in only).
+	let prevKey: number | null = null;
 	$effect(() => {
-		if (!fetchData) return;
-		void policyId;
+		if (!fetchData) {
+			prevKey = null;
+			fetchSeq++;
+			return;
+		}
+		if (prevKey !== null && Object.is(policyId, prevKey)) return;
+		prevKey = policyId;
 		loadImpact();
 	});
 

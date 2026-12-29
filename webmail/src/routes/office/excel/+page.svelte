@@ -6,7 +6,7 @@
 		displayCell, parseCellReference, type CalculationMode, type XlsxCell, type XlsxSheet
 	} from '$lib/office/xlsxGridStore.svelte';
 	import type { XlsxEntry } from '$lib/components/office/XlsxStructuredTablePanel.svelte';
-	import { compatibility, overwriteBlock, readProtection, validPart } from '../compatibility';
+	import { compatibility, isDriveRevocation, overwriteBlock, readProtection, validPart } from '../compatibility';
 
 	function positiveId(values: string[]) {
 		if (values.length !== 1 || !/^[1-9]\d{0,15}$/.test(values[0])) return null;
@@ -103,6 +103,8 @@
 	const spreadsheet = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 	const relationshipNamespace = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 	const relationships = relationshipNamespace + '/';
+	const packageRelationships = 'http://schemas.openxmlformats.org/package/2006/relationships';
+	const packageTypes = 'http://schemas.openxmlformats.org/package/2006/content-types';
 	const workbookTags = ['fileVersion', 'workbookPr', 'bookViews', 'sheets', 'definedNames', 'calcPr'];
 	const sheetTags = ['sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData',
 		'mergeCells', 'printOptions', 'pageMargins', 'pageSetup', 'headerFooter'];
@@ -132,6 +134,13 @@
 		}
 	}
 
+	function packageEntries(doc: Document, namespace: string, tags: string[]) {
+		const entries = Array.from(doc.documentElement.children);
+		requireValid(doc.documentElement.namespaceURI === namespace &&
+			entries.every(entry => entry.namespaceURI === namespace && tags.includes(entry.localName)));
+		return entries;
+	}
+
 	async function readWorkbook(content: string, signal: AbortSignal) {
 		const { xml, parts } = workbookParts(content);
 		const workbook = await xml('xl/workbook.xml', 'workbook');
@@ -139,21 +148,22 @@
 		const types = await xml('[Content_Types].xml', 'Types');
 		const rootLinks = await xml('_rels/.rels', 'Relationships');
 		const ids = new SvelteMap<string, Element>();
-		const contentTypes = Array.from(types.documentElement.children);
+		const contentTypes = packageEntries(types, packageTypes, ['Default', 'Override']);
 		const mainType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml';
-		const main = contentTypes.filter(item => item.getAttribute('PartName') === '/xl/workbook.xml');
-		const roots = Array.from(rootLinks.documentElement.children);
+		const main = contentTypes.filter(item => item.localName === 'Override' && item.getAttribute('PartName') === '/xl/workbook.xml');
+		const roots = packageEntries(rootLinks, packageRelationships, ['Relationship']);
 		const documents = roots.filter(link => link.getAttribute('Type') === relationships + 'officeDocument');
 		requireValid(documents.length === 1 && documents[0].getAttribute('Target')?.replace(/^\//, '') === 'xl/workbook.xml' &&
+			(documents[0].getAttribute('TargetMode') ?? 'Internal') === 'Internal' &&
 			main.length === 1 && main[0].getAttribute('ContentType'));
 		let unsupported = unsupportedObjects(workbook, workbookTags) ||
 			main[0].getAttribute('ContentType') !== mainType ||
 			contentTypes.some(item => /macroEnabled|vbaProject|oleObject|activeX/i.test(item.getAttribute('ContentType') ?? '')) ||
 			roots.some(item => (item.getAttribute('TargetMode') ?? 'Internal') !== 'Internal');
-		for (const link of links.documentElement.children) {
+		for (const link of packageEntries(links, packageRelationships, ['Relationship'])) {
 			const id = link.getAttribute('Id');
 			const target = link.getAttribute('Target')?.replace(/^\/xl\//, '');
-			requireValid(link.localName === 'Relationship' && id && !ids.has(id) && target);
+			requireValid(id && !ids.has(id) && target);
 			ids.set(id, link);
 			const kind = link.getAttribute('Type');
 			if (!['worksheet', 'styles', 'theme', 'sharedStrings'].some(type => kind === relationships + type) ||
@@ -193,7 +203,8 @@
 			const link = ids.get(id ?? '');
 			const target = link?.getAttribute('Target')?.replace(/^\/xl\//, '');
 			requireValid(id && name && target && /^worksheets\/[^/]+\.xml$/.test(target) &&
-				link?.getAttribute('Type') === relationships + 'worksheet');
+				link?.getAttribute('Type') === relationships + 'worksheet' &&
+				(link.getAttribute('TargetMode') ?? 'Internal') === 'Internal');
 			const sheet = await xml('xl/' + target, 'worksheet');
 			requireValid(sheet.querySelectorAll('worksheet > sheetData').length === 1);
 			if (unsupportedObjects(sheet, sheetTags)) unsupported = true;
@@ -345,7 +356,7 @@
 		current = null;
 		panel = null;
 		unreadable = error instanceof UnreadableWorkbook;
-		failure = error instanceof OfficeApiError && error.code === 'revoked' ? 'drive.errors.BZ323'
+		failure = isDriveRevocation(error) ? 'drive.errors.BZ323'
 			: error instanceof OfficeApiError && error.code === 'conflict' ? 'drive.office.conflict'
 			: error instanceof OfficeApiError && error.code === 'invalid-input' ? 'drive.errors.BZ322'
 			: 'drive.viewer.loadFailed';

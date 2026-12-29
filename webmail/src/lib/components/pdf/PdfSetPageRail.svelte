@@ -18,7 +18,13 @@
 	const tabStopId = $derived(pages.some((page) => page.id === selectedId) ? selectedId : pages[0]?.id);
 	const hintId = $props.id();
 	let rail: HTMLOListElement;
-	let pendingFocus: { button: HTMLButtonElement; targetId: string } | undefined;
+	let pendingFocus: { button: HTMLButtonElement; targetId: string; reordering: boolean } | undefined;
+
+	function handleBlur(event: FocusEvent) {
+		if (!pendingFocus || pendingFocus.button !== event.currentTarget) return;
+		// Only a reorder can blur the button through DOM reinsertion.
+		if (event.relatedTarget || !pendingFocus.reordering) pendingFocus = undefined;
+	}
 
 	function handleKey(event: KeyboardEvent, buttonId: string) {
 		if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
@@ -43,7 +49,8 @@
 			} else {
 				onSelect(next.id);
 			}
-			const request = { button, targetId };
+			const reordering = shiftKey || (pendingFocus?.button === button && pendingFocus.reordering);
+			const request = { button, targetId, reordering };
 			pendingFocus = request;
 			// Reinsertion can drop focus to the body. Respect a newer selection or focus change.
 			void tick().then(() => {
@@ -72,6 +79,7 @@
 					aria-keyshortcuts="Shift+ArrowUp Shift+ArrowDown R Delete"
 					tabindex={tabStopId === page.id ? 0 : -1}
 					onclick={() => onSelect(page.id)}
+					onblur={handleBlur}
 					onkeydown={(event) => handleKey(event, page.id)}
 				>
 					<span class="position" aria-hidden="true">{index + 1}</span>

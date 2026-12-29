@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { adminFetch } from '$lib/admin/client';
 import { t } from '$lib/i18n';
 import ImpactCard from './ImpactCard.svelte';
@@ -21,6 +22,31 @@ const impact = {
 };
 
 describe('ImpactCard evidence', () => {
+	it('keeps the measured result when the same policy is refreshed', async () => {
+		const policy = writable({ id: 8 });
+		const selected = fromStore(policy);
+		request.mockResolvedValueOnce(response(impact));
+		const card = mount(ImpactCard, {
+			target: document.body,
+			props: { get policyId() { return selected.current.id; }, fetchData: true }
+		});
+		try {
+			await screen.findByTestId('impact-zero-note');
+			policy.set({ id: 8 });
+			await tick();
+			expect(request).toHaveBeenCalledTimes(1);
+			expect(screen.getByTestId('impact-zero-note')).toBeTruthy();
+			request.mockResolvedValueOnce(response({ ...impact, would_block: 1 }));
+			policy.set({ id: 9 });
+			await tick();
+			await screen.findByTestId('impact-tiles');
+			expect(request).toHaveBeenCalledTimes(2);
+			expect(screen.queryByTestId('impact-zero-note')).toBeNull();
+		} finally {
+			await unmount(card);
+		}
+	});
+
 	it('does not display a pending read as measured zero', async () => {
 		request.mockResolvedValueOnce(response(impact, 202));
 		render(ImpactCard, { props: { policyId: 8, fetchData: true } });
@@ -89,6 +115,8 @@ it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('does not request impact or p
 
 describe('PromoteDialog impact gate', () => {
 	it.each<[number, unknown]>([
+		[200, { ...preview, window: '24h' }],
+		[409, { ...danger, window: '30d' }],
 		[200, { ...preview, would_block_users: -1, total: -1 }],
 		[200, { ...preview, shown: 0.5 }],
 		[200, { ...preview, would_block_admins: -1 }],
@@ -250,6 +278,42 @@ describe('PromoteDialog impact gate', () => {
 			expect.objectContaining({ body: JSON.stringify({ confirm: false }) }));
 		expect(screen.queryByTestId('promote-error')).toBeNull();
 		expect(confirmButton().disabled).toBe(true);
+	});
+
+	it('preserves typed confirmation and a pending promotion across same-policy refreshes', async () => {
+		let complete!: (res: Response) => void;
+		const pending = new Promise<Response>((resolve) => { complete = resolve; });
+		request.mockResolvedValueOnce(response(danger, 409)).mockReturnValueOnce(pending);
+		const props = dialogProps();
+		const policy = writable({ name: props.policyName });
+		const selected = fromStore(policy);
+		const dialog = mount(PromoteDialog, {
+			target: document.body,
+			props: { ...props, get policyName() { return selected.current.name; } }
+		});
+		try {
+			await tick();
+			screen.getByTestId('promote-check-impact').click();
+			(await screen.findByRole('checkbox')).click();
+			const input = screen.getByRole('textbox') as HTMLInputElement;
+			input.value = props.policyName;
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			policy.set({ name: props.policyName });
+			await tick();
+			expect(confirmButton().disabled).toBe(false);
+			confirmButton().click();
+			policy.set({ name: props.policyName });
+			await tick();
+			expect(confirmButton().disabled).toBe(true);
+			expect((screen.getByTestId('promote-cancel') as HTMLButtonElement).disabled).toBe(true);
+			complete(new Response(null, { status: 204 }));
+			await pending;
+			await tick();
+			expect(props.onEnforced).toHaveBeenCalledTimes(1);
+			expect(request).toHaveBeenCalledTimes(2);
+		} finally {
+			await unmount(dialog);
+		}
 	});
 
 	it('does not apply a late promotion completion to a different actor', async () => {

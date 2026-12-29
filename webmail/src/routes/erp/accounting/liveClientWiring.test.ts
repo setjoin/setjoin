@@ -166,6 +166,14 @@ describe('Accounting live client', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Closing started.');
 	});
 
+	it('requires a null acknowledgment before reporting that closing started', async () => {
+		fiscalPeriodTransition.mockResolvedValueOnce(undefined as unknown as null);
+		render(Page, { props: { data } });
+		await fireEvent.click(start());
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm the change');
+		expect(screen.queryByText('Closing started.')).toBeNull();
+	});
+
 	it('reports an unconfirmed change safely and hides the period on access denial', async () => {
 		fiscalPeriodTransition.mockRejectedValueOnce(new Error('internal detail'))
 			.mockRejectedValueOnce(new AccountingError({ status: 403 }));
@@ -174,6 +182,15 @@ describe('Accounting live client', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm the change');
 		expect(container).not.toHaveTextContent('internal detail');
 		expect(fiscalPeriodTransition).toHaveBeenCalledOnce();
+		await fireEvent.click(start());
+		expect(screen.getByRole('status')).toHaveTextContent('Accounting unavailable');
+		expect(container).not.toHaveTextContent(data.activeCompanyId);
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it.each([401, 403])('withdraws the period when the transport rejects with %i', async status => {
+		fiscalPeriodTransition.mockRejectedValueOnce(Object.assign(new Error(), { status }));
+		const { container } = render(Page, { props: { data } });
 		await fireEvent.click(start());
 		expect(screen.getByRole('status')).toHaveTextContent('Accounting unavailable');
 		expect(container).not.toHaveTextContent(data.activeCompanyId);

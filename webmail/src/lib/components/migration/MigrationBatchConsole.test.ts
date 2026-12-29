@@ -292,6 +292,24 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.getByText('Resume requested for Research.')).toBeVisible();
 	});
 
+	it.each(['', '   '])('blocks a stale confirmation when a refresh fails with a blank message (%j)', async error => {
+		const onAction = vi.fn();
+		const onReload = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction, onReload });
+		await fireEvent.click(button('Freeze Finance'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		await rerender({ error });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Cannot load batches. Reload the batch list.');
+		await fireEvent.click(button('Reload batches'));
+		expect(onReload).toHaveBeenCalledOnce();
+		await rerender({ error: null });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
 	it('replaces stale data during loading, load failure and empty results', async () => {
 		const onReload = vi.fn();
 		const { rerender } = render(MigrationBatchConsole, { batches, loading: true, onReload });

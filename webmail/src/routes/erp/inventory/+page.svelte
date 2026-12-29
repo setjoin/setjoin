@@ -189,6 +189,10 @@
 				enabled: true, signal, stillCurrent, idempotencyKey: command.idempotencyKey
 			});
 			if (!stillCurrent()) return;
+			if (typeof id !== 'string' || !id.trim()) {
+				status = 'error';
+				return;
+			}
 			receipt = id;
 			status = 'posted';
 		} catch (error) {
