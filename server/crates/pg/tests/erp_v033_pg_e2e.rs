@@ -19,6 +19,9 @@ use std::{
 };
 use tokio_postgres::{Client, NoTls, Transaction};
 
+#[path = "erp_1934_bank_allocation.rs"]
+mod bank_allocation;
+
 fn skip_or_fail(test: &str, reason: &str) {
     if std::env::var("REQUIRE_DB").as_deref() == Ok("1") {
         panic!("REQUIRE_DB=1 but {test} cannot run: {reason}");

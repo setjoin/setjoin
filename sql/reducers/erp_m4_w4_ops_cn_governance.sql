@@ -144,6 +144,7 @@ SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_member public.erp_company_memberships := public.erp_accounting_member(p_tenant_id,p_company_id);
   v_id bigint;
+  v_exact_retry boolean;
 BEGIN
   IF p_reconciled_invoice_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM public.erp_invoices
@@ -152,18 +153,27 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
   END IF;
+  -- A matching retry can race on both the reference and V036's full-invoice
+  -- index. Let either index stop the insert, then read the winning reference
+  -- in a fresh statement. Never replay by invoice alone.
   INSERT INTO public.erp_bank_statements
     (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
     VALUES (v_member.tenant_id,v_member.company_id,p_external_ref,p_statement_date,p_amount_minor,
             p_currency_code,p_format_kind,p_reconciled_invoice_id)
-    ON CONFLICT (tenant_id,company_id,external_ref) DO NOTHING
+    ON CONFLICT DO NOTHING
     RETURNING statement_id INTO v_id;
   IF NOT FOUND THEN
-    SELECT statement_id INTO v_id FROM public.erp_bank_statements
-      WHERE tenant_id=v_member.tenant_id AND company_id=v_member.company_id AND external_ref=p_external_ref
-        AND statement_date=p_statement_date AND amount_minor=p_amount_minor AND currency_code=p_currency_code
-        AND format_kind=p_format_kind AND reconciled_invoice_id IS NOT DISTINCT FROM p_reconciled_invoice_id;
+    SELECT statement_id,
+           (statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
+             IS NOT DISTINCT FROM
+           (p_statement_date,p_amount_minor,p_currency_code,p_format_kind,p_reconciled_invoice_id)
+      INTO v_id,v_exact_retry
+      FROM public.erp_bank_statements
+      WHERE tenant_id=v_member.tenant_id AND company_id=v_member.company_id AND external_ref=p_external_ref;
     IF NOT FOUND THEN
+      RAISE EXCEPTION 'Conflicting bank allocation' USING ERRCODE='23505';
+    END IF;
+    IF NOT v_exact_retry THEN
       RAISE EXCEPTION 'Conflicting bank reference' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
     END IF;
     RETURN v_id;
