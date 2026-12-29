@@ -806,6 +806,25 @@ describe('EmailActionStore.dispatch — applyQuickStep', () => {
 });
 
 describe('EmailActionStore.dispatch — recall', () => {
+	it('aborts recall and retires direct reply cancellation when the original workspace closes', async () => {
+		const workspace = new AbortController();
+		const host = { ...makeHost(), workspaceSignal: workspace.signal };
+		const store = new EmailActionStore(host);
+		const response = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn().mockReturnValueOnce(response.promise);
+		vi.stubGlobal('fetch', fetchMock);
+		onTestFinished(() => { vi.unstubAllGlobals(); });
+		const pending = expect(store.dispatch({ type: 'recall', email: em('e1') })).rejects.toThrow();
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+		workspace.abort();
+		host.workspaceSignal = new AbortController().signal;
+		expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+		response.resolve(Response.json({ recalled_count: 1 }));
+		await pending;
+		await expect(store.cancelReply('reply')).resolves.toBe(false);
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
+	});
+
 	it('POSTs the recall endpoint and returns the parsed result', async () => {
 		const fetchMock = vi.fn().mockResolvedValue({
 			ok: true,
