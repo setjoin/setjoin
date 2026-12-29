@@ -343,7 +343,9 @@ it('binds receipt consent to the opened message and retires the request on a mai
 
 	let finish!: () => void;
 	route.httpRequest.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
-	const pending = route.readingPane.mock.lastCall?.[0].actions.onReadReceipt(false);
+	const readingPaneCall = route.readingPane.mock.lastCall?.[0];
+	if (!readingPaneCall) throw new Error('expected readingPane call');
+	const pending = readingPaneCall.actions.onReadReceipt(false);
 	expect(route.httpRequest).toHaveBeenCalledWith('/auth/me/read-receipt', expect.objectContaining({
 		method: 'POST', signal: store.workspaceSignal,
 		body: JSON.stringify({ messageId: 'second', consent: false }),
@@ -388,7 +390,9 @@ it('distinguishes user labels named Drafts and Trash from system folders when op
 		{ id: 'trash', role: 'trash', tagType: 'system' },
 		{ id: 'drafts', role: 'drafts', tagType: 'system' },
 	];
-	const { onOpen } = route.messageList.mock.lastCall?.[0].actions;
+	const listCall = route.messageList.mock.lastCall?.[0];
+	if (!listCall) throw new Error('expected messageList call');
+	const { onOpen } = listCall.actions;
 	store.appliedSearch = 'in:Trash';
 	await onOpen({ id: 'deleted', keywords: { $draft: true }, mailboxIds: { trash: true } });
 	store.appliedSearch = 'tag:Drafts';
@@ -416,7 +420,9 @@ it('uses the search result location for the reading pane and Trash action under 
 		{ id: 'trash', role: 'trash', tagType: 'system' },
 	];
 	store.appliedSearch = 'in:Inbox';
-	const { onOpen, onTrash } = route.messageList.mock.lastCall?.[0].actions;
+	const listCall = route.messageList.mock.lastCall?.[0];
+	if (!listCall) throw new Error('expected messageList call');
+	const { onOpen, onTrash } = listCall.actions;
 	const result = { id: 'result', mailboxIds: { label: true, inbox: true } };
 	await onOpen(result);
 	await tick();
@@ -440,7 +446,9 @@ it('does not carry the Sent role into tag results with a different or ambiguous 
 		{ id: 'sent', role: 'sent', tagType: 'system' },
 		{ id: 'inbox', role: 'inbox', tagType: 'system' },
 	];
-	const { onOpen } = route.messageList.mock.lastCall?.[0].actions;
+	const listCall = route.messageList.mock.lastCall?.[0];
+	if (!listCall) throw new Error('expected messageList call');
+	const { onOpen } = listCall.actions;
 	await onOpen({ id: 'received', mailboxIds: { label: true, inbox: true } });
 	await tick();
 	expect(route.readingPane.mock.lastCall?.[0].currentRole).toBe('inbox');

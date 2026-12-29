@@ -487,7 +487,8 @@ fn complete<'a>(
         id > 0
             && at.len() == 27
             && at.ends_with('Z')
-            && setjoin_contracts::rfc3339::parse_strict(at).is_some_and(|timestamp| {
+            && setjoin_contracts::rfc3339::is_strict(at)
+            && at.parse::<jiff::Timestamp>().ok().is_some_and(|timestamp| {
                 let micros = timestamp.as_microsecond();
                 let offset = Duration::from_micros(micros.unsigned_abs());
                 let received = if micros < 0 {

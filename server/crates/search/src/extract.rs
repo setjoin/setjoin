@@ -1192,7 +1192,7 @@ fn append_ooxml_text(event: Event<'_>, out: &mut String) -> Result<(), ()> {
             append_sanitized_text(out, text.chars(), limit);
         }
         Event::GeneralRef(e) => {
-            let ch = match e.as_ref() {
+            let ch = match e.as_ref() as &[u8] {
                 b"amp" => '&',
                 b"lt" => '<',
                 b"gt" => '>',

@@ -2631,30 +2631,10 @@ fn v3_invariants_cover_cross_sheet_rules_colid_shift_dxfs_order_and_nested_undo(
     assert!(t_del.contains("colId=\"2\""), "{t_del}");
 
     // 6. `<dxfs>` inserts BEFORE `<extLst>` in styles.xml (#6) & caps formatCode (#2).
-    let mut dx = Workbook::with_sheet_name("DX").expect("dx");
-    dx.add_conditional_format(
-        0,
-        ConditionalFormatRule::new(
-            vec![(a1("A1"), a1("A1"))],
-            1,
-            false,
-            CfRuleKind::Expression {
-                formula: "1".to_owned(),
-            },
-            CfStyle {
-                bold: Some(true),
-                ..CfStyle::default()
-            },
-        ),
-    )
-    .expect("cf");
+    let dx = Workbook::with_sheet_name("DX").expect("dx");
     let mut dx_entries = read_zip_entries(&dx.to_bytes().expect("save dx"));
     let styles_xml = String::from_utf8(dx_entries["xl/styles.xml"].clone()).expect("utf8");
-    let styles_with_ext = styles_xml.replace(
-        &styles_xml[styles_xml.find("<dxfs").expect("dxfs")
-            ..styles_xml.find("</styleSheet>").expect("end")],
-        "<extLst/>",
-    );
+    let styles_with_ext = styles_xml.replace("</styleSheet>", "<extLst/></styleSheet>");
     dx_entries.insert("xl/styles.xml".to_owned(), styles_with_ext.into_bytes());
     let mut dx_re = Workbook::from_bytes(&write_zip_entries(&dx_entries)).expect("reopen dx");
     dx_re
@@ -2681,7 +2661,8 @@ fn v3_invariants_cover_cross_sheet_rules_colid_shift_dxfs_order_and_nested_undo(
         "{out_styles}"
     );
     let oversized_code = "0".repeat(1_100);
-    dx_entries.insert(
+    let mut dx_over = dx_out;
+    dx_over.insert(
         "xl/styles.xml".to_owned(),
         out_styles
             .replace(
@@ -2691,7 +2672,7 @@ fn v3_invariants_cover_cross_sheet_rules_colid_shift_dxfs_order_and_nested_undo(
             .into_bytes(),
     );
     assert!(matches!(
-        Workbook::from_bytes(&write_zip_entries(&dx_entries)),
+        Workbook::from_bytes(&write_zip_entries(&dx_over)),
         Err(setjoin_spreadsheet::Error::LimitExceeded(_))
     ));
 
