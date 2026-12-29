@@ -937,8 +937,7 @@ fn parse_sheet(
     ensure_unprefixed_root(xml, root, "worksheet", part)?;
     let mut layout = SheetLayout {
         root_attrs: preserve_root_attrs(root, part)?,
-        before_data: Vec::new(),
-        after_data: Vec::new(),
+        ..SheetLayout::default()
     };
     let mut sheet_data: Option<Node<'_, '_>> = None;
     let mut seen_layout: BTreeSet<&str> = BTreeSet::new();
@@ -988,6 +987,16 @@ fn parse_sheet(
             "sheetData" => {
                 if sheet_data.is_some() {
                     return Err(Error::Invalid(format!("{part}: duplicate <sheetData>")));
+                }
+                // Rows retain their raw attributes. Keep local prefix bindings
+                // on this container so they cannot change sibling elements.
+                for ns in child.namespaces() {
+                    let Some(prefix) = ns.name() else { continue };
+                    if root.lookup_namespace_uri(Some(prefix)) != Some(ns.uri()) {
+                        layout
+                            .sheet_data_namespaces
+                            .push((format!("xmlns:{prefix}"), ns.uri().to_owned()));
+                    }
                 }
                 sheet_data = Some(child);
             }
@@ -1881,7 +1890,12 @@ fn parse_workbook_xml(
                     )));
                 }
                 for attribute in child.attributes() {
-                    if attribute.name() == "date1904" && attribute.namespace().is_none() {
+                    if attribute.name() == "date1904" {
+                        if attribute.namespace().is_some() {
+                            return Err(Error::Unsupported(format!(
+                                "{WORKBOOK_PART}: date1904 must be unqualified"
+                            )));
+                        }
                         match parse_bool_attr(attribute.value()) {
                             Some(enabled) => meta.date_1904 = enabled,
                             None => {
@@ -2216,7 +2230,7 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
     let mut total_uncompressed: usize = 0;
     let mut chart_bytes = 0;
     for index in 0..entry_count {
-        let mut file = archive
+        let file = archive
             .by_index(index)
             .map_err(|error| Error::Invalid(format!("cannot read ZIP entry {index}: {error}")))?;
         let name = file
@@ -2247,56 +2261,49 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             .max_uncompressed_bytes
             .saturating_sub(total_uncompressed);
         let chart_part = name.starts_with("xl/charts/") || name.starts_with("xl/drawings/");
-        let mut part_limit = remaining.min(limits.max_part_bytes);
         if chart_part {
-            part_limit = part_limit
+            let chart_limit = remaining
                 .min(crate::charts::MAX_XML_BYTES)
                 .min(crate::charts::MAX_BOOK_XML.saturating_sub(chart_bytes));
-            if declared > part_limit as u64 {
+            if declared > chart_limit as u64 {
                 return Err(Error::LimitExceeded(
                     "chart XML exceeds remaining budget".into(),
                 ));
             }
-        }
-        let mut data = Vec::new();
-        let read_result = {
-            let mut limited = (&mut file).take((part_limit as u64).saturating_add(1));
-            limited.read_to_end(&mut data)
-        };
-        read_result.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData
-                && error
-                    .to_string()
-                    .contains("larger than its declared uncompressed size")
-            {
-                Error::LimitExceeded(format!(
-                    "part {name:?} decompresses beyond its declared uncompressed size"
-                ))
-            } else {
-                Error::Invalid(format!(
-                    "cannot decompress/verify ZIP entry {name:?}: {error}"
-                ))
-            }
-        })?;
-        if data.len() > part_limit {
-            if chart_part {
-                return Err(Error::LimitExceeded(
-                    "chart XML exceeds remaining budget".into(),
-                ));
-            }
-            if part_limit == limits.max_part_bytes {
-                return Err(Error::LimitExceeded(format!(
-                    "part {name:?} exceeds {} uncompressed bytes",
-                    limits.max_part_bytes
-                )));
-            }
+        } else if declared > remaining as u64 {
             return Err(Error::LimitExceeded(format!(
                 "uncompressed parts exceed {} bytes",
                 limits.max_uncompressed_bytes
             )));
         }
+        // The declaration now fits every applicable budget. Probe one byte
+        // past it so an understated size cannot consume the remaining budget.
+        let mut data = Vec::new();
+        let read_result = file.take(declared.saturating_add(1)).read_to_end(&mut data);
+        let actual = data.len();
+        let exceeded = read_result.as_ref().is_err_and(|error| {
+            error.kind() == std::io::ErrorKind::InvalidData
+                && error
+                    .to_string()
+                    .contains("larger than its declared uncompressed size")
+        });
+        if exceeded || actual as u64 > declared {
+            return Err(Error::LimitExceeded(format!(
+                "part {name:?} decompresses beyond its declared uncompressed size"
+            )));
+        }
+        read_result.map_err(|error| {
+            Error::Invalid(format!(
+                "cannot decompress/verify ZIP entry {name:?}: {error}"
+            ))
+        })?;
+        if (actual as u64) < declared {
+            return Err(Error::Invalid(format!(
+                "part {name:?} is shorter than its declared uncompressed size"
+            )));
+        }
         total_uncompressed = total_uncompressed
-            .checked_add(data.len())
+            .checked_add(actual)
             .ok_or_else(|| Error::LimitExceeded("uncompressed size overflow".to_owned()))?;
         if total_uncompressed > limits.max_uncompressed_bytes {
             return Err(Error::LimitExceeded(format!(
@@ -2305,7 +2312,7 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             )));
         }
         if chart_part {
-            chart_bytes += data.len();
+            chart_bytes += actual;
         }
         entries.insert(name, data);
     }
@@ -2768,38 +2775,40 @@ mod tests {
         updated
     }
 
-    fn forge_encrypted_flag(zip: &[u8], target: &str) -> Vec<u8> {
+    fn zip_header_offsets(zip: &[u8], target: &str) -> (usize, usize) {
         const CENTRAL: &[u8; 4] = b"PK\x01\x02";
         const LOCAL: &[u8; 4] = b"PK\x03\x04";
-        let mut forged = zip.to_vec();
         let mut start = 0usize;
-        while start + 46 <= forged.len() {
-            if &forged[start..start + 4] == CENTRAL {
-                let name_len =
-                    u16::from_le_bytes([forged[start + 28], forged[start + 29]]) as usize;
+        while start + 46 <= zip.len() {
+            if &zip[start..start + 4] == CENTRAL {
+                let name_len = u16::from_le_bytes([zip[start + 28], zip[start + 29]]) as usize;
                 let name_start = start + 46;
-                if name_start + name_len <= forged.len()
-                    && &forged[name_start..name_start + name_len] == target.as_bytes()
-                {
-                    forged[start + 8] |= 1;
+                if zip.get(name_start..name_start + name_len) == Some(target.as_bytes()) {
                     let local_offset = u32::from_le_bytes([
-                        forged[start + 42],
-                        forged[start + 43],
-                        forged[start + 44],
-                        forged[start + 45],
+                        zip[start + 42],
+                        zip[start + 43],
+                        zip[start + 44],
+                        zip[start + 45],
                     ]) as usize;
                     assert!(
-                        local_offset + 8 <= forged.len()
-                            && &forged[local_offset..local_offset + 4] == LOCAL,
+                        local_offset + 30 <= zip.len()
+                            && &zip[local_offset..local_offset + 4] == LOCAL,
                         "local header for {target}"
                     );
-                    forged[local_offset + 6] |= 1;
-                    return forged;
+                    return (start, local_offset);
                 }
             }
             start += 1;
         }
         panic!("central directory entry for {target} not found");
+    }
+
+    fn forge_encrypted_flag(zip: &[u8], target: &str) -> Vec<u8> {
+        let (central, local) = zip_header_offsets(zip, target);
+        let mut forged = zip.to_vec();
+        forged[central + 8] |= 1;
+        forged[local + 6] |= 1;
+        forged
     }
 
     fn parse_sheet_with_styles(
@@ -2891,6 +2900,212 @@ mod tests {
             format!("{prefix}{expected}")
         };
         assert_eq!(rendered, expected_full);
+    }
+
+    #[test]
+    fn deflated_package_accepts_exact_limits_and_refuses_one_byte_over() -> Result<()> {
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = worksheet_rows(&" ".repeat(64 * 1024));
+        let entries = replace_text(&minimal_entries(), part, &xml);
+        let bytes = zip_map(&entries);
+        assert!(bytes.len() < xml.len() / 10);
+        let limits = Limits {
+            max_package_bytes: bytes.len(),
+            max_part_bytes: xml.len(),
+            max_uncompressed_bytes: entries.values().map(Vec::len).sum(),
+            ..Limits::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bounds.xlsx");
+        std::fs::write(&path, &bytes)?;
+        Workbook::open_with_limits(&path, &limits)?;
+        for reduced in [
+            Limits {
+                max_package_bytes: bytes.len() - 1,
+                ..limits.clone()
+            },
+            Limits {
+                max_part_bytes: xml.len() - 1,
+                ..limits.clone()
+            },
+            Limits {
+                max_uncompressed_bytes: limits.max_uncompressed_bytes - 1,
+                ..limits
+            },
+        ] {
+            assert!(matches!(
+                Workbook::open_with_limits(&path, &reduced),
+                Err(Error::LimitExceeded(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deflated_part_must_match_its_declared_size_within_budget() -> Result<()> {
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = worksheet_rows(&" ".repeat(64 * 1024));
+        let entries = replace_text(&minimal_entries(), part, &xml);
+        let bytes = zip_map(&entries);
+        Workbook::from_bytes(&bytes)?;
+        let (central, local) = zip_header_offsets(&bytes, part);
+        let forge = |declared: u32| {
+            let mut forged = bytes.clone();
+            forged[central + 24..central + 28].copy_from_slice(&declared.to_le_bytes());
+            forged[local + 22..local + 26].copy_from_slice(&declared.to_le_bytes());
+            forged
+        };
+        assert!(matches!(
+            Workbook::from_bytes(&forge(1)),
+            Err(Error::LimitExceeded(_))
+        ));
+        let overstated = forge(xml.len() as u32 + 1);
+        assert!(matches!(
+            Workbook::from_bytes(&overstated),
+            Err(Error::Invalid(_))
+        ));
+        // The last part fits by actual length, but its declared length must
+        // trip the aggregate limit before decompression.
+        let limits = Limits {
+            max_uncompressed_bytes: entries.values().map(Vec::len).sum(),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&overstated, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_xml_fails_with_the_offending_part() {
+        for (part, xml) in [
+            (WORKBOOK_PART, workbook_xml("<sheets>")),
+            (WORKBOOK_RELS_PART, rels("<x:Relationship/>")),
+            ("xl/worksheets/sheet1.xml", worksheet_rows("<row></c>")),
+        ] {
+            let bytes = package_with_part(part, xml.as_bytes());
+            let prefix = format!("{part}: malformed XML");
+            assert!(matches!(
+                Workbook::from_bytes(&bytes),
+                Err(Error::Invalid(message)) if message.starts_with(&prefix)
+            ));
+        }
+    }
+
+    #[test]
+    fn workbook_namespaces_bind_by_uri_and_date1904_is_unqualified() -> Result<()> {
+        let sheet = format!(
+            r#"<sheets><sheet xmlns:link="{OFFICE_REL_NS}" name="First" sheetId="1" link:id="rId1"/></sheets>"#
+        );
+        let xml = workbook_xml(&format!(r#"<workbookPr date1904="true"/>{sheet}"#));
+        let book = Workbook::from_bytes(&package_with_part(WORKBOOK_PART, xml.as_bytes()))?;
+        assert!(Workbook::from_bytes(&book.to_bytes()?)?.date1904());
+
+        for body in [
+            sheet.replace(OFFICE_REL_NS, "urn:foreign"),
+            format!(r#"<workbookPr xmlns:x="urn:foreign" x:date1904="1"/>{sheet}"#),
+            format!(r#"<workbookPr xmlns:x="urn:foreign" date1904="0" x:date1904="1"/>{sheet}"#),
+        ] {
+            let bytes = package_with_part(WORKBOOK_PART, workbook_xml(&body).as_bytes());
+            assert!(matches!(
+                Workbook::from_bytes(&bytes),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        let xml = worksheet_rows(r#"<row><c><v xmlns="urn:foreign">1</v></c></row>"#);
+        let bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+        assert!(matches!(
+            Workbook::from_bytes(&bytes),
+            Err(Error::Unsupported(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sheet_data_prefixes_stay_scoped_to_preserved_rows() -> Result<()> {
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = format!(
+            r#"<worksheet xmlns="{MAIN_NS}" xmlns:x="urn:outer">
+                <sheetData xmlns:x="urn:inner" xmlns:y="urn:local">
+                    <row x:flag="1" y:flag="2"><c><v>42</v></c></row>
+                </sheetData>
+            </worksheet>"#
+        );
+        let book = Workbook::from_bytes(&package_with_part(part, xml.as_bytes()))?;
+        let bytes = book.to_bytes()?;
+        let mut archive = open_archive(&bytes, &Limits::default())?;
+        let mut saved = String::new();
+        archive
+            .by_name(part)
+            .expect("worksheet")
+            .read_to_string(&mut saved)?;
+        let document = parse_xml(&saved, part)?;
+        let root = document.root_element();
+        assert_eq!(root.lookup_namespace_uri(Some("x")), Some("urn:outer"));
+        assert_eq!(root.lookup_namespace_uri(Some("y")), None);
+        let row = root
+            .descendants()
+            .find(|node| node.has_tag_name((MAIN_NS, "row")))
+            .expect("preserved row");
+        assert_eq!(row.attribute(("urn:inner", "flag")), Some("1"));
+        assert_eq!(row.attribute(("urn:local", "flag")), Some("2"));
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_literals_and_formula_caches_round_trip_bit_for_bit() -> Result<()> {
+        for (decimal, expected) in [
+            ("-0", -0.0),
+            ("5e-324", f64::from_bits(1)),
+            ("1.0000000000000002", 1.0 + f64::EPSILON),
+            ("9007199254740991", 9_007_199_254_740_991.0),
+            ("1.7976931348623157e308", f64::MAX),
+        ] {
+            let xml = worksheet_rows(&format!(
+                "<row><c><v>{decimal}</v></c><c><f>A1</f><v>{decimal}</v></c></row>"
+            ));
+            let bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+            let book = Workbook::from_bytes(&bytes)?;
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            for candidate in [&book, &reopened] {
+                for column in 1..=2 {
+                    let addr = CellAddr::new(1, column)?;
+                    let Some(CellValue::Number(value)) = candidate.effective_value(0, addr) else {
+                        panic!("missing numeric value for {decimal} at {addr}");
+                    };
+                    assert_eq!(value.to_bits(), expected.to_bits(), "{decimal} at {addr}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn date_serials_preserve_epoch_fraction_and_phantom_day_on_reopen() -> Result<()> {
+        let addr = CellAddr::from_a1("A1")?;
+        for (date1904, serial, day) in [
+            (false, 59.5, (1900, 2, 28)),
+            (false, 60.5, (1900, 2, 29)),
+            (false, 61.5, (1900, 3, 1)),
+            (false, 1462.125, (1904, 1, 1)),
+            (true, 0.125, (1904, 1, 1)),
+            (true, 59.5, (1904, 2, 29)),
+            (true, 60.5, (1904, 3, 1)),
+        ] {
+            let mut book = Workbook::new();
+            book.set_date_1904(date1904)?;
+            book.set_cell_value(0, addr, CellValue::Date(ExcelDate::from_serial(serial)?))?;
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            assert_eq!(reopened.date1904(), date1904);
+            let Some(CellValue::Date(date)) = reopened.effective_value(0, addr) else {
+                panic!("lost date style for serial {serial}");
+            };
+            assert_eq!(date.serial().to_bits(), serial.to_bits());
+            assert_eq!(reopened.serial_day(date.serial())?, day);
+            assert_eq!(date.to_ymd(), (day != (1900, 2, 29)).then_some(day));
+        }
+        Ok(())
     }
 
     #[test]

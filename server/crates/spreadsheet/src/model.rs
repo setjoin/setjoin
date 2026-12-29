@@ -5,7 +5,7 @@
 //! cached values without a separate query layer.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::address::CellAddr;
@@ -88,6 +88,8 @@ impl Default for Row {
 pub(crate) struct SheetLayout {
     /// Worksheet root attributes, including namespace declarations.
     pub root_attrs: Vec<(String, String)>,
+    /// Prefix bindings inherited by raw row tags from the sheetData container.
+    pub sheet_data_namespaces: Vec<(String, String)>,
     /// Elements emitted before `<dimension>`/`<sheetData>`, in schema order.
     pub before_data: Vec<(String, String)>,
     /// Elements emitted after `<sheetData>`, in schema order.
@@ -282,8 +284,7 @@ impl Workbook {
             rows: BTreeMap::new(),
             layout: SheetLayout {
                 root_attrs: vec![("xmlns".to_owned(), MAIN_NS.to_owned())],
-                before_data: Vec::new(),
-                after_data: Vec::new(),
+                ..SheetLayout::default()
             },
         });
         workbook.data_validations.push(Vec::new());
@@ -313,15 +314,19 @@ impl Workbook {
 
     /// Read and parse an XLSX file with explicit bounds.
     pub fn open_with_limits(path: impl AsRef<Path>, limits: &Limits) -> Result<Self> {
-        let metadata = std::fs::metadata(path.as_ref())?;
-        let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+        let file = std::fs::File::open(path)?;
+        let length = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
         if length > limits.max_package_bytes {
             return Err(Error::LimitExceeded(format!(
                 "package is {length} bytes; limit is {}",
                 limits.max_package_bytes
             )));
         }
-        let bytes = std::fs::read(path.as_ref())?;
+        // The file can grow after the metadata check. Keep one extra byte so
+        // the package size check rejects overflow instead of parsing a prefix.
+        let mut bytes = Vec::new();
+        file.take((limits.max_package_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
         Self::from_bytes_with_limits(&bytes, limits)
     }
 
@@ -609,8 +614,7 @@ impl Workbook {
             rows: BTreeMap::new(),
             layout: SheetLayout {
                 root_attrs: vec![("xmlns".to_owned(), MAIN_NS.to_owned())],
-                before_data: Vec::new(),
-                after_data: Vec::new(),
+                ..SheetLayout::default()
             },
         };
         self.sheets.insert(index, sheet);
