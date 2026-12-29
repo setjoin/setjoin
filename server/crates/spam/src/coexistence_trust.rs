@@ -318,7 +318,8 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
     if rest.trim_ascii().is_empty() {
         return Err(InvalidArc);
     }
-    let (tags, spf_pass) = if name.eq_ignore_ascii_case("ARC-Authentication-Results") {
+    let aar = name.eq_ignore_ascii_case("ARC-Authentication-Results");
+    let (tags, spf_pass) = if aar {
         (first, validate_arc_payload(rest).map_err(|_| InvalidArc)?)
     } else {
         (value, false)
@@ -343,7 +344,8 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
             return Err(InvalidArc);
         }
         if key.eq_ignore_ascii_case("i") {
-            if instance.is_some()
+            if (!aar && key != "i")
+                || instance.is_some()
                 || body.starts_with('0')
                 || !body.bytes().all(|b| b.is_ascii_digit())
             {
@@ -354,7 +356,7 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
                 return Err(InvalidArc);
             }
             instance = Some(i);
-        } else if key.eq_ignore_ascii_case("cv") && cv.replace(body).is_some() {
+        } else if key.eq_ignore_ascii_case("cv") && (key != "cv" || cv.replace(body).is_some()) {
             return Err(InvalidArc);
         }
     }
@@ -830,6 +832,9 @@ mod tests {
             arc_set(1),
             arc_set(3),
             arc_set(2).replace("i=2;", "i=2; i=2;"),
+            arc_set(2).replace("ARC-Seal: i=2", "ARC-Seal: I=2"),
+            arc_set(2).replace("i=2; h=from", "I=2; h=from"),
+            arc_set(2).replace("cv=pass;", "CV=pass;"),
             arc_set(2).replace("i=2;", "i=+2;"),
             arc_set(2).replace("i=2;", "i=256;"),
             arc_set(2).replace("cv=pass;", "cv=fail;"),

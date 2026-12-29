@@ -1,6 +1,7 @@
 //! V034 reducers. Company entry and the command share a verified user transaction.
 #![forbid(unsafe_code)]
 
+use crate::erp_v031_accounting::PostingDate;
 use crate::{AppPool, CommandOutcome, Param, Row, StatementFailure, Type, VerifiedUser};
 use setjoin_contracts::command::CommandEnvelope;
 use std::time::{Instant, SystemTime};
@@ -265,11 +266,10 @@ impl<C> Phase2Command<'_, C> {
         net_minor: i64,
     ) -> CommandOutcome<i64, StatementFailure> {
         self.write(
-            "SELECT public.erp_payroll_run_prepare(\
-                $1, $2, $3::text::date, $4::text::date, $5, $6, $7, $8)",
+            "SELECT public.erp_payroll_run_prepare($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
-                (&period_start, Type::TEXT),
-                (&period_end, Type::TEXT),
+                (&PostingDate(period_start), Type::DATE),
+                (&PostingDate(period_end), Type::DATE),
                 (&gross_minor, Type::INT8),
                 (&social_minor, Type::INT8),
                 (&tax_minor, Type::INT8),

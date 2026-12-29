@@ -1,6 +1,7 @@
 //! V033 operations and CN governance on an authenticated application transaction.
 #![forbid(unsafe_code)]
 
+use crate::erp_v031_accounting::PostingDate;
 use crate::{
     AppPool, CommandOutcome, Param, ReadWrite, Row, StatementFailure, Type, UserTx, VerifiedUser,
 };
@@ -124,10 +125,10 @@ impl OpsCnTx<'_> {
         note_ref_id: Option<&str>,
     ) -> Result<i64, StatementFailure> {
         self.id(
-            "SELECT public.erp_timesheet_log($1, $2, $3, $4::text::date, $5, $6, $7)",
+            "SELECT public.erp_timesheet_log($1, $2, $3, $4, $5, $6, $7)",
             &[
                 (&employee_user_id, Type::INT8),
-                (&work_date, Type::TEXT),
+                (&PostingDate(work_date), Type::DATE),
                 (&minutes, Type::INT4),
                 (&billable, Type::BOOL),
                 (&note_ref_id, Type::TEXT),
@@ -160,10 +161,10 @@ impl OpsCnTx<'_> {
         reconciled_invoice_id: Option<i64>,
     ) -> Result<i64, StatementFailure> {
         self.id(
-            "SELECT public.erp_bank_statement_import($1, $2, $3, $4::text::date, $5, $6, $7, $8)",
+            "SELECT public.erp_bank_statement_import($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 (&external_ref, Type::TEXT),
-                (&statement_date, Type::TEXT),
+                (&PostingDate(statement_date), Type::DATE),
                 (&amount_minor, Type::INT8),
                 (&currency_code, Type::TEXT),
                 (&format_kind, Type::TEXT),

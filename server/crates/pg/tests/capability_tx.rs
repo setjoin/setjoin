@@ -1955,6 +1955,73 @@ async fn interactive_read_deadline_bounds_query_and_finish() {
 }
 
 #[tokio::test]
+async fn interactive_write_deadlines_bound_stalled_statements() {
+    use setjoin_db::lifecycle::LifecycleError;
+
+    let Some(fx) = setup_fixture("interactive_statement_deadline").await else {
+        return;
+    };
+    let proxy = BeginFaultProxy::start(parse_target_addr(&fx.app_dsn)).await;
+    let pool = AppPool::from_dsn(&replace_host_port(&fx.app_dsn, proxy.addr), 1).unwrap();
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let user = mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        actor,
+        MailboxId::new(fx.mailbox_a).unwrap(),
+        Generation(1),
+    );
+    let admin = mint::admin(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let limit = || Instant::now() + Duration::from_millis(500);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for mailbox in [false, true] {
+            let warm = pool.begin_user_read(&user).await.unwrap();
+            warm.finish().await.unwrap();
+            let out = if mailbox {
+                let env = make_envelope(mb.authority());
+                pool.run_mailbox_write(&env, &mb, limit(), async |tx| {
+                    proxy.mode.store(FAULT_STALL_STATEMENT, Ordering::SeqCst);
+                    tx.query("SELECT 1::int4", &[]).await
+                })
+                .await
+            } else {
+                let env = make_envelope(user.authority());
+                pool.run_user_write(&env, &user, limit(), async |tx| {
+                    proxy.mode.store(FAULT_STALL_STATEMENT, Ordering::SeqCst);
+                    tx.query("SELECT 1::int4", &[]).await
+                })
+                .await
+            };
+            assert_eq!(proxy.mode.load(Ordering::SeqCst), FAULT_OFF);
+            assert!(matches!(
+                out,
+                CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed))
+            ));
+        }
+        let warm = pool.begin_user_read(&user).await.unwrap();
+        warm.finish().await.unwrap();
+        let env = make_envelope(admin.authority());
+        let mut tx = pool.begin_admin_write(&env, &admin, limit()).await.unwrap();
+        proxy.mode.store(FAULT_STALL_STATEMENT, Ordering::SeqCst);
+        let err = tx.query("SELECT 1::int4", &[]).await.unwrap_err();
+        assert_eq!(proxy.mode.load(Ordering::SeqCst), FAULT_OFF);
+        assert!(err.message.contains("admin write timed out"));
+        let err = tx.query("SELECT 2", &[]).await.unwrap_err();
+        assert!(err.message.contains("write statement cancelled"));
+        drop(tx);
+        let rows = pool
+            .run_user_read_pipelined(&user, "SELECT 7", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows[0].get::<_, i32>(0), 7);
+    })
+    .await
+    .expect("stalled write held the single pool slot beyond its deadline");
+    proxy._task.abort();
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn stalled_interactive_commit_and_rollback_quarantine_the_connection() {
     let Some(fx) = setup_fixture("interactive_write_deadline").await else {
         return;

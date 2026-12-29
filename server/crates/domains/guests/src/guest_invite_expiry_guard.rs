@@ -284,7 +284,9 @@ impl GuestInviteExpiryGuard {
         }
         if policy.tenant_id != self.tenant_id
             || !(self.last_seen..=MAX_UTC_SECS).contains(&now)
-            || live.guest_expires_at.is_some_and(|end| end > MAX_UTC_SECS)
+            || live
+                .guest_expires_at
+                .is_some_and(|end| !(0..=MAX_UTC_SECS).contains(&end))
         {
             return Err(Denied);
         }
@@ -640,6 +642,23 @@ mod tests {
             Err(Denied)
         );
         assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 10), Ok(()));
+    }
+
+    #[test]
+    fn negative_guest_deadline_is_invalid_but_epoch_is_expired() {
+        for end in [i64::MIN, -1, 0] {
+            let mut guard = issued();
+            let live = LiveInvite {
+                guest_expires_at: Some(end),
+                ..LIVE
+            };
+            assert_eq!(guard.redeem(live, &POLICY, &token(), 11), Err(Denied));
+            if end < 0 {
+                assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 10), Ok(()));
+            } else {
+                assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
+            }
+        }
     }
 
     #[test]

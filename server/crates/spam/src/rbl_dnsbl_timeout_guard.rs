@@ -232,9 +232,17 @@ fn valid_zone(zone: &str, reverse_len: usize) -> bool {
     };
     suffix.len() >= 2
         && suffix.bytes().all(|b| b.is_ascii_alphabetic())
-        && !["localhost", "local", "internal", "arpa"]
-            .iter()
-            .any(|s| suffix.eq_ignore_ascii_case(s))
+        && ![
+            "localhost",
+            "local",
+            "internal",
+            "arpa",
+            "onion",
+            "invalid",
+            "alt",
+        ]
+        .iter()
+        .any(|s| suffix.eq_ignore_ascii_case(s))
         && zone.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -584,6 +592,9 @@ mod tests {
             "bl.example.",
             "bl",
             "bl.local",
+            "bl.OnIoN",
+            "bl.INVALID",
+            "bl.alt",
             "1.1.1.1",
             "-bl.example",
             "bl-.example",

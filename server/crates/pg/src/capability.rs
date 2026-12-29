@@ -1507,6 +1507,15 @@ pub struct AdminWriteTx<A: sealed::AuditState> {
     _audit: PhantomData<A>,
 }
 
+async fn admin_write_step<T>(
+    deadline: Instant,
+    step: impl std::future::Future<Output = T>,
+) -> Result<T, StatementFailure> {
+    tokio::time::timeout_at(deadline.into(), step)
+        .await
+        .map_err(|_| StatementFailure::refused("admin write timed out"))
+}
+
 impl<A: sealed::AuditState> AdminWriteTx<A> {
     pub const fn actor(&self) -> ActorId {
         self.principal.actor
@@ -1584,12 +1593,11 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
             self.failure = Some(TxFailure::Authority(e));
             return Err(StatementFailure::refused("authority check failed"));
         }
-        match track_write(
+        let statement = track_write(
             &mut self.failure,
             run_interactive_statement(&self.lease, sql, params, false),
-        )
-        .await
-        {
+        );
+        match admin_write_step(self.deadline, statement).await? {
             Ok(v) => Ok(v),
             Err(err) => {
                 if err.is_transport_loss() || self.lease.is_closed() {
@@ -1729,7 +1737,7 @@ impl AdminWriteTx<Unaudited> {
                 return Err(e);
             }
         };
-        if let Err(e) = step.execute(self.lease.client()).await {
+        if let Err(e) = admin_write_step(self.deadline, step.execute(self.lease.client())).await? {
             let f = StatementFailure::from_db(&e);
             if e.as_db_error().is_none() || self.lease.is_closed() {
                 self.lifecycle.connection_lost();
@@ -1814,12 +1822,11 @@ impl AdminWriteTx<Unaudited> {
 
         // Reset app.core_audit_written locally before running the reducer so
         // no prior statement in this tx can spoof core-audit completion.
-        if let Err(e) = self
+        let reset = self
             .lease
             .client()
-            .query_typed(RESET_CORE_AUDIT_WRITTEN_SQL, &[])
-            .await
-        {
+            .query_typed(RESET_CORE_AUDIT_WRITTEN_SQL, &[]);
+        if let Err(e) = admin_write_step(self.deadline, reset).await? {
             let f = StatementFailure::from_db(&e);
             if e.as_db_error().is_none() || self.lease.is_closed() {
                 self.lifecycle.connection_lost();
@@ -1838,8 +1845,8 @@ impl AdminWriteTx<Unaudited> {
             params.push((val, ty.clone()));
         }
 
-        let rows = match run_interactive_statement(&self.lease, contract.sql, &params, false).await
-        {
+        let reducer = run_interactive_statement(&self.lease, contract.sql, &params, false);
+        let rows = match admin_write_step(self.deadline, reducer).await? {
             Ok((rows, _)) => rows,
             Err(err) => {
                 let transport_loss = err.is_transport_loss() || self.lease.is_closed();
@@ -1855,12 +1862,11 @@ impl AdminWriteTx<Unaudited> {
         };
 
         // Check PostgreSQL's unforgeable transaction-local core-audit flag.
-        let check_rows = match self
+        let check = self
             .lease
             .client()
-            .query_typed(CHECK_CORE_AUDIT_WRITTEN_SQL, &[])
-            .await
-        {
+            .query_typed(CHECK_CORE_AUDIT_WRITTEN_SQL, &[]);
+        let check_rows = match admin_write_step(self.deadline, check).await? {
             Ok(r) => r,
             Err(e) => {
                 let f = StatementFailure::from_db(&e);
@@ -2992,7 +2998,12 @@ impl AppPool {
             failure: None,
             _mode: PhantomData,
         };
-        let result = body(&mut tx).await;
+        let Ok(result) = tokio::time::timeout_at(deadline.into(), body(&mut tx)).await else {
+            // No COMMIT was sent. Drop the lease instead of waiting on the stalled socket.
+            return CommandOutcome::RolledBack(Rejection::Authority(
+                LifecycleError::DeadlineElapsed,
+            ));
+        };
         tx.finish_rw(Some(result), envelope.operation, deadline)
             .await
     }
@@ -3231,7 +3242,11 @@ impl AppPool {
             failure: None,
             _mode: PhantomData,
         };
-        let result = body(&mut tx).await;
+        let Ok(result) = tokio::time::timeout_at(deadline.into(), body(&mut tx)).await else {
+            return CommandOutcome::RolledBack(Rejection::Authority(
+                LifecycleError::DeadlineElapsed,
+            ));
+        };
         tx.finish_rw(Some(result), envelope.operation, deadline)
             .await
     }

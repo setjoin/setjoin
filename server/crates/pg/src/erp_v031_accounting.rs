@@ -267,7 +267,7 @@ impl AccountingTx<'_> {
 // Use the date OID with PostgreSQL's text input format. Restrict the spelling
 // to ISO dates so relative dates and infinities cannot enter a posting.
 #[derive(Debug)]
-struct PostingDate<'a>(&'a str);
+pub(crate) struct PostingDate<'a>(pub(crate) &'a str);
 
 impl ToSql for PostingDate<'_> {
     fn accepts(ty: &Type) -> bool {

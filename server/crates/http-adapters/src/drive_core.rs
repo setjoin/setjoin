@@ -1043,14 +1043,9 @@ fn preview_response(
         };
         size = size.saturating_add(chunk_size);
     }
-    let range = r
-        .headers()
-        .get("range")
-        .and_then(|h| h.to_str().ok())
-        .filter(|s| !s.is_empty());
-    let bounds = if let Some(raw) = range {
-        match single_range(raw, size) {
-            Some(v) => v,
+    let range = if r.headers().contains_key("range") {
+        match super::content::single_range(r.headers(), size) {
+            Some((start, end)) => Some((start as u64, end as u64)),
             None => {
                 let mut out = problem(416, "invalid or multipart Range", None, c, id);
                 out.headers_mut().insert(
@@ -1065,8 +1060,9 @@ fn preview_response(
             }
         }
     } else {
-        (0, size.saturating_sub(1))
+        None
     };
+    let bounds = range.unwrap_or((0, size.saturating_sub(1)));
     let mut requests = Vec::new();
     if size > 0 {
         for (index, chunk) in chunks.iter().enumerate() {
@@ -1156,26 +1152,6 @@ fn preview_response(
         out.headers_mut().insert("content-length", value);
     }
     out
-}
-fn single_range(raw: &str, size: u64) -> Option<(u64, u64)> {
-    let raw = raw.strip_prefix("bytes=")?;
-    if raw.contains(',') {
-        return None;
-    }
-    let (start, end) = raw.split_once('-')?;
-    let start = start.parse::<i64>().ok()?;
-    if start < 0 || start as u64 >= size {
-        return None;
-    }
-    let end = if end.is_empty() {
-        size as i64 - 1
-    } else {
-        end.parse::<i64>().ok()?
-    };
-    if end < start {
-        return None;
-    }
-    Some((start as u64, (end as u64).min(size - 1)))
 }
 
 type PreviewFrames = std::pin::Pin<
