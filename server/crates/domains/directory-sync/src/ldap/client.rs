@@ -347,6 +347,16 @@ impl LdapClient {
         ] {
             validate_scalar(entry, name)?;
         }
+        let lock = text_value(entry, "nsAccountLock");
+        let locked_at = text_value(entry, "pwdAccountLockedTime");
+        if lock.is_some_and(|value| !matches!(value, "TRUE" | "FALSE")) {
+            return Err(ClientError::Search("LDAP: invalid nsAccountLock".into()));
+        }
+        if locked_at == Some("") {
+            return Err(ClientError::Search(
+                "LDAP: invalid pwdAccountLockedTime".into(),
+            ));
+        }
         let uac = text_value(entry, "userAccountControl");
         if uac.is_some_and(|value| parse_int64(value).is_none()) {
             return Err(ClientError::Search(
@@ -368,8 +378,8 @@ impl LdapClient {
             modify_stamp: get("modifyTimestamp"),
             immutable_subject: get(&self.subject_attribute),
             disabled: entry_disabled(
-                &get("nsAccountLock"),
-                &get("pwdAccountLockedTime"),
+                lock.unwrap_or_default(),
+                locked_at.unwrap_or_default(),
                 uac.unwrap_or_default(),
             ),
             manager_subject: String::new(),
@@ -681,6 +691,33 @@ mod tests {
                 client.user_from_entry(&entry),
                 Err(ClientError::Search(_))
             ));
+        }
+    }
+
+    #[test]
+    fn malformed_lock_attributes_cannot_enable_an_ldap_user() {
+        let client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::new(),
+        };
+        for (name, value, disabled) in [
+            ("NSACCOUNTLOCK", "", None),
+            ("nsAccountLock", "true", None),
+            ("nsAccountLock", "invalid", None),
+            ("pwdAccountLockedTime", "", None),
+            ("nsAccountLock", "FALSE", Some(false)),
+            ("nsAccountLock", "TRUE", Some(true)),
+            ("pwdAccountLockedTime", "20260101000000Z", Some(true)),
+        ] {
+            entry.attrs.insert(name.into(), vec![value.into()]);
+            let result = client.user_from_entry(&entry);
+            match disabled {
+                None => assert!(matches!(result, Err(ClientError::Search(_)))),
+                Some(expected) => assert!(matches!(result, Ok(user) if user.disabled == expected)),
+            }
+            entry.attrs.remove(name);
         }
     }
 
