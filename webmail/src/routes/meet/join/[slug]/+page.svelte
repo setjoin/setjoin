@@ -130,7 +130,7 @@
 	async function submitJoinRequest(e: Event): Promise<void> {
 		e.preventDefault();
 		const name = displayName.trim();
-		if (submitting || !name || view !== 'form' || $authenticated) return;
+		if (submitting || !name || view !== 'form' || $authInitializing || $authenticated) return;
 		attempt++;
 		const current = currentAttempt();
 		leftWaiting = false;
@@ -194,7 +194,15 @@
 		// exactly the guard that skips a voluntary leave() (which sets view
 		// away from 'in-room' before the SDK's own Disconnected fires).
 		r.room.on(RoomEvent.Disconnected, () => {
-			if (current() && room === r && view === 'in-room') void handlePostDisconnect();
+			if (!current()) return;
+			if (opening === r) {
+				// Device startup may still be pending after the transport closes.
+				attempt++;
+				view = 'reconnecting';
+				closeOpeningRoom();
+			} else if (room === r && view === 'in-room') {
+				void handlePostDisconnect();
+			}
 		});
 		try {
 			await r.connect(token.token, token.wsPath, { blurEnabled: choice.blurEnabled });
@@ -206,7 +214,7 @@
 			view = 'in-room';
 		} catch (error) {
 			// Leaving during device selection has already closed the old room.
-			if (opening === r) r.disconnect();
+			if (opening === r) closeOpeningRoom();
 			if (current()) view = error instanceof CaptureDeviceError ? 'device-error' : 'reconnecting';
 		} finally {
 			if (opening === r) opening = null;
@@ -264,6 +272,15 @@
 		}
 	}
 
+	function closeOpeningRoom(): void {
+		const r = opening;
+		if (!r) return;
+		opening = null;
+		r.localMuted = true;
+		r.localCameraOff = true;
+		r.disconnect();
+	}
+
 	function leave(): void {
 		// Invalidate callbacks before disconnect can emit another room event.
 		attempt++;
@@ -282,12 +299,7 @@
 		leftWaiting = false;
 		room?.disconnect();
 		room = null;
-		if (opening) {
-			opening.localMuted = true;
-			opening.localCameraOff = true;
-			opening.disconnect();
-			opening = null;
-		}
+		closeOpeningRoom();
 	}
 
 	async function leaveWaiting() {
@@ -321,7 +333,7 @@
 				{#if $authenticated && redirectFailed && !$authInitializing}
 					<p class="sj-guestjoin-error" role="alert">{t('common.error')}</p>
 					<Button variant="primary" onclick={redirectToMeeting}>{t('common.retry')}</Button>
-				{:else if $authenticated}
+				{:else if $authInitializing || $authenticated}
 					<p role="status">{t('common.loading')}</p>
 				{:else}
 					<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
