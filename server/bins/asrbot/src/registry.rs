@@ -171,6 +171,17 @@ fn release(sessions: &Mutex<Sessions>, session: &Arc<Mutex<RoomSession>>) -> boo
     same
 }
 
+struct RunningSession {
+    sessions: Arc<Mutex<Sessions>>,
+    session: Arc<Mutex<RoomSession>>,
+}
+
+impl Drop for RunningSession {
+    fn drop(&mut self) {
+        release(&self.sessions, &self.session);
+    }
+}
+
 async fn execute(
     runner: Arc<dyn RoomRunner>,
     sessions: Arc<Mutex<Sessions>>,
@@ -181,12 +192,12 @@ async fn execute(
         let guard = lock(&session);
         (guard.room.clone(), guard.cancel.clone())
     };
+    let _running = RunningSession { sessions, session };
     // Stop may win after admission but before this task is scheduled; a
     // cancelled identity must never be handed to the LiveKit adapter.
     if !cancel.is_cancelled() {
         runner.run(cancel, room, token).await;
     }
-    release(&sessions, &session);
 }
 
 #[cfg(test)]
@@ -349,6 +360,20 @@ mod tests {
         assert_eq!(rooms.rooms(), vec!["room-a".to_owned()]);
         runner.drain.notify_one();
         until("drained", || rooms.rooms().is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_active_runner_releases_the_room_and_wakes_shutdown() {
+        let rooms = RoomRegistry::new(1, CountingRunner::new(true));
+        let admitted = rooms.admit("room-a").0.unwrap();
+        let mut work = Box::pin(rooms.execute(admitted, "tok".into()));
+        assert!(futures_util::poll!(&mut work).is_pending());
+        let shutdown = rooms.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        drop(work);
+        assert!(rooms.rooms().is_empty());
+        assert!(futures_util::poll!(&mut shutdown).is_ready());
     }
 
     #[tokio::test]
