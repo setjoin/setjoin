@@ -172,6 +172,27 @@ struct MailPayload<'a> {
 }
 
 impl SourceItem {
+    fn meeting_series(
+        &self,
+        checkpoint: &Checkpoint,
+    ) -> Result<Option<ews_series::Series>, &'static str> {
+        if self.kind != ItemKind::Calendar || self.change == Change::Delete {
+            return Ok(None);
+        }
+        match checkpoint {
+            Checkpoint::Delta {
+                kind: "ews_sync_state",
+                ..
+            } => ews_series::parse(&self.ics).map(Some),
+            // Graph emits a detached VEVENT for each move or cancellation.
+            Checkpoint::Delta {
+                kind: "m365_delta_link",
+                ..
+            } if self.ics.contains("\r\nRECURRENCE-ID") => ews_series::parse(&self.ics).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     fn imap_folder_path(&self) -> Vec<String> {
         // LIST maps special-use and localized folders to a canonical tag.
         // Otherwise the connector's first tag is just a leaf, not a path.
@@ -1555,22 +1576,10 @@ impl Inner {
                     }
                 }
                 ItemKind::Calendar | ItemKind::Contact => {
-                    let series = if item.kind == ItemKind::Calendar
-                        && item.change != Change::Delete
-                        && matches!(
-                            &batch.checkpoint,
-                            Checkpoint::Delta {
-                                kind: "ews_sync_state",
-                                ..
-                            }
-                        ) {
-                        Some(ews_series::parse(&item.ics).map_err(|e| {
-                            progress.items_failed += 1;
-                            Stop::Failed(e.into())
-                        })?)
-                    } else {
-                        None
-                    };
+                    let series = item.meeting_series(&batch.checkpoint).map_err(|e| {
+                        progress.items_failed += 1;
+                        Stop::Failed(e.into())
+                    })?;
                     match self
                         .import_aux_item(db, id, mailbox, &item, use_identity, series.as_ref())
                         .await

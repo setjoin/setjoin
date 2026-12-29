@@ -76,16 +76,16 @@ impl Snapshot {
         Ok(value)
     }
 
-    fn observe(&mut self, scan: &mut Scan, items: &[SourceItem]) {
+    fn observe(&mut self, scan: &mut Scan, items: &[SourceItem]) -> Result<(), String> {
+        if items.iter().any(|item| item.change == Change::Delete) {
+            return Err("unexpected removal in Graph listing".into());
+        }
         for item in items {
             scan.missing.remove(&item.object_id);
-            if item.change == Change::Delete {
-                self.versions.remove(&item.object_id);
-            } else {
-                self.versions
-                    .insert(item.object_id.clone(), item.version.clone());
-            }
+            self.versions
+                .insert(item.object_id.clone(), item.version.clone());
         }
+        Ok(())
     }
 
     fn confirmed_delete(&mut self, kind: ItemKind, id: String) -> Result<SourceItem, String> {
@@ -689,7 +689,7 @@ impl M365Connector {
             items.push(item);
         }
         if let Some(snapshot) = self.snapshots.get_mut(&category) {
-            snapshot.observe(&mut self.scan, &items);
+            snapshot.observe(&mut self.scan, &items)?;
             let checkpoint = snapshot.checkpoint()?;
             if next.is_empty() {
                 self.links.remove(&category);
@@ -1348,9 +1348,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             snapshot.begin_page(&mut scan, &first)?;
-            snapshot.observe(&mut scan, &items[..100]);
+            snapshot.observe(&mut scan, &items[..100])?;
             snapshot.begin_page(&mut scan, &last)?;
-            snapshot.observe(&mut scan, &items[100..]);
+            snapshot.observe(&mut scan, &items[100..])?;
             assert!(snapshot.begin_page(&mut scan, &first).is_err());
             let checkpoint = batch(scope, vec![], snapshot.checkpoint()?).checkpoint;
             let (key, _, cursor_kind, value) = checkpoint.candidate();
@@ -1362,7 +1362,7 @@ mod tests {
             snapshot.begin_page(&mut resumed, &first)?;
             items[0].version = "v2".into();
             items.remove(1);
-            snapshot.observe(&mut resumed, &items);
+            snapshot.observe(&mut resumed, &items)?;
             assert_eq!(snapshot.versions["item-0"], "v2");
             assert_eq!(resumed.missing, BTreeSet::from(["item-1".to_owned()]));
             // Retain an unconfirmed absence across another pause.
@@ -1372,6 +1372,33 @@ mod tests {
             assert_eq!(deleted.kind, kind);
             assert_eq!(deleted.version, "v1");
             assert!(!snapshot.versions.contains_key("item-1"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listings_reject_delta_removals_before_updating_inventory() -> Result<(), String> {
+        for kind in [ItemKind::Calendar, ItemKind::Contact] {
+            let mut snapshot = Snapshot {
+                collection: "collection".into(),
+                versions: BTreeMap::from([("existing".into(), "v1".into())]),
+            };
+            let mut scan = Scan::default();
+            snapshot.begin_page(&mut scan, "collection?$top=100")?;
+            let before = snapshot.checkpoint()?;
+            let mut first = empty(kind);
+            first.object_id = "new".into();
+            first.version = "v2".into();
+            for reason in ["deleted", "changed"] {
+                let row = json!({"id":"existing","@removed":{"reason":reason}});
+                let removal = graph_item(&row, kind)?;
+                assert_eq!(removal.change, Change::Delete);
+                assert!(snapshot
+                    .observe(&mut scan, &[first.clone(), removal])
+                    .is_err());
+                assert_eq!(snapshot.checkpoint()?, before);
+                assert_eq!(scan.missing, BTreeSet::from(["existing".to_owned()]));
+            }
         }
         Ok(())
     }
@@ -1411,7 +1438,10 @@ mod tests {
             assert!(EVENT_FIELDS.split(',').any(|k| k == key));
         }
         let item = graph_item(&master, ItemKind::Calendar)?;
-        let series = super::super::ews_series::parse(&item.ics)?;
+        let checkpoint = batch("events", vec![], "inventory".into()).checkpoint;
+        let series = item
+            .meeting_series(&checkpoint)?
+            .ok_or("Graph exceptions routed to single-event import")?;
         assert_eq!(
             series.master.rrule,
             "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO;WKST=MO;COUNT=4"
@@ -1431,6 +1461,9 @@ mod tests {
         master["exceptionOccurrences"] = json!([]);
         master["cancelledOccurrences"] = json!([]);
         master["isCancelled"] = json!(true);
+        assert!(graph_item(&master, ItemKind::Calendar)?
+            .meeting_series(&checkpoint)?
+            .is_none());
         let event = crate::ics::parse_component(&event_ics(&master)?)?;
         let projected: Value = parse_json(crate::ics::events_to_json(&[event]).as_bytes())
             .map_err(|_| "invalid projected meeting")?;
