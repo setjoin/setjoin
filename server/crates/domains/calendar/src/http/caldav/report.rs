@@ -12,6 +12,7 @@ use std::collections::HashSet;
 enum FilterError {
     Invalid,
     Unsupported,
+    UnsupportedCondition,
 }
 
 #[derive(Default)]
@@ -146,10 +147,17 @@ fn extract_query_filters<'a>(
             if comp.is_empty() {
                 return Err(FilterError::Invalid);
             }
+            if node.name == "comp-filter"
+                && !node.attr("name").trim().eq_ignore_ascii_case("VCALENDAR")
+            {
+                return Err(FilterError::UnsupportedCondition);
+            }
             if comp != "VCALENDAR" && !comp_types.contains(&comp) {
                 comp_types.push(comp);
             }
             extract_query_filters(child, time_range, comp_types)?;
+        } else if matches!(child.name.as_str(), "prop-filter" | "is-not-defined") {
+            return Err(FilterError::UnsupportedCondition);
         }
     }
     Ok(())
@@ -249,11 +257,16 @@ pub(super) async fn handle(
             match query_filters(&root) {
                 Ok(filters) => filters,
                 Err(FilterError::Invalid) => return reply(400, String::new(), None, c.scheme, id),
-                Err(FilterError::Unsupported) => {
+                Err(error) => {
+                    let description = if error == FilterError::UnsupportedCondition {
+                        "Only top-level calendar components and a time-range are supported."
+                    } else {
+                        "Use one time-range with both start and end."
+                    };
                     return reply(
                         403,
                         format!(
-                            r#"{}<D:error xmlns:D="DAV:" xmlns:C="{}"><C:supported-filter/><D:responsedescription>Use one time-range with both start and end.</D:responsedescription></D:error>"#,
+                            r#"{}<D:error xmlns:D="DAV:" xmlns:C="{}"><C:supported-filter/><D:responsedescription>{description}</D:responsedescription></D:error>"#,
                             xml::HEADER,
                             xml::CAL
                         ),
@@ -523,6 +536,27 @@ mod tests {
         assert_eq!(range.attr("start"), "20261201T000000Z");
         assert_eq!(range.attr("end"), "20261202T000000Z");
         assert_eq!(comps, vec!["VEVENT"]);
+    }
+
+    #[test]
+    fn query_never_drops_conditions_or_treats_a_nested_alarm_as_an_alternative() {
+        for condition in [
+            r#"<prop-filter name="SUMMARY"><text-match>review</text-match></prop-filter>"#,
+            "<is-not-defined/>",
+            r#"<comp-filter name="VALARM"/>"#,
+        ] {
+            let doc = format!(
+                r#"<calendar-query xmlns="{}"><filter><comp-filter name="VCALENDAR">
+                <comp-filter name="VEVENT">{condition}</comp-filter>
+                </comp-filter></filter></calendar-query>"#,
+                xml::CAL
+            );
+            assert_eq!(
+                query_filters(&xml::parse(doc.as_bytes()).unwrap()).err(),
+                Some(FilterError::UnsupportedCondition),
+                "{condition}"
+            );
+        }
     }
 
     #[test]

@@ -29,6 +29,10 @@ pub trait CardDavGalPort: Send + Sync {
 
 const MOUNT: Mount = Mount("/carddav");
 
+fn contact_etag(tag: &str) -> Option<hyper::header::HeaderValue> {
+    super::dav_wire::quoted_etag(tag)?.parse().ok()
+}
+
 pub fn matches(raw_path: &str) -> bool {
     MOUNT.matches(raw_path)
 }
@@ -123,9 +127,8 @@ pub async fn handle(
         let Some(data) = contacts_vcard::render(&contact.row) else {
             return reply(500, String::new(), None, c.scheme, id);
         };
-        let etag = contact.etag;
         let mut response = reply(200, data, Some("text/vcard; charset=utf-8"), c.scheme, id);
-        if let Ok(etag) = format!("\"{etag}\"").parse() {
+        if let Some(etag) = contact_etag(&contact.etag) {
             response.headers_mut().insert("etag", etag);
         }
         return response;
@@ -342,7 +345,7 @@ fn contact_props(
                     xml::text(name, &contact.row.display_name)
                 }
             }
-            "getetag" => xml::text(name, format!("\"{}\"", contact.etag)),
+            "getetag" => xml::text(name, super::dav_wire::quoted_etag(&contact.etag)?),
             "getcontenttype" => xml::text(name, "text/vcard; charset=utf-8"),
             "getcontentlength" => return Some(None),
             "address-data" => xml::property(name, data),
