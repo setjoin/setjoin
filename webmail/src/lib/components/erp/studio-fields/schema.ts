@@ -28,11 +28,29 @@ function hasExactKeys(value: object, keys: readonly string[]): boolean {
 	return names.length === keys.length && keys.every((key) => names.includes(key));
 }
 
-function readRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+function hasRecordShape(value: unknown, keys: readonly string[]): value is object {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null) return undefined;
-	if (!hasExactKeys(value, keys)) return undefined;
+	return (prototype === Object.prototype || prototype === null) && hasExactKeys(value, keys);
+}
+
+function hasDataValue(value: object, key: PropertyKey, expected: unknown): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	return descriptor !== undefined && Object.hasOwn(descriptor, 'value') && descriptor.value === expected;
+}
+
+function matchesRecord(value: unknown, snapshot: object): boolean {
+	const keys = Object.keys(snapshot);
+	try {
+		return hasRecordShape(value, keys)
+			&& keys.every((key) => hasDataValue(value, key, Reflect.get(snapshot, key)));
+	} catch {
+		return false;
+	}
+}
+
+function readRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+	if (!hasRecordShape(value, keys)) return undefined;
 	const record: Record<string, unknown> = Object.create(null);
 	for (const key of keys) {
 		// A proxy read can change the next property. Check each descriptor immediately before use.
@@ -63,7 +81,8 @@ function readWorkflow(value: unknown): Workflow | undefined {
 }
 
 export function isWorkflow(value: unknown): value is Workflow {
-	return readWorkflow(value) !== undefined;
+	const workflow = readWorkflow(value);
+	return workflow !== undefined && matchesRecord(value, workflow);
 }
 
 const reserved = new SvelteSet<string>([
@@ -88,8 +107,11 @@ export function validateSchema(input: unknown): SchemaResult {
 function validateFields(input: unknown): SchemaResult {
 	if (!Array.isArray(input)) return { ok: false, error: 'invalidField' };
 	const count = Reflect.ownKeys(input).length - 1;
-	if (input.length !== count) return { ok: false, error: 'invalidField' };
+	if (input.length !== count || !hasDataValue(input, 'length', count)) {
+		return { ok: false, error: 'invalidField' };
+	}
 	const fields: StudioField[] = [];
+	const sources: { value: unknown; row: Record<string, unknown> }[] = [];
 	// Validation runs inside a derived expression. Keep per-call bookkeeping nonreactive.
 	const seen: Partial<Record<string, true>> = Object.create(null);
 	// Read only dense data entries. Never invoke an input getter or a custom iterator.
@@ -113,9 +135,21 @@ function validateFields(input: unknown): SchemaResult {
 		if (workflow === undefined) return { ok: false, error: 'invalidWorkflow' };
 
 		seen[key] = true;
+		sources.push({ value: descriptor.value, row });
 		fields.push({ key, label, type, required, workflow });
 	}
-	if (input.length !== count || Reflect.ownKeys(input).length !== count + 1) {
+	if (input.length !== count) return { ok: false, error: 'invalidField' };
+	// Later reads can change earlier entries without changing any key counts.
+	for (const [index, { value, row }] of sources.entries()) {
+		if (!hasDataValue(input, index, value) || !matchesRecord(value, row)) {
+			return { ok: false, error: 'invalidField' };
+		}
+		const { workflow } = fields[index];
+		if (workflow && !matchesRecord(row.workflow, workflow)) {
+			return { ok: false, error: 'invalidWorkflow' };
+		}
+	}
+	if (!hasDataValue(input, 'length', count) || Reflect.ownKeys(input).length !== count + 1) {
 		return { ok: false, error: 'invalidField' };
 	}
 	return { ok: true, fields };
