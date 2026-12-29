@@ -42,12 +42,13 @@ export interface MatchRow {
 }
 
 export function hasScope(scope: BankAccess): scope is BankScope {
-	return !!scope && !scope.revoked && validId(scope.tenantId) && validId(scope.companyId)
+	return !!scope && (scope.revoked === undefined || scope.revoked === false)
+		&& validId(scope.tenantId) && validId(scope.companyId)
 		&& validId(scope.identityId) && validId(scope.capabilityKey) && validId(scope.accountId);
 }
 
 function sameScope(entry: LedgerEntry, scope: BankScope): boolean {
-	return !entry.revoked && entry.tenantId === scope.tenantId && entry.companyId === scope.companyId
+	return hasScope(entry) && entry.tenantId === scope.tenantId && entry.companyId === scope.companyId
 		&& entry.identityId === scope.identityId && entry.capabilityKey === scope.capabilityKey
 		&& entry.accountId === scope.accountId;
 }

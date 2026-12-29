@@ -282,6 +282,30 @@ describe('bank reconciliation preview', () => {
 		expect(screen.getByRole('combobox', { name: 'Ledger entry for S1' })).toHaveValue('');
 	});
 
+	it('keeps a manual preview locked when a new tied entry sorts before the selection', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onPreview = vi.fn(() => pending);
+		const ledger = [entry, { ...entry, id: 'L2' }];
+		const { rerender } = render(Panel, { props: { ...props, ledger, onPreview } });
+		await parse();
+		const select = screen.getByRole('combobox', { name: 'Ledger entry for S1' });
+		await fireEvent.change(select, { target: { value: 'L1' } });
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+
+		await rerender({ ledger: [...ledger, { ...entry, id: 'L0' }] });
+		expect(select).toHaveValue('L1');
+		expect(select).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('Preparing preview');
+		finish();
+		await pending;
+		await tick();
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1.*100%/);
+		expect(button).toBeDisabled();
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+	});
+
 	it('invalidates a completed suggestion when a stronger ledger match arrives', async () => {
 		const near = { ...entry, date: '2026-01-02' };
 		const { rerender } = render(Panel, { props: { ...props, ledger: [near] } });
