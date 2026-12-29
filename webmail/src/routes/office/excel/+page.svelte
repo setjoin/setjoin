@@ -140,6 +140,13 @@
 		return entries;
 	}
 
+	function singleChild(parent: Element, name: string) {
+		const matches = parent.getElementsByTagNameNS(spreadsheet, name);
+		if (!matches.length) return null;
+		requireValid(matches.length === 1 && matches[0].parentElement === parent);
+		return matches[0];
+	}
+
 	function cellString(item: Element) {
 		requireValid(item.namespaceURI === spreadsheet);
 		let value = '';
@@ -239,26 +246,37 @@
 				(link.getAttribute('TargetMode') ?? 'Internal') === 'Internal');
 			sheetNames.add(name.toLowerCase());
 			const sheet = await xml('xl/' + target, 'worksheet');
-			requireValid(sheet.querySelectorAll('worksheet > sheetData').length === 1);
+			const data = singleChild(sheet.documentElement, 'sheetData');
+			requireValid(data);
 			if (unsupportedObjects(sheet, sheetTags)) unsupported = true;
 			const cells: XlsxSheet['cells'] = {};
-			for (const node of sheet.querySelectorAll('sheetData > row > c')) {
+			for (const node of data.getElementsByTagNameNS(spreadsheet, 'c')) {
+				const row = node.parentElement;
+				requireValid(row?.namespaceURI === spreadsheet && row.localName === 'row' && row.parentElement === data);
 				const address = node.getAttribute('r');
 				requireValid(remaining-- > 0 && address && parseCellReference(address) && !cells[address]);
-				const raw = node.querySelector('v')?.textContent ?? '';
-				const expression = node.querySelector('f')?.textContent;
+				const rowId = row.getAttribute('r')?.trim();
+				if (rowId !== undefined) {
+					requireValid(/^\+?\d+$/.test(rowId) && Number(rowId) === Number(/\d+$/.exec(address)?.[0]));
+				}
+				const type = node.getAttribute('t');
+				const value = singleChild(node, 'v');
+				const formula = singleChild(node, 'f');
+				const inline = singleChild(node, 'is');
+				requireValid(!value?.childElementCount && !formula?.childElementCount &&
+					(type === 'inlineStr' ? !value && !formula : !inline));
+				const raw = value?.textContent ?? '';
+				const expression = formula?.textContent;
 				if (expression !== undefined && !raw) needsRecalc = true;
 				const cell: XlsxCell = expression ? { formula: '=' + expression } : {};
-				switch (node.getAttribute('t')) {
+				switch (type) {
 					case 's':
 						requireValid(/^\d+$/.test(raw) && Number(raw) < strings.length);
 						cell.value = strings[Number(raw)];
 						break;
-					case 'inlineStr': {
-						const inline = node.querySelector('is');
+					case 'inlineStr':
 						if (inline) cell.value = cellString(inline);
 						break;
-					}
 					case 'b':
 						requireValid(['0', '1', 'false', 'true'].includes(raw));
 						cell.value = raw === '1' || raw === 'true';

@@ -167,6 +167,10 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 				} else block(N.previous);
 				return;
 			}
+			if (terminalIds.has(fresh.id) && !isTerminal(fresh.status)) {
+				block(N.review);
+				return;
+			}
 			display(fresh);
 		});
 	}

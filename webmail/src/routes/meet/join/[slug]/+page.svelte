@@ -46,6 +46,7 @@
 	import type { SheetParticipant } from '$lib/components/meet/ControlsBar.svelte';
 
 	const slug = $derived(page.params.slug ?? '');
+	const authState = $derived($authInitializing ? 'checking' : $authenticated ? 'signed-in' : 'guest');
 
 	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting' | 'device-error';
 	let view = $state<View>('form');
@@ -70,7 +71,8 @@
 	function currentAttempt() {
 		const id = attempt;
 		const target = slug;
-		return () => id === attempt && target === slug;
+		const auth = authState;
+		return () => id === attempt && target === slug && auth === authState;
 	}
 
 	let room = $state<MeetRoom | null>(null);
@@ -96,11 +98,14 @@
 		};
 	});
 
+	let prevKey: typeof authState | undefined;
+	$effect.pre(() => {
+		if (prevKey !== undefined && authState !== prevKey) untrack(leave);
+		prevKey = authState;
+	});
+
 	$effect(() => {
-		if (!$authInitializing && $authenticated && slug) {
-			untrack(leave);
-			void redirectToMeeting();
-		}
+		if (authState === 'signed-in' && slug) void redirectToMeeting();
 	});
 
 	async function redirectToMeeting() {
@@ -132,7 +137,7 @@
 	async function submitJoinRequest(e: Event): Promise<void> {
 		e.preventDefault();
 		const name = displayName.trim();
-		if (submitting || !name || view !== 'form' || $authInitializing || $authenticated) return;
+		if (submitting || !name || view !== 'form' || authState !== 'guest') return;
 		attempt++;
 		const current = currentAttempt();
 		leftWaiting = false;
@@ -179,7 +184,7 @@
 	}
 
 	async function connectRoom(token: MeetToken): Promise<void> {
-		if (requestId === null || opening) return;
+		if (requestId === null || opening || authState !== 'guest') return;
 		const current = currentAttempt();
 		const choice = deviceChoice ?? DEFAULT_PREJOIN_CHOICE;
 		// B3 retro fix (design findings #4/#5): the admitted grant's own
@@ -235,7 +240,7 @@
 	// LobbyWaiting remounts and restarts its own pending/poll machine clean.
 	async function askAgain(): Promise<void> {
 		const name = displayName.trim();
-		if (!name || askAgainPending || view !== 'waiting') return;
+		if (!name || askAgainPending || view !== 'waiting' || authState !== 'guest') return;
 		const current = currentAttempt();
 		askAgainPending = true;
 		askAgainError = '';
@@ -253,7 +258,7 @@
 	}
 
 	async function handlePostDisconnect(): Promise<void> {
-		if (requestId == null || reconciling || opening) return;
+		if (requestId == null || reconciling || opening || authState !== 'guest') return;
 		const current = currentAttempt();
 		reconciling = true;
 		const outcome = await classifyPostDisconnect(slug, requestId, secret);
@@ -338,10 +343,10 @@
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
 			<Card title={t('meet.guestJoin.heading')} headingLevel={1}>
-				{#if $authenticated && redirectFailed && !$authInitializing}
+				{#if authState === 'signed-in' && redirectFailed}
 					<p class="sj-guestjoin-error" role="alert">{t('common.error')}</p>
 					<Button variant="primary" onclick={redirectToMeeting}>{t('common.retry')}</Button>
-				{:else if $authInitializing || $authenticated}
+				{:else if authState !== 'guest'}
 					<p role="status">{t('common.loading')}</p>
 				{:else}
 					<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>

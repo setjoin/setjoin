@@ -515,6 +515,76 @@ describe('guest waiting controls (#897)', () => {
 	const request = (id: number) => ({ requestId: id, secret: String(id) });
 	const exit = () => screen.getByRole('button', { name: 'Leave waiting room' });
 
+	it('discards a pending join request when authentication is rechecked', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof request>>();
+		guestJoinRequest.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(request(2));
+		guestPoll.mockReturnValue(new Promise(() => {}));
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		authInitializing.set(true);
+		await flushUI();
+		pending.resolve(request(1));
+		await pending.promise;
+		await flushUI();
+		expect(screen.getByRole('status')).toHaveTextContent(t('common.loading'));
+		expect(screen.queryByTestId('lobby-waiting')).toBeNull();
+		expect(guestPoll).not.toHaveBeenCalled();
+
+		authInitializing.set(false);
+		await flushUI();
+		expect(screen.getByLabelText('Your name')).toBeEnabled();
+		await fireEvent.click(screen.getByText('Ask to join'));
+		await screen.findByTestId('lobby-waiting');
+		expect(guestJoinRequest).toHaveBeenCalledTimes(2);
+		expect(guestPoll).toHaveBeenCalledOnce();
+	});
+
+	it('retires guest media and ignores a late admission when authentication is rechecked', async () => {
+		const pending = Promise.withResolvers<typeof admission>();
+		const stream = fakeStream();
+		const acquire = vi.fn().mockResolvedValueOnce(stream);
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: acquire } });
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockReturnValueOnce(pending.promise);
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce());
+		expect(guestPoll).toHaveBeenCalledOnce();
+		authInitializing.set(true);
+		await flushUI();
+		expect(screen.queryByTestId('lobby-waiting')).toBeNull();
+		for (const track of stream.getTracks()) expect(track.stop).toHaveBeenCalledOnce();
+		pending.resolve(admission);
+		await pending.promise;
+		await flushUI();
+		expect(roomState.lastRoom).toBeUndefined();
+		expect(gotoMock).not.toHaveBeenCalled();
+		authenticated.set(true);
+		authInitializing.set(false);
+		await flushUI();
+		expect(gotoMock).toHaveBeenCalledExactlyOnceWith('/meet?slug=meet-slug-1', { replaceState: true });
+	});
+
+	it('disconnects a live guest without reconnecting when authentication is rechecked', async () => {
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockResolvedValueOnce(admission);
+		render(GuestJoinPage);
+		await fillNameAndSubmit();
+		await screen.findByTestId('leave');
+		const live = roomState.lastRoom!;
+		authInitializing.set(true);
+		await flushUI();
+		expect(live.disconnect).toHaveBeenCalledOnce();
+		expect(screen.queryByTestId('leave')).toBeNull();
+		authInitializing.set(false);
+		await flushUI();
+		live.emit('disconnected', 'SERVER_SHUTDOWN');
+		await flushUI();
+		expect(screen.getByLabelText('Your name')).toBeEnabled();
+		expect(guestJoinRequest).toHaveBeenCalledOnce();
+		expect(guestPoll).toHaveBeenCalledOnce();
+	});
+
 	it.each(['', '   '])('shows a fallback alert for blank meeting error detail %#', async (detail) => {
 		const error = Object.create(MeetError.prototype, { detail: { value: detail } });
 		guestJoinRequest.mockRejectedValueOnce(error).mockResolvedValueOnce(request(1)).mockRejectedValueOnce(error);

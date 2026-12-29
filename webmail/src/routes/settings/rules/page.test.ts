@@ -69,6 +69,10 @@ describe('/settings/rules', () => {
 		{ rules: [{ ...sampleRule, id: null }] },
 		{ rules: [{ ...sampleRule, id: Number.MAX_SAFE_INTEGER + 1 }] },
 		{ rules: [{ ...sampleRule, name: null }] },
+		{ rules: [{ ...sampleRule, enabled: 'false' }] },
+		{ rules: [{ ...sampleRule, stopProcessing: 'false' }] },
+		{ rules: [{ ...sampleRule, priority: Number.MAX_SAFE_INTEGER + 1 }] },
+		{ rules: [{ ...sampleRule, runOn: 'unknown' }] },
 		{ rules: [sampleRule, { ...sampleRule, name: 'Another rule' }] }
 	])('blocks malformed rule records until a fresh read %#', async ({ rules }) => {
 		api.listRules.mockResolvedValueOnce(rules);
@@ -76,6 +80,7 @@ describe('/settings/rules', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent(t('rules.readFailed'));
 		expect(screen.getByTestId('rules-new-btn')).toBeDisabled();
 		expect(screen.queryByRole('switch')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).toBeNull();
 		await fireEvent.click(screen.getByTestId('rules-retry-btn'));
 		expect(await screen.findByRole('switch', { name: sampleRule.name })).toBeEnabled();
 		expect(api.createRule).not.toHaveBeenCalled();

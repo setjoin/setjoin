@@ -161,8 +161,11 @@
 			// The workspace slideshow cannot skip hidden slides. Omit them entirely.
 			const show = slide.getAttribute('show');
 			if (show !== null && !['1', 'true', 'on'].includes(show)) continue;
-			const tree = slide.getElementsByTagNameNS(ppt, 'spTree')[0];
-			if (!tree) throw new RangeError();
+			const common = slide.getElementsByTagNameNS(ppt, 'cSld');
+			const trees = slide.getElementsByTagNameNS(ppt, 'spTree');
+			if (common.length !== 1 || common[0].parentElement !== slide ||
+				trees.length !== 1 || trees[0].parentElement !== common[0]) throw new RangeError();
+			const tree = trees[0];
 			const paragraphs = tree.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'p');
 			if (paragraphs.length > 1024) throw new RangeError();
 			// cNvPr belongs to the shape or group enclosing its non-visual properties.
@@ -177,11 +180,15 @@
 			}
 			const lines = Array.from(paragraphs).filter(p => {
 				for (let ancestor = p.parentElement; ancestor; ancestor = ancestor.parentElement) {
-					if (hidden.has(ancestor)) return false;
+					if (hidden.has(ancestor) || ancestor.localName === 'extLst') return false;
 				}
 				return true;
 			}).map(p =>
-				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't'), run => run.textContent).join('')
+				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't')).filter(text => {
+					const run = text.parentElement;
+					return run?.parentElement === p && run.namespaceURI === p.namespaceURI &&
+						(run.localName === 'r' || run.localName === 'fld');
+				}).map(text => text.textContent).join('')
 			).filter(line => line.trim());
 			const has = (tag: string) => slide.getElementsByTagNameNS('*', tag).length > 0;
 			const transition = has('transition');
