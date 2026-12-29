@@ -86,7 +86,7 @@ impl ClamAv {
         // A cancellation/error drops the taken connection; only an entire valid
         // exchange can put it back.
         let valid = if data.is_none() {
-            reply.windows(4).any(|w| w == b"PONG")
+            ping_reply(&reply)
         } else {
             scan_reply(&reply).is_ok()
         };
@@ -104,16 +104,55 @@ impl ClamAv {
         scan_reply(&self.exchange(Some(data)).await?)
     }
 }
+fn ping_reply(reply: &[u8]) -> bool {
+    matches!(reply, b"PONG\n" | b"PONG\r\n")
+}
 fn scan_reply(reply: &[u8]) -> Result<Vec<u8>, ()> {
-    let reply = setjoin_mime::trim_space(reply);
-    if reply.ends_with(b"OK") {
+    let line = reply
+        .strip_suffix(b"\r\n")
+        .or_else(|| reply.strip_suffix(b"\n"))
+        .ok_or(())?;
+    let status = line.strip_prefix(b"stream: ").ok_or(())?;
+    if status == b"OK" {
         return Ok(Vec::new());
     }
-    if reply.windows(5).any(|w| w == b"FOUND") {
-        let words: Vec<&[u8]> = reply.split(|b| *b == b' ').collect();
-        if words.len() >= 3 {
-            return Ok(words[words.len() - 2].to_vec());
+    // An empty detection name is indistinguishable from a clean result.
+    let name = status.strip_suffix(b" FOUND").ok_or(())?;
+    if name.is_empty() || name.trim_ascii() != name || name.iter().any(u8::is_ascii_control) {
+        return Err(());
+    }
+    Ok(name.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ping_reply, scan_reply};
+
+    #[test]
+    fn ping_requires_a_complete_pong_before_reuse() {
+        assert!(ping_reply(b"PONG\n"));
+        assert!(ping_reply(b"PONG\r\n"));
+        assert!(!ping_reply(b"PONG ERROR\n"));
+        assert!(!ping_reply(b"NOT PONG\n"));
+    }
+
+    #[test]
+    fn instream_accepts_only_complete_scan_results() {
+        assert_eq!(scan_reply(b"stream: OK\n"), Ok(Vec::new()));
+        assert_eq!(scan_reply(b"stream: OK\r\n"), Ok(Vec::new()));
+        assert_eq!(
+            scan_reply(b"stream: Test.Signature FOUND\n"),
+            Ok(b"Test.Signature".to_vec())
+        );
+        for reply in [
+            "stream: NOT OK\n",
+            "stream: OK",
+            "other: OK\n",
+            "stream:  FOUND\n",
+            "stream: Test.Signature FOUND ERROR\n",
+            "stream: Test.Signature FOUND\0\n",
+        ] {
+            assert_eq!(scan_reply(reply.as_bytes()), Err(()), "{reply:?}");
         }
     }
-    Err(())
 }
