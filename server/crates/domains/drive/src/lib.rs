@@ -245,11 +245,12 @@ pub async fn audit(
     limit: i64,
     offset: i64,
 ) -> Result<Value, StatementFailure> {
+    let domain = proof.enforced_domain_scope();
     admin_read_json(
         factory,
         proof,
         &sql::ADMIN_SHARING_AUDIT,
-        &[&user, &limit, &offset],
+        &[&user, &limit, &offset, &domain],
     )
     .await
 }

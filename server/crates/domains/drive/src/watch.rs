@@ -54,7 +54,7 @@ impl DriveWatch {
         user: i64,
         node: i64,
         op: &str,
-        send: impl Future<Output = Result<(), Error>>,
+        send: impl Future<Output = Result<bool, Error>>,
     ) -> Result<(), Error> {
         let cache = || self.recent.lock().map_err(|_| "drive watch cache poisoned");
         let reserved_at = {
@@ -70,16 +70,16 @@ impl DriveWatch {
             recent.insert(key, now);
             now
         };
-        if let Err(error) = send.await {
+        let delivery = send.await;
+        if !matches!(delivery, Ok(true)) {
             // A later window may already have replaced this reservation.
             let mut recent = cache()?;
             let key = (user, node, op.to_owned());
             if recent.get(&key) == Some(&reserved_at) {
                 recent.remove(&key);
             }
-            return Err(error);
         }
-        Ok(())
+        delivery.map(drop)
     }
 
     /// Ignore unrecognized events and deliver recognized events to current watchers.
@@ -119,14 +119,19 @@ impl DriveWatch {
             for row in users {
                 let user: i64 = row.get(0);
                 let send = async {
-                    let channel = format!("drive-watch:{user}");
-                    client
+                    let sent = client
                         .query_typed(
                             sql::WATCH_PG_NOTIFY.sql,
-                            &[(&channel, Type::TEXT), (&out, Type::TEXT)],
+                            &[
+                                (&user, Type::INT8),
+                                (&out, Type::TEXT),
+                                (&node, Type::INT8),
+                                (&space, Type::INT8),
+                                (&op, Type::TEXT),
+                            ],
                         )
                         .await?;
-                    Ok(())
+                    Ok(!sent.is_empty())
                 };
                 if let Err(error) = self.notify_once(user, node, &op, send).await {
                     result = Err(error);
@@ -198,13 +203,14 @@ mod tests {
         let watch = DriveWatch::new(String::new());
         let failed = async { Err("delivery failed".into()) };
         assert!(watch.notify_once(1, 2, "lock", failed).await.is_err());
+        watch.notify_once(1, 2, "lock", async { Ok(false) }).await?;
 
         let mut delivered = 0;
         for _ in 0..2 {
             watch
                 .notify_once(1, 2, "lock", async {
                     delivered += 1;
-                    Ok(())
+                    Ok(true)
                 })
                 .await?;
         }
