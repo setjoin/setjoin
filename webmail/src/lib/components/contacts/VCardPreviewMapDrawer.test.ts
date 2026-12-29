@@ -189,6 +189,7 @@ describe('VCardPreviewMapDrawer', () => {
 		'javascript:void(0)', 'data:text/plain,map', 'https:maps.example.org', 'https:///maps.example.org',
 		'https://', 'https://bad host', 'https://user@maps.example.org', 'https://maps.example.org:bad',
 		'https://maps..example.org', 'https://maps%2E.example.org',
+		'https://*.example.org', 'https://%2A.example.org', 'https://-maps.example.org', 'https://maps-.example.org',
 		'https://' + 'a'.repeat(64) + '.example.org', 'https://' + ('a'.repeat(63) + '.').repeat(4) + 'org',
 		'https://@maps.example.org', 'https://maps.example.org/find\u0000', 'https://maps.example.org/\uD800',
 		'https://maps.example.org/find%ZZ?lang=en', 'https://maps.example.org/find#view%',
@@ -201,6 +202,16 @@ describe('VCardPreviewMapDrawer', () => {
 		await fireEvent.click(launch);
 		expect(screen.getAllByRole('dialog')).toHaveLength(1);
 		expect(window.open).not.toHaveBeenCalled();
+	});
+
+	it('confirms and opens the same normalized internationalized provider host', async () => {
+		show({ mapProviderUrl: 'https://bücher.example.org/find' });
+		await fireEvent.click(button(/View map — 1 Oak Road/));
+		expect(screen.getByRole('dialog', { name: 'Share this address?' })).toHaveTextContent('xn--bcher-kva.example.org');
+		await fireEvent.click(button('Open map'));
+		expect(window.open).toHaveBeenCalledExactlyOnceWith(
+			'https://xn--bcher-kva.example.org/find?q=1+Oak+Road', '_blank', 'noopener,noreferrer',
+		);
 	});
 
 	it('preserves encoded provider values when replacing the address query', async () => {

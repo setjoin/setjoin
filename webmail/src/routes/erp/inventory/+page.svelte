@@ -93,11 +93,12 @@
 		}
 		return rows;
 	});
+	const currentLots = $derived(lots.every(item => currentRecord(item)));
 	$effect.pre(() => {
 		if (host && Object.hasOwn(host, 'activeTenantId')) tenantRequired = true;
 		if (!tenantAvailable || !activeTenantId) return;
 		for (const item of [own(host, 'moveGrant'), own(host, 'valuationCapability'),
-			own(host, 'countAccess'), own(host, 'count'), own(host, 'reorderingScope'), ...lots]) {
+			own(host, 'countAccess'), own(host, 'count'), own(host, 'reorderingScope'), ...(currentLots ? lots : [])]) {
 			const key = item !== null && typeof item === 'object' && documentIdentity(item);
 			if (key && !owners.has(key)) owners.set(key, activeTenantId);
 		}
@@ -256,7 +257,7 @@
 		{/if}
 		{#key activeTenantId}
 			<LotExpirySelector enabled {activeCompanyId} {identityId}
-				stock={lots.every(item => currentRecord(item)) ? stock : undefined} />
+				stock={currentLots ? stock : undefined} />
 			<InventoryValuation enabled {activeCompanyId} {identityId}
 				capability={record(currentRecord(own(host, 'valuationCapability')), 'companyId', 'identityId', 'revoked')} />
 			<CycleCountPanel enabled access={cycleAccess} count={currentRecord(own(host, 'count'))} />

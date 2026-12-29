@@ -106,6 +106,22 @@ describe('/erp/inventory', () => {
 		expect(container).toHaveTextContent('CC-17');
 	});
 
+	it('does not bind an unseen lot from a list containing another tenant’s lot', async () => {
+		const scoped = { ...data, activeTenantId: scope.tenantId };
+		const { container, rerender } = render(Page, { props: { data: scoped } });
+		expect(container).toHaveTextContent('LOT-42');
+
+		const unseen = { ...data.stock[0], number: 'LOT-43' };
+		const next = { ...scoped, activeTenantId: 'another-tenant' };
+		await rerender({ data: { ...next, stock: [unseen, ...data.stock] } });
+		expect(container).not.toHaveTextContent(/LOT-42|LOT-43/);
+
+		await rerender({ data: { ...scoped, stock: [unseen] } });
+		expect(container).toHaveTextContent('LOT-43');
+		await rerender({ data: { ...next, stock: [unseen] } });
+		expect(container).not.toHaveTextContent('LOT-43');
+	});
+
 	it('clears all output and discards the move draft when switched off', async () => {
 		const { container, rerender } = render(Page, { props: { data } });
 		const reference = screen.getByRole('textbox', { name: 'Move reference' });

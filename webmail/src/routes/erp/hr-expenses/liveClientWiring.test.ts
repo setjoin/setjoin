@@ -393,6 +393,26 @@ describe('HR expenses live client', () => {
 		expect(screen.queryByText(project.name)).toBeNull();
 	});
 
+	it('leaves a fresh project and unseen task unbound when a later task belongs to another tenant', async () => {
+		const task = { available: true, id: 'review', projectId: 'project', title: 'Review plan' } as const;
+		const project = { id: 'project', name: 'Planning', tasks: [task] };
+		const local = { enabled: true, scope: data.scope, context: data.context, project };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByText(project.name)).toBeVisible();
+
+		const unseen = { ...task, id: 'draft', title: 'Draft plan' };
+		const mixed = { ...project, tasks: [unseen, task] };
+		const next = { ...local, context: { ...local.context, tenantId: '23' } };
+		await rerender({ data: { ...next, project: mixed } });
+		expect(screen.queryByText(project.name)).toBeNull();
+
+		await rerender({ data: { ...local, project: mixed } });
+		await fireEvent.change(screen.getByLabelText('NoteSet task'), { target: { value: unseen.id } });
+		expect(screen.getByLabelText('NoteSet task')).toHaveValue(unseen.id);
+		await rerender({ data: { ...next, project: { ...project, tasks: [unseen] } } });
+		expect(screen.queryByText(project.name)).toBeNull();
+	});
+
 	it('withholds directory and timesheet data when a grant key cannot be serialized', () => {
 		const scope = { ...data.scope };
 		Reflect.set(scope, 'scopeKey', 42n);
@@ -437,6 +457,23 @@ describe('HR expenses live client', () => {
 		await rerender({ data: { ...switched, snapshot: { ...snapshot, scopeKey: 'directory-b' } } });
 		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
 		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+	});
+
+	it('leaves a fresh directory key and unseen employee unbound when a later row belongs to another company', async () => {
+		const local = { enabled: true, context: data.context, snapshot: { scopeKey: 'directory-a', employees: [employee] } };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(directory().getByRole('option', { name: /Toni Lin/ })).toBeInTheDocument();
+
+		const unseen = { ...employee, id: 'designer', name: 'Kai Hart' };
+		const snapshot = { scopeKey: 'new-directory', employees: [unseen, employee] };
+		const next = { ...local, context: { ...local.context, companyId: '23' } };
+		await rerender({ data: { ...next, snapshot } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+
+		await rerender({ data: { ...local, snapshot } });
+		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
+		await rerender({ data: { ...next, snapshot: { scopeKey: 'directory-b', employees: [unseen] } } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
 	});
 
 	it.each(['tenantId', 'companyId'] as const)('rejects retained employees under a fresh directory key after a %s switch', async key => {

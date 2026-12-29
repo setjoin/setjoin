@@ -142,13 +142,15 @@
 				|| (link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal') throw new RangeError();
 			paths[key] = 'ppt/' + path;
 		}
-		const list = presentation.getElementsByTagNameNS(ppt, 'sldIdLst')[0];
-		if (!list || list.parentNode !== presentation.documentElement) throw new RangeError();
-		const ids = list.getElementsByTagNameNS(ppt, 'sldId');
+		const lists = Array.from(presentation.documentElement.children).filter(node =>
+			node.namespaceURI === ppt && node.localName === 'sldIdLst');
+		if (lists.length !== 1) throw new RangeError();
+		const ids = lists[0].children;
 		if (ids.length > 512) throw new RangeError();
 		const slideIds = new SvelteSet<string>();
 		const slides: Slide[] = [];
 		for (const ref of ids) {
+			if (ref.namespaceURI !== ppt || ref.localName !== 'sldId') throw new RangeError();
 			const id = ref.getAttribute('id');
 			const path = paths[ref.getAttributeNS(rel, 'id') ?? ''];
 			if (!id || !/^[1-9]\d*$/.test(id) || Number(id) < 256 || Number(id) >= 2147483648

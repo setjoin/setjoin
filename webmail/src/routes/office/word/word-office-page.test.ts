@@ -228,6 +228,19 @@ describe('/office/word', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it('includes explicitly normal footnotes and omits separators from References', async () => {
+		await openFixture(fixture(undefined, '', {
+			'word/footnotes.xml': `<w:footnotes ${ns}>
+				<w:footnote w:id="-1" w:type="separator"><w:p><w:r><w:t>Separator text</w:t></w:r></w:p></w:footnote>
+				<w:footnote w:id="1" w:type="normal"><w:p><w:r><w:t>Ordinary note</w:t></w:r></w:p></w:footnote>
+			</w:footnotes>`
+		}));
+		await fireEvent.click(button('Notes · Sources'));
+		const drawer = screen.getByRole('dialog', { name: 'References' });
+		expect(drawer).toHaveTextContent('Ordinary note');
+		expect(drawer).not.toHaveTextContent('Separator text');
+	});
+
 	it('shows one fixed compatibility mode and keeps the plain text preview read-only', async () => {
 		vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, id: 6, deleteProtected: true }, driveVersion]);
 		const region = await openFixture(fixture(undefined, '', {

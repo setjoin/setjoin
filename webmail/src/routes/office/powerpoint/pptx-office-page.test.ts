@@ -227,6 +227,25 @@ describe('/office/powerpoint', () => {
 		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
 	});
 
+	it.each([
+		'<p:sldIdLst><p:extLst><p:sldId id="256" r:id="a"/></p:extLst></p:sldIdLst>',
+		'<p:sldIdLst><p:sldId id="256" r:id="a"/></p:sldIdLst><p:sldIdLst/>'
+	])('withholds slide text for a nested entry or ambiguous slide list %s', async lists => {
+		const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const contentBase64 = officeZip({
+			'ppt/presentation.xml': `<p:presentation xmlns:p="${ppt}" xmlns:r="${r}">${lists}</p:presentation>`,
+			'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+				<Relationship Id="a" Type="${r}/slide" Target="slides/slide1.xml"/>
+			</Relationships>`,
+			'ppt/slides/slide1.xml': slideXml('<p:sp><p:txBody><a:p><a:r><a:t>Unlisted slide</a:t></a:r></a:p></p:txBody></p:sp>')
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		const { container } = render(PowerPoint);
+		expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
+		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
+		expect(container).not.toHaveTextContent('Unlisted slide');
+	});
+
 	it.each(['255', '2147483648', '257'])('rejects slide ID %s outside the range or reused from a hidden slide', async lastId => {
 		const contentBase64 = deckZip(slideXml(''), slideXml('', 'show="0"'), slideXml(''), { lastId });
 		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });

@@ -8,7 +8,7 @@
 	import { getNodesMeta, listDriveQuickView } from '$lib/drive/api';
 	import { formatDateTime, locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authIdentity, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { copy } from './copy';
 	import {
@@ -19,7 +19,8 @@
 	const text = $derived(copy[$locale]);
 	const feed = getContext<Readable<SharedSnapshot | null> | undefined>(driveSharing);
 	const accountId = $derived($user?.accountType === 'member' ? authIdentity($user) : null);
-	const allowed = $derived($sessionResolved && !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived(!checking && $authenticated && !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
 	const scope = $derived(allowed && accountId ? {
 		accountId, authGeneration: $authGeneration,
 		discoveryRevision: $discoveryRevision, login: mailLoginSignal()
@@ -184,7 +185,7 @@
 
 <div class="shared">
 	<h1>{text.title}</h1>
-	{#if !$sessionResolved}
+	{#if checking}
 		<ListSkeleton label={text.loading} />
 	{:else if !scope || ended}
 		<p role="alert">{text.denied}</p>

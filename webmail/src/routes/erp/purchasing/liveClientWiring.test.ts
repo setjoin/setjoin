@@ -427,6 +427,11 @@ describe('Purchasing live approval', () => {
 			const mixed = { ...documents(), [key]: match[key] };
 			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: mixed } } });
 			expect(screen.queryByText(match[key].id)).toBeNull();
+			await rerender({ data: { ...data, threeWayMatch: { ...threeWayMatch, match: mixed } } });
+			expect(screen.getByText(mixed.receipt.id)).toBeVisible();
+			const siblings = { ...mixed, [key]: documents()[key] };
+			await rerender({ data: { ...next, threeWayMatch: { ...threeWayMatch, match: siblings } } });
+			expect(screen.queryByText(mixed.receipt.id)).toBeNull();
 			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: documents() } } });
 			expect(screen.getByText(match[key].id)).toBeVisible();
 		}

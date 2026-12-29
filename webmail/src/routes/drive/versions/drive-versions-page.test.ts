@@ -12,6 +12,8 @@ const mocks = await vi.hoisted(async () => {
 	type Account = { userId: number; accountType?: 'guest' | 'member' };
 	return {
 		user: writable<Account | null>(null),
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		authIdentity: (account: Account) => String(account.userId),
 		authGeneration: writable(0),
 		discoveryRevision: writable(0),
@@ -51,6 +53,8 @@ const request = mocks.httpRequest;
 beforeEach(() => {
 	page.url.search = '?fileId=42';
 	mocks.user.set({ userId: 1, accountType: 'member' });
+	mocks.authenticated.set(true);
+	mocks.authInitializing.set(false);
 	mocks.sessionResolved.set(true);
 	mocks.isGuestSession.set(false);
 	mocks.effectiveCaps.set({ enabledApps: ['drive'] });
@@ -277,7 +281,7 @@ describe('/drive/versions', () => {
 		expect(request).toHaveBeenCalledTimes(4);
 	});
 
-	it.each(['logout', 'unmount', 'account change'])('aborts both history reads on %s', async event => {
+	it.each(['logout', 'unmount', 'account change', 'sign-out with cached member', 'reauthentication'])('aborts both history reads on %s', async event => {
 		const pending = Promise.withResolvers<Response>();
 		request.mockResolvedValueOnce(Response.json([file])).mockReturnValueOnce(pending.promise);
 		const { unmount } = render(VersionsPage);
@@ -285,12 +289,15 @@ describe('/drive/versions', () => {
 		const signals = request.mock.calls.slice(1).map(([, options]) => options?.signal);
 		expect(signals.map(signal => signal?.aborted)).toEqual([false, false]);
 		if (event === 'logout') rotateLoginActivity()(1);
+		if (event === 'sign-out with cached member') mocks.authenticated.set(false);
+		if (event === 'reauthentication') mocks.authInitializing.set(true);
 		if (event === 'unmount') unmount();
 		if (event === 'account change') {
 			request.mockResolvedValueOnce(Response.json([]));
 			mocks.user.set({ userId: 2, accountType: 'member' });
 			await screen.findByRole('alert');
 		}
+		if (event === 'sign-out with cached member' || event === 'reauthentication') await tick();
 		expect(signals.map(signal => signal?.aborted)).toEqual([true, true]);
 		pending.resolve(Response.json(versions));
 		await setImmediate();

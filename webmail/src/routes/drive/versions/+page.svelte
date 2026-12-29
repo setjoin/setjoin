@@ -10,7 +10,7 @@
 	import { edgeClient } from '$lib/edge/client';
 	import { t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authIdentity, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 	let { data }: { data?: { dpvEnabled?: boolean } } = $props();
@@ -25,7 +25,8 @@
 		const id = Number(ids[0]);
 		return validId(id) ? id : null;
 	});
-	const allowed = $derived($sessionResolved && $user?.accountType === 'member'
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived(!checking && $authenticated && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
 	const owner = $derived($user && authIdentity($user));
 	// File navigation and retries must keep the login that authorized this session.
@@ -133,7 +134,7 @@
 	{#if allowed}
 		<a href="/drive">{t('shell.error_go_to_drive')}</a>
 	{/if}
-	{#if !$sessionResolved}
+	{#if checking}
 		<ListSkeleton label={t('common.loading')} />
 	{:else if !allowed}
 		<p role="alert">{t('drive.errors.BZ140')}</p>

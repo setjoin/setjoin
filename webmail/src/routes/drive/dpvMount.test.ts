@@ -10,6 +10,8 @@ vi.mock('$app/state', () => ({
 vi.mock('$lib/stores/auth', async () => {
 	const { readable } = await import('svelte/store');
 	return {
+		authenticated: readable(true),
+		authInitializing: readable(false),
 		user: readable({ userId: 1, accountType: 'member' }),
 		authIdentity: () => '1',
 		authGeneration: readable(1)

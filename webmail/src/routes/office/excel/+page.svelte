@@ -175,16 +175,22 @@
 			main[0].getAttribute('ContentType') !== mainType ||
 			contentTypes.some(item => /macroEnabled|vbaProject|oleObject|activeX/i.test(item.getAttribute('ContentType') ?? '')) ||
 			roots.some(item => (item.getAttribute('TargetMode') ?? 'Internal') !== 'Internal');
+		let hasSharedStrings = false;
 		for (const link of packageEntries(links, packageRelationships, ['Relationship'])) {
 			const id = link.getAttribute('Id');
 			const target = link.getAttribute('Target')?.replace(/^\/xl\//, '');
 			requireValid(id && !/\s/.test(id) && !ids.has(id) && target);
 			ids.set(id, link);
 			const kind = link.getAttribute('Type');
+			if (kind === relationships + 'sharedStrings') {
+				requireValid(!hasSharedStrings && target === 'sharedStrings.xml' &&
+					(link.getAttribute('TargetMode') ?? 'Internal') === 'Internal');
+				hasSharedStrings = true;
+			}
 			if (!['worksheet', 'styles', 'theme', 'sharedStrings'].some(type => kind === relationships + type) ||
 				(link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal' || !parts.has('xl/' + target)) unsupported = true;
 		}
-		const strings = parts.has('xl/sharedStrings.xml')
+		const strings = hasSharedStrings
 			? packageEntries(await xml('xl/sharedStrings.xml', 'sst'), spreadsheet, ['si', 'extLst'])
 				.filter(item => item.localName === 'si').map(cellString)
 			: [];
@@ -208,13 +214,18 @@
 			}
 		}
 		let remaining = 8192;
-		const tabs = workbook.querySelectorAll('sheets > sheet');
+		const sheetLists = Array.from(workbook.documentElement.children).filter(node =>
+			node.namespaceURI === spreadsheet && node.localName === 'sheets');
+		requireValid(sheetLists.length === 1);
+		const tabs = sheetLists[0].children;
 		requireValid(tabs.length && tabs.length <= 32);
 		const saved = workbook.querySelector('bookViews > workbookView')?.getAttribute('activeTab');
 		const activeIndex = parseActiveTab(saved, tabs.length);
 		const sheetIds = new SvelteSet<number>();
+		const sheetNames = new SvelteSet<string>();
 		for (const tab of tabs) {
 			signal.throwIfAborted();
+			requireValid(tab.namespaceURI === spreadsheet && tab.localName === 'sheet');
 			const rawId = tab.getAttribute('sheetId')?.trim() ?? '';
 			const sheetId = Number(rawId);
 			requireValid(/^\+?\d+$/.test(rawId) && sheetId > 0 && sheetId <= 0xffff_ffff && !sheetIds.has(sheetId));
@@ -223,9 +234,10 @@
 			const name = tab.getAttribute('name');
 			const link = ids.get(id ?? '');
 			const target = link?.getAttribute('Target')?.replace(/^\/xl\//, '');
-			requireValid(id && name && target && /^worksheets\/[^/]+\.xml$/.test(target) &&
+			requireValid(id && name && !sheetNames.has(name.toLowerCase()) && target && /^worksheets\/[^/]+\.xml$/.test(target) &&
 				link?.getAttribute('Type') === relationships + 'worksheet' &&
 				(link.getAttribute('TargetMode') ?? 'Internal') === 'Internal');
+			sheetNames.add(name.toLowerCase());
 			const sheet = await xml('xl/' + target, 'worksheet');
 			requireValid(sheet.querySelectorAll('worksheet > sheetData').length === 1);
 			if (unsupportedObjects(sheet, sheetTags)) unsupported = true;
