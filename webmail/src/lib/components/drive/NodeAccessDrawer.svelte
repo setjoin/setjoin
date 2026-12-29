@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as api from '$lib/drive/api';
 	import type { DriveACLGrant, DriveACLSubject, DriveCapability, DriveNode, DriveNodeAccess, DrivePreset } from '$lib/drive/api';
 	import { user } from '$lib/stores/auth';
@@ -74,7 +75,7 @@
 		if (!access || !Array.isArray(access.capabilities) || access.capabilities.length === 0) {
 			return null;
 		}
-		const caps = new Set(access.capabilities);
+		const caps = new SvelteSet(access.capabilities);
 		const sourceByCap: Partial<Record<DriveCapability, string[]>> = {};
 		for (const src of access.sources ?? []) {
 			const list = sourceByCap[src.capability] ?? [];
@@ -149,11 +150,21 @@
 			const nextAccess = await api.getNodeAccess(targetNodeId);
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (nextAccess.nodeId !== String(targetNodeId)) throw new Error(t('drive.access.changedWhileEditing'));
+			const target = revokeTarget;
+			if (target && (!nextAccess.canManage || !nextAccess.writesEnabled || nextAccess.spaceId !== access?.spaceId ||
+				!nextAccess.grants.some(grant => grant.relation === 'direct' && grant.anchorNodeId === nextAccess.nodeId &&
+					grant.grantId === target.grantId && grant.subjectKind === target.subjectKind &&
+					grant.subjectId === target.subjectId && grant.subjectLabel === target.subjectLabel &&
+					grant.preset === target.preset && grant.propagation === target.propagation))) {
+				revokeTarget = null;
+				announce = t('drive.access.changedWhileEditing');
+			}
 			access = nextAccess;
 			if (!keepDraft) resetGrant();
 		} catch (e) {
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			access = null;
+			revokeTarget = null;
 			error = driveErrorMessage(e);
 		} finally {
 			if (reqId === accessRequestSeq && currentNodeGen === nodeGen) loading = false;
@@ -168,6 +179,7 @@
 		lastNodeId = currentId;
 		void load();
 	});
+	onDestroy(() => { nodeGen += 1; });
 
 	function resetGrant() {
 		searchGeneration += 1;
@@ -222,12 +234,12 @@
 
 	async function search() {
 		selected = null;
+		subjects = [];
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		const generation = ++searchGeneration;
 		const value = query.trim();
 		if (searchTrimmedLen < 2) {
-			subjects = [];
 			searching = false;
 			searchError = '';
 			searchHasRun = false;
@@ -322,7 +334,7 @@
 
 	async function revoke() {
 		const target = revokeTarget;
-		if (!target || !access) return;
+		if (!target || revokeBusy || loading || !access?.canManage || !access.writesEnabled) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		const expectedEpoch = access.epoch;
@@ -349,7 +361,7 @@
 
 	async function checkedPreview(id: number, requestedBreak: boolean) {
 		const preview = await api.previewNodeInheritance(id, requestedBreak);
-		if (!access || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
+		if (!access?.canManage || !access.writesEnabled || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
 			preview.epoch !== access.epoch || preview.requestedBreak !== requestedBreak ||
 			preview.currentBreak !== access.inheritanceBroken || requestedBreak === access.inheritanceBroken ||
 			preview.changed !== true || ![preview.affectedNodeCount, preview.affectedPrincipalCount]
@@ -381,7 +393,7 @@
 
 	async function applyInheritance() {
 		const preview = inheritancePreview;
-		if (!preview) return;
+		if (!preview || inheritanceBusy || loading || !access?.canManage || !access.writesEnabled) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		inheritanceBusy = true;
@@ -401,6 +413,11 @@
 				const requestedBreak = preview.requestedBreak;
 				await load(true);
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+				if (!access?.canManage || !access.writesEnabled) {
+					inheritancePreview = null;
+					announce = t('drive.access.changedWhileEditing');
+					return;
+				}
 				try {
 					const refreshed = await checkedPreview(targetNodeId, requestedBreak);
 					if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
@@ -431,7 +448,7 @@
 				reason,
 			};
 			const preview = await api.previewDriveAccessRequest(targetNodeId, body);
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || String($user?.userId) !== userId) return;
 			if (preview.requestable !== true) throw new Error(t('drive.access.notRequestable'));
 			await api.createDriveAccessRequest(targetNodeId, { ...body, idempotencyKey: crypto.randomUUID() });
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;

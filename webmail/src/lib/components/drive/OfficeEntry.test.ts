@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
-import { setLocale, switchLocale } from '$lib/i18n';
+import { tick } from 'svelte';
+import { setLocale, switchLocale, t } from '$lib/i18n';
 import DriveApp from './DriveApp.svelte';
 import { uploadOrchestrator } from '$lib/drive/uploadOrchestrator.svelte';
 import { DriveError, type PutVersionResult } from '$lib/drive/api';
@@ -99,6 +100,37 @@ async function open(name: string, fileFamily: string, family: string, overlay: b
 }
 
 describe('Office entry in Drive', () => {
+	it.each([true, false])('settles history when a save supersedes the initial version list (refresh succeeds: %s)', async success => {
+		const initial = Promise.withResolvers<unknown[]>();
+		api.listVersions.mockReturnValueOnce(initial.promise);
+		await openFile('Draft.docx', 'word', false);
+		expect(api.listVersions).toHaveBeenCalledOnce();
+		const updated = { id: 22, labels: [], branchId: null, size: 12, createdAt: '2024-06-15T10:00:00Z' };
+		if (!success) api.listVersions.mockRejectedValueOnce(new Error('offline'));
+		api.listVersions.mockResolvedValueOnce([updated]);
+		api.uploadFile.mockResolvedValueOnce(receipt);
+		const input = document.querySelector<HTMLInputElement>('.vd__file-input')!;
+		await fireEvent.change(input, { target: { files: [new File(['data'], 'Draft.docx')] } });
+		if (!success) await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+		await screen.findByRole('listitem', { name: 'Version 22' });
+		initial.resolve([]);
+		await initial.promise;
+		await tick();
+		expect(screen.getByRole('listitem', { name: 'Version 22' })).toBeInTheDocument();
+		expect(api.uploadFile).toHaveBeenCalledOnce();
+	});
+
+	it.each([401, 403])('closes the protected viewer when history returns %s', async status => {
+		const pending = Promise.withResolvers<never>();
+		api.history.mockReturnValueOnce(pending.promise);
+		const { controls } = await open('Private.docx', 'word', 'Word document (DOCX)', false, true);
+		await fireEvent.click(controls.getByRole('button', { name: t('drive.version.view') }));
+		const viewer = await screen.findByRole('dialog', { name: 'Private.docx' });
+		pending.reject({ status });
+		await vi.waitFor(() => expect(viewer).not.toBeInTheDocument());
+		expect(screen.queryByText('Private.docx')).toBeNull();
+	});
+
 	it.each([
 		['en', 'Word document (DOCX)', 'Edit in word', 'Opens the editor in a new tab.', 'Open in Writer', 'Opens the desktop editor.', 'Tab and Shift+Tab', 'Editing options closed for Draft.docx.'],
 		['zh', 'Word 文档 (DOCX)', '使用 word 编辑', '在新标签页中打开编辑器。', '使用 Writer 打开', '打开桌面编辑器。', '按 Tab 或 Shift+Tab', '已关闭 Draft.docx 的编辑选项。'],

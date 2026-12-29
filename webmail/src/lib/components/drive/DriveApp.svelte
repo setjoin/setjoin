@@ -140,6 +140,7 @@
 	}
 
 	function clearFolderAccess() {
+		inAppRenderer.close();
 		pickedLocation = null;
 		if (selectedSpaceId !== null) initialUploads.clear(selectedSpaceId);
 		folderAccessLost = true;
@@ -288,6 +289,7 @@
 			accessNode = null;
 		} catch (e) {
 			if (generation !== asOfGeneration) return;
+			if (isUnauthorizedError(e)) return handleSessionExpired();
 			bannerError = driveErrorMessage(e);
 		} finally {
 			if (generation === asOfGeneration) asOfLoading = false;
@@ -307,8 +309,8 @@
 	async function restoreAsOfVersion(item: api.DriveAsOfItem) {
 		if (item.versionId === null || !selectedSpace || asOfRestoring) return;
 		const spaceId = selectedSpace.id;
-		const snapshot = asOfAt;
-		const current = () => spaceId === selectedSpaceId && snapshot === asOfAt;
+		const generation = asOfGeneration;
+		const current = () => spaceId === selectedSpaceId && generation === asOfGeneration;
 		asOfRestoring = true;
 		bannerError = '';
 		bannerNotice = '';
@@ -346,7 +348,9 @@
 	let uploadInput = $state<HTMLInputElement | null>(null);
 
 	function surfaceWormPending(result: PutVersionResult) {
-		if (result.wormPending) bannerNotice = t('drive.version.wormPendingBanner');
+		if (!result.wormPending) return;
+		trashedNoticeAction = false;
+		bannerNotice = t('drive.version.wormPendingBanner');
 	}
 
 	// ── P5 Task 11 / P4 Task 14: version-save flow ───────────────────────────
@@ -745,6 +749,7 @@
 	}
 
 	function clearFileAccess(error: unknown) {
+		inAppRenderer.close();
 		void focusAccessError();
 		fileVersionGen++;
 		listingGen++;
@@ -852,6 +857,8 @@
 			if (isUnauthorizedError(e)) return handleSessionExpired();
 			if (isAccessLostError(e)) return clearFileAccess(e);
 			versionsError = t('drive.version.loadFailed', { name: targetFile.name });
+		} finally {
+			if (gen === fileVersionGen) versionsLoading = false;
 		}
 		if (!shared && selectedSpaceId === targetSpaceId) await loadListing({ background: true });
 	}
@@ -978,10 +985,14 @@
 
 	// ── node actions ─────────────────────────────────────────────────────────
 	async function handleRename(node: DriveNode, newName: string) {
+		const login = loginGeneration;
 		try {
 			await api.renameNode(node.id, newName);
+			if (login !== loginGeneration) return;
 			await loadListing();
 		} catch (e) {
+			if (login !== loginGeneration) return;
+			if (isUnauthorizedError(e)) return handleSessionExpired();
 			bannerError = driveErrorMessage(e);
 		}
 	}
