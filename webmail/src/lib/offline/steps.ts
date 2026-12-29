@@ -67,11 +67,7 @@ export type DeltaChangesClient = {
 	emailGet(args: { ids: string[]; properties: string[] }, cancellation?: StepCancellation): Promise<{ list: Email[]; state: string }>;
 };
 
-/**
- * JMAP Email/query surface consumed by the window step. Position-based
- * pagination over the existing client (sort receivedAt desc); a mid-walk
- * server change can only re-apply rows (F1/F4 idempotent), never corrupt.
- */
+/** JMAP Email/query pages use absolute positions in the current result set. */
 export type WindowQueryClient = {
 	emailQuery(
 		filter: Record<string, unknown>,
@@ -79,7 +75,7 @@ export type WindowQueryClient = {
 		limit: number,
 		position?: number,
 		cancellation?: StepCancellation,
-	): Promise<{ ids: string[]; total?: number }>;
+	): Promise<{ ids: string[]; total?: number; queryState?: string }>;
 	emailGet(args: { ids: string[]; properties: string[] }, cancellation?: StepCancellation): Promise<{ list: Email[]; state: string }>;
 };
 
@@ -103,10 +99,25 @@ const DELTA_CURSOR_PREFIX = 'delta:state:';
 const DELTA_PAGE_PREFIX = 'delta:page:';
 const WINDOW_CURSOR_PREFIX = 'window:page:';
 
+// Each coordinator dispatch has one signal, even when the adapter recreates
+// the window step for every page. Allow one automatic restart per dispatch.
+const restartedWindows = new WeakSet<AbortSignal>();
+
 interface WindowCursor {
 	windowCutoffMs: number;
 	/** Next absolute position in the newest-first ordering. */
 	position: number;
+	queryState?: string;
+	total?: number;
+}
+
+const MAX_STATE_BYTES = 256;
+
+// Match the gateway's visible ASCII limit on opaque query states.
+function validWindowEvidence(queryState: string | undefined, total: number | undefined): boolean {
+	return (queryState === undefined || (typeof queryState === 'string' &&
+		queryState.length <= MAX_STATE_BYTES && /^[!-~]+$/.test(queryState))) &&
+		(total === undefined || (Number.isSafeInteger(total) && total >= 0));
 }
 
 /**
@@ -160,6 +171,17 @@ function decodeDeltaPageCursor(cursor: string): DeltaPageCursor | null {
 	}
 }
 
+/** A corrupt nested delta must never take the initial anchoring shortcut. */
+export function isReplayDeltaCursor(cursor: unknown): cursor is string {
+	if (typeof cursor !== 'string') return false;
+	const state = decodeDeltaCursor(cursor);
+	if (state !== null) return validWindowEvidence(state, undefined);
+	const page = decodeDeltaPageCursor(cursor);
+	return !!page && validWindowEvidence(page.state, undefined) &&
+		page.pending.length + page.destroyed.length > 0 &&
+		page.pending.every(id => id.length > 0) && page.destroyed.every(id => id.length > 0);
+}
+
 function encodeWindowCursor(cursor: WindowCursor): string {
 	return WINDOW_CURSOR_PREFIX + JSON.stringify(cursor);
 }
@@ -172,7 +194,8 @@ function decodeWindowCursor(cursor: string): WindowCursor | null {
 			typeof parsed.windowCutoffMs !== 'number' ||
 			typeof parsed.position !== 'number' ||
 			!Number.isSafeInteger(parsed.position) ||
-			parsed.position < 0
+			parsed.position < 0 ||
+			!validWindowEvidence(parsed.queryState, parsed.total)
 		) return null;
 		return parsed;
 	} catch {
@@ -215,6 +238,8 @@ export class UnsettledMailRemoval extends Error {
 
 export interface DeltaStepFactoryOptions {
 	retentionCutoff?: () => number;
+	/** Use the same durable representation during admission and at commit. */
+	durableCheckpoint?: (checkpoint: SyncCheckpoint, complete: boolean) => SyncCheckpoint;
 	/**
 	 * Monotonic clock for intra-page budget checks (defaults to monotonic
 	 * performance time — never `Date.now()`, whose wall-clock origin does not
@@ -337,9 +362,17 @@ export function createSyncDeltaStep(
 		let done = 0;
 		let chargedUnits = 0;
 		let bytesApplied = 0;
-		// Reserve the longest checkpoint of this page. Applying a prefix only removes IDs.
-		store.reservePageCheckpoint?.({ version: checkpoint?.version ?? 1,
-			cursor: encodeDeltaPageCursor({ state: newState, hasMoreChanges, pending: fetchIds, destroyed: destroyedIds }) });
+		const deltaCheckpoint = (pending: string[], destroyed: string[]): SyncCheckpoint => ({
+			version: checkpoint?.version ?? 1,
+			cursor: pending.length || destroyed.length
+				? encodeDeltaPageCursor({ state: newState, hasMoreChanges, pending, destroyed })
+				: encodeDeltaCursor(newState),
+		});
+		const reserve = (pending: string[], destroyed: string[]) => {
+			const next = deltaCheckpoint(pending, destroyed);
+			const complete = !hasMoreChanges && !pending.length && !destroyed.length;
+			store.reservePageCheckpoint?.(options.durableCheckpoint?.(next, complete) ?? next);
+		};
 		const pending = await pendingMessageIds(store);
 		if (destroyedIds.some((id) => pending.has(id))) throw new UnsettledMailRemoval();
 		if (fetchIds.length > 0) {
@@ -348,6 +381,7 @@ export function createSyncDeltaStep(
 			// (E4-I r6 Astra correction); the per-record ceiling still bounds
 			// what the page may apply.
 			const got = await client.emailGet({ ids: fetchIds.slice(0, limit), properties: METADATA_PROPS }, { signal });
+			const ordered = [...got.list.map(email => email.id), ...fetchIds.slice(limit)];
 			let appliedIndex = 0;
 			for (const email of got.list) {
 				if (signal.aborted || nowMonoMs() >= budget.deadlineMonoMs) {
@@ -364,6 +398,7 @@ export function createSyncDeltaStep(
 				if (bytesApplied + recordBytes > budget.maxBytes) {
 					break;
 				}
+				if (store.reservePageCheckpoint) reserve(ordered.slice(appliedIndex + 1), destroyedIds);
 				if (options.retentionCutoff && !(Date.parse(email.receivedAt ?? '') >= options.retentionCutoff())) {
 					try { await store.deleteMessage(email.id); } catch (error) {
 						if (error instanceof MailPageCapacityError && error.canYield) break;
@@ -411,20 +446,12 @@ export function createSyncDeltaStep(
 				chargedUnits += 1;
 				appliedIndex += 1;
 			}
-			const remaining = [...got.list.slice(appliedIndex).map((email) => email.id), ...fetchIds.slice(limit)];
+			const remaining = ordered.slice(appliedIndex);
 			if (remaining.length > 0 || destroyedIds.length > 0) {
 				// Not every record of this changes page resolved: carry the
 				// remainder forward on the page cursor.
 				return {
-					checkpoint: {
-						version: checkpoint?.version ?? 1,
-						cursor: encodeDeltaPageCursor({
-							state: newState,
-							hasMoreChanges,
-							pending: remaining,
-							destroyed: destroyedIds,
-						}),
-					},
+					checkpoint: deltaCheckpoint(remaining, destroyedIds),
 					progress: { done, chargedUnits, appliedBytes: bytesApplied },
 					outcome: 'partial',
 				};
@@ -439,6 +466,7 @@ export function createSyncDeltaStep(
 			if (bytesApplied + idBytes > budget.maxBytes) {
 				break;
 			}
+			if (store.reservePageCheckpoint) reserve([], destroyedIds.slice(1));
 			try { await store.deleteMessage(id); } catch (error) {
 				if (error instanceof MailPageCapacityError && error.canYield) break;
 				throw error;
@@ -450,25 +478,14 @@ export function createSyncDeltaStep(
 		}
 		if (destroyedIds.length > 0) {
 			return {
-				checkpoint: {
-					version: checkpoint?.version ?? 1,
-					cursor: encodeDeltaPageCursor({
-						state: newState,
-						hasMoreChanges,
-						pending: [],
-						destroyed: destroyedIds,
-					}),
-				},
+				checkpoint: deltaCheckpoint([], destroyedIds),
 				progress: { done, chargedUnits, appliedBytes: bytesApplied },
 				outcome: 'partial',
 			};
 		}
 
 		// Every local write resolved: only now may the cursor advance.
-		const checkpointLocal: SyncCheckpoint = {
-			version: checkpoint?.version ?? 1,
-			cursor: encodeDeltaCursor(newState),
-		};
+		const checkpointLocal = deltaCheckpoint([], []);
 		const progress = { done, chargedUnits, appliedBytes: bytesApplied };
 		return {
 			checkpoint: checkpointLocal,
@@ -482,19 +499,17 @@ export function createSyncDeltaStep(
 export interface WindowStepFactoryOptions extends DeltaStepFactoryOptions {
 	/** Window rows and later Email/changes pages share the same journal watermark. */
 	anchorVersion?: number;
+	/** Compare Email/get states as opaque tokens, independently of query state. */
+	anchorState?: string;
+	onWindowChanged?: () => void;
 	/** Window cutoff epoch ms (from `window.ts cutoffMillis`) fixed at factory time. */
 	windowCutoffMs: number | null;
-	/**
-	 * Injected Email/query surface; `anchor`/`anchorOffset` tie-safe pagination
-	 * is used so equal-timestamp records are never skipped across pages.
-	 */
 }
 
 /**
  * One bounded window page: at most 64 metadata records, newest-first, paged by
- * absolute position. The checkpoint records the next position plus the window
- * cutoff it was minted under; a changed window invalidates the cursor and the
- * page walk restarts (idempotent re-apply).
+ * absolute position. Resume only while the cutoff and available population
+ * markers agree. Replaying a prefix uses the existing per-row merge rules.
  */
 export function createSyncWindowStep(
 	client: WindowQueryClient,
@@ -527,32 +542,15 @@ export function createSyncWindowStep(
 		}
 
 		let cursor: WindowCursor | null = checkpoint?.cursor ? decodeWindowCursor(checkpoint.cursor) : null;
-		if (cursor && cursor.windowCutoffMs !== (options.windowCutoffMs ?? -1)) {
-			// Window changed since this checkpoint: restart the page walk.
+		if (cursor && (cursor.position === 0 || cursor.windowCutoffMs !== (options.windowCutoffMs ?? -1))) {
+			// At the start of a walk, only the new page defines the population.
 			cursor = null;
 		}
 
 		const filter: Record<string, unknown> = {};
 		if (options.windowCutoffMs !== null) filter.after = new Date(options.windowCutoffMs).toISOString();
-		const { ids } = await client.emailQuery(
-			filter,
-			sort as never,
-			limit,
-			cursor?.position ?? 0,
-			{ signal },
-		);
-		if (ids.length === 0) {
-			const committed: SyncCheckpoint = {
-				version: checkpoint?.version ?? 1,
-				cursor: encodeWindowCursor({
-					windowCutoffMs: options.windowCutoffMs ?? -1,
-					position: cursor?.position ?? 0,
-				}),
-			};
-			return { checkpoint: committed, progress: { done: 0, chargedUnits: 0, appliedBytes: 0 }, outcome: 'complete' };
-		}
-		// Cancellation observed while Email/query was in flight: the follow-up
-		// Email/get must never launch.
+		const position = cursor?.position ?? 0;
+		const { ids, queryState, total } = await client.emailQuery(filter, sort, limit, position, { signal });
 		if (signal.aborted) {
 			return {
 				checkpoint: checkpoint ?? { version: 1, cursor: null },
@@ -560,41 +558,94 @@ export function createSyncWindowStep(
 				outcome: 'partial',
 			};
 		}
+		if (!validWindowEvidence(queryState, total)) throw new Error('Invalid mail window response');
+
+		const checkpointAt = (next: number): SyncCheckpoint => ({
+			version: checkpoint?.version ?? 1,
+			cursor: encodeWindowCursor({
+				windowCutoffMs: options.windowCutoffMs ?? -1,
+				position: next,
+				// Retain the last observation through intermediate pages that omit it.
+				queryState: next ? queryState ?? cursor?.queryState : undefined,
+				total: next ? total ?? cursor?.total : undefined,
+			}),
+		});
+		const restart = (): SyncStepResult => {
+			if (restartedWindows.has(signal)) throw new Error('Mail window changed again during sync');
+			restartedWindows.add(signal);
+			options.onWindowChanged?.();
+			return {
+				checkpoint: checkpointAt(0),
+				progress: { done: 0, chargedUnits: 0, appliedBytes: 0 },
+				outcome: 'partial',
+			};
+		};
+		// A legacy offset cannot be attributed to a newly observed population.
+		// The gateway reads state, count and IDs separately, so a short tail
+		// can also contradict the count even if both markers look unchanged.
+		const legacy = cursor && cursor.queryState === undefined && cursor.total === undefined;
+		const knownTotal = total ?? cursor?.total;
+		const pastEnd = position + ids.length;
+		if ((legacy && (queryState !== undefined || total !== undefined)) ||
+			(cursor?.queryState !== undefined && queryState !== undefined && cursor.queryState !== queryState) ||
+			(cursor?.total !== undefined && total !== undefined && cursor.total !== total) ||
+			(knownTotal !== undefined && (pastEnd > knownTotal || (ids.length < limit && pastEnd !== knownTotal)))) {
+			return restart();
+		}
+		if (ids.length === 0) {
+			return { checkpoint: checkpointAt(position), progress: { done: 0, chargedUnits: 0, appliedBytes: 0 }, outcome: 'complete' };
+		}
 
 		const pending = await pendingMessageIds(store);
 		const emails = await client.emailGet({ ids, properties: METADATA_PROPS }, { signal });
-		store.reservePageCheckpoint?.({ version: checkpoint?.version ?? 1,
-			cursor: encodeWindowCursor({ windowCutoffMs: options.windowCutoffMs ?? -1,
-				position: (cursor?.position ?? 0) + ids.length }) });
-		// Email/get need not preserve query order. Only the query's order defines a valid
-		// absolute-position prefix; absent IDs consume their position without a write.
+		if (signal.aborted) {
+			return {
+				checkpoint: checkpoint ?? { version: 1, cursor: null },
+				progress: { done: 0, chargedUnits: 0, appliedBytes: 0 },
+				outcome: 'partial',
+			};
+		}
+		// If we cache a newer creation under the old anchor, a subsequent
+		// creation + destruction can collapse out of that anchor's delta.
+		if (options.anchorState !== undefined && emails.state !== options.anchorState) return restart();
+
 		const byId = new Map(emails.list.map((email) => [email.id, email]));
 		let done = 0;
 		let chargedUnits = 0;
 		let bytesApplied = 0;
 		let appliedIndex = 0;
-		for (const id of ids) {
-			if (signal.aborted || nowMonoMs() >= budget.deadlineMonoMs) {
-				break;
+		while (appliedIndex < ids.length) {
+			if (signal.aborted || nowMonoMs() >= budget.deadlineMonoMs) break;
+			// Query order defines the prefix. Include trailing absent or pending
+			// IDs in the same reservation, since they need no further write.
+			const email = byId.get(ids[appliedIndex]);
+			let next = appliedIndex;
+			let bytes = 0;
+			while (next < ids.length) {
+				const row = byId.get(ids[next]);
+				if (next > appliedIndex && row && !pending.has(row.id)) break;
+				const cost = row ? recordByteCount(row) : 0;
+				if (cost > YIELD_MAX_BYTES && next === appliedIndex) throw new MailPageCapacityError(false);
+				if (bytesApplied + bytes + cost > budget.maxBytes) break;
+				bytes += cost;
+				next++;
 			}
-			const email = byId.get(id);
-			if (!email) { appliedIndex += 1; continue; }
-			const recordBytes = recordByteCount(email);
-			if (recordBytes > YIELD_MAX_BYTES) throw new MailPageCapacityError(false);
-			if (bytesApplied + recordBytes > budget.maxBytes) {
-				break;
+			if (next === appliedIndex) break;
+			if (email && !pending.has(email.id)) {
+				const prefix = checkpointAt(position + next);
+				const terminal = next === ids.length && ids.length < limit;
+				store.reservePageCheckpoint?.(options.durableCheckpoint?.(prefix, terminal) ?? prefix);
+				try {
+					await applyRecord(store, email, pending, options.anchorVersion);
+				} catch (error) {
+					if (error instanceof MailPageCapacityError && error.canYield) break;
+					throw error;
+				}
+				done++;
+				chargedUnits++;
 			}
-			let applied;
-			try { applied = await applyRecord(store, email, pending, options.anchorVersion); } catch (error) {
-				if (error instanceof MailPageCapacityError && error.canYield) break;
-				throw error;
-			}
-			bytesApplied += recordBytes;
-			appliedIndex += 1;
-			if (applied !== 'skip') {
-				done += 1;
-				chargedUnits += 1;
-			}
+			bytesApplied += bytes;
+			appliedIndex = next;
 		}
 		if (appliedIndex < ids.length) {
 			// Budget/signal stop mid-page: the position advances past the applied
@@ -603,27 +654,14 @@ export function createSyncWindowStep(
 			// (E4-I Astra correction — the original cursor used to be returned,
 			// starving the walk behind its own byte budget).
 			return {
-				checkpoint: {
-					version: checkpoint?.version ?? 1,
-					cursor: encodeWindowCursor({
-						windowCutoffMs: options.windowCutoffMs ?? -1,
-						position: (cursor?.position ?? 0) + appliedIndex,
-					}),
-				},
+				checkpoint: checkpointAt(position + appliedIndex),
 				progress: { done, visited: appliedIndex, chargedUnits, appliedBytes: bytesApplied },
 				outcome: 'partial',
 			};
 		}
 
-		const committed: SyncCheckpoint = {
-			version: checkpoint?.version ?? 1,
-			cursor: encodeWindowCursor({
-				windowCutoffMs: options.windowCutoffMs ?? -1,
-				position: (cursor?.position ?? 0) + ids.length,
-			}),
-		};
 		return {
-			checkpoint: committed,
+			checkpoint: checkpointAt(pastEnd),
 			progress: { done, visited: appliedIndex, chargedUnits, appliedBytes: bytesApplied },
 			outcome: ids.length < limit ? 'complete' : 'partial',
 		};
