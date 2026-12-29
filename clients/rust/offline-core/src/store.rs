@@ -243,7 +243,7 @@ pub fn exec_schema_init(conn: &Connection, sql: &str) -> Result<u64, OfflineErro
     {
         let consumed = schema_init_slot()
             .lock()
-            .expect("schema-init gate lock poisoned");
+            .map_err(|_| OfflineError::Database("schema-init gate lock poisoned".into()))?;
         if consumed.contains(&key) {
             return Err(OfflineError::Database(
                 "schema initialization already performed on this store connection; later \
@@ -256,7 +256,7 @@ pub fn exec_schema_init(conn: &Connection, sql: &str) -> Result<u64, OfflineErro
     if result.is_ok() {
         schema_init_slot()
             .lock()
-            .expect("schema-init gate lock poisoned")
+            .map_err(|_| OfflineError::Database("schema-init gate lock poisoned".into()))?
             .insert(key);
     }
     result
@@ -308,11 +308,12 @@ pub(crate) fn exec_schema_batch(conn: &Connection, sql: &str) -> Result<u64, Off
             )));
         }
     }
-    // Every statement validated; execute in order. A SQL-level failure aborts
-    // the remainder (same surface as execute_batch had).
+    // A later SQL error must leave the schema and seed data safe to retry.
+    let tx = conn.unchecked_transaction()?;
     for stmt in &stmts {
-        conn.execute_batch(stmt)?;
+        tx.execute_batch(stmt)?;
     }
+    tx.commit()?;
     Ok(0)
 }
 
@@ -432,9 +433,12 @@ pub fn exec_transaction_batch(
         let result = (|| -> Result<u64, rusqlite::Error> {
             let mut stmt = conn.prepare(sql)?;
             if stmt.column_count() > 0 {
+                let read_only = stmt.readonly();
                 let mut rows = stmt.query(params_from_iter(params.iter().map(value_to_sql)))?;
                 while rows.next()?.is_some() {}
-                Ok(0)
+                // DML with RETURNING updates changes() at completion. Reads
+                // leave the previous statement's count in place.
+                Ok(if read_only { 0 } else { conn.changes() })
             } else {
                 Ok(stmt.execute(params_from_iter(params.iter().map(value_to_sql)))? as u64)
             }
@@ -886,6 +890,24 @@ mod sql_guard_tests {
                    INSERT INTO t0 VALUES (new.x); END;";
         assert!(exec_schema_batch(&c, sql).is_err());
         assert_eq!(count_tables(&c, "t7"), 0, "no partial batch effects");
+    }
+
+    #[test]
+    fn schema_failure_rolls_back_ddl_and_seed_rows_before_retry() {
+        let c = conn();
+        __reset_schema_init_gate_for_tests(&c);
+        let schema = "CREATE TABLE t1(x UNIQUE); INSERT INTO t0 VALUES (1);";
+        let failing = format!("{schema} INSERT INTO t1 VALUES (2), (2);");
+        assert!(exec_schema_init(&c, &failing).is_err());
+        assert!(c.is_autocommit());
+        assert_eq!(count_tables(&c, "t1"), 0);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+        exec_schema_init(&c, schema).unwrap();
+        assert_eq!(count_tables(&c, "t1"), 1);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), r#"[{"x":1}]"#);
+        assert!(exec_schema_init(&c, "DROP TABLE t1").is_err());
+        assert_eq!(count_tables(&c, "t1"), 1);
+        __reset_schema_init_gate_for_tests(&c);
     }
 
     #[test]

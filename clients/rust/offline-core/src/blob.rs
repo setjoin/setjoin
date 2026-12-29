@@ -87,7 +87,17 @@ impl OfflineCore {
         sha: &str,
         size: u64,
     ) -> Result<Option<u64>, OfflineError> {
-        self.with_blob_conn(app_key, |conn| progress(conn, sha, size))
+        self.with_blob_conn(app_key, |conn| {
+            // Promotion in another core can remove the partial checkpoint
+            // between the completed and partial lookups. Use one snapshot.
+            if !conn.is_autocommit() {
+                return progress(conn, sha, size);
+            }
+            let tx = conn.unchecked_transaction()?;
+            let offset = progress(&tx, sha, size)?;
+            tx.commit()?;
+            Ok(offset)
+        })
     }
 
     /// A range and its checkpoint are atomic. The last chunk also verifies
@@ -223,5 +233,54 @@ fn progress(db: &Connection, sha: &str, size: u64) -> Result<Option<u64>, Offlin
             Ok(Some(offset as u64))
         }
         _ => Err(OfflineError::Integrity("invalid partial attachment".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn attachment_offset_never_resets_during_concurrent_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_core::GuardCore::new_with_key(":memory:".into(), [7; 32]).unwrap();
+        let open = || {
+            let core = OfflineCore::for_shell(guard.clone());
+            let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+            core.open_store("mail".into(), path, "standard".into())
+                .unwrap();
+            core
+        };
+        let reader = open();
+        let writer = open();
+        let sha = hex::encode(Sha256::digest(b"ab"));
+        writer.append_attachment("mail", &sha, 2, 0, b"a").unwrap();
+        reader
+            .with_blob_conn("mail", |conn| {
+                let digest = sha.clone();
+                let mut pending = true;
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if pending
+                        && matches!(
+                            ctx.action,
+                            AuthAction::Read {
+                                table_name: "oc_attachment_writes",
+                                ..
+                            }
+                        )
+                    {
+                        pending = false;
+                        writer
+                            .append_attachment("mail", &digest, 2, 1, b"b")
+                            .unwrap();
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.attachment_offset("mail", &sha, 2).unwrap(), Some(1));
+        assert_eq!(reader.attachment_offset("mail", &sha, 2).unwrap(), None);
     }
 }

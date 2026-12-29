@@ -218,9 +218,10 @@ fn drive_confinement_slot() -> &'static Mutex<DriveConfinement> {
 /// fields live in lib.rs). Call it from the composition root — never from
 /// anything renderer-reachable.
 pub fn drive_set_confinement(import_roots: Vec<String>, approved_origins: Vec<String>) {
-    let mut policy = drive_confinement_slot()
-        .lock()
-        .expect("drive confinement lock poisoned");
+    let Ok(mut policy) = drive_confinement_slot().lock() else {
+        // A poisoned policy already denies every confined operation.
+        return;
+    };
     policy.import_roots = import_roots;
     policy.approved_origins = approved_origins;
 }
@@ -730,30 +731,37 @@ impl Drop for ServeHandle {
     }
 }
 
-/// Parse one satisfiable byte-range (`bytes=start-end` / `bytes=start-` /
-/// `bytes=-suffixLen`). Multi-range and unsatisfiable ranges return `None`
+// RFC 9110 §14.2 requires ignoring unknown range units.
+fn byte_range_spec(header: &str) -> Option<&str> {
+    let (unit, spec) = header.split_once('=')?;
+    unit.eq_ignore_ascii_case("bytes").then_some(spec)
+}
+
+/// Parse one byte-range after the unit. Multi-range and unsatisfiable ranges return `None`
 /// (caller maps that to 416, per the single-range scope of this server).
-fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
-    let spec = header.strip_prefix("bytes=")?;
-    if spec.contains(',') {
-        return None;
-    } // multi-range: fall back to 200 full
+fn parse_range(spec: &str, total: u64) -> Option<(u64, u64)> {
+    // RFC 9110 §14.1.2 uses unsigned decimal digits of unbounded length.
+    // An oversized start is unsatisfiable, while ends and suffixes clamp.
+    let decimal = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().unwrap_or(u64::MAX))
+    };
     if let Some(n) = spec.strip_prefix('-') {
-        let n: u64 = n.parse().ok()?;
+        let n = decimal(n)?;
         if n == 0 || total == 0 {
             return None;
         }
         return Some((total.saturating_sub(n), total - 1));
     }
     let (a, b) = spec.split_once('-')?;
-    let start: u64 = a.parse().ok()?;
+    let start = decimal(a)?;
     if start >= total {
         return None;
     }
     let end = if b.is_empty() {
         total - 1
     } else {
-        b.parse::<u64>().ok()?.min(total - 1)
+        decimal(b)?.min(total - 1)
     };
     if end < start {
         return None;
@@ -833,46 +841,51 @@ impl Read for ManifestReader {
     }
 }
 
-fn respond(req: tiny_http::Request, core: &Weak<OfflineCore>, app_key: &str, tickets: &Tickets) {
+fn respond(
+    req: tiny_http::Request,
+    core: &Weak<OfflineCore>,
+    app_key: &str,
+    tickets: &Tickets,
+) -> Result<(), ()> {
     let url = req.url().to_string();
     let Some(ticket) = url.strip_prefix("/t/") else {
         let _ = req.respond(tiny_http::Response::empty(404));
-        return;
+        return Ok(());
     };
     let Some((size, content_type)) = tickets.lock().ok().and_then(|t| {
         let m = &t.get(ticket)?.manifest;
         Some((m.size, m.content_type.clone()))
     }) else {
         let _ = req.respond(tiny_http::Response::empty(404));
-        return;
+        return Ok(());
     };
     let range = req
         .headers()
         .iter()
         .find(|h| h.field.equiv("Range"))
-        .map(|h| h.value.as_str().to_string());
-    let hdr = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
+        .and_then(|h| byte_range_spec(h.value.as_str()));
+    let hdr = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes());
     let ct = content_type.unwrap_or_else(|| "application/octet-stream".into());
     let common = [
-        hdr("Cache-Control", "no-store"),
-        hdr("Accept-Ranges", "bytes"),
-        hdr("Content-Type", &ct),
+        hdr("Cache-Control", "no-store")?,
+        hdr("Accept-Ranges", "bytes")?,
+        hdr("Content-Type", &ct)?,
     ];
-    let (status, start, len, extra) = match range.as_deref().map(|r| parse_range(r, size)) {
+    let (status, start, len, extra) = match range.map(|r| parse_range(r, size)) {
         Some(Some((s, e))) => (
             206,
             s,
             e - s + 1,
-            Some(hdr("Content-Range", &format!("bytes {s}-{e}/{size}"))),
+            Some(hdr("Content-Range", &format!("bytes {s}-{e}/{size}"))?),
         ),
         Some(None) => {
             let mut resp = tiny_http::Response::empty(416)
-                .with_header(hdr("Content-Range", &format!("bytes */{size}")));
+                .with_header(hdr("Content-Range", &format!("bytes */{size}"))?);
             for h in common {
                 resp.add_header(h);
             }
             let _ = req.respond(resp);
-            return;
+            return Ok(());
         }
         None => (200, 0, size, None),
     };
@@ -898,6 +911,7 @@ fn respond(req: tiny_http::Request, core: &Weak<OfflineCore>, app_key: &str, tic
         resp.add_header(h);
     }
     let _ = req.respond(resp);
+    Ok(())
 }
 
 impl OfflineCore {
@@ -952,7 +966,7 @@ impl OfflineCore {
                         break;
                     }
                     if let Ok(req) = request {
-                        respond(req, &core, &key, &tks);
+                        let _ = respond(req, &core, &key, &tks);
                     }
                 }
             })
@@ -978,6 +992,11 @@ impl OfflineCore {
         manifest_json: String,
     ) -> Result<String, OfflineError> {
         let m: Manifest = serde_json::from_str(&manifest_json)?;
+        if m.content_type.as_deref().is_some_and(|value| {
+            value.trim().is_empty() || value.bytes().any(|b| !matches!(b, b'\t' | b' '..=b'~'))
+        }) {
+            return Err(OfflineError::Integrity("invalid content type".into()));
+        }
         for c in &m.chunks {
             if !self.drive_has_chunk(app_key.clone(), c.sha256.clone())? {
                 return Err(OfflineError::Database(format!(
@@ -1051,6 +1070,34 @@ mod lifecycle_tests {
         )
         .unwrap();
         core
+    }
+
+    #[test]
+    fn single_byte_ranges_require_digits_and_clamp_large_bounds() {
+        assert_eq!(byte_range_spec("items=1-2"), None);
+        assert_eq!(byte_range_spec("Bytes=1-2"), Some("1-2"));
+        assert_eq!(parse_range("2-18446744073709551616", 4), Some((2, 3)));
+        assert_eq!(parse_range("-18446744073709551616", 4), Some((0, 3)));
+        for spec in ["18446744073709551616-", "+1-2", "1-+2", "-+2", "0-1,2-3"] {
+            assert_eq!(parse_range(spec, 4), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn serve_grant_rejects_unrepresentable_content_type_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        core.clone().drive_serve_start("drive".into()).unwrap();
+        let valid = serde_json::json!({"size": 0, "chunks": [], "contentType": "text/plain"});
+        core.drive_serve_grant("drive".into(), valid.to_string())
+            .unwrap();
+        for value in ["text/é", "text/plain\r\n", "text/\0plain"] {
+            let manifest = serde_json::json!({"size": 0, "chunks": [], "contentType": value});
+            assert!(matches!(
+                core.drive_serve_grant("drive".into(), manifest.to_string()),
+                Err(OfflineError::Integrity(_))
+            ));
+        }
     }
 
     #[test]

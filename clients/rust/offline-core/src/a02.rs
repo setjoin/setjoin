@@ -1060,7 +1060,9 @@ impl A02Session {
                 .lock()
                 .map_err(|_| OfflineError::Database("outbox lock poisoned".into()))?;
             let previous = active.take();
-            let state = evaluate_access(conn, &self.owner_id, &self.account_id, true, now_ms)?;
+            let tx = conn.unchecked_transaction()?;
+            let state = evaluate_access(&tx, &self.owner_id, &self.account_id, true, now_ms)?;
+            tx.commit()?;
             if state == A01AccessState::Allowed {
                 *active = Some(
                     previous
@@ -1087,6 +1089,22 @@ impl A02Session {
             // Serialize the whole protected operation, including commit, with retirement.
             let _active = self.unlocked_guard()?;
             run(conn)
+        })
+    }
+
+    // The core lock cannot exclude other WAL writers. Read the license,
+    // parent rows and attachments from the same committed revision.
+    fn with_snapshot<T>(
+        &self,
+        now_ms: i64,
+        read: impl FnOnce(&Connection) -> Result<T, A02Error>,
+    ) -> Result<T, A02Error> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
+            let result = read(&tx)?;
+            tx.commit()?;
+            Ok(result)
         })
     }
 
@@ -1228,15 +1246,13 @@ impl A02Session {
     }
 
     pub fn get_draft(&self, draft_id: &str, now_ms: i64) -> Result<Option<A02Draft>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             read_draft(conn, &self.owner_id, &self.account_id, draft_id)
         })
     }
 
     pub fn list_drafts(&self, now_ms: i64) -> Result<Vec<A02Draft>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             let mut stmt = conn.prepare(
                 "SELECT draft_id FROM a02_drafts
                   WHERE owner_id = ?1 AND account_id = ?2
@@ -1332,8 +1348,7 @@ impl A02Session {
     // ── Outbox inspection ────────────────────────────────────────────────────
 
     pub fn list_outbox(&self, now_ms: i64) -> Result<Vec<A02OutboxItem>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             let mut stmt = conn.prepare(
                 "SELECT queue_id FROM a02_outbox_items
                   WHERE owner_id = ?1 AND account_id = ?2
@@ -1359,8 +1374,7 @@ impl A02Session {
         queue_id: &str,
         now_ms: i64,
     ) -> Result<Option<A02OutboxItem>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)
         })
     }
@@ -1494,29 +1508,30 @@ impl A02Session {
         now_ms: i64,
     ) -> Result<A02OutboxItem, A02Error> {
         // Step 1: Under DB lock, verify access, send right, ownership, and state.
-        let (sender_mailbox_id, operation_id, expected_digest) = self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-            let row: Option<(String, String, String, String)> = conn
-                .query_row(
-                    "SELECT state, sender_mailbox_id, operation_id, attachment_digest
+        let (sender_mailbox_id, operation_id, expected_digest) =
+            self.with_snapshot(now_ms, |conn| {
+                let row: Option<(String, String, String, String)> = conn
+                    .query_row(
+                        "SELECT state, sender_mailbox_id, operation_id, attachment_digest
                        FROM a02_outbox_items
                       WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3",
-                    params![self.owner_id, self.account_id, queue_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((raw_state, sender_mailbox_id, operation_id, attachment_digest)) = row else {
-                return Err(A02Error::NotFound);
-            };
-            let state = A02OutboxState::parse(&raw_state)?;
-            if state != A02OutboxState::Queued {
-                return Err(A02Error::InvalidState { current: state });
-            }
-            if !has_send_right(conn, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
-                return Err(A02Error::AuthRevoked);
-            }
-            Ok((sender_mailbox_id, operation_id, attachment_digest))
-        })?;
+                        params![self.owner_id, self.account_id, queue_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((raw_state, sender_mailbox_id, operation_id, attachment_digest)) = row
+                else {
+                    return Err(A02Error::NotFound);
+                };
+                let state = A02OutboxState::parse(&raw_state)?;
+                if state != A02OutboxState::Queued {
+                    return Err(A02Error::InvalidState { current: state });
+                }
+                if !has_send_right(conn, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
+                    return Err(A02Error::AuthRevoked);
+                }
+                Ok((sender_mailbox_id, operation_id, attachment_digest))
+            })?;
 
         // An authoritative denial outlives the editor, but not the operation.
         let revoke = || {
@@ -1765,6 +1780,9 @@ impl A02Session {
             };
             let state = A02OutboxState::parse(&raw_state)?;
             if state == A02OutboxState::Confirmed {
+                if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
+                    return Err(A02Error::AuthRevoked);
+                }
                 let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
                     .ok_or(A02Error::NotFound)?;
                 tx.commit()?;
@@ -1860,15 +1878,26 @@ impl A02Session {
                             AND state IN ('unconfirmed', 'returned_to_draft')",
                         params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                     )?;
-                    assert_single_change(changed, "reconcile_unconfirmed confirm")?;
+                    if changed != 0 {
+                        assert_single_change(changed, "reconcile_unconfirmed confirm")?;
+                    }
                     tx.commit()?;
-                    return self.read_settlement(
+                    let settled = self.read_settlement(
                         conn,
                         queue_id,
                         &operation_id,
                         now_ms,
                         &sender_mailbox_id,
-                    );
+                    )?;
+                    // A concurrent lookup can settle this operation while we
+                    // are in transport. Accept only an exact receipt replay.
+                    if settled.state != A02OutboxState::Confirmed
+                        || settled.receipt_id.as_ref() != Some(&receipt_id)
+                        || settled.attachment_digest != attachment_digest
+                    {
+                        return Err(A02Error::Integrity("conflicting receipt".into()));
+                    }
+                    return Ok(settled);
                 }
                 other => {
                     let _active = self.unlocked_guard()?;
@@ -2114,6 +2143,54 @@ mod tests {
         };
         session.save_draft(&draft, 2).unwrap();
         (session, guard)
+    }
+
+    #[test]
+    fn a02_draft_and_attachments_share_a_snapshot_across_wal_edits() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, guard) = draft_session(&dir);
+        let original = reader.get_draft("draft", 2).unwrap().unwrap();
+        let other = OfflineCore::for_shell(guard);
+        let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        other
+            .open_store("mail".into(), path, "standard".into())
+            .unwrap();
+        let mut writer = A02Session::open(other, &reader.owner_id, "7");
+        assert_eq!(writer.unlock(2).unwrap(), A01AccessState::Allowed);
+        let edit = A02DraftInput {
+            draft_id: "draft".into(),
+            sender_mailbox_id: "sender".into(),
+            to_addrs: original.to_addrs.clone(),
+            subject: "edited".into(),
+            body_text: "edited body".into(),
+            attachments: vec![A02Attachment::new("a", "a.txt", "text/plain", vec![1])],
+        };
+        // Commit the edit after the parent SELECT, before the attachment SELECT.
+        reader
+            .with_store(|conn| {
+                let mut pending = Some(edit);
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if let AuthAction::Read {
+                        table_name: "a02_draft_attachments",
+                        ..
+                    } = ctx.action
+                    {
+                        if let Some(input) = pending.take() {
+                            writer.update_draft("draft", &input, 3).unwrap();
+                        }
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.get_draft("draft", 3).unwrap(), Some(original));
+        let edited = reader.get_draft("draft", 3).unwrap().unwrap();
+        assert_eq!(edited.revision, 2);
+        assert_eq!(edited.subject, "edited");
+        assert_eq!(edited.attachments.len(), 1);
     }
 
     #[test]
