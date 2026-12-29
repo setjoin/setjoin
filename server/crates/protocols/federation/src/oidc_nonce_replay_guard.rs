@@ -189,16 +189,21 @@ impl Client<'_> {
         if !provider.require_direct_user(user, session) {
             return Err(Denial::Ineligible);
         }
+        let refreshed = self.refresh(live.policy, capacity, now);
         if matches!(live.state, State::Quarantined) {
             return Err(Denial::Quarantined);
         }
-        live.policy.validate(self.held_floor, capacity)?;
+        refreshed
+    }
+
+    fn refresh(&mut self, policy: Policy, capacity: usize, now: i64) -> Result<(), Denial> {
+        policy.validate(self.held_floor, capacity)?;
         if !(self.last_now..=MAX_NOW).contains(&now) {
             return Err(Denial::InvalidTime);
         }
         // A valid authority snapshot tightens admission even if the subsequent
         // proof fails. Never reclaim evidence without advancing the clock.
-        self.held_floor = live.policy.max_skew_seconds;
+        self.held_floor = policy.max_skew_seconds;
         self.last_now = now;
         Ok(())
     }
@@ -1015,6 +1020,31 @@ mod tests {
             assert_eq!(g.clients[0].entries.len(), 1);
         }
         assert_eq!(submit(&mut g, &ticket, claims("n"), 100), Ok(()));
+    }
+
+    #[test]
+    fn quarantine_preserves_zero_skew_without_spending_nonce() {
+        let mut g = guard();
+        let ticket = issue(&mut g, "n", 100).unwrap();
+        let mut strict = LIVE;
+        strict.policy.max_skew_seconds = 0;
+        let paused = LiveClient {
+            state: State::Quarantined,
+            ..strict
+        };
+        let bytes = serde_json::to_vec(&claims("n")).unwrap();
+        assert_eq!(
+            g.consume(&USER, &paused, &ticket, &token(&bytes), 100),
+            Err(Denial::Quarantined)
+        );
+        assert_eq!(
+            submit(&mut g, &ticket, claims("n"), 101),
+            Err(Denial::InvalidPolicy)
+        );
+        assert_eq!(
+            g.consume(&USER, &strict, &ticket, &token(&bytes), 101),
+            Ok(())
+        );
     }
 
     #[test]

@@ -382,10 +382,11 @@ impl<'a, P: RelayStateProvider> SamlRelayStatePinGuard<'a, P> {
         }
         self.observe(live.binding, live.state)?;
         let owner = authorize(&self.provider, user, admin, self.binding.tenant_id)?;
+        let refreshed = self.refresh(live.policy, now);
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        self.refresh(live.policy, now)?;
+        refreshed?;
 
         let origin = self
             .held_floor
@@ -1192,6 +1193,28 @@ mod tests {
         assert_eq!(consume(&mut g, LIVE, NEXT, 6), Err(Denial::InvalidState));
         assert_eq!(g.entries.len(), 1);
         assert_eq!(consume(&mut g, LIVE, third, 6), Ok(()));
+    }
+
+    #[test]
+    fn quarantine_preserves_origin_withdrawal_without_spending_other_tokens() {
+        let mut g = guard();
+        let other = Live {
+            origin: SECOND,
+            ..LIVE
+        };
+        issue(&mut g, LIVE, FIRST, 0).unwrap();
+        issue(&mut g, other, NEXT, 0).unwrap();
+        let paused = Live {
+            state: State::Quarantined,
+            policy: Policy::new(&[ORIGIN]),
+            ..LIVE
+        };
+        assert_eq!(consume(&mut g, paused, FIRST, 1), Err(Denial::Quarantined));
+        assert_eq!(
+            consume(&mut g, other, NEXT, 2),
+            Err(Denial::InvalidRedirect)
+        );
+        assert_eq!(consume(&mut g, LIVE, FIRST, 2), Ok(()));
     }
 
     #[test]

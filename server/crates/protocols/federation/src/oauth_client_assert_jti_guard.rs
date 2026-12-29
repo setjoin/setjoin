@@ -190,6 +190,32 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
+    fn refresh_limit(
+        &mut self,
+        assertion: &ClientAssertion<'_>,
+        endpoint: &str,
+        max_lifetime_seconds: i64,
+        now: i64,
+    ) -> Result<i64, Denial> {
+        if !(1..=self.held_floor).contains(&max_lifetime_seconds) {
+            return Err(Denial::InvalidPolicy);
+        }
+        if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
+            return Err(Denial::InvalidTime);
+        }
+        if assertion.aud != endpoint {
+            return Err(Denial::InvalidAssertion);
+        }
+        let ttl = lifetime(assertion.iat, assertion.exp)?;
+        if now < assertion.iat || now >= assertion.exp {
+            return Err(Denial::InvalidTime);
+        }
+        // A tighter trusted limit survives even a refusal for excessive TTL.
+        self.held_floor = max_lifetime_seconds;
+        self.last_now = now;
+        Ok(ttl)
+    }
+
     // Visit every occupied slot and compare full digests with CtOutput.
     fn find(&mut self, provider: &impl DpopProvider, digest: [u8; 32]) -> Option<&mut Spent> {
         let mut found = None;
@@ -375,25 +401,11 @@ impl<'a, P: DpopProvider> OAuthClientAssertJtiGuard<'a, P> {
         {
             return Err(Denial::Replay);
         }
+        let ttl = client.refresh_limit(assertion, endpoint, max_lifetime_seconds, now);
         if live.quarantined {
             return Err(Denial::Quarantined);
         }
-        if !(1..=client.held_floor).contains(&max_lifetime_seconds) {
-            return Err(Denial::InvalidPolicy);
-        }
-        if !(client.last_now..=MAX_UNIX_SECONDS).contains(&now) {
-            return Err(Denial::InvalidTime);
-        }
-        if assertion.aud != endpoint {
-            return Err(Denial::InvalidAssertion);
-        }
-        let ttl = lifetime(assertion.iat, assertion.exp)?;
-        if now < assertion.iat || now >= assertion.exp {
-            return Err(Denial::InvalidTime);
-        }
-        // A tighter trusted limit survives even a refusal for excessive TTL.
-        client.held_floor = max_lifetime_seconds;
-        client.last_now = now;
+        let ttl = ttl?;
         client.spent.retain(|entry| now < entry.until);
         client.sealed_until = None;
         if ttl > client.held_floor {
@@ -869,6 +881,19 @@ mod tests {
         })?;
         assert_eq!(guard(1).observe(&both), Err(Denial::Compromised));
         Ok(())
+    }
+
+    #[test]
+    fn quarantine_preserves_assertion_lifetime_limit_without_spending_jti() {
+        let mut g = guard(1);
+        let paused = Observation {
+            quarantined: true,
+            ..LIVE
+        };
+        assert_eq!(g.consume(&paused, &GOOD, 10, 100), Err(Denial::Quarantined));
+        assert_eq!(g.consume(&LIVE, &GOOD, 60, 101), Err(Denial::InvalidPolicy));
+        assert_eq!(g.consume(&LIVE, &GOOD, 10, 101), Err(Denial::InvalidTime));
+        assert_eq!(g.consume(&LIVE, &fresh(GOOD.jti, 101), 10, 101), Ok(()));
     }
 
     #[test]
