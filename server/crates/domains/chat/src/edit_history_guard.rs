@@ -325,9 +325,10 @@ impl EditHistoryGuard {
         grant: Grant<'_>,
         now_secs: i64,
     ) -> Result<Option<LiveMessage<'_>>, LedgerError> {
-        if actor(user)
-            .and_then(|actor| self.message.authorize(actor, grant, now_secs))
-            .is_err()
+        if now_secs < self.last_at_secs
+            || actor(user)
+                .and_then(|actor| self.message.authorize(actor, grant, now_secs))
+                .is_err()
         {
             return Ok(None);
         }
@@ -456,6 +457,10 @@ fn live_message(view: MemberView<'_>) -> Option<LiveMessage<'_>> {
 ///         }),
 ///         ..grant
 ///     };
+///     assert!(guard.member_view(&author, expired, 130)?.is_none());
+///     assert!(guard.member_view(&author, grant, 149)?.is_none());
+///     assert!(matches!(guard.member_view(&author, grant, 150)?,
+///         Some(LiveMessage { revision: 2, body: " exact " })));
 ///     for hidden in [other, Grant { history: None, ..grant }, rejoined, gap, expired] {
 ///         assert!(guard.member_view(&author, hidden, 160)?.is_none());
 ///         let attempt = Write { grant: hidden, expected_revision: 99, ..late };
