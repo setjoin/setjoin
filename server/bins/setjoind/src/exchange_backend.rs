@@ -1335,25 +1335,7 @@ impl AccountHost {
                 Value::Object(changes.clone()),
             )
             .await?;
-        if matches!(operation, items::Operation::UpdateItem) {
-            return committed_updates(mailbox_id, actions, &changes, &result);
-        }
-        Ok(batch::BatchResults::Status(
-            actions
-                .iter()
-                .map(|action| {
-                    if !changes.contains_key(action.id) {
-                        Err(items::ItemError::InvalidUpdate)
-                    } else if result["updated"].get(action.id).is_some() {
-                        Ok(())
-                    } else if result["notUpdated"].get(action.id).is_some() {
-                        Err(items::ItemError::Internal)
-                    } else {
-                        Err(items::ItemError::InvalidChangeKey)
-                    }
-                })
-                .collect(),
-        ))
+        committed_updates(mailbox_id, actions, &changes, &result)
     }
 }
 
@@ -1363,6 +1345,14 @@ fn committed_updates(
     changes: &serde_json::Map<String, Value>,
     result: &Value,
 ) -> Result<batch::BatchResults, DispatchError> {
+    let operation = actions.first().ok_or(DispatchError::Forbidden)?.operation;
+    let project = |outcomes: batch::Outcomes<batch::UpdatedItem>| match operation {
+        items::Operation::UpdateItem => batch::BatchResults::Updated(outcomes),
+        _ => {
+            let statuses = outcomes.into_iter().map(|item| item.map(|_| ())).collect();
+            batch::BatchResults::Status(statuses)
+        }
+    };
     // A stale fence at lock time omits that ID from the reducer input.
     // If none matched, the statement returned {} without an audit or write.
     let mut outcomes: batch::Outcomes<batch::UpdatedItem> = actions
@@ -1376,7 +1366,7 @@ fn committed_updates(
         })
         .collect();
     if result.as_object().is_some_and(|object| object.is_empty()) {
-        return Ok(batch::BatchResults::Updated(outcomes));
+        return Ok(project(outcomes));
     }
 
     // Email/set includes a null value for each successful ID, even a no-op.
@@ -1418,7 +1408,7 @@ fn committed_updates(
             *outcome = Err(items::ItemError::Internal);
         }
     }
-    Ok(batch::BatchResults::Updated(outcomes))
+    Ok(project(outcomes))
 }
 
 fn instant(text: &str, offset_minutes: i16) -> Result<jiff::Timestamp, DispatchError> {
@@ -2162,7 +2152,10 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
 }
 
 fn email_revision(data: &Value) -> Option<i64> {
-    data["state"].as_str()?.parse().ok().filter(|&n| n >= 0)
+    let text = data["state"].as_str()?;
+    text.parse::<i64>()
+        .ok()
+        .filter(|&n| n >= 0 && n.to_string() == text)
 }
 
 enum MessageField<'a> {
@@ -2280,7 +2273,6 @@ impl GetItemShape {
         let revision = email_revision(&data).ok_or(unavailable)?;
         if data.as_object().ok_or(unavailable)?.len() != 4
             || data["accountId"] != mailbox.to_string()
-            || data["state"] != revision.to_string()
         {
             return Err(unavailable);
         }
@@ -2850,6 +2842,51 @@ mod tests {
     }
 
     #[test]
+    fn ews_move_and_trash_require_confirmed_status_receipts() {
+        let trash = items::FolderId::Distinguished("deleteditems".into());
+        for operation in [
+            items::Operation::MoveItem(trash),
+            items::Operation::DeleteItem(items::DeleteType::MoveToDeletedItems),
+        ] {
+            let actions = [items::Mutation {
+                mailbox_id: 42,
+                operation: &operation,
+                id: "13",
+                expected_change_key: "13-7",
+                updates: None,
+            }];
+            let changes = [("13".to_owned(), json!({"key":"13-7","name":"Trash"}))]
+                .into_iter()
+                .collect();
+            let project = |result: &Value| committed_updates(42, &actions, &changes, result);
+            let receipt = json!({
+                "accountId":"42", "oldState":"7", "newState":"8",
+                "updated":{"13":null}, "notUpdated":{}
+            });
+            assert!(matches!(
+                project(&receipt),
+                Ok(batch::BatchResults::Status(items)) if matches!(items.as_slice(), [Ok(())])
+            ));
+            assert!(matches!(
+                project(&json!({})),
+                Ok(batch::BatchResults::Status(items))
+                    if matches!(items.as_slice(), [Err(items::ItemError::InvalidChangeKey)])
+            ));
+            for (field, value) in [
+                ("accountId", json!("43")),
+                ("oldState", json!("6")),
+                ("newState", json!("6")),
+                ("updated", json!({"13":false})),
+                ("notUpdated", json!({"13":{"type":"notFound"}})),
+            ] {
+                let mut invalid = receipt.clone();
+                invalid[field] = value;
+                assert!(matches!(project(&invalid), Err(DispatchError::Unavailable)));
+            }
+        }
+    }
+
+    #[test]
     fn guid_selector_is_native_to_one_mailbox_and_never_replaces_an_anchor() {
         let guid = mailbox_guid(5, MailboxId::new(29).unwrap());
         assert_eq!(parse_nonzero_uuid(&guid).as_deref(), Some(guid.as_str()));
@@ -2939,7 +2976,10 @@ mod tests {
             email_revision(&json!({"state": "4294967296"})),
             Some(revision)
         );
-        assert_eq!(email_revision(&json!({"state": "-1"})), None);
+        assert_eq!(email_revision(&json!({"state": "0"})), Some(0));
+        for invalid in ["-1", "-0", "+7", "007", "9223372036854775808"] {
+            assert_eq!(email_revision(&json!({"state": invalid})), None);
+        }
         let key = item_sync_key(&[1; 32], 7, revision).unwrap();
         let codec = hierarchy::HierarchyCodec::new(17, &key).unwrap();
         let token = codec.encode_sync_state(100).unwrap();
