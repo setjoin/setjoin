@@ -84,7 +84,15 @@ def webmail(root, version):
     )
 
 
-def fixture(root, version=LAST, arch="amd64", asr=True):
+def fixture(
+    root,
+    version=LAST,
+    arch="amd64",
+    asr=True,
+    *,
+    channel="community",
+    schema_version=None,
+):
     for name in inventory.ASSETS:
         path = ROOT / name
         body = path.read_bytes() if path.exists() else b"#!/bin/bash\nexit 99\n"
@@ -95,11 +103,10 @@ def fixture(root, version=LAST, arch="amd64", asr=True):
     webmail(root, version)
     write(root / "sql/reducers/example.sql", b"SELECT 1;\n")
     reviews = {}
-    for i, impact in enumerate(
-        ("bootstrap", "additive", "destructive", "major", "additive"), 1
-    ):
-        if version == FIRST and i > 1:
-            break
+    impacts = ("bootstrap", "additive", "destructive", "major", "additive")
+    if schema_version is None:
+        schema_version = 1 if version == FIRST else len(impacts)
+    for i, impact in enumerate(impacts[:schema_version], 1):
         name = inventory.BASELINE if i == 1 else f"V{i:03d}__reviewed.sql"
         body = f"SELECT {i};\n".encode()
         write(root / "sql/dbschema" / name, body)
@@ -110,8 +117,8 @@ def fixture(root, version=LAST, arch="amd64", asr=True):
             }
     return {
         "schemaFloor": 1,
-        "channels": ["community"],
-        "advisoryChannel": "community",
+        "channels": [channel],
+        "advisoryChannel": channel,
         "publishedAt": timestamp(-1),
         "expiresAt": timestamp(1),
         "minimumFreeBytes": 100,
@@ -120,8 +127,8 @@ def fixture(root, version=LAST, arch="amd64", asr=True):
     }
 
 
-def package(root, version=LAST, arch="amd64", asr=True):
-    review = fixture(root, version, arch, asr)
+def package(root, version=LAST, arch="amd64", asr=True, **options):
+    review = fixture(root, version, arch, asr, **options)
     release, advisory = build.manifest(root, arch, SHA, version, "a" * 64, review)
     write(root / "release.json", release)
     write(root / "advisory.json", advisory)
@@ -487,11 +494,7 @@ class ServerRelease(unittest.TestCase):
         )
 
         patch_root = self.tmp / "patch"
-        review = fixture(patch_root)
-        for i in (3, 4, 5):
-            name = f"V{i:03d}__reviewed.sql"
-            (patch_root / "sql/dbschema" / name).unlink()
-            del review["migrations"][name]
+        review = fixture(patch_root, schema_version=2)
         patch, _ = build.manifest(patch_root, "amd64", SHA, LAST, "a" * 64, review)
         self.assertEqual(patch["schemaVersion"], 2)
         self.assertEqual(
@@ -567,23 +570,27 @@ class ServerRelease(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory mismatch"):
             formats.verify(self.root)
 
+    def signed_delivery(self, version, *, channel="community", schema_version=None):
+        root = self.tmp / version
+        release = package(root, version, channel=channel, schema_version=schema_version)
+        signed = self.tmp / (version + "-signed")
+        sign.sign_payload(root, signed, self.keys, self.private)
+        artifacts = self.tmp / (version + "-artifacts")
+        formats.build(signed, artifacts, [], self.keys)
+        for kind in ("deb", "rpm"):
+            write(
+                artifacts / delivery.filename(release, kind),
+                (version + kind).encode(),
+            )
+        sign.sign_index(signed, artifacts, IMAGES, self.keys, self.private)
+        return artifacts
+
     def test_pair_delivery_and_replay(self):
         state = self.tmp / "state"
         state.mkdir()
         deliveries = []
         for version in (FIRST, LAST):
-            root = self.tmp / version
-            release = package(root, version)
-            signed = self.tmp / (version + "-signed")
-            sign.sign_payload(root, signed, self.keys, self.private)
-            artifacts = self.tmp / (version + "-artifacts")
-            formats.build(signed, artifacts, [], self.keys)
-            for kind in ("deb", "rpm"):
-                write(
-                    artifacts / delivery.filename(release, kind),
-                    (version + kind).encode(),
-                )
-            sign.sign_index(signed, artifacts, IMAGES, self.keys, self.private)
+            artifacts = self.signed_delivery(version)
             deliveries.append(artifacts)
             index = delivery.admit(
                 artifacts, self.keys, "amd64", "community", "tar.gz", None, state
@@ -619,6 +626,104 @@ class ServerRelease(unittest.TestCase):
                 delivery.admit(last, self.keys, "amd64", "community", kind, None, state)
         self.assertEqual(mark.read_bytes(), accepted)
         self.assertEqual(len(list(state.glob("quarantine-*/rejection.json"))), 7)
+
+    def test_enterprise_offline_patch(self):
+        # ARCH-042, #772 story 6 and TRANSACTIONAL_RELEASE.md. Only the selected
+        # archive and its signed metadata travel to the offline host.
+        state = self.tmp / "state"
+        state.mkdir()
+        mark = state / "delivery-high-water.json"
+
+        def offline(version, schema_version):
+            artifacts = self.signed_delivery(
+                version, channel="enterprise", schema_version=schema_version
+            )
+            incoming = self.tmp / (version + "-offline")
+            incoming.mkdir(mode=0o700)
+            for name in ("release.json", "advisory.json", "delivery.json"):
+                for suffix in ("", ".sig"):
+                    path = name + suffix
+                    write(incoming / path, (artifacts / path).read_bytes(), 0o600)
+            archive = f"setjoin-{version}-amd64.tar.gz"
+            write(incoming / archive, (artifacts / archive).read_bytes(), 0o600)
+            return incoming
+
+        def admit(incoming, channel="enterprise"):
+            return delivery.admit(
+                incoming,
+                self.keys,
+                "amd64",
+                channel,
+                "tar.gz",
+                None,
+                state,
+                pending_path=self.tmp / ".package-pending",
+            )
+
+        def accept(incoming, version, schema_version):
+            index = admit(incoming)
+            manifest = (incoming / "release.json").read_bytes()
+            archive = (incoming / f"setjoin-{version}-amd64.tar.gz").read_bytes()
+            self.assertEqual(json.loads(manifest)["schemaVersion"], schema_version)
+            self.assertEqual(index["channel"], "enterprise")
+            self.assertEqual(index["version"], version)
+            self.assertEqual(
+                index["manifestSha256"], hashlib.sha256(manifest).hexdigest()
+            )
+            self.assertEqual(
+                index["sha256"]["tar.gz"], hashlib.sha256(archive).hexdigest()
+            )
+            self.assertEqual(
+                index, json.loads((incoming / "delivery.json").read_bytes())
+            )
+            self.assertEqual(json.loads(mark.read_bytes()), index)
+            return index
+
+        def reject(incoming, reason, channel="enterprise"):
+            before = mark.read_bytes()
+            receipts = set(state.glob("quarantine-*/rejection.json"))
+            with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                admit(incoming, channel)
+            self.assertEqual(mark.read_bytes(), before)
+            (receipt,) = set(state.glob("quarantine-*/rejection.json")) - receipts
+            self.assertEqual(
+                json.loads(receipt.read_bytes()),
+                {
+                    "reason": "delivery verification failed",
+                    "deliverySha256": hashlib.sha256(
+                        (incoming / "delivery.json").read_bytes()
+                    ).hexdigest(),
+                },
+            )
+
+        # Crossing 9 -> 10 distinguishes numeric patch ordering from string order.
+        initial = offline("2027.10.9", 1)
+        update = offline("2027.10.10", 2)
+        accept(initial, "2027.10.9", 1)
+        reject(update, "package identity mismatch", "community")
+
+        incomplete = shutil.copytree(update, self.tmp / "incomplete")
+        signatures = incomplete / "delivery.json.sig"
+        write(signatures, json.loads(signatures.read_bytes())[:1], 0o600)
+        reject(incomplete, "signer count")
+
+        stale = shutil.copytree(update, self.tmp / "stale")
+        for name in ("advisory.json", "advisory.json.sig"):
+            shutil.copyfile(initial / name, stale / name)
+        reject(stale, "advisory identity mismatch")
+
+        mixed = shutil.copytree(update, self.tmp / "mixed")
+        shutil.copyfile(
+            initial / "setjoin-2027.10.9-amd64.tar.gz",
+            mixed / "setjoin-2027.10.10-amd64.tar.gz",
+        )
+        reject(mixed, "transport mismatch")
+
+        accepted = accept(update, "2027.10.10", 2)
+        saved = mark.read_bytes()
+        self.assertEqual(admit(update), accepted)
+        self.assertEqual(mark.read_bytes(), saved)
+        reject(initial, "downgrade or same-version equivocation")
 
     def test_delivery_state_under_private_umask(self):
         previous = os.umask(0o077)
