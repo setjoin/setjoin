@@ -44,7 +44,7 @@ pub enum GrantError {
 }
 
 impl PlaybackPolicy {
-    fn check(&self, issued_at_secs: i64) -> Result<(), GrantError> {
+    pub(super) fn check(&self, issued_at_secs: i64) -> Result<(), GrantError> {
         let binding = self.binding;
         let epochs = [
             binding.watermark_epoch,

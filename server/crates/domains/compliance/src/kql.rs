@@ -279,6 +279,18 @@ fn parameter(values: &mut Vec<String>, value: &str) -> String {
     values.push(value.into());
     format!("($1::text[])[{}]", values.len())
 }
+
+pub(crate) fn address_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            literal.push('\\');
+        }
+        literal.push(c);
+    }
+    literal
+}
+
 fn compile(expr: &Expr, values: &mut Vec<String>) -> String {
     let mut parts = Vec::new();
     for t in &expr.terms {
@@ -298,7 +310,8 @@ fn compile(expr: &Expr, values: &mut Vec<String>) -> String {
                         "mb.email"
                     };
                     let op = if t.negate { "NOT ILIKE" } else { "ILIKE" };
-                    format!("{column} {op} '%' || {} || '%'", parameter(values, &t.text))
+                    let arg = parameter(values, &address_literal(&t.text));
+                    format!("{column} {op} '%' || {arg} || '%'")
                 }
                 "subject" | "body" => {
                     let column = if t.field == "subject" {
@@ -448,6 +461,14 @@ mod tests {
             p.sql,
             "(m.from_addr ILIKE '%' || ($1::text[])[1] || '%' OR NOT (mb.email ILIKE '%' || ($1::text[])[2] || '%'))"
         );
+    }
+
+    #[test]
+    fn address_filters_treat_like_metacharacters_as_literals() {
+        let p = parse(r#"mailbox:a_b@example.test NOT from:"a%\\_b" subject:a_b"#).unwrap();
+        assert_eq!(p.values, [r"a\_b@example.test", r"a\%\\\_b", "a_b"]);
+        let plain = parse("mailbox:alice NOT from:bob subject:notes").unwrap();
+        assert_eq!(p.sql, plain.sql);
     }
 
     #[test]

@@ -77,12 +77,18 @@ impl Policy {
         }
         // Bound a repeated primary by the bytes the other primaries can occupy.
         let smallest = exported.saturating_sub((primaries - 1) * MAX_ITEM_BYTES);
-        let largest = MAX_ITEM_BYTES.min(exported - primaries.saturating_sub(2));
+        let other_nonempty = primaries.saturating_sub(2);
+        let mut largest = MAX_ITEM_BYTES.min(exported - other_nonempty);
+        if format == Format::Eml {
+            // Each other nonempty primary needs at least one whole chunk.
+            if primaries > chunks + 1 {
+                return Err(Error::InvalidBundle);
+            }
+            largest = largest.min((chunks - other_nonempty) * MAX_CHUNK_BYTES);
+        }
         let duplicate_bytes = inventory.logical_bytes - exported;
         if !(chunks..=chunks * MAX_CHUNK_BYTES).contains(&summary.bundle_bytes)
             || !(duplicates * smallest..=duplicates * largest).contains(&duplicate_bytes)
-            // EML files cannot share chunks. Only one primary can be empty.
-            || (format == Format::Eml && inventory.primary_count > summary.chunk_count + 1)
         {
             return Err(Error::InvalidBundle);
         }
@@ -847,6 +853,27 @@ mod tests {
         assert_eq!(POLICY.check_summary(Format::Pst, summary), invalid);
         summary.inventory.logical_bytes += 1;
         assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+    }
+
+    #[test]
+    fn eml_duplicate_must_fit_the_chunks_left_for_its_primary() {
+        let mut summary = SUMMARY;
+        summary.inventory.item_count = 4;
+        summary.inventory.primary_count = 3;
+        summary.inventory.duplicate_count = 1;
+        summary.inventory.exported_bytes = MAX_CHUNK_BYTES + 2;
+        summary.bundle_bytes = summary.inventory.exported_bytes;
+        summary.chunk_count = 2;
+        summary.inventory.logical_bytes = summary.bundle_bytes + MAX_CHUNK_BYTES;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
+        summary.inventory.logical_bytes += 1;
+        assert_eq!(
+            POLICY.check_summary(Format::Eml, summary),
+            Err(Error::InvalidBundle)
+        );
+        assert_eq!(POLICY.check_summary(Format::Pst, summary), Ok(()));
+        summary.chunk_count = 3;
+        assert_eq!(POLICY.check_summary(Format::Eml, summary), Ok(()));
     }
 
     #[test]

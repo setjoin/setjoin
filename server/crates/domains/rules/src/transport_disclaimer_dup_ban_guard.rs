@@ -326,9 +326,16 @@ impl Guard {
         }
 
         let id = request.scope.message_id;
+        // A shared notice binds every rule that accepted it, even across generations.
+        let rule_id = self.binding.rule_id;
+        let assigned = message.rule_stamps.get(&rule_id).copied();
+        if assigned.is_some_and(|i| message.stack.get(i).is_none_or(|stamp| stamp.pin != pin)) {
+            return Err(Denial::ReplayConflict);
+        }
         if let Some(record) = self.replay.get_mut(&id) {
             let index = record.depth.checked_sub(1).ok_or(Denial::ReplayConflict)?;
-            if record.expires_at != message.expires_at
+            if assigned.is_none()
+                || record.expires_at != message.expires_at
                 || message
                     .stack
                     .get(index)
@@ -347,28 +354,33 @@ impl Guard {
         }
         // A different rule can require the same exact notice. Changing a
         // rule's notice mid-delivery must never stack a second version.
-        let mut present = false;
-        for stamp in &message.stack {
-            let same = stamp.pin == pin;
-            if stamp.rule_id == self.binding.rule_id && !same {
-                return Err(Denial::ReplayConflict);
-            }
-            present |= same;
-        }
-        if !present && count >= floor.max_stack {
+        let present = message.stack.iter().position(|stamp| stamp.pin == pin);
+        if present.is_none() && count >= floor.max_stack {
             return Err(Denial::StackLimit);
         }
         if self.replay.len() >= MAX_REPLAYS {
             return Err(Denial::Capacity);
         }
         self.replay.try_reserve(1).map_err(|_| Denial::Capacity)?;
-        let (outcome, tail) = if present {
+        if assigned.is_none() {
+            if message.rule_stamps.len() >= crate::rule_eval_budget::MAX_RULES {
+                return Err(Denial::Capacity);
+            }
+            message
+                .rule_stamps
+                .try_reserve(1)
+                .map_err(|_| Denial::Capacity)?;
+        }
+        let (outcome, tail) = if present.is_some() {
             let last = message.stack.last().ok_or(Denial::InvalidHistory)?;
             (Outcome::AlreadyPresent, last.tail.clone())
         } else {
             let tail = message.append(request, pin, floor.max_body_bytes)?;
             (Outcome::Inserted, tail)
         };
+        message
+            .rule_stamps
+            .insert(rule_id, present.unwrap_or(count));
         self.replay.insert(
             id,
             Replay {
@@ -384,7 +396,6 @@ impl Guard {
 // Only append can mint stamps. No wire marker or caller-provided digest
 // qualifies as evidence. Each link commits to the exact preceding stack.
 struct Stamp {
-    rule_id: i64,
     pin: CtOutput<Sha256>,
     tail: CtOutput<Sha256>,
 }
@@ -395,6 +406,7 @@ pub struct Message {
     expires_at: i64,
     body: String,
     stack: Vec<Stamp>,
+    rule_stamps: HashMap<i64, usize>,
 }
 
 impl Message {
@@ -406,6 +418,7 @@ impl Message {
             expires_at,
             body,
             stack: Vec::new(),
+            rule_stamps: HashMap::new(),
         }
     }
 
@@ -465,7 +478,6 @@ impl Message {
         self.body.push_str(separator);
         self.body.push_str(request.disclaimer);
         self.stack.push(Stamp {
-            rule_id: request.binding.rule_id,
             pin,
             tail: tail.clone(),
         });
@@ -1227,6 +1239,39 @@ mod tests {
         };
         assert_eq!(run(&mut g, tight, two, &mut m, 2), Err(StackLimit));
         assert_eq!(run(&mut g, live(), two, &mut m, 2), Err(StackLimit));
+    }
+
+    #[test]
+    fn shared_notice_cannot_change_when_the_sharing_rule_is_revised() {
+        let mut m = mail();
+        assert_eq!(run(&mut guard(), live(), REQUEST, &mut m, 0), Ok(Inserted));
+        let mut binding = Binding {
+            rule_id: 32,
+            ..BINDING
+        };
+        for (generation, disclaimer, expected) in [
+            (3, TEMPLATE, Ok(AlreadyPresent)),
+            (4, "Changed", Err(ReplayConflict)),
+            (5, TEMPLATE, Ok(AlreadyPresent)),
+        ] {
+            binding.generation = Generation(generation);
+            let limits = policy(disclaimer);
+            let mut g = Guard::new(binding, limits).unwrap();
+            let state = Snapshot {
+                binding,
+                policy: Some(limits),
+                ..live()
+            };
+            let request = Request {
+                binding,
+                disclaimer,
+                ..RETRY
+            };
+            assert_eq!(run(&mut g, state, request, &mut m, 1), expected);
+            assert_eq!(g.replay.is_empty(), expected.is_err());
+            assert_eq!(m.stack.len(), 1);
+            assert_eq!(m.body(), "body\r\nLegal");
+        }
     }
 
     #[test]

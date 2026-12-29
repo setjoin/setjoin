@@ -2,9 +2,6 @@
 //! from one snapshot, never request-provided identities, reports or URLs.
 //! No database writes, rule execution or unsubscribe requests occur here.
 
-use std::collections::BTreeSet;
-use std::time::Duration;
-
 use setjoin_authz::principals::{MailboxPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_edge_contract::generated::RuleReplayInput;
@@ -144,34 +141,12 @@ impl<'a> Review<'a> {
     /// with a sender on another thread also excludes that sender's lists.
     pub fn cleanup<'m>(&self, rows: &[Scoped<Delivery<'m>>]) -> Option<Cleanup<'_, 'm>> {
         let deliveries = self.rows(rows)?;
-        let mut subjects = hygiene::low_engagement(
+        let subjects = hygiene::low_engagement(
             self.snapshot.mailbox,
             self.snapshot.as_of,
             &deliveries,
             &self.dismissals,
         );
-        if subjects.is_empty() {
-            return None;
-        }
-        let recent = || {
-            deliveries.iter().filter(|row| {
-                self.snapshot
-                    .as_of
-                    .duration_since(row.message.received_at)
-                    .is_ok_and(|age| age <= Duration::from_secs(30 * 86_400))
-            })
-        };
-        let excluded: BTreeSet<_> = recent()
-            .filter(|row| {
-                row.opened || row.read || row.replied || row.safe_sender || row.contact || row.vip
-            })
-            .map(|row| row.message.from_addr)
-            .collect();
-        let blocked_lists: BTreeSet<_> = recent()
-            .filter(|row| excluded.contains(row.message.from_addr))
-            .filter_map(|row| row.message.list_id)
-            .collect();
-        subjects.retain(|key| !matches!(key, Subject::ListId(id) if blocked_lists.contains(id)));
         if subjects.is_empty() {
             return None;
         }
@@ -340,7 +315,7 @@ mod tests {
         ProtectedRuleMatch, RuleConditionGroup, RuleConditionLeaf, RuleConditionNode,
         RuleConditionOperator, RuleProtectionReason, RuleReplayMatch, RuleReplayResult,
     };
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     const DAY: Duration = Duration::from_secs(86_400);
     const TICK: Duration = Duration::from_micros(1);

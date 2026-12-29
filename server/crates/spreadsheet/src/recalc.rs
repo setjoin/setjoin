@@ -456,8 +456,8 @@ const COLLECT_WORK_BUDGET: usize = 10_000_000;
 /// Hard cap on dependency edges materialized in one graph build. It fails
 /// closed before overlapping whole-column/whole-row ranges can exhaust memory.
 const MAX_GRAPH_EDGES: usize = 1_000_000;
-/// Hard cumulative cap on reverse-index entries (`cell_rev`, `range_rev` and
-/// `name_dependents`) materialized in one graph build. It fails closed before
+/// Hard cumulative cap on reverse-index entries (values, formula text, ranges,
+/// names and tables) materialized in one graph build. It fails closed before
 /// millions of range entries can make incremental dirty scans quadratic.
 const MAX_REVERSE_INDEX_ENTRIES: usize = MAX_GRAPH_EDGES;
 /// Maximum region comparisons performed by one incremental dirty-selection
@@ -746,6 +746,7 @@ struct DependencyGraph {
     interner: NameInterner,
     node_by_cell: BTreeMap<(usize, CellAddr), usize>,
     cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
+    formula_text_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
     range_rev: BTreeMap<usize, Vec<(Region, usize)>>,
     name_dependents: BTreeMap<u32, Vec<usize>>,
     table_dependents: BTreeMap<String, Vec<usize>>,
@@ -898,9 +899,10 @@ impl ExpansionContext<'_> {
                     context_sheet,
                     self.caller_cell,
                 ) {
+                    let end = if output.in_formula_text { start } else { end };
                     output.record_region(Region {
                         sheet: target_sheet,
-                        formula_text_only: false,
+                        formula_text_only: output.in_formula_text,
                         row_start: start.row(),
                         row_end: end.row(),
                         column_start: start.column(),
@@ -988,7 +990,12 @@ impl ExpansionContext<'_> {
         match name {
             "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
             "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Recheck),
-            "FORMULATEXT" if matches!(args, [Expr::Reference(_)]) => {
+            "FORMULATEXT"
+                if matches!(
+                    args,
+                    [Expr::Reference(_) | Expr::StructuredRef(_) | Expr::Name(_)]
+                ) =>
+            {
                 output.in_formula_text = true;
                 self.collect_expression(&args[0], context_sheet, depth + 1, output)?;
                 output.in_formula_text = false;
@@ -1091,6 +1098,11 @@ impl ExpansionContext<'_> {
         if depth + 1 > MAX_FORMULA_DEPTH || self.name_stack.len() >= MAX_FORMULA_DEPTH {
             output.depth_exceeded = true;
             return Ok(());
+        }
+        // Match the evaluator's direct reference shortcut without caching a
+        // text-only expansion for other uses of the name.
+        if output.in_formula_text && matches!(program, Expr::Reference(_)) {
+            return self.collect_expression(program, context_sheet, depth + 1, output);
         }
         let key = (context_sheet, name_id);
         // Check caller-tainted expansions scoped to the active root stack
@@ -1354,6 +1366,7 @@ impl DependencyGraph {
         let mut expansions: BTreeMap<(usize, u32), Rc<NameExpansion>> = BTreeMap::new();
         let mut interner = NameInterner::new();
         let mut cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
+        let mut formula_text_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
         let mut range_rev: BTreeMap<usize, Vec<(Region, usize)>> = BTreeMap::new();
         let mut name_dependents: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         let mut table_dependents: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1405,16 +1418,22 @@ impl DependencyGraph {
                     used_tables,
                     ..
                 } = collected;
-                for region in regions {
+                for &region in &regions {
                     run.graph_checkpoint(context.collector.work, edge_count, reverse_entries)?;
                     if let Some(address) = region.single_cell() {
                         let key = (region.sheet, address);
                         charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
-                        cell_rev.entry(key).or_default().push(node_id);
-                        // A formula edit invalidates FORMULATEXT without a value dependency.
                         if region.formula_text_only {
+                            // A value read already covers edits to the same cell.
+                            if !regions.contains(&Region {
+                                formula_text_only: false,
+                                ..region
+                            }) {
+                                formula_text_rev.entry(key).or_default().push(node_id);
+                            }
                             continue;
                         }
+                        cell_rev.entry(key).or_default().push(node_id);
                         if let Some(dep_id) = node_by_cell.get(&key) {
                             context.collector.charge(1)?;
                             insert_graph_edge(
@@ -1575,6 +1594,7 @@ impl DependencyGraph {
             interner,
             node_by_cell,
             cell_rev,
+            formula_text_rev,
             range_rev,
             name_dependents,
             table_dependents,
@@ -1626,9 +1646,11 @@ impl DependencyGraph {
                 if let Some(id) = self.node_by_cell.get(&(sheet_index, address)) {
                     seed(*id, &mut dirty, &mut queue);
                 }
-                if let Some(ids) = self.cell_rev.get(&(sheet_index, address)) {
-                    for id in ids {
-                        seed(*id, &mut dirty, &mut queue);
+                for index in [&self.cell_rev, &self.formula_text_rev] {
+                    if let Some(ids) = index.get(&(sheet_index, address)) {
+                        for id in ids {
+                            seed(*id, &mut dirty, &mut queue);
+                        }
                     }
                 }
                 for anchor in state.spill.anchors_overlapping_cell(sheet_index, address) {
@@ -1780,7 +1802,7 @@ impl DependencyGraph {
                 affected.insert(id);
             }
         }
-        for ((sheet, address), node_ids) in &self.cell_rev {
+        for ((sheet, address), node_ids) in self.cell_rev.iter().chain(&self.formula_text_rev) {
             if *sheet != edited_sheet {
                 continue;
             }
@@ -1923,7 +1945,7 @@ pub(crate) fn visit_dependencies(
             "incomplete formula dependency graph".into(),
         ));
     }
-    for ((sheet, addr), consumers) in graph.cell_rev {
+    for ((sheet, addr), consumers) in graph.cell_rev.into_iter().chain(graph.formula_text_rev) {
         for id in consumers {
             visit(graph.nodes[id].key, sheet, addr, addr)?;
         }
@@ -3252,6 +3274,61 @@ mod tests {
         );
         book.set_formula(0, addr("A1"), "FORMULATEXT(A1)&A1")?;
         assert!(book.recalculate_incremental()?.has_cycles());
+        Ok(())
+    }
+
+    #[test]
+    fn formulatext_of_spill_ghost_only_tracks_authored_edits() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "SEQUENCE(1,2)+C1")?;
+        book.set_formula(0, addr("C1"), "IFNA(FORMULATEXT(B1),0)")?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(
+            book.spilled_value(0, addr("B1")),
+            Some(&CellValue::Number(2.0))
+        );
+
+        book.set_formula(0, addr("A1"), "SEQUENCE(1,2,10)+C1")?;
+        assert_eq!(book.recalculate_incremental()?.recalculated, 1);
+        assert_eq!(
+            book.spilled_value(0, addr("B1")),
+            Some(&CellValue::Number(11.0))
+        );
+
+        book.set_formula(0, addr("C1"), "IFNA(FORMULATEXT(B1),0)+B1")?;
+        let cycles = ["A1", "C1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, cycles);
+        Ok(())
+    }
+
+    #[test]
+    fn formulatext_reads_named_and_table_references_without_value_edges() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_defined_name("Here", "=$A$1:$A$2")?;
+        book.set_formula(0, addr("A1"), "FORMULATEXT(Here)")?;
+        book.set_cell_value(0, addr("B1"), CellValue::Text("Item".into()))?;
+        book.add_table(0, "Catalog", addr("B1"), addr("B3"), 1, 0, false)?;
+        book.set_formula(0, addr("B2"), "FORMULATEXT(Catalog[Item])")?;
+        assert!(!book.recalculate()?.has_cycles());
+        for (cell, formula) in [
+            ("A1", "=FORMULATEXT(Here)"),
+            ("B2", "=FORMULATEXT(Catalog[Item])"),
+        ] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&CellValue::Text(formula.into()))
+            );
+        }
+
+        book.set_defined_name("Here", "=$B$2")?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Text("=FORMULATEXT(Catalog[Item])".into()))
+        );
         Ok(())
     }
 

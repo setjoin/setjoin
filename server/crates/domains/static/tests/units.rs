@@ -84,6 +84,14 @@ fn metrics_auth_matches_the_three_go_postures() {
 }
 
 #[test]
+fn transition_count_and_age_exclude_the_same_terminal_states() {
+    let sql = setjoin_static::sql::METRICS_IDENTITY.sql;
+    let predicate =
+        "FROM identity_transitions WHERE state NOT IN ('completed','rolled_back','cancelled','expired')";
+    assert_eq!(sql.matches(predicate).count(), 2);
+}
+
+#[test]
 fn discovery_quotes_json_without_html_escaping_or_reordering() {
     let config = wellknown::SetJoinConfig {
         crypto_profile: "自定义\"\\\n".into(),
@@ -174,6 +182,8 @@ fn malformed_weights_cannot_enable_identity_even_for_ranges() {
         for header in [
             "identity;q=0;q=1",
             "identity;q",
+            "identity;q =1",
+            "identity;q=\t1",
             "identity;q=1e-1",
             "identity;q=+1",
             "identity;q=0.0001",
@@ -181,7 +191,11 @@ fn malformed_weights_cannot_enable_identity_even_for_ranges() {
         ] {
             assert!(choose(&asset, header, range).is_none(), "{header}, {range}");
         }
-        for header in ["identity;q=0.001", "identity;Q=1.000"] {
+        for header in [
+            "identity;q=0.001",
+            "identity;Q=1.000",
+            "identity; \tQ=.4 \t",
+        ] {
             assert!(choose(&asset, header, range).is_some(), "{header}, {range}");
         }
     }
