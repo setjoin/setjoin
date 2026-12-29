@@ -147,9 +147,9 @@ pub async fn revoke(
     if id.is_empty() {
         return Err(OAuthError::new("invalid_client", "invalid authorization"));
     }
-    let client = client(exec, id)
+    let client = lookup_client(exec, id)
         .await
-        .map_err(|_| OAuthError::new("invalid_client", ""))?;
+        .map_err(ClientLookupError::token_error)?;
     if basic.is_some() || !password.is_empty() {
         if !secret(exec, id, password).await {
             return Err(OAuthError::new(
