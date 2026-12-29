@@ -184,7 +184,6 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
             || current.playlist.recording() != scope.recording
             || current.hold != LegalHold::Clear
             || current.grant_expires_at_secs <= 0
-            || request.exp_s > current.grant_expires_at_secs
         {
             return Err(Denied);
         }
@@ -199,6 +198,7 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         // Otherwise a clock rollback could resurrect an expired signature.
         self.last_now_secs = now_secs;
         if now_secs >= current.grant_expires_at_secs
+            || request.exp_s > current.grant_expires_at_secs
             || request.exp_s <= now_secs
             || request.exp_s > horizon
             || request.name.len() != "seg-00000000000000000000.m4s".len()
@@ -551,6 +551,24 @@ mod tests {
     }
 
     #[test]
+    fn expiry_beyond_grant_cannot_reopen_a_url_on_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: 250,
+            ..access(&playlist)
+        };
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        let beyond_grant = SegmentRequest {
+            exp_s: live.grant_expires_at_secs + 1,
+            ..request()
+        };
+        assert!(guard.sign(request(), live, 199).is_ok());
+        assert_eq!(guard.verify(beyond_grant, live, 200, TAG), Err(Denied));
+        assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+        assert!(guard.used.is_empty());
+    }
+
+    #[test]
     fn simultaneous_grant_and_url_expiry_survives_clock_rollback() {
         let playlist = manifest(LegalHold::Clear, 0xab);
         let live = SegmentAccess {
@@ -568,9 +586,9 @@ mod tests {
     fn checks_live_viewer_and_hold_before_signing_and_consuming() {
         let playlist = manifest(LegalHold::Clear, 0xab);
         let pinned = manifest(LegalHold::Active, 0xab);
-        let mut guard = Guard::new(1, &KEY).unwrap();
-        let tag = guard.sign(request(), access(&playlist), 100).unwrap();
         for case in 0..10 {
+            let mut guard = Guard::new(1, &KEY).unwrap();
+            let tag = guard.sign(request(), access(&playlist), 100).unwrap();
             let mut live = access(&playlist);
             match case {
                 0 => live.hold = LegalHold::Active,
@@ -590,7 +608,7 @@ mod tests {
                 Err(Denied)
             );
             assert!(guard.used.is_empty());
-            assert_eq!(guard.last_now_secs, 100);
+            assert_eq!(guard.last_now_secs, if case == 7 { 101 } else { 100 });
         }
     }
 
