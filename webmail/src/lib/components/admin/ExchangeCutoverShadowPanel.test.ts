@@ -126,6 +126,34 @@ describe('Exchange shadow migration', () => {
 		expect(review()).toBeDisabled();
 	});
 
+	it.each(['resolve', 'reject'] as const)('rejects a replayed early poll after switching runs while a fence change settles (%s)', async (outcome) => {
+		const { onFenceChange, rerender } = setup();
+		let settle!: () => void;
+		onFenceChange.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+			settle = outcome === 'resolve' ? resolve : reject;
+		}));
+		const earlyPoll: MigrationSnapshot = { ...snapshot };
+		const control = screen.getByRole('switch', { name: 'DAV' });
+		await fireEvent.click(control);
+		await rerender({ snapshot: earlyPoll });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for confirmation');
+		await rerender({ snapshot: { ...snapshot, runId: 'run-18' } });
+		settle();
+		await tick();
+		expect(review()).toBeEnabled();
+
+		await rerender({ snapshot: earlyPoll });
+		expect(screen.getByRole('status')).toHaveTextContent(outcome === 'resolve' ? 'Refresh the run' : 'Change unconfirmed');
+		expect(review()).toBeDisabled();
+		expect(control).toBeDisabled();
+		await fireEvent.click(control);
+		expect(onFenceChange).toHaveBeenCalledTimes(1);
+
+		await rerender({ snapshot: { ...earlyPoll } });
+		expect(control).toBeEnabled();
+		expect(review()).toBeEnabled();
+	});
+
 	it('blocks cutover while a fence removal is unconfirmed', async () => {
 		const { onFenceChange } = setup();
 		onFenceChange.mockRejectedValueOnce(new Error('private detail'));
@@ -197,6 +225,27 @@ describe('Dual signoff', () => {
 		expect(await screen.findByText(/Cutover requested/)).toHaveAttribute('role', 'status');
 		await rerender({ snapshot: { ...snapshot } });
 		expect(review()).toBeDisabled();
+	});
+
+	it('retains pending and submitted cutovers when another checkpoint also writes', async () => {
+		const { onCutover, onFenceChange, rerender } = setup();
+		let resolve!: () => void;
+		onCutover.mockReturnValueOnce(new Promise<void>((done) => { resolve = done; }));
+		await fireEvent.click(review());
+		await sign();
+		await fireEvent.click(button('Confirm cutover'));
+
+		await rerender({ snapshot: { ...snapshot, authorityEpoch: 43 } });
+		await fireEvent.click(screen.getByRole('switch', { name: 'DAV' }));
+		expect(onFenceChange).toHaveBeenCalledTimes(1);
+		await rerender({ snapshot });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for confirmation');
+		expect(review()).toBeDisabled();
+		resolve();
+		expect(await screen.findByText(/Cutover requested/)).toBeInTheDocument();
+		await rerender({ snapshot: { ...snapshot } });
+		expect(review()).toBeDisabled();
+		expect(onCutover).toHaveBeenCalledTimes(1);
 	});
 
 	it('requires fresh evidence after a rejected cutover and never retries automatically', async () => {
