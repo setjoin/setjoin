@@ -87,7 +87,7 @@ describe('inbox rule preview', () => {
 		expect(reviewInboxRules(scope, input)?.findings.map(item => item.kind))
 			.toEqual(['silent-external-forward', 'shadowed']);
 		expect(reviewInboxRules(scope, {
-			...input, dismissals: [{ scope, ruleId: 2, kind: 'shadowed' }]
+			...input, dismissals: [{ scope, ruleId: 2 }]
 		})?.findings).toEqual([{ kind: 'silent-external-forward', ruleId: 2, relatedRuleIds: [] }]);
 	});
 
