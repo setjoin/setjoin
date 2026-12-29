@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import Tabs from './Tabs.svelte';
 
 const items = [
@@ -25,6 +26,41 @@ describe('Tabs', () => {
 		expect(tabs[0]).toHaveAttribute('aria-selected', 'false');
 		expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
 		expect(tabs[2]).toHaveAttribute('aria-selected', 'false');
+	});
+
+	it('moves one Tab stop with arrows and Home/End without changing selection', async () => {
+		const onChange = vi.fn();
+		render(Tabs, { items, active: 'history', onChange });
+		const tabs = screen.getAllByRole('tab');
+		const stops = () => tabs.filter((tab) => tab.tabIndex === 0);
+		expect(stops()).toEqual([tabs[1]]);
+		let current = tabs[1];
+		current.focus();
+		for (const [key, next] of [
+			['End', tabs[2]], ['ArrowRight', tabs[0]], ['ArrowLeft', tabs[2]],
+			['ArrowLeft', tabs[1]], ['ArrowRight', tabs[2]], ['Home', tabs[0]]
+		] as const) {
+			expect(await fireEvent.keyDown(current, { key })).toBe(false);
+			expect(next).toHaveFocus();
+			expect(stops()).toEqual([next]);
+			current = next;
+		}
+		expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
+		expect(onChange).not.toHaveBeenCalled();
+		tabs[0].blur();
+		await tick();
+		expect(stops()).toEqual([tabs[1]]);
+	});
+
+	it('keeps a keyboard entry point when the selected tab disappears and ignores composition', async () => {
+		const { rerender } = render(Tabs, { items, active: 'settings' });
+		await rerender({ items: items.slice(0, 2) });
+		const [first, second] = screen.getAllByRole('tab');
+		expect(first.tabIndex).toBe(0);
+		expect(second.tabIndex).toBe(-1);
+		first.focus();
+		expect(await fireEvent.keyDown(first, { key: 'ArrowRight', isComposing: true })).toBe(true);
+		expect(first).toHaveFocus();
 	});
 
 	it('applies the active class to the active tab only', () => {
@@ -70,6 +106,9 @@ describe('Tabs', () => {
 		expect(activeTab).not.toBeDisabled();
 		expect(historyTab).toBeDisabled();
 		expect(settingsTab).toBeDisabled();
+		activeTab.focus();
+		expect(await fireEvent.keyDown(activeTab, { key: 'ArrowRight' })).toBe(true);
+		expect(activeTab).toHaveFocus();
 		await fireEvent.click(activeTab);
 		await fireEvent.click(historyTab);
 		await fireEvent.keyDown(historyTab, { key: 'Enter' });

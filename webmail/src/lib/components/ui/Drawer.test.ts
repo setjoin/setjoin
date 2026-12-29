@@ -149,6 +149,31 @@ describe('Drawer', () => {
 		expect(screen.getByText('report.pdf')).toBeTruthy();
 	});
 
+	it('keeps a static scroll body reachable in the overlay focus cycle and inline', async () => {
+		const { rerender } = render(Drawer, {
+			open: true,
+			title: 'Details',
+			mode: 'overlay',
+			onClose: vi.fn(),
+			children: createRawSnippet(() => ({ render: () => '<p>Read-only details</p>' })),
+		});
+		const region = screen.getByRole('region', { name: 'Details' });
+		expect(region).toHaveAttribute('tabindex', '0');
+		expect(region).toContainElement(screen.getByText('Read-only details'));
+		const close = screen.getByRole('button', { name: 'Close' });
+		close.focus();
+		await fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+		expect(region).toHaveFocus();
+		await fireEvent.keyDown(region, { key: 'Tab' });
+		expect(close).toHaveFocus();
+
+		await rerender({ mode: 'inline', ariaLabel: 'File details' });
+		const inline = screen.getByRole('region', { name: 'File details' });
+		expect(inline).toHaveAttribute('tabindex', '0');
+		inline.focus();
+		expect(inline).toHaveFocus();
+	});
+
 	it('in overlay mode traps Tab focus, closes on Escape, and restores focus to triggering control', async () => {
 		const trigger = document.createElement('button');
 		trigger.textContent = 'Open drawer';

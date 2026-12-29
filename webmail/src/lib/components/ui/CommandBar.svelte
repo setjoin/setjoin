@@ -180,9 +180,10 @@
 		slotEls[entry.id]?.querySelector<HTMLButtonElement>(selector)?.focus();
 	}
 
-	function ownsTarget(target: EventTarget | null): target is HTMLElement {
+	function ownsTarget(target: EventTarget | null): target is HTMLButtonElement {
 		return (
-			target instanceof HTMLElement &&
+			target instanceof HTMLButtonElement &&
+			target.closest('.sj-cmdbar__slot')?.firstElementChild?.contains(target) === true &&
 			target.closest('[role="toolbar"], [role="menu"], [role="dialog"]') === toolbarEl
 		);
 	}
@@ -291,6 +292,7 @@
 						active={item.active}
 						disabled={item.disabled}
 						tabindex={isTabStop ? 0 : -1}
+						aria-pressed={item.active}
 						aria-expanded={item.popover ? !!item.expanded : undefined}
 						onclick={item.onclick}
 					>
