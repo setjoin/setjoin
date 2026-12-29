@@ -1740,6 +1740,18 @@ fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> 
             Event::Eof => return (depth == 0 && saw_root).then_some(()).ok_or(()),
             _ => {}
         }
+        // Attribute parsing is lazy, including on elements the visitor ignores.
+        if let Event::Start(element) | Event::Empty(element) = &event {
+            for attribute in element.attributes() {
+                let attribute = attribute.map_err(|_| ())?;
+                if attribute.value.contains(&b'<') {
+                    return Err(());
+                }
+                // Use the same quick-xml compatibility alias as attributes().
+                #[allow(deprecated)]
+                let _ = attribute.unescape_value().map_err(|_| ())?;
+            }
+        }
         visit(&event)?;
         first_event = false;
     }
@@ -1759,8 +1771,12 @@ fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
             let attrs = attributes(element)?;
             let part = attr(&attrs, "partname").ok_or(())?;
             let content_type = attr(&attrs, "contenttype").ok_or(())?;
-            let key = part.trim().trim_start_matches('/').to_ascii_lowercase();
-            if key.is_empty()
+            let key = part
+                .trim()
+                .strip_prefix('/')
+                .ok_or(())?
+                .to_ascii_lowercase();
+            if key.split('/').any(|s| matches!(s, "" | "." | ".."))
                 || content_types
                     .overrides
                     .insert(key, content_type.trim().to_ascii_lowercase())
@@ -1841,15 +1857,15 @@ fn normalize_part_target(raw: &str) -> Option<String> {
     while let Some(rest) = value.strip_prefix("./") {
         value = rest;
     }
-    if value.is_empty() || value.contains('\\') || value.contains('\0') {
+    if value.is_empty() || value.ends_with("/.") || value.contains('\\') || value.contains('\0') {
         return None;
     }
     let mut parts = Vec::new();
     for segment in value.split('/') {
-        if segment.is_empty() || segment == "." {
+        if segment == "." {
             continue;
         }
-        if segment == ".." {
+        if segment.is_empty() || segment == ".." {
             return None;
         }
         parts.push(segment);

@@ -2216,6 +2216,26 @@ fn xml_entity_smuggling_in_attributes_and_bool_text_is_resolved() {
 }
 
 #[test]
+fn ordinary_word_elements_require_well_formed_attributes() {
+    let assess = |body: &str| {
+        let xml =
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body>{body}</w:body></w:document>"#);
+        run("attributes.docx", &docx_with_main(xml.as_bytes()))
+    };
+    assert_eq!(
+        assess(r#"<w:p label="a &lt; b &amp; c"/>"#).outcome,
+        AdmissionOutcome::Editable
+    );
+    for body in [
+        r#"<w:p label="&bogus;"/>"#,
+        r#"<w:p label="a < b"></w:p>"#,
+        r#"<w:p label="one" label="two"/>"#,
+    ] {
+        assert_blocked(&assess(body), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn malformed_xml_entities_fail_closed_as_invalid_xml() {
     let bad_attribute =
         docx_with_settings(r#"<w:documentProtection w:edit="readOnly" w:enforcement="&bogus;"/>"#);
@@ -2393,6 +2413,27 @@ fn duplicate_content_type_defaults_cannot_hide_active_content() {
 }
 
 #[test]
+fn content_type_overrides_require_absolute_part_names() {
+    for part in [
+        "word/document.xml",
+        "//word/document.xml",
+        "/word//document.xml",
+        "/word/./document.xml",
+        "/word/../document.xml",
+    ] {
+        let types = format!(
+            r#"<Types xmlns="{CT_NS}"><Override PartName="{part}" ContentType="{WORD_CT}"/></Types>"#
+        );
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types.into_bytes()),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        assert_blocked(&run("override.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn main_part_requires_one_recognized_internal_office_relationship() {
     let assess = |links: &str, main: Vec<u8>| {
         let rels = format!(r#"<Relationships xmlns="{PKG_REL_NS}">{links}</Relationships>"#);
@@ -2433,18 +2474,29 @@ fn main_part_requires_one_recognized_internal_office_relationship() {
 
 #[test]
 fn main_part_target_edges_and_empty_zip_fail_closed() {
-    let traversal = zip(&[
-        (
-            "[Content_Types].xml".to_owned(),
-            content_types(&[("word/document.xml", WORD_CT)]),
-        ),
-        ("_rels/.rels".to_owned(), root_rels("../word/document.xml")),
-        ("word/document.xml".to_owned(), word_document()),
-    ]);
-    assert_blocked(
-        &run("traversal.docx", &traversal),
-        AdmissionReason::CorruptContent,
-    );
+    let assess = |target: &str| {
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml".to_owned(),
+                content_types(&[("word/document.xml", WORD_CT)]),
+            ),
+            ("_rels/.rels".to_owned(), root_rels(target)),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        run("target.docx", &bytes)
+    };
+    for target in ["/word/document.xml", "./word/document.xml"] {
+        assert_eq!(assess(target).outcome, AdmissionOutcome::Editable);
+    }
+    for target in [
+        "../word/document.xml",
+        "//word/document.xml",
+        "word//document.xml",
+        "word/document.xml/",
+        "word/document.xml/.",
+    ] {
+        assert_blocked(&assess(target), AdmissionReason::CorruptContent);
+    }
 
     let external_only = format!(
         r#"<?xml version="1.0"?><Relationships xmlns="{PKG_REL_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="https://example.invalid/document.xml" TargetMode="External"/></Relationships>"#
