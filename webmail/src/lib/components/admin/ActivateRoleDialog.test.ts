@@ -98,6 +98,29 @@ describe('ActivateRoleDialog', () => {
 		expect(refreshSession).toHaveBeenCalledOnce();
 	});
 
+	it('requires a recheck when activation expires during session refresh', async () => {
+		const expires = Date.now() + 60_000;
+		const request = vi.fn().mockResolvedValue(Response.json({
+			activatedUntil: new SvelteDate(expires).toISOString(), tokenRefreshRequired: true
+		}));
+		vi.stubGlobal('fetch', request);
+		const clock = vi.spyOn(Date, 'now');
+		const refreshSession = vi.fn(async () => { clock.mockReturnValue(expires); });
+		const onActivated = vi.fn();
+		const onRecheck = vi.fn();
+		try {
+			render(Dlg, { props: { role: role(), onClose: vi.fn(), onActivated, onRecheck, refreshSession } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+			expect(refreshSession).toHaveBeenCalledOnce();
+			expect(onActivated).not.toHaveBeenCalled();
+			expect(onRecheck).toHaveBeenCalledOnce();
+			expect(request).toHaveBeenCalledOnce();
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it('passes a pending decision to its consumer without refreshing capabilities', async () => {
 		const result = { status: 'pending_approval', pendingApproval: true };
 		const request = vi.fn().mockResolvedValue(new Response(JSON.stringify(result), { status: 202 }));

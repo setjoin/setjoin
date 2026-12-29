@@ -25,13 +25,14 @@
 	else); this component only renders the outcome.
 -->
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { derived as deriveStore } from 'svelte/store';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { authenticated, authInitializing } from '$lib/stores/auth';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type MeetToken } from '$lib/meet/api';
+	import { isMeetingCode } from '$lib/meet/links';
 	import {
 		CaptureDeviceError, DEFAULT_PREJOIN_CHOICE, PreJoinRoom, type MeetRoom, type PreJoinChoice,
 	} from '$lib/meet/room.svelte';
@@ -50,6 +51,7 @@
 	// A recheck can start and finish between renders. Each store transition retires the old attempt.
 	const authSnapshot = deriveStore([authInitializing, authenticated], ([checking, signedIn]) => ({ checking, signedIn }));
 	const authState = $derived($authSnapshot.checking ? 'checking' : $authSnapshot.signedIn ? 'signed-in' : 'guest');
+	const lobbyKey = $derived({ slug, auth: $authSnapshot });
 
 	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting' | 'device-error';
 	let view = $state<View>('form');
@@ -73,9 +75,8 @@
 
 	function currentAttempt() {
 		const id = attempt;
-		const target = slug;
-		const auth = $authSnapshot;
-		return () => id === attempt && target === slug && auth === $authSnapshot;
+		const key = lobbyKey;
+		return () => id === attempt && key === lobbyKey;
 	}
 
 	let room = $state<MeetRoom | null>(null);
@@ -93,25 +94,27 @@
 
 	// The same component can receive a new meeting link. Release the old
 	// attempt before accepting a different name or polling a different host.
-	$effect(() => {
-		void slug;
-		return () => {
-			leave();
-			displayName = '';
-		};
-	});
-
-	let prevKey: typeof $authSnapshot | undefined;
+	let prevKey: typeof lobbyKey | undefined;
 	$effect.pre(() => {
-		if (prevKey !== undefined && $authSnapshot !== prevKey) untrack(leave);
-		prevKey = $authSnapshot;
+		if (prevKey && prevKey !== lobbyKey) {
+			untrack(leave);
+			if (prevKey.slug !== slug) displayName = '';
+		}
+		prevKey = lobbyKey;
 	});
+	onDestroy(leave);
+
+	function currentGuest(): boolean {
+		return prevKey === lobbyKey && authState === 'guest' && isMeetingCode(slug);
+	}
 
 	$effect(() => {
-		if (authState === 'signed-in' && slug) void redirectToMeeting();
+		const { checking, signedIn } = $authSnapshot;
+		if (!checking && signedIn && isMeetingCode(slug)) untrack(() => void redirectToMeeting());
 	});
 
 	async function redirectToMeeting() {
+		if (prevKey !== lobbyKey || authState !== 'signed-in' || !isMeetingCode(slug)) return;
 		const current = currentAttempt();
 		redirectFailed = false;
 		try {
@@ -131,7 +134,8 @@
 		const res = await meetApi.guestJoinRequest(slug, name);
 		// Polling needs both credentials. An expired lobby also needs a new key to restart.
 		if (!Number.isSafeInteger(res?.requestId) || res.requestId <= 0 || res.requestId === previousId
-			|| typeof res.secret !== 'string' || !res.secret.trim()) {
+			|| typeof res.secret !== 'string' || !res.secret.trim()
+			|| new Headers({ [meetApi.LOBBY_SECRET_HEADER]: res.secret }).get(meetApi.LOBBY_SECRET_HEADER) !== res.secret) {
 			throw new Error('Invalid guest join response');
 		}
 		return res;
@@ -140,7 +144,7 @@
 	async function submitJoinRequest(e: Event): Promise<void> {
 		e.preventDefault();
 		const name = displayName.trim();
-		if (submitting || !name || view !== 'form' || authState !== 'guest') return;
+		if (submitting || !name || view !== 'form' || !currentGuest()) return;
 		attempt++;
 		const current = currentAttempt();
 		leftWaiting = false;
@@ -175,7 +179,7 @@
 	let pendingAdmittedToken = $state<MeetToken | null>(null);
 
 	function handleAdmitted(token: MeetToken, recordingActive: boolean, captionsOnAtAdmit: boolean, ccIdentity: string): void {
-		if (requestId === null) return;
+		if (requestId === null || !currentGuest()) return;
 		guestCaptionsOn = captionsOnAtAdmit;
 		guestCcIdentity = ccIdentity;
 		if (recordingActive) {
@@ -187,7 +191,7 @@
 	}
 
 	async function connectRoom(token: MeetToken): Promise<void> {
-		if (requestId === null || opening || authState !== 'guest') return;
+		if (requestId === null || opening || !currentGuest()) return;
 		const current = currentAttempt();
 		const choice = deviceChoice ?? DEFAULT_PREJOIN_CHOICE;
 		// B3 retro fix (design findings #4/#5): the admitted grant's own
@@ -243,7 +247,7 @@
 	// LobbyWaiting remounts and restarts its own pending/poll machine clean.
 	async function askAgain(): Promise<void> {
 		const name = displayName.trim();
-		if (!name || askAgainPending || view !== 'waiting' || authState !== 'guest') return;
+		if (!name || askAgainPending || view !== 'waiting' || !currentGuest()) return;
 		const current = currentAttempt();
 		askAgainPending = true;
 		askAgainError = '';
@@ -261,7 +265,7 @@
 	}
 
 	async function handlePostDisconnect(): Promise<void> {
-		if (requestId == null || reconciling || opening || authState !== 'guest') return;
+		if (requestId == null || reconciling || opening || !currentGuest()) return;
 		const current = currentAttempt();
 		reconciling = true;
 		const outcome = await classifyPostDisconnect(slug, requestId, secret);
@@ -346,7 +350,9 @@
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
 			<Card title={t('meet.guestJoin.heading')} headingLevel={1}>
-				{#if authState === 'signed-in' && redirectFailed}
+				{#if !isMeetingCode(slug)}
+					<p class="sj-guestjoin-error" role="alert">{t('meet.app.invalidLink')}</p>
+				{:else if authState === 'signed-in' && redirectFailed}
 					<p class="sj-guestjoin-error" role="alert">{t('common.error')}</p>
 					<Button variant="primary" onclick={redirectToMeeting}>{t('common.retry')}</Button>
 				{:else if authState !== 'guest'}

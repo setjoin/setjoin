@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
+import { composeStore } from '$lib/stores/compose';
+import { EmailActionStore } from '$lib/stores/emailActionStore.svelte';
 import type { Email } from '$lib/types/jmap';
 import Inbox from './+page.svelte';
 
@@ -17,6 +19,7 @@ const route = vi.hoisted(() => ({
 	tabs: vi.fn(),
 	mailWork: vi.fn(),
 	bundle: vi.fn(),
+	nudge: vi.fn(),
 	loadBundles: vi.fn(),
 	httpRequest: vi.fn(),
 	emailGet: vi.fn(),
@@ -76,7 +79,7 @@ vi.mock('$lib/components/ui', async importOriginal => ({
 vi.mock('$lib/components/NewsletterBundle.svelte', () => ({
 	default: (_anchor: unknown, props: unknown) => { route.bundle(props); return {}; },
 }));
-vi.mock('$lib/components/NudgeBanner.svelte', () => ({ default: () => ({}) }));
+vi.mock('$lib/components/NudgeBanner.svelte', () => ({ default: () => { route.nudge(); return {}; } }));
 vi.mock('$lib/components/OfflineStatus.svelte', () => ({ default: () => ({}) }));
 vi.mock('$lib/components/mail/MailSidebar.svelte', () => ({
 	default: (_anchor: unknown, props: unknown) => { route.sidebar(props); return {}; },
@@ -92,7 +95,12 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 	const { fromStore, writable } = await import('svelte/store');
 	return {
 		InboxStore: class {
-			view = 'inbox';
+			folder = fromStore(writable('inbox'));
+			get view() { return this.folder.current; }
+			set view(value: string) { this.folder.current = value; }
+			label = fromStore(writable<string | null>(null));
+			get tagFilter() { return this.label.current; }
+			set tagFilter(value: string | null) { this.label.current = value; }
 			otherTagId = 'other';
 			focusTab = 'focused';
 			setFocusTab(tab: string) {
@@ -106,6 +114,9 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 			query = fromStore(writable(''));
 			get rawSearch() { return this.query.current; }
 			set rawSearch(value: string) { this.query.current = value; }
+			applied = fromStore(writable(''));
+			get appliedSearch() { return this.applied.current; }
+			set appliedSearch(value: string) { this.applied.current = value; }
 			account = fromStore(writable<string | null>(null));
 			get accountOverride() { return this.account.current; }
 			set accountOverride(value: string | null) { this.account.current = value; }
@@ -156,6 +167,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
 	if (inbox) await unmount(inbox);
+	vi.restoreAllMocks();
 	inbox = undefined;
 	target.remove();
 });
@@ -319,6 +331,107 @@ it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mai
 	await pending;
 	expect(route.toast).not.toHaveBeenCalled();
 	expect(route.loadBundles).toHaveBeenCalledTimes(1);
+});
+
+it('distinguishes user labels named Drafts and Trash from system folders when opening mail', async () => {
+	const compose = vi.spyOn(composeStore, 'open').mockReturnValue(1);
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	store.mailboxes = [
+		{ id: 'label', name: 'Trash', role: 'trash', tagType: 'user' },
+		{ id: 'notes', name: 'Drafts', role: 'drafts', tagType: 'user' },
+		{ id: 'trash', role: 'trash', tagType: 'system' },
+		{ id: 'drafts', role: 'drafts', tagType: 'system' },
+	];
+	const { onOpen } = route.messageList.mock.lastCall?.[0].actions;
+	store.appliedSearch = 'in:Trash';
+	await onOpen({ id: 'deleted', keywords: { $draft: true }, mailboxIds: { trash: true } });
+	store.appliedSearch = 'tag:Drafts';
+	await onOpen({ id: 'ordinary', mailboxIds: { notes: true } });
+	expect(route.open.mock.calls.map(([email]) => email.id)).toEqual(['deleted', 'ordinary']);
+	expect(compose).not.toHaveBeenCalled();
+
+	store.view = 'trash';
+	store.appliedSearch = 'in:Drafts';
+	await onOpen({ id: 'editable', mailboxIds: { drafts: true, label: true } });
+	expect(compose).toHaveBeenCalledTimes(1);
+	expect(compose).toHaveBeenCalledWith({ draftId: 'editable' });
+});
+
+it('uses the search result location for the reading pane and Trash action under the Trash sidebar', async () => {
+	const dispatch = vi.spyOn(EmailActionStore.prototype, 'dispatch').mockResolvedValue(null);
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	store.view = 'trash';
+	store.selectedRole = 'trash';
+	store.mailboxes = [
+		{ id: 'label', name: 'Trash', role: 'trash', tagType: 'user' },
+		{ id: 'inbox', role: 'inbox', tagType: 'system' },
+		{ id: 'trash', role: 'trash', tagType: 'system' },
+	];
+	store.appliedSearch = 'in:Inbox';
+	const { onOpen, onTrash } = route.messageList.mock.lastCall?.[0].actions;
+	const result = { id: 'result', mailboxIds: { label: true, inbox: true } };
+	await onOpen(result);
+	await tick();
+	const pane = route.readingPane.mock.lastCall?.[0];
+	expect(pane.currentRole).toBe('inbox');
+	await pane.actions.onTrash();
+	expect(dispatch).toHaveBeenCalledWith({ type: 'trash', email: result }, expect.any(Function));
+	await onTrash({ id: 'deleted', mailboxIds: { trash: true } });
+	expect(dispatch).toHaveBeenCalledTimes(1);
+});
+
+it('does not carry the Sent role into tag results with a different or ambiguous location', async () => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	store.view = 'sent';
+	store.selectedRole = 'sent';
+	store.tagFilter = 'label';
+	store.mailboxes = [
+		{ id: 'label', name: 'Sent', role: 'sent', tagType: 'user' },
+		{ id: 'sent', role: 'sent', tagType: 'system' },
+		{ id: 'inbox', role: 'inbox', tagType: 'system' },
+	];
+	const { onOpen } = route.messageList.mock.lastCall?.[0].actions;
+	await onOpen({ id: 'received', mailboxIds: { label: true, inbox: true } });
+	await tick();
+	expect(route.readingPane.mock.lastCall?.[0].currentRole).toBe('inbox');
+	await onOpen({ id: 'conflict', mailboxIds: { label: true, sent: true, inbox: true } });
+	await tick();
+	expect(route.readingPane.mock.lastCall?.[0].currentRole).toBeNull();
+});
+
+it('keeps personal Inbox controls and recovery hidden until the displayed search clears', async () => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const list = route.messageList.mock.lastCall?.[0];
+	store.rawSearch = 'in:Sent';
+	store.appliedSearch = store.rawSearch;
+	await tick();
+	store.rawSearch = '';
+	await tick();
+	expect(route.bundle).toHaveBeenCalledTimes(1);
+	expect(route.nudge).toHaveBeenCalledTimes(1);
+	expect(list.onFocusTab).toBeUndefined();
+	expect(list.actions.onMoveFocus).toBeUndefined();
+
+	store.view = 'trash';
+	await tick();
+	expect(target.querySelector('a[href="/recover"]')).toBeNull();
+	store.appliedSearch = '';
+	await tick();
+	expect(target.querySelector('a[href="/recover"]')).toBeTruthy();
+	store.view = 'inbox';
+	await tick();
+	expect(route.bundle).toHaveBeenCalledTimes(2);
+	expect(route.nudge).toHaveBeenCalledTimes(2);
+	expect(list.onFocusTab).toBeTypeOf('function');
+	expect(list.actions.onMoveFocus).toBeTypeOf('function');
 });
 
 it('withdraws the personal focus action when switching to a shared Inbox', async () => {

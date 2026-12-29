@@ -266,6 +266,22 @@ describe('/office/powerpoint', () => {
 		expect(container).not.toHaveTextContent('Unlisted text');
 	});
 
+	it('preserves line breaks between a run and a field in the preview and slideshow', async () => {
+		const slide = slideXml(`<p:sp><p:txBody><a:p>
+			<a:r><a:t>2026</a:t></a:r><a:br/>
+			<a:fld id="{00000000-0000-0000-0000-000000000001}" type="slidenum"><a:t>1</a:t></a:fld>
+		</a:p></p:txBody></p:sp>`);
+		const contentBase64 = deckZip(slide, slideXml(''), slideXml(''));
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		render(PowerPoint);
+		const rail = await screen.findByRole('tablist', { name: 'Slides' });
+		expect(within(rail).getByRole('tab', { selected: true })).toHaveTextContent('2026 1');
+		await fireEvent.click(screen.getByRole('button', { name: 'Start slideshow' }));
+		const dialog = screen.getByRole('dialog', { name: 'Slideshow' });
+		const preview = within(dialog).getByRole('article', { name: 'Slide preview' });
+		expect(within(preview).getByRole('heading').textContent).toBe('2026\n1');
+	});
+
 	it('keeps extension paragraphs and run metadata out of slideshow text', async () => {
 		const slide = slideXml(`<p:sp><p:txBody><a:p>
 			<a:r><a:rPr><a:extLst><a:ext uri="urn:example"><a:t>Run metadata</a:t></a:ext></a:extLst></a:rPr><a:t>Results </a:t></a:r>

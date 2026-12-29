@@ -220,6 +220,59 @@ describe('ChatApp', () => {
 		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
 	});
 
+	it('ignores a retired conversation failure while the same actor’s new login is loading', async () => {
+		verified();
+		const late = Promise.withResolvers<never>();
+		const fresh = Promise.withResolvers<never>();
+		const load = vi.spyOn(chatStore, 'loadConversations')
+			.mockReturnValueOnce(late.promise).mockReturnValueOnce(fresh.promise);
+		render(ChatApp);
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+		endLogin();
+		verified();
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+
+		late.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('No channels yet')).toBeNull();
+
+		fresh.reject(refusal());
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+		expect(screen.getByText('No channels yet')).toBeVisible();
+	});
+
+	it('does not read a late conversation error after unmount', async () => {
+		const late = Promise.withResolvers<never>();
+		const load = vi.spyOn(chatStore, 'loadConversations').mockReturnValueOnce(late.promise);
+		const view = render(ChatApp);
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+		await view.unmount();
+		const detail = vi.fn(() => 'private details');
+		late.reject(Object.defineProperty(refusal(), 'detail', { get: detail }));
+		await tick();
+		expect(detail).not.toHaveBeenCalled();
+	});
+
+	it('discards channel selection and deep-link failures after a 401 retires chat', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const late = Promise.withResolvers<never>();
+		const jump = vi.spyOn(chatStore, 'openChannelAt').mockReturnValueOnce(late.promise);
+		const select = vi.spyOn(chatStore, 'openChannel').mockReturnValueOnce(late.promise);
+		render(ChatApp, { props: { deepLinkChannel: 7, deepLinkSeq: 42 } });
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(select).toHaveBeenCalledWith(1);
+
+		browseChannels.mockRejectedValueOnce(refusal(401));
+		await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+		await screen.findByText('No channels yet');
+		late.reject(refusal());
+		await tick();
+		expect(jump).toHaveBeenCalledExactlyOnceWith(7, 42);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('renders Waiting for access without member creation actions for a guest with zero memberships', async () => {
 		jmapSession.set({
 			isGuest: true,

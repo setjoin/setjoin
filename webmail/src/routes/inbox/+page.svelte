@@ -34,7 +34,7 @@
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { tagChangeConfirmed, type TagChange } from './tagReceipt';
-	import { tomorrowMorning } from '$lib/stores/tagHelpers';
+	import { isSystemLocation, tomorrowMorning } from '$lib/stores/tagHelpers';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
@@ -368,6 +368,15 @@
 
 	const selectedSource = $derived(store.selectedEmail && composeSource(store.selectedEmail.id, store));
 	const selectedPolicy = $derived(selectedSource && messagePolicy(selectedSource));
+	const readingRole = $derived.by(() => {
+		if (!store.appliedSearch && !store.tagFilter) return store.selectedRole;
+		const email = store.selectedEmail;
+		if (!email) return null;
+		const locations = store.mailboxes.filter(
+			(mailbox) => email.mailboxIds?.[mailbox.id] === true && isSystemLocation(mailbox),
+		);
+		return locations.length === 1 ? locations[0]?.role ?? null : null;
+	});
 
 	// The SINGLE compose-open gate: every compose entry point (Compose button,
 	// reply/reply-all/forward/resend/schedule-reply/vote, the 'c'/'r'/'a'/'f'
@@ -526,20 +535,16 @@
 	// ── Email selection + deep links ──
 	// ── B5 Newsletter bundles ──
 	// #13: bundles/Focused-Other are personal-only features — hidden in shared context.
-	let showBundles = $derived(
-		!localInbox && !inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
-	);
+	const unfiltered = $derived(!store.tagFilter && !store.rawSearch && !store.appliedSearch);
+	const plainInbox = $derived(!inSharedContext && store.view === 'inbox' && unfiltered);
+	let showBundles = $derived(!localInbox && plainInbox);
 
 	// #13 nudges: personal Inbox only (no tag/search) — the same personal-context gate as bundles.
-	let showNudges = $derived(
-		!localInbox && !inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
-	);
+	let showNudges = $derived(!localInbox && plainInbox);
 
 	// Focused/Other split tabs (V078): plain Inbox view only (no tag/search), and only
 	// once the account actually has an Other tag (absent on e.g. journal mailboxes).
-	let showFocusTabs = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch && !!store.otherTagId,
-	);
+	let showFocusTabs = $derived(plainInbox && !!store.otherTagId);
 
 	let newsletterSenders = $derived(
 		store.bundles.map(
@@ -605,14 +610,20 @@
 
 	let detailRead: { epoch: number; read: Promise<void> } | undefined;
 
+	function inTrash(email: Email) {
+		return (!store.appliedSearch && store.view === 'trash') || store.mailboxes.some(
+			(mailbox) => mailbox.role === 'trash' && isSystemLocation(mailbox) && email.mailboxIds?.[mailbox.id] === true,
+		);
+	}
+
 	async function openEmail(email: Email) {
 		if (cacheUnavailable || !mountedLogin() || store.accessRevoked || store.accountOverride !== mbxParam) return;
 		bundleEpoch++;
 		// A search or tag can override the sidebar view. Check the row itself.
 		const isDraft = email.keywords?.['$draft'] === true || store.mailboxes.some(
-			(mailbox) => mailbox.role === 'drafts' && email.mailboxIds?.[mailbox.id] === true,
+			(mailbox) => mailbox.role === 'drafts' && isSystemLocation(mailbox) && email.mailboxIds?.[mailbox.id] === true,
 		);
-		if (isDraft && sharedCanMutate && !localInbox && !store.isScheduled && store.view !== 'trash') {
+		if (isDraft && sharedCanMutate && !localInbox && !store.isScheduled && !inTrash(email)) {
 			const source = composeSource(email.id, store) ?? email;
 			if (!isCiphertext(source) && messagePolicy(source).kind === 'advisory') {
 				// A minimized editor may have unsaved changes and a new ID after autosave.
@@ -806,7 +817,7 @@
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
 		if (!guardMutate()) return;
-		if (store.selectedRole === 'trash') {
+		if (inTrash(target)) {
 			store.error = trashReviewMessage('already_in_trash');
 			return;
 		}
@@ -1238,7 +1249,7 @@
 		onCancelScheduled: store.isScheduled ? cancelScheduledEmail : undefined,
 		// Move-to-Focused/Other is an Inbox-view action (covers both tabs); other views
 		// (sent/trash/archive/search) have no focus split, so it's omitted there.
-		onMoveFocus: !inSharedContext && store.view === 'inbox' ? moveFocus : undefined,
+		onMoveFocus: plainInbox ? moveFocus : undefined,
 		// Swipe-tray Snooze (QoL #2) — same snoozeEmail the reading pane uses,
 		// just given the swiped row's own email instead of the selected one.
 		onSnooze: (email, date) => snoozeEmail(date, email),
@@ -1261,7 +1272,7 @@
 		onFollowUp: setFollowUp,
 		onCreateTask: inSharedContext ? undefined : createTaskFromEmail,
 		onBlockSender:
-			store.selectedRole !== 'spam' && store.selectedRole !== 'junk'
+			readingRole !== 'spam' && readingRole !== 'junk'
 				? () => blockSender()
 				: undefined,
 		onCreateRule: inSharedContext ? undefined : () => createRuleFromMessage(),
@@ -1905,7 +1916,7 @@
 					{/if}
 				</div>
 			{/if}
-			{#if !inSharedContext && store.view === 'trash' && !store.tagFilter && !store.rawSearch && $user?.hasMailbox && $user.accountType !== 'guest'}
+			{#if !inSharedContext && store.view === 'trash' && unfiltered && $user?.hasMailbox && $user.accountType !== 'guest'}
 				<a class="sj-inbox__recover" href="/recover">{t('deletedMail.title')}</a>
 			{/if}
 			{#if inSharedContext}
@@ -1976,7 +1987,7 @@
 							email={selectedSource ?? store.selectedEmail}
 							emails={threadWithListSensitivity(store.threadEmails, store.emails)}
 							mailboxes={store.mailboxes}
-							currentRole={store.selectedRole}
+							currentRole={readingRole}
 							quickSteps={inSharedContext ? [] : store.quickSteps}
 							applyingQuickStep={store.applyingQuickStep}
 							readReceiptPolicy={sharedCanSend && sharedCanMutate ? store.readReceiptPolicy : 'never'}

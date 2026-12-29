@@ -128,7 +128,22 @@
 		if (!body || body.parentElement !== root || root?.namespaceURI !== word || root.localName !== 'document') unavailable();
 		const elements = (root: Element | XMLDocument, tag: string) =>
 			Array.from(root.getElementsByTagNameNS(word, tag));
-		const textOf = (root: Element) => elements(root, 't').map(node => node.textContent).join('');
+		function runText(run: Element, tag = 't') {
+			return Array.from(run.children, item => {
+				if (item.namespaceURI !== word) return '';
+				if (item.localName === 'tab') return '\t';
+				if (item.localName === 'br' || item.localName === 'cr') return '\n';
+				return item.localName === tag ? item.textContent : '';
+			}).join('');
+		}
+		function textOf(root: Element, tag = 't') {
+			let text = '';
+			for (const node of elements(root, '*')) {
+				if (node.localName === 'p' && text) text += '\n';
+				if (node.localName === 'r') text += runText(node, tag);
+			}
+			return text;
+		}
 		const headings = [];
 		const blocks: DocxBlock[] = [];
 		let pageNumber = 1;
@@ -136,12 +151,7 @@
 			const style = elements(paragraph, 'pStyle')[0]?.getAttributeNS(word, 'val');
 			const level = Number(/^Heading([1-9])$/i.exec(style ?? '')?.[1]);
 			const runs = elements(paragraph, 'r').map(run => ({
-				text: Array.from(run.children, item => {
-					if (item.namespaceURI !== word) return '';
-					if (item.localName === 'tab') return '\t';
-					if (item.localName === 'br' || item.localName === 'cr') return '\n';
-					return item.localName === 't' ? item.textContent : '';
-				}).join(''),
+				text: runText(run),
 				bold: !!elements(run, 'b').length, italic: !!elements(run, 'i').length,
 				underline: !!elements(run, 'u').length
 			}));
@@ -162,7 +172,7 @@
 			if (node.localName === 'comment') {
 				items.push({ ...attribution, kind: 'comment', body: textOf(node), replies: [], resolved: false });
 			} else if (node.localName === 'del') {
-				items.push({ ...attribution, kind: 'deletion', text: elements(node, 'delText').map(n => n.textContent).join('') });
+				items.push({ ...attribution, kind: 'deletion', text: textOf(node, 'delText') });
 			} else items.push({ ...attribution, kind: 'insertion', text: textOf(node) });
 		}
 		const notes = (['footnote', 'endnote'] as const).flatMap(kind => {

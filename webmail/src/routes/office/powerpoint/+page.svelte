@@ -183,13 +183,14 @@
 					if (hidden.has(ancestor) || ancestor.localName === 'extLst' || ancestor.localName === 'AlternateContent') return false;
 				}
 				return true;
-			}).map(p =>
-				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't')).filter(text => {
-					const run = text.parentElement;
-					return run?.parentElement === p && run.namespaceURI === p.namespaceURI &&
-						(run.localName === 'r' || run.localName === 'fld');
-				}).map(text => text.textContent).join('')
-			).filter(line => line.trim());
+			}).map(p => Array.from(p.children, run => {
+				if (run.namespaceURI !== p.namespaceURI) return '';
+				if (run.localName === 'br') return '\n';
+				if (run.localName !== 'r' && run.localName !== 'fld') return '';
+				return Array.from(run.children, text =>
+					text.namespaceURI === p.namespaceURI && text.localName === 't' ? text.textContent : ''
+				).join('');
+			}).join('')).filter(line => line.trim());
 			const has = (tag: string) => slide.getElementsByTagNameNS('*', tag).length > 0;
 			const transition = has('transition');
 			const timing = has('timing');

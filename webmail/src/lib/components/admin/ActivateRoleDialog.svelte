@@ -101,18 +101,19 @@
 				onActivated(result);
 				return;
 			}
-			// A delayed receipt may already have expired. Recheck instead of resubmitting.
-			if (Date.parse(result.activatedUntil) <= Date.now()) {
+			const expires = Date.parse(result.activatedUntil);
+			// D6 cold-start: re-mint the token before the console is treated as active.
+			if (result.tokenRefreshRequired && expires > Date.now()) {
+				refreshing = true;
+				await refreshSession();
+				if (disposed || request !== generation) return;
+			}
+			if (!Number.isFinite(expires) || expires <= Date.now()) {
 				unconfirmed = true;
 				inlineError = t('admin.jit.activation_unconfirmed');
 				return;
 			}
-			// D6 cold-start: re-mint the token before the console is treated as active.
-			if (result.tokenRefreshRequired) {
-				refreshing = true;
-				await refreshSession();
-			}
-			if (!disposed && request === generation) onActivated(result);
+			onActivated(result);
 		} catch (e) {
 			if (disposed || request !== generation) return;
 			const status = getUnavailableStatus(e);

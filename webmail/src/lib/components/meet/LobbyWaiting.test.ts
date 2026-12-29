@@ -4,7 +4,8 @@
 // backoff/network-error/ask-again suite lands there.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import LobbyWaiting from './LobbyWaiting.svelte';
 import { MeetError } from '$lib/meet/api';
 
@@ -145,6 +146,37 @@ describe('LobbyWaiting', () => {
 			expired: createRawSnippet(() => ({ render: () => `<button>ask-again-marker</button>` })),
 		});
 		await vi.waitFor(() => expect(screen.getByText('ask-again-marker')).toBeTruthy());
+	});
+
+	it('preserves backoff and delivers admission once across refreshes of the same meeting', async () => {
+		const meeting = fromStore(writable({ slug: 'sample' }));
+		const onAdmitted = vi.fn();
+		guestPoll.mockRejectedValueOnce(new MeetError({ status: 429, code: '', detail: 'rate limited' }))
+			.mockResolvedValue({ state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' });
+		vi.useFakeTimers();
+		try {
+			const panel = mount(LobbyWaiting, {
+				target: document.body,
+				props: { get slug() { return meeting.current.slug; }, requestId: 1, secret: String(1), onAdmitted },
+			});
+			try {
+				await tick();
+				await vi.advanceTimersByTimeAsync(5000);
+				meeting.current = { slug: 'sample' };
+				await tick();
+				expect(guestPoll).toHaveBeenCalledOnce();
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(onAdmitted).toHaveBeenCalledOnce();
+				meeting.current = { slug: 'sample' };
+				await tick();
+				expect(guestPoll).toHaveBeenCalledTimes(2);
+				expect(onAdmitted).toHaveBeenCalledOnce();
+			} finally {
+				await unmount(panel);
+			}
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('polls replacement credentials immediately and ignores a late admission from the old knock', async () => {

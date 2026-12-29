@@ -33,7 +33,7 @@
 	// route. Also exposes openPollDialog() (bind:this target) — switches to
 	// the chat tab (Composer only mounts there) and delegates into
 	// Composer's OWN openPollDialog (Composer.svelte:307), never duplicated.
-	import { onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { chatStore, chatErrorMessage, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatWireEvent, RosterMember } from '$lib/chat/api';
@@ -101,8 +101,8 @@
 				if (generation === channelGeneration) roster = rows;
 			}).catch(() => { /* Leave the roster empty on failure. */ });
 		});
-		return () => { channelGeneration++; };
 	});
+	onDestroy(() => { channelGeneration++; });
 
 	$effect(() => {
 		const handler = (evt: ChatWireEvent) => void chatStore.applyEvent(evt);

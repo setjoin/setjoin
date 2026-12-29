@@ -150,12 +150,16 @@
 	function cellString(item: Element) {
 		requireValid(item.namespaceURI === spreadsheet);
 		let value = '';
+		let plain = false;
 		for (const child of item.children) {
 			requireValid(child.namespaceURI === spreadsheet);
-			if (child.localName === 't') value += child.textContent;
-			else if (child.localName === 'r') {
+			if (child.localName === 't') {
+				requireValid(!plain && !child.childElementCount);
+				plain = true;
+				value += child.textContent;
+			} else if (child.localName === 'r') {
 				const text = child.getElementsByTagNameNS(spreadsheet, 't');
-				requireValid(text.length === 1 && text[0].parentElement === child);
+				requireValid(text.length === 1 && text[0].parentElement === child && !text[0].childElementCount);
 				value += text[0].textContent;
 			} else requireValid(child.localName === 'rPh' || child.localName === 'phoneticPr');
 		}
@@ -206,12 +210,21 @@
 		const names: XlsxEntry[] = [];
 		let printArea = false;
 		const calc = singleChild(workbook.documentElement, 'calcPr');
-		const enabled = (key: string) => ['1', 'true'].includes(calc?.getAttribute(key) ?? '');
+		function calcFlag(key: string, fallback = false) {
+			const raw = calc?.getAttribute(key);
+			if (raw == null) return fallback;
+			const value = /^[ \t\r\n]*(true|false|1|0)[ \t\r\n]*$/.exec(raw)?.[1];
+			requireValid(value);
+			return value === '1' || value === 'true';
+		}
 		const mode = calc?.getAttribute('calcMode') ?? 'auto';
 		requireValid(['manual', 'auto', 'autoNoTable'].includes(mode));
-		const calculationMode: CalculationMode = mode === 'manual' ? 'manual' : enabled('iterate') ? 'iterative' : 'auto';
-		let needsRecalc = mode !== 'auto' || enabled('fullCalcOnLoad') || enabled('forceFullCalc') ||
-			['0', 'false'].includes(calc?.getAttribute('calcCompleted') ?? '');
+		const iterate = calcFlag('iterate');
+		const fullCalcOnLoad = calcFlag('fullCalcOnLoad');
+		const forceFullCalc = calcFlag('forceFullCalc');
+		const completed = calcFlag('calcCompleted', true);
+		const calculationMode: CalculationMode = mode === 'manual' ? 'manual' : iterate ? 'iterative' : 'auto';
+		let needsRecalc = mode !== 'auto' || fullCalcOnLoad || forceFullCalc || !completed;
 		const definitions = singleChild(workbook.documentElement, 'definedNames');
 		for (const item of definitions?.children ?? []) {
 			requireValid(item.namespaceURI === spreadsheet && item.localName === 'definedName' && !item.childElementCount);
@@ -294,9 +307,10 @@
 						break;
 					case 'n': case null:
 						if (raw) {
+							const numeric = Number(raw);
 							requireValid(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) &&
-								Number.isFinite(Number(raw)));
-							cell.value = Number(raw);
+								Number.isFinite(numeric) && (numeric !== 0 || !/[1-9]/.test(raw.split(/e/i)[0])));
+							cell.value = numeric;
 						}
 						break;
 					case 'str': case 'd': cell.value = raw; break;

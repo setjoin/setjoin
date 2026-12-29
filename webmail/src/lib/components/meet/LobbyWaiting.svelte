@@ -33,7 +33,7 @@
 	// used before its declaration" on the FIRST call, purely from having a
 	// second `$state()` present). `data-state`/`WaitingState` are unchanged —
 	// only the local variable's name moved.
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type MeetToken } from '$lib/meet/api';
@@ -131,17 +131,24 @@
 		}
 	}
 
+	let prevKey: Attempt | undefined;
+	function stopPolling(): void {
+		if (prevKey) prevKey.stopped = true;
+		if (timer !== null) clearTimeout(timer);
+		timer = null;
+	}
+
 	$effect(() => {
 		// A new knock can replace this one without unmounting the waiting UI.
+		if (prevKey && prevKey.slug === slug && prevKey.requestId === requestId && prevKey.secret === secret) return;
+		stopPolling();
 		const attempt = { slug, requestId, secret, stopped: false };
+		prevKey = attempt;
 		phase = 'pending';
 		pendingRecordingActive = false;
 		untrack(() => void poll(attempt));
-		return () => {
-			attempt.stopped = true;
-			if (timer !== null) clearTimeout(timer);
-		};
 	});
+	onDestroy(stopPolling);
 </script>
 
 <div class="lobby-waiting" data-testid="lobby-waiting" data-state={phase}>

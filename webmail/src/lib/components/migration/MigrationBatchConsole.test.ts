@@ -160,6 +160,24 @@ describe('MigrationBatchConsole', () => {
 		expect(onAction).toHaveBeenCalledExactlyOnceWith({ batchId: 'archive', revision: 'r4', action: 'retry-failed' });
 	});
 
+	it('requires a new silent notification acknowledgement after a rejected request', async () => {
+		const onAction = vi.fn().mockRejectedValueOnce(new Error('rejected')).mockResolvedValue(undefined);
+		render(MigrationBatchConsole, { batches: [failed], onAction });
+		await fireEvent.click(button('Retry failed Archive'));
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Confirm retry failed'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed');
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+
+		await fireEvent.click(button('Confirm retry failed'));
+		expect(onAction).toHaveBeenCalledOnce();
+		expect(screen.getByRole('checkbox')).toHaveFocus();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Confirm retry failed'));
+		expect(onAction).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('blocks incomplete assessments, findings and unavailable callbacks', async () => {
 		const rows = [
 			batch('Partial', 'copying', { preflight: null }),

@@ -5,8 +5,9 @@
 // openPollDialog pass-through.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
-import { clearToasts } from '$lib/components/ui';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
+import { clearToasts, toasts } from '$lib/components/ui';
 import MeetChatPanel from './MeetChatPanel.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { ChatMessage, RosterMember } from '$lib/chat/api';
@@ -332,6 +333,44 @@ describe('MeetChatPanel — Q&A tab (Meet B3 Task 8)', () => {
 		expect(screen.queryByText('Answered')).toBeNull();
 		roster.resolve([HOST, MEMBER]);
 		expect(await screen.findByText('Answered')).toBeTruthy();
+	});
+
+	it('keeps a question live across a same-channel meeting refresh and retires the next send on unmount', async () => {
+		const meeting = fromStore(writable({ chatChannelId: 501 }));
+		const first = Promise.withResolvers<unknown>();
+		const second = Promise.withResolvers<unknown>();
+		sendMessage.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const panel = mount(MeetChatPanel, {
+			target: document.body,
+			props: { get channelId() { return meeting.current.chatChannelId; } },
+		});
+		try {
+			await tick();
+			await fireEvent.click(screen.getByRole('tab', { name: 'Q&A' }));
+			const input = screen.getByPlaceholderText('Ask a question');
+			await fireEvent.input(input, { target: { value: 'First question' } });
+			await fireEvent.submit(input.closest('form')!);
+			const rosterReads = listMembers.mock.calls.length;
+			meeting.current = { chatChannelId: 501 };
+			await tick();
+			expect(listMembers).toHaveBeenCalledTimes(rosterReads);
+			expect(input).toBeDisabled();
+			expect(input).toHaveValue('First question');
+			first.resolve({ messageId: 11, seq: 1 });
+			await first.promise;
+			await tick();
+			expect(input).toBeEnabled();
+			expect(input).toHaveValue('');
+
+			await fireEvent.input(input, { target: { value: 'Second question' } });
+			await fireEvent.submit(input.closest('form')!);
+			expect(sendMessage).toHaveBeenCalledTimes(2);
+		} finally {
+			await unmount(panel);
+		}
+		second.reject(new Error('offline'));
+		await tick();
+		expect(toasts).toHaveLength(0);
 	});
 
 	it('retires a pending question and its draft when switching channels', async () => {

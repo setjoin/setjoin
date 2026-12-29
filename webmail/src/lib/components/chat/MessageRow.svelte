@@ -430,6 +430,7 @@
 		const submitted = draft;
 		const body = submitted.trim();
 		if (!body) return;
+		const generation = $authGeneration;
 		const key = rowKey;
 		pendingMutations.add(key);
 		// A4a Task 13: the store re-throws (chatStore.editMessage has no
@@ -438,9 +439,9 @@
 		// on failure (editing is only ever set false on the success path).
 		try {
 			await chatStore.editMessage(channelId, message.messageId, body);
-			if (draft === submitted) editing = false;
+			if (key === rowKey && draft === submitted) editing = false;
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
 			pendingMutations.delete(key);
 		}
@@ -452,12 +453,13 @@
 
 	async function doDelete(): Promise<void> {
 		if (!canDelete || mutationPending) return;
+		const generation = $authGeneration;
 		const key = rowKey;
 		pendingMutations.add(key);
 		try {
 			await chatStore.deleteMessage(channelId, message.messageId);
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
 			pendingMutations.delete(key);
 		}
