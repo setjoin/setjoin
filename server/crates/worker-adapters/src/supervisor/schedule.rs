@@ -429,9 +429,17 @@ impl ScheduleRunner {
         names
     }
 
+    fn claim_capacity(&self, in_flight: usize) -> i32 {
+        let available = self.config.max_concurrent.saturating_sub(in_flight);
+        self.config
+            .claim_limit
+            .clamp(0, i32::try_from(available).unwrap_or(i32::MAX))
+    }
+
     /// Execute one claim-and-run cycle (returns count of claimed tasks).
     pub async fn tick_once(&self, ctx: &TaskCtx) -> Result<usize, String> {
-        if ctx.cancel.is_cancelled() {
+        let limit = self.claim_capacity(0);
+        if ctx.cancel.is_cancelled() || limit == 0 {
             return Ok(0);
         }
         let names = self.claimable_names(ctx.owner_pool.is_some());
@@ -440,12 +448,7 @@ impl ScheduleRunner {
         }
         let claimed = ctx
             .schedule_store
-            .claim(
-                &names,
-                &ctx.node_id,
-                self.config.lease_secs,
-                self.config.claim_limit,
-            )
+            .claim(&names, &ctx.node_id, self.config.lease_secs, limit)
             .await
             .map_err(|e| format!("worker_schedule_claim failed: {e}"))?;
         let count = claimed.len();
@@ -454,9 +457,7 @@ impl ScheduleRunner {
             if let Some(task) = self.tasks.get(&row.task_name).cloned() {
                 let ctx_clone = ctx.clone();
                 let lease_secs = self.config.lease_secs;
-                set.spawn(async move {
-                    run_claimed_task(ctx_clone, task, row, lease_secs).await;
-                });
+                set.spawn(async move { run_claimed_task(ctx_clone, task, row, lease_secs).await });
             }
         }
         let mut result = Ok(());
@@ -474,7 +475,7 @@ impl ScheduleRunner {
             return Ok(());
         }
 
-        let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut in_flight = JoinSet::new();
         let mut result = Ok(());
         let mut ticker = tokio::time::interval(self.config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -493,11 +494,10 @@ impl ScheduleRunner {
                     if ctx.cancel.is_cancelled() {
                         break;
                     }
-                    let available = self.config.max_concurrent.saturating_sub(in_flight.len());
-                    if available == 0 {
+                    let limit = self.claim_capacity(in_flight.len());
+                    if limit == 0 {
                         continue;
                     }
-                    let limit = self.config.claim_limit.min(available as i32).max(1);
                     match ctx
                         .schedule_store
                         .claim(&names, &ctx.node_id, self.config.lease_secs, limit)
@@ -509,7 +509,7 @@ impl ScheduleRunner {
                                     let ctx_clone = ctx.clone();
                                     let lease_secs = self.config.lease_secs;
                                     in_flight.spawn(async move {
-                                        run_claimed_task(ctx_clone, task, row, lease_secs).await;
+                                        run_claimed_task(ctx_clone, task, row, lease_secs).await
                                     });
                                 }
                             }
@@ -537,20 +537,26 @@ impl ScheduleRunner {
     }
 }
 
-async fn join_schedules(tasks: &mut JoinSet<()>, result: &mut Result<(), String>) {
+async fn join_schedules(tasks: &mut JoinSet<Result<(), String>>, result: &mut Result<(), String>) {
     while let Some(joined) = tasks.join_next().await {
         record_schedule_exit(joined, result);
     }
 }
 
 fn record_schedule_exit(
-    joined: Result<(), tokio::task::JoinError>,
+    joined: Result<Result<(), String>, tokio::task::JoinError>,
     result: &mut Result<(), String>,
 ) {
-    let Err(error) = joined else { return };
-    if error.is_panic() {
-        eprintln!("worker_schedules task {} failed to join", error.id());
-        *result = Err("scheduled task failed to join".into());
+    match joined {
+        Ok(Err(error)) => {
+            eprintln!("worker_schedules: {error}");
+            *result = Err(error);
+        }
+        Err(error) if error.is_panic() => {
+            eprintln!("worker_schedules task {} failed to join", error.id());
+            *result = Err("scheduled task failed to join".into());
+        }
+        _ => {}
     }
 }
 
@@ -625,7 +631,12 @@ enum AtomicSqlOutcome {
     AdvisoryBusy,
 }
 
-async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, lease_secs: i32) {
+async fn run_claimed_task(
+    ctx: TaskCtx,
+    task: ScheduledTask,
+    row: ScheduleRow,
+    lease_secs: i32,
+) -> Result<(), String> {
     let started = Instant::now();
     let timeout = Duration::from_secs(row.timeout_secs.clamp(1, 600) as u64);
     let local_cancel = CancellationToken::new();
@@ -669,7 +680,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
                     // Keep lease_guard armed for supervisor shutdown release.
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, run_worker_sql_atomic(&ctx, &row, sql, started)) => {
                     match res {
@@ -685,7 +696,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     if let Some(guard) = lease_guard {
                         guard.disarm();
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
                 Err(pair) => Some(pair),
@@ -704,14 +715,14 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 if let Some(guard) = lease_guard {
                     guard.disarm();
                 }
-                return;
+                return Ok(());
             };
             let exec_res = tokio::select! {
                 biased;
                 _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, async {
                     let mut tx = owner_pool
@@ -785,7 +796,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     if let Some(guard) = lease_guard {
                         guard.disarm();
                     }
-                    return;
+                    return Ok(());
                 }
                 Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
                 Err(pair) => Some(pair),
@@ -798,7 +809,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, fut) => {
                     match res {
@@ -829,12 +840,12 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
         if let Some(guard) = lease_guard {
             guard.disarm();
         }
-        return;
+        return Ok(());
     };
     let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
     let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec).await;
     let err_opt = (!err_msg.is_empty()).then_some(err_msg.as_str());
-    let _ = ctx
+    let completion = ctx
         .schedule_store
         .complete(
             &row.task_name,
@@ -848,6 +859,15 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
         .await;
     if let Some(guard) = lease_guard {
         guard.disarm();
+    }
+    confirm_schedule_completion(&row.task_name, completion.ok())
+}
+
+fn confirm_schedule_completion(task: &str, confirmed: Option<bool>) -> Result<(), String> {
+    match confirmed {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!("{task}: schedule lease lost at completion")),
+        None => Err(format!("{task}: schedule completion unconfirmed")),
     }
 }
 
@@ -999,15 +1019,33 @@ fn next_due_or_retry(spec: &str, now_utc: Timestamp) -> Timestamp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn claim_capacity_respects_both_limits_even_on_the_first_tick() {
+        let mut runner = ScheduleRunner::new(Vec::new(), ScheduleRunnerConfig::default());
+        runner.config.max_concurrent = 2;
+        assert_eq!(runner.claim_capacity(0), 2);
+        assert_eq!(runner.claim_capacity(1), 1);
+        assert_eq!(runner.claim_capacity(2), 0);
+        runner.config.max_concurrent = 0;
+        assert_eq!(runner.claim_capacity(0), 0);
+        runner.config.max_concurrent = usize::MAX;
+        assert_eq!(runner.claim_capacity(0), DEFAULT_CLAIM_LIMIT);
+        for limit in [0, -1] {
+            runner.config.claim_limit = limit;
+            assert_eq!(runner.claim_capacity(0), 0);
+        }
+    }
+
     #[tokio::test]
     async fn schedule_join_reports_panics_and_drains_siblings() {
-        let mut tasks = JoinSet::<()>::new();
+        let mut tasks = JoinSet::<Result<(), String>>::new();
         tasks.spawn(async { panic!("failed schedule") });
         let finished = CancellationToken::new();
         let sibling = finished.clone();
         tasks.spawn(async move {
             tokio::task::yield_now().await;
             sibling.cancel();
+            Ok(())
         });
         let mut result = Ok(());
         join_schedules(&mut tasks, &mut result).await;
@@ -1019,6 +1057,22 @@ mod tests {
         let mut aborted = Ok(());
         join_schedules(&mut tasks, &mut aborted).await;
         assert_eq!(aborted, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn schedule_join_preserves_a_settlement_error_after_siblings_finish() {
+        let mut tasks = JoinSet::new();
+        for (confirmation, expected) in [
+            (Some(false), "task: schedule lease lost at completion"),
+            (None, "task: schedule completion unconfirmed"),
+        ] {
+            let mut result = Ok(());
+            tasks.spawn(async move { confirm_schedule_completion("task", confirmation) });
+            join_schedules(&mut tasks, &mut result).await;
+            tasks.spawn(async { confirm_schedule_completion("sibling", Some(true)) });
+            join_schedules(&mut tasks, &mut result).await;
+            assert_eq!(result, Err(expected.to_owned()));
+        }
     }
 
     fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {

@@ -64,10 +64,9 @@ pub fn parse_canonical_chunk_key(key: &str) -> Option<(&str, &str)> {
         return Some((scope, sha));
     }
     let bytes = scope.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b's' || bytes[1] == b'0' {
+    if bytes.len() < 2 || bytes[0] != b's' || !matches!(bytes[1], b'1'..=b'9') {
         return None;
     }
-    // Go's strconv.ParseInt also accepts a leading sign; non-positive is refused.
     match scope[1..].parse::<i64>() {
         Ok(space) if space > 0 => Some((scope, sha)),
         _ => None,
@@ -924,13 +923,13 @@ fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String
     let mut names: Vec<_> = std::fs::read_dir(out)
         .map_err(|e| format!("read outdir: {e}"))?
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name())
         .collect();
     names.sort();
     names
         .into_iter()
-        .find(|n| n.to_lowercase().ends_with(".pdf"))
+        .find(|n| n.to_string_lossy().to_lowercase().ends_with(".pdf"))
         .map(|n| out.join(n))
         .ok_or_else(|| "sidecar produced no .pdf in outdir".into())
 }
@@ -938,6 +937,33 @@ fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_reaper_accepts_only_canonical_space_ids() {
+        let sha = "a".repeat(64);
+        for scope in ["s+1", "s+01", "s01", "s0", "s-1", "s9223372036854775808"] {
+            let key = format!("drive/{scope}/{sha}");
+            assert!(parse_canonical_chunk_key(&key).is_none(), "{scope}");
+        }
+        for scope in ["g", "s1", "s9223372036854775807"] {
+            let key = format!("drive/{scope}/{sha}");
+            assert_eq!(parse_canonical_chunk_key(&key), Some((scope, sha.as_str())));
+        }
+    }
+
+    #[test]
+    fn preview_lookup_skips_symlinks_and_keeps_the_exact_output_path() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.docx");
+        std::fs::write(&source, b"source").unwrap();
+        symlink(&source, dir.path().join("a.pdf")).unwrap();
+        assert!(find_produced_pdf(dir.path()).is_err());
+        let pdf = dir.path().join(std::ffi::OsStr::from_bytes(b"b\xff.PDF"));
+        std::fs::write(&pdf, b"pdf").unwrap();
+        assert_eq!(find_produced_pdf(dir.path()).unwrap(), pdf);
+    }
 
     #[tokio::test]
     async fn queued_zero_ref_chunk_survives_live_upload_proofs() {

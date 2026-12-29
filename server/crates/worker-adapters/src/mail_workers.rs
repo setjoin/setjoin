@@ -344,10 +344,16 @@ fn uuid(text: &str) -> bool {
 impl MailWork {
     /// Durably enqueue only the five approved fields with the original outbox
     /// event ID. Preserve exact integer generation and mailbox identifiers.
-    async fn webhook(&self, item: &Claim) -> Result<(), String> {
+    async fn webhook(&self, item: &Claim) -> Result<String, String> {
         let Some(dispatcher) = &self.webhooks else {
             return Err("mail-work webhook dispatcher unavailable".into());
         };
+        let event = Self::webhook_event(item)?;
+        dispatcher.enqueue_durable(&event).await?;
+        Ok(event.id)
+    }
+
+    fn webhook_event(item: &Claim) -> Result<CloudEvent, String> {
         let payload = item.payload.as_ref();
         let get = |key: &str| {
             payload
@@ -367,7 +373,11 @@ impl MailWork {
             "sla_breached" => "mailwork.sla_breached",
             _ => return Err("mail-work webhook event is not approved".into()),
         };
-        let event_id = item.event_id.clone().unwrap_or_default();
+        let event_id = item
+            .event_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "mail-work webhook event ID is missing".to_owned())?;
         let mut event = CloudEvent::new(
             "urn:setjoin:mailwork",
             mapped,
@@ -376,8 +386,8 @@ impl MailWork {
                 "eventId": event_id, "eventType": event_type, "generation": get("generation"),
             }),
         );
-        event.id = event_id;
-        dispatcher.enqueue_durable(&event).await
+        event.id = event_id.to_owned();
+        Ok(event)
     }
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) {
         poll_until(stop, || self.tick()).await;
@@ -425,8 +435,8 @@ impl MailWork {
             if item.consumer_kind == "webhook" {
                 let result = self.webhook(&item).await;
                 match result {
-                    Ok(()) => {
-                        let receipt = serde_json::json!({"outboxId":item.id,"eventId":item.event_id.unwrap_or_default(),"outcome":"enqueued"}).to_string();
+                    Ok(event_id) => {
+                        let receipt = serde_json::json!({"outboxId":item.id,"eventId":event_id,"outcome":"enqueued"}).to_string();
                         let _ = query_rw(
                             &self.pool,
                             "SELECT mail_work_outbox_finish($1,true,$2::jsonb,NULL)",
@@ -495,6 +505,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_work_webhook_requires_the_original_event_id() {
+        let mut claim: Claim = serde_json::from_value(serde_json::json!({
+            "id": 7, "attempts": 1, "consumer_kind": "webhook",
+            "payload": {"eventType": "assigned"}
+        }))
+        .unwrap();
+        for id in [None, Some(""), Some("  ")] {
+            claim.event_id = id.map(str::to_owned);
+            assert!(MailWork::webhook_event(&claim).is_err());
+        }
+        claim.event_id = Some("event-7".into());
+        let event = MailWork::webhook_event(&claim).unwrap();
+        assert_eq!(event.id, "event-7");
+        let body: serde_json::Value = serde_json::from_str(&event.marshal()).unwrap();
+        assert_eq!(body["data"]["eventId"], "event-7");
+    }
 
     #[test]
     fn malformed_eviction_targets_cannot_fall_back_to_a_single_attempt() {

@@ -222,6 +222,18 @@ async fn resolve_settlement(
     }
 }
 
+fn admit_attempt(lease: &DeliveryLease, current_attempt: i32) -> Option<DeliveryLease> {
+    (lease.attempt == current_attempt).then(|| lease.clone())
+}
+
+fn confirm_publication_failure(acknowledged: Option<bool>) -> Result<(), String> {
+    match acknowledged {
+        Some(true) => Ok(()),
+        Some(false) => Err("webhook publication lease lost".into()),
+        None => Err("invalid webhook publication completion result".into()),
+    }
+}
+
 impl WebhookStore for GatewayWebhookStore {
     fn load_subscription_secret<'a>(
         &'a self,
@@ -368,7 +380,7 @@ impl WebhookStore for GatewayWebhookStore {
                 ]);
                 let rows = self
                     .query_ro(
-                        "SELECT 1 FROM webhook_deliveries d
+                        "SELECT d.attempt::int FROM webhook_deliveries d
                        JOIN webhook_subscriptions s ON s.id=d.subscription_id
                       WHERE s.id=$1 AND s.is_active AND s.url=$2 AND d.event_id=$3
                         AND d.event_type=$4 AND d.request_body=$5::text::jsonb
@@ -382,7 +394,11 @@ impl WebhookStore for GatewayWebhookStore {
                         params,
                     )
                     .await?;
-                return Ok((rows.len() == 1).then(|| lease.clone()));
+                let [row] = rows.as_slice() else {
+                    return Ok(None);
+                };
+                let attempt = row.try_get(0).map_err(|e| e.to_string())?;
+                return Ok(admit_attempt(lease, attempt));
             }
             // A unique (subscription,event) reservation prevents two dispatchers
             // from POSTing the same legacy event or overwriting a durable claim.
@@ -488,16 +504,20 @@ impl WebhookStore for GatewayWebhookStore {
         error: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            self.query(
-                "SELECT webhook_publication_complete($1,$2::text::uuid,false,$3)",
-                vec![
-                    Arg::I8(pub_id),
-                    Arg::Text(worker_id.to_owned()),
-                    Arg::Text(error.to_owned()),
-                ],
-            )
-            .await?;
-            Ok(())
+            let rows = self
+                .query(
+                    "SELECT webhook_publication_complete($1,$2::text::uuid,false,$3)",
+                    vec![
+                        Arg::I8(pub_id),
+                        Arg::Text(worker_id.to_owned()),
+                        Arg::Text(error.to_owned()),
+                    ],
+                )
+                .await?;
+            confirm_publication_failure(match rows.as_slice() {
+                [row] => row.try_get(0).ok(),
+                _ => None,
+            })
         })
     }
 
@@ -630,6 +650,26 @@ impl PublicationWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reclaimed_delivery_rejects_the_previous_attempt_even_for_the_same_owner() {
+        let lease = DeliveryLease {
+            id: 1,
+            owner: "worker".into(),
+            operation: "event".into(),
+            legacy: false,
+            attempt: 2,
+        };
+        assert!(admit_attempt(&lease, 2).is_some());
+        assert!(admit_attempt(&lease, 3).is_none());
+    }
+
+    #[test]
+    fn failed_publication_requires_confirmed_settlement() {
+        assert_eq!(confirm_publication_failure(Some(true)), Ok(()));
+        assert!(confirm_publication_failure(Some(false)).is_err());
+        assert!(confirm_publication_failure(None).is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_claim_gives_up_its_turn() {
