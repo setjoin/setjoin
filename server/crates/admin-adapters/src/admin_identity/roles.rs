@@ -91,10 +91,13 @@ async fn failed(
         Some("BZ066") => (403, "BZ066", remediation),
         _ => return database(),
     };
+    let denied = || reducer(status, class, &e.message, remediation, go_path, c, id);
     if let Some(target) = target {
-        db::protection_denied(factory, user, target, class, ip, operation).await;
+        let audit = db::protection_denied(factory, user, target, class, ip, operation).await;
+        protection_response(audit, c, id, denied)
+    } else {
+        denied()
     }
-    reducer(status, class, &e.message, remediation, go_path, c, id)
 }
 
 #[allow(clippy::too_many_arguments)]

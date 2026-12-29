@@ -293,7 +293,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         Some("BZ221") => return problem(409, GUEST_REFUSED, go_path, c, id),
                         _ => return database(),
                     };
-                    setjoin_admin_identity::roles::protection_denied(
+                    let audit = setjoin_admin_identity::roles::protection_denied(
                         factory,
                         user_principal,
                         target,
@@ -302,7 +302,9 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         operation,
                     )
                     .await;
-                    reducer(status, class, &e.message, remediation, go_path, c, id)
+                    crate::admin_identity::protection_response(audit, c, id, || {
+                        reducer(status, class, &e.message, remediation, go_path, c, id)
+                    })
                 }
             };
             // Go's `strconv.ParseInt` on a path value.
