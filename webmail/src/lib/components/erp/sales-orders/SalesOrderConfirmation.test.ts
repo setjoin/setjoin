@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import { access, discounted, draft, fulfillment, order } from './fixtures';
@@ -154,6 +155,43 @@ describe('SalesOrderConfirmation', () => {
 		await rerender({ order: { ...order, companyId, lines } });
 		expect(button).toBeEnabled();
 		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
+	});
+
+	it('ignores clicks before the new action or delivery is rendered', async () => {
+		const changes = new SvelteSet<string>();
+		const onConfirm = vi.fn();
+		const next = { ...fulfillment, deliveryId: 'DL-99' };
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body,
+			props: {
+				...draft,
+				get onConfirm() { return changes.has('submit') ? onConfirm : undefined; },
+				get fulfillment() { return changes.has('delivery') ? next : fulfillment; }
+			}
+		});
+		try {
+			await tick();
+			const check = screen.getByRole('button', { name: 'Check order' });
+			changes.add('submit');
+			check.click();
+			expect(onConfirm).not.toHaveBeenCalled();
+			await tick();
+
+			const submit = screen.getByRole('button', { name: 'Request confirmation' });
+			expect(screen.getByText(fulfillment.deliveryId)).toBeInTheDocument();
+			changes.add('delivery');
+			submit.click();
+			expect(onConfirm).not.toHaveBeenCalled();
+			await tick();
+
+			expect(screen.getByText(next.deliveryId)).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: 'Request confirmation' }));
+			expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+				orderId: 'SO-42', deliveryId: 'DL-99', invoiceId: 'INV-5'
+			});
+		} finally {
+			await unmount(component);
+		}
 	});
 
 	it('allows submission after a local check but keeps the request locked across callback changes', async () => {
