@@ -63,7 +63,11 @@
 				: Number.POSITIVE_INFINITY
 	);
 
-	const staticOverflow = $derived(overflowItems.filter((item) => item.kind !== 'separator'));
+	function hasOverflowAction(item: CommandBarItem) {
+		return item.kind !== 'separator' && (item.kind !== 'menu' || !!item.menuItems?.length);
+	}
+
+	const staticOverflow = $derived(overflowItems.filter(hasOverflowAction));
 	const partitioned = $derived(
 		partitionCommandItems(items, effectiveWidth, {
 			gap: 4,
@@ -74,7 +78,7 @@
 	);
 
 	const visibleItems = $derived(partitioned.visible);
-	const allOverflowItems = $derived([...partitioned.overflow, ...staticOverflow]);
+	const allOverflowItems = $derived([...partitioned.overflow.filter(hasOverflowAction), ...staticOverflow]);
 	const hasOverflow = $derived(allOverflowItems.length > 0);
 	const firstEndAlignIndex = $derived(visibleItems.findIndex((item) => item.align === 'end'));
 
@@ -119,8 +123,8 @@
 		}> = [];
 		// Tuple keys keep top-level and nested actions distinct even if IDs contain delimiters.
 		for (const item of allOverflowItems) {
-			if (item.kind === 'menu' && item.menuItems && item.menuItems.length > 0) {
-				for (const sub of item.menuItems) {
+			if (item.kind === 'menu') {
+				for (const sub of item.menuItems ?? []) {
 					entries.push({
 						menuItem: {
 							id: JSON.stringify([item.id, sub.id]),

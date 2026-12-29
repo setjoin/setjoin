@@ -1,17 +1,30 @@
 <svelte:options runes={true} />
 
+<script lang="ts" module>
+	import { SvelteSet } from 'svelte/reactivity';
+
+	const pendingActions = new SvelteSet<number>();
+</script>
+
 <script lang="ts">
 	import { getContext } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
 	import { toasts, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
 	let { host = false }: { host?: boolean } = $props();
 	const rootHostPresent = getContext<boolean | undefined>(TOAST_HOST_CONTEXT) !== undefined;
-	const pendingActions = new SvelteSet<number>();
 	let politeToasts = $derived(toasts.filter((item) => item.variant !== 'danger'));
 	let assertiveToasts = $derived(toasts.filter((item) => item.variant === 'danger'));
+
+	function releasePausesOnDestroy(_node: HTMLElement, id: number) {
+		return {
+			destroy() {
+				resumeToast(id, 'hover');
+				resumeToast(id, 'focus');
+			}
+		};
+	}
 
 	function actionErrorMessage(err: unknown): string {
 		if (err instanceof Error || typeof err === 'string') {
@@ -42,6 +55,7 @@
 {#snippet toastCard(toast: (typeof toasts)[number])}
 	<div
 		class="sj-toast"
+		use:releasePausesOnDestroy={toast.id}
 		class:sj-toast--success={toast.variant === 'success'}
 		class:sj-toast--danger={toast.variant === 'danger'}
 		role={toast.variant === 'danger' ? 'alert' : 'status'}

@@ -100,6 +100,22 @@ describe('native contract bridge', () => {
 		expect(bridge.table('drive', '__ddl')).toEqual([]);
 	});
 
+	it.each([
+		[' ; ', 'empty-statement'],
+		['; PRAGMA user_version', 'forbidden-keyword'],
+		['; ABORT', 'transaction-control'],
+	])('refuses invalid drive initialization before applying DDL or consuming the one shot (%s)', async (suffix, reason) => {
+		const bridge = createContractBridge({ authorizedAppKeys: ['drive'] });
+		const ddl = 'CREATE TABLE IF NOT EXISTS extra (id INTEGER)';
+		await bridge.open('drive');
+		const batch = reason === 'empty-statement' ? suffix : ddl + suffix;
+		await expect(bridge.execSchemaInit!('drive', batch)).rejects.toThrow(reason);
+		expect(bridge.log).toEqual([{ entry: 'execSchemaInit', appKey: 'drive', disposition: 'refused', reason }]);
+		expect(bridge.table('drive', '__ddl')).toEqual([]);
+		await expect(bridge.execSchemaInit!('drive', ddl)).resolves.toBe(0);
+		expect(bridge.table('drive', '__ddl')).toEqual([{ name: 'extra', sql: ddl }]);
+	});
+
 	it('allows one schema initialization per drive store even after a wipe and reopen', async () => {
 		const bridge = createContractBridge({ authorizedAppKeys: ['drive'] });
 		const ddl = 'CREATE TABLE IF NOT EXISTS extra (id INTEGER)';

@@ -50,19 +50,22 @@
 		preview?: ReturnType<typeof reviewPreview>;
 	};
 	let request = $state.raw<Request | null>(null);
-	type Write = { phase: 'applying' | 'requested' | 'uncertain' };
-	const applying = new SvelteMap<string, Write>();
-	const submitted = new WeakMap<PstLedger, Write>();
-	// A snapshot seen during a write cannot confirm its outcome, even after switching jobs.
-	$effect.pre(() => {
-		if (!ledger || !applying.size) return;
-		const write = applying.get(writeKey(ledger));
-		if (write) submitted.set(ledger, write);
-	});
+	type Write = { phase: 'applying' } | { phase: 'requested' | 'uncertain'; sequence: number };
+	const writes = new SvelteMap<string, Write>();
+	const observed = new WeakMap<PstLedger, number>();
+	let completed = 0;
+	// Only a snapshot first seen after the latest write settled can confirm its outcome.
+	function observe(snapshot: PstLedger | null) {
+		if (snapshot && typeof snapshot === 'object' && !observed.has(snapshot)) observed.set(snapshot, completed);
+	}
+	$effect.pre(() => observe(ledger));
 	const current = $derived.by((): Request | null => {
 		if (!session) return null;
-		const write = applying.get(session.key) ?? submitted.get(session.ledger);
-		if (write) return { owner: session, phase: write.phase };
+		const write = writes.get(session.key);
+		const firstSeen = observed.get(session.ledger);
+		if (write && (write.phase === 'applying' || (firstSeen !== undefined && firstSeen < write.sequence))) {
+			return { owner: session, phase: write.phase };
+		}
 		return request?.owner === session ? request : null;
 	});
 	const locked = $derived(current !== null && current.phase !== 'review' && current.phase !== 'previewFailed');
@@ -73,19 +76,16 @@
 		if (!dryRun) {
 			if (!current?.preview || current.preview.exceedsLimit) return;
 			request = null;
-			const write: Write = { phase: 'applying' };
-			applying.set(owner.key, write);
-			submitted.set(owner.ledger, write);
+			writes.set(owner.key, { phase: 'applying' });
+			let phase: 'requested' | 'uncertain';
 			try {
 				await owner.run({ ...owner.command, dryRun });
-				write.phase = 'requested';
+				phase = 'requested';
 			} catch {
-				write.phase = 'uncertain';
+				phase = 'uncertain';
 			}
-			if (ledger && writeKey(ledger) === owner.key) {
-				submitted.set(ledger, write);
-			}
-			applying.delete(owner.key);
+			observe(ledger);
+			writes.set(owner.key, { phase, sequence: ++completed });
 			return;
 		}
 		request = { owner, phase: 'previewing' };

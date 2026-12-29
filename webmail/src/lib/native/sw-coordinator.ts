@@ -11,9 +11,12 @@ interface CandidateEnvelope {
 }
 
 function focusedWorkIsUnsafe(): boolean {
-	const active = document.activeElement as HTMLElement | null;
-	if (!active) return false;
-	return active.closest('input, textarea, select, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [aria-busy="true"]') !== null;
+	let active = document.activeElement;
+	while (active) {
+		if (active.closest('input, textarea, select, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [aria-busy="true"]')) return true;
+		active = active.shadowRoot?.activeElement ?? null;
+	}
+	return false;
 }
 
 async function candidateBuildId(): Promise<string | null> {

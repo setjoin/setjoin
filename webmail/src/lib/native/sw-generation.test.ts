@@ -151,6 +151,33 @@ describe('shell generation state', () => {
 		expect(reduceShellGenerationState(mismatched, mounted)).toEqual(mismatched);
 	});
 
+	it.each([
+		{ members: '/index.html' },
+		{ members: null },
+		{ members: [] },
+		{ members: ['/index.html', null] },
+	])('cannot promote a corrupt member list or lose the working shell during recovery (%j)', ({ members }) => {
+		const state = emptyShellGenerationState();
+		state.currentBuildId = 'b1';
+		state.generations.b1 = { buildId: 'b1', members: ['/index.html'], acknowledged: true };
+		const invalid = members as unknown as string[];
+		expect(reduceShellGenerationState(state, { type: 'installed', buildId: 'b2', members: invalid })).toEqual(state);
+
+		state.candidateBuildId = 'b2';
+		state.candidateActivatedAtMs = 10;
+		state.generations.b2 = { buildId: 'b2', members: invalid, acknowledged: false };
+
+		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b1']);
+		const next = reduceShellGenerationState(state, { type: 'mounted', buildId: 'b2' });
+		expect(next.currentBuildId).toBe('b1');
+		expect(retainedMemberBuilds(next, '/')).toEqual([]);
+		expect(retainedMemberBuilds(next, '/index.html')).toEqual(['b1']);
+		const failed = reduceShellGenerationState(state, { type: 'failed', buildId: 'b2' });
+		expect(failed.failedBuildId).toBe('b2');
+		expect(failed.candidateBuildId).toBeNull();
+		expect(retainedMemberBuilds(failed, '/index.html')).toEqual(['b1']);
+	});
+
 	it('starts expiry at activation, persists it across worker termination, and rejects clock rollback', () => {
 		let state = reduceShellGenerationState(emptyShellGenerationState(), {
 			type: 'installed', buildId: 'b1', members: ['/index.html'],

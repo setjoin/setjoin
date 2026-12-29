@@ -32,8 +32,10 @@ export type WipeResult = 'accepted' | 'rejected' | 'revoked';
  */
 export type RequestWipe = (target: WipeTarget, signal: AbortSignal) => Promise<WipeResult>;
 
-function own<K extends keyof EasDevice>(row: EasDevice, field: K): EasDevice[K] | undefined {
-	return Object.hasOwn(row, field) ? row[field] : undefined;
+function own<T extends object, K extends keyof T>(row: T, field: K): T[K] | undefined {
+	// A getter can replace an earlier wipe target or revoke a grant mid-read.
+	const descriptor = Object.getOwnPropertyDescriptor(row, field);
+	return descriptor && Object.hasOwn(descriptor, 'value') ? row[field] : undefined;
 }
 
 /** Copy just the display and decision fields. Never choose between ambiguous targets. */
@@ -45,8 +47,7 @@ function readDevices(devices: readonly EasDevice[] | null): EasDevice[] | null {
 		const rows: EasDevice[] = [];
 		const count = devices.length;
 		for (let i = 0; i < count; i++) {
-			if (!Object.hasOwn(devices, i)) return null;
-			const row = (devices as readonly EasDevice[])[i];
+			const row = own(devices as readonly EasDevice[], i);
 			if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
 			const enrollmentId = own(row, 'enrollmentId');
 			const deviceId = own(row, 'deviceId');

@@ -96,16 +96,17 @@
 
   async function search() {
     if (!canInteract || dialogOpen || searchLock) return;
+    const token = ++epoch; const scope = currentScope;
+    const signal = beginRequest();
     const kw = keywords.trim(); const from = fromAddr.trim(); const df = dateFrom.trim(); const dt = dateTo.trim();
     alertMessage = '';
     if (!kw && !from) { clearResults(); resultState = 'idle'; alertMessage = t('admin.content_review.enter_filter'); return; }
     if (df && dt && df > dt) { clearResults(); resultState = 'idle'; alertMessage = t('admin.content_review.date_order'); return; }
     const criteria: Criteria = { keywords: kw };
     if (from) criteria.fromAddr = from; if (df) criteria.dateFrom = df; if (dt) criteria.dateTo = dt;
-    epoch++; const token = epoch; const scope = currentScope;
     searchLock = true; searching = true; clearResults(); resultState = 'pending';
     try {
-      const res = await adminFetch('/admin/content-search/search', { signal: beginRequest(), stillCurrent: () => isCurrent(token, scope), method: 'POST', body: JSON.stringify(criteria) });
+      const res = await adminFetch('/admin/content-search/search', { signal, stillCurrent: () => isCurrent(token, scope), method: 'POST', body: JSON.stringify(criteria) });
       if (!isCurrent(token, scope)) return;
       if (res.status === 401 || res.status === 403) { loseAuthority(); return; }
       if (res.status !== 200) { publishSearchFailure(token, scope); return; }

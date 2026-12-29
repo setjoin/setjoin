@@ -14,7 +14,7 @@
 		mailWorkMetricsGet, mailWorkNotificationPreferenceSet, mailWorkNotificationPreferencesGet,
 		mailWorkPolicyGet, mailWorkPolicySet,
 		type MailActivityItem, type MailWorkCollaborator, type MailWorkItem, type MailWorkMetrics,
-		type MailWorkNotificationDelivery, type MailWorkNotificationPreference, type MailWorkPolicyProjection,
+		type MailWorkNotificationPreference, type MailWorkPolicyProjection,
 		type MailWorkStatus,
 	} from '$lib/mail/mailWork';
 
@@ -242,8 +242,7 @@
 	}
 
 	function togglePolicyWeekday(bit: number) {
-		const next = policyWeekdayMask ^ bit;
-		if (next > 0) policyWeekdayMask = next;
+		policyWeekdayMask ^= bit;
 	}
 
 	const validPolicy = $derived(policyTimezone.trim() !== '' && policyWeekdayMask > 0 &&
@@ -265,8 +264,11 @@
 		finally { pending = false; }
 	}
 
-	async function setPreference(preference: MailWorkNotificationPreference, delivery: MailWorkNotificationDelivery) {
+	async function setPreference(preference: MailWorkNotificationPreference, select: HTMLSelectElement) {
+		const delivery = select.value;
+		select.value = preference.delivery;
 		if (!current() || pending || !canCollaborate) return;
+		if (delivery !== 'immediate' && delivery !== 'digest' && delivery !== 'off') return;
 		pending = true; error = '';
 		try {
 			await mailWorkNotificationPreferenceSet({
@@ -429,7 +431,7 @@
 				{#each preferences as preference (preference.category)}
 					<label>{t(`inbox.work.notify_${preference.category}`)}
 						<select value={preference.delivery} disabled={pending}
-							onchange={(event) => setPreference(preference, event.currentTarget.value as MailWorkNotificationDelivery)}>
+							onchange={(event) => setPreference(preference, event.currentTarget)}>
 							<option value="immediate">{t('inbox.work.immediate')}</option>
 							<option value="digest">{t('inbox.work.digest')}</option>
 							<option value="off">{t('inbox.work.off')}</option>

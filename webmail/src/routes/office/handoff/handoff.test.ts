@@ -115,12 +115,26 @@ describe('restore as a new version', () => {
 		]) expect(confirmedRestore(fresh, pin, source.sha256)).toBeNull();
 	});
 
+	it.each([15, 99])('cannot verify a branch or missing receipt head %i on conflict or replay', headVersionId => {
+		const branch = { ...head, id: 15, branchId: 7 };
+		const saved = { ...source, id: 12 };
+		const receipt = { versionId: 12, headVersionId, branchId: null, conflict: false, wormPending: false };
+		const main = snapshot({ headVersionId: saved.id, contentSha256: saved.sha256 }, [branch, saved, head, source]);
+		expect(restoreOutcome(main, pin, { ...receipt, replayed: true })).toBe('uncertain');
+		const branched = snapshot({}, [head, branch, { ...saved, branchId: 4 }, source]);
+		const conflict = { ...receipt, branchId: 4, conflict: true };
+		expect(restoreOutcome(branched, pin, conflict)).toBe('uncertain');
+		expect(restoreOutcome(branched, pin, { ...conflict, replayed: true })).toBe('uncertain');
+	});
+
 	it('distinguishes verified success, replay and conflict from ambiguous receipts', () => {
 		const saved = { ...source, id: 12 };
 		const refreshed = snapshot({ headVersionId: 12, contentSha256: saved.sha256 }, [saved, head, source]);
 		const receipt = { versionId: 12, headVersionId: 12, branchId: null, wormPending: false, conflict: false };
 		expect(restoreOutcome(refreshed, pin, receipt)).toBe('restored');
 		expect(restoreOutcome(refreshed, pin, { ...receipt, replayed: true })).toBe('replayed');
+		const advanced = snapshot({ headVersionId: 16 }, [{ ...head, id: 16 }, saved, head, source]);
+		expect(restoreOutcome(advanced, pin, { ...receipt, replayed: true })).toBe('replayed');
 		const branched = snapshot({}, [{ ...saved, branchId: 4 }, head, source]);
 		const conflict = { ...receipt, headVersionId: 8, branchId: 4, conflict: true };
 		expect(restoreOutcome(branched, pin, conflict)).toBe('conflict');

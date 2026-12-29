@@ -7,6 +7,7 @@
 // target snapshot) that produced it, so a late response can neither mark a
 // newer input as saved nor show an old receipt on the currently selected source.
 import { requiresPassword } from './migrationCsv';
+import { parseAdminTimestamp } from '../../adminTimestamp';
 import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 
 export type SourceKey = 'imap' | 'ews' | 'm365';
@@ -166,12 +167,11 @@ function isPositiveSafeInt(value: unknown): value is number {
 }
 
 function isNullableIsoDate(value: unknown): value is string | null {
-	if (value === null) return true;
-	return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
+	return value === null || isIsoDate(value);
 }
 
 function isIsoDate(value: unknown): value is string {
-	return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
+	return Number.isFinite(parseAdminTimestamp(value));
 }
 
 /**

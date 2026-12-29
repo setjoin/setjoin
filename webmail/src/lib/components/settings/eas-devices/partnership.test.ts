@@ -47,6 +47,36 @@ describe('ActiveSync partnership evidence', () => {
 		expect(reconcile(devices).rows).toBeNull();
 	});
 
+	it('retires a confirmed draft without invoking a grant getter that revokes the device', () => {
+		const draft = transition(review(), { type: 'input', value: 'WIPE Phone-7' });
+		const device = {
+			...phone,
+			get canWipe() {
+				this.revoked = true;
+				return true;
+			}
+		};
+
+		const next = reconcile([device], draft, true);
+		expect(device.revoked).toBe(false);
+		expect(next.rows).toBeNull();
+		expect(next.flow.phase).toBe('idle');
+		expect(canSubmit(next)).toBe(false);
+	});
+
+	it('rejects a slot getter that can replace an earlier wipe target without changing the length', () => {
+		const devices = [phone];
+		Object.defineProperty(devices, 1, {
+			get() {
+				devices[0] = { ...phone, canWipe: false };
+				return { ...phone, enrollmentId: 'enrollment-2', deviceId: 'Tablet' };
+			}
+		});
+
+		expect(reconcile(devices).rows).toBeNull();
+		expect(devices[0]).toBe(phone);
+	});
+
 	it('rejects an inherited wipe grant exposed while reading the device', () => {
 		const device = {
 			...phone,

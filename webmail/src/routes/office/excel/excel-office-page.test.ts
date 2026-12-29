@@ -339,6 +339,21 @@ describe('/office/excel', () => {
 		expect(recalculateWorkbook).not.toHaveBeenCalled();
 	});
 
+	it('refuses a duplicate package relationship ID across different link types', async () => {
+		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const contentBase64 = printWorkbook('', {
+			'_rels/.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+				<Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/>
+				<Relationship Id="r1" Type="${rel}/extended-properties" Target="docProps/app.xml"/>
+			</Relationships>`,
+			'docProps/app.xml': '<Properties/>'
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		render(Excel);
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+	});
+
 	it('rejects parseable XML with a bad ZIP checksum after recalculation', async () => {
 		const bytes = Buffer.from(printWorkbook(), 'base64');
 		bytes[bytes.indexOf('Grid!$A$1') + 8] = '2'.charCodeAt(0);
@@ -363,6 +378,30 @@ describe('/office/excel', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
 		expect(screen.queryByRole('grid')).toBeNull();
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('keeps phonetic guides out of shared and inline cell values', async () => {
+		const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const contentBase64 = printWorkbook('', {
+			'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+				<Relationship Id="r1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/>
+				<Relationship Id="r2" Type="${rel}/sharedStrings" Target="sharedStrings.xml"/>
+			</Relationships>`,
+			'xl/sharedStrings.xml': `<sst xmlns="${main}"><si>
+				<r><t>東</t></r><r><t>京</t></r><rPh sb="0" eb="2"><t>トウキョウ</t></rPh>
+			</si></sst>`,
+			'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}"><sheetData><row r="1">
+				<c r="A1" t="s"><v>0</v></c>
+				<c r="B1" t="inlineStr"><is><t>大阪</t><rPh sb="0" eb="2"><t>オオサカ</t></rPh></is></c>
+			</row></sheetData></worksheet>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		const formula = screen.getByRole('textbox', { name: 'Formula' });
+		expect(formula).toHaveValue('東京');
+		await fireEvent.click(screen.getByRole('gridcell', { name: 'B1 大阪' }));
+		expect(formula).toHaveValue('大阪');
 	});
 
 	it('shows decimal exponents and lists only visible workbook names for both XML boolean forms', async () => {

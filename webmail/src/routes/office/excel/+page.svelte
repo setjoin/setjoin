@@ -6,7 +6,7 @@
 		displayCell, parseCellReference, type CalculationMode, type XlsxCell, type XlsxSheet
 	} from '$lib/office/xlsxGridStore.svelte';
 	import type { XlsxEntry } from '$lib/components/office/XlsxStructuredTablePanel.svelte';
-	import { compatibility, isDriveRevocation, overwriteBlock, readProtection, validPart } from '../compatibility';
+	import { compatibility, isDriveRevocation, overwriteBlock, readProtection, uniqueRelationshipIds, validPart } from '../compatibility';
 
 	function positiveId(values: string[]) {
 		if (values.length !== 1 || !/^[1-9]\d{0,15}$/.test(values[0])) return null;
@@ -141,6 +141,21 @@
 		return entries;
 	}
 
+	function cellString(item: Element) {
+		requireValid(item.namespaceURI === spreadsheet);
+		let value = '';
+		for (const child of item.children) {
+			requireValid(child.namespaceURI === spreadsheet);
+			if (child.localName === 't') value += child.textContent;
+			else if (child.localName === 'r') {
+				const text = child.getElementsByTagNameNS(spreadsheet, 't');
+				requireValid(text.length === 1 && text[0].parentElement === child);
+				value += text[0].textContent;
+			} else requireValid(child.localName === 'rPh' || child.localName === 'phoneticPr');
+		}
+		return value;
+	}
+
 	async function readWorkbook(content: string, signal: AbortSignal) {
 		const { xml, parts } = workbookParts(content);
 		const workbook = await xml('xl/workbook.xml', 'workbook');
@@ -152,6 +167,7 @@
 		const mainType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml';
 		const main = contentTypes.filter(item => item.localName === 'Override' && item.getAttribute('PartName') === '/xl/workbook.xml');
 		const roots = packageEntries(rootLinks, packageRelationships, ['Relationship']);
+		requireValid(uniqueRelationshipIds(roots));
 		const documents = roots.filter(link => link.getAttribute('Type') === relationships + 'officeDocument');
 		requireValid(documents.length === 1 && documents[0].getAttribute('Target')?.replace(/^\//, '') === 'xl/workbook.xml' &&
 			(documents[0].getAttribute('TargetMode') ?? 'Internal') === 'Internal' &&
@@ -163,14 +179,15 @@
 		for (const link of packageEntries(links, packageRelationships, ['Relationship'])) {
 			const id = link.getAttribute('Id');
 			const target = link.getAttribute('Target')?.replace(/^\/xl\//, '');
-			requireValid(id && !ids.has(id) && target);
+			requireValid(id && !/\s/.test(id) && !ids.has(id) && target);
 			ids.set(id, link);
 			const kind = link.getAttribute('Type');
 			if (!['worksheet', 'styles', 'theme', 'sharedStrings'].some(type => kind === relationships + type) ||
 				(link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal' || !parts.has('xl/' + target)) unsupported = true;
 		}
 		const strings = parts.has('xl/sharedStrings.xml')
-			? Array.from((await xml('xl/sharedStrings.xml', 'sst')).querySelectorAll('si'), item => item.textContent)
+			? packageEntries(await xml('xl/sharedStrings.xml', 'sst'), spreadsheet, ['si', 'extLst'])
+				.filter(item => item.localName === 'si').map(cellString)
 			: [];
 		const sheets: XlsxSheet[] = [];
 		const errors: string[] = [];
@@ -221,7 +238,11 @@
 						requireValid(/^\d+$/.test(raw) && Number(raw) < strings.length);
 						cell.value = strings[Number(raw)];
 						break;
-					case 'inlineStr': cell.value = node.querySelector('is')?.textContent; break;
+					case 'inlineStr': {
+						const inline = node.querySelector('is');
+						if (inline) cell.value = cellString(inline);
+						break;
+					}
 					case 'b':
 						requireValid(['0', '1', 'false', 'true'].includes(raw));
 						cell.value = raw === '1' || raw === 'true';

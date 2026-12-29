@@ -252,6 +252,10 @@ describe('/office/word', () => {
 	});
 
 	it.each([
+		{ path: '_rels/.rels', xml: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+			<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+			<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+		</Relationships>` },
 		{ path: 'word/settings.xml', xml: `<w:settings ${ns}><w:documentProtection w:enforcement="1"/></w:settings>` },
 		{ path: 'word/header1.xml', xml: `<w:hdr ${ns}/>` },
 		{ path: 'word/_rels/document.xml.rels', xml: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">

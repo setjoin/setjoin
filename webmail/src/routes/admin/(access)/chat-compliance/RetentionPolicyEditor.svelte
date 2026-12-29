@@ -56,9 +56,15 @@
 	let previewLoading = $state(false);
 
 	let confirmOpen = $state(false);
+	let prevKey = '';
+	let editorRevision = 0;
 
 	$effect(() => {
-		void open; // re-seed on every open, not only when the target policy changes
+		const key = open ? String(policy?.id ?? 'new') : 'closed';
+		if (prevKey === key) return;
+		prevKey = key;
+		editorRevision++;
+		previewLoading = false;
 		name = policy?.name ?? '';
 		appliesTo = policy?.appliesTo ?? 'all';
 		durationDaysStr = String(policy?.durationDays ?? 30);
@@ -85,17 +91,21 @@
 	);
 
 	async function loadPreview() {
+		if (!open || previewLoading || confirmOpen) return;
+		const revision = editorRevision;
+		previewFetched = false;
 		previewLoading = true;
 		saveError = '';
 		try {
 			const preview = await adminPreviewChatPurge();
+			if (revision !== editorRevision) return;
 			previewMessages = preview.totalMessages;
 			previewChannels = preview.totalChannels;
 			previewFetched = true;
 		} catch (e) {
-			saveError = parseError(e).message;
+			if (revision === editorRevision) saveError = parseError(e).message;
 		} finally {
-			previewLoading = false;
+			if (revision === editorRevision) previewLoading = false;
 		}
 	}
 
@@ -106,6 +116,8 @@
 	}
 
 	async function doSave() {
+		if (!open || !confirmOpen || !previewFetched || saving) return;
+		const revision = editorRevision;
 		saving = true;
 		saveError = '';
 		try {
@@ -116,10 +128,11 @@
 			const res = policy
 				? await adminUpdateChatRetentionPolicy(policy.id, body)
 				: await adminCreateChatRetentionPolicy(body);
+			if (revision !== editorRevision) return;
 			confirmOpen = false;
 			onsaved(res.effectiveAt);
 		} catch (e) {
-			saveError = parseError(e).message;
+			if (revision === editorRevision) saveError = parseError(e).message;
 		} finally {
 			saving = false;
 		}

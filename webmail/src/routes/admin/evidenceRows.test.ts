@@ -43,6 +43,12 @@ describe('evidenceRows', () => {
 		expect(() => readSearch({ results: [{ ...row, mailbox: '' }], total: 1 })).toThrow();
 	});
 
+	it('checks the received calendar day before applying the time zone offset', () => {
+		const leapDay = { ...row, receivedAt: '2028-02-29T23:30:00.123456-02:00' };
+		expect(readRows([leapDay])).toEqual([leapDay]);
+		expect(() => readRows([{ ...row, receivedAt: '2026-02-29T10:30:00Z' }])).toThrow();
+	});
+
 	it('validates mixed purge and partial hold receipts', () => {
 		const purge = { deleted: 2, held: 1, notFound: 1 };
 		expect(readPurge(purge, 4)).toEqual(purge);

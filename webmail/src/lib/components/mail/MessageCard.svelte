@@ -112,7 +112,8 @@
 	// so the icon-button can show a busy state without a per-card global flag.
 	let addingContactBlobId = $state<string | null>(null);
 	const lifetime = new AbortController();
-	const importSignal = AbortSignal.any([mailLoginSignal(), lifetime.signal]);
+	const login = mailLoginSignal();
+	const importSignal = AbortSignal.any([login, lifetime.signal]);
 	onDestroy(() => lifetime.abort());
 
 	// Image + PDF preview inline; everything else stays a plain download. v1 is
@@ -243,21 +244,34 @@
 	// still runs (renderEmailBodyHTML → sanitizeHTML below).
 	const senderTrusted = $derived(imageTrust.has(senderEmail));
 	const allowRemote = $derived(showRemoteImages || senderTrusted);
+	let previousImageOwner: string | undefined;
+	$effect.pre(() => {
+		const owner = JSON.stringify([accountId, source.id, senderEmail]);
+		if (owner === previousImageOwner) return;
+		previousImageOwner = owner;
+		showRemoteImages = false;
+		loadEverything = false;
+	});
 	$effect(() => {
 		if (expanded) void imageTrust.ensureLoaded();
 	});
 
 	async function alwaysLoadFromSender() {
+		const sender = senderEmail;
+		if (!sender || login.aborted) return;
 		showRemoteImages = true; // load now, regardless of the persist outcome
 		try {
-			await imageTrust.add(senderEmail);
+			await imageTrust.add(sender);
+			if (login.aborted) return;
 			// Act-then-undo; the durable undo surface is /settings/privacy.
-			showToast(t('inbox.images_always_toast', { sender: senderEmail }), {
+			showToast(t('inbox.images_always_toast', { sender }), {
 				actionLabel: t('common.undo'),
-				onAction: () => void imageTrust.remove(senderEmail).catch(() => {})
+				onAction: () => {
+					if (!login.aborted) void imageTrust.remove(sender).catch(() => {});
+				}
 			});
 		} catch {
-			showToast(t('inbox.images_always_failed'));
+			if (!login.aborted) showToast(t('inbox.images_always_failed'));
 		}
 	}
 

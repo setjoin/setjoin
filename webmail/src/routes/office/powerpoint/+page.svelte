@@ -22,7 +22,7 @@
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { compatibility, overwriteBlock, readProtection, validPart, type Protection } from '../compatibility';
+	import { compatibility, overwriteBlock, readProtection, uniqueRelationshipIds, validPart, type Protection } from '../compatibility';
 
 	let { editEntryA11yEnabled = false }: { editEntryA11yEnabled?: boolean } = $props();
 
@@ -131,12 +131,13 @@
 		if (presentation.documentElement.namespaceURI !== ppt || presentation.documentElement.localName !== 'presentation'
 			|| relationships.documentElement.namespaceURI !== pkg || relationships.documentElement.localName !== 'Relationships') throw new RangeError();
 		const paths: Record<string, string> = Object.create(null);
+		if (!uniqueRelationshipIds(relationships.documentElement.children)) throw new RangeError();
 		for (const link of relationships.documentElement.children) {
 			if (link.namespaceURI !== pkg || link.localName !== 'Relationship') throw new RangeError();
 			if (link.getAttribute('Type') !== rel + '/slide') continue;
 			const key = link.getAttribute('Id');
 			const path = link.getAttribute('Target')?.replace(/^\/ppt\//, '');
-			if (!key || paths[key] || !path || !/^slides\/slide\d+\.xml$/.test(path)
+			if (!key || !path || !/^slides\/slide\d+\.xml$/.test(path)
 				|| (link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal') throw new RangeError();
 			paths[key] = 'ppt/' + path;
 		}
@@ -144,12 +145,14 @@
 		if (!list || list.parentNode !== presentation.documentElement) throw new RangeError();
 		const ids = list.getElementsByTagNameNS(ppt, 'sldId');
 		if (ids.length > 512) throw new RangeError();
+		const slideIds = new SvelteSet<string>();
 		const slides: Slide[] = [];
 		for (const ref of ids) {
 			const id = ref.getAttribute('id');
 			const path = paths[ref.getAttributeNS(rel, 'id') ?? ''];
-			if (!id || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))
-				|| slides.some(slide => slide.id === id) || !path) throw new RangeError();
+			if (!id || !/^[1-9]\d*$/.test(id) || Number(id) < 256 || Number(id) >= 2147483648
+				|| slideIds.has(id) || !path) throw new RangeError();
+			slideIds.add(id);
 			const slide = (await read(path)).documentElement;
 			if (slide.namespaceURI !== ppt || slide.localName !== 'sld') throw new RangeError();
 			// The workspace slideshow cannot skip hidden slides. Omit them entirely.

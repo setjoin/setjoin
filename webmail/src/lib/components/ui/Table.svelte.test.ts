@@ -185,6 +185,28 @@ describe('Table', () => {
 		expect([...onSelectionChange.mock.calls[1][0]]).toEqual(['b-001', 'b-002']);
 	});
 
+	it.each([undefined, 1, 2.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+		'withholds all-matching actions for an unreliable total of %s while allowing Cancel',
+		async (totalCount) => {
+			const onSelectionChange = vi.fn();
+			const batchActions = createRawSnippet((params: () => { count: number; scope: string }) => ({
+				render: () => `<button type="button">Bulk (${params().count}, ${params().scope})</button>`,
+			}));
+			const { container, rerender } = render(Table, {
+				columns, rows, selectable: true, selectedKeys: new SvelteSet(['b-001']),
+				allMatchingSelected: true, totalCount, onSelectAllMatching: vi.fn(), onSelectionChange, batchActions
+			});
+			expect(screen.queryByRole('button', { name: /Bulk/ })).toBeNull();
+			expect(container.querySelector('[data-selection-live]')?.textContent?.trim()).toBe('');
+			expect(container.querySelector('[data-cross-page-banner]')).toBeNull();
+			await fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+			expect(onSelectionChange).toHaveBeenCalledWith(new SvelteSet<string>(), 'page');
+
+			await rerender({ totalCount: 50 });
+			expect(screen.getByRole('button', { name: 'Bulk (50, all)' })).toBeInTheDocument();
+		}
+	);
+
 	it('enforces page-scoped select-all and shows explicit cross-page opt-in banner only when all page rows selected', async () => {
 		const onSelectionChange = vi.fn();
 		const onSelectAllMatching = vi.fn();

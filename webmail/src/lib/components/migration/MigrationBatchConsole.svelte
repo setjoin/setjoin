@@ -26,7 +26,7 @@
 	import { locale } from '$lib/i18n';
 
 	let {
-		batches, loading = false, error = null, readOnly = false, revoked = false, onAction, onReload
+		batches: inputBatches, loading = false, error = null, readOnly = false, revoked = false, onAction, onReload
 	}: {
 		batches: readonly MigrationBatch[];
 		loading?: boolean;
@@ -74,6 +74,29 @@
 	let failed = $state(false);
 	let notice = $state.raw<{ message: string; target?: Review } | null>(null);
 
+	function validFindings(findings: unknown) {
+		if (!Array.isArray(findings)) return false;
+		for (const finding of findings) {
+			if (typeof finding !== 'string' || !finding.trim()) return false;
+		}
+		return true;
+	}
+
+	function validBatch(batch: MigrationBatch) {
+		return batch && typeof batch.batchId === 'string' && typeof batch.revision === 'string' &&
+			typeof batch.name === 'string' && typeof batch.silentNotifications === 'boolean' &&
+			typeof batch.status === 'string' && Object.hasOwn(statuses, batch.status) &&
+			(batch.preflight === null ||
+				(validFindings(batch.preflight?.blockers) && validFindings(batch.preflight?.warnings)));
+	}
+
+	const malformed = $derived.by(() => {
+		if (!Array.isArray(inputBatches)) return true;
+		for (const batch of inputBatches) if (!validBatch(batch)) return true;
+		return false;
+	});
+	const batches = $derived(malformed ? [] : inputBatches);
+
 	// Count each batch once at its highest severity. Missing evidence never counts as ready.
 	function severity(batch: MigrationBatch): Risk {
 		if (!batch.preflight || batch.preflight.blockers.length) return 'Blockers';
@@ -90,7 +113,7 @@
 	));
 	// Filters must not hide a conflicting record for the same command target.
 	const duplicateIds = $derived(new SvelteSet(batches.map(batch => batch.batchId)).size !== batches.length);
-	const canManage = $derived(!revoked && !readOnly && !loading && error === null && !duplicateIds && !!onAction);
+	const canManage = $derived(!revoked && !readOnly && !loading && error === null && !malformed && !duplicateIds && !!onAction);
 
 	function allowed(batch: MigrationBatch) {
 		return canManage && severity(batch) !== 'Blockers' && !!batch.revision.trim() && !!batch.batchId.trim();
@@ -182,7 +205,7 @@
 		<p role="alert">Access to migration batches has been revoked.</p>
 	{:else if loading}
 		<ListSkeleton variant="table" label="Loading migration batches" />
-	{:else if error !== null || duplicateIds}
+	{:else if error !== null || malformed || duplicateIds}
 		{@const message = error?.trim()}
 		{@const fallback = duplicateIds ? 'Duplicate batch IDs. Reload the batch list.' : 'Cannot load batches. Reload the batch list.'}
 		<p role="alert" lang={message ? $locale : 'en'}>
