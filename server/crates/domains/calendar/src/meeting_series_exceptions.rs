@@ -322,6 +322,16 @@ impl MeetingSeries<'_> {
             }
         }
         batch.sort_unstable_by_key(|(id, revision)| (*id, revision.sequence));
+        for pair in batch.windows(2) {
+            let (id, first) = &pair[0];
+            let (next_id, next) = &pair[1];
+            if id == next_id && first.sequence == next.sequence && first != next {
+                return Err(MergeError::ConflictingRevision {
+                    recurrence_id: *id,
+                    sequence: first.sequence,
+                });
+            }
+        }
         for (id, revision) in batch {
             if let Some(current) = revisions.get(&id) {
                 if revision.sequence == current.sequence && revision != *current {
@@ -620,6 +630,30 @@ mod tests {
                 .unwrap(),
             prior
         );
+    }
+
+    #[test]
+    fn retained_revision_cannot_mask_a_conflict_in_the_incoming_batch() -> Result<(), MergeError> {
+        let prior = master().merge(None, &[cancel(FIRST, 4)], window(), 3)?;
+        let stale = [cancel(FIRST, 3), cancel(FIRST, 3)];
+        assert_eq!(
+            master().merge(Some(&prior.state), &stale, window(), 3)?,
+            prior
+        );
+
+        let batch = [
+            cancel(SECOND, 5),
+            moved(FIRST, 3, SECOND, THIRD),
+            cancel(FIRST, 3),
+        ];
+        assert_eq!(
+            master().merge(Some(&prior.state), &batch, window(), 3),
+            Err(MergeError::ConflictingRevision {
+                recurrence_id: ts(FIRST),
+                sequence: 3,
+            })
+        );
+        Ok(())
     }
 
     #[test]

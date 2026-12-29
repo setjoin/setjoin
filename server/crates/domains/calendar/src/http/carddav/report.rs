@@ -158,8 +158,8 @@ pub(super) async fn handle(
     let contacts = if multi {
         let mut keys = std::collections::HashSet::new();
         let mut uids = vec![];
-        for href in root.children.iter().filter(|p| p.name == "href") {
-            let Some((href_book, uid)) = parse_contact_href(&href.text) else {
+        for href in root.dav_hrefs() {
+            let Some((href_book, uid)) = parse_contact_href(href) else {
                 continue;
             };
             if book > 0 && href_book != book {
