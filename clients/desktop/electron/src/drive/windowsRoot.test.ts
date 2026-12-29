@@ -176,6 +176,17 @@ it('reopens a registered root for cleanup while blocking oversized downloads', a
 	expect(dialogs.choose).toHaveBeenCalledTimes(1);
 });
 
+it('reports a revoked Office download on reopen before the first sync pass', async () => {
+	const { select, file, restricted } = fixture();
+	file.name = 'report.docx';
+	expect((await select())?.root).toBe(root);
+	file.capabilities = ['read_metadata'];
+	restricted.capabilities = ['read_metadata', 'download'];
+	const reopened = await select();
+	expect(reopened?.downloadRevoked?.(file.nodeId)).toBe(true);
+	expect(reopened?.downloadRevoked?.(restricted.nodeId)).toBe(false);
+});
+
 it('allows cleanup on shortfall but refuses the oversized head', async () => {
 	const { select, file, restricted, plan } = fixture();
 	const session = await select();
