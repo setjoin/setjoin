@@ -50,6 +50,31 @@ describe('validateAllocation', () => {
 			.toEqual({ kind: 'available', available: 1 });
 	});
 
+	it('reports the first actual peak even when capacity was reached earlier', () => {
+		const bookings = [
+			slot('10:40', '10:50'),
+			slot('09:00', '11:00'),
+			slot('10:15', '10:30')
+		];
+		expect(check(bookings)).toEqual({
+			kind: 'conflict', available: 0, peakAt: Date.parse(utc('10:15'))
+		});
+	});
+
+	it('distinguishes successive peaks above the safe integer limit', () => {
+		const capacity = Number.MAX_SAFE_INTEGER;
+		expect(validateAllocation({
+			resources: [{ ...room, capacity }],
+			allocations: [
+				slot('10:00', '11:00', capacity),
+				slot('10:05', '10:30'),
+				slot('10:10', '10:20')
+			]
+		}, request)).toEqual({
+			kind: 'conflict', available: 0, peakAt: Date.parse(utc('10:10'))
+		});
+	});
+
 	it('handles UTC day boundaries and requests larger than an idle resource', () => {
 		const overnight = { ...slot('23:30', '23:59'), endUtc: '2028-03-01T00:30:00.000Z' };
 		expect(check([overnight], { ...overnight, startUtc: '2028-03-01T00:00Z' }).kind)

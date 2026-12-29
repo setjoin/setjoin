@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 export interface Resource {
 	readonly id: string;
 	readonly revoked?: false;
@@ -25,10 +27,10 @@ export interface Schedule {
 
 /** A revocation overrides every stale copy of the same resource in the snapshot. */
 export function visibleResources(resources: Schedule['resources'], revokedResourceIds: readonly string[] = []) {
-	const revoked = new Set(revokedResourceIds);
-	for (const item of resources) {
-		if (item.revoked) revoked.add(item.id);
-	}
+	const revoked = new SvelteSet([
+		...revokedResourceIds,
+		...resources.filter((item) => item.revoked).map((item) => item.id)
+	]);
 	return resources.filter((item): item is Resource => !item.revoked && !revoked.has(item.id));
 }
 
@@ -45,18 +47,15 @@ function positiveInteger(value: number): boolean {
 function instant(value: string): number {
 	if (!/^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/.test(value)) return NaN;
 	const ms = Date.parse(value);
-	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 16) === value.slice(0, 16)
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString().slice(0, 16) === value.slice(0, 16)
 		? ms : NaN;
 }
 
 export function validResources(resources: readonly Resource[]): boolean {
-	const ids = new Set<string>();
-	for (const resource of resources) {
-		if (!resource.id.trim() || ids.has(resource.id) || !resource.name.trim()
-			|| !positiveInteger(resource.capacity)) return false;
-		ids.add(resource.id);
-	}
-	return true;
+	const ids = new SvelteSet(resources.map((resource) => resource.id));
+	return ids.size === resources.length && resources.every((resource) =>
+		resource.id.trim() !== '' && resource.name.trim() !== '' && positiveInteger(resource.capacity)
+	);
 }
 
 /** Minimum free units across [start, end). Capacity one makes the resource exclusive. */
@@ -83,18 +82,18 @@ export function validateAllocation(schedule: Schedule, request: Allocation): Cap
 
 	// Release units before taking them at the same instant, even with unsorted input.
 	events.sort((a, b) => a.at - b.at || a.delta - b.delta);
-	let used = 0;
-	let peak = 0;
+	// Demand can peak after saturation and exceed the safe integer range.
+	let used = 0n;
+	let peak = 0n;
 	let peakAt = start;
 	for (const { at, delta } of events) {
-		used += delta;
+		used += BigInt(delta);
 		if (used > peak) {
 			peak = used;
 			peakAt = at;
-			if (peak >= resource.capacity) break;
 		}
 	}
-	const available = Math.max(0, resource.capacity - peak);
+	const available = peak >= BigInt(resource.capacity) ? 0 : resource.capacity - Number(peak);
 	return request.units > available
 		? { kind: 'conflict', available, peakAt }
 		: { kind: 'available', available };
