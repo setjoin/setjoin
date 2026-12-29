@@ -52,8 +52,8 @@ export class RemindersStore {
 	};
 
 	async load(): Promise<void> {
-		if (this.#closed || this.loading) return;
-		if (this.#pendingWrites) {
+		if (this.#closed) return;
+		if (this.loading || this.#pendingWrites) {
 			this.#refreshPending = true;
 			return;
 		}
@@ -61,11 +61,15 @@ export class RemindersStore {
 		this.loading = true;
 		try {
 			const list = await reminderGet(this.#login);
-			if (revision === this.#revision) this.list = list;
+			if (revision === this.#revision && !this.#refreshPending) this.list = list;
 		} catch {
 			// A transient error can only preserve rows of this still-open login.
 		} finally {
 			if (revision === this.#revision) this.loading = false;
+		}
+		if (revision === this.#revision && this.#refreshPending) {
+			this.#refreshPending = false;
+			await this.load();
 		}
 	}
 

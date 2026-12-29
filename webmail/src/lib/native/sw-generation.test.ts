@@ -63,6 +63,19 @@ describe('shell generation state', () => {
 		expect(retainedMemberBuilds(state, '/index.html')).toEqual([]);
 	});
 
+	it('allows only the candidate to serve a member without a mount acknowledgement', () => {
+		const state = emptyShellGenerationState();
+		state.previousBuildId = 'b1';
+		state.currentBuildId = 'b2';
+		state.candidateBuildId = 'b3';
+		for (const buildId of ['b1', 'b2', 'b3']) {
+			state.generations[buildId] = { buildId, members: ['/index.html'], acknowledged: false };
+		}
+		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b3']);
+		state.generations.b1.acknowledged = true;
+		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b3', 'b1']);
+	});
+
 	it('promotes only the exact candidate and retains one acknowledged previous generation', () => {
 		let state = reduceShellGenerationState(emptyShellGenerationState(), { type: 'installed', buildId: 'b1', members: ['/index.html'] });
 		state = reduceShellGenerationState(state, { type: 'activated', buildId: 'b1', activatedAtMs: 10 });

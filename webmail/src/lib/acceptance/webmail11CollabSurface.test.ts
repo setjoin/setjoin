@@ -119,6 +119,14 @@ describe('T18 task controls', () => {
 		expect(activateTask(scope, row, 'details', 'click')?.action).toBe('details');
 	});
 
+	it('closes incomplete suggestions without activating or selecting a choice', () => {
+		const choices = ['owner-a'];
+		choices.length = 2;
+		for (const key of ['ArrowDown', 'Enter'] as const) {
+			expect(taskSuggestion(choices, 'owner-a', key)).toEqual({ expanded: false, active: null, selected: null });
+		}
+	});
+
 	it('cycles suggestions, dismisses before closing and protects dirty task and list editors', () => {
 		for (const choices of [['owner-a', 'owner-b'], ['mention-a', 'mention-b']]) {
 			const first = taskSuggestion(choices, null, 'ArrowDown');

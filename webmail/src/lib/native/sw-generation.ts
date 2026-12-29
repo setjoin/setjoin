@@ -175,7 +175,9 @@ export function retainedMemberBuilds(state: ShellGenerationState, path: string):
 		.filter((id, index, ids) => ids.indexOf(id) === index)
 		.filter((id) => {
 			const generation = state.generations[id];
-			return generation?.buildId === id && Array.isArray(generation.members) && generation.members.includes(normalized);
+			return generation?.buildId === id &&
+				(id === state.candidateBuildId || generation.acknowledged === true) &&
+				Array.isArray(generation.members) && generation.members.includes(normalized);
 		});
 }
 

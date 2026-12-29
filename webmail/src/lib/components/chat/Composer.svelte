@@ -17,7 +17,7 @@
 	// draft cache. Add one if switching channels mid-draft turns out to lose
 	// work users care about.
 	import { tick, onMount } from 'svelte';
-	import { SvelteDate } from 'svelte/reactivity';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import { chatStore, pendingKey, chatErrorMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import { COMMON_EMOJI } from './MessageRow.svelte';
@@ -86,7 +86,8 @@
 	}
 
 	let value = $state('');
-	let mentions = $state<{ userId: number; displayName: string }[]>([]);
+	let mentions = $state<{ userId: number; start: number; end: number }[]>([]);
+	const mentionIds = $derived([...new SvelteSet(mentions.map((m) => m.userId))]);
 	let broadcast = $state<'channel' | 'all' | null>(null);
 	let emojiOpen = $state(false);
 	let taEl = $state<HTMLTextAreaElement | undefined>();
@@ -415,7 +416,6 @@
 		if (!body || sendDisabled) return;
 		const owner = draftScope;
 		const selected = mentions;
-		const mentionIds = mentions.map((m) => m.userId);
 		const bc = broadcast;
 		submitting = true;
 		try {
@@ -496,6 +496,13 @@
 		mentionCandidates = [];
 	}
 
+	$effect.pre(() => {
+		if (!canBroadcast) {
+			broadcast = null;
+			closeMentions();
+		}
+	});
+
 	function currentMentionToken(text: string, cursor: number): { start: number; query: string } | null {
 		const upto = text.slice(0, cursor);
 		const at = upto.lastIndexOf('@');
@@ -558,12 +565,31 @@
 		void chatApi.sendTyping(channelId);
 	}
 
-	function handleInput(e: Event & { currentTarget: HTMLTextAreaElement }): void {
-		value = e.currentTarget.value;
-		throttledTyping();
-		const cursor = e.currentTarget.selectionStart ?? value.length;
-		const token = currentMentionToken(value, cursor);
+	function updateDraft(next: string, cursor: number, editStart = cursor): void {
+		// Keep only selected spans in the unchanged prefix or suffix of the edit.
+		if (mentions.length) {
+			const delta = next.length - value.length;
+			const oldEnd = cursor - delta;
+			let prefix = 0;
+			while (prefix < editStart && prefix < oldEnd && value[prefix] === next[prefix]) prefix++;
+			const sameSuffix = oldEnd >= 0 && value.slice(oldEnd) === next.slice(cursor);
+			mentions = mentions.flatMap((m) => {
+				if (m.end <= prefix) return [m];
+				if (sameSuffix && m.start >= oldEnd) {
+					return [{ ...m, start: m.start + delta, end: m.end + delta }];
+				}
+				return [];
+			});
+		}
+		value = next;
 		closeMentions();
+	}
+
+	function handleInput(e: Event & { currentTarget: HTMLTextAreaElement }): void {
+		const cursor = e.currentTarget.selectionStart;
+		updateDraft(e.currentTarget.value, cursor);
+		throttledTyping();
+		const token = currentMentionToken(value, cursor);
 		if (token) {
 			mentionStart = token.start;
 			void searchMentions(token.query);
@@ -576,12 +602,11 @@
 		const before = value.slice(0, mentionStart);
 		const after = value.slice(cursor);
 		const inserted = `@${cand.insertText} `;
-		value = before + inserted + after;
 		const newPos = (before + inserted).length;
-		mentionOpen = false;
+		updateDraft(before + inserted + after, newPos, mentionStart);
 		if (cand.isBroadcast) broadcast = cand.isBroadcast;
-		else if (cand.userId != null && !mentions.some((m) => m.userId === cand.userId)) {
-			mentions = [...mentions, { userId: cand.userId, displayName: cand.insertText }];
+		else if (cand.userId != null) {
+			mentions = [...mentions, { userId: cand.userId, start: mentionStart, end: newPos - 1 }];
 		}
 		void tick().then(() => {
 			taEl?.focus();
@@ -592,7 +617,7 @@
 	function insertEmoji(emoji: string): void {
 		const start = taEl?.selectionStart ?? value.length;
 		const end = taEl?.selectionEnd ?? value.length;
-		value = value.slice(0, start) + emoji + value.slice(end);
+		updateDraft(value.slice(0, start) + emoji + value.slice(end), start + emoji.length, start);
 		emojiOpen = false;
 		const newPos = start + emoji.length;
 		void tick().then(() => {
@@ -613,13 +638,13 @@
 				// and any other queued attachments for the next send.
 				await chatStore.sendVoice(voiceClip.voiceDurationMs, parentId, voiceClip.clientId);
 			} else {
-				const mentionIds = mentions.map((m) => m.userId);
+				const selectedIds = mentionIds;
 				const bc = broadcast;
 				value = '';
 				mentions = [];
 				broadcast = null;
 				closeMentions();
-				await chatStore.send(body, parentId, mentionIds, bc);
+				await chatStore.send(body, parentId, selectedIds, bc);
 			}
 		} catch {
 			// The failed optimistic row owns the submitted content and Retry.

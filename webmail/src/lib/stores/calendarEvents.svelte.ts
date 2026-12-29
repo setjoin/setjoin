@@ -432,14 +432,18 @@ export class CalendarEventsStore {
 		// Retire visible rows immediately, including while an overlay or a
 		// provider which ignores cancellation is still pending.
 		if (!this.#stopWatching) {
+			const sameMailbox = () => {
+				const next = get(jmapSession);
+				return sameLogin() && !!primary && !!next && next.username === username &&
+					personalCalendar(next, email) === primary;
+			};
 			const expire = () => {
 				if (!this.#sameSession || this.#sameSession()) return;
-				const next = get(jmapSession);
 				// A rediscovery of this mailbox can reload the same dates. A
 				// previous user's callbacks must never refresh a different mailbox.
-				if (sameLogin() && primary && next && next.username === username &&
-					personalCalendar(next, email) === primary) this.#clearWindow();
-				else this.reset();
+				if (!sameMailbox()) return this.reset();
+				this.#sameSession = sameMailbox;
+				this.#clearWindow();
 			};
 			const offSession = jmapSession.subscribe(expire);
 			const offUser = user.subscribe(expire);
@@ -484,8 +488,11 @@ export class CalendarEventsStore {
 				const windows = await Promise.allSettled(owners.map(async (ownerEmail) => {
 					const body = await readWindow(scope, 'CalendarEvent/getShared', { ownerEmail, ...filter });
 					// Shared occurrences are already expanded by the server.
-					return checkedEvents(body).filter(event => event.status !== 'cancelled' &&
-						Date.parse(event.start) < before && (event.end ? Date.parse(event.end) > after : Date.parse(event.start) >= after));
+					return checkedEvents(body).filter(event => {
+						const start = Date.parse(event.start);
+						const end = Date.parse(event.end ?? event.start);
+						return event.status !== 'cancelled' && start < before && (end === start ? start >= after : end > after);
+					});
 				}));
 				if (!isCurrent()) return;
 				const active = get(this.sharedOwners);
@@ -578,13 +585,9 @@ export class CalendarEventsStore {
 
 	#clearWindow(): void {
 		this.#loadSeq++; // invalidate any in-flight load so it can't resurrect cleared events
-		this.#stopWatching?.();
-		this.#stopWatching = undefined;
-		this.sharedOwners.set([]);
 		this.#invalidatedCalendars.clear();
 		this.#dataVersion++;
 		this.#seriesIndex = undefined;
-		this.#sameSession = undefined;
 		this.#loadedAccount = undefined;
 		this.#loadedRangeKey = null;
 		this.events = [];
@@ -592,9 +595,13 @@ export class CalendarEventsStore {
 	}
 
 	reset(): void {
+		this.#stopWatching?.();
+		this.#stopWatching = undefined;
+		this.#sameSession = undefined;
 		this.#lastRange = null;
 		this.#lastIsActive = undefined;
 		this.#clearWindow();
+		this.sharedOwners.set([]);
 	}
 }
 

@@ -25,6 +25,13 @@
 	let error = $state('');
 	let canonical = $derived(compileSearchIntent(intent, mailboxes));
 
+	$effect.pre(() => {
+		void canonical;
+		editing = null;
+		editValue = '';
+		error = '';
+	});
+
 	function oneFilterRaw(filter: SearchIntentFilter): string {
 		return compileSearchIntent({ version: 1, filters: [filter], source: 'typed', confidence: 'exact' }, mailboxes);
 	}

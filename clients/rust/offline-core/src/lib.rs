@@ -41,7 +41,7 @@ pub struct OfflineCore {
     // appKey -> (open connection, db_path). pub(crate): drive.rs (ARCH-017)
     // reaches open connections directly for the byte-plane import/fetch/push/
     // serve paths — it never re-keys or re-opens, only reads/writes rows.
-    pub(crate) stores: Mutex<HashMap<String, (Connection, String)>>,
+    pub(crate) stores: Mutex<HashMap<String, (store::StoreConnection, String)>>,
     a01_workspace: a01::A01Workspace,
     a02_owner: Mutex<Option<Arc<str>>>,
     /// Loopback render servers, one per app_key (drive.rs, ARCH-017). pub(crate).
@@ -102,19 +102,17 @@ impl OfflineCore {
         // Idempotent if the same app_key is already open with the same profile.
         // A profile flip may reset only an unmanaged store.
         if let Some((conn, _)) = stores.get(&app_key) {
-            let same_profile = conn
-                .query_row(
-                    "SELECT value FROM oc_meta WHERE key = 'cryptoProfile'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(|p| p == profile)
-                .unwrap_or(false);
-            if same_profile {
-                return Ok(());
-            }
-            if managed {
+            let stored: String = conn.query_row(
+                "SELECT value FROM oc_meta WHERE key = 'cryptoProfile'",
+                [],
+                |r| r.get(0),
+            )?;
+            if managed && stored != profile {
                 return Err(OfflineError::Integrity("mail profile mismatch".into()));
+            }
+            cipher::validate_profile(&profile)?;
+            if stored == profile {
+                return Ok(());
             }
             // Profile changed: close the open connection and wipe the file.
             if let Some((conn, path)) = stores.remove(&app_key) {
@@ -140,7 +138,7 @@ impl OfflineCore {
         } else {
             open_cipher_init(&db_path, &profile, &key)?
         };
-        stores.insert(app_key, (conn, db_path));
+        stores.insert(app_key, (store::StoreConnection::new(conn), db_path));
         Ok(())
     }
 

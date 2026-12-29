@@ -373,23 +373,23 @@
 	// resolveReceiptAction decides: 'never' → nothing; 'always' → auto-send consent;
 	// 'ask' → show the consent banner. We track the email we last acted on so opening,
 	// switching, and reopening behave correctly and we never double-fire.
-	let receiptPromptOwner = $state<string | null>(null);
-	let lastReceiptOwner: string | null = null;
+	const receiptAction = $derived(resolveReceiptAction(readReceiptPolicy, email.readReceiptRequested === true));
+	let handledReceiptOwner = $state<string | null>(null);
+	const receiptPrompt = $derived(handledReceiptOwner !== replyOwner && !receiptAction.send && receiptAction.prompt);
 
 	$effect(() => {
-		if (replyOwner === lastReceiptOwner) return;
-		lastReceiptOwner = replyOwner;
-		receiptPromptOwner = null;
-		const action = resolveReceiptAction(readReceiptPolicy, email.readReceiptRequested === true);
-		if (action.send) {
-			onReadReceipt?.(action.consent === true);
-		} else if (action.prompt) {
-			receiptPromptOwner = replyOwner;
+		if (handledReceiptOwner === replyOwner) return;
+		if (receiptAction.send && onReadReceipt) {
+			handledReceiptOwner = replyOwner;
+			onReadReceipt(receiptAction.consent === true);
+		} else {
+			handledReceiptOwner = null;
 		}
 	});
 
 	function answerReceipt(consent: boolean) {
-		receiptPromptOwner = null;
+		if (!receiptPrompt) return;
+		handledReceiptOwner = replyOwner;
 		onReadReceipt?.(consent);
 	}
 
@@ -662,7 +662,7 @@
 		     to the viewport height, leaving below-fold content un-watermarked. -->
 		<div class="sj-reading-body__inner">
 		<!-- Read-receipt consent prompt (Track A privacy, policy 'ask') -->
-		{#if receiptPromptOwner === replyOwner}
+		{#if receiptPrompt}
 			<div class="sj-receipt-prompt" role="region" aria-label={t('privacy.send_receipt_prompt')}>
 				<span class="sj-receipt-prompt__text">{t('privacy.send_receipt_prompt')}</span>
 				<div class="sj-receipt-prompt__actions">
@@ -784,8 +784,8 @@
 					onReplyAll={onReplyAll}
 					onForward={onForward}
 					contextForwardBlocked={encrypted || blocks(policy, 'forward')}
-					onResend={!encrypted && policy.kind === 'advisory' ? onResend : undefined}
-					onVoteResponse={onVoteResponse}
+					onResend={m.id === email.id && !composeDisabled && policy.kind === 'advisory' ? onResend : undefined}
+					onVoteResponse={m.id === email.id ? onVoteResponse : undefined}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
 				/>

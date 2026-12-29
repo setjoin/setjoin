@@ -182,6 +182,28 @@ describe('FiscalPeriods', () => {
 		expect(within(history).getAllByRole('listitem')).toHaveLength(2);
 	});
 
+	it('requires a fresh Enter press to finish closing after starting it', async () => {
+		render(FiscalPeriods, props);
+		const button = screen.getByRole('button', { name: 'Start closing' });
+		button.focus();
+		async function pressEnter(repeat: boolean) {
+			const event = new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true });
+			// Synthetic keydowns need the browser's default button activation supplied explicitly.
+			if (button.dispatchEvent(event)) button.click();
+			await tick();
+		}
+
+		await pressEnter(false);
+		expect(screen.getByRole('button', { name: 'Close period' })).toHaveFocus();
+		await pressEnter(true);
+		expect(screen.getByRole('status')).toHaveTextContent('Closing');
+		const history = screen.getByRole('list', { name: 'Audit history' });
+		expect(within(history).getAllByRole('listitem')).toHaveLength(1);
+		await pressEnter(false);
+		expect(screen.getByRole('status')).toHaveTextContent('Closed');
+		expect(within(history).getAllByRole('listitem')).toHaveLength(2);
+	});
+
 	it('announces each change and records a reason only on authorized reopening', async () => {
 		render(FiscalPeriods, { ...props, canReopen: true });
 		const status = screen.getByRole('status');

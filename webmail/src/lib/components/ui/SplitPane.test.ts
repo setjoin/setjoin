@@ -42,6 +42,16 @@ describe('SplitPane', () => {
 		expect(sep).toHaveAttribute('aria-valuemax', '799');
 	});
 
+	it('exposes the fixed separator position when the container exceeds both pane maxima combined', async () => {
+		const { container } = render(SplitPane, { ...defaults(), maxA: 320, maxB: 600 });
+		await sizeContainer(container, 1000);
+		const sep = screen.getByRole('separator');
+		expect(paneWrapperA().style.width).toBe('399px');
+		expect(sep).toHaveAttribute('aria-valuemin', '399');
+		expect(sep).toHaveAttribute('aria-valuenow', '399');
+		expect(sep).toHaveAttribute('aria-valuemax', '399');
+	});
+
 	it('restores a persisted ratio', async () => {
 		localStorage.setItem('test.split', '0.3');
 		const { container } = render(SplitPane, defaults());

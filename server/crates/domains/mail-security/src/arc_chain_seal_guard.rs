@@ -424,6 +424,29 @@ mod tests {
     }
 
     #[test]
+    fn malformed_optional_ams_tags_stop_verification_even_on_older_sets() {
+        let mut valid = chain(2);
+        valid[2].1.push_str("; c=relaxed; l=0");
+        valid[5].1.push_str("; c=simple / relaxed; x=123456789012");
+        assert!(validate_arc_chain(&borrow(&valid), |_| Verification::Pass).is_ok());
+
+        for extra in [
+            "c=/simple",
+            "c=relaxed/",
+            "c=simple/relaxed/simple",
+            "c=rel axed",
+            "l=-1",
+            "x=tomorrow",
+            "x=1234567890123",
+            &format!("l={}", "1".repeat(77)),
+        ] {
+            let mut fields = chain(2);
+            fields[2].1.push_str(&format!("; {extra}"));
+            assert_eq!(rejected(&fields), Denial::Structure(ArcError::InvalidTag));
+        }
+    }
+
+    #[test]
     fn reject_impossible_signature_and_hash_lengths_even_on_older_sets() {
         for (index, key, len) in [(0, "b", 127), (0, "b", 1025), (2, "b", 65), (2, "bh", 31)] {
             let mut fields = chain(2);

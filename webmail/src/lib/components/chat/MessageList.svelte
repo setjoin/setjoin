@@ -88,14 +88,14 @@
 	// ── "New" divider — frozen at the lastReadSeq this session started with ──
 	let frozenLastReadSeq = $state(0);
 	let dividerMessageId = $derived.by(() => {
-		const idx = messages.findIndex((m) => m.deletedAt == null && m.seq > frozenLastReadSeq);
+		const idx = messages.findIndex((m) => m.status === 'sent' && m.deletedAt == null && m.seq > frozenLastReadSeq);
 		return idx === -1 ? null : messages[idx].messageId;
 	});
 
 	// ── per-channel session state, reset whenever channelId changes ─────────
 	let exhausted = $state(false);
 	let loadingOlder = $state(false);
-	let focusedIndex = $state(-1);
+	let focusedMessageId = $state<number | null>(null);
 	let prevLength = $state(0);
 	let prevLastMessageId = $state<number | null>(null);
 	let skipAnnounce = $state(true);
@@ -121,7 +121,7 @@
 		frozenLastReadSeq = conv?.lastReadSeq ?? 0;
 		exhausted = false;
 		loadingOlder = false;
-		focusedIndex = -1;
+		focusedMessageId = null;
 		prevLength = 0;
 		prevLastMessageId = null;
 		skipAnnounce = true;
@@ -174,7 +174,7 @@
 	async function maybeLoadOlder(): Promise<void> {
 		if (loadingOlder || exhausted || !containerEl) return;
 		if (containerEl.scrollTop > NEAR_TOP_PX) return;
-		const oldest = messages[0];
+		const oldest = messages.find((m) => m.status === 'sent');
 		if (!oldest) return;
 		const revision = historyRevision;
 		loadingOlder = true;
@@ -209,13 +209,11 @@
 
 	function handleKeydown(e: KeyboardEvent): void {
 		if (e.target !== e.currentTarget) return;
-		if (e.key === 'ArrowDown') {
-			e.preventDefault();
-			focusedIndex = Math.min(focusedIndex + 1, messages.length - 1);
-		} else if (e.key === 'ArrowUp') {
-			e.preventDefault();
-			focusedIndex = Math.max(focusedIndex - 1, 0);
-		}
+		if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+		e.preventDefault();
+		const index = messages.findIndex((m) => m.messageId === focusedMessageId);
+		const next = e.key === 'ArrowDown' ? Math.min(index + 1, messages.length - 1) : Math.max(index - 1, 0);
+		focusedMessageId = messages[next]?.messageId ?? null;
 	}
 
 	// ── typing row: this channel only, >2 collapses ──────────────────────────
@@ -262,7 +260,7 @@
 							message={m}
 							{channelId}
 							showHeader={!sameGroup(messages[i - 1], m)}
-							focused={i === focusedIndex}
+							focused={m.messageId === focusedMessageId}
 							authorName={authorName(m.authorId, m.federatedSenderAddr)}
 							isMine={selfUserId != null && m.authorId === selfUserId}
 							{canModerate}

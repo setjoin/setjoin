@@ -701,7 +701,6 @@ impl OfflineCore {
         updated_at: i64,
     ) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, owner_id, account_id)?;
             // A revoke and a new grant can both arrive between two reads.
             // Under the same lock order as read(), check continuity across
             // the update before the old license is lost.
@@ -714,6 +713,7 @@ impl OfflineCore {
                 id.as_ref() == owner_id && *state == A01AccessState::Allowed
             });
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, owner_id, account_id)?;
             let prior = if reader.is_some() {
                 evaluate_access(&tx, owner_id, account_id, true, updated_at)?
             } else {
@@ -2240,18 +2240,25 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // Race a second WAL writer exactly when SQLite prepares each upsert.
+        // Race a second WAL writer on the first BEGIN or INSERT after admission.
         let (send, attempts) = std::sync::mpsc::channel();
         let competing = other.clone();
         let target = owner.clone();
         writer
             .a01_with_conn(|conn| {
+                let mut admitted = false;
                 conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-                    if let AuthAction::Insert {
-                        table_name: "a01_mailboxes" | "a01_sync_status",
-                    } = ctx.action
-                    {
-                        let _ = send.send(competing.a01_wipe_owner(&target));
+                    match ctx.action {
+                        AuthAction::Read {
+                            table_name: "mail_owners",
+                            column_name: "origin",
+                            ..
+                        } => admitted = true,
+                        AuthAction::Transaction { .. } | AuthAction::Insert { .. } if admitted => {
+                            admitted = false;
+                            let _ = send.send(competing.a01_wipe_owner(&target));
+                        }
+                        _ => {}
                     }
                     Authorization::Allow
                 }))?;
@@ -2270,6 +2277,20 @@ mod tests {
             attempts.try_recv(),
             Ok(Err(OfflineError::Database(_)))
         ));
+        writer
+            .a01_set_offline_license(&owner, "7", 100, false, 2)
+            .unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+        writer
+            .a02_set_send_right(&owner, "7", "sender", true, 2)
+            .unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
 
         other.a01_wipe_owner(&owner).unwrap();
         assert!(matches!(
@@ -2278,6 +2299,14 @@ mod tests {
         ));
         assert!(matches!(
             writer.a01_set_sync_status(&status),
+            Err(OfflineError::Integrity(_))
+        ));
+        assert!(matches!(
+            writer.a01_set_offline_license(&owner, "7", 100, false, 3),
+            Err(OfflineError::Integrity(_))
+        ));
+        assert!(matches!(
+            writer.a02_set_send_right(&owner, "7", "sender", true, 3),
             Err(OfflineError::Integrity(_))
         ));
     }

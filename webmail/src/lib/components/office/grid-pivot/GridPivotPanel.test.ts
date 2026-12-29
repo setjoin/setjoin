@@ -168,6 +168,26 @@ describe('GridPivotPanel', () => {
 		expect(status()).toHaveTextContent('Settings applied.');
 	});
 
+	it('keeps one apply in flight while workbook refreshes revalidate the same draft', async () => {
+		const { onApply, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onApply.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(action());
+		await rerender({ workbook: { ...workbook, dependencies: [{ output: 'Sales!B2', inputs: ['Report!C4'] }] } });
+		expect(status()).toHaveTextContent('Circular reference');
+		await rerender({ workbook: { ...workbook } });
+		expect(status()).toHaveTextContent('Applying settings');
+		expect(range('Chart values')).toBeDisabled();
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onApply).toHaveBeenCalledOnce();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Settings applied.');
+		expect(action()).toBeDisabled();
+	});
+
 	it('ignores a late completion after the host replaces the configuration', async () => {
 		const { onApply, rerender } = setup();
 		let finish!: () => void;
@@ -175,6 +195,7 @@ describe('GridPivotPanel', () => {
 		onApply.mockReturnValueOnce(request);
 		await fireEvent.click(action());
 		await rerender({ config: { ...config, aggregation: 'MAX' } });
+		expect(action()).toBeEnabled();
 		finish();
 		await request;
 		await tick();

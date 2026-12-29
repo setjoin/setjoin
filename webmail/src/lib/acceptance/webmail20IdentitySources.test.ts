@@ -83,6 +83,16 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(receiveIdentity(retry, retry, second).status).toBe('ready');
 	});
 
+	it('rejects incomplete purposes and decisions before accepting identity details', () => {
+		const request = selectIdentity('people', alex.userId);
+		expect(receiveIdentity(request, request, { ...alex, purposes: new Array<string>(1) }).status)
+			.toBe('unavailable');
+		const allowedDecisions = [...first.allowedDecisions];
+		allowedDecisions.length += 1;
+		const review = investigate({ ...first, allowedDecisions });
+		expect(assessDisposition(review, 'reject', true, directory)).toBe('unconfirmed');
+	});
+
 	it('preserves the failed decision through an unavailable recheck and checks allowed actions anew', () => {
 		const review = investigate(first);
 		const failed = decisionFailed(review, review, 'generation changed');
@@ -173,6 +183,8 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(bulkReview('local', changes).rows.map(row => row.proposed)).toEqual(['A', 'B']);
 		expect(Object.isFrozen(result.rows)).toBe(true);
 		expect(result.rows.every(row => Object.isFrozen(row))).toBe(true);
+		changes.length += 1;
+		expect(bulkReview('directory', changes)).toMatchObject({ affected: null, rows: [] });
 	});
 
 	it('exports only local matches within the applied query and never infers a result from an action', () => {
@@ -191,6 +203,10 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(clear.rows[1]).toMatchObject({ action: 'defer', result: 'recorded' });
 		expect(Object.isFrozen(clear.exportIds)).toBe(true);
 		expect(clear.rows.every(row => Object.isFrozen(row))).toBe(true);
+		events.length += 1;
+		expect(auditScope(events, 'east', 'east', '', '')).toMatchObject({
+			needsQuery: true, loaded: null, rows: [], exportIds: []
+		});
 	});
 });
 

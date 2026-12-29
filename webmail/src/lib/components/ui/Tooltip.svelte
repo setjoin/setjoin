@@ -47,6 +47,7 @@
 	function scheduleHide() {
 		clearShowTimer();
 		clearHideTimer();
+		if (wrap?.contains(document.activeElement)) return;
 		hideTimer = setTimeout(() => {
 			visible = false;
 		}, CLOSE_GRACE_MS);

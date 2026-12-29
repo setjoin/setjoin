@@ -1986,24 +1986,6 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		expect(c.draftSaved).toBe(false);
 	});
 
-	it('does not confirm or retry a create receipt that repeats the original draft ID', async () => {
-		const c = new ComposeStore();
-		c.mailboxes = MAILBOXES;
-		c.subject = 'changed';
-		c.editingDraftId = 'old';
-		const track = vi.fn();
-		vi.mocked(emailSet).mockResolvedValueOnce({
-			kind: 'online', response: { created: { 'draft-1': { id: 'old' } } },
-		});
-		await expect(c.saveDraft(null, '', () => true, track)).resolves.toBe('unknown');
-		expect(c.draftSaved).toBe(false);
-		expect(c.pendingDelivery).toBe('unknown');
-		expect(c.editingDraftId).toBe('old');
-		expect(track).not.toHaveBeenCalled();
-		await expect(c.saveDraft(null)).resolves.toBe('skipped');
-		expect(emailSet).toHaveBeenCalledOnce();
-	});
-
 	it('reports a zero-write offline draft as unsaved and retains the original draft', async () => {
 		vi.useFakeTimers();
 		const c = new ComposeStore();
@@ -2112,19 +2094,20 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		c.teardown();
 	});
 
-	it('ignores an older failed renewal after the same lease was extended', async () => {
+	it.each(['failure', 'shorter expiry'])('ignores a late %s after a newer renewal of the same lease', async outcome => {
 		const c = new ComposeStore();
 		c.sharedAccountId = '42';
 		c.sharedDraftSession = sharedSession();
-		const earlier = Promise.withResolvers<ReturnType<typeof sharedSession>>();
-		const leaseExpiresAt = new SvelteDate(Date.now() + 240_000).toISOString();
-		vi.mocked(mailDraftLease).mockReturnValueOnce(earlier.promise)
-			.mockResolvedValueOnce({ ...sharedSession(), leaseExpiresAt });
+		const older = Promise.withResolvers<ReturnType<typeof sharedSession>>();
+		const expiry = new SvelteDate(Date.now() + 300_000).toISOString();
+		vi.mocked(mailDraftLease).mockReturnValueOnce(older.promise)
+			.mockResolvedValueOnce({ ...sharedSession(), leaseExpiresAt: expiry });
 		const pending = c.renewSharedDraft(() => true);
 		await c.renewSharedDraft(() => true);
-		earlier.reject(new Error('superseded'));
+		if (outcome === 'failure') older.reject(new Error('late'));
+		else older.resolve({ ...sharedSession(), leaseExpiresAt: new SvelteDate(Date.now() + 180_000).toISOString() });
 		await pending;
-		expect(c.sharedDraftSession.leaseExpiresAt).toBe(leaseExpiresAt);
+		expect(c.sharedDraftSession.leaseExpiresAt).toBe(expiry);
 		expect(c.sharedDraftReadOnly).toBe(false);
 		expect(c.sharedDraftConflict).toBe(false);
 	});

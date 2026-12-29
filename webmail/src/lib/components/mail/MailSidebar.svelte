@@ -146,6 +146,7 @@
 	]);
 
 	function moveFocus(event: KeyboardEvent) {
+		if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
 		const group = (event.currentTarget as HTMLButtonElement).parentElement;
 		if (!group) return;
 		const buttons = [...group.querySelectorAll('button')];

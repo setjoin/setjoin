@@ -25,9 +25,11 @@
 	let requestStatus = $state<'requested' | 'unconfirmed' | null>(null);
 	let renderedCheck: typeof check = null;
 	let renderedRelease: typeof onRequestRelease;
+	let releaseKey = $state(Symbol());
 
 	$effect.pre(() => {
 		// Each enabled snapshot, company and release callback owns its own request state.
+		if (renderedCheck?.canRelease && check?.canRelease) releaseKey = Symbol();
 		renderedCheck = check;
 		renderedRelease = onRequestRelease;
 		requestStatus = null;
@@ -57,7 +59,9 @@
 		};
 	});
 
-	function requestRelease(): void {
+	function requestRelease(event: MouseEvent): void {
+		// A synchronous render during capture can replace the button before this click bubbles.
+		if (!(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return;
 		const billId = details?.vendorBill.id;
 		const assessment = check;
 		const send = onRequestRelease;
@@ -127,9 +131,11 @@
 						{requestStatus ? labels[requestStatus] : labels.status[check.result]}
 					</p>
 					{#if check.result !== 'unavailable' && typeof onRequestRelease === 'function'}
-						<Button disabled={!check.canRelease || requestStatus !== null} onclick={requestRelease}>
-							{labels.request}
-						</Button>
+						{#key releaseKey}
+							<Button disabled={!check.canRelease || requestStatus !== null} onclick={requestRelease}>
+								{labels.request}
+							</Button>
+						{/key}
 					{/if}
 				</footer>
 			</div>

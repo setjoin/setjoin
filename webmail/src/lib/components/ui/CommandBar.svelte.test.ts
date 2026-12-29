@@ -98,6 +98,21 @@ describe('CommandBar', () => {
 		expect(btnNew).toHaveFocus();
 	});
 
+	it('leaves modified navigation keys to browser and system shortcuts', async () => {
+		render(CommandBar, { label: 'Actions', items: makeItems(), maxVisibleWidth: 800 });
+		const first = screen.getByRole('button', { name: 'New' });
+		first.focus();
+		for (const init of [
+			{ key: 'ArrowLeft', altKey: true },
+			{ key: 'End', ctrlKey: true },
+			{ key: 'ArrowRight', metaKey: true }
+		]) {
+			expect(await fireEvent.keyDown(first, init)).toBe(true);
+			expect(first).toHaveFocus();
+			expect(first.tabIndex).toBe(0);
+		}
+	});
+
 	it('exposes the pressed state only for toggle icons', async () => {
 		const toggle = { id: 'star', kind: 'icon', label: 'Star', active: false } as const;
 		const action = { id: 'archive', kind: 'icon', label: 'Archive' } as const;
@@ -345,6 +360,25 @@ describe('CommandBar', () => {
 		expect(firstEnabledMenuitem).toHaveFocus();
 		await fireEvent.keyDown(firstEnabledMenuitem, { key: 'ArrowRight' });
 		expect(firstEnabledMenuitem).toHaveFocus();
+	});
+
+	it('keeps a single Tab stop when a command ID matches the former overflow key', async () => {
+		render(CommandBar, {
+			label: 'Actions',
+			items: [{ id: '__sj_cmdbar_overflow__', label: 'Archive' }],
+			overflowItems: [{ id: 'print', label: 'Print' }]
+		});
+		const archive = screen.getByRole('button', { name: 'Archive' });
+		const more = screen.getByRole('button', { name: 'More actions' });
+		archive.focus();
+		expect(archive.tabIndex).toBe(0);
+		expect(more.tabIndex).toBe(-1);
+		await fireEvent.keyDown(archive, { key: 'ArrowRight' });
+		expect(more).toHaveFocus();
+		expect(archive.tabIndex).toBe(-1);
+		expect(more.tabIndex).toBe(0);
+		await fireEvent.keyDown(more, { key: 'ArrowLeft' });
+		expect(archive).toHaveFocus();
 	});
 
 	it('keeps separators out of the overflow menu and its width reservation', async () => {

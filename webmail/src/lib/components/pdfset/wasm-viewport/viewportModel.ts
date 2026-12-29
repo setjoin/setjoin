@@ -60,7 +60,7 @@ function boundedTextLayer(runs: readonly TextRun[], tile: Tile): TextRun[] | nul
 	const layer: TextRun[] = [];
 	let remaining = MAX_TEXT_LENGTH;
 	for (const run of runs) {
-		if (!run) return null;
+		if (layer.length >= MAX_TEXT_RUNS || !run) return null;
 		const { x, y, width, height, text } = run;
 		if (typeof text !== 'string' || text.length > remaining
 			|| !fits(x, width, tile.width) || !fits(y, height, tile.height)) return null;

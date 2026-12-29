@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+import { get } from 'svelte/store';
 import type { CalendarEvent, JmapSession } from '$lib/types/jmap';
 
 const calendarEventQuery = vi.fn();
@@ -437,6 +438,44 @@ describe('CalendarEventsStore personal windows', () => {
 		await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow();
 		expect(store.events).toEqual([ev('mine'), { ...shared, isReadOnly: true }]);
 		expect(store.loading).toBe(false);
+	});
+
+	it('refreshes shared owners after same-mailbox discovery and retires them on a switch before reload', async () => {
+		const store = new CalendarEventsStore();
+		const ownerEmail = 'shared@example.test';
+		store.sharedOwners.set([ownerEmail]);
+		for (const id of ['initial', 'fresh']) {
+			jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 0, ids: [] }))
+				.mockResolvedValueOnce(reply('getShared', { ownerEmail, list: [ev(id)] }));
+		}
+		await store.load(RANGE.start, RANGE.end);
+		expect(store.events).toEqual([{ ...ev('initial'), isReadOnly: true }]);
+		jmapSession.set(session());
+		expect(store.events).toEqual([]);
+		await store.reload();
+		expect(store.events).toEqual([{ ...ev('fresh'), isReadOnly: true }]);
+		jmapSession.set(session());
+		expect(get(store.sharedOwners)).toEqual([ownerEmail]);
+		jmapSession.set(session('72'));
+		expect(get(store.sharedOwners)).toEqual([]);
+		await store.reload();
+		expect(jmapCall).toHaveBeenCalledTimes(4);
+		expect(store.events).toEqual([]);
+	});
+
+	it('includes a zero-duration shared event at the lower bound only', async () => {
+		const store = new CalendarEventsStore();
+		const ownerEmail = 'shared@example.test';
+		store.sharedOwners.set([ownerEmail]);
+		const start = RANGE.start.toISOString();
+		const end = RANGE.end.toISOString();
+		const point = ev('point', { start, end: start });
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 0, ids: [] }))
+			.mockResolvedValueOnce(reply('getShared', { ownerEmail, list: [
+				ev('prior', { start: '2026-06-30T23:00:00Z', end: start }), point, ev('next', { start: end, end })
+			] }));
+		await store.load(RANGE.start, RANGE.end);
+		expect(store.events).toEqual([{ ...point, isReadOnly: true }]);
 	});
 
 	it('remembers revoked calendars while personal pages load for an owner with other grants', async () => {

@@ -23,6 +23,19 @@ describe('SearchIntentRail', () => {
 		expect(onEdit).toHaveBeenCalledExactlyOnceWith('is:unread');
 	});
 
+	it('retires an unfinished filter edit when the search is cleared and restored', async () => {
+		const onEdit = vi.fn();
+		const view = render(SearchIntentRail, { intent, mailboxes: [], onEdit, onApply: vi.fn() });
+		await fireEvent.click(view.container.querySelector('.sj-search-intent__label')!);
+		await fireEvent.input(view.getByRole('textbox'), { target: { value: 'old query' } });
+		await view.rerender({ intent: { ...intent, filters: [] } });
+		await view.rerender({ intent });
+		expect(view.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(view.container.querySelector('.sj-search-intent__label')!);
+		expect(view.getByRole('textbox')).toHaveValue('is:unread');
+		expect(onEdit).not.toHaveBeenCalled();
+	});
+
 	it('keeps zero-result broadening explicit and user-controlled', async () => {
 		const onEdit = vi.fn();
 		const { getByRole, getByLabelText } = render(SearchIntentRail, {

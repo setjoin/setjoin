@@ -61,6 +61,15 @@ describe('Studio schema validation', () => {
 		expect(validateSchema([field, { ...field, type: 'text' }])).toEqual({ ok: false, error: 'duplicateKey' });
 	});
 
+	it('rejects a sparse array whose proxy hides a trailing hole on length reads', () => {
+		const rows = [field];
+		rows.length = 2;
+		const input = new Proxy(rows, {
+			get: (target, key) => key === 'length' ? 1 : Reflect.get(target, key)
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it('does not accept a partial schema when the input shrinks during validation', () => {
 		const rows: unknown[] = [];
 		const first = new Proxy(field, {
@@ -84,6 +93,28 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it('rejects an already-read array entry replaced without changing the length', () => {
+		const rows: unknown[] = [field];
+		rows.push(new Proxy({ ...field, key: 'reference' }, {
+			get(target, key) {
+				if (key === 'key') rows[0] = target;
+				return Reflect.get(target, key);
+			}
+		}));
+		expect(validateSchema(rows)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
+	it('rejects a field key changed by its nested workflow after the field was read', () => {
+		const row = { ...field };
+		row.workflow = new Proxy(field.workflow, {
+			get(target, key) {
+				if (key === 'action') row.key = 'company_id';
+				return Reflect.get(target, key);
+			}
+		});
+		expect(validateSchema([row])).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it('rejects a workflow action replaced by an accessor while reading the trigger', () => {
 		const get = vi.fn(() => 'requestApproval');
 		const workflow = new Proxy({ ...field.workflow }, {
@@ -93,6 +124,24 @@ describe('Studio schema validation', () => {
 			}
 		});
 		expect(validateSchema([{ ...field, workflow }])).toStrictEqual({ ok: false, error: 'invalidWorkflow' });
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('rejects a previously read trigger replaced by an accessor without invoking it', () => {
+		const get = vi.fn(() => 'changed');
+		function workflow() {
+			const record: Record<string, unknown> = Object.assign(Object.create(null), field.workflow);
+			return new Proxy(record, {
+				get(target, key) {
+					if (key === 'action') Object.defineProperty(target, 'trigger', { get });
+					return Reflect.get(target, key);
+				}
+			});
+		}
+		expect(isWorkflow(workflow())).toBe(false);
+		expect(validateSchema([{ ...field, workflow: workflow() }])).toStrictEqual({
+			ok: false, error: 'invalidWorkflow'
+		});
 		expect(get).not.toHaveBeenCalled();
 	});
 

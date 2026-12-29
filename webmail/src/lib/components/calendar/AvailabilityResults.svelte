@@ -101,17 +101,23 @@
 		return offset ? `${time} (${offset})` : time;
 	}
 
+	const dayFormatter = $derived(new Intl.DateTimeFormat(dateLocale, {
+		timeZone: zone,
+		weekday: 'short',
+		month: 'short',
+		day: 'numeric'
+	}));
+
 	function formatDay(iso: string): string {
-		return new Intl.DateTimeFormat(dateLocale, {
-			timeZone: zone,
-			weekday: 'short',
-			month: 'short',
-			day: 'numeric'
-		}).format(new SvelteDate(iso));
+		return dayFormatter.format(new SvelteDate(iso));
 	}
 
-	function formatRange(start: string, end: string): string {
-		return `${formatClock(start)} – ${formatClock(end)}`;
+	function formatRange(start: string, end: string, windowStart = start): string {
+		const from = formatDay(start);
+		const to = formatDay(end);
+		const startDate = start !== windowStart && from !== formatDay(windowStart) ? from + ' ' : '';
+		const endDate = from !== to ? to + ' ' : '';
+		return `${startDate}${formatClock(start)} – ${endDate}${formatClock(end)}`;
 	}
 
 	function formatCheckedAt(value: number): string {
@@ -188,11 +194,11 @@
 							<span class="roster-person-state">{stateLabel(person)}</span>
 							{#if person.state === 'known'}
 								{#if person.busy.length > 0}
-									<span class="roster-person-detail">{t('calendar.roster.busy_spans', { spans: person.busy.map((span) => formatRange(span.start, span.end)).join(', ') })}</span>
+									<span class="roster-person-detail">{t('calendar.roster.busy_spans', { spans: person.busy.map((span) => formatRange(span.start, span.end, window.start)).join(', ') })}</span>
 								{/if}
 								<span class="roster-person-detail">
 									{#if gaps.length > 0}
-										{t('calendar.roster.free_gaps', { spans: gaps.map((gap) => formatRange(gap.start, gap.end)).join(', ') })}
+										{t('calendar.roster.free_gaps', { spans: gaps.map((gap) => formatRange(gap.start, gap.end, window.start)).join(', ') })}
 									{:else}
 										{t('calendar.roster.no_free_gaps')}
 									{/if}
@@ -208,7 +214,7 @@
 							{#each busyRows(window) as row, index (`${windowIndex}-${row.index}-${row.span.start}-${row.span.end}-${index}`)}
 								<li class="roster-conflict-row">
 									<span>{personLabel(row.index)}</span>
-									<span>{formatRange(row.span.start, row.span.end)}</span>
+									<span>{formatRange(row.span.start, row.span.end, window.start)}</span>
 								</li>
 							{/each}
 						</ul>

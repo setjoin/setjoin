@@ -110,8 +110,13 @@ pub fn sm4_open(
 /// Called by `lib.rs::open_cipher_init` immediately after `Connection::open`,
 /// before any other SQL.
 pub fn apply_cipher(conn: &Connection, profile: &str, key: &[u8; 32]) -> Result<(), OfflineError> {
+    validate_profile(profile)?;
+    apply_pragma_key(conn, key)
+}
+
+pub(crate) fn validate_profile(profile: &str) -> Result<(), OfflineError> {
     match profile {
-        "standard" | "" => apply_pragma_key(conn, key),
+        "standard" | "" => Ok(()),
         "smx" => {
             #[cfg(feature = "sm4-page-cipher")]
             {

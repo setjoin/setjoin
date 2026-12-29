@@ -97,7 +97,8 @@
 	let operation = $state.raw<Operation | null>(null);
 	const feedback = $derived(operation?.result);
 	const working = $derived(busy || feedback === 'pending');
-	const unavailable = $derived(disabled || !onReview);
+	const supported = $derived(family === 'word' || family === 'sheet');
+	const unavailable = $derived(!supported || disabled || !onReview);
 	const blocked = $derived(working || unavailable || error);
 	const failure = $derived(error ? labels.error : feedback === 'failed' ? labels.failed : '');
 
@@ -168,6 +169,9 @@
 	}
 </script>
 
+{#if !supported}
+	<p role="alert">{labels.disabled}</p>
+{:else}
 <div class="review">
 	<div
 		bind:this={toolbar}
@@ -218,6 +222,7 @@
 	</div>
 	{#if failure}<p id="{uid}-error" role="alert">{failure}</p>{/if}
 </div>
+{/if}
 
 <style>
 	.review, [role="toolbar"], [role="status"] {

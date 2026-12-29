@@ -97,9 +97,14 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		const { signal } = controller;
 		const start = performance.now();
 		const timer = setTimeout(() => close('Timeout'), timeoutMs);
+		function checkDeadline() {
+			const elapsedMs = Math.floor(performance.now() - start);
+			if (elapsedMs >= timeoutMs) close('Timeout');
+			if (signal.aborted) throw signal.reason;
+			return elapsedMs;
+		}
 		try {
 			const output = copyPixels ? new Uint8ClampedArray(memory.buffer, 0, size.width * size.height * 4) : undefined;
-			output?.fill(0);
 			// Settle even if the worker never replies or ignores cancellation.
 			const outcome = await new Promise<unknown>((resolve, reject) => {
 				abortRender = error => {
@@ -107,19 +112,23 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 					reject(error);
 					controller.abort(error);
 				};
+				if (output) {
+					output.fill(0);
+					checkDeadline();
+				}
 				dispatch({ ...assets, memory, request, signal }).then(resolve, reject);
 			}).then(reply => ({ reply }), (error: unknown) => ({ error }));
 			// A busy event loop can deliver a reply or failure before an overdue timer.
-			const elapsedMs = Math.floor(performance.now() - start);
-			if (elapsedMs >= timeoutMs) close('Timeout');
-			if (signal.aborted) throw signal.reason;
+			const elapsedMs = checkDeadline();
 			if ('error' in outcome) throw outcome.error;
 			const result = bridge.finish(outcome.reply, { elapsedMs, peakPages: memory.buffer.byteLength / PAGE_BYTES });
 			if (result.width !== size.width || result.height !== size.height) {
 				throw new Error('InvalidTile');
 			}
 			// Snapshot before releasing the channel to the next render.
-			return { sequence: request.sequence, tile: result, ...(output && { pixels: output.slice() }) };
+			const pixels = output?.slice();
+			checkDeadline();
+			return { sequence: request.sequence, tile: result, ...(pixels && { pixels }) };
 		} catch (error) {
 			// A failed dispatcher or an unidentifiable reply cannot consume its own token.
 			bridge.retire(request.sequence);

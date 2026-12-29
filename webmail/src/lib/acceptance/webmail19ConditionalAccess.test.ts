@@ -222,6 +222,7 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		expect(templateState([], true)).toEqual({ phase: 'empty', manualCreate: true });
 		expect(templateState([], false).manualCreate).toBe(false);
 		expect(templateState(null, true)).toEqual({ phase: 'retry', manualCreate: false });
+		expect(templateState(new Array<never>(1), true)).toEqual({ phase: 'retry', manualCreate: false });
 	});
 
 	it.each(['   ', '__no_policies__', ' \t__no_policies__\n'])('keeps gap %j in diagnostics', detail => {
@@ -234,6 +235,9 @@ describe('T41 — diagnostics, templates and recovery', () => {
 			{ ...target, state: 'report_only' }, { ...trashed, id: 8 }
 		]);
 		expect(policy).toMatchObject({ phase: 'restored', name: 'Office', id: 7, state: 'report_only' });
+		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [
+			{ ...target, state: 'off' }, { ...target, id: 8 }, { ...trashed, id: 8 }
+		]).phase).toBe('unconfirmed');
 		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [trashed]).phase).toBe('unconfirmed');
 		const reply = { status: 200, body: { id: 7 } };
 		expect(resourceReceipt('restore-location', trashed, reply, [target])).toMatchObject({
@@ -245,6 +249,19 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		expect(resourceReceipt('delete-location', target, { status: 204 }, malformed).phase).toBe('unconfirmed');
 		expect(resourceReceipt('restore-location', trashed, reply, [{ ...target, deleted_at: '' }]).phase)
 			.toBe('unconfirmed');
+	});
+
+	it('requires representable resource IDs before confirming restoration or absence', () => {
+		const reply = { status: 204 };
+		for (const id of [NaN, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+			const row = { ...target, id };
+			expect(resourceReceipt('restore-policy', { ...trashed, id }, reply, [{ ...row, state: 'off' }]).phase)
+				.toBe('unconfirmed');
+			expect(resourceReceipt('delete-terms', row, reply, []).phase).toBe('unconfirmed');
+			expect(resourceReceipt('delete-terms', target, reply, [row]).phase).toBe('refresh-failed');
+		}
+		expect(resourceReceipt('delete-terms', { ...target, id: Number.MAX_SAFE_INTEGER }, reply, []).phase)
+			.toBe('deleted');
 	});
 
 	it('keeps delete failures in place and distinguishes a retained strength from a failed reload', () => {

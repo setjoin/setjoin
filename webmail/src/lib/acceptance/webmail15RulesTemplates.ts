@@ -1,5 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
-import { canIncrement } from './evidenceBounds';
+import { canIncrement, hasMissingEntry } from './evidenceBounds';
 
 // #905 Stage 0. All IDs, capabilities, snapshots and receipts are synthetic.
 export const webmail15 = Object.freeze({ enabled: false, mode: 'preview-only' } as const);
@@ -96,6 +96,7 @@ export function ruleControls(rule: Rule, writable: boolean) {
 
 // Independent sweep previews. Never interpret conditions, execute actions or predict matches.
 export function previewReplay(rules: readonly Rule[]) {
+	if (hasMissingEntry(rules) || rules.some(rule => hasMissingEntry(rule.actions))) return Object.freeze([]);
 	const previews = [...rules].sort(compare).map(rule => {
 		const actions = rule.actions.filter(action => organizing.includes(action.type));
 		const skipped = !rule.enabled ? 'disabled' : rule.runOn === 'client' ? 'client-only'
@@ -175,14 +176,15 @@ export function simulateChange(
 	receipt?: Receipt
 ) {
 	const { operation, id, decision } = request;
-	const existing = editor.rows.find(row => row.id === id);
+	const incomplete = hasMissingEntry(editor.rows);
+	const existing = incomplete ? undefined : editor.rows.find(row => row.id === id);
 	const target = operation === 'delete' ? existing : operation === 'undo' ? editor.undo : editor.draft;
 	const finish = (result: 'blocked' | 'confirm' | 'cancelled' | 'failed' | 'success', next = editor) =>
 		snapshot({
 			editor: next, operation, result, retry: result === 'failed',
 			kind: editor.kind, name: target ? nameOf(target) : '', id
 		});
-	if (!target || target.kind !== editor.kind || target.id !== id || !editor.writable
+	if (incomplete || !target || target.kind !== editor.kind || target.id !== id || !editor.writable
 		|| editor.phase === 'failed' || editor.phase === 'loading') return finish('blocked');
 	if (decision === 'cancel') return finish('cancelled');
 	if (operation === 'save') {

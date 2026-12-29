@@ -33,6 +33,27 @@ describe('native contract bridge', () => {
 		expect(bridge.table('mail', 'meta_mail')).toEqual([{ key: 'cursor', value: 'next' }]);
 	});
 
+	it('refuses a batch emptied while reading the budget', async () => {
+		const bridge = createContractBridge();
+		const batch = [page];
+		const limits = {
+			maxStatements: 1,
+			get maxParamBytes() {
+				batch.length = 0;
+				return budget.maxParamBytes;
+			},
+		};
+		await expect(bridge.transactionBatch!('mail', batch, limits)).rejects.toThrow('empty-batch');
+		expect(bridge.log).toEqual([{ entry: 'transactionBatch', appKey: 'mail', disposition: 'refused', reason: 'empty-batch' }]);
+	});
+
+	it('refuses an over-limit copy before committing any statement', async () => {
+		const bridge = createContractBridge();
+		const batch = Object.assign([page], { slice: () => [page, cursor] });
+		await expect(bridge.transactionBatch!('mail', batch, { ...budget, maxStatements: 1 })).rejects.toThrow('too-many-statements');
+		expect(bridge.table('mail', 'meta_mail')).toEqual([]);
+	});
+
 	it('keeps the original byte limit while reading parameters', async () => {
 		const bridge = createContractBridge();
 		const limits = { ...budget, maxParamBytes: 1 };

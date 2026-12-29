@@ -73,6 +73,14 @@ describe('MailSidebar', () => {
 		expect(shared).toHaveAccessibleDescription('Shared mailbox · 42');
 		expect(primary.dataset.identity).not.toEqual(shared.dataset.identity);
 		primary.focus();
+		await fireEvent.keyDown(primary, { key: 'ArrowDown', isComposing: true });
+		expect(primary).toHaveFocus();
+		await fireEvent.keyDown(primary, { key: 'End', keyCode: 229 });
+		expect(primary).toHaveFocus();
+		const consumed = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		primary.dispatchEvent(consumed);
+		expect(primary).toHaveFocus();
 		await fireEvent.keyDown(primary, { key: 'ArrowDown' });
 		expect(shared).toHaveFocus();
 		shared.click();

@@ -321,10 +321,11 @@ export function cancelReview(
 	list: List, batchId: number, selected: Selection, allowed: boolean,
 	alreadyConfirmed: readonly number[] = []
 ) {
-	const confirmed = new Set(alreadyConfirmed);
-	const selection = selected === 'all' ? null : new Set(selected);
+	const complete = !hasMissingEntry(alreadyConfirmed) && (selected === 'all' || !hasMissingEntry(selected));
+	const confirmed = new SvelteSet(complete ? alreadyConfirmed : []);
+	const selection = !complete || selected === 'all' ? null : new SvelteSet(selected);
 	const rows = list.rows.map(({ id, userId, source, status }) => {
-		const eligible = allowed && list.status === 'ready' && positive(batchId)
+		const eligible = complete && allowed && list.status === 'ready' && positive(batchId)
 			&& legalActions(status).includes('cancel') && !confirmed.has(id);
 		return Object.freeze({
 			id, userId, source, status, eligible, selected: eligible && (selection === null || selection.has(id))

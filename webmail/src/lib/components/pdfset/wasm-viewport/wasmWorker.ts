@@ -82,10 +82,11 @@ function dispatch(job: WasmRenderContext, createWorker: WasmQualification['creat
 
 		if (signal.aborted) return abort();
 		try {
-			signal.addEventListener('abort', abort);
 			worker.addEventListener('message', reply);
 			worker.addEventListener('error', fail);
 			worker.addEventListener('messageerror', fail);
+			if (signal.aborted) return abort();
+			signal.addEventListener('abort', abort);
 			worker.postMessage({ request, admission, wasmPath, integrity, tile, memory });
 		} catch {
 			fail();

@@ -99,6 +99,21 @@ describe('Online archive search', () => {
 		expect(folders.getByRole('tab', { name: 'Travel', selected: true })).toHaveFocus();
 	});
 
+	it('keeps the archive query and folder on consumed or composing keys', async () => {
+		render(OnlineArchiveSearchPanel, { session, batch });
+		await search();
+		const all = screen.getByRole('tab', { name: 'All folders', selected: true });
+		for (const [target, key] of [[all, 'ArrowRight'], [query(), 'Escape']] as const) {
+			await fireEvent.keyDown(target, { key, isComposing: true });
+			await fireEvent.keyDown(target, { key, keyCode: 229 });
+			const consumed = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			consumed.preventDefault();
+			target.dispatchEvent(consumed);
+		}
+		expect(query()).toHaveValue('invoice');
+		expect(screen.getByRole('tab', { name: 'All folders', selected: true })).toBe(all);
+	});
+
 	it('validates filters, applies inclusive and exclusive dates, and clears on Escape', async () => {
 		render(OnlineArchiveSearchPanel, { session, batch });
 		await search('   ');

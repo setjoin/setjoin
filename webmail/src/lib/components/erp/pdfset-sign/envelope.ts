@@ -83,13 +83,16 @@ function utcMillis(value: string): number {
 
 // Never sort or repair a broken chain. Only a contiguous prefix may have signed.
 function signingOrder(signers: readonly Signer[]) {
-	if (!Array.isArray(signers) || signers.length === 0) return null;
+	if (!Array.isArray(signers)) return null;
+	const length = signers.length;
+	if (!Number.isSafeInteger(length) || length < 1 ||
+		Object.getOwnPropertyDescriptor(signers, 'length')?.value !== length) return null;
 	const seen = new SvelteSet<string>();
 	const steps: Step[] = [];
 	let signedCount = 0;
 	let previous = -Infinity;
 	// An iterator can omit positions. Require an explicit data entry at every index.
-	for (let index = 0; index < signers.length; index++) {
+	for (let index = 0; index < length; index++) {
 		const entry = Object.getOwnPropertyDescriptor(signers, index);
 		if (!entry || !Object.hasOwn(entry, 'value')) return null;
 		const signer = signers[index];

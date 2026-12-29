@@ -268,6 +268,8 @@ describe('W14 T33 — independent device, account and privacy state', () => {
 		const edited = changeReceipt(loaded(prefs), 'never');
 		const list = loadTrusted(edited.mailboxId);
 		expect(finishTrusted(list, list, 'failed')).toMatchObject({ status: 'failed', focusAfterRetry: 'retry' });
+		expect(finishTrusted(list, list, new Array<string>(1)))
+			.toMatchObject({ status: 'failed', focusAfterRetry: 'retry', senders: [] });
 		const retry = loadTrusted(edited.mailboxId);
 		expect(finishTrusted(retry, list, ['stale@example.test'])).toBe(retry);
 		expect(finishTrusted(retry, retry, ['sender@example.test']))

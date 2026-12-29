@@ -1,5 +1,6 @@
 <svelte:options runes={true} />
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Tag, IconButton } from '$lib/components/ui';
 	import type { TagColor } from '$lib/components/ui/tag';
 	import Icon from '$lib/components/Icon.svelte';
@@ -173,6 +174,8 @@
 			longPressTimer = undefined;
 		}
 	}
+
+	onDestroy(clearLongPress);
 
 	function openTray() {
 		revealed = true;

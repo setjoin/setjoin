@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import PurchaseOrderBudget from './PurchaseOrderBudget.svelte';
@@ -121,6 +122,26 @@ describe('purchase order budget preview', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
 		expect(screen.queryByText(/Morgan/)).toBeNull();
+	});
+
+	it('clears the amount and reviewer when the policy currency changes in place', async () => {
+		const currency = writable<PurchaseOrderPolicy['currency']>('EUR');
+		const liveCurrency = fromStore(currency);
+		const livePolicy = {
+			...policy,
+			get currency() {
+				return liveCurrency.current;
+			}
+		};
+		render(PurchaseOrderBudget, { props: { ...context, policy: livePolicy } });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '600' } });
+		expect(screen.getByRole('status')).toHaveTextContent(/Lin.*EUR 650\.00/);
+
+		currency.set('USD');
+		await tick();
+		expect(screen.getByRole('textbox', { name: 'Order total (USD)' })).toHaveValue('');
+		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
 	});
 
 	it('formats large caps and distinguishes adjacent tier and budget boundaries to the cent', async () => {

@@ -177,6 +177,21 @@ describe('imageTrust store', () => {
 		expect(imageTrust.has(alice)).toBe(true);
 	});
 
+	it('discards a snapshot taken during a pending add even if it arrives after confirmation', async () => {
+		const alice = 'alice@example.test';
+		const post = Promise.withResolvers<Response>();
+		const read = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(post.promise).mockReturnValueOnce(read.promise));
+		const adding = imageTrust.add(alice);
+		const loading = imageTrust.ensureLoaded();
+		post.resolve(response({ sender: alice }));
+		await adding;
+		read.resolve(response({ senders: [] }));
+		await loading;
+		expect(imageTrust.has(alice)).toBe(true);
+		expect(imageTrust.loaded).toBe(false);
+	});
+
 	it('does not restore a sender after a newer removal of the same address succeeded', async () => {
 		const alice = 'alice@example.test';
 		imageTrust.loaded = true;

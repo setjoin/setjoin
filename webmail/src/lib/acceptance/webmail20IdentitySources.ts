@@ -69,6 +69,7 @@ export function receiveIdentity(
 		return Object.freeze<IdentityReview>({ ...current, status: 'missing', detail: null });
 	}
 	if (reply === 'unavailable' || reply.section !== current.section || !current.id.trim() ||
+		hasMissingEntry(reply.section === 'people' ? reply.purposes : reply.allowedDecisions) ||
 		(reply.section === 'people' ? reply.userId : reply.id) !== current.id) {
 		return Object.freeze<IdentityReview>({ ...current, status: 'unavailable' });
 	}
@@ -151,6 +152,7 @@ export function assessDisposition(
 type Difference = Readonly<{ id: string; local: string | null; directory: string | null }>;
 
 export function bulkReview(direction: 'directory' | 'local', differences: readonly Difference[]) {
+	if (hasMissingEntry(differences)) return Object.freeze({ direction, affected: null, rows: Object.freeze([]) });
 	const rows = differences.map(({ id, local, directory }) => Object.freeze({
 		id, local, directory, proposed: direction === 'directory' ? directory : local
 	}));
@@ -166,14 +168,15 @@ export function auditScope(
 ) {
 	const localAction = action.trim();
 	const localPerson = userId.trim();
-	const rows = events.filter(event => (!localPerson || event.userId === localPerson) &&
+	const incomplete = hasMissingEntry(events);
+	const rows = (incomplete ? [] : events).filter(event => (!localPerson || event.userId === localPerson) &&
 		normalized(event.action).includes(normalized(localAction))
 	).map(({ id, action, userId, occurredAt, result }) => Object.freeze({
 		id, action, userId, occurredAt, ...(result?.trim() ? { result } : {})
 	}));
 	return Object.freeze({
-		applied: applied.trim(), needsQuery: applied.trim() !== draft.trim(), localAction, localPerson,
-		loaded: events.length, rows: Object.freeze(rows), exportIds: Object.freeze(rows.map(row => row.id))
+		applied: applied.trim(), needsQuery: incomplete || applied.trim() !== draft.trim(), localAction, localPerson,
+		loaded: incomplete ? null : events.length, rows: Object.freeze(rows), exportIds: Object.freeze(rows.map(row => row.id))
 	});
 }
 

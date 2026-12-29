@@ -53,6 +53,18 @@ describe('ERP shell visibility', () => {
 		expect(validateErpShell({ ...snapshot, bindings: [] })).toEqual({ state: 'denied' });
 	});
 
+	it('uses the validated company for every binding even if the session getter changes', () => {
+		let reads = 0;
+		const session = {
+			...snapshot.session,
+			get companyId() { return reads++ < 2 ? 'north' : 'south'; }
+		};
+		const bindings = [sales, { ...sales, companyId: 'south', role: 'cfo' }];
+		expect(validateErpShell({ ...snapshot, session, bindings })).toStrictEqual({
+			state: 'ready', companyName: 'North', asOf: snapshot.asOf, modules: ['crm', 'sales']
+		});
+	});
+
 	it('ignores an inherited grant at a missing binding index', () => {
 		const bindings = new Array<unknown>(1);
 		Object.setPrototypeOf(bindings, [sales]);
@@ -64,6 +76,16 @@ describe('ERP shell visibility', () => {
 		for (const bindings of [[sales, revoked], [revoked, sales]]) {
 			expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'denied' });
 		}
+	});
+
+	it('checks revocation against the same role it records even if the role getter changes', () => {
+		let reads = 0;
+		const grant = {
+			...sales,
+			get role() { return reads++ < 2 ? 'sales' : 'unknown'; }
+		};
+		const bindings = [{ ...sales, active: false }, grant];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'denied' });
 	});
 
 	it('requires explicit activity on every matching binding for the same role', () => {

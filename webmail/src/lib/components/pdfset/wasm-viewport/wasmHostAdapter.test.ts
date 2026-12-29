@@ -185,6 +185,21 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('removes listeners and skips dispatch when cancelled during listener setup', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const listen = worker.addEventListener.bind(worker);
+		vi.spyOn(worker, 'addEventListener').mockImplementationOnce((type, listener) => {
+			listen(type, listener);
+			host.close();
+		});
+		await expect(renderWorkerTile(host, { input, extent, createWorker: () => worker })).rejects.toThrow('Cancelled');
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(worker.dispatchEvent(new Event('error', { cancelable: true }))).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('stops a worker if listener setup fails before dispatch', async () => {
 		const host = createWasmHostAdapter(options);
 		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
@@ -379,6 +394,32 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Timeout');
 		expect(dispatch.mock.calls[0][0].signal.aborted).toBe(true);
 		await expect(host.render(input, extent, success)).rejects.toThrow('Closed');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('skips dispatch if clearing the pixel buffer consumes the render budget', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(options.budget.timeoutMs);
+		await expect(host.render(input, extent, dispatch, { copyPixels: true })).rejects.toThrow('Timeout');
+		expect(dispatch).not.toHaveBeenCalled();
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Closed');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('discards the tile if copying pixels reaches the deadline before the timer runs', async () => {
+		const host = createWasmHostAdapter(options);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+		vi.spyOn(Uint8ClampedArray.prototype, 'slice').mockImplementationOnce(function (this: Uint8ClampedArray) {
+			clock.mockReturnValue(options.budget.timeoutMs);
+			return new Uint8ClampedArray(this);
+		});
+		const dispatch = vi.fn(success);
+		await expect(host.render(input, extent, dispatch, { copyPixels: true })).rejects.toThrow('Timeout');
+		const [job] = dispatch.mock.calls[0];
+		expect(job.signal.aborted).toBe(true);
+		expect(job.channelSignal.aborted).toBe(true);
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence: 1, point: extent })).toThrow('Closed');
 		expect(vi.getTimerCount()).toBe(0);
 	});
 

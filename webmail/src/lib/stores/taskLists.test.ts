@@ -298,7 +298,7 @@ describe('captured-list action seam', () => {
 		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh-targeted']);
 	});
 
-	it('reset() invalidates in-flight loadLists, loadActiveView, and refreshListTaskTarget responses and rejections', async () => {
+	it.each([['reset', reset], ['logout', endMailLogin]] as const)('%s invalidates in-flight loadLists, loadActiveView, and refreshListTaskTarget responses and rejections', async (_, retire) => {
 		let resolveLists!: (v: TaskList[]) => void;
 		let resolveAssigned!: (v: AssignedTask[]) => void;
 		let resolveListView!: (v: { state: string; list: Task[] }) => void;
@@ -317,7 +317,8 @@ describe('captured-list action seam', () => {
 		const listViewP = loadActiveView();
 		const targetedP = refreshListTaskTarget('L1');
 
-		reset();
+		retire();
+		expect(get(activeView)).toEqual({ kind: 'personal' });
 
 		resolveLists([listRow('L-stale')]);
 		resolveAssigned([assignedRow('a-stale')]);

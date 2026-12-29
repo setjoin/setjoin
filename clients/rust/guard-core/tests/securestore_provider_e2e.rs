@@ -254,6 +254,40 @@ fn malformed_tier_and_wrap_are_refused_before_provider_access() {
 }
 
 #[test]
+fn biometric_enrollment_and_reopen_require_a_decodable_device_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let original = metadata(&db);
+    let replace = "INSERT OR REPLACE INTO meta (key,value) VALUES ('kek_wrapped',?1)";
+    for invalid in [None, Some(""), Some("abc"), Some("zz")] {
+        if let Some(encoded) = invalid {
+            conn.execute(replace, [encoded]).unwrap();
+        } else {
+            conn.execute("DELETE FROM meta WHERE key='kek_wrapped'", [])
+                .unwrap();
+        }
+        let before = metadata(&db);
+        let unused = TestStore::default();
+        assert!(matches!(
+            vault.set_unlock_tier(&unused, KeyTier::Biometric),
+            Err(GuardError::Crypto(_))
+        ));
+        assert!(unused.root.get().is_none());
+        assert!(metadata(&db) == before);
+        assert!(matches!(refused_open(&db, &store), GuardError::Crypto(_)));
+        assert!(store.take_attempts().is_empty());
+    }
+    conn.execute(replace, [original["kek_wrapped"].as_str()])
+        .unwrap();
+    let reopened = GuardCore::new_with_keystore(db, &store, "retry").unwrap();
+    assert_eq!(store.take_attempts(), [KeyTier::Biometric]);
+    assert_probe(&reopened);
+}
+
+#[test]
 fn malformed_wipe_latch_stays_closed_until_explicit_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let store = TestStore::default();
@@ -301,6 +335,30 @@ fn missing_metadata_cannot_turn_a_reopen_into_first_run() {
     }
     let reopened = GuardCore::new_with_keystore(db, &store, "retry").unwrap();
     assert_probe(&reopened);
+}
+
+#[test]
+fn surviving_wrap_prevents_stale_handle_writes_without_tier_and_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("vault.db").to_str().unwrap().to_owned();
+    let stale = GuardCore::new_with_key(db.clone(), rand::random()).unwrap();
+    let store = TestStore::default();
+    let vault = GuardCore::reprovision(db.clone(), &store).unwrap();
+    vault.meta_set("probe".into(), "original".into()).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM meta WHERE key IN ('kek_tier','kek_check')", [])
+            .unwrap(),
+        2
+    );
+    let before = metadata(&db);
+    assert!(before.contains_key("kek_wrapped"));
+    assert!(matches!(
+        stale.meta_delete("probe".into()),
+        Err(GuardError::Crypto(_))
+    ));
+    assert!(matches!(stale.mark_wiped(), Err(GuardError::Crypto(_))));
+    assert!(metadata(&db) == before);
 }
 
 #[test]

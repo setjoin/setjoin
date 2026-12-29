@@ -58,9 +58,14 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 	const { session, bindings, asOf } = snapshot;
 	if (
 		!hasFields(session, 'tenantId', 'companyId', 'subjectId', 'guest', 'companyName') ||
-		session.guest !== false ||
-		!identifier(session.tenantId) || !identifier(session.companyId) || !identifier(session.subjectId) ||
-		typeof session.companyName !== 'string' || !session.companyName.trim() ||
+		session.guest !== false
+	) {
+		return { state: 'unavailable' };
+	}
+	const { tenantId, companyId, subjectId, companyName } = session;
+	if (
+		!identifier(tenantId) || !identifier(companyId) || !identifier(subjectId) ||
+		typeof companyName !== 'string' || !companyName.trim() ||
 		!utcInstant(asOf) || !Array.isArray(bindings)
 	) {
 		return { state: 'unavailable' };
@@ -72,13 +77,13 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 		const binding: unknown = bindings[index];
 		if (
 			hasFields(binding, 'tenantId', 'companyId', 'subjectId', 'role') &&
-			typeof binding.role === 'string' &&
-			binding.tenantId === session.tenantId && binding.companyId === session.companyId &&
-			binding.subjectId === session.subjectId
+			binding.tenantId === tenantId && binding.companyId === companyId && binding.subjectId === subjectId
 		) {
+			const role = binding.role;
+			if (typeof role !== 'string') continue;
 			// A conflicting grant cannot override revocation in the same snapshot.
 			const active = Object.hasOwn(binding, 'active') && binding.active === true;
-			roles.set(binding.role, active && roles.get(binding.role) !== false);
+			roles.set(role, active && roles.get(role) !== false);
 		}
 	}
 
@@ -86,5 +91,5 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.get(role) === true))
 		.map(([id]) => id);
 	if (!modules.length) return { state: 'denied' };
-	return { state: 'ready', companyName: session.companyName.trim(), asOf, modules };
+	return { state: 'ready', companyName: companyName.trim(), asOf, modules };
 }

@@ -1172,6 +1172,7 @@ export function clearLocalAuthSession(): void {
 
 export async function impersonateUser(userId: number): Promise<string> {
 	const signal = mailLoginSignal();
+	if (mailTeardownPending()) throw new DOMException('Login retired', 'AbortError');
 	const { data } = await runAuthCall(
 		() =>
 			authEdge.POST('/auth/admin/users/{id}/impersonate', {

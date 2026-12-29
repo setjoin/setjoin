@@ -269,6 +269,20 @@ describe('DeliveryPanel', () => {
 		await waitFor(() => expect(screen.getByRole('list')).toBeInTheDocument());
 	});
 
+	it('leaves consumed and composing Escape events to the focused control', async () => {
+		const onClose = vi.fn();
+		render(DeliveryPanel, { emailId: 'focus', open: true, onClose });
+		const close = screen.getByRole('button', { name: 'Close' });
+		await fireEvent.keyDown(close, { key: 'Escape', isComposing: true });
+		await fireEvent.keyDown(close, { key: 'Escape', keyCode: 229 });
+		const consumed = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		close.dispatchEvent(consumed);
+		expect(onClose).not.toHaveBeenCalled();
+		await fireEvent.keyDown(close, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
 	it('traps Tab focus in both directions and leaves unrelated keys alone', async () => {
 		const { container } = render(DeliveryPanel, { emailId: 'focus', rawUrl: '/raw', open: true, onClose: vi.fn() });
 		await screen.findByRole('list');

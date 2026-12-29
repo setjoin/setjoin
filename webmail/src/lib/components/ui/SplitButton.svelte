@@ -108,6 +108,7 @@
 
 	function handlePrimaryClick() {
 		if (disabled) return;
+		close(false);
 		onclick?.();
 	}
 

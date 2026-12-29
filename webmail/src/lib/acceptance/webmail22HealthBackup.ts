@@ -189,7 +189,12 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 			sequence: validId(sequence) ? Math.max(sequence, previous.sequence) : previous.sequence
 		});
 	}
-	if (!validId(sequence) || sequence <= previous.sequence || !Number.isFinite(instant(at))) return previous;
+	if (!validId(sequence) || sequence <= previous.sequence) return previous;
+	const validTime = Number.isFinite(instant(at));
+	if (!validTime && event.type !== 'accepted') {
+		if (previous.state === 'restricted' || (event.type !== 'list' && event.type !== 'list-failed')) return previous;
+		return Object.freeze({ ...previous, sequence, state: 'failed' });
+	}
 	if (previous.state === 'restricted' && event.type !== 'list') return previous;
 	if (previous.start === 'unconfirmed' && (event.type === 'accepted' || event.type === 'start-failed')) {
 		return previous;
@@ -199,7 +204,7 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 		case 'start-failed': return Object.freeze({ ...next, start: 'failed' });
 		case 'accepted': {
 			if (previous.trackedId !== null) return previous;
-			return validId(event.id)
+			return validTime && validId(event.id)
 				? Object.freeze({ ...next, trackedId: event.id, start: 'idle', interrupted: false })
 				: Object.freeze({ ...next, start: 'unconfirmed' });
 		}
@@ -300,7 +305,7 @@ export function restoreView(
 	) {
 		return Object.freeze({ status, proved, drillPassed: status === 'passed', liveRestoreEnabled: false });
 	}
-	if (!set?.verified || !present(set.recoverySetId) || !present(set.installationId)
+	if (set?.verified !== true || !present(set.recoverySetId) || !present(set.installationId)
 		|| !(compareInstants(set.createdAt, asOf) <= 0 && compareInstants(asOf, set.expiresAt) < 0)) {
 		return result('ineligible');
 	}
