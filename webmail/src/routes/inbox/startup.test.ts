@@ -10,8 +10,11 @@ const route = vi.hoisted(() => ({
 	folders: vi.fn(),
 	list: vi.fn(),
 	messageList: vi.fn(),
+	tabs: vi.fn(),
 	mailWork: vi.fn(),
 	bundle: vi.fn(),
+	loadBundles: vi.fn(),
+	unsubscribe: vi.fn(),
 	emailGet: vi.fn(),
 	open: vi.fn(),
 	goto: vi.fn(),
@@ -58,10 +61,12 @@ vi.mock('$lib/stores/vipSenders.svelte', () => ({ vipSenders: { senders: [], loa
 vi.mock('$lib/jmap/quicksteps', () => ({ listQuickSteps: async () => [] }));
 vi.mock('$lib/http', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/http')>(),
+	httpRequest: route.unsubscribe,
 	typedFetch: (path: string, options: RequestInit) => path === '/jmap' ? route.tagRequest(options) : Promise.resolve({}),
 }));
 vi.mock('$lib/components/ui', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/components/ui')>(),
+	Tabs: (_anchor: unknown, props: unknown) => { route.tabs(props); return {}; },
 	showToast: route.toast,
 }));
 vi.mock('$lib/components/NewsletterBundle.svelte', () => ({
@@ -82,10 +87,12 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 		InboxStore: class {
 			view = 'inbox';
 			online = true;
-			rawSearch = '';
+			query = fromStore(writable(''));
+			get rawSearch() { return this.query.current; }
+			set rawSearch(value: string) { this.query.current = value; }
 			accountOverride: string | null = null;
 			mailboxes = [];
-			bundles = [{ latestEmailId: 'first' }, { latestEmailId: 'second' }];
+			bundles = [{ listId: 'news@example.test', latestEmailId: 'first' }, { latestEmailId: 'second' }];
 			emails = [];
 			loadSelectedEmail = route.open;
 			loadThread() {}
@@ -106,7 +113,7 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 				this.listConfirmed = true;
 				this.loading = false;
 			}
-			loadBundles() {}
+			loadBundles = route.loadBundles;
 			loadSavedSearches() {}
 			resetSavedSearches() {}
 			teardown() {}
@@ -197,6 +204,36 @@ it.each(['bundle', 'row', 'failed bundle'])('respects a newer %s selection when 
 	expect(route.toast).toHaveBeenCalledTimes(failed ? 1 : 0);
 });
 
+it.each(['search reset', 'view mode change'])('keeps the pane closed after a %s during a newsletter lookup', async change => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	let finish!: () => void;
+	route.emailGet.mockReturnValueOnce(new Promise(resolve => {
+		finish = () => resolve([{ id: 'first', threadId: 'older', mailboxIds: {} }]);
+	}));
+	const pending = route.bundle.mock.calls[0][0].onselect({ messageId: 'first' });
+	expect(route.emailGet).toHaveBeenCalledTimes(1);
+	if (change === 'search reset') {
+		const chip = target.querySelector<HTMLButtonElement>('.sj-inbox__chip');
+		if (!chip) throw new Error('Missing quick filter');
+		chip.click();
+		await tick();
+		expect(chip.getAttribute('aria-pressed')).toBe('true');
+		chip.click();
+		await tick();
+		expect(chip.getAttribute('aria-pressed')).toBe('false');
+		expect(route.list).toHaveBeenCalledTimes(3);
+		expect(route.bundle).toHaveBeenCalledTimes(2);
+	} else {
+		route.tabs.mock.calls[0][0].onChange('flat');
+	}
+	finish();
+	await pending;
+	expect(route.open).not.toHaveBeenCalled();
+	expect(route.goto).not.toHaveBeenCalled();
+	expect(route.toast).not.toHaveBeenCalled();
+});
+
 it('rejects missing, mismatched and ambiguous newsletter rows before navigation', async () => {
 	inbox = mount(Inbox, { target });
 	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
@@ -208,6 +245,26 @@ it('rejects missing, mismatched and ambiguous newsletter rows before navigation'
 	expect(route.toast).toHaveBeenCalledTimes(3);
 	expect(route.open).not.toHaveBeenCalled();
 	expect(route.goto).not.toHaveBeenCalled();
+});
+
+it.each(['success', 'failure'])('ignores late unsubscribe %s after switching mailboxes', async outcome => {
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	let finish!: () => void;
+	route.unsubscribe.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+		finish = () => outcome === 'success' ? resolve() : reject(new Error('unavailable'));
+	}));
+	const pending = route.bundle.mock.calls[0][0].onunsubscribe({ senderAddr: 'news@example.test' });
+	expect(route.unsubscribe).toHaveBeenCalledWith('/api/messages/first/unsubscribe', expect.objectContaining({ method: 'POST' }));
+	const { stillCurrent } = route.unsubscribe.mock.calls[0][1];
+	expect(stillCurrent()).toBe(true);
+	route.navigate('https://example.test/inbox?mbx=shared');
+	await vi.waitFor(() => expect(route.list.mock.calls.map(([account]) => account)).toEqual([null, 'shared']));
+	expect(stillCurrent()).toBe(false);
+	finish();
+	await pending;
+	expect(route.toast).not.toHaveBeenCalled();
+	expect(route.loadBundles).toHaveBeenCalledTimes(1);
 });
 
 it('keeps the thread map reactive through expansion and collapse', async () => {

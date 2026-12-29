@@ -555,15 +555,19 @@
 
 	async function handleUnsubscribe(detail: { senderAddr: string }) {
 		const bundle = store.bundles.find((b) => b.listId === detail.senderAddr);
-		if (!bundle) return;
+		const owner = workspace();
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && owner() && !signal.aborted;
+		if (!bundle || !showBundles || !current()) return;
 		try {
 			await httpRequest(`/api/messages/${bundle.latestEmailId}/unsubscribe`, {
-				method: 'POST',
+				method: 'POST', signal, stillCurrent: current,
 			});
+			if (!current()) return;
 			showToast(`Unsubscribed from ${detail.senderAddr}`);
 			await loadBundles();
 		} catch {
-			showToast('Failed to unsubscribe. Try again from the email detail.');
+			if (current()) showToast('Failed to unsubscribe. Try again from the email detail.');
 		}
 	}
 
@@ -1254,6 +1258,7 @@
 	// ── Search ──
 	function handleSearch() {
 		if (store.isScheduled) return;
+		paneEpoch++;
 		store.selectedEmail = null;
 		loadEmails();
 	}
@@ -1762,6 +1767,7 @@
 					disabled={store.flatForView}
 					onChange={(id: string) => {
 						store.viewMode = id === 'flat' ? 'flat' : 'threaded';
+						paneEpoch++;
 						store.selectedEmail = null;
 					}}
 				/>
