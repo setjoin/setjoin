@@ -65,11 +65,16 @@
 	}
 
 	const validInputs = $derived(host && [host.scope, host.subscription, host.record].every(plainRecord));
+	let scopeRequired = $state(false);
+	$effect.pre(() => {
+		if (host && Object.hasOwn(data, 'scope')) scopeRequired = true;
+	});
 	const recordMatches = $derived.by(() => {
 		if (!host || !validInputs) return false;
 		const { scope, record } = host;
-		return !scope || !record || record.access !== 'granted' ||
-			(record.tenantId === scope.tenantId && record.companyId === scope.companyId);
+		if (!record || record.access !== 'granted') return true;
+		if (!scope) return !scopeRequired && !Object.hasOwn(data, 'scope');
+		return record.tenantId === scope.tenantId && record.companyId === scope.companyId;
 	});
 
 	// Only a host-supplied row can identify a live target. Preview events stay local.
@@ -78,6 +83,7 @@
 		if (!host || !recordMatches || typeof subscriptionTransition !== 'function') return null;
 		const { scope, subscription, record } = host;
 		if (!scope || !subscription || subscription.revoked) return null;
+		if (host.scopeKey != null && typeof host.scopeKey !== 'string') return null;
 		const subId = ownValue(subscription, 'subId');
 		if (typeof subId !== 'string' || !subId.trim()) return null;
 		if (record && record.access !== 'granted') return null;

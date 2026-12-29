@@ -79,6 +79,18 @@ describe('ERP operations', () => {
 		expect(screen.getByRole('region', { name: 'Subscription preview' })).toHaveTextContent('Draft');
 	});
 
+	it('does not restore mismatched references when the host drops company scope', async () => {
+		const standalone = { enabled: true, record, references: data.references };
+		const { container, rerender } = render(Page, { props: { data: standalone } });
+		expect(container).toHaveTextContent(data.references[0].label);
+		await rerender({ data: { ...standalone, scope: { ...data.scope, companyId: 'company-b' } } });
+		expect(container).not.toHaveTextContent(/Order review in/);
+		await rerender({ data: standalone });
+		expect(container).not.toHaveTextContent(/Order review in/);
+		await rerender({ data });
+		expect(container).toHaveTextContent(data.references[0].label);
+	});
+
 	it('clears the page and discards local changes when switched off', async () => {
 		const { container, rerender } = render(Page, { props: { data } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));

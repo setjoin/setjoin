@@ -15,6 +15,7 @@
 	import WarehouseRouting from '$lib/components/erp/warehouses/WarehouseRouting.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { documentIdentity } from '../documentIdentity.svelte';
 	import { routeEnabled } from '../ownData';
 
 	// The host supplies current access independently of any retained inventory records.
@@ -78,17 +79,43 @@
 	const host = $derived(enabled ? data : undefined);
 	const activeTenantId = $derived(own(host, 'activeTenantId'));
 	let tenantRequired = $state(false);
-	$effect.pre(() => {
-		if (activeTenantId !== undefined) tenantRequired = true;
+	const tenantAvailable = $derived(!!host && (activeTenantId === undefined
+		? !tenantRequired && !Object.hasOwn(host, 'activeTenantId') : !!identity(activeTenantId)));
+	const activeCompanyId = $derived(tenantAvailable ? own(host, 'activeCompanyId') : null);
+
+	// These grants and rows carry company IDs but no tenant. Bind each original record once.
+	const owners = new WeakMap<object, string>();
+	const stock = $derived(tenantAvailable ? own(host, 'stock') : undefined);
+	const lots = $derived.by(() => {
+		const rows: unknown[] = [];
+		if (activeTenantId && Array.isArray(stock)) {
+			for (let i = 0; i < stock.length; i++) rows.push(own(stock, i));
+		}
+		return rows;
 	});
-	const activeCompanyId = $derived(own(host, 'activeCompanyId'));
+	$effect.pre(() => {
+		if (host && Object.hasOwn(host, 'activeTenantId')) tenantRequired = true;
+		if (!tenantAvailable || !activeTenantId) return;
+		for (const item of [own(host, 'moveGrant'), own(host, 'valuationCapability'),
+			own(host, 'countAccess'), own(host, 'count'), own(host, 'reorderingScope'), ...lots]) {
+			const key = item !== null && typeof item === 'object' && documentIdentity(item);
+			if (key && !owners.has(key)) owners.set(key, activeTenantId);
+		}
+	});
+	function currentRecord<T>(item: T): T | undefined {
+		if (!tenantAvailable) return;
+		if (!activeTenantId) return item;
+		if (!item || typeof item !== 'object') return;
+		const key = documentIdentity(item);
+		if (key && (!owners.has(key) || owners.get(key) === activeTenantId)) return item;
+	}
 	function identity(value: string | null | undefined) {
 		return typeof value === 'string' && value.trim() ? value : null;
 	}
 	const actorId = $derived(identity(own(host, 'actorId')));
 	const identityId = $derived(identity(own(host, 'identityId')));
 	const client = $derived(own(host, 'liveClient'));
-	const grant = $derived(record(own(host, 'moveGrant'), 'companyId', 'actorId', 'canPost', 'revoked'));
+	const grant = $derived(record(currentRecord(own(host, 'moveGrant')), 'companyId', 'actorId', 'canPost', 'revoked'));
 
 	const candidate = $derived.by(() => {
 		const stockMovePost = own(client, 'stockMovePost');
@@ -186,7 +213,7 @@
 		&& (activeTenantId === undefined ? !tenantRequired : warehouseScope.tenantId === activeTenantId)
 		&& warehouseScope.actorId === actorId ? warehouseScope : undefined}
 	{@const warehouseSnapshot = own(host, 'warehouseSnapshot') ?? own(host, 'snapshot')}
-	{@const countAccess = record(own(host, 'countAccess'), 'revoked')}
+	{@const countAccess = record(currentRecord(own(host, 'countAccess')), 'revoked')}
 	{@const cycleAccess = countAccess?.revoked === false && activeCompanyId
 		&& own(countAccess, 'activeCompanyId') === activeCompanyId && own(countAccess, 'identityKey') !== undefined
 		? countAccess : null}
@@ -195,7 +222,9 @@
 		<WarehouseRouting enabled scope={warehouseAccess} snapshot={record(warehouseSnapshot, 'companyId',
 			'tenantId', 'actorId', 'capabilityVersion', 'revoked', 'asOfMs', 'warehouses', 'locations', 'routes')} />
 		{#if !client}
-			<StockMoveLedger enabled {activeCompanyId} {actorId} {grant} />
+			{#key activeTenantId}
+				<StockMoveLedger enabled {activeCompanyId} {actorId} {grant} />
+			{/key}
 		{:else if !live || status === 'stale'}
 			<p role="status">{copy[$locale].unavailable}</p>
 		{:else}
@@ -221,12 +250,15 @@
 				</section>
 			{/key}
 		{/if}
-		<LotExpirySelector enabled {activeCompanyId} {identityId} stock={own(host, 'stock')} />
-		<InventoryValuation enabled {activeCompanyId} {identityId}
-			capability={record(own(host, 'valuationCapability'), 'companyId', 'identityId', 'revoked')} />
-		<CycleCountPanel enabled access={cycleAccess} count={own(host, 'count')} />
-		<ReorderingRules enabled {activeCompanyId} scope={record(own(host, 'reorderingScope'),
-			'companyId', 'identityKey', 'capabilityKey', 'canPreview', 'revoked')} />
+		{#key activeTenantId}
+			<LotExpirySelector enabled {activeCompanyId} {identityId}
+				stock={lots.every(item => currentRecord(item)) ? stock : undefined} />
+			<InventoryValuation enabled {activeCompanyId} {identityId}
+				capability={record(currentRecord(own(host, 'valuationCapability')), 'companyId', 'identityId', 'revoked')} />
+			<CycleCountPanel enabled access={cycleAccess} count={currentRecord(own(host, 'count'))} />
+			<ReorderingRules enabled {activeCompanyId} scope={record(currentRecord(own(host, 'reorderingScope')),
+				'companyId', 'identityKey', 'capabilityKey', 'canPreview', 'revoked')} />
+		{/key}
 	</div>
 {/if}
 

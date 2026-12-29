@@ -299,6 +299,37 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
+	it.each(['tenantId', 'companyId'] as const)('withdraws retained project and task records on a matching %s switch', async key => {
+		const task = { available: true, id: 'review', projectId: 'project', title: 'Review plan' } as const;
+		const project = { id: 'project', name: 'Planning', tasks: [task] };
+		const local = { enabled: true, scope: data.scope, context: data.context, project };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByText(project.name)).toBeVisible();
+		await fireEvent.change(screen.getByLabelText('NoteSet task'), { target: { value: task.id } });
+		await fireEvent.input(screen.getByLabelText('Hours worked'), { target: { value: '7.5' } });
+		expect(screen.getByLabelText('Hours worked')).toHaveValue('7.5');
+		const context = { ...data.context, [key]: '23' };
+		const next = { ...local, context, scope: { ...local.scope, companyId: context.companyId } };
+		await rerender({ data: next });
+		expect(screen.queryByText(project.name)).toBeNull();
+		expect(screen.queryByLabelText('Hours worked')).toBeNull();
+		await rerender({ data: { ...next, project: { ...project, tasks: [task] } } });
+		expect(screen.queryByText(project.name)).toBeNull();
+		await rerender({ data: { ...next, project: { ...project, tasks: [{ ...task }] } } });
+		expect(screen.getByText(project.name)).toBeVisible();
+		expect(screen.getByLabelText('Hours worked')).toHaveValue('');
+	});
+
+	it('withholds directory and timesheet data when a grant key cannot be serialized', () => {
+		const scope = { ...data.scope };
+		Reflect.set(scope, 'scopeKey', 42n);
+		render(Page, { props: { data: { ...data, scope, project: { id: 'project', name: 'Planning', tasks: [] } } } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(screen.getByText('No project is available.')).toBeVisible();
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
 	it('rejects a copied directory in local preview until the new company supplies a fresh key', async () => {
 		const snapshot = { scopeKey: 'directory-a', employees: [employee] };
 		const local = { enabled: true, context: data.context, snapshot };

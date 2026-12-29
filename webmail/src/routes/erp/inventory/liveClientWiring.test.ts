@@ -284,6 +284,21 @@ describe('inventory live stock moves', () => {
 		expect(post).toHaveBeenCalledTimes(1);
 	});
 
+	it('requires a fresh move grant when the tenant changes but the company and actor IDs match', async () => {
+		const data = inventory();
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		const next = {
+			...data, activeTenantId: '90', liveMove: { ...liveMove, request: { ...request, tenantId: '90' } }
+		};
+		await rerender({ data: next });
+		expect(container).not.toHaveTextContent(request.referenceKey);
+		expect(screen.queryByRole('button', action)).toBeNull();
+		await rerender({ data: { ...next, moveGrant: { ...moveGrant } } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
 	it('ignores a late failure after disabling and treats a current denial as lost access', async () => {
 		const data = inventory();
 		const pending = Promise.withResolvers<string>();
