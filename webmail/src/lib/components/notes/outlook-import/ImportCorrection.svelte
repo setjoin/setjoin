@@ -30,7 +30,7 @@
 		return typeof value === 'string' ? value : '';
 	}
 	const doc = object(raw.content) && raw.content.type === 'doc' && Array.isArray(raw.content.content)
-		? raw.content : null;
+		? $state.snapshot(raw.content) : null;
 	const original = typeof raw.content === 'string' ? raw.content : noteText(raw.content);
 	const colors = ['yellow', 'green', 'blue', 'pink', 'purple', 'white'];
 	let account = $state(field('sourceAccountKey'));
