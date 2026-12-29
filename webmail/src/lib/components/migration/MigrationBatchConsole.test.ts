@@ -121,6 +121,22 @@ describe('MigrationBatchConsole', () => {
 		await rerender({ batches: [{ ...row, status: 'cutover', revision: 'r5' }] });
 		expect(within(screen.getByRole('table')).getByText('Cutover')).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: `${label} ${row.name}` })).toBeNull();
+		expect(screen.queryByText(`${label} requested for ${row.name}.`)).toBeNull();
+	});
+
+	it('clears the request notice when the reviewed batch disappears and does not restore it on return', async () => {
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction: vi.fn() });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		const notice = screen.getByText('Freeze requested for Finance.');
+		await rerender({ batches: [paused, { ...copying }] });
+		expect(notice).toHaveTextContent('Freeze requested for Finance.');
+		await rerender({ batches: [paused] });
+		expect(screen.queryByText(/Finance/)).toBeNull();
+		expect(notice.textContent).toBe('');
+		await rerender({ batches: [copying] });
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(screen.queryByText(/requested for Finance/)).toBeNull();
 	});
 
 	it('requires fresh acknowledgement of silent notifications on retry and resets it on cancel', async () => {
@@ -158,6 +174,25 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.getByText('Assessment incomplete')).toBeVisible();
 		expect(button('Freeze Partial')).toBeDisabled();
 		expect(button('Retry failed External')).toBeDisabled();
+	});
+
+	it('rejects duplicate batch IDs even when a risk filter hides the conflicting blocker', async () => {
+		const onAction = vi.fn();
+		const onReload = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction, onReload });
+		await fireEvent.click(tab('Ready 1'));
+		await fireEvent.click(button('Freeze Finance'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		await rerender({ batches: [copying, { ...copying, preflight: null }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Duplicate batch IDs');
+		await fireEvent.click(button('Reload batches'));
+		expect(onReload).toHaveBeenCalledOnce();
+		await rerender({ batches: [copying] });
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onAction).not.toHaveBeenCalled();
 	});
 
 	it('invalidates confirmation on a new revision, read-only access or revocation', async () => {

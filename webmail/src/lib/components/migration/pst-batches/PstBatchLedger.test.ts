@@ -112,6 +112,52 @@ describe('PST import batch ledger', () => {
 		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
 	});
 
+	it.each(['requested', 'uncertain'] as const)('keeps a %s write locked across access and callback changes', async phase => {
+		const pending = Promise.withResolvers<void>();
+		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise);
+		const replacement = vi.fn().mockResolvedValue(preview);
+		const { rerender } = render(PstBatchLedger, { ...props, onBatch });
+		await fireEvent.click(button(en.preview));
+		await fireEvent.click(await screen.findByRole('button', { name: en.resume }));
+		await rerender({ onBatch: replacement });
+		expect(screen.getByText(en.applying)).toBeVisible();
+		expect(button(en.preview)).toBeDisabled();
+
+		await rerender({ readOnly: true });
+		expect(screen.queryByRole('button')).toBeNull();
+		await act(() => {
+			if (phase === 'requested') pending.resolve();
+			else pending.reject(new Error('unconfirmed'));
+		});
+		await rerender({ readOnly: false });
+		expect(screen.getByText(en[phase])).toBeVisible();
+		expect(button(en.preview)).toBeDisabled();
+		await fireEvent.click(button(en.preview));
+		expect(replacement).not.toHaveBeenCalled();
+		expect(onBatch).toHaveBeenCalledTimes(2);
+
+		await rerender({ ledger: { ...ledger } });
+		expect(screen.queryByText(en[phase])).toBeNull();
+		expect(button(en.preview)).toBeEnabled();
+		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
+	});
+
+	it('ignores a late write failure after another job has been previewed', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(preview);
+		const { rerender } = render(PstBatchLedger, { ...props, onBatch });
+		await fireEvent.click(button(en.preview));
+		await fireEvent.click(await screen.findByRole('button', { name: en.resume }));
+		await rerender({ ledger: { ...ledger, jobId: 6 } });
+		await fireEvent.click(button(en.preview));
+		expect(await screen.findByText(en.review)).toBeVisible();
+		await act(() => pending.reject(new Error('old job')));
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(button(en.resume)).toBeEnabled();
+		expect(onBatch).toHaveBeenCalledTimes(3);
+	});
+
 	it('distinguishes loading, failed, missing, invalid and read-only snapshots', async () => {
 		const { rerender } = render(PstBatchLedger, { ...props, loading: true });
 		expect(screen.getByRole('status', { name: en.loading })).toHaveAttribute('aria-busy', 'true');
