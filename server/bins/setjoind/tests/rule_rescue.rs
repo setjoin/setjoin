@@ -1,4 +1,4 @@
-//! #767. Real login, JMAP writes and committed delivery effects across two tenants.
+//! #767 and #804. Real login, JMAP writes and committed delivery effects across two tenants.
 use crate::{
     host_fixture as common,
     rules_session::{connect, finish_rule_case, start_server, Session},
@@ -10,21 +10,41 @@ use setjoin_contracts::ids::MailboxId;
 use setjoin_edge_contract::{RuleConditionProgram, RunOn};
 use setjoin_rules::health::{diagnose, Finding, PersonalRule};
 use std::panic::AssertUnwindSafe;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, GenericClient};
 
-async fn archive_rule(db: &Client, a: &Account) -> String {
+async fn archive_rule(db: &Client, a: &Account) -> (String, i64) {
     assert_ne!(a.user, a.mailbox);
-    db.execute(
-        "INSERT INTO rules (mailbox_id, name, actions) VALUES ($1,'archive','[{\"type\":\"archive\"}]')",
-        &[&a.mailbox],
-    ).await.unwrap();
-    db.query_one("SELECT email FROM mailboxes WHERE id=$1", &[&a.mailbox])
+    let id = db
+        .query_one(
+            "INSERT INTO rules (mailbox_id, name, actions)
+             VALUES ($1,'archive','[{\"type\":\"archive\"}]') RETURNING id",
+            &[&a.mailbox],
+        )
         .await
         .unwrap()
-        .get(0)
+        .get(0);
+    let email = db
+        .query_one("SELECT email FROM mailboxes WHERE id=$1", &[&a.mailbox])
+        .await
+        .unwrap()
+        .get(0);
+    (email, id)
 }
 
-async fn deliver(db: &Client, email: &str) -> i64 {
+async fn delivery_worker() -> Client {
+    let worker = connect(&common::worker_db_dsn()).await;
+    assert_eq!(
+        worker
+            .query_one("SELECT current_user", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "setjoin_worker"
+    );
+    worker
+}
+
+async fn deliver(db: &impl GenericClient, email: &str) -> i64 {
     db.query_one(
         "SELECT deliver('raw-rescue', '<duplicate@shop.test>', 'Buyer@Shop.test', 'Customer', $1,
          '[]', '[]', '[]', 'order', NULL, NULL, 'body', NULL, 100, FALSE, now(),
@@ -74,7 +94,14 @@ impl Session {
     }
 }
 
-async fn effects(db: &Client, a: &Account, other: &Account, matched: i64, rescued: i64) -> i64 {
+async fn effects(
+    db: &Client,
+    a: &Account,
+    other: &Account,
+    matched: i64,
+    rescued: i64,
+    expected: &[Finding],
+) -> i64 {
     let row = db.query_one(
         "SELECT match_count, last_matched_at IS NOT NULL, rescue_count,
             (SELECT count(*) FROM rule_applications WHERE mailbox_id=$1 AND rescued_at IS NOT NULL),
@@ -90,13 +117,13 @@ async fn effects(db: &Client, a: &Account, other: &Account, matched: i64, rescue
         assert_eq!(row.get::<_, i64>(idx), rescued, "effect column {idx}");
     }
 
-    // The owner connection supplies committed evidence. The two app transactions
-    // below independently verify which of these rules each mailbox can see.
+    // Diagnose the committed owner projection, including the persisted counters.
     let rule_id: i64 = row.get(5);
     assert!(rule_id > 0);
     // The counters must belong to the actual rule behind every delivery.
     assert_eq!(row.get::<_, Vec<i64>>(12), [rule_id]);
     assert_eq!(row.get::<_, i64>(6), a.mailbox);
+    assert!(row.get::<_, bool>(7));
     assert_eq!(row.get::<_, &str>(9), "server");
     let conditions: RuleConditionProgram = serde_json::from_str(row.get(10)).unwrap();
     let mailbox = MailboxId::new(a.mailbox).unwrap();
@@ -113,13 +140,11 @@ async fn effects(db: &Client, a: &Account, other: &Account, matched: i64, rescue
         rescue_count: row.get(2),
         dismissed: false,
     };
-    let findings = diagnose(mailbox, std::slice::from_ref(&rule)).unwrap();
-    if (matched, rescued) == (4, 3) {
-        assert_eq!(findings, [Finding::HighRegret { rule_id }]);
-        let foreign = MailboxId::new(other.mailbox).unwrap();
-        assert!(diagnose(foreign, &[rule]).unwrap().is_empty());
-    } else {
-        assert!(findings.is_empty());
+    let foreign = MailboxId::new(other.mailbox).unwrap();
+    let rules = std::slice::from_ref(&rule);
+    for _ in 0..2 {
+        assert_eq!(diagnose(mailbox, rules).unwrap(), expected);
+        assert!(diagnose(foreign, rules).unwrap().is_empty());
     }
     rule_id
 }
@@ -165,22 +190,14 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
     let db = connect(&owner_dsn).await;
     let a = fixture::account(&db, "rule-owner").await.unwrap();
     let b = fixture::account(&db, "rule-neighbor").await.unwrap();
-    let email = archive_rule(&db, &a).await;
-    let other_email = archive_rule(&db, &b).await;
+    let (email, rule_id) = archive_rule(&db, &a).await;
+    let (other_email, _) = archive_rule(&db, &b).await;
     let password = "RescueTestLogin123!";
     assert_eq!(
         common::seed_test_user(&owner_dsn, &email, password).await,
         a.user
     );
-    let worker = connect(&common::worker_db_dsn()).await;
-    assert_eq!(
-        worker
-            .query_one("SELECT current_user", &[])
-            .await
-            .unwrap()
-            .get::<_, String>(0),
-        "setjoin_worker"
-    );
+    let worker = delivery_worker().await;
     let patch = deliver(&worker, &email).await;
     let map = deliver(&worker, &email).await;
     let parent = deliver(&worker, &email).await;
@@ -196,7 +213,7 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
     let tmp = tempfile::tempdir().unwrap();
     let mut child = None;
     let exercise = AssertUnwindSafe(async {
-        effects(&db, &a, &b, 4, 0).await;
+        effects(&db, &a, &b, 4, 0, &[]).await;
         let (host, addr) = start_server(tmp.path(), &app_dsn, None);
         child = Some(host);
         let session = Session::login(addr, &email, password).await;
@@ -223,8 +240,8 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
             "notFound",
             "{denied}"
         );
-        effects(&db, &a, &b, 4, 2).await;
-        let b_rule = effects(&db, &b, &a, 1, 0).await;
+        effects(&db, &a, &b, 4, 2, &[]).await;
+        let b_rule = effects(&db, &b, &a, 1, 0, &[]).await;
 
         let drafts: i64 = db
             .query_one("SELECT get_tag_id('Drafts',$1)", &[&a.mailbox])
@@ -246,7 +263,7 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
         let draft_id = draft["created"]["reply"]["id"]
             .as_str()
             .unwrap_or_else(|| panic!("{draft}"));
-        effects(&db, &a, &b, 4, 2).await;
+        effects(&db, &a, &b, 4, 2, &[]).await;
         let send = session
             .call(
                 "EmailSubmission/set",
@@ -257,7 +274,8 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
             .await;
         assert!(send["created"]["send"]["id"].is_string(), "{send}");
         session.update(&a, parent, map_doc).await;
-        let a_rule = effects(&db, &a, &b, 4, 3).await;
+        let expected = [Finding::HighRegret { rule_id }];
+        let a_rule = effects(&db, &a, &b, 4, 3, &expected).await;
         assert_eq!(
             db.query_one(
                 "SELECT rescue_kind FROM rule_applications
@@ -277,4 +295,153 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
     .await;
 
     finish_rule_case(exercise, child, &db, &[&a, &b], Some(&a)).await;
+}
+
+// All applications in this case are fresh deliveries. Check their identities
+// independently of the rule counters, including which messages reached Inbox.
+async fn delivery_state(
+    db: &impl GenericClient,
+    a: &Account,
+    messages: &[i64],
+    returned: usize,
+) -> (String, i64) {
+    let row = db
+        .query_one(
+            "SELECT to_jsonb(r)::text,
+                (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=$1),
+                (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=$1 AND action='rule.match'),
+                (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=$1 AND action='rule.rescue'),
+                (SELECT count(*) FROM rule_applications WHERE mailbox_id=$1),
+                ARRAY(SELECT DISTINCT x.message_id FROM rule_applications x
+                      JOIN messages m ON m.mailbox_id=x.mailbox_id AND m.id=x.message_id
+                                     AND m.received_at=x.received_at
+                      WHERE x.mailbox_id=$1 AND x.rule_id=r.id AND x.sweep_id IS NULL
+                        AND x.applied_at > now()-interval '168 hours' ORDER BY x.message_id),
+                ARRAY(SELECT message_id FROM rule_applications WHERE mailbox_id=$1
+                      AND rescued_at IS NOT NULL AND rescue_kind='inbox' ORDER BY message_id),
+                ARRAY(SELECT m.id FROM messages m JOIN message_tags t
+                      ON t.message_id=m.id AND t.received_at=m.received_at
+                      WHERE m.mailbox_id=$1 AND t.tag_id=$2 ORDER BY m.id)
+             FROM rules r WHERE r.mailbox_id=$1",
+            &[&a.mailbox, &a.inbox],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(2), messages.len() as i64);
+    assert_eq!(row.get::<_, i64>(3), returned as i64);
+    assert_eq!(row.get::<_, i64>(4), messages.len() as i64);
+    let mut delivered = messages.to_vec();
+    delivered.sort_unstable();
+    assert_eq!(row.get::<_, Vec<i64>>(5), delivered);
+    let mut rescued = messages[..returned].to_vec();
+    rescued.sort_unstable();
+    assert_eq!(row.get::<_, Vec<i64>>(6), rescued);
+    let mut inbox = vec![a.two_labels, a.inbox_only];
+    inbox.extend(rescued);
+    inbox.sort_unstable();
+    assert_eq!(row.get::<_, Vec<i64>>(7), inbox);
+    (row.get(0), row.get(1))
+}
+
+#[tokio::test]
+async fn committed_regret_at_three_of_thirty() {
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let db = connect(&owner_dsn).await;
+    let mut worker = delivery_worker().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = None;
+    let mut fixtures = Vec::new();
+    let exercise = AssertUnwindSafe(async {
+        for label in ["regret-owner", "regret-neighbor"] {
+            fixtures.push(fixture::account(&db, label).await.unwrap());
+        }
+        let (a, b) = (&fixtures[0], &fixtures[1]);
+        assert_ne!(a.user, b.user);
+        assert_ne!(a.mailbox, b.mailbox);
+        let (email, rule_id) = archive_rule(&db, a).await;
+        let (other_email, other_rule) = archive_rule(&db, b).await;
+        assert_ne!(rule_id, other_rule);
+        let password = format!("{:032x}", rand::random::<u128>());
+        assert_eq!(
+            common::seed_test_user(&owner_dsn, &email, &password).await,
+            a.user
+        );
+        let (host, addr) = start_server(tmp.path(), &app_dsn, None);
+        child = Some(host);
+        let session = Session::login(addr, &email, &password).await;
+        let inbox = json!({format!("mailboxIds/{}", a.inbox): true});
+        let foreign = [deliver(&worker, &other_email).await];
+        let check = async |messages: &[i64], matched: i64, rescued: usize, expected: &[Finding]| {
+            let before = delivery_state(&db, a, messages, rescued).await;
+            let neighbor = delivery_state(&db, b, &foreign, 0).await;
+            assert_eq!(
+                effects(&db, a, b, matched, rescued as i64, expected).await,
+                rule_id
+            );
+            assert_eq!(effects(&db, b, a, 1, 0, &[]).await, other_rule);
+            assert_eq!(delivery_state(&db, a, messages, rescued).await, before);
+            assert_eq!(delivery_state(&db, b, &foreign, 0).await, neighbor);
+        };
+
+        let mut messages = Vec::new();
+        for _ in 0..20 {
+            messages.push(deliver(&worker, &email).await);
+        }
+        for &id in &messages[..2] {
+            session.update(a, id, inbox.clone()).await;
+        }
+        check(&messages, 20, 2, &[]).await;
+        for _ in 0..10 {
+            messages.push(deliver(&worker, &email).await);
+        }
+        check(&messages, 30, 2, &[]).await;
+        let expected = [Finding::HighRegret { rule_id }];
+        for _ in 0..2 {
+            session.update(a, messages[2], inbox.clone()).await;
+            check(&messages, 30, 3, &expected).await;
+        }
+        messages.push(deliver(&worker, &email).await);
+        check(&messages, 31, 3, &[]).await;
+
+        let tx = worker.transaction().await.unwrap();
+        let rolled_back = deliver(&tx, &email).await;
+        let mut pending = messages.clone();
+        pending.push(rolled_back);
+        delivery_state(&tx, a, &pending, 3).await;
+        tx.rollback().await.unwrap();
+        let row = db
+            .query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=$1 AND id=$2),
+                        NOT EXISTS (SELECT 1 FROM rule_applications WHERE mailbox_id=$1 AND message_id=$2)",
+                &[&a.mailbox, &rolled_back],
+            )
+            .await
+            .unwrap();
+        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
+        check(&messages, 31, 3, &[]).await;
+    })
+    .catch_unwind()
+    .await;
+
+    // finish_rule_case resumes assertion failures. Check removal on that path too.
+    let accounts: Vec<_> = fixtures.iter().collect();
+    let result = AssertUnwindSafe(finish_rule_case(exercise, child, &db, &accounts, None))
+        .catch_unwind()
+        .await;
+    for account in accounts {
+        let row = db
+            .query_one(
+                "SELECT (SELECT count(*) FROM rules WHERE mailbox_id=$1),
+                        (SELECT count(*) FROM rule_applications WHERE mailbox_id=$1)",
+                &[&account.mailbox],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 0);
+        assert_eq!(row.get::<_, i64>(1), 0);
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
