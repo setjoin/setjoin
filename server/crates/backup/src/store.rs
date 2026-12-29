@@ -3,6 +3,8 @@ use crate::{digest, hex, hmac};
 use reqwest::{header, Client, Method, Response, StatusCode};
 use std::path::Path;
 
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+
 // Copy bytes only. Filesystem copies also propagate the source permissions
 // onto private staging files and restore targets.
 async fn copy_file_bytes(source: &Path, destination: &Path) -> Result<(), String> {
@@ -350,13 +352,22 @@ impl Store {
         response: Result<Response, reqwest::Error>,
         key: &str,
     ) -> Result<Response, String> {
-        let response = response.map_err(|e| format!("object store request: {e}"))?;
+        let mut response = response.map_err(|e| format!("object store request: {e}"))?;
         if response.status().is_success() {
             check_completion(response.status())?;
             Ok(response)
         } else {
             let status = response.status();
-            let message = response.text().await.unwrap_or_default();
+            // Provider errors reach JSONB job logs, which cannot store NUL.
+            let mut body = Vec::new();
+            while body.len() < MAX_ERROR_BODY_BYTES {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                let take = chunk.len().min(MAX_ERROR_BODY_BYTES - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            let message = String::from_utf8_lossy(&body).replace('\0', "\u{fffd}");
             Err(format!(
                 "s3://{}/{key}: HTTP {}: {}",
                 self.bucket,
@@ -576,6 +587,44 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_jsonb_error_log() -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let mut store = Store::new(&endpoint, "", "bucket", "", "")?;
+        store.client = Client::builder().no_proxy().build()?;
+        let prefix = "failed\0here";
+        let padding = "x".repeat(MAX_ERROR_BODY_BYTES - prefix.len());
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            let (read, mut write) = socket.split();
+            let mut request = BufReader::new(read).lines();
+            while let Some(line) = request.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = format!("{prefix}{padding}tail");
+            let response = format!(
+                "HTTP/1.1 500 Error\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            write.write_all(response.as_bytes()).await
+        };
+        let (sent, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(serve, store.get("config.json", 1))
+        })
+        .await?;
+        sent?;
+        assert_eq!(
+            result.unwrap_err(),
+            format!("s3://bucket/config.json: HTTP 500: failed\u{fffd}here{padding}")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn upload_stream_keeps_hashed_file_across_posix_replacement() -> Result<(), String> {
