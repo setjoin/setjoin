@@ -245,6 +245,35 @@ fn changing_trailing_whitespace_cannot_hide_a_retained_revision() {
 }
 
 #[test]
+fn changing_the_preamble_cannot_hide_a_retained_revision() {
+    let revision = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF".as_slice();
+    let prefixed = [b" \n".as_slice(), revision].concat();
+    let appended = [b"\t\n".as_slice(), revision, b"\n/Prev 7\n%%EOF\n"].concat();
+    let targets = &TARGETS[..1];
+    for (source, copy) in [
+        (revision, prefixed.as_slice()),
+        (prefixed.as_slice(), revision),
+        (prefixed.as_slice(), appended.as_slice()),
+    ] {
+        let audit = RedactionAudit {
+            source_sha256: sha256(source),
+            copy_sha256: sha256(copy),
+            burned: targets,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(source),
+                SafeEditable(copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
 fn every_channel_can_contradict_zero_recoverable_text() {
     let mut audit = clean_audit();
     audit.extracted_text = "public iris";
