@@ -122,6 +122,11 @@ pub fn build() -> (Set, Vec<Status>) {
         statuses[0]=match raw_url_decode(&vapid) {
             Err(e)=>status("webpush","invalid",format!("VAPID_PRIVATE_KEY is not valid base64url: {e}")),
             Ok(raw) if raw.len()!=32=>status("webpush","invalid",format!("VAPID_PRIVATE_KEY must decode to the 32-byte P-256 private scalar; got {} bytes",raw.len())),
+            Ok(raw) if p256::SecretKey::from_slice(&raw).is_err() => status(
+                "webpush",
+                "invalid",
+                "VAPID_PRIVATE_KEY is not a valid P-256 private scalar".into(),
+            ),
             Ok(private)=> {let subject=env("VAPID_SUBJECT");let subject=if subject.is_empty() {"mailto:admin@localhost".into()} else {subject};statuses[0].detail=format!("VAPID subject {subject}");set.providers.insert("webpush",Provider::Webpush{private,subject});status("webpush","configured",statuses[0].detail.clone())},
         };
     }
@@ -396,6 +401,26 @@ fn scrub(input: &str) -> String {
     result
 }
 
+fn bearer_token<'a>(
+    value: &'a serde_json::Value,
+    missing: &'static str,
+) -> Result<&'a str, &'static str> {
+    let token = value["access_token"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(missing)?;
+    // RFC 6750 section 2.1 permits padding only after a nonempty token.
+    let data = token.trim_end_matches('=');
+    if data.is_empty()
+        || !data.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+    {
+        return Err("oauth2: invalid bearer token");
+    }
+    Ok(token)
+}
+
 async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
     let client = provider_client().map_err(|e| format!("hms oauth: {e}"))?;
     let response = client
@@ -417,10 +442,7 @@ async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
         .map_err(|e| format!("hms oauth decode: {e}"))?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("hms oauth decode: {e}"))?;
-    let token = value["access_token"].as_str().unwrap_or_default();
-    if token.is_empty() {
-        return Err("hms oauth: empty access_token (bad app id/secret)".into());
-    }
+    let token = bearer_token(&value, "hms oauth: empty access_token (bad app id/secret)")?;
     Ok(token.into())
 }
 
@@ -498,16 +520,18 @@ async fn fcm_oauth(sa: &serde_json::Value) -> Result<Token, String> {
     fcm_token(&value, now())
 }
 fn fcm_token(value: &serde_json::Value, at: u64) -> Result<Token, String> {
-    let access = value["access_token"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("oauth2: server response missing access_token")?;
+    let access = bearer_token(value, "oauth2: server response missing access_token")?;
     // RFC 6749 permits an omitted lifetime. Use such a token only once.
     let expires = value
         .get("expires_in")
         .map(|ttl| {
             ttl.as_u64()
-                .or_else(|| ttl.as_str()?.parse().ok())
+                .or_else(|| {
+                    ttl.as_str()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))?
+                        .parse()
+                        .ok()
+                })
                 .filter(|seconds| *seconds > 0)
                 .and_then(|seconds| at.checked_add(seconds))
                 .ok_or("oauth2: invalid expires_in")
@@ -533,12 +557,27 @@ mod tests {
     }
 
     #[test]
+    fn oauth_rejects_malformed_bearer_tokens_before_caching() -> Result<(), String> {
+        for access in ["a\rb", "a\nb", "a b", "a=b", "==", "a\0"] {
+            let response = json!({"access_token": access, "expires_in": 60});
+            assert_eq!(
+                fcm_token(&response, 100).err().as_deref(),
+                Some("oauth2: invalid bearer token")
+            );
+        }
+        let response = json!({"access_token": "Az09-._~+/=="});
+        assert_eq!(fcm_token(&response, 100)?.value, "Az09-._~+/==");
+        Ok(())
+    }
+
+    #[test]
     fn fcm_cache_requires_a_valid_lifetime_and_discards_rejected_tokens() -> Result<(), String> {
         let mut response = json!({"access_token": "fixture"});
         assert!(!fcm_token(&response, 100)?.reusable(100));
         for ttl in [
             json!(0),
             json!(-1),
+            json!("+60"),
             json!("bad"),
             json!(null),
             json!(u64::MAX),
@@ -555,6 +594,8 @@ mod tests {
             assert!(token.reusable(149));
             assert!(!token.reusable(150));
             let mut cache = Some(token);
+            assert_eq!(fcm_result(&mut cache, 200, b"{}"), Ok(()));
+            assert!(cache.is_some());
             assert_eq!(
                 fcm_result(&mut cache, 503, &[]),
                 Err("fcm: HTTP 503".into())
