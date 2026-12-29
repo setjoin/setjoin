@@ -533,25 +533,33 @@ async fn eas_policy_renewal_and_remote_wipe_survive_reconnect() {
             device.eas("ack_wipe", 5, Some(4)).await,
             "Unexpected PolicyKey",
         );
-        let ack = device.eas("ack_wipe", 5, None).await.unwrap();
-        assert_policy(&ack, 4, 6, "revoked", "acknowledged");
-        denied(device.eas("offer", 6, Some(4)).await, "Device blocked");
         denied(
-            device.eas("execute_wipe", 6, None).await,
+            device.eas("ack_wipe", 5, None).await,
+            "Invalid wipe transition",
+        );
+        let delivered = device.eas("deliver_wipe", 5, None).await.unwrap();
+        assert_policy(&delivered, 4, 6, "revoked", "pending");
+        denied(device.eas("ack_wipe", 5, None).await, "Stale EAS grant");
+        let ack = fx.owner().await.eas("ack_wipe", 6, None).await.unwrap();
+        assert_policy(&ack, 4, 7, "revoked", "acknowledged");
+        denied(device.eas("offer", 7, Some(4)).await, "Device blocked");
+        denied(
+            device.eas("execute_wipe", 7, None).await,
             "Wipe authority required",
         );
-        let done = admin.eas("execute_wipe", 6, None).await.unwrap();
-        assert_policy(&done, 4, 7, "revoked", "executed");
+        let done = admin.eas("execute_wipe", 7, None).await.unwrap();
+        assert_policy(&done, 4, 8, "revoked", "executed");
 
         let reopened = fx.owner().await;
         denied(reopened.eas("offer", 0, Some(0)).await, "Stale EAS grant");
-        denied(reopened.eas("sync", 7, Some(4)).await, "Device blocked");
+        denied(reopened.eas("sync", 8, Some(4)).await, "Device blocked");
         let saved = reopened
             .read(
                 "SELECT policy_key, policy_key_generation, grant_generation, policy_status,
                     wipe_state, wipe_requested_by, revoked_at IS NOT NULL AS revoked,
                     last_sync_at IS NOT NULL AND revoked_at <= wipe_requested_at
-                    AND wipe_requested_at <= wipe_acked_at AND wipe_acked_at <= wipe_executed_at
+                    AND wipe_delivery_generation = 6 AND wipe_requested_at <= wipe_delivered_at
+                    AND wipe_delivered_at <= wipe_acked_at AND wipe_acked_at <= wipe_executed_at
                     AS ordered
              FROM public.eas_device_partnerships
              WHERE mailbox_id = $1 AND user_id = $2 AND device_id = $3",
@@ -562,7 +570,7 @@ async fn eas_policy_renewal_and_remote_wipe_survive_reconnect() {
                 ],
             )
             .await;
-        assert_policy(&saved, 4, 7, "revoked", "executed");
+        assert_policy(&saved, 4, 8, "revoked", "executed");
         assert_eq!(saved.get::<_, i64>("wipe_requested_by"), fx.admin);
         assert!(saved.get::<_, bool>("ordered"));
     })

@@ -1,0 +1,260 @@
+-- EX13-11. The V036 route and compatibility entry points share one locked
+-- transition. The independent COMMIT and race cases run in owner_provision.
+BEGIN;
+SELECT plan(65);
+SELECT mk_account('eas-bound-owner') AS mb, mk_account('eas-bound-admin') AS admin_mb \gset
+SELECT user_id AS owner_id, domain_id AS tenant FROM account_scope(:mb) \gset
+SELECT user_id AS admin_id FROM account_scope(:admin_mb) \gset
+INSERT INTO devices(user_id,fingerprint,enroll_state)
+  VALUES (:owner_id,'bound-phone','approved') RETURNING id AS dev \gset
+INSERT INTO devices(user_id,fingerprint,enroll_state)
+  VALUES (:owner_id,'bound-revoked','approved') RETURNING id AS revoked \gset
+INSERT INTO devices(user_id,fingerprint,enroll_state)
+  VALUES (:owner_id,'bound-last-key','approved') RETURNING id AS last_key \gset
+INSERT INTO devices(user_id,fingerprint,enroll_state)
+  VALUES (:owner_id,'bound-last-grant','approved') RETURNING id AS last_grant \gset
+INSERT INTO admin_role_groups(name,permissions) VALUES ('EAS replacement',ARRAY['mam.write']) RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:admin_id,:grp,:owner_id);
+
+SELECT ok((SELECT prosecdef AND proowner='setjoin_worker'::regrole
+  AND has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE') FROM pg_proc
+  WHERE oid='public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)'::regprocedure),
+  'the bound writer has the same ownership and entry grants as the V035 writer');
+SELECT ok((SELECT NOT prosecdef AND proowner='setjoin_worker'::regrole
+  AND NOT has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE') FROM pg_proc
+  WHERE oid='public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)'::regprocedure),
+  'the locked transition remains private on role replay');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:owner_id::text,true), set_config('app.current_mailbox_id',:mb::text,true),
+       set_config('app.current_tenant_id',:tenant::text,true), set_config('app.current_device_id',:dev::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_transition(%s,%s,'offer',0,0,7,'Phone9',14,25,42)$q$,:mb,:dev),
+  '42501',NULL,'even the authenticated owner cannot call the private transition');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',0,0,7,NULL,14,25,42)$q$,:mb,:dev),
+  '42501','Invalid EAS binding','partial bindings cannot fall through to the legacy path');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',0,0,7,repeat('A',33),14,25,42)$q$,:mb,:dev),
+  '42501','Invalid EAS binding','wire ID length is bounded before enrollment');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',0,0,7,'Phone-9',14,25,42)$q$,:mb,:dev),
+  '42501','Invalid EAS binding','wire IDs must match the engine alphabet');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',0,0,7,'Phone9',1.5,25,42)$q$,:mb,:dev),
+  '42501','Invalid EAS binding','generation values are never rounded');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',0,0,7,'Phone9',14,0,42)$q$,:mb,:dev),
+  '42501','Invalid EAS binding','zero revocation generation is invalid');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',0,0,7,'Phone9',14,25,18446744073709551616)$q$,:mb,:dev),
+  '42501','Invalid EAS binding','a version outside the unsigned engine range is rejected');
+SELECT is((SELECT count(*) FROM eas_device_partnerships WHERE mailbox_id=:mb AND user_id=:owner_id),0::bigint,
+  'invalid inputs create no partnership');
+
+SELECT ok((SELECT policy_status='offered' AND policy_key=1 AND grant_generation=1 AND NOT has_been_active
+    AND company_id=7 AND wire_device_id='Phone9' AND enrollment_generation=14 AND revocation_generation=25 AND policy_version=42
+  FROM eas_partnership_apply_bound(:mb,:dev,'offer',0,0,7,'Phone9',14,25,42)),
+  'the first offer binds the trusted enrollment');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'ack_policy',1,1)$q$,:mb,:dev),
+  '42501','Stale EAS binding','the old entry point cannot activate a bound offer');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'block_policy',1,2,7,'Phone9',14,25,42)$q$,:mb,:dev),
+  '42501','Invalid PolicyKey','a denial also requires the exact temporary key');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'block_policy',1,1,7,'phone9',14,25,42)$q$,:mb,:dev),
+  '42501','Stale EAS binding','case-sensitive wire identity survives replay');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'block_policy',1,1,7,'Phone9',14,26,42)$q$,:mb,:dev),
+  '42501','Stale EAS binding','a different revocation generation cannot consume the offer');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'ack_policy',1,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Stale EAS binding','an updated live policy does not silently replace the offer');
+
+SAVEPOINT before_block;
+SELECT policy_status='blocked' AND revoked_at IS NULL AND wipe_state='none' AND grant_generation=2
+    AND policy_key=1 AND policy_key_generation=1 AND NOT has_been_active AS blocked_before_rollback
+  FROM eas_partnership_apply_bound(:mb,:dev,'block_policy',1,1,7,'Phone9',14,25,42) \gset
+ROLLBACK TO SAVEPOINT before_block;
+SELECT ok(:'blocked_before_rollback'::boolean,
+  'a negative ACK preserves the key floor without inventing revocation or activation');
+SELECT ok((SELECT policy_status='offered' AND grant_generation=1 FROM eas_device_partnerships
+  WHERE user_id=:owner_id AND mailbox_id=:mb AND device_id=:dev),'rollback restores the offer');
+SELECT ok((SELECT policy_status='blocked' AND grant_generation=2
+  FROM eas_partnership_apply_bound(:mb,:dev,'block_policy',1,1,7,'Phone9',14,25,42)),
+  'the offer is consumable after a rollback');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'ack_policy',2,1,7,'Phone9',14,25,42)$q$,:mb,:dev),
+  '42501','Device blocked','a positive ACK cannot reopen a blocked offer');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',2,1,7,'Phone9',14,25,42)$q$,:mb,:dev),
+  '42501','Device blocked','a fresh request cannot reopen a blocked offer');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'offer',2,1)$q$,:mb,:dev),
+  '42501','Stale EAS binding','legacy negotiation cannot reopen a blocked offer');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'replace_policy',2,1)$q$,:mb,:dev),
+  '42501',NULL,'legacy replacement has no binding proof');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:mb AND actor_user_id=:owner_id
+  AND action='eas_block_policy' AND details->>'generation'='2' AND details->>'policyStatus'='blocked'),1::bigint,
+  'exactly one denial audit survives rollback and retries');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='eas:'||:mb),2::bigint,
+  'exactly one offer and one block intent survive rollback');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET policy_status='offered',grant_generation=3
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:dev),
+  '23514',NULL,'unchanged wipe evidence cannot bypass a blocked transition');
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET policy_status='unprovisioned',grant_generation=3
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:dev),
+  '23514',NULL,'even a worker cannot reset without a newer policy');
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET wire_device_id='phone9'
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:dev),
+  '23514','Immutable EAS binding','the original wire identity cannot be rewritten');
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET company_id=NULL,wire_device_id=NULL,
+    enrollment_generation=NULL,revocation_generation=NULL,policy_version=NULL,policy_status='offered'
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:dev),
+  '23514','Immutable EAS binding','a worker cannot downgrade to a legacy binding');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:admin_id::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Exchange access denied','even an administrator cannot replace over a device transaction');
+SELECT set_config('app.current_device_id','',true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,8,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Stale EAS binding','replacement cannot cross company boundaries');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',15,25,43)$q$,:mb,:dev),
+  '42501','Stale EAS binding','replacement cannot switch enrollments');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,42)$q$,:mb,:dev),
+  '42501','Invalid policy transition','an equal policy version cannot reset denial');
+RESET ROLE;
+
+UPDATE admin_role_groups SET domain_scope=:tenant WHERE id=:grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Wipe authority required','a scoped assignment cannot replace policy');
+RESET ROLE;
+UPDATE admin_role_groups SET domain_scope=NULL WHERE id=:grp;
+UPDATE users SET enabled=false WHERE id=:owner_id;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Policy replacement denied','a disabled owner cannot be reactivated by replacement');
+RESET ROLE;
+UPDATE users SET enabled=true WHERE id=:owner_id;
+UPDATE mailboxes SET enabled=false WHERE id=:mb AND user_id=:owner_id;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Policy replacement denied','a suspended mailbox cannot be reactivated by replacement');
+RESET ROLE;
+UPDATE mailboxes SET enabled=true WHERE id=:mb AND user_id=:owner_id;
+UPDATE mailbox_lifecycle SET access_state='suspended' WHERE mailbox_id=:mb AND bound_user_id=:owner_id;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Policy replacement denied','a suspended lifecycle blocks replacement independently of the mailbox flag');
+RESET ROLE;
+UPDATE mailbox_lifecycle SET access_state='active' WHERE mailbox_id=:mb AND bound_user_id=:owner_id;
+UPDATE devices SET wipe_requested=true WHERE user_id=:owner_id AND id=:dev;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Policy replacement denied','an external wipe flag blocks replacement');
+RESET ROLE;
+UPDATE devices SET wipe_requested=false,revoked_at=clock_timestamp() WHERE user_id=:owner_id AND id=:dev;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',2,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Policy replacement denied','a revoked device blocks replacement');
+RESET ROLE;
+UPDATE devices SET revoked_at=NULL WHERE user_id=:owner_id AND id=:dev;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT policy_status='unprovisioned' AND policy_version=43 AND policy_key=1 AND grant_generation=3
+    AND NOT has_been_active AND revoked_at IS NULL
+  FROM eas_partnership_apply_bound(:mb,:dev,'replace_policy',2,1,7,'Phone9',14,25,43)),
+  'authorized replacement preserves the original floor and inactive history');
+SELECT set_config('app.current_user_id',:owner_id::text,true),set_config('app.current_device_id',:dev::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'ack_policy',3,1,7,'Phone9',14,25,43)$q$,:mb,:dev),
+  '42501','Invalid policy transition','the old offer remains invalid after replacement');
+SELECT ok((SELECT policy_status='offered' AND policy_key=3 AND grant_generation=4 AND NOT has_been_active
+  FROM eas_partnership_apply_bound(:mb,:dev,'offer',3,1,7,'Phone9',14,25,43)),
+  'the unused even key is skipped without inventing activation');
+SELECT ok((SELECT policy_status='active' AND policy_key=4 AND grant_generation=5 AND has_been_active
+  FROM eas_partnership_apply_bound(:mb,:dev,'ack_policy',4,3,7,'Phone9',14,25,43)),
+  'the next positive ACK consumes the paired final key');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',5,4)$q$,:mb,:dev),
+  '42501','Stale EAS binding','the old entry point cannot sync a bound partnership');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'offer',5,4)$q$,:mb,:dev),
+  '42501','Stale EAS binding','the old entry point cannot renew a bound partnership');
+SELECT ok((SELECT last_sync_at IS NOT NULL AND grant_generation=5
+  FROM eas_partnership_apply_bound(:mb,:dev,'sync',5,4,7,'Phone9',14,25,43)),
+  'the correct enrollment and active key can sync');
+SELECT ok((SELECT policy_key=5 AND has_been_active
+  FROM eas_partnership_apply_bound(:mb,:dev,'offer',5,4,7,'Phone9',14,25,43)),
+  'renewal preserves prior activation');
+SELECT ok((SELECT policy_status='blocked' AND policy_key=5 AND grant_generation=7 AND has_been_active
+  FROM eas_partnership_apply_bound(:mb,:dev,'block_policy',6,5,7,'Phone9',14,25,43)),
+  'a refused renewal cannot erase prior activation');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET has_been_active=false
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:dev),
+  '23514',NULL,'activation history cannot be erased by a policy-only update');
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET policy_key=3,policy_key_generation=3
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:dev),
+  '23514',NULL,'a worker cannot rewind the key floor');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:admin_id::text,true),set_config('app.current_device_id','',true);
+SELECT ok((SELECT policy_status='unprovisioned' AND policy_key=5 AND grant_generation=8 AND has_been_active
+  FROM eas_partnership_apply_bound(:mb,:dev,'replace_policy',7,5,7,'Phone9',14,25,44)),
+  'trusted replacement preserves previous activation');
+RESET ROLE;
+UPDATE users SET enabled=false WHERE id=:owner_id;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT wipe_state='pending' AND policy_status='revoked' AND wipe_requested_by=:admin_id
+  FROM eas_partnership_apply(:mb,:dev,'request_wipe',8)),
+  'the administrative wipe path still works for a disabled target');
+RESET ROLE;
+UPDATE users SET enabled=true WHERE id=:owner_id;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',9,5,7,'Phone9',14,25,45)$q$,:mb,:dev),
+  '42501','Device blocked','policy replacement cannot cancel a pending wipe');
+SELECT set_config('app.current_user_id',:owner_id::text,true),set_config('app.current_device_id',:dev::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'deliver_wipe',9)$q$,:mb,:dev),
+  '42501','Stale EAS binding','a bound device cannot drop its proof on delivery');
+SELECT ok((SELECT wipe_delivery_generation=10 AND policy_key=5 AND has_been_active
+  FROM eas_partnership_apply_bound(:mb,:dev,'deliver_wipe',9,NULL,7,'Phone9',14,25,44)),
+  'the authenticated enrollment can still receive a wipe');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'ack_wipe',10,NULL,7,'Phone9',14,25,44)$q$,:mb,:dev),
+  '42501','Wipe delivery must be committed','binding proof cannot replace committed delivery');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:mb AND actor_user_id=:admin_id
+  AND action='eas_replace_policy'),2::bigint,'only trusted successful replacements record the actual administrator');
+
+-- Seed boundary conditions as the worker. No UPDATE can jump the key floor.
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id,
+  policy_status,revoked_at,company_id,wire_device_id,enrollment_generation,revocation_generation,policy_version)
+  VALUES (:tenant,:mb,:owner_id,:revoked,'revoked',clock_timestamp(),7,'Phone9',14,25,42);
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET revoked_at=NULL,policy_status='offered'
+  WHERE user_id=%s AND mailbox_id=%s AND device_id=%s$q$,:owner_id,:mb,:revoked),
+  '23514',NULL,'revoked with no wipe is irreversible');
+INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id,
+  policy_key,policy_key_generation,grant_generation,policy_status,
+  company_id,wire_device_id,enrollment_generation,revocation_generation,policy_version)
+  VALUES (:tenant,:mb,:owner_id,:last_key,4294967293,4294967293,4294967295,'unprovisioned',
+          7,'Phone9',14,25,42),
+         (:tenant,:mb,:owner_id,:last_grant,1,1,9223372036854775806,'unprovisioned',
+          7,'Phone9',14,25,42);
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_device_id',:last_key::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',4294967295,4294967293,7,'Phone9',14,25,42)$q$,:mb,:last_key),
+  '42501','Invalid policy transition','an odd floor cannot reserve a pair beyond the key limit');
+SELECT set_config('app.current_device_id',:last_grant::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',9223372036854775806,1,7,'Phone9',14,25,42)$q$,:mb,:last_grant),
+  '42501','Invalid policy transition','a new offer reserves its grant increment and the ACK increment');
+SELECT set_config('app.current_user_id',:admin_id::text,true),set_config('app.current_device_id','',true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'replace_policy',1,1,7,'Phone9',14,25,43)$q$,:mb,:revoked),
+  '42501','Device blocked','revocation without a wipe remains distinct from a reversible block');
+SELECT ok((SELECT grant_generation=9223372036854775807 AND policy_version=18446744073709551615
+  FROM eas_partnership_apply_bound(:mb,:last_grant,'replace_policy',9223372036854775806,1,7,'Phone9',14,25,18446744073709551615)),
+  'the last grant and unsigned policy version are represented exactly');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',9223372036854775807)$q$,:mb,:last_grant),
+  '42501','EAS grant exhausted','wipe cannot overflow the grant generation');
+SELECT set_config('app.current_user_id',:owner_id::text,true),set_config('app.current_device_id',:last_grant::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply_bound(%s,%s,'offer',9223372036854775807,1,7,'Phone9',14,25,18446744073709551615)$q$,:mb,:last_grant),
+  '42501','EAS grant exhausted','offer cannot overflow the grant generation');
+SELECT ok((SELECT grant_generation=9223372036854775807 AND policy_key=1 AND policy_status='unprovisioned'
+  FROM eas_device_partnerships WHERE user_id=:owner_id AND mailbox_id=:mb AND device_id=:last_grant),
+  'exhaustion fails without wrapping, consuming keys or wiping');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

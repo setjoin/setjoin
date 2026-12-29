@@ -1132,6 +1132,10 @@ mod owner_provision {
     }
 
     async fn audit(owner: &Client, p: &Partnership, actions: &[&str]) {
+        audit_after(owner, p, 0, actions).await;
+    }
+
+    async fn audit_after(owner: &Client, p: &Partnership, prior: i64, actions: &[&str]) {
         let rows = owner
             .query(
                 "SELECT action, (details->>'generation')::bigint, (details->>'device')::bigint
@@ -1145,7 +1149,7 @@ mod owner_provision {
         assert_eq!(rows.len(), actions.len());
         for (index, (row, action)) in rows.iter().zip(actions).enumerate() {
             assert_eq!(row.get::<_, &str>(0), *action);
-            assert_eq!(row.get::<_, i64>(1), (index + 1) as i64);
+            assert_eq!(row.get::<_, i64>(1), prior + (index + 1) as i64);
             assert_eq!(row.get::<_, i64>(2), p.binding.device_id);
         }
     }
@@ -1254,15 +1258,10 @@ mod owner_provision {
             let retry = session.send(pending, OFFER).await.unwrap();
             assert_eq!(retry.wbxml, first.wbxml);
             assert_eq!(retry.grant_generation, 1);
-            for invalid in [
-                ack(2),
-                Action::AckPolicy(PolicyKey(1), PolicyStatus::NotApplied),
-            ] {
-                assert_eq!(
-                    session.send(pending, invalid).await.err(),
-                    Some(StatusCode::FORBIDDEN)
-                );
-            }
+            assert_eq!(
+                session.send(pending, ack(2)).await.err(),
+                Some(StatusCode::FORBIDDEN)
+            );
             let changed = Enrollment {
                 policy_version: 43,
                 ..pending
@@ -1331,34 +1330,546 @@ mod owner_provision {
         .await;
     }
 
+    const REFUSED: Action = Action::AckPolicy(PolicyKey(1), PolicyStatus::NotApplied);
+
+    async fn replace_policy(
+        app: &mut Client,
+        p: &Partnership,
+        generation: i64,
+        key: i64,
+        version: i64,
+    ) -> Result<Row, tokio_postgres::Error> {
+        let tx = app.transaction().await.unwrap();
+        tx.query_one(
+            "SELECT set_config('app.current_user_id',$1,true),
+                    set_config('app.current_mailbox_id',$2,true),
+                    set_config('app.current_tenant_id',$3,true)
+              WHERE current_user='setjoin_app' AND nullif(current_setting('app.current_device_id',true),'') IS NULL",
+            &[&p.account.user.to_string(),&p.account.mailbox.to_string(),&p.account.domain.to_string()],
+        ).await.unwrap();
+        let result = tx.query_one(
+            "SELECT policy_status,grant_generation,policy_key,has_been_active,policy_version::bigint
+               FROM public.eas_partnership_apply_bound($1,$2,'replace_policy',$3,$4,7,'Phone9',14,25,$5::bigint::numeric)",
+            &[&p.account.mailbox,&p.binding.device_id,&generation,&key,&version],
+        ).await;
+        if result.is_ok() {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        result
+    }
+
+    async fn check_block(owner: &Client, p: &Partnership) {
+        let valid = owner.query_one(
+            "SELECT policy_status='blocked' AND wipe_state='none' AND revoked_at IS NULL
+                AND policy_key=1 AND policy_key_generation=1 AND grant_generation=2
+                AND NOT has_been_active AND policy_version=42 AND company_id=7
+                AND wire_device_id='Phone9' AND enrollment_generation=14 AND revocation_generation=25
+               FROM public.eas_device_partnerships
+              WHERE tenant_id=$1 AND user_id=$2 AND mailbox_id=$3 AND device_id=$4",
+            &[&p.account.domain,&p.account.user,&p.account.mailbox,&p.binding.device_id],
+        ).await.unwrap();
+        assert!(valid.get::<_, bool>(0));
+        audit(owner, p, &["eas_offer", "eas_block_policy"]).await;
+    }
+
+    #[tokio::test]
+    async fn negative_ack_commits_once_and_only_newer_admin_policy_can_restart() {
+        for (case, status) in [
+            ("ex13_partial", PolicyStatus::PartiallyApplied),
+            ("ex13_not_applied", PolicyStatus::NotApplied),
+            ("ex13_external", PolicyStatus::ExternallyManaged),
+        ] {
+            with_enrollment(case, async |db, owner, p| {
+                let mut s = Session::issue(db, owner, p).await;
+                let mut events = db
+                    .listen(&format!("eas:{}", p.account.mailbox))
+                    .await
+                    .unwrap();
+                let rejected = Action::AckPolicy(PolicyKey(1), status);
+                s.send(enrollment(p, 0), OFFER).await.unwrap();
+                let pending = enrollment(p, 1);
+                let source = Source::new(pending);
+                assert_eq!(
+                    s.execute(&source, s.request(rejected)).await.err(),
+                    Some(StatusCode::FORBIDDEN)
+                );
+                assert_eq!(source.lookups.load(Ordering::SeqCst), 3);
+                assert_eq!(events.drain(owner).await.unwrap(), [EVENT; 2]);
+                s.factory = factory(db.app_dsn(), 1);
+                for generation in [0, 1, 2] {
+                    for action in [OFFER, rejected, ack(1)] {
+                        assert_eq!(
+                            s.send(enrollment(p, generation), action).await.err(),
+                            Some(StatusCode::FORBIDDEN)
+                        );
+                    }
+                }
+                check_block(owner, p).await;
+                let mut app = db.connect_command().await.unwrap();
+                assert_eq!(
+                    replace_policy(&mut app, p, 2, 1, 43)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Some(&SqlState::INSUFFICIENT_PRIVILEGE)
+                );
+                p.grant_wipe(owner).await;
+                for (generation, floor, version) in [(2, 1, 42), (2, 1, 41), (1, 1, 43), (2, 0, 43)]
+                {
+                    assert_eq!(
+                        replace_policy(&mut app, p, generation, floor, version)
+                            .await
+                            .unwrap_err()
+                            .code(),
+                        Some(&SqlState::INSUFFICIENT_PRIVILEGE)
+                    );
+                }
+                check_block(owner, p).await;
+                assert!(events.drain(owner).await.unwrap().is_empty());
+                let reset = replace_policy(&mut app, p, 2, 1, 43).await.unwrap();
+                assert_eq!(reset.get::<_, &str>(0), "unprovisioned");
+                assert_eq!(reset.get::<_, i64>(1), 3);
+                assert_eq!(reset.get::<_, i64>(2), 1);
+                assert!(!reset.get::<_, bool>(3));
+                assert_eq!(reset.get::<_, i64>(4), 43);
+                let current = |generation| Enrollment {
+                    policy_version: 43,
+                    offered_version: Some(43),
+                    ..enrollment(p, generation)
+                };
+                s.factory = factory(db.app_dsn(), 1);
+                assert_eq!(
+                    s.send(enrollment(p, 3), OFFER).await.err(),
+                    Some(StatusCode::FORBIDDEN)
+                );
+                check(
+                    &s.send(current(3), OFFER).await.unwrap(),
+                    4,
+                    ActionReply::PolicyOffer(PolicyKey(3), POLICY.provision),
+                );
+                assert_eq!(
+                    s.send(current(4), ack(1)).await.err(),
+                    Some(StatusCode::FORBIDDEN)
+                );
+                check(
+                    &s.send(current(4), ack(3)).await.unwrap(),
+                    5,
+                    ActionReply::Provisioned(PolicyKey(4)),
+                );
+                assert_eq!(
+                    saved(owner, p).await,
+                    Some((5, 4, "active".into(), "none".into(), None))
+                );
+                audit(
+                    owner,
+                    p,
+                    &[
+                        "eas_offer",
+                        "eas_block_policy",
+                        "eas_replace_policy",
+                        "eas_offer",
+                        "eas_ack_policy",
+                    ],
+                )
+                .await;
+                assert_eq!(events.drain(owner).await.unwrap(), [EVENT; 3]);
+                s.no_scope_leak().await;
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_or_rebound_ack_never_claims_the_offered_key() {
+        with_enrollment("ex13_provision_rebind", async |db, owner, p| {
+            let mut s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            s.factory = factory(db.app_dsn(), 1);
+            let grant = enrollment(p, 1);
+            let mut invalid = REFUSED.encode().unwrap();
+            invalid.push(0);
+            let request = s.request(REFUSED).map(|_| {
+                Full::new(Bytes::from(invalid))
+                    .map_err(|never| match never {})
+                    .boxed()
+            });
+            assert_eq!(
+                s.execute(&Source::new(grant), request).await.err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+            for index in 0..5 {
+                let mut stale = grant;
+                match index {
+                    0 => stale.binding.company_id += 1,
+                    1 => stale.binding.device_id = "phone9",
+                    2 => stale.binding.enrollment_generation.0 += 1,
+                    3 => stale.binding.revocation_generation.0 += 1,
+                    _ => {
+                        stale.policy_version += 1;
+                        stale.offered_version = Some(stale.policy_version);
+                    }
+                }
+                for action in [ack(1), REFUSED, OFFER] {
+                    let mut request = s.request(action);
+                    if index == 1 {
+                        *request.uri_mut() =
+                            "/Microsoft-Server-ActiveSync?Cmd=Provision&DeviceId=phone9"
+                                .parse()
+                                .unwrap();
+                    }
+                    assert_eq!(
+                        s.execute(&Source::new(stale), request).await.err(),
+                        Some(StatusCode::FORBIDDEN)
+                    );
+                }
+            }
+            assert_eq!(
+                saved(owner, p).await,
+                Some((1, 1, "offered".into(), "none".into(), None))
+            );
+            audit(owner, p, &["eas_offer"]).await;
+            check(
+                &s.send(grant, ack(1)).await.unwrap(),
+                2,
+                ActionReply::Provisioned(ACTIVE),
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unbound_legacy_partnership_is_never_claimed_by_provision() {
+        with_partnership("ex13_provision_legacy", async |db, owner, p| {
+            let s = Session::issue(db, owner, p).await;
+            for generation in [0, 2] {
+                assert_eq!(
+                    s.send(enrollment(p, generation), OFFER).await.err(),
+                    Some(StatusCode::FORBIDDEN)
+                );
+            }
+            audit(owner, p, &["eas_offer", "eas_ack_policy"]).await;
+            let mut app = db.connect_command().await.unwrap();
+            assert!(p.commit_sync(&mut app, None).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_ack_never_reports_a_known_denial_on_lost_commit() {
+        with_enrollment("ex13_block_cut", async |db, owner, p| {
+            let mut s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            let mut events = db
+                .listen(&format!("eas:{}", p.account.mailbox))
+                .await
+                .unwrap();
+            for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+                let (dsn, task) = commit_cut_proxy(db.app_dsn(), cut).await;
+                s.factory = factory(&dsn, 1);
+                assert_eq!(
+                    s.send(enrollment(p, 1), REFUSED).await.err(),
+                    Some(StatusCode::SERVICE_UNAVAILABLE)
+                );
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(10), task)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap(),
+                    cut
+                );
+                if cut == CommitCut::BeforeCommit {
+                    assert_eq!(
+                        saved(owner, p).await,
+                        Some((1, 1, "offered".into(), "none".into(), None))
+                    );
+                    audit(owner, p, &["eas_offer"]).await;
+                    assert!(events.drain(owner).await.unwrap().is_empty());
+                } else {
+                    check_block(owner, p).await;
+                    assert_eq!(events.drain(owner).await.unwrap(), [EVENT]);
+                }
+            }
+            s.factory = factory(db.app_dsn(), 1);
+            assert_eq!(
+                s.send(enrollment(p, 2), ack(1)).await.err(),
+                Some(StatusCode::FORBIDDEN)
+            );
+            check_block(owner, p).await;
+            assert!(events.drain(owner).await.unwrap().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_ack_rechecks_enrollment_before_and_after_commit() {
+        with_enrollment("ex13_block_recheck", async |db, owner, p| {
+            let s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            let mut events = db
+                .listen(&format!("eas:{}", p.account.mailbox))
+                .await
+                .unwrap();
+            for cut in [2, 3] {
+                let mut source = Source::new(enrollment(p, 1));
+                source.revoke_on = cut;
+                assert_eq!(
+                    s.execute(&source, s.request(REFUSED)).await.err(),
+                    Some(StatusCode::FORBIDDEN)
+                );
+                assert_eq!(source.lookups.load(Ordering::SeqCst), cut);
+                if cut == 2 {
+                    assert_eq!(
+                        saved(owner, p).await,
+                        Some((1, 1, "offered".into(), "none".into(), None))
+                    );
+                    audit(owner, p, &["eas_offer"]).await;
+                    assert!(events.drain(owner).await.unwrap().is_empty());
+                } else {
+                    check_block(owner, p).await;
+                    assert_eq!(events.drain(owner).await.unwrap(), [EVENT]);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn positive_and_negative_ack_have_one_committed_winner() {
+        with_enrollment("ex13_ack_race", async |db, owner, p| {
+            let mut s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            s.factory = factory(db.app_dsn(), 2);
+            let mut events = db
+                .listen(&format!("eas:{}", p.account.mailbox))
+                .await
+                .unwrap();
+            let pending = enrollment(p, 1);
+            let (positive, negative) =
+                tokio::join!(s.send(pending, ack(1)), s.send(pending, REFUSED));
+            assert_eq!(negative.err(), Some(StatusCode::FORBIDDEN));
+            match positive {
+                Ok(reply) => {
+                    check(&reply, 2, ActionReply::Provisioned(ACTIVE));
+                    assert_eq!(
+                        saved(owner, p).await,
+                        Some((2, 2, "active".into(), "none".into(), None))
+                    );
+                    audit(owner, p, &["eas_offer", "eas_ack_policy"]).await;
+                }
+                Err(status) => {
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    check_block(owner, p).await;
+                }
+            }
+            assert_eq!(events.drain(owner).await.unwrap(), [EVENT]);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_and_wipe_compare_the_same_blocked_generation() {
+        with_enrollment("ex13_reset_wipe", async |db, owner, p| {
+            let s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            assert_eq!(
+                s.send(enrollment(p, 1), REFUSED).await.err(),
+                Some(StatusCode::FORBIDDEN)
+            );
+            check_block(owner, p).await;
+            p.grant_wipe(owner).await;
+            let mut reset = db.connect_command().await.unwrap();
+            let mut wipe = db.connect_command().await.unwrap();
+            let blocked = Partnership {
+                generation: 2,
+                ..p.clone()
+            };
+            let request_wipe = async {
+                let tx = blocked.scoped(&mut wipe).await;
+                let result = blocked.transition(&tx, "request_wipe", None).await;
+                if result.is_ok() {
+                    tx.commit().await.unwrap();
+                } else {
+                    tx.rollback().await.unwrap();
+                }
+                result
+            };
+            let (policy, request) =
+                tokio::join!(replace_policy(&mut reset, p, 2, 1, 43), request_wipe);
+            let mut actions = vec!["eas_offer", "eas_block_policy"];
+            let generation = match request {
+                Ok(row) => {
+                    assert_eq!(row.get::<_, i64>("grant_generation"), 3);
+                    assert_eq!(
+                        policy.unwrap_err().code(),
+                        Some(&SqlState::INSUFFICIENT_PRIVILEGE)
+                    );
+                    3
+                }
+                Err(error) => {
+                    assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+                    assert_eq!(policy.unwrap().get::<_, i64>("grant_generation"), 3);
+                    actions.push("eas_replace_policy");
+                    Partnership {
+                        generation: 3,
+                        ..p.clone()
+                    }
+                    .revoke(&mut wipe)
+                    .await;
+                    4
+                }
+            };
+            actions.push("eas_request_wipe");
+            assert_eq!(
+                replace_policy(&mut reset, p, generation, 1, 44)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Some(&SqlState::INSUFFICIENT_PRIVILEGE)
+            );
+            assert_eq!(
+                saved(owner, p).await,
+                Some((generation, 1, "revoked".into(), "pending".into(), None))
+            );
+            audit(owner, p, &actions).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn replacement_rechecks_admin_expiry_after_waiting_for_partnership() {
+        with_enrollment("ex13_reset_expiry", async |db, owner, p| {
+            let s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            assert_eq!(
+                s.send(enrollment(p, 1), REFUSED).await.err(),
+                Some(StatusCode::FORBIDDEN)
+            );
+            p.grant_wipe(owner).await;
+            let mut app = db.connect_command().await.unwrap();
+            let waiting: i32 = app
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let mut blocker = db.connect().await.unwrap();
+            let tx = blocker.transaction().await.unwrap();
+            let blocking: i32 = tx
+                .query_one(
+                    "SELECT pg_backend_pid() FROM public.eas_device_partnerships
+                      WHERE tenant_id=$1 AND user_id=$2 AND mailbox_id=$3 AND device_id=$4
+                        FOR UPDATE",
+                    &[
+                        &p.account.domain,
+                        &p.account.user,
+                        &p.account.mailbox,
+                        &p.binding.device_id,
+                    ],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let assignment: i64 = owner
+                .query_one(
+                    "UPDATE public.admin_role_assignments a
+                        SET expires_at=clock_timestamp()+interval '2 seconds'
+                       FROM public.admin_role_groups g
+                      WHERE a.user_id=$1 AND g.id=a.role_group_id AND g.name=$2
+                      RETURNING a.id",
+                    &[&p.account.user, &format!("eas-wipe-{}", p.account.mailbox)],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let replace = replace_policy(&mut app, p, 2, 1, 43);
+            tokio::pin!(replace);
+            let blocked_until_expiry = async {
+                let mut seen = false;
+                loop {
+                    let row = owner
+                        .query_one(
+                            "SELECT $2=ANY(pg_blocking_pids($1)),expires_at <= clock_timestamp()
+                               FROM public.admin_role_assignments WHERE id=$3 AND user_id=$4",
+                            &[&waiting, &blocking, &assignment, &p.account.user],
+                        )
+                        .await
+                        .unwrap();
+                    seen |= row.get::<_, bool>(0);
+                    if row.get::<_, bool>(1) {
+                        assert!(
+                            seen,
+                            "the replacement must have reached the held partnership"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut replace => panic!("replacement finished before the lock was released"),
+                result = tokio::time::timeout(Duration::from_secs(10), blocked_until_expiry) => {
+                    result.unwrap()
+                },
+            }
+            tx.commit().await.unwrap();
+            let error = replace.await.unwrap_err();
+            assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+            assert_eq!(
+                error.as_db_error().unwrap().message(),
+                "Wipe authority required"
+            );
+            check_block(owner, p).await;
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn policy_key_exhaustion_leaves_the_last_grant_intact() {
-        with_partnership("ex13_provision_capacity", async |db, owner, p| {
+        with_enrollment("ex13_provision_capacity", async |db, owner, p| {
             let session = Session::issue(db, owner, p).await;
             let mut events = db
                 .listen(&format!("eas:{}", p.account.mailbox))
                 .await
                 .unwrap();
             let floor = i64::from(u32::MAX) - 1;
-            // Simulate an already exhausted issuer without billions of negotiations.
+            // Import the penultimate active key and issue the last pair.
+            // An UPDATE cannot jump the issuer or rewrite activation history.
             assert_eq!(
                 owner
                     .execute(
-                        "UPDATE public.eas_device_partnerships
-                    SET policy_key=$5, policy_key_generation=$5, grant_generation=$5
-                  WHERE tenant_id=$1 AND user_id=$2 AND mailbox_id=$3 AND device_id=$4",
+                        "INSERT INTO public.eas_device_partnerships
+                     (tenant_id,user_id,mailbox_id,device_id,policy_key,policy_key_generation,
+                      grant_generation,policy_status,has_been_active,company_id,wire_device_id,
+                      enrollment_generation,revocation_generation,policy_version)
+                     VALUES ($1,$2,$3,$4,$5,$5,$5,'active',true,7,'Phone9',14,25,42)",
                         &[
                             &p.account.domain,
                             &p.account.user,
                             &p.account.mailbox,
                             &p.binding.device_id,
-                            &floor
+                            &(floor - 2)
                         ],
                     )
                     .await
                     .unwrap(),
                 1
             );
+            check(
+                &session.send(enrollment(p, floor - 2), OFFER).await.unwrap(),
+                floor - 1,
+                ActionReply::PolicyOffer(PolicyKey(u32::MAX - 2), POLICY.provision),
+            );
+            check(
+                &session
+                    .send(enrollment(p, floor - 1), ack(u32::MAX - 2))
+                    .await
+                    .unwrap(),
+                floor,
+                ActionReply::Provisioned(PolicyKey(u32::MAX - 1)),
+            );
+            assert_eq!(events.drain(owner).await.unwrap(), [EVENT; 2]);
             assert_eq!(
                 session.send(enrollment(p, floor), OFFER).await.err(),
                 Some(StatusCode::FORBIDDEN)
@@ -1367,7 +1878,7 @@ mod owner_provision {
                 saved(owner, p).await,
                 Some((floor, floor, "active".into(), "none".into(), None))
             );
-            audit(owner, p, &["eas_offer", "eas_ack_policy"]).await;
+            audit_after(owner, p, floor - 2, &["eas_offer", "eas_ack_policy"]).await;
             assert!(events.drain(owner).await.unwrap().is_empty());
         })
         .await;
@@ -1375,11 +1886,18 @@ mod owner_provision {
 
     #[tokio::test]
     async fn pending_wipe_requires_committed_delivery_and_matching_host_receipt() {
-        with_partnership("ex13_provision_wipe", async |db, owner, p| {
+        with_enrollment("ex13_provision_wipe", async |db, owner, p| {
             let mut s = Session::issue(db, owner, p).await;
+            s.send(enrollment(p, 0), OFFER).await.unwrap();
+            s.send(enrollment(p, 1), ack(1)).await.unwrap();
             let mut app = db.connect_command().await.unwrap();
             p.grant_wipe(owner).await;
-            p.revoke(&mut app).await;
+            Partnership {
+                generation: 2,
+                ..p.clone()
+            }
+            .revoke(&mut app)
+            .await;
             owner
                 .execute(
                     "UPDATE public.devices SET revoked_at=now(), wipe_requested=true

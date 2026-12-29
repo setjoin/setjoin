@@ -202,7 +202,11 @@ async fn body(request: &mut Request<Body>) -> Result<Vec<u8>> {
 const SNAPSHOT: &str = concat!(
     "SELECT e.grant_generation, e.policy_key, e.policy_status, e.wipe_state,
             e.wipe_delivery_generation, e.wipe_delivered_at IS NOT NULL,
-            d.revoked_at IS NULL AND NOT d.wipe_requested AND d.enroll_state IN ('approved','enrolled')
+            d.revoked_at IS NULL AND NOT d.wipe_requested AND d.enroll_state IN ('approved','enrolled'),
+            (e.company_id = $12 AND e.wire_device_id = $13
+             AND e.enrollment_generation = $14::text::numeric
+             AND e.revocation_generation = $15::text::numeric) IS TRUE,
+            trunc(e.policy_version)::text, e.has_been_active
        FROM (SELECT a.*, count(*) OVER () AS candidates FROM (",
     live_account_sql!(),
     ") a) c
@@ -222,11 +226,13 @@ struct Saved {
     generation: i64,
     key: PolicyKey,
     state: PartnershipState,
+    policy_version: u64,
+    has_been_active: bool,
     delivery: Option<i64>,
 }
 
 impl Saved {
-    fn decode(rows: &[Row]) -> Result<Self> {
+    fn decode(rows: &[Row], enrollment: Enrollment<'_>) -> Result<Self> {
         use PartnershipState::*;
         let [row] = rows else { return Err(DENIED) };
         let allowed: bool = row.try_get(6).map_err(|_| UNAVAILABLE)?;
@@ -237,12 +243,25 @@ impl Saved {
                     generation: 0,
                     key: PolicyKey(0),
                     state: Unprovisioned,
+                    policy_version: enrollment.policy_version,
+                    has_been_active: false,
                     delivery: None,
                 })
             } else {
                 Err(DENIED)
             };
         };
+        // Never treat a mismatched or unbound historical row as an empty
+        // slot. The query compares the full original enrollment on every read.
+        if !row.try_get::<_, bool>(7).map_err(|_| UNAVAILABLE)? {
+            return Err(DENIED);
+        }
+        let policy_version = row
+            .try_get::<_, &str>(8)
+            .map_err(|_| UNAVAILABLE)?
+            .parse::<u64>()
+            .map_err(|_| UNAVAILABLE)?;
+        let has_been_active = row.try_get(9).map_err(|_| UNAVAILABLE)?;
         let key: i64 = row.try_get(1).map_err(|_| UNAVAILABLE)?;
         let policy: &str = row.try_get(2).map_err(|_| UNAVAILABLE)?;
         let wipe: &str = row.try_get(3).map_err(|_| UNAVAILABLE)?;
@@ -251,6 +270,8 @@ impl Saved {
         let state = match (policy, wipe) {
             ("offered", "none") if allowed => ProvisionPending,
             ("active", "none") if allowed => Active,
+            ("blocked", "none") if allowed => Blocked,
+            ("unprovisioned", "none") if allowed => Unprovisioned,
             // V035 allows an authenticated pending device to receive and
             // acknowledge the directive even when its data grant was revoked.
             ("revoked", "pending") => WipePending,
@@ -264,6 +285,8 @@ impl Saved {
             generation,
             key: PolicyKey(key.try_into().map_err(|_| DENIED)?),
             state,
+            policy_version,
+            has_been_active,
             delivery,
         })
     }
@@ -271,7 +294,7 @@ impl Saved {
 
 async fn snapshot(
     host: &AccountHost,
-    device: i64,
+    enrollment: Enrollment<'_>,
     tx: Option<&mut MailboxTx<ReadWrite>>,
 ) -> Result<Saved> {
     let auth = &host.session.evidence;
@@ -284,9 +307,19 @@ async fn snapshot(
         (&auth.expires_at().ok_or(DENIED)?, Type::INT8),
         (&host.account.tenant, Type::INT8),
         (&host.principal.mailbox().get(), Type::INT8),
-        (&device, Type::INT8),
+        (&enrollment.device_row, Type::INT8),
         (&auth.device_id(), Type::TEXT),
         (&host.account.display_name, Type::TEXT),
+        (&enrollment.binding.company_id, Type::INT8),
+        (&enrollment.binding.device_id, Type::TEXT),
+        (
+            &enrollment.binding.enrollment_generation.0.to_string(),
+            Type::TEXT,
+        ),
+        (
+            &enrollment.binding.revocation_generation.0.to_string(),
+            Type::TEXT,
+        ),
     ];
     let rows = if let Some(tx) = tx {
         tx.query(SNAPSHOT, params).await.map_err(|_| UNAVAILABLE)?
@@ -295,14 +328,28 @@ async fn snapshot(
             .await
             .map_err(|_| UNAVAILABLE)?
     };
-    Saved::decode(&rows)
+    Saved::decode(&rows, enrollment)
+}
+
+// A valid negative ACK commits a state transition without producing WBXML.
+// Transport errors and invalid requests still roll the transaction back.
+enum Publication {
+    Denied,
+    Wbxml(Vec<u8>),
+}
+
+fn encode(response: wire::Response) -> Result<Publication> {
+    response
+        .encode()
+        .map(Publication::Wbxml)
+        .map_err(|_| UNAVAILABLE)
 }
 
 struct Transition {
     operation: &'static str,
     key: Option<i64>,
     next: Saved,
-    response: wire::Response,
+    response: Publication,
 }
 
 fn plan(
@@ -336,7 +383,7 @@ fn plan(
         revoked: false,
         grant: Grant::Device(disposition),
     };
-    let checkpoint = if previous.state == Unprovisioned {
+    let checkpoint = if previous.generation == 0 {
         let new = Live {
             grant: Grant::Enroll(PolicyKey(0)),
             ..live
@@ -345,12 +392,23 @@ fn plan(
             .map_err(|_| DENIED)?
             .next
     } else {
+        // Reserve the unused even partner of a superseded odd offer only
+        // when issuing its successor. The persisted floor stays unchanged
+        // on replacement and the generic engine keeps its full key range.
+        let last_issued = if previous.state == Unprovisioned
+            && request == wire::Request::RequestPolicy
+            && previous.key.0 % 2 == 1
+        {
+            PolicyKey(previous.key.0.checked_add(1).ok_or(DENIED)?)
+        } else {
+            previous.key
+        };
         Checkpoint {
             binding: grant.binding,
-            policy_version: grant.policy_version,
+            policy_version: previous.policy_version,
             state: previous.state,
-            last_issued: previous.key,
-            has_been_active: previous.key.0 >= 2,
+            last_issued,
+            has_been_active: previous.has_been_active,
             wipe_delivered: grant.delivered_generation.is_some(),
         }
     };
@@ -361,13 +419,20 @@ fn plan(
         Outcome::PolicyOffer(key) => (
             "offer",
             policy,
-            wire::Response::PolicyOffer(key, grant.policy.provision),
+            encode(wire::Response::PolicyOffer(key, grant.policy.provision))?,
         ),
-        Outcome::Provisioned(key) => ("ack_policy", policy, wire::Response::Provisioned(key)),
-        Outcome::RemoteWipe if previous.state == WipePending => {
-            ("deliver_wipe", None, wire::Response::RemoteWipe)
+        Outcome::Provisioned(key) => (
+            "ack_policy",
+            policy,
+            encode(wire::Response::Provisioned(key))?,
+        ),
+        Outcome::Denied if result.next.state == Blocked => {
+            ("block_policy", policy, Publication::Denied)
         }
-        Outcome::WipeAcked => ("ack_wipe", None, wire::Response::WipeAcked),
+        Outcome::RemoteWipe if previous.state == WipePending => {
+            ("deliver_wipe", None, encode(wire::Response::RemoteWipe)?)
+        }
+        Outcome::WipeAcked => ("ack_wipe", None, encode(wire::Response::WipeAcked)?),
         _ => return Err(DENIED),
     };
     let retry = previous.state == ProvisionPending && result.next.state == ProvisionPending;
@@ -379,6 +444,8 @@ fn plan(
         generation,
         key: result.next.last_issued,
         state: result.next.state,
+        policy_version: result.next.policy_version,
+        has_been_active: result.next.has_been_active,
         delivery: if result.next.wipe_delivered {
             Some(generation)
         } else {
@@ -400,7 +467,7 @@ async fn transition(
     enrollment: Enrollment<'_>,
     header: Option<PolicyKey>,
     request: wire::Request,
-) -> Result<(Saved, Vec<u8>)> {
+) -> Result<(Saved, Publication)> {
     let auth = &host.session.evidence;
     let device = enrollment.device_row;
     if !auth
@@ -410,19 +477,25 @@ async fn transition(
     {
         return Err(DENIED);
     }
-    let previous = snapshot(host, device, Some(tx)).await?;
+    let previous = snapshot(host, enrollment, Some(tx)).await?;
     let step = plan(enrollment, previous, header, request)?;
-    let bytes = step.response.encode().map_err(|_| UNAVAILABLE)?;
+    let binding = enrollment.binding;
     let rows = tx
         .query(
             "SELECT tenant_id, user_id, mailbox_id, device_id, grant_generation
-           FROM public.eas_partnership_apply($1,$2,$3,$4,$5)",
+           FROM public.eas_partnership_apply_bound($1,$2,$3,$4,$5,$6,$7,
+                 $8::text::numeric,$9::text::numeric,$10::text::numeric)",
             &[
                 (&host.principal.mailbox().get(), Type::INT8),
                 (&device, Type::INT8),
                 (&step.operation, Type::TEXT),
                 (&previous.generation, Type::INT8),
                 (&step.key, Type::INT8),
+                (&binding.company_id, Type::INT8),
+                (&binding.device_id, Type::TEXT),
+                (&binding.enrollment_generation.0.to_string(), Type::TEXT),
+                (&binding.revocation_generation.0.to_string(), Type::TEXT),
+                (&step.next.policy_version.to_string(), Type::TEXT),
             ],
         )
         .await
@@ -460,11 +533,11 @@ async fn transition(
         )
         .await
         .map_err(|_| UNAVAILABLE)?;
-    if tokens.len() != 1 || snapshot(host, device, Some(tx)).await? != step.next {
+    if tokens.len() != 1 || snapshot(host, enrollment, Some(tx)).await? != step.next {
         return Err(DENIED);
     }
     enrollment.recheck(source, auth.device_id())?;
-    Ok((step.next, bytes))
+    Ok((step.next, step.response))
 }
 
 /// The stock Qualification path never calls this command. Only a separate,
@@ -545,7 +618,7 @@ pub async fn provision(
             transition(tx, host, source, enrollment, header, action).await
         })
         .await;
-    let (next, wbxml) = match outcome {
+    let (next, publication) = match outcome {
         CommandOutcome::Committed(result) => result,
         CommandOutcome::RolledBack(Rejection::Body(status)) => return Err(status),
         CommandOutcome::RolledBack(Rejection::Statement(error))
@@ -555,12 +628,15 @@ pub async fn provision(
         }
         CommandOutcome::RolledBack(_) | CommandOutcome::Unknown { .. } => return Err(UNAVAILABLE),
     };
-    if snapshot(host, enrollment.device_row, None).await? != next {
+    if snapshot(host, enrollment, None).await? != next {
         return Err(DENIED);
     }
     enrollment.recheck(source, admission.device_id())?;
-    Ok(Reply {
-        wbxml,
-        grant_generation: next.generation,
-    })
+    match publication {
+        Publication::Denied => Err(DENIED),
+        Publication::Wbxml(wbxml) => Ok(Reply {
+            wbxml,
+            grant_generation: next.generation,
+        }),
+    }
 }
