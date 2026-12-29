@@ -250,6 +250,7 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 		await rerender({ onAllow: vi.fn() });
 		expect(wipe()).toBeDisabled();
 		pending.resolve();
+		await pending.promise;
 		await tick();
 		expect(screen.getByRole('status')).toHaveTextContent('Request sent');
 		await rerender({ onBlock: vi.fn() });
