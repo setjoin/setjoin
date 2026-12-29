@@ -328,7 +328,7 @@ pub const AUDIT_LIST_ROWS: SqlContract = SqlContract {
             AND (CASE WHEN $2::text = '' THEN TRUE ELSE al.user_id = $2::bigint END) \
             AND ($3::text = '' OR al.target_type = $3) \
             AND ($4::text = '' OR al.notes ILIKE $4 OR al.action ILIKE $4) \
-          ORDER BY al.occurred_at DESC LIMIT $5 OFFSET $6",
+          ORDER BY al.occurred_at DESC, al.id DESC LIMIT $5 OFFSET $6",
     params: &[
         Type::TEXT,
         Type::TEXT,
@@ -360,7 +360,7 @@ pub const AUDIT_CSV: SqlContract = SqlContract {
     domain: "compliance",
     sql: "SELECT al.id,to_char(al.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
           COALESCE(u.email,'system'),COALESCE(al.ip::text,''),al.action,al.target_type,al.target_id,COALESCE(al.notes,'') \
-          FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id ORDER BY al.occurred_at DESC LIMIT 10000",
+          FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id ORDER BY al.occurred_at DESC, al.id DESC LIMIT 10000",
     params: &[],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -767,3 +767,17 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     RETENTION_LOG_SET,
     RETENTION_LOG_PRUNE,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_pages_and_csv_break_timestamp_ties_before_limiting() {
+        for query in [AUDIT_LIST_ROWS, AUDIT_CSV] {
+            assert!(query
+                .sql
+                .contains("ORDER BY al.occurred_at DESC, al.id DESC LIMIT "));
+        }
+    }
+}
