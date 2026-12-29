@@ -37,13 +37,9 @@
   import { t, locale } from '$lib/i18n';
   import { homeLabelFor, pageTitle } from '$lib/nav/pageTitle';
   import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
-  import { Toast, Button, Spinner } from '$lib/components/ui';
+  import { Toast, Button, Dialog, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
-  import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
-  import CommandPalette from '$lib/components/CommandPalette.svelte';
-  import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
-  import WelcomeTour from '$lib/components/WelcomeTour.svelte';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -102,6 +98,13 @@
   });
   let showCommandPalette = $state(false);
   let showShortcutsDialog = $state(false);
+  let overlayAttempt = $state(0);
+  const overlayRequested = $derived(drawerOpen || showCommandPalette || showShortcutsDialog);
+  function dismissPendingOverlay() {
+    drawerOpen = false;
+    showCommandPalette = false;
+    showShortcutsDialog = false;
+  }
   let loggingOut = $state(false);
   // Keep the live region mounted when the authenticated shell disappears.
   let hadSession = $state(false);
@@ -885,23 +888,6 @@
       onSignOut={doLogout}
     />
 
-    <GlobalDrawer
-      open={drawerOpen}
-      enabledApps={shellEnabledApps}
-      appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
-      activeApp={activeApp}
-      adminConsoles={adminConsoleIds}
-      theme={theme}
-      userName={$user?.email ?? ''}
-      userEmail={$user?.email ?? ''}
-      settingsBadge={!guestSession && $effectiveCaps.agentAccess ? agentPendingStore.pendingCount : 0}
-      guest={guestSession}
-      onNavigate={(path) => goto(path)}
-      onToggleTheme={toggleTheme}
-      onSignOut={doLogout}
-      onClose={() => (drawerOpen = false)}
-    />
-
     <div class="sj-shell-content">
       <!-- Per-app topbar; each route may provide its own via context/slot in M3+ -->
       <AppTopbar
@@ -997,21 +983,60 @@
     </div>
   </div>
 
-  <CommandPalette
-    open={showCommandPalette}
-    guest={guestSession}
-    enabledApps={shellEnabledApps}
-    adminConsoles={adminConsoleIds}
-    onclose={() => (showCommandPalette = false)}
-    onShowShortcuts={() => (showShortcutsDialog = true)}
-  />
-
-  <KeyboardShortcutsDialog
-    open={showShortcutsDialog}
-    guest={guestSession}
-    enabledApps={shellEnabledApps}
-    onclose={() => (showShortcutsDialog = false)}
-  />
+  <!-- Start loading with the authenticated shell. Its rail, topbar and route
+       paint independently. Keep first-use focus and Escape in the shared trap. -->
+  {#key overlayAttempt}
+    {#await import('$lib/components/shellOverlays')}
+      <Dialog open={overlayRequested} title={t('common.loading')} onClose={dismissPendingOverlay}>
+        <Spinner size={20} label={t('common.loading')} />
+      </Dialog>
+    {:then Overlays}
+      <Overlays.GlobalDrawer
+        open={drawerOpen}
+        enabledApps={shellEnabledApps}
+        appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
+        activeApp={activeApp}
+        adminConsoles={adminConsoleIds}
+        theme={theme}
+        userName={$user?.email ?? ''}
+        userEmail={$user?.email ?? ''}
+        settingsBadge={!guestSession && $effectiveCaps.agentAccess ? agentPendingStore.pendingCount : 0}
+        guest={guestSession}
+        onNavigate={(path) => goto(path)}
+        onToggleTheme={toggleTheme}
+        onSignOut={doLogout}
+        onClose={() => (drawerOpen = false)}
+      />
+      <Overlays.CommandPalette
+        open={showCommandPalette}
+        guest={guestSession}
+        enabledApps={shellEnabledApps}
+        adminConsoles={adminConsoleIds}
+        onclose={() => (showCommandPalette = false)}
+        onShowShortcuts={() => (showShortcutsDialog = true)}
+      />
+      <Overlays.KeyboardShortcutsDialog
+        open={showShortcutsDialog}
+        guest={guestSession}
+        enabledApps={shellEnabledApps}
+        onclose={() => (showShortcutsDialog = false)}
+      />
+      {#if !guestSession}
+        <Overlays.WelcomeTour
+          userEmail={$user?.email ?? ''}
+          pathname={page.url.pathname}
+          hostBlocked={tourHostBlocked}
+          escapeAllowed={!tourHostBlocked}
+          inboxReadiness={inboxReadiness}
+        />
+      {/if}
+    {:catch}
+      <Dialog open={overlayRequested} title={t('errors.boundary.title')} onClose={dismissPendingOverlay}>
+        <p role="alert">{t('errors.boundary.body')}</p>
+        <Button onclick={() => overlayAttempt++}>{t('common.retry')}</Button>
+      </Dialog>
+    {/await}
+  {/key}
 
   <!-- Multi-compose (QoL #18): minimized-compose dock + a polite live region that
        announces the auto-minimize swap when a new compose opens over existing ones. -->
@@ -1023,14 +1048,6 @@
   <div aria-live="polite" aria-atomic="true" class="sr-only">{composeAnnounce}</div>
 
   {#if !guestSession}
-    <WelcomeTour
-      userEmail={$user?.email ?? ''}
-      pathname={page.url.pathname}
-      hostBlocked={tourHostBlocked}
-      escapeAllowed={!tourHostBlocked}
-      inboxReadiness={inboxReadiness}
-    />
-
     <!-- Reminder toasts (event VALARM / task reminder_at / flagged mail) — A6 surface. -->
     {#if !retiringMail}
       {#key $mailLoginGeneration}
