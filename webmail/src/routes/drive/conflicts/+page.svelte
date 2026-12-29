@@ -21,7 +21,7 @@
 	import { Button, ListSkeleton } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authIdentity, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 	const copy = $derived({
@@ -46,7 +46,8 @@
 	}[$locale]);
 
 	const queue = getContext<Readable<DriveConflictSnapshot | null> | undefined>(driveConflictQueue);
-	const owner = $derived($sessionResolved && $user?.accountType === 'member'
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const owner = $derived(!checking && $authenticated && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? authIdentity($user) : null);
 	const session = $derived(owner ? {
 		owner,
@@ -56,13 +57,15 @@
 	} : null);
 	let snapshot = $state.raw<DriveConflictSnapshot | null>(null);
 	let reviewing = $state(false);
-	let resolved = $state(false);
+	let completed = $state.raw<{
+		session: NonNullable<typeof session>;
+		head: WeakRef<NonNullable<DriveConflictSnapshot['current']>>;
+	}>();
 	let revoked = $state(false);
 
 	$effect.pre(() => {
 		snapshot = null;
 		reviewing = false;
-		resolved = false;
 		const login = session?.login;
 		revoked = !!login?.aborted;
 		if (!login || login.aborted) return;
@@ -77,12 +80,13 @@
 			reviewing = false;
 			if (next === undefined) return;
 			prevKey = next;
-			resolved = false;
+			if (next === null) completed = undefined;
 		}));
 		function revoke() {
 			revoked = true;
 			snapshot = null;
 			reviewing = false;
+			completed = undefined;
 			unsubscribe?.();
 		}
 		// A synchronous first publication can also end the login.
@@ -100,11 +104,14 @@
 	const current = $derived(session && snapshot && session.owner === snapshot.owner
 		&& session.generation === snapshot.authGeneration && session.revision === snapshot.discoveryRevision
 		? snapshot.current : undefined);
+	const resolved = $derived(!!current && !!completed && !!session && session.login === completed.session.login
+		&& session.owner === completed.session.owner && session.generation === completed.session.generation
+		&& current === completed.head.deref());
 </script>
 
 <div class="conflicts">
 	<h1 class="sr-only">{copy.title}</h1>
-	{#if !$sessionResolved}
+	{#if checking}
 		<ListSkeleton label={t('common.loading')} />
 	{:else if !session || revoked}
 		<p role="alert">{t('drive.errors.BZ140')}</p>
@@ -125,11 +132,14 @@
 							copyName={shown.copyName}
 							onResolve={async (resolution, cancel) => {
 								const head = shown;
-								if (!session || head !== current || !reviewing || resolved) return;
-								const signal = AbortSignal.any([session.login, cancel]);
+								const active = session;
+								if (!active || head !== current || !reviewing || resolved) return;
+								const signal = AbortSignal.any([active.login, cancel]);
 								signal.throwIfAborted();
 								await head.onResolve(resolution, signal);
-								if (!signal.aborted && head === current) resolved = true;
+								if (!signal.aborted && session === active && head === current) {
+									completed = { session: active, head: new WeakRef(head) };
+								}
 							}}
 							onClose={() => reviewing = false}
 						/>

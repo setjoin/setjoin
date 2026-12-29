@@ -13,6 +13,8 @@ const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
 		user: writable<{ accountType?: 'guest' | 'member'; userId: number }>({ accountType: 'member', userId: 1 }),
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		authIdentity: (user: { userId: number }) => String(user.userId),
 		authGeneration: writable(1),
 		discoveryRevision: writable(2),
@@ -28,6 +30,8 @@ vi.mock('$lib/drive/api', () => api);
 
 beforeEach(() => {
 	stores.user.set({ accountType: 'member', userId: 1 });
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.sessionResolved.set(true);
 	stores.authGeneration.set(1);
 	stores.discoveryRevision.set(2);
@@ -73,6 +77,19 @@ async function openReview() {
 }
 
 describe('/drive/shared', () => {
+	it.each(['sign-out', 'reauthentication'])('withdraws recipient consent on %s with a cached member', async event => {
+		const { resend } = mount();
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		if (event === 'sign-out') stores.authenticated.set(false);
+		else stores.authInitializing.set(true);
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('Partner')).toBeNull();
+		expect(screen.queryByText('Report')).toBeNull();
+		expect(resend).not.toHaveBeenCalled();
+	});
+
 	it('shows both risks, resets consent on cancel and sends the reviewed revision only once', async () => {
 		const { resend } = mount();
 		const pending = Promise.withResolvers<ShareRef>();

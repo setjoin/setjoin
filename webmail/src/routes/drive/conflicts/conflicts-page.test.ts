@@ -11,6 +11,8 @@ const stores = await vi.hoisted(async () => {
 	type Account = { userId: number; accountType?: 'guest' | 'member' };
 	return {
 		user: writable<Account | null>(null),
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		authIdentity: (account: Account) => String(account.userId),
 		authGeneration: writable(0),
 		discoveryRevision: writable(0),
@@ -25,6 +27,8 @@ vi.mock('$lib/stores/session', () => stores);
 
 beforeEach(() => {
 	stores.user.set({ userId: 1, accountType: 'member' });
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.authGeneration.set(1);
 	stores.discoveryRevision.set(2);
 	stores.sessionResolved.set(true);
@@ -207,6 +211,25 @@ describe('/drive/conflicts', () => {
 		expect(button('Review conflict')).toBeEnabled();
 	});
 
+	it.each(['discovery', 'authentication'])('keeps a completed copy locked across a gap in %s', async event => {
+		const { queue, current, onResolve } = mountQueue();
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Save a copy'));
+		expect(button('Review conflict')).toBeDisabled();
+		if (event === 'discovery') stores.sessionResolved.set(false);
+		else stores.authInitializing.set(true);
+		await tick();
+		expect(screen.queryByRole('button')).toBeNull();
+		if (event === 'discovery') stores.sessionResolved.set(true);
+		else stores.authInitializing.set(false);
+		await tick();
+		expect(button('Review conflict')).toBeDisabled();
+		queue.set({ ...scope, current: { ...current } });
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+		expect(onResolve).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a pending merge when the same member profile is republished', async () => {
 		const { onResolve, subscribe } = mountQueue('ThreeWayMerge');
 		const pending = Promise.withResolvers<void>();
@@ -225,7 +248,7 @@ describe('/drive/conflicts', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
-	it.each(['logout', 'account', 'generation', 'discovery', 'guest', 'disabled', 'unmount'])(
+	it.each(['logout', 'sign-out with cached member', 'reauthentication', 'account', 'generation', 'discovery', 'guest', 'disabled', 'unmount'])(
 		'aborts a pending merge and drops the old snapshot on %s', async event => {
 			const { onResolve, unmount } = mountQueue('ThreeWayMerge');
 			const pending = Promise.withResolvers<void>();
@@ -235,6 +258,8 @@ describe('/drive/conflicts', () => {
 			const signal = onResolve.mock.calls[0][1];
 			expect(signal.aborted).toBe(false);
 			if (event === 'logout') rotateLoginActivity()(2);
+			if (event === 'sign-out with cached member') stores.authenticated.set(false);
+			if (event === 'reauthentication') stores.authInitializing.set(true);
 			if (event === 'account') stores.user.set({ userId: 2, accountType: 'member' });
 			if (event === 'generation') stores.authGeneration.set(2);
 			if (event === 'discovery') stores.discoveryRevision.set(3);
