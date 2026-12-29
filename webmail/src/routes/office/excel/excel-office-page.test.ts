@@ -308,6 +308,40 @@ describe('/office/excel', () => {
 		expect(recalculateWorkbook).not.toHaveBeenCalled();
 	});
 
+	it('accepts multiple workbook views in one list', async () => {
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+				xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				<bookViews><workbookView activeTab="0"/><workbookView activeTab="0"/></bookViews>
+				<sheets><sheet name="Grid" sheetId="1" r:id="r1"/></sheets>
+			</workbook>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		expect(button('Refresh')).toBeEnabled();
+	});
+
+	it.each([
+		['duplicate views', '<bookViews><workbookView activeTab="0"/></bookViews><bookViews><workbookView activeTab="1"/></bookViews>', ''],
+		['nested views', '<workbookPr><bookViews><workbookView activeTab="0"/></bookViews></workbookPr>', ''],
+		['duplicate calculation settings', '', '<calcPr calcMode="auto"/><calcPr calcMode="manual"/>'],
+		['duplicate name lists', '', '<definedNames/><definedNames><definedName name="Total">Grid!$A$1</definedName></definedNames>'],
+		['nested formula', '', '<definedNames><definedName name="Total">Grid!<t>$A$1</t></definedName></definedNames>']
+	])('rejects ambiguous workbook metadata after recalculation (%s)', async (_, before, after) => {
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+				xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				${before}<sheets><sheet name="Grid" sheetId="1" r:id="r1"/></sheets>${after}
+			</workbook>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		...['', '0', '1', '+001', '2e0', '4294967296'].map(sheetId => ({ sheetId, name: 'Data' })),
 		{ sheetId: '2', name: 'Grid' }, { sheetId: '2', name: 'gRID' }

@@ -300,6 +300,23 @@ describe('/office/word', () => {
 		expectReadOnly();
 	});
 
+	it('omits unresolved alternate runs without clearing the replacement block', async () => {
+		const region = await openFixture(fixture(undefined, '', {
+			'word/document.xml': `<w:document ${ns} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+				xmlns:feature="urn:example"><w:body><w:p>
+				<w:r><w:t>Before</w:t></w:r>
+				<mc:AlternateContent>
+					<mc:Choice Requires="feature"><w:r><w:t>Choice text</w:t></w:r></mc:Choice>
+					<mc:Fallback><w:r><w:t>Fallback text</w:t></w:r></mc:Fallback>
+				</mc:AlternateContent>
+				<w:r><w:t>After</w:t></w:r>
+			</w:p></w:body></w:document>`
+		}));
+		expect(within(region).getByRole('textbox')).toHaveValue('BeforeAfter');
+		expect(screen.getByText(/Read-only.*OOXML structures/)).toBeVisible();
+		expectReadOnly();
+	});
+
 	it('warns instead of showing a blank editor when no paragraph can be previewed', async () => {
 		const data = fixture(undefined, '', {
 			'word/document.xml': `<w:document ${ns}><w:body><w:altChunk/></w:body></w:document>`
