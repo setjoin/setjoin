@@ -89,6 +89,9 @@ pub(crate) struct CalcState {
     /// Active IF self-reads from the last calculation of each cell. A clean
     /// cycle must still block dirty consumers, even through IFERROR.
     pub(crate) conditional_cycles: BTreeSet<(usize, CellAddr)>,
+    /// Anchors and readers whose cycle prevented publishing the spill
+    /// followers that would otherwise connect them on the next run.
+    pub(crate) spill_cycle_cells: BTreeSet<(usize, CellAddr)>,
     /// Cells changed since the last calculation whose dependents may be dirty.
     pub(crate) dirty_cells: BTreeSet<(usize, CellAddr)>,
     /// Case-folded defined names changed since the last calculation.
@@ -109,8 +112,9 @@ pub(crate) struct CalcState {
 }
 
 impl CalcState {
-    fn invalidate_conditional_cycles(&mut self) {
+    fn invalidate_dynamic_cycles(&mut self) {
         self.dirty_cells.append(&mut self.conditional_cycles);
+        self.dirty_cells.append(&mut self.spill_cycle_cells);
     }
 
     pub(crate) fn is_clean(&self) -> bool {
@@ -139,7 +143,7 @@ impl CalcState {
 /// Shift pending dirty cell sheet indices after inserting a worksheet at
 /// `inserted_at`.
 pub(crate) fn shift_dirty_sheet_indices(state: &mut CalcState, inserted_at: usize) {
-    state.invalidate_conditional_cycles();
+    state.invalidate_dynamic_cycles();
     state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
@@ -161,7 +165,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
     if from == to {
         return;
     }
-    state.invalidate_conditional_cycles();
+    state.invalidate_dynamic_cycles();
     state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
@@ -185,6 +189,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
 /// Remove pending dirty state for `deleted_sheet` and decrement higher sheet indices.
 pub(crate) fn remove_dirty_sheet_index(state: &mut CalcState, deleted_sheet: usize) {
     state.conditional_cycles.clear(); // Sheet deletion forces a full calculation.
+    state.spill_cycle_cells.clear();
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
     for (sheet_index, address) in old {
@@ -292,7 +297,7 @@ pub(crate) fn transform_dirty_for_grid_edit(
     sheet_index: usize,
     edit: GridEdit,
 ) {
-    state.invalidate_conditional_cycles();
+    state.invalidate_dynamic_cycles();
     // Shift explicit array-anchor metadata separately from display caches.
     let old_anchors = std::mem::take(&mut state.array_anchors);
     for ((sheet, anchor), end_opt) in old_anchors {
@@ -1536,6 +1541,15 @@ impl DependencyGraph {
                 seed(id, &mut dirty, &mut queue);
             }
         }
+        // An edit can obstruct the unpublished range or remove its anchor.
+        // Replay both ends even on volatile runs, without reviving stale edges.
+        if !state.is_clean() || !queue.is_empty() {
+            for key in &state.spill_cycle_cells {
+                if let Some(&id) = self.node_by_cell.get(key) {
+                    seed(id, &mut dirty, &mut queue);
+                }
+            }
+        }
         let mut range_scan_work = 0usize;
         let mut cells = state.dirty_cells.iter().peekable();
         while let Some(entry) = cells.peek() {
@@ -2174,6 +2188,7 @@ fn calculate(
     let mut final_iterations = Vec::new();
     let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
     let mut conditional_cycles = BTreeSet::new();
+    let mut spill_cycle_cells = BTreeSet::new();
     let mut final_dirty_count = 0usize;
     let mut final_spill = SpillState::default();
     let mut converged = false;
@@ -2961,6 +2976,14 @@ fn calculate(
             continue;
         }
 
+        for id in blocked {
+            let consumers = &dyn_dependents[id];
+            let anchor = graph.nodes[id].key;
+            if !consumers.is_empty() && !next_spill.ranges.contains_key(&anchor) {
+                spill_cycle_cells.insert(anchor);
+                spill_cycle_cells.extend(consumers.iter().map(|&reader| graph.nodes[reader].key));
+            }
+        }
         let mut cycle_cells: Vec<CellLocation> = cycle_keys
             .into_iter()
             .map(|(sheet_index, address)| CellLocation {
@@ -3015,6 +3038,10 @@ fn calculate(
 
     workbook.calc.spill = final_spill;
     workbook.calc.conditional_cycles = conditional_cycles;
+    // A no-op incremental run never rediscovered the missing edges.
+    if !workbook.calc.is_clean() || !base_dirty.is_empty() {
+        workbook.calc.spill_cycle_cells = spill_cycle_cells;
+    }
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
     workbook.calc.dirty_names.clear();
@@ -3201,6 +3228,105 @@ mod tests {
             let mut book = Workbook::new();
             book.set_formula(0, addr("A1"), formula)?;
             assert!(book.recalculate()?.has_cycles(), "{formula}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spill_cycle_and_empty_string_blocker_recover_across_edits() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "=SEQUENCE(1,3)+B1")?;
+        book.set_formula(0, addr("D1"), "=SUM(A1#)")?;
+        book.set_formula(0, addr("E1"), "=B1+1")?;
+        book.set_formula(0, addr("F1"), "=42")?;
+        let cycles = ["A1", "D1", "E1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        assert_eq!(book.recalculate()?.cycle_cells, cycles);
+        assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+
+        // C1 lies inside the unpublished target. No formula references it.
+        book.set_formula(0, addr("C1"), r#"="""#)?;
+        let report = book.recalculate_incremental()?;
+        assert!(!report.has_cycles());
+        assert_eq!(report.recalculated, 4);
+        let diagnostic = book.spill_diagnostic(0, addr("A1")).expect("obstruction");
+        assert_eq!(diagnostic.kind, SpillBlockerKind::Occupied);
+        assert_eq!(diagnostic.blockers, [addr("C1")]);
+        let spill = CellValue::Error("#SPILL!".into());
+        assert_eq!(book.effective_value(0, addr("A1")), Some(&spill));
+        assert_eq!(book.effective_value(0, addr("D1")), Some(&spill));
+        assert_eq!(
+            book.effective_value(0, addr("C1")),
+            Some(&CellValue::Text(String::new()))
+        );
+        assert_eq!(
+            book.effective_value(0, addr("E1")),
+            Some(&CellValue::Number(1.0))
+        );
+        assert!(book.spilled_value(0, addr("B1")).is_none());
+
+        book.clear_cell(0, addr("C1"))?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, cycles);
+        assert!(book.spill_diagnostic(0, addr("A1")).is_none());
+        assert!(book.spill_range(0, addr("A1")).is_none());
+        for cell in cycles {
+            assert_eq!(
+                book.effective_value(0, cell.address),
+                Some(&CellValue::Error("#VALUE!".into()))
+            );
+        }
+
+        book.set_formula(0, addr("A1"), "=SEQUENCE(1,3)")?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        for (cell, number) in [("B1", 2.0), ("C1", 3.0), ("D1", 6.0), ("E1", 3.0)] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&CellValue::Number(number))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn volatile_spill_replays_after_strict_cycle_rejection() -> Result<()> {
+        let mut control = Workbook::new();
+        control.set_random_seed(u64::MAX);
+        control.set_formula(0, addr("A1"), "=RANDARRAY(2)")?;
+        let mut book = control.clone();
+        book.set_formula(0, addr("B1"), "=A2")?;
+        book.set_formula(0, addr("D1"), "=SEQUENCE(1,2)+E1")?;
+        book.set_formula(0, addr("F1"), "=IFERROR(D1,RAND())")?;
+        let cycles = ["D1", "F1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        let strict = book.recalculate_with_limits(
+            RecalcMode::Full,
+            &crate::LimitProfile::EXCEL_LTSC_2024,
+            &crate::CancelToken::new(),
+        );
+        assert!(matches!(strict.result, Err(RecalcError::Cycle(cells)) if cells == cycles));
+        assert_eq!(book.calc.random_seed, Some(u64::MAX));
+        assert!(book.calc.spill_cycle_cells.is_empty());
+        assert!(book.effective_value(0, addr("A1")).is_none());
+        assert!(book.spilled_value(0, addr("A2")).is_none());
+
+        // Only the test workbook needs retries to discover follower edges.
+        for next_seed in [0, 1] {
+            control.recalculate()?;
+            assert_eq!(book.recalculate_incremental()?.cycle_cells, cycles);
+            assert_eq!(book.calc.random_seed, Some(next_seed));
+            for (cell, source) in [("A1", "A1"), ("A2", "A2"), ("B1", "A2")] {
+                let draw = control.effective_value(0, addr(source)).expect("draw");
+                assert!(matches!(draw, CellValue::Number(n) if (0.0..1.0).contains(n)));
+                assert_eq!(book.effective_value(0, addr(cell)), Some(draw));
+            }
+            assert_eq!(
+                book.effective_value(0, addr("F1")),
+                Some(&CellValue::Error("#VALUE!".into()))
+            );
         }
         Ok(())
     }

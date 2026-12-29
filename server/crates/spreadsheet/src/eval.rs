@@ -840,6 +840,13 @@ impl<'a> Parser<'a> {
 /// Excel stores A1# as a call. Give dependency collection and reference
 /// consumers the same node for either spelling, retaining the authored text.
 fn stored_spill_reference(name: &str, args: &[Expr]) -> Option<Expr> {
+    if !name.eq_ignore_ascii_case("_xlfn.ANCHORARRAY") {
+        return None;
+    }
+    // Grid deletion replaces the qualified argument, leaving the wrapper.
+    if matches!(args, [Expr::Error(error)] if error == ERR_REF) {
+        return Some(Expr::Error(ERR_REF.to_owned()));
+    }
     let [Expr::Reference(reference)] = args else {
         return None;
     };
@@ -852,10 +859,7 @@ fn stored_spill_reference(name: &str, args: &[Expr]) -> Option<Expr> {
     else {
         return None;
     };
-    if start_row != end_row
-        || start_column != end_column
-        || !name.eq_ignore_ascii_case("_xlfn.ANCHORARRAY")
-    {
+    if start_row != end_row || start_column != end_column {
         return None;
     }
     Some(Expr::SpillRef {
@@ -3895,6 +3899,43 @@ mod tests {
             book.effective_value(1, addr("C1")),
             Some(&CellValue::Error(ERR_REF.into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_spill_anchor_row_preserves_ref_error_in_both_spellings() -> crate::Result<()> {
+        let mut book = workbook();
+        book.set_formula(1, addr("A2"), "=SEQUENCE(2)")?;
+        book.set_formula(0, addr("A1"), "=SUM('Quoted Sheet'!$A$2#)")?;
+        book.set_formula(
+            0,
+            addr("B1"),
+            "=SUM(_XLFN.AnchorArray('Quoted Sheet'!$A$2))",
+        )?;
+        book.recalculate()?;
+        for cell in ["A1", "B1"] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&CellValue::Number(3.0))
+            );
+        }
+
+        book.delete_rows(1, 2, 1)?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert!(book.spill_range(1, addr("A2")).is_none());
+        assert!(book.spilled_value(1, addr("A3")).is_none());
+        for (cell, formula) in [
+            ("A1", "SUM(#REF!)"),
+            ("B1", "SUM(_XLFN.AnchorArray(#REF!))"),
+        ] {
+            assert_eq!(
+                book.cell(0, addr(cell)).and_then(|c| c.formula.as_deref()),
+                Some(formula)
+            );
+            let error = CellValue::Error(ERR_REF.into());
+            assert_eq!(book.effective_value(0, addr(cell)), Some(&error));
+            assert_eq!(book.evaluate_cell(0, addr(cell))?, error);
+        }
         Ok(())
     }
 
