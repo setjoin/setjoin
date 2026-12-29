@@ -115,6 +115,43 @@ describe('SuiteBindingsPanel', () => {
 		}
 	});
 
+	it.each([
+		{ field: 'tenant', next: { ...record, tenantId: 'tenant-b' }, linked: true },
+		{ field: 'company', next: { ...record, companyId: 'company-b' }, linked: true },
+		{ field: 'record', next: { ...record, recordId: 'purchase-25' }, linked: true },
+		{ field: 'action', next: record, linked: false },
+	])('does not retarget an outstanding press after a $field change', async ({ next, linked }) => {
+		const onChange = vi.fn<(change: BindingChange) => void>();
+		const props = { enabled: true, record, references: [mail], onChange };
+		const { rerender } = render(SuiteBindingsPanel, props);
+		const pressed = screen.getByRole('button', { name: 'Unlink · Mail · Budget proposal' });
+		await fireEvent.mouseDown(pressed);
+		await rerender({ ...props, record: next, references: [{ ...mail, ...next, linked }] });
+		expect(pressed).not.toBeInTheDocument();
+		await fireEvent.click(pressed);
+		expect(onChange).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', {
+			name: `${linked ? 'Unlink' : 'Link'} · Mail · Budget proposal`,
+		}));
+		expect(onChange.mock.calls).toStrictEqual([[{
+			action: linked ? 'unlink' : 'link', app: mail.app, itemId: mail.itemId, recordId: next.recordId,
+		}]]);
+	});
+
+	it('moves focus only when the focused action disappears', async () => {
+		const props = { enabled: true, record, onChange: vi.fn() };
+		const { rerender } = render(SuiteBindingsPanel, { ...props, references: [mail, drive] });
+		const unlink = screen.getByRole('button', { name: 'Unlink · Mail · Budget proposal' });
+		unlink.focus();
+		const available = { ...drive, linked: false };
+		await rerender({ ...props, references: [mail, available] });
+		expect(unlink).toHaveFocus();
+		await rerender({ ...props, references: [{ ...mail, linked: false }, available] });
+		expect(screen.getByRole('region')).toHaveFocus();
+		expect(props.onChange).not.toHaveBeenCalled();
+	});
+
 	it('returns focus to the panel when a reused item changes scope or loses edit rights', async () => {
 		const props = { enabled: true, onChange: vi.fn() };
 		const { rerender } = render(SuiteBindingsPanel, { ...props, record, references: [mail] });
