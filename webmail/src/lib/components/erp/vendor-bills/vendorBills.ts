@@ -1,3 +1,4 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import type { DriveVersion } from '$lib/drive/api';
 import { localeCode } from '$lib/i18n';
 
@@ -32,15 +33,18 @@ export interface VendorBillDraft {
 }
 
 function visible(value: string): boolean {
-	return typeof value === 'string' && value.trim() !== '' && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+	return typeof value === 'string' && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(value)
+		&& !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value);
 }
 
 function invoiceKey(number: string): string {
-	return number.normalize('NFKC').trim().replace(/\s+/gu, ' ').toUpperCase();
+	// Ignore invisible marks for comparison only, before composing adjacent characters.
+	return number.replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+		.normalize('NFKC').trim().replace(/\s+/gu, ' ').toUpperCase();
 }
 
 // NumberFormat alone assigns a default precision even to unknown currency codes.
-const currencies = new Set(Intl.supportedValuesOf?.('currency'));
+const currencies = new SvelteSet(Intl.supportedValuesOf?.('currency'));
 
 /** Return the same opaque result for revoked, stale and unavailable snapshots. */
 export function prepareVendorBills(context: VendorBillContext | null, access: VendorBillAccess | null) {
@@ -58,16 +62,16 @@ export function prepareVendorBills(context: VendorBillContext | null, access: Ve
 	if (!Array.isArray(existing) || !voucher || !Number.isSafeInteger(voucher.id) || voucher.id <= 0
 		|| typeof voucher.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(voucher.sha256)) return null;
 
-	const numbers = new Set<string>();
+	const keys: string[] = [];
 	const bills: string[] = [];
 	for (const entry of existing) {
 		if (!entry || (entry.kind !== 'bill' && entry.kind !== 'debitNote')
 			|| !visible(entry.invoiceNumber)) return null;
-		const key = invoiceKey(entry.invoiceNumber);
-		if (numbers.has(key)) return null;
-		numbers.add(key);
+		keys.push(invoiceKey(entry.invoiceNumber));
 		if (entry.kind === 'bill') bills.push(entry.invoiceNumber);
 	}
+	const numbers = new SvelteSet(keys);
+	if (numbers.size !== keys.length) return null;
 
 	const version = Object.freeze({ id: voucher.id, sha256: voucher.sha256.toLowerCase() });
 	return Object.freeze({
@@ -107,7 +111,7 @@ export function validateVendorBill(scope: Scope | null, draft: VendorBillDraft):
 	const { issueDate, amount } = draft;
 	if (typeof issueDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(issueDate)
 		|| issueDate.startsWith('0000') || !Number.isFinite(Date.parse(issueDate))
-		|| new Date(issueDate).toISOString().slice(0, 10) !== issueDate) return { issue: 'dateRequired' };
+		|| new SvelteDate(issueDate).toISOString().slice(0, 10) !== issueDate) return { issue: 'dateRequired' };
 
 	if (typeof amount !== 'string' || !/^\d+(?:[.,]\d+)?$/.test(amount)) {
 		return { issue: 'amountRequired' };

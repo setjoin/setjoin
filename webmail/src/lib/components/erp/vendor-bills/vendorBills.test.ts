@@ -59,7 +59,9 @@ describe('DriveSet voucher references', () => {
 			{ ...access, identityId: 'U2' }]) {
 			expect(prepareVendorBills(context, grant)).toBeNull();
 		}
-		for (const invalid of [{ identityId: '' }, { companyId: ' ' }]) {
+		for (const invalid of [
+			{ identityId: '' }, { companyId: ' ' }, { identityId: '\u034f' }, { companyId: '\ufe0f' },
+		]) {
 			const snapshot = { ...context, ...invalid };
 			expect(prepareVendorBills(snapshot, {
 				...access, identityId: snapshot.identityId, activeCompanyId: snapshot.companyId,
@@ -78,8 +80,11 @@ describe('DriveSet voucher references', () => {
 		const snapshots: (VendorBillContext | null)[] = [
 			null, { ...context, voucher: null }, { ...context, companyId: ' ' }, { ...context, vendorId: '' },
 			{ ...context, currency: 'ZZZ' },
+			{ ...context, vendorId: '\u034f' },
 			{ ...context, existing: [{ kind: 'bill', invoiceNumber: '' }] },
+			{ ...context, existing: [{ kind: 'bill', invoiceNumber: ' \ufe0f ' }] },
 			{ ...context, existing: [...context.existing, { kind: 'bill', invoiceNumber: 'inv 01' }] },
+			{ ...context, existing: [...context.existing, { kind: 'debitNote', invoiceNumber: 'IN\u034fV 01' }] },
 		];
 		for (const snapshot of snapshots) {
 			expect(validateVendorBill(prepareVendorBills(snapshot, access), bill)).toEqual({ issue: 'unavailable' });
@@ -88,7 +93,7 @@ describe('DriveSet voucher references', () => {
 });
 
 describe('vendor bill validation', () => {
-	it.each([' INV 01 ', 'inv   01', 'ＩＮＶ　０１', 'Dn-02'])(
+	it.each([' INV 01 ', 'inv   01', 'ＩＮＶ　０１', 'Dn-02', 'IN\u034fV 01', 'DN-02\ufe0f'])(
 		'blocks duplicate %s for either document type', invoiceNumber => {
 			const duplicate = { ...bill, invoiceNumber };
 			expect(validateVendorBill(scope, duplicate)).toEqual({ issue: 'duplicate' });
@@ -114,8 +119,17 @@ describe('vendor bill validation', () => {
 			.toMatchObject({ kind: 'debitNote', originalInvoice: 'INV 01', amount: '12.50' });
 	});
 
-	it.each([' ', '\u200b', 'inv\u202e01', 'INV\n01'])('rejects missing or hidden number %j', invoiceNumber => {
-		expect(validateVendorBill(scope, { ...bill, invoiceNumber })).toEqual({ issue: 'numberRequired' });
+	it.each([' ', '\u200b', 'inv\u202e01', 'INV\n01', ' \u034f\ufe0f ', 'INV-\ud800'])(
+		'rejects missing, hidden or malformed number %j', invoiceNumber => {
+			expect(validateVendorBill(scope, { ...bill, invoiceNumber })).toEqual({ issue: 'numberRequired' });
+		},
+	);
+
+	it('preserves visible Unicode numbers in the reference while comparing their normalized keys', () => {
+		const invoiceNumber = '票-\u{20000}\ufe00';
+		expect(validateVendorBill(scope, { ...bill, invoiceNumber }).reference?.invoiceNumber).toBe(invoiceNumber);
+		const snapshot = prepareVendorBills({ ...context, existing: [{ kind: 'bill', invoiceNumber }] }, access);
+		expect(validateVendorBill(snapshot, { ...bill, invoiceNumber: '票-\u{20000}' })).toEqual({ issue: 'duplicate' });
 	});
 
 	it.each(['', '0000-01-01', '2023-02-29', '2024-04-31', '2024-13-01', '2024-01-01T00:00Z'])(
