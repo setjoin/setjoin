@@ -3,6 +3,7 @@
 use super::StorageRuntime;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use setjoin_contracts::json::{parse_json, Object};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
@@ -20,19 +21,19 @@ struct Directory {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Topology {
-    Current(Centers),
+    Current(Object<Centers>),
     Legacy(BTreeMap<String, Center>),
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Center {
-    Group(Centers),
-    Racks(BTreeMap<String, Nodes>),
+    Group(Object<Centers>),
+    Racks(BTreeMap<String, Object<Nodes>>),
 }
 #[derive(Deserialize)]
 struct Centers {
     #[serde(rename = "DataCenters")]
-    centers: Vec<DataCenter>,
+    centers: Vec<Object<DataCenter>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -51,7 +52,7 @@ struct Rack {
 #[derive(Deserialize)]
 struct Nodes {
     #[serde(rename = "DataNodes")]
-    nodes: Vec<Node>,
+    nodes: Vec<Object<Node>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -79,7 +80,7 @@ impl Inventory {
         let mut groups = vec![];
         for (rack, Nodes { nodes }) in racks {
             groups.push(json!({"name":rack,"nodes":nodes.len()}));
-            for node in nodes {
+            for Object(node) in nodes {
                 let count = match node.volumes {
                     Volumes::Entries(entries) => entries.len() as u64,
                     Volumes::Count(n) => n,
@@ -91,15 +92,14 @@ impl Inventory {
         self.topology.push(json!({"name":name,"racks":groups}));
     }
 
-    fn add_group(&mut self, group: Centers) {
-        for center in group.centers {
+    fn add_group(&mut self, Object(group): Object<Centers>) {
+        for Object(center) in group.centers {
             self.add_center(center.id, center.racks.into_iter().map(|r| (r.id, r.nodes)));
         }
     }
 }
 
 fn decode_master<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    use setjoin_contracts::json::{parse_json, Object};
     parse_json::<Object<T>>(bytes)
         .map(|Object(document)| document)
         .map_err(|_| "invalid storage master document".into())
@@ -137,7 +137,10 @@ impl StorageRuntime {
                 for (name, entry) in entries {
                     match entry {
                         Center::Group(centers) => inventory.add_group(centers),
-                        Center::Racks(racks) => inventory.add_center(name, racks),
+                        Center::Racks(racks) => inventory.add_center(
+                            name,
+                            racks.into_iter().map(|(id, Object(nodes))| (id, nodes)),
+                        ),
                     }
                 }
             }
@@ -156,6 +159,35 @@ impl StorageRuntime {
 #[cfg(test)]
 mod tests {
     use super::{decode_master, Cluster, Directory};
+
+    #[test]
+    fn master_rejects_positional_records_in_both_topologies() {
+        let decode = |topology: &str| {
+            let body = format!(r#"{{"Version":"1","Topology":{topology}}}"#);
+            decode_master::<Directory>(body.as_bytes())
+        };
+        for topology in [
+            r#"[[]]"#,
+            r#"{"east":[[]]}"#,
+            r#"{"east":{"rack":[[]]}}"#,
+            r#"{"DataCenters":[["east",[]]]}"#,
+            r#"{"east":{"rack":{"DataNodes":[["node",1,2,3]]}}}"#,
+            r#"{"DataCenters":[{"Id":"east","Racks":[
+                {"Id":"rack","DataNodes":[["node",[],2,3]]}
+            ]}]}"#,
+        ] {
+            assert!(decode(topology).is_err(), "{topology}");
+        }
+        for topology in [
+            r#"{"group":{"DataCenters":[{"Id":"east"}]}}"#,
+            r#"{"east":{"rack":{"DataNodes":[{"Url":"node","Volumes":1,"Free":2,"Max":3}]}}}"#,
+            r#"{"DataCenters":[{"Id":"east","Racks":[
+                {"Id":"rack","DataNodes":[{"Url":"node","Volumes":[],"Free":2,"Max":3}]}
+            ]}]}"#,
+        ] {
+            assert!(decode(topology).is_ok(), "{topology}");
+        }
+    }
 
     #[test]
     fn master_requires_objects_and_rejects_duplicate_topology_keys() {
