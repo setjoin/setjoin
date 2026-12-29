@@ -29,7 +29,8 @@
 	const uid = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const caps = $derived($jmapSession?.effectiveCapabilities);
-	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
+	const allowed = $derived($authenticated && $sessionResolved
+		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
 		&& !$isGuestSession && !$impersonating
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& !!caps && !Array.isArray(caps) && Object.hasOwn(caps, 'apps')

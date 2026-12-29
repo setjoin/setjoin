@@ -204,13 +204,15 @@ describe('Meet recordings route', () => {
 		expect(view.deck.presentation.changePage).toHaveBeenCalledWith(2);
 		await fireEvent.click(screen.getByRole('button', { name: /Slide Agenda/ }));
 		expect(view.timeline.onSeek).toHaveBeenCalledWith(8_000_123);
-		expect(screen.getByRole('slider')).toHaveValue('0');
+		const slider = screen.getByRole('slider');
+		expect(slider).toHaveValue('0');
 		publish({
 			...view, deck: { ...view.deck, presenterEpoch: null },
 			timeline: { ...view.timeline, currentUs: 8_000_123 }
 		});
 		await tick();
-		expect(screen.getByRole('slider')).toHaveValue('8000123');
+		expect(screen.getByRole('slider')).toBe(slider);
+		expect(slider).toHaveValue('8000123');
 		expect(screen.queryByRole('button', { name: 'Next page' })).toBeNull();
 		publish(null);
 		await tick();
@@ -279,6 +281,27 @@ describe('Meet recordings route', () => {
 		expect(screen.getByRole('slider')).toHaveValue('0');
 		expect(view.timeline.onSeek).not.toHaveBeenCalled();
 	});
+
+	it.each(['withdrawal', 'revocation', 'recording switch'])(
+		'discards a keyboard preview when the same recording returns before render after %s', async (reason) => {
+			const { host } = mountHost();
+			const [, , publish] = host.mock.calls[0];
+			const view = recording();
+			publish(view);
+			await tick();
+			const slider = screen.getByRole('slider');
+			await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+			expect(slider).toHaveValue('5000000');
+			publish(reason === 'withdrawal' ? null : reason === 'revocation'
+				? { ...view, deck: { ...view.deck, revoked: true } }
+				: { ...view, recordingId: 8 });
+			publish(view);
+			await tick();
+			expect(slider).not.toBeInTheDocument();
+			expect(screen.getByRole('slider')).toHaveValue('0');
+			expect(view.timeline.onSeek).not.toHaveBeenCalled();
+		}
+	);
 
 	it.each([
 		['sign-out with cached user', () => stores.authenticated.set(false)],

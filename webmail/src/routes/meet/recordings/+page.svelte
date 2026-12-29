@@ -62,7 +62,21 @@
 		: null);
 	// Undefined until the host publishes. A published null withdraws access.
 	let view = $state.raw<RecordingView | null>();
+	let playbackKey = $state(Symbol());
 	let loginEnded = $state(false);
+
+	const active = $derived.by(() => {
+		if (!owner || !view || view.deck?.presentation?.enabled !== true ||
+			(view.deck.revoked !== undefined && view.deck.revoked !== false)) return null;
+		const status = view.deck.presentation.checkpoint?.status;
+		if (status !== 'ACTIVE' && status !== 'DEGRADED') return null;
+		const player = view.timeline;
+		if (!Number.isSafeInteger(view.recordingId) || view.recordingId <= 0 ||
+			!player || !Number.isSafeInteger(player.durationUs) || player.durationUs <= 0 ||
+			!Number.isSafeInteger(player.currentUs) || player.currentUs < 0 || player.currentUs > player.durationUs ||
+			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
+		return view;
+	});
 
 	$effect.pre(() => {
 		const scope = owner;
@@ -80,8 +94,14 @@
 		}, { once: true, signal: getAbortSignal() });
 		if (!host) return;
 		try {
+			let prevKey: number | undefined;
 			untrack(() => host(scope, signal, (next) => {
-				if (!signal.aborted && owner === scope) view = next ? { ...next } : null;
+				if (signal.aborted || owner !== scope) return;
+				view = next ? { ...next } : null;
+				// A withdrawal and regrant can arrive before the next render.
+				const id = untrack(() => active?.recordingId);
+				if (id !== prevKey) playbackKey = Symbol();
+				prevKey = id;
 			}));
 		} catch {
 			controller.abort();
@@ -90,18 +110,6 @@
 		return () => controller.abort();
 	});
 
-	const active = $derived.by(() => {
-		if (!owner || !view || view.deck?.presentation?.enabled !== true ||
-			(view.deck.revoked !== undefined && view.deck.revoked !== false)) return null;
-		const status = view.deck.presentation.checkpoint?.status;
-		if (status !== 'ACTIVE' && status !== 'DEGRADED') return null;
-		const player = view.timeline;
-		if (!Number.isSafeInteger(view.recordingId) || view.recordingId <= 0 ||
-			!player || !Number.isSafeInteger(player.durationUs) || player.durationUs <= 0 ||
-			!Number.isSafeInteger(player.currentUs) || player.currentUs < 0 || player.currentUs > player.durationUs ||
-			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
-		return view;
-	});
 	const denied = $derived(!checking && (!allowed || loginEnded || (view !== undefined && !active)));
 </script>
 
@@ -120,7 +128,7 @@
 	</div>
 	{#if active}
 		{#key owner}
-			{#key active.recordingId}
+			{#key playbackKey}
 				<MeetOfficeDeckPresenter {...active.deck} />
 				<MeetRecordingCueTimeline {...active.timeline} />
 			{/key}

@@ -200,7 +200,14 @@ fn object_pointer(map: &Fields) -> Result<LfsPointer, LfsError> {
     if size > MAX_OBJECT_BYTES {
         return Err(LfsError::LimitExceeded);
     }
-    LfsPointer::new(oid, size)
+    let pointer = LfsPointer::new(oid, size)?;
+    if pointer.oid().bytes().all(|b| b == b'0') {
+        return Err(LfsError::InvalidOid);
+    }
+    if (size == 0) != (pointer.oid() == EMPTY_OID) {
+        return Err(LfsError::InvalidSize);
+    }
+    Ok(pointer)
 }
 
 fn ref_name(value: &Value) -> Result<String, LfsError> {
@@ -632,6 +639,25 @@ mod tests {
     }
 
     #[test]
+    fn batch_rejects_zero_oid_and_inconsistent_empty_object_sizes() {
+        for op in ["upload", "download"] {
+            assert_eq!(
+                request(op, json!([{"oid":"0".repeat(64), "size":1}])),
+                Err(LfsError::InvalidOid)
+            );
+            assert_eq!(
+                request(op, json!([{"oid":ABC, "size":0}])),
+                Err(LfsError::InvalidSize)
+            );
+            assert_eq!(
+                request(op, json!([{"oid":EMPTY.to_ascii_uppercase(), "size":1}])),
+                Err(LfsError::InvalidSize)
+            );
+            assert!(request(op, json!([{"oid":EMPTY, "size":0}])).is_ok());
+        }
+    }
+
+    #[test]
     fn cap_wire_bytes_raw_count_and_unique_content_separately() {
         let item = json!({"oid":ABC, "size":MAX_OBJECT_BYTES});
         let req = request(
@@ -662,10 +688,11 @@ mod tests {
             request("upload", json!([{"oid":ABC, "size":MAX_OBJECT_BYTES + 1}])),
             Err(LfsError::LimitExceeded)
         );
-        let mut items: Vec<_> = (0..10)
+        let mut items: Vec<_> = (1..=10)
             .map(|n| json!({"oid":format!("{n:064x}"), "size":MAX_OBJECT_BYTES}))
             .collect();
-        items.push(json!({"oid":EMPTY, "size":MAX_BATCH_CONTENT_BYTES - 10 * MAX_OBJECT_BYTES}));
+        let remaining = MAX_BATCH_CONTENT_BYTES - 10 * MAX_OBJECT_BYTES;
+        items.push(json!({"oid":"b".repeat(64), "size":remaining}));
         assert!(request("upload", json!(items)).is_ok());
         items.push(json!({"oid":ABC, "size":1}));
         assert_eq!(
@@ -711,7 +738,7 @@ mod tests {
         ));
         for bad in [
             item,
-            json!({"oid":EMPTY, "size":3, "actions":download}),
+            json!({"oid":"b".repeat(64), "size":3, "actions":download}),
             json!({"oid":ABC, "size":4, "actions":download}),
             json!({"oid":ABC, "size":3, "actions":{"upload":{"href":HREF}}}),
             json!({"oid":ABC, "size":3, "actions":download, "error":error}),

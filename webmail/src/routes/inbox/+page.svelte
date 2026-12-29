@@ -632,6 +632,7 @@
 		if (localInbox) return;
 		try {
 			const threadId = email.threadId || email.id;
+			dismissPreviousLink(threadId);
 			goto(inboxUrl(threadId), { replaceState: false, keepFocus: true, noScroll: true });
 		} catch { /* navigation may not be available in test */ }
 		// The list projection omits bodyHTML/bodyText/inlineImages, so fetch the full
@@ -651,16 +652,20 @@
 		if (current()) store.loadThread(email, accountIdVal);
 	}
 
-	// The old URL survives shallow replacement and remains current while Back is pending.
+	// A push can still see the previous URL while navigation is pending.
 	let dismissedLink: { url: URL; thread: string } | undefined;
+
+	function dismissPreviousLink(nextThread?: string) {
+		const thread = $page?.url?.searchParams?.get('t');
+		dismissedLink = thread && thread !== nextThread ? { url: $page.url, thread } : undefined;
+		return dismissedLink;
+	}
 
 	function dismissReadingPane() {
 		paneEpoch++;
 		store.selectedEmail = null;
 		store.threadEmails = [];
-		const thread = $page?.url?.searchParams?.get('t');
-		dismissedLink = thread ? { url: $page.url, thread } : undefined;
-		return dismissedLink;
+		return dismissPreviousLink();
 	}
 
 	function closeReadingPane() {
@@ -1233,7 +1238,7 @@
 		onCancelScheduled: store.isScheduled ? cancelScheduledEmail : undefined,
 		// Move-to-Focused/Other is an Inbox-view action (covers both tabs); other views
 		// (sent/trash/archive/search) have no focus split, so it's omitted there.
-		onMoveFocus: store.view === 'inbox' ? moveFocus : undefined,
+		onMoveFocus: !inSharedContext && store.view === 'inbox' ? moveFocus : undefined,
 		// Swipe-tray Snooze (QoL #2) — same snoozeEmail the reading pane uses,
 		// just given the swiped row's own email instead of the selected one.
 		onSnooze: (email, date) => snoozeEmail(date, email),
@@ -1950,7 +1955,10 @@
 				otherTagId={store.otherTagId}
 				focusTab={store.focusTab}
 				otherUnread={store.otherUnread}
-				onFocusTab={showFocusTabs ? (tab) => store.setFocusTab(tab) : undefined}
+				onFocusTab={showFocusTabs ? (tab) => {
+					if (tab !== store.focusTab) resetListSelection();
+					store.setFocusTab(tab);
+				} : undefined}
 				actions={messageListActions}
 				workByThread={inSharedContext ? mailWorkByThread : undefined}
 				emptyTitle={emptyList.title}
@@ -1960,7 +1968,7 @@
 		</section>
 
 		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
-			{#if store.selectedEmail}
+			{#if store.selectedEmail && store.accountOverride === mbxParam}
 				{@render inboxError()}
 				{#key JSON.stringify([mbxParam ?? accountIdVal, store.selectedEmail.id])}
 					<svelte:boundary>

@@ -29,7 +29,8 @@
 	});
 
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
+	const allowed = $derived($authenticated && $sessionResolved
+		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
 	const owner = $derived(!checking && allowed

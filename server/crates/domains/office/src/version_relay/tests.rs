@@ -130,6 +130,31 @@ fn two_sessions_reopen_current_size_and_version_and_replay_without_rewinding() {
 }
 
 #[test]
+fn save_projection_cannot_predate_the_opened_base() -> Result<(), Error> {
+    let mut relay = relay();
+    let old = launch(1, SESSION, initial());
+    let first = relay.open(live(1, &old))?;
+    let v2 = version(2, b"A");
+    let saved = main_save(1, initial(), v2);
+    relay.verify_save(live(1, &old), &first, "a", b"A", Some(saved))?;
+
+    let current = launch(1, SESSION, v2);
+    let edit = relay.open(live(1, &current))?;
+    let next = main_save(1, v2, version(3, b"B"));
+    assert_eq!(
+        relay.verify_save(live(1, &old), &edit, "b", b"B", Some(next)),
+        Err(Error::StaleProjection)
+    );
+    assert_eq!(relay.main, v2);
+    assert_eq!(relay.records.len(), 1);
+    assert_eq!(
+        relay.verify_save(live(1, &current), &edit, "b", b"B", Some(next)),
+        Ok(next.receipt)
+    );
+    Ok(())
+}
+
+#[test]
 fn interleaved_edits_keep_the_stale_writers_branch_and_replay_it_once() {
     let mut relay = relay();
     let a = launch(1, SESSION, initial());

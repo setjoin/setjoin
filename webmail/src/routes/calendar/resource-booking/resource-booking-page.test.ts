@@ -174,6 +174,11 @@ describe(path, () => {
 		['sign-out', () => authenticated.set(false)],
 		['missing user', () => user.set(null)],
 		['unknown account type', () => user.update(u => u && { ...u, accountType: undefined })],
+		['inherited member type', () => user.update(u => {
+			if (!u) return u;
+			const { accountType, ...own } = u;
+			return Object.assign(Object.create({ accountType }), own);
+		})],
 		['guest account', () => user.update(u => u && { ...u, accountType: 'guest' })],
 		['guest discovery', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['missing discovery', () => jmapSession.set(null)],
