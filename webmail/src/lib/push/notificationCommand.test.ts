@@ -29,6 +29,8 @@ function makeFetch(options: {
 	mailboxIds?: unknown;
 	emailList?: unknown;
 	mailboxList?: unknown;
+	emailNotFound?: unknown;
+	mailboxNotFound?: unknown;
 	updated?: unknown;
 	session?: Record<string, unknown>;
 	readAccount?: string;
@@ -55,8 +57,8 @@ function makeFetch(options: {
 			]);
 		}
 		return jmapResponse([
-			['Email/get', { accountId: options.readAccount ?? '71', list: options.emailList ?? [{ id: 'message-a', mailboxIds: options.mailboxIds ?? { inbox: true }, keywords: options.keywords ?? {} }] }, options.wrongGetCallId ? 'wrong' : 'email'],
-			['Mailbox/get', { accountId: options.readAccount ?? '71', list: options.mailboxList ?? [{ id: 'inbox', role: 'inbox' }, { id: 'archive', role: 'archive' }] }, 'mailboxes'],
+			['Email/get', { accountId: options.readAccount ?? '71', notFound: options.emailNotFound, list: options.emailList ?? [{ id: 'message-a', mailboxIds: options.mailboxIds ?? { inbox: true }, keywords: options.keywords ?? {} }] }, options.wrongGetCallId ? 'wrong' : 'email'],
+			['Mailbox/get', { accountId: options.readAccount ?? '71', notFound: options.mailboxNotFound, list: options.mailboxList ?? [{ id: 'inbox', role: 'inbox' }, { id: 'archive', role: 'archive' }] }, 'mailboxes'],
 		]);
 	});
 }
@@ -78,7 +80,7 @@ function clientsPort(windows: NotificationWindowClient[]) {
 }
 
 describe('runNotificationCommand', () => {
-	it('keeps the inline service-worker transaction and unsafe fallback deleted', () => {
+	it('keeps the inline service-worker transaction and legacy fallback deleted', () => {
 		const source = readFileSync(join(process.cwd(), 'src/service-worker.ts'), 'utf8');
 		expect(source).toContain('runNotificationCommand');
 		expect(source).not.toContain('async function archiveViaJmap');
@@ -139,6 +141,24 @@ describe('runNotificationCommand', () => {
 		expect(outcome).toMatchObject({ kind: 'failed', reason: 'invalid-session-json', fallback: 'opened' });
 	});
 
+	it.each([`blob:${origin}/document`, 'https://user@mail.example.test/inbox'])('rejects %s before accessing windows', async (targetUrl) => {
+		const windows = clientsPort([]);
+		const outcome = await runNotificationCommand({ kind: 'focus', targetUrl }, makeFetch(), windows, origin);
+		expect(outcome).toEqual({ kind: 'failed', reason: 'invalid-target' });
+		expect(windows.matchAll).not.toHaveBeenCalled();
+		expect(windows.openWindow).not.toHaveBeenCalled();
+	});
+
+	it('does not share a pending navigation with an origin where the target is invalid', async () => {
+		const command = { kind: 'focus', targetUrl: origin + '/inbox' } as const;
+		const windows = clientsPort([]);
+		const first = runNotificationCommand(command, makeFetch(), windows, origin);
+		const other = runNotificationCommand(command, makeFetch(), windows, 'https://other.example.test');
+		await expect(other).resolves.toEqual({ kind: 'failed', reason: 'invalid-target' });
+		await expect(first).resolves.toEqual({ kind: 'opened' });
+		expect(windows.openWindow).toHaveBeenCalledExactlyOnceWith(command.targetUrl);
+	});
+
 	it('focuses an exact inbox thread without navigating it', async () => {
 		const matching = client(`${origin}/inbox?t=message-a`);
 		const windows = clientsPort([matching]);
@@ -196,10 +216,10 @@ describe('runNotificationCommand', () => {
 		expect(idleInbox.focus).toHaveBeenCalledTimes(1);
 	});
 
-	it('falls back to one openWindow attempt when navigation fails', async () => {
+	it.each(['rejected', 'null'])('falls back to one openWindow attempt after %s navigation', async (failure) => {
 		const idleInbox = client(`${origin}/inbox`, {
 			idleInbox: true,
-			navigate: vi.fn().mockRejectedValue(new Error('detached')),
+			navigate: failure === 'null' ? vi.fn().mockResolvedValue(null) : vi.fn().mockRejectedValue(new Error('detached')),
 		});
 		const windows = clientsPort([idleInbox]);
 
@@ -211,6 +231,8 @@ describe('runNotificationCommand', () => {
 		);
 
 		expect(outcome.kind).toBe('opened');
+		expect(idleInbox.navigate).toHaveBeenCalledExactlyOnceWith(origin + '/inbox?t=message-a');
+		expect(idleInbox.focus).not.toHaveBeenCalled();
 		expect(windows.openWindow).toHaveBeenCalledTimes(1);
 	});
 
@@ -269,12 +291,14 @@ describe('runNotificationCommand', () => {
 		return { fetchPort, windows, outcome };
 	}
 
-	it('posts exact JMAP bodies preserving labels, keywords, and unrelated messages', async () => {
+	it('patches only the verified Inbox path without replaying stale labels or keywords', async () => {
 		const { fetchPort, windows, outcome } = await archiveFixture({
 			keywords: { $flagged: true },
-			mailboxIds: { inbox: true, 'label-a': true, 'label-b': true, 'archive-label': true },
+			emailNotFound: [],
+			mailboxNotFound: null,
+			mailboxIds: { box_42: true, 'label-a': true, 'label-b': true, 'archive-label': true },
 			mailboxList: [
-				{ id: 'inbox', role: 'inbox' }, { id: 'label-a', role: null }, { id: 'label-b', role: null },
+				{ id: 'box_42', role: 'inbox' }, { id: 'label-a', role: null }, { id: 'label-b', role: null },
 				{ id: 'archive-label', role: 'archive' },
 			],
 		});
@@ -292,8 +316,40 @@ describe('runNotificationCommand', () => {
 			['Mailbox/get', { accountId: '71', properties: ['id', 'role'] }, 'mailboxes'],
 		] });
 		expect(JSON.parse(String(calls[2]?.[1]?.body))).toEqual({ using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'], methodCalls: [
-			['Email/set', { accountId: '71', update: { 'message-a': { mailboxIds: { 'label-a': true, 'label-b': true, 'archive-label': true } } } }, 'set'],
+			['Email/set', { accountId: '71', update: { 'message-a': { 'mailboxIds/box_42': null } } }, 'set'],
 		] });
+	});
+
+	it.each(['', '#ref', 'a/b', 'a b', 'a'.repeat(256)])('rejects invalid message ID %s before discovery', async (messageId) => {
+		const fetchPort = makeFetch();
+		const windows = clientsPort([]);
+		const outcome = await runNotificationCommand({ kind: 'archive', messageId, targetUrl: '/inbox' }, fetchPort, windows, origin);
+		expect(outcome).toEqual({ kind: 'failed', reason: 'invalid-message-id', fallback: 'opened' });
+		expect(fetchPort).not.toHaveBeenCalled();
+		expect(windows.openWindow).toHaveBeenCalledExactlyOnceWith(origin + '/inbox');
+	});
+
+	it.each(['a/b', 'a~1b', 'a'.repeat(256)])('rejects invalid Inbox ID %s before patching', async (id) => {
+		const { fetchPort, outcome } = await archiveFixture({
+			mailboxList: [{ id, role: 'inbox' }],
+			mailboxIds: { [id]: true },
+		});
+		expect(outcome).toEqual({ kind: 'failed', reason: 'invalid-mail-state-response', fallback: 'opened' });
+		expect(fetchPort).toHaveBeenCalledTimes(2);
+	});
+
+	it('rejects contradictory or malformed notFound before writing or confirming a no-op', async () => {
+		for (const options of [
+			{ emailNotFound: ['message-a'] },
+			{ emailNotFound: ['message-a'], mailboxIds: { archive: true } },
+			{ mailboxNotFound: ['inbox'] },
+			{ emailNotFound: {} },
+			{ mailboxNotFound: 'inbox' },
+		]) {
+			const { fetchPort, outcome } = await archiveFixture(options);
+			expect(outcome).toEqual({ kind: 'failed', reason: 'invalid-mail-state-response', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(2);
+		}
 	});
 
 	it('requires the exact null acknowledgement and recovers malformed or denied confirms through safe focus', async () => {

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { getOrCreateDpopKey, resetDpopKey } from '$lib/auth/dpop';
 import { DEFAULT_TIMEOUT_MS } from '$lib/http';
+import * as mailLogin from '$lib/offline/mailLogin';
 import {
 	isPushSupported,
 	permissionState,
@@ -12,6 +13,7 @@ import type { SetjoinNativeBridge } from '$lib/native/types';
 
 afterEach(async () => {
 	vi.useRealTimers();
+	vi.restoreAllMocks();
 	await resetDpopKey();
 	vi.unstubAllGlobals();
 	delete (window as { setjoinNative?: unknown }).setjoinNative;
@@ -52,6 +54,22 @@ describe('registerNativePush (native shell push-MFA)', () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
+	it('does not upload native credentials if the login ends during the key read', async () => {
+		const login = new AbortController();
+		vi.spyOn(mailLogin, 'mailLoginSignal').mockReturnValue(login.signal);
+		const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+		vi.stubGlobal('fetch', fetchMock);
+		const pushDevicePublicKey = vi.fn(async () => {
+			login.abort();
+			return '04deadbeef';
+		});
+		nativeShell({ pushDevicePublicKey });
+
+		await expect(registerNativePush()).resolves.toBe(false);
+		expect(pushDevicePublicKey).toHaveBeenCalledOnce();
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it('registers the native token and public key with the bound session proof', async () => {
 		await getOrCreateDpopKey();
 		const fetchMock = vi.fn().mockResolvedValue({ ok: true });
@@ -68,6 +86,21 @@ describe('registerNativePush (native shell push-MFA)', () => {
 		expect(body.provider).toBe('hms'); // OpenHarmony UA
 		expect(body.push_token).toBe('os-push-token');
 		expect(body.device_public_key).toBe('04deadbeef');
+	});
+
+	it('cancels a pending native upload and ignores a late success on logout', async () => {
+		const login = new AbortController();
+		vi.spyOn(mailLogin, 'mailLoginSignal').mockReturnValue(login.signal);
+		nativeShell();
+		const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => {
+			login.abort();
+			return new Response(null, { status: 200 });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(registerNativePush()).resolves.toBe(false);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(fetchMock.mock.calls[0][1].signal?.aborted).toBe(true);
 	});
 
 	it('reports a refused native registration without redirecting the shell', async () => {
@@ -184,6 +217,45 @@ describe('readPushStatus (read-only permission + subscription status)', () => {
 describe('enablePushNotifications (only ever called from a user click)', () => {
 	it('returns unsupported without touching any push API when unsupported', async () => {
 		expect(await enablePushNotifications()).toBe('unsupported');
+	});
+
+	it('stops before VAPID discovery if the login ends during the permission prompt', async () => {
+		const login = new AbortController();
+		vi.spyOn(mailLogin, 'mailLoginSignal').mockReturnValue(login.signal);
+		const requestPermission = vi.fn().mockResolvedValue('granted');
+		const fetchMock = vi.fn();
+		vi.stubGlobal('Notification', { permission: 'default', requestPermission });
+		vi.stubGlobal('PushManager', class {});
+		vi.stubGlobal('navigator', { serviceWorker: {} });
+		vi.stubGlobal('fetch', fetchMock);
+
+		const pending = enablePushNotifications();
+		login.abort();
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(requestPermission).toHaveBeenCalledOnce();
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('does not subscribe or upload after logout during the subscription lookup', async () => {
+		const login = new AbortController();
+		vi.spyOn(mailLogin, 'mailLoginSignal').mockReturnValue(login.signal);
+		const getSubscription = vi.fn(async () => {
+			login.abort();
+			return null;
+		});
+		const subscribe = vi.fn();
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ vapid_public_key: 'abcd' }));
+		vi.stubGlobal('Notification', { permission: 'granted' });
+		vi.stubGlobal('PushManager', class {});
+		vi.stubGlobal('navigator', {
+			serviceWorker: { ready: Promise.resolve({ pushManager: { getSubscription, subscribe } }) },
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(enablePushNotifications()).rejects.toMatchObject({ name: 'AbortError' });
+		expect(getSubscription).toHaveBeenCalledOnce();
+		expect(subscribe).not.toHaveBeenCalled();
+		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 
 	it('prompts, subscribes, and authenticates both push requests', async () => {
