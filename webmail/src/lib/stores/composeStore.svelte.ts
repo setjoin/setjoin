@@ -760,7 +760,7 @@ export class ComposeStore {
 	): Promise<{ emailId: string; held: boolean; undoUntil?: number; copy?: SentCopy } | { emailId: string; queued: true }> {
 		this.#checkProtection();
 		if (this.provisionalDraftId || this.expandingGroup || this.#activeWrite || this.draftSaving ||
-			this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
+			this.uploading || this.failedUploads.length || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
 		const copy = !this.sendTags.length && this.sentCopy.choice === null ? null : this.sentCopy;
 		const filing = copy && (copy.custom || this.sendTags.length > 0);
 		const expectedAccount = this.sharedAccountId ?? this.primaryId;
@@ -1752,7 +1752,7 @@ export class ComposeStore {
 		actor?: number,
 	): Promise<DraftOutcome> {
 		// Ordinary saved drafts cannot round-trip the encryption request.
-		if (this.sensitivityRefusal || this.encryptionMode !== 'standard') return 'skipped';
+		if (this.sensitivityRefusal || this.encryptionMode !== 'standard' || this.uploading || this.failedUploads.length) return 'skipped';
 		// The reopen path restores bodyText. A recipient or subject cannot
 		// make a body consisting only of non-text content recoverable.
 		if (!this.getBodyText(editor).trim()) {
@@ -1768,11 +1768,13 @@ export class ComposeStore {
 		this.draftSaved = false;
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
-			if (!mailWriteOnline()) throw new MailWriteIssue('unavailable');
+			const unavailable = () => offline.effectiveOffline ||
+				((this.replyAccountId !== null || shared !== null) && !mailWriteOnline());
+			if (unavailable()) throw new MailWriteIssue('unavailable');
 			verifySession(await loadSession(personalAccountId ? { fresh: true, stillCurrent: current } : undefined));
 			// A group pick can start during discovery without changing the address text.
 			if (this.expandingGroup) return 'skipped';
-			if (!this.getDraftsId()) throw new MailWriteIssue('unavailable');
+			if (unavailable() || !this.getDraftsId()) throw new MailWriteIssue('unavailable');
 			const msg = this.buildMsg(editor, userEmail);
 			if (account && shared) {
 				const id = await replace(msg);
