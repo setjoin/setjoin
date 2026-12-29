@@ -11,7 +11,7 @@ export function seenKey(email: string): string {
 }
 
 export function hasSeenTour(email: string): boolean {
-	if (!email) return true; // no identity → never auto-show
+	if (!email?.trim()) return true; // no identity → never auto-show
 	try {
 		return localStorage.getItem(seenKey(email)) === '1';
 	} catch {
@@ -20,7 +20,7 @@ export function hasSeenTour(email: string): boolean {
 }
 
 export function markTourSeen(email: string): void {
-	if (!email) return;
+	if (!email?.trim()) return;
 	try {
 		localStorage.setItem(seenKey(email), '1');
 	} catch {
@@ -86,7 +86,7 @@ export function createTourRun(
 	});
 
 	function close(phase: Extract<TourPhase, 'completed' | 'skipped' | 'failed-safe'>) {
-		if (state.userEmail) persistSeen(state.userEmail);
+		if (state.phase !== 'active' && state.phase !== 'suspended') return;
 		state.phase = phase;
 		tourUi.active = false;
 		const restore = state.startReason === 'replay' ? state.restoreFocus : null;
@@ -94,6 +94,7 @@ export function createTourRun(
 		state.index = 0;
 		state.resumeIndex = 0;
 		state.restoreFocus = null;
+		if (state.userEmail) persistSeen(state.userEmail);
 		if (restore?.isConnected) restore.focus();
 	}
 
@@ -111,6 +112,8 @@ export function createTourRun(
 		beginResolving(reason, trigger) {
 			state.phase = 'resolving';
 			state.startReason = reason;
+			state.userEmail = '';
+			state.startPath = '';
 			state.restoreFocus = reason === 'replay' ? trigger : null;
 			state.steps = [];
 			state.index = 0;
@@ -118,7 +121,8 @@ export function createTourRun(
 			tourUi.active = false;
 		},
 		start(input) {
-			if (input.steps.length === 0) {
+			if (state.phase !== 'resolving') return;
+			if (!input.userEmail?.trim() || input.steps.length === 0) {
 				controller.cancelResolution();
 				return;
 			}
@@ -131,6 +135,7 @@ export function createTourRun(
 			tourUi.active = true;
 		},
 		cancelResolution() {
+			if (state.phase !== 'resolving') return;
 			state.phase = 'idle';
 			state.steps = [];
 			state.index = 0;

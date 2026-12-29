@@ -25,12 +25,8 @@ function isVisible(el: HTMLElement): boolean {
 	// content-visibility containers per spec §4.4. In jsdom `checkVisibility`
 	// is undefined → `?? true` falls back to the rect check.
 	const r = el.getBoundingClientRect();
-	const disabled =
-		(el instanceof HTMLButtonElement ||
-			el instanceof HTMLInputElement ||
-			el instanceof HTMLSelectElement ||
-			el instanceof HTMLTextAreaElement) &&
-		el.disabled;
+	// :disabled includes controls disabled by a surrounding fieldset.
+	const disabled = el.matches(':disabled') || el.closest('[inert], [aria-disabled="true"]') !== null;
 	const hiddenFromUsers =
 		el.hidden ||
 		el.getAttribute('aria-hidden') === 'true' ||

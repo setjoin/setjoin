@@ -25,6 +25,12 @@ describe('tour store — seen flag', () => {
 		expect(hasSeenTour('a@x.test')).toBe(true);
 		expect(hasSeenTour('b@x.test')).toBe(false);
 	});
+
+	it('treats a blank email as a missing identity', () => {
+		markTourSeen('   ');
+		expect(localStorage.getItem(seenKey('   '))).toBeNull();
+		expect(hasSeenTour('   ')).toBe(true);
+	});
 });
 
 describe('tour store — request signal', () => {
@@ -82,8 +88,14 @@ describe('tour store — shouldAutoRequestTour', () => {
 	it('false off the inbox route', () => {
 		expect(shouldAutoRequestTour({ ...base, pathname: '/calendar' })).toBe(false);
 	});
+	it('requires an inbox path segment', () => {
+		expect(shouldAutoRequestTour({ ...base, pathname: '/inbox-old' })).toBe(false);
+		expect(shouldAutoRequestTour({ ...base, pathname: '/inbox/' })).toBe(true);
+		expect(shouldAutoRequestTour({ ...base, pathname: '/inbox/thread' })).toBe(true);
+	});
 	it('false without an email', () => {
 		expect(shouldAutoRequestTour({ ...base, email: undefined })).toBe(false);
+		expect(shouldAutoRequestTour({ ...base, email: '   ' })).toBe(false);
 	});
 	it('false once already requested', () => {
 		expect(shouldAutoRequestTour({ ...base, alreadyRequested: true })).toBe(false);
@@ -143,6 +155,56 @@ describe('createTourRun', () => {
 		run.skip();
 		expect(run.state.phase).toBe('skipped');
 		expect(persisted).toEqual(['a@x.test']);
+	});
+
+	it('commits the first terminal outcome only, including when advancing past the last suspended step', () => {
+		const persisted: string[] = [];
+		const run = createTourRun((email) => persisted.push(email));
+		run.beginResolving('auto', null);
+		run.start({ userEmail: 'a@x.test', pathname: '/inbox', steps });
+		run.next();
+		run.next();
+		run.suspend(true);
+		run.resume();
+		run.skip();
+		run.failSafe();
+		expect(run.state.phase).toBe('completed');
+		expect(persisted).toEqual(['a@x.test']);
+		expect(tourUi.active).toBe(false);
+	});
+
+	it('drops the previous identity and ignores late events after cancellation', () => {
+		const persisted: string[] = [];
+		const run = createTourRun((email) => persisted.push(email));
+		const input = { userEmail: 'a@x.test', pathname: '/inbox', steps };
+		run.beginResolving('auto', null);
+		run.start(input);
+		run.skip();
+		run.beginResolving('replay', null);
+		run.failSafe();
+		expect(run.state).toMatchObject({ phase: 'resolving', userEmail: '', startPath: '' });
+		run.cancelResolution();
+		run.start(input);
+		run.complete();
+		expect(run.state.phase).toBe('idle');
+		expect(tourUi.active).toBe(false);
+		expect(persisted).toEqual(['a@x.test']);
+	});
+
+	it('rejects a blank identity and ignores duplicate resolution callbacks once active', () => {
+		const run = createTourRun();
+		run.beginResolving('auto', null);
+		run.start({ userEmail: '   ', pathname: '/inbox', steps });
+		expect(run.state.phase).toBe('idle');
+		expect(tourUi.active).toBe(false);
+
+		run.beginResolving('auto', null);
+		run.start({ userEmail: 'a@x.test', pathname: '/inbox', steps });
+		run.next();
+		run.start({ userEmail: 'b@x.test', pathname: '/inbox', steps });
+		run.cancelResolution();
+		expect(run.state).toMatchObject({ phase: 'active', userEmail: 'a@x.test', index: 1 });
+		run.reset();
 	});
 
 	it('restores focus only for an explicit replay', () => {

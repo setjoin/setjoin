@@ -64,6 +64,18 @@ describe('positionCoachmark', () => {
 		expect(result.top + card.height).toBeLessThanOrEqual(572);
 	});
 
+	it.each([
+		{ height: 480, gap: 14 },
+		{ height: 432, gap: 8 },
+	])('keeps a wide card clear of the target with a $gap px gap', ({ height, gap }) => {
+		const top = height / 2 - 20;
+		const button = { top, bottom: top + 40, left: 260, right: 300, width: 40, height: 40 };
+		const result = positionCoachmark(button, card, { ...viewport, width: 560, height }, {
+			preferred: 'right',
+		});
+		expect(result).toMatchObject({ placement: 'bottom', top: button.bottom + gap, left: 130 });
+	});
+
 	it('keeps the card separated from the target', () => {
 		const result = positionCoachmark(target, card, viewport, { preferred: 'bottom', gap: 14 });
 		if (result.placement === 'bottom') expect(result.top).toBeGreaterThanOrEqual(target.bottom + 14);
