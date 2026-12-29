@@ -56,9 +56,52 @@ fn special_use(name: &str) -> &'static str {
 
 // RFC 5258 §3 distinguishes basic delimiter discovery from extended LIST.
 // The personal namespace has an empty reference and an unnamed root.
-fn list_delimiter_requested(args: &str) -> bool {
-    args.strip_prefix("\"\" ")
-        .is_some_and(|pattern| pattern.trim_start_matches(' ') == "\"\"")
+fn list_delimiter_requested(args: &str) -> Option<bool> {
+    // Preserve bare LIST and extended selection options.
+    if args.is_empty() || args.starts_with('(') {
+        return Some(false);
+    }
+    let (reference, rest) = folder_argument(args)?;
+    let pattern = rest.strip_prefix(' ')?.trim_start_matches(' ');
+    if pattern.starts_with('(') {
+        return Some(false);
+    }
+    let (empty, tail) = if pattern.starts_with('"') {
+        let (name, tail) = quoted_name(pattern)?;
+        (name.is_empty(), tail)
+    } else {
+        // Unlike a mailbox atom, a LIST pattern can contain '*' and '%'.
+        let (atom, tail) = pattern.split_at(pattern.find(' ').unwrap_or(pattern.len()));
+        if atom.is_empty()
+            || atom.contains(['(', ')', '{', '"', '\\'])
+            || atom.chars().any(char::is_control)
+        {
+            return None;
+        }
+        (false, tail)
+    };
+    if tail.is_empty() {
+        return Some(reference.is_empty() && empty);
+    }
+    let options = tail.strip_prefix(' ')?.trim_start_matches(' ');
+    let (keyword, list) = options.split_once(' ')?;
+    (keyword.eq_ignore_ascii_case("RETURN")
+        && list.trim_start_matches(' ').starts_with('(')
+        && list.ends_with(')'))
+    .then_some(false)
+}
+
+fn status_items(raw: &str) -> Result<Vec<&'static str>, &'static str> {
+    let mut items = Vec::new();
+    for token in raw.split(' ').filter(|s| !s.is_empty()) {
+        let item = crate::list_status_guard::canonical_status_item(token)
+            .ok_or("BAD Unknown STATUS item")?;
+        items.push(item);
+    }
+    if items.is_empty() {
+        return Err("BAD Missing STATUS items");
+    }
+    Ok(items)
 }
 
 impl Session {
@@ -87,11 +130,15 @@ impl Session {
             self.reply(tag, "NO Authentication required");
             return;
         }
+        let Some(delimiter_only) = list_delimiter_requested(args) else {
+            self.reply(tag, "BAD Invalid LIST arguments");
+            return;
+        };
         let Some((tree, separator)) = self.listing_hierarchy().await else {
             self.reply(tag, "NO Server error");
             return;
         };
-        if list_delimiter_requested(args) {
+        if delimiter_only {
             self.reply("*", &format!("LIST (\\Noselect) \"{separator}\" \"\""));
         } else {
             self.list_folders(&tree, &separator);
@@ -129,14 +176,13 @@ impl Session {
             self.reply(tag, "BAD Invalid mailbox name");
             return;
         };
-        let items = items
-            .split_ascii_whitespace()
-            .map(str::to_ascii_uppercase)
-            .collect::<Vec<_>>();
-        if items.is_empty() {
-            self.reply(tag, "BAD Missing STATUS items");
-            return;
-        }
+        let items = match status_items(items) {
+            Ok(items) => items,
+            Err(msg) => {
+                self.reply(tag, msg);
+                return;
+            }
+        };
         let snap = match self.folder_snapshot(&folder, None).await {
             Ok(snap) => snap,
             Err(msg) => {
@@ -145,8 +191,8 @@ impl Session {
             }
         };
         let mut data = Vec::with_capacity(items.len());
-        for item in &items {
-            let value = match item.as_str() {
+        for &item in &items {
+            let value = match item {
                 "MESSAGES" => snap.total,
                 "UNSEEN" => snap.unread,
                 "UIDVALIDITY" if valid_uid(snap.uid_validity) => snap.uid_validity,
@@ -163,7 +209,7 @@ impl Session {
             };
             data.push(format!("{item} {value}"));
         }
-        if items.iter().any(|item| item == "HIGHESTMODSEQ") {
+        if items.contains(&"HIGHESTMODSEQ") {
             // RFC 7162 §3.1 enables CONDSTORE only for a valid request.
             self.activate_condstore().await;
         }
@@ -596,20 +642,51 @@ mod tests {
 
     #[test]
     fn list_delimiter_discovery_is_specific_to_two_empty_arguments() {
-        assert!(list_delimiter_requested("\"\" \"\""));
-        assert!(list_delimiter_requested("\"\"   \"\""));
+        assert_eq!(list_delimiter_requested("\"\" \"\""), Some(true));
+        assert_eq!(list_delimiter_requested("\"\"   \"\""), Some(true));
         for args in [
             "",
-            "\"\"",
-            "\"\"\"\"",
+            "x   y",
+            "\"\" *",
+            "\"\" Team/%",
+            r#""A \"desk\" \\ Root" "Sub folder""#,
             "\"\" \"*\"",
             "\"Team\" \"\"",
             "\"\" (\"\")",
             "(SUBSCRIBED) \"\" \"\"",
             "\"\" \"\" RETURN (CHILDREN)",
         ] {
-            assert!(!list_delimiter_requested(args), "{args}");
+            assert_eq!(list_delimiter_requested(args), Some(false), "{args}");
         }
+    }
+
+    #[test]
+    fn list_rejects_malformed_arguments_before_listing_folders() {
+        for args in [
+            "\"\"",
+            "\"\"\"\"",
+            "\"\"\t\"\"",
+            r#""bad\q" "*""#,
+            r#""" "bad\q""#,
+            r#""" "open"#,
+            r#""" "escaped\""#,
+            r#""" "pattern"tail"#,
+            r#""" "" extra"#,
+        ] {
+            assert_eq!(list_delimiter_requested(args), None, "{args}");
+        }
+    }
+
+    #[test]
+    fn status_validates_the_entire_projection_before_mailbox_lookup() {
+        assert_eq!(status_items("  "), Err("BAD Missing STATUS items"));
+        for raw in ["MESSAGES UNKNOWN", "MESSAGES\tHIGHESTMODSEQ", "\"UNSEEN\""] {
+            assert_eq!(status_items(raw), Err("BAD Unknown STATUS item"), "{raw}");
+        }
+        assert_eq!(
+            status_items("uidnext  Messages unseen"),
+            Ok(vec!["UIDNEXT", "MESSAGES", "UNSEEN"])
+        );
     }
 
     #[test]
