@@ -56,6 +56,27 @@ afterEach(() => {
 });
 
 describe('PreJoin', () => {
+	it.each([
+		'null',
+		JSON.stringify({ micOn: 'false', camOn: 'false', audioDeviceId: null, videoDeviceId: null }),
+		JSON.stringify({ micOn: true, camOn: true, audioDeviceId: 1, videoDeviceId: {} }),
+	])('keeps preview and join muted for malformed saved preferences %s', async (raw) => {
+		localStorage.setItem('meet.devicePrefs', raw);
+		const stream = fakeStream();
+		const getUserMedia = vi.fn(async () => stream);
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia } });
+		const onJoin = vi.fn();
+		render(PreJoin, { onJoin });
+
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Unmute' })).toBeEnabled());
+		expect(getUserMedia).toHaveBeenCalledExactlyOnceWith({ audio: true, video: true });
+		for (const track of stream.getTracks()) expect(track.enabled).toBe(false);
+		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		expect(onJoin).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			micOn: false, camOn: false, audioDeviceId: null, videoDeviceId: null,
+		}));
+	});
+
 	it('joins receive-only after denial without sending or clearing stale device IDs', async () => {
 		const devices = { audioDeviceId: 'old-mic', videoDeviceId: 'old-camera' };
 		localStorage.setItem('meet.devicePrefs', JSON.stringify({ ...devices, micOn: true, camOn: true }));

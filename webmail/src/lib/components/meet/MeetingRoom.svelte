@@ -15,6 +15,7 @@
 	// room.localParticipant/room.mediaRevision/room.connectionQuality and passes them down,
 	// which keeps this component trivially testable with plain fakes.
 	import { Track, ConnectionQuality, type Participant } from 'livekit-client';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { getPresence } from '$lib/chat/api';
 	import type { LocalPresence } from '$lib/components/ui';
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
@@ -31,7 +32,7 @@
 		remoteParticipants,
 		mediaRevision = 0,
 		connectionQuality = {},
-		raisedHands = new Set<string>(),
+		raisedHands = new SvelteSet<string>(),
 		presenceByIdentity,
 		view = 'gallery',
 		dominantSpeakerId = null,
@@ -131,9 +132,9 @@
 	}
 
 	$effect(() => {
-		if (presenceByIdentity || localParticipant.identity.startsWith('g:')) return;
+		if (presenceByIdentity || !isOrgParticipant(localParticipant)) return;
 		const all = [localParticipant, ...remoteParticipants];
-		const idToIdentity = new Map<number, string>();
+		const idToIdentity = new SvelteMap<number, string>();
 		for (const p of all) {
 			if (!isOrgParticipant(p)) continue;
 			const uid = parseOrgUserId(p.identity);
@@ -163,7 +164,7 @@
 	});
 
 	function presenceFor(p: Participant): LocalPresence | undefined {
-		if (!isOrgParticipant(p)) return undefined;
+		if (!isOrgParticipant(localParticipant) || !isOrgParticipant(p)) return undefined;
 		if (presenceByIdentity && p.identity in presenceByIdentity) {
 			return presenceByIdentity[p.identity] ?? undefined;
 		}
@@ -178,39 +179,23 @@
 
 	// ── a11y: join/leave announcements (design #10) ─────────────────────────
 	let announcement = $state('');
-	let knownIdentities = new Set<string>();
-	let seeded = false;
-	// B1 live-gate ledger fix 3: identity -> last-known display name. A
-	// participant who has already left is gone from `remoteParticipants` by
-	// the time the "leave" branch below runs, so `id` used to be the only
-	// thing left to announce — the raw LiveKit wire identity (`u:1 left the
-	// meeting`), never the person's actual name. Populated from the SAME
-	// `remoteParticipants` this component already renders tiles from, every
-	// run, before either branch below reads it — so a leave always resolves
-	// against the name last seen while they were still present.
-	let nameCache = new Map<string, string>();
+	// Keep the previous roster's names for departures. Publish all changes
+	// together so one join or leave cannot overwrite another in the same tick.
+	let previous: SvelteMap<string, string> | undefined;
 	$effect(() => {
-		const current = new Set(remoteParticipants.map((p) => p.identity));
-		for (const p of remoteParticipants) nameCache.set(p.identity, p.name || '');
-		if (!seeded) {
-			// First render just seeds the baseline — no join announcement for
-			// participants already present when this component mounted.
-			knownIdentities = current;
-			seeded = true;
-			return;
+		const current = new SvelteMap<string, string>();
+		for (const p of remoteParticipants) current.set(p.identity, p.name || '');
+		const before = previous;
+		previous = current;
+		if (!before) return;
+		const changes: string[] = [];
+		for (const [id, name] of current) {
+			if (!before.has(id)) changes.push(t('meet.a11y.joined', { name: name || t('meet.a11y.someone') }));
 		}
-		for (const id of current) {
-			if (!knownIdentities.has(id)) {
-				const p = remoteParticipants.find((rp) => rp.identity === id);
-				announcement = t('meet.a11y.joined', { name: p?.name || t('meet.a11y.someone') });
-			}
+		for (const [id, name] of before) {
+			if (!current.has(id)) changes.push(t('meet.a11y.left', { name: name || t('meet.a11y.someone') }));
 		}
-		for (const id of knownIdentities) {
-			if (!current.has(id)) {
-				announcement = t('meet.a11y.left', { name: nameCache.get(id) || t('meet.a11y.someone') });
-			}
-		}
-		knownIdentities = current;
+		if (changes.length) announcement = changes.join(' ');
 	});
 </script>
 

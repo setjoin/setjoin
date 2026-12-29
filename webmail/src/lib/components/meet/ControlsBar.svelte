@@ -167,6 +167,16 @@
 	 *  the call behind confirmation, the end-for-all precedent. */
 	let showKickConfirm = $state<{ identity: string; displayName: string } | null>(null);
 	let startBusy = $state(false);
+	const canStartRecording = $derived(isHostOrCohost && recordingEnabled && recordingState === 'idle');
+	const canKickTarget = $derived(isHostOrCohost && showKickConfirm !== null
+		&& participants.some((p) => p.identity === showKickConfirm?.identity && p.role !== 'host'));
+
+	// Retire open confirmations when a live update withdraws the action.
+	$effect.pre(() => {
+		if (!isHost) showEndConfirm = false;
+		if (!canStartRecording) showRecordConfirm = false;
+		if (!canKickTarget) showKickConfirm = null;
+	});
 	/** B3 Task 15: in-flight disable on the START leg only — Stop is
 	 *  idempotent server-side (D8) and MeetApp's own doStopCaptions guards
 	 *  the double-DELETE race, the recording stopBusy precedent; no visible
@@ -183,27 +193,28 @@
 	function isTypingTarget(el: EventTarget | null): boolean {
 		if (!(el instanceof HTMLElement)) return false;
 		const tag = el.tagName;
-		return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+		return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {
-		if (isTypingTarget(e.target)) return;
-		if (e.key === 'm' || e.key === 'M') {
+		if (e.defaultPrevented || e.isComposing || e.altKey || isTypingTarget(e.target)) return;
+		if (!e.ctrlKey && !e.metaKey && (e.key === 'm' || e.key === 'M')) {
 			e.preventDefault();
-			void room.toggleMic();
+			if (!e.repeat) void room.toggleMic();
 		} else if ((e.metaKey || e.ctrlKey) && (e.key === 'e' || e.key === 'E')) {
 			e.preventDefault();
-			void room.toggleCamera();
+			if (!e.repeat) void room.toggleCamera();
 		}
 	}
 
 	function confirmEnd(): void {
+		if (!isHost || !showEndConfirm) return;
 		showEndConfirm = false;
 		onEndForAll();
 	}
 
 	function confirmKick(): void {
-		if (!showKickConfirm) return;
+		if (!showKickConfirm || !canKickTarget) return;
 		onKick(showKickConfirm.identity);
 		showKickConfirm = null;
 	}
@@ -212,6 +223,7 @@
 	 *  awaited call — neither a double-click nor a second concurrent start
 	 *  POST is possible from this control. */
 	async function confirmStartRecording(): Promise<void> {
+		if (!showRecordConfirm || !canStartRecording || startBusy) return;
 		startBusy = true;
 		try {
 			await onStartRecording();

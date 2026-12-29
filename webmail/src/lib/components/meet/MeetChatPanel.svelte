@@ -33,7 +33,8 @@
 	// route. Also exposes openPollDialog() (bind:this target) — switches to
 	// the chat tab (Composer only mounts there) and delegates into
 	// Composer's OWN openPollDialog (Composer.svelte:307), never duplicated.
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { chatStore, chatErrorMessage, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatWireEvent, RosterMember } from '$lib/chat/api';
@@ -76,13 +77,29 @@
 		void chatStore.loadConversations();
 	});
 
-	$effect(() => {
+	let channelGeneration = 0;
+	let expandedQuestionId = $state<number | null>(null);
+	const threadLoading = new SvelteSet<number>();
+	let repliesByQuestion = $state<Record<number, StoreMessage[]>>({});
+	let questionDraft = $state('');
+	let askBusy = $state(false);
+
+	$effect.pre(() => {
 		const cid = channelId;
-		void chatStore.openChannel(cid);
-		chatApi
-			.listMembers(cid)
-			.then((r) => (roster = r))
-			.catch(() => (roster = []));
+		const generation = ++channelGeneration;
+		roster = [];
+		expandedQuestionId = null;
+		repliesByQuestion = {};
+		questionDraft = '';
+		askBusy = false;
+		untrack(() => {
+			threadLoading.clear();
+			void chatStore.openChannel(cid);
+			void chatApi.listMembers(cid).then((rows) => {
+				if (generation === channelGeneration) roster = rows;
+			}).catch(() => { /* Leave the roster empty on failure. */ });
+		});
+		return () => { channelGeneration++; };
 	});
 
 	$effect(() => {
@@ -141,28 +158,28 @@
 		return role === 'owner' || role === 'admin';
 	}
 
-	let expandedQuestionId = $state<number | null>(null);
-	let threadLoading = $state<number | null>(null);
-	let repliesByQuestion = $state<Record<number, StoreMessage[]>>({});
-	let answeredByQuestion = $state<Record<number, boolean>>({});
-
 	async function toggleExpand(messageId: number): Promise<void> {
 		if (expandedQuestionId === messageId) {
 			expandedQuestionId = null;
 			return;
 		}
 		expandedQuestionId = messageId;
-		if (repliesByQuestion[messageId]) return;
-		threadLoading = messageId;
+		if (repliesByQuestion[messageId] || threadLoading.has(messageId)) return;
+		const generation = channelGeneration;
+		threadLoading.add(messageId);
 		try {
 			const rows = await chatApi.threadMessages(messageId);
-			const replies = rows.filter((r) => r.messageId !== messageId).map((r) => ({ ...r, status: 'sent' as const }));
+			if (generation !== channelGeneration) return;
+			const replies = rows.filter((r) => r.channelId === channelId && r.parentMessageId === messageId
+				&& r.messageId !== messageId && r.deletedAt == null).map((r) => ({ ...r, status: 'sent' as const }));
 			repliesByQuestion = { ...repliesByQuestion, [messageId]: replies };
-			answeredByQuestion = { ...answeredByQuestion, [messageId]: replies.some((r) => isHostOrCohostAuthor(r.authorId)) };
-		} catch {
-			repliesByQuestion = { ...repliesByQuestion, [messageId]: [] };
+		} catch (err) {
+			if (generation === channelGeneration && expandedQuestionId === messageId) {
+				expandedQuestionId = null;
+				showToast(chatErrorMessage(err), { variant: 'danger' });
+			}
 		} finally {
-			threadLoading = null;
+			if (generation === channelGeneration) threadLoading.delete(messageId);
 		}
 	}
 
@@ -170,21 +187,19 @@
 		void chatStore.toggleReaction(channelId, messageId, '👍');
 	}
 
-	let questionDraft = $state('');
-	let askBusy = $state(false);
-
 	async function submitQuestion(e: SubmitEvent): Promise<void> {
 		e.preventDefault();
 		const body = questionDraft.trim();
 		if (!body || askBusy) return;
+		const generation = channelGeneration;
 		askBusy = true;
 		try {
 			await chatApi.sendMessage(channelId, body, null, [], null, [], 'question');
-			questionDraft = '';
+			if (generation === channelGeneration) questionDraft = '';
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === channelGeneration) showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
-			askBusy = false;
+			if (generation === channelGeneration) askBusy = false;
 		}
 	}
 </script>
@@ -234,7 +249,7 @@
 							>
 								<Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} size={14} />
 								<span class="qa-item__author">{authorName(q.authorId)}</span>
-								{#if answeredByQuestion[q.messageId]}
+								{#if repliesByQuestion[q.messageId]?.some((r) => isHostOrCohostAuthor(r.authorId))}
 									<Badge variant="success" label={t('meet.qa.answered')} />
 								{/if}
 							</button>
@@ -255,7 +270,7 @@
 							</div>
 							{#if expanded}
 								<div class="qa-item__thread">
-									{#if threadLoading === q.messageId}
+									{#if threadLoading.has(q.messageId)}
 										<span class="qa-item__loading">{t('common.loading')}</span>
 									{:else}
 										{#each repliesByQuestion[q.messageId] ?? [] as r (r.messageId)}

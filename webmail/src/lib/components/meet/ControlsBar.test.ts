@@ -43,6 +43,23 @@ const baseProps = {
 };
 
 describe('ControlsBar', () => {
+	it('toggles media once per keypress and ignores typing and unrelated shortcuts', async () => {
+		const room = fakeRoom();
+		const { container } = render(ControlsBar, { ...baseProps, room, selfRole: 'member' });
+		const select = document.createElement('select');
+		container.append(select);
+		await fireEvent.keyDown(select, { key: 'm' });
+		await fireEvent.keyDown(document.body, { key: 'm', ctrlKey: true });
+		await fireEvent.keyDown(document.body, { key: 'm', isComposing: true });
+		expect(room.toggleMic).not.toHaveBeenCalled();
+		for (const repeat of [false, true]) {
+			await fireEvent.keyDown(document.body, { key: 'm', repeat });
+			await fireEvent.keyDown(document.body, { key: 'e', ctrlKey: true, repeat });
+		}
+		expect(room.toggleMic).toHaveBeenCalledOnce();
+		expect(room.toggleCamera).toHaveBeenCalledOnce();
+	});
+
 	it('hides host-only controls (lock, end-for-all) for a plain member and shows Leave instead', () => {
 		render(ControlsBar, { ...baseProps, selfRole: 'member' });
 		expect(screen.queryByLabelText('Lock meeting')).toBeNull();
@@ -64,6 +81,32 @@ describe('ControlsBar', () => {
 		expect(onEndForAll).not.toHaveBeenCalled(); // not yet — only the dialog opened
 		await fireEvent.click(screen.getByTestId('end-for-all-confirm'));
 		expect(onEndForAll).toHaveBeenCalled();
+	});
+
+	it('retires end-for-all confirmation when the host loses the role', async () => {
+		const props = { ...baseProps, selfRole: 'host' as const, onEndForAll: vi.fn() };
+		const { rerender } = render(ControlsBar, props);
+		await fireEvent.click(screen.getByTestId('end-for-all'));
+		expect(screen.getByTestId('end-for-all-confirm')).toBeTruthy();
+		await rerender({ ...props, selfRole: 'cohost' });
+		expect(screen.queryByTestId('end-for-all-confirm')).toBeNull();
+		await rerender(props);
+		expect(screen.queryByTestId('end-for-all-confirm')).toBeNull();
+		expect(props.onEndForAll).not.toHaveBeenCalled();
+	});
+
+	it('retires a removal confirmation when the participant leaves', async () => {
+		const props = {
+			...baseProps, selfRole: 'host' as const, onKick: vi.fn(),
+			participants: [{ identity: 'u:2', displayName: 'Alice', role: 'member' as const }],
+		};
+		const { rerender } = render(ControlsBar, props);
+		await fireEvent.click(screen.getByLabelText('Participants'));
+		await fireEvent.click(screen.getByText('Remove'));
+		expect(screen.getByTestId('kick-confirm')).toBeTruthy();
+		await rerender({ ...props, participants: [] });
+		expect(screen.queryByTestId('kick-confirm')).toBeNull();
+		expect(props.onKick).not.toHaveBeenCalled();
 	});
 
 	it('Leave calls onLeave immediately — no confirm dialog ever renders', async () => {
@@ -161,6 +204,22 @@ describe('ControlsBar — banned/re-admit (B1 live-gate ledger fix 2)', () => {
 });
 
 describe('ControlsBar — recording (Meet B2 Task 10)', () => {
+	it.each([
+		{ selfRole: 'member' as const },
+		{ recordingEnabled: false },
+		{ recordingState: 'recording' as const },
+	])('retires the start confirmation after a live change %j', async (change) => {
+		const props = { ...baseProps, selfRole: 'cohost' as const, recordingEnabled: true, onStartRecording: vi.fn() };
+		const { rerender } = render(ControlsBar, props);
+		await fireEvent.click(screen.getByLabelText('Start recording'));
+		expect(screen.getByTestId('start-recording-confirm')).toBeTruthy();
+		await rerender({ ...props, ...change });
+		expect(screen.queryByTestId('start-recording-confirm')).toBeNull();
+		await rerender(props);
+		expect(screen.queryByTestId('start-recording-confirm')).toBeNull();
+		expect(props.onStartRecording).not.toHaveBeenCalled();
+	});
+
 	it('hides the record button for a host when recordingEnabled is false', () => {
 		render(ControlsBar, { ...baseProps, selfRole: 'host', recordingEnabled: false });
 		expect(screen.queryByLabelText('Start recording')).toBeNull();

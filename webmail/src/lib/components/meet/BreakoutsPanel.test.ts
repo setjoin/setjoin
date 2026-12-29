@@ -100,6 +100,30 @@ describe('BreakoutsPanel — rooms open', () => {
 		expect(screen.getByTestId('breakouts-assign-u:3')).toBeTruthy();
 	});
 
+	it('omits identities that cannot be converted to an exact member ID', () => {
+		const invalid = ['cc:2', 'u:0', 'u:1e2', 'u:9007199254740993'];
+		const participants = invalid.map((identity) => ({ ...PARTICIPANTS[1], identity }));
+		render(BreakoutsPanel, baseProps({ breakouts: ROOMS, participants }));
+		expect(screen.queryAllByTestId(/^breakouts-assign-/)).toHaveLength(0);
+	});
+
+	it('locks only the pending participant and preserves a fresher assignment after rejection', async () => {
+		const pending = Promise.withResolvers<void>();
+		assignBreakout.mockReturnValueOnce(pending.promise);
+		const props = baseProps({ breakouts: ROOMS });
+		const { rerender } = render(BreakoutsPanel, props);
+		const alice = screen.getByTestId('breakouts-assign-u:2');
+		await fireEvent.change(alice, { target: { value: '10' } });
+		expect(alice).toBeDisabled();
+		expect(screen.getByTestId('breakouts-assign-u:3')).toBeEnabled();
+		await rerender({ ...props, assignments: { 'u:2': 11 } });
+		expect(alice).toHaveValue('11');
+		pending.reject(new Error('offline'));
+		await vi.waitFor(() => expect(alice).toBeEnabled());
+		expect(alice).toHaveValue('11');
+		expect(assignBreakout).toHaveBeenCalledExactlyOnceWith(42, 2, 10);
+	});
+
 	it('a default (NULL) title renders via defaultName with the room idx', () => {
 		render(BreakoutsPanel, baseProps({ breakouts: ROOMS }));
 		expect(screen.getAllByText('Breakout 2').length).toBeGreaterThan(0);

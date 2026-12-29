@@ -1,7 +1,7 @@
 // LobbyPanel.test.ts — Meet B1 Task 16 named tests: admit calls decideRequest
 // and removes the row; the guestAllowed toggle calls the settings route.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, within } from '@testing-library/svelte/svelte5';
 import LobbyPanel from './LobbyPanel.svelte';
 import { MeetError } from '$lib/meet/api';
 import { toasts, clearToasts } from '$lib/components/ui';
@@ -32,11 +32,44 @@ describe('LobbyPanel', () => {
 		await vi.waitFor(() => expect(screen.queryByTestId('knock-7')).toBeNull());
 	});
 
+	it('rolls back only the rejected decision while preserving new arrivals and other decisions', async () => {
+		const first = Promise.withResolvers<void>();
+		decideRequest.mockReturnValueOnce(first.promise).mockResolvedValueOnce(undefined);
+		const second = { ...REQ, requestId: 8, displayName: 'Bob' };
+		const third = { ...REQ, requestId: 9, displayName: 'Carol' };
+		const props = { meetingId: 42, pendingRequests: [REQ, second], guestAllowed: false };
+		const { rerender } = render(LobbyPanel, props);
+		await fireEvent.click(within(screen.getByTestId('knock-7')).getByText('Admit'));
+		await fireEvent.click(within(screen.getByTestId('knock-8')).getByText('Admit'));
+		expect(decideRequest.mock.calls).toEqual([[42, 7, 'admit'], [42, 8, 'admit']]);
+		await rerender({ ...props, pendingRequests: [REQ, third] });
+		expect(screen.queryByTestId('knock-7')).toBeNull();
+		first.reject(new Error('offline'));
+		await screen.findByTestId('knock-7');
+		expect(screen.queryByTestId('knock-8')).toBeNull();
+		expect(screen.getByTestId('knock-9')).toBeTruthy();
+	});
+
 	it('the guestAllowed toggle calls the settings route with the flipped value', async () => {
 		setGuestAllowed.mockResolvedValue(undefined);
 		render(LobbyPanel, { meetingId: 42, pendingRequests: [], guestAllowed: false });
 		await fireEvent.click(screen.getByRole('switch'));
 		expect(setGuestAllowed).toHaveBeenCalledWith(42, true);
+	});
+
+	it('preserves a newer guest access update when an earlier toggle fails', async () => {
+		const pending = Promise.withResolvers<void>();
+		setGuestAllowed.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+		const props = { meetingId: 42, pendingRequests: [], guestAllowed: false };
+		const { rerender } = render(LobbyPanel, props);
+		const control = screen.getByRole('switch');
+		await fireEvent.click(control);
+		expect(control).toBeDisabled();
+		await rerender({ ...props, guestAllowed: true });
+		pending.reject(new Error('offline'));
+		await vi.waitFor(() => expect(control).toBeEnabled());
+		await fireEvent.click(control);
+		expect(setGuestAllowed.mock.calls).toEqual([[42, true], [42, false]]);
 	});
 
 	// D-3 (Meet B2 Task 10): an admit whose rejection is BZ199 toasts and
