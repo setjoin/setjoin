@@ -65,6 +65,9 @@ pub fn json<T: serde::Serialize>(value: &T) -> String {
 }
 pub fn file_digest(path: &Path) -> Result<(String, u64), String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    digest_open_file(&mut f)
+}
+fn digest_open_file(f: &mut std::fs::File) -> Result<(String, u64), String> {
     let mut h = Sha256::new();
     let mut buffer = [0u8; 65536];
     let mut size = 0;

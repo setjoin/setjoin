@@ -41,6 +41,20 @@ async fn file_digest(path: &Path) -> Result<(String, u64), String> {
         .map_err(|e| e.to_string())?
 }
 
+async fn open_upload(path: &Path) -> Result<(tokio::fs::File, String, u64), String> {
+    use std::io::Seek;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        // POSIX publication can replace the path while this file is being hashed.
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let (hash, size) = crate::digest_open_file(&mut file)?;
+        file.rewind().map_err(|e| e.to_string())?;
+        Ok((tokio::fs::File::from_std(file), hash, size))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn check_copy_source(key: &str, size: u64, hash: &str, copied: u64) -> Result<(), String> {
     if copied != size {
         return Err("copy source size mismatch".into());
@@ -201,19 +215,28 @@ impl Store {
             return Err("invalid object bucket or key".into());
         }
         let mut url = self.endpoint.clone();
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|_| "invalid object store endpoint")?;
-            segments.clear().push(&self.bucket);
-            for part in key.split('/') {
-                // URL path construction silently drops dot segments.
-                if matches!(part, "." | "..") {
-                    return Err("invalid object key segment".into());
+        if url.cannot_be_a_base() {
+            return Err("invalid object store endpoint".into());
+        }
+        // SigV4 requires escaping even reserved bytes that URL path segments allow.
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut path = String::new();
+        for part in std::iter::once(self.bucket.as_str()).chain(key.split('/')) {
+            if matches!(part, "." | "..") {
+                return Err("invalid object key segment".into());
+            }
+            path.push('/');
+            for byte in part.bytes() {
+                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                    path.push(char::from(byte));
+                } else {
+                    path.push('%');
+                    path.push(char::from(HEX[usize::from(byte >> 4)]));
+                    path.push(char::from(HEX[usize::from(byte & 15)]));
                 }
-                segments.push(part);
             }
         }
+        url.set_path(&path);
         if self.aws_operation_query {
             let operation = match method {
                 Method::GET => "GetObject",
@@ -362,13 +385,10 @@ impl Store {
         path: &Path,
         expected_size: Option<u64>,
     ) -> Result<(), String> {
-        let (hash, size) = file_digest(path).await?;
+        let (file, hash, size) = open_upload(path).await?;
         if let Some(expected) = expected_size {
             check_copy_source(key, expected, &hash, size)?;
         }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| e.to_string())?;
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
         self.checked(
             self.request(Method::PUT, key, &hash)?
@@ -558,6 +578,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn upload_stream_keeps_hashed_file_across_posix_replacement() -> Result<(), String> {
+        use tokio::io::AsyncReadExt;
+        let (_cleanup, source, _) = crate::recovery::tests::verified_fixture().await;
+        let blob = format!("blobs/{}", digest(b"abc"));
+        let local = source.local.as_ref().ok_or("missing POSIX store")?;
+        let path = local.path(&blob, true)?;
+        let (mut file, hash, size) = open_upload(&path).await?;
+        source.put(&blob, b"abd".to_vec()).await?;
+        assert_eq!(source.get(&blob, 3).await?, b"abd");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(bytes, b"abc");
+        assert_eq!((hash, size), (digest(&bytes), 3));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn remote_copy_rejects_changed_local_bytes_before_put() -> Result<(), String> {
         let (_cleanup, source, _) = crate::recovery::tests::verified_fixture().await;
         let mut target = Store::new("https://storage.invalid", "", "bucket", "", "")?;
@@ -602,6 +641,22 @@ mod tests {
             header::HeaderValue::from_static("bytes 0-1/3"),
         );
         assert!(check_full_read(StatusCode::OK, &headers).is_err());
+    }
+
+    #[test]
+    fn signed_object_path_encodes_reserved_bytes_once() -> Result<(), String> {
+        let store = Store::new("https://storage.invalid", "", "bucket", "", "")?;
+        let request = store
+            .with_aws_operation_query()
+            .request(Method::GET, "dir//a+b: c/%2F/é-._~", &digest(b""))?
+            .build()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            request.url().path(),
+            "/bucket/dir//a%2Bb%3A%20c/%252F/%C3%A9-._~"
+        );
+        assert_eq!(request.url().query(), Some("x-id=GetObject"));
+        Ok(())
     }
 
     #[test]
