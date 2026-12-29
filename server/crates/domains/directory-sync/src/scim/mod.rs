@@ -63,13 +63,16 @@ pub struct UserRow {
     pub enabled: Option<bool>,
     pub created: String,
     pub updated: String,
+    /// Opaque sync boundary for the adapter's single text argument.
     pub updated_nano: String,
     pub updated_micros: i64,
 }
 
 pub fn user_row(row: &Row) -> Option<UserRow> {
+    let id: i64 = row.try_get(0).ok()?;
+    let updated: &str = row.try_get(12).ok()?;
     Some(UserRow {
-        id: row.try_get(0).ok()?,
+        id,
         external_id: row.try_get(1).ok()?,
         user_name: row.try_get(2).ok()?,
         email: row.try_get(3).ok()?,
@@ -81,7 +84,7 @@ pub fn user_row(row: &Row) -> Option<UserRow> {
         enabled: row.try_get(9).ok()?,
         created: row.try_get(10).ok()?,
         updated: row.try_get(11).ok()?,
-        updated_nano: row.try_get(12).ok()?,
+        updated_nano: format!("{updated}|{id}"),
         updated_micros: row.try_get(13).ok()?,
     })
 }
@@ -343,11 +346,15 @@ fn rfc3339nano(text: &str) -> Result<String, ()> {
 
 pub fn sync_token(source: i64, updated: &str) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let (stamp, id) = match updated.split_once('|') {
+        Some((stamp, id)) => (stamp, format!(",\"id\":{}", wire::quote(id))),
+        None => (updated, String::new()),
+    };
     URL_SAFE_NO_PAD.encode(
         format!(
-            "{{\"sourceId\":{},\"updatedAt\":{}}}",
+            "{{\"sourceId\":{},\"updatedAt\":{}{id}}}",
             wire::quote(&source.to_string()),
-            wire::quote(updated)
+            wire::quote(stamp)
         )
         .as_bytes(),
     )
@@ -366,10 +373,21 @@ pub fn decode_sync_token(token: &str, source: i64) -> Result<String, ()> {
         .get("updatedAt")
         .and_then(serde_json::Value::as_str)
         .ok_or(())?;
-    if map.len() != 2 || source <= 0 || source_id != source.to_string() {
+    if source <= 0 || source_id != source.to_string() {
         return Err(());
     }
-    rfc3339nano(updated)
+    let stamp = rfc3339nano(updated)?;
+    match (map.len(), map.get("id")) {
+        (2, None) => Ok(stamp),
+        (3, Some(serde_json::Value::String(raw))) => {
+            let id = raw.parse::<i64>().map_err(|_| ())?;
+            if id <= 0 || *raw != id.to_string() {
+                return Err(());
+            }
+            Ok(format!("{stamp}|{id}"))
+        }
+        _ => Err(()),
+    }
 }
 
 // ---- user writes ------------------------------------------------------------------
@@ -659,6 +677,29 @@ mod tests {
     }
 
     #[test]
+    fn sync_tokens_bind_a_canonical_tie_breaker_to_the_source() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let stamp = "2026-10-01T12:00:00.123456Z";
+        let cursor = format!("{stamp}|{}", i64::MAX);
+        let token = sync_token(7, &cursor);
+        assert_eq!(decode_sync_token(&token, 7), Ok(cursor));
+        assert_eq!(decode_sync_token(&token, 8), Err(()));
+        for id in ["", "0", "-1", "+1", "01", "1|2", "9223372036854775808"] {
+            let token = sync_token(7, &format!("{stamp}|{id}"));
+            assert_eq!(decode_sync_token(&token, 7), Err(()), "{id}");
+        }
+        for fields in [
+            r#""id":null"#,
+            r#""id":1"#,
+            r#""id":"1","id":"2""#,
+            r#""id":"1","extra":true"#,
+        ] {
+            let raw = format!(r#"{{"sourceId":"7","updatedAt":"{stamp}",{fields}}}"#);
+            assert_eq!(decode_sync_token(&URL_SAFE_NO_PAD.encode(raw), 7), Err(()));
+        }
+    }
+
+    #[test]
     fn sync_tokens_reject_ambiguous_fields_and_invalid_offsets() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         for raw in [
@@ -838,6 +879,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, 400);
         assert_eq!(err.scim_type, "invalidValue");
+        assert_eq!(err.detail, "Invalid value for active");
         assert_eq!(user.active, Some(true));
 
         // Empty list_json emits [] rather than null.

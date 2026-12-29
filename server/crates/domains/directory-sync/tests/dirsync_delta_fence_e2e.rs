@@ -171,6 +171,60 @@ const CREATE_SOURCE: &str = r#"
     RETURNING id, generation"#;
 
 #[tokio::test]
+async fn scim_delta_pages_resume_inside_a_timestamp_tie() -> Result<(), BoxError> {
+    use setjoin_directory_sync::{scim, sql::SCIM_USERS_SYNC_LIST};
+
+    let db = Db::for_case("scim_delta_tie").expect("requires conformance database");
+    let mut client = db.connect().await?;
+    let tx = client.transaction().await?;
+    let source: i64 = tx.query_one(CREATE_SOURCE, &[]).await?.get(0);
+    let domain: i64 = tx
+        .query_one(
+            "INSERT INTO domains(name,is_local) VALUES ('delta.example.org',true) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+    let mut ids = Vec::new();
+    for name in ["first", "second", "third"] {
+        let user: i64 = tx
+            .query_one(
+                "INSERT INTO users(username,domain_id,email,display_name,enabled,created_at,updated_at)
+                 VALUES ($1::text,$2,$1 || '@delta.example.org',$1,true,
+                         '2026-10-01T12:00:00Z','2026-10-01T12:00:00.123456Z')
+                 RETURNING id",
+                &[&name, &domain],
+            )
+            .await?
+            .get(0);
+        tx.execute(
+            "INSERT INTO user_identity_links(user_id,source_id,external_subject,purposes,state,link_method)
+             VALUES ($1,$2,$3,ARRAY['provision'],'active','hard_anchor')",
+            &[&user, &source, &name],
+        )
+        .await?;
+        ids.push(user);
+    }
+    let sql = SCIM_USERS_SYNC_LIST.sql;
+    let mut cursor = "2026-10-01T12:00:00.123455Z".to_owned();
+    for id in ids {
+        let row = tx.query_one(sql, &[&source, &cursor, &1_i64]).await?;
+        let user = scim::user_row(&row).expect("valid SCIM row");
+        assert_eq!(user.id, id);
+        let token = scim::sync_token(source, &user.updated_nano);
+        cursor = scim::decode_sync_token(&token, source).expect("valid SCIM cursor");
+    }
+    for boundary in [cursor.as_str(), "2026-10-01T12:00:00.123456Z"] {
+        assert!(tx
+            .query(sql, &[&source, &boundary, &1_i64])
+            .await?
+            .is_empty());
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ca_membership_cannot_grant_directory_access_at_the_same_group_id() -> Result<(), BoxError>
 {
     let Some(db) = Db::for_case("ad_group_namespace") else {

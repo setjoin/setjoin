@@ -72,6 +72,41 @@ async fn run(transport: Transport) {
 }
 
 #[tokio::test]
+async fn ad_unbound_usn_rescans_and_missing_controller_identity_blocks_resume() {
+    use setjoin_directory_sync::ad::{AdClient, ClientConfig};
+
+    trust();
+    let server = FakeLdap::start(Transport::Ldaps).await.unwrap();
+    let config = ClientConfig {
+        host: server.addr.ip().to_string(),
+        port: i64::from(server.addr.port()),
+        transport: "ldaps".into(),
+        base_dn: "dc=example,dc=test".into(),
+        bind_dn: "cn=svc".into(),
+        password: setjoin_directory_sync::ldap::new_uuid(),
+        subject_attribute: "objectGUID".into(),
+        ..Default::default()
+    };
+    server.set_credentials(&config.bind_dn, &config.password);
+    let client = AdClient::configured(&config).unwrap();
+    let (mut ldap, endpoint) = client.connect().await.unwrap();
+    endpoint.bind(&mut ldap).await.unwrap();
+    client.search_users(&mut ldap, 91).await.unwrap();
+    assert!(server
+        .log()
+        .iter()
+        .any(|line| line.contains("(uSNChanged>=0)")));
+    let before = server.log().len();
+    assert!(matches!(
+        client.search_users_with_checkpoint(&mut ldap, None).await,
+        Err(ClientError::Search(_))
+    ));
+    assert!(!server.log()[before..]
+        .iter()
+        .any(|line| line.contains("uSNChanged")));
+}
+
+#[tokio::test]
 async fn ldaps_paged_search_with_manager_subjects() {
     run(Transport::Ldaps).await;
 }

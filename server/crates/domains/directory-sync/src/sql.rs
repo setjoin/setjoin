@@ -514,7 +514,9 @@ pub const SCIM_USERS_SYNC_LIST: SqlContract = SqlContract {
         ", (extract(epoch FROM u.updated_at) * 1000000)::bigint ",
         "FROM user_identity_links l JOIN users u ON u.id=l.user_id ",
         "WHERE l.source_id=$1 AND l.state='active' AND 'provision'=ANY(l.purposes) AND NOT is_guest_account(u.id) ",
-        "AND u.updated_at > $2::text::timestamptz ORDER BY u.updated_at LIMIT $3"
+        "AND (u.updated_at, u.id) > (split_part($2::text, '|', 1)::timestamptz, ",
+        "COALESCE(NULLIF(split_part($2::text, '|', 2), '')::bigint, 9223372036854775807)) ",
+        "ORDER BY u.updated_at, u.id LIMIT $3"
     ),
     params: &[Type::INT8, Type::TEXT, Type::INT8],
     columns: SCIM_USER_COLS,

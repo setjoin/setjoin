@@ -59,6 +59,57 @@ pub struct AdUser {
     pub usn_changed: i64,
 }
 
+/// Persist both fields together under the source generation and batch lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdCheckpoint {
+    pub invocation_id: [u8; 16],
+    pub usn: i64,
+}
+
+fn resume_usn(
+    usn: i64,
+    saved: Option<[u8; 16]>,
+    live: Option<[u8; 16]>,
+) -> Result<i64, ClientError> {
+    if usn < 0 || saved == Some([0; 16]) || live == Some([0; 16]) {
+        return Err(ClientError::Search("AD: invalid USN checkpoint".into()));
+    }
+    // USNs are local to an invocation, including after a restore on the same host.
+    Ok(if saved.is_some() && saved == live {
+        usn
+    } else {
+        0
+    })
+}
+
+async fn base_attribute(ldap: &mut Ldap, dn: &str, name: &str) -> Result<SearchEntry, ClientError> {
+    let result = ldap
+        .with_timeout(TIMEOUT)
+        .with_search_options(SearchOptions::new().timelimit(30).sizelimit(1))
+        .search(dn, Scope::Base, "(objectClass=*)", vec![name])
+        .await
+        .map_err(|e| ClientError::Search(format!("AD controller lookup: {e}")))?;
+    let invalid = || ClientError::Search(format!("AD controller lookup: invalid {name}"));
+    if result.1.rc != 0 || result.0.len() != 1 {
+        return Err(invalid());
+    }
+    let entry = SearchEntry::construct(result.0.into_iter().next().ok_or_else(invalid)?);
+    validate_scalar(&entry, name)?;
+    Ok(entry)
+}
+
+async fn controller_invocation(ldap: &mut Ldap) -> Result<[u8; 16], ClientError> {
+    let root = base_attribute(ldap, "", "dsServiceName").await?;
+    let dn = first_value(&root, "dsServiceName");
+    if dn.trim().is_empty() {
+        return Err(ClientError::Search("AD: missing dsServiceName".into()));
+    }
+    let service = base_attribute(ldap, &dn, "invocationId").await?;
+    raw_value(&service, "invocationId")
+        .try_into()
+        .map_err(|_| ClientError::Search("AD: invalid invocationId".into()))
+}
+
 /// DNS SRV lookup of `_ldap._tcp.<domain>`: the targets in connection order,
 /// without port (Go always dials 636). The system resolver is the production
 /// implementation; tests inject their own.
@@ -358,9 +409,32 @@ impl AdClient {
         Err(ClientError::Connect("all AD servers unreachable".into()))
     }
 
-    /// Search every user changed at or after `cursor`, with manager anchors
-    /// resolved; also the highest `uSNChanged` seen.
+    /// Legacy USN-only checkpoints cannot prove which controller issued them.
     pub async fn search_users(
+        &self,
+        ldap: &mut Ldap,
+        cursor: i64,
+    ) -> Result<(Vec<AdUser>, i64), ClientError> {
+        self.search_since(ldap, resume_usn(cursor, None, None)?).await
+    }
+
+    /// Read the invocation on the bound connection used for the entire search.
+    pub async fn search_users_with_checkpoint(
+        &self,
+        ldap: &mut Ldap,
+        checkpoint: Option<AdCheckpoint>,
+    ) -> Result<(Vec<AdUser>, AdCheckpoint), ClientError> {
+        let invocation_id = controller_invocation(ldap).await?;
+        let cursor = resume_usn(
+            checkpoint.map_or(0, |c| c.usn),
+            checkpoint.map(|c| c.invocation_id),
+            Some(invocation_id),
+        )?;
+        let (users, usn) = self.search_since(ldap, cursor).await?;
+        Ok((users, AdCheckpoint { invocation_id, usn }))
+    }
+
+    async fn search_since(
         &self,
         ldap: &mut Ldap,
         cursor: i64,
@@ -376,7 +450,7 @@ impl AdClient {
             .map(str::to_owned)
             .collect();
         let mut users = vec![];
-        let mut max_usn = 0i64;
+        let mut max_usn = cursor;
         let entries = search_pages(ldap, &self.base_dn, &filter, attrs).await?;
         for entry in &entries {
             let (user, include) = user_from_entry(entry, &self.subject_attribute)?;
@@ -722,6 +796,18 @@ pub fn known_manager_subjects(users: &mut [AdUser]) -> (HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usn_checkpoint_only_resumes_on_the_same_controller_invocation() {
+        let dc = Some([1; 16]);
+        assert_eq!(resume_usn(91, dc, dc).unwrap(), 91);
+        assert_eq!(resume_usn(91, dc, Some([2; 16])).unwrap(), 0);
+        assert_eq!(resume_usn(91, None, None).unwrap(), 0);
+        assert_eq!(resume_usn(0, None, dc).unwrap(), 0);
+        assert!(resume_usn(-1, None, None).is_err());
+        assert!(resume_usn(91, Some([0; 16]), dc).is_err());
+        assert!(resume_usn(91, dc, Some([0; 16])).is_err());
+    }
 
     #[test]
     fn ambiguous_ad_anchor_cursor_and_disable_flag_abort_the_entry() {
