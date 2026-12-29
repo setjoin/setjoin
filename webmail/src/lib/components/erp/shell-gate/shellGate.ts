@@ -35,18 +35,31 @@ export type ErpShellView =
 
 type FieldCheck = (field?: string, descriptor?: PropertyDescriptor) => boolean;
 
+function readReference(value: object, field: string | number): unknown {
+	const result: unknown = Reflect.get(value, field);
+	// Svelte may wrap a nested value on first read. Its updated descriptor must agree.
+	const current = Object.getOwnPropertyDescriptor(value, field);
+	if (!current || !Object.hasOwn(current, 'value') || !Object.is(current.value, result)) {
+		throw new TypeError('ERP snapshot changed during read');
+	}
+	return result;
+}
+
 function ownField(value: unknown, field: string, observe?: FieldCheck): unknown {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
 	const descriptor = Object.getOwnPropertyDescriptor(value, field);
 	// A later getter can restore a temporary scope change before the final check.
 	observe?.(field, descriptor);
 	if (!descriptor) return undefined;
+	// Before binding capture, a getter could rewrite a revocation without leaving a trace.
+	if (descriptor.get && ['enabled', 'session', 'guest', 'bindings'].includes(field)) {
+		throw new TypeError('ERP snapshot requires a data property');
+	}
+	if (field === 'session' || field === 'bindings') return readReference(value, field);
 	const result: unknown = Reflect.get(value, field);
-	// Svelte can wrap session and bindings on read. Scalar data must agree with its descriptor.
-	const scalar = field !== 'session' && field !== 'bindings';
 	const changed = descriptor.get
 		? Object.getOwnPropertyDescriptor(value, field)?.get !== descriptor.get
-		: scalar && !Object.is(result, descriptor.value);
+		: !Object.is(result, descriptor.value);
 	if (changed) {
 		throw new TypeError('ERP snapshot changed during read');
 	}
@@ -124,7 +137,7 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 		const index = Number(key);
 		if (!Number.isInteger(index) || index < 0 || String(index) !== key) continue;
 		if (index >= length || !hasDataSlot(bindings, index)) return { state: 'unavailable' };
-		const binding: unknown = bindings[index];
+		const binding = readReference(bindings, index);
 		entries.push([index, binding, watchFields(binding, bindingFields)]);
 	}
 
@@ -163,7 +176,7 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 		return { state: 'unavailable' };
 	}
 	for (const [index, binding] of entries) {
-		if (!hasDataSlot(bindings, index) || !Object.is(bindings[index], binding)) {
+		if (!hasDataSlot(bindings, index) || !Object.is(readReference(bindings, index), binding)) {
 			return { state: 'unavailable' };
 		}
 	}

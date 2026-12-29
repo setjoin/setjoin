@@ -180,6 +180,47 @@ describe('security settings — mutation workflows', () => {
 		expect(offsets).toEqual(offset ? ['0', '1', '0'] : ['0', '0']);
 	});
 
+	it('keeps the failed-only filter removable when the last failure expires', async () => {
+		const filters: boolean[] = [];
+		installFetch(async url => {
+			if (!url.includes('/api/user/login-history')) return undefined as never;
+			const filtered = url.includes('outcome=failed');
+			filters.push(filtered);
+			const count = filters.length === 1 ? 1 : 0;
+			return json({
+				items: filtered ? [] : [{ id: filters.length, success: count === 0 }],
+				total: filtered ? 0 : 1,
+				failed_distinct: { count, locations: count, since: '2026-05-01T10:00:00Z' }
+			});
+		});
+		render(Page, { props: { initialTab: 'history' } });
+		await fireEvent.click(await screen.findByTestId('failed-only-toggle'));
+		await waitFor(() => expect(screen.queryByTestId('failed-summary')).toBeNull());
+		expect(screen.getByTestId('failed-only-toggle')).toBeChecked();
+		await fireEvent.click(screen.getByTestId('failed-only-toggle'));
+		expect(await screen.findByTestId('signin-row-3')).toBeVisible();
+		expect(filters).toEqual([false, true, false]);
+	});
+
+	it('rejects successful sign-ins in a failures-only response and retries with the filter intact', async () => {
+		let filteredReads = 0;
+		installFetch(async url => {
+			if (!url.includes('/api/user/login-history')) return undefined as never;
+			const mismatch = url.includes('outcome=failed') && ++filteredReads === 1;
+			return json({
+				items: [{ id: mismatch ? 2 : 1, success: mismatch }], total: 1,
+				failed_distinct: { count: 1, locations: 1, since: '2026-05-01T10:00:00Z' }
+			});
+		});
+		render(Page, { props: { initialTab: 'history' } });
+		await fireEvent.click(await screen.findByTestId('failed-only-toggle'));
+		const error = await screen.findByTestId('signins-error');
+		expect(screen.queryByTestId('signin-row-2')).toBeNull();
+		await fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByTestId('signin-row-1')).toBeVisible();
+		expect(filteredReads).toBe(2);
+	});
+
 	it('rejects malformed success envelopes and never substitutes an empty list or factor', async () => {
 		installFetch(async (url) => {
 			if (url.endsWith('/api/user/security-score')) return json(null);

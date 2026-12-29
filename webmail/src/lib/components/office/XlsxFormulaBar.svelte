@@ -97,7 +97,9 @@
 	let results: HTMLDivElement | undefined;
 	let locked = $derived(readOnly || revoked);
 	// Reset even when the next cell has identical text or access changes mid-edit.
-	let source = $derived({ cell: revoked ? '' : activeCell, text: revoked ? '' : formula, locked });
+	const sourceCell = $derived(revoked ? '' : activeCell);
+	const sourceText = $derived(revoked ? '' : formula);
+	let source = $derived({ cell: sourceCell, text: sourceText, locked });
 	let address = $derived(source.cell);
 	let draft = $derived(source.text);
 	let addressError = $state(false);

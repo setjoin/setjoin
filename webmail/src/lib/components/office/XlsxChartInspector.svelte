@@ -138,7 +138,9 @@
 		(chart.axis !== null && (typeof chart.axis?.min !== 'number' || typeof chart.axis?.max !== 'number'))));
 	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend) ||
 		invalidSeries || invalidMetadata));
-	let draft = $derived(createDraft(revoked || unsupported ? undefined : chart, readOnly || revoked || unsupported));
+	const chartSource = $derived(revoked || unsupported ? undefined : chart);
+	const chartLocked = $derived(readOnly || revoked || unsupported);
+	let draft = $derived(createDraft(chartSource, chartLocked));
 	let disabled = $derived(draft.locked || draft.saving);
 	let pie = $derived(draft.type === 'pie');
 	let manual = $derived(!pie && !draft.auto);

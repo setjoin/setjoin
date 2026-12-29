@@ -154,6 +154,15 @@ describe('T39 — least privilege and audit', () => {
 		expect(reviewDirectoryChange({ ...operator, domains }, role).state).toBe('blocked');
 	});
 
+	it('does not treat malformed role permissions as a reviewed empty list', () => {
+		const decision = { ...audit, state: 'confirm', reviewed: review({ ...role, before: [] }) } as const;
+		for (const value of ['', null]) {
+			const permissions = value as unknown as readonly string[];
+			expect(confirmDirectoryChange(operator, { ...role, before: permissions }, decision).state).toBe('blocked');
+			expect(reviewDirectoryChange(operator, { ...role, after: permissions }).state).toBe('blocked');
+		}
+	});
+
 	it('blocks a reviewed role edit when protection flags are no longer explicit', () => {
 		const decision = { ...audit, state: 'confirm', reviewed: review(role) } as const;
 		for (const field of ['builtin', 'affectsActor'] as const) {

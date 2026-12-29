@@ -212,6 +212,27 @@ describe('XLSX print area and PDF export', () => {
 		}));
 	});
 
+	it('keeps whole-sheet approval across selection changes but requires review of a new check', async () => {
+		const { rerender, submit } = show({ formulaErrors: ['#REF!'] });
+		await fireEvent.click(acknowledge());
+		await rerender({ selection: 'B2' });
+		expect(acknowledge()).toBeChecked();
+		expect(submit).toBeEnabled();
+		await rerender({ formulaErrors: ['#REF!'] });
+		expect(acknowledge()).not.toBeChecked();
+		expect(submit).toBeDisabled();
+	});
+
+	it('blocks export when the formula check has a missing result', async () => {
+		const formulaErrors = ['#REF!'];
+		Reflect.deleteProperty(formulaErrors, 0);
+		const { form, submit, onExport } = show({ formulaErrors });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for the formula check');
+		expect(submit).toBeDisabled();
+		await fireEvent.submit(form);
+		expect(onExport).not.toHaveBeenCalled();
+	});
+
 	it('displays only recognized codes and clears approval when access changes', async () => {
 		const { rerender, submit, form, onExport, onCancel } = show({
 			formulaErrors: ['#REF!', '#DIV/0!', ' #spill! ', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#REF!', 'sensitive cell content']

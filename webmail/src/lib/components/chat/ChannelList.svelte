@@ -150,8 +150,7 @@
 			if (isFederatedOrExternal(c)) continue;
 			for (const id of counterpartIds(c)) ids.add(id);
 		}
-		if (ids.size === 0) return;
-		const result = await chatApi.getPresence([...ids]);
+		const result: Record<string, boolean> = ids.size ? await chatApi.getPresence([...ids]) : {};
 		if (revision !== presenceRevision || generation !== $authGeneration) return;
 		const next: Record<number, boolean> = {};
 		const mapped: Record<number, LocalPresence> = {};

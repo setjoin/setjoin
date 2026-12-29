@@ -35,6 +35,11 @@
 	$effect(() => {
 		renderedDraft = draft;
 	});
+
+	function updateDraft(patch: Partial<ReturnType<typeof blank>>) {
+		if (enabled === true && draft === renderedDraft) Object.assign(draft, patch);
+	}
+
 	const result = $derived.by(() => {
 		const { label, key, type, required, trigger, action } = draft;
 		const field = { label, key, type, required, workflow: trigger === 'none' ? null : { trigger, action } };
@@ -130,23 +135,29 @@
 				<form onsubmit={submit} novalidate>
 					<div class="controls">
 						<Input
-							id={uid + '-label'} label={labels.label} bind:value={draft.label}
+							id={uid + '-label'} label={labels.label}
+							bind:value={() => draft.label, (label: string) => updateDraft({ label })}
 							error={error === 'invalidLabel' ? labels[error] : undefined} required
 						/>
 						<Input
-							id={uid + '-key'} label={labels.key} bind:value={draft.key} mono required spellcheck={false}
+							id={uid + '-key'} label={labels.key} mono required spellcheck={false}
+							bind:value={() => draft.key, (key: string) => updateDraft({ key })}
 							hint={labels.keyHint}
 							error={error === 'invalidKey' || error === 'duplicateKey' ? labels[error] : undefined}
 						/>
 						<Select
-							label={labels.type} bind:value={draft.type}
+							label={labels.type} bind:value={() => draft.type, (type: string) => updateDraft({ type })}
 							options={fieldTypes.map((value) => ({ value, label: labels[value] }))}
 						/>
 					</div>
-					<Checkbox label={labels.required} bind:checked={draft.required} />
+					<Checkbox
+						label={labels.required}
+						bind:checked={() => draft.required, (required: boolean) => updateDraft({ required })}
+					/>
 					<div class="controls">
 						<Select
-							label={labels.trigger} bind:value={draft.trigger}
+							label={labels.trigger}
+							bind:value={() => draft.trigger, (trigger: string) => updateDraft({ trigger })}
 							options={[
 								{ value: 'none', label: labels.none },
 								...triggers.map((value) => ({ value, label: labels[value] }))
@@ -154,7 +165,8 @@
 						/>
 						{#if draft.trigger !== 'none'}
 							<Select
-								label={labels.action} bind:value={draft.action}
+								label={labels.action}
+								bind:value={() => draft.action, (action: string) => updateDraft({ action })}
 								options={actions.map((value) => ({ value, label: labels[value] }))}
 							/>
 						{/if}

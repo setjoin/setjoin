@@ -84,8 +84,11 @@ type Root = { field: 'source' | 'chartValues' | 'chartCategories'; range: Range 
 function checkDependencies(
 	workbook: PivotWorkbook, source: string, output: Range, roots: readonly Root[]
 ): { field: Root['field']; code: 'circular' | 'precedent' } | null {
-	const nodes = (workbook.dependencies ?? []).map(link => ({
-		range: resolve(link.output, workbook.sheets), inputs: link.inputs, visiting: false, done: false
+	if (workbook.dependencies !== undefined && !Array.isArray(workbook.dependencies)) {
+		return { field: 'source', code: 'precedent' };
+	}
+	const nodes = Array.from(workbook.dependencies ?? [], link => ({
+		range: resolve(link?.output, workbook.sheets), inputs: link?.inputs, visiting: false, done: false
 	}));
 	if (nodes.some(node => !node.range)) return { field: 'source', code: 'precedent' };
 	nodes.push({ range: output, inputs: [source], visiting: false, done: false });
@@ -115,6 +118,7 @@ function checkDependencies(
 		const node = next.value;
 		if (node.done) continue;
 		if (node.visiting) return { field, code: 'circular' };
+		if (!Array.isArray(node.inputs)) return { field, code: 'precedent' };
 		const inputs: Range[] = [];
 		for (const ref of node.inputs) {
 			const input = resolve(ref, workbook.sheets);

@@ -157,6 +157,23 @@ describe('T59 and T64 – run receipts', () => {
 		}
 	});
 
+	it('keeps the tracked run locked after a poll without a usable run ID', () => {
+		const initial = emptyRuns('scan');
+		const running = receiveRuns(initial, 1, first, { type: 'list', rows: [scan] });
+		for (const row of [null as unknown as typeof scan, { ...scan, id: 0 }]) {
+			const poll = { type: 'poll', row } as const;
+			expect(receiveRuns(initial, 3, later, poll)).toBe(initial);
+			for (const at of [later, 'invalid']) {
+				const interrupted = receiveRuns(running, 3, at, poll);
+				expect(runView(interrupted, null, true, context)).toMatchObject({
+					pollId: scan.id, interrupted: true, recheck: true, canStart: false
+				});
+				expect(receiveRuns(interrupted, 2, later, { type: 'poll', row: { ...scan, status: 'completed' } }))
+					.toBe(interrupted);
+			}
+		}
+	});
+
 	it('does not treat an unknown backup status as a terminal result', () => {
 		const running = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [backup] });
 		const row = { ...backup, status: 'unknown' } as unknown as typeof backup;

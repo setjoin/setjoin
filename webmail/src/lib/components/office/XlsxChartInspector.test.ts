@@ -313,12 +313,14 @@ describe('XlsxChartInspector', () => {
 	});
 
 	it('blocks duplicate saves and retains edits after a failed save', async () => {
-		const { onSave } = setup();
+		const { onSave, rerender } = setup();
 		let fail!: () => void;
 		onSave.mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = () => reject(new Error()); }));
 		await edit('Title', 'Revised');
 		await fireEvent.click(button('Save chart'));
 		expect(button('Save chart')).toBeDisabled();
+		await rerender({ readRange: () => [2, 3, 4] });
+		expect(field('Title')).toHaveValue('Revised');
 		expect(field('Title')).toBeDisabled();
 		await fireEvent.click(button('Save chart'));
 		expect(onSave).toHaveBeenCalledOnce();

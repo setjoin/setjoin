@@ -70,6 +70,7 @@
 	let saving = $state(false);
 	let feedbackFor = $state.raw<AddinCatalogEntry | null>(null);
 	let prevKey = '';
+	let prevStatus: ApprovalStatus;
 	let notice = $state('');
 	let error = $state('');
 
@@ -100,9 +101,11 @@
 
 	$effect(() => {
 		const subject = feedbackFor;
-		if (subject && (!canManage || !addins.some(item =>
-			item.id === subject.id && reviewKey(item) === prevKey
-		))) {
+		const current = subject && canManage && addins.find(item => item.id === subject.id && reviewKey(item) === prevKey);
+		const expected = subject?.status === 'approved' ? 'revoked' : 'approved';
+		if (current && current.status === expected) {
+			prevStatus = expected;
+		} else if (subject && (!current || current.status !== prevStatus)) {
 			feedbackFor = null;
 			prevKey = '';
 			notice = '';
@@ -130,6 +133,7 @@
 		review = null;
 		saving = true;
 		prevKey = reviewKey(entry);
+		prevStatus = entry.status;
 		feedbackFor = entry;
 		notice = `Saving decision for ${entry.name}…`;
 		void restoreFocus();

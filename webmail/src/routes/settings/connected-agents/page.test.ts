@@ -356,6 +356,16 @@ describe('Settings -> Connected Agents page', () => {
 		expect(mocks.httpRequest).not.toHaveBeenCalled();
 	});
 
+	it.each(['initializing', 'signed out', 'missing user', 'guest'])('withholds grant creation while %s with cached capabilities', state => {
+		if (state === 'initializing') mocks.authInitializing.set(true);
+		if (state === 'signed out') mocks.authenticated.set(false);
+		if (state === 'missing user') mocks.user.set(null);
+		if (state === 'guest') mocks.user.update(u => u && { ...u, accountType: 'guest' });
+		render(ConnectedAgentsPage);
+		expect(screen.queryByTestId('agent-grant-create-form')).toBeNull();
+		expect(mocks.httpRequest).not.toHaveBeenCalled();
+	});
+
 	it('loads grants, live pending confirmation links, and read-only audit log without delete controls', async () => {
 		mocks.httpRequest.mockImplementation(async (path: string) => {
 			if (path.startsWith('/api/v1/agent/grants')) {
@@ -384,6 +394,45 @@ describe('Settings -> Connected Agents page', () => {
 		// Personal agent_audit_log viewer is strictly read-only: zero delete/purge buttons.
 		const auditSection = screen.getByTestId('agent-audit-section');
 		expect(within(auditSection).queryByRole('button', { name: /delete|clear|purge|remove/i })).toBeNull();
+	});
+
+	it.each(['account', 'generation'])('retires private rows and grant options on a changed %s', async change => {
+		const next = Promise.withResolvers<Response>();
+		let switched = false;
+		let grantReads = 0;
+		mocks.httpRequest.mockImplementation(async (path: string) => {
+			if (path.startsWith('/api/v1/agent/grants')) {
+				grantReads++;
+				return switched ? next.promise : jsonResponse({ grants: [ACTIVE_GRANT], policy: POLICY });
+			}
+			if (path.startsWith('/api/v1/agent/actions')) {
+				return jsonResponse(switched ? { actions: [], pendingCount: 0 } : { actions: [PENDING_ACTION], pendingCount: 1 });
+			}
+			if (path.startsWith('/api/v1/agent/audit')) {
+				if (switched) throw new Error('activity unavailable');
+				return jsonResponse({ entries: [AUDIT_ENTRY] });
+			}
+			return jsonResponse({}, 404);
+		});
+		render(ConnectedAgentsPage);
+		const grant = await screen.findByTestId(`agent-grant-row-${ACTIVE_GRANT.id}`);
+		const audit = screen.getByTestId(`agent-audit-row-${AUDIT_ENTRY.id}`);
+		const pending = screen.getByTestId(`agent-pending-row-${PENDING_ACTION.actionId}`);
+		await fireEvent.input(screen.getByTestId('agent-grant-name-input'), { target: { value: 'Private draft' } });
+		const delegated = () => within(screen.getByTestId('agent-grant-delegated-wrap')).getByRole('checkbox');
+		await fireEvent.click(delegated());
+		expect(delegated()).toBeChecked();
+		switched = true;
+		if (change === 'account') mocks.user.update(u => u && { ...u, userId: 102, email: 'other@example.test' });
+		else mocks.authGeneration.set(2);
+		await waitFor(() => expect(grantReads).toBe(2));
+		for (const row of [grant, audit, pending]) expect(row).not.toBeInTheDocument();
+		next.resolve(jsonResponse({ grants: [], policy: POLICY }));
+		expect(await screen.findByTestId('agent-audit-error')).toBeVisible();
+		expect(screen.queryByTestId('agent-audit-last-success')).toBeNull();
+		expect(screen.queryByTestId(`agent-audit-row-${AUDIT_ENTRY.id}`)).toBeNull();
+		expect(screen.getByTestId('agent-grant-name-input')).toHaveValue('');
+		expect(delegated()).not.toBeChecked();
 	});
 
 	it('does not infer review authority from pending payloads or the agent access switch', async () => {
@@ -577,6 +626,21 @@ describe('Settings -> Connected Agents page', () => {
 		await waitFor(() => {
 			expect(screen.queryByTestId('agent-grant-token-reveal')).toBeNull();
 		});
+	});
+
+	it('requires explicit selection when the policy only offers write access', async () => {
+		const policy = { ...POLICY, maxScopes: ['drive:write_local'] };
+		mocks.httpRequest.mockImplementation(async (path: string) => {
+			if (path.startsWith('/api/v1/agent/grants')) return jsonResponse({ grants: [], policy });
+			if (path.startsWith('/api/v1/agent/actions')) return jsonResponse({ actions: [], pendingCount: 0 });
+			return jsonResponse({ entries: [] });
+		});
+		render(ConnectedAgentsPage);
+		await screen.findByTestId('agent-audit-empty');
+		expect(screen.getByRole('checkbox', { name: /drive:write_local/ })).not.toBeChecked();
+		await fireEvent.input(screen.getByTestId('agent-grant-name-input'), { target: { value: 'Writer' } });
+		await fireEvent.click(screen.getByTestId('agent-grant-create-submit'));
+		expect(mocks.httpRequest.mock.calls.some(([, opts]) => opts?.method === 'POST')).toBe(false);
 	});
 
 	it('labels available scopes with both localized actions and raw identifiers, leaving unknown scopes raw', async () => {
@@ -828,6 +892,24 @@ describe('Settings -> Connected Agents page', () => {
 		expect(requests.filter((p) => p.startsWith('/api/v1/agent/grants')).length).toBe(grantsBefore);
 		expect(requests.filter((p) => p.startsWith('/api/v1/agent/audit')).length).toBe(auditBefore + 1);
 		expect(screen.queryByText('No recent agent activity recorded.')).toBeNull();
+	});
+
+	it.each([
+		{ reason: 'missing list', body: {} },
+		{ reason: 'invalid targets', body: { entries: [{ ...AUDIT_ENTRY, targetIds: null }] } },
+		{ reason: 'duplicate ID', body: { entries: [AUDIT_ENTRY, AUDIT_ENTRY] } }
+	])('rejects malformed activity ($reason) without showing a verified empty list', async ({ body }) => {
+		let reads = 0;
+		mocks.httpRequest.mockImplementation(async (path: string) => {
+			if (path.startsWith('/api/v1/agent/grants')) return jsonResponse({ grants: [], policy: POLICY });
+			if (path.startsWith('/api/v1/agent/actions')) return jsonResponse({ actions: [], pendingCount: 0 });
+			return jsonResponse(++reads === 1 ? body : { entries: [] });
+		});
+		render(ConnectedAgentsPage);
+		expect(await screen.findByTestId('agent-audit-error')).toBeVisible();
+		expect(screen.queryByTestId('agent-audit-empty')).toBeNull();
+		await fireEvent.click(screen.getByTestId('agent-audit-retry'));
+		expect(await screen.findByTestId('agent-audit-empty')).toBeVisible();
 	});
 
 	it('uses the empty-activity copy only after a successful empty read, not after a transport failure', async () => {

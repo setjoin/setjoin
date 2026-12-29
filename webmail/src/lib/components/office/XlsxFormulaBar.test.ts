@@ -97,6 +97,15 @@ describe('XLSX formula bar', () => {
 		expect(onCommit).not.toHaveBeenCalled();
 	});
 
+	it('keeps an uncommitted edit when only the workbook diagnostic changes', async () => {
+		const { editor, commit, onCommit, rerender } = setup({ formulaError: '#REF!' });
+		await input(editor, '=100');
+		await rerender({ formulaError: null });
+		expect(editor).toHaveValue('=100');
+		await fireEvent.click(commit);
+		expect(onCommit).toHaveBeenCalledExactlyOnceWith('=100', 'D4');
+	});
+
 	it('links local validation and workbook errors to the formula field', async () => {
 		const { editor, onCommit, rerender } = setup();
 		for (const value of ['= ', '=SUM(A1', '=)("x")', '="open', '=' + '1'.repeat(8192)]) {

@@ -102,6 +102,22 @@ describe('sales order confirmation', () => {
 		});
 	});
 
+	it('rejects a same-length replacement of an already reviewed line below cost', () => {
+		const lines = order.lines.map(line => ({ ...line }));
+		const [first, second] = lines;
+		lines[1] = {
+			...second,
+			get unitPriceMinor() {
+				lines[0] = { ...first, unitPriceMinor: first.unitCostMinor - 1 };
+				return second.unitPriceMinor;
+			}
+		};
+		expect(reviewSalesOrder({ ...draft, order: { ...order, lines } })).toEqual({
+			result: { state: 'invalid', review: null, request: null },
+			confirmationKey: null
+		});
+	});
+
 	it('checks the cost floor against the same price it validated', () => {
 		let reads = 0;
 		const line = {

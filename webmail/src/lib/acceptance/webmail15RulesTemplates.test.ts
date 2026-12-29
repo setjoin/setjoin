@@ -102,6 +102,13 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 		});
 	}
 
+	it('does not replace a quick step with a template sharing its ID', () => {
+		const current = { ...editor(template, template), rows: [{ ...step, id: template.id }] };
+		const request = { operation: 'save', id: template.id } as const;
+		expect(simulateChange(current, request, { ...request, kind: 'template', ok: true }))
+			.toMatchObject({ result: 'blocked', editor: current });
+	});
+
 	it('blocks deletion when the editor cannot verify the full list', () => {
 		const rows = [template];
 		rows.length = 2;

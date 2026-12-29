@@ -140,6 +140,16 @@ describe('PPTX media and narration', () => {
 		expect(onSave).toHaveBeenCalledExactlyOnceWith(42, [{ ...audio, startMs: 1000 }, { ...video, volume: 100000 }]);
 	});
 
+	it('keeps a volume repair when the host republishes the same nonfinite value', async () => {
+		const clip = { ...audio, startMs: -0, volume: Number.NaN };
+		const { rerender, onSave } = setup({ clips: [clip] });
+		await input(screen.getByRole('slider'), '40000');
+		expect(button('Save changes')).toBeEnabled();
+		await rerender({ clips: [{ ...clip, startMs: 0 }] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(42, [{ ...audio, volume: 40000 }]);
+	});
+
 	it('preserves individual edits while switching clips and saves exact source units', async () => {
 		const { onSave } = setup();
 		await input(trim('start'), '0.125');

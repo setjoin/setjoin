@@ -237,6 +237,23 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			.toMatchObject({ outcome: 'unconfirmed', failed: null, canSubmit: false });
 	});
 
+	it('withholds malformed import failures without projecting raw data into the receipt', () => {
+		const reply = { ...upload, outcome: 'confirmed', imported: 2 } as const;
+		for (const failure of [
+			{ index: -1, error: secret }, { index: 0.5, error: secret },
+			{ index: Number.MAX_SAFE_INTEGER + 1, error: secret },
+			{ index: secret as unknown as number, error: secret }, { error: null as unknown as string }
+		]) {
+			const result = mailboxTransfer({ ...dialog, reply: { ...reply, failed: [failure] } });
+			expect(result).toMatchObject({
+				outcome: 'unconfirmed', imported: null, failed: null, failures: null, file: choice.file, canSubmit: false
+			});
+			expect(JSON.stringify(result)).not.toContain(secret);
+		}
+		expect(mailboxTransfer({ ...dialog, reply: { ...reply, failed: [{ error: secret }] } }))
+			.toMatchObject({ outcome: 'partial', failures: [{ index: null, reason: 'import-failed' }] });
+	});
+
 	it('checks whole-mailbox export samples without inferring completeness from a download', () => {
 		const input = { ...dialog, choice: { kind: 'export', format: 'eml' } } as const;
 		const reply = { ...captured, kind: 'export', outcome: 'confirmed' } as const;
@@ -244,6 +261,8 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			exportFormat: 'eml', exportScope: 'whole-mailbox', sampleOwnership: 'unknown', completeExportVerified: false
 		});
 		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: [2, 2] } }).sampleOwnership).toBe('matched');
+		const scalar = '2' as unknown as readonly number[];
+		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: scalar } }).sampleOwnership).toBe('unknown');
 		const incomplete = [2];
 		incomplete.length = 2;
 		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: incomplete } }))

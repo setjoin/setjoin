@@ -42,7 +42,15 @@
 	const pollResults = $derived.by(() => {
 		if (pollId == null) return undefined;
 		const result = chatStore.pollResultsByPollId[pollId];
-		return result?.pollId === pollId ? result : undefined;
+		if (result?.pollId !== pollId || typeof result.closed !== 'boolean' || typeof result.multi !== 'boolean' ||
+			!Array.isArray(result.options) || !result.options.length) return undefined;
+		const seen = new SvelteSet<number>();
+		for (const opt of result.options) {
+			if (!opt || !Number.isSafeInteger(opt.optionId) || opt.optionId < 1 || seen.has(opt.optionId) ||
+				!Array.isArray(opt.voters)) return undefined;
+			seen.add(opt.optionId);
+		}
+		return result;
 	});
 	let canClosePoll = $derived(isMine || canModerate);
 	const groupId = $props.id();

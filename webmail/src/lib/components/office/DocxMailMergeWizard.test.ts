@@ -307,6 +307,14 @@ describe('DOCX mail merge', () => {
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
+	it('keeps preview disabled when the only source entry is missing', () => {
+		const sources = [csv];
+		Reflect.deleteProperty(sources, 0);
+		setup(approved, sources);
+		expect(screen.getByRole('status')).toHaveTextContent('No CSV or XLSX');
+		expect(button('Preview recipients')).toBeDisabled();
+	});
+
 	it('blocks a missing header before matching columns', () => {
 		const headers = [...csv.headers];
 		Reflect.deleteProperty(headers, 1);
@@ -577,6 +585,17 @@ describe('DOCX mail merge', () => {
 		await rerender({ revoked: true });
 		expect(screen.queryByRole('progressbar')).toBeNull();
 		expect(screen.queryByText('ben@example.org')).toBeNull();
+	});
+
+	it('keeps missing receipt slots unresolved without losing other receipts', async () => {
+		const { rerender } = setup();
+		await dispatch();
+		const receipts = [...running.receipts];
+		Reflect.deleteProperty(receipts, 0);
+		await rerender({ batch: { ...running, receipts } });
+		expect(screen.getByRole('status')).toHaveTextContent('Running · 1 of 2 resolved');
+		expect(screen.getByRole('row', { name: /ben@example.org/ })).toHaveTextContent('Awaiting receipt');
+		expect(screen.getByRole('row', { name: /ada@example.org/ })).toHaveTextContent('Succeeded');
 	});
 
 	it('keeps conflicting receipts unresolved in either order and accepts identical replays', async () => {

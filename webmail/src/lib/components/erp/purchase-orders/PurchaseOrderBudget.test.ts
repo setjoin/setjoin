@@ -110,6 +110,26 @@ describe('purchase order budget preview', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
+	it('refreshes the matrix and status together when an edit reads a newer policy', async () => {
+		let reviewer = { approverUserId: 9, approverName: 'Lin' };
+		const livePolicy = {
+			...policy,
+			get tiers() {
+				return [{ upToMinor: 125_000n, ...reviewer }];
+			}
+		};
+		render(PurchaseOrderBudget, {
+			props: { ...context, policy: livePolicy, initialTotal: '600' }
+		});
+		expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Lin');
+
+		reviewer = { approverUserId: 8, approverName: 'Morgan' };
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '601' } });
+		expect(screen.getByRole('status')).toHaveTextContent(/Morgan.*649\.00/);
+		expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Morgan');
+		expect(screen.queryByText('Lin')).toBeNull();
+	});
+
 	it('preserves edits across equivalent policy refreshes and rechecks the current reviewer', async () => {
 		const { rerender } = render(PurchaseOrderBudget, {
 			props: { ...context, policy, initialTotal: '20' }

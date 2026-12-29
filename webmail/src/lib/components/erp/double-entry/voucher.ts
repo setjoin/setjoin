@@ -59,13 +59,24 @@ export function hasLineFields(lines: readonly VoucherLine[]) {
 	return true;
 }
 
+export function snapshotLines(lines: readonly VoucherLine[]) {
+	if (!hasLineFields(lines)) return null;
+	// Only the checked indices belong to the voucher. A supplied map or iterator can return other rows.
+	return Array.from({ length: lines.length }, (_, index) => lines[index]);
+}
+
 function minorUnits(text: string): bigint | null {
 	if (text === '') return 0n;
 	return typeof text === 'string' && /^[0-9]+$/.test(text) ? BigInt(text) : null;
 }
 
 export function validateVoucher(lines: readonly VoucherLine[]) {
-	if (!hasLineFields(lines)) return { valid: false, issues: [], totals: null };
+	const rows = snapshotLines(lines);
+	if (!rows) return { valid: false, issues: [], totals: null };
+	return validateRows(rows);
+}
+
+function validateRows(lines: readonly VoucherLine[]) {
 	let debit = 0n;
 	let credit = 0n;
 	let invalidAmount = false;
@@ -100,11 +111,13 @@ export function previewReversal(voucher: Voucher, method: ReversalMethod) {
 		return null;
 	}
 	if (validateVoucherHeader(voucher) === null) return null;
-	const { valid, totals } = validateVoucher(voucher.lines);
+	const rows = snapshotLines(voucher.lines);
+	if (!rows) return null;
+	const { valid, totals } = validateRows(rows);
 	if (!valid || !totals) return null;
 
 	const red = method === 'red-storno';
-	const lines = voucher.lines.map(({ account, debit, credit }) => ({
+	const lines = rows.map(({ account, debit, credit }) => ({
 		account,
 		debit: String(red ? -BigInt(debit) : BigInt(credit)),
 		credit: String(red ? -BigInt(credit) : BigInt(debit))

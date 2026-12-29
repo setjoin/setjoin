@@ -733,6 +733,16 @@ describe('Composer — A3 QoL Task 15: voice recording', () => {
 });
 
 describe('Composer — A3 QoL Task 15: poll creation ("+" menu)', () => {
+	it('blocks channel-wide poll creation from a thread reply', async () => {
+		const { component } = render(Composer, { channelId: 1, parentId: 9 });
+		await fireEvent.click(screen.getByLabelText('Add to message'));
+		expect(screen.getByRole('menuitem', { name: 'Create poll' })).toBeDisabled();
+		component.openPollDialog();
+		await tick();
+		expect(screen.queryByText('Create a poll')).toBeNull();
+		expect(createPoll).not.toHaveBeenCalled();
+	});
+
 	it('prevents a second poll submission until the first settles', async () => {
 		const request = Promise.withResolvers<void>();
 		createPoll.mockReturnValueOnce(request.promise);

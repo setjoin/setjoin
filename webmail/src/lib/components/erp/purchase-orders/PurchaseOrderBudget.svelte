@@ -5,25 +5,25 @@
 	import { Card, Input } from '$lib/components/ui';
 	import { locale, localeCode, t } from '$lib/i18n';
 	import { messages } from './messages';
-	import { validatePurchaseOrder, type PurchaseOrderContext } from './purchaseOrder';
+	import { purchaseOrderPreview, type PurchaseOrderContext } from './purchaseOrder';
 
 	interface Props extends PurchaseOrderContext {
 		initialTotal?: string;
 	}
 
 	let {
-		enabled = false, activeCompanyId, authenticatedUserId, revoked, policy, initialTotal = ''
+		enabled = false, activeCompanyId, authenticatedUserId, revoked, policy: livePolicy, initialTotal = ''
 	}: Props = $props();
 
-	const context = $derived({ enabled, activeCompanyId, authenticatedUserId, revoked, policy });
 	let total = $state(untrack(() => singleLineTotal(initialTotal)));
-	const check = $derived(validatePurchaseOrder({ ...context, total }));
+	const { policy, check } = $derived(purchaseOrderPreview({
+		enabled, activeCompanyId, authenticatedUserId, revoked, policy: livePolicy, total
+	}));
 	const copy = $derived(messages[$locale]);
 	const statusId = $props.id();
 	const invalid = $derived(check.status === 'invalidAmount' || check.status === 'overBudget');
-	const available = $derived(
-		check.status !== 'disabled' && check.status !== 'revoked' && check.status !== 'invalidPolicy'
-	);
+	const currencyCode = $derived(policy?.currency);
+	const asOfMs = $derived(policy?.asOfMs);
 
 	// A single-line input strips CR and LF, which can join two amounts into one.
 	function singleLineTotal(text: string): string {
@@ -52,24 +52,24 @@
 	// Seed only the original authorized draft. Never replay it when access returns.
 	let prevKey: string | null | undefined;
 	$effect.pre(() => {
-		const key = available ? JSON.stringify([activeCompanyId, authenticatedUserId, policy?.currency]) : null;
+		const key = currencyCode ? JSON.stringify([activeCompanyId, authenticatedUserId, currencyCode]) : null;
 		if (key === prevKey) return;
 		if (key === null || prevKey !== undefined) total = '';
 		prevKey = key;
 	});
 
 	const display = $derived.by(() => {
-		if (!policy || !available) return null;
+		if (!currencyCode || asOfMs === undefined) return null;
 		// localeCode() reads the store synchronously. Subscribe for live switches as well.
 		void $locale;
 		const date = new Intl.DateTimeFormat(localeCode(), {
 			timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
 		});
 		const currency = new Intl.NumberFormat(localeCode(), {
-			style: 'currency', currency: policy.currency, currencyDisplay: 'code'
+			style: 'currency', currency: currencyCode, currencyDisplay: 'code'
 		});
 		return {
-			asOf: date.format(policy.asOfMs),
+			asOf: date.format(asOfMs),
 			money(minor: bigint): string {
 				const cents = minor % 100n;
 				return currency.formatToParts(minor / 100n)

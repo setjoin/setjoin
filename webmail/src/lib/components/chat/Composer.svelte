@@ -364,13 +364,14 @@
 	let pollOptions = $state<string[]>(['', '']);
 	let pollMulti = $state(false);
 	let creatingPoll = $state(false);
-	let canSubmitPoll = $derived(!disabled && !noAttachments && !creatingPoll && pollQuestion.trim().length > 0 && pollOptions.filter((o) => o.trim().length > 0).length >= 2);
+	const canCreatePoll = $derived(parentId == null && !disabled && !noAttachments && !creatingPoll);
+	let canSubmitPoll = $derived(canCreatePoll && pollQuestion.trim().length > 0 && pollOptions.filter((o) => o.trim().length > 0).length >= 2);
 
 	/** Exported (Meet B3 Task 8) so MeetChatPanel can bind:this this
 	 *  Composer and open the SAME poll dialog from the meet ControlsBar's
 	 *  Poll button — never a duplicated dialog. */
 	export function openPollDialog(): void {
-		if (disabled || noAttachments || creatingPoll) return;
+		if (!canCreatePoll) return;
 		plusOpen = false;
 		pollQuestion = '';
 		pollOptions = ['', ''];
@@ -893,7 +894,7 @@
 								type="button"
 								class="composer__menu-item"
 								role="menuitem"
-								disabled={noAttachments || creatingPoll}
+								disabled={!canCreatePoll}
 								onclick={openPollDialog}
 							>
 								{t('chat.poll.create')}

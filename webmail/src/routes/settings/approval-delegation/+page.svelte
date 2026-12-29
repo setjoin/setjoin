@@ -39,6 +39,7 @@
 			typeof d.delegate_user_id === 'number' &&
 			Number.isSafeInteger(d.delegate_user_id) &&
 			d.delegate_user_id >= 0 &&
+			(d.enabled || (d.delegate_user_id === 0 && d.starts_at === null && d.ends_at === null)) &&
 			typeof d.delegate_name === 'string' &&
 			typeof d.delegate_email === 'string' &&
 			isDelegationTime(d.starts_at) && isDelegationTime(d.ends_at)
@@ -314,10 +315,9 @@
 		document.getElementById('ad-delegate-search')?.focus();
 	}
 
-	async function retrySearch() {
-		await runSearch(query);
-		await tick();
+	function retrySearch() {
 		document.getElementById('ad-delegate-search')?.focus();
+		void runSearch(query);
 	}
 </script>
 
@@ -392,7 +392,7 @@
 							{:else if searchError}
 								<p class="sj-ad-error" id="ad-search-error" role="alert">{searchError}</p>
 								<div class="sj-ad-actions">
-									<Button variant="secondary" size="sm" onclick={() => void retrySearch()}>
+									<Button variant="secondary" size="sm" onclick={retrySearch}>
 										{t('common.retry')}
 									</Button>
 								</div>

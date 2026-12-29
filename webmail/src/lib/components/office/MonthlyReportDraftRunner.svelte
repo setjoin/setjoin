@@ -34,6 +34,7 @@
 		destination = $state<string>();
 		history = $state<string[]>([]);
 		expanded = $state(true);
+		verificationStale = false;
 		readonly id: string;
 		constructor(id: string) {
 			this.id = id;
@@ -87,6 +88,7 @@
 	let prevKey: Run | undefined;
 	$effect.pre(() => {
 		const key = interrupted ? run : undefined;
+		if (key && key !== prevKey && run.phase === 'verifying') run.verificationStale = true;
 		if (key && key !== prevKey && (run.phase === 'idle' || run.phase === 'missing')) {
 			run.record('interrupted', 'Run interrupted. Verify the draft folder before trying again.');
 		}
@@ -108,6 +110,7 @@
 		const current = run;
 		current.destination ??= folderId;
 		const request = { runId, folderId };
+		if (checking) current.verificationStale = false;
 		if (document.activeElement === (checking ? verify : generate)) announcement?.focus();
 		if (checking) current.record('verifying', 'Checking for an existing PDF draft…');
 		else current.record('generating', 'Generating the PDF draft…');
@@ -120,7 +123,7 @@
 			} else if (result.outcome === 'saved' && typeof result.draftId === 'string' && result.draftId.trim()
 				&& typeof result.fileName === 'string' && /^[^/\\\p{Cc}]+\.pdf$/iu.test(result.fileName)) {
 				current.record('complete', `${checking ? 'Verified' : 'Saved'} ${result.fileName}. Nothing was sent.`);
-			} else if (checking && result.outcome === 'missing') {
+			} else if (checking && result.outcome === 'missing' && !current.verificationStale) {
 				current.record('missing', 'No draft was found.');
 			} else {
 				current.record('conflict', 'Could not confirm a single PDF. Review the draft folder and verify again.');

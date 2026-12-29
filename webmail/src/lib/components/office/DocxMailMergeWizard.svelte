@@ -93,7 +93,7 @@
 	// Forget recipients on revocation without reopening an uncertain dispatch.
 	const attemptedDigests = new SvelteSet<string>();
 	const locked = $derived(readOnly || revoked || busy);
-	const availableSources = $derived(uniqueBindings(sources, item => item.id));
+	const availableSources = $derived(uniqueBindings(sources, item => item?.id));
 	const source = $derived(availableSources.find(item => item.id === sourceId) ?? availableSources[0]);
 	$effect.pre(() => {
 		if (sourceId && source?.id !== sourceId) sourceId = '';
@@ -242,6 +242,7 @@
 	const reports = $derived.by(() => {
 		const receipts = new SvelteMap<number, MergeBatch['receipts'][number] | null>();
 		for (const receipt of current?.receipts ?? []) {
+			if (!receipt) continue;
 			const previous = receipts.get(receipt.rowIndex);
 			if (previous === undefined) receipts.set(receipt.rowIndex, receipt);
 			else if (previous && (previous.recipient !== receipt.recipient || previous.state !== receipt.state)) {

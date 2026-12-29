@@ -272,6 +272,22 @@ describe('/settings/approval-delegation', () => {
 		expect(input).not.toHaveAttribute('aria-invalid', 'true');
 	});
 
+	it('returns focus on retry without moving it again when the directory responds', async () => {
+		const retry = Promise.withResolvers<DirectoryMember[]>();
+		searchMock.mockRejectedValueOnce(new Error('directory offline')).mockReturnValueOnce(retry.promise);
+		vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(delegationWithoutDelegate())));
+		render(ApprovalDelegationPage);
+		const input = await screen.findByLabelText('Delegate');
+		await fireEvent.input(input, { target: { value: 'alice' } });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+		expect(input).toHaveFocus();
+		const start = screen.getByLabelText('Start');
+		start.focus();
+		retry.resolve([member('77', 'Alice', 'alice@example.test')]);
+		expect(await screen.findByText('Alice')).toBeVisible();
+		expect(start).toHaveFocus();
+	});
+
 	it('keeps only the latest search when the first request resolves last', async () => {
 		let resolveFirst!: (members: DirectoryMember[]) => void;
 		let resolveSecond!: (members: DirectoryMember[]) => void;
@@ -470,6 +486,8 @@ describe('/settings/approval-delegation', () => {
 		{ label: 'empty object', data: {} },
 		{ label: 'wrongly typed fields', data: { enabled: true, delegate_user_id: '42' } },
 		{ label: 'out-of-range delegate ID', data: { ...delegationWithAlice(), delegate_user_id: Number.MAX_SAFE_INTEGER + 1 } },
+		{ label: 'disabled delegation retaining a delegate', data: { ...delegationWithAlice(), enabled: false, starts_at: null, ends_at: null } },
+		{ label: 'disabled delegation retaining dates', data: { ...delegationWithoutDelegate(), enabled: false } },
 		{ label: 'impossible start date', data: { ...delegationWithAlice(), starts_at: '2026-02-30T09:00' } },
 		{ label: 'invalid end time', data: { ...delegationWithAlice(), ends_at: '2026-07-05T24:01' } },
 	])('blocks the form after a malformed $label load response and recovers through retry', async ({ data }) => {

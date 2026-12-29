@@ -82,7 +82,8 @@
 	let activeExport = $state<symbol>();
 	const exporting = $derived(activeExport !== undefined);
 
-	const locked = $derived(readOnly || revoked || exporting);
+	const restricted = $derived(readOnly || revoked);
+	const locked = $derived(restricted || exporting);
 	const printArea = $derived(scope === 'custom' ? parseArea(customArea)
 		: scope === 'selection' ? parseArea(selection ?? '') : null);
 	const repeatHeaderRows = $derived(parseRows(headers));
@@ -90,15 +91,21 @@
 	const invalidArea = $derived((scope === 'custom' || scope === 'selection') && !printArea);
 
 	// Only known codes may appear in the dialog. Never echo formula text or cell content.
+	const checkedErrors = $derived(formulaErrors);
 	const findings = $derived.by(() => {
-		if (formulaErrors == null) return null;
-		const normalized = formulaErrors.map(error => error.trim().toUpperCase());
+		if (!Array.isArray(checkedErrors)) return null;
+		const normalized: string[] = [];
+		for (const error of checkedErrors) {
+			if (typeof error !== 'string') return null;
+			normalized.push(error.trim().toUpperCase());
+		}
 		const codes = formulaCodes.filter(code => normalized.includes(code)).join(', ');
-		return { hasErrors: formulaErrors.length > 0, codes };
+		return { hasErrors: normalized.length > 0, codes };
 	});
 
 	// Tie approval to this check and range, including replacements with the same error count.
-	const review = $derived({ activeSheet, scope, printArea, repeatHeaderRows, findings, readOnly });
+	const sheet = $derived(activeSheet);
+	const review = $derived({ sheet, scope, printArea, repeatHeaderRows, findings, restricted });
 	let approved = $state.raw<typeof review>();
 	let failedReview = $state.raw<typeof review>();
 	const canExport = $derived(open && !locked && !invalidArea && !invalidRows &&

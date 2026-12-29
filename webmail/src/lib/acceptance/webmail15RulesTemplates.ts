@@ -176,7 +176,7 @@ export function simulateChange(
 	receipt?: Receipt
 ) {
 	const { operation, id, decision } = request;
-	const incomplete = hasMissingEntry(editor.rows);
+	const incomplete = hasMissingEntry(editor.rows) || editor.rows.some(row => row.kind !== editor.kind);
 	const [existing, duplicate] = incomplete ? [] : editor.rows.filter(row => row.id === id);
 	const target = operation === 'delete' ? existing : operation === 'undo' ? editor.undo : editor.draft;
 	const finish = (result: 'blocked' | 'confirm' | 'cancelled' | 'failed' | 'success', next = editor) =>

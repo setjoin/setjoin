@@ -12,9 +12,10 @@
 	// message's seq under change_seq, DES's own replay path; this panel just
 	// re-fetches on open — a stale pin list while it's open is cheap to accept,
 	// same "no live fetch for invisible state" posture DES-010 already uses).
+	import { onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import * as chatApi from '$lib/chat/api';
-	import { snippet } from './messagePreview';
+	import { snippet, validateSearchPage } from './messagePreview';
 	import type { ChatMessage, RosterMember } from '$lib/chat/api';
 	import { chatErrorMessage } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Button, showToast } from '$lib/components/ui';
@@ -48,7 +49,10 @@
 		error = false;
 		try {
 			const pins = await chatApi.listPins(channelId);
-			if (owner === revision) rows = pins.filter((m) => m.channelId === channelId);
+			if (owner !== revision) return;
+			const current = pins.filter((m) => m.channelId === channelId);
+			validateSearchPage(current, { in: channelId });
+			rows = current;
 		} catch {
 			if (owner !== revision) return;
 			rows = [];
@@ -58,10 +62,13 @@
 		}
 	}
 
+	let loadedChannel: number | undefined;
 	$effect.pre(() => {
+		if (loadedChannel === channelId) return;
+		loadedChannel = channelId;
 		void load();
-		return () => { revision++; };
 	});
+	onDestroy(() => { revision++; });
 
 	// Pillar C1 Task 3: authorId is null for a federated inbound message —
 	// fall back to the remote address (federatedSenderAddr) instead of the

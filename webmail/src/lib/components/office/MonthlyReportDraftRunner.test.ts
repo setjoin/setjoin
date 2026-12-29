@@ -181,6 +181,25 @@ describe('Monthly report PDF draft', () => {
 		expect(generate()).toBeDisabled();
 	});
 
+	it('discards a missing reply when a newer interruption arrives during verification', async () => {
+		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
+		const pending = Promise.withResolvers<Verification>();
+		onVerify.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(missing);
+		await fireEvent.click(verify());
+		await rerender({ interrupted: false });
+		await rerender({ interrupted: true });
+		expect(screen.getByRole('button', { name: 'Verifying…' })).toBeDisabled();
+		pending.resolve(missing);
+		await pending.promise;
+		await tick();
+		expect(timeline()).not.toHaveTextContent('No draft was found');
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(verify());
+		expect(onVerify.mock.calls).toEqual([[request], [request]]);
+		expect(generate()).toBeEnabled();
+		expect(onGenerate).not.toHaveBeenCalled();
+	});
+
 	it('keeps an uncertain write blocked through a failed check and retries the same run', async () => {
 		const { onGenerate, onVerify } = mount();
 		onGenerate.mockRejectedValueOnce(new Error('interrupted'));

@@ -175,6 +175,32 @@ describe('ERP shell visibility', () => {
 			.toStrictEqual({ state: 'unavailable' });
 	});
 
+	it('rejects a proxy that substitutes a member session for a guest', () => {
+		const guest = { ...snapshot, session: { ...snapshot.session, guest: true } };
+		const input = new Proxy(guest, {
+			get(target, key, receiver) {
+				return key === 'session' ? snapshot.session : Reflect.get(target, key, receiver);
+			}
+		});
+		expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('rejects a proxy that hides a revocation by substituting the list or a single row', () => {
+		const bindings = [sales, { ...sales, active: false }];
+		const input = new Proxy({ ...snapshot, bindings }, {
+			get(target, key, receiver) {
+				return key === 'bindings' ? snapshot.bindings : Reflect.get(target, key, receiver);
+			}
+		});
+		const rows = new Proxy(bindings, {
+			get(target, key, receiver) {
+				return key === '1' ? sales : Reflect.get(target, key, receiver);
+			}
+		});
+		expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+		expect(validateErpShell({ ...snapshot, bindings: rows })).toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('rejects a proxy that underreports the binding length to hide a revocation', () => {
 		for (const index of [1, 2]) {
 			const rows = [sales];
@@ -214,6 +240,24 @@ describe('ERP shell visibility', () => {
 			{ ...sales, active: false }
 		];
 		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('rejects a getter that changes a revocation before binding capture', () => {
+		for (const field of ['enabled', 'session', 'guest', 'bindings']) {
+			const revoked = { ...sales, active: false };
+			const session = { ...snapshot.session };
+			const input = { ...snapshot, session, bindings: [sales, revoked] };
+			const owner = field === 'guest' ? session : input;
+			const original: unknown = Reflect.get(owner, field);
+			Object.defineProperty(owner, field, {
+				get() {
+					revoked.active = true;
+					return original;
+				}
+			});
+			expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
+			expect(revoked.active).toBe(false);
+		}
 	});
 
 	it('rejects a session getter that turns a revocation into a grant', () => {

@@ -2,7 +2,7 @@ import { SvelteSet } from 'svelte/reactivity';
 import type { ChatMessage, ChatSearchFilters } from '$lib/chat/api';
 import { t } from '$lib/i18n';
 
-export function validateSearchPage(rows: ChatMessage[], filters: ChatSearchFilters): void {
+export function validateSearchPage(rows: readonly Pick<ChatMessage, 'messageId' | 'channelId' | 'seq' | 'authorId'>[], filters: ChatSearchFilters): void {
 	if (!Array.isArray(rows)) throw new Error('Invalid search page');
 	const seen = new SvelteSet<number>();
 	for (const row of rows) {

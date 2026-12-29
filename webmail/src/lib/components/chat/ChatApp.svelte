@@ -122,12 +122,15 @@
 		});
 	}
 
+	const actorKey = $derived(JSON.stringify([$authGeneration, $user?.userId, $user?.email, $user?.accountType, $user?.hasMailbox, $impersonating]));
+	let guestSession = $derived($user?.accountType === 'guest' || $isGuestSession);
 	$effect(() => {
+		actorKey;
 		void loadConversations();
 		// Guests use the read-only named-event SSE rail. Members retain the
 		// established JMAP WebSocket hub, including its Request-frame protocol.
 		// Never open that bidirectional socket for a mailbox-less guest.
-		if ($user?.accountType === 'guest' || $isGuestSession) {
+		if (guestSession) {
 			let initial = true;
 			return subscribeGuestChatEvents<ChatWireEvent>(handleChatEvent, () => {
 				const cid = chatStore.activeChannelId;
@@ -148,8 +151,8 @@
 	$effect(() => {
 		const cid = chatStore.activeChannelId;
 		if (cid === null) return;
-		const guest = $user?.accountType === 'guest' || $isGuestSession;
-		const coord = getWebmailSyncCoordinator(guest ? 'guest' : 'member');
+		actorKey;
+		const coord = getWebmailSyncCoordinator(guestSession ? 'guest' : 'member');
 		return chatStore.replayScopes.register(coord, cid);
 	});
 
@@ -295,7 +298,6 @@
 	// `slug`, so navigation reuses design #14's ONE canonical deep-link shape
 	// (`/meet?slug=…`) rather than duplicating MeetApp's in-room state here.
 	let meetEnabled = $derived($effectiveCaps.enabledApps.includes('meet'));
-	let guestSession = $derived($user?.accountType === 'guest' || $isGuestSession);
 	let startingCall = $state(false);
 	let callRevision = 0;
 	let lastCallKey: string | undefined;
@@ -329,10 +331,16 @@
 	// non-null on their own (a real re-navigation to a fresh /chat?channel=…
 	// remounts this component with new prop values, which is the intended
 	// re-fire).
+	let lastDeepLink: string | null = null;
 	$effect(() => {
-		if (deepLinkChannel != null && deepLinkSeq != null) {
-			jumpTo(deepLinkChannel, deepLinkSeq);
+		if (deepLinkChannel == null || deepLinkSeq == null) {
+			lastDeepLink = null;
+			return;
 		}
+		const key = `${deepLinkChannel}:${deepLinkSeq}`;
+		if (lastDeepLink === key) return;
+		lastDeepLink = key;
+		jumpTo(deepLinkChannel, deepLinkSeq);
 	});
 	/** Mobile back button: a Saved/Threads/Search view returns to the plain
 	 *  conversation-selection state (matching the fixed rows' own "not a real

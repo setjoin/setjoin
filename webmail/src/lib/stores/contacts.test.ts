@@ -361,6 +361,28 @@ describe('contacts store — find & merge duplicates', () => {
 		expect(client.contactFindDuplicates).not.toHaveBeenCalled();
 	});
 
+	it.each(['create', 'update', 'delete'])('keeps the selected book loading after a late %s in another book', async kind => {
+		const card = { id: '1', addressbookId: 'a' };
+		contacts.set([card]);
+		selectedAddressBookId.set('a');
+		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof client.contactSet>>>();
+		vi.mocked(client.contactSet).mockReturnValueOnce(receipt.promise);
+		const writing = kind === 'create' ? createContact({ addressbookId: 'a' }) :
+			kind === 'update' ? updateContact('1', { displayName: 'Updated' }) : deleteContact('1');
+		selectedAddressBookId.set('b');
+		const query = Promise.withResolvers<Awaited<ReturnType<typeof client.contactQuery>>>();
+		const next = { id: '3', addressbookId: 'b' };
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactGet).mockResolvedValueOnce([next]);
+		const loading = loadContacts('b');
+		receipt.resolve(kind === 'create' ? { created: { k1: { id: '2' } } } :
+			kind === 'update' ? { updated: { '1': null } } : { destroyed: ['1'] });
+		await writing;
+		query.resolve({ ids: ['3'], accountId: '71', state: 'q1', position: 0, total: 1 });
+		await loading;
+		expect(get(contacts)).toEqual([next]);
+	});
+
 	it('keeps a different address book loading when a merge in the previous book completes', async () => {
 		const pair = [{ id: '1', addressbookId: 'a' }, { id: '2', addressbookId: 'a' }];
 		contacts.set(pair);

@@ -12,7 +12,7 @@
 	import { get } from 'svelte/store';
 	import { authGeneration } from '$lib/stores/auth';
 	import * as chatApi from '$lib/chat/api';
-	import { snippet } from './messagePreview';
+	import { snippet, validateSearchPage } from './messagePreview';
 	import type { ChatMessage } from '$lib/chat/api';
 	import { chatErrorMessage, chatStore } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Button, showToast } from '$lib/components/ui';
@@ -32,7 +32,9 @@
 		loading = true;
 		error = false;
 		try {
-			rows = await chatApi.listSaves();
+			const messages = await chatApi.listSaves();
+			validateSearchPage(messages, {});
+			rows = messages;
 		} catch {
 			rows = [];
 			error = true;

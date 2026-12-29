@@ -367,6 +367,19 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 		}, null, 'shared-1', { current: expect.any(Function) });
 	});
 
+	it.each([true, false])('revokes only the current shared mailbox on Undo denial (current %s)', async current => {
+		const { host, store, archive } = conversation();
+		const snap = asSnap(await archive())!;
+		const write = Promise.withResolvers<never>();
+		emailSet.mockReturnValueOnce(write.promise);
+		const undo = store.undo(snap);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		if (!current) host.accountOverride = 'next';
+		write.reject(new JmapMethodError('forbidden', 'denied'));
+		await undo;
+		expect(host.accessRevoked).toBe(current);
+	});
+
 	it('keeps a proxied Undo bound to the original mailbox after a switch', async () => {
 		const { host, store, archive } = conversation(2);
 		const snap = asSnap(await archive())!;

@@ -1756,7 +1756,7 @@ export class ComposeStore {
 		// The reopen path restores bodyText. A recipient or subject cannot
 		// make a body consisting only of non-text content recoverable.
 		if (!this.getBodyText(editor).trim()) {
-			if (!this.subject && !this.to) return 'skipped';
+			if (!this.subject && !this.to && !this.cc.trim() && !this.bcc.trim()) return 'skipped';
 			if (/<(?:img|table|hr)\b/i.test(this.getBodyHTML(editor))) return 'skipped';
 		}
 		if (this.provisionalDraftId || this.expandingGroup || this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||

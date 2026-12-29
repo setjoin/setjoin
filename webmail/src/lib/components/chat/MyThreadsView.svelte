@@ -10,6 +10,7 @@
 	import { onMount } from 'svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatThread } from '$lib/chat/api';
+	import { validateSearchPage } from './messagePreview';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Badge, Button } from '$lib/components/ui';
 	import { t, formatRelativeTime, localeCode } from '$lib/i18n';
@@ -26,7 +27,9 @@
 		loading = true;
 		error = false;
 		try {
-			rows = await chatApi.listMyThreads();
+			const threads = await chatApi.listMyThreads();
+			validateSearchPage(threads, {});
+			rows = threads;
 		} catch {
 			rows = [];
 			error = true;

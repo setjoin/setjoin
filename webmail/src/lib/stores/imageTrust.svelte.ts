@@ -56,6 +56,8 @@ class ImageTrustStore {
 	// Bumped on optimistic local mutations. A load that started before a mutation
 	// must not overwrite that mutation with its older server snapshot.
 	#mutationEpoch = 0;
+	// A re-add retires the rollback row, but the DELETE can still race a GET.
+	#pendingDeletes = 0;
 	// Overlapping removals share the original row until every request settles.
 	#removals = new SvelteMap<string, {
 		pending: number; index: number; removed: TrustedSender | null; unconfirmed: boolean;
@@ -71,6 +73,7 @@ class ImageTrustStore {
 	reset(): void {
 		this.#generation += 1;
 		this.#mutationEpoch += 1;
+		this.#pendingDeletes = 0;
 		this.#removals.clear();
 		this.#additions.clear();
 		this.#loading = null;
@@ -93,7 +96,7 @@ class ImageTrustStore {
 				if (generation !== this.#generation) return;
 				// A local add/remove happened while this read was in flight; keep the
 				// newer local state instead of replacing it with the stale snapshot.
-				if (mutationEpoch !== this.#mutationEpoch || this.#removals.size || this.#additions.size) return;
+				if (mutationEpoch !== this.#mutationEpoch || this.#pendingDeletes || this.#additions.size) return;
 				if (!isTrustedSenderList(data)) return;
 				this.senders = data.senders;
 				this.loaded = true;
@@ -113,7 +116,7 @@ class ImageTrustStore {
 	async add(sender: string): Promise<void> {
 		const s = sender.trim().toLowerCase();
 		if (!s) return;
-		this.#removals.delete(s);
+		if (this.#removals.delete(s)) this.loaded = false;
 		let addition = this.#additions.get(s);
 		if (!this.has(s)) {
 			addition = { pending: 0 };
@@ -151,6 +154,7 @@ class ImageTrustStore {
 	 */
 	async remove(sender: string, signal?: AbortSignal): Promise<void> {
 		const s = sender.trim().toLowerCase();
+		const generation = this.#generation;
 		// A pending GET may contain this sender even when the cache is empty.
 		this.#mutationEpoch++;
 		let removal = this.#removals.get(s);
@@ -163,6 +167,7 @@ class ImageTrustStore {
 			if (removal.removed) this.senders = this.senders.filter((r) => r.sender !== s);
 		}
 		removal.pending++;
+		this.#pendingDeletes++;
 		try {
 			await httpRequest(`/api/settings/trusted-senders/${encodeURIComponent(s)}`, {
 				method: 'DELETE',
@@ -177,10 +182,13 @@ class ImageTrustStore {
 			}
 			throw e;
 		} finally {
-			if (this.#removals.get(s) === removal && --removal.pending === 0) {
-				this.#removals.delete(s);
+			if (generation === this.#generation) {
+				this.#pendingDeletes--;
 				// Also discard reads started while the DELETE was pending.
 				this.#mutationEpoch += 1;
+			}
+			if (this.#removals.get(s) === removal && --removal.pending === 0) {
+				this.#removals.delete(s);
 				const { removed, index } = removal;
 				if (removed && !this.has(s)) {
 					const next = [...this.senders];

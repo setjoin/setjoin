@@ -139,8 +139,9 @@
 	const copy = $derived(reviewCopy[$locale]);
 	const suggestionSections = ['triage', 'cleanup'] as const;
 	let retiredRevision = $state<string | undefined>();
+	const reviewSource = $derived(data?.ruleReview);
 	const review = $derived.by(() => {
-		const source = data?.ruleReview;
+		const source = reviewSource;
 		if (!source || source.snapshot?.revision === retiredRevision ||
 			!$authenticated || $impersonating || !$user?.hasMailbox || !$user.userId ||
 			$user.accountType === 'guest' || !$jmapSession || $jmapSession.isGuest ||
@@ -208,6 +209,7 @@
 	let initial = true;
 	$effect(() => {
 		void account;
+		void $authGeneration;
 		const scope = new AbortController();
 		active = scope;
 		const prefill = initial;

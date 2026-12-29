@@ -173,7 +173,8 @@
 
 	let { entries = [], sheetNames, readOnly = false, revoked = false, onSave, onCancel }: Props = $props();
 	const uid = $props.id();
-	let rows = $derived(entries);
+	const snapshotEntries = $derived(entries);
+	let rows = $derived(snapshotEntries);
 	let active = $state(0);
 	const tab = $derived(tabs[active]);
 	const visible = $derived(rows.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.kind === tab.kind));

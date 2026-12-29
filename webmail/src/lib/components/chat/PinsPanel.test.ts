@@ -83,6 +83,27 @@ describe('PinsPanel', () => {
 		expect(screen.queryByText(/wrong channel|stale pin/)).toBeNull();
 	});
 
+	it('rejects duplicate pin IDs before rendering unpin actions', async () => {
+		listPins.mockResolvedValueOnce([msg(), msg({ seq: 11 })]);
+		render(PinsPanel, { channelId: 5, onClose: noop, onJump: noop });
+		expect(await screen.findByText("Couldn't load pinned messages")).toBeTruthy();
+		expect(screen.queryByLabelText('Unpin message')).toBeNull();
+	});
+
+	it('preserves a pending unpin through a roster refresh', async () => {
+		const receipt = Promise.withResolvers<{ pinned: boolean }>();
+		listPins.mockResolvedValue([msg()]);
+		togglePin.mockReturnValueOnce(receipt.promise);
+		const view = render(PinsPanel, { channelId: 5, roster: [], onClose: noop, onJump: noop });
+		await fireEvent.click(await screen.findByLabelText('Unpin message'));
+		await view.rerender({ roster: [member()] });
+		expect(screen.getByText('Bob')).toBeTruthy();
+		expect(listPins).toHaveBeenCalledTimes(1);
+		expect(screen.getByLabelText('Unpin message')).toBeDisabled();
+		receipt.resolve({ pinned: false });
+		expect(await screen.findByText('No pinned messages')).toBeTruthy();
+	});
+
 	it('keeps a confirmed removal when an earlier removal fails', async () => {
 		const first = Promise.withResolvers<{ pinned: boolean }>();
 		listPins.mockResolvedValueOnce([msg({ body: 'keep' }), msg({ messageId: 2, body: 'remove' })]);

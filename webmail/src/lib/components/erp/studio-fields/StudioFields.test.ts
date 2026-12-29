@@ -230,6 +230,32 @@ describe('Studio fields preview', () => {
 		expect(status()).toHaveTextContent('Field added · pending');
 	});
 
+	it.each(['Cancel', 'Update field'])('ignores late edit inputs after %s restores the add draft', async (action) => {
+		render(StudioFields, { enabled: true });
+		await enterField();
+		await select('Workflow trigger', 'filled');
+		await fireEvent.click(button('Add field'));
+		await enterField('Pending', 'pending');
+		await select('Workflow trigger', 'changed');
+		await select('Action', 'requestApproval');
+		await fireEvent.click(button('Edit delivery_date'));
+		const label = screen.getByLabelText<HTMLInputElement>('Field label');
+		const trigger = screen.getByLabelText<HTMLSelectElement>('Workflow trigger');
+
+		button(action).click();
+		label.value = 'Late edit';
+		label.dispatchEvent(new Event('input', { bubbles: true }));
+		trigger.value = 'none';
+		trigger.dispatchEvent(new Event('change', { bubbles: true }));
+		await tick();
+
+		expect(screen.getByLabelText('Field label')).toHaveValue('Pending');
+		expect(screen.getByLabelText('Workflow trigger')).toHaveValue('changed');
+		expect(screen.getByLabelText('Action')).toHaveValue('requestApproval');
+		await fireEvent.click(button('Add field'));
+		expect(screen.getAllByRole('listitem')[1]).toHaveTextContent('When the value changes · Request approval');
+	});
+
 	it('keeps both original rows when a conflicting edit is cancelled', async () => {
 		render(StudioFields, { enabled: true });
 		await enterField();

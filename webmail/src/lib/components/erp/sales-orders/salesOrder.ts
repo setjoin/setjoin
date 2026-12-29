@@ -101,6 +101,7 @@ export function reviewSalesOrder({ enabled, access, order, fulfillment }: SalesO
 	) return blocked('invalid');
 
 	const seen = new SvelteSet<string>();
+	const lineRefs: SalesOrderLine[] = [];
 	const checkedLines: [string, number, number, number][] = [];
 	const belowCostLines: string[] = [];
 	let revenueMinor = 0n;
@@ -117,19 +118,22 @@ export function reviewSalesOrder({ enabled, access, order, fulfillment }: SalesO
 		) return blocked('invalid');
 
 		seen.add(lineId);
+		lineRefs.push(line);
 		checkedLines.push([lineId, quantity, unitPriceMinor, unitCostMinor]);
 		const units = BigInt(quantity);
 		revenueMinor += units * BigInt(unitPriceMinor);
 		costMinor += units * BigInt(unitCostMinor);
 		if (unitPriceMinor < unitCostMinor) belowCostLines.push(lineId);
 	}
-	if (lines.length !== lineCount) return blocked('invalid');
+	const canConfirmBelowCost = access.canConfirmBelowCost === true;
+	if (lineRefs.some((line, index) => lines[index] !== line) || lines.length !== lineCount) {
+		return blocked('invalid');
+	}
 
 	const review = {
 		orderId, deliveryId, deliveryDate, invoiceId, currency,
 		revenueMinor, costMinor, marginMinor: revenueMinor - costMinor, belowCostLines
 	};
-	const canConfirmBelowCost = access.canConfirmBelowCost === true;
 	if (belowCostLines.length && !canConfirmBelowCost) {
 		return { result: { state: 'belowCost', review, request: null }, confirmationKey: null } as const;
 	}

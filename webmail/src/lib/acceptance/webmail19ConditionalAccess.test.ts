@@ -346,6 +346,15 @@ describe('T42 — why-lookup and sign-in prefill', () => {
 		expect(whyLookup(query, { status: 200, body: { found: true } }).phase).toBe('error');
 	});
 
+	it('does not present unknown report-only status as an enforced decision', () => {
+		for (const report_only of [undefined, null, 'true', 1]) {
+			const body = { ...lookupReply.body, rows: [{ ...event, report_only }] };
+			const lookup = whyLookup(correlation, { status: 200, body });
+			expect(lookup.phase).toBe('error');
+			expect(simulationPrefill(lookup).phase).toBe('error');
+		}
+	});
+
 	it('separates loading, no record and failure and seeds only fields the simulator imports', () => {
 		const empty = whyLookup(correlation, { status: 200, body: { ...lookupReply.body, rows: [] } });
 		expect(empty.phase).toBe('empty');

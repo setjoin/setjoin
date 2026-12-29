@@ -155,7 +155,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 				// last receipt until the operator explicitly confirms absence.
 				const confirmedMissing = deliberate && step === 'blocked' && notice === N.missing;
 				if (createdId) block(N.missing);
-				else if (job && !confirmedMissing) { job = null; block(N.missing); }
+				else if (job && !confirmedMissing) block(N.missing);
 				else setup();
 				return;
 			}

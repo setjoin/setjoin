@@ -299,7 +299,8 @@ function traceSnapshot(rows: readonly TraceStep[]) {
 
 function signIn(raw: unknown) {
 	if (!isRecord(raw) || typeof raw.occurred_at !== 'string' || !Number.isFinite(instant(raw.occurred_at)) ||
-		typeof raw.decision !== 'string' || !raw.decision.trim() || !Array.isArray(raw.evaluated)) return null;
+		typeof raw.decision !== 'string' || !raw.decision.trim() || typeof raw.report_only !== 'boolean' ||
+		!Array.isArray(raw.evaluated)) return null;
 	const id = safePositiveInt(raw.id);
 	const user_id = safePositiveInt(raw.user_id);
 	const matched = raw.matched_policy_id === null ? null : safePositiveInt(raw.matched_policy_id);
@@ -319,7 +320,7 @@ function signIn(raw: unknown) {
 	});
 	return Object.freeze({
 		id, user_id, correlation_id: text(raw.correlation_id), occurred_at: raw.occurred_at,
-		decision: raw.decision, matched_policy_id: matched, report_only: raw.report_only === true,
+		decision: raw.decision, matched_policy_id: matched, report_only: raw.report_only,
 		would_decision: text(raw.would_decision), trace: traceSnapshot(trace), seed
 	});
 }

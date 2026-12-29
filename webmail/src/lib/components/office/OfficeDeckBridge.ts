@@ -46,6 +46,7 @@ function publicLines(slide: OfficeSlide): readonly string[] | null {
 export class OfficeDeckBridge {
 	readonly externalProtocolCompat = false;
 	#connection: symbol | null = Symbol();
+	#projection = Symbol();
 	#revoked = false;
 	#sequence = -1;
 	#generation = 0;
@@ -65,6 +66,7 @@ export class OfficeDeckBridge {
 	}
 
 	#clear() {
+		this.#projection = Symbol();
 		this.#epoch = null;
 		this.#indices = [];
 		this.#frame = null;
@@ -92,19 +94,25 @@ export class OfficeDeckBridge {
 		cp: Readonly<PresentationCheckpoint>,
 		slides: readonly OfficeSlide[],
 	): boolean {
-		if (!connection || connection !== this.#connection ||
-			!positive(cp.presentationId) || cp.presentationId !== this.presentationId) return false;
-		if (['REVOKED', 'ENDED', 'FAILED', 'CANCELLED'].includes(cp.status)) {
+		if (!connection || connection !== this.#connection) return false;
+		const previous = this.#projection;
+		const { presentationId } = cp;
+		if (!positive(presentationId) || presentationId !== this.presentationId) return false;
+		const { status } = cp;
+		if (connection !== this.#connection) return false;
+		if (['REVOKED', 'ENDED', 'FAILED', 'CANCELLED'].includes(status)) {
 			this.revoke();
 			return false;
 		}
 		const { checkpointSeq, presenterGeneration, presenterParticipantId, pageIndex } = cp;
+		if (previous !== this.#projection) return false;
 		if (!Number.isSafeInteger(checkpointSeq) || checkpointSeq < 0 || !positive(presenterGeneration)) {
 			this.#clear();
 			return false;
 		}
 		if (checkpointSeq < this.#sequence || presenterGeneration < this.#generation) return false;
 		this.#clear();
+		const projection = this.#projection;
 		this.#sequence = checkpointSeq;
 		if (presenterGeneration > this.#generation) this.#presenter = null;
 		this.#generation = presenterGeneration;
@@ -112,7 +120,7 @@ export class OfficeDeckBridge {
 			(this.#presenter !== null && presenterParticipantId !== this.#presenter)) return false;
 		this.#presenter = presenterParticipantId;
 		const { myParticipantId, amPresenter } = cp;
-		if (cp.status !== 'ACTIVE' || !positive(myParticipantId) || !Array.isArray(slides) ||
+		if (projection !== this.#projection || status !== 'ACTIVE' || !positive(myParticipantId) || !Array.isArray(slides) ||
 			!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex > MAX_PAGE_INDEX) return false;
 
 		const indices: number[] = [];
@@ -126,8 +134,7 @@ export class OfficeDeckBridge {
 			indices.push(index);
 			if (indices.length > MAX_PAGE_INDEX + 1) return false;
 		}
-		if (!lines || connection !== this.#connection || checkpointSeq !== this.#sequence ||
-			presenterGeneration !== this.#generation) return false;
+		if (!lines || projection !== this.#projection) return false;
 		this.#frame = Object.freeze({ pageIndex, pageCount: indices.length, lines });
 		if (amPresenter === true && myParticipantId === presenterParticipantId) {
 			this.#epoch = Object.freeze({ presentationId: this.presentationId, presenterGeneration });

@@ -195,6 +195,9 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 			? Object.freeze({ ...previous, start: 'unconfirmed' }) : previous;
 	}
 	if (sequence <= previous.sequence) return previous;
+	if (event.type === 'poll' && !validId(event.row?.id)) {
+		return previous.trackedId === null ? previous : Object.freeze({ ...previous, sequence, interrupted: true });
+	}
 	const validTime = Number.isFinite(instant(at));
 	if (!validTime && event.type !== 'accepted') {
 		if (previous.trackedId !== null && (event.type === 'poll-failed'

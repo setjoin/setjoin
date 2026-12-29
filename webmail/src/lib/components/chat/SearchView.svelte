@@ -47,7 +47,12 @@
 	let submittedChannel: number | null = null;
 	let request = 0;
 	onDestroy(() => { request++; });
+	let previousQuery: string | undefined;
+	let previousChannel: number | null | undefined;
 	$effect.pre(() => {
+		if (initialQuery === previousQuery && initialChannelId === previousChannel) return;
+		previousQuery = initialQuery;
+		previousChannel = initialChannelId;
 		query = initialQuery;
 		scopeToChannel = initialChannelId != null;
 		untrack(() => void runSearch());

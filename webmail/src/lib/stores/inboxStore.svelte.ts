@@ -73,7 +73,9 @@ const INBOX_PUSH_TYPES = ['Email', 'Mailbox'] as const;
 const RESYNC_MAX_CHANGES = 64;
 
 function sharedReadDenied(error: unknown): boolean {
-	return isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden');
+	return isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden') ||
+		isJmapMethodError(error, 'urn:ietf:params:jmap:error:accountNotFound') ||
+		isJmapMethodError(error, 'urn:ietf:params:jmap:error:forbidden');
 }
 
 /** Email/query sort whitelist — must match jmap_email.sql's ORDER BY CASE

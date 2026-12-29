@@ -1026,6 +1026,13 @@ describe('MessageRow — Pillar C1 Task 4B: spam-quarantine collapse + reveal', 
 		expect(screen.queryByText('urgent click now')).toBeNull();
 	});
 
+	it('shows the deletion placeholder without a reveal action for a deleted quarantined message', () => {
+		render(MessageRow, { ...baseProps, message: quarantinedMsg({ deletedAt: '2026-07-13T00:00:00Z' }) });
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByTestId('quarantine-reveal')).toBeNull();
+		expect(screen.queryByText('urgent click now')).toBeNull();
+	});
+
 	it('offers translation only after the quarantined body is revealed', async () => {
 		render(MessageRow, { ...baseProps, message: quarantinedMsg() });
 		await fireEvent.click(screen.getByLabelText('More actions'));
@@ -1097,6 +1104,22 @@ describe('MessageRow — Pillar C2 Task 7: federation gap marker + divergence wa
 		});
 		expect(container.querySelector('.mrow__gap-marker')).toBeTruthy();
 		expect(container.querySelector('.ml__row')).toBeNull();
+	});
+
+	it.each([
+		{ from: 'invalid', to: '2026-07-02T00:00:00Z' },
+		{ from: '2026-07-01T00:00:00Z', to: '' },
+		{ from: '2026-07-03T00:00:00Z', to: '2026-07-02T00:00:00Z' },
+	])('omits a malformed federation gap interval %o', (interval) => {
+		const body = JSON.stringify({ kind: 'federation_gap', ...interval });
+		const { container } = render(MessageRow, { ...baseProps, message: msg({ authorId: null, msgType: 'system', body }) });
+		expect(container.querySelector('.mrow__gap-marker, .ml__row')).toBeNull();
+	});
+
+	it.each([{ deletedAt: '2026-07-03T00:00:00Z' }, { spamQuarantined: true }])('withholds a hidden federation gap %o', (flags) => {
+		const body = JSON.stringify({ kind: 'federation_gap', from: '2026-07-01T00:00:00Z', to: '2026-07-02T00:00:00Z' });
+		const { container } = render(MessageRow, { ...baseProps, message: msg({ authorId: null, msgType: 'system', body, ...flags }) });
+		expect(container.querySelector('.mrow__gap-marker, .ml__row')).toBeNull();
 	});
 
 	it("a 'system' row with a malformed/foreign body renders nothing — never the raw JSON, never an authored row", () => {

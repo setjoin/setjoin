@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { previewReversal, validateVoucher, validateVoucherHeader, type Voucher } from './voucher';
+import { previewReversal, validateVoucher, validateVoucherHeader, type Voucher, type VoucherLine } from './voucher';
 
 const amount = '9007199254740993';
 const debit = Object.freeze({ account: '1001', debit: amount, credit: '' });
@@ -50,6 +50,21 @@ describe('double-entry validation', () => {
 		Object.setPrototypeOf(lines, posted.lines);
 		expect(validateVoucher(lines)).toMatchObject({ valid: false, totals: null });
 		expect(previewReversal({ ...posted, lines }, 'credit-note')).toBeNull();
+	});
+
+	it('uses the indexed rows even when map is bound to a different posting', () => {
+		const lines: VoucherLine[] = [debit, { ...credit, credit: '1' }];
+		Object.defineProperty(lines, 'map', { value: posted.lines.map.bind(posted.lines) });
+		expect(validateVoucher(lines)).toEqual({
+			valid: false, issues: [null, null], totals: { debit: 9007199254740993n, credit: 1n }
+		});
+		expect(previewReversal({ ...posted, lines }, 'credit-note')).toBeNull();
+
+		lines[0] = { ...debit, debit: '1' };
+		expect(previewReversal({ ...posted, lines }, 'credit-note')?.lines).toEqual([
+			{ account: debit.account, debit: '0', credit: '1' },
+			{ account: credit.account, debit: '1', credit: '0' }
+		]);
 	});
 
 	it.each(['account', 'debit', 'credit'])('rejects a balanced row with inherited %s', field => {

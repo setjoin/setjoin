@@ -235,8 +235,8 @@ function openPage(input = source(), apps = { mail: true }) {
 	};
 	api.listRules.mockResolvedValue(input.snapshot.rules.map(stored));
 	api.replayRule.mockResolvedValue(clearReplay);
-	render(RulesPage, { props: { data: { ruleReview } } });
-	return openCleanup;
+	const { rerender } = render(RulesPage, { props: { data: { ruleReview } } });
+	return { openCleanup, rerender, ruleReview };
 }
 
 function noWrites() {
@@ -297,7 +297,7 @@ describe('rule review confirmations', () => {
 		{ scenario: 'a higher-priority stop', input: healthSource('v2', 20), expected: [dead, shadowed, regret] },
 		{ scenario: 'a reloaded dismissal', input: healthSource('v3', 20, [{ scope, ruleId: 2 }]), expected: [regret] }
 	])('shows read-only Rule health evidence for $scenario', async ({ input, expected }) => {
-		const openCleanup = openPage(input);
+		const { openCleanup } = openPage(input);
 		const region = await screen.findByRole('region', { name: 'Rule health' });
 		expect(region).toBeVisible();
 		const items = within(region).getAllByRole('listitem');
@@ -311,7 +311,7 @@ describe('rule review confirmations', () => {
 	});
 
 	it('shows diagnostic evidence without edits and dismisses only the selected suggestion after confirmation', async () => {
-		const openCleanup = openPage(source({}, [evidence(1, { history: { enabledDays: 60, matches: 0 } })]));
+		const { openCleanup } = openPage(source({}, [evidence(1, { history: { enabledDays: 60, matches: 0 } })]));
 		expect(await screen.findByRole('region', { name: 'Rule health' })).toHaveTextContent('No matches in 60 days');
 		const cancel = await choose('Suggested rules', 'Dismiss');
 		await fireEvent.click(cancel.getByRole('button', { name: 'Cancel' }));
@@ -325,7 +325,7 @@ describe('rule review confirmations', () => {
 	});
 
 	it.each(['Bundle', 'Unsubscribe'])('hands off %s only once after confirmation', async name => {
-		const openCleanup = openPage();
+		const { openCleanup } = openPage();
 		const cancel = await choose('Noise cleanup', name);
 		await fireEvent.click(cancel.getByRole('button', { name: 'Cancel' }));
 		const dialog = await choose('Noise cleanup', name);
@@ -341,7 +341,7 @@ describe('rule review confirmations', () => {
 	});
 
 	it('does not consume a rejected handoff and retires open confirmations when discovery is revoked', async () => {
-		const openCleanup = openPage();
+		const { openCleanup } = openPage();
 		openCleanup.mockReturnValueOnce(false);
 		const dialog = await choose('Noise cleanup', 'Bundle');
 		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm' }));
@@ -375,6 +375,19 @@ describe('rule review confirmations', () => {
 		expect(api.createRule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...program, name }));
 		expect(await screen.findByRole('switch', { name })).toBeChecked();
 		expect(screen.queryByRole('region', { name: 'Suggested rules' })).toBeNull();
+	});
+
+	it('keeps a suggested draft across route data updates until its source is removed', async () => {
+		const { rerender, ruleReview } = openPage();
+		const dialog = await choose('Suggested rules', 'Review rule');
+		await rerender({ data: { ruleReview } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm' }));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Edited name' } });
+		await rerender({ data: { ruleReview } });
+		expect(screen.getByLabelText('Name')).toHaveValue('Edited name');
+		await rerender({ data: {} });
+		expect(screen.queryByRole('button', { name: 'Save rule' })).toBeNull();
+		noWrites();
 	});
 
 	it('withdraws a suggested draft when the authenticated session changes', async () => {

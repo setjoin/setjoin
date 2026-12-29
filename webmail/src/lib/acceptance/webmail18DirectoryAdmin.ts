@@ -202,6 +202,7 @@ const required = Object.freeze({
 function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange, { action: 'edit-role' }>) {
 	const { name, domain, proposedDomain, before, after } = change;
 	if (change.builtin !== false || change.affectsActor !== false || !name.trim() || domain === null || proposedDomain !== domain
+		|| hasMissingEntry(before) || hasMissingEntry(after)
 		|| !after.length || hasMissingEntry(operator.domains) || new SvelteSet(after).size !== after.length) return null;
 	const grants = operator.domains.filter(d => inTenant(operator, d) && d.id === domain);
 	if (grants.length !== 1) return null;

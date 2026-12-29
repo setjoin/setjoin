@@ -223,6 +223,51 @@ describe('imageTrust store', () => {
 		expect(imageTrust.loaded).toBe(false);
 	});
 
+	it.each(['before', 'after'])('discards a read settling %s a DELETE superseded by a failed re-add', async when => {
+		const alice = 'alice@example.test';
+		const deletion = Promise.withResolvers<Response>();
+		const read = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(deletion.promise)
+			.mockResolvedValueOnce(response({}, false, 400)).mockReturnValueOnce(read.promise)
+			.mockResolvedValueOnce(response({ senders: [] })));
+		const removing = imageTrust.remove(alice);
+		await expect(imageTrust.add(alice)).rejects.toThrow();
+		const loading = imageTrust.ensureLoaded();
+		if (when === 'after') {
+			deletion.resolve(response({}));
+			await removing;
+		}
+		read.resolve(response({ senders: [sender(alice)] }));
+		await loading;
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.loaded).toBe(false);
+		if (when === 'before') {
+			deletion.resolve(response({}));
+			await removing;
+		}
+		await imageTrust.ensureLoaded();
+		expect(imageTrust.loaded).toBe(true);
+		expect(imageTrust.has(alice)).toBe(false);
+	});
+
+	it('rechecks a previously trusted sender when removal and re-add are both refused', async () => {
+		const alice = 'alice@example.test';
+		imageTrust.loaded = true;
+		imageTrust.senders = [sender(alice)];
+		const deletion = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(deletion.promise)
+			.mockResolvedValueOnce(response({}, false, 400))
+			.mockResolvedValueOnce(response({ senders: [sender(alice)] })));
+		const removing = imageTrust.remove(alice);
+		await expect(imageTrust.add(alice)).rejects.toThrow();
+		deletion.resolve(response({}, false, 400));
+		await expect(removing).rejects.toThrow();
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.loaded).toBe(false);
+		await imageTrust.ensureLoaded();
+		expect(imageTrust.has(alice)).toBe(true);
+	});
+
 	it('does not restore a sender after a newer removal of the same address succeeded', async () => {
 		const alice = 'alice@example.test';
 		imageTrust.loaded = true;

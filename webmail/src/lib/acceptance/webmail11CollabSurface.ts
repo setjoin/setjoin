@@ -362,19 +362,20 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 			hasMissingEntry(draft.entries)) return null;
 		inputs = [...draft.entries];
 		const people = candidates(current, directory);
+		const ambiguous = (match: (typeof people)[number]) => people.some(person =>
+			person !== match && (person.target.id === match.target.id || person.addresses.includes(match.target.email)));
 		const existing: readonly number[] = draft.action === 'add' ? draft.existing : [];
 		if (action === 'add' && !existing.length) issues.push('unavailable');
 		for (const id of existing) {
 			const matches = people.filter(person => person.target.id === id);
-			if (matches.length !== 1 || targets.some(person => person.id === id)) issues.push('unavailable');
+			if (matches.length !== 1 || ambiguous(matches[0]) || targets.some(person => person.id === id)) issues.push('unavailable');
 			else targets.push(matches[0].target);
 		}
 		if (!inputs.length) issues.push('invalid');
 		for (const input of inputs) {
 			const email = address(input);
 			const matches = people.filter(person => person.addresses.includes(email));
-			if (matches.length !== 1 || people.some(person =>
-				person !== matches[0] && person.target.id === matches[0].target.id)) {
+			if (matches.length !== 1 || ambiguous(matches[0])) {
 				issues.push('unavailable');
 				continue;
 			}

@@ -399,6 +399,14 @@ describe('T22 reviewed conversations', () => {
 		expect(chatStep(access, edited, { scope, type: 'send' })).toBe(edited);
 	});
 
+	it('blocks a unique alias or existing ID when the resolved primary address is ambiguous', () => {
+		const conflicting = { scope, people: [lee, { ...peer, aliases: [lee.primary.toLowerCase()] }] };
+		const add = { scope, action: 'add', existing: [lee.id], entries: [peer.primary] } as const;
+		for (const draft of [local, add]) {
+			expect(reviewChat(access, conflicting, draft)).toMatchObject({ issues: ['unavailable'], targets: [] });
+		}
+	});
+
 	it('refuses mixed or restricted selections without exposing the unavailable record', () => {
 		for (const entry of ['self', 'hidden', 'away', 'guest', 'missing', '123']) {
 			const input = entry === '123' ? entry : entry + '@example.test';

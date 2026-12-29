@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { reset as endLogin } from '$lib/stores/auth';
 import { listSaves, searchMessages, toggleSave, type ChatMessage } from '$lib/chat/api';
 import ChatSearchBookmarkDrawer from './ChatSearchBookmarkDrawer.svelte';
 
@@ -220,6 +221,70 @@ describe('ChatSearchBookmarkDrawer', () => {
 		expect(savedTab()).toHaveFocus();
 		await fireEvent.click(searchTab());
 		expect(screen.getByRole('button', { name: /Save message/ })).toHaveAttribute('aria-pressed', 'false');
+	});
+
+	it('keeps a pending removal locked across reopen and reads bookmarks after settlement', async () => {
+		const receipt = deferred<{ saved: boolean }>();
+		vi.mocked(listSaves).mockResolvedValueOnce([message]).mockResolvedValueOnce([]);
+		vi.mocked(toggleSave).mockReturnValueOnce(receipt.promise);
+		const { rerender } = mount();
+		await fireEvent.click(savedTab());
+		await fireEvent.click(await screen.findByRole('button', { name: /Remove from saved/ }));
+		await rerender({ open: false });
+		await rerender({ open: true });
+		await searchFor('Review');
+		const button = await screen.findByRole('button', { name: /Save message.*Ada/ });
+		expect(button).toHaveAttribute('aria-disabled', 'true');
+		await fireEvent.click(button);
+		expect(toggleSave).toHaveBeenCalledExactlyOnceWith(91);
+		expect(listSaves).toHaveBeenCalledTimes(1);
+		receipt.resolve({ saved: false });
+		await waitFor(() => expect(button).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(savedTab());
+		expect(await screen.findByText('No saved messages yet')).toBeVisible();
+		expect(listSaves).toHaveBeenCalledTimes(2);
+	});
+
+	it('isolates a new login’s pending bookmark from a late receipt for the same ID', async () => {
+		const old = deferred<{ saved: boolean }>();
+		const current = deferred<{ saved: boolean }>();
+		vi.mocked(toggleSave).mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		mount();
+		await searchFor('Review');
+		await fireEvent.click(await screen.findByRole('button', { name: /Save message.*Ada/ }));
+		endLogin();
+		await tick();
+		await searchFor('Review');
+		const button = await screen.findByRole('button', { name: /Save message.*Ada/ });
+		await fireEvent.click(button);
+		expect(toggleSave).toHaveBeenCalledTimes(2);
+		old.resolve({ saved: true });
+		await tick();
+		expect(button).toHaveAttribute('aria-busy', 'true');
+		expect(button).toHaveAttribute('aria-pressed', 'false');
+		current.resolve({ saved: true });
+		await waitFor(() => expect(button).toHaveAttribute('aria-pressed', 'true'));
+	});
+
+	it('keeps an active search when the jump callback changes', async () => {
+		const { rerender } = mount();
+		await searchFor('Review');
+		await screen.findByRole('listitem');
+		const onJump = vi.fn();
+		await rerender({ onJump });
+		expect(queryField()).toHaveValue('Review');
+		await fireEvent.click(screen.getByRole('button', { name: /Jump to message/ }));
+		expect(onJump).toHaveBeenCalledExactlyOnceWith(7, 23);
+		expect(listSaves).toHaveBeenCalledTimes(1);
+	});
+
+	it('withholds bookmark actions for a saved list with ambiguous message IDs', async () => {
+		vi.mocked(listSaves).mockResolvedValueOnce([message, { ...message, channelId: 8 }]);
+		mount();
+		await fireEvent.click(savedTab());
+		expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't load saved messages");
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(toggleSave).not.toHaveBeenCalled();
 	});
 
 	it('reloads after an uncertain toggle instead of submitting a second toggle', async () => {

@@ -241,6 +241,34 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(button('Approve Brief writer')).toBeEnabled();
 	});
 
+	it.each(['blocked', 'revoked'] as const)('discards a late approval when the catalog changes to %s', async status => {
+		const result = Promise.withResolvers<boolean>();
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins, isAdmin: true, onDecision: () => result.promise
+		});
+		await fireEvent.click(button('Approve Brief writer'));
+		await fireEvent.click(button('Confirm approval'));
+		await rerender({ addins: [{ ...pending, status }] });
+		expect(screen.queryByText('Saving decision for Brief writer…')).toBeNull();
+		await act(() => result.resolve(true));
+		expect(screen.queryByText('Approved Brief writer.')).toBeNull();
+	});
+
+	it('drops approval feedback when a published grant is withdrawn before completion', async () => {
+		const result = Promise.withResolvers<boolean>();
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins: [revoked], isAdmin: true, onDecision: () => result.promise
+		});
+		await fireEvent.click(button('Approve Mail sorter'));
+		await fireEvent.click(button('Confirm approval'));
+		await rerender({ addins: [{ ...revoked, status: 'approved' }] });
+		expect(screen.getByText('Saving decision for Mail sorter…')).toBeInTheDocument();
+		await rerender({ addins: [revoked] });
+		await act(() => result.resolve(true));
+		expect(screen.queryByText('Approved Mail sorter.')).toBeNull();
+		expect(button('Approve Mail sorter')).toBeEnabled();
+	});
+
 	it('discards an in-flight result when the reviewed catalog is removed', async () => {
 		let finish!: (accepted: boolean) => void;
 		const result = new Promise<boolean>(resolve => { finish = resolve; });

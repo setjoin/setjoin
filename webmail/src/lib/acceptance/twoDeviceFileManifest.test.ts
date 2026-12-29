@@ -44,6 +44,13 @@ describe('F07 synthetic Windows file inventories', () => {
 		});
 	});
 
+	it('stops before returning file data when either device inventory is absent', () => {
+		const missing = null as unknown as WindowsFileManifest;
+		for (const result of [compare(missing, b, gateway), compare(a, missing, gateway)]) {
+			expect(result).toMatchObject({ comparison: 'stopped', stops: ['invalid-manifest'], files: [] });
+		}
+	});
+
 	it('keeps an absent gateway distinct from a supplied empty inventory', () => {
 		expect(compare(a, b)).toMatchObject({
 			comparison: 'incomplete', gatewayMissing: true, labStatus: 'pending',

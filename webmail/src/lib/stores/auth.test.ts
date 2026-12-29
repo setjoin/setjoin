@@ -204,6 +204,20 @@ describe('auth store', () => {
 			expect(get(user)).toBeNull();
 		});
 
+		it.each([
+			{ email: '   ' }, { user_id: '7' }, { user_id: 0 }, { user_id: -1 },
+			{ user_id: 1.5 }, { user_id: Number.MAX_SAFE_INTEGER + 1 }
+		])('rejects an invalid session owner %j before discovery', async change => {
+			const probe = vi.fn().mockResolvedValue(Response.json({
+				email: 'member@example.test', is_admin: false, has_mailbox: true, ...change
+			}));
+			vi.stubGlobal('fetch', probe);
+			await expect(checkAuth()).resolves.toBe(false);
+			expect(get(authResolution)).toMatchObject({ state: 'unavailable', cause: 'invalid-response' });
+			expect(get(user)).toBeNull();
+			expect(probe).toHaveBeenCalledOnce();
+		});
+
 		it('fences a late result from an older probe attempt', async () => {
 			let resolveFirst!: (value: unknown) => void;
 			let resolveSecond!: (value: unknown) => void;

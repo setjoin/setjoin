@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy, tick } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { listSaves, searchMessages, toggleSave } from '$lib/chat/api';
 	import type { ChatMessage, ChatSearchFilters, Conversation, RosterMember } from '$lib/chat/api';
@@ -56,7 +56,9 @@
 	let searchPhase = $state<Phase>('idle');
 	let pendingBookmark = $state<number | null>(null);
 	let bookmarkError = $state(false);
-	const session = $derived({ open, generation: $authGeneration });
+	const drawerOpen = $derived(open);
+	const session = $derived({ open: drawerOpen, generation: $authGeneration });
+	let bookmarkGeneration: number | undefined;
 	const criteria = $derived({ query: query.trim(), channel, sender, hasAttachment });
 	let submitted = $state.raw<typeof criteria>();
 	const searching = $derived(activeTab === 'results');
@@ -74,9 +76,10 @@
 		submitted = undefined;
 		hits = [];
 		saved = [];
-		pendingBookmark = null;
+		if (bookmarkGeneration !== session.generation) pendingBookmark = null;
 		bookmarkError = false;
-		void loadSaved();
+		if (untrack(() => pendingBookmark) === null) void loadSaved();
+		else savedPhase = 'loading';
 		void tick().then(focusPanel);
 	});
 
@@ -96,6 +99,7 @@
 		try {
 			const messages = await listSaves();
 			if (owner !== session) return;
+			validateSearchPage(messages, {});
 			saved = messages;
 			savedPhase = 'ready';
 		} catch {
@@ -127,6 +131,7 @@
 	async function toggle(message: ChatMessage, button: HTMLButtonElement) {
 		if (pendingBookmark !== null || savedPhase !== 'ready') return;
 		const owner = session;
+		bookmarkGeneration = owner.generation;
 		pendingBookmark = message.messageId;
 		bookmarkError = false;
 		function beforeRemoval() {
@@ -146,7 +151,10 @@
 			beforeRemoval();
 			await loadSaved();
 		} finally {
-			if (owner === session) pendingBookmark = null;
+			if (!destroyed && owner.generation === session.generation) {
+				pendingBookmark = null;
+				if (session.open && owner !== session) void loadSaved();
+			}
 		}
 	}
 

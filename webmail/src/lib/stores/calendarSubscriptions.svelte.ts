@@ -28,6 +28,11 @@ class CalendarSubscriptionsStore {
 	#session = new AbortController();
 	#loading: { request: Promise<void>; removed: SvelteSet<number> } | null = null;
 	#removing = new SvelteMap<number, Promise<unknown>>();
+	#confirmed: CalendarSubscription[] = [];
+
+	#publish(): void {
+		this.subscriptions = this.#confirmed.filter((row) => !this.#removing.has(row.id));
+	}
 
 	/** The subscription for a given calendarId, if that calendar is a webcal
 	 *  subscription (used to render the Globe icon / "Updated Xh ago" / failure
@@ -45,9 +50,8 @@ class CalendarSubscriptionsStore {
 			{ loginRedirect: null, signal: this.#session.signal }
 		).then((data) => {
 			if (this.#loading?.request !== request) return;
-			this.subscriptions = (data.subscriptions ?? []).filter(
-				(row) => !removed.has(row.id) && !this.#removing.has(row.id)
-			);
+			this.#confirmed = (data.subscriptions ?? []).filter((row) => !removed.has(row.id));
+			this.#publish();
 			this.loaded = true;
 		}).finally(() => {
 			if (this.#loading?.request === request) this.#loading = null;
@@ -95,22 +99,19 @@ class CalendarSubscriptionsStore {
 			signal.throwIfAborted();
 			return;
 		}
-		const index = this.subscriptions.findIndex((s) => s.id === id);
-		const removed = this.subscriptions[index];
 		const request = httpRequest(`/api/calendar/subscriptions/${id}`, { method: 'DELETE', loginRedirect: null, signal });
 		this.#removing.set(id, request);
-		this.subscriptions = this.subscriptions.filter((s) => s.id !== id);
+		this.#publish();
 		try {
 			await request;
 			signal.throwIfAborted();
 			this.#loading?.removed.add(id);
-		} catch (e) {
-			if (!signal.aborted && removed && !this.subscriptions.some((s) => s.id === id)) {
-				this.subscriptions.splice(index, 0, removed);
-			}
-			throw e;
+			this.#confirmed = this.#confirmed.filter((row) => row.id !== id);
 		} finally {
-			if (!signal.aborted) this.#removing.delete(id);
+			if (!signal.aborted) {
+				this.#removing.delete(id);
+				this.#publish();
+			}
 		}
 	}
 
@@ -118,6 +119,7 @@ class CalendarSubscriptionsStore {
 		this.#session.abort();
 		this.#session = new AbortController();
 		this.#removing.clear();
+		this.#confirmed = [];
 		this.subscriptions = [];
 		this.loaded = false;
 		this.#loading = null;

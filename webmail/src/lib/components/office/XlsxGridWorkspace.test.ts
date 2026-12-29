@@ -282,6 +282,19 @@ describe('XLSX grid workspace', () => {
 		expect(onChange).not.toHaveBeenCalled();
 	});
 
+	it('keeps the cell reference and rename drafts across calculation mode changes', async () => {
+		const { rerender, onChange } = setup();
+		const reference = screen.getByRole('textbox', { name: 'Cell reference' });
+		await enter(reference, 'B2');
+		await rerender({ calculationMode: 'manual' });
+		expect(reference).toHaveValue('B2');
+		await fireEvent.click(button('Rename sheet'));
+		await enter(screen.getByRole('textbox', { name: 'Sheet name' }), 'Budget');
+		await rerender({ calculationMode: 'auto' });
+		expect(screen.getByRole('textbox', { name: 'Sheet name' })).toHaveValue('Budget');
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
 	it('discards a pending rename when a replacement workbook arrives', async () => {
 		const { onChange, rerender } = setup();
 		await fireEvent.click(button('Rename sheet'));

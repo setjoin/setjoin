@@ -220,7 +220,9 @@ function validAuthPayload(data: unknown): data is {
 } {
 	if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
 	const value = data as Record<string, unknown>;
-	return typeof value.email === 'string' && value.email.length > 0 &&
+	return typeof value.email === 'string' && value.email.trim().length > 0 &&
+		(value.user_id === undefined || (typeof value.user_id === 'number' &&
+			Number.isSafeInteger(value.user_id) && value.user_id > 0)) &&
 		typeof value.is_admin === 'boolean' && typeof value.has_mailbox === 'boolean';
 }
 

@@ -138,6 +138,10 @@ function checkScope(
 	sources: ReadonlyMap<Source, FileManifest>,
 ): Set<StopReason> {
 	const stops = new Set<StopReason>();
+	if (deviceA == null || deviceB == null) {
+		stops.add('invalid-manifest');
+		return stops;
+	}
 	for (const manifest of sources.values()) {
 		if (![manifest.runId, manifest.accountId, manifest.spaceId, manifest.buildId].every(validId)
 			|| !Array.isArray(manifest.files) || typeof manifest.unexpectedDeletion !== 'boolean') {

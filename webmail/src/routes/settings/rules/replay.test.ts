@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { clearToasts } from '$lib/components/ui';
 import { setLocale, t } from '$lib/i18n';
-import { user } from '$lib/stores/auth';
+import { authGeneration, user } from '$lib/stores/auth';
 import RulesPage from './+page.svelte';
 
 vi.mock('$app/stores', async () => {
@@ -65,6 +65,7 @@ describe('Settings → Rules live preview', () => {
 		clearToasts();
 		vi.unstubAllGlobals();
 		user.set(null);
+		authGeneration.set(0);
 	});
 
 	it('never previews or saves a discard rule with a blank operand, including a second AND row', async () => {
@@ -316,7 +317,7 @@ describe('Settings → Rules live preview', () => {
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled();
 	});
 
-	it('abandons late previews and private drafts after an account switch', async () => {
+	it.each(['an account switch', 'same-account reauthentication'])('abandons late previews and private drafts after %s', async change => {
 		user.set({ userId: 77, email: 'first@example.test', isAdmin: false, hasMailbox: true });
 		const slow = Promise.withResolvers<Response>();
 		const signals: AbortSignal[] = [];
@@ -328,7 +329,8 @@ describe('Settings → Rules live preview', () => {
 		await click('Edit rule');
 		await waitFor(() => expect(signals).toHaveLength(1));
 		items.splice(0);
-		user.set({ userId: 78, email: 'second@example.test', isAdmin: false, hasMailbox: true });
+		if (change === 'an account switch') user.set({ userId: 78, email: 'second@example.test', isAdmin: false, hasMailbox: true });
+		else authGeneration.update(n => n + 1);
 		await waitFor(() => expect(signals[0].aborted).toBe(true));
 		slow.resolve(Response.json(warning));
 		expect(await screen.findByText(/No rules yet/)).toBeVisible();

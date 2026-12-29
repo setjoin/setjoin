@@ -110,12 +110,17 @@
 		};
 	}
 
+	function sameNumber(a: number, b: number) {
+		return a === b || (Number.isNaN(a) && Number.isNaN(b));
+	}
+
 	function sameClips(left: readonly PptxMediaClip[], right: readonly PptxMediaClip[]) {
 		return left.length === right.length && left.every((clip, index) => {
 			const other = right[index];
 			return clip.objectId === other.objectId && clip.name === other.name && clip.kind === other.kind
-				&& clip.durationMs === other.durationMs && clip.startMs === other.startMs && clip.endMs === other.endMs
-				&& clip.volume === other.volume && clip.muted === other.muted && clip.looping === other.looping
+				&& sameNumber(clip.durationMs, other.durationMs) && sameNumber(clip.startMs, other.startMs)
+				&& sameNumber(clip.endMs, other.endMs) && sameNumber(clip.volume, other.volume)
+				&& clip.muted === other.muted && clip.looping === other.looping
 				&& clip.autoplay === other.autoplay && clip.captions?.language === other.captions?.language
 				&& clip.captions?.webvtt === other.captions?.webvtt;
 		});

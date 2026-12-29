@@ -196,6 +196,13 @@ describe('W23 T63 Office setup and activation', () => {
 		expect(reviewActivation(updated, 'q1', check, now).target).toBeNull();
 	});
 
+	it('withholds Office save and activation when receipt identifiers are missing', () => {
+		const missing = null as unknown as string;
+		expect(saveOffice(review, manager, { ...configured, configSha256: missing })).toBeNull();
+		expect(reviewActivation(saved, null, { ...check, qualificationId: missing }, now))
+			.toEqual({ status: 'stale', target: null });
+	});
+
 	it('rejects generation overflow on save and activation', () => {
 		const max = Number.MAX_SAFE_INTEGER;
 		const last = required(reviewOffice({ ...draft, expectedGeneration: max - 1 }));

@@ -72,6 +72,36 @@ describe('OfficeDeckBridge', () => {
 		expect(bridge.reconnect()).toBeNull();
 	});
 
+	it('keeps a same-sequence viewer update received during a slide read', () => {
+		const bridge = start();
+		const viewer = { ...checkpoint, amPresenter: false };
+		const deck = [{
+			id: 1,
+			get lines() {
+				expect(bridge.applyCheckpoint(bridge.connection, viewer, slides)).toBe(true);
+				return ['superseded'];
+			}
+		}];
+		expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(false);
+		expect(bridge.audienceFrame?.lines).toEqual(['public']);
+		expect(bridge.presenterEpoch).toBeNull();
+		expect(bridge.currentIndex).toBeNull();
+	});
+
+	it('keeps revocation terminal when another checkpoint arrives during the status read', () => {
+		const bridge = start();
+		const terminal = {
+			...checkpoint,
+			get status() {
+				bridge.applyCheckpoint(bridge.connection, checkpoint, slides);
+				return 'REVOKED';
+			}
+		};
+		expect(bridge.applyCheckpoint(bridge.connection, terminal, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.reconnect()).toBeNull();
+	});
+
 	it('detaches and freezes audience content', () => {
 		const bridge = start();
 		const lines = ['shown'];

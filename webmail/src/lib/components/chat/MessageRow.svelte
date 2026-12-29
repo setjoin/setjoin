@@ -347,10 +347,11 @@
 		to: string;
 	}
 	let gapMarker = $derived.by((): FederationGapBody | null => {
-		if (message.msgType !== 'system') return null;
+		if (message.msgType !== 'system' || isDeleted || isQuarantined) return null;
 		try {
 			const parsed = JSON.parse(message.body) as Partial<FederationGapBody>;
-			if (parsed.kind === 'federation_gap' && typeof parsed.from === 'string' && typeof parsed.to === 'string') {
+			if (parsed.kind === 'federation_gap' && typeof parsed.from === 'string' && typeof parsed.to === 'string' &&
+				Date.parse(parsed.from) <= Date.parse(parsed.to)) {
 				return parsed as FederationGapBody;
 			}
 		} catch {
@@ -613,7 +614,9 @@
 		</span>
 	{/if}
 
-	{#if isQuarantined && !quarantineRevealed}
+	{#if isDeleted}
+		<p class="ml__body mrow__deleted">{t('chat.row.deleted')}</p>
+	{:else if isQuarantined && !quarantineRevealed}
 		<div class="mrow__quarantine" data-testid="quarantine-banner">
 			<Icon name="AlertTriangle" size={14} />
 			<span class="mrow__quarantine-text">{t('chat.row.quarantineWarning', { domain: federatedDomain })}</span>
@@ -626,8 +629,6 @@
 				{t('chat.row.quarantineReveal')}
 			</button>
 		</div>
-	{:else if isDeleted}
-		<p class="ml__body mrow__deleted">{t('chat.row.deleted')}</p>
 	{:else if editing}
 		<div class="mrow__edit">
 			{#if isFederatedRoom}

@@ -82,6 +82,21 @@ describe('purchase order budget checks', () => {
 		expect(check('1', limits)).toEqual({ status: 'selfApproval' });
 	});
 
+	it('routes only to the reviewer ID checked in the current snapshot', () => {
+		let reads = 0;
+		const tier = {
+			...last,
+			get approverUserId() {
+				return reads++ === 0 ? last.approverUserId : 0;
+			}
+		};
+		expect(check('1', { tiers: [tier] })).toEqual({
+			status: 'approvals', tier: last, remainingMinor: 79_900n,
+			target: { approverKind: 'user', approverRef: last.approverUserId }
+		});
+		expect(check('1', { tiers: [tier] })).toEqual({ status: 'invalidPolicy' });
+	});
+
 	it('enforces the cap even when a higher approval tier covers the total', () => {
 		expect(check('800.01')).toEqual({ status: 'overBudget', excessMinor: 1n });
 		expect(check('0.01', { budgetCapMinor: 0n })).toEqual({ status: 'overBudget', excessMinor: 1n });

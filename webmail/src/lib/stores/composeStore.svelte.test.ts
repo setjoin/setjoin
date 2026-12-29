@@ -2108,6 +2108,18 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		expect(c.draftSaved).toBe(false);
 	});
 
+	it.each(['cc', 'bcc'] as const)('saves a draft containing only a %s recipient', async field => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c[field] = 'target@example.test';
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: 'new' } } } } as never);
+		await expect(c.saveDraft(null, 'me@example.test')).resolves.toBe('saved');
+		expect(emailSet).toHaveBeenCalledWith({
+			'draft-1': expect.objectContaining({ to: [], [field]: [{ email: 'target@example.test' }] })
+		}, null, null, null, guarded);
+		c.teardown();
+	});
+
 	it('skips a concurrent save and a non-empty draft without a drafts mailbox', async () => {
 		const c = new ComposeStore();
 		c.subject = 'Subject';

@@ -112,6 +112,15 @@ describe('circular and broken precedents', () => {
 		}
 	);
 
+	it('rejects a missing dependency or missing inputs without throwing', () => {
+		const dependencies = [viaRates];
+		Reflect.deleteProperty(dependencies, 0);
+		expect(validate({}, { dependencies })).toMatchObject({ ok: false, field: 'source', code: 'precedent' });
+		const link = { ...viaRates };
+		Reflect.deleteProperty(link, 'inputs');
+		expect(validate({}, { dependencies: [link] })).toMatchObject({ ok: false, field: 'source', code: 'precedent' });
+	});
+
 	it('rejects broken reachable links without treating shared precedents or unrelated cycles as circular', () => {
 		const shared = { output: 'Rates!B2', inputs: ['Rates!F3'] };
 		const dependencies = [

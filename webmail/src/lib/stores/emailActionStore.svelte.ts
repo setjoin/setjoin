@@ -209,6 +209,12 @@ export class EmailActionStore {
 		return { account, signal, current };
 	}
 
+	private revokeIfDenied(scope: Scope, error: unknown): void {
+		if (!scope.account || !scope.current() || !sharedWriteDenied(error)) return;
+		if (this.host.revokeSharedMailbox) this.host.revokeSharedMailbox(scope.account);
+		else this.host.accessRevoked = true;
+	}
+
 	async dispatch(action: EmailAction, allowed: Current = () => true): Promise<DispatchResult> {
 		const email = 'email' in action ? action.email : undefined;
 		const id = action.type === 'cancelScheduled' ? action.emailId : action.email.id;
@@ -231,10 +237,7 @@ export class EmailActionStore {
 			}
 			return result;
 		} catch (e) {
-			if (scope.account && scope.current() && sharedWriteDenied(e)) {
-				if (this.host.revokeSharedMailbox) this.host.revokeSharedMailbox(scope.account);
-				else this.host.accessRevoked = true;
-			}
+			this.revokeIfDenied(scope, e);
 			throw e;
 		} finally {
 			if (this.#active.get(key) === scope.current) this.#active.delete(key);
@@ -281,8 +284,9 @@ export class EmailActionStore {
 		const key = snap[undoKey];
 		const original = key && this.#undoScopes.get(key);
 		if (key && !original) return;
+		let scope = original;
 		try {
-			const scope = original ?? this.capture(this.#initialMailbox);
+			scope ??= this.capture(this.#initialMailbox);
 			if (key) this.#undoScopes.delete(key);
 			else Object.defineProperty(snap, undoKey, { value: scope.current });
 			requireCurrent(scope.current);
@@ -302,7 +306,9 @@ export class EmailActionStore {
 			requireCurrent(scope.current);
 			await this.host.loadEmails();
 		} catch (error) {
-			if (original?.current()) onError?.(error);
+			const report = original?.current();
+			if (scope) this.revokeIfDenied(scope, error);
+			if (report) onError?.(error);
 		}
 	}
 

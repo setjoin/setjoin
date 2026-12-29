@@ -29,6 +29,7 @@
 	const snapshot = $derived(revoked ? null : initialSheets);
 	let loaded = untrack(() => snapshot);
 	let loadedId = untrack(() => workbookId);
+	let loadedLock = untrack(() => locked);
 	const grid = createXlsxGridStore(
 		loaded ?? [], () => !locked, (change) => onChange?.(change), () => ({ rows, columns })
 	);
@@ -53,6 +54,8 @@
 
 	$effect.pre(() => {
 		const next = snapshot;
+		if (next === loaded && workbookId === loadedId && locked === loadedLock) return;
+		loadedLock = locked;
 		if (next !== loaded || workbookId !== loadedId) {
 			const reset = !next || !loaded || workbookId !== loadedId;
 			// Navigation within the grid must not trigger another snapshot refresh.

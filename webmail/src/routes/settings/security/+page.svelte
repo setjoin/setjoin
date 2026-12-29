@@ -475,7 +475,8 @@
 		if (failedOnly) params.set('outcome', 'failed');
 		return readSection('history', signal =>
 			signinsRes.load({ url: '/api/user/login-history?' + params, signal }), data => {
-			if (!validHistory(data) || (data.items.length === 0 && data.total > offset)) return false;
+			if (!validHistory(data) || (data.items.length === 0 && data.total > offset)
+				|| (failedOnly && data.items.some(item => item.success))) return false;
 			const mapped = data.items.map(e => ({
 				id: e.id,
 				success: e.success,
@@ -1048,6 +1049,8 @@
 					<div data-testid="failed-summary" class="sj-failed-summary">
 						<Badge variant="warning" dot label={t('security.signins.failedSummary', { count: String(failedDistinct.count), locations: String(failedDistinct.locations) })} />
 					</div>
+				{/if}
+				{#if failedOnly || (failedDistinct && failedDistinct.count > 0)}
 					<label class="sj-failed-toggle">
 						<input
 							type="checkbox"

@@ -203,6 +203,20 @@ describe('ChannelList', () => {
 		expect(screen.queryByText('Bob')).toBeNull();
 	});
 
+	it('clears published presence when the last local DM disappears', async () => {
+		getPresence.mockResolvedValueOnce({ '43': true });
+		const onPresenceChange = vi.fn();
+		const view = render(ChannelList, {
+			conversations: [conv({ channelId: 2, kind: 'dm', name: 'Bob', memberIds: [42, 43] })],
+			activeChannelId: null, selfUserId: 42, onPresenceChange,
+			onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+		});
+		await waitFor(() => expect(onPresenceChange).toHaveBeenCalledWith({ '43': 'available' }));
+		await view.rerender({ conversations: [conv()] });
+		await waitFor(() => expect(onPresenceChange).toHaveBeenLastCalledWith({}));
+		expect(getPresence).toHaveBeenCalledExactlyOnceWith([43]);
+	});
+
 	it('does not publish a pending presence lookup after the list unmounts', async () => {
 		const late = Promise.withResolvers<Record<string, boolean>>();
 		getPresence.mockReturnValueOnce(late.promise);

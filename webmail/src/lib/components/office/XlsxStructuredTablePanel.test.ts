@@ -97,7 +97,7 @@ describe('Workbook structure', () => {
 
 	it('creates and renames a table, changing both row settings without mutating props', async () => {
 		const initial = [rate];
-		const { onSave } = mount(initial);
+		const { onSave, rerender } = mount(initial);
 		await fireEvent.click(button('Create table'));
 		expect(field('Header row')).toBeChecked();
 		await input('Table name', ' Sales ');
@@ -105,6 +105,7 @@ describe('Workbook structure', () => {
 		await save();
 		expect(onSave).toHaveBeenCalledWith([rate, { ...sales, range: 'A1:C5' }]);
 		expect(screen.getByRole('status')).toHaveTextContent('Changes saved.');
+		await rerender({ sheetNames: ['Order log', 'Data', 'Archive'] });
 		await fireEvent.click(button('Edit Sales'));
 		await input('Table name', 'Revenue');
 		await fireEvent.click(field('Header row'));

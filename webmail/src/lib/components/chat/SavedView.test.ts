@@ -83,6 +83,15 @@ describe('SavedView', () => {
 		expect(screen.queryByText(/hidden spam|hidden text/)).toBeNull();
 	});
 
+	it('rejects a saved page with an invalid jump target and allows a clean retry', async () => {
+		listSaves.mockResolvedValueOnce([msg(), msg({ messageId: 2, seq: 0 })]).mockResolvedValueOnce([msg()]);
+		render(SavedView, { onJump: noop });
+		expect(await screen.findByText("Couldn't load saved messages")).toBeTruthy();
+		expect(screen.queryByLabelText('Remove from saved')).toBeNull();
+		await fireEvent.click(screen.getByText('Retry'));
+		expect(await screen.findByText('remember this')).toBeTruthy();
+	});
+
 	it('keeps a confirmed removal when an earlier removal fails', async () => {
 		const first = Promise.withResolvers<{ saved: boolean }>();
 		listSaves.mockResolvedValueOnce([msg({ body: 'keep' }), msg({ messageId: 2, body: 'remove' })]);

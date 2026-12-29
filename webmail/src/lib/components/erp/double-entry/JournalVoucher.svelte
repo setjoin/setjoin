@@ -7,7 +7,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
 	import {
-		hasLineFields, isNonblank, previewReversal, validateVoucher, validateVoucherHeader,
+		isNonblank, previewReversal, snapshotLines, validateVoucher, validateVoucherHeader,
 		type CompanyAccess, type ReversalMethod, type Voucher, type VoucherLine
 	} from './voucher';
 
@@ -31,15 +31,17 @@
 		if (!voucher || voucher.companyId !== companyId) return null;
 		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
 		const day = validateVoucherHeader(voucher);
-		if (day === null || !hasLineFields(voucher.lines)) return null;
+		if (day === null) return null;
+		const lines = snapshotLines(voucher.lines);
+		if (!lines) return null;
 		// Single-line inputs strip CR and LF, leaving the editor and preview with different values.
-		if (voucher.status === 'draft' && voucher.lines.some(line =>
+		if (voucher.status === 'draft' && lines.some(line =>
 			fields.some(field => lineBreak.test(line[field])))) return null;
 		const key = JSON.stringify([
 			companyId, identityId, voucher.reference, voucher.date, voucher.currency, voucher.status,
-			voucher.lines.map(({ account, debit, credit }) => [account, debit, credit])
+			lines.map(({ account, debit, credit }) => [account, debit, credit])
 		]);
-		return { key, voucher, day };
+		return { key, voucher, day, lines };
 	});
 
 	const uid = $props.id();
@@ -55,7 +57,7 @@
 	const initialSheet = $derived.by(() => {
 		const source = session?.voucher;
 		const draft = source?.status === 'draft';
-		const lines = source?.lines.map(({ account, debit, credit }, key) => ({
+		const lines = session?.lines.map(({ account, debit, credit }, key) => ({
 			key, account, debit, credit
 		})) ?? [];
 		while (draft && lines.length < 2) lines.push({ key: lines.length, ...blank() });

@@ -196,7 +196,9 @@ export function mailboxTransfer(input: Readonly<{
 	const current = target && valid && reply && reply.kind === choice.kind
 		&& sameMailbox({ mailboxId: target.id, request }, reply) ? reply : null;
 	const receipt = current?.outcome === 'confirmed' && current.kind === 'import'
-		&& Number.isSafeInteger(current.imported) && current.imported >= 0 && !hasMissingEntry(current.failed) ? current : null;
+		&& Number.isSafeInteger(current.imported) && current.imported >= 0 && !hasMissingEntry(current.failed)
+		&& current.failed.every(({ index, error }) => typeof error === 'string'
+			&& (index === undefined || (Number.isSafeInteger(index) && index >= 0))) ? current : null;
 	const failures = receipt ? Object.freeze(receipt.failed.map(({ index, error }, ordinal) => Object.freeze({
 		ordinal: ordinal + 1, index: index ?? null,
 		reason: error === 'Not imported: administrative authority was revoked during the import.'
@@ -204,7 +206,7 @@ export function mailboxTransfer(input: Readonly<{
 	} as const))) : null;
 	const sample = current?.outcome === 'confirmed' && current.kind === 'export'
 		? current.sampleMailboxIds : undefined;
-	const sampleOwnership = !sample?.length ? 'unknown'
+	const sampleOwnership = !Array.isArray(sample) || !sample.length ? 'unknown'
 		: sample.some(id => id !== target?.id) ? 'mismatch'
 		: [...sample].every(positive) ? 'matched' : 'unknown';
 	const outcome = !target || !valid || !positive(request) ? 'blocked'

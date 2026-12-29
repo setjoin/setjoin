@@ -96,6 +96,21 @@ describe('SearchView', () => {
 		expect(screen.queryByText('Search failed')).toBeNull();
 	});
 
+	it('preserves unsent edits and a pending search when only the jump callback changes', async () => {
+		const pending = Promise.withResolvers<ChatMessage[]>();
+		searchMessages.mockReturnValueOnce(pending.promise);
+		const view = render(SearchView, { initialQuery: 'deploy', initialChannelId: 5, onJump: noop });
+		const input = screen.getByPlaceholderText('Search messages');
+		await fireEvent.input(input, { target: { value: 'next' } });
+		const onJump = vi.fn();
+		await view.rerender({ onJump });
+		expect(input).toHaveValue('next');
+		expect(searchMessages).toHaveBeenCalledExactlyOnceWith('deploy', { in: 5 });
+		pending.resolve([msg()]);
+		await fireEvent.click(await screen.findByText('deploy the change'));
+		expect(onJump).toHaveBeenCalledExactlyOnceWith(5, 10);
+	});
+
 	it('pages the submitted query and discards a late page after changing scope', async () => {
 		const next = Promise.withResolvers<ChatMessage[]>();
 		searchMessages.mockResolvedValueOnce(Array.from({ length: 50 }, (_, i) => msg({ messageId: i + 2 })))

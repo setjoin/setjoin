@@ -42,8 +42,15 @@ function isoBoundary(ms: number): string {
 	return new SvelteDate(ms).toISOString().replace('.000Z', 'Z');
 }
 
-function validInterval(interval: BusyInterval): boolean {
-	return typeof interval?.start === 'string' && typeof interval.end === 'string' &&
+function validBoundary(value: string): boolean {
+	const date = typeof value === 'string' &&
+		/^(\d{4}-\d{2}-(\d{2}))(?:T(?:[01]\d|2[0-3]):\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(value);
+	// Check the written day before applying any offset. Date.parse rolls February 30 into March.
+	return !!date && new SvelteDate(date[1] + 'T00:00:00Z').getUTCDate() === Number(date[2]);
+}
+
+function validInterval(interval: TimeRange): boolean {
+	return validBoundary(interval?.start) && validBoundary(interval.end) &&
 		Date.parse(interval.start) < Date.parse(interval.end);
 }
 
@@ -89,6 +96,7 @@ export function toBuckets(
 	bucketMinutes: number = GRID_BUCKET_MINUTES
 ): BucketSlot[] {
 	if (!Number.isSafeInteger(bucketMinutes * 60) || bucketMinutes <= 0 ||
+		!validInterval({ start: rangeStart, end: rangeEnd }) ||
 		!Array.isArray(busyIntervals) || !busyIntervals.every(validInterval)) return [];
 	const buckets: BucketSlot[] = [];
 	const bucketMs = bucketMinutes * 60 * 1000;
@@ -131,6 +139,7 @@ export function toBuckets(
  */
 export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 	const { attendees, timeRange, selectedRoom } = state;
+	if (!validInterval(timeRange)) return [];
 	const bucketMinutes = GRID_BUCKET_MINUTES;
 
 	// Union all attendee busy intervals

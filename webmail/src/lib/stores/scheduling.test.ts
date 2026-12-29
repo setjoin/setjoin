@@ -241,6 +241,20 @@ describe('computeMutualFree', () => {
 		}
 	});
 
+	it.each([
+		{ start: '1', end: '2' },
+		{ start: '2026-02-30T09:00:00Z', end: '2026-02-30T10:00:00Z' },
+	])('withholds availability for normalized invalid dates %j', timeRange => {
+		const intervals = [{ ...timeRange, status: 'busy' as const }];
+		expect(toBuckets(intervals, rangeStart, rangeEnd)).toEqual([]);
+		expect(toBuckets([], timeRange.start, timeRange.end)).toEqual([]);
+		expect(computeMutualFree(state({ timeRange }))).toEqual([]);
+		expect(computeMutualFree(state({ attendees: new SvelteMap([['a@example.test', intervals]]) }))).toEqual([]);
+		expect(computeMutualFree(state({
+			selectedRoom: { id: '1', name: 'Room', busyIntervals: intervals }
+		}))).toEqual([]);
+	});
+
 	it('returns one big free slot when no attendees and no room', () => {
 		const result = computeMutualFree(state());
 		// 10 hours = one contiguous 600-min free block

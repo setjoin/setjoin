@@ -37,6 +37,9 @@
 		if (!blocked && maxNestingDepth && (!maxGridSpan || maxGridSpan > gridCells || maxNestingDepth > gridCells)) {
 			return null;
 		}
+		if (!blocked && maxGridSpan > 1 && (!mergedCells || mergedCells - 1 > Math.floor((gridCells - maxGridSpan) / 2))) {
+			return null;
+		}
 		return { maxNestingDepth, depthLimit, maxGridSpan, spanLimit, gridCells, mergedCells,
 			refusedVMerge, refusedGridSpan, tooDeep, tooWide, blocked };
 	}

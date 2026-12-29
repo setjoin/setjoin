@@ -93,6 +93,17 @@ describe('MessageBodyPoll', () => {
 		expect(screen.queryByText('Close poll')).toBeNull();
 	});
 
+	it.each([0, -1, 1, 1.5, Number.MAX_SAFE_INTEGER + 1])('withholds poll actions for invalid or duplicate option ID %j', (optionId) => {
+		const [tea, coffee] = results().options;
+		chatStore.pollResultsByPollId = { 77: results({ options: [tea, { ...coffee, optionId }] }) };
+		render(MessageBodyPoll, { ...baseProps, canModerate: true, message: pollMsg() });
+		expect(screen.getByText('Pick one')).toBeTruthy();
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByText('Close poll')).toBeNull();
+		expect(chatApi.votePoll).not.toHaveBeenCalled();
+		expect(chatApi.closePoll).not.toHaveBeenCalled();
+	});
+
 	it('loads results on render and renders question/options as an accessible radiogroup with tallies', async () => {
 		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
 		render(MessageBodyPoll, { ...baseProps, message: pollMsg() });

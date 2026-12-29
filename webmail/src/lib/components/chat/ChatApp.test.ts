@@ -929,6 +929,20 @@ describe('ChatApp', () => {
 		expect(screen.queryByText('Select a conversation')).toBeNull();
 	});
 
+	it('keeps the composer and subscription when the same user refreshes their display name', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await fireEvent.input(await screen.findByTestId('composer-input'), { target: { value: 'unfinished' } });
+		const handler = capturedHandler;
+		user.update((actor) => actor && { ...actor, displayName: 'New name' });
+		await tick();
+		expect(capturedHandler).toBe(handler);
+		expect(listConversations).toHaveBeenCalledTimes(1);
+		expect(screen.getByTestId('composer-input')).toHaveValue('unfinished');
+	});
+
 	it('preserves the composer draft while saving channel settings refreshes conversations', async () => {
 		const refresh = Promise.withResolvers<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
 		listConversations.mockResolvedValueOnce({ conversations: [conv()], attachmentsEnabled: true })
@@ -1522,6 +1536,20 @@ describe('ChatApp', () => {
 		render(ChatApp, { props: { deepLinkChannel: 7, deepLinkSeq: 42 } });
 		await waitFor(() => expect(openChannelAt).toHaveBeenCalledWith(7, 42));
 		openChannelAt.mockRestore();
+	});
+
+	it('consumes a deep link once until the route clears or changes it', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const jump = vi.spyOn(chatStore, 'openChannelAt').mockResolvedValue(undefined);
+		const link = { deepLinkChannel: 1, deepLinkSeq: 4 };
+		const view = render(ChatApp, { props: link });
+		await view.rerender(link);
+		expect(jump).toHaveBeenCalledExactlyOnceWith(1, 4);
+		await view.rerender({ deepLinkSeq: 5 });
+		expect(jump).toHaveBeenNthCalledWith(2, 1, 5);
+		await view.rerender({ deepLinkChannel: null, deepLinkSeq: null });
+		await view.rerender(link);
+		expect(jump).toHaveBeenNthCalledWith(3, 1, 4);
 	});
 
 	it('without deep-link props, no jump happens (plain mount is unaffected)', async () => {

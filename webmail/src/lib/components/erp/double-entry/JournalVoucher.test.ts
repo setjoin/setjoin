@@ -201,6 +201,18 @@ describe('journal voucher', () => {
 		expect(entries('Journal voucher')[0]).toEqual(['1001', '126', '0']);
 	});
 
+	it('clears the reversal when a stale map masks a changed posting', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'credit-note' } });
+		expect(screen.getAllByRole('table')).toHaveLength(2);
+		const lines = [posted.lines[0], { ...posted.lines[1], credit: '124' }];
+		Object.defineProperty(lines, 'map', { value: posted.lines.map.bind(posted.lines) });
+		await view.rerender({ voucher: { ...posted, lines } });
+		expect(entries('Journal voucher')[1]).toEqual(['4001', '0', '124']);
+		expect(screen.getAllByRole('table')).toHaveLength(1);
+		expect(screen.queryByRole('combobox')).toBeNull();
+	});
+
 	it('discards edits and draft preview when the company changes with the same snapshot', async () => {
 		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
 		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });

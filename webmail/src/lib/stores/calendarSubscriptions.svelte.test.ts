@@ -174,6 +174,21 @@ describe('calendarSubscriptions store', () => {
 		expect(calendarSubscriptions.subscriptions).toHaveLength(1);
 	});
 
+	it.each([true, false])('rolls a failed removal back to the latest refresh (still present %s)', async present => {
+		const deletion = Promise.withResolvers<void>();
+		const other = sub({ id: 2, calendarId: 'cal-2' });
+		const latest = present ? [other, sub({ lastStatus: 'ok' })] : [other];
+		typedFetch.mockResolvedValueOnce({ subscriptions: [sub()] }).mockResolvedValueOnce({ subscriptions: latest });
+		httpRequest.mockReturnValueOnce(deletion.promise);
+		await calendarSubscriptions.load();
+		const removing = calendarSubscriptions.unsubscribe(1);
+		await calendarSubscriptions.load();
+		expect(calendarSubscriptions.subscriptions).toEqual([other]);
+		deletion.reject(new Error('refused'));
+		await expect(removing).rejects.toThrow('refused');
+		expect(calendarSubscriptions.subscriptions).toEqual(latest);
+	});
+
 	it('restores only the failed removal and keeps a confirmed deletion out of an older GET', async () => {
 		const rows = [sub(), sub({ id: 2, calendarId: 'cal-2' })];
 		const failure = Promise.withResolvers<void>();

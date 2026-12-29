@@ -124,6 +124,23 @@ describe('receipt tracker polling', () => {
     expect(tracker.job?.status).toBe('completed');
     expect(tracker.stale).toBe(false);
   });
+  it('keeps the last receipt locked until a manual check confirms a missing job', async () => {
+    const tracker = makeTracker();
+    const previous = job('fetching');
+    await attachWith(tracker, previous);
+    read.mockResolvedValue({ projection: 'latest', status: 'none' });
+    await tick();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(tracker.job).toEqual(previous);
+    expect(vi.getTimerCount()).toBe(0);
+    await tracker.control('pause');
+    expect(control).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(2);
+    await tracker.check();
+    expect(tracker.step).toBe('setup');
+    expect(tracker.job).toBeNull();
+  });
   it('stops polling when a poll errors', async () => {
     const tracker = makeTracker();
     await attachWith(tracker, job('pending'));

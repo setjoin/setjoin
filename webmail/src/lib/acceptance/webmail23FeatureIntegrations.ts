@@ -168,7 +168,7 @@ export function saveOffice(review: OfficeReview, decision: Decision, receipt: Sa
 	const { providerId, expectedGeneration, reason } = review.fields;
 	if (!audit || audit.reason !== reason || !receipt || receipt.providerId !== providerId ||
 		!Number.isSafeInteger(receipt.generation) || receipt.generation !== expectedGeneration + 1 ||
-		!receipt.configSha256.trim() ||
+		typeof receipt.configSha256 !== 'string' || !receipt.configSha256.trim() ||
 		receipt.routeState !== 'connected_inactive' || receipt.qualified !== false) return null;
 	const { generation, configSha256 } = receipt;
 	const edit = Object.freeze({ ...review.fields, expectedGeneration: generation });
@@ -189,8 +189,8 @@ export function reviewActivation(saved: Saved, activeId: string | null, check: Q
 	nowMs: number) {
 	const { providerId, generation, configSha256 } = saved;
 	const matches = check && check.providerId === providerId && check.providerGeneration === generation &&
-		check.configSha256 === configSha256 && check.qualificationId === activeId &&
-		check.qualificationId.trim() !== '';
+		check.configSha256 === configSha256 && typeof activeId === 'string' &&
+		activeId.trim() !== '' && check.qualificationId === activeId;
 	const status = !check ? 'pending' : !matches ? 'stale' : check.status !== 'passed' ? check.status
 		: Number.isSafeInteger(nowMs) && compareInstants(check.expiresAt, nowMs) > 0 ? 'passed' : 'expired';
 	const target = status === 'passed' && check ? Object.freeze({ providerId, generation, configSha256,

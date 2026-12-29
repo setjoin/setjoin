@@ -1351,7 +1351,12 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 });
 
 describe('InboxStore follow-up reads', () => {
-	it.each(['snippet', 'detail', 'write'])('withdraws shared mail on a current %s denial', async source => {
+	it.each([
+		['snippet', 'forbidden'], ['detail', 'forbidden'], ['write', 'forbidden'],
+		['snippet', 'urn:ietf:params:jmap:error:accountNotFound'],
+		['detail', 'urn:ietf:params:jmap:error:forbidden'],
+		['thread', 'urn:ietf:params:jmap:error:accountNotFound'],
+	])('withdraws shared mail on a current %s denial (%s)', async (source, jmapType) => {
 		const s = new InboxStore();
 		s.accountOverride = 'team';
 		s.mailboxes = MAILBOXES;
@@ -1360,7 +1365,7 @@ describe('InboxStore follow-up reads', () => {
 		s.selectedEmail = row;
 		s.threadEmails = [row];
 		const workspace = s.workspaceSignal;
-		const denial = Object.assign(new Error('denied'), { jmapType: 'forbidden' });
+		const denial = Object.assign(new Error('denied'), { jmapType });
 		if (source === 'snippet') {
 			s.rawSearch = 'report';
 			emailQuery.mockResolvedValueOnce({ ids: ['a'], total: 1, position: 0 });
@@ -1371,6 +1376,10 @@ describe('InboxStore follow-up reads', () => {
 		} else if (source === 'detail') {
 			emailGet.mockRejectedValueOnce(denial);
 			await expect(s.loadSelectedEmail(row, () => true)).rejects.toBe(denial);
+		} else if (source === 'thread') {
+			threadGet.mockRejectedValueOnce(denial);
+			await s.loadThread(row);
+			expect(threadGet).toHaveBeenCalledOnce();
 		} else {
 			emailSet.mockRejectedValueOnce(denial);
 			await expect(new EmailActionStore(s).dispatch({ type: 'star', email: row })).rejects.toBe(denial);
