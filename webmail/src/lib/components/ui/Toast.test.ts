@@ -35,6 +35,39 @@ describe('Toast renderer', () => {
 		expect(screen.queryByText('Message archived')).toBeNull();
 	});
 
+	it('ignores a replaced action before its button leaves the DOM', async () => {
+		const first = vi.fn();
+		const second = vi.fn();
+		render(Toast);
+		showToast('Archived', { actionLabel: 'Undo', onAction: first });
+		await tick();
+		const stale = screen.getByRole('button', { name: 'Undo' });
+		showToast('Moved', { actionLabel: 'Undo', onAction: second });
+		stale.click();
+		await tick();
+		expect(first).not.toHaveBeenCalled();
+		expect(second).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(second).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not publish a late action failure after the toast store is cleared', async () => {
+		let reject!: (reason: Error) => void;
+		const onAction = vi.fn(() => new Promise<void>((_, fail) => { reject = fail; }));
+		render(Toast);
+		showToast('Archived', { actionLabel: 'Undo', onAction });
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(onAction).toHaveBeenCalledTimes(1);
+		clearToasts();
+		showToast('Saved');
+		await tick();
+		reject(new Error('Previous restore failed'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Saved');
+	});
+
 	it('dismisses from the X button', async () => {
 		render(Toast);
 		showToast('Saved');

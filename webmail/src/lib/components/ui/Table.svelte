@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts" generics="T extends Record<string, unknown>">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { t, formatNumber } from '$lib/i18n';
 	import Button from './Button.svelte';
@@ -77,6 +77,25 @@
 	let scrollRegion = $state<HTMLDivElement>();
 	let headerSelectWrap = $state<HTMLElement | undefined>(undefined);
 	let lastSelectionTrigger: HTMLInputElement | null = null;
+
+	let prevKey: (T | undefined)[] = [];
+	$effect.pre(() => {
+		const key = selectable && !rowKey && selectedKeys === undefined
+			? rows.map((row) => row['id'] == null ? row : undefined)
+			: [];
+		untrack(() => {
+			let next: SvelteSet<string> | undefined;
+			for (let i = 0; i < Math.max(prevKey.length, key.length); i++) {
+				if (prevKey[i] === key[i] || !internalSelected.has(String(i))) continue;
+				next ??= new SvelteSet(internalSelected);
+				next.delete(String(i));
+			}
+			prevKey = key;
+			if (!next) return;
+			internalSelected = next;
+			if (selectedKeys === undefined && !allMatchingSelected) onSelectionChange?.(next, 'page');
+		});
+	});
 
 	function getRowKey(row: T, index: number): string {
 		if (rowKey) return rowKey(row);
