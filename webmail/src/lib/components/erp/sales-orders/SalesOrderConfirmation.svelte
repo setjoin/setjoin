@@ -17,22 +17,24 @@
 	let validationRevision = $state(0);
 	const view = $derived.by(() => {
 		void validationRevision;
-		return validateSalesOrder({ enabled, access, order, fulfillment });
-	});
-	// Compare validated values so refreshing equivalent snapshots keeps the submission lock.
-	const confirmationKey = $derived.by(() => {
-		if (!view.request || !view.review || !access || !order) return null;
-		const { orderId, deliveryId, deliveryDate, invoiceId, currency } = view.review;
+		const input = { enabled, access, order, fulfillment };
+		const result = validateSalesOrder(input);
+		if (!result.request || !result.review || !input.access || !input.order) {
+			return { ...result, confirmationKey: null };
+		}
+		// A grant change must refresh the review and its submission key together.
+		const { orderId, deliveryId, deliveryDate, invoiceId, currency } = result.review;
 		// Line IDs are unique. A different presentation order is still the same request.
-		const lines = order.lines.slice().sort((a, b) =>
+		const lines = input.order.lines.slice().sort((a, b) =>
 			a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0
 		);
-		return JSON.stringify([
-			access.tenantId, access.companyId, access.identityKey, access.sessionGeneration,
-			access.canConfirmBelowCost === true,
+		const confirmationKey = JSON.stringify([
+			input.access.tenantId, input.access.companyId, input.access.identityKey, input.access.sessionGeneration,
+			input.access.canConfirmBelowCost === true,
 			orderId, deliveryId, deliveryDate, invoiceId, currency,
 			lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
 		]);
+		return { ...result, confirmationKey };
 	});
 	const labels = $derived(copy[$locale]);
 	const display = $derived.by(() => {
@@ -75,7 +77,7 @@
 	let prevHasCallback = false;
 	$effect.pre(() => {
 		// A restored grant or draft must not accept a completion from its previous lifetime.
-		const key = confirmationKey;
+		const key = view.confirmationKey;
 		if (prevKey !== key) {
 			prevKey = key;
 			revision++;
@@ -94,7 +96,7 @@
 		const send = onConfirm;
 		if (!request) return;
 		// Props can change before the displayed review and button label update.
-		if (confirmationKey !== prevKey || !!send !== prevHasCallback) return;
+		if (view.confirmationKey !== prevKey || !!send !== prevHasCallback) return;
 		if (!send) {
 			phase = 'checked';
 			return;

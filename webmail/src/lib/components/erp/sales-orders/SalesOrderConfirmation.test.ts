@@ -207,6 +207,32 @@ describe('SalesOrderConfirmation', () => {
 		}
 	});
 
+	it('shows an in-place price drop before a new below-cost grant permits submission', async () => {
+		const line = { ...order.lines[0] };
+		const grants = new SvelteSet<string>();
+		const grant = { ...access, get canConfirmBelowCost() { return grants.has('override'); } };
+		const onConfirm = vi.fn();
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body,
+			props: { ...draft, access: grant, order: { ...order, lines: [line] }, onConfirm }
+		});
+		try {
+			await tick();
+			expect(screen.getByText('USD 36.00')).toBeInTheDocument();
+			line.unitPriceMinor = 799;
+			grants.add('override');
+			await tick();
+			expect(screen.getByRole('status')).toHaveTextContent('authorized to confirm below cost');
+			expect(screen.getByText('L-1')).toBeInTheDocument();
+			expect(screen.getByText('-USD 0.03')).toBeInTheDocument();
+			expect(onConfirm).not.toHaveBeenCalled();
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).toHaveBeenCalledTimes(1);
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('ignores clicks before the new action or delivery is rendered', async () => {
 		const changes = new SvelteSet<string>();
 		const onConfirm = vi.fn();
