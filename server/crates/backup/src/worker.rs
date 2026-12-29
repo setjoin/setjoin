@@ -50,6 +50,7 @@ pub struct Engine {
     backup: Store,
     signer: Ed25519KeyPair,
     replica: Option<Store>,
+    replica_publication: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 /// Derives the primary object-store key from `blobs.minio_ref` (stripping a
 /// leading `<bucket>/` prefix when `minio_ref` has the `<bucket>/<hash>` shape
@@ -89,6 +90,26 @@ fn resolve_incremental_bare_key(
     preferred_src == hash
 }
 
+fn check_metadata_sizes(config: usize, signed_index: usize) -> Result<(), String> {
+    if config > crate::restore::MAX_METADATA_BYTES {
+        return Err("config.json exceeds restore size limit".into());
+    }
+    if signed_index > crate::restore::MAX_METADATA_BYTES {
+        return Err("backup-manifest.json exceeds restore size limit".into());
+    }
+    Ok(())
+}
+
+fn parse_signing_seed(raw: &str) -> Option<Vec<u8>> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).ok())
+        .collect()
+}
+
 fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_default()
 }
@@ -124,17 +145,8 @@ impl Engine {
                 return Err("backup signing key must be a regular non-symlink 0600 file".into());
             }
             let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let raw = raw.trim();
-            let seed = if raw.len() == 64 && raw.is_ascii() {
-                (0..64)
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&raw[i..i + 2], 16))
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-            } else {
-                None
-            }
-            .ok_or("backup signing key must contain one 32-byte hex Ed25519 seed")?;
+            let seed = parse_signing_seed(raw.trim())
+                .ok_or("backup signing key must contain one 32-byte hex Ed25519 seed")?;
             Ed25519KeyPair::from_seed_unchecked(&seed)
                 .map_err(|_| "backup signing key must contain one 32-byte hex Ed25519 seed".into())
         })();
@@ -217,6 +229,7 @@ impl Engine {
             backup,
             signer,
             replica,
+            replica_publication: Default::default(),
         }))
     }
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<(), String> {
@@ -554,6 +567,12 @@ impl Engine {
         };
         index.signature =
             STANDARD_NO_PAD.encode(self.signer.sign(json(&index).as_bytes()).as_ref());
+        let signed_index = json(&index).into_bytes();
+        if let Err(e) = check_metadata_sizes(config.len(), signed_index.len()) {
+            return self
+                .fail(id, vec![e], blobs.len() as i32, copied, skipped)
+                .await;
+        }
         let writes = [
             (
                 format!("manifests/incr-{stamp}.json"),
@@ -568,12 +587,12 @@ impl Engine {
             ("config.json".into(), config.clone(), "write latest config"),
             (
                 format!("backup-manifest-{stamp}.json"),
-                json(&index).into_bytes(),
+                signed_index.clone(),
                 "write index",
             ),
             (
                 "backup-manifest.json".into(),
-                json(&index).into_bytes(),
+                signed_index,
                 "write latest index",
             ),
         ];
@@ -634,8 +653,9 @@ impl Engine {
         if let Some(replica) = &self.replica {
             let backup = self.backup.clone();
             let replica = replica.clone();
+            let publication = self.replica_publication.clone();
             replicas.spawn(async move {
-                replicate(backup, replica, blobs, replica_objects).await;
+                replicate(backup, replica, blobs, replica_objects, &publication).await;
             });
         }
         if let Err(e) = self.retention().await {
@@ -861,6 +881,7 @@ async fn replicate(
     replica: Store,
     blobs: Vec<Blob>,
     objects: Vec<(String, usize, String)>,
+    publication: &tokio::sync::Mutex<()>,
 ) {
     for blob in blobs {
         let key = format!("blobs/{}", blob.hash);
@@ -886,16 +907,30 @@ async fn replicate(
             return;
         }
     }
+    // Check the source pointers under the same lock as their publication.
+    let _guard = publication.lock().await;
+    let mut pending = Vec::new();
     for (key, size, hash) in objects {
         let result = async {
             let bytes = backup.get(&key, size).await?;
             if bytes.len() != size || digest(&bytes) != hash {
                 return Err("source changed after publication".to_string());
             }
+            // A later source failure must leave the previous config/index pair intact.
+            if key == "config.json" || !pending.is_empty() {
+                pending.push((key.clone(), bytes));
+                return Ok(());
+            }
             replica.put(&key, bytes).await
         }
         .await;
         if let Err(e) = result {
+            eprintln!("replica manifest {key}: {e}");
+            return;
+        }
+    }
+    for (key, bytes) in pending {
+        if let Err(e) = replica.put(&key, bytes).await {
             eprintln!("replica manifest {key}: {e}");
             return;
         }
@@ -906,6 +941,28 @@ async fn replicate(
 mod tests {
     use super::{resolve_incremental_bare_key, resolve_primary_source_key};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn signing_seed_rejects_signed_byte_pairs() {
+        let mut raw = "aB".repeat(32);
+        assert_eq!(super::parse_signing_seed(&raw), Some(vec![0xab; 32]));
+        raw.replace_range(30..32, "+1");
+        assert!(super::parse_signing_seed(&raw).is_none());
+    }
+
+    #[test]
+    fn publication_respects_restore_metadata_limits() {
+        let limit = crate::restore::MAX_METADATA_BYTES;
+        assert_eq!(super::check_metadata_sizes(limit, limit), Ok(()));
+        assert_eq!(
+            super::check_metadata_sizes(limit + 1, 1),
+            Err("config.json exceeds restore size limit".into())
+        );
+        assert_eq!(
+            super::check_metadata_sizes(1, limit + 1),
+            Err("backup-manifest.json exceeds restore size limit".into())
+        );
+    }
 
     #[test]
     fn retention_protects_every_row_sharing_a_kept_stamp() {
@@ -934,6 +991,7 @@ mod tests {
             size: 3,
         };
         let key = format!("blobs/{}", blob.hash);
+        let publication = tokio::sync::Mutex::new(());
         let run = || {
             replicate(
                 source.clone(),
@@ -943,6 +1001,7 @@ mod tests {
                     (config.into(), 3, digest(b"cfg")),
                     (latest.into(), 3, digest(b"new")),
                 ],
+                &publication,
             )
         };
         target.put(latest, b"old".to_vec()).await?;
@@ -964,6 +1023,13 @@ mod tests {
             assert_eq!(target.get(latest, 3).await?, b"old");
         }
         source.put(config, b"cfg".to_vec()).await?;
+        target.put(config, b"old".to_vec()).await?;
+        source.put(latest, b"bad".to_vec()).await?;
+        run().await;
+        assert_eq!(target.get(config, 3).await?, b"old");
+        assert_eq!(target.get(latest, 3).await?, b"old");
+
+        source.put(latest, b"new".to_vec()).await?;
         run().await;
         assert_eq!(target.get(config, 3).await?, b"cfg");
         assert_eq!(target.get(latest, 3).await?, b"new");
@@ -1048,6 +1114,7 @@ mod tests {
             backup: store,
             signer,
             replica: None,
+            replica_publication: Default::default(),
         };
         assert!(engine.retention_depths().await.is_err());
         assert!(engine.retention().await.is_err());
