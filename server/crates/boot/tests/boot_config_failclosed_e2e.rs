@@ -256,6 +256,9 @@ fn malformed_yaml_policies_cannot_silently_select_defaults() {
         ("jwt", "mail_attachment_previous_secret", key.as_str()),
         ("jwt", "link_protect_token_previous_secret", key.as_str()),
         ("jwt", "link_protect_token_version", "2"),
+        ("s3", "endpoint", "storage.example.org"),
+        ("s3", "bucket", "archive"),
+        ("s3", "secure", "true"),
         ("sandbox", "fail_mode", "closed"),
         ("smime", "encrypt_algorithm", "aes-256-gcm"),
     ] {
@@ -285,6 +288,8 @@ fn malformed_yaml_cannot_reset_boot_paths_or_drop_the_geoip_pin() {
         ("config", "path", "custom.env".to_owned()),
         ("geoip", "db_path", "operator.mmdb".to_owned()),
         ("geoip", "db_sha256", "ab".repeat(32)),
+        ("tls", "cert", "server.pem".to_owned()),
+        ("tls", "key", "server.key".to_owned()),
     ] {
         let key = format!("{section}.{field}");
         let name = format!("{section}_{field}").to_ascii_uppercase();

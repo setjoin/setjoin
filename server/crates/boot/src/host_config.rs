@@ -21,7 +21,13 @@ pub(super) const IDENTITY_SECRET_ENV_KEYS: [&str; 3] = [
     "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
 ];
 
-const BOOT_FILE_ENV_KEYS: [&str; 3] = ["CONFIG_PATH", "GEOIP_DB_PATH", "GEOIP_DB_SHA256"];
+const BOOT_FILE_ENV_KEYS: [&str; 5] = [
+    "CONFIG_PATH",
+    "GEOIP_DB_PATH",
+    "GEOIP_DB_SHA256",
+    "TLS_CERT",
+    "TLS_KEY",
+];
 
 const SCOPED_SECRET_ENV_KEYS: [&str; 6] = [
     "MAIL_ATTACHMENT_TOKEN_SECRET",
@@ -636,6 +642,9 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
             "DB_ENCRYPTION_KEY",
             "AUDIT_HMAC_KEY",
             "JWT_LINK_PROTECT_TOKEN_VERSION",
+            "S3_ENDPOINT",
+            "S3_BUCKET",
+            "S3_SECURE",
             "SANDBOX_FAIL_MODE",
             "SMIME_ENCRYPT_ALGORITHM",
         ]
@@ -822,6 +831,9 @@ impl HostConfig {
             }
             if !get("jwt.link_protect_token_previous_secret").is_empty() && version <= 1 {
                 return Err("JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET is set but JWT_LINK_PROTECT_TOKEN_VERSION=1 has no previous generation — bump the version (rotating the gateway secret at the same time) to open the overlap window, or remove the previous secret".into());
+            }
+            for key in ["s3.endpoint", "s3.bucket", "s3.secure"] {
+                self.policy_scalar(key)?;
             }
             if get("s3.access_key").is_empty() || get("s3.secret_key").is_empty() {
                 return Err("MINIO_ACCESS_KEY and MINIO_SECRET_KEY must be set".into());
