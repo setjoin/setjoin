@@ -9,6 +9,8 @@
 	// chat/AGENTS.md — so there's nothing to subscribe to here).
 	import { onMount } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
+	import { get } from 'svelte/store';
+	import { authGeneration } from '$lib/stores/auth';
 	import * as chatApi from '$lib/chat/api';
 	import { snippet } from './messagePreview';
 	import type { ChatMessage } from '$lib/chat/api';
@@ -64,12 +66,13 @@
 	async function unsave(m: ChatMessage, e: Event): Promise<void> {
 		e.stopPropagation();
 		if (removing.has(m.messageId)) return;
+		const generation = $authGeneration;
 		removing.add(m.messageId);
 		try {
 			const { saved } = await chatApi.toggleSave(m.messageId);
-			if (saved === false) rows = rows.filter((r) => r.messageId !== m.messageId);
+			if (generation === get(authGeneration) && saved === false) rows = rows.filter((r) => r.messageId !== m.messageId);
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
 			removing.delete(m.messageId);
 		}

@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import SavedView from './SavedView.svelte';
 import { clearToasts, toasts } from '$lib/components/ui';
 import { chatStore } from '$lib/chat/store.svelte';
+import { reset as endLogin } from '$lib/stores/auth';
 import type { ChatMessage, Conversation } from '$lib/chat/api';
 
 const listSaves = vi.fn();
@@ -98,6 +100,20 @@ describe('SavedView', () => {
 		expect(screen.getByText('keep')).toBeTruthy();
 		expect(screen.getByLabelText('Remove from saved')).toBeEnabled();
 		expect(screen.queryByText('remove')).toBeNull();
+	});
+
+	it('does not toast a late removal failure after logout', async () => {
+		const request = Promise.withResolvers<{ saved: boolean }>();
+		listSaves.mockResolvedValueOnce([msg()]);
+		toggleSave.mockReturnValueOnce(request.promise);
+		const view = render(SavedView, { onJump: noop });
+		await fireEvent.click(await screen.findByLabelText('Remove from saved'));
+		expect(toggleSave).toHaveBeenCalledExactlyOnceWith(1);
+		await view.unmount();
+		endLogin();
+		request.reject(new Error('network'));
+		await tick();
+		expect(toasts).toHaveLength(0);
 	});
 
 	it('loads and renders saved messages with their channel name', async () => {

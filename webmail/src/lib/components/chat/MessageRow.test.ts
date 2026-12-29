@@ -6,6 +6,7 @@ import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 import type { ChatAttachment, ChatMessage } from '$lib/chat/api';
 import * as chatApi from '$lib/chat/api';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { reset as endLogin } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
 
 vi.mock('$lib/chat/api');
@@ -329,6 +330,23 @@ describe('MessageRow', () => {
 			request.reject(chatError('BZ161', 'access denied'));
 			await waitFor(() => expect(screen.getByText('Delete')).toBeEnabled());
 			expect(screen.getByText('Edit')).toBeEnabled();
+		});
+
+		it.each(['Edit', 'Delete'])('does not toast a late %s failure after logout', async (action) => {
+			const request = Promise.withResolvers<void>();
+			const mutation = vi.fn().mockReturnValueOnce(request.promise);
+			if (action === 'Edit') chatStore.editMessage = mutation;
+			else chatStore.deleteMessage = mutation;
+			const view = render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText(action));
+			if (action === 'Edit') await fireEvent.click(screen.getByText('Save'));
+			expect(mutation).toHaveBeenCalledTimes(1);
+			await view.unmount();
+			endLogin();
+			request.reject(chatError('BZ161', 'previous login'));
+			await tick();
+			expect(toasts).toHaveLength(0);
 		});
 
 		it('an edit rejected with BZ193 keeps the edit box open and toasts the WORM-specific reason', async () => {

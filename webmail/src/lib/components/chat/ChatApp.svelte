@@ -13,7 +13,7 @@
 	import * as meetApi from '$lib/meet/api';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { onDestroy, onMount } from 'svelte';
-	import { derived } from 'svelte/store';
+	import { derived, get } from 'svelte/store';
 	import { authGeneration, impersonating, registerAuthSessionTeardown, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, jmapSession } from '$lib/stores/session';
 	import { personalPrimary } from '$lib/offline/personalSession';
@@ -52,15 +52,23 @@
 		return t('common.error');
 	}
 
+	let sessionRevision = 0;
+	function captureSession() {
+		const revision = sessionRevision;
+		const generation = get(authGeneration);
+		return () => revision === sessionRevision && generation === get(authGeneration);
+	}
+
 	async function loadConversations(background = false) {
+		const current = captureSession();
 		if (!background) loading = true;
 		try {
 			await chatStore.loadConversations();
-			bannerError = '';
+			if (current()) bannerError = '';
 		} catch (e) {
-			bannerError = errorMessage(e);
+			if (current()) bannerError = errorMessage(e);
 		} finally {
-			if (!background) loading = false;
+			if (!background && current()) loading = false;
 		}
 	}
 
@@ -145,10 +153,11 @@
 	});
 
 	function selectChannel(channelId: number) {
+		const current = captureSession();
 		mainView = 'conversation';
 		showPinsPanel = false;
 		chatStore.openChannel(channelId).catch((e) => {
-			bannerError = errorMessage(e);
+			if (current()) bannerError = errorMessage(e);
 		});
 	}
 
@@ -251,10 +260,11 @@
 	 *  "all click-throughs → openChannelAt"): returns to the conversation view
 	 *  and jumps to the target message. */
 	function jumpTo(channelId: number, seq: number): void {
+		const current = captureSession();
 		mainView = 'conversation';
 		showPinsPanel = false;
 		chatStore.openChannelAt(channelId, seq).catch((e) => {
-			bannerError = errorMessage(e);
+			if (current()) bannerError = errorMessage(e);
 		});
 	}
 	function togglePinsPanel(): void {
@@ -410,6 +420,7 @@
 			});
 		const teardown = registerAuthSessionTeardown(retireSession);
 		return () => {
+			sessionRevision++;
 			unsubscribe();
 			teardown();
 			retireActions();
@@ -605,6 +616,9 @@
 	let refreshFailed = $state(false);
 
 	function retireSession() {
+		sessionRevision++;
+		bannerError = '';
+		loading = false;
 		retireActions();
 		mainView = 'conversation';
 		searchRequest = { query: '', channelId: null };
