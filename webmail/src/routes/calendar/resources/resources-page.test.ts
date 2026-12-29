@@ -158,6 +158,13 @@ describe('/calendar/resources', () => {
 		expect(await screen.findByRole('region', { name })).toBeVisible();
 	});
 
+	it('preserves a braille blank between visible braille characters', async () => {
+		const name = '\u2801\u2800\u2803';
+		mocks.jmapCall.mockResolvedValueOnce(reply([{ ...room, name }]));
+		render(ResourcesPage);
+		expect(await screen.findByRole('region', { name })).toBeVisible();
+	});
+
 	it('waits for discovery and removes the directory immediately on revocation', async () => {
 		mocks.sessionResolved.set(false);
 		const { container } = render(ResourcesPage);
@@ -321,6 +328,7 @@ describe('/calendar/resources', () => {
 		reply([device, { ...room, name: '\ud840\u202e\udc00' }]),
 		reply([{ ...room, name: ' \u2066 \u2069 ' }]),
 		reply([device, { ...room, name: '\u200b \u200d' }]),
+		reply([device, { ...room, name: '\u2800\u2800' }]),
 		reply([device, { ...room, name: '\ufff9\ufffa\ufffb' }]),
 		reply([{ ...room, bookingPolicy: 'unknown' }]), reply([{ ...room, capacity: -1 }]),
 		{ methodResponses: [] },
