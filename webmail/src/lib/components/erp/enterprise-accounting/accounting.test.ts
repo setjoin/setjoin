@@ -55,7 +55,16 @@ describe('monthly recognition', () => {
 		}
 	);
 
-	it.each(['2025-00', '2025-13', '2025-02-28', '2025-2', '9999-12', ''])(
+	it.each([
+		['0001-01', '0001-01-31'],
+		['0004-02', '0004-02-29'],
+		['0999-12', '0999-12-31'],
+		['9999-12', '9999-12-31']
+	])('keeps the exact UTC month end for %s', (start, end) => {
+		expect(schedule({ start, months: '1' }).rows.map(row => row.end)).toEqual([end]);
+	});
+
+	it.each(['0000-01', '2025-00', '2025-13', '2025-02-28', '2025-2', '9999-12', ''])(
 		'rejects invalid or overflowing periods starting in "%s"', (start) => {
 			expect(calculate({ start })).toEqual({ kind: 'invalid', field: 'start' });
 		}

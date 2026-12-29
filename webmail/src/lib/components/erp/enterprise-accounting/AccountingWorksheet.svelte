@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { Card, Input, Select, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { exampleDraft, validateAccounting, type AccountingDraft } from './accounting';
@@ -40,7 +41,7 @@
 	}
 
 	function date(iso: string): string {
-		return view.date.format(new Date(iso + 'T00:00:00Z'));
+		return view.date.format(SvelteDate.parse(iso + 'T00:00:00Z'));
 	}
 
 	function error(field: keyof AccountingDraft): string | undefined {
