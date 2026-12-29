@@ -240,12 +240,56 @@ mod fuzz_regressions {
     fn unfold_headers_resets_field_state_on_blank_line() {
         assert_eq!(
             unfold_headers(b"From: a@example.test\n\n cont"),
-            b"From: a@example.test\n cont"
+            b"From: a@example.test"
         );
         assert_eq!(
             unfold_headers(b"Auto-Submitted: auto-replied\r\n\r\n\tevil"),
-            b"Auto-Submitted: auto-replied\n evil"
+            b"Auto-Submitted: auto-replied"
         );
+        for eol in ["\n", "\r\n"] {
+            let body = "From: body@example.test\r\nContent-ID: <body@example.test>";
+            assert!(unfold_headers(format!("{eol}{body}").as_bytes()).is_empty());
+            let wire = format!("Subject: one{eol}\ttwo{eol}{eol}{body}");
+            let fields = unfold_headers(wire.as_bytes());
+            assert_eq!(fields, b"Subject: one two");
+            assert!(header_value(&fields, "From").is_empty());
+            assert!(header_value(&fields, "Content-ID").is_empty());
+        }
+    }
+
+    #[test]
+    fn encoded_words_cannot_supply_mailboxes() {
+        let word = "=?UTF-8?Q?ghost=40example.test?=";
+        for name in ["fRoM", "Sender", "Reply-To", "To", "Cc", "Bcc"] {
+            let wire = format!("{name}: {word}\r\n\r\n");
+            assert_eq!(extract_header(wire.as_bytes(), name), word.as_bytes());
+            assert_eq!(
+                checked_header(wire.as_bytes(), name),
+                Err(WordError::Invalid)
+            );
+            let fields = crate::ImportFields::parse(wire.as_bytes());
+            assert!(fields.from_addr.is_empty() && fields.from_name.is_empty());
+            assert_eq!(fields.to_json, "[]");
+            assert_eq!(fields.cc_json, "[]");
+            assert_eq!(fields.bcc_json, "[]");
+        }
+        let wire = format!("From: {word} <real@example.test>\r\n\r\n");
+        let fields = crate::ImportFields::parse(wire.as_bytes());
+        assert_eq!(fields.from_addr, b"real@example.test");
+        assert_eq!(fields.from_name, b"ghost@example.test");
+    }
+
+    #[test]
+    fn display_name_joins_check_markers_across_encoded_words() {
+        let words = "=?UTF-8?Q?Al?= \t=?US-ASCII?B?aWNl?=";
+        let nested = "=?UTF-8?Q?=3D?= =?UTF-8?Q?=3FUTF-8=3FQ=3Fagain=3F=3D?=";
+        for address in [
+            format!("Dr {words} <a@example.test>"),
+            format!("a@example.test (Dr {words})"),
+        ] {
+            assert_eq!(parse_from(address.as_bytes()).0, b"Dr Alice");
+            assert!(parse_address(address.replace(words, nested).as_bytes()).is_err());
+        }
     }
 
     #[test]
@@ -381,6 +425,89 @@ mod fuzz_regressions {
             rewrite_text_parts(valid.as_bytes(), &mut |_, _| Ok(None)),
             Ok(valid.as_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn malformed_or_encoded_content_ids_cannot_alias_a_literal_id() {
+        let id = format!(
+            "<{}@{}.{}.{}>",
+            "a".repeat(64),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(id.len(), 256);
+        let exact = format!("Content-ID: {id}");
+        assert_eq!(header_value(exact.as_bytes(), "Content-ID"), id.as_bytes());
+        let over = exact.replace('>', "e>");
+        for fields in [
+            "Content-ID:",
+            over.as_str(),
+            "Content-ID: <a@example.test>\r\ncOnTeNt-Id : <b@example.test>",
+            "Content-ID:\r\n =?UTF-8?Q?=3Ca=40example.test=3E?=",
+        ] {
+            assert!(extract_header(fields.as_bytes(), "content-id").is_empty());
+            assert_eq!(
+                checked_header(fields.as_bytes(), "Content-ID"),
+                Err(WordError::Invalid)
+            );
+            let part = format!("--b\r\n{fields}\r\n\r\ntext\r\n--b--");
+            assert_rejected_part(part.as_bytes());
+        }
+    }
+
+    #[test]
+    fn ambiguous_mime_declarations_fail_at_root_and_in_nested_parts() {
+        for declaration in [
+            "Content-Type: text/plain\r\ncontent-type: multipart/mixed; boundary=c",
+            "Content-Transfer-Encoding: 7bit\r\ncontent-transfer-encoding: base64",
+            "Content-Type: multipart/mixed; boundary=c\r\nContent-Transfer-Encoding: base64",
+        ] {
+            let entity = format!(
+                "{declaration}\r\n\r\n--c\r\nContent-Type: text/plain\r\n\r\ntext\r\n--c--"
+            );
+            assert!(extract_body_text(entity.as_bytes()).is_empty());
+            let mut visits = 0;
+            let result = rewrite_text_parts(entity.as_bytes(), &mut |_, _| {
+                visits += 1;
+                Ok(None)
+            });
+            assert_eq!(result, Err(RewriteError::Headers));
+            assert_eq!(visits, 0);
+            assert_rejected_part(format!("--b\r\n{entity}\r\n--b--").as_bytes());
+        }
+    }
+
+    #[test]
+    fn mixed_line_endings_cannot_hide_a_sibling() {
+        for (eol, other) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let part = format!("--b{eol}Content-ID: <a@example.test>{eol}{eol}text");
+            let wire = format!("{part}{other}{part}{eol}--b--");
+            assert_rejected_part(wire.as_bytes());
+        }
+    }
+
+    #[test]
+    fn filling_empty_nested_leaf_keeps_the_closing_delimiter_on_its_own_line() {
+        for eol in ["\r\n", "\n"] {
+            let head = format!(
+                "--b{eol}Content-Type: multipart/mixed; boundary=c{eol}{eol}\
+                 --c{eol}Content-Type: text/plain{eol}{eol}"
+            );
+            let tail = format!("--c--{eol}--b--");
+            for gap in ["", eol] {
+                let wire = format!("{head}{gap}{tail}");
+                let result = rewrite_parts(MIXED, wire.as_bytes(), &mut |_, bytes| {
+                    assert!(bytes.is_empty());
+                    Some(b"filled".to_vec())
+                });
+                assert_eq!(result, Ok(format!("{head}filled{eol}{tail}").into_bytes()));
+                assert_eq!(
+                    rewrite_parts(MIXED, wire.as_bytes(), &mut |_, _| Some(Vec::new())),
+                    Ok(wire.into_bytes())
+                );
+            }
+        }
     }
 
     #[test]
