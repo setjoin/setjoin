@@ -422,6 +422,79 @@ describe('MirrorService', () => {
 		});
 	});
 
+	it.each([
+		{ reason: 'missing', rows: [{}] },
+		{ reason: 'null', rows: [{ aclMode: null }] },
+		{ reason: 'unknown', rows: [{ aclMode: 'ACL' }] },
+		{ reason: 'non-string', rows: [{ aclMode: ['acl'] }] },
+		{ reason: 'ambiguous', rows: [{ aclMode: 'shadow' }, { aclMode: 'acl' }] },
+	])('blocks uploads despite risk acceptance when the ACL mode is $reason', async ({ rows }) => {
+		const fetchFn = vi.fn(async () => jsonResponse([
+			{ id: 2, name: 'Other', aclMode: 'acl' },
+			...rows.map(row => ({ id: 1, name: 'Team', ...row })),
+		]));
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn,
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.configure({
+				serverOrigin: 'https://drive.example.test',
+				spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }],
+			});
+			await svc.refreshToken(fakeJwt(1), '2099-01-01T00:00:00Z');
+			await svc.resync();
+			expect(svc.activeRoots()).toEqual([]);
+			expect(await readdir(mirrorBase)).toEqual([]);
+			const [space] = (await svc.status()).perSpace;
+			expect(space.state).toBe('policy-blocked');
+			expect(space.aclMode).toBeUndefined();
+			expect(fetchFn).toHaveBeenCalledOnce();
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it.each(['default', 'Windows'])('forwards the upload ACL mode and blocks stale requests on %s roots', async (kind) => {
+		const space = { id: 1, name: 'Team', role: 'manager', classification: 'regular', changeSeq: 0, aclEpoch: 0 };
+		const fetchFn = vi.fn(async () => jsonResponse([{ ...space, aclMode: 'acl' }]));
+		const windowsRoots = kind === 'Windows' ? new WindowsRoots(userDataDir, {
+			choose: async () => mirrorBase, review: async () => true, failed: async () => {},
+		}) : undefined;
+		if (windowsRoots) vi.spyOn(windowsRoots, 'select').mockResolvedValue({
+			root: mirrorBase, refresh: async () => {}, includes: () => true, check: async () => {},
+		});
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn, windowsRoots,
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {},
+		});
+		const refresh = () => svc.refreshToken(fakeJwt(1), '2099-01-01T00:00:00Z');
+		try {
+			await svc.setPaused(true);
+			await svc.configure({
+				serverOrigin: 'https://drive.example.test',
+				spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }],
+			});
+			await refresh();
+			const active = svc['spaces'].get(1);
+			if (!active) throw new Error('Expected an admitted mirror');
+			expect(active.mirror.aclMode).toBe('acl');
+			expect((await svc.status()).perSpace[0].aclMode).toBe('acl');
+			fetchFn.mockResolvedValueOnce(jsonResponse([space]));
+			await refresh();
+			expect(svc.activeRoots()).toEqual([]);
+			expect((await svc.status()).perSpace[0].state).toBe('policy-blocked');
+			const sha = createHash('sha256').update('').digest('hex');
+			await expect(active.http.headChunk(1, sha)).rejects.toThrow('upload ACL mode');
+			await expect(active.http.putVersion(1, {
+				contentSha256: sha, size: 0, manifest: [], baseVersionId: null,
+			})).rejects.toThrow('upload ACL mode');
+			expect(fetchFn).toHaveBeenCalledTimes(2);
+		} finally {
+			await svc.stop();
+		}
+	});
+
 	it('keeps an ACL-mode FolderMirror policy-blocked until residual-copy risk is explicitly accepted', async () => {
 		const svc = new MirrorService({
 			native: fakeNative(),
@@ -898,6 +971,10 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const denied = await bootSpace(native, fetch);
 		try {
 			await denied.flushSyncCoordinator();
+			await denied.resync(1);
+			const [space] = (await denied.status()).perSpace;
+			expect(space.state).toBe('policy-blocked');
+			expect(space.aclMode).toBeUndefined();
 			if (confirmedRevocation) {
 				expect(await denied.notifyScopeRevoked({ scopeKind: 'space', scopeId: '1' })).toBe(true);
 			}
