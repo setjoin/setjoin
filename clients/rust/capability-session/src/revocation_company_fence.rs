@@ -183,7 +183,7 @@ impl RevocationCompanyFence {
         live: Option<LiveAuthority>,
         now_utc_ms: i64,
     ) -> Result<(), SessionError> {
-        self.observe_live(live, now_utc_ms)?;
+        let live_result = self.observe_live(live, now_utc_ms);
         if session != self.grant.session {
             return Err(SessionError::Locked);
         }
@@ -195,6 +195,7 @@ impl RevocationCompanyFence {
             self.session.retire();
             return Err(SessionError::Locked);
         }
+        live_result?;
         if !self.grant.scope.permits(target, operation) {
             return Err(SessionError::Locked);
         }

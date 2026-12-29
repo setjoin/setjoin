@@ -166,6 +166,13 @@
 		const ours = history(headVersionId, branch.forkedFromVersionId);
 		const theirs = history(branch.headVersionId, branch.forkedFromVersionId);
 		if (!ours || !theirs) return null;
+		// A merged side branch can reach main before the fork. Include those
+		// known ancestors without requiring older, pruned history.
+		for (const row of graph.rows) {
+			if (ours[row.version.id]) {
+				for (const edge of row.edges) ours[edge.id] = true;
+			}
+		}
 		return graph.rows.map((row) => row.version)
 			.filter((v) => theirs[v.id] && !ours[v.id] && v.mergedFromVersionId == null)
 			.reverse();
@@ -190,7 +197,8 @@
 	}
 	// Polls can replace both the preview and callback without changing the comparison.
 	const draftKey = $derived(valid && preview && canWrite && onMerge
-		? JSON.stringify([preview.branchId, preview.baseVersionId, preview.oursVersionId, preview.theirsVersionId, preview.conflicts])
+		? JSON.stringify([preview.branchId, preview.baseVersionId, preview.oursVersionId, preview.theirsVersionId,
+			preview.conflicts.map(({ id, label, base, ours, theirs }) => [id, label, base, ours, theirs])])
 		: null);
 	const draft = $derived(draftKey ? untrack(() => new Draft(preview!.conflicts)) : null);
 	const locked = $derived(draft?.status === 'saving' || draft?.status === 'saved');

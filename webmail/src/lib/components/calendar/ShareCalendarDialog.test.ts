@@ -214,6 +214,16 @@ describe('ShareCalendarDialog', () => {
 		expect(screen.queryByRole('radiogroup')).toBeNull();
 	});
 
+	it('withholds default visibility controls for a truthy non-boolean flag', async () => {
+		getSharingOverview.mockResolvedValueOnce({ ...OVERVIEW_OFF, defaultsEnabled: 'false' });
+		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', onClose: vi.fn() });
+		await screen.findByText('bob@x.test');
+		await tick();
+		expect(getSharingOverview).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('radiogroup')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+	});
+
 	it('renders the section when enabled and saves the picked audience + level', async () => {
 		getSharingOverview.mockResolvedValue({ ...OVERVIEW_OFF, defaultsEnabled: true });
 		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', onClose: () => {} });

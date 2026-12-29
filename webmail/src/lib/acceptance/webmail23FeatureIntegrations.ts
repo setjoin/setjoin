@@ -1,5 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
-import { hasMissingEntry } from './evidenceBounds';
+import { hasGrant, hasMissingEntry } from './evidenceBounds';
 import { compareInstants, instant } from './evidenceTime';
 
 // W23 Stage 0. Only synthetic, public labels and audit references belong in fixtures.
@@ -17,7 +17,7 @@ export type Decision = Readonly<{
 function approval(decision: Decision, permission: Permission) {
 	const actor = decision.actor.trim();
 	const reason = decision.reason.trim();
-	if (decision.confirmed !== true || !decision.permissions.includes(permission) || !actor || !reason) {
+	if (decision.confirmed !== true || !hasGrant(decision.permissions, permission) || !actor || !reason) {
 		return null;
 	}
 	return Object.freeze({ actor, reason });
@@ -68,7 +68,7 @@ export function registry(result: ReadResult<Feature>, permissions: readonly Perm
 	const status = typeof result === 'string' ? result
 		: !hasMissingEntry(features) && unique(features.map(row => row.key)) ? 'ready' : 'failed';
 	const rows = Object.freeze(status === 'ready' ? features.map(featureRow) : []);
-	const canEdit = status === 'ready' && permissions.includes('system.config');
+	const canEdit = status === 'ready' && hasGrant(permissions, 'system.config');
 	return Object.freeze({ status, rows, canEdit, canRetry: status === 'failed',
 		canEnforce: canEdit && !rows.some(row => row.category === 'unknown') });
 }

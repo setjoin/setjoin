@@ -153,7 +153,8 @@
 	// Check expression shape only. Never execute a formula in the panel.
 	function condition(value: string) {
 		if (!textWithin(value, limits.formula) || !value.startsWith('=')) return false;
-		const expression = value.slice(1).trim().replace(/"(?:[^"]|"")*"/g, 'x');
+		const expression = value.slice(1).trim().replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g,
+			token => token.startsWith('"') ? 'x' : token);
 		if (/[[\]]|#REF!/i.test(expression)) return false;
 		const body = expression.replace(/'(?:[^']|'')*'(?=!)/g, 'x');
 		if (!body || /["']|==|^[*/^&=<>:,!]|[+\-*/^&=<>:,!]\s*(?:\)|$)/.test(body)) return false;

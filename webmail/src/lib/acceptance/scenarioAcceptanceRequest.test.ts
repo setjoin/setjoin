@@ -105,6 +105,18 @@ describe('per-scenario controlled acceptance', () => {
 		}
 	});
 
+	it('withholds signature targets for malformed reviewer or run evidence', () => {
+		const request = reviewed();
+		const invalid = 42 as unknown as string;
+		for (const result of [
+			expectPending({ ...request, scope: { ...scope, reviewerId: invalid } }, 'missing:reviewerId'),
+			expectPending({ ...request, ...draft({ rawResultRef: invalid }) }, 'controlled-device:missing-run'),
+			expectPending({ ...request, ...draft({ scope: undefined }) }, 'controlled-device:scope-mismatch')
+		]) {
+			expect(result).toMatchObject({ ownerTarget: null, reviewTarget: null });
+		}
+	});
+
 	it('requires all three layers with distinct original results', () => {
 		const onlySynthetic = { scope, evidence: [synthetic] };
 		expectPending(onlySynthetic, 'controlled-device:missing');

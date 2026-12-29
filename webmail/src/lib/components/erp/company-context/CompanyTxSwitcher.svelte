@@ -29,7 +29,11 @@
 		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15 ? checkedAtMs : null
 	);
 	let latestCheck = $state<number | null>(null);
-	const stale = $derived(latestCheck !== null && (snapshotMs === null || snapshotMs < latestCheck));
+	const stale = $derived(
+		snapshotMs === null
+			? checkedAtMs !== undefined || latestCheck !== null
+			: latestCheck !== null && snapshotMs < latestCheck
+	);
 	const context = $derived({ enabled: enabled === true && !stale, userId, memberships });
 	const companies = $derived(companyMatrix(context));
 	const showCompanyIds = $derived.by(() => {
@@ -58,7 +62,7 @@
 		if (enabled !== true || userId !== previousUserId) selection = null;
 		if (userId !== previousUserId) latestCheck = null;
 		previousUserId = userId;
-		if (enabled === true && snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck)) {
+		if (snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck)) {
 			latestCheck = snapshotMs;
 		}
 		if (selection && selection !== 'denied' && !tx) {

@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import type { VersionStatus } from '$lib/drive/versionSave.svelte';
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 	import * as api from '$lib/drive/api';
 	import { contentUrl } from '$lib/drive/api';
@@ -117,14 +117,21 @@
 		].filter(Boolean).join(' ');
 	}
 	let officeRequestSeq = 0;
+	let previousOfficeKey: string | undefined;
+	onDestroy(() => { officeRequestSeq++; });
 
 	$effect(() => {
 		const nodeId = fileId;
+		const key = JSON.stringify([spaceId, nodeId, open, canWrite]);
+		if (previousOfficeKey === key) return;
+		previousOfficeKey = key;
 		const reqId = ++officeRequestSeq;
-		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		officeChoices = [];
 		localOfficeChoices = [];
 		officeLoading = false;
+		launchError = undefined;
+		if (!open || !canWrite) return;
+		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		void api.officeChoices(nodeId, native ? 'electron' : 'web').then(async (result) => {
 			if (reqId !== officeRequestSeq || node?.id !== nodeId) return;
 			officeChoices = result.choices.filter((choice) => choice.available);
@@ -137,11 +144,10 @@
 			// Provider discovery is progressive enhancement: OFF/older servers keep
 			// the existing preview/download/version actions without a warning.
 		});
-		return () => { officeRequestSeq++; };
 	});
 
 	async function openOnline(choice: api.OfficeChoice): Promise<void> {
-		if (!node.headVersionId || officeLoading) return;
+		if (!open || !canWrite || !node.headVersionId || officeLoading) return;
 		officeLoading = true;
 		const request = officeRequestSeq;
 		try {
@@ -151,7 +157,7 @@
 				deviceId: crypto.randomUUID(),
 				cohortKey: `file-${node.id}`,
 			});
-			if (request !== officeRequestSeq || !canWrite) return;
+			if (request !== officeRequestSeq || !open || !canWrite) return;
 			const form = document.createElement('form');
 			form.method = 'POST';
 			form.action = launch.editorUrl;
@@ -180,7 +186,7 @@
 	}
 
 	async function openLocal(appId: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'): Promise<void> {
-		if (officeLoading) return;
+		if (!open || !canWrite || officeLoading) return;
 		const request = officeRequestSeq;
 		officeLoading = true;
 		try {

@@ -202,6 +202,21 @@ describe('T59 and T64 – run receipts', () => {
 		expect(receiveRuns(denied, 5, 'invalid', { type: 'list', rows: [] })).toBe(denied);
 	});
 
+	it('requires a fresh list after an accepted start with an invalid sequence', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		const accepted = { type: 'accepted', id: backup.id } as const;
+		expect(receiveRuns(ready, 1, later, accepted)).toBe(ready);
+		for (const sequence of [0, NaN, Infinity, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+			const unknown = receiveRuns(ready, sequence, later, accepted);
+			expect(runView(unknown, null, true, context)).toMatchObject({
+				start: 'unconfirmed', canStart: false, pollId: null, recheck: true
+			});
+			expect(receiveRuns(unknown, 1, first, { type: 'list', rows: [] })).toBe(unknown);
+			const fresh = receiveRuns(unknown, 2, later, { type: 'list', rows: [backup] });
+			expect(runView(fresh, null, true, context)).toMatchObject({ pollId: backup.id, canStart: false });
+		}
+	});
+
 	it('keeps an accepted start locked when its timestamp is invalid', () => {
 		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
 		for (const id of [null, backup.id]) {

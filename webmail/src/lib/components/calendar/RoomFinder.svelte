@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Dialog, Button, Input, Spinner, EmptyState } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { listResources } from '$lib/stores/calendar';
@@ -23,26 +24,34 @@
 	let failed = $state(false);
 	let capacityFilter = $state(0);
 
+	let prevKey: number | undefined;
+	let lookup: symbol | undefined;
+	onDestroy(() => { lookup = undefined; });
 	$effect(() => {
-		if (open) capacityFilter = requiredCapacity;
-	});
-
-	$effect(() => {
-		rooms = [];
-		if (!open) return;
-		let active = true;
+		const key = open ? requiredCapacity : undefined;
+		if (Object.is(key, prevKey)) return;
+		prevKey = key;
+		if (key === undefined) {
+			lookup = undefined;
+			rooms = [];
+			return;
+		}
+		capacityFilter = key;
+		if (lookup) return;
+		const current = Symbol();
+		lookup = current;
 		loading = true;
 		failed = false;
 		listResources()
-			.then((result) => { if (active) rooms = result; })
-			.catch(() => { if (active) failed = true; })
-			.finally(() => { if (active) loading = false; });
-		return () => { active = false; };
+			.then((result) => { if (lookup === current) rooms = result; })
+			.catch(() => { if (lookup === current) failed = true; })
+			.finally(() => { if (lookup === current) loading = false; });
 	});
 
 	const visibleRooms = $derived(
 		Number.isSafeInteger(capacityFilter) && capacityFilter >= 0
-			? rooms.filter((r) => !capacityFilter || (Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter))
+			? rooms.filter((r) => r.resourceType === 'room' &&
+				(!capacityFilter || (Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter)))
 			: []
 	);
 

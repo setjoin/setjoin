@@ -294,6 +294,10 @@ describe('Workbook structure', () => {
 		await invalid('Formula', /operator/);
 		await input('Formula', '=[Other.xlsx]Data!D4');
 		await invalid('Formula', /in this workbook/);
+		await input('Formula', `='A"'!A1+'[Other.xlsx]Data'!B2+'B"'!C3`);
+		await invalid('Formula', /in this workbook/);
+		await input('Formula', `='A"'!A1+SUM('B"'!C3`);
+		await invalid('Formula', /parenthesis/);
 		expect(onSave).not.toHaveBeenCalled();
 		const formula = '=AND(E2>0,E2<10)';
 		await input('Formula', formula);

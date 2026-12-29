@@ -107,6 +107,10 @@ describe('PPTX slide workspace', () => {
 		expect(screen.getAllByRole('tab')).toHaveLength(3);
 		await fireEvent.keyDown(selected(), { key: 'y', ctrlKey: true });
 		expect(screen.getAllByRole('tab')).toHaveLength(2);
+		await fireEvent.keyDown(selected(), { key: 'z', ctrlKey: true });
+		expect(screen.getAllByRole('tab')).toHaveLength(3);
+		await fireEvent.keyDown(selected(), { key: 'Z', ctrlKey: true, shiftKey: true });
+		expect(screen.getAllByRole('tab')).toHaveLength(2);
 	});
 
 	it('leaves modified keys outside the rail and slideshow shortcuts to the browser', async () => {
@@ -115,13 +119,16 @@ describe('PPTX slide workspace', () => {
 		first.focus();
 		for (const key of ['End', 'Insert', 'Delete']) {
 			expect(await fireEvent.keyDown(first, { key, altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(first, { key, shiftKey: true })).toBe(true);
 		}
+		expect(await fireEvent.keyDown(first, { key: 'D', ctrlKey: true, shiftKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(first, { key: 'ArrowDown', altKey: true, shiftKey: true })).toBe(true);
 		expect(selected()).toBe(first);
 		expect(button('Undo')).toBeDisabled();
 
 		await activate(button('Start slideshow'), 'Enter');
 		const dialog = screen.getByRole('dialog');
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
 			expect(await fireEvent.keyDown(dialog, { key: 'ArrowRight', [modifier]: true })).toBe(true);
 		}
 		expect(within(dialog).getByRole('heading')).toHaveTextContent('Roadmap');

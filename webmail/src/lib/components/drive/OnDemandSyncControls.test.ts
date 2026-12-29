@@ -140,6 +140,19 @@ describe('OnDemandSyncControls', () => {
 		expect(options.onFreeUpSpace).not.toHaveBeenCalled();
 	});
 
+	it('retires a confirmation when the parent changes but the displayed leaf stays the same', async () => {
+		const folder = { id: 8, name: 'First/Design', mode: 'on-demand' } as const;
+		const { options, rerender } = setup({ folders: [folder] });
+		await fireEvent.click(freeDesign());
+		await rerender({ folders: [{ ...folder }] });
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		expect(document.body.textContent).not.toContain('First/');
+		await rerender({ folders: [{ ...folder, name: 'Second/Design' }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(document.body.textContent).not.toContain('Second/');
+		expect(options.onFreeUpSpace).not.toHaveBeenCalled();
+	});
+
 	it('pauses and resumes independently of the connection status', async () => {
 		const { options, rerender } = setup();
 		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));

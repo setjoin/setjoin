@@ -237,6 +237,9 @@ describe('PresentationStage — handoff dialog', () => {
 		await fireEvent.click(screen.getByTestId('handoff-grant-11'));
 		expect(grant).toHaveBeenCalledWith(42, 1, { targetParticipantId: 11, takeover: false, presenterGeneration: 3 });
 		await vi.waitFor(() => expect(store.amPresenter).toBe(false)); // promoted truth flips the gate
+		await screen.findByTestId('stage-takeover');
+		expect(screen.queryByTestId('handoff-grant-11')).toBeNull();
+		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
 	it('an empty target list shows the explanatory empty state (no fabricated roster)', async () => {

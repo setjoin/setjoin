@@ -45,6 +45,18 @@ describe('validateConsolidationPreview', () => {
 		})).toEqual({ status: 'unavailable' });
 	});
 
+	it('rejects a debtor distinguished from the creditor only by an invisible joiner', () => {
+		const debtorId = `${balance.creditorId}\u034f`;
+		expect(validateConsolidationPreview(true, { ...scope, companyIds: [balance.creditorId, debtorId] }, {
+			...snapshot, balances: [{ ...balance, debtorId }]
+		})).toEqual({ status: 'unavailable' });
+	});
+
+	it('withholds the report when an invisible joiner disguises a duplicate reference', () => {
+		expect(check(balance, { ...balance, reference: `${balance.reference}\u034f` }))
+			.toEqual({ status: 'unavailable' });
+	});
+
 	it('rejects an unpaired surrogate in a granted debtor ID but accepts a valid pair', () => {
 		function withDebtor(debtorId: string) {
 			return validateConsolidationPreview(true, { ...scope, companyIds: ['North', debtorId] }, {

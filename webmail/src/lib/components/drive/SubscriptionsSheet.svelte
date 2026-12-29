@@ -27,46 +27,58 @@
 	// private local cache — a toggle from here, the VersionDrawer bell, or the
 	// FileList quick-toggle now all stay in sync.
 	let loading = $state(true);
+	let ready = $state(false);
+	let saving = $state(false);
 	let error = $state('');
+	let generation = 0;
+	let previousOpen: boolean | undefined;
 
-	async function load() {
+	async function load(current: number) {
 		loading = true;
+		ready = false;
+		error = '';
 		try {
 			await driveWatches.load();
-			error = '';
+			if (current === generation) ready = true;
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (current === generation) error = driveErrorMessage(e);
 		} finally {
-			loading = false;
+			if (current === generation) loading = false;
 		}
 	}
 
 	$effect(() => {
-		if (open) void load();
+		if (previousOpen === open) return;
+		previousOpen = open;
+		generation++;
+		if (open) void load(generation);
 	});
 
 	function hasOp(row: DriveWatchRow, op: string): boolean {
 		return row.ops === null || row.ops.includes(op);
 	}
 
-	async function toggleOp(row: DriveWatchRow, op: string) {
+	function toggleOp(row: DriveWatchRow, op: string, input: HTMLInputElement) {
+		input.checked = hasOp(row, op);
 		const current: string[] = row.ops === null ? [...OPS] : row.ops;
 		const next = current.includes(op) ? current.filter((o) => o !== op) : [...current, op];
 		// Selecting every op is equivalent to null ("all") — collapse back to it
 		// so the wire shape matches what a fresh "watch this" toggle sends.
-		const ops = next.length === OPS.length ? null : next;
-		try {
-			await driveWatches.watch(row.nodeId, ops ?? undefined);
-		} catch (e) {
-			error = driveErrorMessage(e);
-		}
+		const ops = next.length === OPS.length && OPS.every((name) => next.includes(name)) ? undefined : next;
+		void update(() => driveWatches.watch(row.nodeId, ops));
 	}
 
-	async function remove(row: DriveWatchRow) {
+	async function update(write: () => Promise<unknown>) {
+		if (!open || !ready || saving) return;
+		const current = generation;
+		saving = true;
+		error = '';
 		try {
-			await driveWatches.unwatch(row.nodeId);
+			await write();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (current === generation) error = driveErrorMessage(e);
+		} finally {
+			saving = false;
 		}
 	}
 </script>
@@ -79,24 +91,24 @@
 
 		{#if loading}
 			<div class="ss__loading"><Spinner /></div>
-		{:else if driveWatches.list().length === 0}
+		{:else if ready && driveWatches.list().length === 0}
 			<EmptyState title={t('drive.watch.empty')} />
-		{:else}
+		{:else if ready}
 			<ul class="ss__list">
 				{#each driveWatches.list() as row (row.nodeId)}
 					<li class="ss__row">
 						<div class="ss__row-header">
 							<Icon name={row.kind === 'folder' ? 'Folder' : 'FileText'} size={16} />
 							<span class="ss__name">{row.nodeName}</span>
-							<IconButton label={t('drive.watch.remove')} size="sm" onclick={() => remove(row)}>
+							<IconButton label={t('drive.watch.remove')} size="sm" disabled={saving} onclick={() => update(() => driveWatches.unwatch(row.nodeId))}>
 								<Icon name="X" size={14} />
 							</IconButton>
 						</div>
-						<fieldset class="ss__ops">
+						<fieldset class="ss__ops" disabled={saving}>
 							<legend class="sr-only">{t('drive.watch.allEvents')}</legend>
 							{#each OPS as op (op)}
 								<label class="ss__op">
-									<input type="checkbox" checked={hasOp(row, op)} onchange={() => toggleOp(row, op)} />
+									<input type="checkbox" checked={hasOp(row, op)} onchange={(event) => toggleOp(row, op, event.currentTarget)} />
 									{t(`drive.watch.op.${op}`)}
 								</label>
 							{/each}

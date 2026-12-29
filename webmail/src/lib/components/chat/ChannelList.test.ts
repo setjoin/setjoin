@@ -180,6 +180,29 @@ describe('ChannelList', () => {
 		expect(listMembers).toHaveBeenCalledWith(2);
 	});
 
+	it('invalidates a cached DM title when self resolves and ignores stale counterpart lookups', async () => {
+		const dm = conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] });
+		const original = [member({ userId: 42, displayName: 'Me' }), member()];
+		const late = Promise.withResolvers<RosterMember[]>();
+		listMembers.mockResolvedValueOnce(original).mockReturnValueOnce(late.promise)
+			.mockResolvedValueOnce([member({ userId: 44, displayName: 'Carol' })]);
+		getPresence.mockResolvedValue({});
+		const { rerender } = render(ChannelList, {
+			conversations: [dm], activeChannelId: null, selfUserId: null,
+			onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+		});
+		await screen.findByText('Me, Bob');
+		await rerender({ selfUserId: 42 });
+		expect(screen.queryByText('Me, Bob')).toBeNull();
+		expect(listMembers).toHaveBeenCalledTimes(2);
+		await rerender({ conversations: [{ ...dm, memberIds: [42, 44] }] });
+		await screen.findByText('Carol');
+		late.resolve(original);
+		await tick();
+		expect(screen.getByText('Carol')).toBeTruthy();
+		expect(screen.queryByText('Bob')).toBeNull();
+	});
+
 	it('shows an accessible 5-state presence badge for an online local DM counterpart and offline when absent', async () => {
 		listMembers.mockResolvedValue([member({ userId: 42, displayName: 'Me' }), member({ userId: 43, displayName: 'Bob' })]);
 		getPresence.mockResolvedValue({ '43': true });

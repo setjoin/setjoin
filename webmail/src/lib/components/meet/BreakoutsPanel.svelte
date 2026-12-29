@@ -41,6 +41,7 @@
 		selfCurrentBreakoutId = null,
 		onJoinRoom,
 		onReturnToMain,
+		onClose,
 	}: {
 		meetingId: number;
 		breakouts: Breakout[];
@@ -69,11 +70,20 @@
 		 *  for them since they carry no server-side assignment to redirect
 		 *  against (D7). Undefined hides the affordance. */
 		onReturnToMain?: () => void;
+		onClose?: () => void;
 	} = $props();
 
 	let rows = $state<Breakout[]>([]);
 	$effect(() => {
 		rows = breakouts;
+	});
+	let prevKey = '';
+	let roomGeneration = 0;
+	$effect.pre(() => {
+		const key = JSON.stringify([meetingId, rows.map((room) => room.breakoutId).sort()]);
+		if (key === prevKey) return;
+		prevKey = key;
+		roomGeneration++;
 	});
 
 	let localAssignments = $state<Record<string, number | null>>({});
@@ -109,10 +119,11 @@
 	let closing = $state(false);
 
 	async function open(): Promise<void> {
+		const generation = roomGeneration;
 		opening = true;
 		try {
 			const res = await meetApi.openBreakouts(meetingId, Number(countStr), undefined, autoAssign);
-			rows = res.breakouts;
+			if (generation === roomGeneration) rows = res.breakouts;
 		} catch {
 			showToast(t('meet.breakouts.openFailed'));
 		} finally {
@@ -121,9 +132,11 @@
 	}
 
 	async function closeAll(): Promise<void> {
+		const generation = roomGeneration;
 		closing = true;
 		try {
 			await meetApi.closeBreakouts(meetingId);
+			if (generation !== roomGeneration) return;
 			rows = [];
 			localAssignments = {};
 		} catch {
@@ -174,6 +187,9 @@
 
 <div class="breakouts-panel">
 	<h3 class="breakouts-panel__title">{t('meet.breakouts.title')}</h3>
+	{#if onClose}
+		<Button variant="ghost" size="sm" onclick={onClose}>{t('common.close')}</Button>
+	{/if}
 
 	{#if rows.length === 0}
 		<div class="breakouts-panel__open">

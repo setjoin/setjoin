@@ -1,5 +1,11 @@
 <svelte:options runes={true} />
 
+<script module lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
+
+	const pendingPolls = new SvelteSet<string>();
+</script>
+
 <script lang="ts">
 	// MessageBodyPoll — the `poll` msg_type genre (A3 QoL Task 9's seam, Task
 	// 15's render), split out of MessageRow.svelte (whole-pipeline review
@@ -7,6 +13,8 @@
 	// chat_message_send) — its authorId is the creator, so `isMine` already
 	// tells us if the viewer created it; no createdBy field exists on
 	// chat_poll_results to duplicate that check.
+	import { get } from 'svelte/store';
+	import { authGeneration } from '$lib/stores/auth';
 	import { chatStore, chatErrorMessage } from '$lib/chat/store.svelte';
 	import type { StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
@@ -30,6 +38,10 @@
 	let pollId = $derived((message.payload as { pollId?: number } | null | undefined)?.pollId ?? null);
 	let pollResults = $derived(pollId != null ? chatStore.pollResultsByPollId[pollId] : undefined);
 	let canClosePoll = $derived(isMine || canModerate);
+	const groupId = $props.id();
+	const inputs: Record<number, HTMLInputElement | null> = {};
+	const pollKey = $derived(`${$authGeneration}:${pollId}`);
+	const pending = $derived(pendingPolls.has(pollKey));
 
 	$effect(() => {
 		const pid = pollId;
@@ -45,27 +57,28 @@
 		const total = pollResults.options.reduce((sum, o) => sum + o.count, 0);
 		return total > 0 ? Math.round((count / total) * 100) : 0;
 	}
-	async function vote(optionId: number): Promise<void> {
-		if (pollId == null || pollResults?.closed) return;
-		try {
-			await chatApi.votePoll(pollId, optionId);
-			await chatStore.loadPollResults(pollId);
-		} catch (err) {
-			// [UX #7/#14, pipeline review] was silent — the checkbox/radio simply
-			// didn't visually flip (never optimistically mutated) with no other signal.
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+	function vote(optionId: number): void {
+		// Native change already toggled the input and may have cleared a sibling radio.
+		for (const opt of pollResults?.options ?? []) {
+			const input = inputs[opt.optionId];
+			if (input) input.checked = opt.voters.includes(chatStore.selfUserId ?? -1);
 		}
+		void updatePoll({ optionId });
 	}
-	async function doClosePoll(): Promise<void> {
-		if (pollId == null) return;
+	async function updatePoll(choice: { optionId: number } | null): Promise<void> {
+		const pid = pollId;
+		if (pid == null || !pollResults || pollResults.closed || pending || (choice === null && !canClosePoll)) return;
+		const generation = $authGeneration;
+		const key = pollKey;
+		pendingPolls.add(key);
 		try {
-			await chatApi.closePoll(pollId);
-			await chatStore.loadPollResults(pollId);
+			if (choice === null) await chatApi.closePoll(pid);
+			else await chatApi.votePoll(pid, choice.optionId);
+			if (generation === get(authGeneration)) await chatStore.loadPollResults(pid);
 		} catch (err) {
-			// [UX #7/#14, pipeline review] closePoll() had no catch at all — a
-			// rejection propagated as an unhandled rejection out of this bare
-			// onclick handler.
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingPolls.delete(key);
 		}
 	}
 </script>
@@ -80,11 +93,12 @@
 		{#each pollResults.options as opt (opt.optionId)}
 			<label class="mrow__poll-option" class:mrow__poll-option--mine={opt.voters.includes(chatStore.selfUserId ?? -1)}>
 				<input
+					bind:this={inputs[opt.optionId]}
 					type={pollResults.multi ? 'checkbox' : 'radio'}
-					name={`poll-${pollId}`}
+					name={`poll-${groupId}`}
 					aria-label={opt.label}
 					checked={opt.voters.includes(chatStore.selfUserId ?? -1)}
-					disabled={pollResults.closed}
+					disabled={pollResults.closed || pending}
 					onchange={() => vote(opt.optionId)}
 				/>
 				<span class="mrow__poll-label">{opt.label}</span>
@@ -99,7 +113,7 @@
 		{#if pollResults.closed}
 			<p class="mrow__poll-final">{t('chat.poll.finalResults')}</p>
 		{:else if canClosePoll}
-			<button type="button" class="mrow__btn" onclick={doClosePoll}>{t('chat.poll.close')}</button>
+			<button type="button" class="mrow__btn" disabled={pending} onclick={() => updatePoll(null)}>{t('chat.poll.close')}</button>
 		{/if}
 	{/if}
 </fieldset>

@@ -312,6 +312,7 @@
 
 	async function restoreAsOfVersion(item: api.DriveAsOfItem) {
 		if (item.versionId === null || !selectedSpace || asOfRestoring) return;
+		const login = loginGeneration;
 		const spaceId = selectedSpace.id;
 		const generation = asOfGeneration;
 		const current = () => spaceId === selectedSpaceId && generation === asOfGeneration;
@@ -341,7 +342,7 @@
 				bannerError = driveErrorMessage(e);
 			}
 		} finally {
-			asOfRestoring = false;
+			if (login === loginGeneration) asOfRestoring = false;
 		}
 	}
 
@@ -1266,6 +1267,13 @@
 			initialUploads.clear();
 			clearFolderAccess();
 			closedEntry = '';
+			showSyncSheet = false;
+			showSubscriptions = false;
+			showMembers = false;
+			showActivity = false;
+			showAsOfDialog = false;
+			asOfInputValue = '';
+			asOfRestoring = false;
 			showNewSpaceDialog = false;
 			newSpaceName = '';
 			newSpaceClassification = 'regular';

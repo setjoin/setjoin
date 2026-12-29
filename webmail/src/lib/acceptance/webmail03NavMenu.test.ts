@@ -135,6 +135,20 @@ describe('W03 visibility and route ownership (#893)', () => {
 		expect(project({ ...admin, role: 'member', pathname: '/admin/my-roles' }).consoleMenuKey).toBeNull();
 	});
 
+	it('never infers console, page or permission grants from substrings of a scalar', () => {
+		const users = { ...admin, adminPages: ['/admin/users'] };
+		const office = { ...admin, pathname: '/admin/office', adminPages: ['/admin/office'] };
+		for (const input of [
+			{ ...users, consoles: 'auth-extra' },
+			{ ...users, adminPages: '/admin/users/other' },
+			{ ...office, permissions: 'office.view.extra' },
+		]) {
+			expect(project(input as unknown as Webmail03Snapshot)).toMatchObject({
+				titleKey: 'shell.view_unknown', sidebar: [], consoleMenuKey: null, assist: null,
+			});
+		}
+	});
+
 	it('recomputes the most specific single selection on forward and back without prefix collisions', () => {
 		expect(current('/inbox')).toEqual([['app.mail'], []]);
 		expect(current('/admin')).toEqual([['admin.console.mail'], ['/admin']]);

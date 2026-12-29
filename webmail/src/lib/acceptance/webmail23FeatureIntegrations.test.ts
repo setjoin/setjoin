@@ -36,6 +36,12 @@ describe('W23 T62 registry and preset review', () => {
 	];
 	const plan = required(previewPreset(view, targets, 'preset-button'));
 
+	it('rejects scalar permissions at both preset review and confirmation', () => {
+		const permissions = 'system.config.extra' as unknown as Decision['permissions'];
+		expect(registry(rows, permissions)).toMatchObject({ canEdit: false, canEnforce: false });
+		expect(closePreset(plan, view, { ...admin, permissions })).toMatchObject({ writes: [], audit: null });
+	});
+
 	it('defaults OFF and gates mode and preset until a permitted retry succeeds', () => {
 		expect(posture).toEqual({ enabledByDefault: false, liveVerification: 'pending' });
 		const failed = registry('failed', admin.permissions);

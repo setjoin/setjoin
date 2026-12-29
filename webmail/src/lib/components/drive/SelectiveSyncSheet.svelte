@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { getAbortSignal } from 'svelte';
+	import { onDestroy } from 'svelte';
+	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import * as api from '$lib/drive/api';
 	import { mirrorBridge } from '$lib/drive/mirrorBridge.svelte';
 	import { Dialog, Button, Checkbox, EmptyState, Spinner } from '$lib/components/ui';
@@ -14,16 +15,19 @@
 		en: {
 			load: 'Could not load Drive spaces and folders. Try again.',
 			folders: 'Could not load the folders in this space. Try again.',
+			save: 'Could not save sync settings. Try again.',
 			recheck: 'Could not re-check the files in this space. Try again.',
 		},
 		zh: {
 			load: '无法加载云盘空间和文件夹，请重试。',
 			folders: '无法加载此空间中的文件夹，请重试。',
+			save: '无法保存同步设置，请重试。',
 			recheck: '无法重新检查此空间中的文件，请重试。',
 		},
 		de: {
 			load: 'Drive-Bereiche und Ordner konnten nicht geladen werden. Versuchen Sie es erneut.',
 			folders: 'Die Ordner in diesem Bereich konnten nicht geladen werden. Versuchen Sie es erneut.',
+			save: 'Die Synchronisierungseinstellungen konnten nicht gespeichert werden. Versuchen Sie es erneut.',
 			recheck: 'Die Dateien in diesem Bereich konnten nicht erneut geprüft werden. Versuchen Sie es erneut.',
 		},
 	}[$locale]);
@@ -37,6 +41,7 @@
 		foldersLoaded: boolean;
 		sheet: AbortSignal;
 		inclusion?: 'pending' | 'failed';
+		saveFailed?: boolean;
 		recheck?: { recovering: boolean; error?: 'recheck' | 'folders' };
 		aclMode: 'acl';
 		acceptUnmanagedAclRisk: boolean;
@@ -45,6 +50,7 @@
 	let rows = $state<SpaceRow[]>([]);
 	let loading = $state(false);
 	let failedLoad = $state.raw<AbortSignal | null>(null);
+	let saving = $state.raw<Promise<void> | null>(null);
 
 	/** kebab-case -> camelCase, matching every SyncIssue code / mirror status
 	 *  state to its `drive.sync.{issues,status}.<key>` i18n suffix. */
@@ -52,8 +58,17 @@
 		return s.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
 	}
 
+	let previousOpen: boolean | undefined;
+	let sheet: AbortController | undefined;
+	onDestroy(() => sheet?.abort());
 	$effect(() => {
-		if (open) void loadSpaces(getAbortSignal());
+		if (previousOpen === open) return;
+		previousOpen = open;
+		sheet?.abort();
+		if (open) {
+			sheet = new AbortController();
+			void loadSpaces(sheet.signal);
+		}
 	});
 
 	async function loadSpaces(signal: AbortSignal): Promise<void> {
@@ -63,8 +78,9 @@
 		rows = [];
 		try {
 			const spaces = await api.listSpaces();
+			if (saving) await saving;
 			if (signal.aborted) return;
-			const configured = new Map(mirrorBridge.status.perSpace.map((p) => [p.spaceId, p]));
+			const configured = new SvelteMap(mirrorBridge.status.perSpace.map((p): [number, typeof p] => [p.spaceId, p]));
 			const next: SpaceRow[] = spaces.map((s) => {
 				const current = configured.get(s.id);
 				return {
@@ -150,7 +166,7 @@
 	}
 
 	async function toggleIncluded(row: SpaceRow): Promise<void> {
-		if (!isCurrent(row) || row.inclusion === 'pending') return;
+		if (!isCurrent(row) || saving || row.inclusion === 'pending') return;
 		row.recheck = undefined;
 		if (!row.included && !row.foldersLoaded) {
 			// A pending first inclusion must not enter another row's configuration.
@@ -161,31 +177,51 @@
 				if (isCurrent(row)) row.inclusion = 'failed';
 				return;
 			}
+			// Another row may have started saving while the folder list loaded.
+			while (saving && isCurrent(row)) await saving;
 			if (!isCurrent(row)) return;
 			row.inclusion = undefined;
 		}
-		row.included = !row.included;
-		await saveConfig();
+		await saveConfig(row, { included: !row.included });
 	}
 
 	async function toggleExclude(row: SpaceRow, folderName: string): Promise<void> {
-		row.excludes = row.excludes.includes(folderName)
+		const excludes = row.excludes.includes(folderName)
 			? row.excludes.filter((f) => f !== folderName)
 			: [...row.excludes, folderName];
-		await saveConfig();
+		await saveConfig(row, { excludes });
 	}
 
 	async function toggleUnmanagedRisk(row: SpaceRow): Promise<void> {
-		row.acceptUnmanagedAclRisk = !row.acceptUnmanagedAclRisk;
-		await saveConfig();
+		await saveConfig(row, { acceptUnmanagedAclRisk: !row.acceptUnmanagedAclRisk });
 	}
 
-	async function saveConfig(): Promise<void> {
-		await mirrorBridge.configure(rows.filter((r) => r.included).map((r) => ({
-			spaceId: r.id,
-			excludes: r.excludes,
-			acceptUnmanagedAclRisk: r.acceptUnmanagedAclRisk,
-		})));
+	type Settings = Pick<SpaceRow, 'included' | 'excludes' | 'acceptUnmanagedAclRisk'>;
+
+	async function saveConfig(row: SpaceRow, change: Partial<Settings>): Promise<void> {
+		if (!isCurrent(row) || saving) return;
+		const { included, excludes, acceptUnmanagedAclRisk } = row;
+		row.saveFailed = false;
+		Object.assign(row, change);
+		// Each write replaces the entire configuration. Roll back before another
+		// row can include an unconfirmed change in its own write.
+		saving = persistConfig(row, { included, excludes, acceptUnmanagedAclRisk });
+		await saving;
+		saving = null;
+	}
+
+	async function persistConfig(row: SpaceRow, previous: Settings): Promise<void> {
+		try {
+			await mirrorBridge.configure(rows.filter((r) => r.included).map((r) => ({
+				spaceId: r.id,
+				excludes: [...r.excludes],
+				acceptUnmanagedAclRisk: r.acceptUnmanagedAclRisk,
+			})));
+		} catch {
+			if (!isCurrent(row)) return;
+			Object.assign(row, previous);
+			row.saveFailed = true;
+		}
 	}
 
 	function statusFor(spaceId: number) {
@@ -209,12 +245,15 @@
 				{@const st = statusFor(row.id)}
 				<div class="dss-space" role="group" aria-label={row.name}>
 					<Checkbox checked={row.included || row.inclusion === 'pending'} label={row.name}
-						disabled={row.inclusion === 'pending'} onchange={() => void toggleIncluded(row)} />
+						disabled={!!saving || row.inclusion === 'pending'} onchange={() => void toggleIncluded(row)} />
+					{#if row.saveFailed}
+						<span class="dss-error" role="alert">{row.name} · {failure.save}</span>
+					{/if}
 					{#if row.inclusion === 'pending'}
 						<Spinner size={16} label={t('common.loading')} />
 					{:else if row.inclusion === 'failed'}
 						<span class="dss-error" role="alert">{row.name} · {failure.folders}</span>
-						<Button variant="secondary" size="sm" onclick={() => void toggleIncluded(row)}>
+						<Button variant="secondary" size="sm" disabled={!!saving} onclick={() => void toggleIncluded(row)}>
 							{t('common.retry')}
 						</Button>
 					{/if}
@@ -226,6 +265,7 @@
 								<p>{t('drive.sync.sheet.aclRiskDetail')}</p>
 								<Checkbox
 									checked={row.acceptUnmanagedAclRisk}
+									disabled={!!saving}
 									label={t('drive.sync.sheet.acceptAclRisk')}
 									onchange={() => void toggleUnmanagedRisk(row)}
 								/>
@@ -238,12 +278,12 @@
 									<span>{t('drive.sync.sheet.pendingUploads', { n: String(st.pendingUploads) })}</span>
 								{/if}
 								{#if st.lastSyncMs}
-									<span>{t('drive.sync.sheet.lastSync', { time: new Date(st.lastSyncMs).toLocaleString() })}</span>
+									<span>{t('drive.sync.sheet.lastSync', { time: new SvelteDate(st.lastSyncMs).toLocaleString() })}</span>
 								{:else}
 									<span>{t('drive.sync.sheet.neverSynced')}</span>
 								{/if}
 							{/if}
-							{#if st?.state !== 'policy-blocked'}
+							{#if st && st.state !== 'policy-blocked'}
 								<Button variant="ghost" size="sm" onclick={() => void mirrorBridge.openRoot(row.id)}>
 									<Icon name="Folder" size={14} />
 									{t('drive.sync.sheet.openFolder')}
@@ -275,6 +315,7 @@
 								{#each row.folders as folder (folder)}
 									<Checkbox
 										checked={!row.excludes.includes(folder)}
+										disabled={!!saving}
 										label={folder}
 										onchange={() => void toggleExclude(row, folder)}
 									/>

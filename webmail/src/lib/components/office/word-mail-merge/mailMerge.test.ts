@@ -49,6 +49,19 @@ describe('mail merge staging', () => {
 		expect(check({ policy: 'unknown' })).toEqual({ ok: false, reason: 'invalidPolicy' });
 	});
 
+	it('requires string evidence and explicit boolean consent for delivery and resume', () => {
+		for (const snapshot of [batch, paused]) {
+			expect(check({ ...snapshot, sha256: [snapshot.sha256] as unknown as string }))
+				.toEqual({ ok: false, reason: 'invalidSnapshot' });
+			expect(check({ ...snapshot, sender: null as unknown as string }))
+				.toEqual({ ok: false, reason: 'invalidSnapshot' });
+			expect(check({ ...snapshot, policy: 'dualReview', reviewer: 1 as unknown as string }))
+				.toEqual({ ok: false, reason: 'invalidPolicy' });
+			expect(check(snapshot, { draftOnly: false, reviewed: 'false' as unknown as boolean }))
+				.toEqual({ ok: false, reason: 'review' });
+		}
+	});
+
 	it('blocks invalid snapshots and prevents starting at a nonzero cursor', () => {
 		for (const invalid of [
 			{ sha256: 'A'.repeat(64) }, { sha256: '1'.repeat(63) }, { revision: 0 }, { revision: 1.2 },

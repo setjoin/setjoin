@@ -112,6 +112,17 @@ describe('Office.js original add-in sign-off', () => {
 		expect(matrix.status).toBe('pending');
 	});
 
+	it('withholds credit when both copies repeat an unknown host or scope', () => {
+		for (const change of [{ host: 'Unknown' }, { scope: 'other' }]) {
+			const invalid = change as unknown as Partial<typeof context>;
+			const row = review({
+				reference: { ...reference, ...invalid }, candidate: { ...candidate, ...invalid }
+			}, { ...target, ...invalid });
+			expect(row.gaps).toEqual(['incomplete-target']);
+			expect(row.checks.every(check => check.finding === 'pending')).toBe(true);
+		}
+	});
+
 	it('pins both runs to the exact package, context, builds, operations and independent input copies', () => {
 		for (const change of [
 			{ host: 'Word' }, { addInId: 'another' }, { packageVersion: '1.2.1' }, { packageSha256: 'c'.repeat(64) },
@@ -141,6 +152,17 @@ describe('Office.js original add-in sign-off', () => {
 		expect(complete.gaps).toEqual([]);
 		expect(review({ missingCalls: undefined }).gaps).toEqual(['unknown-calls']);
 		expect(review({ missingCalls: [' '] }).gaps).toEqual(['unknown-calls']);
+		for (const value of ['Range.load', {}]) {
+			const row = review({ missingCalls: value as unknown as readonly string[] });
+			expect(row.gaps).toEqual(['unknown-calls']);
+			expect(row.checks.every(check => check.finding === 'pending')).toBe(true);
+		}
+	});
+
+	it('does not erase a reported difference containing a control character', () => {
+		const rollback = { ...observations.rollback, difference: 'Stale\nvalue' };
+		const row = review({ observations: { rollback } });
+		expect(row.checks.find(check => check.criterion === 'rollback')?.finding).toBe('unexplained-difference');
 	});
 
 	it('requires a described intentional difference and its own approved decision', () => {

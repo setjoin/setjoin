@@ -375,7 +375,8 @@ export class MirrorService {
 			if (sender?.aborted || this.shutdown.signal.aborted || this.vaultLocked ||
 				rt.mirror.aclMode !== 'acl' || this.tokenExpiresAt === null || Date.now() >= this.tokenExpiresAt ||
 				this.token !== token || this.tokenGeneration !== tokenGeneration ||
-				this.serverOrigin !== serverOrigin || this.spaces.get(spaceId) !== rt) {
+				this.serverOrigin !== serverOrigin || this.spaces.get(spaceId) !== rt ||
+				rt.selection?.downloadRevoked?.(nodeId)) {
 				throw new Error('office-local: mirror or session changed during open');
 			}
 		};
@@ -389,8 +390,14 @@ export class MirrorService {
 		if (relative === '' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
 			throw new Error('office-local: resolved path escapes the mirror root');
 		}
-		const stat = await fsp.lstat(absolute).catch(() => null);
-		if (!stat?.isFile() || stat.isSymbolicLink()) throw new Error('office-local: path is not a regular file');
+		const inspectFile = async () => {
+			const file = await fsp.lstat(absolute).catch(() => null);
+			if (!file?.isFile() || file.isSymbolicLink()) return null;
+			const canonical = await fsp.realpath(absolute).catch(() => null);
+			return canonical && path.relative(absolute, canonical) === '' ? file : null;
+		};
+		const stat = await inspectFile();
+		if (!stat) throw new Error('office-local: path is not a regular file');
 		assertActive();
 		const auth = await this.fetch(
 			`${serverOrigin}/api/drive/files/${nodeId}/office/local-open`,
@@ -414,8 +421,8 @@ export class MirrorService {
 		// Never refresh over a pending local edit. Check the file across both
 		// authorization and hashing, then confirm sync still maps it to this base.
 		const assertUnchanged = async () => {
-			const now = await fsp.lstat(absolute).catch(() => null);
-			if (!now?.isFile() || now.dev !== stat.dev || now.ino !== stat.ino || now.size !== stat.size ||
+			const now = await inspectFile();
+			if (!now || now.dev !== stat.dev || now.ino !== stat.ino || now.size !== stat.size ||
 				now.mtimeMs !== stat.mtimeMs || now.ctimeMs !== stat.ctimeMs) {
 				throw new Error('office-local: file changed during open');
 			}

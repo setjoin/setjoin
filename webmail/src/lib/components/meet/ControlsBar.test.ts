@@ -81,7 +81,11 @@ describe('ControlsBar', () => {
 		await fireEvent.keyDown(select, { key: 'm' });
 		await fireEvent.keyDown(document.body, { key: 'm', ctrlKey: true });
 		await fireEvent.keyDown(document.body, { key: 'm', isComposing: true });
+		await fireEvent.keyDown(document.body, { key: 'M', shiftKey: true });
+		await fireEvent.keyDown(document.body, { key: 'E', ctrlKey: true, shiftKey: true });
+		await fireEvent.keyDown(document.body, { key: 'e', ctrlKey: true, metaKey: true });
 		expect(room.toggleMic).not.toHaveBeenCalled();
+		expect(room.toggleCamera).not.toHaveBeenCalled();
 		for (const repeat of [false, true]) {
 			await fireEvent.keyDown(document.body, { key: 'm', repeat });
 			await fireEvent.keyDown(document.body, { key: 'e', ctrlKey: true, repeat });

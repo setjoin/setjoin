@@ -89,7 +89,7 @@
 
 	// Only display the leaf name. Native paths and identifiers do not belong in the DOM.
 	let rows = $derived(incomingFolders.map(folder => ({
-		...folder, name: folder.name.split(/[\\/]/).pop() || '—'
+		...folder, sourceName: folder.name, name: folder.name.split(/[\\/]/).pop() || '—'
 	})));
 	let isPaused = $derived(incomingPause);
 	let upload = $derived(String(incomingUpload));
@@ -98,7 +98,7 @@
 	const busy = $derived(feedback === 'busy');
 	let selection = $state<Pick<Folder, 'id' | 'name'> | null>(null);
 	const target = $derived(!offline && selection
-		? rows.find(row => row.id === selection?.id && row.name === selection.name && row.mode === 'on-demand')
+		? rows.find(row => row.id === selection?.id && row.sourceName === selection.name && row.mode === 'on-demand')
 		: undefined);
 
 	// A disconnected or reconfigured folder must never reopen a stale confirmation.
@@ -205,7 +205,7 @@
 				</div>
 				<Button variant="secondary" aria-label="{copy.free} · {folder.name}" aria-haspopup="dialog"
 					disabled={offline || folder.mode !== 'on-demand'} aria-disabled={busy}
-					onclick={() => { if (!busy) selection = { id: folder.id, name: folder.name }; }}>
+					onclick={() => { if (!busy) selection = { id: folder.id, name: folder.sourceName }; }}>
 					{copy.free}
 				</Button>
 			</div>

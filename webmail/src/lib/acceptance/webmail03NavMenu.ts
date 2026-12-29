@@ -1,7 +1,7 @@
 import { CONSOLES, type ConsoleId } from '../admin/consoles';
 import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS } from '../nav/navConfig';
 import type { AppId } from '../types/jmap';
-import { hasMissingEntry } from './evidenceBounds';
+import { hasGrant, hasMissingEntry } from './evidenceBounds';
 
 type Locale = 'en' | 'zh' | 'de';
 type Capability = AppId | 'agentAccess' | 'assist';
@@ -34,15 +34,15 @@ interface Target {
 
 function visibleConsoles(input: Webmail03Snapshot) {
 	return RAIL_ADMIN.flatMap(({ id, path }) => {
-		if (!input.consoles?.includes(id)) return [];
+		if (!hasGrant(input.consoles, id)) return [];
 		const definition = CONSOLES.find((entry) => entry.id === id);
 		if (!definition) return [];
 		const items = definition.items.filter((item) => {
-			if (!input.adminPages?.includes(item.path)) return false;
+			if (!hasGrant(input.adminPages, item.path)) return false;
 			const required = item.perm;
 			if (!required) return true;
 			const alternatives = typeof required === 'string' ? [required] : required;
-			return alternatives.some((key) => input.permissions?.includes(key));
+			return alternatives.some((key) => hasGrant(input.permissions, key));
 		});
 		const landing = items.find((item) => item.path === path) ?? items[0];
 		return landing ? [{ path: landing.path, labelKey: definition.label, items }] : [];

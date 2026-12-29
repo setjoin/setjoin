@@ -197,6 +197,11 @@ describe('PreJoin', () => {
 		setBlur.mockClear().mockReturnValueOnce(pending.promise);
 		await fireEvent.click(blur);
 		expect(blur).toBeDisabled();
+		expect(blur).toHaveAttribute('aria-pressed', 'false');
+		const join = screen.getByRole('button', { name: 'Join' });
+		expect(join).toBeDisabled();
+		await fireEvent.click(join);
+		expect(onJoin).not.toHaveBeenCalled();
 		await fireEvent.click(blur);
 		expect(setBlur).toHaveBeenCalledExactlyOnceWith(expect.any(FakeLocalVideoTrack), true);
 

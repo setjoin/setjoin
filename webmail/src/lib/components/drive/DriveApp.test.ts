@@ -21,10 +21,11 @@ vi.mock('$lib/drive/api', async () => ({
 	createSpace: h.createSpace, createNode: h.createNode, renameNode: h.renameNode, trashNode: h.trashNode,
 	restoreNode: h.restoreNode, restoreVersion: h.restoreVersion, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
 	fetchVersionContent: h.fetchVersionContent, searchNodes: h.searchNodes, listBranches: h.listBranches,
+	activity: async () => ({ items: [] }), listMembers: async () => [],
 	lockFile: h.lockFile, unlockFile: h.unlockFile,
 }));
 vi.mock('$lib/drive/watches.svelte', () => ({
-	driveWatches: { load: h.loadWatches, watch: h.watch, unwatch: h.unwatch, toggle: h.watch, isWatched: (nodeId: number) => nodeId === 12, list: () => [{ nodeId: 12, nodeName: 'Roadmap.docx' }] },
+	driveWatches: { load: h.loadWatches, watch: h.watch, unwatch: h.unwatch, toggle: h.watch, isWatched: (nodeId: number) => nodeId === 12, list: () => [{ nodeId: 12, nodeName: 'Roadmap.docx', ops: null }] },
 }));
 vi.mock('$lib/jmap/websocket', () => ({ subscribeEvent: h.subscribeEvent }));
 vi.mock('$lib/components/ui', async () => ({ ...(await vi.importActual<typeof import('$lib/components/ui')>('$lib/components/ui')), showToast: h.showToast }));
@@ -217,6 +218,26 @@ describe('DriveApp', () => {
 			},
 		};
 	}
+
+	it.each(['drive.watch.title', 'drive.members.title', 'drive.activity.title', 'drive.asof.title'])(
+		'closes %s when another account opens the same space', async key => {
+			const view = renderSignedIn();
+			try {
+				const name = t(key);
+				await fireEvent.click(await screen.findByRole('button', { name }));
+				expect(screen.getByRole('dialog', { name })).toBeInTheDocument();
+				if (key === 'drive.asof.title') {
+					await fireEvent.input(screen.getByLabelText(name, { selector: 'input' }), { target: { value: '2024-06-15T12:00' } });
+				}
+				await view.switchAccount();
+				expect(screen.queryByRole('dialog')).toBeNull();
+				if (key === 'drive.asof.title') {
+					await fireEvent.click(screen.getByRole('button', { name }));
+					expect(screen.getByLabelText(name, { selector: 'input' })).toHaveValue('');
+				}
+			} finally { await view.close(); }
+		}
+	);
 
 	it.each(['New space', 'New folder'])('retires the %s draft and pending receipt across accounts in the same space', async title => {
 		const pending = Promise.withResolvers<{ id: number }>();
@@ -419,6 +440,30 @@ describe('DriveApp', () => {
 		await fireEvent.input(screen.getByLabelText('View as of…', { selector: 'input' }), { target: { value } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 	}
+
+	it('keeps pending historical restore locks separate across accounts in the same space', async () => {
+		const receipt = { versionId: 22, headVersionId: 22, conflict: false, wormPending: false };
+		const old = Promise.withResolvers<typeof receipt>();
+		const current = Promise.withResolvers<typeof receipt>();
+		h.restoreVersion.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		h.spaceAsOf.mockResolvedValue({ items: [{ ...file, name: 'Earlier draft', versionId: 18, liveNow: true }] });
+		const view = renderSignedIn();
+		try {
+			await applySnapshot('2024-06-15T12:00');
+			await fireEvent.click(await screen.findByRole('button', { name: 'Restore this version' }));
+			await view.switchAccount();
+			await applySnapshot('2024-06-15T12:00');
+			const restore = await screen.findByRole('button', { name: 'Restore this version' });
+			await fireEvent.click(restore);
+			expect(h.restoreVersion).toHaveBeenCalledTimes(2);
+			old.resolve(receipt);
+			await old.promise;
+			await tick();
+			expect(restore).toBeDisabled();
+			current.resolve(receipt);
+			await vi.waitFor(() => expect(restore).not.toBeInTheDocument());
+		} finally { await view.close(); }
+	});
 
 	it('discards a restore receipt after reopening the same historical timestamp', async () => {
 		const timestamp = '2024-06-15T12:00';

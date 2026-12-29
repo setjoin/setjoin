@@ -12,7 +12,7 @@
 	import type { BrowseChannel, ChatWireEvent, RosterMember } from '$lib/chat/api';
 	import * as meetApi from '$lib/meet/api';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { derived } from 'svelte/store';
 	import { authGeneration, impersonating, registerAuthSessionTeardown, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, jmapSession } from '$lib/stores/session';
@@ -158,6 +158,7 @@
 	// badge + roster sheet) — never on every render, only when the active
 	// channel is actually room-bound (federatedRoomId set). ───────────────
 	let fedRoom = $state<chatApi.FederationRoomRoster | null>(null);
+	let fedRequest = 0;
 	let showFederationSheet = $state(false);
 
 	/** Stale-response-guarded (Pillar C2 Task 7 review, MINOR): the channelId
@@ -166,6 +167,7 @@
 	 *  the user has already navigated away from must never clobber the NEW
 	 *  active channel's fedRoom. */
 	function refreshFedRoom(): void {
+		const request = ++fedRequest;
 		const cid = chatStore.activeChannelId;
 		const conv = chatStore.conversations.find((c) => c.channelId === cid);
 		if (!conv?.federatedRoomId) {
@@ -175,10 +177,12 @@
 		chatApi
 			.getFederationRoomRoster(conv.channelId)
 			.then((r) => {
-				if (chatStore.activeChannelId === cid) fedRoom = r;
+				if (request === fedRequest && chatStore.activeChannelId === cid) {
+					fedRoom = r.roomId === conv.federatedRoomId ? r : null;
+				}
 			})
 			.catch(() => {
-				if (chatStore.activeChannelId === cid) fedRoom = null;
+				if (request === fedRequest && chatStore.activeChannelId === cid) fedRoom = null;
 			});
 	}
 	// Pillar C2 Task 7 review (MINOR): narrowed to a (channelId, roomId) key,
@@ -195,9 +199,10 @@
 	let lastFedKey: string | null = null;
 	$effect(() => {
 		const conv = chatStore.conversations.find((c) => c.channelId === chatStore.activeChannelId);
-		const key = conv?.federatedRoomId ? `${conv.channelId}:${conv.federatedRoomId}` : `${chatStore.activeChannelId}:`;
+		const key = `${$authGeneration}:${chatStore.activeChannelId}:${conv?.federatedRoomId ?? ''}`;
 		if (key === lastFedKey) return;
 		lastFedKey = key;
+		fedRoom = null;
 		refreshFedRoom();
 	});
 	let fedActiveOrgCount = $derived(
@@ -263,16 +268,28 @@
 	let meetEnabled = $derived($effectiveCaps.enabledApps.includes('meet'));
 	let guestSession = $derived($user?.accountType === 'guest' || $isGuestSession);
 	let startingCall = $state(false);
+	let callRevision = 0;
+	let lastCallKey: string | undefined;
+	$effect.pre(() => {
+		const key = `${$authGeneration}:${chatStore.activeChannelId}:${guestSession}:${meetEnabled}:${mainView}`;
+		if (key === lastCallKey) return;
+		lastCallKey = key;
+		callRevision++;
+		startingCall = false;
+	});
+	onDestroy(() => { callRevision++; });
 	async function startCall(channelId: number, title: string): Promise<void> {
-		if (startingCall) return;
+		if (startingCall || !meetEnabled || guestSession || channelId !== chatStore.activeChannelId) return;
+		const owner = callRevision;
 		startingCall = true;
 		try {
 			const created = await meetApi.createMeeting({ title, chatChannelId: channelId });
+			if (owner !== callRevision) return;
 			await goto(`/meet?slug=${encodeURIComponent(created.slug)}`);
 		} catch (e) {
-			showToast(e instanceof meetApi.MeetError ? e.detail : t('common.error'));
+			if (owner === callRevision) showToast(e instanceof meetApi.MeetError ? e.detail : t('common.error'));
 		} finally {
-			startingCall = false;
+			if (owner === callRevision) startingCall = false;
 		}
 	}
 

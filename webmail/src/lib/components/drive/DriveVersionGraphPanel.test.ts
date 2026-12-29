@@ -94,6 +94,21 @@ describe('DriveVersionGraphPanel', () => {
 		expect(screen.queryByRole('list', { name: 'Replay in this order' })).toBeNull();
 	});
 
+	it('excludes main ancestors reached through a side branch that predates the fork', () => {
+		render(DriveVersionGraphPanel, {
+			versions: [
+				version(1, null, null, 'Start'), version(2, 1, null, 'Fork'), version(3, 2, null, 'Publish'),
+				version(4, 2, 7, 'Review'), version(5, 1, 8, 'Side'),
+				{ ...version(6, 4, 7, 'Merge'), mergedFromVersionId: 5 },
+			],
+			branches: [{ ...branch, headVersionId: 6, forkedFromVersionId: 2 }],
+			headVersionId: 3,
+		});
+		const replay = screen.getByRole('list', { name: 'Replay in this order' });
+		expect(within(replay).getAllByRole('listitem').map(row => row.textContent).sort())
+			.toEqual(['#4 Review', '#5 Side']);
+	});
+
 	it('reports empty, duplicate and cyclic histories without offering writes', async () => {
 		const { rerender } = render(DriveVersionGraphPanel, {
 			...props, versions: [], canWrite: true, onMerge: vi.fn(),
@@ -166,7 +181,9 @@ describe('DriveVersionGraphPanel', () => {
 		await fireEvent.click(mergeButton());
 		expect(onMerge).toHaveBeenCalledWith({ ...refs, resolutions: [{ id: 'a', choice: 'manual', text: 'Combined' }] });
 
-		await rerender({ mergePreviews: [structuredClone(preview)], onMerge: vi.fn() });
+		const { id, label, base, ours, theirs } = conflicts[0];
+		await rerender({ mergePreviews: [{ ...refs, conflicts: [{ label, id, base, ours, theirs }] }], onMerge: vi.fn() });
+		expect(screen.getByRole('textbox')).toHaveValue('Combined');
 		expect(screen.getByRole('status')).toHaveTextContent('Merging…');
 		expect(mergeButton()).toBeDisabled();
 		pending.resolve();

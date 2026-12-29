@@ -59,12 +59,57 @@ describe('SelectiveSyncSheet behavior', () => {
 		expect(bridge.resync).toHaveBeenCalledWith(1);
 	});
 
+	it('rolls back rejected copy acceptance before a pending inclusion saves the whole configuration', async () => {
+		const folders = Promise.withResolvers<{ name: string; kind: string }[]>();
+		const save = Promise.withResolvers<void>();
+		bridge.configure.mockReturnValueOnce(save.promise);
+		const { rerender } = render(SelectiveSyncSheet, { open: true, onClose: vi.fn() });
+		const archive = await screen.findByRole('checkbox', { name: 'Archive' });
+		apiMocks.tree.mockReturnValueOnce(folders.promise);
+		await fireEvent.click(archive);
+		const team = within(screen.getByRole('group', { name: 'Team files' }));
+		const risk = team.getByRole('checkbox', { name: /I accept that residual copies/ });
+		await fireEvent.click(risk);
+		expect(bridge.configure).toHaveBeenCalledWith([{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }]);
+		await rerender({ onClose: vi.fn() });
+		expect(risk).toBeDisabled();
+		expect(team.getByRole('checkbox', { name: 'Design' })).toBeDisabled();
+		folders.resolve([{ name: 'Records', kind: 'folder' }]);
+		await folders.promise;
+		await tick();
+		expect(bridge.configure).toHaveBeenCalledOnce();
+		save.reject(new Error('Rejected'));
+		expect(await team.findByRole('alert')).toHaveTextContent('Could not save sync settings');
+		expect(risk).not.toBeChecked();
+		await waitFor(() => expect(archive).toBeEnabled());
+		expect(bridge.configure).toHaveBeenCalledTimes(2);
+		expect(bridge.configure).toHaveBeenLastCalledWith([
+			{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: false },
+			{ spaceId: 2, excludes: [], acceptUnmanagedAclRisk: false },
+		]);
+	});
+
+	it.each(['Design', 'Team files'])('restores %s after a rejected sync change and permits retry', async name => {
+		bridge.configure.mockRejectedValueOnce(new Error('Rejected'));
+		render(SelectiveSyncSheet, { open: true, onClose: vi.fn() });
+		const checkbox = await screen.findByRole('checkbox', { name });
+		await fireEvent.click(checkbox);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not save sync settings');
+		expect(checkbox).toBeChecked();
+		await fireEvent.click(checkbox);
+		expect(bridge.configure).toHaveBeenCalledTimes(2);
+		expect(checkbox).not.toBeChecked();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('includes a new space and pauses the mirror from the footer', async () => {
 		render(SelectiveSyncSheet, { open: true, onClose: vi.fn() });
 		const archive = await screen.findByRole('checkbox', { name: 'Archive' });
 		await fireEvent.click(archive);
 		await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith(2, { parent: null }));
 		expect(bridge.configure).toHaveBeenCalledWith(expect.arrayContaining([{ spaceId: 2, excludes: [], acceptUnmanagedAclRisk: false }]));
+		const group = within(screen.getByRole('group', { name: 'Archive' }));
+		expect(group.queryByRole('button', { name: 'Open folder' })).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));
 		expect(bridge.setPaused).toHaveBeenCalledWith(true);
 	});

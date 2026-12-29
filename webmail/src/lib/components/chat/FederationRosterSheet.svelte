@@ -11,6 +11,9 @@
 	// RATIFIED Q1 divergence warning at invite time (not only in the export
 	// manifest, per the grill hardening) — surfaced here, not a separate
 	// component, since it only ever appears inside this flow.
+	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { authGeneration } from '$lib/stores/auth';
 	import * as chatApi from '$lib/chat/api';
 	import type { FederationRoomRoster } from '$lib/chat/api';
 	import { chatErrorMessage } from '$lib/chat/store.svelte';
@@ -38,17 +41,29 @@
 	let loading = $state(false);
 	let loadError = $state('');
 	let roster = $state<FederationRoomRoster | null>(null);
+	const scope = $derived(`${$authGeneration}:${channelId}`);
+	const pending = new SvelteSet<string>();
+	const busy = $derived(pending.has(scope));
+	const editable = $derived(open && canManage && roster?.isHub === true && !loading);
+	let revision = 0;
+	let destroyed = false;
+	onDestroy(() => { destroyed = true; });
 
 	async function load(): Promise<void> {
+		const request = ++revision;
+		const key = scope;
+		const current = () => !destroyed && open && scope === key && request === revision;
 		loading = true;
 		loadError = '';
 		try {
-			roster = await chatApi.getFederationRoomRoster(channelId);
+			const result = await chatApi.getFederationRoomRoster(channelId);
+			if (current()) roster = result;
 		} catch (e) {
+			if (!current()) return;
 			loadError = chatErrorMessage(e);
 			roster = null;
 		} finally {
-			loading = false;
+			if (current()) loading = false;
 		}
 	}
 
@@ -61,57 +76,64 @@
 	// then reopen settings" flow would wedge on stale roster state until a
 	// full page reload.
 	let lastKey: string | null = null;
-	$effect(() => {
-		if (!open) {
-			lastKey = null;
-			return;
-		}
-		const key = `${open}:${channelId}`;
+	let lastGeneration: number | undefined;
+	$effect.pre(() => {
+		const key = open ? scope : null;
 		if (lastKey === key) return;
+		const loginChanged = lastKey !== null && lastGeneration !== $authGeneration;
 		lastKey = key;
+		lastGeneration = $authGeneration;
+		revision++;
+		roster = null;
+		loadError = '';
+		loading = false;
+		if (!open) return;
+		if (loginChanged) return onClose();
 		void load();
 	});
 
 	let showInvite = $state(false);
 	let inviteDomain = $state('');
 	let inviteContact = $state('');
-	let inviting = $state(false);
+	let lastInviteKey: string | null = null;
+	$effect.pre(() => {
+		const key = open && canManage ? scope : null;
+		if (lastInviteKey === key) return;
+		lastInviteKey = key;
+		showInvite = false;
+		inviteDomain = '';
+		inviteContact = '';
+	});
 
 	function openInvite(prefillDomain = ''): void {
+		if (!editable || busy) return;
 		inviteDomain = prefillDomain;
 		inviteContact = '';
 		showInvite = true;
 	}
 
-	async function submitInvite(): Promise<void> {
+	function submitInvite(): void {
 		const domain = inviteDomain.trim();
 		const contact = inviteContact.trim();
-		if (!domain || !contact) return;
-		inviting = true;
-		try {
-			await chatApi.inviteFederationMember(channelId, domain, contact);
-			showInvite = false;
-			await load();
-			onChanged?.();
-		} catch (e) {
-			showToast(chatErrorMessage(e), { variant: 'danger' });
-		} finally {
-			inviting = false;
-		}
+		if (!showInvite || !domain || !contact) return;
+		void mutate(() => chatApi.inviteFederationMember(channelId, domain, contact));
 	}
 
-	let removingDomain = $state<string | null>(null);
-
-	async function doRemove(domain: string): Promise<void> {
-		removingDomain = domain;
+	async function mutate(write: () => Promise<unknown>): Promise<void> {
+		if (destroyed || !editable || busy) return;
+		const key = scope;
+		const current = () => !destroyed && scope === key;
+		pending.add(key);
 		try {
-			await chatApi.removeFederationMember(channelId, domain);
-			await load();
-			onChanged?.();
+			await write();
+			if (!current()) return;
+			showInvite = false;
+			if (open) await load();
+			if (current()) onChanged?.();
 		} catch (e) {
-			showToast(chatErrorMessage(e), { variant: 'danger' });
+			if (current() && open && canManage) showToast(chatErrorMessage(e), { variant: 'danger' });
 		} finally {
-			removingDomain = null;
+			pending.delete(key);
 		}
 	}
 
@@ -158,18 +180,18 @@
 									<Icon name="AlertTriangle" size={14} />
 								</span>
 							{/if}
-							{#if roster.isHub && canManage}
+							{#if editable}
 								{#if m.state === 'active' || m.state === 'parked'}
 									<Button
 										variant="ghost"
 										size="sm"
-										disabled={removingDomain === m.domain}
-										onclick={() => void doRemove(m.domain)}
+										disabled={busy}
+										onclick={() => void mutate(() => chatApi.removeFederationMember(channelId, m.domain))}
 									>
 										{t('chat.federation.roster.remove')}
 									</Button>
 								{:else}
-									<Button variant="ghost" size="sm" onclick={() => openInvite(m.domain)}>
+									<Button variant="ghost" size="sm" disabled={busy} onclick={() => openInvite(m.domain)}>
 										{t('chat.federation.roster.readmit')}
 									</Button>
 								{/if}
@@ -178,8 +200,8 @@
 					{/each}
 				</ul>
 			{/if}
-			{#if roster.isHub && canManage}
-				<Button variant="secondary" onclick={() => openInvite()}>{t('chat.federation.roster.invite')}</Button>
+			{#if editable}
+				<Button variant="secondary" disabled={busy} onclick={() => openInvite()}>{t('chat.federation.roster.invite')}</Button>
 			{/if}
 		{/if}
 	</div>
@@ -188,28 +210,30 @@
 	{/snippet}
 </Dialog>
 
-<Dialog open={showInvite} title={t('chat.federation.invite.title')} onClose={() => (showInvite = false)}>
+<Dialog open={showInvite && editable} title={t('chat.federation.invite.title')} onClose={() => (showInvite = false)}>
 	<div class="fed-roster__invite-form">
 		<p class="fed-roster__warning">{t('chat.federation.invite.warning')}</p>
 		<Input
 			label={t('chat.federation.invite.memberDomain')}
 			hint={t('chat.federation.invite.memberDomainHint')}
 			bind:value={inviteDomain}
+			disabled={busy}
 		/>
 		<Input
 			label={t('chat.federation.invite.contactAddr')}
 			hint={t('chat.federation.invite.contactAddrHint')}
 			placeholder="user@domain.example"
 			bind:value={inviteContact}
+			disabled={busy}
 		/>
 	</div>
 	{#snippet footer()}
 		<Button
 			variant="primary"
-			disabled={inviting || !inviteDomain.trim() || !inviteContact.trim()}
-			onclick={() => void submitInvite()}
+			disabled={busy || !inviteDomain.trim() || !inviteContact.trim()}
+			onclick={submitInvite}
 		>
-			{inviting ? t('common.loading') : t('chat.federation.invite.submit')}
+			{busy ? t('common.loading') : t('chat.federation.invite.submit')}
 		</Button>
 		<Button variant="secondary" onclick={() => (showInvite = false)}>{t('common.cancel')}</Button>
 	{/snippet}

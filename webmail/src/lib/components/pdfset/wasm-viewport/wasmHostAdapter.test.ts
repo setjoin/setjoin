@@ -81,6 +81,34 @@ describe('PdfSet WASM host startup', () => {
 		}
 	});
 
+	it.each(['ReadOnly', 'Rejected'] as const)('rejects a downgrade to %s while reading the tile', admission => {
+		const document = { ...options.document };
+		const tile = {
+			...options.tile,
+			get width() {
+				Object.assign(document, { admission });
+				return options.tile.width;
+			}
+		};
+		expect(() => createWasmHostAdapter({ ...options, document, tile })).toThrow('Rejected');
+	});
+
+	it.each([
+		{ change: { document: { ...options.document, authorized: false } }, error: 'Rejected' },
+		{ change: { enabled: false }, error: 'Disabled' },
+		{ change: { rendererCsp: "default-src 'none'; connect-src 'self'" }, error: 'InvalidCsp' }
+	])('fails with $error when the grant or policy changes during budget reads', ({ change, error }) => {
+		const config = { ...options };
+		config.budget = {
+			...options.budget,
+			get timeoutMs() {
+				Object.assign(config, change);
+				return options.budget.timeoutMs;
+			}
+		};
+		expect(() => createWasmHostAdapter(config)).toThrow(error);
+	});
+
 	it('rejects missing, non-integral and out-of-range limits before dispatch', () => {
 		expect(() => createWasmHostAdapter({ ...options, budget: undefined })).toThrow('InvalidBudget');
 		for (const field of ['memoryPages', 'timeoutMs']) {

@@ -22,6 +22,7 @@
 
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { commentReplyTargets } from './DocxCommentThreadPanel.svelte';
 
 	let { items, canReview, onReview }: {
 		items: readonly DocxReviewItem[];
@@ -50,6 +51,7 @@
 
 	let writable = $derived(canReview && !!onReview);
 	let disabled = $derived(!writable || pending !== null);
+	const replyTargets = $derived(commentReplyTargets(items.filter(item => item.kind === 'comment')));
 	let visible = $derived(items.filter(item => {
 		switch (filter) {
 			case 'open': return item.kind === 'comment' && !item.resolved;
@@ -110,7 +112,7 @@
 	}
 
 	function post(parentId: number, draft: Draft, index: number) {
-		if (disabled) return;
+		if (disabled || !replyTargets?.has(parentId)) return;
 		const body = draft.text.trim();
 		// Match the DOCX review model's XML character set, including supplementary characters.
 		if (!body) {
@@ -134,8 +136,9 @@
 
 {#snippet reply(message: Message, index: number)}
 	{@const draft = drafts[message.id]}
+	{@const allowed = replyTargets?.has(message.id)}
 	{@const field = `${uid}-draft-${message.id}`}
-	{#if writable && draft}
+	{#if writable && allowed && draft}
 		<form onsubmit={(event) => {
 			event.preventDefault();
 			post(message.id, draft, index);
@@ -176,9 +179,9 @@
 			id="{uid}-reply-{message.id}"
 			class="btn btn--ghost"
 			aria-label="Reply to {message.author}"
-			{disabled}
+			disabled={disabled || !allowed}
 			onclick={() => {
-				if (disabled) return;
+				if (disabled || !allowed) return;
 				drafts[message.id] = { text: '', error: '' };
 				void tick().then(() => document.getElementById(field)?.focus());
 			}}

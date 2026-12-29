@@ -60,6 +60,18 @@ describe('T18 task controls', () => {
 		}
 	});
 
+	it('rejects ambiguous task IDs before filtering within the selected list', () => {
+		const [plan, ship, assigned] = tasks.rows;
+		const selected = { ...filter, search: 'Plan', status: plan.status };
+		for (const rows of [[plan, { ...ship, id: plan.id }], [{ ...plan, id: '' }]]) {
+			expect(projectTasks(scope, { ...tasks, rows }, selected, text))
+				.toMatchObject({ message: 'failed', rows: [] });
+		}
+		const rows = [plan, { ...assigned, id: plan.id }];
+		expect(projectTasks(scope, { ...tasks, rows }, selected, text))
+			.toMatchObject({ message: null, rows: [{ id: plan.id, list: plan.list }] });
+	});
+
 	it('names each table control, exposes priority and binds delete review to the original task', () => {
 		const view = required(projectTasks(scope, tasks, filter, text));
 		expectFrozen(view);

@@ -100,15 +100,51 @@ describe('MessageBodyPoll', () => {
 		await waitFor(() => expect(chatApi.pollResults).toHaveBeenCalledTimes(2));
 	});
 
-	// [UX #7/#14, whole-pipeline review] both used to fail silently/unhandled.
-	it('a rejected votePoll toasts instead of failing silently', async () => {
-		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
+	it('keeps timeline and thread radio groups independent but locks both through the vote refresh', async () => {
+		chatStore.selfUserId = 1;
+		chatStore.pollResultsByPollId = { 77: results() };
+		const refresh = Promise.withResolvers<ChatPollResults>();
+		vi.mocked(chatApi.votePoll).mockResolvedValueOnce(undefined);
+		vi.mocked(chatApi.pollResults).mockReturnValueOnce(refresh.promise);
+		render(MessageBodyPoll, { ...baseProps, message: pollMsg(), canModerate: true });
+		render(MessageBodyPoll, { ...baseProps, message: pollMsg(), canModerate: true });
+		const teas = screen.getAllByLabelText('Tea');
+		const coffees = screen.getAllByLabelText('Coffee');
+		const close = screen.getAllByText('Close poll');
+		expect(teas).toHaveLength(2);
+		for (const tea of teas) expect(tea).toBeChecked();
+		await fireEvent.click(teas[0]);
+		expect(chatApi.votePoll).not.toHaveBeenCalled();
+		await fireEvent.click(coffees[0]);
+		await waitFor(() => expect(chatApi.pollResults).toHaveBeenCalledWith(77));
+		for (const control of [...teas, ...coffees, ...close]) expect(control).toBeDisabled();
+		await fireEvent.click(coffees[1]);
+		await fireEvent.click(close[1]);
+		expect(chatApi.votePoll).toHaveBeenCalledTimes(1);
+		expect(chatApi.closePoll).not.toHaveBeenCalled();
+		refresh.resolve(results({ options: [
+			{ optionId: 1, ordinal: 0, label: 'Tea', count: 1, voters: [2] },
+			{ optionId: 2, ordinal: 1, label: 'Coffee', count: 1, voters: [1] },
+		] }));
+		await waitFor(() => expect(close[1]).toBeEnabled());
+		for (const coffee of coffees) expect(coffee).toBeChecked();
+		for (const tea of teas) expect(tea).not.toBeChecked();
+	});
+
+	it.each([false, true])('a rejected vote restores the confirmed selection and allows retry (multi=%s)', async (multi) => {
+		chatStore.selfUserId = 1;
+		vi.mocked(chatApi.pollResults).mockResolvedValue(results({ multi }));
 		vi.mocked(chatApi.votePoll).mockRejectedValue(chatError('BZ161', 'access denied'));
 		render(MessageBodyPoll, { ...baseProps, message: pollMsg() });
-		await waitFor(() => expect(screen.getByLabelText('Coffee')).toBeTruthy());
-		await fireEvent.click(screen.getByLabelText('Coffee'));
+		const coffee = await screen.findByLabelText('Coffee');
+		await fireEvent.click(coffee);
 		await waitFor(() => expect(toasts.at(-1)?.message).toBe('access denied'));
 		expect(toasts.at(-1)?.variant).toBe('danger');
+		expect(screen.getByLabelText('Tea')).toBeChecked();
+		expect(coffee).not.toBeChecked();
+		expect(coffee).toBeEnabled();
+		await fireEvent.click(coffee);
+		expect(chatApi.votePoll).toHaveBeenCalledTimes(2);
 		clearToasts();
 	});
 

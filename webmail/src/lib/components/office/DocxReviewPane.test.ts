@@ -130,6 +130,26 @@ describe('DOCX review pane', () => {
 		expect(button('Resolve')).toBeEnabled();
 	});
 
+	it('blocks a reply beyond level 32 even when the parent appears later in the list', async () => {
+		const { rerender, onReview } = setup();
+		const replies = Array.from({ length: 31 }, (_, i) => ({
+			...thread.replies[0], id: i + 1, parentId: i, author: `Level ${i + 2}`
+		})).reverse();
+		await rerender({ items: [{ ...thread, replies }] });
+		expect(button('Reply to Level 31')).toBeEnabled();
+		expect(button('Reply to Level 32')).toBeDisabled();
+		await fireEvent.click(button('Reply to Level 32'));
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+	});
+
+	it('keeps replies available when another thread has a long anchor', async () => {
+		const { rerender } = setup();
+		await rerender({ items: [thread, { ...resolved, anchorText: 'x'.repeat(16_385) }] });
+		await fireEvent.click(button('Reply to Lin'));
+		expect(screen.getByRole('textbox', { name: 'Reply to Lin' })).toBeEnabled();
+	});
+
 	it('validates a nested reply and posts only its parent ID and trimmed text', async () => {
 		const { onReview, status, rerender } = setup();
 		await fireEvent.click(button('Reply to Lin'));

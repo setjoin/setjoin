@@ -139,6 +139,18 @@ describe('PPTX animation timeline', () => {
 		expect(button('Preview sequence')).toBeEnabled();
 	});
 
+	it('rejects fractional milliseconds that round into range before publishing', async () => {
+		const { onChange } = setup();
+		await fireEvent.input(duration(), { target: { value: '600000.00000000001' } });
+		expect(duration()).toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.input(delay(), { target: { value: '1e-999' } });
+		expect(delay()).toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.input(duration(), { target: { value: '6.0e5' } });
+		expect(onChange).not.toHaveBeenCalled();
+		await fireEvent.input(delay(), { target: { value: '10e-1' } });
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([{ ...title, durationMs: 600000, delayMs: 1 }, chart]);
+	});
+
 	it('prevents adding beyond the slide limit and rejects unavailable targets', async () => {
 		const { onChange, rerender, props } = setup(Array.from({ length: 256 }, () => ({ ...title })));
 		expect(screen.getByText(/up to 256 steps/)).toBeInTheDocument();

@@ -247,6 +247,52 @@ describe('AvailabilityResults', () => {
 		expect(screen.getAllByRole('button')).toHaveLength(2);
 	});
 
+	it('retires stale recommendations even for a one-nanosecond overlap with a peer', async () => {
+		const availability = (end: string): AvailabilityResult => ({
+			...result,
+			windows: [{ ...result.windows[0], people: [
+				result.windows[0].people[0],
+				{ index: 1, state: 'known', busy: [{ start: EDT_END, end }] }
+			] }]
+		});
+		const onPick = vi.fn();
+		const { rerender } = render(AvailabilityResults, {
+			result: availability(EST_START), labels: [], checkedAt: null, zone: 'UTC', onPick
+		});
+		expect(screen.getAllByRole('button')).toHaveLength(2);
+		await rerender({ result: availability('2026-11-01T06:15:00.000000001Z') });
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.getByText(/^Busy:/)).toHaveTextContent('05:45 – 06:15:00.000000001');
+		const conflicting = { ...estSlot, conflictCount: 1 };
+		await rerender({ result: { ...result, slots: [conflicting as AvailabilitySlot] } });
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ result: availability(EST_START) });
+		await fireEvent.click(screen.getAllByRole('button')[1]);
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(estSlot);
+	});
+
+	it('withholds malformed window, conflict and slot times and requires the exact duration', async () => {
+		const window = result.windows[0];
+		const invalid = '2026-10-32T05:00:00Z';
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		await rerender({ result: { ...result, windows: [{ ...window, start: invalid }] } });
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ result: { ...result, windows: [{ ...window, people: [{
+			index: 0, state: 'known', busy: [{ start: '2026-09-31T05:00:00Z', end: '2026-10-01T06:00:00Z' }]
+		}] }] } });
+		expect(screen.getByText('Unknown')).toBeVisible();
+		expect(screen.queryByRole('button')).toBeNull();
+		for (const end of ['2026-11-01T05:30:00Z', '2026-11-01T05:45:00.000000001Z', '2026-11-01 05:45:00Z']) {
+			await rerender({ result: { ...result, slots: [{ ...edtSlot, end }] } });
+			expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+	});
+
 	it('bounds gaps to the window and excludes unsorted, overlapping and duplicate busy intervals', () => {
 		const late = { start: EST_START, end: EST_END };
 		const busy = [

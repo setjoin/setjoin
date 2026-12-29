@@ -302,6 +302,17 @@ describe('T65 • inert welcome mail', () => {
 		});
 	}
 
+	it('rejects a caret or selection boundary inside a surrogate pair without changing the draft', () => {
+		const de = { ...welcome.locales.de, subject: 'A😀B' };
+		const editor = { ...welcome, locales: { ...welcome.locales, de } };
+		const insert = (start: number, end: number) =>
+			insertVariable(editor, { locale: 'de', field: 'subject', start, end }, 'Email');
+		for (const [start, end] of [[2, 2], [1, 2], [2, 3]]) {
+			expect(insert(start, end)).toEqual({ editor, focus: null, reason: 'invalid-selection' });
+		}
+		expect(insert(1, 3).editor.locales.de.subject).toBe('A{{Email}}B');
+	});
+
 	it('never redirects unsupported, stale or restricted selections to plain text', () => {
 		expect(insertVariable(welcome, { ...selection, field: null }, 'Email')).toEqual({
 			editor: welcome, focus: null, reason: 'unsupported-field'

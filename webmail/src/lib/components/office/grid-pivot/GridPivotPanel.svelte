@@ -22,10 +22,14 @@
 		source: '', output: '', row: '', column: '', grouping: 'none',
 		filter: '', value: '', aggregation: 'SUM', chartValues: '', chartCategories: ''
 	});
-	let lastConfig: GridPivotConfig | undefined;
+	let prevKey: string | undefined;
 	$effect.pre(() => {
-		if (config === lastConfig) return;
-		lastConfig = config;
+		const key = JSON.stringify([
+			config.source, config.output, config.row, config.column, config.grouping,
+			config.filter, config.value, config.aggregation, config.chartValues, config.chartCategories
+		]);
+		if (key === prevKey) return;
+		prevKey = key;
 		submission = null;
 		draft = { ...config };
 	});
