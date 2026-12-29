@@ -379,7 +379,7 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
         .unwrap();
     owner
         .execute(
-            "DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'",
+            "DELETE FROM mta_sts_policies WHERE lower(domain COLLATE \"C\") = 'wildcard.test'",
             &[],
         )
         .await
@@ -533,9 +533,20 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
 
     // Rotate TXT id to v2 with enforce + *.other.test (so mx1.wildcard.test is now rejected!).
+    let legacy = owner
+        .execute(
+            "INSERT INTO mta_sts_policies(domain,policy_json,fetched_at) \
+             SELECT variant,policy_json,fetched_at FROM mta_sts_policies \
+             CROSS JOIN (VALUES ('Wildcard.TEST'), ('WILDCARD.test')) AS aliases(variant) \
+             WHERE domain = 'wildcard.test'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy, 2);
     *dns.id.lock().unwrap() = "v2".into();
     *fetch.body.lock().unwrap() =
-        "version: STSv1\nmode: enforce\nmx: *.other.test\nmax_age: 86400\n".into();
+        "version: STSv1\nmode: enforce\nmx: *.other.test\nmax_age: 3600\n".into();
     owner
         .execute(
             "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
@@ -568,6 +579,17 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
         "refetched enforce policy must reject non-matching MX: {:?}",
         row3.get::<_, Option<String>>(1)
     );
+
+    let persisted = owner
+        .query_one(
+            "SELECT domain,policy_json->>'Mode' FROM mta_sts_policies \
+             WHERE lower(domain COLLATE \"C\") = 'wildcard.test'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted.get::<_, String>(0), "wildcard.test");
+    assert_eq!(persisted.get::<_, String>(1), "enforce");
 
     owner
         .execute(

@@ -26,6 +26,7 @@ impl Reporter {
         String::new()
     }
     pub async fn record(&self, domain: &str, host: &str, uri: &str, error: Option<&str>) {
+        let domain = domain.to_ascii_lowercase();
         let result = classify_tls_error(error);
         let date = jiff::Timestamp::now()
             .to_zoned(jiff::tz::TimeZone::UTC)
