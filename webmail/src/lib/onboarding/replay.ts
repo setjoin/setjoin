@@ -1,4 +1,5 @@
 import { goto } from '$app/navigation';
+import { resolve } from '$app/paths';
 import { consumeRequest, requestTour, tourRequest } from './request.svelte';
 
 let latest = 0;
@@ -9,7 +10,7 @@ export async function replayTour(): Promise<void> {
 	const attempt = ++latest;
 	requestTour(true);
 	try {
-		await goto('/inbox');
+		await goto(resolve('/inbox'));
 	} catch {
 		if (attempt === latest && tourRequest.force) consumeRequest();
 	}
