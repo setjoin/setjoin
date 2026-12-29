@@ -293,6 +293,14 @@ impl<'a> BatchDelivery<'a> {
             self.block();
             return Err(DeliveryError::Expired);
         }
+        self.check_release(context, batch)
+    }
+
+    fn check_release(
+        &mut self,
+        context: &ApprovalContext,
+        batch: &MailMergeBatchResult,
+    ) -> Result<(), DeliveryError> {
         if let Err(error) = self.approval.check_release(context, batch) {
             self.block();
             return Err(error.into());
@@ -416,6 +424,10 @@ impl<'a> BatchDelivery<'a> {
         if limit == 0 || limit > MAX_WAVE {
             return Err(DeliveryError::LimitExceeded);
         }
+        // Observe edits even when a pause or outstanding receipts prevent
+        // the first submission. The batch is immutable for the whole wave.
+        let approved = self.approval.snapshot().context.clone();
+        self.check_release(&approved, batch)?;
         let counts = self.counts();
         let mut outstanding = counts.in_flight + counts.unknown;
         let mut submitted = 0;
@@ -442,12 +454,8 @@ impl<'a> BatchDelivery<'a> {
                     break;
                 }
             };
-            // The batch is immutably borrowed for the entire wave. Recheck
-            // B11 on wave entry and every change to the sampled live facts.
-            if submitted == 0
-                || context != &self.approval.snapshot().context
-                || now >= self.sink.expires_at
-            {
+            // Compare live authority and expiry before every submission.
+            if context != &approved || now >= self.sink.expires_at {
                 self.authorize(context, batch, now)?;
             }
             let row = &mut self.rows[index];
