@@ -205,12 +205,7 @@ pub fn parse_objects(data: &str) -> Result<Vec<Event>, &'static str> {
     let mut slots = HashSet::new();
     for event in &objects {
         if let Some(slot) = event.recurrence_id {
-            if event.uid != master.uid
-                || !recurring
-                || !event.rrule.is_empty()
-                || event.migration.contains_key("rdate")
-                || !slots.insert(slot)
-            {
+            if event.uid != master.uid || !recurring || !slots.insert(slot) {
                 return Err("invalid or duplicate detached occurrence");
             }
         }
@@ -274,7 +269,7 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             if done.uid.is_empty() {
                 return Err("missing UID");
             }
-            finalize(&mut done);
+            finalize(&mut done)?;
             objects.push(done);
             continue;
         }
@@ -311,7 +306,13 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
     Ok(objects)
 }
 
-fn finalize(event: &mut Event) {
+fn finalize(event: &mut Event) -> Result<(), &'static str> {
+    if event.recurrence_id.is_some() && !event.rrule.is_empty() {
+        return Err("RRULE on detached occurrence");
+    }
+    if event.recurrence_id.is_some() && event.migration.contains_key("rdate") {
+        return Err("RDATE on detached occurrence");
+    }
     if event.title.is_empty() {
         event.title = "Untitled".into();
     }
@@ -323,6 +324,7 @@ fn finalize(event: &mut Event) {
         }
         .into();
     }
+    Ok(())
 }
 
 fn strip<'a>(line: &'a str, prefix: &str) -> &'a str {
@@ -392,11 +394,13 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         if !ev.uid.is_empty() {
             return Err("duplicate UID");
         }
-        let (_, value) = line.split_once(unquoted(':')).ok_or("missing UID")?;
+        let (_, value) = raw.split_once(unquoted(':')).ok_or("missing UID")?;
         ev.uid = unescape(value);
-        if ev.uid.is_empty() || ev.uid.contains(char::is_control) {
+        let len = ev.uid.trim_end().len();
+        if len == 0 || ev.uid.contains(char::is_control) {
             return Err("invalid UID");
         }
+        ev.uid.truncate(len);
     } else if property == "SUMMARY" {
         ev.title = text()?;
     } else if property == "DESCRIPTION" {
@@ -913,10 +917,7 @@ fn group_series(events: Vec<Event>) -> Result<Vec<Event>, &'static str> {
     for event in events {
         if let ("VEVENT", Some(slot)) = (event.component.as_str(), event.recurrence_id) {
             let instances = detached.entry(event.uid.clone()).or_default();
-            if !event.rrule.is_empty()
-                || event.migration.contains_key("rdate")
-                || instances.insert(slot, event).is_some()
-            {
+            if instances.insert(slot, event).is_some() {
                 return Err("invalid or duplicate detached occurrence");
             }
         } else {
@@ -1232,14 +1233,8 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
     if event.uid.is_empty() {
         return Err("missing UID");
     }
-    if event.recurrence_id.is_some() && !event.rrule.is_empty() {
-        return Err("RRULE on detached occurrence");
-    }
-    if event.recurrence_id.is_some() && event.migration.contains_key("rdate") {
-        return Err("RDATE on detached occurrence");
-    }
+    finalize(&mut event)?;
     validate_rrule(&event.rrule).map_err(|_| INVALID_RRULE)?;
-    finalize(&mut event);
     Ok(event)
 }
 
@@ -1684,6 +1679,41 @@ mod tests {
         assert_eq!(rows[0]["recurrenceId"], "2026-03-02T09:00:00Z");
         assert_eq!(rows[0]["start"], "2026-03-02T13:00:00Z");
         assert!(rows[0].get("detached").is_none());
+    }
+
+    #[test]
+    fn uid_controls_cannot_be_trimmed_to_match_a_series() {
+        for suffix in ["\u{000b}", "\r\n \t", "\u{0085} "] {
+            let moved = MOVED.replace("UID:weekly", &format!("UID:weekly{suffix}"));
+            assert_eq!(parse_component(&moved).unwrap_err(), "invalid UID");
+            let body = format!("{MASTER}{moved}");
+            assert_eq!(parse_objects(&body).unwrap_err(), "invalid UID");
+            assert_eq!(
+                parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap_err(),
+                "invalid UID"
+            );
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty());
+            assert_eq!(errors, 1);
+        }
+    }
+
+    #[test]
+    fn detached_import_cannot_define_its_own_recurrence() {
+        for (field, error) in [
+            ("RRULE:FREQ=DAILY;COUNT=2", "RRULE on detached occurrence"),
+            ("RDATE:20260310T150000Z", "RDATE on detached occurrence"),
+        ] {
+            for moved in [
+                MOVED.replace("RECURRENCE-ID", &format!("{field}\nRECURRENCE-ID")),
+                MOVED.replace("END:VEVENT", &format!("{field}\nEND:VEVENT")),
+            ] {
+                assert_eq!(parse_component(&moved).unwrap_err(), error);
+                let (events, errors) = split_and_parse(format!("{MASTER}{moved}").as_bytes());
+                assert!(events.is_empty());
+                assert_eq!(errors, 1);
+            }
+        }
     }
 
     #[test]
