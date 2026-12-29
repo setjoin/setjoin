@@ -605,7 +605,14 @@ fn layout_offset(text: &str) -> Option<i64> {
     if hh >= 24 || mm >= 60 || !c.done() {
         return None;
     }
-    Some(t - sign * (hh * 3600 + mm * 60))
+    wire_instant(t.checked_sub(sign * (hh * 3600 + mm * 60))?)
+}
+
+// Applying an offset can move a valid wall time outside the RFC 3339
+// year range or Jiff's timestamp range. Never serialize it as the epoch.
+fn wire_instant(unix: i64) -> Option<i64> {
+    let ts = Timestamp::from_second(unix).ok()?;
+    (Offset::UTC.to_datetime(ts).year() >= 0).then_some(unix)
 }
 
 fn layout_bare(text: &str) -> Option<i64> {
@@ -716,12 +723,15 @@ fn wall_converter(name: &str, zone: Zone) -> impl Fn(i64) -> Option<i64> {
     } else {
         None
     };
-    move |wall| match &fallback {
-        Some(tz) => {
-            let local = Offset::UTC.to_datetime(Timestamp::from_second(wall).ok()?);
-            Some(tz.to_timestamp(local).ok()?.as_second())
-        }
-        None => Some(zone.to_utc(wall)),
+    move |wall| {
+        let utc = match &fallback {
+            Some(tz) => {
+                let local = Offset::UTC.to_datetime(Timestamp::from_second(wall).ok()?);
+                tz.to_timestamp(local).ok()?.as_second()
+            }
+            None => zone.to_utc(wall),
+        };
+        wire_instant(utc)
     }
 }
 
@@ -943,6 +953,10 @@ fn date_parameters(name: &str, allow_empty_tzid: bool) -> Option<(bool, Option<&
         let (key, value) = parameter.split_once('=')?;
         let key = key.trim();
         let value = unquote(value.trim());
+        // RFC 5545 §3.2.13 changes later instances too. Event stores only one slot.
+        if key.eq_ignore_ascii_case("RANGE") {
+            return None;
+        }
         let empty_tzid_ok = allow_empty_tzid && key.eq_ignore_ascii_case("TZID");
         if key.is_empty() || (value.is_empty() && !empty_tzid_ok) {
             return None;
@@ -1208,13 +1222,37 @@ pub fn validate_rrule(raw: &str) -> Result<(), String> {
     if fields.contains_key("COUNT") && fields.contains_key("UNTIL") {
         return Err("RRULE cannot contain both COUNT and UNTIL".to_owned());
     }
-    match fields.get("FREQ").copied() {
-        None | Some("") => Err("RRULE missing required FREQ part".to_owned()),
-        Some("DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY") => Ok(()),
-        Some(other) => Err(format!(
-            "Unsupported RRULE frequency: {other} (supported: DAILY, WEEKLY, MONTHLY, YEARLY)"
-        )),
+    let freq = fields.get("FREQ").copied().unwrap_or_default();
+    if freq.is_empty() {
+        return Err("RRULE missing required FREQ part".to_owned());
     }
+    if !matches!(freq, "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY") {
+        return Err(format!(
+            "Unsupported RRULE frequency: {freq} (supported: DAILY, WEEKLY, MONTHLY, YEARLY)"
+        ));
+    }
+    // RFC 5545 §3.3.10 constrains combinations regardless of part order.
+    if freq == "WEEKLY" && fields.contains_key("BYMONTHDAY") {
+        return Err("Invalid RRULE BYMONTHDAY".to_owned());
+    }
+    if freq != "YEARLY" && (fields.contains_key("BYYEARDAY") || fields.contains_key("BYWEEKNO")) {
+        return Err("RRULE BYYEARDAY and BYWEEKNO require YEARLY".to_owned());
+    }
+    if (matches!(freq, "DAILY" | "WEEKLY") || fields.contains_key("BYWEEKNO"))
+        && fields
+            .get("BYDAY")
+            .is_some_and(|days| days.split(',').any(|day| day.len() > 2))
+    {
+        return Err("Invalid RRULE ordinal BYDAY".to_owned());
+    }
+    if fields.contains_key("BYSETPOS")
+        && !fields
+            .keys()
+            .any(|&key| key.starts_with("BY") && key != "BYSETPOS")
+    {
+        return Err("RRULE BYSETPOS requires another BY part".to_owned());
+    }
+    Ok(())
 }
 
 fn is_weekday(value: &str) -> bool {
@@ -1698,6 +1736,27 @@ mod tests {
     }
 
     #[test]
+    fn offset_conversion_must_leave_a_serializable_instant() {
+        let last = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::MAX);
+        let wall = last.strftime("%Y%m%dT%H%M%S");
+        let valid = format!("BEGIN:VEVENT\nUID:u\nDTSTART:{wall}+0000\nEND:VEVENT");
+        let event = parse_component(&valid).unwrap();
+        assert_eq!(event.start, Some(jiff::Timestamp::MAX.as_second()));
+        for field in [
+            format!("DTSTART:{wall}-0001"),
+            format!("DTSTART;TZID=America/New_York:{wall}"),
+            format!("RDATE:{wall}-0100"),
+            "DTSTART:00000101T000000+0100".to_owned(),
+        ] {
+            let body = format!("BEGIN:VEVENT\nUID:u\n{field}\nEND:VEVENT");
+            assert!(parse_component(&body).is_err(), "{field}");
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty(), "{field}");
+            assert_eq!(errors, 1, "{field}");
+        }
+    }
+
+    #[test]
     fn malformed_or_duplicate_endpoints_cannot_silently_change_a_move() {
         for field in [
             "DTSTART:20260309T110000.badZ",
@@ -1903,6 +1962,26 @@ mod tests {
     }
 
     #[test]
+    fn ranged_cancellations_cannot_become_single_occurrences() {
+        let master = "BEGIN:VEVENT\nUID:u\nDTSTART:20260301T090000Z\n\
+            RRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n";
+        let single = "BEGIN:VEVENT\nUID:u\nRECURRENCE-ID;X-NOTE=\"a;b:c\":20260302T090000Z\n\
+            STATUS:CANCELLED\nEND:VEVENT\n";
+        assert!(parse_objects(&format!("{master}{single}")).is_ok());
+        let cancel = single.replace(":20260302", ";ra\r\n\tNge=THISANDFUTURE:20260302");
+        let series = format!("{master}{cancel}");
+        assert!(parse_component(&cancel).is_err());
+        assert!(parse_objects(&series).is_err());
+        assert_eq!(
+            parse_itip(&format!("METHOD:CANCEL\n{cancel}")).unwrap_err(),
+            "invalid RECURRENCE-ID"
+        );
+        let (events, errors) = split_and_parse(series.as_bytes());
+        assert!(events.is_empty());
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
     fn parameterized_method_and_status_cannot_hide_conflicting_cancellations() {
         let method = "method;X-NOTE=\"a:b\":CANCEL";
         let event = "BEGIN:VEVENT\nUID:u\nEND:VEVENT";
@@ -2094,6 +2173,23 @@ mod tests {
         assert!(validate_rrule("FREQ=MONTHLY;BYDAY=3TU,-3TH;COUNT=3").is_ok());
         assert!(validate_rrule("FREQ=YEARLY;BYYEARDAY=1,-1;BYWEEKNO=20").is_ok());
         assert!(validate_rrule("freq=daily;interval=2;count=5").is_ok());
+    }
+
+    #[test]
+    fn rrule_selectors_must_be_valid_together() {
+        for rule in [
+            "BYMONTHDAY=1;FREQ=WEEKLY",
+            "FREQ=MONTHLY;BYYEARDAY=1",
+            "FREQ=DAILY;BYWEEKNO=3",
+            "FREQ=DAILY;BYDAY=MO,-1FR",
+            "byday=+1mo;freq=weekly",
+            "FREQ=YEARLY;BYDAY=2TU;BYWEEKNO=4",
+            "FREQ=MONTHLY;BYSETPOS=1;COUNT=2",
+        ] {
+            assert!(validate_rrule(rule).is_err(), "{rule}");
+        }
+        assert!(validate_rrule("FREQ=YEARLY;BYWEEKNO=4;BYDAY=TU;BYSETPOS=1").is_ok());
+        assert!(validate_rrule("FREQ=YEARLY;BYMONTH=3;BYDAY=2TU").is_ok());
     }
 
     #[test]

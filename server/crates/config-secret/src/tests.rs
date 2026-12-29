@@ -330,6 +330,46 @@ fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
 }
 
 #[test]
+fn deeply_nested_payload_still_routes_to_strict_decryption() {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let payload = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    let fields = r#""format":"setjoin-config-secret","version":1"#;
+    for raw in [
+        format!(r#"{{"ciphertext":{payload},{fields}}}"#),
+        format!(r#"{{{fields},"ciphertext":{payload}}}"#),
+    ] {
+        assert!(is_config_secret_envelope(raw.as_bytes()));
+        assert!(matches!(
+            c.decrypt("tls_key", raw.as_bytes()),
+            Err(ConfigSecretError::NotEnvelope { .. })
+        ));
+    }
+}
+
+#[test]
+fn invalid_base64_diagnostics_omit_input_bytes_and_offsets() {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let diagnostics = |ciphertext: &str| {
+        let record = json!({
+            "format": ENVELOPE_FORMAT,
+            "version": ENVELOPE_VERSION,
+            "keyVersion": 1,
+            "sourceKey": "legacy:tls",
+            "ciphertext": ciphertext,
+        });
+        let error = c
+            .decrypt("tls_key", record.to_string().as_bytes())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigSecretError::InvalidCiphertextEncoding { .. }
+        ));
+        format!("{error} {error:?} {error:#?}")
+    };
+    assert!(diagnostics("!AAA") == diagnostics("AA?A"));
+}
+
+#[test]
 fn stored_config_requires_unambiguous_fields_and_base64() {
     let c = codec(CryptoProfile::Standard, 1, KEY);
     let key = "tls_key";

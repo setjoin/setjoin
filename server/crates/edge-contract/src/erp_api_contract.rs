@@ -63,18 +63,57 @@ mod optional_id {
     }
 }
 
+// A derived struct also accepts positional arrays. Require named arguments
+// before handing the original map to Serde for field and duplicate checks.
+macro_rules! reducer_request {
+    ($name:ident { $($fields:tt)* }) => {
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct $name {
+            $($fields)*
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+                struct RequestVisitor;
+
+                impl<'de> Visitor<'de> for RequestVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a reducer request object")
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$name, A::Error> {
+                        type Request = $name;
+                        #[derive(Deserialize)]
+                        #[serde(remote = "Request", rename_all = "camelCase", deny_unknown_fields)]
+                        struct Fields {
+                            $($fields)*
+                        }
+
+                        Fields::deserialize(MapAccessDeserializer::new(map))
+                    }
+                }
+
+                deserializer.deserialize_map(RequestVisitor)
+            }
+        }
+    };
+}
+
 // CompanyTx commands always begin with the same two bigint arguments.
 macro_rules! company_request {
     ($name:ident { $($fields:tt)* }) => {
-        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        pub struct $name {
+        reducer_request!($name {
             #[serde(with = "decimal_id")]
             pub tenant_id: i64,
             #[serde(with = "decimal_id")]
             pub company_id: i64,
             $($fields)*
-        }
+        });
     };
 }
 
@@ -84,15 +123,11 @@ fn default_jurisdiction() -> String {
 
 // V030 CompanyTx
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CurrentCompanyRolesRequest {}
+reducer_request!(CurrentCompanyRolesRequest {});
 
 company_request!(CompanyTxEnterRequest {});
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CompanyCreateRequest {
+reducer_request!(CompanyCreateRequest {
     #[serde(with = "decimal_id")]
     pub tenant_id: i64,
     pub code: String,
@@ -102,7 +137,7 @@ pub struct CompanyCreateRequest {
     pub admin_user_id: i64,
     #[serde(default = "default_jurisdiction")]
     pub jurisdiction_code: String,
-}
+});
 
 company_request!(CompanyGrantMembershipRequest {
     #[serde(with = "decimal_id")]
@@ -116,12 +151,10 @@ company_request!(CompanyRevokeMembershipRequest {
     pub role_key: String,
 });
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GroupConsolidationAssertReadonlyRequest {
+reducer_request!(GroupConsolidationAssertReadonlyRequest {
     #[serde(with = "decimal_id")]
     pub tenant_id: i64,
-}
+});
 
 // V031 Accounting
 
@@ -634,6 +667,18 @@ mod tests {
             };
             assert!(serde_json::to_string(&scope).is_err());
         }
+    }
+
+    #[test]
+    fn reducer_requests_reject_positional_arguments() {
+        assert!(serde_json::from_str::<CurrentCompanyRolesRequest>("[]").is_err());
+        let tenant = json!(["1"]);
+        assert!(serde_json::from_value::<GroupConsolidationAssertReadonlyRequest>(tenant).is_err());
+        assert!(serde_json::from_str::<CompanyTxEnterRequest>(r#"["1","2"]"#).is_err());
+        let grant = json!(["1", "2", "3", "viewer"]);
+        assert!(serde_json::from_value::<CompanyGrantMembershipRequest>(grant).is_err());
+        let create = json!(["1", "A", "Alpha", "CNY", "2", "CN"]);
+        assert!(serde_json::from_value::<CompanyCreateRequest>(create).is_err());
     }
 
     #[test]

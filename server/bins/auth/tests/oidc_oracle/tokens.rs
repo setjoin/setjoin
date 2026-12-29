@@ -68,7 +68,17 @@ pub(crate) fn oauth_error(token: bool, kind: &str, description: &str) -> Expecte
     if !description.is_empty() {
         error["error_description"] = json!(description)
     }
-    (status, json_headers(token), json!(format!("{error}\n")))
+    let mut headers = json_headers(token);
+    if kind == "invalid_client" {
+        headers["www-authenticate"] = json!("Basic realm=\"authserver\"");
+    }
+    (status, headers, json!(format!("{error}\n")))
+}
+
+pub(crate) fn challenge(scheme: &str, message: &str) -> Expected {
+    let mut expected = grants::plain(401, message);
+    expected.1["www-authenticate"] = json!(format!("{scheme} realm=\"authserver\""));
+    expected
 }
 
 fn within(value: &Value, started: i64) -> Result<i64, Err> {
@@ -646,7 +656,7 @@ async fn consume_case(env: &Env, first: &Issued, route: &str, kind: &str) -> Res
     let expected = match (route, kind) {
         ("userinfo", "success") => profile_reply(&x, env.a.user)?,
         ("userinfo", "legacy" | "invalid-input" | "cross-tenant") => {
-            grants::plain(401, "access token invalid")
+            challenge("Bearer", "access token invalid")
         }
         ("introspect", "success") => {
             let wire = format!(
@@ -656,8 +666,8 @@ async fn consume_case(env: &Env, first: &Issued, route: &str, kind: &str) -> Res
             );
             (200, json_headers(false), json!(wire))
         }
-        ("introspect", "post-secret") => grants::plain(
-            401,
+        ("introspect", "post-secret") => challenge(
+            "Basic",
             "ErrorType=invalid_client Parent=no client credentials provided",
         ),
         ("introspect", "legacy" | "cross-tenant" | "invalid-input") => {

@@ -6,18 +6,28 @@ use std::path::Path;
 // Copy bytes only. Filesystem copies also propagate the source permissions
 // onto private staging files and restore targets.
 async fn copy_file_bytes(source: &Path, destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     use tokio::io::AsyncWriteExt;
     let mut input = tokio::fs::File::open(source)
         .await
         .map_err(|e| e.to_string())?;
+    let src = input.metadata().await.map_err(|e| e.to_string())?;
+    if src.is_dir() {
+        return Err("posix: copy source is a directory".into());
+    }
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .mode(0o600)
-        .truncate(true)
+        .truncate(false)
         .open(destination)
         .await
         .map_err(|e| e.to_string())?;
+    let dst = output.metadata().await.map_err(|e| e.to_string())?;
+    if (src.dev(), src.ino()) == (dst.dev(), dst.ino()) {
+        return Err("posix: copy destination aliases source".into());
+    }
+    output.set_len(0).await.map_err(|e| e.to_string())?;
     tokio::io::copy(&mut input, &mut output)
         .await
         .map_err(|e| e.to_string())?;
@@ -47,6 +57,15 @@ fn check_full_read(status: StatusCode, headers: &header::HeaderMap) -> Result<()
         return Err("expected a complete object response".into());
     }
     Ok(())
+}
+
+fn check_completion(status: StatusCode) -> Result<(), String> {
+    match status {
+        StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(()),
+        _ => Err(format!(
+            "object store did not confirm completion: HTTP {status}"
+        )),
+    }
 }
 
 #[derive(Clone)]
@@ -304,6 +323,7 @@ impl Store {
     ) -> Result<Response, String> {
         let response = response.map_err(|e| format!("object store request: {e}"))?;
         if response.status().is_success() {
+            check_completion(response.status())?;
             Ok(response)
         } else {
             let status = response.status();
@@ -548,6 +568,20 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn publication_and_pruning_require_completed_operations() {
+        for status in [StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(check_completion(status), Ok(()));
+        }
+        for status in [
+            StatusCode::ACCEPTED,
+            StatusCode::PARTIAL_CONTENT,
+            StatusCode::MULTI_STATUS,
+        ] {
+            assert!(check_completion(status).is_err(), "{status}");
+        }
     }
 
     #[test]

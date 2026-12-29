@@ -302,7 +302,7 @@ struct Inventory {
     #[serde(rename = "type")]
     kind: String,
     hashes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::restore::unique_primary_keys")]
     primary_keys: std::collections::BTreeMap<String, String>,
     count: i64,
     total_size: i64,

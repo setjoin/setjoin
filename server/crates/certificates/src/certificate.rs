@@ -116,6 +116,9 @@ fn algorithm(mut input: &[u8]) -> Result<(String, Option<AnyRef<'_>>)> {
     } else {
         Some(take(&mut input)?)
     };
+    if !input.is_empty() {
+        return Err(());
+    }
     Ok((name, params))
 }
 fn string(tag: u32, bytes: &[u8]) -> Result<String> {
@@ -177,6 +180,9 @@ pub fn common_name(name: &X509Name<'_>) -> String {
 fn public_key(mut input: &[u8]) -> Result<()> {
     let (algorithm, params) = algorithm(tagged(&mut input, Tag::Sequence)?.value())?;
     let key = bits(tagged(&mut input, Tag::BitString)?)?;
+    if !input.is_empty() {
+        return Err(());
+    }
     match algorithm.as_str() {
         "1.2.840.113549.1.1.1" => {
             if params.is_none_or(|p| p.tag() != Tag::Null || !p.value().is_empty()) {
@@ -185,7 +191,10 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             let mut data = key.as_slice();
             let mut fields = tagged(&mut data, Tag::Sequence)?.value();
             integer(tagged(&mut fields, Tag::Integer)?, true)?;
-            if signed(tagged(&mut fields, Tag::Integer)?)? <= 0 {
+            if signed(tagged(&mut fields, Tag::Integer)?)? <= 0
+                || !fields.is_empty()
+                || !data.is_empty()
+            {
                 return Err(());
             }
         }
@@ -226,6 +235,9 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             let mut values = p.value();
             for _ in 0..3 {
                 integer(tagged(&mut values, Tag::Integer)?, true)?;
+            }
+            if !value.is_empty() || !values.is_empty() {
+                return Err(());
             }
         }
         // Unknown public-key algorithms are opaque in Go's ParseCertificate.

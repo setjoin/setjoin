@@ -128,6 +128,22 @@ impl AuthServer {
     /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
     /// responses, errors included, must never be cached.
     fn oidc_finish(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
+        // RFC 9110 §15.5.2 and RFC 6749 §5.2 require a challenge on 401.
+        if reply.status() == 401 {
+            let challenge = match req.uri().path() {
+                "/userinfo" => Some("Bearer realm=\"authserver\""),
+                "/oauth/token" | "/oauth/introspect" | "/revoke" => {
+                    Some("Basic realm=\"authserver\"")
+                }
+                _ => None,
+            };
+            if let Some(value) = challenge {
+                reply.headers_mut().insert(
+                    "www-authenticate",
+                    hyper::header::HeaderValue::from_static(value),
+                );
+            }
+        }
         if req.uri().path() == "/oauth/token" {
             reply.headers_mut().insert(
                 "cache-control",

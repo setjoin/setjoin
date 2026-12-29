@@ -100,6 +100,39 @@ fn sign(index: &mut Index) {
 }
 
 #[tokio::test]
+async fn duplicate_blob_layouts_fail_before_restore_or_recovery_commit() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let mut index = signed_index(HASH);
+    index.blob_manifest.timestamp = "20260101T000000Z".into();
+    sign(&mut index);
+    let entry = format!(r#""{HASH}":"{HASH}""#);
+    let duplicate = format!(r#""{HASH}":"blobs/{HASH}",{entry}"#);
+    let ambiguous = |raw: String| raw.replacen(&entry, &duplicate, 1);
+    backup
+        .put("backup-manifest.json", ambiguous(json(&index)).into_bytes())
+        .await?;
+    assert!(download_manifest(&backup)
+        .await
+        .err()
+        .is_some_and(|e| e.contains("duplicate primary key for blob")));
+
+    backup.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let id = "00000000-0000-4000-8000-000000000001";
+    let mut manifest = commit_set(&backup, id, 1).await?.manifest;
+    let marker = format!("recovery-sets/{id}/manifest.json");
+    let previous = backup.body_digest(&marker).await?;
+    let inventory = ambiguous(json(&index.blob_manifest));
+    manifest.blobs = publish(&backup, &manifest.blobs.object_key, inventory.as_bytes()).await?;
+    assert_eq!(
+        recovery::commit(&backup, manifest, MAC_KEY).await.err(),
+        Some("verify blob inventory: invalid blob inventory JSON".into())
+    );
+    assert_eq!(backup.body_digest(&marker).await?, previous);
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_rechecks_signature_and_inventory_before_writing() -> Result<(), String> {
     let workspace = Workspace::new();
     let backup = workspace.store("backup")?;
@@ -308,6 +341,30 @@ async fn posix_copy_checks_staged_bytes_before_replacement() -> Result<(), Strin
         target.copy_from_key(&source, &blob, key, 3).await?;
         assert_eq!(target.get(key, 3).await?, DATA);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn posix_download_checks_source_before_truncating_destination() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let store = workspace.store("store")?;
+    store.put("dir/dump", DATA.to_vec()).await?;
+    let stored = workspace.0.join("store/di/dir/dump");
+    let alias = workspace.0.join("alias");
+    fs::hard_link(&stored, &alias).map_err(|e| e.to_string())?;
+    for path in [&stored, &alias] {
+        assert_eq!(
+            store.get_file("dir/dump", path).await,
+            Err("posix: copy destination aliases source".into())
+        );
+        assert_eq!(store.get("dir/dump", 3).await?, DATA);
+    }
+    let output = TempFile::new("backup-output-", ".dump")?;
+    output.write(b"keep")?;
+    assert!(store.get_file("dir", &output.path).await.is_err());
+    assert_eq!(fs::read(&output.path).map_err(|e| e.to_string())?, b"keep");
+    store.get_file("dir/dump", &output.path).await?;
+    assert_eq!(fs::read(&output.path).map_err(|e| e.to_string())?, DATA);
     Ok(())
 }
 

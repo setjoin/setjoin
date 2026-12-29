@@ -358,6 +358,7 @@ async fn bundled_inventory_serves_the_provider_lifecycle() {
 async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), Err> {
     use crate::common::factors;
     use grants::plain;
+    use tokens::challenge;
 
     let _serial = SERIAL.lock().await;
     let env = grants::Env::start(false).await?;
@@ -382,8 +383,8 @@ async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), 
             }
         }
         for (path, expected) in [
-            ("/userinfo", plain(401,"access token missing")),
-            ("/oauth/introspect", plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=invalid request body")),
+            ("/userinfo", challenge("Bearer","access token missing")),
+            ("/oauth/introspect", challenge("Basic","ErrorType=invalid_request Description=cannot parse form Parent=invalid request body")),
             ("/end_session", plain(500,"ErrorType=invalid_request Description=error parsing form Parent=invalid request body")),
             ("/revoke", tokens::oauth_error(false,"invalid_request","unable to parse request")),
             ("/oauth/token", tokens::oauth_error(true,"invalid_request","error parsing form")),
@@ -391,14 +392,23 @@ async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), 
             env.send("POST",path,"field=%GG".into(),&[form]).await?.verify(expected)?;
         }
         env.send("POST","/oauth/introspect?token=query","token=form".into(),&[form]).await?
-            .verify(plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=duplicate parameter"))?;
+            .verify(challenge("Basic","ErrorType=invalid_request Description=cannot parse form Parent=duplicate parameter"))?;
         // The HTTP admission limit runs before the form decoder and attempt recorder.
         let large = env.send("POST","/oauth/introspect","x".repeat((1<<20)+1),&[form]).await?;
         factors::verify("/oauth/introspect",large.reply,factors::oversized())?;
         setjoin_conformance::check::same("oversized form stores",&large.wanted,&large.after)?;
         for value in ["Bearer", "Bearer session"] {
             env.send("POST","/oauth/introspect","token=fixture".into(),&[form,("authorization",value)]).await?
-                .verify(plain(401,"ErrorType=invalid_client Parent=no client credentials provided"))?;
+                .verify(challenge("Basic","ErrorType=invalid_client Parent=no client credentials provided"))?;
+        }
+        for (path, expected) in [
+            ("/oauth/token", tokens::oauth_error(true, "invalid_client", "invalid basic auth header")),
+            ("/revoke", tokens::oauth_error(false, "invalid_client", "invalid basic auth header")),
+            ("/oauth/introspect", challenge("Basic", "ErrorType=invalid_client Parent=invalid basic auth header")),
+        ] {
+            env.send("POST", path, "grant_type=refresh_token".into(), &[form, ("authorization", "Basic !")])
+                .await?
+                .verify(expected)?;
         }
         let auth=("authorization",session.as_str());
         for (query,reason) in [("id=%GG","invalid authorization callback"),("id=absent","auth request not found")] {

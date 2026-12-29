@@ -19,8 +19,39 @@ pub struct BlobManifest {
     pub hashes: Vec<String>,
     pub count: i64,
     pub total_size: i64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "unique_primary_keys",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub primary_keys: BTreeMap<String, String>,
+}
+
+pub(crate) fn unique_primary_keys<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct PrimaryKeys;
+    impl<'de> serde::de::Visitor<'de> for PrimaryKeys {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a unique primary key per blob hash")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut keys = BTreeMap::new();
+            while let Some((hash, key)) = map.next_entry::<String, String>()? {
+                if keys.insert(hash, key).is_some() {
+                    return Err(serde::de::Error::custom("duplicate primary key for blob"));
+                }
+            }
+            Ok(keys)
+        }
+    }
+    de.deserialize_map(PrimaryKeys)
 }
 
 /// Go's `backup.BackupManifest`; field order is the canonical-JSON order the signature covers.

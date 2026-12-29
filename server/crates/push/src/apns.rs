@@ -191,8 +191,14 @@ pub(crate) async fn send(
 }
 
 fn rejection(status: u16, reason: &str, id: &str) -> String {
+    // Provider fields must never supply the device retirement marker.
+    let valid = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let reason = if valid(reason) { reason } else { "Unknown" };
     if status == 410 || (status == 400 && reason == "BadDeviceToken") {
         return format!("apns2 rejected {reason}: push: device token no longer registered");
+    }
+    if !valid(id) {
+        return format!("apns2 rejected: HTTP {status}");
     }
     format!("apns2 rejected: {reason} {id}")
 }
@@ -224,6 +230,14 @@ mod tests {
                     format!("apns2 rejected: {reason} id")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn retryable_response_fields_cannot_supply_the_retirement_marker() {
+        let marker = "push: device token no longer registered";
+        for (reason, id) in [(marker, "id"), ("ServiceUnavailable", marker)] {
+            assert!(!rejection(503, reason, id).contains(marker));
         }
     }
 

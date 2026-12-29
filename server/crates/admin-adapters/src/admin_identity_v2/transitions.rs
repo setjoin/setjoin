@@ -79,7 +79,7 @@ async fn list(r: Request<Body>, call: &Call<'_>) -> Response<Body> {
     )
     .await
     {
-        Ok(body) => raw_json(body, r.method(), r.headers().get("if-none-match"), c, id),
+        Ok(body) => raw_json(body, r.method(), r.headers(), c, id),
         Err(e) => refusal(e, call.go_path, c, id),
     }
 }
@@ -123,7 +123,7 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
         200,
         Some(generation),
         r.method(),
-        r.headers().get("if-none-match"),
+        r.headers(),
         c,
         id,
     )
@@ -140,15 +140,7 @@ async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
             Ok(None) => return c.problem(404, "identity transition not found", id),
             Err(e) => return c.problem(500, &e.detail, id),
         };
-    let mut response = raw_json_as(
-        raw,
-        200,
-        Some(etag),
-        r.method(),
-        r.headers().get("if-none-match"),
-        c,
-        id,
-    );
+    let mut response = raw_json_as(raw, 200, Some(etag), r.method(), r.headers(), c, id);
     response.headers_mut().insert(
         "content-disposition",
         format!("attachment; filename=\"identity-transition-{transition}.json\"")
@@ -253,15 +245,7 @@ fn outcome(
                     Err(detail) => return c.problem(500, detail, id),
                 },
             };
-            raw_json_as(
-                raw,
-                status,
-                Some(version),
-                r.method(),
-                r.headers().get("if-none-match"),
-                c,
-                id,
-            )
+            raw_json_as(raw, status, Some(version), r.method(), r.headers(), c, id)
         }
         CommandOutcome::RolledBack(e) => rejection(&e, op_detail, call.go_path, c, id),
         CommandOutcome::Unknown { .. } => unknown_outcome(c, id),
@@ -705,7 +689,7 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
                 200,
                 Some(digest),
                 r.method(),
-                r.headers().get("if-none-match"),
+                r.headers(),
                 call.c,
                 call.id,
             )

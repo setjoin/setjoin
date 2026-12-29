@@ -488,6 +488,52 @@ mod tests {
     }
 
     #[test]
+    fn pin_extraction_rejects_trailing_fields_in_public_keys() {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        let rsa = id("1.2.840.113549.1.1.1");
+        let algorithm = seq(&[&rsa, b"\x05\x00"]);
+        let n = UintRef::new(&[0xff; 256]).unwrap().to_der().unwrap();
+        let e = 65537u32.to_der().unwrap();
+        let key = seq(&[&n, &e]);
+        let cert = |spki: &[u8]| fixture(1, spki, &signature);
+        let valid = cert(&seq(&[&algorithm, &bits(&key)]));
+        assert!(CertificatePins::from_der(&valid).is_ok());
+        assert!(crate::first_certificate_encrypt_capable(
+            crate::encode_pem(&valid).as_bytes()
+        ));
+        for spki in [
+            seq(&[&seq(&[&rsa, b"\x05\x00\x05\x00"]), &bits(&key)]),
+            seq(&[&algorithm, &bits(&key), &e]),
+            seq(&[&algorithm, &bits(&seq(&[&n, &e, &e]))]),
+            seq(&[&algorithm, &bits(&[key, e].concat())]),
+        ] {
+            let der = cert(&spki);
+            assert_eq!(
+                CertificatePins::from_der(&der),
+                Err(TrustError::InvalidCertificate)
+            );
+            assert!(!crate::first_certificate_encrypt_capable(
+                crate::encode_pem(&der).as_bytes()
+            ));
+        }
+    }
+
+    #[test]
+    fn dsa_parameters_and_public_value_must_be_consumed_exactly() {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        let dsa = id("1.2.840.10040.4.1");
+        let params = b"\x02\x01\x17\x02\x01\x0b\x02\x01\x02";
+        let y = b"\x02\x01\x04";
+        let accepts = |params: &[u8], key: &[u8]| {
+            let spki = seq(&[&seq(&[&dsa, &seq(&[params])]), &bits(key)]);
+            crate::certificate::accepts_der(&fixture(1, &spki, &signature))
+        };
+        assert!(accepts(params, y));
+        assert!(!accepts(&[params.as_slice(), y].concat(), y));
+        assert!(!accepts(params, &y.repeat(2)));
+    }
+
+    #[test]
     fn reissuance_requires_an_explicit_spki_only_pin_in_one_slot() {
         let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
         let old_key = rsa_spki(&[0xff; 256]);
