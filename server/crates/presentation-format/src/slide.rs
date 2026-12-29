@@ -684,14 +684,15 @@ fn parse_paragraph(
             text.push('\n');
         } else if is_el(candidate, A_NS, "fld") {
             other_content = true;
+            gate_mixed(candidate, part)?;
+            let mut values = candidate.children().filter(|node| is_el(*node, A_NS, "t"));
+            let value = values.next();
+            if values.next().is_some() || value.is_some_and(|t| t.first_element_child().is_some()) {
+                return Err(slide_reason(format!("{part}: invalid a:fld text cache")));
+            }
             if let (Some(number), Some("slidenum")) = (slide_number, candidate.attribute("type")) {
                 text.push_str(number);
-                continue;
-            }
-            for t in candidate
-                .descendants()
-                .filter(|node| is_el(*node, A_NS, "t"))
-            {
+            } else if let Some(t) = value {
                 text.push_str(&text_of_t(t));
             }
         } else {
@@ -1477,6 +1478,37 @@ mod tests {
             assert!(!field.editable());
             assert!(!field.run_editable());
             assert!(field.run_texts().is_empty());
+        }
+    }
+
+    #[test]
+    fn field_cache_excludes_extension_text_and_survives_reopen() {
+        let part = "ppt/slides/slide3.xml";
+        let mut fixture = Fixture::placeholders();
+        fixture.replace(part, r#"type="slidenum""#, r#"type="datetime1""#);
+        fixture.replace(
+            part,
+            r#"<a:rPr lang="en-US" sz="1800" dirty="0"/><a:t>3</a:t>"#,
+            r#"<a:rPr><a:extLst><a:ext uri="urn:metadata"><a:t>metadata</a:t></a:ext></a:extLst></a:rPr><a:t>May</a:t>"#,
+        );
+        let saved = editable(fixture.bytes()).to_bytes().expect("save");
+        assert_eq!(unzip(&saved)[part], fixture.entries[part]);
+        let snapshot = editable(saved).snapshot();
+        assert_eq!(snapshot.slides[2].shapes[1].paragraphs[2].text, "May");
+    }
+
+    #[test]
+    fn slide_number_does_not_mask_malformed_field_caches() {
+        let part = "ppt/slides/slide3.xml";
+        for cache in ["<a:t>3</a:t><a:t>4</a:t>", "<a:t><a:t>3</a:t></a:t>", "3"] {
+            let mut fixture = Fixture::placeholders();
+            fixture.replace(part, "<a:t>3</a:t>", cache);
+            let bytes = fixture.bytes();
+            let refused = crate::open(bytes.clone())
+                .into_read_only()
+                .expect("invalid field");
+            assert!(refused.has_code(ReadOnlyCode::UnsupportedSlide));
+            assert_eq!(refused.original_bytes(), bytes);
         }
     }
 

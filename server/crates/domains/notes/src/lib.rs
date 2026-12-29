@@ -658,6 +658,12 @@ pub async fn section_delete(
         .await
 }
 
+fn validate_page_content(content: &Value) -> Result<(), NotesError> {
+    validate_content(content)?;
+    derive_search_text(content)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn page_create(
     factory: &TxFactory,
@@ -681,7 +687,7 @@ pub async fn page_create(
         Err(error) => return rejected(error),
     };
     let content = content.cloned().unwrap_or_else(empty_document);
-    if let Err(error) = validate_content(&content) {
+    if let Err(error) = validate_page_content(&content) {
         return rejected(error);
     }
     let content_json = match serde_json::to_string(&content) {
@@ -837,7 +843,7 @@ pub async fn page_save(
         Ok(value) => value,
         Err(error) => return rejected(error),
     };
-    if let Err(error) = validate_content(content) {
+    if let Err(error) = validate_page_content(content) {
         return rejected(error);
     }
     let content_json = match serde_json::to_string(content) {

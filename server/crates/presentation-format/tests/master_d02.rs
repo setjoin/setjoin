@@ -2723,6 +2723,21 @@ mod pptx_roundtrip_fixture {
 }
 
 #[test]
+fn distinct_layout_targets_cannot_share_a_numeric_id() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let bytes = fixture::bytes();
+    let master =
+        fixture::read_part(&bytes, fixture::MASTER_PART).replace("2147483650", "02147483649");
+    let bytes = fixture::with_part(&bytes, fixture::MASTER_PART, &master);
+    let refused = open(bytes.clone())
+        .into_read_only()
+        .expect("duplicate layout id");
+    assert!(refused.has_code(setjoin_presentation_format::ReadOnlyCode::InconsistentPresentation));
+    assert_eq!(refused.original_bytes(), bytes);
+}
+
+#[test]
 fn save_reopen_reapply_layout_round_trip_preserves_structured_text() {
     use pptx_roundtrip_fixture as fixture;
 

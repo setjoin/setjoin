@@ -1757,12 +1757,21 @@ pub(crate) fn set_theme_font_family(
             .ok_or_else(|| invalid_edit(format!("{theme_part}: could not insert typeface")))?
         }
     } else {
-        append_child_markup(
-            &xml,
-            role_element.range(),
-            &format!("<a:{script_local} typeface=\"{escaped}\"/>"),
-        )
-        .ok_or_else(|| invalid_edit(format!("{theme_part}: could not append font element")))?
+        let ns = namespace_decl(role_element, "a", A_NS);
+        let markup = format!(r#"<a:{script_local}{ns} typeface="{escaped}"/>"#);
+        let next = role_element.children().find(|node| {
+            is_el(*node, A_NS, "font")
+                || is_el(*node, A_NS, "extLst")
+                || (script == FontScript::Latin && is_el(*node, A_NS, "ea"))
+                || (script != FontScript::ComplexScript && is_el(*node, A_NS, "cs"))
+        });
+        if let Some(next) = next {
+            let at = next.range().start;
+            splice(&xml, at, at, &markup)
+        } else {
+            append_child_markup(&xml, role_element.range(), &markup)
+        }
+        .ok_or_else(|| invalid_edit(format!("{theme_part}: could not insert font element")))?
     };
     if updated == xml {
         return Ok(false);
@@ -2625,6 +2634,36 @@ mod tests {
                 color
             );
         }
+    }
+
+    #[test]
+    fn missing_theme_font_round_trips_in_drawingml_order_with_rebound_prefix() {
+        let mut deck = Fixture::standard();
+        deck.replace(THEME_PART, r#"<a:ea typeface="Microsoft YaHei"/>"#, "");
+        let xml = deck
+            .text(THEME_PART)
+            .replace("a:", "d:")
+            .replace("xmlns:a=", r#"xmlns:a="urn:extension" xmlns:d="#);
+        deck.set(THEME_PART, xml);
+        let mut doc = editable(deck.bytes());
+        doc.set_theme_font_family(THEME_PART, FontRole::Major, FontScript::EastAsian, "SimSun")
+            .expect("insert font");
+        let saved = doc.to_bytes().expect("save");
+        let entries = crate::tests::unzip(&saved);
+        let xml = part_text(&entries, THEME_PART).expect("theme");
+        let parsed = parse_xml(THEME_PART, xml).expect("theme XML");
+        let major = parsed
+            .descendants()
+            .find(|n| is_el(*n, A_NS, "majorFont"))
+            .expect("major font");
+        let children = element_children(major);
+        assert_eq!(children.len(), 3);
+        assert!(is_el(children[0], A_NS, "latin"));
+        assert!(is_el(children[1], A_NS, "ea"));
+        assert!(is_el(children[2], A_NS, "cs"));
+        let engine = editable(saved).inheritance_engine().expect("reopen");
+        let theme = engine.theme(ThemeId(1)).expect("theme");
+        assert_eq!(theme.font_scheme.major.east_asian, "SimSun");
     }
 
     #[test]

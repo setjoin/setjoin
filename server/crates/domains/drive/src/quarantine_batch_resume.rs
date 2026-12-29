@@ -235,6 +235,9 @@ pub fn dry_run<'a>(
             return Err(BatchError::PathCollision);
         }
     }
+    if crate::has_file_directory_collision(&paths) {
+        return Err(BatchError::PathCollision);
+    }
     Ok(BatchPlan {
         scope,
         manifest_sha256: hash.finalize().into(),
@@ -672,6 +675,19 @@ mod tests {
             );
         }
         assert_eq!(dry_run(SCOPE, &[]), Err(BatchError::EmptyManifest));
+    }
+
+    #[test]
+    fn only_current_file_paths_can_collide_with_directories() {
+        let nested = FileRevision {
+            path: "docs/first.txt/archive/copy.txt",
+            ..COPY
+        };
+        assert_eq!(
+            dry_run(SCOPE, &[FIRST, nested]),
+            Err(BatchError::PathCollision)
+        );
+        assert!(dry_run(SCOPE, &[FIRST, RENAME, nested]).is_ok());
     }
 
     #[test]

@@ -462,6 +462,9 @@ impl<'b> Call<'_, 'b> {
                 }
             }
         }
+        if !self.ctx.charge_text(&text) || text.encode_utf16().count() > MAX_TEXT_UNITS {
+            return Err(ERR_VALUE.into());
+        }
         Ok(Value::Text(text))
     }
 
@@ -1181,6 +1184,18 @@ mod tests {
         let actual = book.effective_value(0, CellAddr::from_a1(addr)?);
         assert_eq!(actual, Some(&expected), "{addr}");
         Ok(())
+    }
+
+    #[test]
+    fn address_bounds_escaped_sheet_text_before_nested_evaluation() -> Result<()> {
+        let mut book = Workbook::new();
+        for (addr, count) in [("A1", 16_380), ("A2", 16_381)] {
+            let formula = format!("LEN(ADDRESS(1,1,1,TRUE,REPT(\"'\",{count})))");
+            book.set_formula(0, CellAddr::from_a1(addr)?, &formula)?;
+        }
+        book.recalculate()?;
+        check(&book, "A1", Number(32_767.0))?;
+        check(&book, "A2", Error("#VALUE!".into()))
     }
 
     #[test]

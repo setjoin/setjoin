@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use crate::canonical::{
-    normalize_title, search_text, validate_content, NotesError, SEARCH_SNIPPET_MAX,
+    normalize_title, search_text, validate_content, NotesError, FILES_MAX, SEARCH_SNIPPET_MAX,
 };
+use crate::notes_workspace_facade::MAX_MAIL_REFS;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -180,6 +181,11 @@ pub struct PageHistory {
     revisions: BTreeMap<i64, Snapshot>,
 }
 
+fn valid_references(ids: &[[u8; 16]], limit: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    ids.len() <= limit && ids.iter().all(|&id| id != [0; 16] && seen.insert(id))
+}
+
 impl PageHistory {
     /// Load one page in strictly increasing revision order. Gaps are allowed.
     pub fn load(key: PageKey, revisions: Vec<Revision>) -> Result<Self, RecoveryError> {
@@ -193,7 +199,11 @@ impl PageHistory {
         let mut history = BTreeMap::new();
         let mut previous = 0;
         for mut revision in revisions {
-            if revision.number <= previous || !key.valid_grants(&revision.grants) {
+            if revision.number <= previous
+                || !key.valid_grants(&revision.grants)
+                || !valid_references(&revision.attachments, FILES_MAX)
+                || !valid_references(&revision.mail_refs, MAX_MAIL_REFS)
+            {
                 return Err(RecoveryError::InvalidHistory);
             }
             previous = revision.number;

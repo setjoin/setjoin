@@ -97,7 +97,7 @@ fn relations(entries: &Entries, path: &str) -> Result<Relations> {
         }
         let attr = |key| {
             node.attribute(key)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .ok_or(MediaError::InvalidRelationship)
         };
         let rel = Relationship {
@@ -217,14 +217,19 @@ impl Reader<'_> {
         };
         // PowerPoint commonly pairs p14:media with an a:*File compatibility
         // link. It may corroborate the embed but cannot supply one itself.
-        for link in properties
+        for (index, link) in properties
             .descendants()
             .filter(|n| *n != media && is_media(*n))
+            .enumerate()
         {
             if is_el(link, A_NS, "quickTimeFile") {
                 return Err(MediaError::ExternalOrLinked);
             }
-            if link.parent_element() != Some(properties) || link.has_attribute((R_NS, "embed")) {
+            if wav
+                || index != 0
+                || link.parent_element() != Some(properties)
+                || link.has_attribute((R_NS, "embed"))
+            {
                 return Err(MediaError::InvalidRelationship);
             }
             let other = link
@@ -587,6 +592,19 @@ mod tests {
         assert_eq!(deck.payload(CUE), Some(wav.as_slice()));
         assert_eq!(deck.original_bytes(), bytes);
 
+        let mut ambiguous = Fixture {
+            entries: legacy.entries.clone(),
+        };
+        ambiguous.replace(
+            SLIDE,
+            r#"<a:wavAudioFile r:embed="rFile5"/>"#,
+            r#"<a:wavAudioFile r:embed="rFile5"/><a:audioFile r:link="rFile5"/>"#,
+        );
+        let bytes = ambiguous.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(deck.payload(CUE), None);
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidRelationship));
+
         legacy.replace(
             SLIDE,
             r#"<a:wavAudioFile r:embed="rFile5"/>"#,
@@ -684,6 +702,24 @@ mod tests {
         );
         assert!(deck.clips().is_empty());
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
+        assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn duplicate_slide_timing_blocks_media_even_when_one_tree_is_empty() {
+        let mut package = mp3_package();
+        package.replace(SLIDE, "</p:sld>", "<p:timing/></p:sld>");
+        let bytes = package.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(
+            deck.diagnostics(),
+            &[MediaDiagnostic {
+                id: None,
+                error: MediaError::InvalidTiming,
+            }]
+        );
+        assert_eq!(deck.payload(CUE), None);
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTiming));
         assert_eq!(deck.original_bytes(), bytes);
     }
 
@@ -867,8 +903,37 @@ mod tests {
     }
 
     #[test]
+    fn blank_relationship_ids_cannot_bind_media() {
+        for (id, reference) in [("cue", "embed"), ("audio", "link")] {
+            let mut package = mp3_package();
+            package.replace(RELS, &format!(r#"Id="{id}""#), r#"Id="  ""#);
+            package.replace(
+                SLIDE,
+                &format!(r#"r:{reference}="{id}""#),
+                &format!(r#"r:{reference}="  ""#),
+            );
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(
+                deck.diagnostics(),
+                &[MediaDiagnostic {
+                    id: None,
+                    error: MediaError::InvalidRelationship,
+                }]
+            );
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.to_bytes(), Err(MediaError::InvalidRelationship));
+            assert_eq!(deck.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
     fn compatibility_links_cannot_hide_unresolved_media_references() {
         for (link, error) in [
+            (
+                r#"<a:audioFile r:link="audio"/><a:audioFile r:link="audio"/>"#,
+                MediaError::InvalidRelationship,
+            ),
             (
                 r#"<a:quickTimeFile r:link="missing"/>"#,
                 MediaError::ExternalOrLinked,

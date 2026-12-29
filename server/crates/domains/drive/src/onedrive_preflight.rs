@@ -372,6 +372,9 @@ fn inventory<'a>(
             },
         );
     }
+    if crate::has_file_directory_collision(&live_paths) {
+        return Err(PreflightError::PathCollision);
+    }
     Ok(result)
 }
 
@@ -694,6 +697,27 @@ mod tests {
             ]),
             Err(PathCollision)
         );
+    }
+
+    #[test]
+    fn live_file_cannot_also_be_a_directory() {
+        let parent = CloudFile {
+            object_id: "01B",
+            path: "/Project/team",
+            ..FILE
+        };
+        let sibling = CloudFile {
+            object_id: "01C",
+            path: "/Project/team.txt",
+            ..FILE
+        };
+        assert!(scan(&[parent, sibling]).is_ok());
+        assert_eq!(scan(&[parent, sibling, FILE]), Err(PathCollision));
+        let deleted = CloudFile {
+            state: SourceState::Deleted,
+            ..parent
+        };
+        assert!(scan(&[deleted, sibling, FILE]).is_ok());
     }
 
     #[test]

@@ -231,17 +231,21 @@ pub fn scan_csv_field(field: &str) -> Result<(), Risk> {
     if !crate::value::is_xml_safe_text(field) {
         return Err(Risk::InvalidText);
     }
-    let start = field.trim_start_matches(|c: char| {
-        matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}')
-            || (c.is_whitespace() && !matches!(c, '\t' | '\r' | '\n'))
-    });
-    if start.starts_with(['=', '+', '-', '@', '\t', '\r', '\n', '＝', '＋', '－', '＠']) {
+    if is_suspicious_literal(field) {
         return Err(Risk::CsvInjection);
     }
     if network_path(field) {
         return Err(Risk::NetworkPath);
     }
     Ok(())
+}
+
+pub(crate) fn is_suspicious_literal(field: &str) -> bool {
+    let start = field.trim_start_matches(|c: char| {
+        matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}')
+            || (c.is_whitespace() && !matches!(c, '\t' | '\r' | '\n'))
+    });
+    start.starts_with(['=', '+', '-', '@', '\t', '\r', '\n', '＝', '＋', '－', '＠'])
 }
 
 /// Encode exactly one comma-separated field. Excel removes CSV delimiters

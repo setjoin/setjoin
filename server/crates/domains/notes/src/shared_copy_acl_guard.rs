@@ -193,6 +193,7 @@ pub fn authorize(
     let key = copy.key;
     if copy.notebook == [0; 16]
         || copy.acl_version < 0
+        || (copy.acl_version == 0 && !access.grants.is_empty())
         || copy.max_role == Role::Owner
         || key != access.key
         || key.owner <= 0
@@ -660,6 +661,27 @@ mod tests {
         assert_eq!(
             authorize(copy, &live(OWNER), via(link, 150), Role::Owner),
             Err(NotesError::NotFound)
+        );
+    }
+
+    #[test]
+    fn initial_acl_cannot_authorize_members_directly_or_by_link() {
+        let copy = SharedCopy {
+            acl_version: 0,
+            ..COPY
+        };
+        let link = ShareLink { copy, ..LINK };
+        for path in [AccessPath::Direct, via(link, 150)] {
+            assert_eq!(
+                authorize(copy, &live(MEMBER), path, Role::Read),
+                Err(NotesError::NotFound)
+            );
+        }
+        let mut owner = live(OWNER);
+        owner.grants.clear();
+        assert_eq!(
+            authorize(copy, &owner, AccessPath::Direct, Role::Owner),
+            Ok(Role::Owner)
         );
     }
 
