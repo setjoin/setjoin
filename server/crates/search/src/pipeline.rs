@@ -1107,7 +1107,7 @@ where
             .db
             .query_typed(
                 "SELECT ma.id, ma.blob_sha256, coalesce(ma.filename, ''), ma.content_type, \
-                        et.extraction_status, et.extracted_text \
+                        et.extraction_status, et.extracted_text, et.extractor_version \
                    FROM public.message_attachments ma \
                    LEFT JOIN public.search_extracted_text et \
                      ON et.content_sha256 = ma.blob_sha256 \
@@ -1140,8 +1140,11 @@ where
             let content_type: String = col(&arow, 3)?;
             let mut status_opt: Option<String> = col(&arow, 4)?;
             let mut text_opt: Option<String> = col(&arow, 5)?;
+            let version: Option<i16> = col(&arow, 6)?;
 
-            if !crypto_sealed && status_opt.is_none() {
+            if !crypto_sealed
+                && (status_opt.is_none() || version.is_none_or(|v| v < EXTRACTOR_VERSION))
+            {
                 if let Some(svc) = &self.extractor {
                     let req = SearchExtractPayload {
                         content_sha256: blob_sha.clone(),
@@ -1262,7 +1265,8 @@ where
                         coalesce(m.crypto_type = 'smime-encrypted', false), \
                         ma.id, ma.blob_sha256, coalesce(ma.filename, ''), ma.content_type, \
                         et.extraction_status, et.extracted_text, \
-                        coalesce(m.from_name, ''), m.to_addrs::text, m.cc_addrs::text \
+                        coalesce(m.from_name, ''), m.to_addrs::text, m.cc_addrs::text, \
+                        et.extractor_version \
                    FROM public.message_attachments ma \
                    JOIN public.messages m \
                      ON m.id = ma.message_id AND m.received_at = ma.received_at \
@@ -1303,6 +1307,7 @@ where
         let content_type: String = col(row, 11)?;
         let mut status_opt: Option<String> = col(row, 12)?;
         let mut text_opt: Option<String> = col(row, 13)?;
+        let version: Option<i16> = col(row, 17)?;
 
         let key = DocumentKey::MailAttachment {
             mailbox_id,
@@ -1320,7 +1325,8 @@ where
             SearchVisibility::Live
         };
 
-        if !crypto_sealed && status_opt.is_none() {
+        if !crypto_sealed && (status_opt.is_none() || version.is_none_or(|v| v < EXTRACTOR_VERSION))
+        {
             if let Some(svc) = &self.extractor {
                 let req = SearchExtractPayload {
                     content_sha256: blob_sha,

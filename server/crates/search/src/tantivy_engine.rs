@@ -173,6 +173,8 @@ pub struct StagingEpoch {
     writer: Option<IndexWriter<TantivyDocument>>,
     docs_added: usize,
     committed: bool,
+    #[cfg(test)]
+    rollback_probe: Option<fn(&Path)>,
 }
 
 impl StagingEpoch {
@@ -215,6 +217,10 @@ impl Drop for StagingEpoch {
     fn drop(&mut self) {
         self.writer.take();
         if !self.committed && self.staging_dir.exists() {
+            #[cfg(test)]
+            if let Some(probe) = self.rollback_probe {
+                probe(&self.staging_dir);
+            }
             let _ = fs::remove_dir_all(&self.staging_dir);
         }
     }
@@ -329,6 +335,7 @@ impl Drop for LoadedEpoch {
 
 struct SharedState {
     config: SearchConfig,
+    read_only: bool,
     loaded: ArcSwap<Option<LoadedEpoch>>,
     active_epochs: Arc<Mutex<HashMap<u64, usize>>>,
     health_error: Mutex<Option<String>>,
@@ -357,6 +364,7 @@ impl TantivySearchEngine {
         let permits = clamped_config.max_concurrent_searches.max(1);
         let state = Arc::new(SharedState {
             config: clamped_config,
+            read_only: false,
             loaded: ArcSwap::from_pointee(None),
             active_epochs: Arc::new(Mutex::new(HashMap::new())),
             health_error: Mutex::new(None),
@@ -385,6 +393,7 @@ impl TantivySearchEngine {
         let permits = clamped_config.max_concurrent_searches.max(1);
         let state = Arc::new(SharedState {
             config: clamped_config,
+            read_only: true,
             loaded: ArcSwap::from_pointee(None),
             active_epochs: Arc::new(Mutex::new(HashMap::new())),
             health_error: Mutex::new(None),
@@ -479,16 +488,17 @@ impl TantivySearchEngine {
             )));
         }
         let epoch_dir = self.state.epoch_dir_path(fresh_disk.epoch);
-        let reloaded = open_loaded_epoch(
+        let reloaded = open_loaded_epoch_with_mode(
             &epoch_dir,
             fresh_disk,
             self.state.config.zh_dict_path.clone(),
             Arc::clone(&self.state.active_epochs),
+            self.state.read_only,
         )?;
         let next_dir = reloaded.epoch_dir.clone();
         let old_slot = self.state.loaded.swap(Arc::new(Some(reloaded)));
         if let Some(old) = old_slot.as_ref().as_ref() {
-            if old.epoch_dir != next_dir {
+            if !self.state.read_only && old.epoch_dir != next_dir {
                 old.mark_for_cleanup();
             }
         }
@@ -540,6 +550,9 @@ impl TantivySearchEngine {
             .write_mutex
             .lock()
             .map_err(|_| SearchError::Internal("write mutex poisoned".to_owned()))?;
+        if self.state.read_only {
+            return self.try_load_current_read_only();
+        }
         let (_lock, manifest) = self.state.lock_rebuild_manifest()?;
         let mut manifest = manifest.ok_or_else(|| {
             SearchError::Unavailable("search manifest CURRENT missing".to_owned())
@@ -729,6 +742,11 @@ impl SharedState {
     }
 
     fn ensure_private_index_dir(&self) -> Result<(), SearchError> {
+        if self.read_only {
+            return Err(SearchError::Unavailable(
+                "read-only search index".to_owned(),
+            ));
+        }
         fs::create_dir_all(&self.config.index_dir)
             .map_err(|e| SearchError::Io(format!("create index_dir: {e}")))?;
         #[cfg(unix)]
@@ -791,12 +809,12 @@ impl SharedState {
 
         let bytes = serde_json::to_vec_pretty(manifest)
             .map_err(|e| SearchError::Internal(format!("serialize CURRENT: {e}")))?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| SearchError::Io(format!("create CURRENT.tmp: {e}")))?;
         let write_result = (|| -> Result<(), SearchError> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| SearchError::Io(format!("create CURRENT.tmp: {e}")))?;
             file.write_all(&bytes)
                 .map_err(|e| SearchError::Io(format!("write CURRENT.tmp: {e}")))?;
             file.sync_all()
@@ -843,7 +861,7 @@ impl SharedState {
             if !in_use
                 && num != active_epoch
                 && Some(num) != previous_epoch
-                && num + 1 < active_epoch
+                && num < active_epoch.saturating_sub(1)
             {
                 let _ = fs::remove_dir_all(&path);
             }
@@ -1008,6 +1026,8 @@ impl SharedState {
             writer: Some(writer),
             docs_added: 0,
             committed: false,
+            #[cfg(test)]
+            rollback_probe: None,
         })
     }
 
@@ -1069,7 +1089,10 @@ impl SharedState {
         }
         fs::rename(&staging.staging_dir, &final_dir)
             .map_err(|e| SearchError::Io(format!("rename staging epoch dir: {e}")))?;
-        staging.staging_dir = final_dir.clone();
+        // Drop the renamed directory before unlocking on publication failure.
+        // The next writer can reuse the same epoch number immediately.
+        let mut renamed = staging;
+        renamed.staging_dir = final_dir.clone();
 
         let manifest = EpochManifest {
             epoch: next_epoch,
@@ -1087,7 +1110,7 @@ impl SharedState {
             Arc::clone(&self.active_epochs),
         )?;
         self.write_manifest_atomic(&validated.manifest)?;
-        staging.committed = true;
+        renamed.committed = true;
 
         let manifest_out = validated.manifest.clone();
         let next_dir = final_dir;
@@ -1164,11 +1187,12 @@ impl SharedState {
         let expected_hash = schema_hash();
         let schema_matches = manifest.schema_hash == expected_hash;
         let epoch_dir = self.epoch_dir_path(manifest.epoch);
-        let loaded = open_loaded_epoch(
+        let loaded = open_loaded_epoch_with_mode(
             &epoch_dir,
             manifest.clone(),
             self.config.zh_dict_path.clone(),
             Arc::clone(&self.active_epochs),
+            self.read_only,
         )?;
         let searcher = loaded.reader.searcher();
         let num_docs = searcher.num_docs();
@@ -2169,6 +2193,51 @@ impl SearchIndexer for TantivySearchEngine {
 mod tests {
     use super::*;
     use crate::{DocCorpus, NormalizedQuery, ScopeHint, SearchVisibility};
+
+    #[test]
+    fn failed_publication_removes_only_its_epoch_before_unlocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let first = engine.rebuild_epoch(&[], 1, None).expect("publish");
+        let mut stage = engine.begin_rebuild().expect("stage");
+        stage.rollback_probe = Some(|path| {
+            assert!(path.ends_with("index-v000002"));
+            let root = path.parent().and_then(Path::parent).expect("index root");
+            let lock = File::open(root.join("rebuild.lock")).expect("lock file");
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        });
+        let seq = engine.state.tmp_seq.load(Ordering::Relaxed);
+        let tmp = dir
+            .path()
+            .join(format!("CURRENT.tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp, b"existing").expect("reserve temp name");
+        assert!(matches!(
+            engine.commit_rebuild_online(stage, None),
+            Err(SearchError::Io(_))
+        ));
+        assert_eq!(fs::read(tmp).expect("preserved temp file"), b"existing");
+        assert!(!engine.epoch_dir_path(2).exists());
+        assert_eq!(engine.try_load_current().expect("original epoch"), first);
+        let retry = engine.begin_rebuild().expect("retry");
+        let published = engine.commit_rebuild_online(retry, None).expect("swap");
+        assert_eq!(published.epoch, 2);
+    }
+
+    #[test]
+    fn pruning_does_not_overflow_on_a_maximum_epoch_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let future = engine.epoch_dir_path(u64::MAX);
+        fs::create_dir_all(&future).expect("orphan epoch");
+        engine.rebuild_epoch(&[], 1, None).expect("publish");
+        assert!(future.is_dir());
+    }
 
     #[tokio::test]
     async fn corrupt_ranked_keys_cannot_produce_a_nonadvancing_cursor() {

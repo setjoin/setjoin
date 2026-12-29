@@ -634,7 +634,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     .await;
 
     // 5. Valid DOCX in the same batch
-    let valid_docx = make_docx(&format!("QuarterlyAuditToken_{tag}"));
+    let valid_docx = make_docx(&format!("Quarterly&#65;uditToken_{tag}"));
     let sha_ok = sha256_hex(&valid_docx);
     reader.insert(&sha_ok, valid_docx.clone());
     let valid_id = seed_blob_and_attachment(
@@ -647,6 +647,15 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
     .await;
+    const STALE_DOCX: &str = "INSERT INTO public.search_extracted_text \
+        (content_sha256, storage_plane, extraction_status, extractor_version, extracted_text, extracted_bytes) \
+        VALUES ($1, 'blob', 'extracted', 1, 'stale', 5) \
+        ON CONFLICT (content_sha256) DO UPDATE SET extractor_version = 1, \
+            extracted_text = 'stale', extracted_bytes = 5";
+    worker
+        .execute(STALE_DOCX, &[&sha_ok])
+        .await
+        .expect("seed older extraction before parent indexing");
 
     enqueue_outbox(
         worker.as_ref(),
@@ -687,6 +696,9 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         let st: String = row.try_get(0).expect("status");
         let txt: Option<String> = row.try_get(1).expect("text");
         assert_eq!(st, expected_status, "sha={sha}");
+        if sha == &sha_ok {
+            assert_eq!(txt, Some(format!("QuarterlyAuditToken_{tag}")));
+        }
         if expected_status != "extracted" {
             assert!(
                 txt.is_none(),
@@ -755,6 +767,10 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         .expect("parent index");
     assert_eq!(before.keys.len(), 5);
     assert!(before.keys.contains(&attachment_key(valid_id)));
+    worker
+        .execute(STALE_DOCX, &[&sha_ok])
+        .await
+        .expect("seed older extraction before attachment indexing");
     enqueue_outbox(
         worker.as_ref(),
         DocCorpus::MailAttachment,
@@ -775,6 +791,16 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         .await
         .expect("attachment-only reindex");
     assert_eq!(reindexed.upserted_docs, 1);
+    let refreshed: String = worker
+        .query_one(
+            "SELECT extracted_text FROM public.search_extracted_text WHERE content_sha256 = $1",
+            &[&sha_ok],
+        )
+        .await
+        .expect("refreshed cache")
+        .try_get(0)
+        .expect("text");
+    assert_eq!(refreshed, format!("QuarterlyAuditToken_{tag}"));
     let after = engine
         .candidates(&envelope_query)
         .await

@@ -26,7 +26,7 @@ use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// Current schema extractor version stamped into `public.search_extracted_text`.
-pub const EXTRACTOR_VERSION: i16 = 1;
+pub const EXTRACTOR_VERSION: i16 = 2;
 
 /// Hard input payload cap (20 MiB). Inputs larger than this yield `TruncatedLimit`.
 pub const MAX_EXTRACT_INPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -1179,6 +1179,23 @@ fn xml_local_name(raw: &[u8]) -> &[u8] {
     }
 }
 
+fn append_ooxml_text(event: Event<'_>, out: &mut String) -> Result<(), ()> {
+    match event {
+        Event::Text(e) => out.push_str(&e.decode().map_err(|_| ())?),
+        Event::CData(e) => out.push_str(std::str::from_utf8(e.as_ref()).map_err(|_| ())?),
+        Event::GeneralRef(e) => out.push(match e.as_ref() {
+            b"amp" => '&',
+            b"lt" => '<',
+            b"gt" => '>',
+            b"quot" => '"',
+            b"apos" => '\'',
+            _ => e.resolve_char_ref().map_err(|_| ())?.ok_or(())?,
+        }),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn extract_ooxml_word_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
     let mut reader = XmlReader::from_reader(xml);
     let mut buf = Vec::new();
@@ -1212,17 +1229,8 @@ fn extract_ooxml_word_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                     out.push('\n');
                 }
             }
-            Ok(Event::Text(e)) if in_text => {
-                if let Ok(text) = e.decode() {
-                    out.push_str(&text);
-                }
-            }
-            Ok(Event::CData(e)) if in_text => {
-                if let Ok(text) = std::str::from_utf8(e.as_ref()) {
-                    out.push_str(text);
-                }
-            }
             Ok(Event::Eof) => break,
+            Ok(event) if in_text => append_ooxml_text(event, out)?,
             Err(_) => return Err(()),
             _ => {}
         }
@@ -1257,12 +1265,8 @@ fn extract_ooxml_xlsx_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                     out.push('\n');
                 }
             }
-            Ok(Event::Text(e)) if in_text => {
-                if let Ok(text) = e.decode() {
-                    out.push_str(&text);
-                }
-            }
             Ok(Event::Eof) => break,
+            Ok(event) if in_text => append_ooxml_text(event, out)?,
             Err(_) => return Err(()),
             _ => {}
         }
@@ -1297,12 +1301,8 @@ fn extract_ooxml_pptx_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                     out.push('\n');
                 }
             }
-            Ok(Event::Text(e)) if in_text => {
-                if let Ok(text) = e.decode() {
-                    out.push_str(&text);
-                }
-            }
             Ok(Event::Eof) => break,
+            Ok(event) if in_text => append_ooxml_text(event, out)?,
             Err(_) => return Err(()),
             _ => {}
         }
@@ -1414,9 +1414,9 @@ fn has_pdf_encrypt_dict(bytes: &[u8]) -> bool {
         scan = abs;
         let after = abs + b"/Encrypt".len();
         // Ensure `/Encrypt` is a full PDF name token (not `/EncryptedSomething`).
-        let boundary_ok = bytes.get(after).is_none_or(|b| {
-            b.is_ascii_whitespace() || matches!(*b, b'<' | b'[' | b'/' | b'(' | b')' | b'>')
-        });
+        let boundary_ok = bytes
+            .get(after)
+            .is_none_or(|b| b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b));
         if boundary_ok && !in_comment {
             return true;
         }
@@ -1444,6 +1444,7 @@ fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
     let mut out = String::new();
     let mut pos = 0usize;
     let mut streams_scanned = 0usize;
+    let mut previous_stream_end = 0usize;
     let mut remaining_decompressed = MAX_PDF_DECOMPRESSED_BYTES;
     let mut hit_limit = false;
 
@@ -1481,7 +1482,7 @@ fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
             data_end -= 1;
         }
         let raw_stream = &bytes[data_start..data_end];
-        let dict_start = kw_pos.saturating_sub(512);
+        let dict_start = kw_pos.saturating_sub(512).max(previous_stream_end);
         let dict_window = &bytes[dict_start..kw_pos];
         let is_flate = find_subslice(dict_window, b"/FlateDecode").is_some()
             || find_subslice(dict_window, b"/Fl ").is_some();
@@ -1490,6 +1491,7 @@ fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
 
         streams_scanned += 1;
         pos = data_start + end_rel + 9;
+        previous_stream_end = pos;
 
         if is_image {
             continue;
@@ -1894,6 +1896,31 @@ mod tests {
     }
 
     #[test]
+    fn ooxml_preserves_references_and_cdata_and_rejects_invalid_text() {
+        for part in [
+            "word/document.xml",
+            "xl/sharedStrings.xml",
+            "ppt/slides/slide1.xml",
+        ] {
+            let xml = b"<t>R&amp;D &#65;&#x42;<![CDATA[<&>]]>&amp;lt;</t>";
+            let result = extract_bytes(&make_zip(&[(part, xml)]), None, None);
+            assert_eq!(result.status, ExtractionStatus::Extracted, "{part}");
+            assert_eq!(result.extracted_text.as_deref(), Some("R&D AB<&>&lt;"));
+
+            for invalid in [
+                &b"<t>partial&unknown;</t>"[..],
+                b"<t>partial&#x110000;</t>",
+                b"<t>partial\xff</t>",
+            ] {
+                let result = extract_bytes(&make_zip(&[(part, invalid)]), None, None);
+                assert_eq!(result.status, ExtractionStatus::Failed, "{part}");
+                assert_eq!(result.error_code.as_deref(), Some("xml_parse_failed"));
+                assert_eq!(result.extracted_text, None);
+            }
+        }
+    }
+
+    #[test]
     fn extracts_html_text_csv_gb18030_eml_and_pdf() {
         let html = b"<html><head><style>body{color:red}</style><script>evil()</script></head><body><h1>Notice</h1><p>Hello <b>World</b></p></body></html>";
         let r = extract_bytes(html, Some("text/html; charset=utf-8"), Some("note.html"));
@@ -1941,6 +1968,31 @@ mod tests {
         let r = extract_bytes(&scanned_pdf, Some("application/pdf"), Some("scan.pdf"));
         assert_eq!(r.status, ExtractionStatus::Unsupported);
         assert_eq!(r.extracted_text, None);
+    }
+
+    #[test]
+    fn pdf_streams_do_not_inherit_image_or_compression_flags() {
+        let image = b"%PDF-1.7\n1 0 obj\n<< /Subtype /Image /Length 1 >>\n\
+                      stream\nx\nendstream\nendobj\n%%EOF\n";
+        for mut pdf in [image.to_vec(), make_minimal_pdf(b"q Q", true)] {
+            pdf.truncate(pdf.len() - b"%%EOF\n".len());
+            pdf.extend_from_slice(
+                b"3 0 obj\n<< /Length 17 >>\nstream\nBT (report) Tj ET\nendstream\nendobj\n%%EOF",
+            );
+            let result = extract_bytes(&pdf, None, None);
+            assert_eq!(result.status, ExtractionStatus::Extracted);
+            assert_eq!(result.extracted_text.as_deref(), Some("report"));
+        }
+    }
+
+    #[test]
+    fn pdf_encrypt_name_ends_at_comments_and_null_whitespace() {
+        for separator in ["% comment\n", "\0"] {
+            let pdf = format!("%PDF-1.7\ntrailer\n<< /Encrypt{separator}2 0 R >>\n%%EOF");
+            let result = extract_bytes(pdf.as_bytes(), None, None);
+            assert_eq!(result.status, ExtractionStatus::Encrypted);
+            assert_eq!(result.extracted_text, None);
+        }
     }
 
     #[test]
