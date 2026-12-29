@@ -3,6 +3,7 @@
 //! calls are stubbed. The peer scripts also verify the database effects.
 use crate::common;
 use common::*;
+use futures_util::FutureExt;
 use setjoin_federation::{
     db::{BoxFut, FedDb},
     error::FedError,
@@ -10,7 +11,7 @@ use setjoin_federation::{
     log::Logger,
     stream::{accept_stream, dial, listen, AnchorLookup, Bounds, PeerEndpoint, PeerStream},
     trust::Anchor,
-    wire::{read_frame, write_frame, Hello},
+    wire::{read_frame, write_frame, Frame, Hello, WireError, KIND_EPHEMERAL},
 };
 use setjoin_pg::{Param, Row};
 use std::{
@@ -22,6 +23,71 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_util::sync::CancellationToken;
+
+fn bounded_stream() -> (PeerStream, tokio::io::DuplexStream) {
+    // Only the length prefix fits before the peer starts reading.
+    let (writer, peer) = tokio::io::duplex(4);
+    let stream = PeerStream::new(
+        "peer.test",
+        Hello::new("peer.test"),
+        tokio::io::empty(),
+        writer,
+    );
+    (stream, peer)
+}
+
+#[tokio::test]
+async fn partial_typing_timeout_prevents_followup_frames() {
+    let (stream, mut peer) = bounded_stream();
+    let typing = Frame::new(KIND_EPHEMERAL, "", Some(br#"{"op":"typing"}"#.to_vec()));
+    assert!(!stream
+        .try_write_frame(&typing, Duration::from_millis(10))
+        .await
+        .unwrap());
+    assert!(stream.is_closed());
+    assert_eq!(
+        peer.read_u32().now_or_never().unwrap().unwrap(),
+        typing.encode().len() as u32
+    );
+    assert!(matches!(
+        stream.read_frame().now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+    assert!(matches!(
+        stream.write_frame(&typing).now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
+async fn busy_typing_drop_preserves_stream_and_close_wakes_blocked_writer() {
+    let (stream, _peer) = bounded_stream();
+    let frame = Hello::new("local.test").frame();
+    let mut write = std::pin::pin!(stream.write_frame(&frame));
+    assert!(write.as_mut().now_or_never().is_none());
+    assert!(!stream
+        .try_write_frame(&frame, Duration::ZERO)
+        .await
+        .unwrap());
+    assert!(!stream.is_closed());
+    stream.close();
+    assert!(matches!(
+        write.now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
+async fn typing_io_failure_closes_stream() {
+    let (stream, peer) = bounded_stream();
+    drop(peer);
+    let frame = Frame::new(KIND_EPHEMERAL, "", Some(br#"{"op":"typing"}"#.to_vec()));
+    assert!(matches!(
+        stream.try_write_frame(&frame, Duration::from_secs(1)).await,
+        Err(WireError::Io(_))
+    ));
+    assert!(stream.is_closed());
+}
 
 /// Authorizes every peer unless `refuse` is set (BZ203).
 struct StubDb {

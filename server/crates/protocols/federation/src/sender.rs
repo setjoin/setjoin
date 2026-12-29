@@ -454,51 +454,41 @@ impl Sender {
     /// rewind behind the durable ack is clamped; honoured rewinds are
     /// rate-capped so replay cannot amplify the retained outbox.
     pub fn apply_replay_req(&self, peer_seq: i64) -> Result<bool, FedError> {
-        let sent = self
+        let mut c = self
             .cursors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sent;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sent = c.sent;
         if peer_seq < 0 || peer_seq - 1 > sent {
             return Err(FedError::other(format!(
                 "federation: forged replay_req {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
                 self.peer
             )));
         }
+        let resume = (peer_seq - 1).max(c.acked);
+        if resume >= sent {
+            return Ok(false);
+        }
         if !self.replay_in.allow() {
+            drop(c);
             self.log.debug(format!(
                 "federation: inbound replay throttled peer={}",
                 self.peer
             ));
             return Ok(false);
         }
-        let mut rewound = false;
-        {
-            let mut c = self
-                .cursors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut resume = peer_seq - 1;
-            if resume < c.acked {
-                resume = c.acked;
-            }
-            if resume < c.sent {
-                c.sent = resume;
-                rewound = true;
-            }
-        }
-        if rewound {
-            self.log.warn(format!(
-                "federation: peer requested replay peer={} resume_from={peer_seq}",
-                self.peer
-            ));
-        }
-        Ok(rewound)
+        c.sent = resume;
+        drop(c);
+        self.log.warn(format!(
+            "federation: peer requested replay peer={} resume_from={peer_seq}",
+            self.peer
+        ));
+        Ok(true)
     }
 
     /// Write a typing frame: no seq, no outbox row, no ack. Dropped (Ok) when
-    /// the stream is busy or the write stalls, so it can never delay the
-    /// ordered rail.
+    /// the stream is busy. A stalled write also closes the stream to preserve
+    /// frame boundaries on reconnect.
     pub async fn send_ephemeral(&self, payload: Vec<u8>) -> Result<(), FedError> {
         let f = Frame::new(KIND_EPHEMERAL, "", Some(payload));
         self.stream
@@ -723,6 +713,34 @@ mod tests {
         ) -> Poll<std::io::Result<()>> {
             Poll::Pending
         }
+    }
+
+    #[test]
+    fn only_cursor_rewinds_consume_replay_tokens() {
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            tokio::io::sink(),
+        ));
+        let db: Arc<dyn FedDb> = Arc::new(NoopDb);
+        let flags: Arc<dyn Flags> = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(db, flags, "peer.test", stream, receiver, Logger::discard());
+        {
+            let mut c = sender.cursors.lock().unwrap();
+            c.acked = 2;
+            c.sent = 3;
+        }
+        let tokens = || sender.replay_in.inner.lock().unwrap().0;
+        assert_eq!(sender.apply_replay_req(4), Ok(false));
+        assert_eq!(tokens(), REPLAY_BUCKET);
+        assert_eq!(sender.apply_replay_req(1), Ok(true));
+        assert_eq!(sender.cursors.lock().unwrap().sent, 2);
+        assert_eq!(tokens(), REPLAY_BUCKET - 1.0);
+        assert_eq!(sender.apply_replay_req(1), Ok(false));
+        assert_eq!(tokens(), REPLAY_BUCKET - 1.0);
+        assert!(sender.apply_replay_req(4).is_err());
     }
 
     #[tokio::test]

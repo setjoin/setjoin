@@ -171,13 +171,51 @@ pub async fn resolve_peer(r: &dyn Resolver, domain: &str) -> Result<PeerEndpoint
         )));
     }
     let best = order_srv(addrs).remove(0);
+    // RFC 2782 uses the root target to announce that the service is unavailable.
+    let target = best.target.strip_suffix('.').unwrap_or(&best.target);
+    if target.is_empty() {
+        return Err(FedError::other(format!(
+            "federation: SRV service unavailable for {domain}"
+        )));
+    }
     Ok(PeerEndpoint {
         domain: domain.to_string(),
-        target: best
-            .target
-            .strip_suffix('.')
-            .unwrap_or(&best.target)
-            .to_string(),
+        target: target.to_string(),
         port: best.port,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn root_srv_target_is_unavailable_but_absolute_host_resolves() {
+        let resolver = |target: &str| {
+            StaticResolver(vec![(
+                "peer.test".into(),
+                Srv {
+                    target: target.into(),
+                    port: 443,
+                    priority: 0,
+                    weight: 0,
+                },
+            )])
+        };
+        for target in [".", ""] {
+            let unavailable = FedError::other("federation: SRV service unavailable for peer.test");
+            assert_eq!(
+                resolve_peer(&resolver(target), "peer.test").await,
+                Err(unavailable)
+            );
+        }
+        assert_eq!(
+            resolve_peer(&resolver("im.peer.test."), "peer.test").await,
+            Ok(PeerEndpoint {
+                domain: "peer.test".into(),
+                target: "im.peer.test".into(),
+                port: 443,
+            })
+        );
+    }
 }

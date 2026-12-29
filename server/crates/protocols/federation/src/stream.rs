@@ -101,7 +101,10 @@ impl PeerStream {
     pub async fn read_frame(&self) -> Result<Frame, WireError> {
         let mut r = self.reader.lock().await;
         tokio::select! {
-            _ = self.closed.cancelled() => Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into())),
+            biased;
+            _ = self.closed.cancelled() => {
+                Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()))
+            }
             f = wire::read_frame(&mut *r) => f,
         }
     }
@@ -116,25 +119,36 @@ impl PeerStream {
         w: &mut tokio::sync::MutexGuard<'_, Writer>,
         f: &Frame,
     ) -> Result<(), WireError> {
-        if self.closed.is_cancelled() {
-            return Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()));
+        let result = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => {
+                return Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()));
+            }
+            result = wire::write_frame(&mut **w, f) => result,
+        };
+        if matches!(result, Err(WireError::Io(_))) {
+            self.close();
         }
-        wire::write_frame(&mut **w, f).await
+        result
     }
 
     /// Fire-and-forget write: dropped (Ok(false)) when another writer holds the
-    /// stream; bounded by `deadline` while writing (Ok(false) on expiry too).
+    /// stream. Expiry during a write also returns Ok(false) but closes the
+    /// stream because a length prefix or part of the body may already be out.
     pub async fn try_write_frame(&self, f: &Frame, deadline: Duration) -> Result<bool, WireError> {
         let Ok(mut w) = self.writer.try_lock() else {
             return Ok(false);
         };
         match timeout(deadline, self.write_locked(&mut w, f)).await {
             Ok(r) => r.map(|_| true),
-            Err(_) => Ok(false),
+            Err(_) => {
+                self.close();
+                Ok(false)
+            }
         }
     }
 
-    /// Close the transport; a blocked reader wakes with an error.
+    /// Close the transport and wake blocked reads and writes with an error.
     pub fn close(&self) {
         self.closed.cancel();
         self.slot
