@@ -49,7 +49,11 @@
 
 	const slug = $derived(page.params.slug ?? '');
 	// A recheck can start and finish between renders. Each store transition retires the old attempt.
-	const authSnapshot = deriveStore([authInitializing, authenticated], ([checking, signedIn]) => ({ checking, signedIn }));
+	let guestSession = Symbol();
+	const authSnapshot = deriveStore([authInitializing, authenticated], ([checking, signedIn]) => {
+		if (signedIn) guestSession = Symbol();
+		return { checking, signedIn, guestSession };
+	});
 	const authState = $derived($authSnapshot.checking ? 'checking' : $authSnapshot.signedIn ? 'signed-in' : 'guest');
 	const lobbyKey = $derived({ slug, auth: $authSnapshot });
 
@@ -98,7 +102,7 @@
 	$effect.pre(() => {
 		if (prevKey && prevKey !== lobbyKey) {
 			untrack(leave);
-			if (prevKey.slug !== slug) displayName = '';
+			if (prevKey.slug !== slug || prevKey.auth.guestSession !== lobbyKey.auth.guestSession) displayName = '';
 		}
 		prevKey = lobbyKey;
 	});

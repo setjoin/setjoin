@@ -19,7 +19,10 @@ function receipt(text: string, fields: readonly string[]): Record<string, unknow
 	try {
 		const value: unknown = JSON.parse(text);
 		if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-		if (!Object.keys(value).every(key => fields.includes(key))) return null;
+		const keys = Object.keys(value);
+		if (!keys.every(key => fields.includes(key))) return null;
+		const syntax = text.replace(/"(?:\\.|[^"\\])*"/g, '');
+		if (syntax.split(':').length !== keys.length + 1) return null;
 		return value as Record<string, unknown>;
 	} catch {
 		return null;

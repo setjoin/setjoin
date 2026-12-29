@@ -48,6 +48,7 @@
 			|| !Array.isArray(file.capabilities) || !file.capabilities.includes('read_metadata')) {
 			return 'unavailable' as const;
 		}
+		if (typeof file.name !== 'string') return 'failed' as const;
 
 		const path = { id };
 		const [versions, branches] = await Promise.all([
@@ -64,10 +65,12 @@
 			: !versions.data.some(version => version.id === headVersionId)) return 'failed' as const;
 		const versionsById = Object.groupBy(versions.data, v => v.id);
 		if (versions.data.some(v => !validId(v.id) || (v.parentVersionId !== null && !validId(v.parentVersionId))
-			|| (v.branchId !== null && !validId(v.branchId)))
+			|| (v.branchId !== null && !validId(v.branchId))
+			|| (v.note != null && typeof v.note !== 'string')
+			|| (v.authorName != null && typeof v.authorName !== 'string'))
 			|| Object.keys(versionsById).length !== versions.data.length
 			|| branches.data.some(b => !validId(b.id) || !validId(b.headVersionId) || !validId(b.forkedFromVersionId)
-				|| !versionsById[b.headVersionId])
+				|| !versionsById[b.headVersionId] || typeof b.name !== 'string')
 			|| Object.keys(Object.groupBy(branches.data, b => b.id)).length !== branches.data.length) {
 			return 'failed' as const;
 		}

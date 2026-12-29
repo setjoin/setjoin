@@ -86,11 +86,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/setjoind/src/smtp_runtime.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/admin-adapters/src/admin_access_reviews.rs": {
       "unwrap": 0,
       "expect": 1,

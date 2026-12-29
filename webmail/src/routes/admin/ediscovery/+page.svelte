@@ -52,7 +52,7 @@
 		!casesLoading && !casesFailed && !busy && !waiting && !confirmation);
 	const evidenceReady = $derived(job?.scope.caseId != null && result?.status === 'complete' && result.rows.length > 0);
 	const holdOff = $derived(!evidenceReady || !selected.size || !access.write || !access.export || busy || holdBlocked);
-	const exportOff = $derived(!evidenceReady || !selected.size || !access.export || busy || exportBlocked);
+	const exportOff = $derived(!evidenceReady || !selected.size || !access.write || !access.export || busy || exportBlocked);
 
 	function cancelAction() {
 		action?.abort();
@@ -107,11 +107,8 @@
 			if (next.identity !== previous.identity || !next.eligible || !previous.eligible) {
 				clearScope();
 				if (next.eligible) void loadCases();
-			} else if (!next.export && previous.export) {
+			} else if ((!next.export && previous.export) || (!next.write && previous.write)) {
 				resetSearch();
-			} else if (!next.write && previous.write) {
-				if (waiting) resetSearch();
-				if (confirmation?.kind === 'hold') cancelAction();
 			}
 		});
 		return () => { stop(); clearScope(); };
@@ -158,7 +155,7 @@
 	}
 
 	function active(controller: AbortController) {
-		return controller === request && !controller.signal.aborted && access.eligible && access.export;
+		return controller === request && !controller.signal.aborted && access.eligible && access.write && access.export;
 	}
 
 	async function search() {
@@ -176,7 +173,7 @@
 		waiting = 'starting';
 		const controller = new AbortController();
 		request = controller;
-		const current = () => active(controller) && access.write;
+		const current = () => active(controller);
 		try {
 			const response = await adminFetch('/admin/ediscovery/search', {
 				method: 'POST',
@@ -290,7 +287,7 @@
 		action = controller;
 		const current = () => action === controller && !controller.signal.aborted &&
 			confirmation === target && target.job === job && access.export && access.eligible &&
-			(!isHold || access.write) && ids.length === selected.size &&
+			access.write && ids.length === selected.size &&
 			ids.every((key) => selected.has(key) && result?.rows.some(row => row.id === key));
 		if (!current()) return;
 		busy = true;

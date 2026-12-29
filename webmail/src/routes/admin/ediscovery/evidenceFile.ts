@@ -6,7 +6,7 @@ const MAX_HEADER_BYTES = 16 * 1024;
 const MAX_IDS = 500;
 const MBOX_TYPE = 'application/mbox';
 const HEADER_END = [13, 10, 13, 10] as const;
-const HEADER_DECODER = new TextDecoder('utf-8', { fatal: true });
+const HEADER_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type ExportErrorKey =
 	| 'admin.ediscovery.export.errors.aborted'

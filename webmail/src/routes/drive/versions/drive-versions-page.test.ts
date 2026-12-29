@@ -208,6 +208,23 @@ describe('/drive/versions', () => {
 		expect(await screen.findByText('No versions yet.')).toBeVisible();
 	});
 
+	it.each([
+		{ field: 'file name', fileName: ['Minutes'], version: {}, branchName: 'Review' },
+		{ field: 'author name', fileName: 'Minutes', version: { authorName: 42 }, branchName: 'Review' },
+		{ field: 'note', fileName: 'Minutes', version: { note: ['Approved'] }, branchName: 'Review' },
+		{ field: 'branch name', fileName: 'Minutes', version: {}, branchName: ['Review'] }
+	])('withholds the graph and protection for a non-string $field', async ({ fileName, version, branchName }) => {
+		request.mockResolvedValueOnce(Response.json([{ ...file, name: fileName }]))
+			.mockResolvedValueOnce(Response.json([versions[0], { ...versions[1], ...version }, versions[2]]))
+			.mockResolvedValueOnce(Response.json([{ ...branches[0], name: branchName }]));
+		render(VersionsPage, { props: { data: { dpvEnabled: true } } });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.queryByRole('heading', { level: 2 })).toBeNull();
+		expect(screen.queryByRole('group', { name: 'Version protection' })).toBeNull();
+		expect(screen.queryByText('Minutes')).toBeNull();
+		expect(request).toHaveBeenCalledTimes(typeof fileName === 'string' ? 3 : 1);
+	});
+
 	it('rejects conflicting snapshots of the same main head before showing protection', async () => {
 		const duplicate = { ...versions[1], deleteProtected: false };
 		request.mockResolvedValueOnce(Response.json([file]))

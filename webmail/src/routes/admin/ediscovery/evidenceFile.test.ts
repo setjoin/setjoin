@@ -276,6 +276,7 @@ describe('deliverEvidenceFile', () => {
 	});
 
 	it.each([
+		['a byte-order mark before the MBOX separator', () => ok(concatBytes(new Uint8Array([0xef, 0xbb, 0xbf]), fixtureBytes))],
 		['a custody manifest with no message bytes', () => ok(fixtureBytes.subarray(0, headerLength))],
 		['an empty response body', () => ok(new Uint8Array())],
 		['a body truncated below its declared length', () => {

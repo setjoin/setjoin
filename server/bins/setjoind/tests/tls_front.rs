@@ -267,6 +267,31 @@ async fn direct_tls_is_authoritative_and_http2_authority_is_preserved() {
 }
 
 #[tokio::test]
+async fn cert_monitor_requires_a_distinct_worker_dsn_before_starting() {
+    let files = TlsFixture::new("monitor-dsn");
+    let frontend = files.frontend();
+    for worker in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("request"),
+        Some(" request "),
+    ] {
+        let result = setjoind::tls_runtime::start(frontend.clone(), &|name| match name {
+            "RUST_WORKERS_ON" => Some("cert-monitor".into()),
+            "DB_DSN" => Some("request".into()),
+            "DB_WORKER_DSN" => worker.map(str::to_owned),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            result.err().as_deref(),
+            Some("cert-monitor requires DB_WORKER_DSN distinct from DB_DSN")
+        );
+    }
+}
+
+#[tokio::test]
 async fn cert_monitor_reads_the_served_chain_and_session_resumes() {
     use tokio_rustls::rustls::{pki_types::ServerName, HandshakeKind};
     let Some(db) = setjoin_conformance::harness::Db::for_case("tlsfront-live-workers") else {

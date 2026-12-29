@@ -79,6 +79,14 @@ describe('trace-evidence', () => {
 		expect(missing.some((row) => row.matched === true)).toBe(false);
 	});
 
+	it('highlights the applied policy over an earlier report-only hit when the match ID is absent', () => {
+		const rows = readTraceRows([
+			{ policy_id: 1, name: 'Report block', priority: 20, outcome: 'would_block' },
+			{ policy_id: 2, name: 'Enforced allow', priority: 10, outcome: 'applied' }
+		]);
+		expect(rows.filter((row) => row.matched).map((row) => row.policy_id)).toEqual([2]);
+	});
+
 	it('preserves an explicit negative match unless the service supplies a matched policy', () => {
 		const row = { policy_id: 8, priority: 1, name: 'Audit', outcome: 'would_notify', matched: false };
 		expect(readTraceRows([row])[0].matched).toBe(false);
@@ -337,7 +345,7 @@ describe('trace-evidence', () => {
 		}
 	});
 
-	it.each(['allow', 'block', 'step_up', 'notify'])('rejects decision verb %s as a trace outcome', (outcome) => {
+	it.each(['allow', 'block', 'step_up', 'notify', 'allowed', 'blocked'])('rejects decision verb %s as a trace outcome', (outcome) => {
 		const evaluated = [{ policy_id: 1, name: 'Policy', priority: 1, outcome }];
 		expect(readSimulateEvidence({ matched_policy: null, decision: 'applied', evaluated })).toBeNull();
 		expect(readSimulateEvidence({ matched_policy: 1, decision: 'allow', evaluated })).toBeNull();

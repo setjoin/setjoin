@@ -142,7 +142,7 @@ fn text_blocks<'a>(
 fn blank_pages<'a>(
     ink: &InkCanvas<'_>,
     format: PageFormat,
-) -> Result<(f64, Vec<PdfPage<'a>>), PlanError> {
+) -> Result<(impl Fn(f64) -> f64, Vec<PdfPage<'a>>), PlanError> {
     let (width, height) = match format {
         PageFormat::A4 => (595.28, 841.89),
         PageFormat::Letter => (612.0, 792.0),
@@ -156,14 +156,33 @@ fn blank_pages<'a>(
             )
         }
     };
-    // Never enlarge narrow canvases. Only divide when the divisor exceeds
-    // the page width. All sides are finite and bounded by the ink model.
-    let scale = if ink.width > width {
-        width / ink.width
-    } else {
-        1.0
+    // Multiply before dividing so rounding the ratio cannot push an exact
+    // page edge into the next slice. The ink model bounds both factors.
+    let canvas_width = ink.width;
+    let scale = move |value: f64| {
+        if canvas_width > width {
+            value * width / canvas_width
+        } else {
+            value
+        }
     };
-    let total_height = ink.height * scale;
+    let mut total_height = scale(ink.height);
+    if canvas_width > width {
+        // Fractional canvas dimensions can round either way at a page edge.
+        // Compare the cross products relative to the same rounded product
+        // so even an overrun smaller than one PDF coordinate step survives.
+        let edge = (total_height / height).round() * height;
+        let product = edge * canvas_width;
+        let actual = ink.height.mul_add(width, -product);
+        let boundary = edge.mul_add(canvas_width, -product);
+        total_height = if actual > boundary {
+            total_height.max(edge.next_up())
+        } else if actual == boundary {
+            edge
+        } else {
+            total_height.min(edge)
+        };
+    }
     if total_height > height * MAX_PAGES as f64 {
         return Err(PlanError::PageLimit);
     }
@@ -181,7 +200,7 @@ fn blank_pages<'a>(
             clip: Rect {
                 x: 0.0,
                 y: height - used,
-                width: (ink.width * scale).min(width),
+                width: ink.width.min(width),
                 height: used,
             },
             commands: Vec::new(),
@@ -236,8 +255,8 @@ pub fn plan_export<'a>(
     let mut points_left = MAX_DRAW_POINTS;
     for block in text_blocks(layout, access, ink, audience)? {
         let b = block.bounds;
-        let start = f64::from(b.y) * scale;
-        let end = (f64::from(b.y) + f64::from(b.height)) * scale;
+        let start = scale(f64::from(b.y));
+        let end = scale(f64::from(b.y) + f64::from(b.height));
         for (page, bottom) in intersecting(&mut pages, start, end) {
             commands_left = commands_left.checked_sub(1).ok_or(PlanError::DrawLimit)?;
             bytes_left = bytes_left
@@ -245,10 +264,10 @@ pub fn plan_export<'a>(
                 .ok_or(PlanError::DrawLimit)?;
             page.commands.push(DrawCommand::Text {
                 bounds: Rect {
-                    x: f64::from(b.x) * scale,
+                    x: scale(f64::from(b.x)),
                     y: bottom - end,
-                    width: f64::from(b.width) * scale,
-                    height: f64::from(b.height) * scale,
+                    width: scale(f64::from(b.width)),
+                    height: scale(f64::from(b.height)),
                 },
                 text: block.text,
             });
@@ -257,15 +276,15 @@ pub fn plan_export<'a>(
     // Match the ink encoding even though projection reads the original samples.
     let canonical = |sample: f32| if sample == 0.0 { 0.0 } else { sample };
     for stroke in ink.strokes {
-        let width = f64::from(stroke.width) * scale;
+        let width = f64::from(stroke.width);
         let (mut low, mut high) = (ink.height, 0.0_f64);
         for p in stroke.points {
             low = low.min(f64::from(p.y));
             high = high.max(f64::from(p.y));
         }
         // Include the pen radius so even a dot straddling a break paints both halves.
-        let start = low * scale - width / 2.0;
-        let end = high * scale + width / 2.0;
+        let start = scale(low - width / 2.0);
+        let end = scale(high + width / 2.0);
         for (page, bottom) in intersecting(&mut pages, start, end) {
             commands_left = commands_left.checked_sub(1).ok_or(PlanError::DrawLimit)?;
             points_left = points_left
@@ -275,15 +294,15 @@ pub fn plan_export<'a>(
                 .points
                 .iter()
                 .map(|p| PdfPoint {
-                    x: f64::from(canonical(p.x)) * scale,
-                    y: bottom - f64::from(canonical(p.y)) * scale,
+                    x: scale(f64::from(canonical(p.x))),
+                    y: bottom - scale(f64::from(canonical(p.y))),
                     pressure: canonical(p.pressure),
                 })
                 .collect();
             page.commands.push(DrawCommand::Stroke {
                 tool: stroke.tool,
                 color: stroke.color,
-                width,
+                width: scale(width),
                 points,
             });
         }
@@ -495,6 +514,62 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!((pages[0].width, pages[0].height), (595.28, 841.89));
         assert!((pages[1].clip.height - 0.11).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scaled_letter_edges_do_not_add_pages_or_repeat_content() -> Result<(), PlanError> {
+        let viewer = viewer();
+        let note = layout(vec![block(1, TEXT, 1212)]);
+        let strokes = [InkStroke {
+            points: &[Point { y: 1231.0, ..DOT }],
+            ..PEN
+        }];
+        let canvas = InkCanvas {
+            width: 952.0,
+            height: 2464.0,
+            ..ink(&strokes)
+        };
+        let pages = plan_export(&note, &viewer, &canvas, PageFormat::Letter, OWNER)?;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].commands.len(), 2);
+        assert!(pages[1].commands.is_empty());
+        assert_eq!(pages[1].clip.height, 792.0);
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_slice_limit_accepts_exact_fit_only() -> Result<(), PlanError> {
+        let viewer = viewer();
+        let empty = layout(vec![]);
+        let format = PageFormat::InfiniteSlice { height_pt: 63 };
+        // Both canvases have the exact 25:14 ratio for 14_400 by 8064 points.
+        for unit in [615.0, 600.0000000000255] {
+            let mut canvas = InkCanvas {
+                width: 25.0 * unit,
+                height: 14.0 * unit,
+                ..ink(&[])
+            };
+            let pages = plan_export(&empty, &viewer, &canvas, format, OWNER)?;
+            assert_eq!(pages.len(), MAX_PAGES);
+            assert_eq!(pages[MAX_PAGES - 1].clip.height, 63.0);
+            canvas.height = canvas.height.next_up();
+            assert_eq!(
+                plan_export(&empty, &viewer, &canvas, format, OWNER),
+                Err(PlanError::PageLimit)
+            );
+        }
+        // Both cross products round to 12_905_088, but the canvas exceeds 128 slices.
+        let canvas = InkCanvas {
+            width: 14_403.0,
+            height: 896.1866666666667,
+            ..ink(&[])
+        };
+        let format = PageFormat::InfiniteSlice { height_pt: 7 };
+        assert_eq!(
+            plan_export(&empty, &viewer, &canvas, format, OWNER),
+            Err(PlanError::PageLimit)
+        );
+        Ok(())
     }
 
     #[test]

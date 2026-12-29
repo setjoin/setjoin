@@ -93,11 +93,11 @@ pub async fn start(
         return Ok(running);
     }
     let request = get("DB_DSN")
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or("DB_DSN is required for TLS workers")?;
     let dsn = get("DB_WORKER_DSN")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(request);
+        .filter(|s| !s.trim().is_empty() && s.trim() != request.trim())
+        .ok_or("cert-monitor requires DB_WORKER_DSN distinct from DB_DSN")?;
     let monitor = CertMonitor::new(CertMonitorDatabase::new(&dsn).map_err(|e| e.to_string())?);
     let stop = running.stop.clone();
     running.tasks.push(tokio::spawn(async move {

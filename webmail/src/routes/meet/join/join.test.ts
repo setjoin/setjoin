@@ -226,6 +226,22 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		expect(screen.queryByLabelText('Your name')).toBeNull();
 	});
 
+	it.each(['failed redirect', 'sign-out before render'])('clears the previous guest name across sign-in and %s', async (transition) => {
+		render(GuestJoinPage);
+		await fireEvent.input(screen.getByLabelText('Your name'), { target: { value: 'Alex Guest' } });
+		expect(screen.getByRole('button', { name: 'Ask to join' })).toBeEnabled();
+		gotoMock.mockRejectedValueOnce(new Error('Navigation failed'));
+		authenticated.set(true);
+		if (transition === 'failed redirect') {
+			expect(await screen.findByRole('alert')).toHaveTextContent(t('common.error'));
+		}
+		authenticated.set(false);
+		await flushUI();
+		expect(screen.getByLabelText('Your name')).toHaveValue('');
+		expect(screen.getByRole('button', { name: 'Ask to join' })).toBeDisabled();
+		expect(guestJoinRequest).not.toHaveBeenCalled();
+	});
+
 	it('retries a failed signed-in redirect without submitting a guest request', async () => {
 		authenticated.set(true);
 		gotoMock.mockRejectedValueOnce(new Error('Navigation failed'));

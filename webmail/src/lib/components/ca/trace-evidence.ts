@@ -79,8 +79,8 @@ export function mapFirstFailed(
  * authoritative evidence. Order is preserved exactly as the service returned it.
  *
  * `matched` follows the authoritative matched_policy_id when present. Without
- * one, explicit legacy flags win; otherwise the first deciding row (applied or
- * would_*) is highlighted so a report-only result points at its would-hit row.
+ * one, explicit legacy flags win; otherwise highlight the applied row, falling
+ * back to the first would_* row only when no policy was enforced.
  */
 export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): TraceRow[] {
 	if (!Array.isArray(raw)) return [];
@@ -124,7 +124,8 @@ export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): Tr
 		rows.push(row);
 	}
 	if (matchedId === null && !rows.some((row) => row.matched === true)) {
-		const deciding = rows.find((row) => row.outcome === 'applied' || row.outcome.startsWith('would_'));
+		const deciding = rows.find((row) => row.outcome === 'applied') ??
+			rows.find((row) => row.outcome.startsWith('would_'));
 		if (deciding && deciding.matched === undefined) deciding.matched = true;
 	}
 	return rows;
@@ -254,7 +255,7 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	if (trace.some((row) => row.outcome !== row.outcome.trim())) return null;
 	if (trace.some((row) => row.outcome === 'applied'
 		? row.policy_id !== matchedPolicyId
-		: Object.hasOwn(DECISION_KEYS, row.outcome))) return null;
+		: Object.hasOwn(DECISION_KEYS, mapLegacyOutcome(row.outcome)))) return null;
 	if (trace.some((row) => (row.first_failed_key || row.first_failed_detail?.trim()) &&
 		(row.policy_id === matchedPolicyId || row.outcome.startsWith('would_')))) return null;
 	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;

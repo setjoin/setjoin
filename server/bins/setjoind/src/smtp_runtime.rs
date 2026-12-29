@@ -155,13 +155,12 @@ fn parse_duration_text(raw: &str) -> Option<std::time::Duration> {
                 whole.parse().ok()?
             };
             let mut frac_ns: u128 = 0;
-            let mut scale = unit_ns;
-            for b in frac.bytes() {
+            // Carry fractional digits from the right before rounding down to nanoseconds.
+            for b in frac.bytes().rev() {
                 if !b.is_ascii_digit() {
                     return None;
                 }
-                scale /= 10;
-                frac_ns = frac_ns.checked_add(u128::from(b - b'0') * scale)?;
+                frac_ns = (u128::from(b - b'0') * unit_ns + frac_ns) / 10;
             }
             w.checked_mul(unit_ns)?.checked_add(frac_ns)?
         } else {
@@ -197,8 +196,9 @@ fn inbound_config(
         {
             return Ok(std::time::Duration::ZERO);
         }
-        Ok(parse_duration_text(&value)
-            .unwrap_or_else(|| parse_duration_text(default).expect("constant duration")))
+        parse_duration_text(&value)
+            .or_else(|| parse_duration_text(default))
+            .ok_or_else(|| format!("{key}: invalid duration"))
     };
     // SMTP only signs with the already-derived link-protect key; the master JWT_SECRET
     // is never read here and is not rendered into smtp.env.
@@ -1056,6 +1056,18 @@ mod tests {
         refreshes.recv().await.unwrap();
         stop.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn fractional_durations_preserve_whole_nanoseconds_across_digits() {
+        for (text, nanos) in [
+            ("0.00000000005m", 3),
+            ("0.000000000005h", 18),
+            ("1s0.00000000009m", 1_000_000_005),
+            ("0.9999999999s", 999_999_999),
+        ] {
+            assert_eq!(parse_duration_text(text), Some(Duration::from_nanos(nanos)));
+        }
     }
 
     #[test]
