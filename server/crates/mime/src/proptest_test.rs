@@ -484,7 +484,16 @@ mod fuzz_regressions {
         // and a CRLF delimiter line itself is rejected on mismatched EOL.
         let lf_part = "--b\nContent-ID: <a@example.test>\n\ntext";
         let lf_wire = format!("{lf_part}\r\n{lf_part}\n--b--");
-        assert_rejected_part(lf_wire.as_bytes());
+        assert_eq!(
+            walk_parts(MIXED, lf_wire.as_bytes(), &mut |_, _| {}),
+            Err(WalkError)
+        );
+        assert_eq!(
+            rewrite_parts(MIXED, lf_wire.as_bytes(), &mut |_, _| {
+                Some(b"edited".to_vec())
+            }),
+            Err(WalkError)
+        );
         assert_rejected_part(b"--b\nContent-Type: text/plain\n\ntext\n--b\r\nContent-Type: text/plain\r\n\r\ntext\r\n--b--");
         // In a CRLF message, a bare-LF delimiter line stays literal payload text
         // (matches corpus vector mp-lf-boundary-in-crlf-body).

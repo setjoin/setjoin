@@ -154,7 +154,16 @@ fn append_subject(body: &str) -> Option<String> {
     while !rest.is_empty() {
         let token = rest.trim_start_matches([' ', '\t']);
         let (word, tail) = token.split_at(token.find([' ', '\t']).unwrap_or(token.len()));
-        let decoded = setjoin_mime::decode_word(word.as_bytes()).ok();
+        let decoded = match setjoin_mime::decode_word(word.as_bytes()) {
+            Ok(bytes) => Some(bytes),
+            Err(setjoin_mime::WordError::Charset) => None,
+            Err(setjoin_mime::WordError::Invalid)
+                if word.starts_with("=?") && word.ends_with("?=") =>
+            {
+                return None;
+            }
+            Err(setjoin_mime::WordError::Invalid) => None,
+        };
         if !previous_encoded || decoded.is_none() {
             subject.push_str(&rest[..rest.len() - token.len()]);
         }

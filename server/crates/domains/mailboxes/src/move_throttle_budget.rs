@@ -755,7 +755,7 @@ mod tests {
         let first = start(&mut budget, 1, &a, 20)?;
         let chunk = budget.reserve_bytes(first, 10, 0)?;
         let cp = budget.record_progress(chunk, 5, 2)?;
-        let evidence = |route| (live(route), synced(5));
+        let evidence = |route| (live(route), synced(6));
         assert_eq!(budget.complete(cp, evidence), Err(InvalidTransition));
         assert_eq!(
             budget.hold_for_completion(cp, synced(6)),
@@ -769,7 +769,14 @@ mod tests {
             budget.hold_for_completion(cp, behind),
             Err(Move(MoveError::SyncIncomplete))
         );
-        let held = budget.hold_for_completion(cp, synced(5))?;
+        // The lagging copy latched source_head = 6; retrying with 5 stays rejected.
+        assert_eq!(
+            budget.hold_for_completion(cp, synced(5)),
+            Err(Move(MoveError::SyncIncomplete))
+        );
+        let chunk2 = budget.reserve_bytes(cp, 1, 2)?;
+        let cp = budget.record_progress(chunk2, 6, 3)?;
+        let held = budget.hold_for_completion(cp, synced(6))?;
         assert_eq!(budget.resume(held), Err(InvalidTransition));
         let other = start(&mut budget, 2, &b, 20)?;
         assert_eq!(budget.complete(held, evidence), Err(DatabaseBusy));

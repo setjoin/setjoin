@@ -718,10 +718,30 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("notify.sock");
         let server = UnixDatagram::bind(&path)?;
-        let filler = UnixDatagram::unbound()?;
-        filler.set_nonblocking(true)?;
-        let full = (0..65_536).find_map(|_| filler.send_to(b"x", &path).err());
-        assert_eq!(full.map(|e| e.kind()), Some(std::io::ErrorKind::WouldBlock));
+        let mut fillers = Vec::new();
+        let mut queue_full = false;
+        for _ in 0..64 {
+            let filler = UnixDatagram::unbound()?;
+            filler.set_nonblocking(true)?;
+            let mut sent_any = false;
+            for _ in 0..65_536 {
+                match filler.send_to(b"x", &path) {
+                    Ok(_) => sent_any = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !sent_any {
+                            queue_full = true;
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            fillers.push(filler);
+            if queue_full {
+                break;
+            }
+        }
+        assert!(queue_full, "notification receive queue never filled");
 
         let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
         let (tx, rx) = std::sync::mpsc::channel();

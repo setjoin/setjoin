@@ -60,10 +60,12 @@ fn duplicate_message_ids_and_orphan_folds_are_not_repaired() {
         " orphan\r\n",
     ] {
         let mut raw = format!("{fields}From: {ALICE}\r\n\r\n").into_bytes();
-        let value = message::Headers::parse(&raw).unwrap().message_id;
+        assert!(message::Headers::parse(&raw).is_none());
         let original = raw.clone();
         assert_eq!(
-            ensure_message_id(&mut raw, value, |_| panic!("unexpected entropy request")),
+            ensure_message_id(&mut raw, String::new(), |_| panic!(
+                "unexpected entropy request"
+            )),
             Err("554 5.6.0 Invalid message headers\r\n")
         );
         assert_eq!(raw, original);
