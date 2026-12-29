@@ -170,10 +170,11 @@ pub fn choose(asset: &Asset, header: &str, range: bool) -> Option<Representation
     let mut values: HashMap<String, f64> = HashMap::new();
     for item in header.to_lowercase().split(',') {
         let mut parts = item.trim().split(';');
-        let name = parts.next().unwrap_or("").trim();
-        if name.is_empty() {
-            continue;
-        }
+        let name = match parts.next().unwrap_or("").trim() {
+            "" => continue,
+            "x-gzip" => "gzip", // RFC 9110 §8.4.1.3
+            name => name,
+        };
         let mut q = 1.;
         for p in parts {
             if let Some((key, value)) = p.trim().split_once('=') {

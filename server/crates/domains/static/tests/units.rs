@@ -139,6 +139,25 @@ fn autoconfig_escapes_like_html_template() {
 }
 
 #[test]
+fn gzip_alias_respects_explicit_weights_before_wildcards_and_ranges() {
+    use setjoin_static::website::{choose, Asset, Sidecar};
+
+    let gzip = Sidecar {
+        path: "/app.js.gz".into(),
+        ..Default::default()
+    };
+    let asset = Asset {
+        path: "/app.js".into(),
+        representations: Some([("gzip".into(), gzip)].into()),
+        ..Default::default()
+    };
+    let coding = |header: &str, range| choose(&asset, header, range).map(|r| r.coding);
+    assert_eq!(coding("x-gzip;q=0, *;q=1", false), Some("identity"));
+    assert_eq!(coding("X-GZip, identity;q=0", false), Some("gzip"));
+    assert_eq!(coding("X-GZip, identity;q=0", true), None);
+}
+
+#[test]
 fn download_assets_refuse_separators_and_dot_dot() {
     assert!(downloads::asset_is_valid("SetJoin_latest_linux.deb"));
     assert!(downloads::asset_is_valid("."));
