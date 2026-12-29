@@ -63,13 +63,29 @@ function present(value: string): boolean {
 	return typeof value === 'string' && value.trim().length > 0 && value === value.trim();
 }
 
-// Require explicit evidence even if a caller passes a partial or inherited record.
-function fields(value: object, ...keys: string[]): boolean {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-	return keys.every(key => {
-		const field = Object.getOwnPropertyDescriptor(value, key);
-		return field !== undefined && 'value' in field;
-	});
+function dataField<T extends object, K extends keyof T>(record: T, key: K): T[K] | undefined {
+	const field = Object.getOwnPropertyDescriptor(record, key);
+	if (!field || !Object.hasOwn(field, 'value')) return undefined;
+	const value = record[key];
+	if (Object.is(value, field.value)) return value;
+	// Svelte can wrap a nested object on first read. Its descriptor must now agree.
+	if (value !== null && typeof value === 'object' && field.value !== null && typeof field.value === 'object') {
+		const wrapped = Object.getOwnPropertyDescriptor(record, key);
+		if (wrapped && Object.hasOwn(wrapped, 'value') && wrapped.value === value) return value;
+	}
+	return undefined;
+}
+
+// Keep the checked values so a later proxy read cannot replace them.
+function fields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick<T, K> | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const snapshot = {} as Pick<T, K>;
+	for (const key of keys) {
+		const field = dataField(value, key);
+		if (field === undefined) return null;
+		snapshot[key] = field;
+	}
+	return snapshot;
 }
 
 function utcMillis(value: string): number {
@@ -93,10 +109,9 @@ function signingOrder(signers: readonly Signer[]) {
 	let previous = -Infinity;
 	// An iterator can omit positions. Require an explicit data entry at every index.
 	for (let index = 0; index < length; index++) {
-		const entry = Object.getOwnPropertyDescriptor(signers, index);
-		if (!entry || !Object.hasOwn(entry, 'value')) return null;
-		const signer = signers[index];
-		if (!fields(signer, 'signerId', 'name', 'order', 'signedAt')) return null;
+		const entry: Signer | undefined = dataField(signers, index);
+		const signer = entry && fields(entry, 'signerId', 'name', 'order', 'signedAt');
+		if (!signer) return null;
 		const { signerId, name, order, signedAt } = signer;
 		if (!present(signerId) || seen.has(signerId) || !present(name) || order !== steps.length + 1) {
 			return null;
@@ -114,18 +129,16 @@ function signingOrder(signers: readonly Signer[]) {
 }
 
 function validVersion(pdf: PdfVersion, versionId: string, signedCount: number): boolean {
-	if (!fields(pdf, 'signed', 'sha256', 'byteLength', 'outerEnvelope') ||
-		typeof pdf.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(pdf.sha256) ||
+	if (typeof pdf.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(pdf.sha256) ||
 		!Number.isSafeInteger(pdf.byteLength) || pdf.byteLength < 1 || pdf.byteLength > 64 * 1024 * 1024) {
 		return false;
 	}
-	const proof = pdf.outerEnvelope;
 	if (pdf.signed === false) {
-		return signedCount === 0 && pdf.admission === 'SafeEditable' && proof === null;
+		return signedCount === 0 && pdf.admission === 'SafeEditable' && pdf.outerEnvelope === null;
 	}
-	return pdf.signed === true && pdf.admission === 'ReadOnly' && proof !== null &&
-		fields(proof, 'encrypted', 'pdfVersionId', 'restoredSha256', 'restoredByteLength') &&
-		proof.encrypted === true && proof.pdfVersionId === versionId &&
+	if (pdf.signed !== true || pdf.admission !== 'ReadOnly' || pdf.outerEnvelope === null) return false;
+	const proof = fields(pdf.outerEnvelope, 'encrypted', 'pdfVersionId', 'restoredSha256', 'restoredByteLength');
+	return proof?.encrypted === true && proof.pdfVersionId === versionId &&
 		proof.restoredSha256 === pdf.sha256 && proof.restoredByteLength === pdf.byteLength;
 }
 
@@ -144,26 +157,31 @@ export function validateEnvelope(
 }
 
 function inspectEnvelope(company: CompanyTx, envelope: SignEnvelope): EnvelopePreview {
-	if (!fields(company, ...binding, 'authorized') || company.authorized !== true ||
-		!fields(envelope, ...binding, 'revoked', 'pdf') || envelope.revoked !== false ||
-		!fields(envelope.pdf, ...binding, 'authorized', 'admission') || envelope.pdf.authorized !== true ||
-		!binding.every(key => present(company[key]) &&
-			company[key] === envelope[key] && company[key] === envelope.pdf[key]) ||
-		(envelope.pdf.admission !== 'SafeEditable' && envelope.pdf.admission !== 'ReadOnly')) {
+	const grant = fields(company, ...binding, 'authorized');
+	if (grant?.authorized !== true) return { state: 'unavailable' };
+	const header = fields(envelope, ...binding, 'revoked');
+	if (header?.revoked !== false) return { state: 'unavailable' };
+	const pdf = dataField(envelope, 'pdf');
+	const access = pdf && fields(pdf, ...binding, 'authorized', 'admission');
+	if (!pdf || access?.authorized !== true ||
+		!binding.every(key => present(grant[key]) && grant[key] === header[key] && grant[key] === access[key]) ||
+		(access.admission !== 'SafeEditable' && access.admission !== 'ReadOnly')) {
 		return { state: 'unavailable' };
 	}
-	if (!fields(envelope, 'documentName', 'signers') || !present(envelope.documentName)) {
+	const content = fields(envelope, 'documentName', 'signers');
+	if (!content || !present(content.documentName)) {
 		return { state: 'unavailable' };
 	}
-	const order = signingOrder(envelope.signers);
+	const order = signingOrder(content.signers);
 	if (!order) return { state: 'invalidOrder' };
-	if (!validVersion(envelope.pdf, company.pdfVersionId, order.signedCount)) {
+	const version = fields(pdf, 'signed', 'sha256', 'byteLength', 'outerEnvelope');
+	if (!version || !validVersion({ ...access, ...version }, grant.pdfVersionId, order.signedCount)) {
 		return { state: 'unverified' };
 	}
 	return {
 		state: order.signedCount === order.steps.length ? 'complete' : 'pending',
-		documentName: envelope.documentName,
-		preserved: envelope.pdf.signed,
+		documentName: content.documentName,
+		preserved: version.signed,
 		...order
 	};
 }
