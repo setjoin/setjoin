@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use crate::hls_segment_manifest::SegmentManifest;
-use crate::playback_token_guard::{PlaybackGrant, PlaybackPolicy, MAX_TTL};
+use crate::playback_token_guard::{PlaybackPolicy, MAX_TTL};
 use crate::transcript_retention_plan::LegalHold;
 use crate::watermark_burn_policy::Scope;
 use setjoin_contracts::ids::Digest;
@@ -188,15 +188,14 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
             return Err(Denied);
         }
         // Check consent, epochs, cutoff and clock overflow before any lookup.
-        let horizon = PlaybackGrant::issue(current.policy, now_secs, MAX_TTL)
-            .map_err(|_| Denied)?
-            .expires_at_secs();
+        current.policy.check(now_secs).map_err(|_| Denied)?;
         if current.playlist.legal_hold_pinned() {
             return Err(Denied);
         }
         // A trusted clock observation survives expiry denials and pruning.
         // Otherwise a clock rollback could resurrect an expired signature.
         self.last_now_secs = now_secs;
+        let horizon = now_secs.checked_add(MAX_TTL).ok_or(Denied)?;
         if now_secs >= current.grant_expires_at_secs
             || request.exp_s > current.grant_expires_at_secs
             || request.exp_s <= now_secs
@@ -516,6 +515,28 @@ mod tests {
         assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
         let mut fresh = Guard::new(1, &KEY).unwrap();
         assert_eq!(fresh.verify(request(), live, 199, TAG), Ok(()));
+    }
+
+    #[test]
+    fn ttl_overflow_cannot_reopen_an_expired_url_on_clock_rollback() -> Result<(), Denied> {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: i64::MAX,
+            ..access(&playlist)
+        };
+        let overflow = i64::MAX - MAX_TTL + 1;
+        for signing in [false, true] {
+            let mut guard = Guard::new(1, &KEY)?;
+            let tag = guard.sign(request(), live, 199)?.expose_hex()?;
+            if signing {
+                assert!(guard.sign(request(), live, overflow).is_err());
+            } else {
+                assert_eq!(guard.verify(request(), live, overflow, &tag), Err(Denied));
+            }
+            assert_eq!(guard.verify(request(), live, 199, &tag), Err(Denied));
+            assert!(guard.used.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
