@@ -81,7 +81,12 @@ export function installServiceWorkerGenerationCoordinator(
 			return;
 		}
 		if (!registration) {
-			const found = await serviceWorker.getRegistration();
+			let found: ServiceWorkerRegistration | undefined;
+			try {
+				found = await serviceWorker.getRegistration();
+			} catch {
+				return;
+			}
 			if (!canActivate()) return;
 			registration ??= found ?? null;
 		}

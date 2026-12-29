@@ -46,7 +46,8 @@
 	let knobWormMode = $state<'governance' | 'compliance'>('governance');
 	let savingKnobs = $state(false);
 	let knobsError = $state('');
-	let knobsSaved = $state(false);
+	const knobDraft = $derived({ retentionDays: Number(knobRetentionDays), wormMode: knobWormMode });
+	let savedKnobs = $state.raw<typeof knobDraft>();
 
 	// ── verify-chain (drive.view) ────────────────────────────────────────────
 	let verifyState = $state<'idle' | 'verifying' | 'clean' | 'broken' | 'error'>('idle');
@@ -56,11 +57,11 @@
 	let generation = 0;
 	const spaceId = $derived(space.id);
 	const classification = $derived(space.classification);
+	let prevKey: string | undefined;
 	$effect(() => {
-		void spaceId;
-		void classification;
-		void canManage;
-		void canView;
+		const key = JSON.stringify([spaceId, classification, canManage, canView]);
+		if (key === prevKey) return;
+		prevKey = key;
 		upgrading = false;
 		savingKnobs = false;
 		upgradeTarget = '';
@@ -71,7 +72,7 @@
 		knobRetentionDays = '';
 		knobWormMode = 'governance';
 		knobsError = '';
-		knobsSaved = false;
+		savedKnobs = undefined;
 		verifyState = 'idle';
 		verifyResult = null;
 		return () => { generation++; };
@@ -115,20 +116,16 @@
 	}
 
 	async function saveKnobs() {
-		const days = Number(knobRetentionDays);
-		if (!canManage || classification !== 'gxp' || savingKnobs || !validDays(days)) return;
+		const submitted = knobDraft;
+		if (!canManage || classification !== 'gxp' || savingKnobs || !validDays(submitted.retentionDays)) return;
 		const request = generation;
 		savingKnobs = true;
 		knobsError = '';
-		knobsSaved = false;
+		savedKnobs = undefined;
 		try {
-			await api.patchSpace(space.id, {
-				exportPolicy: {},
-				retentionDays: days,
-				wormMode: knobWormMode,
-			});
+			await api.patchSpace(space.id, { exportPolicy: {}, ...submitted });
 			if (request !== generation) return;
-			knobsSaved = true;
+			savedKnobs = submitted;
 			onchanged();
 		} catch (e) {
 			if (request === generation) knobsError = driveErrorMessage(e);
@@ -217,13 +214,15 @@
 			{#if knobsError}
 				<p class="cp__error" role="alert">{knobsError}</p>
 			{/if}
-			{#if knobsSaved}
+			{#if savedKnobs === knobDraft}
 				<p class="cp__success" role="status">{t('drive.compliance.knobsSaved')}</p>
 			{/if}
 		{/if}
 
 		<div class="cp__worm" aria-live="polite">
-			{#if wormPending > 0}
+			{#if !Number.isSafeInteger(wormPending) || wormPending < 0}
+				<p class="cp__error" role="alert">{t('admin.unavailable.service_unavailable.title')}</p>
+			{:else if wormPending > 0}
 				<span class="cp__worm-badge">
 					<Icon name="Lock" size={14} />
 					<Badge variant="warning" label={String(wormPending)} />

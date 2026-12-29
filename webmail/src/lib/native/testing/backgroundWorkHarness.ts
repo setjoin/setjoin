@@ -648,6 +648,11 @@ export interface E5NeverUnknownAudit {
 	committedPairsAgree: boolean;
 }
 
+function hasDistinctKeys(...keys: unknown[]): boolean {
+	const trimmed = keys.map(key => typeof key === 'string' ? key.trim() : '');
+	return trimmed.every((key, index) => key !== '' && trimmed.indexOf(key) === index);
+}
+
 /** CAS-E5-NEVER-UNKNOWN oracle. */
 export function auditE5NeverUnknown(audit: E5NeverUnknownAudit): CaseVerdict {
 	const caseId: E5CaseId = 'CAS-E5-NEVER-UNKNOWN';
@@ -657,7 +662,7 @@ export function auditE5NeverUnknown(audit: E5NeverUnknownAudit): CaseVerdict {
 	};
 	if (!audit.unknownProjectedIdle) return violated(caseId, 'unknown-not-idle', observations);
 	if (!audit.committedPairsAgree) return violated(caseId, 'committed-mapping-disagreement', observations);
-	if (audit.unknownKey === audit.neverSyncedKey) {
+	if (!hasDistinctKeys(audit.unknownKey, audit.neverSyncedKey)) {
 		return violated(caseId, 'freshness-keys-collapsed', observations);
 	}
 	return ok(caseId, observations);
@@ -689,8 +694,7 @@ export function auditE5TransferTerminals(audit: E5TransferTerminalsAudit): CaseV
 	if (!audit.expiredOffersAuthorizedRestart) return violated(caseId, 'expired-restart-missing', observations);
 	if (!audit.unavailableOffersNoRetry) return violated(caseId, 'unavailable-offered-retry', observations);
 	if (!audit.verificationFailedOffersNoOpenSave) return violated(caseId, 'verification-offered-open-save', observations);
-	const terminalKeys = [audit.expiredKey, audit.unavailableKey, audit.verificationFailedKey];
-	if (terminalKeys.some((key, index) => typeof key !== 'string' || !key.trim() || terminalKeys.indexOf(key) !== index)) {
+	if (!hasDistinctKeys(audit.expiredKey, audit.unavailableKey, audit.verificationFailedKey)) {
 		return violated(caseId, 'terminal-keys-invalid', observations);
 	}
 	if (!audit.pauseReasonKeyDistinct || !Number.isSafeInteger(audit.pauseReasonKeyCount) || audit.pauseReasonKeyCount < 1) {
@@ -752,7 +756,11 @@ export function auditE5GroupAnnouncer(audit: E5GroupAnnouncerAudit): CaseVerdict
 		announcementCount: audit.announcementCount,
 		changedChildren: audit.changedChildren,
 	};
-	if (audit.announcementCount > 1 && audit.changedChildren > 1) {
+	if (!Number.isSafeInteger(audit.announcementCount) || audit.announcementCount < 0 ||
+		!Number.isSafeInteger(audit.changedChildren) || audit.changedChildren < 0) {
+		return violated(caseId, 'invalid-count', observations);
+	}
+	if (audit.announcementCount > 1) {
 		return violated(caseId, 'burst-announcements', observations);
 	}
 	if (audit.intraBandChunkAnnounced) return violated(caseId, 'per-chunk-announced', observations);
@@ -843,7 +851,9 @@ export function auditE5CrossedNetworkAttachment(audit: E5CrossedAudit): CaseVerd
 	const observations: Record<string, unknown> = { combinationsExplained: audit.combinationsExplained };
 	if (audit.promisedTotalDisablement) return violated(caseId, 'total-disablement-promise', observations);
 	if (!audit.scopedControlsKeptSeparate) return violated(caseId, 'controls-merged', observations);
-	if (audit.combinationsExplained < 4) return violated(caseId, 'positive-oracle-missing', observations);
+	if (!Number.isSafeInteger(audit.combinationsExplained) || audit.combinationsExplained < 4) {
+		return violated(caseId, 'positive-oracle-missing', observations);
+	}
 	return ok(caseId, observations);
 }
 

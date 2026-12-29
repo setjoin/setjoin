@@ -8,6 +8,7 @@
 	import { Button, Checkbox, Drawer, Input, ListSkeleton, Select } from '$lib/components/ui';
 	import { formatDateTime, locale, t } from '$lib/i18n';
 	import { authGeneration } from '$lib/stores/auth';
+	import { snippet } from './messagePreview';
 
 	let {
 		open = true, channels, senders, onClose, onJump, onCreateFollowUpTask,
@@ -169,8 +170,8 @@
 
 	// Keep context around late matches. Captured odd segments are always plain text.
 	function excerpt(message: ChatMessage, term: string) {
-		if (message.deletedAt) return [t('chat.row.deleted')];
-		const body = message.body || (message.msgType === 'voice' ? t('chat.list.voiceMessage') : t('chat.attach.list'));
+		const body = snippet(message) || t('chat.attach.list');
+		if (message.deletedAt != null || message.spamQuarantined) return [body];
 		const pattern = term ? new RegExp('(' + term.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&') + ')', 'iu') : null;
 		const index = pattern ? body.search(pattern) : -1;
 		const start = Math.max(0, index - 64);
@@ -305,7 +306,7 @@
 								<div class="actions">
 									<Button variant="secondary" aria-label={copy.jump + ' · ' + context}
 										onclick={() => onJump(message.channelId, message.seq)}>{copy.jump}</Button>
-									{#if onCreateFollowUpTask && !message.deletedAt}
+									{#if onCreateFollowUpTask && !message.deletedAt && !message.spamQuarantined}
 										<Button variant="ghost" aria-label={copy.task + ' · ' + context}
 											onclick={() => onCreateFollowUpTask?.(message)}>
 											<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24">

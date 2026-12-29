@@ -162,6 +162,13 @@
 				channelId !== previewChannelId ||
 				normalizedGuestEmail() !== email
 			) return;
+			if (preview.kind === 'activeGuest' && (
+				!Number.isSafeInteger(preview.userId) || preview.userId < 1 ||
+				typeof preview.historyFromJoin !== 'boolean'
+			)) {
+				guestError = t('common.error');
+				return;
+			}
 			guestPreview = preview;
 			guestPreviewBinding = { channelId: previewChannelId, email };
 			guestInviteNeedsRefresh = false;
@@ -323,7 +330,7 @@
 			.getFederationRoomRoster(channelId)
 			.then((r) => {
 				if (request !== rosterRevision || r.roomId !== federatedRoomId || r.isHub !== true) return;
-				fedHubActiveCount = r.members.filter((m) => m.state === 'active' || m.state === 'parked').length;
+				fedHubActiveCount = r.members.filter((m) => m.state !== 'left' && m.state !== 'revoked').length;
 			})
 			.catch(() => {
 				if (request === rosterRevision) fedHubActiveCount = null;

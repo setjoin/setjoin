@@ -61,6 +61,25 @@ describe('UTC focus plan', () => {
 		expect(planFocus(planner, [...tasks, task('a')], midnight)).toBeNull();
 	});
 
+	it('rejects incomplete rows and sparse membership before and after rollover', () => {
+		const details = tasks.slice();
+		const sourceTasks = planner.sourceTasks.slice();
+		const taskIds = planner.taskIds.slice();
+		details.length += 1;
+		sourceTasks.length += 1;
+		taskIds.length += 1;
+		for (const atMs of [midnight - 1, midnight]) {
+			expect(planFocus(planner, details, atMs)).toBeNull();
+			expect(planFocus({ ...planner, sourceTasks }, tasks, atMs)).toBeNull();
+			expect(planFocus({ ...planner, taskIds }, tasks, atMs)).toBeNull();
+			for (const field of ['id', 'title']) {
+				const partial = { ...tasks[0] };
+				Reflect.deleteProperty(partial, field);
+				expect(planFocus(planner, [partial, ...tasks.slice(1)], atMs)).toBeNull();
+			}
+		}
+	});
+
 	it('ignores other accounts even if an ID matches and projects no unrelated fields', () => {
 		const foreign = { ...task('z'), accountId: 'other', title: 'Foreign' };
 		const details = tasks.map(row => ({ ...row, description: 'Unrelated', href: '/tasks' }));

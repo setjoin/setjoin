@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import AdminAuditPanel from './AdminAuditPanel.svelte';
 
 const mocks = vi.hoisted(() => ({
@@ -117,6 +118,8 @@ describe('AdminAuditPanel', () => {
 		const toggle = await screen.findByRole('switch', { name: 'Enabled' });
 		await fireEvent.click(toggle);
 		expect(toggle).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Delete rule' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'New alarm rule' })).toBeDisabled();
 		expect(toggle).not.toBeChecked();
 		pending.reject(new Error('Rejected'));
 		expect(await screen.findByRole('alert')).toBeVisible();
@@ -207,6 +210,44 @@ describe('AdminAuditPanel', () => {
 		expect(screen.getByRole('dialog')).toBeTruthy();
 		await view.rerender({ spaceId: 8, canManage: true });
 		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('locks the rule against repeat deletion and toggles until deletion settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		mocks.deleteAuditAlarm.mockReturnValueOnce(pending.promise);
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		const remove = await screen.findByRole('button', { name: 'Delete rule' });
+		await fireEvent.click(remove);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete rule' }));
+		expect(remove).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'New alarm rule' })).toBeDisabled();
+		expect(screen.getByRole('switch', { name: 'Enabled' })).toBeDisabled();
+		await fireEvent.click(remove);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(mocks.deleteAuditAlarm).toHaveBeenCalledOnce();
+		pending.reject(new Error('Rejected'));
+		expect(await screen.findByRole('alert')).toBeVisible();
+		expect(remove).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'New alarm rule' })).toBeEnabled();
+		expect(screen.getByRole('switch', { name: 'Enabled' })).toBeEnabled();
+	});
+
+	it('drops a late delete warning after leaving and returning to the same space', async () => {
+		const refresh = Promise.withResolvers<typeof alarm[]>();
+		mocks.deleteAuditAlarm.mockRejectedValueOnce(Object.assign(new Error('bad gateway'), { status: 502 }));
+		const view = render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		mocks.listAuditAlarms.mockReturnValueOnce(refresh.promise);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete rule' }));
+		await vi.waitFor(() => expect(mocks.listAuditAlarms).toHaveBeenCalledTimes(2));
+		await view.rerender({ spaceId: 8, canManage: true });
+		await view.rerender({ spaceId: 7, canManage: true });
+		expect(await screen.findByText('node.*')).toBeVisible();
+		refresh.resolve([]);
+		await refresh.promise;
+		await tick();
+		expect(screen.getByText('node.*')).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('re-reads alarms on unknown-outcome deleteAlarm error', async () => {

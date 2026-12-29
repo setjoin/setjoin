@@ -133,6 +133,14 @@ describe('FederationRosterSheet', () => {
 		await waitFor(() => expect(onChanged).toHaveBeenCalled());
 	});
 
+	it('does not treat an unknown member state as removed and offer re-admission', async () => {
+		getFederationRoomRoster.mockResolvedValueOnce({ ...roster(), members: [{ ...member(), state: 'unknown' }] });
+		render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop });
+		expect(await screen.findByRole('alert')).toBeTruthy();
+		expect(screen.queryByText('Removed')).toBeNull();
+		expect(screen.queryByText('Re-admit…')).toBeNull();
+	});
+
 	it('a failed roster fetch shows the error text, not a blank sheet', async () => {
 		getFederationRoomRoster.mockRejectedValue(new Error('boom'));
 		render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop });

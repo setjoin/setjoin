@@ -57,7 +57,13 @@
 		loadError = '';
 		try {
 			const result = await chatApi.getFederationRoomRoster(channelId);
-			if (current()) roster = result;
+			if (!current()) return;
+			if (result.members.some((m) => !['active', 'parked', 'revoked', 'left'].includes(m.state))) {
+				roster = null;
+				loadError = t('common.error');
+				return;
+			}
+			roster = result;
 		} catch (e) {
 			if (!current()) return;
 			loadError = chatErrorMessage(e);

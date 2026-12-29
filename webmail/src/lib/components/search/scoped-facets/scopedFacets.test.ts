@@ -121,6 +121,52 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it('rejects an in-place hit replacement during permission evaluation before reading its title', () => {
+		const hits = [file];
+		const decision = {
+			...grant(file),
+			get canReadTitle() {
+				hits[0] = { ...file, get title(): never { throw new Error('Read replacement title'); } };
+				return true;
+			},
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits }, {
+			...acl, grants: [decision],
+		})).toStrictEqual(empty);
+	});
+
+	it('does not read a title if checking its version replaces the grant with a denial', () => {
+		const grants = [grant(file)];
+		const hit = {
+			...file,
+			get version() {
+				grants[0] = { ...grant(file), canReadTitle: false };
+				return file.version;
+			},
+			get title(): never { throw new Error('Read revoked title'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
+	});
+
+	it('stops before the preview and discards earlier rows if the title revokes search', () => {
+		const snapshot = { ...acl };
+		const hit = {
+			...file,
+			get title() { snapshot.canSearch = false; return file.title; },
+			get snippet(): never { throw new Error('Read revoked preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, snapshot)).toStrictEqual(empty);
+	});
+
+	it('discards all rows and counts if the page changes scope during the last preview', () => {
+		const response = { scopeKey, hits: [transcript, file] };
+		response.hits[1] = {
+			...file,
+			get snippet() { response.scopeKey = 'other'; return 'Stale preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, response, acl)).toStrictEqual(empty);
+	});
+
 	it.each([
 		{ field: 'grants', aclChange: { grants: [{ ...grant(file), canReadTitle: false }] }, pageChange: {} },
 		{ field: 'search permission', aclChange: { canSearch: false }, pageChange: {} },

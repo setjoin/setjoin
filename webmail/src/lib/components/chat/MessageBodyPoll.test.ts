@@ -76,6 +76,23 @@ afterEach(() => {
 });
 
 describe('MessageBodyPoll', () => {
+	it.each(['77', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects malformed poll ID %j before lookup', (pollId) => {
+		chatStore.pollResultsByPollId = { 77: results() };
+		render(MessageBodyPoll, { ...baseProps, canModerate: true, message: pollMsg({ payload: { pollId } }) });
+		expect(chatApi.pollResults).not.toHaveBeenCalled();
+		expect(screen.queryByLabelText('Tea')).toBeNull();
+		expect(screen.queryByText('Close poll')).toBeNull();
+	});
+
+	it('does not offer voting or closing with results for a different poll', () => {
+		chatStore.pollResultsByPollId = { 77: results({ pollId: 78, question: 'Other poll' }) };
+		render(MessageBodyPoll, { ...baseProps, canModerate: true, message: pollMsg() });
+		expect(screen.getByText('Pick one')).toBeTruthy();
+		expect(screen.queryByText('Other poll')).toBeNull();
+		expect(screen.queryByLabelText('Tea')).toBeNull();
+		expect(screen.queryByText('Close poll')).toBeNull();
+	});
+
 	it('loads results on render and renders question/options as an accessible radiogroup with tallies', async () => {
 		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
 		render(MessageBodyPoll, { ...baseProps, message: pollMsg() });

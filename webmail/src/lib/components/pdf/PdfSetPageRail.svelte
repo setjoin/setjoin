@@ -79,6 +79,8 @@
 	}
 </script>
 
+<svelte:document onfocusin={() => { pendingFocus = undefined; }} />
+
 <section aria-label={labels.rail}>
 	<h2>{labels.rail}</h2>
 	<ol bind:this={rail}>

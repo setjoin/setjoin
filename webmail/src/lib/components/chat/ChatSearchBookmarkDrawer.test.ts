@@ -69,6 +69,23 @@ afterEach(() => {
 });
 
 describe('ChatSearchBookmarkDrawer', () => {
+	it('keeps quarantined content out of excerpts and follow-up tasks while allowing a jump', async () => {
+		const hidden = { ...message, authorId: null, federatedSenderAddr: 'pat@bravo.test', spamQuarantined: true };
+		vi.mocked(searchMessages).mockResolvedValue([hidden]);
+		vi.mocked(listSaves).mockResolvedValue([hidden]);
+		const { onJump } = mount();
+		await searchFor('Review');
+		for (const tab of [searchTab, savedTab]) {
+			await fireEvent.click(tab());
+			const row = await screen.findByRole('listitem');
+			expect(row).toHaveTextContent('Possible spam — from bravo.test');
+			expect(row).not.toHaveTextContent(message.body);
+			expect(screen.queryByRole('button', { name: /Create follow-up task/ })).toBeNull();
+		}
+		await fireEvent.click(screen.getByRole('button', { name: /Jump to message/ }));
+		expect(onJump).toHaveBeenCalledExactlyOnceWith(7, 23);
+	});
+
 	it('opens on the query, traps focus, closes on Escape and restores the opener', async () => {
 		const opener = document.createElement('button');
 		document.body.append(opener);

@@ -35,8 +35,15 @@
 		canModerate: boolean;
 	} = $props();
 
-	let pollId = $derived((message.payload as { pollId?: number } | null | undefined)?.pollId ?? null);
-	let pollResults = $derived(pollId != null ? chatStore.pollResultsByPollId[pollId] : undefined);
+	const pollId = $derived.by(() => {
+		const id = (message.payload as { pollId?: unknown } | null | undefined)?.pollId;
+		return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
+	});
+	const pollResults = $derived.by(() => {
+		if (pollId == null) return undefined;
+		const result = chatStore.pollResultsByPollId[pollId];
+		return result?.pollId === pollId ? result : undefined;
+	});
 	let canClosePoll = $derived(isMine || canModerate);
 	const groupId = $props.id();
 	const inputs = $state<Record<number, HTMLInputElement | null>>({});

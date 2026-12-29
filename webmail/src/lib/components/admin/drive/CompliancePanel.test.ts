@@ -156,12 +156,40 @@ describe('CompliancePanel', () => {
 		expect(save()).toBeEnabled();
 	});
 
+	it('only confirms the retention period and lock mode submitted together', async () => {
+		const pending = Promise.withResolvers<void>();
+		patchSpace.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+		const onchanged = vi.fn();
+		render(CompliancePanel, { space: space({ classification: 'gxp' }), wormPending: 0, canManage: true, canView: true, onchanged });
+		const days = screen.getByLabelText('Retention period (days)');
+		const save = screen.getByRole('button', { name: t('drive.compliance.knobsSave') });
+		const saved = t('drive.compliance.knobsSaved');
+		await fireEvent.input(days, { target: { value: '30' } });
+		await fireEvent.click(save);
+		expect(patchSpace).toHaveBeenCalledWith(7, { exportPolicy: {}, retentionDays: 30, wormMode: 'governance' });
+		await fireEvent.input(days, { target: { value: '60' } });
+		pending.resolve();
+		await vi.waitFor(() => expect(onchanged).toHaveBeenCalledOnce());
+		expect(screen.queryByText(saved)).toBeNull();
+		await fireEvent.click(save);
+		expect(await screen.findByText(saved)).toBeVisible();
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'compliance' } });
+		expect(screen.queryByText(saved)).toBeNull();
+	});
+
 	it('shows the worm-pending count with an icon (never color alone) and the retry/backend-note copy on a gxp space', () => {
 		render(CompliancePanel, { space: space({ classification: 'gxp' }), wormPending: 3, canManage: true, canView: true, onchanged: noop });
 		expect(screen.getByText('3')).toBeTruthy();
 		expect(screen.getByText('WORM locks pending')).toBeTruthy();
 		expect(screen.getByText('Retried automatically every 5 minutes')).toBeTruthy();
 		expect(screen.getByText(/Object-Lock support/)).toBeTruthy();
+	});
+
+	it.each([-1, NaN, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])('rejects invalid pending lock count %s', (wormPending) => {
+		render(CompliancePanel, { space: space({ classification: 'gxp' }), wormPending, canManage: true, canView: true, onchanged: noop });
+		expect(screen.getByRole('alert')).toHaveTextContent(t('admin.unavailable.service_unavailable.title'));
+		expect(screen.queryByText('All object locks applied')).toBeNull();
+		expect(screen.queryByText('WORM locks pending')).toBeNull();
 	});
 
 	it('shows the all-clear state at zero pending', () => {

@@ -590,6 +590,13 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		expect(screen.getByText('Remove from saved')).toBeTruthy();
 	});
 
+	it.each(['poll', 'call'] as const)('omits Translate on a %s card that cannot display it', async (msgType) => {
+		render(MessageRow, { ...baseProps, message: msg({ msgType }) });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		expect(screen.getByText('Save message')).toBeTruthy();
+		expect(screen.queryByText('Translate')).toBeNull();
+	});
+
 	it('Translate renders the translation inline with a Show original toggle (never replacing the body)', async () => {
 		vi.mocked(chatApi.translateMessage).mockResolvedValue({ translated: 'bonjour' });
 		render(MessageRow, { ...baseProps, message: msg({ messageId: 9, body: 'hello' }), isMine: false });
@@ -999,6 +1006,17 @@ describe('MessageRow — Pillar C1 Task 4B: spam-quarantine collapse + reveal', 
 		expect(container.querySelector('[data-testid="quarantine-banner"]')).toBeTruthy();
 		expect(screen.getByText('Possible spam — from bravo.test')).toBeTruthy();
 		expect(screen.queryByText('urgent click now')).toBeNull();
+	});
+
+	it('offers translation only after the quarantined body is revealed', async () => {
+		render(MessageRow, { ...baseProps, message: quarantinedMsg() });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		expect(screen.getByText('Save message')).toBeTruthy();
+		expect(screen.queryByText('Translate')).toBeNull();
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByTestId('quarantine-reveal'));
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		expect(screen.getByText('Translate')).toBeTruthy();
 	});
 
 	it('"Show anyway" reveals the ordinary body and removes the banner', async () => {
