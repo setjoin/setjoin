@@ -229,6 +229,38 @@ describe('PdfSet Phase A', () => {
 		expect(first).toHaveFocus();
 	});
 
+	it('targets Delete at the refocused page after reinsertion without a second blur', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		flushSync();
+		expect(railButtons()[1]).toBe(first);
+		expect(second).toHaveAttribute('aria-current', 'page');
+		// Model focus returning after the browser dropped it during reinsertion.
+		first.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+	});
+
+	it('does not reclaim focus after a toolbar control receives and releases it following reinsertion', async () => {
+		openShell();
+		const [first] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		flushSync();
+		expect(railButtons()[1]).toBe(first);
+		rotate.focus();
+		expect(rotate).toHaveFocus();
+		rotate.blur();
+		await tick();
+		expect(document.body).toHaveFocus();
+	});
+
 	it('does not reclaim focus when a toolbar control takes and releases it during a move', async () => {
 		openShell();
 		const [first] = railButtons();
