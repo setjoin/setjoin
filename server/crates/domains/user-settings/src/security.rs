@@ -52,6 +52,25 @@ pub async fn devices_list(
     Ok(done(format!("{{\"devices\":[{items}]}}")))
 }
 
+// The count survives an empty page as one row with no event ID.
+fn history_page<T>(
+    rows: &[T],
+    limit: i64,
+    offset: i64,
+    header: impl FnOnce(&T) -> Option<(i64, Option<i64>)>,
+) -> Result<(i64, &[T]), StatementFailure> {
+    let (total, id) = rows.first().and_then(header).ok_or_else(invalid)?;
+    if total < 0 || limit < 0 || offset < 0 {
+        return Err(invalid());
+    }
+    let expected = (total - offset).clamp(0, limit);
+    match (expected, id) {
+        (0, None) if rows.len() == 1 => Ok((total, &[])),
+        (n, Some(_)) if usize::try_from(n) == Ok(rows.len()) => Ok((total, rows)),
+        _ => Err(invalid()),
+    }
+}
+
 pub async fn login_history(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -68,9 +87,11 @@ pub async fn login_history(
             &[&uid, &limit, &offset, &jti, &outcome],
         )
         .await?;
-    let mut total = 0_i64;
+    let (total, page) = history_page(&rows, limit, offset, |r| {
+        Some((r.try_get(12).ok()?, r.try_get(0).ok()?))
+    })?;
     let mut items = vec![];
-    for r in &rows {
+    for r in page {
         let one = || -> Option<(String, i64)> {
             let reason = r.try_get::<_, String>(10).ok()?;
             Some((
@@ -97,7 +118,9 @@ pub async fn login_history(
             ))
         };
         let (text, count) = one().ok_or_else(invalid)?;
-        total = count;
+        if count != total {
+            return Err(invalid());
+        }
         items.push(text);
     }
     let row = factory
@@ -263,4 +286,23 @@ pub async fn secure_account(
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_page;
+
+    #[test]
+    fn empty_history_page_retains_total_without_rendering_an_event() {
+        let empty = [(3, None)];
+        for offset in [3, 4] {
+            let page = history_page(&empty, 2, offset, |row| Some(*row));
+            assert_eq!(page.ok(), Some((3, &empty[..0])));
+        }
+        assert!(history_page(&empty, 2, 2, |row| Some(*row)).is_err());
+        let last = [(3, Some(8))];
+        let page = history_page(&last, 2, 2, |row| Some(*row));
+        assert_eq!(page.ok(), Some((3, &last[..])));
+        assert!(history_page(&last, 2, 3, |row| Some(*row)).is_err());
+    }
 }

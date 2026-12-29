@@ -8,7 +8,28 @@ use setjoin_http_wire::{
     mapi_oof_rule_props::{self as oof, Error, OofTemplate, Policy, Validator},
     mapi_session_engine::SessionScope,
 };
-use setjoin_user_settings::{prefs, settings, sync::SyncPut};
+use setjoin_user_settings::{prefs, settings, sql, sync::SyncPut};
+
+#[test]
+fn login_history_keeps_the_scoped_total_when_the_page_is_empty() {
+    let query = sql::LOGIN_HISTORY.sql;
+    assert!(query.contains(
+        "FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success'))"
+    ));
+    assert!(query.contains("FROM (SELECT COUNT(*) AS total FROM matched) counts LEFT JOIN"));
+    assert!(query.contains("FROM matched ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3"));
+    assert!(query.ends_with("ORDER BY occurred_at DESC, id DESC"));
+}
+
+#[test]
+fn login_history_formats_both_event_and_summary_instants_in_utc() {
+    assert!(sql::LOGIN_HISTORY
+        .sql
+        .contains("to_char(occurred_at AT TIME ZONE 'UTC',"));
+    assert!(sql::LOGIN_HISTORY_SUMMARY
+        .sql
+        .contains("to_char(MIN(occurred_at) AT TIME ZONE 'UTC',"));
+}
 
 #[test]
 fn automatic_replies_start_disabled_without_content_or_schedule() {
