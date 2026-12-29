@@ -229,6 +229,19 @@ describe('HR expenses live client', () => {
 		expect(button()).toBeDisabled();
 	});
 
+	it.each(['grossMinor', 'socialMinor', 'taxMinor', 'netMinor'] as const)(
+		'withholds payroll for an inexact numeric %s', async field => {
+			const { rerender } = render(Page, { props: { data } });
+			expect(button()).toBeEnabled();
+			for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+				await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request, [field]: value } } } });
+				expect(panel().queryByRole('button')).toBeNull();
+				expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+			}
+			expect(prepare).not.toHaveBeenCalled();
+		}
+	);
+
 	it('retires a prepared run when large amounts change by one minor unit', async () => {
 		const payroll = (grossMinor: bigint) => ({
 			...data.payroll, request: { ...request, grossMinor, netMinor: grossMinor - 1500n }

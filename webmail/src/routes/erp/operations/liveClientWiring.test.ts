@@ -196,6 +196,9 @@ describe('ERP operations live subscription', () => {
 		expect(container).toHaveTextContent(subscription.subId);
 		await fireEvent.click(pause());
 		expect(await screen.findByText(/Live changes are unavailable/)).toBeVisible();
+		const options = subscriptionTransition.mock.calls[0][1];
+		expect(options?.signal?.aborted).toBe(true);
+		expect(options?.stillCurrent?.()).toBe(false);
 		expect(container).not.toHaveTextContent(subscription.subId);
 		expect(container).not.toHaveTextContent('internal detail');
 		expect(screen.queryByRole('alert')).toBeNull();

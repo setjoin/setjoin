@@ -134,6 +134,7 @@
 
 		const { tenantId, companyId, productId, warehouseId, lotId, moveKind,
 			qtyMilli, unitCostMinor, referenceKey } = request;
+		if ([qtyMilli, unitCostMinor].some(value => typeof value === 'number' && !Number.isSafeInteger(value))) return null;
 		const payload: StockMovePostRequest = {
 			tenantId, companyId, productId, warehouseId, lotId, moveKind, qtyMilli, unitCostMinor, referenceKey
 		};

@@ -156,6 +156,9 @@
 		if (!request) return null;
 		const { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor } = request;
 		if (tenantId !== context.tenantId || companyId !== context.companyId) return null;
+		if ([grossMinor, socialMinor, taxMinor, netMinor].some(
+			value => typeof value === 'number' && !Number.isSafeInteger(value)
+		)) return null;
 		return {
 			identityId, scopeKey, capabilityKey, idempotencyKey, client, send: client.payrollRunPrepare,
 			controller: new AbortController(),

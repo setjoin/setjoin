@@ -114,6 +114,25 @@ describe('Sales live confirmation', () => {
 		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
 	});
 
+	it.each(['revoked', 'snapshot'])('withdraws a pending inline order when %s becomes an accessor', async key => {
+		const data = liveSales();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.salesOrderConfirm.mockReturnValueOnce(pending.promise);
+		const { container, rerender } = render(Page, { props: { data } });
+		await submit();
+		const [, options] = send.mock.calls[0];
+		const read = vi.fn(() => { throw new Error('Unexpected host read'); });
+		await rerender({ data: Object.defineProperty({ ...data }, key, { get: read }) });
+		expect(read).not.toHaveBeenCalled();
+		expect(options.signal?.aborted).toBe(true);
+		expect(options.stillCurrent()).toBe(false);
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		pending.resolve();
+		await tick();
+		expect(container).not.toHaveTextContent('Confirmation requested.');
+	});
+
 	it('sends only the trade fields on submit, guards duplicates and reuses the key on retry', async () => {
 		const data = liveSales();
 		const send = data.liveClient.salesOrderConfirm;
@@ -243,6 +262,17 @@ describe('Sales live confirmation', () => {
 		expect(confirmation().getByRole('status')).toHaveTextContent('All lines cover their cost');
 		expect(confirmation().getByRole('button')).toBeEnabled();
 		expect(send).toHaveBeenCalledTimes(1);
+	});
+
+	it('treats an explicitly empty company as withdrawn even on the first local render', async () => {
+		const { salesOrder, activeCompanyId } = liveSales();
+		const local = { enabled: true, snapshot: { salesOrder } };
+		const { container, rerender } = render(Page, { props: { data: { ...local, activeCompanyId: undefined } } });
+		expect(container).not.toHaveTextContent(salesOrder.order.orderId);
+		await rerender({ data: local });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		await rerender({ data: { ...local, activeCompanyId } });
+		expect(confirmation().getByRole('button', { name: 'Check order' })).toBeEnabled();
 	});
 
 	it('does not recover a retained order as a local preview after losing the company', async () => {
