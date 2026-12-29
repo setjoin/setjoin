@@ -433,6 +433,37 @@ fn invalid_metadata_never_pins_a_base() {
 }
 
 #[test]
+fn older_child_versions_cannot_advance_main_or_claim_a_conflict_key() {
+    let base = version(7, b"base");
+    let mut relay = VersionRelay::new(file(), base).expect("file");
+    let projection = launch(1, SESSION, base);
+    let access = live(1, &projection);
+    let edit = relay.open(access).expect("open");
+    let mut older = main_save(1, base, version(6, b"A"));
+    assert_eq!(
+        relay.verify_save(access, &edit, "a", b"A", Some(older)),
+        Err(Error::ResultMismatch)
+    );
+    let conflict = Live {
+        checkout: Checkout::SoftConflict,
+        ..access
+    };
+    older.receipt.branch_id = Some(31);
+    older.main_after = base;
+    assert_eq!(
+        relay.verify_save(conflict, &edit, "a", b"A", Some(older)),
+        Err(Error::ResultMismatch)
+    );
+    assert_eq!(relay.main, base);
+    assert!(relay.records.is_empty());
+    let valid = main_save(1, base, version(9, b"A"));
+    assert_eq!(
+        relay.verify_save(access, &edit, "a", b"A", Some(valid)),
+        Ok(valid.receipt)
+    );
+}
+
+#[test]
 fn refused_and_unknown_results_leave_the_original_and_key_available() {
     let mut relay = relay();
     let a = launch(1, SESSION, initial());

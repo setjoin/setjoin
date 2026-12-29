@@ -473,6 +473,25 @@ fn shared_strings_reduce_the_cell_budget_before_expansion() {
 }
 
 #[test]
+fn recalculated_text_counts_toward_the_workbook_limit_before_adopting_an_edit() {
+    let mut book = Workbook::new();
+    let text = CellValue::Text("界".repeat(32_000));
+    book.set_cell_value(0, a1(), text.clone()).unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    // Each reference adds another 96,000 bytes of expanded text.
+    for row in 2..=43 {
+        edit.set_formula(0, CellAddr::new(row, 1).unwrap(), "A1")
+            .unwrap();
+    }
+    let last = CellAddr::new(43, 1).unwrap();
+    let extra = CellAddr::new(44, 1).unwrap();
+    assert_eq!(edit.set_formula(0, extra, "A1"), Err(Refusal::Limit));
+    assert!(edit.workbook().cell(0, extra).is_none());
+    assert_eq!(edit.workbook().effective_value(0, last), Some(&text));
+}
+
+#[test]
 fn local_header_cannot_hide_another_part_and_large_edits_are_atomic() {
     let mut bytes = sample();
     // First local file name starts at offset 30. Leave the directory intact.

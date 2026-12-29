@@ -129,21 +129,21 @@ fn calculate(book: &mut Workbook) -> Result<(), Refusal> {
     let report = book.recalculate()?;
     // C01 reports some unsupported expressions as native error results.
     // Never accept input caches as proof of a successful computation.
-    if report.has_cycles()
-        || report.recalculated != report.total_formulas
-        || book.sheets().iter().enumerate().any(|(index, s)| {
-            s.cells().any(|(addr, c)| {
-                c.is_formula()
-                    && matches!(
-                        book.effective_value(index, addr),
-                        None | Some(CellValue::Error(_))
-                    )
-            })
-        })
-    {
+    if report.has_cycles() || report.recalculated != report.total_formulas {
         return Err(Refusal::FormulaError);
     }
-    Ok(())
+    let mut result_text = 0usize;
+    for (index, sheet) in book.sheets().iter().enumerate() {
+        for (addr, cell) in sheet.cells() {
+            if cell.is_formula() {
+                match book.effective_value(index, addr) {
+                    None | Some(CellValue::Error(_)) => return Err(Refusal::FormulaError),
+                    Some(value) => result_text = result_text.saturating_add(cell_text_bytes(value)),
+                }
+            }
+        }
+    }
+    check_usage(book, None, result_text)
 }
 
 fn cell_text_bytes(value: &CellValue) -> usize {
