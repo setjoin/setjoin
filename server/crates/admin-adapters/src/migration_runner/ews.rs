@@ -173,7 +173,7 @@ impl EwsConnector {
     }
     pub async fn test_connection(&self) -> Result<(), String> {
         let response = self.soap(&Self::folder_body("inbox")).await?;
-        single(&response, "GetFolder")?.success()
+        check_inbox(&response)
     }
     async fn send(&self, body: &str, authorization: &str) -> Result<reqwest::Response, String> {
         let mut request = self
@@ -540,19 +540,20 @@ fn check_page_state(
     if !valid_state(state) {
         return Err("invalid EWS SyncState".into());
     }
-    if !last {
-        // Remember the input, including a restored cursor. The candidate
-        // remains retryable if GetItem fails before this page is delivered.
-        if !previous.is_empty() {
-            seen.insert(Sha256::digest(previous).into());
-        }
-        let next: [u8; 32] = Sha256::digest(state).into();
-        if seen.contains(&next) {
-            return Err("EWS sync page did not advance".into());
-        }
-        if seen.len() >= 100_000 {
-            return Err("EWS folder sync page limit exceeded".into());
-        }
+    if last && state == previous {
+        return Ok(());
+    }
+    // Remember the input, including a restored cursor. The candidate
+    // remains retryable if GetItem fails before this page is delivered.
+    if !last && !previous.is_empty() {
+        seen.insert(Sha256::digest(previous).into());
+    }
+    let next: [u8; 32] = Sha256::digest(state).into();
+    if seen.contains(&next) {
+        return Err("EWS sync page did not advance".into());
+    }
+    if !last && seen.len() >= 100_000 {
+        return Err("EWS folder sync page limit exceeded".into());
     }
     Ok(())
 }
@@ -634,6 +635,18 @@ fn boolean(s: &str) -> Result<bool, String> {
         "false" | "0" => Ok(false),
         _ => Err("invalid EWS boolean".into()),
     }
+}
+
+fn check_inbox(response: &str) -> Result<(), String> {
+    let message = single(response, "GetFolder")?;
+    message.success()?;
+    let [folder] = message.child("m:Folders")?.children.as_slice() else {
+        return Err("invalid EWS GetFolder response".into());
+    };
+    if folder.name != "t:Folder" {
+        return Err("invalid EWS inbox folder".into());
+    }
+    validate_id(folder.child("t:FolderId")?.attr("Id")?)
 }
 
 fn find_folders(parent: Option<&Folder>, offset: u32) -> String {
@@ -948,6 +961,19 @@ mod tests {
         )
     }
 
+    #[test]
+    fn connection_requires_one_inbox_folder_with_an_id() -> Result<(), String> {
+        let folder = r#"<t:Folder><t:FolderId Id="opaque"/></t:Folder>"#;
+        let reply = |rows: &str| soap("GetFolder", &format!("<m:Folders>{rows}</m:Folders>"));
+        check_inbox(&reply(folder))?;
+        assert!(check_inbox(&soap("GetFolder", "")).is_err());
+        assert!(check_inbox(&reply("")).is_err());
+        assert!(check_inbox(&reply(&folder.repeat(2))).is_err());
+        assert!(check_inbox(&reply(&folder.replace("opaque", " "))).is_err());
+        assert!(check_inbox(&reply(&folder.replace("t:Folder>", "t:CalendarFolder>"))).is_err());
+        Ok(())
+    }
+
     fn folder(id: &str, name: &str, count: usize, last: bool) -> String {
         soap(
             "FindFolder",
@@ -1150,7 +1176,10 @@ mod tests {
         assert!(check_page_state(&mut seen, "B", "B", false).is_err());
         check_page_state(&mut seen, "B", "C", false)?;
         assert!(check_page_state(&mut seen, "C", "A", false).is_err());
+        assert!(check_page_state(&mut seen, "C", "A", true).is_err());
+        assert!(check_page_state(&mut seen, "C", "B", true).is_err());
         check_page_state(&mut seen, "C", "C", true)?;
+        check_page_state(&mut seen, "C", "D", true)?;
         Ok(())
     }
 

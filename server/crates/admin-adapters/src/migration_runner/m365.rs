@@ -40,6 +40,17 @@ struct Scan {
     pages: HashSet<[u8; 32]>,
 }
 
+impl Scan {
+    fn check_delta_next(&mut self, current: &str, next: &str) -> Result<(), String> {
+        let candidate: [u8; 32] = Sha256::digest(next).into();
+        if next == current || self.pages.contains(&candidate) || self.pages.len() >= 100_000 {
+            return Err("invalid Graph delta continuation".into());
+        }
+        self.pages.insert(Sha256::digest(current).into());
+        Ok(())
+    }
+}
+
 impl Snapshot {
     fn begin_page(&self, scan: &mut Scan, link: &str) -> Result<(), String> {
         if link.len() > 16 * 1024
@@ -252,11 +263,7 @@ impl M365Connector {
                         .unwrap_or(e)
                 )
             })?;
-        let page: Value = parse_json(&bytes).map_err(|e| format!("graph test connection: {e}"))?;
-        if page["value"].as_array().is_none_or(Vec::is_empty) {
-            return Err("no users found in tenant — verify permissions".into());
-        }
-        Ok(())
+        check_users_page(&bytes)
     }
     async fn user(&mut self) -> Result<String, String> {
         if !self.cfg.source_user_id.trim().is_empty() {
@@ -695,7 +702,12 @@ impl M365Connector {
             }
             return Ok(Some(batch(&category, items, checkpoint)));
         }
-        let checkpoint = if next.is_empty() { delta } else { next };
+        let checkpoint = if next.is_empty() {
+            delta
+        } else {
+            self.scan.check_delta_next(&link, next)?;
+            next
+        };
         if checkpoint.is_empty() {
             return Err(format!(
                 "M365 delta page {} omitted continuation",
@@ -704,7 +716,7 @@ impl M365Connector {
         }
         self.links.insert(category.clone(), checkpoint.into());
         if !delta.is_empty() {
-            self.category += 1;
+            self.finish_scan();
         }
         Ok(Some(batch(&category, items, checkpoint.into())))
     }
@@ -813,6 +825,16 @@ fn graph_page(raw: &[u8]) -> Result<Value, String> {
         return Err("invalid or oversized Graph page".into());
     }
     Ok(page)
+}
+
+fn check_users_page(raw: &[u8]) -> Result<(), String> {
+    let page = graph_page(raw).map_err(|e| format!("graph test connection: {e}"))?;
+    let users = page["value"].as_array().ok_or("invalid Graph users page")?;
+    match users.as_slice() {
+        [] => Err("no users found in tenant — verify permissions".into()),
+        [user] => validate_id(s(user, "id")),
+        _ => Err("invalid Graph users page".into()),
+    }
 }
 
 fn add_folders(
@@ -1255,6 +1277,33 @@ fn contact_vcf(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_requires_one_graph_user_with_an_id() -> Result<(), String> {
+        check_users_page(br#"{"value":[{"id":"user-1"}]}"#)?;
+        for page in [
+            r#"{"value":[]}"#,
+            r#"{"value":[null]}"#,
+            r#"{"value":[{"id":" "}]}"#,
+            r#"{"value":[{"id":"user-1"},{"id":"user-2"}]}"#,
+            r#"{"value":[{"id":"user-1"}],"error":{}}"#,
+        ] {
+            assert!(check_users_page(page.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_next_rejects_cycles_before_checkpointing() -> Result<(), String> {
+        let mut scan = Scan::default();
+        scan.check_delta_next("first", "second")?;
+        scan.check_delta_next("first", "second")?;
+        assert!(scan.check_delta_next("second", "first").is_err());
+        scan.check_delta_next("second", "third")?;
+        assert!(scan.check_delta_next("third", "second").is_err());
+        scan.check_delta_next("third", "fourth")?;
+        Ok(())
+    }
 
     #[test]
     fn listings_restart_and_reconcile_earlier_pages() -> Result<(), String> {
