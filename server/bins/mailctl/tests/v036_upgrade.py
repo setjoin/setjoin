@@ -1677,6 +1677,8 @@ def exercise_historical_approvals(worker):
             bad_id bigint;
             binary_id bigint;
             alias_id bigint;
+            decision text;
+            modes boolean[];
         BEGIN
             SELECT * INTO STRICT legacy FROM public.approval_requests
              WHERE requester_user_id=73604 AND consumer_type='mail.external_send'
@@ -1698,16 +1700,25 @@ def exercise_historical_approvals(worker):
                             WHERE id=bad_id AND requester_user_id=73604 AND status='pending')
                OR EXISTS (SELECT FROM public.outbound_queue_hot WHERE mailbox_id=73614)
             THEN RAISE EXCEPTION 'invalid declaration changed approval or queued mail'; END IF;
-            IF public.mail_external_approval_decide(binary_id,73602,'approve','binary') IS DISTINCT FROM 'applied'
+            -- Observe each release from a separate statement. A subquery in
+            -- the deciding expression can still see the pre-release queue.
+            decision := public.mail_external_approval_decide(binary_id,73602,'approve','binary');
+            SELECT array_agg(requires_binarymime ORDER BY id) INTO modes FROM public.outbound_queue_hot
+             WHERE mailbox_id=73614 AND raw_ref='legacy-held';
+            IF decision IS DISTINCT FROM 'applied' OR modes IS DISTINCT FROM ARRAY[true]
                OR NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
-                RAISE EXCEPTION 'failed to consume the approved binary requirement';
+                RAISE EXCEPTION 'binary SMTP approval returned %, queue modes %',decision,modes;
             END IF;
-            IF public.mail_external_approval_decide(legacy.id,73602,'approve','legacy') IS DISTINCT FROM 'applied'
-               OR (SELECT array_agg(requires_binarymime ORDER BY id) FROM public.outbound_queue_hot
-                    WHERE mailbox_id=73614 AND raw_ref='legacy-held') IS DISTINCT FROM ARRAY[true,false]
-            THEN RAISE EXCEPTION 'legacy SMTP hold inherited another transfer mode'; END IF;
-            IF public.mail_external_approval_decide(alias_id,73602,'approve','alias') IS DISTINCT FROM 'applied' THEN
-                RAISE EXCEPTION 'historical owner alias failed approval';
+            decision := public.mail_external_approval_decide(legacy.id,73602,'approve','legacy');
+            SELECT array_agg(requires_binarymime ORDER BY id) INTO modes FROM public.outbound_queue_hot
+             WHERE mailbox_id=73614 AND raw_ref='legacy-held';
+            IF decision IS DISTINCT FROM 'applied' OR modes IS DISTINCT FROM ARRAY[true,false]
+               OR NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
+                RAISE EXCEPTION 'legacy SMTP approval returned %, queue modes %',decision,modes;
+            END IF;
+            decision := public.mail_external_approval_decide(alias_id,73602,'approve','alias');
+            IF decision IS DISTINCT FROM 'applied' THEN
+                RAISE EXCEPTION 'historical owner alias approval returned %',decision;
             END IF;
             IF NOT EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=73614
                 AND action_kind='send' AND payload->>'message_id'='75119'
@@ -2178,13 +2189,18 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
       JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
 )
 """
-SUBMISSION_INSTALLED = SUBMISSION_CATALOG + """
+SUBMISSION_INSTALLED = (
+    SUBMISSION_CATALOG
+    + """
 SELECT count(*)=12 AND bool_and(valid AND settings) FROM observed
 """
+)
 
 # Standalone replay restores these three source declarations before the
 # operator normalizes paths. The actual definitions and ACLs must still match.
-SUBMISSION_RELOADED = SUBMISSION_CATALOG + """
+SUBMISSION_RELOADED = (
+    SUBMISSION_CATALOG
+    + """
 SELECT count(*)=12 AND bool_and((valid AND CASE
     WHEN proname IN ('jmap_email_submission_query','drain_outbound_hot') THEN proconfig IS NULL
     WHEN proname='send' AND pronargs=22 THEN
@@ -2192,6 +2208,7 @@ SELECT count(*)=12 AND bool_and((valid AND CASE
         AND EXISTS (SELECT FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc')
     ELSE settings END) IS TRUE) FROM observed
 """
+)
 
 TRANSFER_COLUMNS = """
 SELECT count(*)=2 AND bool_and((
@@ -2873,7 +2890,11 @@ def exercise_replay_drift(dsn, owner, run):
             )
 
     for signature, old, new in (
-        (DRAIN, "SELECT * FROM drained;", "SELECT * FROM drained ON CONFLICT DO NOTHING;"),
+        (
+            DRAIN,
+            "SELECT * FROM drained;",
+            "SELECT * FROM drained ON CONFLICT DO NOTHING;",
+        ),
         (RULE_ACTION, "p_received_at=transaction_timestamp()", "true"),
         (RESERVE, "Unexpected SMTP transfer metadata", "previous transfer check"),
         (APPROVE, "Invalid SMTP transfer mode", "previous approval check"),
@@ -3102,9 +3123,7 @@ def exercise_transfer_drift(dsn, owner, run):
                 f"REVOKE UPDATE (requires_binarymime) ON {table} FROM pg_monitor",
             ),
         ):
-            reject_drift(
-                dsn, owner, run, damage, repair, QUEUE_FAILURE, upgraded=True
-            )
+            reject_drift(dsn, owner, run, damage, repair, QUEUE_FAILURE, upgraded=True)
 
 
 def exercise_authority_drift(dsn, owner, run):
@@ -4022,7 +4041,9 @@ def rehearse(binary, dsn, owner, app, worker):
         live_claim(worker) == checkpoint,
         "current apply changed the in-flight delivery checkpoint",
     )
-    require(submission_history(worker) == submissions, "current apply changed schedules")
+    require(
+        submission_history(worker) == submissions, "current apply changed schedules"
+    )
     check_state(dsn, worker, upgraded=True)
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)

@@ -810,8 +810,9 @@ def check(files):
         require(f"('public.{signature}', '{digest}', {defaults})" in " ".join(digest_checks.split()),
                 f"missing body verification for {signature}")
         flags = ", ".join(str(x).lower() for x in (app, owned, utc, dispatch))
-        require(f"('public.{signature}', {flags}, {defaults}, " in " ".join(catalog.split())
-                and digest in catalog, f"missing direct execution test for {signature}")
+        entry = re.escape(f"('public.{signature}', {flags}, {defaults}, ")
+        require(re.search(entry + rf"(?:NULL::text|'[^']*'), '[^']*', '{digest}'\)", " ".join(catalog.split())),
+                f"missing direct execution test for {signature}")
     drain = installed["drain_outbound_hot"][0]
     ordered(drain, "SECURITY INVOKER", "DELETE FROM public.outbound_queue_hot RETURNING *",
             "INSERT INTO public.outbound_queue SELECT * FROM drained;")
@@ -827,6 +828,29 @@ def check(files):
             "'message_pk:bigint', 'requires_binarymime:boolean'", "flag.attnum=17 AND flag.attname='requires_binarymime'",
             "flag.attnotnull AND flag.atthasdef AND flag.atttypid='boolean'::regtype",
             "pg_catalog.pg_get_expr(def.adbin,def.adrelid)='false'", "pg_catalog.aclexplode(flag.attacl)")
+    columns = between(files[rehearsal], 'TRANSFER_COLUMNS = """\n', '\n"""')
+    require(columns in files[roles_test], "fresh and upgraded transfer column checks differ")
+    ordered(columns, "c.relnatts=17 AND a.attnum=17", "a.attnotnull AND a.atthasdef",
+            "a.atttypid='boolean'::regtype", "pg_get_expr(d.adbin,d.adrelid)='false'", "aclexplode(a.attacl)")
+    ordered(" ".join(files[rehearsal].split()), "load_owned_catalog(dsn, CATALOG[:35])",
+            "submissions = seed_submission_history(worker)", "full_draft = check_personal_reply(app, upgraded=False)",
+            "OR ({SUBMISSION_INSTALLED}) IS NOT TRUE", "OR ({TRANSFER_COLUMNS}) IS NOT TRUE",
+            "submission_history(worker) == submissions", "check_personal_reply(app, upgraded=False) == full_draft",
+            "output, late = apply_while_acknowledging(dsn, worker, run)",
+            "check_submission_reads(app, worker, submissions, full_draft)", "check_stale_reply(dsn)",
+            "create_scheduled_identities(worker)", "exercise_submission_upgrade(app, worker, submissions, full_draft)",
+            "exercise_transfer_drift(dsn, owner, run)", "for _ in range(2):", 'run("provision-roles")',
+            "exercise_submission_upgrade(app, worker, submissions, full_draft)",
+            "for _ in range(2):", '"jmap_email.sql"', '"jmap_email_submission.sql"', '"drain_outbound_hot.sql"',
+            '"mail_external_approval_decide.sql"', '"rule_apply_action.sql"', '"send.sql"',
+            '"smtp_submission_reserve.sql"', '"smtp_submission_send.sql"', '"smtp_submit_resolved.sql"',
+            'sql(owner, SUBMISSION_RELOADED) == "t"', 'run("provision-roles")',
+            "exercise_submission_upgrade(app, worker, submissions, full_draft)")
+    ordered(files[rehearsal], "def exercise_binary_drain(worker):", "ARRAY[true,false,NULL::boolean]",
+            "ARRAY[true,false,false]", "SAVEPOINT collision;", "PERFORM public.drain_outbound_hot();",
+            "EXCEPTION WHEN unique_violation", "ROLLBACK TO collision;", "SAVEPOINT interrupted;",
+            "SELECT public.drain_outbound_hot();", "ROLLBACK TO interrupted;", "PERFORM public.drain_outbound_hot();",
+            "PERFORM public.drain_outbound_hot();", "WHERE dedup_key='v036-terminal')<>2")
     ordered(installed["smtp_submission_reserve"][0], "IF v_staged IS NOT NULL THEN",
             "v_prior IS NULL OR v_phase IS DISTINCT FROM 'dispatch'", "pg_input_is_valid(v_staged,'jsonb')",
             "jsonb_typeof(v_transfer->'requires_binarymime') IS DISTINCT FROM 'boolean'",
@@ -908,6 +932,36 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (migration, "ADD COLUMN requires_binarymime boolean NOT NULL DEFAULT false;",
+                    "ADD COLUMN requires_binarymime boolean DEFAULT false;"),
+        (migration, "WHERE requires_binarymime IS DISTINCT FROM false", "WHERE false"),
+        (migration, "INSERT INTO public.outbound_queue SELECT * FROM drained;",
+                    "INSERT INTO public.outbound_queue SELECT * FROM drained ON CONFLICT DO NOTHING;"),
+        (ownership, "flag.attnum=17", "flag.attnum=16"),
+        (provision, "pg_catalog.pg_get_expr(def.adbin,def.adrelid)='false'", "true"),
+        (ownership, "col.attidentity = '' AND col.attgenerated = ''", "true"),
+        (roles_test, "a.attnum=17 AND NOT a.attisdropped", "NOT a.attisdropped"),
+        (provision, "drain_outbound_hot()', false, true", "drain_outbound_hot()', true, true"),
+        (ownership, "jmap_email_submission_query(bigint,jsonb,integer,integer)', true, true",
+                    "jmap_email_submission_query(bigint,jsonb,integer,integer)', true, false"),
+        (migration, "jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)', false, true",
+                    "jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true"),
+        (provision, "WHEN p.proname='jmap_email_get' THEN 'NULL::text[]'", "WHEN p.proname='jmap_email_get' THEN NULL"),
+        (ownership, "WHEN p.proname='send' AND p.pronargs=20", "WHEN p.proname='send' AND p.pronargs=22"),
+        (roles_test, "p.proretset=e.dispatch AND pg_get_function_result(p.oid)=e.result", "true"),
+        (migration, "p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged()", "true"),
+        (migration, "v_transfer - 'authority' - 'envelope'", "v_transfer"),
+        (migration, "v_transfer->>'message_id' IS DISTINCT FROM p_message_id", "false"),
+        (migration, "v_p->'requires_binarymime'='true'::jsonb", "false"),
+        (migration, "v_row.reply_parent_id <> v_row.id", "true"),
+        (migration, "public.resolve_reply_parent(p_mailbox_id, to_jsonb(v_row.reply_parent_id::text))", "unverified_parent()"),
+        (migration, "v_sub->'identityId' IS DISTINCT FROM to_jsonb(v_identity_id)", "false"),
+        (migration, "sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id)", "true"),
+        (migration, "ORDER BY sa.payload->>'message_id', sa.fire_at, sa.id", "ORDER BY sa.payload->>'message_id'"),
+        (migration, "v_future AND NOT v_delegated AND NOT v_smtp", "v_future"),
+        (rehearsal, "submissions = seed_submission_history(worker)", "pass"),
+        (rehearsal, "ROLLBACK TO interrupted;", "RELEASE interrupted;"),
+        (rehearsal, "sql(owner, SUBMISSION_RELOADED)", "sql(owner, SUBMISSION_INSTALLED)"),
         (migration, "CREATE UNIQUE INDEX erp_bank_statement_full_invoice_uidx", "CREATE INDEX erp_bank_statement_full_invoice_uidx"),
         (migration, "WHERE reconciled_invoice_id IS NOT NULL;", "WHERE reconciled_invoice_id > 0;"),
         (migration, "ON CONFLICT DO NOTHING\n    RETURNING statement_id", "ON CONFLICT (external_ref) DO NOTHING\n    RETURNING statement_id"),
