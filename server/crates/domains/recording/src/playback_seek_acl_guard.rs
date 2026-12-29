@@ -163,7 +163,10 @@ impl PlaybackSeekAclGuard {
         }
         // Reject malformed input and arithmetic overflow without a lookup.
         // Only an authorized request can resolve a target against media bounds.
-        let target = parse_target(request)?;
+        let Ok(target) = parse_target(request) else {
+            self.last_now_secs = now_secs;
+            return Err(Denied);
+        };
         let Some(access) = authorize(scope) else {
             self.grant = None;
             return Err(Denied);
@@ -473,6 +476,25 @@ mod tests {
                 .admit(scope, now, request, |_| panic!(), |_, _| panic!())
                 .is_err());
         }
+    }
+
+    #[test]
+    fn malformed_range_at_watermark_expiry_blocks_clock_rollback() -> Result<(), Denied> {
+        let mut session = guard();
+        let mut current = access();
+        let scope = current.policy.binding.scope;
+        let rows = segments();
+        let mut admit = |now, request, live| {
+            session.admit(scope, now, request, |_| Some(live), |_, _| Some(media(&rows)))
+        };
+        assert_eq!(admit(19, SeekUs(0), current)?.expires_at_secs, 20);
+        assert!(admit(20, ByteRange(&["bytes=-"]), current).is_err());
+        assert!(admit(19, SeekUs(0), current).is_err());
+        if let Some(mark) = &mut current.watermark {
+            mark.expires_at_secs = 30;
+        }
+        assert_eq!(admit(20, SeekUs(0), current)?.expires_at_secs, 25);
+        Ok(())
     }
 
     #[test]
