@@ -838,6 +838,45 @@ async fn expect_envelope_id(
     client.expect("envelope", "e OK FETCH completed").await;
 }
 
+// COPY applies the default 30-day retention period to the APPEND receipt
+// time. Simulate passage of that period only for the two verified copies.
+// The update requires both still-active, finite delete tags before changing
+// either. Explicit holds and the policy itself are outside this fixture.
+async fn expire_append_copies(owner: &Client, raw: &str, external_id: &str) -> u64 {
+    owner.execute(
+        "WITH protected AS MATERIALIZED (
+           SELECT m.id, m.received_at, r.policy_id, r.expires_at, mt.imap_uid
+             FROM messages m
+             JOIN mailboxes mb ON mb.id=m.mailbox_id AND mb.user_id=9345011 AND mb.domain_id=9345001
+             JOIN tags dst ON dst.mailbox_id=mb.id AND dst.id=m.folder_id
+                          AND dst.name='Empty' AND dst.imap_uid_validity=6666
+             JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+                                 AND mt.tag_id=dst.id AND mt.is_primary AND mt.imap_uid=m.imap_uid
+             JOIN messages src ON src.mailbox_id=mb.id AND src.received_at=m.received_at
+                              AND src.raw_ref=m.raw_ref AND src.id<>m.id AND src.body_text=m.body_text
+                              AND src.message_id=m.message_id AND src.imap_append_message_id=m.imap_append_message_id
+             JOIN tags orig ON orig.mailbox_id=mb.id AND orig.id=src.folder_id
+                           AND orig.name='Dup' AND orig.imap_uid_validity=7777
+             JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+             JOIN retention_policies p ON p.id=r.policy_id AND p.domain_id IS NULL
+                                       AND p.is_default AND p.action='delete' AND p.retain_days=30
+            WHERE m.mailbox_id=9345021 AND m.body_text=$1 AND m.imap_append_message_id=$2
+              AND (mt.imap_uid,src.imap_uid) IN ((3,1),(4,3))
+              AND m.raw_ref=format('append-9345021-%s-%s',orig.id,src.imap_uid)
+              AND m.message_id=format('<append-%s@setjoin.local>',src.imap_uid)
+              AND NOT mb.litigation_hold AND NOT m.held AND NOT src.held
+              AND isfinite(r.expires_at) AND r.expires_at>now()
+              AND r.expires_at=m.received_at+interval '30 days'
+            FOR UPDATE OF r
+         )
+         UPDATE message_retention_tags r SET expires_at=now()-interval '1 day'
+           FROM protected v
+          WHERE (r.message_id,r.received_at,r.policy_id,r.expires_at)=(v.id,v.received_at,v.policy_id,v.expires_at)
+            AND (SELECT array_agg(imap_uid ORDER BY imap_uid) FROM protected)=ARRAY[3,4]::bigint[]",
+        &[&raw,&external_id],
+    ).await.unwrap()
+}
+
 #[tokio::test]
 async fn append_message_id_survives_imaps_repeats_copy_and_raw_fetch() {
     exercise_transport("imap-append-id", None, "tls", async |owner, client| {
@@ -874,71 +913,100 @@ async fn append_message_id_survives_imaps_repeats_copy_and_raw_fetch() {
             search_id(client,true,decoy,"* SEARCH").await;
         }
         expect_envelope_id(owner,client,"Dup",1,2,"SJ78-4F29 Before",ID).await;
-        client.send("c UID COPY 2,4 Empty\r\n").await;
-        client.expect("mapped independently", "* OK [COPYUID 6666 2,4 3,4] COPY completed").await;
-        client.expect("copy", "c OK COPY completed").await;
-        client.send("t SELECT Empty\r\n").await;
-        client.expect("switch", peer::CLOSED).await;
-        client.expect_all("destination", peer::selected("t",false,3,6666,5)).await;
-        search_id(client,true,ID,"* SEARCH 2 3 4").await;
-        expect_envelope_id(owner,client,"Empty",2,3,"SJ78-4F29 Before",ID).await;
-        client.send("f UID FETCH 2:4 (FLAGS BODY.PEEK[] BODY.PEEK[2] RFC822.SIZE)\r\n").await;
-        for (seq,uid,flags) in [(1,2,r"\Draft"),(2,3,r"\Seen \Flagged"),(3,4,"")] {
-            client.expect("original bytes and attachment", &format!(
-                "* {seq} FETCH (UID {uid} FLAGS ({flags}) BODY[] {{{0}}}\r\n{RAW} BODY[2] {{4}}\r\nb25l RFC822.SIZE {0})", RAW.len()
-            )).await;
-        }
-        client.expect("raw", "f OK FETCH completed").await;
-        let rows = owner.query(
-            "SELECT t.name,mt.imap_uid,m.id,m.message_id,m.imap_append_message_id,
-                    m.raw_ref,m.thread_id,m.body_text,m.size_bytes,m.is_read,m.is_flagged,m.is_draft,
-                    get_tag_id('Dup',m.mailbox_id),get_tag_id('Empty',m.mailbox_id)
-               FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
-               JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
-              WHERE m.mailbox_id=9345021 AND mt.is_primary AND t.name IN ('Dup','Empty')
-              ORDER BY t.name,mt.imap_uid", &[],
-        ).await.unwrap();
-        let expected = [
-            ("Dup",2,1,12usize,true,false), ("Dup",4,3,12,false,false),
-            ("Empty",2,1,13,false,true), ("Empty",3,1,12,true,false), ("Empty",4,3,12,false,false),
-        ];
-        assert_eq!(rows.len(), expected.len());
-        let mut ids = std::collections::HashSet::new();
-        for (row,(folder,uid,next,source,seen,draft)) in rows.iter().zip(expected) {
-            let source_tag: i64 = row.get(source);
-            let reference = format!("append-9345021-{source_tag}-{next}");
-            assert_eq!(row.get::<_, &str>(0), folder);
-            assert_eq!(row.get::<_, i64>(1), uid);
-            assert!(ids.insert(row.get::<_, i64>(2)));
-            assert_eq!(row.get::<_, &str>(3), format!("<append-{next}@setjoin.local>"));
-            assert_eq!(row.get::<_, &str>(4), ID);
-            assert_eq!(row.get::<_, &str>(5), reference);
-            assert_eq!(row.get::<_, &str>(6), reference);
-            assert_eq!(row.get::<_, &str>(7), RAW);
-            assert_eq!(row.get::<_, i64>(8), RAW.len() as i64);
-            assert_eq!(row.get::<_, bool>(9), seen);
-            assert_eq!(row.get::<_, bool>(10), seen);
-            assert_eq!(row.get::<_, bool>(11), draft);
-        }
-        let mb = owner.query_one(
-            "SELECT used_bytes,jmap_email_state,jmap_tag_state FROM mailboxes WHERE id=9345021 AND user_id=9345011", &[],
-        ).await.unwrap();
-        assert_eq!(mb.get::<_, i64>(0),5*RAW.len() as i64);
-        assert_eq!((mb.get::<_,i64>(1),mb.get::<_,i64>(2)),(5,5));
+        let checks = AssertUnwindSafe(async {
+            client.send("c UID COPY 2,4 Empty\r\n").await;
+            client.expect("mapped independently", "* OK [COPYUID 6666 2,4 3,4] COPY completed").await;
+            client.expect("copy", "c OK COPY completed").await;
+            client.send("t SELECT Empty\r\n").await;
+            client.expect("switch", peer::CLOSED).await;
+            client.expect_all("destination", peer::selected("t",false,3,6666,5)).await;
+            search_id(client,true,ID,"* SEARCH 2 3 4").await;
+            expect_envelope_id(owner,client,"Empty",2,3,"SJ78-4F29 Before",ID).await;
+            client.send("f UID FETCH 2:4 (FLAGS BODY.PEEK[] BODY.PEEK[2] RFC822.SIZE)\r\n").await;
+            for (seq,uid,flags) in [(1,2,r"\Draft"),(2,3,r"\Seen \Flagged"),(3,4,"")] {
+                client.expect("original bytes and attachment", &format!(
+                    "* {seq} FETCH (UID {uid} FLAGS ({flags}) BODY[] {{{0}}}\r\n{RAW} BODY[2] {{4}}\r\nb25l RFC822.SIZE {0})", RAW.len()
+                )).await;
+            }
+            client.expect("raw", "f OK FETCH completed").await;
+            let rows = owner.query(
+                "SELECT t.name,mt.imap_uid,m.id,m.message_id,m.imap_append_message_id,
+                        m.raw_ref,m.thread_id,m.body_text,m.size_bytes,m.is_read,m.is_flagged,m.is_draft,
+                        get_tag_id('Dup',m.mailbox_id),get_tag_id('Empty',m.mailbox_id)
+                   FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+                   JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
+                  WHERE m.mailbox_id=9345021 AND mt.is_primary AND t.name IN ('Dup','Empty')
+                  ORDER BY t.name,mt.imap_uid", &[],
+            ).await.unwrap();
+            let expected = [
+                ("Dup",2,1,12usize,true,false), ("Dup",4,3,12,false,false),
+                ("Empty",2,1,13,false,true), ("Empty",3,1,12,true,false), ("Empty",4,3,12,false,false),
+            ];
+            assert_eq!(rows.len(), expected.len());
+            let mut ids = std::collections::HashSet::new();
+            for (row,(folder,uid,next,source,seen,draft)) in rows.iter().zip(expected) {
+                let source_tag: i64 = row.get(source);
+                let reference = format!("append-9345021-{source_tag}-{next}");
+                assert_eq!(row.get::<_, &str>(0), folder);
+                assert_eq!(row.get::<_, i64>(1), uid);
+                assert!(ids.insert(row.get::<_, i64>(2)));
+                assert_eq!(row.get::<_, &str>(3), format!("<append-{next}@setjoin.local>"));
+                assert_eq!(row.get::<_, &str>(4), ID);
+                assert_eq!(row.get::<_, &str>(5), reference);
+                assert_eq!(row.get::<_, &str>(6), reference);
+                assert_eq!(row.get::<_, &str>(7), RAW);
+                assert_eq!(row.get::<_, i64>(8), RAW.len() as i64);
+                assert_eq!(row.get::<_, bool>(9), seen);
+                assert_eq!(row.get::<_, bool>(10), seen);
+                assert_eq!(row.get::<_, bool>(11), draft);
+            }
+            let mb = owner.query_one(
+                "SELECT used_bytes,jmap_email_state,jmap_tag_state FROM mailboxes WHERE id=9345021 AND user_id=9345011", &[],
+            ).await.unwrap();
+            assert_eq!(mb.get::<_, i64>(0),5*RAW.len() as i64);
+            assert_eq!((mb.get::<_,i64>(1),mb.get::<_,i64>(2)),(5,5));
 
-        // A pre-upgrade row can contain a valid wire ID but have no projection.
-        // Never derive one by searching body_text during a read or a COPY.
-        assert_eq!(owner.execute(
-            "UPDATE messages SET imap_append_message_id=NULL WHERE mailbox_id=9345021 AND id=$1",
-            &[&rows[2].get::<_,i64>(2)],
-        ).await.unwrap(),1);
-        search_id(client,true,ID,"* SEARCH 3 4").await;
-        search_id(client,true,"<append-1@setjoin.local>","* SEARCH 2").await;
-        expect_envelope_id(owner,client,"Empty",1,2,"SJ78-4F29 Before","<append-1@setjoin.local>").await;
-        client.send("g UID FETCH 2 BODY.PEEK[]\r\n").await;
-        client.expect("legacy wire", &format!("* 1 FETCH (UID 2 BODY[] {{{}}}\r\n{RAW})",RAW.len())).await;
-        client.expect("wire", "g OK FETCH completed").await;
+            // A pre-upgrade row can contain a valid wire ID but have no projection.
+            // Never derive one by searching body_text during a read or a COPY.
+            assert_eq!(owner.execute(
+                "UPDATE messages SET imap_append_message_id=NULL WHERE mailbox_id=9345021 AND id=$1",
+                &[&rows[2].get::<_,i64>(2)],
+            ).await.unwrap(),1);
+            search_id(client,true,ID,"* SEARCH 3 4").await;
+            search_id(client,true,"<append-1@setjoin.local>","* SEARCH 2").await;
+            expect_envelope_id(owner,client,"Empty",1,2,"SJ78-4F29 Before","<append-1@setjoin.local>").await;
+            client.send("g UID FETCH 2 BODY.PEEK[]\r\n").await;
+            client.expect("legacy wire", &format!("* 1 FETCH (UID 2 BODY[] {{{}}}\r\n{RAW})",RAW.len())).await;
+            client.expect("wire", "g OK FETCH completed").await;
+        }).catch_unwind().await;
+        let expired = expire_append_copies(owner, RAW, ID).await;
+        if let Err(error) = checks {
+            std::panic::resume_unwind(error);
+        }
+        assert_eq!(expired, 2, "both copies must have active default retention before expiry");
     }).await;
+
+    // Exercise the normal teardown and a subsequent session from the same
+    // seed. Neither the prior memberships nor their UID allocations survive.
+    exercise("imap-append-id-replay", None, async |_, client| {
+        client.send("s SELECT Empty\r\n").await;
+        client
+            .expect_all("clean replay", peer::selected("s", false, 0, 6666, 1))
+            .await;
+        search_id(client, true, "<Case.42+tag@Example.test>", "* SEARCH").await;
+        send_literal(
+            client,
+            "Empty",
+            "Message-ID: <Case.42+tag@Example.test>\r\n\r\nreplay",
+        )
+        .await;
+        client.expect("fresh membership", "* 1 EXISTS").await;
+        client
+            .expect("first UID", "a OK [APPENDUID 6666 2] APPEND completed")
+            .await;
+        search_id(client, true, "<Case.42+tag@Example.test>", "* SEARCH 2").await;
+    })
+    .await;
 }
 
 #[tokio::test]
