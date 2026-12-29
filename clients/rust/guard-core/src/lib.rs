@@ -78,13 +78,19 @@ impl GuardCore {
     }
 
     fn check_vault_key(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), GuardError> {
-        match Self::meta_text(tx, "kek_check")? {
-            Some(ct) if matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")) => {
-                Ok(())
-            }
-            None if Self::meta_text(tx, "kek_tier")?.is_none() => Ok(()),
-            _ => Err(GuardError::Crypto("keystore key mismatch".into())),
+        let valid = match Self::meta_text(tx, "kek_check")? {
+            Some(ct) => matches!(db::store::dec_text(&self.key, &ct).as_deref(), Ok("ok")),
+            None => !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN
+                 ('kek_tier','kek_wrapped','kek_bio_wrapped','kek_domain_wrapped'))",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?,
+        };
+        if !valid {
+            return Err(GuardError::Crypto("keystore key mismatch".into()));
         }
+        Ok(())
     }
 
     fn meta_text(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -322,14 +328,33 @@ impl GuardCore {
         alias.len() == 32 && alias.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
+    fn decode_wrap(encoded: &str) -> Result<Vec<u8>, GuardError> {
+        if encoded.is_empty() {
+            return Err(GuardError::Crypto("empty key wrap".into()));
+        }
+        hex::decode(encoded).map_err(|e| GuardError::Crypto(e.to_string()))
+    }
+
+    fn recovery_wrap(encoded: Option<&str>) -> Result<Vec<u8>, GuardError> {
+        let encoded = encoded.ok_or_else(|| GuardError::Crypto("no device recovery wrap".into()))?;
+        Self::decode_wrap(encoded)
+    }
+
     /// Stable per-vault id (random, persisted in meta on first read) — the
     /// SecureStore alias. NOT hash(db_path): container paths move on restore.
     pub fn vault_alias(&self) -> Result<String, GuardError> {
+        self.resolve_alias(false)
+    }
+
+    fn resolve_alias(&self, require_recovery: bool) -> Result<String, GuardError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
         let tx = self.active_transaction(&conn)?;
+        if require_recovery {
+            Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
+        }
         if let Some(v) = Self::meta_text(&tx, "vault_id")? {
             if !Self::valid_alias(&v) {
                 return Err(GuardError::Crypto("bad vault alias".into()));
@@ -410,49 +435,33 @@ impl GuardCore {
                 if !Self::valid_alias(&alias) {
                     return Err(GuardError::Crypto("bad vault alias".into()));
                 }
-                let decode = |h: &str| {
-                    if h.is_empty() {
-                        return Err(GuardError::Crypto("empty key wrap".into()));
-                    }
-                    hex::decode(h).map_err(|e| GuardError::Crypto(e.to_string()))
-                };
                 let mut fell_back = false;
                 let key = match tier {
-                    KeyTier::Biometric => match bio_hex.as_deref() {
-                        // biometric wrap present: try it, fall back to the always-present device wrap
-                        Some(bio) => {
-                            match store.unwrap(&alias, &decode(bio)?, KeyTier::Biometric, reason) {
-                                Ok(k) => Zeroizing::new(k),
-                                Err(S::Invalidated) | Err(S::Unavailable) => {
-                                    // design B: device-unlock fallback
-                                    fell_back = true;
-                                    let dev = device_hex.as_ref().ok_or_else(|| {
-                                        GuardError::Crypto("no device recovery wrap".into())
-                                    })?;
-                                    Zeroizing::new(store.unwrap(
-                                        &alias,
-                                        &decode(dev)?,
-                                        KeyTier::DeviceUnlock,
-                                        reason,
-                                    )?)
-                                }
-                                Err(e) => return Err(e.into()), // Cancelled → BiometricCancelled
-                            }
-                        }
-                        // tier says biometric but the bio wrap is gone: recover via the device wrap (#8)
-                        None => {
-                            fell_back = true;
-                            let dev = device_hex.as_ref().ok_or_else(|| {
-                                GuardError::Crypto("no device recovery wrap".into())
-                            })?;
-                            Zeroizing::new(store.unwrap(
+                    KeyTier::Biometric => {
+                        let recovery = Self::recovery_wrap(device_hex.as_deref())?;
+                        let biometric = match bio_hex.as_deref() {
+                            Some(bio) => store.unwrap(
                                 &alias,
-                                &decode(dev)?,
-                                KeyTier::DeviceUnlock,
+                                &Self::decode_wrap(bio)?,
+                                KeyTier::Biometric,
                                 reason,
-                            )?)
+                            ),
+                            None => Err(S::Invalidated),
+                        };
+                        match biometric {
+                            Ok(k) => Zeroizing::new(k),
+                            Err(S::Invalidated) | Err(S::Unavailable) => {
+                                fell_back = true;
+                                Zeroizing::new(store.unwrap(
+                                    &alias,
+                                    &recovery,
+                                    KeyTier::DeviceUnlock,
+                                    reason,
+                                )?)
+                            }
+                            Err(e) => return Err(e.into()),
                         }
-                    },
+                    }
                     KeyTier::DomainSso => {
                         // domain wrap ONLY — no device fallback (off-domain lockout is the point)
                         let dom = domain_hex.as_ref().ok_or_else(|| {
@@ -460,7 +469,7 @@ impl GuardCore {
                         })?;
                         Zeroizing::new(store.unwrap(
                             &alias,
-                            &decode(dom)?,
+                            &Self::decode_wrap(dom)?,
                             KeyTier::DomainSso,
                             reason,
                         )?) // Unavailable off-domain → SecureStoreUnavailable, NOT re-provision
@@ -471,7 +480,7 @@ impl GuardCore {
                             .ok_or_else(|| GuardError::Crypto("no device wrap".into()))?;
                         Zeroizing::new(store.unwrap(
                             &alias,
-                            &decode(dev)?,
+                            &Self::decode_wrap(dev)?,
                             KeyTier::DeviceUnlock,
                             reason,
                         )?)
@@ -695,7 +704,7 @@ impl GuardCore {
         if !store.available(tier) {
             return Err(GuardError::SecureStoreUnavailable);
         }
-        let alias = self.vault_alias()?;
+        let alias = self.resolve_alias(tier == KeyTier::Biometric)?;
         let blob = store.wrap(&alias, &self.key, tier)?;
         let conn = self
             .conn
@@ -715,9 +724,7 @@ impl GuardCore {
         Self::persist_wrapped_key(&tx, tier, &blob)?;
         match tier {
             KeyTier::Biometric => {
-                if Self::meta_text(&tx, "kek_wrapped")?.is_none() {
-                    return Err(GuardError::Crypto("no device recovery wrap".into()));
-                }
+                Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
             }
             KeyTier::DeviceUnlock => {
                 tx.execute(
