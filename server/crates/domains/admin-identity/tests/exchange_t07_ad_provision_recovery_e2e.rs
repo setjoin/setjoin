@@ -65,6 +65,34 @@ fn ad_reconciliation_requires_an_immutable_subject_and_protected_transport() {
 }
 
 #[test]
+fn directory_source_rejects_fields_the_runtime_cannot_decode() {
+    for kind in ["ad", "ldap"] {
+        let mut source = ad_source("objectGUID");
+        source["spec"]["type"] = json!(kind);
+        for (field, text) in [
+            ("bindDN", "CN=Reader,DC=example,DC=test"),
+            ("userFilter", "(objectClass=person)"),
+            ("groupFilter", "(objectClass=group)"),
+        ] {
+            for bad in [json!(false), json!(1), json!([]), json!({})] {
+                source["spec"][field] = bad;
+                assert!(matches!(
+                    idv2_source::validate(&source.to_string()),
+                    Validation::Refuse(reason) if reason.contains(field)
+                ));
+            }
+            for valid in [Value::Null, json!(text)] {
+                source["spec"][field] = valid;
+                assert!(matches!(
+                    idv2_source::validate(&source.to_string()),
+                    Validation::Valid(_)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn source_apply_bounds_the_whole_body_and_rejects_ambiguous_retry_keys() {
     let key = "70000000-0000-4000-8000-000000000017";
     let fields = &["document", "reason", "idempotencyKey"];

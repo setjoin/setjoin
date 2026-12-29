@@ -111,6 +111,7 @@ impl Default for Opts {
 struct World {
     c: tokio_postgres::Client,
     srv: Server,
+    native: Arc<AuthServer>,
     old: Vec<(&'static str, Option<bool>)>,
     accounts: Vec<fixture::Account>,
     /// admin_audit_log is append-only: rows from earlier runs stay, so each world counts
@@ -173,7 +174,7 @@ impl World {
             }
             None => AuthServer::load(exec, config).await?,
         });
-        let srv = auth_server(native).await;
+        let srv = auth_server(native.clone()).await;
         let audit_base: i64 = c
             .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
             .await?
@@ -181,6 +182,7 @@ impl World {
         Ok(Self {
             c,
             srv,
+            native,
             old,
             accounts: Vec::new(),
             audit_base,
@@ -213,6 +215,7 @@ impl World {
         // A failed test body can leave a transaction open on this connection.
         let _ = self.c.batch_execute("ROLLBACK").await;
         self.srv.close().await;
+        drop(self.native);
         self.c
             .execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
             .await?;
@@ -939,6 +942,8 @@ async fn link_nameid(through_gateway: bool) {
 
 #[tokio::test]
 async fn malformed_oversized_and_ambiguous_posts_are_refused() {
+    use http_body_util::{BodyExt, Limited};
+
     let _serial = SERIAL.lock().await;
     let w = World::start(Opts::default()).await.unwrap();
     let result = async {
@@ -955,6 +960,15 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
             w.audit().await?,
             ["saml.acs.malformed", "saml.acs.malformed"]
         );
+        let interrupted = Limited::new(setjoin_auth::body("SAMLResponse="), 0)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .boxed();
+        let post = hyper::Request::post(acs_path())
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(interrupted)?;
+        let rejected = w.native.handle(post).await;
+        assert_eq!(rejected.status(), 400);
+        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 3]);
         let r = request(w.srv.addr, "POST", &acs_path(), "SAMLResponse=".into(), &h).await?;
         assert_eq!(r.0, 400);
         let r = request(
@@ -993,10 +1007,9 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
         let r = request(w.srv.addr, "GET", &acs_path(), String::new(), &[]).await?;
         assert_eq!(r.0, 405);
         let audit = w.audit().await?;
-        assert!(
-            audit.iter().all(|a| a.starts_with("saml.acs.")) && audit.len() >= 8,
-            "{audit:?}"
-        );
+        assert_eq!(audit.len(), 9);
+        assert_eq!(audit[..7], ["saml.acs.malformed"; 7]);
+        assert_eq!(audit[7..], ["saml.acs.oversize"; 2]);
         Ok::<_, Err>(())
     }
     .await;

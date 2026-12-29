@@ -85,29 +85,14 @@ fn signed(value: AnyRef<'_>) -> Result<i64> {
         .decode_as::<i64>()
         .map_err(|_| ())
 }
-fn bits(value: AnyRef<'_>) -> Result<Vec<u8>> {
+fn bits(value: AnyRef<'_>) -> Result<BitStringRef<'_>> {
     let bitstring = value.decode_as::<BitStringRef>().map_err(|_| ())?;
     let unused = bitstring.unused_bits();
     let bytes = bitstring.raw_bytes();
     if unused != 0 && bytes.last().is_some_and(|b| b & ((1 << unused) - 1) != 0) {
         return Err(());
     }
-    // Go's BitString.RightAlign on an already decoded, canonical public value.
-    if unused == 0 {
-        return Ok(bytes.to_vec());
-    }
-    Ok(bytes
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            (b >> unused)
-                | if i == 0 {
-                    0
-                } else {
-                    bytes[i - 1] << (8 - unused)
-                }
-        })
-        .collect())
+    Ok(bitstring)
 }
 fn algorithm(mut input: &[u8]) -> Result<(String, Option<AnyRef<'_>>)> {
     let name = oid(&mut input)?;
@@ -179,7 +164,7 @@ pub fn common_name(name: &X509Name<'_>) -> String {
 }
 fn public_key(mut input: &[u8]) -> Result<()> {
     let (algorithm, params) = algorithm(tagged(&mut input, Tag::Sequence)?.value())?;
-    let key = bits(tagged(&mut input, Tag::BitString)?)?;
+    let key = bits(tagged(&mut input, Tag::BitString)?)?.as_bytes();
     if !input.is_empty() {
         return Err(());
     }
@@ -188,7 +173,7 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             if params.is_none_or(|p| p.tag() != Tag::Null || !p.value().is_empty()) {
                 return Err(());
             }
-            let mut data = key.as_slice();
+            let mut data = key.ok_or(())?;
             let mut fields = tagged(&mut data, Tag::Sequence)?.value();
             integer(tagged(&mut fields, Tag::Integer)?, true)?;
             if signed(tagged(&mut fields, Tag::Integer)?)? <= 0
@@ -199,6 +184,7 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             }
         }
         "1.2.840.10045.2.1" => {
+            let key = key.ok_or(())?;
             let params = params.ok_or(())?;
             if params.tag() != Tag::ObjectIdentifier {
                 return Err(());
@@ -210,10 +196,10 @@ fn public_key(mut input: &[u8]) -> Result<()> {
                 return Err(());
             }
             let valid = match curve.as_str() {
-                "1.3.132.0.33" => p224::PublicKey::from_sec1_bytes(&key).is_ok(),
-                "1.2.840.10045.3.1.7" => p256::PublicKey::from_sec1_bytes(&key).is_ok(),
-                "1.3.132.0.34" => p384::PublicKey::from_sec1_bytes(&key).is_ok(),
-                "1.3.132.0.35" => p521::PublicKey::from_sec1_bytes(&key).is_ok(),
+                "1.3.132.0.33" => p224::PublicKey::from_sec1_bytes(key).is_ok(),
+                "1.2.840.10045.3.1.7" => p256::PublicKey::from_sec1_bytes(key).is_ok(),
+                "1.3.132.0.34" => p384::PublicKey::from_sec1_bytes(key).is_ok(),
+                "1.3.132.0.35" => p521::PublicKey::from_sec1_bytes(key).is_ok(),
                 _ => false,
             };
             if !valid {
@@ -221,12 +207,12 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             }
         }
         "1.3.101.112" | "1.3.101.110" => {
-            if params.is_some() || key.len() != 32 {
+            if params.is_some() || key.ok_or(())?.len() != 32 {
                 return Err(());
             }
         }
         "1.2.840.10040.4.1" => {
-            let mut value = key.as_slice();
+            let mut value = key.ok_or(())?;
             integer(tagged(&mut value, Tag::Integer)?, true)?;
             let p = params.ok_or(())?;
             if p.tag() != Tag::Sequence {
@@ -272,6 +258,9 @@ fn uri(value: &str) -> Result<()> {
 }
 fn alternatives(mut input: &[u8]) -> Result<()> {
     let mut values = tagged(&mut input, Tag::Sequence)?.value();
+    if !input.is_empty() {
+        return Err(());
+    }
     while !values.is_empty() {
         let value = take(&mut values)?;
         match value.tag() {
@@ -498,12 +487,19 @@ fn profile(der: &[u8]) -> Result<()> {
     name(tagged(&mut tbs, Tag::Sequence)?.value())?;
     let mut validity = tagged(&mut tbs, Tag::Sequence)?.value();
     for _ in 0..2 {
-        if !matches!(
-            take(&mut validity)?.tag(),
-            Tag::UtcTime | Tag::GeneralizedTime
-        ) {
+        let time = take(&mut validity)?;
+        let digits = match time.tag() {
+            Tag::UtcTime => 12,
+            Tag::GeneralizedTime => 14,
+            _ => return Err(()),
+        };
+        let value = time.value().strip_suffix(b"Z").ok_or(())?;
+        if value.len() != digits || !value.iter().all(u8::is_ascii_digit) {
             return Err(());
         }
+    }
+    if !validity.is_empty() {
+        return Err(());
     }
     name(tagged(&mut tbs, Tag::Sequence)?.value())?;
     public_key(tagged(&mut tbs, Tag::Sequence)?.value())?;
@@ -533,6 +529,9 @@ fn profile(der: &[u8]) -> Result<()> {
                     critical,
                     tagged(&mut fields, Tag::OctetString)?.value(),
                 )?;
+                if !fields.is_empty() {
+                    return Err(());
+                }
             }
         }
     }

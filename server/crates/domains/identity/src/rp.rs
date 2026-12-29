@@ -487,10 +487,14 @@ impl Provider {
 
         let mut url =
             url::Url::parse(&self.discovery.authorization_endpoint).map_err(|e| e.to_string())?;
+        if url.fragment().is_some() {
+            return Err("invalid OIDC authorization endpoint".into());
+        }
         let mut pairs: Vec<(String, String)> = url
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
+        let endpoint_len = pairs.len();
         pairs.push(("response_type".into(), "code".into()));
         pairs.push(("client_id".into(), self.config.client_id.clone()));
         pairs.push(("state".into(), state.clone()));
@@ -500,6 +504,13 @@ impl Provider {
         pairs.push(("code_challenge_method".into(), "S256".into()));
         if !self.config.redirect_url.is_empty() {
             pairs.push(("redirect_uri".into(), self.config.redirect_url.clone()));
+        }
+        let (endpoint, request) = pairs.split_at(endpoint_len);
+        if endpoint
+            .iter()
+            .any(|(name, _)| request.iter().any(|(key, _)| key == name))
+        {
+            return Err("duplicate OIDC authorization parameter".into());
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         let query = form_urlencoded::Serializer::new(String::new())
@@ -1277,6 +1288,22 @@ mod wave5b_tests {
             transport: Transport(http),
             keys: tokio::sync::Mutex::new(Vec::new()),
             auth_style: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    #[test]
+    fn authorization_preserves_routing_parameters_and_rejects_conflicting_endpoints() {
+        let http = StubHttp::new(|_| http::Response::new(Vec::new()));
+        let mut provider = provider_with(http, vec![Alg::Rs256], base_config());
+        let endpoint = "https://idp.example.test/authorize";
+        provider.discovery.authorization_endpoint = format!("{endpoint}?tenant=a%2Fb");
+        let auth = provider.authorization().unwrap();
+        let url = url::Url::parse(&auth.url).unwrap();
+        assert!(url.query_pairs().any(|(k, v)| k == "tenant" && v == "a/b"));
+
+        for suffix in ["?client_id=client-1", "?tenant=a&st%61te=x", "#fragment"] {
+            provider.discovery.authorization_endpoint = format!("{endpoint}{suffix}");
+            assert!(provider.authorization().is_err(), "{suffix}");
         }
     }
 

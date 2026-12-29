@@ -856,6 +856,9 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
             if !client.public&&get("code_challenge").is_empty(){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
             if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().and_then(|k|k.verify(get("id_token_hint"))).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
             if !get("request").is_empty(){return fail("request_not_supported","");}
+            if !get("request_uri").is_empty() {
+                return fail("request_uri_not_supported", "");
+            }
             // #306: prompt=none must never redirect to an interactive login/consent handoff.
             if get("prompt").split(' ').any(|p|p=="none") {
                 let session=match self.totp_session(&req){

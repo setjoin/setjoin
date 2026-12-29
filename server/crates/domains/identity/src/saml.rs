@@ -500,12 +500,12 @@ impl Registration {
             .map(|s| format!("{s}&"))
             .unwrap_or_default();
         let signed = format!(
-            "{prefix}SAMLRequest={}&RelayState={relay}&SigAlg={}",
+            "SAMLRequest={}&RelayState={relay}&SigAlg={}",
             encoded(&STANDARD.encode(data)),
             encoded(RSA_SHA256)
         );
         destination.set_query(Some(&format!(
-            "{signed}&Signature={}",
+            "{prefix}{signed}&Signature={}",
             encoded(&STANDARD.encode(self.key.sign(signed.as_bytes())?))
         )));
         Ok(Authorization {
@@ -896,6 +896,32 @@ mod tests {
             mappings: Vec::new(),
         };
         (reg, public)
+    }
+
+    #[test]
+    fn redirect_preserves_destination_query_but_signs_only_binding_fields() {
+        let (mut reg, public) = test_registration(
+            "https://idp.example.test/sso?tenant=a%2Fb&locale=en",
+            "https://auth.example.test/acs",
+            "https://auth.example.test/metadata",
+        );
+        reg.binding = REDIRECT.into();
+        let auth = reg.authorization("/apps", "login", None).unwrap();
+        let url = url::Url::parse(&auth.location).unwrap();
+        let query = url.query().unwrap();
+        let binding = query.strip_prefix("tenant=a%2Fb&locale=en&").unwrap();
+        let (signed, _) = binding.split_once("&Signature=").unwrap();
+        assert!(signed.starts_with("SAMLRequest="));
+        assert!(signed.contains("&RelayState="));
+        assert!(signed.ends_with(&format!("&SigAlg={}", encoded(RSA_SHA256))));
+        let (_, signature) = url.query_pairs().last().unwrap();
+        let signature = STANDARD.decode(signature.as_bytes()).unwrap();
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            &public,
+        )
+        .verify(signed.as_bytes(), &signature)
+        .unwrap();
     }
 
     #[test]

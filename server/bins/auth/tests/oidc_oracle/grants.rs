@@ -349,6 +349,9 @@ async fn authorize_case(env: &Env, kind: &str) -> Result<(), Err> {
     if kind == "request-object" {
         query.push_str("&request=unsupported-object");
     }
+    if kind == "request-uri" {
+        query.push_str("&request_uri=https%3A%2F%2Frp.idfed1.test%2Frequest.jwt");
+    }
     if kind == "loopback" {
         env.c.execute("UPDATE oidc_clients SET redirect_uris=ARRAY['http://127.0.0.1:9999/callback'] WHERE id=$1",&[&CLIENT]).await?;
         query = query.replace(
@@ -399,6 +402,7 @@ async fn authorize_case(env: &Env, kind: &str) -> Result<(), Err> {
         "prompt-none"=>rejection("login_required","user is not authenticated"),
         "invalid-hint"=>rejection("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application."),
         "request-object"=>rejection("request_not_supported",""),
+        "request-uri"=>rejection("request_uri_not_supported",""),
         _=>return Err("unknown authorization case".into()),
     };
     exchange.verify(expected)
