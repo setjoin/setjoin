@@ -20,10 +20,14 @@
 	const status = $derived(redactionStatus(evidence));
 
 	function action(id: PdfCommand, disabled: boolean, priority = 0): CommandBarItem {
+		const deleted = page?.deleted;
 		return {
 			id, disabled, priority,
-			label: id === 'toggleDelete' && page?.deleted ? labels.restore : labels[id],
-			onclick: () => onCommand(id)
+			label: id === 'toggleDelete' && deleted ? labels.restore : labels[id],
+			onclick: () => {
+				if (id === 'toggleDelete' && deleted !== page?.deleted) return;
+				onCommand(id);
+			}
 		};
 	}
 
