@@ -60,6 +60,8 @@ const TRANSITION: &str = "erp_migration_batch_transition";
 const GROUP: &str = "erp_consolidation_group_create";
 const POST: &str = "erp_intercompany_elimination_post";
 const TOTALS: &str = "erp_group_consolidation_totals";
+const PARTY_ID: i64 = 9_007_199_254_740_993;
+const LATE_PARTY_ID: i64 = 8;
 
 #[derive(Clone, Copy)]
 struct Fixture {
@@ -132,6 +134,33 @@ impl Fixture {
             ],
         )
         .await?;
+        // Both mappings target real local parties, including the fenced write.
+        tx.query_typed(
+            "INSERT INTO public.erp_parties
+               (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+             VALUES ($1,$2,$3,'P','Alpha One',true,false,'CNY'),
+                    ($1,$2,$4,'Q','Alpha Two',true,false,'CNY')",
+            &[
+                (&tenant, Type::INT8),
+                (&f.a, Type::INT8),
+                (&PARTY_ID, Type::INT8),
+                (&LATE_PARTY_ID, Type::INT8),
+            ],
+        )
+        .await?;
+        // The 503 control posts from A. B must already report in the same
+        // group and currency. The HTTP success case creates its own G pair.
+        tx.query_typed(
+            "INSERT INTO public.erp_consolidation_groups
+               (tenant_id,company_id,group_code,currency_code,owner_user_id)
+             VALUES ($1,$2,'control','CNY',$3)",
+            &[
+                (&tenant, Type::INT8),
+                (&f.b, Type::INT8),
+                (&f.admin_b, Type::INT8),
+            ],
+        )
+        .await?;
         tx.commit().await?;
         Ok(f)
     }
@@ -158,8 +187,13 @@ impl Fixture {
             [scope[0].clone(), scope[1].clone(), (&batch, Type::INT8)];
         let mapping = tx
             .query(
-                "SELECT public.erp_migration_mapping_add($1,$2,$3,'party','original',1)",
-                &batch_scope,
+                "SELECT public.erp_migration_mapping_add($1,$2,$3,'party','original',$4)",
+                &[
+                    scope[0].clone(),
+                    scope[1].clone(),
+                    (&batch, Type::INT8),
+                    (&PARTY_ID, Type::INT8),
+                ],
             )
             .await?[0]
             .get(0);
@@ -222,7 +256,34 @@ impl Fixture {
         for sql in [
             "DELETE FROM public.erp_migration_mappings WHERE tenant_id=$1",
             "DELETE FROM public.erp_migration_batches WHERE tenant_id=$1",
-            "DELETE FROM public.erp_consolidation_groups WHERE tenant_id=$1",
+        ] {
+            tx.query_typed(sql, &scope[..1]).await?;
+        }
+        tx.query_typed(
+            "DELETE FROM public.erp_parties
+             WHERE tenant_id=$1 AND company_id=$2 AND party_id IN ($3,$4)",
+            &[
+                (&self.tenant, Type::INT8),
+                (&self.a, Type::INT8),
+                (&PARTY_ID, Type::INT8),
+                (&LATE_PARTY_ID, Type::INT8),
+            ],
+        )
+        .await?;
+        tx.query_typed(
+            "DELETE FROM public.erp_consolidation_groups
+             WHERE tenant_id=$1 AND group_code IN ('control','G')
+               AND ((company_id=$2 AND owner_user_id=$3) OR (company_id=$4 AND owner_user_id=$5))",
+            &[
+                (&self.tenant, Type::INT8),
+                (&self.a, Type::INT8),
+                (&self.admin_a, Type::INT8),
+                (&self.b, Type::INT8),
+                (&self.admin_b, Type::INT8),
+            ],
+        )
+        .await?;
+        for sql in [
             "DELETE FROM public.erp_company_memberships WHERE tenant_id=$1",
             "DELETE FROM public.erp_companies WHERE tenant_id=$1",
             "DELETE FROM public.erp_tenant_settings WHERE tenant_id=$1",
@@ -480,13 +541,13 @@ impl Api {
         let source = json!({"sourceRef":"ledger-import"});
         let batch = self.create(f.admin_a, CREATE, source.clone()).await?;
         self.post(f.admin_a, CREATE, source, 409).await?;
-        let mapping = |legacy: &str, target: &str| {
+        let mapping = |legacy: &str, target: i64| {
             json!({
-                "batchId":batch.to_string(), "entityKind":"party", "legacyId":legacy, "targetId":target
+                "batchId":batch.to_string(), "entityKind":"party", "legacyId":legacy, "targetId":target.to_string()
             })
         };
         let id = self
-            .create(f.admin_a, MAP, mapping("0007", "9007199254740993"))
+            .create(f.admin_a, MAP, mapping("0007", PARTY_ID))
             .await?;
         let change = |state: &str| json!({"batchId":batch.to_string(), "state":state});
         self.post(f.admin_b, TRANSITION, change("frozen"), 403)
@@ -503,7 +564,8 @@ impl Api {
                 Value::Null
             );
             events.push(json!({"event":"migration_batch.transition","id":batch}));
-            self.post(f.admin_a, MAP, mapping("0008", "8"), 403).await?;
+            self.post(f.admin_a, MAP, mapping("0008", LATE_PARTY_ID), 403)
+                .await?;
             let rows = owner
                 .query_typed(
                     "SELECT b.state, b.write_fenced, m.mapping_id, m.legacy_id, m.target_id
@@ -640,7 +702,7 @@ impl Api {
             (
                 f.admin_a,
                 MAP,
-                json!({"batchId":batch.to_string(),"entityKind":"party","legacyId":"P","targetId":"2"}),
+                json!({"batchId":batch.to_string(),"entityKind":"party","legacyId":"P","targetId":LATE_PARTY_ID.to_string()}),
             ),
             (
                 f.admin_a,
@@ -673,7 +735,7 @@ impl Api {
             .map_err(|e| e.message)?;
         let batches = tx
             .query(
-                "SELECT b.batch_id, b.state, b.write_fenced, m.mapping_id
+                "SELECT b.batch_id, b.state, b.write_fenced, m.mapping_id, m.legacy_id, m.target_id
              FROM public.erp_migration_batches b LEFT JOIN public.erp_migration_mappings m
              USING (tenant_id, company_id, batch_id)
              WHERE b.tenant_id=$1 AND b.company_id=$2 AND b.created_by=$3",
@@ -695,6 +757,8 @@ impl Api {
         assert_eq!(batches[0].get::<_, &str>(1), "frozen");
         assert!(batches[0].get::<_, bool>(2));
         assert_eq!(batches[0].get::<_, i64>(3), mapping);
+        assert_eq!(batches[0].get::<_, &str>(4), "original");
+        assert_eq!(batches[0].get::<_, i64>(5), 9_007_199_254_740_993);
         assert_eq!(totals.len(), 1);
         assert_eq!(totals[0].get::<_, &str>(0), "CNY");
         assert_eq!(totals[0].get::<_, &str>(1), "7");

@@ -19,6 +19,8 @@ use std::{
 };
 use tokio_postgres::{Client, NoTls, Transaction};
 
+const OTHER_COMPANY_PARTY: i64 = 9_007_199_254_740_993;
+
 fn skip_or_fail(test: &str, reason: &str) {
     if std::env::var("REQUIRE_DB").as_deref() == Ok("1") {
         panic!("REQUIRE_DB=1 but {test} cannot run: {reason}");
@@ -238,11 +240,29 @@ impl Fixture {
         for sql in [
             "DELETE FROM public.erp_migration_mappings WHERE tenant_id=$1",
             "DELETE FROM public.erp_migration_batches WHERE tenant_id=$1",
-            "DELETE FROM public.erp_consolidation_groups WHERE tenant_id=$1",
             "DELETE FROM public.erp_fixed_assets WHERE tenant_id=$1",
             "DELETE FROM public.erp_payroll_runs WHERE tenant_id=$1",
             "DELETE FROM public.erp_helpdesk_tickets WHERE tenant_id=$1",
             "DELETE FROM public.erp_custom_fields WHERE tenant_id=$1",
+        ] {
+            tx.execute(sql, &[&tenant]).await.unwrap();
+        }
+        tx.execute(
+            "DELETE FROM public.erp_parties WHERE tenant_id=$1
+             AND ((company_id=$2 AND party_id IN (1,2)) OR (company_id=$3 AND party_id=$4))",
+            &[&tenant, &self.a, &self.b, &OTHER_COMPANY_PARTY],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "DELETE FROM public.erp_consolidation_groups
+             WHERE tenant_id=$1 AND company_id IN ($2,$3) AND owner_user_id=$4
+               AND group_code IN ('G','FX')",
+            &[&tenant, &self.a, &self.b, &self.admin.actor().get()],
+        )
+        .await
+        .unwrap();
+        for sql in [
             "DELETE FROM public.erp_company_memberships WHERE tenant_id=$1",
             "DELETE FROM public.erp_companies WHERE tenant_id=$1",
             "DELETE FROM public.erp_tenant_settings WHERE tenant_id=$1",
@@ -280,11 +300,46 @@ fn denied<T>(outcome: CommandOutcome<T, StatementFailure>) {
     assert_eq!(error.message, "ERP access denied");
 }
 
+fn conflict<T>(outcome: CommandOutcome<T, StatementFailure>) {
+    let CommandOutcome::RolledBack(Rejection::Statement(error)) = outcome else {
+        panic!("expected a duplicate to roll back");
+    };
+    assert_eq!(error.sqlstate.as_deref(), Some("23505"));
+}
+
 #[tokio::test]
 async fn migration_write_fence_preserves_staged_mappings() {
     with_fixture("migration_write_fence", async |f| {
+        // Q is a valid local target, so denying it later proves the write fence.
+        f.owner
+            .execute(
+                "INSERT INTO public.erp_parties
+                   (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+                 VALUES ($1,$2,1,'P','Alpha One',true,false,'CNY'),
+                        ($1,$2,2,'Q','Alpha Two',true,false,'CNY'),
+                        ($1,$3,$4,'P','Beta One',true,false,'CNY')",
+                &[&f.tenant, &f.a, &f.b, &OTHER_COMPANY_PARTY],
+            )
+            .await
+            .unwrap();
         let batch = committed(f.admin(f.a).erp_migration_batch_create("import").await);
+        conflict(f.admin(f.a).erp_migration_batch_create("import").await);
+        denied(
+            f.admin(f.a)
+                .erp_migration_mapping_add(batch, "party", "P", OTHER_COMPANY_PARTY)
+                .await,
+        );
+        denied(
+            f.admin(f.a)
+                .erp_migration_batch_transition(batch, "frozen")
+                .await,
+        );
         let mapping = committed(
+            f.admin(f.a)
+                .erp_migration_mapping_add(batch, "party", "P", 1)
+                .await,
+        );
+        conflict(
             f.admin(f.a)
                 .erp_migration_mapping_add(batch, "party", "P", 1)
                 .await,
@@ -327,6 +382,32 @@ async fn migration_write_fence_preserves_staged_mappings() {
                 .erp_migration_batch_transition(batch, "staging")
                 .await,
         );
+        // The denied attempts and duplicate requests must add no success audit.
+        let audit = f
+            .owner
+            .query(
+                "SELECT action, target_id, after_state->>'state' FROM public.admin_audit_log
+                 WHERE user_id=$1 AND after_state->>'tenant_id'=$2::bigint::text
+                   AND after_state->>'company_id'=$3::bigint::text AND action LIKE 'erp.%'
+                 ORDER BY id",
+                &[&f.admin.actor().get(), &f.tenant, &f.a],
+            )
+            .await
+            .unwrap();
+        let events: Vec<(&str, i64, Option<&str>)> = audit
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("erp.migration_batch.create", batch, Some("staging")),
+                ("erp.migration_mapping.add", mapping, None),
+                ("erp.migration_batch.transition", batch, Some("frozen")),
+                ("erp.migration_batch.transition", batch, Some("cutover")),
+                ("erp.migration_batch.transition", batch, Some("rolled_back")),
+            ]
+        );
     })
     .await;
 }
@@ -339,12 +420,38 @@ async fn immutable_eliminations_and_read_only_group_totals() {
                 .erp_consolidation_group_create("G", "CNY")
                 .await,
         );
+        denied(
+            f.admin(f.a)
+                .erp_intercompany_elimination_post(ga, f.b, "A", 30, 30)
+                .await,
+        );
         let gb = committed(
             f.admin(f.b)
                 .erp_consolidation_group_create("G", "CNY")
                 .await,
         );
+        let fx = committed(
+            f.admin(f.a)
+                .erp_consolidation_group_create("FX", "CNY")
+                .await,
+        );
+        committed(
+            f.admin(f.b)
+                .erp_consolidation_group_create("FX", "USD")
+                .await,
+        );
+        // B has the right currency in G and the right code in FX, never both.
+        denied(
+            f.admin(f.a)
+                .erp_intercompany_elimination_post(fx, f.b, "A", 30, 30)
+                .await,
+        );
         let id = committed(
+            f.admin(f.a)
+                .erp_intercompany_elimination_post(ga, f.b, "A", 30, 30)
+                .await,
+        );
+        conflict(
             f.admin(f.a)
                 .erp_intercompany_elimination_post(ga, f.b, "A", 30, 30)
                 .await,
