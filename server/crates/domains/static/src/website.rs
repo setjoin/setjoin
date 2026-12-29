@@ -182,7 +182,7 @@ pub fn choose(asset: &Asset, header: &str, range: bool) -> Option<Representation
                         .trim()
                         .parse::<f64>()
                         .ok()
-                        .filter(|q| !(*q < 0. || *q > 1.))
+                        .filter(|q| (0.0..=1.0).contains(q))
                         .unwrap_or(0.);
                 }
             }

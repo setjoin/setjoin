@@ -399,6 +399,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nan_weight_cannot_select_identity_or_override_a_valid_coding() {
+        let build = Build::new();
+        let site = Website::load(&build.0).unwrap();
+        let with_br = "identity;q=NaN, br";
+        for (header, range) in [
+            ("identity;q=NaN", false),
+            ("*;q=NaN", false),
+            ("*;q=NaN", true),
+            (with_br, true),
+        ] {
+            assert_eq!(
+                open(&site, JS, header, range).unwrap_err(),
+                Rejection::NotAcceptable,
+                "{header}, range={range}"
+            );
+        }
+        assert_eq!(open(&site, JS, with_br, false).unwrap().coding, "br");
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_are_denied_at_startup_and_when_reopening_verified_files() {
