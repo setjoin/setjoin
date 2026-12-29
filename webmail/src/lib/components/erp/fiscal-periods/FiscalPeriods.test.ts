@@ -141,6 +141,34 @@ describe('FiscalPeriods', () => {
 		}
 	);
 
+	it.each([
+		{ patch: { id: 'FY24-Q1B' }, action: 'Start closing' },
+		{ patch: { start: '2024-01-02' }, action: 'Start closing' },
+		{ patch: { end: '2024-03-30' }, action: 'Start closing' },
+		{ patch: { state: 'closing' }, action: 'Close period' },
+		{ patch: { end: '2024-02-31' }, action: null }
+	] as const)('rejects a stale close after an in-place period change %o', async ({ patch, action }) => {
+		const model = { ...period };
+		const component = mount(FiscalPeriods, { target: document.body, props: { ...props, period: model } });
+		try {
+			await tick();
+			await fireEvent.click(screen.getByRole('button', { name: 'Start closing' }));
+			expect(screen.getByRole('list', { name: 'Audit history' })).toHaveTextContent('Open → Closing');
+			Object.assign(model, patch);
+			await fireEvent.click(screen.getByRole('button', { name: 'Close period' }));
+			expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
+			if (action) {
+				expect(screen.getByRole('button', { name: action })).toBeEnabled();
+				expect(screen.getByText(model.id)).toBeInTheDocument();
+			} else {
+				expect(screen.getByRole('status')).toHaveTextContent('Please check the period');
+				expect(screen.queryByRole('button')).toBeNull();
+			}
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('withholds data during a company switch until both period and quotes match', async () => {
 		const view = render(FiscalPeriods, props);
 		await fireEvent.click(screen.getByRole('button'));

@@ -77,6 +77,7 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 			else if (side === 'credit' && account === creditAccount && !hasCredit) hasCredit = true;
 			else if (entry.kind === 'receipt' && account === 'priceVariance' && !hasVariance) hasVariance = true;
 			else return invalid;
+			if (account === 'priceVariance' && amountMinor === 0n) return invalid;
 			if (amountMinor < 0n) balanced = false;
 			if (side === 'debit') {
 				debits += amountMinor;

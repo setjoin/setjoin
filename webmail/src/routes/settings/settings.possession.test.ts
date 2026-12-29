@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 import type { AuthUser } from '$lib/stores/auth';
 
 // Possession scheme v7 §3.1: the /settings general page routes passkey
@@ -220,6 +221,28 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		expect(mocks.setupTOTP).not.toHaveBeenCalled();
 	});
 
+	it('keeps authenticator removal and passkey registration mutually exclusive through reauthentication', async () => {
+		mocks.user.update((user) => user && { ...user, totp_enabled: true });
+		const pending = Promise.withResolvers<void>();
+		mocks.enrollPasskey.mockReturnValueOnce(pending.promise);
+		render(Page);
+		const add = await screen.findByRole('button', { name: 'Add passkey' });
+		await waitFor(() => expect(add).toBeEnabled());
+		const remove = screen.getByRole('button', { name: t('settings.authenticator.disable') });
+		await fireEvent.click(remove);
+		expect(screen.getByTestId('totp-remove-form')).toBeVisible();
+		expect(add).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		expect(add).toBeEnabled();
+
+		await fireEvent.click(add);
+		expect(remove).toBeDisabled();
+		pending.reject(new ReauthRequiredError());
+		await screen.findByLabelText('Authenticator code');
+		expect(remove).toBeDisabled();
+		expect(screen.queryByTestId('totp-remove-form')).toBeNull();
+	});
+
 	it('PASSKEY REGISTRATION: a gated begin opens the handoff, and the fresh proof retries with the token', async () => {
 		mocks.enrollPasskey
 			.mockRejectedValueOnce(new ReauthRequiredError())
@@ -235,6 +258,27 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		// proof rides the gated registration call.
 		await waitFor(() => expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(2, 'tok-1'));
 		expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(1, undefined);
+	});
+
+	it('discards the proof after passkey registration fails so a new attempt starts without it', async () => {
+		mocks.enrollPasskey
+			.mockRejectedValueOnce(new ReauthRequiredError())
+			.mockRejectedValueOnce(new Error('Registration cancelled'))
+			.mockRejectedValueOnce(new ReauthRequiredError());
+		mocks.beginMFAReauth.mockResolvedValueOnce({ reauthToken: 'tok-1', expiresIn: 300 });
+		render(Page);
+		const add = await screen.findByRole('button', { name: 'Add passkey' });
+		await waitFor(() => expect(add).toBeEnabled());
+		await fireEvent.click(add);
+		await fireEvent.input(await screen.findByLabelText('Account password'), { target: { value: 'pw' } });
+		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
+		expect(await screen.findByText(t('settings.passkeys.add_failed'))).toBeVisible();
+		expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(2, 'tok-1');
+		expect(add).toBeEnabled();
+
+		await fireEvent.click(add);
+		expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(3, undefined);
+		expect(await screen.findByTestId('mfa-reauth-form')).toBeVisible();
 	});
 
 	it('TOTP SETUP: reauth_required opens the handoff; the retry mints the pending secret', async () => {

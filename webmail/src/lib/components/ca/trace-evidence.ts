@@ -239,7 +239,10 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	// The display parser drops malformed flags and failure fields before inferring a match.
 	for (const row of value.evaluated) {
 		if (!isRecord(row)) return null;
-		if (row.matched != null && typeof row.matched !== 'boolean') return null;
+		if (row.matched != null) {
+			if (typeof row.matched !== 'boolean') return null;
+			if (matchedPolicyId !== null && row.matched !== (row.policy_id === matchedPolicyId)) return null;
+		}
 		for (const field of [row.first_failed, row.first_failed_key, row.first_failed_detail]) {
 			if (field != null && typeof field !== 'string') return null;
 		}

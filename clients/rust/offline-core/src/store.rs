@@ -201,7 +201,11 @@ pub fn exec(conn: &Connection, sql: &str, params_json: &str) -> Result<u64, Offl
         return Err(rusqlite::Error::ExecuteReturnedResults.into());
     }
     let n = stmt.execute(params_from_iter(params.iter().map(value_to_sql)))?;
-    Ok(n as u64)
+    // SQLite keeps the last DML count across transaction control and DDL.
+    Ok(match first_keyword(sql).as_str() {
+        "INSERT" | "UPDATE" | "DELETE" | "WITH" if !stmt.readonly() => n as u64,
+        _ => 0,
+    })
 }
 
 // ── One-shot schema-initialization gate (med-offcore-sqlguard-001 r2) ────────
@@ -864,6 +868,22 @@ mod sql_guard_tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn exec_transaction_control_does_not_repeat_the_last_write_count() {
+        let c = conn();
+        assert_eq!(exec(&c, "BEGIN", "[]").unwrap(), 0);
+        assert_eq!(exec(&c, "INSERT INTO t0 VALUES (1)", "[]").unwrap(), 1);
+        assert_eq!(exec(&c, "ROLLBACK", "[]").unwrap(), 0);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+
+        assert_eq!(exec(&c, "BEGIN IMMEDIATE", "[]").unwrap(), 0);
+        let sql = "WITH vals(x) AS (VALUES (2), (3)) INSERT INTO t0 SELECT x FROM vals";
+        assert_eq!(exec(&c, sql, "[]").unwrap(), 2);
+        assert_eq!(exec(&c, "COMMIT", "[]").unwrap(), 0);
+        assert_eq!(exec(&c, "CREATE TABLE t1(y)", "[]").unwrap(), 0);
+        assert_eq!(exec(&c, "DELETE FROM t0", "[]").unwrap(), 2);
     }
 
     #[test]

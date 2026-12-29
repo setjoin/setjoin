@@ -147,8 +147,6 @@
 		if (methods.length === 0 && passkeyState === 'ready' && totpEnabled === false) methods.push('password');
 		return methods;
 	});
-	const canEnroll = $derived(!addingPasskey && !totpLoading && !totpSetup.secret && !reauthOpen && reauthMethods.length > 0);
-	const canAddPasskey = $derived(passkeyState === 'ready' && canEnroll);
 
 	// MFA de-enrollment step-up form: password + code (TOTP or recovery) and a
 	// typed confirmation before the server will remove the factor.
@@ -159,6 +157,9 @@
 	const totpRemoveReady = $derived(
 		totpRemovePassword.length > 0 && totpRemoveCode.trim().length > 0 && totpRemoveConfirm === 'REMOVE'
 	);
+	const mfaIdle = $derived(!addingPasskey && !totpLoading && !totpSetup.secret && !reauthOpen && !totpRemoveOpen);
+	const canEnroll = $derived(mfaIdle && reauthMethods.length > 0);
+	const canAddPasskey = $derived(passkeyState === 'ready' && canEnroll);
 
 	let userEmail = $derived($user?.email ?? '');
 
@@ -416,10 +417,10 @@
 			await loadPasskeys();
 		} catch (err) {
 			if (gen !== mfaGeneration) return;
+			heldReauthToken = '';
 			if (err instanceof ReauthRequiredError) {
 				// The re-auth proof is missing, stale, or already consumed:
 				// open the shared handoff for a fresh webauthn.register proof.
-				heldReauthToken = '';
 				reauthOperation = 'webauthn.register';
 				reauthOpen = true;
 				return;
@@ -532,7 +533,7 @@
 	}
 
 	function handleRemoveTOTP() {
-		if (totpEnabled !== true || totpLoading || totpRemoveOpen) return;
+		if (totpEnabled !== true || !mfaIdle) return;
 		resetRemoval();
 		totpRemoveOpen = true;
 	}
@@ -790,7 +791,7 @@
 						{totpLoading ? t('mfa.enroll_setting_up') : t('settings.authenticator.setup')}
 					</Button>
 				{:else if totpEnabled}
-					<Button variant="secondary" size="sm" onclick={handleRemoveTOTP} disabled={totpLoading || totpRemoveOpen}>
+					<Button variant="secondary" size="sm" onclick={handleRemoveTOTP} disabled={!mfaIdle}>
 						{t('settings.authenticator.disable')}
 					</Button>
 				{/if}

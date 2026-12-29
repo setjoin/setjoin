@@ -30,11 +30,12 @@ export interface PreviewStep {
 type Preview = PreviewStep | { readonly ok: false; readonly error: PreviewError };
 
 function hasVisibleText(value: string): boolean {
-	return /[^\s\u2800\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u.test(value);
+	return /[^\s\u2800\p{Cc}\p{Cf}\p{Cs}\p{M}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 export function validScopeId(value: string): boolean {
-	return typeof value === 'string' && value.trim() === value && hasVisibleText(value);
+	return typeof value === 'string' && value.trim() === value &&
+		!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800]/u.test(value) && hasVisibleText(value);
 }
 
 /** The host supplies the active company independently of the records. */
@@ -60,7 +61,7 @@ export function validateParty(companyId: string, party: Party): PartyError | nul
 }
 
 export function validSequence({ series, lastNumber, asOfMs }: DocumentSequence): boolean {
-	return typeof series === 'string' && series.length > 0 && series.trim() === series &&
+	return typeof series === 'string' && hasVisibleText(series) && series.trim() === series &&
 		!/[\u2800\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(series) &&
 		Number.isSafeInteger(lastNumber) && lastNumber >= 0 &&
 		Number.isSafeInteger(asOfMs) && Math.abs(asOfMs) <= 8_640_000_000_000_000;

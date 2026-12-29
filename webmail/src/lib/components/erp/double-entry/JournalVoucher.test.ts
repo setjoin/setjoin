@@ -102,20 +102,23 @@ describe('journal voucher', () => {
 		}
 	);
 
-	it('blocks multiline paste before a single-line field can merge separate values', () => {
+	it.each([
+		['paste', 'clipboardData'],
+		['drop', 'dataTransfer']
+	])('blocks multiline %s before a single-line field can merge separate values', (eventType, property) => {
 		render(JournalVoucher, { props: { ...access, voucher: draft } });
-		function paste(name: string, text: string) {
-			const event = new Event('paste', { bubbles: true, cancelable: true });
-			Object.defineProperty(event, 'clipboardData', {
+		function transfer(name: string, text: string) {
+			const event = new Event(eventType, { bubbles: true, cancelable: true });
+			Object.defineProperty(event, property, {
 				value: { getData: (type: string) => type === 'text/plain' ? text : '' }
 			});
 			field(name).dispatchEvent(event);
 			return event.defaultPrevented;
 		}
-		expect(paste('Debit 1', '1\n25')).toBe(true);
-		expect(paste('Credit 2', '12\r5')).toBe(true);
-		expect(paste('Account 1', '10\r\n01')).toBe(true);
-		expect(paste('Debit 1', '125')).toBe(false);
+		expect(transfer('Debit 1', '1\n25')).toBe(true);
+		expect(transfer('Credit 2', '12\r5')).toBe(true);
+		expect(transfer('Account 1', '10\r\n01')).toBe(true);
+		expect(transfer('Debit 1', '125')).toBe(false);
 	});
 
 	it('withholds malformed postings and clears any selected reversal', async () => {

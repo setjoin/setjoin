@@ -2156,6 +2156,15 @@ fn html_to_text(html: &str) -> String {
     };
     while i < chars.len() {
         if chars[i] == '<' {
+            // Comments can contain both quotes and tag delimiters.
+            if chars[i..].starts_with(&['<', '!', '-', '-']) {
+                i += 4;
+                while i < chars.len() && !chars[i..].starts_with(&['-', '-', '>']) {
+                    i += 1;
+                }
+                i += 3;
+                continue;
+            }
             i += 1;
             // Inline formatting can split a single searchable word. Only
             // separate text across block or line boundaries.
@@ -2165,11 +2174,17 @@ fn html_to_text(html: &str) -> String {
                 .take_while(|c| c.is_ascii_alphanumeric())
                 .collect::<String>()
                 .to_ascii_lowercase();
-            while i < chars.len() && chars[i] != '>' {
+            // A quoted attribute may contain '>' without ending the tag.
+            let mut quote = None;
+            while i < chars.len() {
+                let ch = chars[i];
                 i += 1;
-            }
-            if i < chars.len() {
-                i += 1;
+                match quote {
+                    Some(delimiter) if ch == delimiter => quote = None,
+                    None if matches!(ch, '"' | '\'') => quote = Some(ch),
+                    None if ch == '>' => break,
+                    _ => {}
+                }
             }
             if matches!(
                 tag.as_str(),
@@ -2478,6 +2493,15 @@ mod tests {
         for origin in ["http://[::2]", "http://[::1]:0", "http://[::1]extra"] {
             assert!(make_owner_id_dev_loopback(origin, 7, "101").is_err());
         }
+    }
+
+    #[test]
+    fn html_search_text_excludes_quoted_attributes_and_comments() {
+        assert_eq!(
+            html_to_text(r#"<p>预<b title="it's > hidden">算</b><br title='a " > b'>Q1</p>"#),
+            "预算 Q1"
+        );
+        assert_eq!(html_to_text("bud<!-- don't > index -->get"), "budget");
     }
 
     #[test]

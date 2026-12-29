@@ -2,6 +2,7 @@
 
 <script lang="ts">
     import { onMount, onDestroy } from 'svelte';
+    import { SvelteSet } from 'svelte/reactivity';
     import { Checkbox, Badge, Dialog } from '$lib/components/ui';
     import Icon from '$lib/components/Icon.svelte';
     import { logger } from '$lib/logger';
@@ -220,7 +221,7 @@
                 payload.tls_mode = admin.forms.imap.tlsMode;
             } else if (key === 'ews') {
                 payload.url = admin.forms.ews.url;
-                payload.username = `${admin.forms.ews.domain}\\${admin.forms.ews.user}`;
+                payload.username = admin.ewsUsername();
                 payload.password = admin.forms.ews.password;
             }
             await adminFetch('/admin/migration/test-connection', {
@@ -385,12 +386,23 @@
         return t(`admin.migration_t55.csv.reason.${row.reason ?? 'valid'}`);
     }
 
+    const retryingJobs = new SvelteSet<number>();
+
+    function canRetryJob(id: number) {
+        return admin.jobsPhase === 'ready' && !admin.jobsBusy && !retryingJobs.has(id)
+            && hasPermission($adminPermissions, 'mail.pipeline');
+    }
+
     async function retryJob(id: number) {
+        if (!canRetryJob(id)) return;
+        retryingJobs.add(id);
         try {
             await adminFetch(`/admin/migration/jobs/${id}/retry`, { method: 'POST' });
             await admin.retryJobs();
         } catch (err) {
             logger.error('retry migration job', err);
+        } finally {
+            retryingJobs.delete(id);
         }
     }
 
@@ -1297,7 +1309,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{admin.forms.m3
                                         {#if job.status === 'failed' || job.status === 'cancelled'}
                                             <button type="button" class="btn btn--ghost btn--sm"
                                                     onclick={() => retryJob(job.id)}
-                                                    disabled={!hasPermission($adminPermissions, 'mail.pipeline')}>
+                                                    disabled={!canRetryJob(job.id)}>
                                                 Retry
                                             </button>
                                         {/if}

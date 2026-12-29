@@ -85,8 +85,9 @@
 			.filter(Boolean).join(' · ');
 	});
 
-	function guardPaste(event: ClipboardEvent) {
-		if (lineBreak.test(event.clipboardData?.getData('text/plain') ?? '')) event.preventDefault();
+	function guardTransfer(event: ClipboardEvent | DragEvent) {
+		const data = 'clipboardData' in event ? event.clipboardData : event.dataTransfer;
+		if (lineBreak.test(data?.getData('text/plain') ?? '')) event.preventDefault();
 	}
 
 	function change(index: number, field: keyof VoucherLine, value: string) {
@@ -205,7 +206,7 @@
 							{#each fields as field (field)}
 								{@const amount = field !== 'account'}
 								{@const invalid = issue?.fields.includes(field)}
-								<td class="field" class:amount onpaste={guardPaste}>
+								<td class="field" class:amount onpaste={guardTransfer} ondrop={guardTransfer}>
 									<Input id="{uid}-{field}-{line.key}"
 										aria-label="{copy[field]} {i + 1}"
 										aria-describedby={[

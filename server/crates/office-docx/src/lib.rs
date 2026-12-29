@@ -519,13 +519,7 @@ impl Document {
         if !editable.changed {
             return Ok(self.original.clone());
         }
-        let document_xml = editable.render();
-        if document_xml.len() > self.limits.max_document_xml_bytes {
-            return Err(SaveError::DocumentTooLarge {
-                bytes: document_xml.len(),
-                limit: self.limits.max_document_xml_bytes,
-            });
-        }
+        let document_xml = editable.render(self.limits.max_document_xml_bytes)?;
         package::parse_xml(DOCUMENT_PART, &document_xml)
             .map_err(|error| SaveError::Package(error.to_string()))?;
         save::rewrite_package(&self.original, document_xml.as_bytes(), &self.limits)

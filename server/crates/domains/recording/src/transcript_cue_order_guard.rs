@@ -113,7 +113,7 @@ pub fn validate_transcript_cues(
 
 // Check the original body, including its edges. Reject Unicode format and
 // bidi controls, line separators, default ignorables and blank fillers.
-fn forbidden_char(c: char) -> bool {
+pub(super) fn forbidden_char(c: char) -> bool {
     (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
         || matches!(c,
             '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
