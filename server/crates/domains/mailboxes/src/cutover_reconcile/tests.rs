@@ -221,6 +221,99 @@ fn every_post_mx_acceptance_must_be_recovered_once() {
 }
 
 #[test]
+fn smtp_create_image_missing_or_malformed_second_write_rejects_the_batch() {
+    use CreateImageMismatch::{MissingAfter, ZeroAfter, ZeroObjectId};
+
+    let fixture = Fixture::new(CLEAN, &[NEW, EXTRA]);
+    let destination = [FIRST, SECOND, NEW, EXTRA];
+    let image = EXTRA.image_sha256().unwrap();
+    for (object_id, after, detail) in [
+        (EXTRA.delivery_id, None, MissingAfter),
+        (EXTRA.delivery_id, Some([0; 32]), ZeroAfter),
+        ([0; 16], Some(image), ZeroObjectId),
+    ] {
+        let mut ledger = fixture.fence.records().to_vec();
+        ledger[1].write.object_id = object_id;
+        ledger[1].write.after = after;
+        assert_eq!(
+            check_create_image(&ledger[1].write, EXTRA.delivery_id, image),
+            Err(detail)
+        );
+        let evidence = Evidence {
+            ledger: &ledger,
+            ..fixture.evidence(&destination)
+        };
+        assert_eq!(
+            verify(fixture.version(), &evidence, None),
+            Err(Error::Fence(FenceError::InvalidWrite)),
+            "{detail:?}"
+        );
+    }
+}
+
+#[test]
+fn smtp_create_image_physical_locator_and_digest_cannot_replace_logical_fields() {
+    use sha2::Digest as _;
+    use CreateImageMismatch::{After, ObjectId, ObjectIdAndAfter};
+
+    // SMTP v1 framing with synthetic PostgreSQL record digests, one tag and
+    // three attachment rows. The locator includes the partition timestamp.
+    let locator = Sha256::new()
+        .chain_update(b"setjoin.smtp.locator/v1\0")
+        .chain_update(SCOPE.mailbox_id.to_be_bytes())
+        .chain_update(42_i64.to_be_bytes())
+        .chain_update(123_456_i64.to_be_bytes())
+        .finalize();
+    let physical_id: DeliveryId = locator[..16].try_into().unwrap();
+    let physical_image: Sha256Digest = Sha256::new()
+        .chain_update(b"setjoin.smtp.message/v1\0")
+        .chain_update([51; 32])
+        .chain_update(1_u64.to_be_bytes())
+        .chain_update([52; 32])
+        .chain_update(3_u64.to_be_bytes())
+        .chain_update([53; 32])
+        .chain_update([54; 32])
+        .chain_update([55; 32])
+        .finalize()
+        .into();
+    let logical_id = EXTRA.delivery_id;
+    let logical_image = EXTRA.image_sha256().unwrap();
+    for (object_id, after, expected) in [
+        (logical_id, logical_image, Ok(())),
+        (physical_id, logical_image, Err(ObjectId)),
+        (logical_id, physical_image, Err(After)),
+        (physical_id, physical_image, Err(ObjectIdAndAfter)),
+    ] {
+        // Append through the fence so a broken link cannot mask the mismatch.
+        let mut fixture = Fixture::new(CLEAN, &[NEW]);
+        let write = TargetWrite {
+            operation_id: [77; 16],
+            object_id,
+            after: Some(after),
+            ..fixture.fence.records()[0].write
+        };
+        let detail = check_create_image(&write, logical_id, logical_image);
+        assert_eq!(detail, expected);
+        fixture.fence.append(fixture.version(), write).unwrap();
+        let evidence = Evidence {
+            delta: &[NEW, EXTRA],
+            ..fixture.evidence(&[FIRST, SECOND, NEW, EXTRA])
+        };
+        assert_eq!(
+            verify(fixture.version(), &evidence, None),
+            expected
+                .map(|()| Report {
+                    pre_cutover: 2,
+                    post_cutover: 2,
+                    rollback_permitted: false,
+                })
+                .map_err(|_| Error::LedgerMismatch),
+            "{expected:?}"
+        );
+    }
+}
+
+#[test]
 fn loss_extra_and_both_duplicate_keys_fail_independently() {
     let fixture = Fixture::new(CLEAN, &[NEW]);
     assert_eq!(fixture.check(&[EXTRA, SECOND, NEW]), Err(Error::Missing));
