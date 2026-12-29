@@ -144,12 +144,28 @@ def check_policy_responses(binary, observe):
 
 def check_approval_documents(binary, observe):
     policy = {"name": "Review", "consumerType": "mail.external_send"}
+    for command in (
+        ["ca", "apply"],
+        ["approval", "apply"],
+        ["role", "apply", "--reason", "review"],
+    ):
+        for paths in (["-f", "-", "other.json"], ["-", "--dry-run"]):
+            check(
+                observe(binary, {"args": command + paths, "stdin": "[]"}),
+                code=1,
+                err="Error: expected exactly one policy document\n",
+            )
     for op in ("apply", "diff"):
         args = ["approval", op, "-f", "-"]
         for doc, error in (
             (None, "expected an approval policy array"),
             ([policy, None], "approval policy requires consumerType and name"),
             ([policy, policy], "duplicate approval policy"),
+            ([dict(policy, enabled="true")], "approval policy enabled must be a boolean"),
+            (
+                [dict(policy, requiresApproval=1)],
+                "approval policy requiresApproval must be a boolean",
+            ),
         ):
             check(
                 observe(binary, {"args": args, "stdin": json.dumps(doc)}),
@@ -162,6 +178,20 @@ def check_approval_documents(binary, observe):
             calls=[admin("GET", "approval-policies")],
             code=1,
             err="Error: expected an approval policy array\n",
+        )
+
+    desired = [dict(policy, name="New"), dict(policy, enabled=True)]
+    for live in ([policy], [dict(policy, id=7), dict(policy, name="Other", id=7)]):
+        case = {
+            "args": ["approval", "apply", "-f", "-"],
+            "stdin": json.dumps(desired),
+            "responses": [{"body": json.dumps(live)}],
+        }
+        check(
+            observe(binary, case),
+            calls=[admin("GET", "approval-policies")],
+            code=1,
+            err="Error: invalid or duplicate approval policy ID in list response\n",
         )
 
 
@@ -186,6 +216,37 @@ def check_dane_bounds(binary, observe, cases):
 
 def check_admin_mutations(binary, observe, cases):
     fixtures = {case["name"]: case for case in cases}
+    for command, values, usage in (
+        ("feature set", "feature.demo on", "<key> <on|off>"),
+        ("device policy set", "d1 screen on", "<device_id> <key> <value>"),
+        ("device policy unset", "d1 screen", "<device_id> <key>"),
+        ("policy set", "screen on", "<key> <value>"),
+        ("policy group set", "domain 7 screen on", "<group_type> <group_id> <key> <value>"),
+        ("policy group unset", "domain 7 screen", "<group_type> <group_id> <key>"),
+        ("policy template save", "demo", "<name>"),
+        ("policy template load", "demo", "<name>"),
+    ):
+        args = [*command.split(), *values.split(), "--dry-run"]
+        check(
+            observe(binary, {"args": args}),
+            code=1,
+            err=f"Error: usage: mailctl {command} {usage}\n",
+        )
+    for group, action in (
+        ("quarantine", "release"),
+        ("quarantine", "reject"),
+        ("eap", "delete"),
+        ("ca", "delete"),
+        ("approval", "delete"),
+        ("role", "delete"),
+    ):
+        flags = ["--reason", "operator request"] if group == "role" else []
+        usage = f"usage: mailctl {group} {action} <id>"
+        if flags:
+            usage += " --reason <r>"
+        for target in (["7", *flags, "8"], ["7/8", *flags], ["0", *flags]):
+            args = [group, action, "--yes", *target]
+            check(observe(binary, {"args": args}), code=1, err=f"Error: {usage}\n")
     for args in (
         ["domain", "add", "one.test", "two.test"],
         ["user", "bulk-create", "users.csv", "--dry-run"],

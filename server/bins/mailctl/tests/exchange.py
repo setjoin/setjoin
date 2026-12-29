@@ -155,7 +155,41 @@ def upload(case, got, raw, doc):
 
 def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
+    attest = fixtures["c-exchange-a0-attest"]
+    args = attest["args"]
+    pos = args.index("--kind")
+    for kind in ([], ["--kind", "other"], ["--kind", "decision-use"]):
+        invalid = args[:pos] + kind + args[pos + 2 :]
+        failed(
+            observe(binary, dict(attest, args=invalid)),
+            "invalid receipt kind or decision",
+            files={"receipt.json": None},
+        )
+
+    for action, name, error in (
+        ("validate", "input.json", 'invalid JSON: duplicate JSON key "servers"'),
+        ("report", "input.json", 'invalid JSON: duplicate JSON key "servers"'),
+        ("attest", "report.json", "receipt requires a valid non-importable A0/v0 report"),
+    ):
+        case = fixtures[f"c-exchange-a0-{action}"]
+        raw = case["files"][name]
+        duplicate = raw.replace('"servers": 2', '"servers": 1, "servers": 2')
+        assert duplicate != raw
+        failed(
+            observe(binary, dict(case, files={name: duplicate})),
+            error,
+            files=dict.fromkeys(case.get("capture_files", [])) or None,
+        )
+
+    case = fixtures["c-exchange-preflight"]
+    failed(
+        observe(binary, dict(case, args=[*case["args"], "extra.sja"])),
+        "exchange assess preflight accepts flags only",
+        code=2,
+        files={"config.yaml": None},
+    )
     for action, usage in (
+        ("sample", "--output <new-dir> [--json]"),
         ("inspect", "<bundle.sja> [--json]"),
         ("diagnose", "<bundle.sja> --output <new-file>"),
         ("report", "<bundle.sja> --output <new-dir> [--format html,json] [--inventory <independent-counts.json>]"),
@@ -169,7 +203,31 @@ def check_assessment_boundaries(binary, observe, cases):
             files=dict.fromkeys(case.get("capture_files", [])) or None,
         )
 
+    case = fixtures["c-exchange-collect"]
+    failed(
+        observe(binary, dict(case, args=[*case["args"], "--resume="])),
+        "COLLECT-005: resumable collection is not available in the bounded V1A file-conversion lane; "
+        "rerun the fixed source collector and collect into a new output directory",
+        code=2,
+        files=dict.fromkeys(case["capture_files"]),
+    )
+    case = fixtures["c-exchange-report"]
+    failed(
+        observe(binary, dict(case, args=[*case["args"], "--format", "pdf"])),
+        "usage: mailctl exchange assess report <bundle.sja> --output <new-dir> "
+        "[--format html,json] [--inventory <independent-counts.json>]",
+        code=2,
+        files=dict.fromkeys(case["capture_files"]),
+    )
+    formatted = dict(case, args=[*case["args"], "--format", "html,json"])
+    assess(formatted, observe(binary, formatted))
+
     case = fixtures["c-exchange-import"]
+    failed(
+        observe(binary, dict(case, env={"MAILCTL_TOKEN": ""})),
+        "authenticated operator token required",
+        code=3,
+    )
     prefix = ["exchange", "assess", "import"]
     path = "$HOME/bundle.sja"
     for args in (
@@ -193,6 +251,7 @@ def check_assessment_boundaries(binary, observe, cases):
         ('{"stored":false,"stored":true}', 6, 'duplicate JSON key "stored"'),
         ("null", 10, invalid),
         ("{}", 10, invalid),
+        ('{"error":"storage failed"}', 10, invalid),
         ('{"stored":false}', 10, invalid),
         ('{"stored":"true"}', 10, invalid),
     ):

@@ -22,9 +22,7 @@ pub(super) fn feature(
     args: &[String],
 ) -> Result<(), Failure> {
     if action == "set" {
-        if args.len() < 2 {
-            return Err("usage: mailctl feature set <key> <on|off>".into());
-        }
+        exact_args(args, 2, "usage: mailctl feature set <key> <on|off>")?;
         let (key, val) = (&args[0], &args[1]);
         if val != "on" && val != "off" {
             return Err(format!("value must be 'on' or 'off', got {val:?}").into());
@@ -122,6 +120,12 @@ pub(super) fn need<'a>(args: &'a [String], n: usize, usage: &str) -> Result<&'a 
         Ok(args)
     }
 }
+fn exact_args<'a>(args: &'a [String], n: usize, usage: &str) -> Result<&'a [String], Failure> {
+    if args.len() != n {
+        return Err(usage.into());
+    }
+    Ok(args)
+}
 fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "list" {
         let v = api.request("GET", "/admin/mam/devices", None, true)?;
@@ -174,7 +178,7 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         let id = &a[1];
         match a[0].as_str() {
             "set" => {
-                need(
+                exact_args(
                     a,
                     4,
                     "usage: mailctl device policy set <device_id> <key> <value>",
@@ -187,7 +191,7 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
                 )?;
             }
             "unset" => {
-                need(a, 3, "usage: mailctl device policy unset <device_id> <key>")?;
+                exact_args(a, 3, "usage: mailctl device policy unset <device_id> <key>")?;
                 api.request(
                     "DELETE",
                     &format!("/admin/mam/devices/{id}/policy/{}", a[2]),
@@ -248,7 +252,7 @@ fn policy(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         return Ok(());
     }
     if action == "set" {
-        let a = need(args, 2, "usage: mailctl policy set <key> <value>")?;
+        let a = exact_args(args, 2, "usage: mailctl policy set <key> <value>")?;
         api.request(
             "PUT",
             "/admin/mam/policies",
@@ -269,7 +273,7 @@ fn policy(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
                 o.output(&v["groups"]);
             }
             "set" => {
-                need(
+                exact_args(
                     a,
                     5,
                     "usage: mailctl policy group set <group_type> <group_id> <key> <value>",
@@ -277,7 +281,7 @@ fn policy(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
                 api.request("PUT","/admin/mam/policies/group",Some(serde_json::json!({"group_type":a[1],"group_id":a[2].parse::<i64>().unwrap_or(0),"policies":{&a[3]:&a[4]}})),true)?;
             }
             "unset" => {
-                need(
+                exact_args(
                     a,
                     4,
                     "usage: mailctl policy group unset <group_type> <group_id> <key>",
@@ -340,7 +344,7 @@ fn policy_template(api: &Api, o: &Options, args: &[String]) -> Result<(), Failur
         });
     let dir = base.join("mailctl/templates");
     if a[0] == "save" {
-        let name = &need(a, 2, "usage: mailctl policy template save <name>")?[1];
+        let name = &exact_args(a, 2, "usage: mailctl policy template save <name>")?[1];
         let v = api
             .request("GET", "/admin/mam/policies", None, true)
             .map_err(|e| format!("failed to fetch policies: {e}"))?;
@@ -378,7 +382,7 @@ fn policy_template(api: &Api, o: &Options, args: &[String]) -> Result<(), Failur
         return Ok(());
     }
     if a[0] == "load" {
-        let name = &need(a, 2, "usage: mailctl policy template load <name>")?[1];
+        let name = &exact_args(a, 2, "usage: mailctl policy template load <name>")?[1];
         let path = dir.join(format!("{name}.json"));
         let raw = std::fs::read_to_string(&path).map_err(|e| {
             format!(
@@ -550,7 +554,7 @@ fn quarantine(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(
         return Ok(());
     }
     if action == "release" {
-        let id = &need(args, 1, "usage: mailctl quarantine release <id>")?[0];
+        let id = mutation_id(args, "usage: mailctl quarantine release <id>")?;
         o.confirm(&format!(
             "Release quarantined message {id} to the recipient's inbox"
         ))?;
@@ -564,7 +568,7 @@ fn quarantine(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(
         return Ok(());
     }
     if action == "reject" {
-        let id = &need(args, 1, "usage: mailctl quarantine reject <id>")?[0];
+        let id = mutation_id(args, "usage: mailctl quarantine reject <id>")?;
         o.confirm(&format!(
             "Reject (permanently delete) quarantined message {id}"
         ))?;
@@ -977,6 +981,14 @@ fn mailbox_digest(flags: &crate::flags::Flags, name: &str) -> Result<String, Fai
     Ok(raw.to_ascii_lowercase())
 }
 
+fn mutation_id<'a>(args: &'a [String], usage: &str) -> Result<&'a str, Failure> {
+    let id = &exact_args(args, 1, usage)?[0];
+    if !id.bytes().all(|b| b.is_ascii_digit()) || !id.parse::<i64>().is_ok_and(|n| n > 0) {
+        return Err(usage.into());
+    }
+    Ok(id)
+}
+
 fn positive(raw: &str, name: &str) -> Result<String, Failure> {
     let id = raw
         .parse::<i64>()
@@ -1275,7 +1287,7 @@ fn eap(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fail
         return Ok(());
     }
     if action == "delete" {
-        let id = &need(args, 1, "usage: mailctl eap delete <id>")?[0];
+        let id = mutation_id(args, "usage: mailctl eap delete <id>")?;
         o.confirm(&format!("Delete email address policy {id}"))?;
         api.request("DELETE", &format!("{path}/{id}"), None, false)?;
         println!("Email address policy {id} deleted.");
@@ -1493,7 +1505,7 @@ fn ca(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failu
         return Ok(());
     }
     if action == "delete" {
-        let id = &need(args, 1, "usage: mailctl ca delete <id>")?[0];
+        let id = mutation_id(args, "usage: mailctl ca delete <id>")?;
         o.confirm(&format!("Delete conditional-access policy {id}"))?;
         api.request("DELETE", &format!("{path}/{id}"), None, false)?;
         println!("Policy {id} deleted.");
@@ -1879,6 +1891,9 @@ pub(super) fn read_path(path: &str) -> Result<String, Failure> {
     }
 }
 fn read_document(f: &crate::flags::Flags, read_doc: bool) -> Result<String, Failure> {
+    if f.positional.len() > 1 || (f.set("f") && !f.positional.is_empty()) {
+        return Err("expected exactly one policy document".into());
+    }
     let path = if !f.get("f").is_empty() {
         f.get("f")
     } else {
@@ -2094,7 +2109,7 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
         return Ok(());
     }
     if action == "delete" {
-        let id = &need(args, 1, "usage: mailctl approval delete <id>")?[0];
+        let id = mutation_id(args, "usage: mailctl approval delete <id>")?;
         o.confirm(&format!("Delete approval policy {id}"))?;
         api.request("DELETE", &format!("{path}/{id}"), None, false)?;
         println!("Approval policy {id} deleted.");
@@ -2198,6 +2213,13 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
             serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
         let live = api.request("GET", path, None, true).map_err(ca_exit)?;
         let live = approval_entries(&live)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for policy in live {
+            let id = number(policy, "id");
+            if id <= 0 || !ids.insert(id) {
+                return Err("invalid or duplicate approval policy ID in list response".into());
+            }
+        }
         let mut created = 0;
         let mut updated = 0;
         let mut unchanged = 0;
@@ -2296,6 +2318,11 @@ fn approval_entries(doc: &Value) -> Result<&[Value], Failure> {
     for entry in entries {
         if text(entry, "consumerType").trim().is_empty() || text(entry, "name").trim().is_empty() {
             return Err("approval policy requires consumerType and name".into());
+        }
+        for field in ["enabled", "requiresApproval"] {
+            if entry.get(field).is_some_and(|v| !v.is_boolean()) {
+                return Err(format!("approval policy {field} must be a boolean").into());
+            }
         }
         if !keys.insert(approval_key(entry)) {
             return Err("duplicate approval policy".into());
@@ -2586,11 +2613,13 @@ fn role(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fai
         return Ok(());
     }
     if action == "delete" {
-        let id = need(args, 1, "usage: mailctl role delete <id> --reason <r>")?
-            .first()
-            .filter(|s| !s.starts_with('-'))
-            .ok_or("usage: mailctl role delete <id> --reason <r>")?;
-        let f = crate::flags::parse("role delete", &args[1..], &["reason"], &[], false);
+        let usage = "usage: mailctl role delete <id> --reason <r>";
+        let (target, flags) = args.split_at_checked(1).ok_or(usage)?;
+        let id = mutation_id(target, usage)?;
+        let f = crate::flags::parse("role delete", flags, &["reason"], &[], false);
+        if !f.positional.is_empty() {
+            return Err(usage.into());
+        }
         role_reason(f.get("reason"), "delete")?;
         o.confirm(&format!("Delete role {id}"))?;
         role_request(

@@ -21,7 +21,8 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if !f.positional.is_empty() || f.get("input").is_empty() {
             return Err("usage: exchange-a0 validate --input <collector.json>".into());
         }
-        let (_, digest) = input(f.get("input"))?;
+        let (collector, digest) = input(f.get("input"))?;
+        json(&collector)?;
         println!("Valid non-importable A0/v0 input. SHA-256: {digest}");
         return Ok(());
     }
@@ -87,7 +88,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
                 facts: p.facts,
             });
         }
-        let row_digest = crate::offline::digest(json(&rows).as_bytes());
+        let row_digest = crate::offline::digest(json(&rows)?.as_bytes());
         let report = Report {
             schema_version: "setjoin.exchange.a0.report/v0".into(),
             phase: PHASE.into(),
@@ -137,9 +138,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let kind = f.get("kind");
         let decision = f.get("decision");
-        if (kind == "handling" && !matches!(decision, "accepted" | "rejected"))
-            || (kind == "decision-use" && !matches!(decision, "go" | "no-go" | "defer"))
-        {
+        if !valid_decision(kind, decision) {
             return Err("invalid receipt kind or decision".into());
         }
         if !text(f.get("organization"), 256)
@@ -173,10 +172,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             signature_status: "unsigned_customer_attestation".into(),
             ..Default::default()
         };
-        receipt.receipt_id = crate::offline::digest(json(&receipt).as_bytes());
+        receipt.receipt_id = crate::offline::digest(json(&receipt)?.as_bytes());
         crate::offline::private_new(
             f.get("output"),
-            format!("{}\n", pretty(&receipt)).as_bytes(),
+            format!("{}\n", pretty(&receipt)?).as_bytes(),
         )
         .map_err(|e| format!("create new output {}: {e}", f.get("output")))?;
         println!(
@@ -201,14 +200,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let raw = crate::offline::bounded(f.get("receipt"), 16 << 20)?;
         let mut receipt: Receipt = decode(&raw).map_err(|e| format!("decode A0 receipt: {e}"))?;
-        let valid_decision = (receipt.receipt_kind == "handling"
-            && matches!(receipt.decision.as_str(), "accepted" | "rejected"))
-            || (receipt.receipt_kind == "decision-use"
-                && matches!(receipt.decision.as_str(), "go" | "no-go" | "defer"));
         if receipt.schema_version != "setjoin.exchange.a0.receipt/v0"
             || receipt.importable
             || receipt.signature_status != "unsigned_customer_attestation"
-            || !valid_decision
+            || !valid_decision(&receipt.receipt_kind, &receipt.decision)
             || !crate::identity_checks::hex(&receipt.receipt_id, 64)
             || !crate::identity_checks::hex(&receipt.report_digest, 64)
             || !text(&receipt.organization, 256)
@@ -220,7 +215,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             return Err("invalid A0/v0 receipt fields".into());
         }
         let id = std::mem::take(&mut receipt.receipt_id);
-        let expected = crate::offline::digest(json(&receipt).as_bytes());
+        let expected = crate::offline::digest(json(&receipt)?.as_bytes());
         receipt.receipt_id = id;
         if expected != receipt.receipt_id {
             return Err("A0 receipt ID mismatch".into());
@@ -238,6 +233,13 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         return Ok(());
     }
     Err(format!("unknown exchange-a0 action {action:?} (expected registry, validate, report, attest, or verify-receipt)").into())
+}
+
+fn valid_decision(kind: &str, decision: &str) -> bool {
+    matches!(
+        (kind, decision),
+        ("handling", "accepted" | "rejected") | ("decision-use", "go" | "no-go" | "defer")
+    )
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize, Clone)]
@@ -404,17 +406,17 @@ struct Manifest<'a> {
     row_set_digest: &'a str,
     artifacts: std::collections::BTreeMap<String, String>,
 }
-fn json<T: serde::Serialize>(v: &T) -> String {
-    crate::part_b::compact_json(&serde_json::to_string(v).unwrap())
-        .unwrap()
+fn json<T: serde::Serialize>(v: &T) -> Result<String, Failure> {
+    let raw = serde_json::to_string(v).map_err(|e| format!("encode A0 JSON: {e}"))?;
+    Ok(crate::part_b::compact_json(&raw)?
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+        .replace('\u{2029}', "\\u2029"))
 }
-fn pretty<T: serde::Serialize>(v: &T) -> String {
-    crate::part_b::ordered_pretty(&json(v))
+fn pretty<T: serde::Serialize>(v: &T) -> Result<String, Failure> {
+    Ok(crate::part_b::ordered_pretty(&json(v)?))
 }
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -485,7 +487,7 @@ fn write_report(output: &str, locale: &str, r: &Report, pdf: bool) -> Result<(),
         .mode(0o700)
         .create(&staging.0)
         .map_err(|e| format!("create report staging directory: {e}"))?;
-    let report = format!("{}\n", pretty(r));
+    let report = format!("{}\n", pretty(r)?);
     let html = html(r, locale);
     for (name, data) in [
         ("report.json", report.as_bytes()),
@@ -551,7 +553,7 @@ fn write_report(output: &str, locale: &str, r: &Report, pdf: bool) -> Result<(),
     };
     crate::offline::private_new(
         staging.0.join("manifest.json").to_str().unwrap(),
-        format!("{}\n", pretty(&manifest)).as_bytes(),
+        format!("{}\n", pretty(&manifest)?).as_bytes(),
     )?;
     std::fs::rename(&staging.0, dest).map_err(|e| format!("install report directory: {e}"))?;
     println!(
@@ -638,7 +640,7 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
     if complete != r.complete {
         return Err("report complete count does not match rows".into());
     }
-    if crate::offline::digest(json(&r.rows).as_bytes()) != r.row_set_digest {
+    if crate::offline::digest(json(&r.rows)?.as_bytes()) != r.row_set_digest {
         return Err("report row-set digest mismatch".into());
     }
     if !crate::identity_checks::hex(&r.input_digest, 64) {

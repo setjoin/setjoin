@@ -29,6 +29,9 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             &["json", "offline", "doctor"],
             false,
         );
+        if !f.positional.is_empty() {
+            return Err(Failure::from("exchange assess preflight accepts flags only").exit(2));
+        }
         let registry: Value = serde_json::from_slice(REGISTRY).unwrap();
         let runtime = format!(
             "{}/{}",
@@ -73,7 +76,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     }
     if verb == "sample" {
         let f = crate::flags::parse("exchange assess sample", a, &["output"], &["json"], false);
-        if f.get("output").is_empty() {
+        if !f.positional.is_empty() || f.get("output").is_empty() {
             return Err(Failure::from(
                 "usage: mailctl exchange assess sample --output <new-dir> [--json]",
             )
@@ -179,6 +182,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         );
         let path = bundle_path(path, &f.positional)
             .filter(|_| !f.get("output").is_empty())
+            .filter(|_| !f.set("format") || matches!(f.get("format"), "html,json" | "json,html"))
             .ok_or_else(|| {
                 Failure::from(concat!(
                     "usage: mailctl exchange assess report <bundle.sja> --output <new-dir> ",
@@ -235,7 +239,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if !f.positional.is_empty() || f.get("input").is_empty() || f.get("output").is_empty() {
             return Err(Failure::from("usage: mailctl exchange assess collect --input collector.json --output DIR [--resume checkpoint.json]").exit(2));
         }
-        if !f.get("resume").is_empty() {
+        if f.set("resume") {
             return Err(Failure::from("COLLECT-005: resumable collection is not available in the bounded V1A file-conversion lane; rerun the fixed source collector and collect into a new output directory").exit(2));
         }
         #[derive(Default, serde::Deserialize)]
@@ -316,6 +320,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         let api = crate::client::Api::load()
             .map_err(|e| Failure::from(e).exit(3))?
             .override_server(f.get("server"));
+        api.require_operator_token().map_err(|e| e.exit(3))?;
         let body = json!({"supportCellId":b.support_cell_id,"supportCellDigest":b.support_cell_digest,"registryVersion":b.registry_version,"registryDigest":b.registry_digest,"catalogVersion":b.catalog_version,"collectorVersion":b.collector_version});
         let run = api
             .with_headers(
@@ -359,11 +364,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             .map_err(api_exit)?;
         let artifact: Value =
             crate::offline::strict(&response).map_err(|e| Failure::from(e).exit(6))?;
-        if artifact.as_object().is_none_or(|obj| obj.is_empty())
-            || artifact
-                .get("stored")
-                .is_some_and(|v| v.as_bool() != Some(true))
-        {
+        if artifact.get("stored").and_then(Value::as_bool) != Some(true) {
             return Err(
                 Failure::from("IMPORT-004: server returned an invalid artifact receipt").exit(10),
             );
