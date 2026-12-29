@@ -307,7 +307,17 @@ fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
     let stored = c.encrypt(key, b"1").unwrap();
     let raw = std::str::from_utf8(&stored).unwrap();
     let fields = &raw[1..raw.len() - 1];
-    for duplicate in [r#""format":"other""#, r#""\u0076ersion":2"#] {
+    let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    for duplicate in [
+        r#""format":"other""#,
+        r#""\u0076ersion":2"#,
+        r#""format":null"#,
+        r#""version":true"#,
+        r#""version":-1"#,
+        r#""version":1.0"#,
+        &format!(r#""format":{nested}"#),
+        &format!(r#""version":{{"ignored":{nested}}}"#),
+    ] {
         for record in [
             format!("{{{fields},{duplicate}}}"),
             format!("{{{duplicate},{fields}}}"),
@@ -322,6 +332,9 @@ fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
     for other in [
         r#"{"format":"setjoin-config-secret","version":2}"#,
         r#"{"format":"other","version":1}"#,
+        r#"{"format":["setjoin-config-secret"],"version":1}"#,
+        r#"{"format":"setjoin-config-secret","version":{"version":1}}"#,
+        r#"{"format":"setjoin-config-secret","version":1.0}"#,
         r#"{"format":"setjoin-config-secret","nested":{"version":1}}"#,
         r#"{"format":"setjoin-config-secret","version":1} {}"#,
     ] {

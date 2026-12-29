@@ -281,7 +281,62 @@ pub fn open_column(envelope: &[u8], master: &[u8]) -> Result<Vec<u8>, EnvelopeEr
 /// Identify the record before decoding it. A malformed payload with the correct
 /// discriminator must still go through decryption, never the plain-value path.
 pub fn is_config_secret_envelope(value: &[u8]) -> bool {
-    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    // Skip wrong-shaped candidates without building a recursive JSON value.
+    // A later occurrence of the same field may still match.
+    enum Field {
+        Format,
+        Version,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Field {
+        type Value = bool;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Field {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a configuration discriminator")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<bool, E> {
+            Ok(matches!(self, Self::Format) && value == ENVELOPE_FORMAT)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<bool, E> {
+            Ok(matches!(self, Self::Version) && value == ENVELOPE_VERSION as u64)
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<bool, E> {
+            Ok(matches!(self, Self::Version) && value == ENVELOPE_VERSION)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+            Ok(false)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+            Ok(false)
+        }
+
+        fn visit_unit<E>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<bool, S::Error> {
+            IgnoredAny.visit_seq(seq).map(|_| false)
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<bool, M::Error> {
+            IgnoredAny.visit_map(map).map(|_| false)
+        }
+    }
 
     struct Discriminator;
 
@@ -298,10 +353,8 @@ pub fn is_config_secret_envelope(value: &[u8]) -> bool {
             let mut version = false;
             while let Some(name) = map.next_key::<String>()? {
                 match name.as_str() {
-                    "format" if !format => format = map.next_value::<Value>()? == ENVELOPE_FORMAT,
-                    "version" if !version => {
-                        version = map.next_value::<Value>()? == ENVELOPE_VERSION
-                    }
+                    "format" if !format => format = map.next_value_seed(Field::Format)?,
+                    "version" if !version => version = map.next_value_seed(Field::Version)?,
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
