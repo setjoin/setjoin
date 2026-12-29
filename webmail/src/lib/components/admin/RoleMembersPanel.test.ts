@@ -100,6 +100,31 @@ describe('RoleMembersPanel — admin-protection', () => {
 		expect(adminRemoveMember).not.toHaveBeenCalled();
 	});
 
+	it('withholds member actions when the response identifies a different role', async () => {
+		const { adminGetRole } = await import('$lib/admin/roles');
+		vi.mocked(adminGetRole).mockResolvedValue(makeRoleDetail([MANAGEABLE_MEMBER]));
+		const view = render(RoleMembersPanel, { props: { roleId: 2, canEdit: true } });
+		await view.findByRole('alert');
+		expect(adminGetRole).toHaveBeenCalledWith(2);
+		expect(view.queryByText('Alice')).toBeNull();
+		expect(view.queryByText('Remove')).toBeNull();
+		expect(view.queryByText('Add member')).toBeNull();
+	});
+
+	it('does not offer to remove the same member again after a failed refresh', async () => {
+		const { adminGetRole, adminRemoveMember } = await import('$lib/admin/roles');
+		vi.mocked(adminGetRole)
+			.mockResolvedValueOnce(makeRoleDetail([MANAGEABLE_MEMBER]))
+			.mockRejectedValueOnce(new Error('refresh failed'));
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Remove'));
+		await fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
+		expect(await view.findByRole('alert')).toHaveTextContent('refresh failed');
+		expect(view.queryByText('Alice')).toBeNull();
+		expect(view.queryByText('Remove')).toBeNull();
+		expect(adminRemoveMember).toHaveBeenCalledOnce();
+	});
+
 	it('does not replace current members with a late response for another role', async () => {
 		const { adminGetRole } = await import('$lib/admin/roles');
 		const stale = Promise.withResolvers<ReturnType<typeof makeRoleDetail>>();
@@ -114,6 +139,24 @@ describe('RoleMembersPanel — admin-protection', () => {
 		await tick();
 		expect(view.queryByText('Alice')).toBeNull();
 		expect(view.getByText('Remove')).toBeDisabled();
+	});
+
+	it('keeps a removal pending when the domain labels refresh for the same role', async () => {
+		const { adminGetRole, adminRemoveMember } = await import('$lib/admin/roles');
+		const removal = Promise.withResolvers<void>();
+		vi.mocked(adminGetRole).mockResolvedValue(makeRoleDetail([MANAGEABLE_MEMBER]));
+		vi.mocked(adminRemoveMember).mockReturnValueOnce(removal.promise);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		const remove = await view.findByText('Remove');
+		await fireEvent.click(remove);
+		await fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
+		await view.rerender({ domains: [{ id: 1, name: 'example.com' }] });
+		expect(adminGetRole).toHaveBeenCalledOnce();
+		expect(remove).toBeDisabled();
+		removal.reject(new Error('removal failed'));
+		expect(await view.findByText('removal failed')).toBeInTheDocument();
+		expect(remove).toBeEnabled();
+		expect(adminRemoveMember).toHaveBeenCalledOnce();
 	});
 
 	it('submits one removal and ignores its late failure after changing roles', async () => {

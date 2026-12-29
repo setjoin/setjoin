@@ -250,19 +250,41 @@ describe('payroll run validation', () => {
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
 	});
 
-	it.each(['removes', 'replaces'])('withholds diagnostics if the final slot read %s an earlier row', change => {
+	it.each(['removes', 'replaces', 'redefines'])('withholds diagnostics if the final slot read %s an earlier row', change => {
 		const employees = [{ ...basic, grossFen: -1n }, insured];
 		let reads = 0;
 		Object.defineProperty(employees, 1, {
 			get() {
 				if (++reads === 2) {
 					if (change === 'removes') Reflect.deleteProperty(employees, 0);
-					else employees[0] = { ...basic, companyId: 'company-b' };
+					else if (change === 'redefines') {
+						Object.defineProperty(employees, 0, { get: () => ({ ...basic, companyId: 'company-b' }) });
+					} else employees[0] = { ...basic, companyId: 'company-b' };
 				}
 				return insured;
 			}
 		});
 		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('withholds totals if the final slot read switches the run to a mixed batch', () => {
+		const batch = { ...run, employees: [basic, insured] };
+		let reads = 0;
+		Object.defineProperty(batch.employees, 1, {
+			get() {
+				if (++reads === 2) batch.employees = [{ ...basic, companyId: 'company-b' }, insured];
+				return insured;
+			}
+		});
+		expect(validatePayrollRun(scope, batch)).toStrictEqual({ status: 'unavailable' });
+	});
+
+	it('accepts a stable slot getter without invoking it again during the descriptor check', () => {
+		const employees = [basic, insured];
+		const get = vi.fn(() => basic);
+		Object.defineProperty(employees, 0, { get });
+		expect(validatePayrollRun(scope, { ...run, employees })).toStrictEqual(validatePayrollRun(scope, run));
+		expect(get).toHaveBeenCalledTimes(2);
 	});
 
 	it('rejects a batch truncated during the company checks instead of totaling a partial run', () => {

@@ -76,6 +76,17 @@ describe('Exchange cutover checklist', () => {
 		expect(live).toHaveTextContent('Review complete');
 	});
 
+	it('keeps confirmations only while the same batch and evidence remain in view', async () => {
+		const { rerender } = setup();
+		await complete();
+		await rerender({});
+		expect(status()).toHaveTextContent('Review complete');
+		for (const box of boxes()) expect(box).toBeChecked();
+		await rerender({ evidence: { ...evidence } });
+		expect(status()).toHaveTextContent('0 / 4');
+		for (const box of boxes()) expect(box).not.toBeChecked();
+	});
+
 	it('discards confirmations on a new snapshot and blocks digest changes', async () => {
 		const { rerender } = setup();
 		await complete();

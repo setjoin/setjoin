@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Select, Switch, Button, Spinner, showToast } from '$lib/components/ui';
 	import {
@@ -30,11 +30,22 @@
 		return t(w.unit === 'hr' ? 'admin.jit.dur_hr' : 'admin.jit.dur_min', { n: String(w.n) });
 	}
 
-	onMount(load);
+	const activeRoleId = $derived(roleId);
+	let generation = 0;
+	$effect(() => {
+		const id = activeRoleId;
+		untrack(() => { void load(id); });
+		return () => {
+			generation++;
+			loadedRole = undefined;
+			loading = false;
+			saving = false;
+		};
+	});
 
-	async function load() {
+	async function load(id: number) {
 		if (loading) return;
-		const id = roleId;
+		const request = generation;
 		loading = true;
 		error = '';
 		try {
@@ -42,6 +53,7 @@
 				adminGetActivationPolicy(id),
 				adminGetJitDefaults(),
 			]);
+			if (request !== generation) return;
 			if (!Number.isSafeInteger(policy.maxDurationMinutes) || policy.maxDurationMinutes < 1 ||
 				typeof policy.requireJustification !== 'boolean' ||
 				!Number.isSafeInteger(defaults.defaultMaxDurationMinutes) || defaults.defaultMaxDurationMinutes < 1 ||
@@ -56,9 +68,9 @@
 			defaultRequire = defaults.defaultRequireJustification;
 			loadedRole = id;
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === generation) loading = false;
 		}
 	}
 
@@ -78,6 +90,7 @@
 
 	async function save() {
 		if (loading || saving || loadedRole !== roleId) return;
+		const request = generation;
 		saving = true;
 		error = '';
 		try {
@@ -85,11 +98,11 @@
 				maxDurationMinutes: Number(maxStr),
 				requireJustification,
 			});
-			showToast(t('admin.jit.policy_saved'));
+			if (request === generation) showToast(t('admin.jit.policy_saved'));
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			saving = false;
+			if (request === generation) saving = false;
 		}
 	}
 </script>
@@ -103,7 +116,7 @@
 	{#if loading || (loadedRole === undefined && !error)}
 		<Spinner size={16} label={t('common.loading')} />
 	{:else if loadedRole !== roleId}
-		<Button size="sm" onclick={load}>{t('common.retry')}</Button>
+		<Button size="sm" onclick={() => load(roleId)}>{t('common.retry')}</Button>
 	{:else}
 		<Select label={t('admin.jit.policy_max_window')} {options} bind:value={maxStr} disabled={saving} />
 		<Switch

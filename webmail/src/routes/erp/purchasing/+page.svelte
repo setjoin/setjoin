@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import type { ComponentProps } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import {
 		TradeError, type createV032TradeClient, type PurchaseOrderApproveRequest, type TradeOptions
 	} from '$lib/api/erp/v032Trade';
@@ -94,11 +95,14 @@
 	const check = $derived(candidate?.stillCurrent);
 	const idempotencyKey = $derived(candidate?.idempotencyKey);
 	const poId = $derived(candidate?.poId);
+	const denied = new SvelteMap<AbortSignal, readonly string[]>();
 	const live = $derived.by(() => {
 		if (!tenantId || !activeCompanyId || !send || !grant || !idempotencyKey || !poId) return null;
+		const orderKey = JSON.stringify([tenantId, activeCompanyId, poId]);
+		if (denied.get(grant)?.includes(orderKey)) return null;
 		return {
 			send, request: { tenantId, companyId: activeCompanyId, poId }, idempotencyKey,
-			grant, controller: new AbortController()
+			grant, orderKey, controller: new AbortController()
 		};
 	});
 	let status = $state<'idle' | 'pending' | 'approved' | 'error' | 'stale'>('idle');
@@ -142,8 +146,10 @@
 			});
 			result = 'approved';
 		} catch (error) {
-			const denied = isAccessDenied(error instanceof TradeError ? error.problem : error);
-			result = denied || (error instanceof DOMException && error.name === 'AbortError') ? 'stale' : 'error';
+			if (isAccessDenied(error instanceof TradeError ? error.problem : error)) {
+				if (stillCurrent()) denied.set(scope.grant, [...(denied.get(scope.grant) ?? []), scope.orderKey]);
+				result = 'stale';
+			} else result = error instanceof DOMException && error.name === 'AbortError' ? 'stale' : 'error';
 		}
 		if (signal.aborted || scope !== live) return;
 		status = stillCurrent() ? result : 'stale';

@@ -41,6 +41,8 @@ describe('PdfSet signing order', () => {
 		'blank signer': [{ ...first, signerId: ' ' }],
 		'invisible signer ID': [{ ...first, signerId: '\u200b' }],
 		'invisible next signer name': [first, { ...second, name: '\u200b \u200d' }],
+		'next signer named only with Braille blanks': [first, { ...second, name: '\u2800\u2800' }],
+		'signer ID made of interlinear annotation controls': [{ ...first, signerId: '\ufff9\ufffa\ufffb' }],
 		'skipped signer': [pending, done],
 		'non-UTC time': [{ ...first, signedAt: '2026-12-28T00:15:42' }],
 		'year zero in an HTML time value': [{ ...first, signedAt: '0000-01-01T00:00:00Z' }],
@@ -211,6 +213,7 @@ describe('CompanyTx and linked access', () => {
 
 	it('withholds an invisible document name or a control-only revision even when all revisions match', () => {
 		expect(validateEnvelope(company, { ...envelope, documentName: '\u200b' })).toStrictEqual(denied);
+		expect(validateEnvelope(company, { ...envelope, documentName: '\u2800' })).toStrictEqual(denied);
 		const accessRevision = '\u0085';
 		expect(validateEnvelope({ ...company, accessRevision }, {
 			...envelope, accessRevision, pdf: { ...pdf, accessRevision }

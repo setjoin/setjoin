@@ -71,9 +71,9 @@
 		};
 	});
 
-	function recheckScope(snapshot: typeof match): boolean {
+	function recheckScope({ snapshot, send }: NonNullable<typeof prevKey>): boolean {
 		if (enabled === true && snapshot?.revoked === false && snapshot.companyId === activeCompanyId &&
-			snapshot === match && snapshot === details) return true;
+			snapshot === match && snapshot === details && send === onRequestRelease) return true;
 		// A host getter can change without invalidating the rendered assessment.
 		scopeRevision++;
 		return false;
@@ -83,9 +83,9 @@
 		// A synchronous render during capture can replace the button before this click bubbles.
 		if (!(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return;
 		const assessment = check;
-		const send = onRequestRelease;
 		const key = prevKey;
-		if (!key || !recheckScope(key.snapshot) || assessment !== renderedCheck || send !== key.send) return;
+		if (!key || !recheckScope(key) || assessment !== renderedCheck) return;
+		const send = key.send;
 		const billId = details?.vendorBill.id;
 		if (!assessment?.canRelease || !billId || requestStatus || typeof send !== 'function') return;
 		// A throw can happen after the host accepted the intent. Never replay it here.
@@ -93,10 +93,10 @@
 		try {
 			send(billId);
 		} catch {
-			recheckScope(key.snapshot);
+			recheckScope(key);
 			return;
 		}
-		if (prevKey === key && recheckScope(key.snapshot) && check?.canRelease && onRequestRelease === send) {
+		if (prevKey === key && recheckScope(key) && check?.canRelease) {
 			requestStatus = 'requested';
 		}
 	}

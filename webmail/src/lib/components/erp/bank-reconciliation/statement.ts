@@ -204,7 +204,7 @@ function ofxBody(source: string): string {
 		// Only infer headerless SGML when all required leaves omit their closing tags.
 		return source;
 	}
-	source = source.replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
+	source = source.replace(/<(\/?[\w.]+)[ \t\r\n]*>/g, (_, tag: string) => '<' + tag.toUpperCase() + '>');
 	return source.replace(/<([\w.]+)>([^<]+)/g,
 		(whole: string, tag: string, text: string, offset: number) => {
 			const end = offset + whole.length;

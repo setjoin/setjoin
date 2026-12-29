@@ -9,7 +9,7 @@
 	import { copy as shellCopy } from '$lib/components/erp/shell-gate/copy';
 	import { Button, Card, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { isAccessDenied, ownData as ownValue, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as ownValue, routeEnabled, validLiveScope } from '../ownData';
 
 	type Snapshot = Pick<ComponentProps<typeof BankReconciliationPanel>, 'scope' | 'ledger'>;
 	interface BankingData extends Snapshot {
@@ -41,7 +41,8 @@
 		if (candidate.revoked) return candidate;
 		return scopeFields.every(key => ownValue(candidate, key) !== undefined) ? candidate : null;
 	});
-	const scopeKey = $derived(hasScope(scope) ? JSON.stringify(scopeFields.map(key => scope[key])) : null);
+	const scopeKey = $derived(hasScope(scope) && validLiveScope(scope.tenantId, scope.companyId)
+		? JSON.stringify(scopeFields.map(key => scope[key])) : null);
 	const denied = new SvelteSet<string>();
 	const journalCreate = $derived(ownValue(client, 'journalCreate'));
 	const live = $derived.by(() => {

@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { getAbortSignal, untrack, type ComponentProps } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		TradeError, type createV032TradeClient, type StockMovePostRequest, type TradeOptions
 	} from '$lib/api/erp/v032Trade';
@@ -118,6 +119,7 @@
 	const client = $derived(own(host, 'liveClient'));
 	const grant = $derived(record(currentRecord(own(host, 'moveGrant')), 'companyId', 'actorId', 'canPost', 'revoked'));
 
+	const denied = new SvelteSet<string>();
 	const candidate = $derived.by(() => {
 		const stockMovePost = own(client, 'stockMovePost');
 		if (!client || typeof stockMovePost !== 'function' || !validLiveScope(activeTenantId, activeCompanyId)
@@ -135,15 +137,21 @@
 		const { tenantId, companyId, productId, warehouseId, lotId, moveKind,
 			qtyMilli, unitCostMinor, referenceKey } = request;
 		if (![productId, warehouseId, moveKind, referenceKey].every(identity)) return null;
+		if (lotId !== null && !identity(lotId)) return null;
 		if (![qtyMilli, unitCostMinor].every(isSignedI64)) return null;
 		const payload: StockMovePostRequest = {
 			tenantId, companyId, productId, warehouseId, lotId, moveKind, qtyMilli, unitCostMinor, referenceKey
 		};
 		for (const key of ['poId', 'orderId'] as const) {
-			const value = own(request, key);
+			if (!(key in request)) continue;
+			const desc = Object.getOwnPropertyDescriptor(request, key);
+			if (!desc || !Object.hasOwn(desc, 'value')) return null;
+			const value = request[key];
+			if (value != null && !identity(value)) return null;
 			if (value !== undefined) payload[key] = value;
 		}
-		return { stockMovePost, actorId, identityId, idempotencyKey, request: payload };
+		const key = JSON.stringify([tenantId, companyId, actorId, identityId, idempotencyKey]);
+		return denied.has(key) ? null : { stockMovePost, actorId, identityId, idempotencyKey, request: payload, key };
 	});
 
 	function commandField(request: StockMovePostRequest, key: keyof StockMovePostRequest) {
@@ -203,9 +211,8 @@
 			status = 'posted';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			const expired = (error instanceof DOMException && error.name === 'AbortError')
-				|| isAccessDenied(error instanceof TradeError ? error.problem : error);
-			status = expired ? 'stale' : 'error';
+			if (isAccessDenied(error instanceof TradeError ? error.problem : error)) denied.add(command.key);
+			else status = error instanceof DOMException && error.name === 'AbortError' ? 'stale' : 'error';
 		}
 	}
 </script>

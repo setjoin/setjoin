@@ -113,6 +113,16 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition).not.toHaveBeenCalled();
 	});
 
+	it('withholds a transition when both records agree on an out-of-range tenant ID', () => {
+		const tenantId = '9223372036854775808';
+		const { container } = render(Page, { props: { data: {
+			...data, scope: { ...scope, tenantId }, subscription: { ...subscription, tenantId }
+		} } });
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
 	it('withholds a non-string subscription ID before building the request context', () => {
 		const row = { ...subscription };
 		Reflect.set(row, 'subId', 42n);
@@ -206,6 +216,13 @@ describe('ERP operations live subscription', () => {
 		await rerender({ data: { ...data, subscription: { ...subscription } } });
 		expect(container).not.toHaveTextContent(subscription.subId);
 		expect(screen.queryByRole('button')).toBeNull();
+		const replacement = { subscriptionTransition: vi.fn<ReturnType<typeof createV033OpsCnClient>['subscriptionTransition']>() };
+		await rerender({ data: { ...data, liveClient: replacement } });
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ data: { ...data, liveClient: replacement, scopeKey: 'session-b' } });
+		expect(pause()).toBeEnabled();
+		expect(replacement.subscriptionTransition).not.toHaveBeenCalled();
 		expect(subscriptionTransition).toHaveBeenCalledTimes(1);
 	});
 

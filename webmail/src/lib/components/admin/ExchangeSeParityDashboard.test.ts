@@ -117,6 +117,17 @@ describe('Exchange SE parity dashboard', () => {
 });
 
 describe('MDM override drafts', () => {
+	it('keeps local rule order across assessment refreshes until the rules are replaced', async () => {
+		const onRulesChange = vi.fn();
+		const view = render(Dashboard, { props: { cells, asOf, rules, onRulesChange } });
+		await fireEvent.click(button('Move Mail 16.* up'));
+		await view.rerender({ asOf: '2026-06-02T12:00:00Z' });
+		expect(versions()).toEqual(['16.*', '16.2']);
+		await view.rerender({ rules: [...rules] });
+		expect(versions()).toEqual(['16.2', '16.*']);
+		expect(onRulesChange).toHaveBeenCalledExactlyOnceWith([rules[1], rules[0]]);
+	});
+
 	it('focuses the inline editor, cancels with Escape and discards unsubmitted input', async () => {
 		const onRulesChange = vi.fn();
 		render(Dashboard, { props: { cells, asOf, onRulesChange } });

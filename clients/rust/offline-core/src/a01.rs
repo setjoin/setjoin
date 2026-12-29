@@ -2235,16 +2235,24 @@ fn html_to_text(html: &str) -> String {
         }
         if chars[i] == '&' {
             let mut end = i + 1;
-            while end < chars.len() && end - i <= 8 && chars[end] != ';' {
+            // Keep one leading zero so malformed &#0x41; stays literal.
+            // Nine bytes fit #0 plus seven decimal digits or #x0 plus six hex digits.
+            let mut entity = String::new();
+            while let Some(&ch) = chars.get(end) {
+                if entity.len() == 9 || !(ch.is_ascii_alphanumeric() || ch == '#') {
+                    break;
+                }
+                if ch != '0' || !matches!(entity.as_str(), "#0" | "#x0" | "#X0") {
+                    entity.push(ch);
+                }
                 end += 1;
             }
             if end < chars.len() && chars[end] == ';' {
-                let entity: String = chars[i + 1..end].iter().collect();
                 let decoded = match entity.as_str() {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
+                    "amp" | "AMP" => Some('&'),
+                    "lt" | "LT" => Some('<'),
+                    "gt" | "GT" => Some('>'),
+                    "quot" | "QUOT" => Some('"'),
                     "apos" => Some('\''),
                     "nbsp" => Some(' '),
                     numeric if numeric.starts_with('#') => {
@@ -2517,6 +2525,16 @@ mod tests {
         for origin in ["http://[::2]", "http://[::1]:0", "http://[::1]extra"] {
             assert!(make_owner_id_dev_loopback(origin, 7, "101").is_err());
         }
+    }
+
+    #[test]
+    fn html_search_text_decodes_uppercase_and_zero_padded_references_once() {
+        assert_eq!(
+            html_to_text("R&AMP;D &LT;&QUOT;&#00000049;&#x0000672C;&QUOT;&GT;"),
+            r#"R&D <"1本">"#
+        );
+        assert_eq!(html_to_text("&Amp; &AMP;lt; &bad&amp;"), "&Amp; &lt; &bad&");
+        assert_eq!(html_to_text("&#0x41; &#x110000;"), "&#0x41; &#x110000;");
     }
 
     #[test]

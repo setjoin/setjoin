@@ -13,7 +13,7 @@
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import { locale } from '$lib/i18n';
 	import { isPlainData } from '../documentIdentity.svelte';
-	import { isAccessDenied, ownData as own, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as own, routeEnabled, validLiveScope } from '../ownData';
 
 	interface SalesSnapshot {
 		pipeline?: Omit<ComponentProps<typeof CrmLeadPipeline>, 'enabled'>;
@@ -67,10 +67,12 @@
 		const reconciliation = preview(source, 'reconciliation');
 		if (company === undefined) return { pipeline, quotation, salesOrder, invoicing, reconciliation };
 		const session = own(reconciliation, 'session');
+		const access = own(salesOrder, 'access');
 		return {
 			pipeline: own(pipeline, 'scope')?.companyId === company ? pipeline : undefined,
 			quotation: own(quotation, 'access')?.activeCompanyId === company ? quotation : undefined,
-			salesOrder: own(salesOrder, 'access')?.companyId === company ? salesOrder : undefined,
+			salesOrder: access?.companyId === company && (!client || validLiveScope(access.tenantId, company))
+				? salesOrder : undefined,
 			invoicing: own(invoicing, 'activeCompanyId') === company ? invoicing : undefined,
 			reconciliation: session && !session.revoked && session.activeCompanyId === company
 				? reconciliation : undefined

@@ -63,8 +63,8 @@ function incrementalBase(generation: number, targets: readonly number[]): number
 
 /** Project only safe display fields. No returned state authorizes a download. */
 export function validatePublication(snapshot: PublicationSnapshot | null): PublicationState {
-	if (!snapshot?.nspi) return { mode: 'unavailable' };
-	const { nspi, publication, cached } = snapshot;
+	const nspi = snapshot?.nspi;
+	if (!snapshot || !nspi) return { mode: 'unavailable' };
 	if (nspi.status === 'revoked' || nspi.status === 'disabled') {
 		const purge = nspi.purge === 'complete' || nspi.purge === 'failed' ? nspi.purge : 'pending';
 		return { mode: nspi.status, purge };
@@ -73,11 +73,12 @@ export function validatePublication(snapshot: PublicationSnapshot | null): Publi
 		|| typeof nspi.bookId !== 'string' || !nspi.bookId.trim()) {
 		return { mode: 'invalid' };
 	}
+	const { publication } = snapshot;
 	if (publication === null) return { mode: 'unpublished' };
 	if (!publication) return { mode: 'invalid' };
-	if (!sameBook(nspi, publication) || (cached && !sameBook(nspi, cached))) {
-		return { mode: 'scopeMismatch' };
-	}
+	if (!sameBook(nspi, publication)) return { mode: 'scopeMismatch' };
+	const { cached } = snapshot;
+	if (cached && !sameBook(nspi, cached)) return { mode: 'scopeMismatch' };
 	const { generation, diffGenerations } = publication;
 	if (!validGeneration(generation) || (cached !== null && !validGeneration(cached?.generation))) {
 		return { mode: 'invalid' };

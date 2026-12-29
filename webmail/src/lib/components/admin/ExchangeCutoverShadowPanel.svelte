@@ -117,7 +117,9 @@
 		onCutover?: (request: CutoverRequest) => Promise<void>;
 	}
 
-	let { snapshot, onFenceChange, onCutover }: Props = $props();
+	let { snapshot: snapshotProp, onFenceChange, onCutover: cutoverProp }: Props = $props();
+	const snapshot = $derived(snapshotProp);
+	const onCutover = $derived(cutoverProp);
 	const uid = $props.id();
 	const text = $derived({ ...copy[$locale], numbers: new Intl.NumberFormat(localeCode()) });
 	const { runId, phase, authorityEpoch, unexplainedLoss } = $derived(snapshot);

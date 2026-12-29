@@ -118,6 +118,16 @@ describe('validateConsolidationPreview', () => {
 		})).toEqual({ status: 'unavailable' });
 	});
 
+	function onRead<T extends object>(value: T, field: keyof T, change: () => void): T {
+		const property = typeof field === 'number' ? String(field) : field;
+		return new Proxy(value, {
+			get(target, key, receiver) {
+				if (key === property) change();
+				return Reflect.get(target, key, receiver);
+			}
+		});
+	}
+
 	it.each([
 		{ tenantId: 'tenant-b', currency: balance.currency },
 		{ tenantId: balance.tenantId, currency: 'JPY' }
@@ -125,25 +135,18 @@ describe('validateConsolidationPreview', () => {
 		const grant = { ...scope };
 		const second = { ...balance, reference: 'IC-102', ...change };
 		const report = { ...snapshot, balances: [balance, second] };
-		Object.defineProperty(report.balances, 1, {
-			get() {
-				grant.tenantId = second.tenantId;
-				report.currency = second.currency;
-				return second;
-			}
+		report.balances = onRead(report.balances, 1, () => {
+			grant.tenantId = second.tenantId;
+			report.currency = second.currency;
 		});
 		expect(validateConsolidationPreview(true, grant, report)).toEqual({ status: 'unavailable' });
 	});
 
 	it('withholds the total if the reporting currency changes while reading the last amount', () => {
 		const report = { ...snapshot, balances: [balance] };
-		report.balances[0] = {
-			...balance,
-			get payableMinor() {
-				report.currency = 'JPY';
-				return balance.payableMinor;
-			}
-		};
+		report.balances[0] = onRead({ ...balance }, 'payableMinor', () => {
+			report.currency = 'JPY';
+		});
 		expect(validateConsolidationPreview(true, scope, report)).toEqual({ status: 'unavailable' });
 	});
 
@@ -153,6 +156,41 @@ describe('validateConsolidationPreview', () => {
 			report: { ...snapshot, balances: [{ ...balance }, { ...balance, reference: 'IC-102' }] }
 		};
 	}
+
+	it.each(['grant', 'report', 'balance'] as const)('rejects an inherited tenant binding on the %s', target => {
+		const { grant, report } = mutableInputs();
+		const record = target === 'grant' ? grant : target === 'report' ? report : report.balances[1];
+		Object.setPrototypeOf(record, { tenantId: record.tenantId });
+		Reflect.deleteProperty(record, 'tenantId');
+		expect(validateConsolidationPreview(true, grant, report)).toEqual({ status: 'unavailable' });
+	});
+
+	it('rejects a last amount getter that changes a previously rechecked balance', () => {
+		const { grant, report } = mutableInputs();
+		let reads = 0;
+		Object.defineProperty(report.balances[1], 'payableMinor', {
+			get() {
+				if (++reads === 2) report.balances[0].payableMinor = 1;
+				return balance.payableMinor;
+			}
+		});
+		expect(validateConsolidationPreview(true, grant, report)).toEqual({ status: 'unavailable' });
+		expect(reads).toBe(0);
+	});
+
+	it('rejects a balance slot getter that changes an amount on the final binding check', () => {
+		const { grant, report } = mutableInputs();
+		const last = report.balances[1];
+		let reads = 0;
+		Object.defineProperty(report.balances, 1, {
+			get() {
+				if (++reads === 3) report.balances[0].payableMinor = 1;
+				return last;
+			}
+		});
+		expect(validateConsolidationPreview(true, grant, report)).toEqual({ status: 'unavailable' });
+		expect(reads).toBe(0);
+	});
 
 	it.each<[string, (inputs: ReturnType<typeof mutableInputs>) => void]>([
 		['role', ({ grant }) => { grant.role = 'admin'; }],
@@ -181,14 +219,14 @@ describe('validateConsolidationPreview', () => {
 		}]
 	])('withholds all fields if %s changes during the last amount read', (_, change) => {
 		const inputs = mutableInputs();
-		Object.defineProperty(inputs.report.balances[1], 'payableMinor', {
-			get() {
-				change(inputs);
-				return balance.payableMinor;
-			}
+		let changed = false;
+		inputs.report.balances[1] = onRead(inputs.report.balances[1], 'payableMinor', () => {
+			changed = true;
+			change(inputs);
 		});
 		expect(validateConsolidationPreview(true, inputs.grant, inputs.report))
 			.toEqual({ status: 'unavailable' });
+		expect(changed).toBe(true);
 	});
 
 	it('rejects inherited company and balance slots even when their values match', () => {

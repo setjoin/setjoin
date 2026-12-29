@@ -41,7 +41,9 @@
 	}
 
 	const APP_ORDER: GuestApp[] = ['mail', 'calendar', 'contacts', 'tasks', 'chat', 'drive', 'meet'];
-	let isGuest = $derived(guestEntitlements !== null);
+	const activeUserId = $derived(open || embedded ? userId : 0);
+	const profile = $derived(guestEntitlements);
+	let isGuest = $derived(profile !== null);
 
 	let apps = $state<AppRow[]>([]);
 	let loading = $state(true);
@@ -52,9 +54,10 @@
 	async function load(id: number, request: number) {
 		loading = true;
 		error = '';
-		if (guestEntitlements) {
+		const guest = profile;
+		if (guest) {
 			apps = APP_ORDER.map((app) => ({
-				app, label: t(`app.${app}`), enabled: guestEntitlements[app] === true, globalEnabled: true,
+				app, label: t(`app.${app}`), enabled: guest[app] === true, globalEnabled: true,
 			}));
 			loading = false;
 			return;
@@ -117,8 +120,8 @@
 		apps = [];
 		error = '';
 		loading = false;
-		if ((open || embedded) && userId) {
-			void load(userId, request);
+		if (activeUserId) {
+			void load(activeUserId, request);
 		}
 		return () => { generation++; };
 	});

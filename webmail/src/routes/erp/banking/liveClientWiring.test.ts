@@ -124,6 +124,12 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 
+	it('withholds journal creation for an out-of-range tenant ID', () => {
+		render(Page, { props: { data: { ...data, scope: { ...scope, tenantId: '9223372036854775808' } } } });
+		expect(screen.queryByRole('button', { name: 'Create bank journal' })).toBeNull();
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
 	it('keeps the snapshot review local and requires current access for live commands', async () => {
 		const { rerender } = render(Page, { props: { data: { enabled: true, snapshot } } });
 		const csv = 'id,date,amount,currency,reference\nS1,2026-01-01,-12.50,USD,R8';

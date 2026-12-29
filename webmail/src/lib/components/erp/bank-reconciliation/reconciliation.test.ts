@@ -125,6 +125,11 @@ describe('reconciliation preview', () => {
 		expect(reconcile(scope, malformed, [ledger])).toStrictEqual({ ok: false, error, row: 2 });
 	});
 
+	it.each([null, 'invalid'])('rejects a malformed ledger collection at runtime %#', value => {
+		const malformed = value as unknown as readonly LedgerEntry[];
+		expect(reconcile(scope, statement(), malformed)).toStrictEqual({ ok: false, error: 'ledger' });
+	});
+
 	it('fails closed on duplicate or invalid in-scope ledger records', () => {
 		for (const entries of [[ledger, ledger], [{ ...ledger, date: '2026-11-31' }]]) {
 			expect(reconcile(scope, statement(), entries)).toEqual({ ok: false, error: 'ledger' });

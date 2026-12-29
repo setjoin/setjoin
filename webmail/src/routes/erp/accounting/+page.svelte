@@ -15,7 +15,7 @@
 	} from '$lib/components/erp/fiscal-periods/validator';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { isAccessDenied, ownData as own, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as own, routeEnabled, validLiveScope } from '../ownData';
 
 	interface AccountingSnapshot {
 		tenantId: string;
@@ -113,7 +113,7 @@
 		if (!snapshot || typeof tenantId !== 'string' || !tenantId || !actorId ||
 			own(snapshot, 'tenantId') !== tenantId || own(snapshot, 'actorId') !== actorId ||
 			!hasFields(membership, 'companyId', 'actorId', 'revoked') ||
-			(client && typeof transition !== 'function')) return null;
+			(client && (typeof transition !== 'function' || !validLiveScope(tenantId, activeCompanyId)))) return null;
 
 		const period = own(snapshot, 'period');
 		const fx = own(snapshot, 'fx');

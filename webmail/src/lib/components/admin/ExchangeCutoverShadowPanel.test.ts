@@ -306,6 +306,20 @@ describe('Dual signoff', () => {
 		expect(onCutover).not.toHaveBeenCalled();
 	});
 
+	it('keeps signoff across fence callback changes but retires it for a new cutover action', async () => {
+		const { rerender, onCutover } = setup();
+		await fireEvent.click(review());
+		await sign();
+		await rerender({ onFenceChange: undefined });
+		expect(button('Confirm cutover')).toBeEnabled();
+		expect(screen.getByLabelText('Customer acceptance owner ID')).toHaveValue('customer-1');
+		const replacement = vi.fn<(request: CutoverRequest) => Promise<void>>();
+		await rerender({ onCutover: replacement });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onCutover).not.toHaveBeenCalled();
+		expect(replacement).not.toHaveBeenCalled();
+	});
+
 	it('retires an open confirmation when loss appears or the checkpoint changes', async () => {
 		const { rerender, onCutover } = setup();
 		for (const update of [

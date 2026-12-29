@@ -84,9 +84,20 @@ describe('validatePublication', () => {
 		for (const status of ['revoked', 'disabled'] as const) {
 			for (const purge of ['pending', 'complete', 'failed'] as const) {
 				expect(validatePublication({
-					...snapshot, nspi: { status, purge }, publication: { ...publication, generation: 0 }
+					nspi: { status, purge },
+					get publication(): never { throw new Error('Publication withdrawn'); },
+					get cached(): never { throw new Error('Cache withdrawn'); }
 				})).toEqual({ mode: status, purge });
 			}
 		}
+	});
+
+	it('leaves the cache untouched without a publication for the active book', () => {
+		const withoutCache = (book: PublicationSnapshot['publication']) => validatePublication({
+			nspi: snapshot.nspi, publication: book,
+			get cached(): never { throw new Error('Cache withdrawn'); }
+		});
+		expect(withoutCache(null)).toEqual({ mode: 'unpublished' });
+		expect(withoutCache({ ...publication, bookId: 'other' })).toEqual({ mode: 'scopeMismatch' });
 	});
 });

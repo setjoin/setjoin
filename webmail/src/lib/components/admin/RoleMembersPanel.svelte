@@ -20,7 +20,7 @@
 	let { roleId = 0, domains = [], canEdit = false }:
 		{ roleId?: number; domains?: { id: number; name: string }[]; canEdit?: boolean } = $props();
 
-	let members = $state<RoleMember[]>([]);
+	let members = $state<RoleMember[] | null>(null);
 	let roleSodClass = $state<string | null>(null);
 	let loading = $state(true);
 	let error = $state('');
@@ -125,8 +125,9 @@
 		if (!canEdit) clearActions();
 	});
 
+	const activeRoleId = $derived(roleId);
 	$effect(() => {
-		const id = roleId;
+		const id = activeRoleId;
 		untrack(() => { void load(id); });
 		return () => {
 			roleGeneration++;
@@ -136,7 +137,7 @@
 			bulkPending = false;
 			memberPending = false;
 			bulkReport = null;
-			members = [];
+			members = null;
 			roleSodClass = null;
 		};
 	});
@@ -145,10 +146,15 @@
 		const request = ++loadGeneration;
 		loading = true;
 		error = '';
+		members = null;
+		selectedIds.clear();
 		try {
 			const detail = await adminGetRole(id);
 			if (request !== loadGeneration) return;
-			selectedIds.clear();
+			if (detail?.role?.id !== id || !Array.isArray(detail.members)) {
+				error = t('admin.unavailable.service_unavailable.title');
+				return;
+			}
 			members = detail.members;
 			roleSodClass = detail.role.sodClass ?? null;
 		} catch (e) {
@@ -500,7 +506,7 @@
 	</div>
 {/if}
 
-{#if canEdit}
+{#if canEdit && members}
 	<div class="sj-members-toolbar">
 		<Button variant="primary" size="sm" disabled={pending} onclick={openAssign}>{t('admin.roles.add_member')}</Button>
 		<Button variant="secondary" size="sm" disabled={pending} onclick={openBulkAdd}>{t('admin.bulkRole.addMembers')}</Button>
@@ -557,9 +563,9 @@
 	<div class="sj-members-loading">
 		<Spinner size={20} label={t('common.loading')} />
 	</div>
-{:else if members.length === 0}
+{:else if members?.length === 0}
 	<EmptyState title={t('admin.roles.no_members')} />
-{:else}
+{:else if members}
 	{@const rows = members as unknown as Record<string, unknown>[]}
 	<Table columns={COLUMNS} {rows}>
 		{#snippet cell(row, col)}

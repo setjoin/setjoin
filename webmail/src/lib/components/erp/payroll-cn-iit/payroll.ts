@@ -185,10 +185,13 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	if (!Array.isArray(rows)) return { status: 'unavailable' };
 	// Check the entire batch before returning even a row-specific diagnostic.
 	const employees: PayrollLine[] = [];
+	const slotGetters: PropertyDescriptor['get'][] = [];
 	const count = rows.length;
 	for (let index = 0; index < count; index++) {
 		// Track missing slots on reactive arrays and reject inherited rows.
-		if (!(index in rows) || !Object.hasOwn(rows, index)) return { status: 'unavailable' };
+		const slot = Object.getOwnPropertyDescriptor(rows, index);
+		if (!(index in rows) || !slot) return { status: 'unavailable' };
+		slotGetters.push(slot.get);
 		const employee: PayrollLine = rows[index];
 		if (!matches(active, employee)) return { status: 'unavailable' };
 		employees.push(employee);
@@ -201,10 +204,12 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	// A later slot getter can change an earlier row. Recheck without invoking slot getters again.
 	for (const [index, employee] of employees.entries()) {
 		const slot = Object.getOwnPropertyDescriptor(rows, index);
-		if (!(index in rows) || !slot || ('value' in slot && rows[index] !== employee) ||
+		if (!(index in rows) || !slot ||
+			('value' in slot ? rows[index] !== employee : !slot.get || slot.get !== slotGetters[index]) ||
 			!matches(active, employee)) return { status: 'unavailable' };
 	}
-	if (rows.length !== count || !matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
+	if (run.employees !== rows || rows.length !== count ||
+		!matches(active, run) || !matches(active, scope)) return { status: 'unavailable' };
 	return result;
 }
 

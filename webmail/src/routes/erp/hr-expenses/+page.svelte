@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { V034RequestError, type createV034Phase2Client, type V034Request } from '$lib/api/erp/v034Phase2';
 	import HrLeavePreview from '$lib/components/erp/hr-leave/HrLeavePreview.svelte';
 	import type { DirectorySnapshot } from '$lib/components/erp/hr-leave/hrLeave';
@@ -142,6 +142,7 @@
 	});
 
 	// Matching keys can rotate together, so the action itself must track each key.
+	const denied = new SvelteSet<string>();
 	const candidate = $derived.by(() => {
 		if (!client || typeof client.payrollRunPrepare !== 'function' || !payroll || !canSubmit(context) || !scope) return null;
 		const { identityId, scopeKey, capabilityKey, idempotencyKey } = payroll;
@@ -159,8 +160,10 @@
 		if (!validLiveScope(tenantId, companyId)) return null;
 		if (![periodStart, periodEnd].every(value => typeof value === 'string' && value.trim())) return null;
 		if (![grossMinor, socialMinor, taxMinor, netMinor].every(isSignedI64)) return null;
+		const key = JSON.stringify([tenantId, companyId, identityId, scopeKey, capabilityKey, idempotencyKey]);
+		if (denied.has(key)) return null;
 		return {
-			identityId, scopeKey, capabilityKey, idempotencyKey, send: client.payrollRunPrepare,
+			identityId, scopeKey, capabilityKey, idempotencyKey, key, send: client.payrollRunPrepare,
 			controller: new AbortController(),
 			request: { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor }
 		};
@@ -181,7 +184,7 @@
 
 	let prevKey = untrack(() => candidate);
 	let action = $state.raw(prevKey);
-	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
+	let status = $state<'idle' | 'pending' | 'failed' | 'prepared'>('idle');
 	let runId = $state('');
 	$effect.pre(() => {
 		if (sameAction(prevKey, candidate)) return;
@@ -214,8 +217,8 @@
 		} catch (error) {
 			if (!stillCurrent()) return;
 			if (isAccessDenied(error instanceof V034RequestError ? error.problem : error)) {
+				denied.add(current.key);
 				current.controller.abort();
-				status = 'stale';
 			} else {
 				status = 'failed';
 			}
@@ -228,7 +231,7 @@
 		{#if client}
 			<section lang={$locale} aria-label={text.title}>
 				<Card title={text.title}>
-					{#if action && status !== 'stale'}
+					{#if action}
 						<p>
 							{text.company} {action.request.companyId} ·
 							{action.request.periodStart} – {action.request.periodEnd}

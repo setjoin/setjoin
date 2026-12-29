@@ -133,6 +133,16 @@ describe('statement parser', () => {
 		});
 	});
 
+	it('retains the OFX account when SGML tags have mixed case and trailing whitespace', () => {
+		const input = ofx.replace('<BANKACCTFROM>', '<bankacctfrom >').replace('</BANKACCTFROM>', '</bankacctfrom >');
+		expect(parseStatement('OFX', input)).toMatchObject({ ok: true, accountId: 'A1' });
+	});
+
+	it('rejects a correction in a spaced lowercase OFX SGML tag', () => {
+		const input = ofx.replace('</STMTTRN>', '<correctaction >DELETE</correctaction ></STMTTRN>');
+		expect(parseStatement('OFX', input)).toStrictEqual({ ok: false, error: 'structure', row: 1 });
+	});
+
 	it.each([
 		ofx.replace('-12.30', '-12<!--split-->.30'),
 		ofx.replace('A1', 'A1<![CDATA[2]]>'),

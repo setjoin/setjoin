@@ -318,6 +318,15 @@ describe('HR expenses live client', () => {
 		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request, netMinor: 8500 } } } });
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		const liveClient = { payrollRunPrepare: vi.fn<Prepare>() };
+		await rerender({ data: { ...data, liveClient } });
+		expect(panel().queryByRole('button')).toBeNull();
+		await rerender({ data: {
+			...data, liveClient, scope: { ...data.scope, capabilityKey: 'renewed' },
+			payroll: { ...data.payroll, capabilityKey: 'renewed' }
+		} });
+		expect(button()).toBeEnabled();
+		expect(liveClient.payrollRunPrepare).not.toHaveBeenCalled();
 	});
 
 	it('clears retained employees, leave and payroll on company switch and ignores a late success', async () => {

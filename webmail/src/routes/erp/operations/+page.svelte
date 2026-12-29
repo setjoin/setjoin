@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import type { ComponentProps } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		V033ProblemError, type createV033OpsCnClient, type SubscriptionTransitionRequest
 	} from '$lib/api/erp/v033OpsCn';
@@ -13,7 +14,7 @@
 	import SuiteBindingsPanel from '$lib/components/erp/suite-bindings/SuiteBindingsPanel.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { isAccessDenied, ownData as ownValue, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as ownValue, routeEnabled, validLiveScope } from '../ownData';
 
 	type OperationsData = {
 		enabled?: boolean;
@@ -83,6 +84,7 @@
 		if (!host || !recordMatches || typeof subscriptionTransition !== 'function') return null;
 		const { scope, subscription, record } = host;
 		if (!scope || !subscription || subscription.revoked) return null;
+		if (!validLiveScope(scope.tenantId, scope.companyId)) return null;
 		if (host.scopeKey != null && typeof host.scopeKey !== 'string') return null;
 		const subId = ownValue(subscription, 'subId');
 		if (typeof subId !== 'string' || !subId.trim()) return null;
@@ -97,8 +99,13 @@
 	});
 
 	// An equivalent refresh must keep the submit lock. A restored grant gets a fresh signal.
-	const context = $derived(request && JSON.stringify([host?.scope?.identityId, host?.scopeKey, request]));
-	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
+	const denied = new SvelteSet<string>();
+	const context = $derived.by(() => {
+		if (!request) return null;
+		const key = JSON.stringify([host?.scope?.identityId, host?.scopeKey, request]);
+		return denied.has(key) ? null : key;
+	});
+	let status = $state<'idle' | 'pending' | 'success' | 'error'>('idle');
 	let controller: AbortController | undefined;
 	$effect.pre(() => {
 		status = 'idle';
@@ -109,7 +116,7 @@
 
 	async function updateSubscription() {
 		const send = subscriptionTransition;
-		if (!send || !request || !controller || (status !== 'idle' && status !== 'error')) return;
+		if (!send || !request || !context || !controller || (status !== 'idle' && status !== 'error')) return;
 		const key = context;
 		const current = controller;
 		const { signal } = current;
@@ -122,8 +129,10 @@
 			if (!stillCurrent()) return;
 			// The transport can reject before the V033 client receives a problem response.
 			const failure = error instanceof V033ProblemError ? error.problem : error;
-			status = isAccessDenied(failure) ? 'stale' : 'error';
-			if (status === 'stale') current.abort();
+			if (isAccessDenied(failure)) {
+				denied.add(key);
+				current.abort();
+			} else status = 'error';
 		}
 	}
 </script>
@@ -131,7 +140,7 @@
 {#if host}
 	<div class="operations" lang={$locale}>
 		<h1>{labels.title}</h1>
-		{#if !validInputs || (host.liveClient && (!request || status === 'stale'))}
+		{#if !validInputs || (host.liveClient && !context)}
 			<p role="status">{labels.stale}</p>
 		{:else}
 			{#if recordMatches}

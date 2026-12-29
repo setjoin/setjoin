@@ -114,6 +114,14 @@ describe('Sales live confirmation', () => {
 		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
 	});
 
+	it('withholds live confirmation when the grant and order share an out-of-range company ID', () => {
+		const data = liveSales('9223372036854775808');
+		const { container } = render(Page, { props: { data } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
 	it('withholds confirmation for a cyclic order panel', () => {
 		const data = liveSales();
 		Reflect.set(data.salesOrder, 'self', data.salesOrder);

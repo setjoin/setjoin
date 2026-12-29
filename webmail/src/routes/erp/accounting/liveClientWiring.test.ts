@@ -116,6 +116,13 @@ describe('Accounting live client', () => {
 		expect(fiscalPeriodTransition).not.toHaveBeenCalled();
 	});
 
+	it('withholds closing when all records agree on an out-of-range company ID', () => {
+		render(Page, { props: { data: { ...scoped('9223372036854775808'), liveClient } } });
+		expect(screen.getByRole('status')).toHaveTextContent('Accounting unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(fiscalPeriodTransition).not.toHaveBeenCalled();
+	});
+
 	it('submits the exact transition on click and keeps the lock across equivalent refreshes', async () => {
 		const pending = Promise.withResolvers<null>();
 		fiscalPeriodTransition.mockReturnValueOnce(pending.promise);

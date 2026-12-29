@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 
 const api = vi.hoisted(() => ({ policy: vi.fn(), defaults: vi.fn(), save: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -48,6 +49,37 @@ describe('RoleActivationPolicyEditor', () => {
 		await screen.findByRole('alert');
 		expect(screen.queryByRole('button', { name: 'Save policy' })).toBeNull();
 		expect(api.save).not.toHaveBeenCalled();
+	});
+
+	it('ignores a late read after switching roles', async () => {
+		const first = Promise.withResolvers<{ maxDurationMinutes: number; requireJustification: boolean }>();
+		api.policy.mockReturnValueOnce(first.promise);
+		const view = render(Editor, { roleId: 17 });
+		await waitFor(() => expect(api.policy).toHaveBeenCalledWith(17));
+		await view.rerender({ roleId: 18 });
+		expect(await screen.findByRole('combobox')).toHaveValue('120');
+		first.resolve({ maxDurationMinutes: 60, requireJustification: true });
+		await first.promise;
+		await tick();
+		expect(screen.getByRole('combobox')).toHaveValue('120');
+		expect(screen.getByRole('switch')).not.toBeChecked();
+	});
+
+	it('does not report a previous role’s save failure or unlock the current save', async () => {
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		api.save.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const view = render(Editor, { roleId: 17 });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Save policy' }));
+		await view.rerender({ roleId: 18 });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Save policy' }));
+		expect(api.save).toHaveBeenCalledTimes(2);
+		first.reject(new Error('previous role conflict'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('combobox')).toBeDisabled();
+		second.resolve();
+		expect(await screen.findByRole('button', { name: 'Save policy' })).toBeEnabled();
 	});
 
 	it('accepts one policy write even before the disabled button renders', async () => {

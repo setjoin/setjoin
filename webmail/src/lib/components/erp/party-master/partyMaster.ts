@@ -35,7 +35,7 @@ function hasVisibleText(value: string): boolean {
 
 export function validScopeId(value: string): boolean {
 	return typeof value === 'string' && value.trim() === value &&
-		!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value) && hasVisibleText(value);
+		!/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value) && hasVisibleText(value);
 }
 
 /** The host supplies the active company independently of the records. */

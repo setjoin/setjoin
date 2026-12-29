@@ -165,6 +165,36 @@ describe('/erp/shell live access', () => {
 		expect(screen.queryByRole('navigation')).toBeNull();
 	});
 
+	it('keeps one role check and the open module across unrelated host refreshes', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		let granted = true;
+		const liveClient = proxy({ ...client(), stillCurrent: () => granted });
+		const pending = Promise.withResolvers<string[]>();
+		liveClient.companyTxEnter.mockReturnValueOnce(pending.promise);
+		const data = { enabled: true, liveClient, snapshot: proxy(company('21', 'North')) };
+		const { container, rerender } = render(Page, { props: { data } });
+		await rerender({ data: { ...data } });
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+		pending.resolve(['sales']);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Sales' }));
+		await rerender({ data: { ...data } });
+		expect(container).toHaveTextContent('Quotations');
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+		granted = false;
+		await rerender({ data: { ...data } });
+		expect(screen.getByRole('status')).toHaveAttribute('data-state', 'stale');
+		expect(container).not.toHaveTextContent(/North|Quotations/);
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+	});
+
+	it('withholds live entry for a company ID outside signed i64', async () => {
+		const liveClient = client();
+		const snapshot = company('9223372036854775808', 'North');
+		render(Page, { props: { data: { enabled: true, liveClient, snapshot } } });
+		expect(await screen.findByText(/Please check your session/)).toBeVisible();
+		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		{ key: 'accountant', label: 'accountant', buttons: ['Accounting', 'Financial reports'] },
 		{ key: 'sales', label: 'sales', buttons: ['CRM', 'Sales'] },

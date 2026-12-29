@@ -241,6 +241,16 @@ describe('Purchasing live approval', () => {
 		expectStale();
 		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: () => true } } });
 		expectStale();
+		const { liveClient } = purchasing();
+		await rerender({ data: { ...data, liveClient } });
+		expectStale();
+		await rerender({ data: { ...data, liveClient, approval: {
+			...data.approval, request: { ...request, poId: '42' }
+		} } });
+		expect(approve()).toBeEnabled();
+		await rerender({ data });
+		expectStale();
+		expect(liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
 		const grant = new AbortController();
 		await rerender({ data: { ...data, approval: { ...data.approval, signal: grant.signal } } });
 		expect(approve()).toBeEnabled();

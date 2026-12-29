@@ -70,12 +70,20 @@ function validAmount(value: number): boolean {
 	return Number.isSafeInteger(value) && value >= 0;
 }
 
+// A getter can change an already checked balance even on the final reread.
+function hasOwnData<T extends object>(record: T, ...keys: (keyof T)[]): boolean {
+	return keys.every(key => {
+		const descriptor = Object.getOwnPropertyDescriptor(record, key);
+		return descriptor !== undefined && Object.hasOwn(descriptor, 'value');
+	});
+}
+
 function copyOwnSlots<T>(source: readonly T[]): T[] | null {
 	if (!Array.isArray(source)) return null;
 	const values: T[] = [];
 	const length = source.length;
 	for (let i = 0; i < length; i++) {
-		if (!Object.hasOwn(source, i)) return null;
+		if (!hasOwnData(source, i)) return null;
 		values.push(source[i]);
 	}
 	return values;
@@ -83,7 +91,7 @@ function copyOwnSlots<T>(source: readonly T[]): T[] | null {
 
 function unchangedSlots<T>(source: readonly T[], values: readonly T[]): boolean {
 	return source.length === values.length &&
-		values.every((value, i) => Object.hasOwn(source, i) && source[i] === value);
+		values.every((value, i) => hasOwnData(source, i) && source[i] === value);
 }
 
 /**
@@ -96,7 +104,8 @@ export function validateConsolidationPreview(
 	snapshot: ConsolidationSnapshot | null
 ): ConsolidationPreview {
 	if (enabled !== true) return { status: 'off' };
-	if (scope?.role !== 'group_consolidation' || scope.readOnly !== true) {
+	if (!scope || !hasOwnData(scope, 'role', 'readOnly', 'scopeKey', 'tenantId', 'activeCompanyId', 'companyIds') ||
+		scope.role !== 'group_consolidation' || scope.readOnly !== true) {
 		return { status: 'unavailable' };
 	}
 	const { scopeKey, tenantId, activeCompanyId, companyIds } = scope;
@@ -109,8 +118,9 @@ export function validateConsolidationPreview(
 	const companyKeys = new SvelteSet(ids.map(displayKey));
 	if (companyKeys.size !== ids.length) return { status: 'unavailable' };
 	const companies = new SvelteSet<string>(ids);
-	if (!companies.has(activeCompanyId) || !snapshot || snapshot.scopeKey !== scopeKey ||
-		snapshot.tenantId !== tenantId || snapshot.activeCompanyId !== activeCompanyId) {
+	if (!companies.has(activeCompanyId) || !snapshot ||
+		!hasOwnData(snapshot, 'scopeKey', 'tenantId', 'activeCompanyId', 'asOf', 'currency', 'balances') ||
+		snapshot.scopeKey !== scopeKey || snapshot.tenantId !== tenantId || snapshot.activeCompanyId !== activeCompanyId) {
 		return { status: 'unavailable' };
 	}
 	const { asOf, currency, balances } = snapshot;
@@ -125,7 +135,8 @@ export function validateConsolidationPreview(
 	let reviewCount = 0;
 	let totalMinor = BigInt(0);
 	for (const balance of entries) {
-		if (!balance || balance.tenantId !== tenantId || balance.currency !== currency) {
+		if (!balance || !hasOwnData(balance, 'tenantId', 'currency', 'reference', 'creditorId', 'debtorId',
+			'receivableMinor', 'payableMinor') || balance.tenantId !== tenantId || balance.currency !== currency) {
 			return { status: 'unavailable' };
 		}
 		const { reference, creditorId, debtorId, receivableMinor, payableMinor } = balance;

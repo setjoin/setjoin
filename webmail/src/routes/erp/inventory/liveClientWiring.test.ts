@@ -274,7 +274,7 @@ describe('inventory live stock moves', () => {
 		}
 	);
 
-	it.each(['productId', 'warehouseId', 'moveKind', 'referenceKey'])(
+	it.each(['productId', 'warehouseId', 'moveKind', 'referenceKey', 'lotId', 'poId', 'orderId'])(
 		'withholds a move without coercing a malformed %s', field => {
 			const data = inventory();
 			const read = vi.fn(() => { throw new Error('Unexpected move conversion'); });
@@ -285,6 +285,16 @@ describe('inventory live stock moves', () => {
 			expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
 		}
 	);
+
+	it.each(['poId', 'orderId'])('does not silently drop an accessor-backed %s from a move', field => {
+		const data = inventory();
+		const read = vi.fn(() => '42');
+		const input = Object.defineProperty({ ...request }, field, { get: read, enumerable: true });
+		render(Page, { props: { data: { ...data, liveMove: { ...liveMove, request: input } } } });
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
 
 	it.each(['qtyMilli', 'unitCostMinor'] as const)('withholds moves with a malformed or inexact %s', async field => {
 		const data = inventory();
@@ -383,6 +393,15 @@ describe('inventory live stock moves', () => {
 		expect(post.mock.calls[1][1].stillCurrent()).toBe(false);
 		expect(screen.queryByRole('button', action)).toBeNull();
 		expect(container).not.toHaveTextContent('IN-42');
+		const replacement = inventory();
+		await rerender({ data: replacement });
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(container).not.toHaveTextContent(request.referenceKey);
+		await rerender({ data: {
+			...replacement, identityId: 'session-b', liveMove: { ...liveMove, identityId: 'session-b' }
+		} });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		expect(replacement.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 
 	it('keeps scoped warehouse records and the local ledger available without a client', async () => {

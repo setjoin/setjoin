@@ -3,7 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import Panel from './BankReconciliationPanel.svelte';
-import type { LedgerEntry } from './reconciliation';
+import type { LedgerEntry, PreviewMatch } from './reconciliation';
 
 const scope = { tenantId: 'T', companyId: 'C', accountId: 'A', identityId: 'U', capabilityKey: 'grant-1' };
 const entry: LedgerEntry = {
@@ -217,6 +217,22 @@ describe('bank reconciliation preview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('No entries were posted');
 		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S2.*L1.*90%/);
 		expect(button).toBeDisabled();
+	});
+
+	it('isolates the validated selection from callback references retained across retries', async () => {
+		const onPreview = vi.fn<(matches: readonly PreviewMatch[]) => Promise<void>>()
+			.mockRejectedValueOnce(new Error('retry')).mockResolvedValueOnce(undefined);
+		render(Panel, { props: { ...props, onPreview } });
+		await parse();
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+		expect(screen.getByRole('status')).toHaveTextContent('Please try again');
+		await fireEvent.click(button);
+		const [[first], [retry]] = onPreview.mock.calls;
+		expect(retry).toStrictEqual([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+		expect(retry).not.toBe(first);
+		expect(retry[0]).not.toBe(first[0]);
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1.*100%/);
 	});
 
 	it('preserves a partial preview across equivalent refreshes and repeated matching', async () => {

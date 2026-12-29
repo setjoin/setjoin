@@ -61,7 +61,7 @@ const binding = ['tenantId', 'companyId', 'envelopeId', 'pdfVersionId', 'accessR
 
 function present(value: string): boolean {
 	return typeof value === 'string' && value === value.trim() &&
-		/[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
+		/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
 }
 
 function dataField<T extends object, K extends keyof T>(record: T, key: K): T[K] | undefined {

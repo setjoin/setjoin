@@ -89,6 +89,8 @@ describe('PartyMaster', () => {
 		[props.companyId, '\u0301'],
 		['no\u0000rth', props.identityId],
 		[props.companyId, 'member-\u202Ea'],
+		['no\uFFF9rth', props.identityId],
+		[props.companyId, 'member-\uFFFAa'],
 		['no\uD800rth', props.identityId],
 		[props.companyId, 'member-\u2028a'],
 		['no\u2029rth', props.identityId],

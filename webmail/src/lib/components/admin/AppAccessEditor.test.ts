@@ -56,6 +56,22 @@ describe('AppAccessEditor', () => {
 		expect(adminUserSetAppAccess).toHaveBeenCalledWith(9, 'drive', true);
 	});
 
+	it('keeps a pending toggle locked when only the member email changes', async () => {
+		const drive = Promise.withResolvers<void>();
+		adminUserSetAppAccess.mockReturnValueOnce(drive.promise);
+		const view = render(AppAccessEditor, { embedded: true, userId: 8 });
+		await fireEvent.click(await screen.findByRole('switch', { name: 'Drive' }));
+		await view.rerender({ userEmail: 'renamed@example.com' });
+		const control = screen.getByRole('switch', { name: 'Drive' });
+		expect(control).toBeDisabled();
+		expect(adminFeatureList).toHaveBeenCalledOnce();
+		expect(adminUserAppAccess).toHaveBeenCalledOnce();
+		drive.resolve();
+		await waitFor(() => expect(control).toBeEnabled());
+		expect(control).toBeChecked();
+		expect(adminUserSetAppAccess).toHaveBeenCalledExactlyOnceWith(8, 'drive', true);
+	});
+
 	it('keeps each app locked until its own save finishes and drops stale save errors', async () => {
 		const drive = Promise.withResolvers<void>();
 		adminUserSetAppAccess.mockReturnValueOnce(drive.promise);

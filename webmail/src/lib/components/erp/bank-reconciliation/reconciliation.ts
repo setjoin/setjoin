@@ -74,6 +74,7 @@ export function reconcile(
 	if (!hasScope(scope) || (statement.accountId !== '' && statement.accountId !== scope.accountId)) {
 		return { ok: false, error: 'scope' };
 	}
+	if (!Array.isArray(ledger)) return { ok: false, error: 'ledger' };
 	const ids = new SvelteSet<string>();
 	const buckets = new SvelteMap<string, LedgerEntry[]>();
 	for (const entry of ledger) {

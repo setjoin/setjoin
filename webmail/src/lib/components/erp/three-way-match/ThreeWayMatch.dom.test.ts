@@ -219,18 +219,26 @@ describe('ThreeWayMatch', () => {
 		['revocation', 'capture'],
 		['company switch', 'handoff'],
 		['disable', 'handoff'],
-		['company switch', 'throw']
+		['company switch', 'throw'],
+		['callback withdrawal', 'capture'],
+		['callback replacement', 'capture'],
+		['callback replacement', 'handoff'],
+		['callback replacement', 'throw']
 	])('detects a host %s during %s without a render', async (change, timing) => {
 		const match = documents();
 		let changed = false;
 		const onRequestRelease = vi.fn();
+		const replacement = vi.fn();
 		const component = mount(ThreeWayMatch, {
 			target: document.body,
 			props: {
 				get enabled() { return !(changed && change === 'disable'); },
 				get activeCompanyId() { return changed && change === 'company switch' ? 'C-18' : companyId; },
 				get match() { return changed && change === 'revocation' ? { revoked: true } as const : match; },
-				onRequestRelease
+				get onRequestRelease() {
+					if (changed && change === 'callback withdrawal') return undefined;
+					return changed && change === 'callback replacement' ? replacement : onRequestRelease;
+				}
 			}
 		});
 		try {
@@ -247,8 +255,20 @@ describe('ThreeWayMatch', () => {
 			}
 			await fireEvent.click(request);
 			expect(onRequestRelease.mock.calls).toEqual(timing === 'capture' ? [] : [['B-37']]);
+			expect(replacement).not.toHaveBeenCalled();
 			if (change === 'disable') expect(screen.queryByRole('region')).not.toBeInTheDocument();
-			else expectTombstone();
+			else if (change === 'callback withdrawal') {
+				expect(screen.getByRole('status')).toHaveTextContent('All lines match');
+				expect(screen.queryByRole('button')).not.toBeInTheDocument();
+			} else if (change === 'callback replacement') {
+				expect(request).not.toBeInTheDocument();
+				expect(screen.getByRole('status')).toHaveTextContent('All lines match');
+				const next = screen.getByRole('button');
+				expect(next).toBeEnabled();
+				await fireEvent.click(next);
+				expect(replacement.mock.calls).toEqual([['B-37']]);
+				expect(next).toBeDisabled();
+			} else expectTombstone();
 		} finally {
 			await unmount(component);
 		}
