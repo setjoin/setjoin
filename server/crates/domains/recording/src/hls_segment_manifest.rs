@@ -149,6 +149,10 @@ impl SegmentManifest {
         self.fence.recording
     }
 
+    pub(super) fn meeting_scope(&self) -> ResourceScope {
+        self.fence.authority.scope
+    }
+
     pub fn entries(&self) -> &[ManifestEntry] {
         &self.entries
     }

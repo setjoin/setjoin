@@ -112,21 +112,24 @@ impl RecordingSnapshot<'_> {
         }
         // An unfinished recording may lack an end time. Any supplied time
         // must still be valid before its references can protect the batch.
-        let end = match self.ended_at_secs {
+        match self.ended_at_secs {
             Some(end) if !(0..=now_secs).contains(&end) => return Err(PlanError::InvalidTime),
-            _ if self.state != RecordingState::Ready => return Ok(false),
-            Some(end) => end,
-            None => return Err(PlanError::InvalidTime),
-        };
+            None if self.state == RecordingState::Ready => return Err(PlanError::InvalidTime),
+            _ => {}
+        }
         let Retention::Days(days) = self.retention else {
             return Ok(false);
         };
-        let sweep_at = days
+        let delay = days
             .checked_mul(SECONDS_PER_DAY)
-            .and_then(|duration| end.checked_add(duration))
-            .and_then(|expiry| expiry.checked_add(grace_secs))
+            .and_then(|duration| duration.checked_add(grace_secs))
             .ok_or(PlanError::TimestampOverflow)?;
-        Ok(self.fence.hold == LegalHold::Clear
+        let Some(end) = self.ended_at_secs else {
+            return Ok(false);
+        };
+        let sweep_at = end.checked_add(delay).ok_or(PlanError::TimestampOverflow)?;
+        Ok(self.state == RecordingState::Ready
+            && self.fence.hold == LegalHold::Clear
             && self.consent == ArchiveConsent::Clear
             && now_secs >= sweep_at)
     }
@@ -366,6 +369,7 @@ mod tests {
             RecordingState::PendingIngest,
             RecordingState::Failed,
         ] {
+            check(RecordingSnapshot { state, ..b })?;
             check(RecordingSnapshot {
                 state,
                 ended_at_secs: None,
@@ -517,6 +521,22 @@ mod tests {
             assert_eq!(
                 plan(&[expired, pending], DEADLINE).err(),
                 Some(PlanError::InvalidTime)
+            );
+        }
+    }
+
+    #[test]
+    fn non_ready_retention_overflow_aborts_the_whole_plan() {
+        let media: &[&[Segment]] = &[&[segment(0, 1)]];
+        let expired = snapshot(1, media);
+        let mut pending = snapshot(2, &[]);
+        pending.state = RecordingState::PendingIngest;
+        for (days, end) in [(i64::MAX, None), (1, Some(i64::MAX - 86_400))] {
+            pending.retention = Retention::Days(days);
+            pending.ended_at_secs = end;
+            assert_eq!(
+                plan(&[expired, pending], i64::MAX).err(),
+                Some(PlanError::TimestampOverflow)
             );
         }
     }

@@ -192,7 +192,7 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         let horizon = PlaybackGrant::issue(current.policy, now_secs, MAX_TTL)
             .map_err(|_| Denied)?
             .expires_at_secs();
-        if request.exp_s > horizon || current.playlist.legal_hold_pinned() {
+        if current.playlist.legal_hold_pinned() {
             return Err(Denied);
         }
         // A trusted clock observation survives expiry denials and pruning.
@@ -200,6 +200,7 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         self.last_now_secs = now_secs;
         if now_secs >= current.grant_expires_at_secs
             || request.exp_s <= now_secs
+            || request.exp_s > horizon
             || request.name.len() != "seg-00000000000000000000.m4s".len()
         {
             return Err(Denied);
@@ -529,6 +530,24 @@ mod tests {
             assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
             assert!(guard.used.is_empty());
         }
+    }
+
+    #[test]
+    fn overlong_ttl_at_expiry_cannot_reopen_a_url_on_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: 1_000,
+            ..access(&playlist)
+        };
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        let overlong = SegmentRequest {
+            exp_s: 200 + MAX_TTL + 1,
+            ..request()
+        };
+        assert!(guard.sign(request(), live, 199).is_ok());
+        assert_eq!(guard.verify(overlong, live, 200, TAG), Err(Denied));
+        assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+        assert!(guard.used.is_empty());
     }
 
     #[test]
