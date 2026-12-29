@@ -400,7 +400,11 @@ fn field(tag: Tag, text: &str) -> Result<Node<'_>, Error> {
     if tag == SUBJECT && text.trim().is_empty() {
         return Ok(node(SUBJECT, vec![]));
     }
-    Ok(value(tag, check_text(text)?))
+    let text = check_text(text)?;
+    if tag == COLLECTION_ID && !crate::eas_sync::valid_id(text) {
+        return Err(Error::InvalidResults);
+    }
+    Ok(value(tag, text))
 }
 
 impl<'a> SearchRequest<'a> {
@@ -856,6 +860,25 @@ mod tests {
         ] {
             let wire = search("Mailbox", value(COLLECTION_ID, id), "0-0");
             assert_eq!(decode_scoped(&wire, OWNER, None), Err(error), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn mailbox_results_require_syncable_collection_ids() {
+        let wire = search("Mailbox", value(FREE_TEXT, "review"), "0-0");
+        let request = decode_scoped(&wire, OWNER, None).unwrap();
+        let encode = |collection_id: &str| {
+            request.encode_response(Matches::Mailbox(&[MailboxEntry {
+                scope: OWNER,
+                collection_id,
+                long_id: "item",
+                subject: "review",
+            }]))
+        };
+        let limit = "x".repeat(crate::eas_meeting_response::MAX_ID_BYTES);
+        assert!(encode(&limit).is_ok());
+        for id in ["0", "a b", &format!("{limit}x")] {
+            assert_eq!(encode(id), Err(Error::InvalidResults));
         }
     }
 
