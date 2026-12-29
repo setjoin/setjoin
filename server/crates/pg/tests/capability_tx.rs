@@ -2432,6 +2432,50 @@ async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
 }
 
 #[tokio::test]
+async fn incomplete_mailbox_prelock_blocks_commit_even_if_ignored() {
+    let Some(fx) = setup_fixture("incomplete_mailbox_prelock").await else {
+        return;
+    };
+    let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let principal = |id| {
+        mint::mailbox(
+            setjoin_pg_mint::AUTHORITY,
+            actor,
+            MailboxId::new(id).unwrap(),
+            Generation(1),
+        )
+    };
+    // A missing mailbox and a visible mailbox with an RLS-hidden owner.
+    for id in [i64::MAX, fx.mailbox_b] {
+        let mb = principal(id);
+        let env = make_envelope(mb.authority());
+        let outcome = pool
+            .run_mailbox_effect_write(&env, &mb, deadline(), async |tx| {
+                let err = tx.prelock_mailbox_hierarchy().await.unwrap_err();
+                assert!(err.message.contains("mailbox hierarchy lock unavailable"));
+                Ok(())
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            CommandOutcome::RolledBack(Rejection::Statement(f))
+                if f.message.contains("mailbox hierarchy lock unavailable")
+        ));
+    }
+
+    let present = principal(fx.mailbox_a);
+    let env = make_envelope(present.authority());
+    let outcome = pool
+        .run_mailbox_effect_write(&env, &present, deadline(), async |tx| {
+            tx.prelock_mailbox_hierarchy().await
+        })
+        .await;
+    assert!(matches!(outcome, CommandOutcome::Committed(())));
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn phase546a_effect_writes_lock_order_semaphore_iterated_and_pre_auth() {
     use setjoin_pg::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
     let Some(mut fx) = setup_fixture("546a_effect_preauth").await else {

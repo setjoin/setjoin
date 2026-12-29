@@ -937,7 +937,7 @@ impl MailboxTx<ReadWrite> {
     /// collections/items (`messages`, `calendars`, `tasks`, `rules`).
     pub async fn prelock_mailbox_hierarchy(&mut self) -> Result<(), StatementFailure> {
         let mailbox_id = self.principal.mailbox.get();
-        let _ = self
+        let (owners, _) = self
             .run_rw_stmt(
                 "SELECT u.id FROM public.users u \
                   JOIN public.mailboxes m ON m.user_id = u.id \
@@ -945,12 +945,27 @@ impl MailboxTx<ReadWrite> {
                 &[(&mailbox_id, Type::INT8)],
             )
             .await?;
-        let _ = self
+        let unavailable = || {
+            InteractiveStmtError::Local(StatementFailure::refused(
+                "mailbox hierarchy lock unavailable",
+            ))
+        };
+        // Only an unbound mailbox can be locked without a parent user.
+        let owner: Option<i64> = match owners.as_slice() {
+            [] => None,
+            [row] => Some(row.try_get(0).map_err(|_| self.rw_failure(unavailable()))?),
+            _ => return Err(self.rw_failure(unavailable())),
+        };
+        let (locked, _) = self
             .run_rw_stmt(
-                "SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE",
-                &[(&mailbox_id, Type::INT8)],
+                "SELECT id FROM public.mailboxes \
+                 WHERE id = $1 AND user_id IS NOT DISTINCT FROM $2 FOR UPDATE",
+                &[(&mailbox_id, Type::INT8), (&owner, Type::INT8)],
             )
             .await?;
+        if locked.len() != 1 {
+            return Err(self.rw_failure(unavailable()));
+        }
         Ok(())
     }
 
