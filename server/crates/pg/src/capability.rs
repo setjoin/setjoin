@@ -1612,10 +1612,17 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
         }
     }
 
+    async fn rollback_step(&self) -> Result<(), StatementFailure> {
+        if Instant::now() >= self.deadline {
+            return Err(StatementFailure::refused("admin write timed out"));
+        }
+        admin_write_step(self.deadline, rollback_write(&self.lease)).await?
+    }
+
     /// Explicitly roll back this admin write transaction.
     pub async fn rollback(mut self) -> Result<(), StatementFailure> {
         let _ = self.lifecycle.request_rollback();
-        match rollback_write(&self.lease).await {
+        match self.rollback_step().await {
             Ok(()) => {
                 let _ = self
                     .lifecycle
@@ -1937,7 +1944,7 @@ impl AdminWriteTx<Audited> {
             Phase::Active | Phase::RollbackPending
         ) {
             let _ = self.lifecycle.request_rollback();
-            let obs = match rollback_write(&self.lease).await {
+            let obs = match self.rollback_step().await {
                 Ok(()) => RollbackObservation::Acknowledged,
                 Err(_) => RollbackObservation::Unknown,
             };
@@ -2033,7 +2040,10 @@ impl WorkerTx {
     ) -> Result<(Vec<Row>, u64), StatementFailure> {
         self.check_complete()?;
         self.incomplete = true;
-        let result = run_interactive_statement(&self.lease, sql, params, self.read_only).await;
+        let statement = run_interactive_statement(&self.lease, sql, params, self.read_only);
+        let result = tokio::time::timeout(self.lease.read_timeout, statement)
+            .await
+            .map_err(|_| StatementFailure::refused("worker statement timed out"))?;
         self.incomplete = matches!(result, Err(InteractiveStmtError::Driver(_)));
         result.map_err(InteractiveStmtError::into_failure)
     }
@@ -2046,42 +2056,52 @@ impl WorkerTx {
         self.run_statement(sql, params).await.map(|(rows, _)| rows)
     }
 
+    // Bound each driver wait separately so consumer backpressure does not
+    // consume the next row's timeout. An error must never look like EOF.
+    async fn worker_rows<'tx>(
+        &'tx mut self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<WorkerRowStream<'tx>, StatementFailure> {
+        self.check_complete()?;
+        self.incomplete = true;
+        let timeout = self.lease.read_timeout;
+        let query = self
+            .lease
+            .client()
+            .query_typed_raw(sql, params.iter().cloned());
+        let stream = tokio::time::timeout(timeout, query)
+            .await
+            .map_err(|_| StatementFailure::refused("worker statement timed out"))?
+            .map_err(|e| StatementFailure::from_db(&e))?;
+        Ok(Box::pin(futures_util::stream::unfold(
+            Some((Box::pin(stream), &mut self.incomplete)),
+            move |state| async move {
+                let (mut stream, incomplete) = state?;
+                match tokio::time::timeout(timeout, stream.try_next()).await {
+                    Ok(Ok(Some(row))) => Some((Ok(row), Some((stream, incomplete)))),
+                    Ok(Ok(None)) => {
+                        *incomplete = false;
+                        None
+                    }
+                    Ok(Err(e)) => Some((Err(StatementFailure::from_db(&e)), None)),
+                    Err(_) => Some((Err(StatementFailure::refused("worker row timed out")), None)),
+                }
+            },
+        )))
+    }
+
     /// Stream an admitted SELECT using the same unnamed protocol as `query`.
     pub async fn query_stream<'tx>(
         &'tx mut self,
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<WorkerRowStream<'tx>, StatementFailure> {
-        use futures_util::Stream;
-        use std::task::Poll;
-
         self.check_complete()?;
         admit_select(sql).map_err(StatementFailure::refused)?;
         let encoded = pre_encode_params(params)?;
         let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
-        self.incomplete = true;
-        let stream = self
-            .lease
-            .client()
-            .query_typed_raw(sql, typed)
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?;
-        let mut stream = Box::pin(stream);
-        let mut failed = false;
-        Ok(Box::pin(futures_util::stream::poll_fn(
-            move |cx| match stream.as_mut().poll_next(cx) {
-                Poll::Ready(None) => {
-                    self.incomplete = failed;
-                    Poll::Ready(None)
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    failed = true;
-                    Poll::Ready(Some(Err(StatementFailure::from_db(&err))))
-                }
-                Poll::Ready(Some(Ok(row))) => Poll::Ready(Some(Ok(row))),
-                Poll::Pending => Poll::Pending,
-            },
-        )))
+        self.worker_rows(sql, &typed).await
     }
 
     pub async fn execute(
@@ -2232,28 +2252,16 @@ impl WorkerTx {
             ));
         }
         let value = if skip { "true" } else { "false" };
-        self.check_complete()?;
-        self.incomplete = true;
-        let stream = self
-            .lease
-            .client()
-            .query_typed_raw(
+        let mut stream = self
+            .worker_rows(
                 "SELECT set_config($1,$2,true)",
-                [
+                &[
                     (&(guc.name()) as &(dyn ToSql + Sync), Type::TEXT),
                     (&value as &(dyn ToSql + Sync), Type::TEXT),
                 ],
             )
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?;
-        futures_util::pin_mut!(stream);
-        while stream
-            .try_next()
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?
-            .is_some()
-        {}
-        self.incomplete = false;
+            .await?;
+        while stream.try_next().await?.is_some() {}
         Ok(())
     }
 
@@ -2268,25 +2276,13 @@ impl WorkerTx {
                 "worker read-only transaction refuses set_smtp_dlp_attachments",
             ));
         }
-        self.check_complete()?;
-        self.incomplete = true;
-        let stream = self
-            .lease
-            .client()
-            .query_typed_raw(
+        let mut stream = self
+            .worker_rows(
                 "SELECT set_config('app.smtp_dlp_attachments', $1, true)",
-                [(&attachments_json as &(dyn ToSql + Sync), Type::TEXT)],
+                &[(&attachments_json as &(dyn ToSql + Sync), Type::TEXT)],
             )
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?;
-        futures_util::pin_mut!(stream);
-        while stream
-            .try_next()
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?
-            .is_some()
-        {}
-        self.incomplete = false;
+            .await?;
+        while stream.try_next().await?.is_some() {}
         Ok(())
     }
 
@@ -2307,12 +2303,8 @@ impl WorkerTx {
         if raw_ref.is_empty() || message_id.is_empty() {
             return Err(invalid());
         }
-        self.check_complete()?;
-        self.incomplete = true;
-        let stream = self
-            .lease
-            .client()
-            .query_typed_raw(
+        let mut stream = self
+            .worker_rows(
                 "SELECT pg_catalog.set_config('app.smtp_submission_transfer',
                      pg_catalog.jsonb_build_object(
                        'xid',pg_catalog.pg_current_xact_id_if_assigned()::text,
@@ -2327,27 +2319,20 @@ impl WorkerTx {
                        public.blob_gc_lock_key($1)::text
                    AND NULLIF(pg_catalog.current_setting('app.smtp_submission_phase',true),'') IS NULL
                    AND NULLIF(pg_catalog.current_setting('app.smtp_submission_transfer',true),'') IS NULL",
-                [
+                &[
                     (&raw_ref as &(dyn ToSql + Sync), Type::TEXT),
                     (&message_id as &(dyn ToSql + Sync), Type::TEXT),
                     (&requires_binarymime as &(dyn ToSql + Sync), Type::BOOL),
                 ],
             )
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?;
-        futures_util::pin_mut!(stream);
+            .await?;
         let mut staged = false;
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?
-        {
+        while let Some(row) = stream.try_next().await? {
             if staged || row.try_get::<_, bool>(0).ok() != Some(true) {
                 return Err(invalid());
             }
             staged = true;
         }
-        self.incomplete = false;
         if !staged {
             return Err(invalid());
         }
@@ -2390,32 +2375,20 @@ impl WorkerTx {
         }
         // The fixed setting is never available through caller-supplied SQL.
         // A second handoff on this reservation must not replace the first.
-        self.check_complete()?;
-        self.incomplete = true;
-        let stream = self
-            .lease
-            .client()
-            .query_typed_raw(
+        let mut stream = self
+            .worker_rows(
                 "SELECT pg_catalog.set_config('app.smtp_submission_verified', $1, true)
                  WHERE NULLIF(pg_catalog.current_setting('app.smtp_submission_reservation', true), '') IS NOT NULL
                    AND pg_catalog.current_setting('app.smtp_submission_xid', true) =
                        pg_catalog.pg_current_xact_id_if_assigned()::text
                    AND NULLIF(pg_catalog.current_setting('app.smtp_submission_verified', true), '') IS NULL",
-                [(&versions_json as &(dyn ToSql + Sync), Type::TEXT)],
+                &[(&versions_json as &(dyn ToSql + Sync), Type::TEXT)],
             )
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?;
-        futures_util::pin_mut!(stream);
+            .await?;
         let mut rows = 0;
-        while stream
-            .try_next()
-            .await
-            .map_err(|e| StatementFailure::from_db(&e))?
-            .is_some()
-        {
+        while stream.try_next().await?.is_some() {
             rows += 1;
         }
-        self.incomplete = false;
         if rows != 1 {
             return Err(StatementFailure::refused(
                 "fresh SMTP submission reservation and verified heads required",
@@ -2426,37 +2399,23 @@ impl WorkerTx {
 
     pub async fn commit(self) -> Result<(), StatementFailure> {
         self.check_complete()?;
-        match self.lease.client().batch_execute("COMMIT").await {
-            Ok(()) => {
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
+        let commit = self.lease.client().batch_execute("COMMIT");
+        tokio::time::timeout(self.lease.read_timeout, commit)
+            .await
+            .map_err(|_| StatementFailure::refused("worker commit timed out"))?
+            .map_err(|e| StatementFailure::from_db(&e))?;
+        if !self.lease.is_closed() {
+            self.lease.keep();
         }
+        Ok(())
     }
 
     pub async fn rollback(self) -> Result<(), StatementFailure> {
-        match self.lease.client().batch_execute("ROLLBACK").await {
-            Ok(()) => {
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
+        rollback_write(&self.lease).await?;
+        if !self.lease.is_closed() {
+            self.lease.keep();
         }
+        Ok(())
     }
 }
 
@@ -5278,7 +5237,7 @@ impl WorkerPool {
             if Instant::now() >= deadline {
                 return Err(StatementFailure::refused("worker transaction timed out"));
             }
-            let lease = tokio::time::timeout_at(deadline.into(), self.pool.get())
+            let mut lease = tokio::time::timeout_at(deadline.into(), self.pool.get())
                 .await
                 .map_err(|_| StatementFailure::refused("worker transaction timed out"))?
                 .map_err(|_| StatementFailure::refused("worker pool unavailable"))?;
@@ -5293,6 +5252,7 @@ impl WorkerPool {
             .await;
             match begun {
                 Ok((Ok(()), Ok(_))) => {
+                    lease.read_timeout = lease.read_timeout.max(clamped * 2);
                     return Ok(WorkerTx {
                         lease,
                         read_only: false,
