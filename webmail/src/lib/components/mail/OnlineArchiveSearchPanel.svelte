@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Input } from '$lib/components/ui';
 	import {
 		revalidateOnlineArchiveSearch, searchOnlineArchive,
@@ -28,11 +29,23 @@
 	let result = $state.raw<OnlineArchiveResult | null>(null);
 	let cursors = $state.raw<OnlineArchiveResult['nextCursor'][]>([]);
 
+	function validFolders(folders: ArchiveBatch['folders']) {
+		if (folders === undefined) return true;
+		if (!Array.isArray(folders)) return false;
+		const ids = new SvelteSet<string>();
+		for (const folder of folders) {
+			if (typeof folder?.id !== 'string' || !folder.id.trim() || ids.has(folder.id)
+				|| typeof folder.name !== 'string' || !folder.name.trim()) return false;
+			ids.add(folder.id);
+		}
+		return true;
+	}
+
 	const available = $derived(session?.scope === 'online-archive' &&
 		session.source?.scope === 'online-archive' && session.source.canRead === true &&
-		batch?.scope === 'online-archive');
+		batch?.scope === 'online-archive' && validFolders(batch.folders));
 	const page = $derived(result && revalidateOnlineArchiveSearch(session, result));
-	const tabs = $derived([{ id: '', name: 'All folders' }, ...(batch?.folders ?? [])]);
+	const tabs = $derived([{ id: '', name: 'All folders' }, ...(available ? batch?.folders ?? [] : [])]);
 	const active = $derived(tabs.findIndex(tab => tab.id === folder));
 	const invalid = $derived(page?.ok === false && page.reason === 'invalid-filter');
 	const badRange = $derived(Boolean(from && before && from >= before));

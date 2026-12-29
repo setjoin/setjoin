@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Dialog, Textarea } from '$lib/components/ui';
 	import {
 		evaluateDlpOverridePolicy, type DlpOverrideInput, type DlpOverrideRequest
@@ -34,16 +35,31 @@
 		critical: { label: 'Critical', variant: 'danger' }
 	} as const;
 
+	function validFindings(rows: readonly Finding[]) {
+		if (!Array.isArray(rows)) return false;
+		const ids = new SvelteSet<string>();
+		for (const row of rows) {
+			if (typeof row?.id !== 'string' || !row.id.trim() || ids.has(row.id)
+				|| typeof row.policy !== 'string' || !row.policy.trim()
+				|| typeof row.description !== 'string' || !row.description.trim()
+				|| typeof row.severity !== 'string' || !Object.hasOwn(severity, row.severity)
+				|| (row.hardBlock !== undefined && typeof row.hardBlock !== 'boolean')) return false;
+			ids.add(row.id);
+		}
+		return true;
+	}
+
+	const rows = $derived(validFindings(findings) ? findings : []);
 	let justification = $state('');
 	let touched = $state(false);
 	let submitState = $state<'idle' | 'pending' | 'submitted' | 'failed'>('idle');
 	const decision = $derived(evaluateDlpOverridePolicy(input));
 	const restriction = $derived.by(() => {
-		if (decision.reason === 'policy-disabled' || findings.some(finding => finding.hardBlock)) {
+		if (decision.reason === 'policy-disabled' || rows.some(finding => finding.hardBlock)) {
 			return 'Hard block. Policy does not allow an override.';
 		}
 		if (readOnly) return 'Read-only. You cannot request an override.';
-		if (!findings.length || decision.reason === 'invalid-request') {
+		if (!rows.length || decision.reason === 'invalid-request') {
 			return 'The policy findings or submission are unavailable.';
 		}
 		if (input.review) {
@@ -129,9 +145,9 @@
 					{/if}
 				</p>
 			</div>
-			{#if findings.length}
+			{#if rows.length}
 				<ul aria-label="Policy findings">
-					{#each findings as finding (finding.id)}
+					{#each rows as finding (finding.id)}
 						<li>
 							<div class="policy">
 								<strong dir="auto">{finding.policy}</strong>
