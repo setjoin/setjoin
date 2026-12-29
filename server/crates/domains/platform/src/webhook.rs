@@ -316,8 +316,9 @@ fn decode_claims<T: serde::de::DeserializeOwned>(
     limit: usize,
 ) -> Result<Vec<T>, serde_json::Error> {
     use serde::de::{Deserializer, Error, IgnoredAny, SeqAccess, Visitor};
+    use setjoin_contracts::json::Object;
     struct Batch<T>(usize, std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Batch<T> {
+    impl<'de, T: serde::de::DeserializeOwned> Visitor<'de> for Batch<T> {
         type Value = Vec<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "at most {} claims", self.0)
@@ -325,7 +326,7 @@ fn decode_claims<T: serde::de::DeserializeOwned>(
         fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<Vec<T>, A::Error> {
             let mut out = Vec::new();
             for _ in 0..self.0 {
-                let Some(row) = rows.next_element()? else {
+                let Some(Object(row)) = rows.next_element::<Object<T>>()? else {
                     return Ok(out);
                 };
                 out.push(row);
@@ -1062,6 +1063,14 @@ fn response_preview(bytes: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_claims_require_named_fields() {
+        let valid = r#"[{"id":1,"event_id":"event-1","attempt_count":1}]"#;
+        assert!(decode_claims::<PublicationClaim>(valid, 1).is_ok());
+        assert!(decode_claims::<PublicationClaim>(r#"[[1,"event-1",1]]"#, 1).is_err());
+    }
+
     #[test]
     fn durable_claim_rejects_ambiguous_event_identity() {
         let raw = r#"[{"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c",

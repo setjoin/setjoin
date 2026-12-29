@@ -70,6 +70,9 @@ async fn serve_dns(socket: UdpSocket) -> Result<(), BoxError> {
                 ("beta.example.test.", RecordType::MX) => {
                     Some(RData::MX(MX::new(10, peer.clone())))
                 }
+                ("no-mail.example.test.", RecordType::MX) => {
+                    Some(RData::MX(MX::new(0, Name::from_ascii(".")?)))
+                }
                 (_, RecordType::A) if query.name() == &peer => Some(RData::A(A(peer_ip))),
                 _ => None,
             };
@@ -81,6 +84,27 @@ async fn serve_dns(socket: UdpSocket) -> Result<(), BoxError> {
             reply.queries.push(query);
         }
         socket.send_to(&reply.to_vec()?, sender).await?;
+    }
+}
+
+#[tokio::test]
+async fn admin_dns_rejects_null_mx() -> Result<(), BoxError> {
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let resolver = setjoin_platform::dns::Resolver::Server(dns.local_addr()?);
+    let cases = async {
+        assert_eq!(
+            resolver.mx("no-mail.example.test").await,
+            Err("null MX record".into())
+        );
+        assert_eq!(
+            resolver.mx("beta.example.test").await,
+            Ok(vec![format!("{HOST}.")])
+        );
+        Ok::<_, BoxError>(())
+    };
+    tokio::select! {
+        result = serve_dns(dns) => result,
+        result = tokio::time::timeout(Duration::from_secs(10), cases) => result?,
     }
 }
 
