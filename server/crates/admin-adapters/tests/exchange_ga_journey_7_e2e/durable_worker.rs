@@ -1,12 +1,15 @@
 //! ARCH-048 Journey 7, #1531. The worker must re-read the exact approved
 //! mailbox and the entire journal at *both* restart and MX confirmation.
 //! A valid prefix from the same epoch cannot authorize a later observation.
+//! See "Restart after signed cutover" in mailboxes/RUNNER_EXCHANGE.md.
+//! The original handle needs the published approval and an empty journal.
 
 use super::*;
 use futures_util::FutureExt;
 use setjoin_admin_adapters::{
     migration_cutover_verify::{
-        verify_property_manifest, CutoverEvidence, EstateBinding, Inventory, VerifiedProperties,
+        verify_property_manifest, CutoverEvidence, EstateBinding, Inventory, Trustee,
+        VerifiedProperties,
     },
     migration_runner::{
         ews_cutover::{Error, MailboxTarget, MessageLocator, ScopedExchangeIo, Start},
@@ -14,9 +17,18 @@ use setjoin_admin_adapters::{
     },
 };
 use setjoin_conformance::harness::Db;
+use setjoin_mailboxes::permission_migrator::MailboxGrant;
 use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
 use setjoin_worker_adapters::blob_store::{BoxFuture, ObjectStore};
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+
+const DELEGATE: i64 = 12;
+
+enum Case {
+    Restart,
+    OriginalEmpty,
+    OriginalStaleAndDelegateDrift,
+}
 
 struct Offline;
 
@@ -125,10 +137,53 @@ async fn seed(db: &WorkerPool, reader: &WorkerPool, clone: &str) {
     tx.commit().await.unwrap();
 }
 
+async fn seed_delegate(db: &WorkerPool) {
+    let mut tx = db.begin_read_write().await.unwrap();
+    let params: [Param<'_>; 2] = [(&DELEGATE, Type::INT8), (&JOB.tenant_id, Type::INT8)];
+    one(
+        &mut tx,
+        "INSERT INTO users(id,username,domain_id,email,display_name,password_hash)
+         VALUES($1,'delegate',$2,'delegate@journey7.test','Journey Delegate','x') RETURNING id",
+        &params,
+    )
+    .await;
+    one(
+        &mut tx,
+        "INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+         SELECT 13,id,domain_id,email,display_name,'personal',true FROM users
+         WHERE id=$1 AND domain_id=$2 RETURNING id",
+        &params,
+    )
+    .await;
+    one(
+        &mut tx,
+        "SELECT user_id FROM public.resolve_identity('delegate@journey7.test')
+         WHERE user_id=$1 AND domain_id=$2 AND primary_mailbox=13",
+        &params,
+    )
+    .await;
+    tx.commit().await.unwrap();
+}
+
 // Build the independently reviewed plan through the public estate validator.
 // The two Sent flags differ so exchanging their meanings cannot pass.
-fn properties() -> VerifiedProperties {
+fn properties(with_delegate: bool) -> VerifiedProperties {
     let empty = json!({"status":"complete_zero","count":0,"items":[]});
+    let mut trustees = BTreeMap::new();
+    let send_as = if with_delegate {
+        let trustee = "b".repeat(64);
+        trustees.insert(
+            trustee.clone(),
+            Trustee {
+                tenant_id: JOB.tenant_id,
+                user_id: DELEGATE,
+                effective: BTreeSet::from([MailboxGrant::SendAs]),
+            },
+        );
+        json!({"status":"complete","count":1,"items":[trustee]})
+    } else {
+        empty.clone()
+    };
     let hash = "a".repeat(64);
     let report = json!({
         "schemaVersion":setjoin_mailboxes::exchange_estate_facts::SCHEMA_VERSION,
@@ -139,7 +194,7 @@ fn properties() -> VerifiedProperties {
             "legacyExchangeDnHash":"","emailAddresses":{"primarySmtp":1,"secondarySmtp":0,
                 "x500":0,"sip":0,"other":0},
             "issueWarningQuota":1,"prohibitSendQuota":2,"prohibitSendReceiveQuota":3,
-            "fullAccess":empty,"sendAs":empty,"grantSendOnBehalfTo":empty
+            "fullAccess":empty,"sendAs":send_as,"grantSendOnBehalfTo":empty
         }]},
         "acceptedDomains":{"status":"complete","count":1,
             "domainTypes":{"authoritative":1,"internalRelay":0,"externalRelay":0}},
@@ -152,10 +207,34 @@ fn properties() -> VerifiedProperties {
             scope: JOB,
             report_sha256: Sha256::digest(report.as_bytes()).into(),
             mailbox_hash: &hash,
-            trustees: &BTreeMap::new(),
+            trustees: &trustees,
         },
     )
     .unwrap()
+}
+
+async fn set_delegate(db: &WorkerPool, granted: bool) {
+    let mut tx = db.begin_read_write().await.unwrap();
+    let sql = if granted {
+        "SELECT public.mailbox_delegate_grant(m.user_id,m.id,u.email,'send_as')
+         FROM mailboxes m JOIN users u ON u.id=$4 AND u.domain_id=m.domain_id AND u.enabled
+         WHERE m.id=$1 AND m.user_id=$2 AND m.domain_id=$3"
+    } else {
+        "SELECT public.mailbox_delegate_revoke(user_id,id,$4)
+         FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3"
+    };
+    one(
+        &mut tx,
+        sql,
+        &[
+            (&JOB.mailbox_id, Type::INT8),
+            (&JOB.holder_id, Type::INT8),
+            (&JOB.tenant_id, Type::INT8),
+            (&DELEGATE, Type::INT8),
+        ],
+    )
+    .await;
+    tx.commit().await.unwrap();
 }
 
 async fn sent_policy(db: &WorkerPool, sent_as: bool, behalf: bool) {
@@ -180,9 +259,19 @@ async fn sent_policy(db: &WorkerPool, sent_as: bool, behalf: bool) {
     tx.commit().await.unwrap();
 }
 
+async fn observe(reader: &WorkerPool, fence: &MailboxFence, policy: (bool, bool)) -> Vec<u8> {
+    assert!(fence.checkpoint().head.is_some());
+    observe_mailbox(reader, fence, policy, false).await
+}
+
 // Observe committed state through a second worker connection. Compare all job,
 // head, journal and delivery columns without printing the signed envelope.
-async fn observe(reader: &WorkerPool, fence: &MailboxFence, policy: (bool, bool)) -> Vec<u8> {
+async fn observe_mailbox(
+    reader: &WorkerPool,
+    fence: &MailboxFence,
+    policy: (bool, bool),
+    with_delegate: bool,
+) -> Vec<u8> {
     let mut tx = reader.begin_repeatable_read_only().await.unwrap();
     let row = one(
         &mut tx,
@@ -195,13 +284,16 @@ async fn observe(reader: &WorkerPool, fence: &MailboxFence, policy: (bool, bool)
                   AND w.mailbox_id=m.id AND w.holder_id=m.user_id),
                (SELECT jsonb_agg(to_jsonb(d) ORDER BY id,received_at) FROM messages d
                 WHERE d.mailbox_id=m.id))::text,'UTF8')),
-             (SELECT count(*) FROM messages d WHERE d.mailbox_id=m.id)
+             (SELECT count(*) FROM messages d WHERE d.mailbox_id=m.id),
+             (SELECT count(*) FROM ews_target_write_journal w
+              WHERE w.run_id=h.run_id AND w.tenant_id=h.tenant_id
+                AND w.mailbox_id=m.id AND w.holder_id=m.user_id),
+             octet_length(h.signed_evidence)
          FROM ews_cutover_heads h
          JOIN migration_jobs j ON j.id=h.run_id AND j.user_id=h.holder_id
               AND j.target_mailbox_id=h.mailbox_id AND j.status='completed'
          JOIN mailboxes m ON m.id=h.mailbox_id AND m.user_id=h.holder_id AND m.domain_id=h.tenant_id
-         WHERE h.run_id=$1 AND h.tenant_id=$2 AND h.mailbox_id=$3 AND h.holder_id=$4
-           AND octet_length(h.signed_evidence)>0",
+         WHERE h.run_id=$1 AND h.tenant_id=$2 AND h.mailbox_id=$3 AND h.holder_id=$4",
         &[
             (&JOB.run_id, Type::INT8),
             (&JOB.tenant_id, Type::INT8),
@@ -211,15 +303,51 @@ async fn observe(reader: &WorkerPool, fence: &MailboxFence, policy: (bool, bool)
     )
     .await;
     let version = fence.version().unwrap();
-    let head = fence.checkpoint().head.unwrap();
     assert_eq!(row.get::<_, &[u8]>(0), version.sha256);
     assert_eq!(row.get::<_, String>(1), version.fence_epoch.to_string());
-    assert_eq!(row.get::<_, &str>(2), "2");
-    assert_eq!(row.get::<_, i64>(3), i64::from(head.sequence));
-    assert_eq!(row.get::<_, &[u8]>(4), head.sha256);
+    let sequence = if let Some(head) = fence.checkpoint().head {
+        assert_eq!(row.get::<_, &str>(2), "2");
+        assert_eq!(row.get::<_, &[u8]>(4), head.sha256);
+        assert!(row.get::<_, i32>(11) > 0);
+        i64::from(head.sequence)
+    } else {
+        assert_eq!(row.get::<_, &str>(2), "1");
+        assert_eq!(row.get::<_, Option<&[u8]>>(4), None);
+        assert_eq!(row.get::<_, Option<i32>>(11), None);
+        0
+    };
+    assert_eq!(row.get::<_, i64>(3), sequence);
     assert_eq!(row.get::<_, &str>(5), "4");
     assert_eq!((row.get::<_, bool>(6), row.get::<_, bool>(7)), policy);
-    assert_eq!(row.get::<_, i64>(9), i64::from(head.sequence));
+    assert_eq!(row.get::<_, i64>(9), sequence);
+    assert_eq!(row.get::<_, i64>(10), sequence);
+
+    // Read every grant on the target, including unexpected users or rights.
+    let grants = tx
+        .query(
+            "SELECT d.user_id,u.domain_id,u.enabled,d.permission,d.granted_by
+             FROM mailboxes m JOIN mailbox_delegates d ON d.mailbox_id=m.id
+             LEFT JOIN users u ON u.id=d.user_id
+             WHERE m.id=$1 AND m.user_id=$2 AND m.domain_id=$3",
+            &[
+                (&JOB.mailbox_id, Type::INT8),
+                (&JOB.holder_id, Type::INT8),
+                (&JOB.tenant_id, Type::INT8),
+            ],
+        )
+        .await
+        .unwrap();
+    if with_delegate {
+        assert_eq!(grants.len(), 1);
+        let grant = &grants[0];
+        assert_eq!(grant.get::<_, i64>(0), DELEGATE);
+        assert_eq!(grant.get::<_, i64>(1), JOB.tenant_id);
+        assert!(grant.get::<_, bool>(2));
+        assert_eq!(grant.get::<_, &str>(3), "send_as");
+        assert_eq!(grant.get::<_, i64>(4), JOB.holder_id);
+    } else {
+        assert!(grants.is_empty());
+    }
 
     // The original EWS inventories stay on the synthetic peer. Only the
     // post-switch SMTP deliveries are materialized in this database.
@@ -319,10 +447,33 @@ async fn deliver(
     assert_eq!(committed.fence_epoch, prior.fence_epoch);
 }
 
-async fn exercise(worker: url::Url, clone: &str) {
+fn assert_completed(completed: MigrationReceipt, frozen: &Frozen) {
+    assert_eq!(completed.cutover.key.batch_id, BATCH);
+    assert_eq!(completed.cutover.key.phase, Phase::Cutover);
+    assert!(completed.cutover.mx_flip_confirmed);
+    assert_eq!(completed.cutover.resulting_phase, Phase::Completed);
+    assert_eq!(
+        completed.sync,
+        SyncTotals {
+            pages: 3,
+            applied: 4,
+            quarantined: 0
+        }
+    );
+    assert_eq!(completed.cutover.key.attempt, 1);
+    assert_eq!(completed.cutover.step, Step::AdvanceTo(Phase::Completed));
+    assert_eq!(completed.cutover.sequence, 6);
+    assert_eq!(completed.pst, frozen.step.pst);
+}
+
+async fn exercise(worker: url::Url, clone: &str, case: Case) {
     let db = WorkerPool::from_dsn(worker.as_str(), 1).unwrap();
     let reader = WorkerPool::from_dsn(worker.as_str(), 1).unwrap();
     seed(&db, &reader, clone).await;
+    let with_delegate = matches!(case, Case::OriginalStaleAndDelegateDrift);
+    if with_delegate {
+        seed_delegate(&db).await;
+    }
     let approved = (true, false);
     sent_policy(&db, approved.0, approved.1).await;
     let writer = orchestrator(db);
@@ -343,14 +494,13 @@ async fn exercise(worker: url::Url, clone: &str) {
         mapping: &Mapping::default(),
     };
 
-    // Publish the original final page and sign-off through the worker. Keep
-    // only the protected receipts, inventories and approval for the restart.
+    // Publish the original final page and sign-off through the worker.
     let mut budget = new_budget();
     let engine = replay_to_freeze(&peer, &frozen, &mut budget).unwrap();
     let mut migration = writer
         .freeze_ews(
             engine,
-            properties(),
+            properties(with_delegate),
             Start::Fresh {
                 fence_epoch: 10,
                 authority_epoch: 1,
@@ -380,6 +530,21 @@ async fn exercise(worker: url::Url, clone: &str) {
         );
     }
     let (evidence_sha256, bound) = migration.signing_evidence(&evidence).await.unwrap();
+    let mut fence = MailboxFence::restore(frozen.fence, frozen.version, None, &[]).unwrap();
+    if !matches!(case, Case::Restart) {
+        // Even with a complete final page and signing digest, no approval exists yet.
+        assert!(fence.checkpoint().head.is_none());
+        let unsigned = observe_mailbox(&reader, &fence, approved, with_delegate).await;
+        assert_eq!(
+            migration.confirm_mx_flip().await,
+            Err(Error::Fence(FenceError::InvalidTransition))
+        );
+        assert_eq!(migration.version(), frozen.version);
+        assert_eq!(
+            observe_mailbox(&reader, &fence, approved, with_delegate).await,
+            unsigned
+        );
+    }
     let now = u64::try_from(jiff::Timestamp::now().as_second()).unwrap();
     let checkpoint = CutoverCheckpoint {
         cutover_at: now,
@@ -394,11 +559,19 @@ async fn exercise(worker: url::Url, clone: &str) {
         evidence_sha256,
     };
     let published = migration.sign_off(&evidence, signed, now).await.unwrap();
-    drop(migration);
-    let mut fence = MailboxFence::restore(frozen.fence, frozen.version, None, &[]).unwrap();
-    fence.cutover(frozen.version, signed, now).unwrap();
+    let original = match case {
+        Case::Restart => {
+            // Lose the original handle immediately after publication.
+            drop(migration);
+            None
+        }
+        Case::OriginalEmpty | Case::OriginalStaleAndDelegateDrift => Some(migration),
+    };
+    let head = fence.cutover(frozen.version, signed, now).unwrap();
+    assert_eq!(head.sequence, 0);
+    assert_eq!(fence.checkpoint().head, Some(head));
     assert_eq!(published, fence.version().unwrap());
-    observe(&reader, &fence, approved).await;
+    let empty = observe_mailbox(&reader, &fence, approved, with_delegate).await;
 
     // Replay the same EWS receipts for every resume, never the new arrivals.
     let recovered = orchestrator(WorkerPool::from_dsn(worker.as_str(), 1).unwrap());
@@ -406,7 +579,7 @@ async fn exercise(worker: url::Url, clone: &str) {
         let (engine, _) = replay_cutover(&peer, &frozen);
         recovered.resume_ews_cutover(
             engine,
-            properties(),
+            properties(with_delegate),
             &evidence,
             MailboxTarget {
                 scope: JOB,
@@ -416,6 +589,71 @@ async fn exercise(worker: url::Url, clone: &str) {
             },
         )
     };
+    if let Some(mut original) = original {
+        assert_eq!(original.version(), published);
+        if matches!(case, Case::OriginalEmpty) {
+            assert_completed(original.confirm_mx_flip().await.unwrap(), &frozen);
+            assert_eq!(observe(&reader, &fence, approved).await, empty);
+            assert_eq!(
+                original.confirm_mx_flip().await,
+                Err(Error::Engine(EngineError::Cutover(
+                    CutoverError::InvalidTransition
+                )))
+            );
+            assert_eq!(observe(&reader, &fence, approved).await, empty);
+            return;
+        }
+
+        // The original handle has never confirmed MX. A real append invalidates
+        // its empty journal even though the epoch and approved grants still match.
+        deliver(&writer, signed, &mut fence, POST_MX).await;
+        let latest = fence.version().unwrap();
+        assert_eq!(latest.fence_epoch, published.fence_epoch);
+        assert_ne!(latest.sha256, published.sha256);
+        let granted = || observe_mailbox(&reader, &fence, approved, true);
+        let committed = granted().await;
+        assert_ne!(committed, empty);
+        assert_eq!(
+            original.confirm_mx_flip().await,
+            Err(Error::Fence(FenceError::JournalMismatch))
+        );
+        assert_eq!(original.version(), published);
+        assert_eq!(granted().await, committed);
+        drop(original);
+
+        // Start from good proof and a live, approved Send As grant. Only the
+        // grant changes between this successful resume and MX confirmation.
+        let records = fence.records();
+        assert_eq!(records.len(), 1);
+        let mut current = resume(latest, records).await.unwrap();
+        assert_eq!(granted().await, committed);
+        set_delegate(writer.worker(), false).await;
+        assert_eq!(observe(&reader, &fence, approved).await, committed);
+        assert_eq!(
+            resume(latest, records).await.err(),
+            Some(Error::PropertiesChanged)
+        );
+        assert_eq!(observe(&reader, &fence, approved).await, committed);
+        assert_eq!(
+            current.confirm_mx_flip().await,
+            Err(Error::PropertiesChanged)
+        );
+        assert_eq!(observe(&reader, &fence, approved).await, committed);
+
+        set_delegate(writer.worker(), true).await;
+        assert_eq!(granted().await, committed);
+        assert_completed(current.confirm_mx_flip().await.unwrap(), &frozen);
+        assert_eq!(granted().await, committed);
+        assert_eq!(
+            current.confirm_mx_flip().await,
+            Err(Error::Engine(EngineError::Cutover(
+                CutoverError::InvalidTransition
+            )))
+        );
+        assert_eq!(granted().await, committed);
+        return;
+    }
+
     deliver(&writer, signed, &mut fence, POST_MX).await;
     let prior = fence.version().unwrap();
     let prefix = fence.records().to_vec();
@@ -493,18 +731,8 @@ async fn exercise(worker: url::Url, clone: &str) {
     }
     sent_policy(writer.worker(), approved.0, approved.1).await;
     let completed = current.confirm_mx_flip().await.unwrap();
-    assert_eq!(completed.cutover.key.batch_id, BATCH);
-    assert_eq!(completed.cutover.key.phase, Phase::Cutover);
-    assert!(completed.cutover.mx_flip_confirmed);
-    assert_eq!(completed.cutover.resulting_phase, Phase::Completed);
-    assert_eq!(
-        completed.sync,
-        SyncTotals {
-            pages: 3,
-            applied: 4,
-            quarantined: 0
-        }
-    );
+    assert_completed(completed, &frozen);
+    assert_eq!(observe(&reader, &fence, approved).await, committed);
     assert_eq!(
         current.confirm_mx_flip().await,
         Err(Error::Engine(EngineError::Cutover(
@@ -514,8 +742,7 @@ async fn exercise(worker: url::Url, clone: &str) {
     assert_eq!(observe(&reader, &fence, approved).await, committed);
 }
 
-#[tokio::test]
-async fn resume_and_confirm_recheck_same_epoch_arrivals_and_sent_policy() {
+async fn in_private_clone(case: Case) {
     // The journal is append-only. Clone the idle schema as in ad_lifecycle_interop,
     // so every public transaction can commit and cleanup never disables a trigger.
     let lane = Db::for_case("journey7-durable-worker").expect("requires a disposable PG lane");
@@ -557,7 +784,7 @@ async fn resume_and_confirm_recheck_same_epoch_arrivals_and_sent_policy() {
         .expect("create private Journey 7 database");
     let result = AssertUnwindSafe(tokio::time::timeout(
         Duration::from_secs(90),
-        exercise(worker, &clone),
+        exercise(worker, &clone, case),
     ))
     .catch_unwind()
     .await;
@@ -569,4 +796,19 @@ async fn resume_and_confirm_recheck_same_epoch_arrivals_and_sent_policy() {
     result
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         .expect("Journey 7 timed out");
+}
+
+#[tokio::test]
+async fn original_confirmation_requires_sign_off_and_completes_an_empty_journal_once() {
+    in_private_clone(Case::OriginalEmpty).await;
+}
+
+#[tokio::test]
+async fn original_confirmation_rejects_an_append_and_resume_rechecks_live_delegate_grants() {
+    in_private_clone(Case::OriginalStaleAndDelegateDrift).await;
+}
+
+#[tokio::test]
+async fn resume_and_confirm_recheck_same_epoch_arrivals_and_sent_policy() {
+    in_private_clone(Case::Restart).await;
 }
