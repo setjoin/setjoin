@@ -5,6 +5,38 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FX=$(mktemp -d)
 trap 'rm -rf -- "$FX"' EXIT
+FX=$(cd "$FX" && pwd -P)
+if (( EUID == 0 )); then
+  # Native HTTPS (#413) forbids root from managing a temporary TLS cache.
+  # Exercise that refusal before dropping privileges for the refresh tests.
+  (
+    source "$ROOT/deploy/scripts/lib-livekit.sh"
+    if validate_tls_cache_target "$FX/autocert" 2>"$FX/refusal"; then
+      echo 'root accepted a temporary TLS cache' >&2
+      exit 1
+    fi
+    grep -Fq 'ACME cache resolved target must be a dedicated setjoin/mailserver directory' "$FX/refusal"
+  )
+
+  # The checkout itself may be private to root. Stage unchanged inputs so
+  # both the shell and Python filesystem checks see the same unprivileged user.
+  stage="$FX/deploy"
+  install -d -m 0755 "$stage" "$stage/scripts" "$stage/generated"
+  install -m 0644 "$ROOT"/deploy/{setjoind.service,*.socket}.template "$stage/"
+  install -m 0644 "$ROOT/deploy/generated/unit-catalog.sh" "$stage/generated/"
+  install -m 0644 "$0" "$ROOT"/deploy/scripts/{refresh-fixture.sh,lib-livekit.sh,yaml-config.py} "$stage/scripts/"
+  install -m 0644 "${UPGRADE_SCRIPT:-$ROOT/deploy/scripts/upgrade.sh}" "$stage/scripts/upgrade.sh"
+  install -d -o nobody -m 0700 "$FX/tmp"
+  # Descriptor-relative traversal opens each ancestor read-only.
+  fixture_gid=$(id -g nobody)
+  chgrp "$fixture_gid" "$FX"
+  chmod 0750 "$FX"
+  cd "$FX"
+  unset UPGRADE_SCRIPT
+  HOME="$FX/tmp" TMPDIR="$FX/tmp" setpriv --reuid=nobody --regid="$fixture_gid" \
+    --clear-groups --no-new-privs bash "$stage/scripts/${0##*/}" "$@"
+  exit 0
+fi
 U="$FX/units"
 C="$FX/config"
 I="$FX/install"
@@ -139,7 +171,7 @@ for name in setjoind.service setjoind.socket; do
 done
 : >"$A"
 operator() {
-  env PATH="$B:$PATH" INSTALL_DIR="$I" SETJOIN_CONFIG_DIR="$C" SYSTEMD_DIR="$U" \
+  env PATH="$B:$PATH" TMPDIR="${FX%/*}" INSTALL_DIR="$I" SETJOIN_CONFIG_DIR="$C" SYSTEMD_DIR="$U" \
     SETJOIN_INSTALL_LOCK="$S/install.lock" \
     bash "${UPGRADE_SCRIPT:-$ROOT/deploy/scripts/upgrade.sh}" "$@"
 }
