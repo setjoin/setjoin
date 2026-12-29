@@ -396,6 +396,10 @@ impl LegacyProtoBlockGuard {
         let limit = self.validate(target, live, now)?;
         authorize(self.binding)?;
         self.tighten_windows(limit)?;
+        // A rejected grant must not let the clock roll back into an existing window.
+        if self.windows.iter().any(Option::is_some) {
+            self.last_now = now;
+        }
         if !(1..=limit).contains(&request.ttl_secs) {
             return Err(Denial::InvalidTtl);
         }
@@ -841,6 +845,38 @@ mod tests {
         assert_eq!(
             guard.check(user(1), live(), IMAP, 110, no_audit),
             Err(Denial::Blocked)
+        );
+    }
+
+    #[test]
+    fn rejected_grant_cannot_reopen_an_expired_exemption_on_clock_rollback() {
+        let mut guard = granted();
+        let short = Live {
+            policy: Some(Policy {
+                max_exemption_ttl_secs: 10,
+                ..POLICY
+            }),
+            ..live()
+        };
+        let rpc = Request {
+            protocol: Legacy::RpcMapi,
+            ..REQUEST
+        };
+        assert_eq!(
+            guard.issue(user(1), short, rpc, 110, authorize, no_audit),
+            Err(Denial::InvalidTtl)
+        );
+        assert_eq!(
+            guard.check(user(1), live(), IMAP, 109, no_audit),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(
+            guard.check(user(1), live(), IMAP, 110, no_audit),
+            Err(Denial::Blocked)
+        );
+        assert_eq!(
+            guard.issue(user(1), live(), REQUEST, 110, authorize, committed),
+            Ok(())
         );
     }
 
