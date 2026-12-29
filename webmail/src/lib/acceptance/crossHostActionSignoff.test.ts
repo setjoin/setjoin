@@ -76,6 +76,7 @@ describe('cross-host original package sign-off', () => {
 	it('requires a complete plan, exact approval, redaction and one review per scope', () => {
 		for (const change of [
 			{ authorizationId: '' }, { reviewerId: ' ' }, { candidateBuild: '' },
+			{ binding: 'invalid' as unknown as CrossHostBinding },
 			{ binding: { ...binding, to: binding.from } }, { binding: { ...binding, environment: '' } },
 			{ binding: { ...binding, sampleDigest: 'a'.repeat(63) } },
 			{ binding: { ...binding, packageDigest: 'x'.repeat(64) } },

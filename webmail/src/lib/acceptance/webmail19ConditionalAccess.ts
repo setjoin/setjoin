@@ -149,9 +149,9 @@ export function coverageDestination(link: CoverageLink, activeIds: readonly numb
 }
 
 export function templateState(templates: readonly unknown[] | null, canWrite: boolean) {
+	const phase = templates === null || hasMissingEntry(templates) ? 'retry' : templates.length ? 'results' : 'empty';
 	return Object.freeze({
-		phase: templates === null || hasMissingEntry(templates) ? 'retry' : templates.length ? 'results' : 'empty',
-		manualCreate: templates?.length === 0 && canWrite === true
+		phase, manualCreate: phase === 'empty' && canWrite === true
 	} as const);
 }
 

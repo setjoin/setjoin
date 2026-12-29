@@ -189,12 +189,12 @@ function requestKey({ queue, id, revision }: Approval) {
 }
 
 function reconcile(rows: readonly ApprovalRow[], requests: readonly Approval[] | null) {
-	if (!requests) return null;
+	if (!requests || hasMissingEntry(requests)) return null;
 	const next: ApprovalRow[] = [];
 	for (const request of requests) {
-		if (!request) return null;
 		const { id, revision, queue, label } = request;
-		if (!validId(id) || !validId(revision) || !label.trim()
+		if (!validId(id) || !validId(revision) || typeof label !== 'string' || !label.trim()
+			|| (queue !== 'pendingForMe' && queue !== 'myRequests')
 			|| next.some(row => row.queue === queue && row.id === id)) return null;
 		const old = rows.find(row => requestKey(row) === requestKey(request));
 		if (old) {
@@ -231,6 +231,7 @@ export function approvalStep(
 	const version = advance ? state.version + 1 : state.version;
 	if (event.type === 'poll') return Object.freeze({ ...state, version, poll: version });
 	if (event.type === 'queue' || event.type === 'back') {
+		if (event.type === 'queue' && event.queue !== 'pendingForMe' && event.queue !== 'myRequests') return state;
 		return Object.freeze({
 			...state, queue: event.type === 'queue' ? event.queue : state.queue,
 			selected: null, focus: 'tab', listChanged: false,
@@ -263,10 +264,12 @@ export function approvalStep(
 		} else {
 			if (!('target' in event) || event.target !== state.selected || row.pending || row.checkRequired) return state;
 			if (event.type === 'write') {
+				if (typeof event.comment !== 'string') return state;
 				return Object.freeze({ ...state, rows: Object.freeze(state.rows.map(r =>
 					r === row ? Object.freeze({ ...row, comment: event.comment }) : r)) });
 			}
-			if ((event.decision === 'cancel') !== (row.queue === 'myRequests')
+			if (event.type !== 'submit' || typeof event.decision !== 'string' || !Object.hasOwn(expected, event.decision)
+				|| (event.decision === 'cancel') !== (row.queue === 'myRequests')
 				|| (event.decision === 'deny' && !row.comment.trim())) return state;
 			update = Object.freeze({
 				...row, pending: Object.freeze({ decision: event.decision, token: version }), outcome: null,

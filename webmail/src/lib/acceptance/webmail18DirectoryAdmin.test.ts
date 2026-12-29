@@ -63,6 +63,13 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 		expect(assessDirectoryRead(identity, 'available', current, {
 			request: current, state: 'loaded', rows: new Array<never>(1)
 		})).toMatchObject({ state: 'scope-unknown', next: 'retry-read' });
+		for (const page of [{ state: 'unknown', rows: [] }, { state: 'loaded' }]) {
+			const reply = { request: current, ...page } as unknown as DirectoryReply;
+			expect(assessDirectoryRead(identity, 'available', current, reply))
+				.toMatchObject({ state: 'scope-unknown', next: 'retry-read' });
+		}
+		const unbound = { state: 'loaded', rows: [] } as unknown as DirectoryReply;
+		expect(assessDirectoryRead(identity, 'available', current, unbound)).toEqual({ state: 'ignored' });
 	});
 
 	it('distinguishes configured guest options from effective access for read-only viewers', () => {

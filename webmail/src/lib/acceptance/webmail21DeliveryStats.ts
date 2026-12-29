@@ -171,10 +171,10 @@ type TrendDay = Day<(typeof authentication)[number]>;
 type Cell<K extends string> = Readonly<{ category: K }> & ReturnType<typeof metric>;
 
 function series<K extends string>(legend: readonly K[], days: readonly Day<K>[]) {
+	if (hasMissingEntry(days)) return null;
 	const dates = new Set<string>();
 	const rows: Readonly<{ date: string; cells: readonly Cell<K>[] }>[] = [];
 	for (const day of days) {
-		if (!day) return null;
 		const { date } = day;
 		if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date))
 			|| new Date(date).toISOString().slice(0, 10) !== date || dates.has(date)) return null;

@@ -262,6 +262,10 @@ describe('W03 synthetic layout and feedback', () => {
 		expect(assess(nav, { ...phone, controls: boxes })).toEqual(['hit-area']);
 		expect(assess(nav, { ...phone, scrollRegions: new Array<typeof region>(1) })).toEqual(['scroll-region']);
 		expect(assess(nav, { ...phone, assist: { ...assist, protectedAreas: boxes } })).toEqual(['assist-obstruction']);
+		const trigger = null as unknown as typeof assist.trigger;
+		const global = { ...globalDrawer, trigger };
+		expect(assess(nav, { ...phone, drawers: { ...phone.drawers, global } })).toEqual(['missing-trigger']);
+		expect(assess(nav, { ...phone, assist: { ...assist, trigger } })).toEqual(['missing-trigger', 'assist-obstruction']);
 	});
 
 	it('requires distinct reachable menu triggers and restores the right focus on Escape', () => {
@@ -287,6 +291,7 @@ describe('W03 synthetic layout and feedback', () => {
 			expect(assess(nav, { ...phone, width: 767, controls })).toEqual(['hit-area']);
 			expect(assess(nav, { ...phone, width: 767.5, controls })).toEqual(['hit-area']);
 			expect(assess(nav, { ...desktop, coarsePointer: true, controls })).toEqual(['hit-area']);
+			expect(assess(nav, { ...desktop, coarsePointer: null as unknown as boolean, controls })).toEqual(['hit-area']);
 		}
 		expect(assess(nav, { ...phone, controls: [{ x: 277, y: 50, width: 44, height: 44 }] }))
 			.toEqual(['hit-area']);
@@ -312,11 +317,13 @@ describe('W03 synthetic layout and feedback', () => {
 	});
 
 	it('rejects unnamed or trapped wide regions, repeated focus and ambiguous selection scope', () => {
-		for (const change of [{ name: ' ' }, { tabStops: 2 }, { canExit: false },
+		const missing = undefined as unknown as string;
+		for (const change of [{ name: ' ' }, { name: missing }, { tabStops: 2 }, { canExit: false },
 			{ keyboardReachedEnd: false }, { touchReachedEnd: false }]) {
 			expect(assess(nav, { ...phone, scrollRegions: [{ ...region, ...change }] })).toEqual(['scroll-region']);
 		}
-		for (const change of [{ actionsLabel: '' }, { selectRowLabel: 'Select all' }, { selectionScopePreserved: false }]) {
+		for (const change of [{ actionsLabel: '' }, { actionsLabel: missing }, { selectRowLabel: 'Select all' },
+			{ selectionScopePreserved: false }]) {
 			const table = { ...region.table, ...change };
 			expect(assess(nav, { ...phone, scrollRegions: [{ ...region, table }] })).toEqual(['table-actions']);
 		}

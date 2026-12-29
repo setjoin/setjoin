@@ -111,7 +111,7 @@ export function invalidFields(value: Preference): readonly Field[] {
 		}
 	}
 	if (value.kind === 'reply') {
-		if (value.duration === null && value.enabled) errors.push('duration');
+		if (value.enabled && value.duration !== 'range' && value.duration !== 'indefinite') errors.push('duration');
 		if (value.duration === 'range') {
 			if (!calendarDay(value.start)) errors.push('start');
 			if (!calendarDay(value.end) || (calendarDay(value.start) && value.end < value.start)) {
@@ -205,8 +205,16 @@ export function finishSearch(
 export function review(form: PreferenceForm): Preference | null {
 	const { draft } = form;
 	if (!draft || form.restriction || form.pending || invalidFields(draft).length) return null;
-	if (draft.kind === 'reply' && draft.duration === 'indefinite') {
-		return Object.freeze({ ...draft, start: '', end: '' });
+	if (draft.kind === 'reply') {
+		const reply = draft.duration === 'indefinite' ? Object.freeze({ ...draft, start: '', end: '' }) : draft;
+		if (reply.enabled === false) return Object.freeze({ ...reply, audience: 'none' as const, external: '' });
+		if (reply.enabled !== true || typeof reply.internal !== 'string' || !reply.internal.trim()) return null;
+		if (reply.audience === 'none') return Object.freeze({ ...reply, external: '' });
+		if (reply.audience !== 'contacts' && reply.audience !== 'all') return null;
+		const normalize = (message: string) => message.trim().replace(/\r\n?/g, '\n');
+		if (typeof reply.external !== 'string' || !reply.external.trim()
+			|| normalize(reply.external) === normalize(reply.internal)) return null;
+		return reply;
 	}
 	if (draft.kind === 'delegation' && !draft.enabled) {
 		return Object.freeze({ ...draft, delegate: null, start: '', end: '' });
@@ -402,12 +410,12 @@ export function accessFindings(
 	if (![view.lightContrast, view.darkContrast].every(ratio =>
 		Number.isFinite(ratio) && ratio >= 4.5 && ratio <= 21)) issues.push('contrast');
 	const full = new Intl.DateTimeFormat(regions[active], { weekday: 'long', timeZone: 'UTC' });
-	// Monday is bit zero. January 1, 2024 was a Monday.
+	// January 1, 2024 was a Monday. PostgreSQL DOW starts at Sunday.
 	if (!view.groupLabel.trim() || view.weekdays.length !== 7
 		|| !Number.isInteger(dndDays) || dndDays < 0 || dndDays > 127
 		|| [...view.weekdays].some((day, index) => day?.keyboard !== true
 			|| day.name !== full.format(Date.UTC(2024, 0, index + 1))
-			|| day.pressed !== Boolean(dndDays & (1 << index)))) issues.push('weekdays');
+			|| day.pressed !== Boolean(dndDays & (1 << ((index + 1) % 7))))) issues.push('weekdays');
 	if (view.soundLocale !== active || view.mailLocale !== active) issues.push('option-language');
 	return Object.freeze(issues);
 }

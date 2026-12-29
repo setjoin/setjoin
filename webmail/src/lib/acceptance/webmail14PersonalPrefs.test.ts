@@ -199,6 +199,28 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 		expect(submit(forever).pending?.submitted).toEqual(review(forever));
 	});
 
+	it('requires separate internal and external replies before submission', () => {
+		for (const change of [
+			{ internal: ' ' }, { external: ' ' }, { internal: 'Away\r\nToday', external: ' Away\nToday ' },
+			{ duration: undefined as unknown as AutoReply['duration'] },
+			{ audience: 'unknown' as AutoReply['audience'] }
+		]) {
+			const form = edit(loaded(reply), { ...reply, ...change });
+			expect(review(form)).toBeNull();
+			expect(submit(form)).toBe(form);
+		}
+	});
+
+	it('clears external delivery in the reviewed and submitted copy when switched off', () => {
+		for (const change of [{ enabled: false }, { audience: 'none' }] as const) {
+			const form = edit(loaded(reply), { ...reply, ...change, duration: 'indefinite' });
+			const expected = { ...reply, ...change, duration: 'indefinite', start: '', end: '', audience: 'none', external: '' };
+			expect(review(form)).toEqual(expected);
+			expect(submit(form).pending?.submitted).toEqual(expected);
+			expect(form.draft).toMatchObject({ external: reply.external });
+		}
+	});
+
 	it('skips saves when review clears the only changes to inactive dates', () => {
 		const indefinite: AutoReply = { ...reply, duration: 'indefinite', start: '', end: '' };
 		const disabled: Delegation = { ...delegation, enabled: false, delegate: null, start: '', end: '' };
@@ -329,13 +351,16 @@ describe('W14 T33 — independent device, account and privacy state', () => {
 
 	it('checks full localized weekday names, keyboard state, focus and contrast in both themes', () => {
 		const weekdays = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag']
-			.map((name, i) => ({ name, pressed: i === 0 || i === 2, keyboard: true }));
+			.map((name, i) => ({ name, pressed: i === 1 || i === 6, keyboard: true }));
 		const view: AccessObservation = {
 			focusVisible: true, forcedColorsOutline: true, focusRestored: true, statusAnnounced: true,
 			fullIdentityAt320: true, appearanceAndDensityTitle: true, lightContrast: 4.5, darkContrast: 7,
 			groupLabel: 'Wochentage', weekdays, soundLocale: 'de', mailLocale: 'de'
 		};
 		expect(accessFindings(view, 'de', prefs.dndDays)).toEqual([]);
+		const sunday = weekdays.map(day => ({ ...day, pressed: day.name === 'Sonntag' }));
+		expect(accessFindings({ ...view, weekdays: sunday }, 'de', 1)).toEqual([]);
+		expect(accessFindings({ ...view, weekdays: sunday }, 'de', 2)).toEqual(['weekdays']);
 		const incomplete = weekdays.slice(0, 6);
 		incomplete.length = 7;
 		expect(accessFindings({ ...view, weekdays: incomplete }, 'de', prefs.dndDays)).toEqual(['weekdays']);
