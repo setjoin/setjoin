@@ -291,6 +291,9 @@ fn refuses_session_statement_text_on_pooled_reads() -> Result<(), GuardError> {
             "SELECT statement FROM pg_catalog.PG_CURSOR()",
             "SELECT statement FROM pg_catalog.PG_PREPARED_STATEMENTS",
             "SELECT statement FROM pg_prepared_statement()",
+            "SELECT query FROM pg_stat_activity",
+            "SELECT query FROM pg_catalog.PG_STAT_GET_ACTIVITY(NULL)",
+            "SELECT pg_catalog.pg_stat_get_backend_activity($1)",
         ] {
             assert_eq!(
                 guard.check_query(pool, &observed, sql),

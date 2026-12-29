@@ -192,6 +192,10 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "pg_cursor",
         "pg_prepared_statements",
         "pg_prepared_statement",
+        // A shared login can see other backends' current or last query text.
+        "pg_stat_activity",
+        "pg_stat_get_activity",
+        "pg_stat_get_backend_activity",
         "into",
         "insert",
         "update",
