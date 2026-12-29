@@ -19,8 +19,8 @@ import { discoveryRevision, jmapSession } from './session';
 
 const PAGE_SIZE = 256;
 const DAY = 86_400_000;
-// Same maximum span as expand_recurrence_tz. Personal query filters stored
-// timestamps only, so the left edge must include earlier series masters.
+// Match expand_recurrence_tz and retain the history fallback for servers
+// that filter stored timestamps instead of matching later occurrences.
 const MAX_SERIES_DAYS = 36_600;
 const CALENDAR = 'urn:ietf:params:jmap:calendars';
 
@@ -216,6 +216,7 @@ async function readPersonalEvents(
 
 	const events: CalendarEvent[] = [];
 	const masters: string[] = [];
+	const priorMasters = new SvelteSet(cached?.ids);
 	const fetchRows = async (ids: string[], state: string) => {
 		const result = await readWindow(scope, 'CalendarEvent/get', { ids });
 		if (!current()) return;
@@ -227,9 +228,12 @@ async function readPersonalEvents(
 		for (const event of list) {
 			if (!pending.delete(event.id)) throw new Error('Unexpected calendar event');
 			const end = Date.parse(event.end ?? event.start);
-			// The reducer uses a strict end > after predicate.
-			if (end <= after && event.recurrenceRule) masters.push(event.id);
-			if (end < after && !event.recurrenceRule) continue;
+			const rule = event.recurrenceRule?.trim();
+			if (cached && priorMasters.has(event.id) && (!rule || end > cached.through)) {
+				throw new Error('Inconsistent calendar master');
+			}
+			if (end <= after && rule) masters.push(event.id);
+			if (end < after && !rule) continue;
 			events.push(event);
 		}
 	};
@@ -264,10 +268,11 @@ async function readPersonalEvents(
 		if (!current()) return;
 	} while (!snapshot || seen.size < snapshot.total);
 	if (cached) {
-		for (let i = 0; i < cached.ids.length; i += PAGE_SIZE) {
-			const ids = cached.ids.slice(i, i + PAGE_SIZE);
-			if (ids.some(id => seen.has(id))) throw new Error('Overlapping calendar results');
-			await fetchRows(ids, cached.state);
+		// A matching occurrence can return an earlier master on any page.
+		// Its fresh details already passed the same checks as the fallback.
+		const missing = cached.ids.filter(id => !seen.has(id));
+		for (let i = 0; i < missing.length; i += PAGE_SIZE) {
+			await fetchRows(missing.slice(i, i + PAGE_SIZE), cached.state);
 			if (!current()) return;
 		}
 	}

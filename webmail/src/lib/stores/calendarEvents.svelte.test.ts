@@ -467,6 +467,149 @@ describe('CalendarEventsStore personal windows', () => {
 		expect(store.events).toEqual([]);
 	});
 
+	// sql/tests/jmap_calendar.pg:789–796,823–832 returns one master ID for all
+	// matching occurrences, even if the series began before the query window.
+	const weekly = ev('59310', {
+		start: '2026-06-29T09:00:00Z', end: '2026-06-29T10:00:00Z', timeZone: 'UTC', recurrenceRule: 'FREQ=WEEKLY'
+	});
+	const july8 = new Date('2026-07-08T00:00:00Z');
+	const july15 = new Date('2026-07-15T00:00:00Z');
+	const firstStart = '2026-07-06T09:00:00.000Z';
+	const nextStart = '2026-07-13T09:00:00.000Z';
+	const history = new Date(RANGE.start.getTime() - 36_600 * 86_400_000);
+
+	function queryCall(after: Date, before: Date, position = 0) {
+		const filter = { after: after.toISOString(), before: before.toISOString() };
+		return ['CalendarEvent/query', { accountId: '71', filter, position, limit: 256 }, '0'];
+	}
+
+	function getCall(...ids: string[]) {
+		return ['CalendarEvent/get', { accountId: '71', ids }, '0'];
+	}
+
+	function indexedReply(event: CalendarEvent, matched: boolean) {
+		const ids = matched ? [event.id] : [];
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: ids.length, ids }))
+			.mockResolvedValueOnce(reply('get', { list: [event] }));
+	}
+
+	it('reads an indexed master once on reload and forward navigation and retains it for fallback', async () => {
+		const store = new CalendarEventsStore();
+		rows([weekly]);
+		await store.load(RANGE.start, july8);
+		expect(store.events.map(e => e.start)).toEqual([firstStart]);
+		expect(store.dataVersion).toBe(1);
+
+		rows([weekly]);
+		await store.reload();
+		expect(store.events.map(e => e.start)).toEqual([firstStart]);
+		expect(store.dataVersion).toBe(2);
+
+		rows([weekly]);
+		await store.load(july8, july15);
+		expect(store.events.map(e => e.start)).toEqual([nextStart]);
+		expect(store.dataVersion).toBe(3);
+
+		indexedReply(weekly, false);
+		await store.reload();
+		expect(store.events.map(e => e.start)).toEqual([nextStart]);
+		expect(store.dataVersion).toBe(4);
+		expect(jmapCall.mock.calls.map(([calls]) => calls[0])).toEqual([
+			queryCall(history, july8), getCall(weekly.id),
+			queryCall(RANGE.start, july8), getCall(weekly.id),
+			queryCall(RANGE.start, july15), getCall(weekly.id),
+			queryCall(july8, july15), getCall(weekly.id)
+		]);
+	});
+
+	it('fetches only the missing earlier master after an indexed match on the second page', async () => {
+		const store = new CalendarEventsStore();
+		const ended = ev('59311', {
+			start: '2026-06-23T08:00:00Z', end: '2026-06-23T09:00:00Z', recurrenceRule: 'FREQ=WEEKLY;COUNT=1'
+		});
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 2, ids: [weekly.id, ended.id] }))
+			.mockResolvedValueOnce(reply('get', { list: [ended, weekly] }));
+		await store.load(RANGE.start, july8);
+		firstPage();
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 256, total: 257, ids: [weekly.id] }))
+			.mockResolvedValueOnce(reply('get', { list: [weekly] }))
+			.mockResolvedValueOnce(reply('get', { list: [ended] }));
+		await store.reload();
+		expect(jmapCall.mock.calls.slice(2).map(([calls]) => calls[0])).toEqual([
+			queryCall(RANGE.start, july8), getCall(...first),
+			queryCall(RANGE.start, july8, 256), getCall(weekly.id), getCall(ended.id)
+		]);
+		expect(store.events.map(e => e.id)).toEqual([...first, weekly.id]);
+		expect(store.events.at(-1)?.start).toBe(firstStart);
+		expect(store.dataVersion).toBe(2);
+	});
+
+	it.each(['one page', 'two pages', 'get'] as const)('rejects a duplicated indexed ID in %s', async (where) => {
+		const store = new CalendarEventsStore();
+		rows([weekly]);
+		await store.load(RANGE.start, july8);
+		const confirmed = store.events;
+		if (where === 'two pages') {
+			const page = [weekly, ...first.slice(1).map(id => ev(id))];
+			jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 257, ids: page.map(e => e.id) }))
+				.mockResolvedValueOnce(reply('get', { list: page }))
+				.mockResolvedValueOnce(reply('query', { position: 256, total: 257, ids: [weekly.id] }));
+		} else if (where === 'get') {
+			jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 2, ids: [weekly.id, '1'] }))
+				.mockResolvedValueOnce(reply('get', { list: [weekly, weekly] }));
+		} else {
+			jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 2, ids: [weekly.id, weekly.id] }));
+		}
+		await expect(store.reload()).rejects.toThrow(where === 'get' ? 'Unexpected calendar event' : 'Invalid calendar event IDs');
+		expect(store.events).toBe(confirmed);
+		expect(store.dataVersion).toBe(1);
+		expect(store.loading).toBe(false);
+	});
+
+	it.each([true, false])('rejects incompatible same-state master details and retries with the prior index (query match %s)', async (matched) => {
+		const store = new CalendarEventsStore();
+		rows([weekly]);
+		await store.load(RANGE.start, july8);
+		const confirmed = store.events;
+		for (const recurrenceRule of [null, '  ']) {
+			indexedReply({ ...weekly, recurrenceRule }, matched);
+			await expect(store.reload()).rejects.toThrow('Inconsistent calendar master');
+			expect(store.events).toBe(confirmed);
+			expect(store.dataVersion).toBe(1);
+			expect(store.loading).toBe(false);
+		}
+
+		indexedReply({ ...weekly, start: '2026-07-02T09:00:00Z', end: '2026-07-02T10:00:00Z' }, matched);
+		await expect(store.load(july8, july15)).rejects.toThrow('Inconsistent calendar master');
+		expect(store.events).toEqual([]);
+		expect(store.dataVersion).toBe(1);
+		expect(store.loading).toBe(false);
+
+		indexedReply(weekly, false);
+		await store.reload();
+		expect(jmapCall.mock.calls.slice(-2).map(([calls]) => calls[0])).toEqual([
+			queryCall(RANGE.start, july15), getCall(weekly.id)
+		]);
+		expect(store.events.map(e => e.start)).toEqual([nextStart]);
+		expect(store.dataVersion).toBe(2);
+	});
+
+	it('restarts before fetching an indexed ID that became an ordinary event at a new state', async () => {
+		const store = new CalendarEventsStore();
+		rows([weekly]);
+		await store.load(RANGE.start, july8);
+		const ordinary = ev(weekly.id);
+		const page = reply('query', { position: 0, total: 1, ids: [weekly.id], state: 's2' });
+		jmapCall.mockResolvedValueOnce(page).mockResolvedValueOnce(page)
+			.mockResolvedValueOnce(reply('get', { list: [ordinary], state: 's2' }));
+		await store.reload();
+		expect(jmapCall.mock.calls.slice(2).map(([calls]) => calls[0])).toEqual([
+			queryCall(RANGE.start, july8), queryCall(history, july8), getCall(weekly.id)
+		]);
+		expect(store.events).toEqual([ordinary]);
+		expect(store.dataVersion).toBe(2);
+	});
+
 	it('projects an earlier weekly master with distinct starts and respects moved and excluded slots', async () => {
 		const store = new CalendarEventsStore();
 		const master = ev('series', {
