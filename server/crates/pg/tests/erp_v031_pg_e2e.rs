@@ -371,9 +371,9 @@ async fn unbalanced_post_rolls_back_before_balanced_post() {
 }
 
 #[tokio::test]
-async fn red_storno_preserves_original_and_swaps_each_line_once() {
+async fn standard_reversal_preserves_original_and_swaps_each_line_once() {
     with_fixture(
-        "red_storno_preserves_original_and_swaps_each_line_once",
+        "standard_reversal_preserves_original_and_swaps_each_line_once",
         async |fx| {
             let ledger = fx.ledger().await;
             let original = committed(fx.post(&ledger).await);

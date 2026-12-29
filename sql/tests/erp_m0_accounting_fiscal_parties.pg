@@ -1,6 +1,6 @@
 -- ERP M0 (#1937, #1938, #1939). Run after role replay and shared fixtures.
 BEGIN;
-SELECT plan(101);
+SELECT plan(103);
 SELECT mk_account('erp31-book') AS book_box, mk_account('erp31-admin') AS admin_box,
        mk_account('erp31-reader') AS reader_box \gset
 SELECT user_id AS actor,domain_id AS tenant FROM account_scope(:book_box) \gset
@@ -141,6 +141,10 @@ SELECT throws_ok(format(:'post_sql','2026-01-01','[]'),
   'BZ040','Unbalanced journal entry','empty ledger rejected');
 SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_set(:'lines'::jsonb,'{1,credit_minor}','9007199254740992')),
   'BZ040','Unbalanced journal entry','one minor unit imbalance rejected');
+SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_build_array(
+    jsonb_build_object('account_id',:cash,'party_id',:party,'debit_minor',-9007199254740993),
+    jsonb_build_object('account_id',:sales,'credit_minor',-9007199254740993))),
+  '23514',NULL,'V031 rejects balanced CN red-storno amounts on the original sides');
 SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_set(:'lines'::jsonb,'{0,account_id}',to_jsonb(:ba::bigint))),
   '42501','ERP access denied','B account opaque on post');
 SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_set(:'lines'::jsonb,'{0,party_id}',to_jsonb(:bparty::bigint))),
@@ -205,9 +209,21 @@ SELECT is((SELECT state FROM erp_journal_entries WHERE entry_id=:original),'reve
 SELECT is((SELECT count(*) FROM erp_journal_lines WHERE entry_id=:original),2::bigint,'both original lines remain');
 SELECT is((SELECT count(*) FROM erp_journal_lines WHERE entry_id=:reversal),2::bigint,'both lines reversed');
 SELECT is((SELECT count(*) FROM erp_journal_lines o JOIN erp_journal_lines r
-    ON o.account_id=r.account_id AND o.party_id IS NOT DISTINCT FROM r.party_id
+    ON o.tenant_id=r.tenant_id AND o.company_id=r.company_id
+    AND o.account_id=r.account_id AND o.party_id IS NOT DISTINCT FROM r.party_id
     AND o.debit_minor=r.credit_minor AND o.credit_minor=r.debit_minor
-    WHERE o.entry_id=:original AND r.entry_id=:reversal),2::bigint,'Red-Storno swaps both sides and preserves party');
+    WHERE o.tenant_id=:tenant AND o.company_id=:ca AND o.entry_id=:original AND r.entry_id=:reversal),
+  2::bigint,'standard reversal swaps debit and credit and preserves party');
+-- #1934/M0 accounting-owner decision pending. Should CN statutory turnover
+-- derive same-side negatives from linked swaps, or must the ledger persist
+-- signed red-storno lines? The latter requires a forward migration. V031
+-- records swaps only, even for CNY. Equal net balances cannot decide this.
+SELECT is((SELECT count(*) FROM (
+    SELECT account_id,party_id FROM erp_journal_lines
+    WHERE tenant_id=:tenant AND company_id=:ca AND entry_id IN (:original,:reversal)
+    GROUP BY account_id,party_id
+    HAVING sum(debit_minor)=9007199254740993 AND sum(credit_minor)=9007199254740993
+  ) AS reconciled),2::bigint,'each account and party nets to zero with positive turnover on both sides');
 SELECT is((SELECT sum(debit_minor-credit_minor) FROM erp_journal_lines WHERE entry_id=:reversal),
   0::numeric,'reversal balances');
 SELECT throws_ok(format($$SELECT erp_journal_entry_reverse(%s,%s,%s,%s,'2026-02-02')$$,:tenant,:ca,:original,:feb),
