@@ -79,7 +79,10 @@
 	);
 
 	const visibleItems = $derived(partitioned.visible);
-	const allOverflowItems = $derived([...partitioned.overflow, ...staticOverflow]);
+	const allOverflowItems = $derived([
+		...partitioned.overflow.map((item) => ({ item, key: `toolbar:${item.id}` })),
+		...staticOverflow.map((item) => ({ item, key: `overflow:${item.id}` }))
+	]);
 	const hasOverflow = $derived(allOverflowItems.length > 0);
 	const firstEndAlignIndex = $derived(visibleItems.findIndex((item) => item.align === 'end'));
 
@@ -123,12 +126,12 @@
 			run: () => void;
 		}> = [];
 		// Tuple keys keep top-level and nested actions distinct even if IDs contain delimiters.
-		for (const item of allOverflowItems) {
+		for (const { item, key } of allOverflowItems) {
 			if (item.kind === 'menu') {
 				for (const sub of item.menuItems ?? []) {
 					entries.push({
 						menuItem: {
-							id: JSON.stringify([item.id, sub.id]),
+							id: JSON.stringify([key, sub.id]),
 							label: sub.label,
 							destructive: sub.destructive,
 							disabled: item.disabled || sub.disabled
@@ -139,7 +142,7 @@
 			} else if (item.kind === 'split') {
 				entries.push({
 					menuItem: {
-						id: JSON.stringify([item.id]),
+						id: JSON.stringify([key]),
 						label: item.label,
 						destructive: item.destructive,
 						disabled: item.disabled
@@ -149,7 +152,7 @@
 				for (const sub of item.splitItems ?? []) {
 					entries.push({
 						menuItem: {
-							id: JSON.stringify([item.id, sub.id]),
+							id: JSON.stringify([key, sub.id]),
 							label: sub.label,
 							destructive: sub.destructive,
 							disabled: item.disabled || sub.disabled
@@ -160,7 +163,7 @@
 			} else {
 				entries.push({
 					menuItem: {
-						id: JSON.stringify([item.id]),
+						id: JSON.stringify([key]),
 						label: item.label,
 						destructive: item.destructive,
 						disabled: item.disabled
@@ -385,7 +388,7 @@
 					</svg>
 				{/snippet}
 			</Menu>
-			{#each allOverflowItems as item (item.id)}
+			{#each allOverflowItems as { item, key } (key)}
 				{#if item.popover}{@render item.popover()}{/if}
 			{/each}
 		</span>
