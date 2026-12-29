@@ -1061,9 +1061,11 @@ pub async fn mail_organize(
     }
 }
 
-fn summarize_recipients(addrs: &[Value]) -> String {
-    let emails: Vec<&str> = addrs
+fn summarize_recipients(to: &[Value], cc: &[Value], bcc: &[Value]) -> String {
+    let emails: Vec<&str> = to
         .iter()
+        .chain(cc)
+        .chain(bcc)
         .filter_map(|v| v.get("email").and_then(Value::as_str))
         .collect();
     if emails.is_empty() {
@@ -1074,6 +1076,26 @@ fn summarize_recipients(addrs: &[Value]) -> String {
     } else {
         format!("{} (+{} more)", emails[0], emails.len() - 1)
     }
+}
+
+fn send_draft_id(req: &AgentMailSendRequest) -> Result<Option<i64>, AgentError> {
+    let Some(raw) = req.draft_id.as_deref() else {
+        return Ok(None);
+    };
+    if req.to.is_some()
+        || req.cc.is_some()
+        || req.bcc.is_some()
+        || req.subject.is_some()
+        || req.body_text.is_some()
+        || req.from_email.is_some()
+        || req.in_reply_to.is_some()
+        || req.references.is_some()
+    {
+        return Err(AgentError::InvalidArgument(
+            "provide either draftId or inline message fields, not both".into(),
+        ));
+    }
+    parse_positive_id_str(raw, "draftId").map(Some)
 }
 
 /// Stage `mail_send` (`mail:act`) as a `PendingAgentAction` requiring human
@@ -1107,29 +1129,7 @@ pub async fn mail_send(
     let mb_id = submit_cap.mailbox().get();
     let uid = agent.user().get();
 
-    let draft_id_opt = match req
-        .draft_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(parse_positive_id_str(raw, "draftId")?),
-        None => None,
-    };
-
-    let (payload, summary) = if let Some(draft_id) = draft_id_opt {
-        if req.to.is_some()
-            || req.cc.is_some()
-            || req.bcc.is_some()
-            || req.subject.is_some()
-            || req.body_text.is_some()
-            || req.from_email.is_some()
-        {
-            return Err(AgentError::InvalidArgument(
-                "provide either draftId or inline message fields, not both".into(),
-            ));
-        }
-
+    let (payload, summary) = if let Some(draft_id) = send_draft_id(&req)? {
         let rows = tx
             .run_mailbox_read_contract(
                 &read_cap,
@@ -1203,11 +1203,7 @@ pub async fn mail_send(
         }
         let subject =
             sanitize_plain_text(snap.get("subject").and_then(Value::as_str).unwrap_or(""));
-        let mut all_rcpts = Vec::with_capacity(to_arr.len() + cc_arr.len() + bcc_arr.len());
-        all_rcpts.extend(to_arr.iter().cloned());
-        all_rcpts.extend(cc_arr.iter().cloned());
-        all_rcpts.extend(bcc_arr.iter().cloned());
-        let rcpt_summary = summarize_recipients(&all_rcpts);
+        let rcpt_summary = summarize_recipients(&to_arr, &cc_arr, &bcc_arr);
         let summary = format!("Send draft \"{subject}\" to {rcpt_summary}");
 
         let mut obj = Map::new();
@@ -1249,10 +1245,9 @@ pub async fn mail_send(
         let to_val = encode_address_inputs(req.to.as_deref().unwrap_or(&[]), "to")?;
         let cc_val = encode_address_inputs(req.cc.as_deref().unwrap_or(&[]), "cc")?;
         let bcc_val = encode_address_inputs(req.bcc.as_deref().unwrap_or(&[]), "bcc")?;
-        let to_empty = to_val.as_array().is_none_or(Vec::is_empty);
-        let cc_empty = cc_val.as_array().is_none_or(Vec::is_empty);
-        let bcc_empty = bcc_val.as_array().is_none_or(Vec::is_empty);
-        if to_empty && cc_empty && bcc_empty {
+        let [to, cc, bcc] = [&to_val, &cc_val, &bcc_val]
+            .map(|v| v.as_array().map(Vec::as_slice).unwrap_or_default());
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(AgentError::InvalidArgument(
                 "at least one recipient (to, cc, or bcc) is required".into(),
             ));
@@ -1273,14 +1268,7 @@ pub async fn mail_send(
             }
         }
         let clean_subject = sanitize_plain_text(&subject);
-        let rcpt_list = to_val
-            .as_array()
-            .filter(|a| !a.is_empty())
-            .or_else(|| cc_val.as_array().filter(|a| !a.is_empty()))
-            .or_else(|| bcc_val.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let rcpt_summary = summarize_recipients(&rcpt_list);
+        let rcpt_summary = summarize_recipients(to, cc, bcc);
         let summary = format!("Send email \"{clean_subject}\" to {rcpt_summary}");
 
         let mut obj = Map::new();
@@ -1468,6 +1456,59 @@ pub async fn mail_trash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_confirmation_counts_all_recipient_lists() {
+        let to = [json!({"email":"to@example.test"})];
+        let cc = [json!({"email":"cc@example.test"})];
+        let bcc = [json!({"email":"bcc@example.test"})];
+        assert_eq!(
+            summarize_recipients(&to, &cc, &bcc),
+            "to@example.test (+2 more)"
+        );
+        assert_eq!(
+            summarize_recipients(&[], &cc, &bcc),
+            "cc@example.test (+1 more)"
+        );
+        assert_eq!(summarize_recipients(&[], &[], &bcc), "bcc@example.test");
+    }
+
+    #[test]
+    fn draft_send_rejects_inline_reply_headers() {
+        let mut req = AgentMailSendRequest {
+            draft_id: Some("42".into()),
+            mailbox_id: None,
+            from_email: None,
+            to: None,
+            cc: None,
+            bcc: None,
+            subject: None,
+            body_text: None,
+            in_reply_to: None,
+            references: None,
+            ttl_seconds: None,
+        };
+        assert_eq!(send_draft_id(&req), Ok(Some(42)));
+        req.in_reply_to = Some(String::new());
+        assert!(matches!(
+            send_draft_id(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        req.in_reply_to = None;
+        req.references = Some("<parent@example.test>".into());
+        assert!(matches!(
+            send_draft_id(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        req.draft_id = None;
+        assert_eq!(send_draft_id(&req), Ok(None));
+        req.references = None;
+        req.draft_id = Some(" ".into());
+        assert!(matches!(
+            send_draft_id(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+    }
 
     #[test]
     fn rejects_trash_spam_and_quarantined_targets() {

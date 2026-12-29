@@ -583,7 +583,7 @@ fn parse_tool_call(
                 remove_tags: args.optional(&["removeTags", "remove_tags"], typed)?,
                 move_to_folder: args.optional(&["moveToFolder", "move_to_folder"], typed)?,
                 archive: args.optional(&["archive"], typed)?,
-                snooze_until: args.optional(&["snoozeUntil", "snooze_until"], typed)?,
+                snooze_until: args.optional(&["snoozeUntil", "snooze_until"], date_time)?,
             })
         }
         "calendar_propose_mutate" => {
@@ -786,6 +786,9 @@ fn emails(value: Value) -> Option<Vec<String>> {
 }
 
 fn object_list<T: serde::de::DeserializeOwned>(value: Value) -> Option<Vec<T>> {
+    if value.as_array()?.len() > 100 {
+        return None;
+    }
     let rows: Vec<Object<T>> = typed(value)?;
     Some(rows.into_iter().map(|row| row.0).collect())
 }
@@ -1009,9 +1012,9 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                 "properties": {
                     "draft_id": { "type": ["string", "integer"] },
                     "mailbox_id": { "type": "integer" },
-                    "to": { "type": "array", "items": { "type": "object" } },
-                    "cc": { "type": "array", "items": { "type": "object" } },
-                    "bcc": { "type": "array", "items": { "type": "object" } },
+                    "to": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "cc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "bcc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
                     "subject": { "type": "string" },
                     "body_text": { "type": "string" },
                     "in_reply_to": { "type": "string" },
@@ -1044,7 +1047,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "remove_tags": { "type": "array", "items": { "type": "string" } },
                     "move_to_folder": { "type": "string" },
                     "archive": { "type": "boolean" },
-                    "snooze_until": { "type": "string" }
+                    "snooze_until": { "type": "string", "format": "date-time" }
                 },
                 "additionalProperties": false
             },
@@ -1076,7 +1079,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "free_busy_status": { "type": "string" },
                     "privacy": { "type": "string" },
                     "recurrence_rule": { "type": "string" },
-                    "attendees": { "type": "array", "items": { "type": "object" } },
+                    "attendees": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
                     "ttl_seconds": { "type": "integer" }
                 },
                 "additionalProperties": false
@@ -1096,9 +1099,9 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "draft_id": { "type": ["string", "integer"] },
                     "mailbox_id": { "type": "integer" },
                     "from_email": { "type": "string" },
-                    "to": { "type": "array", "items": { "type": "object" } },
-                    "cc": { "type": "array", "items": { "type": "object" } },
-                    "bcc": { "type": "array", "items": { "type": "object" } },
+                    "to": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "cc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "bcc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
                     "subject": { "type": "string" },
                     "body_text": { "type": "string" },
                     "in_reply_to": { "type": "string" },
@@ -1334,6 +1337,11 @@ mod tests {
         for (tool, keys, base) in [
             ("mail_search", &["after", "before"][..], json!({})),
             (
+                "mail_organize",
+                &["snooze_until", "snoozeUntil"][..],
+                json!({"message_ids":[1]}),
+            ),
+            (
                 "calendar_list",
                 &["after", "before", "start", "end"][..],
                 json!({}),
@@ -1367,6 +1375,34 @@ mod tests {
                         Err(AgentError::InvalidArgument(_))
                     ));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn recipient_and_attendee_limits_apply_before_dispatch() {
+        let tools = tool_definitions(&[]);
+        for (name, fields, base) in [
+            ("mail_send", &["to", "cc", "bcc"][..], json!({})),
+            ("mail_upsert_draft", &["to", "cc", "bcc"][..], json!({})),
+            (
+                "calendar_propose_mutate",
+                &["attendees"][..],
+                json!({"action":"create"}),
+            ),
+        ] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            for &field in fields {
+                assert_eq!(tool["inputSchema"]["properties"][field]["maxItems"], 100);
+                let mut args = base.clone();
+                let address = json!({"email":"user@example.test"});
+                args[field] = Value::Array(vec![address.clone(); 100]);
+                assert!(parse(name, args.clone()).is_ok());
+                args[field].as_array_mut().unwrap().push(address);
+                assert!(matches!(
+                    parse(name, args),
+                    Err(AgentError::InvalidArgument(_))
+                ));
             }
         }
     }

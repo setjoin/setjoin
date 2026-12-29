@@ -122,6 +122,30 @@ fn non_empty_opt(v: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn shared_calendar_rows(rows: &[Value], calendar_id: Option<i64>) -> impl Iterator<Item = &Value> {
+    let requested = calendar_id.map(|id| id.to_string());
+    rows.iter()
+        .filter(move |row| {
+            requested
+                .as_deref()
+                .is_none_or(|id| row["id"].as_str() == Some(id))
+        })
+        .take(MAX_LIST_ITEMS)
+}
+
+fn cap_calendar_list(resp: &mut AgentCalendarListResponse) -> Result<(), AgentError> {
+    let invalid = || AgentError::Unavailable("invalid calendar list response".into());
+    while serde_json::to_vec(resp).map_err(|_| invalid())?.len() > MAX_RESPONSE_BYTES {
+        if resp.events.pop().is_some() {
+            resp.has_more = true;
+        } else if resp.calendars.pop().is_none() {
+            return Err(invalid());
+        }
+        resp.truncated = true;
+    }
+    Ok(())
+}
+
 async fn shared_calendar_list(
     tx: &TxFactory,
     agent: &AgentPrincipal,
@@ -149,7 +173,7 @@ async fn shared_calendar_list(
     let mut may_read_details_by_cal: BTreeMap<String, bool> = BTreeMap::new();
     let mut calendars = Vec::new();
     if let Some(arr) = cal_json.get("list").and_then(Value::as_array) {
-        for c in arr.iter().take(MAX_LIST_ITEMS) {
+        for c in shared_calendar_rows(arr, calendar_id) {
             let cid = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let may_details = c
                 .get("myRights")
@@ -157,11 +181,6 @@ async fn shared_calendar_list(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             may_read_details_by_cal.insert(cid.clone(), may_details);
-            if let Some(filter_cid) = calendar_id {
-                if cid != filter_cid.to_string() {
-                    continue;
-                }
-            }
             calendars.push(AgentCalendarSummary {
                 id: cid,
                 name: sanitize_plain_text(c.get("name").and_then(Value::as_str).unwrap_or("")),
@@ -343,7 +362,11 @@ pub async fn calendar_list(
         .await?
     } else {
         let cal_rows = tx
-            .run_calendar_read_contract(&cal_cap, &sql::CALENDAR_LIST_OWNED, &[&mb_id])
+            .run_calendar_read_contract(
+                &cal_cap,
+                &sql::CALENDAR_LIST_OWNED,
+                &[&mb_id, &params.calendar_id],
+            )
             .await
             .map_err(AgentError::from_failure)?;
 
@@ -385,7 +408,7 @@ pub async fn calendar_list(
                     .first()
                     .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten());
                 if let Some(target_owner) = shared_owner {
-                    let shared_resp = shared_calendar_list(
+                    let mut shared_resp = shared_calendar_list(
                         tx,
                         agent,
                         &target_owner,
@@ -397,6 +420,7 @@ pub async fn calendar_list(
                         offset,
                     )
                     .await?;
+                    cap_calendar_list(&mut shared_resp)?;
                     let target_ids: Vec<String> =
                         shared_resp.events.iter().map(|e| e.id.clone()).collect();
                     let _ = record_agent_audit(
@@ -497,13 +521,7 @@ pub async fn calendar_list(
         }
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
-        && !resp.events.is_empty()
-    {
-        resp.events.pop();
-        resp.has_more = true;
-        resp.truncated = true;
-    }
+    cap_calendar_list(&mut resp)?;
 
     let target_ids: Vec<String> = resp.events.iter().map(|e| e.id.clone()).collect();
     let _ = record_agent_audit(
@@ -1221,6 +1239,42 @@ fn encode_attendee_inputs(items: &[AgentCalendarAttendeeInput]) -> Result<Value,
     Ok(Value::Array(out))
 }
 
+fn existing_event_act_reason(raw: Option<&str>) -> Result<Option<&'static str>, AgentError> {
+    let raw = raw.ok_or_else(|| AgentError::NotFound("calendar event not found".into()))?;
+    let invalid = || AgentError::Unavailable("malformed calendar event".into());
+    let wrapper: Value =
+        setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| invalid())?;
+    let owner = wrapper["isOwner"].as_bool().ok_or_else(invalid)?;
+    let event = wrapper["event"].as_object().ok_or_else(invalid)?;
+    if !owner {
+        return Ok(Some("shared_calendar_forbidden"));
+    }
+    let organizer = event.get("organizerEmail").and_then(Value::as_str);
+    if let Some(attendees) = event.get("attendees").filter(|v| !v.is_null()) {
+        for attendee in attendees.as_array().ok_or_else(invalid)? {
+            let email = attendee["email"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            if !organizer.is_some_and(|org| org.eq_ignore_ascii_case(email)) {
+                return Ok(Some("attendees_forbidden"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn target_calendar_act_reason(
+    requested: i64,
+    owned_id: Option<&str>,
+) -> Result<Option<&'static str>, AgentError> {
+    match owned_id {
+        None => Ok(Some("shared_calendar_forbidden")),
+        Some(id) if id == requested.to_string() => Ok(None),
+        Some(_) => Err(AgentError::Unavailable("unexpected calendar id".into())),
+    }
+}
+
 pub async fn calendar_propose_mutate(
     tx: &TxFactory,
     admission: &GateAdmission,
@@ -1344,61 +1398,38 @@ pub async fn calendar_propose_mutate(
     let uid = agent.user().get();
     if requires_act_reason.is_none() && has_act {
         if let Some(ev_id) = event_id_opt {
-            if let Ok(rows) = tx
-                .run_agent_read_contract(agent, &sql::CALENDAR_GET_EVENT, &[&uid, &mb_id, &ev_id])
+            let rows = tx
+                .run_calendar_read_contract(
+                    &target_mb_id,
+                    &sql::CALENDAR_GET_EVENT,
+                    &[&uid, &mb_id, &ev_id],
+                )
                 .await
-            {
-                if let Some(wrapper) = rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                {
-                    let is_owner = wrapper
-                        .get("isOwner")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    let org_email = wrapper
-                        .pointer("/event/organizerEmail")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let has_non_org_att = wrapper
-                        .pointer("/event/attendees")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| {
-                            arr.iter().any(|a| {
-                                let em = a.get("email").and_then(Value::as_str).unwrap_or("");
-                                !em.is_empty() && !em.eq_ignore_ascii_case(org_email)
-                            })
-                        });
-                    if !is_owner {
-                        requires_act_reason = Some("shared_calendar_forbidden");
-                    } else if has_non_org_att {
-                        requires_act_reason = Some("attendees_forbidden");
-                    }
-                }
-            }
+                .map_err(AgentError::from_failure)?;
+            let invalid = || AgentError::Unavailable("invalid event lookup".into());
+            let [row] = rows.as_slice() else {
+                return Err(invalid());
+            };
+            let raw: Option<String> = row.try_get(0).map_err(|_| invalid())?;
+            requires_act_reason = existing_event_act_reason(raw.as_deref())?;
         }
         if requires_act_reason.is_none() {
             if let Some(cid) = cal_id_opt {
-                if let Ok(rows) = tx
-                    .run_agent_read_contract(agent, &sql::CALENDAR_LIST_OWNED, &[&mb_id])
+                let rows = tx
+                    .run_calendar_read_contract(
+                        &target_mb_id,
+                        &sql::CALENDAR_LIST_OWNED,
+                        &[&mb_id, &cid],
+                    )
                     .await
-                {
-                    let owned = rows
-                        .first()
-                        .and_then(|r| r.try_get::<_, String>(0).ok())
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .and_then(|v| v.get("list").cloned())
-                        .and_then(|l| l.as_array().cloned())
-                        .is_some_and(|arr| {
-                            arr.iter().any(|c| {
-                                c.get("id").and_then(Value::as_str) == Some(&cid.to_string())
-                            })
-                        });
-                    if !owned {
-                        requires_act_reason = Some("shared_calendar_forbidden");
-                    }
-                }
+                    .map_err(AgentError::from_failure)?;
+                let invalid = || AgentError::Unavailable("invalid calendar lookup".into());
+                let owned_id: Option<String> = match rows.as_slice() {
+                    [] => None,
+                    [row] => Some(row.try_get(0).map_err(|_| invalid())?),
+                    _ => return Err(invalid()),
+                };
+                requires_act_reason = target_calendar_act_reason(cid, owned_id.as_deref())?;
             }
         }
     }
@@ -1720,6 +1751,100 @@ mod tests {
         assert!(known_intervals(&json!({"state":"known","intervals":[]}))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn shared_calendar_filter_precedes_the_list_cap() {
+        let rows: Vec<_> = (1..=26).map(|id| json!({"id":id.to_string()})).collect();
+        assert_eq!(shared_calendar_rows(&rows, None).count(), 25);
+        assert_eq!(
+            shared_calendar_rows(&rows, Some(26)).collect::<Vec<_>>(),
+            vec![&rows[25]]
+        );
+        assert_eq!(shared_calendar_rows(&rows, Some(27)).count(), 0);
+    }
+
+    #[test]
+    fn calendar_list_caps_serialized_metadata_even_without_events() {
+        let mut resp = AgentCalendarListResponse {
+            calendars: vec![AgentCalendarSummary {
+                id: "1".into(),
+                name: "Shared".into(),
+                description: None,
+                timezone: "UTC".into(),
+                is_default: false,
+                is_shared: true,
+                is_read_only: true,
+            }],
+            events: Vec::new(),
+            has_more: false,
+            truncated: false,
+        };
+        let remaining = MAX_RESPONSE_BYTES - serde_json::to_vec(&resp).unwrap().len();
+        resp.calendars[0].name.push_str(&"a".repeat(remaining));
+        cap_calendar_list(&mut resp).unwrap();
+        assert!(!resp.truncated);
+        assert_eq!(serde_json::to_vec(&resp).unwrap().len(), MAX_RESPONSE_BYTES);
+        resp.calendars[0].name.push('b');
+        cap_calendar_list(&mut resp).unwrap();
+        assert!(resp.truncated);
+        assert!(!resp.has_more);
+        assert!(resp.calendars.is_empty());
+        assert!(serde_json::to_vec(&resp).unwrap().len() <= MAX_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn confirmation_uses_the_requested_calendar_id_column() {
+        assert_eq!(target_calendar_act_reason(42, Some("42")), Ok(None));
+        assert_eq!(
+            target_calendar_act_reason(42, None),
+            Ok(Some("shared_calendar_forbidden"))
+        );
+        for invalid in ["41", "", r#"{"list":[{"id":"42"}]}"#] {
+            assert!(matches!(
+                target_calendar_act_reason(42, Some(invalid)),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn confirmation_checks_existing_event_ownership_and_attendees() {
+        let mut wrapper = json!({
+            "isOwner": true,
+            "event": {
+                "organizerEmail": "owner@example.test",
+                "attendees": [{"email":"Owner@example.test"}]
+            }
+        });
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string())),
+            Ok(None)
+        );
+        wrapper["event"]["attendees"][0]["email"] = json!("guest@example.test");
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string())),
+            Ok(Some("attendees_forbidden"))
+        );
+        wrapper["isOwner"] = json!(false);
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string())),
+            Ok(Some("shared_calendar_forbidden"))
+        );
+        assert!(matches!(
+            existing_event_act_reason(None),
+            Err(AgentError::NotFound(_))
+        ));
+        for invalid in [
+            "invalid",
+            r#"{"event":{}}"#,
+            r#"{"isOwner":true,"event":{"attendees":[{}]}}"#,
+        ] {
+            assert!(matches!(
+                existing_event_act_reason(Some(invalid)),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
     }
 
     #[test]
