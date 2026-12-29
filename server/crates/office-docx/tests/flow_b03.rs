@@ -608,6 +608,27 @@ fn inline_images_take_run_space_and_move_with_surrounding_paragraphs() {
 }
 
 #[test]
+fn moving_a_picture_cannot_rebind_its_transform() -> Result<(), FlowError> {
+    let drawing = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let source = paragraph(SQUARE, "A")
+        .replace("<w:r>", &format!("<w:r xmlns:x='{drawing}'>"))
+        .replace("a:xfrm", "x:xfrm");
+    let body = format!("{source}<w:p xmlns:x='urn:other'/><w:p xmlns:x='{drawing}'/>");
+    let original = package(&body, REL);
+    let mut document = FlowDocument::open(&original)?;
+    assert!(matches!(
+        document.move_image(7, 1),
+        Err(FlowError::Invalid("drawing move would change XML scope"))
+    ));
+    assert_eq!(document.xml(), doc(&body));
+    assert_eq!(document.save()?, original);
+    document.move_image(7, 2)?;
+    let reopened = FlowDocument::open(&document.save()?)?;
+    assert_eq!(reopened.paragraph(2)?.images[0].id, 7);
+    Ok(())
+}
+
+#[test]
 fn mixed_drawing_run_respects_source_order_even_with_shared_offset() {
     let floating = picture("<wp:wrapNone/>");
     let inline = picture("").replace("id=\"7\"", "id=\"8\"");

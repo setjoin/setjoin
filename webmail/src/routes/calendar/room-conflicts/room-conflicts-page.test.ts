@@ -94,6 +94,18 @@ describe('/calendar/room-conflicts', () => {
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
 	});
 
+	it.each(['primaryAccounts', 'accounts'] as const)('withdraws the panel on inherited %s', async field => {
+		await openPage();
+		expect(screen.getByRole('region')).toBeVisible();
+		jmapSession.update(s => {
+			if (!s) return s;
+			const { [field]: inherited, ...own } = s;
+			return Object.assign(Object.create({ [field]: inherited }), own);
+		});
+		await tick();
+		expectDenied();
+	});
+
 	it.each([
 		['sign-out', () => authenticated.set(false)],
 		['missing user', () => user.set(null)],

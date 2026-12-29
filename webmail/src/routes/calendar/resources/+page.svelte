@@ -19,9 +19,9 @@
 		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar')
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false));
 	const owner = $derived.by(() => {
-		if (!allowed) return null;
-		const primary = $jmapSession?.primaryAccounts;
-		const accounts = $jmapSession?.accounts;
+		if (!allowed || !$jmapSession || !Object.hasOwn($jmapSession, 'primaryAccounts')
+			|| !Object.hasOwn($jmapSession, 'accounts')) return null;
+		const { primaryAccounts: primary, accounts } = $jmapSession;
 		if (!primary || Array.isArray(primary) || !Object.hasOwn(primary, calendars)) return null;
 		const accountId = primary[calendars];
 		if (!isPositiveBigIntId(accountId) || !accounts || Array.isArray(accounts) || !Object.hasOwn(accounts, accountId)) return null;

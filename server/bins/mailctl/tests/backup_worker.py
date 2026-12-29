@@ -386,8 +386,8 @@ def check_run(root, variant, initial, state, objects, requests, config):
     replica = []
     if variant == "worker-replica":
         replica = copy_operations("backup", "replica")
-        for key in publications:
-            replica += [("GET", "backup/" + key), ("PUT", "replica/" + key)]
+        replica += [("GET", "backup/" + key) for key in publications]
+        replica += [("PUT", "replica/" + key) for key in publications]
     assert [op for op in later if op[0] != "DELETE"] == replica, (
         "replica order or premature termination"
     )

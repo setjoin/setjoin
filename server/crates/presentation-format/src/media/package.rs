@@ -349,7 +349,12 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
         };
         let mut objects = BTreeSet::new();
         for node in root.descendants().filter(|n| is_el(*n, PM_NS, "cNvPr")) {
-            if node.ancestors().find(|n| is_el(*n, PM_NS, "spTree")) != Some(tree) {
+            if node.ancestors().find(|n| {
+                is_el(*n, PM_NS, "spTree")
+                    || is_el(*n, PM_NS, "extLst")
+                    || is_el(*n, A_NS, "extLst")
+            }) != Some(tree)
+            {
                 return Err(MediaError::InvalidPresentation);
             }
             let id = node
@@ -716,6 +721,45 @@ mod tests {
             }]
         );
         assert!(deck.clips().is_empty());
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
+        assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn case_equivalent_media_parts_block_playback_and_save() {
+        let mut package = mp3_package();
+        package.set("ppt/media/CUE.mp3", vec![0u8]);
+        let bytes = package.bytes();
+        let deck = inspect(&bytes);
+        assert!(matches!(
+            deck.to_bytes(),
+            Err(MediaError::Package(reason)) if reason.code == crate::ReadOnlyCode::Archive
+        ));
+        assert_eq!(deck.payload(CUE), None);
+        assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn extension_pictures_cannot_bind_media_but_grouped_pictures_can() {
+        let mut package = mp3_package();
+        package.replace(
+            SLIDE,
+            "<p:pic>",
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="6" name="Group"/>
+            <p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:pic>"#,
+        );
+        package.replace(SLIDE, "</p:pic>", "</p:pic></p:grpSp>");
+        let grouped = package.bytes();
+        let deck = inspect(&grouped);
+        assert!(deck.diagnostics().is_empty());
+        assert!(deck.payload(CUE).is_some());
+
+        let mut package = mp3_package();
+        package.replace(SLIDE, "<p:pic>", r#"<p:extLst><p:ext uri="other"><p:pic>"#);
+        package.replace(SLIDE, "</p:pic>", "</p:pic></p:ext></p:extLst>");
+        let bytes = package.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(deck.payload(CUE), None);
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
         assert_eq!(deck.original_bytes(), bytes);
     }

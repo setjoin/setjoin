@@ -1,6 +1,7 @@
 //! Operator build validation and representation negotiation. HTTP framing belongs to the gateway.
 use crate::asset_guard;
 use serde::Deserialize;
+use setjoin_http_wire::input::{parse_json, Object};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -19,15 +20,23 @@ pub struct Asset {
     pub path: String,
     pub identity_bytes: i64,
     pub identity_sha256: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "decode_representations")]
     pub representations: Option<HashMap<String, Sidecar>>,
 }
+
+fn decode_representations<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, Sidecar>>, D::Error> {
+    let entries = Option::<HashMap<String, Object<Sidecar>>>::deserialize(deserializer)?;
+    Ok(entries.map(|map| map.into_iter().map(|(k, Object(v))| (k, v)).collect()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: i64,
     build_id: String,
-    assets: Vec<Asset>,
+    assets: Vec<Object<Asset>>,
 }
 pub struct Website {
     pub root: PathBuf,
@@ -42,14 +51,14 @@ impl Website {
             .ok_or("invalid static representation manifest path")?;
         let bytes = std::fs::read(manifest_path)
             .map_err(|e| format!("read static representation manifest: {e}"))?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("decode static representation manifest: {e}"))?;
+        let Object(manifest) = parse_json::<Object<Manifest>>(&bytes)
+            .map_err(|e| format!("decode static representation manifest: {e:?}"))?;
         let version_path = asset_guard::checked_path(&root, "/_app/version.json")
             .ok_or("invalid webmail build version path")?;
-        let version: serde_json::Value = serde_json::from_slice(
+        let version = parse_json::<serde_json::Value>(
             &std::fs::read(version_path).map_err(|e| format!("read webmail build version: {e}"))?,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("decode webmail build version: {e:?}"))?;
         if manifest.schema_version != 1
             || manifest.build_id.is_empty()
             || version["version"].as_str() != Some(&manifest.build_id)
@@ -58,7 +67,7 @@ impl Website {
         }
         let mut assets = HashMap::new();
         let mut declared = HashSet::new();
-        for asset in manifest.assets {
+        for Object(asset) in manifest.assets {
             let path = asset.path.clone();
             if path == format!("/{MANIFEST}") || assets.contains_key(&path) {
                 return Err("invalid or duplicate static identity path".into());

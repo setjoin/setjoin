@@ -129,6 +129,18 @@ describe(path, () => {
 		expectDenied();
 	});
 
+	it.each(['primaryAccounts', 'accounts'] as const)('withdraws the panel on inherited %s', async field => {
+		await openPage();
+		expect(panel()).toBeVisible();
+		jmapSession.update(s => {
+			if (!s) return s;
+			const { [field]: inherited, ...own } = s;
+			return Object.assign(Object.create({ [field]: inherited }), own);
+		});
+		await tick();
+		expectDenied();
+	});
+
 	it.each([
 		['missing primary', { primaryAccounts: {} }],
 		['inherited primary', { primaryAccounts: Object.create(session.primaryAccounts) }],

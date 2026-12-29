@@ -117,7 +117,9 @@ pub(crate) fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
     while pos > start {
         pos -= 1;
         if pos + 22 <= bytes.len() && bytes[pos..pos + 4] == *b"PK\x05\x06" {
-            let count = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
+            let on_disk = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+            let total = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
+            let count = usize::from(on_disk.max(total));
             let count = if count == 0xFFFF { usize::MAX } else { count };
             let comment = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
             if bytes.len() - pos - 22 == comment {
@@ -915,7 +917,10 @@ pub(crate) fn relationship_source(part: &str) -> Option<(&str, &str)> {
 pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
     let (base, _) = relationship_source(rels_part)?;
     let target = target.trim();
-    if target.is_empty() || target.starts_with("//") || target.contains(['\\', ':', '#']) {
+    if target.contains("//")
+        || target.contains(['\\', ':', '#'])
+        || matches!(target.rsplit('/').next(), Some("" | "." | ".."))
+    {
         return None;
     }
     let relative = if let Some(stripped) = target.strip_prefix('/') {
@@ -928,7 +933,7 @@ pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Opti
     let mut components: Vec<&str> = Vec::new();
     for component in relative.split('/') {
         match component {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 components.pop()?;
             }
@@ -1174,6 +1179,27 @@ mod tests {
             assert!(matches!(
                 Engine::default().refresh(&toc_package(FOOTER_LINK, &field)),
                 Err(Error::ReadOnly(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn zip_entry_limit_checks_both_directory_counts() {
+        let mut bytes = archive(&[("a", b"x")]);
+        let end = bytes.len() - 22;
+        let limits = Limits {
+            max_entries: 1,
+            ..Limits::default()
+        };
+        for (on_disk, total) in [(2u16, 1u16), (1, 2)] {
+            bytes[end + 8..end + 10].copy_from_slice(&on_disk.to_le_bytes());
+            bytes[end + 10..end + 12].copy_from_slice(&total.to_le_bytes());
+            assert!(matches!(
+                open_archive(&bytes, &limits),
+                Err(OpenError::TooManyEntries {
+                    declared: 2,
+                    limit: 1
+                })
             ));
         }
     }

@@ -860,13 +860,16 @@ fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
     if status >= STATUS.len() {
         return Err(());
     }
-    let timestamp = |key: &str| match item.get(key) {
-        None => Ok(0),
-        Some(Value::String(s)) => s.parse::<i64>().map_err(|_| ()),
-        Some(value) => value.as_i64().ok_or(()),
+    let timestamp = |key: &str, alias: &str| match (item.get(key), item.get(alias)) {
+        (Some(_), Some(_)) => Err(()),
+        (None, None) => Ok(0),
+        (Some(value), None) | (None, Some(value)) => match value {
+            Value::String(s) => s.parse::<i64>().map_err(|_| ()),
+            _ => value.as_i64().ok_or(()),
+        },
     };
-    let started = timestamp("startedAt")?;
-    let updated = timestamp("updatedAt")?;
+    let started = timestamp("startedAt", "started_at")?;
+    let updated = timestamp("updatedAt", "updated_at")?;
     if started < 0 || updated < 0 {
         return Err(());
     }
@@ -1282,10 +1285,15 @@ mod tests {
             r#"{"items":[{"egressId":"EG_live","status":"UNKNOWN"}]}"#,
             r#"{"items":[{"egressId":"EG_live","status":99}]}"#,
             r#"{"items":[{"egressId":"EG_live","startedAt":"bad"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","startedAt":"1","started_at":"2"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","updatedAt":1,"updated_at":1}]}"#,
+            r#"{"items":[{"egressId":"EG_live","started_at":"bad"}]}"#,
         ];
         let valid = r#"{"items":[
             {"egressId":"EG_live","status":"EGRESS_ACTIVE","startedAt":"9007199254740993"},
             {"egressId":"EG_starting","updatedAt":42},
+            {"egressId":"EG_alias","started_at":"9007199254740993","updatedAt":42},
+            {"egressId":"EG_pending","updated_at":"43"},
             {"egressId":"EG_done","status":3}
         ]}"#;
         let (client, peer) = twirp_responses(
@@ -1301,6 +1309,8 @@ mod tests {
             [
                 ("EG_live".to_owned(), true, 9_007_199_254_740_993),
                 ("EG_starting".to_owned(), true, 42),
+                ("EG_alias".to_owned(), true, 9_007_199_254_740_993),
+                ("EG_pending".to_owned(), true, 43),
                 ("EG_done".to_owned(), false, 0),
             ]
         );

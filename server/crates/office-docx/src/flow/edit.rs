@@ -309,6 +309,26 @@ impl FlowDocument {
     pub fn move_image(&mut self, id: u32, block: usize) -> Result<()> {
         let source = self.image(id)?.range.clone();
         let p = self.paragraph(block)?.range.clone();
+        {
+            let doc =
+                package::parse_xml(package::DOCUMENT_PART, &self.xml).map_err(FlowError::Open)?;
+            let parent = doc
+                .descendants()
+                .find(|n| n.is_element() && n.range() == source)
+                .and_then(|n| n.parent_element())
+                .ok_or(Invalid("drawing run"))?;
+            let dest = doc
+                .descendants()
+                .find(|n| n.is_element() && n.range() == p)
+                .ok_or(Invalid("drawing destination"))?;
+            if parent
+                .namespaces()
+                .any(|ns| dest.lookup_namespace_uri(ns.name()) != Some(ns.uri()))
+                || parent.default_namespace() != dest.default_namespace()
+            {
+                return Err(Invalid("drawing move would change XML scope"));
+            }
+        }
         let run = format!("<w:r>{}</w:r>", &self.xml[source.clone()]);
         let (target, insert) = if let Some(i) = self.xml[p.clone()].rfind("</") {
             let at = p.start + i;

@@ -433,7 +433,7 @@ pub const LOGIN_HISTORY: SqlContract = SqlContract {
          COALESCE(device_name, ''), COALESCE(platform, ''), COALESCE(client, ''), COALESCE(protocol, ''), COALESCE(auth_method, ''), \
          success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), COUNT(*) OVER () \
          FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success')) \
-         ORDER BY occurred_at DESC LIMIT $2 OFFSET $3"
+         ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3"
     ),
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[
@@ -456,6 +456,14 @@ pub const LOGIN_HISTORY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// RLS filters inputs, but COUNT still emits a row. Only the verified user
+// should receive a zero count when there are no matching events or devices.
+macro_rules! user_count_scope {
+    () => {
+        " HAVING $1::bigint::text = current_setting('app.current_user_id', true)"
+    };
+}
+
 pub const LOGIN_HISTORY_SUMMARY: SqlContract = SqlContract {
     id: "user_settings.login_history_summary",
     domain: "user-settings",
@@ -463,7 +471,8 @@ pub const LOGIN_HISTORY_SUMMARY: SqlContract = SqlContract {
         "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, COALESCE(to_char(MIN(occurred_at), ",
         rfc3339_fmt!(),
         "), '') \
-         FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - interval '7 days'"
+         FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - interval '7 days'",
+        user_count_scope!()
     ),
     params: &[Type::INT8],
     columns: &[
@@ -501,7 +510,10 @@ pub const SECURITY_SCORE_BACKUP_CODES: SqlContract = SqlContract {
 pub const SECURITY_SCORE_FAILED_LOGINS: SqlContract = SqlContract {
     id: "user_settings.security_score_failed_logins",
     domain: "user-settings",
-    sql: "SELECT COUNT(*)::bigint FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - INTERVAL '7 days'",
+    sql: concat!(
+        "SELECT COUNT(*)::bigint FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - INTERVAL '7 days'",
+        user_count_scope!()
+    ),
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -512,7 +524,10 @@ pub const SECURITY_SCORE_FAILED_LOGINS: SqlContract = SqlContract {
 pub const SECURITY_SCORE_DEVICE_COUNT: SqlContract = SqlContract {
     id: "user_settings.security_score_device_count",
     domain: "user-settings",
-    sql: "SELECT COUNT(*)::bigint FROM device_registry WHERE user_id = $1",
+    sql: concat!(
+        "SELECT COUNT(*)::bigint FROM device_registry WHERE user_id = $1",
+        user_count_scope!()
+    ),
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -649,3 +664,38 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SYNC_CAPABILITIES,
     SYNC_PUT,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_counts_gate_the_aggregate_row_on_user_scope() {
+        for contract in [
+            LOGIN_HISTORY_SUMMARY,
+            SECURITY_SCORE_FAILED_LOGINS,
+            SECURITY_SCORE_DEVICE_COUNT,
+        ] {
+            assert!(matches!(
+                contract.rls_check,
+                RlsCheck::PrepareExplainAndRlsDenyProbe
+            ));
+            let sql = contract.sql;
+            assert!(sql.contains("WHERE user_id = $1"));
+            assert!(!sql.contains("GROUP BY"));
+            let gate = " HAVING $1::bigint::text = current_setting('app.current_user_id', true)";
+            assert!(sql.ends_with(gate), "{}", contract.id);
+        }
+    }
+
+    #[test]
+    fn history_pages_break_timestamp_ties_and_keep_the_window_count() {
+        assert!(matches!(
+            LOGIN_HISTORY.rls_check,
+            RlsCheck::PrepareExplainAndRlsDenyProbe
+        ));
+        let sql = LOGIN_HISTORY.sql;
+        assert!(sql.contains("COUNT(*) OVER () FROM login_events"));
+        assert!(sql.ends_with("ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3"));
+    }
+}

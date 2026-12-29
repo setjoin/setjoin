@@ -1016,6 +1016,7 @@ fn master_relationship_graph_gates() {
 fn section_slide_references_refuse_data_that_reordering_would_drop() {
     for entry in [
         r#"<p14:sldId id="257">extra</p14:sldId>"#,
+        r#"<p14:sldId id="257">&#160;</p14:sldId>"#,
         r#"<p14:sldId id="257" label="extra"/>"#,
     ] {
         presentation_ro(

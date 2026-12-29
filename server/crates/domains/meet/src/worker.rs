@@ -466,7 +466,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             .list_stale_requested_recordings(REQUESTED_GRACE as i32)
             .await
         {
-            Err(e) => return warn("stale-requested query failed", e),
+            Err(e) => warn("stale-requested query failed", e),
             Ok(ids) => {
                 for id in ids {
                     if let Err(e) = self
