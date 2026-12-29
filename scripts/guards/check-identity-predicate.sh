@@ -6,21 +6,19 @@
 #
 # "Which person is this address?" is resolved by ONE matching rule — a person is
 # their FULL address set (`users.email` ∪ `aliases.email` ∪ `users.ad_upn`,
-# case-folded, enabled-only). That rule lives in TWO twin copies, one per server,
-# because the PROJECTION differs (authserver needs the full Identity row for JIT,
-# mailserver needs (user_id, primary_mailbox, domain_id)) — but the PREDICATE
-# (who matches) MUST agree. If the predicate drifts you get split-brain identity:
-# auth logs you in, mail can't find your mailbox (silent lockout / orphan). The
-# two twins:
+# case-folded, enabled-only). The projections differ (the Rust lookup returns
+# the user id, the reducer returns user_id, primary_mailbox and domain_id).
+# Both predicates must match the same people. If they drift, a user who can
+# sign in may be unable to reach their mailbox. The two definitions live in
 #
 #   - sql/reducers/resolve_identity.sql        (the reducer twin)
-#   - authserver/internal/connector/connector.go:ResolveIdentitySQL (the Go twin)
+#   - server/crates/domains/identity/src/sql.rs:RP_ACCOUNT_L218 (the Rust twin)
 #
 # This is a DEFINITION guard (it compares the RULE TEXT), not result-set sampling
 # (which only catches drift a fixture happens to exercise). It extracts the
 # WHERE/predicate from each twin, NORMALIZES away the cosmetic differences —
-#   · the bound-address token: `$1` (Go) ⇄ `p_address` (reducer)        → :ADDR
-#   · the mailboxes-table alias: `mb` (Go) ⇄ `m` (reducer)              → MB
+#   · the bound-address token: `$1` (Rust) ⇄ `p_address` (reducer)      → :ADDR
+#   · the mailboxes-table alias and its qualifiers                      → MB
 #   · whitespace / newlines / tabs                                      → collapsed
 #   · the reducer-only `AND :ADDR IS NOT NULL` null-guard               → dropped
 # — and asserts the two normalized predicates are EQUAL. It fails CI the instant
@@ -92,7 +90,7 @@ extract_connector_predicate() {
 #   1. collapse all whitespace → single spaces (so token regexes are line-blind)
 #   2. drop the leading WHERE keyword  (keep the predicate body only)
 #   3. bound-address token → :ADDR     ($1 and p_address are the same input)
-#   4. mailboxes alias → MB            (discover `(FROM|JOIN) mailboxes <alias>`,
+#   4. mailboxes alias → MB            (discover `(FROM|JOIN) [public.]mailboxes <alias>`,
 #                                       canonicalize the declaration AND every
 #                                       `<alias>.` reference token-wise to `MB` —
 #                                       definition-accurate, not a blind m/mb swap)
@@ -113,14 +111,15 @@ normalize() {
     # tok is treated as a literal identifier; a match counts only when neither
     # the preceding nor following char is an identifier char (so "u" never hits
     # "ad_upn", "m" never hits "email", etc.).
-    function replace_tok(s, tok, rep,    out, n, start, idx, before, after) {
+    # With qualifier set, only replace a table qualifier, never a column.
+    function replace_tok(s, tok, rep, qualifier,    out, n, start, idx, before, after) {
       out = ""; n = length(tok)
       start = 1
       while ((idx = index(substr(s, start), tok)) > 0) {
         idx += start - 1                       # absolute position in s
         before = idx - 1
         after = idx + n
-        if (!isidc(s, before) && !isidc(s, after)) {
+        if (!isidc(s, before) && !isidc(s, after) && (!qualifier || substr(s, after, 1) == ".")) {
           out = out substr(s, start, idx - start) rep
           start = after
         } else {
@@ -150,21 +149,20 @@ normalize() {
       gsub(/\$1/, ":ADDR", blob)
       blob = replace_tok(blob, "p_address", ":ADDR")
 
-      # 4. discover the mailboxes alias(es): `(FROM|JOIN) mailboxes [AS] <alias>`.
+      # 4. Preserve the schema and column names. Only the declared alias and
+      #    its qualifiers may differ between the twins.
       ma = blob
-      while (match(ma, /(FROM|JOIN) mailboxes (AS )?[A-Za-z_][A-Za-z0-9_]*/)) {
+      while (match(ma, /(FROM|JOIN) (public\.)?mailboxes (AS )?[A-Za-z_][A-Za-z0-9_]*/)) {
         seg = substr(ma, RSTART, RLENGTH)
-        al = seg
-        sub(/^(FROM|JOIN) mailboxes /, "", al)
-        sub(/^AS /, "", al)
-        if (al ~ /^[A-Za-z_][A-Za-z0-9_]*$/) mbalias[al] = 1
         ma = substr(ma, RSTART + RLENGTH)
+        al = seg
+        sub(/^(FROM|JOIN) (public\.)?mailboxes (AS )?/, "", al)
+        mbalias[al] = seg
       }
-      # Canonicalize the declaration (`mailboxes <alias>` → `mailboxes MB`) and
-      # every `<alias>` reference to `MB`. replace_tok keeps it boundary-safe.
       for (al in mbalias) {
-        blob = replace_tok(blob, "mailboxes " al, "mailboxes MB")
-        blob = replace_tok(blob, al, "MB")
+        decl = mbalias[al]
+        blob = replace_tok(blob, decl, substr(decl, 1, length(decl) - length(al)) "MB")
+        blob = replace_tok(blob, al, "MB", 1)
       }
 
       # 5. drop the reducer-only null-guard `AND :ADDR IS NOT NULL`.
@@ -219,7 +217,7 @@ if [ "$red_norm" != "$con_norm" ]; then
   echo ""
   echo "  reducer  (resolve_identity.sql), normalized:"
   echo "      $red_norm"
-  echo "  connector (connector.go:ResolveIdentitySQL), normalized:"
+  echo "  connector (sql.rs:RP_ACCOUNT_L218), normalized:"
   echo "      $con_norm"
   echo ""
   echo "  → make the WHERE predicates match (cosmetic \$1/p_address, m/mb, whitespace,"
