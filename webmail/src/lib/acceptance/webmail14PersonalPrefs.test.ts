@@ -86,6 +86,9 @@ describe('W14 T26 — effective device preferences', () => {
 		expect(settingsNavigation([], true, {
 			...help, webhooks: { allowed: true, destinationAction: 'password' }
 		}).webhooks).toBe('hidden');
+		expect(settingsNavigation([], true, {
+			...help, webhooks: { allowed: 'false' as unknown as boolean, destinationAction: 'webhooks' }
+		}).webhooks).toBe('hidden');
 		const full = settingsNavigation([
 			'signatures', 'automatic-replies', 'approval-delegation', 'booking', 'storage',
 			'migration', 'notifications', 'about'
@@ -155,7 +158,19 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 		expect(Object.isFrozen(found.directory?.rows)).toBe(true);
 		expect(Object.isFrozen(bea)).toBe(false);
 		expect(finishSearch(retry, retry, [{ ...bea, id: '0' }]).directory?.status).toBe('failed');
+		for (const field of ['name', 'email']) {
+			expect(finishSearch(retry, retry, [{ ...bea, [field]: null }]).directory?.status).toBe('failed');
+		}
 		expect(finishSearch(retry, retry, new Array<typeof bea>(1)).directory?.status).toBe('failed');
+	});
+
+	it('withholds delegate choices when one ID identifies different people', () => {
+		const request = search(loaded(delegation), 'Example');
+		const bea = { id: '23', name: 'Bea Example', email: 'bea@example.test' };
+		for (const id of [bea.id, 23 as unknown as string]) {
+			expect(finishSearch(request, request, [bea, { ...delegate, id }]).directory)
+				.toMatchObject({ status: 'failed', rows: [] });
+		}
 	});
 
 	it('requires valid local minutes and a positive delegation interval', () => {

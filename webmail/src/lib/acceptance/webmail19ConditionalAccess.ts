@@ -92,7 +92,7 @@ export function deviceLookup(
 	if (!query || query !== submitted) return 'unsubmitted';
 	if (typeof result === 'string') return result;
 	if (!/^[1-9]\d*$/.test(query) || !safePositiveInt(Number(query)) ||
-		hasMissingEntry(result) || result.some(row => !safePositiveInt(row.id) || String(row.user_id) !== query)) return 'failed';
+		hasMissingEntry(result) || result.some(row => !safePositiveInt(row.id) || row.user_id !== Number(query))) return 'failed';
 	return result.length ? 'results' : 'empty';
 }
 
@@ -114,8 +114,8 @@ export function deviceRevocation(
 	target: Device, byUser: readonly Device[], waiting: readonly Device[], status: number, body: unknown
 ) {
 	const confirmed = status === 200 && safePositiveInt(target.id) !== undefined &&
-		isRecord(body) && body.device_id === target.id &&
-		body.state === 'revoked';
+		safePositiveInt(target.user_id) !== undefined && isRecord(body) &&
+		body.device_id === target.id && body.state === 'revoked';
 	const matches = (row: Device) => row.id === target.id && row.user_id === target.user_id;
 	const snapshot = (row: Device) => Object.freeze({
 		id: row.id, user_id: row.user_id,
@@ -245,7 +245,8 @@ export function resourceReceipt(
 		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
 	}
 	if (action === 'restore-policy' || action === 'restore-location') {
-		if (rows.length === 1 && !row.deleted_at && (action !== 'restore-policy' || row.state)) {
+		if (rows.length === 1 && !row.deleted_at && (action !== 'restore-policy'
+			|| row.state === 'off' || row.state === 'report_only' || row.state === 'on')) {
 			return Object.freeze({ ...identity, phase: 'restored', name: row.name, state: row.state } as const);
 		}
 		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);

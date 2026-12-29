@@ -16,6 +16,7 @@ const operator: DirectoryOperator = {
 const account = { tenantId: 1, id: 23, name: 'Lin', email: 'lin@example.test', manageable: true } as const;
 const audit = { reasonRef: 'ticket-908', requestRef: 'change-1' } as const;
 const missingFlag = undefined as unknown as boolean;
+const textFalse = 'false' as unknown as boolean;
 
 function request(surface: DirectoryRequest['surface'], query = ''): DirectoryRequest {
 	return { ...identity, subjectId: account.id, surface, query, offset: 0, attempt: 1 };
@@ -110,6 +111,7 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 		expect(confirmDirectoryChange(operator, { ...peer, domain: 'second.test' },
 			{ ...audit, state: 'confirm', reviewed: review(peer) }).state).toBe('review-again');
 		expect(review(invite).details).toMatchObject({ recipient: invite.recipient, impact: 'invalidate-invite' });
+		expect(reviewDirectoryChange(operator, { ...invite, pending: textFalse }).state).toBe('blocked');
 		expect(confirm(policy).review.requireDestroy).toBe(false);
 		const shorter = { ...policy, exposedChannels: 2 };
 		const decision = { ...audit, state: 'confirm', reviewed: review(shorter) } as const;
@@ -254,6 +256,17 @@ describe('T48 — account ownership and safe failure context', () => {
 			.toMatchObject({ state: 'failed', next: 'retry-read', subjectId: account.id });
 	});
 
+	it('requires explicit account eligibility and grant direction again at confirmation', () => {
+		for (const grant of [true, false]) {
+			const admin = { ...account, action: 'local-admin', grant } as const;
+			const decision = { ...audit, state: 'confirm', reviewed: review(admin) } as const;
+			expect(confirmDirectoryChange(operator, admin, decision).state).toBe('confirmed');
+			expect(confirmDirectoryChange(operator, { ...admin, manageable: textFalse }, decision).state).toBe('blocked');
+			expect(confirmDirectoryChange(operator, { ...admin, grant: grant ? textFalse : missingFlag }, decision).state)
+				.toBe('blocked');
+		}
+	});
+
 	it('checks protected accounts, prevents duplicate actions and keeps rejection in the dialog', () => {
 		const admin = { ...account, action: 'local-admin', grant: true } as const;
 		expect(reviewDirectoryChange(operator, { ...admin, id: identity.actorId }).state).toBe('blocked');
@@ -275,7 +288,7 @@ describe('T48 — account ownership and safe failure context', () => {
 			const candidate = { tenantId: 1, id: 42, subjectId: 23, surface, email: 'candidate@example.test',
 				mailboxId: null, manageable: true };
 			expect(assessDirectoryRead(identity, 'available', current, { request: current, state: 'loaded',
-				rows: [candidate, { ...candidate, id: 43, manageable: false }] }))
+				rows: [candidate, { ...candidate, id: 43, manageable: false }, { ...candidate, id: 44, manageable: textFalse }] }))
 				.toMatchObject({ state: 'ready', first: 21, last: 21, rows: [{ id: 42, label: candidate.email }] });
 		}
 	});
@@ -305,6 +318,9 @@ describe('T49 — department and saved policy changes', () => {
 		const assign = { ...account, id: 501, action: 'assign-department', currentPath: null, destination } as const;
 		expect(reviewDirectoryChange(operator, { ...assign, destination: { ...destination, tenantId: 2 } }).state)
 			.toBe('blocked');
+		const unassign = { ...assign, currentPath: destination.path, destination: null };
+		expect(confirmDirectoryChange(operator, { ...unassign, destination: undefined as unknown as null },
+			{ ...audit, state: 'confirm', reviewed: review(unassign) }).state).toBe('blocked');
 		const confirmed = confirm(assign);
 		expect(assessDirectoryOutcome(operator, confirmed, {
 			...confirmed.audit, eventRef: 'event-6', outcome: 'unknown' as unknown as 'conflict'
@@ -314,6 +330,7 @@ describe('T49 — department and saved policy changes', () => {
 				review: { targetId: 501, details: { current: 'unassigned', proposed: destination.path } } });
 		const remove = { ...destination, action: 'delete-department', empty: true } as const;
 		expect(reviewDirectoryChange(operator, { ...remove, empty: false }).state).toBe('blocked');
+		expect(reviewDirectoryChange(operator, { ...remove, empty: textFalse }).state).toBe('blocked');
 		expect(review(remove).details).toMatchObject({ path: destination.path });
 		expect(reviewDirectoryChange(operator, { ...destination, action: 'rename-department', name: '  ' }).state)
 			.toBe('name-required');
@@ -356,5 +373,9 @@ describe('T49 — department and saved policy changes', () => {
 			.toEqual({ state: 'failed', jobId: 15, next: 'review-result' });
 		expect(reviewDirectoryChange(operator, { ...policy, job: 'enqueue-unknown' }))
 			.toEqual({ state: 'uncertain', next: 'reconcile' });
+		for (const invalid of [undefined, { ...job, state: 'review' }]) {
+			expect(confirmDirectoryChange(operator, { ...policy, job: invalid as unknown as typeof job }, decision))
+				.toEqual({ state: 'uncertain', next: 'reconcile' });
+		}
 	});
 });

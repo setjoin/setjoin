@@ -16,6 +16,7 @@ const bo = {
 	upn: 'bo@west.test', email: 'bo@example.test', subjectFingerprint: 'b'.repeat(128)
 } as const;
 const directory = { complete: true, people: [alex, bo] } as const;
+const textFalse = 'false' as unknown as boolean;
 const first: Conflict = {
 	section: 'conflicts', id: 'c1', sourceKey: 'east', candidateId: alex.userId,
 	upn: alex.upn, email: alex.email, explanation: 'Review Alex', evidenceDigest: 'a'.repeat(64),
@@ -117,6 +118,9 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		const review = investigate(first);
 		const approval = { review, personId: alex.userId, approved: true };
 		expect(assessDisposition(review, 'link', true, directory, approval)).toBe('reviewed');
+		expect(assessDisposition(review, 'link', textFalse, directory, approval)).toBe('read-only');
+		expect(assessDisposition(review, 'link', true, { ...directory, complete: textFalse }, approval))
+			.toBe('incomplete-directory');
 		const people = [alex];
 		people.length = 2;
 		expect(assessDisposition(review, 'link', true, { complete: true, people }, approval))
@@ -236,6 +240,8 @@ describe('W20 T43/T44 lists and source review', () => {
 			expect(identityList(section, '', 2, true, true).status).toBe('rows');
 		}
 		expect(identityList('sources', '', 0, true, false)).toMatchObject({ canAdd: false, showSetup: false });
+		expect(identityList('sources', '', 0, true, textFalse)).toMatchObject({ canAdd: false, showSetup: false });
+		expect(identityList('sources', '', 0, textFalse, true).status).toBe('incomplete');
 	});
 
 	it('treats invalid loaded counts as incomplete and accepts the largest safe count', () => {
@@ -269,11 +275,19 @@ describe('W20 T43/T44 lists and source review', () => {
 		}
 		expect(sourcePlanReview(restored, { ...plan, request: restored }, reason, true).canSave).toBe(true);
 		expect(sourcePlanReview(editor, plan, reason, false).canSave).toBe(false);
+		expect(sourcePlanReview(editor, plan, reason, textFalse).canSave).toBe(false);
 		expect(sourcePlanReview(editor, plan, ' ', true).canSave).toBe(false);
 		for (const wrong of [null, { ...plan, sourceKey: 'west' }]) {
 			expect(sourcePlanReview(editor, wrong, reason, true).canSave).toBe(false);
 		}
 		expect(Object.isFrozen(editor)).toBe(true);
+	});
+
+	it('rejects an ambiguous plan mode even with a current generation', () => {
+		for (const currentGeneration of ['', plan.currentGeneration]) {
+			expect(sourcePlanReview(editor, { ...plan, create: textFalse, currentGeneration }, 'Update', true))
+				.toEqual({ current: false, canSave: false, generation: null });
+		}
 	});
 
 	it('normalizes blank generations to null and only allows creation without a generation', () => {
@@ -316,6 +330,7 @@ describe('W20 T43/T44 lists and source review', () => {
 		expect(retirementConfirmed(source, null, 'retire', 'obsolete', true)).toBe(false);
 		expect(retirementConfirmed(source, { ...review, recovery: '' }, 'retire', 'obsolete', true)).toBe(false);
 		expect(retirementConfirmed(source, review, 'retire', 'obsolete', false)).toBe(false);
+		expect(retirementConfirmed(source, review, 'retire', 'obsolete', textFalse)).toBe(false);
 		expect(source.state).toBe('paused');
 	});
 });
@@ -403,6 +418,7 @@ describe('W20 T44 transition preview and browser handoff', () => {
 	it('requires completed, fresh verification and a matching live recheck after return', () => {
 		expect(transitionReview(request, preview, handoff, true, now)).toBe('reviewed');
 		expect(transitionReview(request, preview, handoff, false, now)).toBe('read-only');
+		expect(transitionReview(request, preview, handoff, textFalse, now)).toBe('read-only');
 		expect(transitionReview(request, preview, 'blocked', true, now)).toBe('open-verification-manually');
 		expect(transitionReview(request, preview, 'pending', true, now)).toBe('verification-required');
 		for (const change of [

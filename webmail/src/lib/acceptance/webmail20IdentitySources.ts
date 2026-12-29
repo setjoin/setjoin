@@ -18,12 +18,12 @@ export function identityList(
 ) {
 	const applied = filter.trim();
 	const status = Number.isSafeInteger(loaded) && loaded > 0 ? 'rows'
-		: loaded !== 0 || !complete ? 'incomplete'
+		: loaded !== 0 || complete !== true ? 'incomplete'
 		: applied ? 'no-match' : 'empty';
 	return Object.freeze({
 		section, applied, status, canClear: !!applied,
-		canAdd: section === 'sources' && canWrite,
-		showSetup: section === 'sources' && canWrite && status === 'empty'
+		canAdd: section === 'sources' && canWrite === true,
+		showSetup: section === 'sources' && canWrite === true && status === 'empty'
 	});
 }
 
@@ -119,7 +119,7 @@ export function assessDisposition(
 	approval?: MergeApproval
 ) {
 	const conflict = review.detail;
-	if (!canWrite) return 'read-only';
+	if (canWrite !== true) return 'read-only';
 	if (review.section !== 'conflicts' || review.status !== 'ready' || conflict?.section !== 'conflicts' ||
 		conflict.id !== review.id || conflict.state !== 'pending' || !conflict.generation.trim() ||
 		!conflict.sourceKey.trim() || !conflict.evidenceDigest.trim() ||
@@ -129,7 +129,7 @@ export function assessDisposition(
 
 	const upn = normalized(conflict.upn);
 	const email = normalized(conflict.email);
-	if (!directory.complete || !upn || !email || hasMissingEntry(directory.people)) return 'incomplete-directory';
+	if (directory.complete !== true || !upn || !email || hasMissingEntry(directory.people)) return 'incomplete-directory';
 	const target = decision === 'link' ? conflict.candidateId : null;
 	const candidates = directory.people.filter(person => person.userId === target);
 	if (decision === 'link' && (!target?.trim() || candidates.length !== 1)) return 'unknown-target';
@@ -214,9 +214,9 @@ type Plan = Readonly<Pick<IdentitySourcePlan, 'sourceKey' | 'create' | 'currentG
 export function sourcePlanReview(editor: Editor, plan: Plan | null, reason: string, canWrite: boolean) {
 	const generation = nonblank(plan?.currentGeneration) ? plan.currentGeneration : null;
 	const current = plan !== null && editor.issue === null && plan.request === editor &&
-		editor.sourceKey === plan.sourceKey && (plan.create || generation !== null);
+		editor.sourceKey === plan.sourceKey && (plan.create === true || (plan.create === false && generation !== null));
 	return Object.freeze({
-		current, canSave: canWrite && current && nonblank(reason),
+		current, canSave: canWrite === true && current && nonblank(reason),
 		generation: current ? generation : null
 	});
 }
@@ -233,7 +233,7 @@ export function retirementConfirmed(
 	current: Source, review: ReturnType<typeof retirementReview> | null,
 	confirmation: 'cancel' | 'pause' | 'resume' | 'retire', reason: string, canWrite: boolean
 ) {
-	return canWrite && confirmation === 'retire' && review !== null &&
+	return canWrite === true && confirmation === 'retire' && review !== null &&
 		[reason, review.sourceKey, review.generation, review.displayName, review.impact, review.recovery]
 			.every(nonblank) &&
 		['draft', 'validated', 'paused'].includes(current.state) && review.state === current.state &&
@@ -280,7 +280,7 @@ function isFutureUtc(value: string, now: number) {
 export function transitionReview(
 	input: TransitionInput, preview: Preview | null, handoff: Handoff, canWrite: boolean, now: number
 ) {
-	if (!canWrite) return 'read-only';
+	if (canWrite !== true) return 'read-only';
 	if (!input || !preview || preview.request !== input || preview.state !== 'previewed' ||
 		preview.targetLinkId !== input.targetLinkId || !Number.isSafeInteger(now) ||
 		!isFutureUtc(preview.previewExpiresAt, now) ||
