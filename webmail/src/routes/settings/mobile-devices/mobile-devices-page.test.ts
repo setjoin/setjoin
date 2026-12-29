@@ -189,6 +189,34 @@ describe('/settings/mobile-devices', () => {
 		expect(wipe).toHaveBeenCalledOnce();
 	});
 
+	it('keeps a wipe locked when authentication is rechecked without a new inventory', async () => {
+		const { wipe, publish } = await inventory();
+		const request = Promise.withResolvers<void>();
+		wipe.mockReturnValueOnce(request.promise);
+		await fireEvent.click(button('Remote wipe'));
+		await fireEvent.click(button('Wipe device'));
+		authInitializing.set(true);
+		await tick();
+		expect(screen.queryByRole('region')).toBeNull();
+		authInitializing.set(false);
+		await tick();
+		expect(panel()).toHaveTextContent('Sending request');
+		expect(screen.queryByRole('button')).toBeNull();
+
+		authInitializing.set(true);
+		await tick();
+		request.resolve();
+		await request.promise;
+		await tick();
+		authInitializing.set(false);
+		await tick();
+		expect(panel()).toHaveTextContent('Waiting for updated device status');
+		expect(screen.queryByRole('button')).toBeNull();
+		await publish({ devices: [{ ...phone, state: 'WipePending' }] });
+		expect(panel()).toHaveTextContent('Wipe pending');
+		expect(wipe).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a wipe locked across refreshes and gives a pending ACK priority over a late failure', async () => {
 		const { wipe, publish } = await inventory();
 		const request = Promise.withResolvers<void>();

@@ -55,8 +55,12 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	let request: AbortController | undefined;
 	let reviewOwner: ReviewOwner | undefined;
 
-	function readReceipt(signal: AbortSignal) {
-		return readLatest(signal, reviewOwner);
+	async function readReceipt(signal: AbortSignal) {
+		const receipt = await readLatest(signal, reviewOwner);
+		if (!signal.aborted && receipt.status !== 'none' && isTerminal(receipt.status)) {
+			terminalIds.add(receipt.id);
+		}
+		return receipt;
 	}
 
 	function detach() {
@@ -96,7 +100,6 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	}
 
 	function display(current: JobReceipt) {
-		if (isTerminal(current.status)) terminalIds.add(current.id);
 		job = current;
 		step = 'job';
 		stale = false;

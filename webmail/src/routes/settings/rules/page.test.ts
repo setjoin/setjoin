@@ -109,6 +109,22 @@ describe('/settings/rules', () => {
 		expect(toasts).toHaveLength(0);
 	});
 
+	it.each([{}, { actionId: '  ' }])('does not poll a sweep without a usable action ID %#', async receipt => {
+		api.applyRuleRetro.mockResolvedValueOnce(receipt);
+		api.getApplyStatus.mockResolvedValue({ status: 'done', processed: 4 });
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		vi.useFakeTimers();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to existing mail' }));
+		await vi.advanceTimersByTimeAsync(250);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply now' }));
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(api.applyRuleRetro).toHaveBeenCalledOnce();
+		expect(api.getApplyStatus).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent(t('rules.applyFailed'));
+		expect(toasts).toHaveLength(0);
+	});
+
 	it('shows live sweep progress beyond two minutes and polls until completion', async () => {
 		api.applyRuleRetro.mockResolvedValue({ actionId: 'sweep-7', status: 'queued' });
 		api.getApplyStatus.mockResolvedValue({ status: 'processing', processed: 200, totalEstimate: 405 });
@@ -254,6 +270,18 @@ describe('/settings/rules', () => {
 		expect(toasts.some(item => item.actionLabel === 'Undo')).toBe(false);
 		await blocked!.onAction!();
 		expect(api.createRule).not.toHaveBeenCalled();
+	});
+
+	it.each([false, 'XOR'])('keeps an invalid nested operator %j read-only without guessing AND', async operator => {
+		const conditions = [{ operator: 'OR', conditions: [{ operator, conditions: sampleRule.conditions }] }];
+		api.listRules.mockResolvedValueOnce([{ ...sampleRule, enabled: false, conditions }]);
+		render(RulesPage);
+		expect(await screen.findByRole('switch', { name: sampleRule.name })).toBeDisabled();
+		expect(screen.getByText(/"operator"/, { selector: '.sj-rules-item__summary' })).toHaveTextContent(String(operator));
+		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).toBeNull();
+		await fireEvent.click(screen.getByTestId('rule-delete-7'));
+		expect(await screen.findByRole('dialog')).toHaveTextContent(t('rules.deleteReasonStored'));
+		expect(api.deleteRule).not.toHaveBeenCalled();
 	});
 
 	it('shows and restores a nested rule without flattening it into editor rows', async () => {

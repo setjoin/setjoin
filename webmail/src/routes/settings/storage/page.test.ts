@@ -159,6 +159,19 @@ describe('storage settings page', () => {
 		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('180d', expect.any(Function)));
 	});
 
+	it('fits the offline window to the free space remaining after sync', async () => {
+		const facade = await import('$lib/offline/storeFacade');
+		const offline = await import('$lib/api/offline');
+		const { findByText, getByRole } = render(Page, ALLOWED);
+		const sync = await findByText(/sync now/i);
+		vi.mocked(facade.getFreeSpaceBytes).mockResolvedValueOnce(25_000_000);
+		await fireEvent.click(sync);
+		const fit = getByRole('button', { name: /fit/i });
+		await waitFor(() => expect(fit).toBeEnabled());
+		await fireEvent.click(fit);
+		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('90d', expect.any(Function)));
+	});
+
 	it('loads the cloud quota independently of unavailable offline services in a browser', async () => {
 		const facade = await import('$lib/offline/storeFacade');
 		const offline = await import('$lib/api/offline');
@@ -222,6 +235,19 @@ describe('storage settings page', () => {
 		await fireEvent.click(getByRole('dialog').querySelector('.sj-btn--danger') as HTMLElement);
 		await waitFor(() => expect(facade.clearOfflineCache).toHaveBeenCalledOnce());
 		await waitFor(() => expect(queryByRole('dialog')).toBeNull());
+	});
+
+	it('retries only the read when cache size is unavailable after a successful clear', async () => {
+		const facade = await import('$lib/offline/storeFacade');
+		const { findByText, getByRole, queryByRole } = render(Page, ALLOWED);
+		await fireEvent.click(await findByText(/clear cache/i));
+		vi.mocked(facade.getCacheSizeBytes).mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(0);
+		await fireEvent.click(getByRole('dialog').querySelector('.sj-btn--danger') as HTMLElement);
+		const retry = await findByText(/retry/i);
+		expect(queryByRole('dialog')).toBeNull();
+		await fireEvent.click(retry);
+		expect(await findByText(/nothing cached yet/i)).toBeVisible();
+		expect(facade.clearOfflineCache).toHaveBeenCalledOnce();
 	});
 
 	it('discards a clear confirmation when permission is revoked and restored', async () => {

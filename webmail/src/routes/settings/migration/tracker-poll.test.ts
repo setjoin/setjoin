@@ -82,6 +82,24 @@ describe('receipt tracker polling', () => {
     expect(tracker.stale).toBe(false);
     expect(tracker.job).toEqual(terminal);
   });
+  it('remembers a terminal receipt seen while checking whether a pause is still legal', async () => {
+    const tracker = makeTracker();
+    await attachWith(tracker, job('fetching'));
+    read.mockResolvedValueOnce(job('completed')).mockResolvedValue(job('paused'));
+    await tracker.control('pause');
+    expect(tracker.step).toBe('blocked');
+    await tracker.check();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await tracker.control('resume');
+    expect(control).not.toHaveBeenCalled();
+    read.mockResolvedValueOnce(job('completed'));
+    await tracker.check();
+    expect(tracker.step).toBe('job');
+    expect(tracker.job?.status).toBe('completed');
+    expect(tracker.stale).toBe(false);
+  });
   it('stops polling when a poll errors', async () => {
     const tracker = makeTracker();
     await attachWith(tracker, job('pending'));
