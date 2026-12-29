@@ -702,11 +702,12 @@ pub const EFFECTIVE_SOURCES: SqlContract = SqlContract {
     id: "admin_identity.effective_sources",
     domain: "admin-identity",
     sql: "SELECT rg.id, rg.name, rg.permissions, COALESCE(ra.domain_override, rg.domain_scope) \
-          FROM admin_role_assignments ra JOIN admin_role_groups rg ON rg.id = ra.role_group_id \
-          WHERE ra.user_id = $1 AND (ra.expires_at IS NULL OR ra.expires_at > now()) \
-          AND admin_assignment_active(ra.eligible, ra.activated_until) \
+          FROM users u LEFT JOIN (admin_role_assignments ra JOIN admin_role_groups rg ON rg.id = ra.role_group_id) \
+          ON ra.user_id = u.id AND (ra.expires_at IS NULL OR ra.expires_at > now()) \
+             AND admin_assignment_active(ra.eligible, ra.activated_until) \
+          WHERE u.id = $1 AND ($2::bigint = 0 OR u.domain_id = $2) \
           ORDER BY rg.name",
-    params: &[Type::INT8],
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("name", Type::TEXT),

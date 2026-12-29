@@ -420,45 +420,40 @@ pub async fn effective_permissions(
     domain_scope: i64,
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
-    if domain_scope != 0 {
-        let rows = factory
-            .run_admin_read_contract(admin, &sql::USER_IN_DOMAIN, &[&id, &domain_scope])
-            .await?;
-        let inside = rows
-            .first()
-            .and_then(|r| r.try_get::<_, bool>(0).ok())
-            .ok_or_else(invalid)?;
-        if !inside {
-            return Ok(None);
-        }
-    }
-    let resolved = factory
-        .run_admin_read_contract(admin, &sql::EFFECTIVE_AUTHORITY_ROWS, &[&id])
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::EFFECTIVE_SOURCES, &[&id, &domain_scope])
         .await?;
+    if rows.is_empty() && domain_scope != 0 {
+        return Ok(None);
+    }
     let mut perms: Vec<String> = Vec::new();
     let mut narrowest: Option<i64> = None;
-    for row in &resolved {
-        for p in row.try_get::<_, Vec<String>>(0).map_err(|_| invalid())? {
+    let mut sources = Vec::new();
+    for row in &rows {
+        // The left join retains a visible user with no active assignments.
+        let Some(role_id) = row.try_get::<_, Option<i64>>(0).map_err(|_| invalid())? else {
+            if rows.len() != 1 {
+                return Err(invalid());
+            }
+            continue;
+        };
+        let permissions = text_array(row, 2).ok_or_else(invalid)?;
+        let scope = row.try_get::<_, Option<i64>>(3).map_err(|_| invalid())?;
+        sources.push(format!(
+            "{{\"roleGroupId\":{role_id},\"roleName\":{},\"permissions\":{}{}}}",
+            s(&row.try_get::<_, String>(1).map_err(|_| invalid())?),
+            list(&permissions),
+            scalar_opt("effectiveScope", scope)
+        ));
+        for p in permissions {
             if !perms.contains(&p) {
                 perms.push(p);
             }
         }
-        if let Some(sc) = row.try_get::<_, Option<i64>>(1).map_err(|_| invalid())? {
+        if let Some(sc) = scope {
             narrowest = Some(narrowest.map_or(sc, |n| n.min(sc)));
         }
     }
-    let rows = factory
-        .run_admin_read_contract(admin, &sql::EFFECTIVE_SOURCES, &[&id])
-        .await?;
-    let sources: Vec<String> = decode_rows(&rows, |r| {
-        Some(format!(
-            "{{\"roleGroupId\":{},\"roleName\":{},\"permissions\":{}{}}}",
-            r.try_get::<_, i64>(0).ok()?,
-            s(&r.try_get::<_, String>(1).ok()?),
-            list(&text_array(r, 2)?),
-            scalar_opt("effectiveScope", r.try_get::<_, Option<i64>>(3).ok()?)
-        ))
-    })?;
     let consoles = match consoles(&perms) {
         Some(ids) => format!(
             "[{}]",

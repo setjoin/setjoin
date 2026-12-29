@@ -300,8 +300,8 @@ BEGIN
         SELECT * FROM (VALUES (NULL::timestamptz,false), (now(),false),
                               (now()+interval '1 hour',true)) AS cases(until_at,active)
     LOOP
-        EXECUTE jit_rows || $sql$ SELECT EXISTS (SELECT FROM ({sources}) s) $sql$
-            INTO STRICT has_source USING member_id,reviewer,tenant,activation.until_at;
+        EXECUTE jit_rows || $sql$ SELECT s.id IS NOT NULL FROM ({sources}) s $sql$
+            INTO STRICT has_source USING member_id,0::bigint,tenant,activation.until_at;
         EXECUTE jit_rows || $sql$ SELECT manageable FROM ({flags}) f $sql$
             INTO STRICT user_manageable USING ARRAY[member_id],reviewer,tenant,activation.until_at;
         EXECUTE jit_rows || $sql$ SELECT manageable FROM ({members}) m $sql$
@@ -327,6 +327,11 @@ BEGIN
     IF effective IS NOT NULL THEN
         RAISE EXCEPTION 'review check: expired assignment still grants authority';
     END IF;
+    EXECUTE $sql$ SELECT id,permissions FROM ({sources}) s $sql$
+        INTO STRICT summary USING member_id,tenant;
+    IF summary.id IS NOT NULL OR summary.permissions IS NOT NULL THEN
+        RAISE EXCEPTION 'review check: expired assignment still supplies permissions';
+    END IF;
     EXECUTE assign_sql INTO STRICT result USING reviewer,tenant,manager_perms,security_role,
         member_id,NULL::bigint,NULL::text,false,NULL::text,NULL::bigint,false,0,'','';
     manual_grant := (result->>'id')::bigint;
@@ -338,7 +343,8 @@ BEGIN
 
     EXECUTE $sql$ {start} $sql$ INTO STRICT campaign USING reviewer,'Recertify roles',tenant;
     FOR scope_case IN
-        SELECT * FROM (VALUES (-1::bigint,false), (0::bigint,true), (tenant,true)) AS cases(domain_id,visible)
+        SELECT * FROM (VALUES (-1::bigint,false), (0::bigint,true), (tenant,true),
+                              (tenant+1,false)) AS cases(domain_id,visible)
     LOOP
         EXECUTE $sql$
             SELECT EXISTS (SELECT FROM ({roles}) r WHERE r.id=$2) AS role_visible,
@@ -349,6 +355,8 @@ BEGIN
             RAISE EXCEPTION 'review check: incorrect list visibility for scope %', scope_case.domain_id;
         END IF;
         EXECUTE $sql$ {in_scope} $sql$ INTO STRICT user_visible USING reviewer,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({sources}) s) $sql$
+            INTO STRICT has_source USING member_id,scope_case.domain_id;
         EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({role}) r) $sql$
             INTO STRICT role_visible USING manager_role,scope_case.domain_id;
         EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({members}) m WHERE m.user_id=$2) $sql$
@@ -356,6 +364,7 @@ BEGIN
         EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({review}) c) $sql$
             INTO STRICT review_visible USING campaign,scope_case.domain_id;
         IF user_visible IS DISTINCT FROM scope_case.visible
+           OR has_source IS DISTINCT FROM scope_case.visible
            OR role_visible IS DISTINCT FROM scope_case.visible
            OR member_visible IS DISTINCT FROM scope_case.visible
            OR review_visible IS DISTINCT FROM scope_case.visible THEN
@@ -409,7 +418,11 @@ BEGIN
         RAISE EXCEPTION 'review check: closed campaign lost the keep decision or counted self';
     END IF;
     EXECUTE authority_sql INTO STRICT effective USING member_id;
+    EXECUTE $sql$ SELECT id,permissions FROM ({sources}) s $sql$
+        INTO STRICT summary USING member_id,tenant;
     IF effective IS DISTINCT FROM manager_perms
+       OR summary.id IS DISTINCT FROM manager_role
+       OR summary.permissions IS DISTINCT FROM manager_perms
        OR EXISTS (SELECT FROM admin_role_assignments WHERE user_id=member_id AND id=manual_grant)
        OR NOT EXISTS (SELECT FROM admin_role_assignments WHERE user_id=member_id AND id=old_grant
                       AND expires_at=now())
