@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /**
  * Pure helper for RoleMembersPanel expiry badge logic.
  *
@@ -12,6 +14,6 @@ export function isExpiringSoon(
 	nowMs: number
 ): boolean {
 	if (!expiresAt) return false;
-	const delta = new Date(expiresAt).getTime() - nowMs;
+	const delta = new SvelteDate(expiresAt).getTime() - nowMs;
 	return delta > 0 && delta < 7 * 24 * 60 * 60 * 1000;
 }
