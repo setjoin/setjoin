@@ -10,7 +10,7 @@ const completed = checks.map((check, index) => ({
 	checkedAt: '2026-12-28T00:05:00Z'
 } as const satisfies Evidence));
 const ledger = completed[0];
-const pending = { check: 'ledger', source: 'odoo-20.0-offline', status: 'pending' } as const;
+const pending = { check: 'ledger', source: 'oracle-20.0-offline', status: 'pending' } as const;
 
 describe('Wave 1 acceptance', () => {
 	it('starts with the entire checklist pending, including native checks', () => {
@@ -48,6 +48,38 @@ describe('Wave 1 acceptance', () => {
 		});
 	});
 
+	it('keeps the reviewed rows consistent with the verdict when the caller edits its records', () => {
+		const evidence = completed.map((row) => ({ ...row }));
+		const score = validateScorecard(evidence);
+		Object.assign(evidence[0], { status: 'fail', runId: 99, company_id: 1 });
+		expect(score).toStrictEqual({
+			status: 'pass', counts: { pass: 15, pending: 0, fail: 0 }, rows: completed
+		});
+		expect(validateScorecard(evidence)).toStrictEqual({ status: 'invalid', rows: [] });
+	});
+
+	it('rejects hidden metadata and computed evidence without invoking accessors', () => {
+		const hidden = Object.defineProperty({ ...ledger }, 'tenant_id', { value: 1 });
+		const tagged = { ...pending, [Symbol('company_id')]: 1 };
+		const computed = {
+			...ledger,
+			get status() {
+				throw new Error('Evidence must be data');
+			}
+		};
+		for (const row of [hidden, tagged, computed]) {
+			expect(validateScorecard([row])).toStrictEqual({ status: 'invalid', rows: [] });
+		}
+	});
+
+	it('rejects array metadata and an iterator that omits a conflicting result', () => {
+		const rows = [ledger, { ...ledger, status: 'fail' }];
+		Object.defineProperty(rows, Symbol.iterator, { value: () => [ledger].values() });
+		expect(validateScorecard(rows)).toStrictEqual({ status: 'invalid', rows: [] });
+		expect(validateScorecard(Object.assign([...completed], { company_id: 1 })))
+			.toStrictEqual({ status: 'invalid', rows: [] });
+	});
+
 	it('rejects conflicting results in either order instead of selecting a winner', () => {
 		for (const rows of [[pending, ledger], [ledger, pending], [ledger, ledger]]) {
 			expect(validateScorecard(rows)).toEqual({ status: 'invalid', rows: [] });
@@ -59,7 +91,7 @@ describe('Wave 1 acceptance', () => {
 			null, {}, [null], [false], [ledger, ...completed],
 			[{ ...pending, status: 'pass' }],
 			[{ ...ledger, check: 'unknown' }],
-			[{ ...ledger, source: 'odoo-19.0-offline' }],
+			[{ ...ledger, source: 'oracle-19.0-offline' }],
 			[{ ...ledger, source: 'setjoin' }],
 			[{ ...ledger, check: 'isolation' }],
 			[{ ...ledger, status: 'skipped' }],
@@ -67,6 +99,7 @@ describe('Wave 1 acceptance', () => {
 			[{ ...ledger, runId: 0 }],
 			[{ ...ledger, runId: 1.5 }],
 			[{ ...ledger, runId: Number.MAX_SAFE_INTEGER + 1 }],
+			[{ ...ledger, checkedAt: '0000-01-01T00:00:00Z' }],
 			[{ ...ledger, checkedAt: '2026-02-29T01:00:00Z' }],
 			[{ ...ledger, checkedAt: '2026-12-28T00:05:00' }],
 			[{ ...ledger, checkedAt: '2026-12-28T00:05:00+08:00' }],

@@ -4,7 +4,7 @@
 	import { Badge, Card, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
-	import { validateScorecard, type Evidence, type Outcome } from './scorecard';
+	import { offlineSource, validateScorecard, type Evidence, type Outcome } from './scorecard';
 
 	interface Props {
 		enabled?: boolean;
@@ -16,7 +16,7 @@
 
 	const variants = { pending: 'warning', fail: 'danger', pass: 'success' } as const;
 	const outcomes = ['pending', 'fail', 'pass'] as const;
-	const sources = ['odoo-20.0-offline', 'setjoin'] as const;
+	const sources = [offlineSource, 'setjoin'] as const;
 	const view = $derived({
 		text: copy[$locale],
 		date: new Intl.DateTimeFormat(localeCode(), {
