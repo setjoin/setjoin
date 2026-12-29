@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use data_encoding::BASE32_NOPAD;
+use http::StatusCode;
 use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
@@ -11,6 +12,10 @@ use setjoin_authz::signing_keys::KeySet;
 use setjoin_config_secret::{seal_column, CryptoProfile};
 use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_identity::{
+    exchange_auth_profile::{
+        AuthMechanism, AuthProfile, ClientEvidence, ExchangeProtocol, LivePrincipal, Request,
+        Transport, VerifiedSession,
+    },
     issuance::{SessionError, SessionProof},
     login, password_reset_token_guard as reset, password_spray_bucket_guard as spray,
     session::Session,
@@ -99,23 +104,123 @@ fn session_verification_enforces_signature_issuer_dates_and_claim_types() {
 }
 
 #[test]
+fn expired_access_and_refresh_tokens_fail_even_with_valid_signatures() {
+    let signer = keys();
+    let expiry = 1_700_000_000_u32;
+    for kind in ["access", "refresh"] {
+        let mut payload = claims(kind);
+        payload["iat"] = json!(expiry - 60);
+        payload["nbf"] = json!(expiry - 60);
+        payload["exp"] = json!(expiry);
+        let token = signer.sign(&payload.to_string()).unwrap();
+        assert!(signer
+            .validate(&token, ISSUER, f64::from(expiry - 1))
+            .is_some());
+        assert!(signer.validate(&token, ISSUER, f64::from(expiry)).is_none());
+        assert!(Session::verify(&token, Some(&signer), None, ISSUER).is_none());
+    }
+}
+
+fn bearer(session: &Session) -> VerifiedSession<'_> {
+    assert_eq!(session.text("typ"), "access");
+    VerifiedSession {
+        tenant_id: session.claims()["domain"].as_i64().unwrap(),
+        user_id: ActorId::new(session.user()).unwrap(),
+        session_id: session.text("jti"),
+        mechanism: AuthMechanism::OAuth2Bearer,
+        token_issued_at: session.claims()["iat"].as_u64().unwrap(),
+        expires_at: session.claims()["exp"].as_u64().unwrap(),
+    }
+}
+
+#[test]
+fn rejects_signed_bearer_reuse_after_ad_disable_revocation_rotation_or_tenant_change() {
+    let signer = keys();
+    let mut access = claims("access");
+    let now = access["iat"].as_u64().unwrap();
+    access["domain"] = json!(7);
+    access["iat"] = access["nbf"].clone();
+    let original = verified(&signer, &access);
+    let old = bearer(&original);
+
+    // Same issuer, user and JTI. Only the signed tenant differs.
+    let mut foreign = access.clone();
+    foreign["domain"] = json!(8);
+    let foreign = verified(&signer, &foreign);
+    access["jti"] = json!(login::random_jti().unwrap());
+    access["iat"] = json!(now);
+    let replacement = verified(&signer, &access);
+    let current = bearer(&replacement);
+
+    for protocol in ExchangeProtocol::ALL {
+        let profile = AuthProfile {
+            tenant_enabled: true,
+            protocol_enabled: true,
+            oauth2_bearer: Some(ClientEvidence::default()),
+            ..AuthProfile::disabled(7, protocol)
+        };
+        let request = Request {
+            protocol,
+            mechanism: AuthMechanism::OAuth2Bearer,
+            transport: Transport::VerifiedTls12OrLater,
+        };
+        let live = LivePrincipal {
+            tenant_id: 7,
+            user_id: ActorId::new(42).unwrap(),
+            session_id: original.text("jti"),
+            protocol,
+            account_enabled: true,
+            protocol_enabled: true,
+            conditional_access_blocked: false,
+            session_revoked_at: None,
+            password_changed_at: None,
+            revocation_watermark: 0,
+        };
+        let check = |token, live| profile.authorize(request, Some(&token), Some(&live), now);
+        let denied = Err(StatusCode::UNAUTHORIZED);
+        assert_eq!(check(old, live), Ok(()), "{protocol:?}");
+        assert_eq!(check(bearer(&foreign), live), denied, "{protocol:?}");
+
+        let mut revoked = live;
+        revoked.session_revoked_at = Some(now);
+        assert_eq!(check(old, revoked), denied, "{protocol:?}");
+        let mut rotated = live;
+        rotated.session_id = current.session_id;
+        assert_eq!(check(current, rotated), Ok(()), "{protocol:?}");
+        assert_eq!(check(old, rotated), denied, "{protocol:?}");
+
+        // AD disable blocks use even before the account cutoff is visible.
+        let mut disabled = live;
+        disabled.account_enabled = false;
+        assert_eq!(check(old, disabled), denied, "{protocol:?}");
+        let mut reenabled = live;
+        reenabled.revocation_watermark = old.token_issued_at;
+        assert_eq!(check(old, reenabled), denied, "{protocol:?}");
+        reenabled.session_id = current.session_id;
+        assert_eq!(check(current, reenabled), Ok(()), "{protocol:?}");
+    }
+}
+
+#[test]
 fn session_revocation_is_terminal_only_for_the_matching_tenant_and_generation() {
     use epoch::{Binding, Denial, SessionRevokeEpochGuard, Status};
     let actor = ActorId::new(42).unwrap();
     let owner = Binding::new(7, actor, Generation(2)).unwrap();
-    let mut guard = SessionRevokeEpochGuard::new(owner, 1).unwrap();
-    for other in [
-        Binding::new(8, actor, Generation(2)).unwrap(),
-        Binding::new(7, actor, Generation(1)).unwrap(),
+    for (status, reason) in [
+        (Status::Revoked, Denial::Revoked),
+        (Status::AccountDisabled, Denial::AccountDisabled),
     ] {
-        assert_eq!(
-            guard.observe(other, Status::Revoked),
-            Err(Denial::WrongBinding)
-        );
+        let mut guard = SessionRevokeEpochGuard::new(owner, 1).unwrap();
+        for other in [
+            Binding::new(8, actor, Generation(2)).unwrap(),
+            Binding::new(7, actor, Generation(1)).unwrap(),
+        ] {
+            assert_eq!(guard.observe(other, status), Err(Denial::WrongBinding));
+        }
+        assert_eq!(guard.observe(owner, Status::Active), Ok(()));
+        assert_eq!(guard.observe(owner, status), Err(reason));
+        assert_eq!(guard.observe(owner, Status::Active), Err(reason));
     }
-    assert_eq!(guard.observe(owner, Status::Active), Ok(()));
-    assert_eq!(guard.observe(owner, Status::Revoked), Err(Denial::Revoked));
-    assert_eq!(guard.observe(owner, Status::Active), Err(Denial::Revoked));
 }
 
 #[test]
