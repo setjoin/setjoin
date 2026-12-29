@@ -712,11 +712,8 @@ async fn begin_write_with_retry_opts(
             }
             Ok((Ok(()), Err(e))) => {
                 let failure = StatementFailure::from_db(&e);
-                if e.as_db_error().is_some()
-                    && matches!(lease.client().batch_execute("ROLLBACK").await, Ok(()))
-                    && !lease.is_closed()
-                {
-                    lease.keep();
+                if e.as_db_error().is_some() {
+                    rollback_before_deadline(lease, deadline).await;
                 } else {
                     lease.quarantine();
                 }
@@ -725,6 +722,21 @@ async fn begin_write_with_retry_opts(
         }
     }
     Err(Rejection::Unavailable)
+}
+
+async fn rollback_before_deadline(lease: ManagedLease, deadline: Instant) {
+    if Instant::now() < deadline
+        && matches!(
+            tokio::time::timeout_at(deadline.into(), lease.client().batch_execute("ROLLBACK"))
+                .await,
+            Ok(Ok(()))
+        )
+        && !lease.is_closed()
+    {
+        lease.keep();
+    } else {
+        lease.quarantine();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -801,25 +813,67 @@ impl<M: sealed::TxMode> MailboxTx<M> {
     }
 }
 
+// COMMIT on an aborted read returns a successful ROLLBACK tag. Mark the
+// lease before awaiting the driver so cancellation also prevents success.
+fn begin_read_step(lease: &mut ManagedLease) -> Result<(), StatementFailure> {
+    if lease.read_incomplete {
+        return Err(StatementFailure::refused("incomplete read statement"));
+    }
+    lease.read_incomplete = true;
+    Ok(())
+}
+
+async fn query_read(
+    lease: &mut ManagedLease,
+    sql: &str,
+    params: &[Param<'_>],
+) -> Result<Vec<Row>, StatementFailure> {
+    begin_read_step(lease)?;
+    let statement = run_interactive_statement(lease, sql, params, true);
+    let result = tokio::time::timeout(lease.read_timeout, statement)
+        .await
+        .map_err(|_| StatementFailure::refused("read timed out"))?;
+    lease.read_incomplete = matches!(result, Err(InteractiveStmtError::Driver(_)));
+    result
+        .map(|(rows, _)| rows)
+        .map_err(InteractiveStmtError::into_failure)
+}
+
+async fn finish_read(mut lease: ManagedLease, end: &'static str) -> Result<(), StatementFailure> {
+    begin_read_step(&mut lease)?;
+    tokio::time::timeout(lease.read_timeout, lease.client().batch_execute(end))
+        .await
+        .map_err(|_| StatementFailure::refused("read timed out"))?
+        .map_err(|error| StatementFailure::from_db(&error))?;
+    if !lease.is_closed() {
+        lease.keep();
+    }
+    Ok(())
+}
+
 // Only the executor may touch transaction settings. pg_settings reports
 // statement_timeout in milliseconds, independent of the formatted GUC unit.
 // Zero means unlimited, so it must never be sent as a requested ceiling.
 async fn cap_read_statement_timeout(
-    lease: &ManagedLease,
+    lease: &mut ManagedLease,
     ceiling: Duration,
 ) -> Result<(), StatementFailure> {
+    begin_read_step(lease)?;
     let ms = ceiling.as_millis().clamp(1, i32::MAX as u128) as i32;
-    lease
-        .client()
-        .query_typed(
+    tokio::time::timeout(
+        lease.read_timeout,
+        lease.client().query_typed(
             "SELECT pg_catalog.set_config('statement_timeout', \
            LEAST($1, NULLIF((SELECT setting::int FROM pg_catalog.pg_settings \
              WHERE name = 'statement_timeout'), 0))::text, true)",
             &[(&ms, Type::INT4)],
-        )
-        .await
-        .map(|_| ())
-        .map_err(|error| StatementFailure::from_db(&error))
+        ),
+    )
+    .await
+    .map_err(|_| StatementFailure::refused("read timed out"))?
+    .map_err(|error| StatementFailure::from_db(&error))?;
+    lease.read_incomplete = false;
+    Ok(())
 }
 
 impl MailboxTx<ReadOnly> {
@@ -828,7 +882,7 @@ impl MailboxTx<ReadOnly> {
         &mut self,
         ceiling: Duration,
     ) -> Result<(), StatementFailure> {
-        cap_read_statement_timeout(&self.lease, ceiling).await
+        cap_read_statement_timeout(&mut self.lease, ceiling).await
     }
 
     /// Execute one admitted `SELECT` inside the `BEGIN READ ONLY` transaction.
@@ -837,10 +891,7 @@ impl MailboxTx<ReadOnly> {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        run_interactive_statement(&self.lease, sql, params, true)
-            .await
-            .map(|(rows, _)| rows)
-            .map_err(InteractiveStmtError::into_failure)
+        query_read(&mut self.lease, sql, params).await
     }
 
     /// Execute a static [`SqlContract`] scoped to [`SqlScope::MailboxReadOnly`]
@@ -861,20 +912,7 @@ impl MailboxTx<ReadOnly> {
 
     /// Close the read-only transaction cleanly and return the connection to the pool.
     pub async fn finish(self) -> Result<(), StatementFailure> {
-        match self.lease.client().batch_execute("COMMIT").await {
-            Ok(()) => {
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
-        }
+        finish_read(self.lease, "COMMIT").await
     }
 }
 
@@ -1153,10 +1191,7 @@ impl UserTx<ReadOnly> {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        run_interactive_statement(&self.lease, sql, params, true)
-            .await
-            .map(|(rows, _)| rows)
-            .map_err(InteractiveStmtError::into_failure)
+        query_read(&mut self.lease, sql, params).await
     }
 
     /// Execute a static [`SqlContract`] scoped to [`SqlScope::UserScoped`]
@@ -1176,20 +1211,7 @@ impl UserTx<ReadOnly> {
     }
 
     pub async fn finish(self) -> Result<(), StatementFailure> {
-        match self.lease.client().batch_execute("COMMIT").await {
-            Ok(()) => {
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
-        }
+        finish_read(self.lease, "COMMIT").await
     }
 }
 
@@ -1381,10 +1403,7 @@ impl AdminReadTx<Standard> {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        run_interactive_statement(&self.lease, sql, params, true)
-            .await
-            .map(|(rows, _)| rows)
-            .map_err(InteractiveStmtError::into_failure)
+        query_read(&mut self.lease, sql, params).await
     }
 
     /// Execute a static [`SqlContract`] scoped to [`SqlScope::AdminRead`]
@@ -1404,20 +1423,7 @@ impl AdminReadTx<Standard> {
     }
 
     pub async fn finish(self) -> Result<(), StatementFailure> {
-        match self.lease.client().batch_execute("COMMIT").await {
-            Ok(()) => {
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
-        }
+        finish_read(self.lease, "COMMIT").await
     }
 }
 
@@ -1439,7 +1445,7 @@ impl AdminSensitiveRead {
         &mut self,
         ceiling: Duration,
     ) -> Result<(), StatementFailure> {
-        cap_read_statement_timeout(&self.lease, ceiling).await
+        cap_read_statement_timeout(&mut self.lease, ceiling).await
     }
 
     pub const fn actor(&self) -> ActorId {
@@ -1452,10 +1458,7 @@ impl AdminSensitiveRead {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        run_interactive_statement(&self.lease, sql, params, true)
-            .await
-            .map(|(rows, _)| rows)
-            .map_err(InteractiveStmtError::into_failure)
+        query_read(&mut self.lease, sql, params).await
     }
 
     /// Execute a static [`SqlContract`] scoped to [`SqlScope::AdminRead`]
@@ -3390,20 +3393,8 @@ impl AppPool {
             principal: principal.clone(),
         };
         let value = body(&mut handle).await?;
-        match handle.lease.client().batch_execute("ROLLBACK").await {
-            Ok(()) => {
-                if !handle.lease.is_closed() {
-                    handle.lease.keep();
-                } else {
-                    handle.lease.quarantine();
-                }
-                Ok(value)
-            }
-            Err(e) => {
-                handle.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
-        }
+        finish_read(handle.lease, "ROLLBACK").await?;
+        Ok(value)
     }
 
     async fn commit_sensitive_read_audit(
@@ -4102,10 +4093,7 @@ impl PreAuthReadTx {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        run_interactive_statement(&self.lease, sql, params, true)
-            .await
-            .map(|(rows, _)| rows)
-            .map_err(InteractiveStmtError::into_failure)
+        query_read(&mut self.lease, sql, params).await
     }
 
     /// Execute a static [`SqlContract`] scoped strictly to [`SqlScope::AuthPreScope`].
@@ -4125,20 +4113,7 @@ impl PreAuthReadTx {
 
     /// Close the read-only transaction cleanly and return the connection to the pool.
     pub async fn finish(self) -> Result<(), StatementFailure> {
-        match self.lease.client().batch_execute("COMMIT").await {
-            Ok(()) => {
-                if !self.lease.is_closed() {
-                    self.lease.keep();
-                } else {
-                    self.lease.quarantine();
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
-        }
+        finish_read(self.lease, "COMMIT").await
     }
 }
 
@@ -4357,20 +4332,8 @@ impl AdminWorkerPool {
             principal: principal.clone(),
         };
         let value = body(&mut handle).await?;
-        match handle.lease.client().batch_execute("ROLLBACK").await {
-            Ok(()) => {
-                if !handle.lease.is_closed() {
-                    handle.lease.keep();
-                } else {
-                    handle.lease.quarantine();
-                }
-                Ok(value)
-            }
-            Err(e) => {
-                handle.lease.quarantine();
-                Err(StatementFailure::from_db(&e))
-            }
-        }
+        finish_read(handle.lease, "ROLLBACK").await?;
+        Ok(value)
     }
 
     /// Begin a cross-tenant audited admin write transaction (`AdminWriteTx<Unaudited>`).
@@ -4730,7 +4693,8 @@ pub struct WorkerSessionLock {
 struct WorkerSessionLockInner {
     key: String,
     client: tokio_postgres::Client,
-    driver: tokio::sync::Mutex<tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>>,
+    driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+    disconnected: tokio_util::sync::CancellationToken,
 }
 
 #[cfg(feature = "worker-pool")]
@@ -4747,7 +4711,7 @@ impl WorkerSessionLock {
 
     /// Resolves if the backend holding the session lock disconnects.
     pub async fn connection_lost(&self) {
-        let _ = (&mut *self.inner.driver.lock().await).await;
+        self.inner.disconnected.cancelled().await;
     }
 
     /// Explicitly unlock the advisory lock and close the session connection.
@@ -4765,7 +4729,6 @@ impl WorkerSessionLock {
         drop(inner.client);
         inner
             .driver
-            .into_inner()
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
@@ -4866,7 +4829,12 @@ impl WorkerPool {
             .connect(tokio_postgres::NoTls)
             .await
             .map_err(|e| e.to_string())?;
-        let driver = tokio::spawn(connection);
+        let disconnected = tokio_util::sync::CancellationToken::new();
+        let guard = disconnected.clone().drop_guard();
+        let driver = tokio::spawn(async move {
+            let _guard = guard;
+            connection.await
+        });
         let rows = client
             .query_typed(
                 "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
@@ -4883,7 +4851,8 @@ impl WorkerPool {
             inner: Arc::new(WorkerSessionLockInner {
                 key: key.to_owned(),
                 client,
-                driver: tokio::sync::Mutex::new(driver),
+                driver,
+                disconnected,
             }),
         }))
     }
@@ -5037,18 +5006,22 @@ impl WorkerPool {
             Ok(l) => l,
             Err(r) => return CommandOutcome::RolledBack(r),
         };
-        let rows = match run_interactive_statement(&lease, sql, params, false).await {
-            Ok((rows, _)) => rows,
-            Err(err) => {
+        let statement = run_interactive_statement(&lease, sql, params, false);
+        let rows = match tokio::time::timeout_at(deadline.into(), statement).await {
+            Ok(Ok((rows, _))) => rows,
+            Err(_) => {
+                lease.quarantine();
+                return CommandOutcome::RolledBack(Rejection::Authority(
+                    LifecycleError::DeadlineElapsed,
+                ));
+            }
+            Ok(Err(err)) => {
                 let transport = err.is_transport_loss() || lease.is_closed();
                 let failure = err.into_failure();
                 if transport {
                     lease.quarantine();
                 } else {
-                    match lease.client().batch_execute("ROLLBACK").await {
-                        Ok(()) if !lease.is_closed() => lease.keep(),
-                        _ => lease.quarantine(),
-                    }
+                    rollback_before_deadline(lease, deadline).await;
                 }
                 return CommandOutcome::RolledBack(Rejection::Statement(failure));
             }
@@ -5056,16 +5029,12 @@ impl WorkerPool {
         let value = match decode(&rows) {
             Ok(v) => v,
             Err(failure) => {
-                match lease.client().batch_execute("ROLLBACK").await {
-                    Ok(()) if !lease.is_closed() => lease.keep(),
-                    _ => lease.quarantine(),
-                }
+                rollback_before_deadline(lease, deadline).await;
                 return CommandOutcome::RolledBack(Rejection::Body(failure));
             }
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let _ = lease.client().batch_execute("ROLLBACK").await;
             lease.quarantine();
             return CommandOutcome::RolledBack(Rejection::Authority(
                 LifecycleError::DeadlineElapsed,

@@ -501,6 +501,8 @@ impl SetjoinPool {
         let object = self.pool.get().await?;
         Ok(ManagedLease {
             object: Some(object),
+            read_timeout: self.timeouts.statement * 2,
+            read_incomplete: false,
             runtime_handle: self.runtime_handle.clone(),
             cancel_sem: Arc::clone(&self.cancel_sem),
         })
@@ -511,6 +513,8 @@ impl SetjoinPool {
 /// `CancelRequest` on drop unless explicitly returned via [`ManagedLease::keep`].
 pub(crate) struct ManagedLease {
     object: Option<Object<SetjoinManager>>,
+    pub(crate) read_timeout: Duration,
+    pub(crate) read_incomplete: bool,
     runtime_handle: Option<tokio::runtime::Handle>,
     cancel_sem: Arc<Semaphore>,
 }
