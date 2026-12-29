@@ -164,6 +164,26 @@ async fn tls_client(addr: std::net::SocketAddr) -> tokio_rustls::client::TlsStre
         .unwrap()
 }
 #[tokio::test]
+async fn implicit_tls_replaces_a_previous_starttls_configuration() {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = Server::default()
+        .with_threat_gate(Arc::new(FixtureGate))
+        .with_starttls(tls_server())
+        .with_tls(tls_server());
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+    let mut socket = tokio::time::timeout(Duration::from_secs(5), tls_client(addr))
+        .await
+        .unwrap();
+    client::verify_ready(&mut socket).await;
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn tls_auth_requires_the_directory() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

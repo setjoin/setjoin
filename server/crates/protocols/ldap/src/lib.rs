@@ -238,6 +238,7 @@ impl Server {
     }
     pub fn with_tls(mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Self {
         self.tls = Some(tls);
+        self.starttls = false;
         self
     }
     /// Production implicit LDAPS configuration backed by [`setjoin_tls::ReloadingPem`]

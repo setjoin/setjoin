@@ -410,6 +410,9 @@ fn search_limit(
     if request.scope == LdapSearchScope::Children {
         return Err(LdapResultCode::UnwillingToPerform);
     }
+    if request.attrs.len() > super::gal_filter::MAX_REQUESTED_ATTRIBUTES {
+        return Err(LdapResultCode::AdminLimitExceeded);
+    }
     let mut nodes = super::gal_filter::MAX_NODES;
     let mut wildcards = super::gal_filter::MAX_WILDCARDS;
     check_filter_shape(
@@ -1058,6 +1061,23 @@ mod tests {
         assert_eq!(
             search_limit(&r, &[]),
             Err(LdapResultCode::UnwillingToPerform)
+        );
+    }
+
+    #[test]
+    fn page_size_does_not_relax_the_projection_limit() {
+        use crate::gal_filter::MAX_REQUESTED_ATTRIBUTES;
+        let mut r = request(Subtree, Present("objectClass".into()));
+        let page = [LdapControl::SimplePagedResults {
+            size: 1,
+            cookie: vec![],
+        }];
+        r.attrs = vec!["cn".into(); MAX_REQUESTED_ATTRIBUTES];
+        assert_eq!(search_limit(&r, &page), Ok(1));
+        r.attrs.push("*".into());
+        assert_eq!(
+            search_limit(&r, &page),
+            Err(LdapResultCode::AdminLimitExceeded)
         );
     }
 
