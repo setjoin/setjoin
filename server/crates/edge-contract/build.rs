@@ -28,14 +28,21 @@ fn main() -> io::Result<()> {
     )?;
     let mut output = String::from("pub mod generated {\n");
     for item in source.split("\n\n") {
-        if item.contains("pub struct ") {
-            output.push_str("wire_object! {\n");
-            output.push_str(&item.replacen(", Deserialize)]", ")]", 1));
-            output.push_str("\n}\n");
+        let wrapper = if item.contains("pub struct ") {
+            "wire_object! {\n"
+        } else if item.contains("pub enum ")
+            && !item.contains("#[serde(untagged)]")
+            && !item.contains("pub enum ReadyVerdict {")
+        {
+            "wire_string_enum! {\n"
         } else {
             output.push_str(item);
             output.push('\n');
-        }
+            continue;
+        };
+        output.push_str(wrapper);
+        output.push_str(&item.replacen(", Deserialize)]", ")]", 1));
+        output.push_str("\n}\n");
     }
     output.push_str("}\n");
     let dir = env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("missing OUT_DIR"))?;
