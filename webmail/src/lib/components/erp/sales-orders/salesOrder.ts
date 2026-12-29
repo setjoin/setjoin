@@ -94,9 +94,10 @@ export function reviewSalesOrder({ enabled, access, order, fulfillment }: SalesO
 	) return blocked('unlinked');
 
 	const { currency, lines } = order;
+	const lineCount = Array.isArray(lines) ? lines.length : 0;
 	if (
 		typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency) ||
-		!Array.isArray(lines) || lines.length === 0
+		!Number.isSafeInteger(lineCount) || lineCount <= 0
 	) return blocked('invalid');
 
 	const seen = new SvelteSet<string>();
@@ -104,7 +105,8 @@ export function reviewSalesOrder({ enabled, access, order, fulfillment }: SalesO
 	const belowCostLines: string[] = [];
 	let revenueMinor = 0n;
 	let costMinor = 0n;
-	for (const line of lines) {
+	for (let index = 0; index < lineCount; index++) {
+		const line = lines[index];
 		if (!line) return blocked('invalid');
 		const { lineId, quantity, unitPriceMinor, unitCostMinor } = line;
 		if (
@@ -121,6 +123,7 @@ export function reviewSalesOrder({ enabled, access, order, fulfillment }: SalesO
 		costMinor += units * BigInt(unitCostMinor);
 		if (unitPriceMinor < unitCostMinor) belowCostLines.push(lineId);
 	}
+	if (lines.length !== lineCount) return blocked('invalid');
 
 	const review = {
 		orderId, deliveryId, deliveryDate, invoiceId, currency,

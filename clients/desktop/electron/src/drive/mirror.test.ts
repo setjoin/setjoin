@@ -647,6 +647,17 @@ describe('FolderMirror', () => {
 			expect(await index.stoppedWatchPaths(scope)).toEqual([]);
 		});
 
+		it('recovers a new Office file when its first watcher lookup reports delete', async () => {
+			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			const relPath = 'report.docx';
+			await writeFile(path.join(dir, relPath), 'first save');
+			await observe(mirror, { kind: 'delete', relPath });
+			const intake = vi.fn(async (_change: LocalChange) => {});
+			await mirror.consumeLocalChanges(intake);
+			await mirror.consumeLocalChanges(intake);
+			expect(intake).toHaveBeenCalledExactlyOnceWith({ kind: 'upsert', relPath });
+		});
+
 		it('rechecks a delete reported while an unreadable create is pending', async () => {
 			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
 			vi.spyOn(mirror, 'readManifestAtPath').mockRejectedValueOnce(new Error('read failed'));
@@ -1553,6 +1564,7 @@ describe('FolderMirror', () => {
 			expect(mirror.drainLocalChanges()).toEqual([{ kind: 'upsert', relPath: 'recreated.txt' }]);
 
 			// A subsequent delete of v2 must NOT be swallowed by the stale self-move marker.
+			await rm(path.join(dir, 'recreated.txt'));
 			await (mirror as unknown as { handleWatchEvent: (c: LocalChange) => Promise<void> })
 				.handleWatchEvent({ kind: 'delete', relPath: 'recreated.txt' });
 			expect(mirror.drainLocalChanges()).toEqual([{ kind: 'delete', relPath: 'recreated.txt' }]);

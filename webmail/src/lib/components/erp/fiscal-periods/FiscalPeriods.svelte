@@ -33,13 +33,18 @@
 		};
 	});
 
-	const scope = $derived({ activeCompanyId, actorId, membership });
+	function readAccess() {
+		return { enabled, activeCompanyId, actorId, membership, canReopen };
+	}
 	let validationRevision = $state(0);
-	const { period, fx } = $derived.by(() => {
+	const access = $derived.by(() => {
 		void validationRevision;
-		if (enabled !== true) return { period: undefined, fx: undefined };
+		return readAccess();
+	});
+	const { period, fx } = $derived.by(() => {
+		if (access.enabled !== true) return { period: undefined, fx: undefined };
 		const source = suppliedFx;
-		const period = scopedPeriod(scope, suppliedPeriod, source);
+		const period = scopedPeriod(access, suppliedPeriod, source);
 		if (!validPeriod(period) || !source) return { period, fx: undefined };
 		const companyId = source.companyId;
 		if (companyId !== period.companyId) return { period: undefined, fx: undefined };
@@ -64,14 +69,14 @@
 		actorId: string;
 		history: readonly AuditEntry[];
 	} | null>(null);
-	function previewKey(period: FiscalPeriod) {
+	function previewKey(period: FiscalPeriod, current: ReturnType<typeof readAccess>) {
 		return JSON.stringify([
-			enabled,
-			activeCompanyId,
-			actorId,
-			membership?.companyId,
-			membership?.actorId,
-			membership?.revoked,
+			current.enabled,
+			current.activeCompanyId,
+			current.actorId,
+			current.membership?.companyId,
+			current.membership?.actorId,
+			current.membership?.revoked,
 			period.companyId,
 			period.id,
 			period.state,
@@ -87,10 +92,10 @@
 			preview = null;
 			return;
 		}
-		const key = previewKey(period);
+		const key = previewKey(period, access);
 		if (key === lastPreviewKey) return;
 		lastPreviewKey = key;
-		preview = { period, actorId, history: [] };
+		preview = { period, actorId: access.actorId, history: [] };
 	});
 	let reason = $state('');
 	let advancing = false;
@@ -98,15 +103,15 @@
 	$effect.pre(() => {
 		// Reset before rendering a new company, actor, period state or permission.
 		const current = preview?.period;
-		if (prevKey && prevKey.period === current && prevKey.canReopen === canReopen) return;
-		prevKey = { period: current, canReopen };
+		if (prevKey && prevKey.period === current && prevKey.canReopen === access.canReopen) return;
+		prevKey = { period: current, canReopen: access.canReopen };
 		reason = '';
 		advancing = false;
 	});
 	const change = $derived(preview && {
-		activeCompanyId, actorId: preview.actorId, membership, enabled,
+		...access, actorId: preview.actorId,
 		period: preview.period, to: nextState[preview.period.state],
-		canReopen, reason, fx
+		reason, fx
 	});
 	const blocker = $derived(change && validateTransition(change));
 	const fxIssue = $derived(preview && validateFxRates(fx));
@@ -118,15 +123,16 @@
 	function advance(event?: MouseEvent) {
 		// The same button hosts the next action after a successful transition.
 		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change || blocker) return;
+		const current = readAccess();
 		const source = suppliedFx;
-		const live = scopedPeriod(scope, suppliedPeriod, source);
-		const result = validPeriod(live) && previewKey(live) === lastPreviewKey
-			? transitionPeriod({ ...change, fx: source, at: new SvelteDate().toISOString() })
+		const live = current.enabled === true ? scopedPeriod(current, suppliedPeriod, source) : undefined;
+		const result = validPeriod(live) && previewKey(live, current) === lastPreviewKey
+			? transitionPeriod({ ...change, ...current, fx: source, at: new SvelteDate().toISOString() })
 			: null;
-		if (!result?.ok) {
+		if (!result?.ok || current.canReopen !== access.canReopen || current.membership !== access.membership) {
 			validationRevision++;
-			return;
 		}
+		if (!result?.ok) return;
 		advancing = true;
 		preview = {
 			period: result.period,
@@ -173,7 +179,7 @@
 						<span>{labels.validRates}</span>
 					{/if}
 				{:else}
-					{enabled !== true ? labels.disabled : authorized ? labels.invalidPeriod : labels.unavailable}
+					{access.enabled !== true ? labels.disabled : authorized ? labels.invalidPeriod : labels.unavailable}
 				{/if}
 			</div>
 
@@ -205,7 +211,7 @@
 					</div>
 				{/if}
 
-				{#if preview.period.state === 'closed' && canReopen === true}
+				{#if preview.period.state === 'closed' && access.canReopen === true}
 					<Input label={labels.reason} required bind:value={reason} />
 				{/if}
 				<div class="row" onkeydowncapture={preventRepeatedEnter}>

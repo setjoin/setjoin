@@ -43,7 +43,8 @@ function isoBoundary(ms: number): string {
 }
 
 function validInterval(interval: BusyInterval): boolean {
-	return Date.parse(interval.start) < Date.parse(interval.end);
+	return typeof interval?.start === 'string' && typeof interval.end === 'string' &&
+		Date.parse(interval.start) < Date.parse(interval.end);
 }
 
 // ── Pure Algorithm Functions ──
@@ -88,7 +89,7 @@ export function toBuckets(
 	bucketMinutes: number = GRID_BUCKET_MINUTES
 ): BucketSlot[] {
 	if (!Number.isSafeInteger(bucketMinutes * 60) || bucketMinutes <= 0 ||
-		!busyIntervals.every(validInterval)) return [];
+		!Array.isArray(busyIntervals) || !busyIntervals.every(validInterval)) return [];
 	const buckets: BucketSlot[] = [];
 	const bucketMs = bucketMinutes * 60 * 1000;
 	const startTime = Date.parse(rangeStart);
@@ -135,10 +136,11 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 	// Union all attendee busy intervals
 	const allAttendeeBusy: BusyInterval[] = [];
 	for (const intervals of attendees.values()) {
+		if (!Array.isArray(intervals)) return [];
 		allAttendeeBusy.push(...intervals);
 	}
-	const roomBusy = selectedRoom?.busyIntervals ?? [];
-	if (!allAttendeeBusy.every(validInterval) || !roomBusy.every(validInterval)) return [];
+	const roomBusy = selectedRoom ? selectedRoom.busyIntervals : [];
+	if (!allAttendeeBusy.every(validInterval) || !Array.isArray(roomBusy) || !roomBusy.every(validInterval)) return [];
 	const mergedAttendeeBusy = mergeIntervals(allAttendeeBusy);
 	const mergedRoomBusy = roomBusy.length > 0 ? mergeIntervals(roomBusy) : [];
 

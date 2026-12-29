@@ -100,6 +100,14 @@ describe('UTC focus plan', () => {
 		expect(planFocus(empty, [{ ...unowned, accountId: 'other' }], midnight)?.rows).toEqual([]);
 	});
 
+	it.each([midnight - 1, midnight])('rejects a foreign status for a matching unplanned deadline at %i', atMs => {
+		const sourceTasks = planner.sourceTasks.map(source => source.id === 'old'
+			? { ...source, accountId: 'other', status: 'completed' as const } : source);
+		expect(planFocus({ ...planner, sourceTasks }, tasks, atMs)).toBeNull();
+		const local = planner.sourceTasks.map(source => ({ ...source, accountId }));
+		expect(planFocus({ ...planner, sourceTasks: local }, tasks, atMs)).toEqual(planFocus(planner, tasks, atMs));
+	});
+
 	it('ignores other accounts even if an ID matches and projects no unrelated fields', () => {
 		const foreign = { ...task('z'), accountId: 'other', title: 'Foreign' };
 		const details = tasks.map(row => ({ ...row, description: 'Unrelated', href: '/tasks' }));

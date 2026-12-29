@@ -216,7 +216,10 @@ describe('T21 personal approvals', () => {
 		const selected = write(select(refresh(null), 'a'), 'keep');
 		const polling = required(approvalStep(scope, selected, { scope, type: 'poll' }));
 		const loaded = { scope, type: 'loaded', token: required(polling.poll), requests: [] } as const;
-		for (const malformed of [null, new Array<Approval>(1), [a, a], [{ ...a, label: ' ' }]]) {
+		for (const malformed of [
+			null, new Array<Approval>(1), [a, a], [{ ...a, label: ' ' }], {} as unknown as Approval[],
+			[{ ...a, label: null as unknown as string }], [{ ...a, queue: 'unknown' as Approval['queue'] }]
+		]) {
 			const rejected = required(approvalStep(scope, polling, { ...loaded, requests: malformed }));
 			expect(rejected.poll).toBeNull();
 			expect(rejected.rows).toBe(selected.rows);
@@ -264,6 +267,12 @@ describe('T21 personal approvals', () => {
 
 	it('matches denial and cancellation to the requested operation and queue', () => {
 		const selected = select(refresh(null), 'a');
+		expect(approvalStep(scope, selected, { scope, type: 'queue', queue: 'unknown' as Approval['queue'] })).toBe(selected);
+		expect(submit(selected, 'unknown' as 'approve')).toBe(selected);
+		expect(write(selected, null as unknown as string)).toBe(selected);
+		expect(approvalStep(scope, selected, {
+			scope, type: 'unknown' as 'submit', target: required(selected.selected), decision: 'approve',
+		})).toBe(selected);
 		expect(submit(selected, 'deny')).toBe(selected);
 		expect(submit(selected, 'cancel')).toBe(selected);
 		const denied = submit(write(selected, 'reason'), 'deny');

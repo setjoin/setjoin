@@ -276,7 +276,37 @@ fn conflicting_wraps_block_reopen_before_provider_access() {
             .unwrap();
         assert!(matches!(refused_open(&db, &store), GuardError::Crypto(_)));
         assert!(store.take_attempts().is_empty());
+
+        let before = metadata(&db);
+        let unused = TestStore::default();
+        assert!(matches!(
+            vault.set_unlock_tier(&unused, KeyTier::Biometric),
+            Err(GuardError::Crypto(message)) if message == "conflicting key wraps"
+        ));
+        assert!(unused.root.get().is_none());
+        assert!(metadata(&db) == before);
     }
+}
+
+#[test]
+fn biometric_enrollment_rolls_back_if_a_domain_wrap_appears_at_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    let before = metadata(&db);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER add_domain AFTER INSERT ON meta WHEN NEW.key='kek_bio_wrapped'
+         BEGIN INSERT INTO meta VALUES ('kek_domain_wrapped','01'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        vault.set_unlock_tier(&store, KeyTier::Biometric),
+        Err(GuardError::Crypto(message)) if message == "conflicting key wraps"
+    ));
+    assert!(metadata(&db) == before);
+    assert_probe(&GuardCore::new_with_keystore(db, &store, "reopen").unwrap());
+    assert_eq!(store.take_attempts(), [KeyTier::DeviceUnlock]);
 }
 
 #[test]

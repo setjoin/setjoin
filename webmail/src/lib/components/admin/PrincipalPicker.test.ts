@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import { cleanup, screen } from '@testing-library/svelte';
 import { resetStores } from '$lib/test-utils';
@@ -35,7 +36,55 @@ describe('PrincipalPicker', () => {
 
 	afterEach(() => {
 		cleanup();
+		vi.useRealTimers();
 		vi.restoreAllMocks();
+	});
+
+	it('ignores late resolutions and errors after replacing and clearing exclusions', async () => {
+		const first = Promise.withResolvers<Response>();
+		const second = Promise.withResolvers<Response>();
+		mockAdminFetch.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const onChange = vi.fn();
+		const view = render(PrincipalPicker, { props: { kind: 'user', value: [1], onChange } });
+		await view.rerender({ kind: 'user', value: [2], onChange });
+		first.resolve(makeResponse({ users: USER_PRINCIPALS, groups: [] }));
+		await tick();
+		await tick();
+		expect(screen.queryByTestId('pp-chip')).toBeNull();
+		expect(screen.getByRole('status')).toBeInTheDocument();
+		await view.rerender({ kind: 'user', value: [], onChange });
+		expect(screen.queryByRole('status')).toBeNull();
+		second.reject(new Error('superseded'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('allows keyboard selection only from the latest query, even when replies arrive in reverse', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const pending = Promise.withResolvers<Response>();
+		mockAdminFetch
+			.mockResolvedValueOnce(makeResponse([USER_PRINCIPALS[0]]))
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(makeResponse([USER_PRINCIPALS[1]]));
+		const onChange = vi.fn();
+		render(PrincipalPicker, { props: { kind: 'user', value: [], onChange } });
+		const input = screen.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: 'a' } });
+		await vi.advanceTimersByTimeAsync(220);
+		expect(screen.getByRole('option')).toHaveTextContent('Alice Smith');
+		await fireEvent.input(input, { target: { value: 'alice' } });
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onChange).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(220);
+		await fireEvent.input(input, { target: { value: 'bob' } });
+		await vi.advanceTimersByTimeAsync(220);
+		pending.resolve(makeResponse([USER_PRINCIPALS[0]]));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByRole('option')).toHaveTextContent('Bob Jones');
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onChange).toHaveBeenCalledWith([2]);
 	});
 
 	it('renders chips from resolve-principals on mount (user kind)', async () => {

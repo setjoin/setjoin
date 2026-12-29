@@ -274,6 +274,29 @@ fn changing_the_preamble_cannot_hide_a_retained_revision() {
 }
 
 #[test]
+fn version_only_rewrite_cannot_hide_a_retained_revision() {
+    let body = b"\n2 0 obj <6F7263686964> endobj\n%%EOF\n".as_slice();
+    let source = [b"%PDF-1.6".as_slice(), body].concat();
+    let copy = [b"%PDF-1.7".as_slice(), body].concat();
+    let targets = &TARGETS[..1];
+    let audit = RedactionAudit {
+        source_sha256: sha256(&source),
+        copy_sha256: sha256(&copy),
+        burned: targets,
+        ..clean_audit()
+    };
+    assert_eq!(
+        verify_redacted_copy(
+            SafeEditable(&source),
+            SafeEditable(&copy),
+            targets,
+            Some(&audit)
+        ),
+        Err(Denial::IncompleteBurn)
+    );
+}
+
+#[test]
 fn embedded_source_revision_contradicts_a_clean_burn() {
     let source = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF\n".as_slice();
     let embedded = [

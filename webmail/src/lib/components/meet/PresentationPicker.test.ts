@@ -142,6 +142,19 @@ describe('PresentationPicker — browse', () => {
 		expect(screen.queryByTestId('picker-file-14')).toBeNull();
 	});
 
+	it('does not start a Drive tree read when spaces arrive after picker teardown', async () => {
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof driveApi.listSpaces>>>();
+		vi.mocked(driveApi.listSpaces).mockClear().mockReturnValueOnce(pending.promise);
+		vi.mocked(driveApi.tree).mockClear();
+		await mountedPicker();
+		expect(driveApi.listSpaces).toHaveBeenCalledOnce();
+		cleanup();
+		pending.resolve(SPACES as never);
+		await pending.promise;
+		await tick();
+		expect(driveApi.tree).not.toHaveBeenCalled();
+	});
+
 	it('ignores a late tree from a previously selected space', async () => {
 		vi.mocked(driveApi.listSpaces).mockResolvedValue([...SPACES, { ...SPACES[0], id: 2, name: 'Other' }] as never);
 		await mountedPicker();

@@ -39,7 +39,7 @@ export function isPlainData(snapshot: unknown): boolean {
 		const raw = Object.is(identity, value);
 		if (raw && checked.has(identity)) return true;
 		path.push(identity);
-		for (const key of Object.getOwnPropertyNames(value)) {
+		for (const key of Reflect.ownKeys(value)) {
 			const desc = Object.getOwnPropertyDescriptor(value, key);
 			if (!desc || !Object.hasOwn(desc, 'value') || !visit(Reflect.get(value, key))) return false;
 		}

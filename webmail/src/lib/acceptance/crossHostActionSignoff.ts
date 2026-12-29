@@ -118,7 +118,7 @@ function digest(value: unknown): boolean {
 function snapshot(plan: CrossHostPlan): CrossHostPlan | null {
 	const b = plan.binding;
 	const { referenceBuild, candidateBuild, authorizationId, reviewerId } = plan;
-	if (!b || Reflect.ownKeys(b).length !== bindingFields.length ||
+	if (!b || typeof b !== 'object' || Reflect.ownKeys(b).length !== bindingFields.length ||
 		!bindingFields.every(key => Object.hasOwn(b, key) && present(b[key])) ||
 		(b.kind !== 'com' && b.kind !== 'vsto') || !digest(b.sampleDigest) || !digest(b.packageDigest) ||
 		!hosts.includes(b.from) || !hosts.includes(b.to) || b.from === b.to ||

@@ -4,6 +4,73 @@ import Page from './+page.svelte';
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('preserves unchanged reply HTML and retires it against the submitted text after a save', async () => {
+	const rich = {
+		enabled: true, subject: 'Away', body_internal: 'Back Monday', body_internal_html: '<b>Back Monday</b>',
+		body_external: 'Out of office', body_external_html: '<p>Out of office</p>', external_audience: 'contacts',
+		start_date: null, end_date: null
+	};
+	const pending = Promise.withResolvers<Response>();
+	const request = vi.fn().mockResolvedValueOnce(Response.json(rich))
+		.mockReturnValueOnce(pending.promise).mockImplementation(() => Promise.resolve(Response.json({ status: 'saved' })));
+	vi.stubGlobal('fetch', request);
+	render(Page);
+	const subject = await screen.findByLabelText('Subject');
+	const internal = screen.getByLabelText('Reply to people inside my organization');
+	const external = screen.getByLabelText('Reply to external senders');
+	const save = screen.getByTestId('ar-save');
+	await fireEvent.input(subject, { target: { value: 'Vacation' } });
+	await fireEvent.click(save);
+	await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+	expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({ ...rich, subject: 'Vacation' });
+
+	await fireEvent.input(internal, { target: { value: 'Back Tuesday' } });
+	pending.resolve(Response.json({ status: 'saved' }));
+	await waitFor(() => expect(save).toBeEnabled());
+	await fireEvent.click(save);
+	await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+	expect(JSON.parse(request.mock.calls[2][1].body)).toMatchObject({
+		body_internal: 'Back Tuesday', body_internal_html: '', body_external_html: rich.body_external_html
+	});
+	await waitFor(() => expect(save).toBeEnabled());
+	await fireEvent.input(internal, { target: { value: rich.body_internal } });
+	await fireEvent.input(external, { target: { value: 'Unavailable' } });
+	await fireEvent.click(save);
+	await waitFor(() => expect(request).toHaveBeenCalledTimes(4));
+	expect(JSON.parse(request.mock.calls[3][1].body)).toMatchObject({
+		body_internal_html: '', body_external: 'Unavailable', body_external_html: ''
+	});
+});
+
+it('does not restore hidden external HTML after opting out during a pending save', async () => {
+	const pending = Promise.withResolvers<Response>();
+	const request = vi.fn().mockResolvedValueOnce(Response.json({
+		enabled: true, subject: 'Away', body_internal: 'Back Monday', body_internal_html: '',
+		body_external: 'Public', body_external_html: '<b>Public</b>', external_audience: 'contacts',
+		start_date: null, end_date: null
+	})).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(Response.json({ status: 'saved' }));
+	vi.stubGlobal('fetch', request);
+	render(Page);
+	const audience = await screen.findByLabelText('Reply to people outside my organization');
+	const save = screen.getByTestId('ar-save');
+	await fireEvent.click(save);
+	await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+	await fireEvent.change(audience, { target: { value: 'none' } });
+	await fireEvent.change(audience, { target: { value: 'contacts' } });
+	await fireEvent.input(screen.getByLabelText('Reply to external senders'), { target: { value: 'Public' } });
+	pending.resolve(Response.json({ status: 'saved' }));
+	await waitFor(() => expect(save).toBeEnabled());
+	const unload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+	expect(unload()).toBe(false);
+	await fireEvent.click(save);
+	await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+	expect(JSON.parse(request.mock.calls[2][1].body)).toMatchObject({
+		external_audience: 'contacts', body_external: 'Public', body_external_html: ''
+	});
+	await waitFor(() => expect(save).toBeEnabled());
+	expect(unload()).toBe(true);
+});
+
 it.each([false, true])('requires a new duration after disabling undated replies (changed while saving: %s)', async changed => {
 	const pending = Promise.withResolvers<Response>();
 	const request = vi.fn().mockResolvedValueOnce(Response.json({

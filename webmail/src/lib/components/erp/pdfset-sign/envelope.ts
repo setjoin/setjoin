@@ -78,10 +78,12 @@ function dataField<T extends object, K extends keyof T>(record: T, key: K): T[K]
 }
 
 // Keep the checked values so a later proxy read cannot replace them.
-function fields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick<T, K> | null {
+function fields<T extends object, K extends keyof T & string>(value: T, ...keys: K[]): Pick<T, K> | null {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const names = Object.getOwnPropertyNames(value);
 	const snapshot = {} as Pick<T, K>;
 	for (const key of keys) {
+		if (!names.includes(key)) return null;
 		const field = dataField(value, key);
 		if (field === undefined) return null;
 		snapshot[key] = field;
@@ -176,7 +178,7 @@ function inspectEnvelope(company: CompanyTx, envelope: SignEnvelope): EnvelopePr
 	if (grant?.authorized !== true) return { state: 'unavailable' };
 	const header = fields(envelope, ...binding, 'revoked');
 	if (header?.revoked !== false) return { state: 'unavailable' };
-	const pdf = dataField(envelope, 'pdf');
+	const pdf = fields(envelope, 'pdf')?.pdf;
 	const access = pdf && fields(pdf, ...binding, 'authorized', 'admission');
 	if (!pdf || access?.authorized !== true ||
 		!binding.every(key => present(grant[key]) && grant[key] === header[key] && grant[key] === access[key]) ||

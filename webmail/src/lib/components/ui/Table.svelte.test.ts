@@ -164,6 +164,32 @@ describe('Table', () => {
 		expect(batchBar.querySelector('[data-bulk-btn="true"]')?.textContent).toContain('Bulk (1, page)');
 	});
 
+	it('keeps row and header checks aligned with the controlled selection until changes are accepted', async () => {
+		const onSelectionChange = vi.fn();
+		const { rerender } = render(Table, {
+			columns, rows, selectable: true, selectedKeys: new SvelteSet(['b-001', 'b-002']), onSelectionChange
+		});
+		const row = screen.getByRole('checkbox', { name: /alpha\.txt/i });
+		const header = screen.getByRole('checkbox', { name: /select all rows on this page/i });
+
+		await fireEvent.click(row);
+		expect([...onSelectionChange.mock.calls[0][0]]).toEqual(['b-002']);
+		expect(row).toBeChecked();
+		expect(row.closest('label')).toHaveClass('sj-check--on');
+		expect(row.closest('tr')).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.click(header);
+		expect([...onSelectionChange.mock.calls[1][0]]).toEqual([]);
+		expect(header).toBeChecked();
+		expect(header.closest('label')).toHaveClass('sj-check--on');
+		expect(onSelectionChange).toHaveBeenCalledTimes(2);
+
+		await rerender({ selectedKeys: new SvelteSet(['b-002']) });
+		expect(row).not.toBeChecked();
+		expect(row.closest('label')).not.toHaveClass('sj-check--on');
+		expect(row.closest('tr')).toHaveAttribute('aria-selected', 'false');
+		expect(header).toBePartiallyChecked();
+	});
+
 	it('drops positional selection when a different row takes the same index but keeps stable IDs', async () => {
 		const onSelectionChange = vi.fn();
 		const props = { columns, selectable: true, onSelectionChange };

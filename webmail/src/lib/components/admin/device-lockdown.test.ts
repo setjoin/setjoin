@@ -9,6 +9,13 @@ describe('device-lockdown helpers', () => {
 		expect(enrollBadge('unenrolled').variant).toBe('neutral');
 	});
 
+	it('keeps unknown states neutral even when they name inherited properties', () => {
+		for (const state of ['constructor', 'toString', '__proto__']) {
+			expect(enrollBadge(state)).toEqual(enrollBadge('unenrolled'));
+			expect(actionsFor(state)).toEqual([]);
+		}
+	});
+
 	it('offers approve for a waiting device, revoke for approved, nothing for revoked', () => {
 		expect(actionsFor('enrolled')).toEqual(['approve', 'revoke']);
 		expect(actionsFor('approved')).toEqual(['revoke']);

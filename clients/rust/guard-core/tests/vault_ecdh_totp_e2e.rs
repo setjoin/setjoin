@@ -194,6 +194,55 @@ fn mixed_raw_roots_cannot_claim_or_wipe_legacy_values() {
 }
 
 #[test]
+fn legacy_vault_checks_each_encrypted_column_before_claim_or_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db").to_string_lossy().into_owned();
+    let root = rand::random();
+    let other = rand::random();
+    let vault = GuardCore::new_with_key(path.clone(), root).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let populate = |foreign: Option<&str>| {
+        let key = |field: &str| {
+            if Some(field) == foreign {
+                &other
+            } else {
+                &root
+            }
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO totp_accounts (id,label,issuer,seed_enc,uri_enc)
+             VALUES ('account',?1,?2,?3,?4)",
+            rusqlite::params![
+                store::enc_text(&root, "label").unwrap(),
+                store::enc_text(key("issuer"), "issuer").unwrap(),
+                store::encrypt(key("seed_enc"), b"seed").unwrap(),
+                store::encrypt(key("uri_enc"), b"uri").unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO vault_items (id,kind,data_enc) VALUES ('item',?1,?2)",
+            rusqlite::params![
+                store::enc_text(key("kind"), "kind").unwrap(),
+                store::encrypt(&root, b"data").unwrap(),
+            ],
+        )
+        .unwrap();
+    };
+    for field in ["issuer", "seed_enc", "uri_enc", "kind"] {
+        populate(Some(field));
+        assert!(matches!(
+            vault.provision_store_key("mail"),
+            Err(GuardError::Crypto(_))
+        ));
+        assert!(matches!(vault.mark_wiped(), Err(GuardError::Crypto(_))));
+    }
+    populate(None);
+    vault.provision_store_key("mail").unwrap();
+    assert_eq!(vault.list_accounts().unwrap().len(), 1);
+}
+
+#[test]
 fn malformed_storage_types_are_neither_absent_nor_replaceable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db").to_string_lossy().into_owned();

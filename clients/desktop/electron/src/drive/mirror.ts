@@ -1399,9 +1399,9 @@ export class FolderMirror implements MirrorContentStore {
 	}
 
 	private async handleWatchEvent(c: LocalChange): Promise<void> {
-		// The watcher also reports delete on an inconclusive stat. Don't let
-		// that erase a pending create unless the file really disappeared.
-		if (c.kind === 'delete' && this.failedWatchPaths.has(c.relPath)) {
+		// An inconclusive watcher stat can report delete even on the first
+		// observation of a new file. Later scans only revisit indexed files.
+		if (c.kind === 'delete') {
 			const current = await this.recheckWatchPath(c.relPath);
 			if (!current) return;
 			c = current;

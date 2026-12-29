@@ -76,6 +76,24 @@ describe('agentPendingStore & SyncCoordinator adapter', () => {
 		expect(agentPendingStore.disabled).toBe(true);
 	});
 
+	it.each([
+		{ actions: [null] },
+		{ actions: [null], pendingCount: 2 },
+		{ actions: [makeAction('')], pendingCount: 1 },
+		{ actions: [], pendingCount: -1 },
+	])('keeps the last confirmed actions and badge together on malformed refresh %#', async (invalid) => {
+		const actions = [makeAction('current'), makeAction('done', 'executed')];
+		vi.mocked(httpRequest)
+			.mockResolvedValueOnce(Response.json({ actions }))
+			.mockResolvedValueOnce(Response.json(invalid));
+		await agentPendingStore.refresh();
+		await agentPendingStore.refresh();
+		expect(agentPendingStore.error).toMatch(/Invalid pending/);
+		expect(agentPendingStore.actions).toEqual(actions);
+		expect(agentPendingStore.pendingCount).toBe(1);
+		expect(agentPendingStore.loading).toBe(false);
+	});
+
 	it('keeps access disabled when a previous badge refresh resolves after a 403', async () => {
 		const badge = Promise.withResolvers<Response>();
 		vi.mocked(httpRequest)

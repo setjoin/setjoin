@@ -223,6 +223,7 @@ pub struct InverseStep {
 
 struct TargetWriteJournal {
     checkpoint: CutoverCheckpoint,
+    activated_at: u64,
     anchor: JournalHead,
     records: Vec<JournalRecord>,
     operations: BTreeSet<[u8; 16]>,
@@ -308,6 +309,7 @@ impl WriteFence {
         self.authority_epoch = checkpoint.authority_epoch;
         self.journal = Some(TargetWriteJournal {
             checkpoint,
+            activated_at: now,
             anchor,
             records: Vec::new(),
             operations: BTreeSet::new(),
@@ -404,6 +406,9 @@ impl WriteFence {
         }
         let checkpoint = &journal.checkpoint;
         checkpoint.check_rollback_window(now)?;
+        if now < journal.activated_at {
+            return Err(FenceError::OutsideRollbackWindow);
+        }
         if !source_reconciled {
             return Err(FenceError::SourceUnreconciled);
         }
@@ -1470,6 +1475,22 @@ mod tests {
             assert_eq!((step.mailbox_id, step.object_id), (7, first.object_id));
         }
         assert_eq!(fence.records().len(), 3);
+    }
+
+    #[test]
+    fn rollback_cannot_predate_the_actual_cutover() -> Result<(), FenceError> {
+        let cp = checkpoint();
+        let (owners, receipt) = sign(&cp);
+        let mut fence = WriteFence::new(42, 7)?;
+        fence.cutover(cp, &owners, &receipt, 150)?;
+        fence.append(create(1, Smtp))?;
+        let head = fence.freeze(8)?;
+        assert_eq!(
+            fence.rollback_plan(head, 149, true, 1),
+            Err(OutsideRollbackWindow)
+        );
+        assert_eq!(fence.rollback_plan(head, 150, true, 1)?.len(), 1);
+        Ok(())
     }
 
     #[test]

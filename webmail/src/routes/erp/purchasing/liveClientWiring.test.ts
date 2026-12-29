@@ -128,6 +128,18 @@ describe('Purchasing live approval', () => {
 		expect(container.childElementCount).toBe(0);
 	});
 
+	it.each(['tenantId', 'companyId'])('withholds approval when matching %s values are blank', key => {
+		const data = purchasing();
+		const input = { ...request, [key]: ' ' };
+		render(Page, { props: { data: {
+			...data, tenantId: input.tenantId, activeCompanyId: input.companyId,
+			approval: { ...data.approval, request: input }
+		} } });
+		expectStale();
+		expect(data.approval.stillCurrent).not.toHaveBeenCalled();
+		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
 	it.each(['poId', 'idempotencyKey'])('withholds approval for blank or non-string %s', async key => {
 		const data = purchasing();
 		const { rerender } = render(Page, { props: { data } });

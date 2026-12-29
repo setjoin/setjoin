@@ -243,6 +243,7 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		expect(templateState([], true)).toEqual({ phase: 'empty', manualCreate: true });
 		expect(templateState([], false).manualCreate).toBe(false);
 		expect(templateState(null, true)).toEqual({ phase: 'retry', manualCreate: false });
+		expect(templateState('' as unknown as readonly unknown[], true)).toEqual({ phase: 'retry', manualCreate: false });
 		expect(templateState(new Array<never>(1), true)).toEqual({ phase: 'retry', manualCreate: false });
 	});
 

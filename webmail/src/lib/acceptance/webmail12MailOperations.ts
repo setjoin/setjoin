@@ -62,13 +62,14 @@ export function updateDraft(draft: Draft, event: DraftEvent): Draft {
 				? next({ save: 'pending', attempt: draft.attempt + 1 }) : next({});
 	}
 	if (event.kind === 'edit') {
+		if ((event.field !== 'subject' && event.field !== 'body') || typeof event.value !== 'string') return next({});
 		if (draft.view !== 'open' || draft[event.field] === event.value || !canIncrement(draft.revision)) return next({});
 		return next({ [event.field]: event.value, revision: draft.revision + 1, save: 'dirty' });
 	}
-	if (draft.save !== 'pending' || event.accountId !== draft.accountId ||
+	if (event.kind !== 'receipt' || draft.save !== 'pending' || event.accountId !== draft.accountId ||
 		event.windowId !== draft.windowId || event.revision !== draft.revision ||
 		event.attempt !== draft.attempt) return next({});
-	if (!event.savedId?.trim()) return next({ save: 'failed' });
+	if (typeof event.savedId !== 'string' || !event.savedId.trim()) return next({ save: 'failed' });
 	return next({
 		save: 'clean', draftId: event.savedId,
 		view: draft.view === 'confirm-exit' ? 'closed' : draft.view,
@@ -101,6 +102,7 @@ export function updateSearch(
 	if (dialog.status === 'saved' || dialog.status === 'cancelled') return next({});
 	if (typeof event === 'string') {
 		if (event === 'cancel' || event === 'escape') return next({ status: 'cancelled' });
+		if (event !== 'save' && event !== 'enter' && event !== 'retry') return next({});
 		if (dialog.status !== (event === 'retry' ? 'failed' : 'editing') ||
 			!dialog.name.trim() || !dialog.query.trim() || !canIncrement(dialog.attempt)) return next({});
 		return next({ status: 'saving', attempt: dialog.attempt + 1 });
@@ -108,7 +110,7 @@ export function updateSearch(
 	if (dialog.status !== 'saving' || event.accountId !== dialog.accountId ||
 		event.dialogId !== dialog.dialogId || event.attempt !== dialog.attempt) return next({});
 	const row = event.created;
-	return row?.id.trim() && row.name === dialog.name && row.query === dialog.query
+	return typeof row?.id === 'string' && row.id.trim() && row.name === dialog.name && row.query === dialog.query
 		? next({ status: 'saved', savedId: row.id }) : next({ status: 'failed' });
 }
 

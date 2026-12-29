@@ -133,6 +133,16 @@ describe('E12 native notes synthetic round trip', () => {
 		expect(observe({ reviewAccepted: false }).blockers).toContain('review-rejected');
 	});
 
+	it('withholds private lookup without access evidence and discards runs missing either copy', () => {
+		const denied = assess({ ...input, access: null as unknown as NativeNotesRoundtripInput['access'] });
+		expect(denied).toMatchObject({ blockers: ['source-denied'], originalLookup: null, binding: null });
+		for (const key of ['reference', 'candidate'] as const) {
+			const report = assess({ ...input, run: { ...run, [key]: null } });
+			expect(report).toMatchObject({ blockers: ['invalid-copies'], binding: null });
+			expect(Object.values(report.steps).every(step => step === 'unverified')).toBe(true);
+		}
+	});
+
 	it('requires independent copies with builds, the same input and the approved operations', () => {
 		for (const patch of [
 			{ copyId: run.reference.copyId }, { build: '' }, { sampleId: 'other' },
@@ -200,6 +210,14 @@ describe('E12 native notes synthetic round trip', () => {
 			const report = assess({ ...input, approval: { ...approval, ...patch } });
 			expect(report.steps).toMatchObject({ reopen: 'recorded', reedit: 'recorded', nativeSync: 'unverified' });
 			expect(report.blockers).toEqual(['missing-cloud-approval', 'incomplete-roundtrip']);
+		}
+	});
+
+	it('blocks fidelity for a malformed reference or observed object list', () => {
+		const objects = {} as unknown as typeof original.objects;
+		for (const report of [observe({ objects }), assess({ ...input, original: { ...original, objects } })]) {
+			expect(report.blockers).toContain('fidelity');
+			expect(report.fidelity.some(row => row.result === 'match')).toBe(false);
 		}
 	});
 

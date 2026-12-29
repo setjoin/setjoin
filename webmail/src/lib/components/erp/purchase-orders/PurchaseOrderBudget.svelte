@@ -37,8 +37,16 @@
 		const separated = singleLineTotal(text);
 		if (separated === text) return;
 		event.preventDefault();
-		input.setRangeText(separated);
+		const { selectionStart, selectionEnd } = input;
+		if (selectionStart === null || selectionEnd === null) return;
+		input.setRangeText(separated, selectionStart, selectionEnd, 'end');
 		total = input.value;
+	}
+
+	function dropTotal(event: DragEvent) {
+		if (event.target instanceof HTMLInputElement && /[\r\n]/.test(event.dataTransfer?.getData('text/plain') ?? '')) {
+			event.preventDefault();
+		}
 	}
 
 	// Seed only the original authorized draft. Never replay it when access returns.
@@ -85,7 +93,7 @@
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card title={copy.title}>
-			<div class="budget" onpaste={pasteTotal}>
+			<div class="budget" onpaste={pasteTotal} ondrop={dropTotal}>
 				{#if display && policy}
 					<dl>
 						<div>

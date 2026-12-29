@@ -187,6 +187,35 @@ describe('service worker generation coordinator', () => {
 		coordinator.dispose();
 	});
 
+	it('ignores a late older manifest for the same waiting worker when recording the reload', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		const setItem = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem });
+		let finishFirst!: (value: { protocolVersion: number; buildId: string }) => void;
+		const first = new Promise<{ protocolVersion: number; buildId: string }>((resolve) => { finishFirst = resolve; });
+		const json = stubCandidate().mockReturnValueOnce(first);
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(json).toHaveBeenCalledOnce());
+			coordinator.setSafeToActivate(true);
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledWith({
+				type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2',
+			}));
+			finishFirst({ protocolVersion: 1, buildId: 'build-1' });
+			await first;
+			await Promise.resolve();
+			page.claim(waiting);
+			expect(waiting.postMessage).toHaveBeenCalledOnce();
+			expect(setItem.mock.calls).toEqual([['setjoin-sw-reload-v1:build-2', '1']]);
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
 	it('does not reload for a controller other than the requested worker', async () => {
 		const waiting = worker();
 		const page = setupPage(null, waiting);

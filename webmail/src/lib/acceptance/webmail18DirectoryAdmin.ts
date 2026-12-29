@@ -96,12 +96,12 @@ export function assessDirectoryRead(
 		return Object.freeze({ state: 'denied', next: 'request-access' } as const);
 	}
 	if (gate !== 'available') return Object.freeze({ state: 'feature-off', next: 'check-configuration' } as const);
-	if (reply && !sameRequest(current, reply.request)) return Object.freeze({ state: 'ignored' } as const);
+	if (reply && (!reply.request || !sameRequest(current, reply.request))) return Object.freeze({ state: 'ignored' } as const);
 
 	const { query, offset, surface, subjectId } = current;
 	const context = { query, offset, surface, subjectId };
 	if (!reply) return Object.freeze({ ...context, state: 'loading' } as const);
-	if (reply.state === 'failed' || !Number.isSafeInteger(offset + reply.rows.length) || hasMissingEntry(reply.rows)
+	if (reply.state !== 'loaded' || hasMissingEntry(reply.rows) || !Number.isSafeInteger(offset + reply.rows.length)
 		|| reply.rows.some(row => !inTenant(identity, row)
 		|| row.subjectId !== subjectId || row.surface !== surface)) {
 		return Object.freeze({ ...context, state: surface === 'scope-members' ? 'scope-unknown' : 'failed',

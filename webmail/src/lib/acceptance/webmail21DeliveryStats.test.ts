@@ -188,6 +188,16 @@ describe('W21 T51 · verified delivery statistics', () => {
 		}
 	});
 
+	it('keeps malformed daily and DMARC series distinct from verified empty lists', () => {
+		const ticket = startReport(7);
+		for (const value of ['', {}, undefined]) {
+			const daily = value as unknown as readonly never[];
+			expect(finishReport(ticket, ticket, verified({ ...report, daily })))
+				.toMatchObject({ state: 'unverified', data: null, retry: true });
+			expect(dmarcTrend(verified(daily))).toMatchObject({ state: 'unverified', data: null, retry: true });
+		}
+	});
+
 	it('withholds contradictory totals without fabricating replacements or discarding valid categories', () => {
 		const ticket = startReport(7);
 		const result = finishReport(ticket, ticket, verified({ ...report, totalReceived: 0 }));

@@ -77,6 +77,31 @@ describe('sales order confirmation', () => {
 		});
 	});
 
+	it('checks a below-cost line even when the array iterator skips it', () => {
+		const lines = discounted.lines.slice();
+		lines[Symbol.iterator] = () => lines.slice(0, 1).values();
+		expect(reviewSalesOrder({ ...draft, order: { ...order, lines } })).toMatchObject({
+			result: {
+				state: 'belowCost', request: null,
+				review: { belowCostLines: ['L-2'], marginMinor: 1198n }
+			},
+			confirmationKey: null
+		});
+	});
+
+	it.each([0, 1])('rejects a line count change while reading line index %i', index => {
+		const lines = discounted.lines.slice();
+		const line = lines[index];
+		lines[index] = {
+			...line,
+			get quantity() { lines.pop(); return line.quantity; }
+		};
+		expect(reviewSalesOrder({ ...draft, order: { ...order, lines } })).toEqual({
+			result: { state: 'invalid', review: null, request: null },
+			confirmationKey: null
+		});
+	});
+
 	it('checks the cost floor against the same price it validated', () => {
 		let reads = 0;
 		const line = {

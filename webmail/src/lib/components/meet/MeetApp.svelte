@@ -824,9 +824,11 @@
 					<MeetChatPanel bind:this={chatPanelRef} channelId={store.meeting.chatChannelId} {hasGuestParticipant} onClose={() => (store.sidePanel = null)} />
 				</div>
 			{/if}
-			{#if store.sidePanel === 'breakouts' && (store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost')}
-				<div class="meet-app__side">
+			{#if store.meeting.breakoutsEnabled && (store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost')}
+				{@const breakoutsOpen = store.sidePanel === 'breakouts'}
+				<div class:meet-app__side={breakoutsOpen} hidden={!breakoutsOpen}>
 					<BreakoutsPanel
+						visible={breakoutsOpen}
 						meetingId={store.meeting.meetingId}
 						breakouts={store.meeting.breakouts}
 						assignments={store.breakoutAssignments}

@@ -20,7 +20,11 @@
 	} = $props();
 
 	const labels = $derived(copy[$locale]);
-	const check = $derived(enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null);
+	let scopeRevision = $state(0);
+	const check = $derived.by(() => {
+		void scopeRevision;
+		return enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null;
+	});
 	const details = $derived(check?.rows.length && match?.revoked === false ? match : null);
 	let requestStatus = $state<'requested' | 'unconfirmed' | null>(null);
 	let renderedCheck: typeof check = null;
@@ -67,23 +71,32 @@
 		};
 	});
 
+	function recheckScope(snapshot: typeof match): boolean {
+		if (enabled === true && snapshot?.revoked === false && snapshot.companyId === activeCompanyId &&
+			snapshot === match && snapshot === details) return true;
+		// A host getter can change without invalidating the rendered assessment.
+		scopeRevision++;
+		return false;
+	}
+
 	function requestRelease(event: MouseEvent): void {
 		// A synchronous render during capture can replace the button before this click bubbles.
 		if (!(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return;
-		const billId = details?.vendorBill.id;
 		const assessment = check;
 		const send = onRequestRelease;
 		const key = prevKey;
-		if (!key || assessment !== renderedCheck || send !== key.send || match !== key.snapshot) return;
+		if (!key || !recheckScope(key.snapshot) || assessment !== renderedCheck || send !== key.send) return;
+		const billId = details?.vendorBill.id;
 		if (!assessment?.canRelease || !billId || requestStatus || typeof send !== 'function') return;
 		// A throw can happen after the host accepted the intent. Never replay it here.
 		requestStatus = 'unconfirmed';
 		try {
 			send(billId);
 		} catch {
+			recheckScope(key.snapshot);
 			return;
 		}
-		if (prevKey === key && check?.canRelease && match === key.snapshot && onRequestRelease === send) {
+		if (prevKey === key && recheckScope(key.snapshot) && check?.canRelease && onRequestRelease === send) {
 			requestStatus = 'requested';
 		}
 	}

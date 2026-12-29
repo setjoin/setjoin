@@ -139,7 +139,7 @@ export function assessNativeNotesRoundtrip(input: NativeNotesRoundtripInput) {
 	const { access, original, approval, run } = input;
 	const source = original?.source;
 	const authorized = (source === 'privateOriginal' || source === 'sharedCopy' || source === 'mailReference')
-		&& access[source] === true;
+		&& access?.[source] === true;
 	const sample = authorized && original && identifier(original.sampleId) && digest(original.sha256)
 		? Object.freeze({ source: original.source, sampleId: original.sampleId, sha256: original.sha256 })
 		: null;
@@ -150,7 +150,7 @@ export function assessNativeNotesRoundtrip(input: NativeNotesRoundtripInput) {
 	else if (!sample) blockers.push('missing-original');
 	else if (!approval || !approved) blockers.push('missing-approval');
 	else if (!run) blockers.push('missing-run');
-	else if (run.reference.copyId === run.candidate.copyId ||
+	else if (!run.reference || !run.candidate || run.reference.copyId === run.candidate.copyId ||
 		![run.reference, run.candidate].every((copy) =>
 			identifier(copy.copyId) && identifier(copy.build) && sameSample(sample, copy) &&
 			copy.stepsSha256 === approval.stepsSha256
@@ -185,8 +185,8 @@ export function assessNativeNotesRoundtrip(input: NativeNotesRoundtripInput) {
 		reedit: outcome(evidence?.reedit),
 		nativeSync: outcome(cloudApproved ? evidence?.nativeSync : undefined)
 	});
-	const expected = sample && approved ? original?.objects ?? [] : [];
-	const observed = evidence?.objects ?? [];
+	const expected = sample && approved && Array.isArray(original?.objects) ? original.objects : [];
+	const observed = Array.isArray(evidence?.objects) ? evidence.objects : [];
 	const validObject = (item: NoteObject) => item != null && nativeNotesFidelity.includes(item.kind) && identifier(item.objectId);
 	const references = expected.filter(validObject);
 	const observations = observed.filter(validObject);

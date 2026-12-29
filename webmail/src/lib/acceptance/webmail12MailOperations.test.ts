@@ -38,6 +38,17 @@ describe('W12 T19 · draft exit before the first autosave tick', () => {
 		}
 	}
 
+	it('rejects edits to draft identity and requires a receipt to close a pending save', () => {
+		const original = openDraft(editor);
+		for (const field of ['accountId', 'windowId', 'draftId']) {
+			expect(updateDraft(original, { ...edit, field: field as 'subject' })).toEqual(original);
+		}
+		const pending = updateDraft(updateDraft(updateDraft(original, edit), 'save'), 'close');
+		expect(updateDraft(pending, { ...saved, kind: 'unknown' as 'receipt' })).toEqual(pending);
+		expect(updateDraft(pending, { ...saved, savedId: 1 as unknown as string }))
+			.toMatchObject({ view: 'confirm-exit', save: 'failed', subject: edit.value });
+	});
+
 	it('keeps a failed save recoverable and closes only on the matching retry', () => {
 		const pending = updateDraft(updateDraft(openDraft(editor), edit), 'save');
 		expect(updateDraft(pending, 'save')).toEqual(pending);
@@ -147,10 +158,14 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 	});
 
 	it('rejects mismatched rows and ignores retired dialogs and other accounts', () => {
+		expect(updateSearch(dialog, 'unknown' as 'save')).toEqual(dialog);
 		const pending = updateSearch(dialog, 'save');
 		expect(updateSearch(pending, { ...response, accountId: '7' })).toEqual(pending);
 		expect(updateSearch(pending, { ...response, dialogId: 'old' })).toEqual(pending);
-		for (const row of [{ ...created, name: 'Bob' }, { ...created, query: 'other' }, { ...created, id: '' }]) {
+		for (const row of [
+			{ ...created, name: 'Bob' }, { ...created, query: 'other' }, { ...created, id: '' },
+			{ ...created, id: 1 as unknown as string }
+		]) {
 			expect(updateSearch(pending, { ...response, created: row }).status).toBe('failed');
 		}
 		for (const event of ['cancel', 'escape'] as const) {

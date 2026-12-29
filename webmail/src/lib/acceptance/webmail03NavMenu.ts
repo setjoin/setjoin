@@ -226,7 +226,7 @@ function validProtectedArea(box: Box): boolean {
 export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMenu>, page: Webmail03Page) {
 	const failures = new SvelteSet<string>();
 	const narrow = page.width < 768;
-	const touch = narrow || page.coarsePointer;
+	const touch = narrow || page.coarsePointer !== false;
 	const controls = page.controls.filter(box => box != null);
 	if (controls.length !== page.controls.length) failures.add('hit-area');
 	if (!atLeast(page.width, 1) || !atLeast(page.height, 1)) failures.add('viewport');
@@ -237,7 +237,8 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 		if (narrow && visible && !drawer) failures.add('missing-trigger');
 		if (!drawer) continue;
 		if (!visible) failures.add('unexpected-trigger');
-		controls.push(drawer.trigger);
+		if (drawer.trigger) controls.push(drawer.trigger);
+		else failures.add('missing-trigger');
 		if (drawer.focusEntered !== true || drawer.tabContained !== true || drawer.escapeReturnedTo !== menu) {
 			failures.add('drawer-focus');
 		}
@@ -246,8 +247,9 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	const assist = page.assist;
 	if (Boolean(nav.assist) !== Boolean(assist)) failures.add('assist-visibility');
 	if (assist && nav.assist) {
-		controls.push(assist.trigger);
-		if (!assist.protectedAreas.length || hasMissingEntry(assist.protectedAreas) || assist.protectedAreas.some((box) =>
+		if (assist.trigger) controls.push(assist.trigger);
+		else failures.add('missing-trigger');
+		if (!assist.trigger || hasMissingEntry(assist.protectedAreas) || !assist.protectedAreas.length || assist.protectedAreas.some((box) =>
 			!validProtectedArea(box) || overlaps(box, assist.trigger)
 		)) {
 			failures.add('assist-obstruction');
@@ -285,11 +287,12 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 			failures.add('scroll-region');
 			continue;
 		}
-		if (!region.name.trim() || region.tabStops !== 1 || region.keyboardReachedEnd !== true
+		if (typeof region.name !== 'string' || !region.name.trim() || region.tabStops !== 1 || region.keyboardReachedEnd !== true
 			|| region.touchReachedEnd !== true || region.canExit !== true) failures.add('scroll-region');
 		const table = region.table;
 		if (!table) continue;
-		const labels = [table.actionsLabel, table.selectRowLabel, table.selectAllLabel].map((label) => label.trim());
+		const labels = [table.actionsLabel, table.selectRowLabel, table.selectAllLabel]
+			.map((label) => typeof label === 'string' ? label.trim() : '');
 		if (labels.includes('') || new SvelteSet(labels).size !== 3 || table.selectionScopePreserved !== true) {
 			failures.add('table-actions');
 		}

@@ -182,6 +182,23 @@ describe('read-only signed version', () => {
 
 describe('CompanyTx and linked access', () => {
 	const denied = { state: 'unavailable' };
+	it('rejects inherited authorization or a linked PDF reported as an own data field', () => {
+		function inheritedField<T extends object>(record: T, key: keyof T & string) {
+			const target = { ...record };
+			Reflect.deleteProperty(target, key);
+			Object.setPrototypeOf(target, record);
+			return new Proxy(target, {
+				getOwnPropertyDescriptor(object, property) {
+					return Reflect.getOwnPropertyDescriptor(object, property) ?? Reflect.getOwnPropertyDescriptor(record, property);
+				}
+			});
+		}
+
+		expect(validateEnvelope(inheritedField(company, 'authorized'), envelope)).toStrictEqual(denied);
+		expect(validateEnvelope(company, inheritedField(envelope, 'pdf'))).toStrictEqual(denied);
+		expect(validateEnvelope(company, { ...envelope, pdf: inheritedField(pdf, 'authorized') })).toStrictEqual(denied);
+	});
+
 	it.each(['tenantId', 'companyId', 'envelopeId', 'pdfVersionId', 'accessRevision'] as const)(
 		'requires a current and nonempty %s', key => {
 			expect(validateEnvelope({ ...company, [key]: 'other' }, envelope)).toEqual(denied);

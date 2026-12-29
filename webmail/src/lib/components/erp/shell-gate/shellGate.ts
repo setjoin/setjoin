@@ -42,7 +42,12 @@ function ownField(value: unknown, field: string, observe?: FieldCheck): unknown 
 	observe?.(field, descriptor);
 	if (!descriptor) return undefined;
 	const result: unknown = Reflect.get(value, field);
-	if (descriptor.get && Object.getOwnPropertyDescriptor(value, field)?.get !== descriptor.get) {
+	// Svelte can wrap session and bindings on read. Scalar data must agree with its descriptor.
+	const scalar = field !== 'session' && field !== 'bindings';
+	const changed = descriptor.get
+		? Object.getOwnPropertyDescriptor(value, field)?.get !== descriptor.get
+		: scalar && !Object.is(result, descriptor.value);
+	if (changed) {
 		throw new TypeError('ERP snapshot changed during read');
 	}
 	return result;
@@ -106,21 +111,9 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	checks.push(sessionUnchanged);
 	if (ownField(session, 'guest', sessionUnchanged) !== false) return { state: 'unavailable' };
 
-	const tenantId = ownField(session, 'tenantId', sessionUnchanged);
-	const companyId = ownField(session, 'companyId', sessionUnchanged);
-	const subjectId = ownField(session, 'subjectId', sessionUnchanged);
-	const companyName = ownField(session, 'companyName', sessionUnchanged);
-	const asOf = ownField(snapshot, 'asOf', checks[0]);
 	const bindings = ownField(snapshot, 'bindings');
-	if (
-		!identifier(tenantId) || !identifier(companyId) || !identifier(subjectId) ||
-		typeof companyName !== 'string' || !companyName.trim() ||
-		!utcInstant(asOf) || !Array.isArray(bindings)
-	) {
-		return { state: 'unavailable' };
-	}
+	if (!Array.isArray(bindings)) return { state: 'unavailable' };
 
-	const roles = new SvelteMap<string, boolean>();
 	checks.push(watchFields(snapshot, ['bindings']));
 	const bindingFields = [...scopeFields, 'role', 'active'];
 	// A getter can remove a later revocation or add a grant, even in a sparse array.
@@ -134,6 +127,20 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 		const binding: unknown = bindings[index];
 		entries.push([index, binding, watchFields(binding, bindingFields)]);
 	}
+
+	const tenantId = ownField(session, 'tenantId', sessionUnchanged);
+	const companyId = ownField(session, 'companyId', sessionUnchanged);
+	const subjectId = ownField(session, 'subjectId', sessionUnchanged);
+	const companyName = ownField(session, 'companyName', sessionUnchanged);
+	const asOf = ownField(snapshot, 'asOf', checks[0]);
+	if (
+		!identifier(tenantId) || !identifier(companyId) || !identifier(subjectId) ||
+		typeof companyName !== 'string' || !companyName.trim() || !utcInstant(asOf)
+	) {
+		return { state: 'unavailable' };
+	}
+
+	const roles = new SvelteMap<string, boolean>();
 	for (const [, binding, unchanged] of entries) {
 		// A later getter could restore a temporarily altered revocation.
 		if (!unchanged()) return { state: 'unavailable' };

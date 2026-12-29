@@ -59,8 +59,9 @@
 	});
 
 	function companyLabel({ companyName, companyId }: CompanyMembership) {
+		const name = companyName.replace(/\p{Bidi_Control}/gu, '');
 		// Qualify the whole list on a collision in case a name already ends in another company's ID.
-		return showCompanyIds ? `${companyName.trim()} (${companyId})` : companyName;
+		return showCompanyIds ? `${name.trim()} (${companyId})` : name;
 	}
 
 	type Selection = { userId: string; activeCompanyId: string; targetCompanyId: string };

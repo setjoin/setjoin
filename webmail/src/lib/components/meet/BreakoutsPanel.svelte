@@ -35,6 +35,7 @@
 
 	let {
 		meetingId,
+		visible = true,
 		breakouts,
 		assignments,
 		participants,
@@ -45,6 +46,7 @@
 		onClose,
 	}: {
 		meetingId: number;
+		visible?: boolean;
 		breakouts: Breakout[];
 		/** identity -> current breakoutId (absent/null = main room). MeetApp's
 		 *  live panel map — the source of truth for grouping, fresher than any
@@ -124,6 +126,7 @@
 	let autoAssign = $state(false);
 
 	async function open(): Promise<void> {
+		if (opening || !visible || rows.length !== 0) return;
 		const generation = roomGeneration;
 		opening = true;
 		try {
@@ -137,6 +140,7 @@
 	}
 
 	async function closeAll(): Promise<void> {
+		if (closing || !visible || rows.length === 0) return;
 		const generation = roomGeneration;
 		closing = true;
 		try {
@@ -192,6 +196,7 @@
 	const COUNT_OPTIONS = Array.from({ length: 20 }, (_, i) => String(i + 1));
 </script>
 
+{#if visible}
 <div class="breakouts-panel">
 	<h3 class="breakouts-panel__title">{t('meet.breakouts.title')}</h3>
 	{#if onClose}
@@ -261,6 +266,7 @@
 		{/if}
 	{/if}
 </div>
+{/if}
 
 <style>
 	.breakouts-panel {

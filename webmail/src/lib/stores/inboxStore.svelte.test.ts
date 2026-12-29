@@ -340,6 +340,48 @@ describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', (
 		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
 	});
 
+	it('does not repeat a scheduled page or fetch an ambiguous set of submission IDs', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: [], total: 2 })
+			.mockResolvedValueOnce({ ids: ['sub1', 'sub1'], total: 2 });
+		await s.loadEmails();
+		expect(s.hasMore).toBe(false);
+		await expect(s.loadEmails()).rejects.toThrow('Invalid scheduled query');
+		expect(emailSubmissionGet).not.toHaveBeenCalled();
+	});
+
+	it.each([null, 1, 'sub1', { id: 'other', emailId: 'e1' }, { id: 'sub1', emailId: '' }])(
+		'rejects invalid scheduled submission %j before fetching mail', async (submission) => {
+			const s = new InboxStore();
+			s.view = 'scheduled';
+			emailSubmissionQuery.mockResolvedValueOnce({ ids: ['sub1'], total: 1 });
+			emailSubmissionGet.mockResolvedValueOnce([submission]);
+			await expect(s.loadEmails()).rejects.toThrow('Invalid scheduled submissions');
+			expect(emailGet).not.toHaveBeenCalled();
+			expect(s.listConfirmed).toBe(false);
+			expect(s.emails).toEqual([]);
+			expect(s.scheduledMap).toEqual({});
+		},
+	);
+
+	it('keeps scheduled query order and rejects an unrelated message without committing a partial page', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: ['sub1', 'sub2'], total: 3 })
+			.mockResolvedValueOnce({ ids: ['sub3'], position: 2, total: 3 });
+		emailSubmissionGet.mockResolvedValueOnce([{ id: 'sub2', emailId: 'e2' }, { id: 'sub1', emailId: 'e1' }])
+			.mockResolvedValueOnce([{ id: 'sub3', emailId: 'e3', sendAt: '2026-07-01T10:00:00Z' }]);
+		emailGet.mockResolvedValueOnce([em('e2'), em('e1')]).mockResolvedValueOnce([em('other')]);
+		await s.loadEmails();
+		expect(s.emails.map(row => row.id)).toEqual(['e1', 'e2']);
+		await expect(s.loadEmails(false)).rejects.toThrow('Invalid scheduled messages');
+		expect(s.emails.map(row => row.id)).toEqual(['e1', 'e2']);
+		expect(s.scheduledMap).toEqual({});
+		expect(s.currentPosition).toBe(2);
+		expect(s.loadingMore).toBe(false);
+	});
+
 	it('handles empty reset and appends a later scheduled page without sendAt', async () => {
 		const s = new InboxStore();
 		s.view = 'scheduled';
@@ -1479,6 +1521,9 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		{ id: 'wrong', emailIds: ['opened', 'b'] },
 		{ id: 't1', emailIds: ['b'] },
 		{ id: 't1', emailIds: [] },
+		{ id: 't1', emailIds: 'opened' },
+		{ id: 't1', emailIds: ['opened', null] },
+		{ id: 't1', emailIds: ['opened', 'opened'] },
 	])('rejects mismatched Thread/get metadata %j before fetching cards', async (thread) => {
 		threadGet.mockResolvedValue([thread]);
 		const s = new InboxStore();

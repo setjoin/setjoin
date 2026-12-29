@@ -121,7 +121,7 @@ describe('FiscalPeriods', () => {
 		expectUnavailable();
 	});
 
-	it.each(['membership', 'period', 'fx'] as const)(
+	it.each(['membership', 'replacement membership', 'period', 'fx'] as const)(
 		'hides history and the draft when a click detects lost access after an in-place %s change',
 		async (source) => {
 			const current = {
@@ -132,6 +132,7 @@ describe('FiscalPeriods', () => {
 				await tick();
 				await createHistoryAndDraft();
 				if (source === 'membership') current.membership.revoked = true;
+				else if (source === 'replacement membership') current.membership = { ...membership, revoked: true };
 				else current[source].companyId = 'company-b';
 				await fireEvent.click(screen.getByRole('button', { name: 'Reopen period' }));
 				expectUnavailable();
@@ -140,6 +141,42 @@ describe('FiscalPeriods', () => {
 			}
 		}
 	);
+
+	it('uses the current reopening permission after a successful close', async () => {
+		const current = { ...props, canReopen: true };
+		const component = mount(FiscalPeriods, { target: document.body, props: current });
+		try {
+			await tick();
+			await fireEvent.click(screen.getByRole('button', { name: 'Start closing' }));
+			current.canReopen = false;
+			await fireEvent.click(screen.getByRole('button', { name: 'Close period' }));
+			expect(screen.getByRole('status')).toHaveTextContent('You do not have permission');
+			expect(screen.getByRole('button', { name: 'Reopen period' })).toBeDisabled();
+			expect(screen.queryByRole('textbox')).toBeNull();
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('rejects a reopen when permission was withdrawn since the draft was entered', async () => {
+		const current = { ...props, period: closed, canReopen: true };
+		const component = mount(FiscalPeriods, { target: document.body, props: current });
+		try {
+			await tick();
+			await createHistoryAndDraft();
+			current.canReopen = false;
+			await fireEvent.click(screen.getByRole('button', { name: 'Reopen period' }));
+			expect(screen.getByRole('status')).toHaveTextContent('Closed');
+			expect(screen.getByRole('status')).toHaveTextContent('You do not have permission');
+			expect(screen.getByRole('button', { name: 'Reopen period' })).toBeDisabled();
+			expect(screen.queryByRole('textbox')).toBeNull();
+			const history = screen.getByRole('list', { name: 'Audit history' });
+			expect(within(history).getAllByRole('listitem')).toHaveLength(3);
+			expect(history).not.toHaveTextContent('Draft');
+		} finally {
+			await unmount(component);
+		}
+	});
 
 	it.each([
 		{ patch: { id: 'FY24-Q1B' }, action: 'Start closing' },

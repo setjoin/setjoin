@@ -6,7 +6,7 @@
 	D-C surface 4 + D-I.4 (dangerous action arc). D-G: Table desktop / stacked mobile.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { logger } from '$lib/logger';
 	import { Badge, Button, Dialog, EmptyState, Input, showToast } from '$lib/components/ui';
@@ -19,7 +19,7 @@
 	} from '$lib/admin/client';
 
 	// ponytail: prop injection so vitest renders each D-C state in isolation.
-	// Real use: userId drives onMount; props win when provided (injected in tests).
+	// Real use: userId drives loading; props win when provided (injected in tests).
 	interface Props {
 		userId?: number;
 		// Injection props (tests only)
@@ -60,6 +60,12 @@
 
 	// Aria-live region (D-F)
 	let liveMessage = $state('');
+	const account = $derived({
+		id: userId ?? injectedUser?.id,
+		live: injectedSignIns === undefined && !injectedError && !injectedLoading
+	});
+	let prevKey: typeof account | undefined;
+	let loadGeneration = 0;
 
 	function fmtTime(ts?: string): string {
 		if (!ts) return '';
@@ -67,8 +73,9 @@
 	}
 
 	async function load() {
-		const uid = userId ?? injectedUser?.id;
+		const uid = account.id;
 		if (!uid) return;
+		const request = ++loadGeneration;
 		_loading = true;
 		_error = false;
 		_status = 0;
@@ -77,25 +84,29 @@
 				adminGetSignIns(uid),
 				adminGetSessions(uid),
 			]);
+			if (request !== loadGeneration) return;
 			if (si.status === 403 || si.status === 404) { _status = si.status; return; }
-			if (!si.items && si.status !== 200) { _error = true; return; }
+			if (si.status !== 200 || !Array.isArray(si.items) || !Array.isArray(sess.sessions)) { _error = true; return; }
 			_signIns = si.items;
 			_sessions = sess.sessions;
 		} catch (e) {
+			if (request !== loadGeneration) return;
 			_error = true;
 			logger.error('admin sign-in activity: load failed', e);
 		} finally {
-			_loading = false;
+			if (request === loadGeneration) _loading = false;
 		}
 	}
 
 	async function doSecure() {
-		const uid = userId ?? injectedUser?.id;
-		if (!uid || secureToken !== 'SECURE') return;
+		const target = account;
+		const uid = target.id;
+		if (!uid || target !== prevKey || !showSecure || secureCommitting || secureToken !== 'SECURE') return;
 		secureCommitting = true;
 		secureError = false;
 		try {
 			await adminSecureAccount(uid);
+			if (target !== prevKey) return;
 			liveMessage = t('security.admin.secure.announce');
 			showToast(t('security.admin.secure.toast'));
 			showSecure = false;
@@ -103,18 +114,34 @@
 			// Reload activity after securing
 			await load();
 		} catch (e) {
+			if (target !== prevKey) return;
 			secureError = true;
 			logger.error('admin secure-account failed', e);
 		} finally {
-			secureCommitting = false;
+			if (target === prevKey) secureCommitting = false;
 		}
 	}
 
-	onMount(() => {
-		// Skip if data was injected (test isolation)
-		if (injectedSignIns === undefined && !injectedError && !injectedLoading) {
-			load();
-		}
+	$effect.pre(() => {
+		if (account === prevKey) return;
+		prevKey = account;
+		loadGeneration++;
+		_signIns = [];
+		_sessions = [];
+		_loading = false;
+		_error = false;
+		_status = 0;
+		showSecure = false;
+		secureToken = '';
+		secureCommitting = false;
+		secureError = false;
+		liveMessage = '';
+		if (account.live) untrack(() => void load());
+	});
+
+	onDestroy(() => {
+		prevKey = undefined;
+		loadGeneration++;
 	});
 </script>
 

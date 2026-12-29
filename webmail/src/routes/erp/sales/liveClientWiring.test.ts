@@ -123,6 +123,18 @@ describe('Sales live confirmation', () => {
 		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
 	});
 
+	it.each(['accessor', 'function'])('withholds an order with a symbol-keyed %s without invoking it', kind => {
+		const data = liveSales();
+		const read = vi.fn(() => { throw new Error('Unexpected order read'); });
+		const descriptor = kind === 'accessor' ? { get: read } : { value: read };
+		Object.defineProperty(data.salesOrder.order, Symbol('extra'), descriptor);
+		const { container } = render(Page, { props: { data } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(read).not.toHaveBeenCalled();
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
 	it.each(['revoked', 'snapshot'])('withdraws a pending inline order when %s becomes an accessor', async key => {
 		const data = liveSales();
 		const pending = Promise.withResolvers<void>();

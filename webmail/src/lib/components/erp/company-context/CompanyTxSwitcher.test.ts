@@ -99,6 +99,19 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
+	it('keeps a directional override in a company name from reversing the displayed ID', async () => {
+		const first = { ...group, companyId: '123', companyName: 'Linden\u202e' };
+		const second = { ...b, companyId: '321', companyName: 'Linden' };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second] } });
+		await fireEvent.click(company('Linden (123)'));
+		expect(screen.getByRole('status')).toHaveTextContent('working in Linden (123) as CFO');
+
+		const report = screen.getByRole('combobox');
+		expect(within(report).getByRole('option', { name: 'Linden (123)' })).toHaveValue('123');
+		await fireEvent.change(report, { target: { value: '321' } });
+		expect(screen.getByRole('status')).toHaveTextContent('viewing Linden (321) from Linden (123)');
+	});
+
 	it('qualifies companies that differ only by a zero-width space in the picker and reports', async () => {
 		const first = { ...group, companyName: 'Linden' };
 		const second = { ...b, companyName: 'Lin\u200bden' };
