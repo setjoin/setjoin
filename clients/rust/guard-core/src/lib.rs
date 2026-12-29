@@ -406,29 +406,29 @@ impl GuardCore {
         Self::decode_wrap(encoded)
     }
 
+    fn existing_alias(tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, GuardError> {
+        if let Some(v) = Self::meta_text(tx, "vault_id")? {
+            if !Self::valid_alias(&v) {
+                return Err(GuardError::Crypto("bad vault alias".into()));
+            }
+            return Ok(Some(v));
+        }
+        if Self::meta_text(tx, "kek_check")?.is_some() {
+            return Err(GuardError::Crypto("missing vault alias".into()));
+        }
+        Ok(None)
+    }
+
     /// Stable per-vault id (random, persisted in meta on first read) — the
     /// SecureStore alias. NOT hash(db_path): container paths move on restore.
     pub fn vault_alias(&self) -> Result<String, GuardError> {
-        self.resolve_alias(false)
-    }
-
-    fn resolve_alias(&self, require_recovery: bool) -> Result<String, GuardError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
         let tx = self.active_transaction(&conn)?;
-        if require_recovery {
-            Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
-        }
-        if let Some(v) = Self::meta_text(&tx, "vault_id")? {
-            if !Self::valid_alias(&v) {
-                return Err(GuardError::Crypto("bad vault alias".into()));
-            }
-            return Ok(v);
-        }
-        if Self::meta_text(&tx, "kek_check")?.is_some() {
-            return Err(GuardError::Crypto("missing vault alias".into()));
+        if let Some(id) = Self::existing_alias(&tx)? {
+            return Ok(id);
         }
         let id = hex::encode(rand::random::<[u8; 16]>());
         tx.execute(
@@ -786,15 +786,48 @@ impl GuardCore {
         if !store.available(tier) {
             return Err(GuardError::SecureStoreUnavailable);
         }
-        let alias = self.resolve_alias(tier == KeyTier::Biometric)?;
+        let existing = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| GuardError::Database("lock".into()))?;
+            let tx = self.active_transaction(&conn)?;
+            if tier == KeyTier::Biometric {
+                Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
+            }
+            Self::existing_alias(&tx)?
+        };
+        // Publish a first alias only with its wrap. An alias alone blocks ordinary open.
+        let fresh = existing.is_none();
+        let alias = existing.unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>()));
         let blob = store.wrap(&alias, &self.key, tier)?;
+        let result = self.commit_unlock_tier(&alias, fresh, tier, &blob);
+        if fresh && result.is_err() {
+            let _ = store.clear(&alias);
+        }
+        result
+    }
+
+    fn commit_unlock_tier(
+        &self,
+        alias: &str,
+        fresh: bool,
+        tier: KeyTier,
+        blob: &[u8],
+    ) -> Result<(), GuardError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| GuardError::Database("lock".into()))?;
         let tx = self.active_transaction(&conn)?;
-        if Self::meta_text(&tx, "vault_id")?.as_ref() != Some(&alias) {
+        if Self::existing_alias(&tx)?.as_deref() != (!fresh).then_some(alias) {
             return Err(GuardError::Crypto("vault alias changed".into()));
+        }
+        if fresh {
+            tx.execute(
+                "INSERT INTO meta (key,value) VALUES ('vault_id',?1)",
+                [alias],
+            )?;
         }
         // A raw-key vault needs its sentinel when it acquires its first wrap.
         if Self::meta_text(&tx, "kek_check")?.is_none() {
@@ -803,7 +836,7 @@ impl GuardCore {
                 [db::store::enc_text(&self.key, "ok")?],
             )?;
         }
-        Self::persist_wrapped_key(&tx, tier, &blob)?;
+        Self::persist_wrapped_key(&tx, tier, blob)?;
         match tier {
             KeyTier::Biometric => {
                 Self::recovery_wrap(Self::meta_text(&tx, "kek_wrapped")?.as_deref())?;
@@ -935,6 +968,27 @@ mod tests {
             g2.exported_key_for_test(),
             "each vault gets an independent random key"
         );
+    }
+
+    #[test]
+    fn failed_first_wrap_leaves_empty_vault_ready_for_ordinary_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("guard.db").to_string_lossy().into_owned();
+        let store = crate::securestore::fake::FakeSecureStore::new();
+        let raw = GuardCore::new_with_key(db.clone(), rand::random()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_wrap BEFORE INSERT ON meta WHEN NEW.key='kek_wrapped'
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            raw.set_unlock_tier(&store, KeyTier::DeviceUnlock),
+            Err(GuardError::Database(message)) if message.contains("fixture")
+        ));
+        assert!(GuardCore::meta_text(&conn, "vault_id").unwrap().is_none());
+        conn.execute_batch("DROP TRIGGER reject_wrap").unwrap();
+        GuardCore::new_with_keystore(db, &store, "retry").unwrap();
     }
 
     #[test]
