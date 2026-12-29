@@ -277,6 +277,8 @@ impl Mailbox {
             {
                 m.folder = Some(new.to_owned());
             }
+        } else {
+            return Err("NO RENAME failed");
         }
         Ok(vec![success(tag, "RENAME")])
     }

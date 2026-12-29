@@ -619,11 +619,18 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
 
 /// Parse an IMAP SEARCH date (`[D]D-Mon-YYYY`, RFC 3501 §9) into ISO `YYYY-MM-DD`.
 fn parse_imap_date(raw: &str) -> Option<String> {
-    let mut parts = raw.trim().split('-');
+    let mut parts = raw.split('-');
     let day_s = parts.next()?;
     let mon_s = parts.next()?;
     let year_s = parts.next()?;
-    if parts.next().is_some() {
+    if parts.next().is_some()
+        || !(1..=2).contains(&day_s.len())
+        || year_s.len() != 4
+        || !day_s
+            .bytes()
+            .chain(year_s.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let day: u32 = day_s.parse().ok()?;
@@ -853,7 +860,7 @@ impl SearchParser {
                 match key.as_str() {
                     "ALL" | "OLD" => Ok("TRUE".into()),
                     "SEEN" => Ok("m.is_read = TRUE".into()),
-                    "UNSEEN" | "NEW" => Ok("m.is_read = FALSE".into()),
+                    "UNSEEN" => Ok("m.is_read = FALSE".into()),
                     "DELETED" => Ok("m.is_deleted = TRUE".into()),
                     "UNDELETED" => Ok("m.is_deleted = FALSE".into()),
                     "ANSWERED" => Ok("m.is_answered = TRUE".into()),
@@ -862,7 +869,8 @@ impl SearchParser {
                     "UNFLAGGED" => Ok("m.is_flagged = FALSE".into()),
                     "DRAFT" => Ok("m.is_draft = TRUE".into()),
                     "UNDRAFT" => Ok("m.is_draft = FALSE".into()),
-                    "RECENT" => Ok("FALSE".into()),
+                    // NEW is RECENT AND UNSEEN. No message has \Recent here.
+                    "RECENT" | "NEW" => Ok("FALSE".into()),
                     "NOT" => {
                         let inner = self.parse_key()?;
                         self.headers.not();
@@ -1540,23 +1548,13 @@ impl Session {
                 return;
             }
         };
-        let Some((matches, max_modseq)) = self.read_search_matches(&parsed, is_uid).await else {
+        let Some((nums, max_modseq)) = self.read_search_matches(&parsed, is_uid).await else {
             self.reply(tag, "NO Server error");
             return;
         };
         if parsed.has_modseq {
             self.activate_condstore().await;
         }
-        let nums: Vec<i64> = matches
-            .iter()
-            .filter_map(|&(uid, seq)| {
-                if is_uid {
-                    (uid > 0).then_some(uid)
-                } else {
-                    Some(seq)
-                }
-            })
-            .collect();
         let response = format_search_response(
             tag,
             is_uid,
@@ -1570,14 +1568,14 @@ impl Session {
         self.reply(tag, "OK SEARCH completed");
     }
 
-    /// Returns `(uid, real_mailbox_seq_num)` pairs and max MODSEQ over the
+    /// Returns UIDs or sequence numbers and the max MODSEQ of those matches in the
     /// selected folder (#227: real 1-based mailbox sequence numbers, includes
     /// `\Deleted` messages for SEARCH DELETED, tolerates NULL `imap_uid`).
     async fn read_search_matches(
         &self,
         parsed: &ParsedSearch,
         is_uid: bool,
-    ) -> Option<(Vec<(i64, i64)>, Option<i64>)> {
+    ) -> Option<(Vec<i64>, Option<i64>)> {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
         let mailbox = read_cap.mailbox().get();
@@ -1627,8 +1625,18 @@ impl Session {
             let mut max_modseq: Option<i64> = None;
             let mut remaining = MAX_FETCH;
             for row in &rows {
-                let row_uid = row.try_get::<_, i64>(0).ok()?;
-                let row_seq = row.try_get::<_, i64>(1).ok()?;
+                let number = if is_uid {
+                    let uid = row.try_get::<_, i64>(0).ok()?;
+                    if uid == 0 {
+                        continue;
+                    }
+                    if !valid_uid(uid) {
+                        return None;
+                    }
+                    uid
+                } else {
+                    row.try_get::<_, i64>(1).ok()?
+                };
                 let ms = row.try_get::<_, i64>(2).ok()?.max(1);
                 if let Some(plan) = &parsed.headers {
                     if !plan
@@ -1638,7 +1646,7 @@ impl Session {
                         continue;
                     }
                 }
-                out.push((row_uid, row_seq));
+                out.push(number);
                 max_modseq = Some(max_modseq.map_or(ms, |cur| cur.max(ms)));
             }
             Some((out, max_modseq))
@@ -3183,7 +3191,7 @@ fn render_fetch_item(out: &mut FetchReply, target: &Msg, row: &FetchRow, item: &
 fn parse_body_section(raw_inside: &str) -> Result<BodySectionSpec, &'static str> {
     // Parse part numbers before the suffix. Dots in a header field name
     // are data, never part separators.
-    let mut suffix = raw_inside.trim();
+    let mut suffix = raw_inside;
     if suffix.is_empty() {
         return Ok(BodySectionSpec::All);
     }
@@ -3344,7 +3352,7 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
             }
             out.push(FetchItem::BodySection {
                 section,
-                label: inside.trim().to_string(),
+                label: inside.to_string(),
                 peek,
                 partial,
             });
@@ -4404,6 +4412,9 @@ mod tests {
     #[test]
     fn nested_mime_invalid_section_and_partial_syntax_refuse_the_entire_fetch() {
         for section in [
+            " ",
+            " TEXT",
+            "1.HEADER ",
             "1.",
             "1..1",
             "1.00",
@@ -4648,6 +4659,21 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn search_dates_require_unsigned_day_and_four_digit_year() {
+        for date in [
+            "+1-Mar-2025",
+            "001-Mar-2025",
+            "1-Mar-+2025",
+            "1-Mar-02025",
+            " 1-Mar-2025",
+        ] {
+            let query = format!("SINCE \"{date}\"");
+            assert!(parse_search_query(&query, 3).is_err(), "{date}");
+        }
+        assert!(parse_search_query("SINCE 1-Mar-2025 SENTON \"29-Feb-2024\"", 3).is_ok());
     }
 
     #[test]

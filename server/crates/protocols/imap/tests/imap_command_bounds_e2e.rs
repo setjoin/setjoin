@@ -76,6 +76,12 @@ async fn pre_auth_refuses_mailbox_commands_and_closes_on_line_overflow() {
             );
         }
 
+        for command in ["NOOP", "CAPABILITY", "NAMESPACE"] {
+            let request = format!("x {command} extra\r\n");
+            peer.get_mut().write_all(request.as_bytes()).await.unwrap();
+            assert_eq!(reply(&mut peer).await, "x BAD Invalid arguments\r\n");
+        }
+
         let mut frame = b"b NOOP".to_vec();
         frame.resize(64 * 1024 - 2, b' ');
         frame.extend_from_slice(b"\r\n");

@@ -825,6 +825,15 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
         );
         assert!(!f_flags.contains(" \r\n"));
 
+        assert_eq!(
+            say(&mut s, "x UID FETCH 5 BODY[ ]\r\n", "x ").await,
+            "x BAD Unsupported BODY section\r\n"
+        );
+        assert_eq!(
+            say(&mut s, "x FETCH 2 FLAGS\r\n", "x ").await,
+            "* 2 FETCH (FLAGS (\\Flagged))\r\nx OK FETCH completed\r\n"
+        );
+
         // 2. FETCH BODY.PEEK[TEXT] downloads body WITHOUT marking \Seen.
         let f_peek = say(&mut s, "f2 FETCH 2 (BODY.PEEK[TEXT])\r\n", "f2 ").await;
         assert!(
@@ -873,6 +882,13 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
         //    and RETURN (COUNT) / RETURN (MIN MAX) honor RFC 4731 options.
         let srch_seen = say(&mut s, "q1 SEARCH SEEN\r\n", "q1 ").await;
         assert_eq!(srch_seen, "* SEARCH 1 2 4\r\nq1 OK SEARCH completed\r\n");
+        for query in ["NEW", "RECENT UNSEEN"] {
+            let request = format!("q UID SEARCH {query}\r\n");
+            assert_eq!(
+                say(&mut s, &request, "q ").await,
+                "* SEARCH\r\nq OK SEARCH completed\r\n"
+            );
+        }
         let srch_cnt = say(&mut s, "q1b SEARCH RETURN (COUNT) SEEN\r\n", "q1b ").await;
         assert_eq!(
             srch_cnt,
@@ -954,6 +970,25 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             ok_store.contains("* 1 FETCH (UID 3 FLAGS (\\Seen \\Flagged))")
                 && ok_store.contains("t2 OK STORE completed"),
             "{ok_store}"
+        );
+
+        // Sequence 8 has no UID. Its newer MODSEQ belongs only to ordinary SEARCH.
+        assert_eq!(
+            say(&mut s, "t3 STORE 8 +FLAGS.SILENT (\\Seen)\r\n", "t3 ").await,
+            "t3 OK STORE completed\r\n"
+        );
+        let seq = say(&mut s, "m SEARCH 1,8 MODSEQ 0\r\n", "m ").await;
+        assert!(seq.contains("* SEARCH 1 8 (MODSEQ "), "{seq}");
+        let one = say(&mut s, "u UID SEARCH 1 MODSEQ 0\r\n", "u ").await;
+        assert!(one.starts_with("* SEARCH 3 (MODSEQ "), "{one}");
+        let modseq = |reply: &str| {
+            let (_, tail) = reply.split_once("(MODSEQ ")?;
+            tail.split_once(')')?.0.parse::<i64>().ok()
+        };
+        assert!(matches!((modseq(&seq), modseq(&one)), (Some(a), Some(b)) if a > b));
+        assert_eq!(
+            say(&mut s, "u UID SEARCH 1,8 MODSEQ 0\r\n", "u ").await,
+            one
         );
         let _ = say(&mut s, "z9 LOGOUT\r\n", "z9 ").await;
     });

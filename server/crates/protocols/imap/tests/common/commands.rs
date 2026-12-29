@@ -174,8 +174,8 @@ impl Mailbox {
             let test = match query.as_str() {
                 "all" | "since 1-jan-2020" | "subject \"\"" => true,
                 "seen" | "return (all) seen" | "(seen)" => f.is_read,
-                "unseen" | "new" | "not seen" => !f.is_read,
-                "recent" => false,
+                "unseen" | "not seen" => !f.is_read,
+                "recent" | "new" => false,
                 "deleted" => f.is_deleted,
                 "undeleted" => !f.is_deleted,
                 "answered" => f.is_answered,

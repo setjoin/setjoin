@@ -314,24 +314,32 @@ impl Session {
         let mailbox = mutate_cap.mailbox().get();
         let envelope = self.mailbox_envelope(&mutate_cap, args.as_bytes());
         let outcome = tx_factory
-            .run_mailbox_write_pipelined(
+            .run_mailbox_write(
                 &mutate_cap,
                 &envelope,
                 Instant::now() + PURGE_DEADLINE,
-                "UPDATE tags SET name = $1 WHERE mailbox_id = $2 AND name = $3 AND tag_type = 'user'",
-                &[
-                    (&new, Type::TEXT),
-                    (&mailbox, Type::INT8),
-                    (&old, Type::TEXT),
-                ],
-                |_| Ok(()),
+                async |tx: &mut MailboxTx<ReadWrite>| -> Result<i64, StatementFailure> {
+                    let rows = tx
+                        .query(
+                            "UPDATE tags SET name = $1 WHERE mailbox_id = $2 AND name = $3 \
+                             AND tag_type = 'user' RETURNING id",
+                            &[(&new, Type::TEXT), (&mailbox, Type::INT8), (&old, Type::TEXT)],
+                        )
+                        .await?;
+                    let [row] = rows.as_slice() else {
+                        return Err(failure("expected one renamed folder"));
+                    };
+                    row.try_get(0)
+                        .map_err(|_| failure("invalid renamed folder ID"))
+                },
             )
             .await;
-        if !matches!(outcome, CommandOutcome::Committed(())) {
+        let CommandOutcome::Committed(renamed) = outcome else {
             self.reply(tag, "NO RENAME failed");
             return;
-        }
-        if equal_fold(&old, &self.selected) {
+        };
+        if self.mailbox_id == mailbox && self.tag_id == renamed && equal_fold(&old, &self.selected)
+        {
             self.selected = new;
         }
         self.reply(tag, "OK RENAME completed");

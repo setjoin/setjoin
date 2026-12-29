@@ -425,7 +425,9 @@ impl Session {
             let args = raw_args.trim_end_matches(' ');
             let mut quit = false;
             match cmd.as_str() {
-                "LOGOUT" | "STARTTLS" | "UNSELECT" if !args.is_empty() => {
+                "CAPABILITY" | "NOOP" | "NAMESPACE" | "LOGOUT" | "STARTTLS" | "UNSELECT"
+                    if !args.is_empty() =>
+                {
                     self.reply(tag, "BAD Invalid arguments");
                 }
                 "CAPABILITY" => {
@@ -1031,7 +1033,14 @@ pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static st
             qresync: None,
         });
     };
-    let folder_raw = args[..param_start].trim();
+    if !args[..param_start].ends_with(' ')
+        || args[param_start..]
+            .chars()
+            .any(|c| c != ' ' && c.is_whitespace())
+    {
+        return Err("BAD Invalid SELECT parameters");
+    }
+    let folder_raw = args[..param_start].trim_end_matches(' ');
     let folder = mailbox_name(folder_raw).ok_or("NO No such mailbox")?;
     let trimmed = args.trim_end();
     let inner = trimmed[param_start + 1..trimmed.len() - 1].trim();
@@ -1043,9 +1052,7 @@ pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static st
         if rest.is_empty() {
             break;
         }
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || c == '(')
-            .unwrap_or(rest.len());
+        let end = rest.find(' ').unwrap_or(rest.len());
         let kw = &rest[..end];
         rest = rest[end..].trim_start();
         if kw.eq_ignore_ascii_case("CONDSTORE") {
@@ -1075,9 +1082,15 @@ pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static st
             };
             let q_inner = rest[1..close_idx].trim();
             rest = &rest[close_idx + 1..];
+            if !rest.is_empty() && !rest.starts_with(' ') {
+                return Err("BAD Invalid QRESYNC parameters");
+            }
             // Optional 4th seq-match-data: (<known-sequence-set> <known-uid-set>),
             // strictly ascending, no '*', and equal cardinality (RFC 7162 §3.2.5.2).
             let (q_head, seq_match_raw) = match q_inner.find('(') {
+                Some(pos) if !q_inner[..pos].ends_with(' ') => {
+                    return Err("BAD Invalid QRESYNC seq-match-data");
+                }
                 Some(pos) => (q_inner[..pos].trim(), Some(q_inner[pos..].trim())),
                 None => (q_inner, None),
             };
@@ -1361,6 +1374,22 @@ mod tests {
         for name in ["Sent", "sent", "INBOX-Archive", ""] {
             assert_eq!(canonical_mailbox(name), name);
         }
+    }
+
+    #[test]
+    fn qresync_requires_spaces_between_parameters_and_anchors() {
+        for args in [
+            "Inbox (QRESYNC(1 2))",
+            "Inbox (QRESYNC (1 2(1 3)))",
+            "Inbox (QRESYNC (1 2 3(1 3)))",
+            "Inbox (QRESYNC (1 2)CONDSTORE)",
+            "Inbox\t(QRESYNC (1 2))",
+            "Inbox (QRESYNC (1\u{a0}2))",
+        ] {
+            let result = parse_select_args(args);
+            assert!(matches!(result, Err(e) if e.starts_with("BAD ")), "{args}");
+        }
+        assert!(parse_select_args("Inbox (QRESYNC (1 2 3 (1 3)) CONDSTORE)").is_ok());
     }
 
     #[test]

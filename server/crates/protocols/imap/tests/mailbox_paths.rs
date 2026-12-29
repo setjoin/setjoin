@@ -216,6 +216,8 @@ async fn delete_clears_the_selected_alias_only_after_a_valid_mutation() {
         client
             .expect("extra name", "r BAD Invalid mailbox names")
             .await;
+        client.send("r RENAME Missing Other\r\n").await;
+        client.expect("missing source", "r NO RENAME failed").await;
         client.send("d DELETE \"Reports\r\n").await;
         client
             .expect("open quote", "d BAD Invalid mailbox name")
