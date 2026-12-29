@@ -46,7 +46,7 @@ export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], at
 
 	const details = new SvelteMap<string, FocusTask>();
 	for (const task of tasks) {
-		if (!task) return null;
+		if (!task || typeof task.accountId !== 'string' || !task.accountId.trim()) return null;
 		if (task.accountId !== accountId) continue;
 		if (typeof task.id !== 'string' || !task.id.trim() || details.has(task.id)
 			|| typeof task.title !== 'string') return null;

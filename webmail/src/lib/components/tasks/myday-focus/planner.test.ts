@@ -91,6 +91,15 @@ describe('UTC focus plan', () => {
 		}
 	});
 
+	it('distinguishes unowned details from a verified empty account', () => {
+		const empty = createMyDayPlanner(accountId, 'UTC', midnight, []);
+		const unowned = task('a');
+		Reflect.deleteProperty(unowned, 'accountId');
+		expect(planFocus(empty, [unowned], midnight)).toBeNull();
+		expect(planFocus(empty, [{ ...unowned, accountId: ' ' }], midnight)).toBeNull();
+		expect(planFocus(empty, [{ ...unowned, accountId: 'other' }], midnight)?.rows).toEqual([]);
+	});
+
 	it('ignores other accounts even if an ID matches and projects no unrelated fields', () => {
 		const foreign = { ...task('z'), accountId: 'other', title: 'Foreign' };
 		const details = tasks.map(row => ({ ...row, description: 'Unrelated', href: '/tasks' }));

@@ -115,6 +115,25 @@ describe('My Day focus', () => {
 		expect(onComplete.mock.calls).toEqual([[receipt], [receipt], [receipt], [receipt]]);
 	});
 
+	it('keeps the pending lock when a missing planner recovers for the same account', async () => {
+		const response = Promise.withResolvers<Completion>();
+		const onComplete = vi.fn(() => response.promise);
+		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete });
+		await fireEvent.click(submit());
+		const partial = snapshot();
+		Reflect.set(partial, 'planner', null);
+		await rerender(partial);
+		expect(screen.getByRole('alert')).toHaveTextContent('Your plan is unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender(snapshot());
+		const pending = button('Saving… — Review brief');
+		expect(pending).toBeDisabled();
+		await fireEvent.click(pending);
+		expect(onComplete).toHaveBeenCalledExactlyOnceWith(receipt);
+		response.resolve(receipt);
+		expect(await screen.findByText('Completed')).toBeVisible();
+	});
+
 	it.each(['personal', 'other'])('discards pre-revocation receipts after restoring %s', async accountId => {
 		const response = Promise.withResolvers<Completion>();
 		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete: () => response.promise });

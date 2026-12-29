@@ -26,8 +26,15 @@
 	const accountId = $derived(revoked ? null : planner?.accountId);
 	// Keep locks across clock ticks and snapshot refreshes. A retired account's
 	// requests can settle only into the map they captured before submission.
-	const actions = $derived(accountId ? new SvelteMap<string, Action>() : null);
-	const view = $derived(actions ? planFocus(planner, tasks, atMs) : null);
+	let prevKey: string | null = null;
+	let actions = $state.raw<SvelteMap<string, Action> | null>(null);
+	$effect.pre(() => {
+		if (!revoked && (typeof accountId !== 'string' || !accountId.trim())) return;
+		if (accountId === prevKey) return;
+		prevKey = accountId;
+		actions = accountId ? new SvelteMap<string, Action>() : null;
+	});
+	const view = $derived(accountId ? planFocus(planner, tasks, atMs) : null);
 	const writable = $derived(!readOnly && !!onComplete);
 	const rows = $derived.by(() => {
 		if (!view) return [];
@@ -53,7 +60,7 @@
 
 	async function complete(taskId: string, button: HTMLButtonElement) {
 		const locks = actions;
-		if (!locks || !accountId || !view || !onComplete || readOnly) return;
+		if (!locks || !accountId || accountId !== prevKey || !view || !onComplete || readOnly) return;
 		const previous = locks.get(taskId);
 		if (previous !== undefined && previous !== 'failed') return;
 		if (!view.rows.some(row => row.id === taskId && !row.done)) return;
