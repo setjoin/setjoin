@@ -60,7 +60,8 @@ export type EnvelopePreview =
 const binding = ['tenantId', 'companyId', 'envelopeId', 'pdfVersionId', 'accessRevision'] as const;
 
 function present(value: string): boolean {
-	return typeof value === 'string' && value.trim().length > 0 && value === value.trim();
+	return typeof value === 'string' && value === value.trim() &&
+		/[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 function dataField<T extends object, K extends keyof T>(record: T, key: K): T[K] | undefined {

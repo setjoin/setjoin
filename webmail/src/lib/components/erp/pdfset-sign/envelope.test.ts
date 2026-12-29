@@ -25,6 +25,12 @@ describe('PdfSet signing order', () => {
 			.toMatchObject({ state: 'complete', signedCount: 2, preserved: true });
 	});
 
+	it('preserves a zero-width non-joiner within a nonblank signer name', () => {
+		const name = 'علی\u200cرضا';
+		expect(validateEnvelope(company, { ...envelope, signers: [first, { ...second, name }] }))
+			.toMatchObject({ state: 'pending', steps: [{ name: first.name }, { name }] });
+	});
+
 	const broken: Record<string, SignEnvelope['signers']> = {
 		empty: [],
 		'zero based': [{ ...first, order: 0 }],
@@ -33,6 +39,8 @@ describe('PdfSet signing order', () => {
 		'duplicate position': [first, { ...second, order: 1 }],
 		'duplicate signer': [first, { ...second, signerId: first.signerId }],
 		'blank signer': [{ ...first, signerId: ' ' }],
+		'invisible signer ID': [{ ...first, signerId: '\u200b' }],
+		'invisible next signer name': [first, { ...second, name: '\u200b \u200d' }],
 		'skipped signer': [pending, done],
 		'non-UTC time': [{ ...first, signedAt: '2026-12-28T00:15:42' }],
 		'year zero in an HTML time value': [{ ...first, signedAt: '0000-01-01T00:00:00Z' }],
@@ -183,6 +191,14 @@ describe('CompanyTx and linked access', () => {
 			expect(validateEnvelope({ ...company, [key]: '' }, blank)).toEqual(denied);
 		}
 	);
+
+	it('withholds an invisible document name or a control-only revision even when all revisions match', () => {
+		expect(validateEnvelope(company, { ...envelope, documentName: '\u200b' })).toStrictEqual(denied);
+		const accessRevision = '\u0085';
+		expect(validateEnvelope({ ...company, accessRevision }, {
+			...envelope, accessRevision, pdf: { ...pdf, accessRevision }
+		})).toStrictEqual(denied);
+	});
 
 	it('returns the same opaque result for absent, denied and revoked records', () => {
 		expect(validateEnvelope(null, envelope)).toEqual(denied);
