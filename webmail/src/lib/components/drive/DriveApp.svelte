@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import { derived } from 'svelte/store';
 	import * as api from '$lib/drive/api';
 	import {
@@ -277,7 +278,7 @@
 		showAsOfDialog = false;
 		asOfLoading = true;
 		try {
-			const iso = new Date(at).toISOString();
+			const iso = new SvelteDate(at).toISOString();
 			const res = await api.spaceAsOf(selectedSpaceId, iso);
 			if (generation !== asOfGeneration) return;
 			asOfItems = res.items;
@@ -466,7 +467,8 @@
 	async function openQuickItem(item: api.DriveQuickViewItem) {
 		const nodeId = Number(item.nodeId);
 		const spaceId = Number(item.spaceId);
-		if (!Number.isSafeInteger(nodeId) || !Number.isSafeInteger(spaceId)) {
+		if (!Number.isSafeInteger(nodeId) || nodeId <= 0 || String(nodeId) !== item.nodeId ||
+			!Number.isSafeInteger(spaceId) || spaceId <= 0 || String(spaceId) !== item.spaceId) {
 			quickError = t('drive.quick.invalidItem');
 			return;
 		}
@@ -523,7 +525,7 @@
 	}
 
 	let listingGen = 0;
-	const spaceRevocationEpoch = new Map<number, number>();
+	const spaceRevocationEpoch = new SvelteMap<number, number>();
 
 	function bumpSpaceRevocationEpoch(spaceId: number): void {
 		initialUploads.clear(spaceId);

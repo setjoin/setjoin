@@ -47,46 +47,68 @@
 	let renamingId = $state<number | null>(null);
 	let renameValue = $state('');
 	let newBranchName = $state('');
-	let creating = $state(false);
+	let saving = $state(false);
+	let generation = 0;
+	let listRequest = 0;
 	let resolvingBranch = $state<DriveBranch | null>(null);
+	const canCreate = $derived(canWrite && !saving && Number.isSafeInteger(fromVersionId) && fromVersionId > 0 && newBranchName.trim().length > 0);
 
+	$effect(() => {
+		open;
+		nodeId;
+		canWrite;
+		renamingId = null;
+		renameValue = '';
+		newBranchName = '';
+		resolvingBranch = null;
+		saving = false;
+		return () => { generation++; };
+	});
 
 	async function load() {
+		const request = ++listRequest;
 		loading = true;
+		branches = [];
+		error = '';
 		try {
-			branches = await api.listBranches(nodeId, { all: showClosed });
-			error = '';
+			const rows = await api.listBranches(nodeId, { all: showClosed });
+			if (request === listRequest) branches = rows;
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (request === listRequest) error = driveErrorMessage(e);
 		} finally {
-			loading = false;
+			if (request === listRequest) loading = false;
 		}
 	}
 
 	$effect(() => {
 		if (!open) return;
 		void load();
+		return () => { listRequest++; };
 	});
 
 	function toggleShowClosed() {
 		showClosed = !showClosed;
-		void load();
 	}
 
-	async function submitNewBranch() {
-		const name = newBranchName.trim();
-		if (!name) return;
-		creating = true;
+	async function mutate(write: () => Promise<unknown>, creating = false) {
+		if (!open || !canWrite || saving) return;
+		const current = generation;
+		saving = true;
 		try {
-			await api.createBranch(nodeId, name, fromVersionId);
-			newBranchName = '';
+			await write();
+			if (current !== generation) return;
+			if (creating) newBranchName = '';
 			await load();
-			onChanged?.();
+			if (current === generation) onChanged?.();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (current === generation) error = driveErrorMessage(e);
 		} finally {
-			creating = false;
+			if (current === generation) saving = false;
 		}
+	}
+
+	function submitNewBranch() {
+		if (canCreate) void mutate(() => api.createBranch(nodeId, newBranchName.trim(), fromVersionId), true);
 	}
 
 	function startRename(b: DriveBranch) {
@@ -94,27 +116,16 @@
 		renameValue = b.name;
 	}
 
-	async function commitRename(b: DriveBranch) {
+	function focusInput(input: HTMLInputElement) {
+		input.focus();
+	}
+
+	function commitRename(b: DriveBranch) {
+		if (renamingId !== b.id) return;
 		const v = renameValue.trim();
 		renamingId = null;
 		if (!v || v === b.name) return;
-		try {
-			await api.renameBranch(b.id, v);
-			await load();
-			onChanged?.();
-		} catch (e) {
-			error = driveErrorMessage(e);
-		}
-	}
-
-	async function requestReview(b: DriveBranch) {
-		try {
-			await api.setBranchStatus(b.id, 'review');
-			await load();
-			onChanged?.();
-		} catch (e) {
-			error = driveErrorMessage(e);
-		}
+		void mutate(() => api.renameBranch(b.id, v));
 	}
 </script>
 
@@ -141,11 +152,12 @@
 				label={t('drive.branch.name')}
 				placeholder={t('drive.branch.name')}
 				bind:value={newBranchName}
+				disabled={saving}
 				onkeydown={(e: KeyboardEvent) => {
-					if (e.key === 'Enter') void submitNewBranch();
+					if (e.key === 'Enter' && !e.isComposing) submitNewBranch();
 				}}
 			/>
-			<Button variant="secondary" size="sm" disabled={creating || !newBranchName.trim()} onclick={submitNewBranch}>
+			<Button variant="secondary" size="sm" disabled={!canCreate} onclick={submitNewBranch}>
 				<Icon name="GitBranch" size={14} />
 				{t('drive.branch.create')}
 			</Button>
@@ -164,10 +176,12 @@
 						{#if renamingId === b.id}
 							<input
 								class="bp__rename"
+								aria-label={t('drive.branch.rename')}
+								use:focusInput
 								bind:value={renameValue}
 								onblur={() => commitRename(b)}
 								onkeydown={(e) => {
-									if (e.key === 'Enter') commitRename(b);
+									if (e.key === 'Enter' && !e.isComposing) commitRename(b);
 									if (e.key === 'Escape') {
 										e.preventDefault();
 										e.stopPropagation();
@@ -189,15 +203,15 @@
 					</div>
 					{#if canWrite && (b.status === 'open' || b.status === 'review')}
 						<div class="bp__actions">
-							<IconButton label={t('drive.branch.rename')} size="sm" onclick={() => startRename(b)}>
+							<IconButton label={t('drive.branch.rename')} size="sm" disabled={saving} onclick={() => startRename(b)}>
 								<Icon name="Pencil" size={14} />
 							</IconButton>
 							{#if b.status === 'open'}
-								<Button variant="ghost" size="sm" onclick={() => requestReview(b)}>{t('drive.branch.review')}</Button>
+								<Button variant="ghost" size="sm" disabled={saving} onclick={() => mutate(() => api.setBranchStatus(b.id, 'review'))}>{t('drive.branch.review')}</Button>
 							{:else}
 								<span class="bp__review-requested">{t('drive.branch.reviewRequested')}</span>
 							{/if}
-							<Button variant="ghost" size="sm" onclick={() => (resolvingBranch = b)}>{t('drive.branch.resolve')}</Button>
+							<Button variant="ghost" size="sm" disabled={saving} onclick={() => (resolvingBranch = b)}>{t('drive.branch.resolve')}</Button>
 						</div>
 					{/if}
 				</li>
@@ -207,7 +221,7 @@
 	</div>
 </Drawer>
 
-{#if resolvingBranch}
+{#if open && canWrite && resolvingBranch}
 	<ResolveDialog
 		open={true}
 		branch={resolvingBranch}

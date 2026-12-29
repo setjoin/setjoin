@@ -19,46 +19,49 @@
 		onClose: () => void;
 	} = $props();
 
-	let admins = $state<DriveFolderAdmin[]>([]);
-	let loading = $state(true);
+	let admins = $state<DriveFolderAdmin[] | null>(null);
 	let error = $state('');
 	let inviteUserId = $state('');
+	let saving = $state(false);
+	let generation = 0;
+	const inviteId = $derived(/^[0-9]+$/.test(inviteUserId) ? Number(inviteUserId) : 0);
+	const validInvite = $derived(Number.isSafeInteger(inviteId) && inviteId > 0);
 
 	async function load() {
-		loading = true;
+		const current = generation;
+		admins = null;
 		try {
-			admins = await api.listFolderAdmins(nodeId);
+			const rows = await api.listFolderAdmins(nodeId);
+			if (current !== generation) return;
+			admins = rows;
 			error = '';
 		} catch (e) {
-			error = driveErrorMessage(e);
-		} finally {
-			loading = false;
+			if (current === generation) error = driveErrorMessage(e);
 		}
 	}
 
 	$effect(() => {
-		nodeId;
+		inviteUserId = '';
+		error = '';
+		saving = false;
 		if (open) void load();
+		return () => { generation++; };
 	});
 
-	async function grant() {
-		const id = Number(inviteUserId);
-		if (!id || !Number.isInteger(id)) return;
+	async function updateAdmin(action: 'grant' | 'revoke', userId: number) {
+		if (!open || admins === null || saving || !Number.isSafeInteger(userId) || userId <= 0) return;
+		const current = generation;
+		saving = true;
 		try {
-			await api.grantFolderAdmin(nodeId, id);
-			inviteUserId = '';
+			if (action === 'grant') await api.grantFolderAdmin(nodeId, userId);
+			else await api.revokeFolderAdmin(nodeId, userId);
+			if (current !== generation) return;
+			if (action === 'grant') inviteUserId = '';
 			await load();
 		} catch (e) {
-			error = driveErrorMessage(e);
-		}
-	}
-
-	async function revoke(userId: number) {
-		try {
-			await api.revokeFolderAdmin(nodeId, userId);
-			await load();
-		} catch (e) {
-			error = driveErrorMessage(e);
+			if (current === generation) error = driveErrorMessage(e);
+		} finally {
+			if (current === generation) saving = false;
 		}
 	}
 </script>
@@ -72,19 +75,17 @@
 		{/if}
 
 		<div class="fas__invite">
-			<!-- ponytail: numeric userId, same MembersSheet precedent (no
-			     email->userId directory lookup on the drive surface yet). -->
-			<Input label={t('drive.folderAdmin.grant')} placeholder="12345" inputmode="numeric" bind:value={inviteUserId} />
-			<Button variant="primary" size="sm" onclick={grant}>{t('drive.folderAdmin.grant')}</Button>
+			<Input label={t('drive.folderAdmin.grant')} placeholder="12345" inputmode="numeric" disabled={saving} bind:value={inviteUserId} />
+			<Button variant="primary" size="sm" disabled={admins === null || saving || !validInvite} onclick={() => updateAdmin('grant', inviteId)}>{t('drive.folderAdmin.grant')}</Button>
 		</div>
 
-		{#if !loading}
+		{#if admins !== null}
 			<ul class="fas__list">
 				{#each admins as a (a.userId)}
 					<li class="fas__row">
 						<span class="fas__name">{a.displayName}</span>
 						<span class="fas__meta">{formatDateTime(a.grantedAt)}</span>
-						<IconButton label={t('drive.folderAdmin.remove', { name: a.displayName })} size="sm" onclick={() => revoke(a.userId)}>
+						<IconButton label={t('drive.folderAdmin.remove', { name: a.displayName })} size="sm" disabled={saving} onclick={() => updateAdmin('revoke', a.userId)}>
 							<Icon name="X" size={14} />
 						</IconButton>
 					</li>

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import ResolveDialog from './ResolveDialog.svelte';
 import type { DriveBranch } from '$lib/drive/api';
@@ -89,6 +90,38 @@ describe('ResolveDialog', () => {
 		await vi.waitFor(() => expect(listBranches).toHaveBeenCalledWith(5, { all: true }));
 		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Make this the main document' })).toBeNull());
 		expect(screen.getByText('That branch name is taken or the branch can no longer be changed.')).toBeTruthy();
+	});
+
+	it.each(['merged', 'missing', 'failed'])('retires resolution actions after a BZ150 refresh is %s', async (outcome) => {
+		resolveBranch.mockRejectedValue(new DriveError({ status: 409, code: 'BZ150', detail: 'branch closed' }));
+		if (outcome === 'failed') listBranches.mockRejectedValue(new Error('offline'));
+		else listBranches.mockResolvedValue(outcome === 'merged' ? [branch({ status: 'merged' })] : []);
+		render(ResolveDialog, { open: true, branch: branch(), nodeId: 5, fileName: 'Report.xlsx', onClose: vi.fn() });
+		await fireEvent.click(screen.getByRole('button', { name: 'Close without merging' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		await screen.findByRole('alert');
+		await tick();
+		expect(listBranches).toHaveBeenCalledWith(5, { all: true });
+		expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Take this branch as a new main version' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Make this the main document' })).toBeNull();
+	});
+
+	it('does not carry a discard confirmation or late success to another branch', async () => {
+		const pending = Promise.withResolvers<{ verb: string }>();
+		resolveBranch.mockReturnValue(pending.promise);
+		const props = { open: true, branch: branch(), nodeId: 5, fileName: 'Report.xlsx', onClose: vi.fn(), onResolved: vi.fn() };
+		const { rerender } = render(ResolveDialog, props);
+		await fireEvent.click(screen.getByRole('button', { name: 'Close without merging' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		expect(resolveBranch).toHaveBeenCalledWith(3, 'discard', undefined);
+		await rerender({ ...props, branch: branch({ id: 4, name: 'Next' }) });
+		pending.resolve({ verb: 'discard' });
+		await tick();
+		expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Close without merging' })).toBeEnabled();
+		expect(props.onClose).not.toHaveBeenCalled();
+		expect(props.onResolved).not.toHaveBeenCalled();
 	});
 
 	it('BZ148 surfaces the quota error on adopt', async () => {

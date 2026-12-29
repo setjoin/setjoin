@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import type { DriveQuickViewItem } from '$lib/drive/api';
 	import { Button, EmptyState, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -17,12 +18,8 @@
 	} = $props();
 
 	let groups = $derived.by(() => {
-		const out = new Map<string, DriveQuickViewItem[]>();
-		for (const item of items) {
-			const rows = out.get(item.spaceName) ?? [];
-			rows.push(item);
-			out.set(item.spaceName, rows);
-		}
+		const out = new SvelteMap(items.map((item): [string, DriveQuickViewItem[]] => [item.spaceId, []]));
+		for (const item of items) out.get(item.spaceId)?.push(item);
 		return [...out.entries()];
 	});
 </script>
@@ -33,7 +30,8 @@
 	{:else if error}<div class="dqv__state" role="alert"><p>{error}</p><Button variant="secondary" onclick={onRetry}>{t('common.retry')}</Button></div>
 	{:else if items.length === 0}<EmptyState title={t(`drive.quick.${view}.empty`)}>{#snippet action()}<Button variant="secondary" onclick={onOpenSpace}>{t('drive.quick.openSpace')}</Button>{/snippet}</EmptyState>
 	{:else}
-		{#each groups as [spaceName, rows] (spaceName)}
+		{#each groups as [spaceId, rows] (spaceId)}
+			{@const spaceName = rows[0].spaceName}
 			<section class="dqv__group"><h3>{spaceName}</h3><ul>{#each rows as item (item.requestId ?? item.nodeId)}<li><button type="button" onclick={() => onOpen(item)} disabled={item.kind === 'request' && !item.grantId}><Icon name={item.nodeKind === 'folder' ? 'Folder' : 'FileText'} size={16} /><span><strong>{item.name}</strong><small>{#if item.kind === 'request'}{t(`drive.quick.requestStatus.${item.status ?? 'pending'}`)}{:else}{item.source ? t(`drive.access.source.${item.source}`) : spaceName}{/if}{#if item.sharedAt} · {formatDateTime(item.sharedAt)}{/if}</small></span>{#if item.kind === 'share'}<span class="dqv__count">{t('drive.quick.grantCount', { n: String(item.activeGrantCount ?? 0) })}</span>{/if}</button></li>{/each}</ul></section>
 		{/each}
 	{/if}
