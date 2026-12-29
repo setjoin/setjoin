@@ -34,9 +34,13 @@
 				// The instance retires the probe after local bootstrap. Ask the root
 				// route to choose between sign-in and setup only after seeing it open.
 				if (observedSetup && error instanceof ProblemError && error.status === 404) {
-					status = 'complete';
-					window.location.replace('/');
-					return;
+					try {
+						window.location.replace('/');
+						status = 'complete';
+						return;
+					} catch {
+						// A blocked navigation must still reach the normal retry timer.
+					}
 				}
 				status = 'unavailable';
 			}
