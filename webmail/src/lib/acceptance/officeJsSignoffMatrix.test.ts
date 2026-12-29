@@ -59,6 +59,26 @@ describe('Office.js original add-in sign-off', () => {
 		expect(review({ reference: undefined }).gaps).toContain('reference-mismatch');
 	});
 
+	it('treats matching all-zero package or sample digests as missing evidence', () => {
+		// office_js_sample::Run rejects the empty digest even when both copies agree.
+		for (const key of ['packageSha256', 'sampleSha256'] as const) {
+			const compare = (hash: string) => review({
+				reference: { ...reference, [key]: hash },
+				candidate: { ...candidate, [key]: hash }
+			}, { ...target, [key]: hash });
+			const missing = compare('0'.repeat(64));
+			expect(missing.gaps).toEqual(['incomplete-target']);
+			expect(missing.checks).toHaveLength(9);
+			expect(missing.checks.every(check => check.finding === 'pending')).toBe(true);
+
+			const valid = compare('0'.repeat(63) + 'A');
+			expect(valid.gaps).toEqual([]);
+			expect(valid.checks).toHaveLength(9);
+			expect(valid.checks.every(check => check.finding === 'matched')).toBe(true);
+			expect(valid.status).toBe('pending');
+		}
+	});
+
 	it('keeps synthetic checks, rewrites and retained environments distinct from original runs', () => {
 		for (const basis of ['synthetic', 'rewritten-equivalent', 'retain-original-environment'] as const) {
 			const row = review({ basis });

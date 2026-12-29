@@ -74,7 +74,8 @@ function present(value: string | undefined): value is string {
 }
 
 function complete(target: OfficeJsSignoffTarget): boolean {
-	const digest = /^[a-f0-9]{64}$/i;
+	// Setjoin's Office.js sample comparison treats an all-zero SHA-256 as missing.
+	const digest = /^(?!0{64})[a-f0-9]{64}$/i;
 	return present(target.host) && present(target.scope) && present(target.referenceBuild) && present(target.candidateBuild)
 		&& contextFields.every(key => present(target[key]))
 		&& digest.test(target.sampleSha256 ?? '') && digest.test(target.packageSha256 ?? '');

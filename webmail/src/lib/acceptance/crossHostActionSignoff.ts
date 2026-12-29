@@ -109,7 +109,8 @@ function present(value: unknown): value is string {
 }
 
 function digest(value: unknown): boolean {
-	return present(value) && /^[a-f0-9]{64}$/.test(value);
+	// An all-zero SHA-256 denotes missing evidence, including the restore point.
+	return present(value) && /^(?!0{64})[a-f0-9]{64}$/.test(value);
 }
 
 function snapshot(plan: CrossHostPlan): CrossHostPlan | null {

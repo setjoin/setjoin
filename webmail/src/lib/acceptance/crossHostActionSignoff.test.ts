@@ -89,6 +89,15 @@ describe('cross-host original package sign-off', () => {
 		expect(buildCrossHostActionSignoff(plan, [sample, sample]).rows[0].gaps).toEqual(['duplicate-review']);
 	});
 
+	it('rejects all-zero package or sample digests even when both runs match the plan', () => {
+		for (const key of ['packageDigest', 'sampleDigest'] as const) {
+			const target = { ...binding, [key]: '0'.repeat(64) };
+			const result = buildCrossHostActionSignoff({ ...plan, binding: target }, [review('local', target)]);
+			expect(result.plan).toBeNull();
+			expect(result.rows[0]).toMatchObject({ verdict: 'pending', gaps: ['incomplete-plan'], checks: [] });
+		}
+	});
+
 	it('rejects stale evidence on either copy even when both observations match', () => {
 		const drift: readonly Partial<CrossHostBinding>[] = [
 			{ sampleId: 'next' }, { sampleDigest: 'd'.repeat(64) }, { packageDigest: 'e'.repeat(64) },
@@ -133,6 +142,27 @@ describe('cross-host original package sign-off', () => {
 		}
 		expect(local({ observations: { action } }).gaps).toEqual(['incomplete-check']);
 		expect(local({}, { findings: {} }).verdict).toBe('pending');
+	});
+
+	it('treats all-zero restore digests as missing proof on either copy', () => {
+		// com_vsto_boundary::plan_trial requires a nonzero restore point.
+		const zero = '0'.repeat(64);
+		for (const change of [
+			{ beforeDigest: zero }, { restoredDigest: zero }, { beforeDigest: zero, restoredDigest: zero }
+		]) {
+			const proof = { ...rollback, ...change };
+			for (const row of [
+				local({ rollback: proof }),
+				local({}, { reference: { ...sample.reference, rollback: proof } })
+			]) {
+				expect(row).toMatchObject({ verdict: 'pending', gaps: ['missing-rollback'] });
+				expect(row.checks.find(check => check.check === 'return-to-host')).toMatchObject({
+					verdict: 'pending', gap: 'missing-rollback'
+				});
+			}
+		}
+		const valid = '0'.repeat(63) + '1';
+		expect(local({ rollback: { ...rollback, beforeDigest: valid, restoredDigest: valid } }).verdict).toBe('as-is');
 	});
 
 	it('checks the actual values even when marked matched and retains approved differences as partial', () => {
