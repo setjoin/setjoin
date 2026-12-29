@@ -805,7 +805,7 @@ fn int64(raw: Option<&str>) -> Result<i64, ()> {
 /// error, which Go reports as an invalid signature.
 pub fn parse_webhook(body: &[u8]) -> Result<WebhookEvent, ()> {
     let text_body = std::str::from_utf8(body).map_err(|_| ())?;
-    let root = object(text_body.trim())?.unwrap_or_default();
+    let root = object(text_body)?.ok_or(())?;
     let event = text(field(&root, "event", "event")?)?;
     let room = match field(&root, "room", "room")? {
         Some(raw) => match object(raw)? {
@@ -1401,6 +1401,21 @@ mod tests {
         assert!(verify(header, ""));
         assert!(!verify(header, r#""exp":0,"#));
         assert!(!verify(r#"{"alg":"none","alg":"HS256"}"#, ""));
+    }
+
+    #[test]
+    fn webhook_requires_an_object_with_only_json_whitespace_around_it() {
+        let event = r#"{"event":"participant_left","participant":{"identity":"u:19"}}"#;
+        for body in [
+            "null".to_owned(),
+            format!("\u{a0}{event}"),
+            format!("{event}\u{b}"),
+        ] {
+            assert!(parse_webhook(body.as_bytes()).is_err());
+        }
+        let valid = format!(" \t{event}\r\n");
+        let parsed = parse_webhook(valid.as_bytes()).unwrap();
+        assert_eq!(parsed.participant.as_deref(), Some("u:19"));
     }
 
     #[test]
