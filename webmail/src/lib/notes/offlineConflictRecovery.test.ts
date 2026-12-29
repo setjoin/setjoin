@@ -16,6 +16,9 @@ const cached: CachedPage = { scope, base, local: null };
 const edited: CachedPage = { ...cached, local };
 const checked = { scope, permission: 'edit', remote, receipt: null } as const;
 const hidden = { state: 'hidden' } as const;
+const copy = {
+	conflictCopyId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', conflictCopyRevision: 1, currentRevision: remote.revision
+};
 
 function review() {
 	const result = reconnectPage(scope, edited, checked);
@@ -85,7 +88,7 @@ describe('offline note page access and editing', () => {
 describe('reconnect and conflict recovery', () => {
 	it('withholds both ends and receipts until rechecked, including after a comparison', () => {
 		const choice = { kind: 'keep-both', reviewed: review() } as const;
-		const receipt = planned(choice);
+		const receipt = { ...planned(choice), ...copy };
 		for (const access of [null, 'revoked'] as const) {
 			expect(reconnectPage(scope, edited, access)).toStrictEqual(hidden);
 			expect(reconnectPage(scope, edited, access, choice)).toStrictEqual(hidden);
@@ -185,22 +188,54 @@ describe('reconnect and conflict recovery', () => {
 			.toStrictEqual({ state: 'stale-review', comparison: { ...reverted, remote } });
 	});
 
-	it('waits for uncertain outcomes and consumes a confirmed copy exactly once across newer heads', () => {
-		const reviewed = review();
+	it('reopens the same draft and operation after a snapshot round trip and replays one confirmed copy', () => {
+		const first = openOfflinePage(scope, cached, grant, now, local);
+		if (first.state !== 'offline') throw new Error('Expected an offline edit');
+		// Simulate a cold open. Neither grants nor server receipts come from the snapshot.
+		const restored: CachedPage = JSON.parse(JSON.stringify(first.page));
+		expect(restored).toStrictEqual(edited);
+		expect(openOfflinePage(scope, restored, null, now)).toStrictEqual(hidden);
+		const reopened = openOfflinePage(scope, restored, grant, now + 1);
+		if (reopened.state !== 'offline') throw new Error('Expected the restored draft');
+		const { page } = reopened;
+		const fork = reconnectPage(scope, page, checked);
+		if (fork.state !== 'conflict') throw new Error('Expected a review after reconnect');
+		const reviewed = fork.comparison;
+		expect(reviewed).toStrictEqual({ scope, base, local, remote });
 		const choice = { kind: 'keep-both', reviewed } as const;
-		const receipt = planned(choice);
-		expect(reconnectPage(scope, edited, { ...checked, receipt: 'unknown' }, choice))
+		const proposal = reconnectPage(scope, page, checked, choice);
+		if (proposal.state !== 'planned') throw new Error('Expected a copy proposal');
+		expect(proposal.write).toStrictEqual({
+			kind: 'create-copy', operationId: local.operationId, expectedRevision: remote.revision, body: local.body
+		});
+		expect(reconnectPage(scope, page, { ...checked, receipt: 'unknown' }, choice))
 			.toStrictEqual({ state: 'await-receipt', comparison: reviewed });
 		const newer = { ...remote, revision: 10, body: 'Later' };
-		const recheck = { ...checked, receipt, remote: newer };
+		const recheck = { ...checked, receipt: { ...proposal, ...copy }, remote: newer };
 		for (const retry of [choice, undefined]) {
-			expect(reconnectPage(scope, edited, recheck, retry))
-				.toStrictEqual({ state: 'replayed', comparison: { ...reviewed, remote: newer } });
+			expect(reconnectPage(scope, page, recheck, retry)).toStrictEqual({
+				state: 'replayed', comparison: { ...reviewed, remote: newer }, conflictCopyId: copy.conflictCopyId
+			});
 		}
-		expect(reconnectPage(scope, edited, recheck, { kind: 'keep-local', reviewed }).state)
+		expect(reconnectPage(scope, page, recheck, { kind: 'keep-local', reviewed }).state)
 			.toBe('operation-collision');
 		expect(reconnectPage(scope, { ...edited, local: { ...local, body: 'Replacement' } }, recheck).state)
 			.toBe('operation-collision');
+	});
+
+	it('never treats a copy proposal or a mismatched receipt as a commit or permission to write again', () => {
+		const choice = { kind: 'keep-both', reviewed: review() } as const;
+		const proposal = planned(choice);
+		for (const receipt of [
+			proposal, { ...proposal, ...copy, conflictCopyId: '' },
+			{ ...proposal, ...copy, currentRevision: 8 },
+			{ ...proposal, ...copy, write: { ...proposal.write, body: 'Unrelated' } }
+		]) {
+			for (const retry of [choice, undefined]) {
+				expect(reconnectPage(scope, edited, { ...checked, receipt }, retry))
+					.toStrictEqual({ state: 'operation-collision', comparison: choice.reviewed });
+			}
+		}
 	});
 
 	it('distinguishes a retry from a different merge with the same key', () => {

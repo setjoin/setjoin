@@ -121,10 +121,12 @@ export class NotesStore {
 				}
 			}
 			this.problem = t(key ? 'notes.unknown' : 'notes.failed');
-			this.retry = () => {
+			const retry = () => {
+				if (this.retry !== retry || signal.aborted) return;
 				this.retry = undefined;
 				void this.run(action, key);
 			};
+			this.retry = retry;
 		}
 	}
 

@@ -1,4 +1,5 @@
 import type { NoteSource } from './dualEndpointSync';
+import { validConflictCopy, type ConflictCopy } from './types';
 
 // Stage 0. A body contains only this source's text. Mail excerpts are separate
 // read-only sources and must go through their own access check.
@@ -33,7 +34,7 @@ type Write = Readonly<{
 	body: string;
 }>;
 
-type Receipt = Readonly<{ comparison: Comparison; write: Write }>;
+type Receipt = Readonly<{ comparison: Comparison; write: Write } & Partial<ConflictCopy>>;
 
 // The receipt lookup is scoped to this page and draft operation. Only a
 // confirmed commit can supply a receipt. Null means confirmed absent.
@@ -136,10 +137,14 @@ function plan(comparison: Comparison, choice?: Resolution): Write | null {
 function matchesReceipt(current: Comparison, receipt: Receipt, choice?: Resolution): boolean {
 	const { comparison, write } = receipt;
 	// A retry can see a newer head, including the result of its own write.
-	if (!comparison?.remote || !validVersion(comparison.remote)
+	if (!comparison?.scope || !comparison.base || !comparison.local || !comparison.remote || !validVersion(comparison.remote)
 		|| !atOrBefore(current.base, comparison.remote) || !atOrBefore(comparison.remote, current.remote)
 		|| !sameDraft(current, comparison) || write?.operationId !== current.local.operationId
 		|| write.expectedRevision !== comparison.remote.revision || typeof write.body !== 'string') return false;
+	if (write.kind === 'create-copy') {
+		if (!validConflictCopy(receipt, current.scope.itemId, current.base.revision)
+			|| receipt.currentRevision !== write.expectedRevision) return false;
+	} else if (receipt.conflictCopyId !== undefined || receipt.conflictCopyRevision !== undefined) return false;
 	if (!choice && comparison.base.revision !== comparison.remote.revision) {
 		// A previously resolved conflict can be reopened without the original
 		// choice. A separate copy must still contain the exact offline draft.
@@ -174,9 +179,14 @@ export function reconnectPage(
 	if (receipt === 'unknown' || receipt === undefined) {
 		return Object.freeze({ state: 'await-receipt', comparison } as const);
 	}
-	if (receipt) {
-		const state = matchesReceipt(comparison, receipt, choice) ? 'replayed' : 'operation-collision';
-		return Object.freeze({ state, comparison } as const);
+	if (receipt !== null) {
+		if (!matchesReceipt(comparison, receipt, choice)) {
+			return Object.freeze({ state: 'operation-collision', comparison } as const);
+		}
+		if (receipt.write.kind === 'create-copy') {
+			return Object.freeze({ state: 'replayed', comparison, conflictCopyId: receipt.conflictCopyId } as const);
+		}
+		return Object.freeze({ state: 'replayed', comparison } as const);
 	}
 	if (!choice && (local.body === remote.body || local.body === base.body)) {
 		return Object.freeze({ state: 'no-change', comparison } as const);
