@@ -118,6 +118,14 @@ fn validate_kind(kind: &str, spec: &BTreeMap<String, Box<RawValue>>) -> Result<(
                 );
             }
             validate_endpoint(spec.get("endpoint"))?;
+            for name in ["bindDN", "userFilter", "groupFilter"] {
+                if spec
+                    .get(name)
+                    .is_some_and(|raw| serde_json::from_str::<Option<String>>(raw.get()).is_err())
+                {
+                    return Err(format!("identity source spec.{name} must be text or null"));
+                }
+            }
         }
         "saml" => {
             text("registrationKey", 255)?;
