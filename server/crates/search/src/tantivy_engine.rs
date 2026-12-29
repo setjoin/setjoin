@@ -295,6 +295,14 @@ fn build_schema() -> (Schema, SearchFields) {
     (builder.build(), fields)
 }
 
+#[derive(Default)]
+struct EpochReaders {
+    count: usize,
+    cleanup_on_drop: bool,
+}
+
+type ActiveEpochs = Arc<Mutex<HashMap<u64, EpochReaders>>>;
+
 /// An immutable, atomically published `(reader, generation, epoch)` snapshot.
 ///
 /// When superseded by an epoch swap, `cleanup_on_drop` is armed so the old epoch
@@ -305,13 +313,16 @@ pub(crate) struct LoadedEpoch {
     reader: IndexReader,
     fields: SearchFields,
     epoch_dir: PathBuf,
-    cleanup_on_drop: AtomicBool,
-    active_epochs: Arc<Mutex<HashMap<u64, usize>>>,
+    active_epochs: ActiveEpochs,
 }
 
 impl LoadedEpoch {
     fn mark_for_cleanup(&self) {
-        self.cleanup_on_drop.store(true, Ordering::Release);
+        if let Ok(mut map) = self.active_epochs.lock() {
+            if let Some(readers) = map.get_mut(&self.manifest.epoch) {
+                readers.cleanup_on_drop = true;
+            }
+        }
     }
 }
 
@@ -319,11 +330,11 @@ impl Drop for LoadedEpoch {
     fn drop(&mut self) {
         let mut should_remove = false;
         if let Ok(mut map) = self.active_epochs.lock() {
-            if let Some(count) = map.get_mut(&self.manifest.epoch) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
+            if let Some(readers) = map.get_mut(&self.manifest.epoch) {
+                readers.count = readers.count.saturating_sub(1);
+                if readers.count == 0 {
+                    should_remove = readers.cleanup_on_drop;
                     map.remove(&self.manifest.epoch);
-                    should_remove = self.cleanup_on_drop.load(Ordering::Acquire);
                 }
             }
         }
@@ -337,7 +348,7 @@ struct SharedState {
     config: SearchConfig,
     read_only: bool,
     loaded: ArcSwap<Option<LoadedEpoch>>,
-    active_epochs: Arc<Mutex<HashMap<u64, usize>>>,
+    active_epochs: ActiveEpochs,
     health_error: Mutex<Option<String>>,
     write_mutex: Mutex<()>,
     search_semaphore: Arc<Semaphore>,
@@ -462,17 +473,13 @@ impl TantivySearchEngine {
     /// Reload a newer epoch or a purge published within the current epoch.
     pub fn reload_if_disk_epoch_advanced(&self) -> Result<bool, SearchError> {
         let disk = self.state.read_disk_manifest_checked()?;
+        self.reload_from_observation(disk.as_ref())
+    }
+
+    fn reload_from_observation(&self, disk: Option<&EpochManifest>) -> Result<bool, SearchError> {
         let snapshot = self.state.loaded.load();
         let loaded = snapshot.as_ref().as_ref();
-        let Some(disk) = disk else {
-            if loaded.is_some() {
-                return Err(SearchError::Unavailable(
-                    "search manifest CURRENT missing".to_owned(),
-                ));
-            }
-            return Ok(false);
-        };
-        if loaded.is_some_and(|old| old.manifest.rebuild_fence() == disk.rebuild_fence()) {
+        if loaded.map(|e| e.manifest.rebuild_fence()) == disk.map(EpochManifest::rebuild_fence) {
             return Ok(false);
         }
         drop(snapshot);
@@ -858,10 +865,7 @@ impl SharedState {
             let in_use = self
                 .active_epochs
                 .lock()
-                .ok()
-                .and_then(|m| m.get(&num).copied())
-                .unwrap_or(0)
-                > 0;
+                .map_or(true, |m| m.contains_key(&num));
             if !in_use
                 && num != active_epoch
                 && Some(num) != previous_epoch
@@ -1165,10 +1169,7 @@ impl SharedState {
             let in_use = self
                 .active_epochs
                 .lock()
-                .ok()
-                .and_then(|m| m.get(&num).copied())
-                .unwrap_or(0)
-                > 0;
+                .map_or(true, |m| m.contains_key(&num));
             if !in_use && fs::remove_dir_all(&path).is_ok() {
                 removed += 1;
             }
@@ -1523,10 +1524,7 @@ impl SharedState {
             let in_use = self
                 .active_epochs
                 .lock()
-                .ok()
-                .and_then(|m| m.get(&num).copied())
-                .unwrap_or(0)
-                > 0;
+                .map_or(true, |m| m.contains_key(&num));
             if in_use {
                 return Err(SearchError::Unavailable(format!(
                     "stale search epoch v{num:06} still pinned by active reader during lawful purge compaction"
@@ -1878,7 +1876,7 @@ fn open_loaded_epoch(
     epoch_dir: &Path,
     manifest: EpochManifest,
     zh_dict_path: Option<PathBuf>,
-    active_epochs: Arc<Mutex<HashMap<u64, usize>>>,
+    active_epochs: ActiveEpochs,
 ) -> Result<LoadedEpoch, SearchError> {
     open_loaded_epoch_with_mode(epoch_dir, manifest, zh_dict_path, active_epochs, false)
 }
@@ -1887,7 +1885,7 @@ fn open_loaded_epoch_with_mode(
     epoch_dir: &Path,
     manifest: EpochManifest,
     zh_dict_path: Option<PathBuf>,
-    active_epochs: Arc<Mutex<HashMap<u64, usize>>>,
+    active_epochs: ActiveEpochs,
     read_only: bool,
 ) -> Result<LoadedEpoch, SearchError> {
     if !epoch_dir.is_dir() {
@@ -1952,7 +1950,7 @@ fn open_loaded_epoch_with_mode(
     let _ = reader.searcher().num_docs();
 
     if let Ok(mut map) = active_epochs.lock() {
-        *map.entry(manifest.epoch).or_insert(0) += 1;
+        map.entry(manifest.epoch).or_default().count += 1;
     }
 
     Ok(LoadedEpoch {
@@ -1961,7 +1959,6 @@ fn open_loaded_epoch_with_mode(
         reader,
         fields,
         epoch_dir: epoch_dir.to_path_buf(),
-        cleanup_on_drop: AtomicBool::new(false),
         active_epochs,
     })
 }
@@ -2235,6 +2232,50 @@ impl SearchIndexer for TantivySearchEngine {
 mod tests {
     use super::*;
     use crate::{DocCorpus, NormalizedQuery, ScopeHint, SearchVisibility};
+
+    #[test]
+    fn missing_current_is_rechecked_after_initial_publication() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        assert!(!engine.reload_if_disk_epoch_advanced().expect("empty index"));
+        let observed = engine.state.read_disk_manifest_checked().expect("read");
+        assert!(observed.is_none());
+
+        // Publish between the first disk read and the reader's ArcSwap load.
+        engine.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let published = engine.state.loaded.load_full();
+        assert!(!engine
+            .reload_from_observation(observed.as_ref())
+            .expect("concurrent publication"));
+        assert!(Arc::ptr_eq(&published, &engine.state.loaded.load_full()));
+
+        fs::remove_file(engine.current_manifest_path()).expect("remove CURRENT");
+        assert!(matches!(
+            engine.reload_if_disk_epoch_advanced(),
+            Err(SearchError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn last_reader_of_an_earlier_generation_cleans_up_the_retired_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let first = engine.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let pinned = engine.load_snapshot();
+        assert!(pinned.is_some());
+        engine.state.commit_generation_sync(None).expect("advance");
+        let next = engine.rebuild_epoch(&[], 3, None).expect("replace epoch");
+        assert!(engine.epoch_dir_path(first.epoch).is_dir());
+        drop(pinned);
+        assert!(!engine.epoch_dir_path(first.epoch).exists());
+        assert!(engine.epoch_dir_path(next.epoch).is_dir());
+    }
 
     #[test]
     fn queued_reload_reuses_the_already_published_reader() {

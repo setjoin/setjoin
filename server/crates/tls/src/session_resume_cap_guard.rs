@@ -269,6 +269,7 @@ impl<C: Checks> Guard<C> {
             .ok_or(Denial::InvalidClock)?;
         if elapsed >= i64::from(ticket.lifetime_ms) {
             ticket.terminal = Some(Denial::Expired);
+            self.last_now_ms = now_ms;
             return Err(Denial::Expired);
         }
         let elapsed = u32::try_from(elapsed).map_err(|_| Denial::InvalidClock)?;
@@ -667,6 +668,34 @@ mod tests {
                 Err(Denial::Expired)
             );
         }
+    }
+
+    #[test]
+    fn server_expiry_prevents_clock_rollback_for_sibling_tickets() {
+        let mut guard = issued();
+        let sibling = Binding {
+            ticket_id_sha256: [2; 32],
+            ..ID
+        };
+        guard.issue(sibling, PARAMS, 100).unwrap();
+        assert_eq!(
+            guard.authorize(&ID, GOOD, 2100, age(2000), Data::OneRtt),
+            Err(Denial::Expired)
+        );
+        assert_eq!(
+            guard.authorize(&sibling, GOOD, 2099, age(1999), Data::OneRtt),
+            Err(Denial::InvalidClock)
+        );
+        let fresh = Binding {
+            ticket_id_sha256: [3; 32],
+            ..ID
+        };
+        assert_eq!(guard.issue(fresh, PARAMS, 2099), Err(Denial::InvalidClock));
+        assert_eq!(
+            guard.authorize(&sibling, GOOD, 2100, age(2000), Data::OneRtt),
+            Err(Denial::Expired)
+        );
+        assert_eq!(guard.issue(fresh, PARAMS, 2100), Ok(()));
     }
 
     #[test]

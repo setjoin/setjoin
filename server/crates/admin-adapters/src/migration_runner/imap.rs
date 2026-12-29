@@ -320,13 +320,22 @@ impl Conn {
                 .and_then(|open| {
                     let digits = &line[open + 1..line.len() - 1];
                     let digits = digits.strip_suffix(b"+").unwrap_or(digits);
-                    std::str::from_utf8(digits)
-                        .ok()?
-                        .parse::<usize>()
-                        .ok()
-                        .map(|n| (open, n))
+                    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    let n = std::str::from_utf8(digits).ok()?.parse::<usize>();
+                    Some((open, n.unwrap_or(usize::MAX)))
                 });
             match literal {
+                Some((_, n)) if n > MAX_MESSAGE => {
+                    // An unread literal leaves the stream out of frame.
+                    self.io = Box::new(Closed);
+                    self.buf.clear();
+                    return Err(format!(
+                        "RFC822 message exceeds the {} MiB migration cap",
+                        MAX_MESSAGE >> 20
+                    ));
+                }
                 Some((open, n)) => {
                     line.truncate(open);
                     segs.push(Seg::Text(line));
@@ -925,7 +934,7 @@ impl ImapConnector {
                 let Some(Token::Atom(sequence)) = p.value() else {
                     continue;
                 };
-                if !sequence.bytes().all(|b| b.is_ascii_digit()) {
+                if !matches!(sequence.bytes().next(), Some(b'0'..=b'9' | b'+' | b'-')) {
                     continue;
                 }
                 let Some(Token::Atom(kind)) = p.value() else {
@@ -1027,11 +1036,15 @@ impl ImapConnector {
 }
 
 async fn greeting(conn: &mut Conn) -> Result<(), String> {
-    match tokio::time::timeout(COMMAND_DEADLINE, conn.response()).await {
-        Ok(Ok(Response::Untagged(_))) => Ok(()),
-        Ok(Ok(_)) => Err("unexpected greeting".into()),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err("i/o timeout".into()),
+    let line = timed(conn.line()).await?;
+    let status = line
+        .strip_prefix(b"* ")
+        .and_then(|rest| rest.split(|&b| b == b' ').next())
+        .unwrap_or_default();
+    if status.eq_ignore_ascii_case(b"OK") || status.eq_ignore_ascii_case(b"PREAUTH") {
+        Ok(())
+    } else {
+        Err("unexpected greeting".into())
     }
 }
 
@@ -1204,6 +1217,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn greeting_requires_a_positive_status() -> Result<(), String> {
+        for (line, accepted) in [
+            ("* ok ready", true),
+            ("* PREAUTH ready", true),
+            ("* BYE unavailable", false),
+            ("* 1 EXISTS", false),
+            ("* OKAY ready", false),
+            ("a1 OK ready", false),
+        ] {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let mut conn = Conn::new(Box::new(client));
+            peer.write_all(format!("{line}\r\n").as_bytes())
+                .await
+                .map_err(io_error)?;
+            assert_eq!(greeting(&mut conn).await.is_ok(), accepted, "{line}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_literal_is_rejected_before_reading_the_payload() -> Result<(), String> {
+        for size in [(MAX_MESSAGE + 1).to_string(), "18446744073709551616".into()] {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let mut conn = Conn::new(Box::new(client));
+            let header = format!("* 1 FETCH (UID 1 RFC822 {{{size}}}\r\n");
+            peer.write_all(header.as_bytes()).await.map_err(io_error)?;
+            peer.shutdown().await.map_err(io_error)?;
+            assert!(matches!(
+                conn.response().await,
+                Err(error) if error == "RFC822 message exceeds the 64 MiB migration cap"
+            ));
+            assert!(matches!(
+                conn.command("NOOP").await,
+                Err(error) if error == "write: broken pipe"
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invalid_fetch_never_advances_the_uid_range() {
         let invalid_fields = [
             r#"UID 4294967297 RFC822 "bad""#,
@@ -1222,7 +1275,8 @@ mod tests {
             r#"UID 1 RFC822 "bad") (UID 2"#,
             "UID 1 RFC822 NIL",
         ];
-        let invalid_sequences = ["0", "01", "4294967296"].map(|n| (n, r#"UID 1 RFC822 "bad""#));
+        let invalid_sequences =
+            ["0", "01", "4294967296", "-1", "+1", "1a"].map(|n| (n, r#"UID 1 RFC822 "bad""#));
         for (sequence, fields) in invalid_fields
             .into_iter()
             .map(|fields| ("1", fields))

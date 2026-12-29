@@ -521,17 +521,9 @@ impl ScheduleRunner {
             }
         }
 
-        // Cooperative drain of already-claimed tasks; if supervisor triggers
-        // abort_inflight at T0+25s, abort remaining tasks so supervisor's safe
-        // lease release can hand them off immediately.
-        tokio::select! {
-            biased;
-            _ = join_schedules(&mut in_flight, &mut result) => {}
-            _ = ctx.abort_inflight.cancelled() => {
-                in_flight.abort_all();
-                join_schedules(&mut in_flight, &mut result).await;
-            }
-        }
+        // Let each task handle abort_inflight at its commit fence. Only the
+        // supervisor can force an abort and suppress shutdown lease release.
+        join_schedules(&mut in_flight, &mut result).await;
         result
     }
 }
@@ -589,9 +581,18 @@ impl LeaseCancellation {
         self.state.load(Ordering::Acquire) == Self::COMMITTING
     }
 
+    async fn owner_abort_before_commit(&self, abort: &CancellationToken) {
+        abort.cancelled().await;
+        if self.committing() {
+            // Owner DDL commits separately from schedule completion. Keep
+            // polling the bounded transaction for its actual outcome.
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn commit(&self, tx: WorkerTx) -> Result<AtomicSqlOutcome, StatementFailure> {
         if !self.transition(Self::COMMITTING) {
-            tx.rollback().await?;
+            let _ = tx.rollback().await;
             return Ok(AtomicSqlOutcome::LeaseLost);
         }
         self.commit_result(tx.commit().await)
@@ -792,12 +793,9 @@ async fn run_claimed_task(
             let exec_res = tokio::select! {
                 biased;
                 _ = local_cancel.token.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
-                _ = ctx.abort_inflight.cancelled() => {
-                    if !local_cancel.committing() {
-                        hb_guard.stop().await;
-                        return Ok(());
-                    }
-                    Ok(AtomicSqlOutcome::Unconfirmed)
+                _ = local_cancel.owner_abort_before_commit(&ctx.abort_inflight) => {
+                    hb_guard.stop().await;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, async {
                     let mut tx = owner_pool
@@ -1178,6 +1176,28 @@ mod tests {
         ));
         lease.cancel();
         assert!(!lease.token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn owner_shutdown_checks_the_commit_fence_when_abort_arrives() {
+        let abort = CancellationToken::new();
+        let owner = LeaseCancellation::default();
+        let stop = owner.owner_abort_before_commit(&abort);
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+
+        assert!(owner.transition(LeaseCancellation::COMMITTING));
+        abort.cancel();
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(matches!(
+            owner.commit_result(Ok(())),
+            Ok(AtomicSqlOutcome::Completed)
+        ));
+
+        let running = LeaseCancellation::default();
+        let stop = running.owner_abort_before_commit(&abort);
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_ready());
     }
 
     #[test]

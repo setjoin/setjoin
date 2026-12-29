@@ -349,7 +349,10 @@ fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
             // instances for which only the seal chain was verified.
             for field in body.split(':') {
                 let field = field.trim_matches([' ', '\t']);
-                if field.is_empty() || !field.bytes().all(|b| b.is_ascii_graphic()) {
+                if field.is_empty()
+                    || !field.bytes().all(|b| b.is_ascii_graphic())
+                    || ARC_FIELDS.iter().any(|arc| field.eq_ignore_ascii_case(arc))
+                {
                     return Err(InvalidArc);
                 }
                 signed_from |= field.eq_ignore_ascii_case("From");
@@ -819,6 +822,10 @@ mod tests {
             ("h=subject:x-from", Err(InvalidArc)),
             ("h=from::subject", Err(InvalidArc)),
             ("H=subject; h=from", Err(InvalidArc)),
+            ("h=from : aRc-SeAl", Err(InvalidArc)),
+            ("h=ARC-Message-Signature:from", Err(InvalidArc)),
+            ("h=from:ARC-Authentication-Results:date", Err(InvalidArc)),
+            ("h=from:x-arc-seal", Ok(Trust::InternalRelayArc)),
             ("h=subject : FrOm : date", Ok(Trust::InternalRelayArc)),
         ] {
             let original = arc_set(1).replace("h=from", signed);
@@ -872,6 +879,7 @@ mod tests {
             arc_set(2).replace("cv=pass;", "cv=pass; cv=pass;"),
             arc_set(2).replace("cv=pass;", "cv=pass; h=from;"),
             arc_set(2).replace("cv=pass;", "cv=pass; d=other.example;"),
+            arc_set(2).replace("h=from", "h=from:arc-seal"),
             arc_set(2).replace("h=from", "h=from; h = subject"),
             arc_set(2).replace("h=from", "h=from; H = subject"),
             arc_set(2).replace("h=from", "h=from; bad key=value"),
