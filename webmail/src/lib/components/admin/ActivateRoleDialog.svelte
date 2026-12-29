@@ -45,9 +45,18 @@
 	}
 
 	// Reset when (re)opened for a role: default to the largest allowed preset.
+	let prevKey: number | undefined;
+	let generation = 0;
 	$effect(() => {
-		const allowed = DURATION_PRESETS.filter((p) => p <= role.policy.maxDurationMinutes);
-		selectedMinutes = allowed.length ? allowed[allowed.length - 1] : role.policy.maxDurationMinutes;
+		const key = role.roleGroupId;
+		if (key === prevKey && selectedMinutes <= max) return;
+		const allowed = DURATION_PRESETS.filter((p) => p <= max);
+		selectedMinutes = allowed.length ? allowed[allowed.length - 1] : max;
+		if (key === prevKey) return;
+		prevKey = key;
+		generation++;
+		submitting = false;
+		refreshing = false;
 		reason = '';
 		inlineError = '';
 		unconfirmed = false;
@@ -78,6 +87,7 @@
 			reasonEl?.focus();
 			return;
 		}
+		const request = generation;
 		submitting = true;
 		inlineError = '';
 		try {
@@ -86,7 +96,7 @@
 				selectedMinutes,
 				reason.trim() || undefined
 			);
-			if (disposed) return;
+			if (disposed || request !== generation) return;
 			if ('pendingApproval' in result) {
 				onActivated(result);
 				return;
@@ -102,16 +112,18 @@
 				refreshing = true;
 				await refreshSession();
 			}
-			if (!disposed) onActivated(result);
+			if (!disposed && request === generation) onActivated(result);
 		} catch (e) {
-			if (disposed) return;
+			if (disposed || request !== generation) return;
 			const status = getUnavailableStatus(e);
 			// A refused request can be corrected. A lost acknowledgement cannot be safely replayed.
 			unconfirmed = refreshing || (status !== 400 && status !== 403);
 			inlineError = unconfirmed ? t('admin.jit.activation_unconfirmed') : parseError(e).message;
 		} finally {
-			submitting = false;
-			refreshing = false;
+			if (request === generation) {
+				submitting = false;
+				refreshing = false;
+			}
 		}
 	}
 

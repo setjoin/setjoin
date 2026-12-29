@@ -18,6 +18,7 @@
 	// work users care about.
 	import { tick, onMount } from 'svelte';
 	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+	import { authGeneration } from '$lib/stores/auth';
 	import { chatStore, pendingKey, chatErrorMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import { COMMON_EMOJI } from './MessageRow.svelte';
@@ -103,6 +104,7 @@
 	// internally (Design H8: survives a channel switch and back; ThreadPane's
 	// composer is the SAME store, a different parentId).
 	let pendingKeyStr = $derived(pendingKey(channelId, parentId));
+	const draftKey = $derived(`${$authGeneration}:${pendingKeyStr}`);
 	let pending = $derived(chatStore.pendingAttachments[pendingKeyStr] ?? []);
 	let uploading = $derived(chatStore.attachmentsEnabled && pending.some((p) => p.status === 'hashing' || p.status === 'uploading'));
 	let hasReadyAttachment = $derived(chatStore.attachmentsEnabled && pending.some((p) => p.status === 'ready'));
@@ -224,7 +226,8 @@
 	let voiceClip = $derived(chatStore.attachmentsEnabled ? pending.find((p) => p.voiceDurationMs != null) : undefined);
 	let submitting = $state(false);
 	let micPending = $state(false);
-	let sendDisabled = $derived(disabled || submitting || uploading || recording || micPending || voiceClip?.status === 'failed');
+	let sendDisabled = $derived(disabled || submitting || uploading || recording || micPending || voiceClip?.status === 'failed'
+		|| (noAttachments && hasReadyAttachment));
 	let micRequest = 0;
 	let mediaRecorder: MediaRecorder | null = null;
 	let mediaStream: MediaStream | null = null;
@@ -234,13 +237,11 @@
 	let recordingStartedAt = 0;
 
 	// Permission and final audio events can arrive after a switch or teardown.
+	let prevRecordingKey: string | undefined;
 	$effect.pre(() => {
-		channelId;
-		parentId;
-		disabled;
-		noAttachments;
-		chatStore.attachmentsEnabled;
-		return cancelRecording;
+		const key = JSON.stringify([draftKey, disabled, noAttachments, chatStore.attachmentsEnabled]);
+		if (prevRecordingKey !== undefined && key !== prevRecordingKey) cancelRecording();
+		prevRecordingKey = key;
 	});
 
 	function pickMimeType(): string {
@@ -408,6 +409,10 @@
 
 	onMount(() => {
 		void chatStore.loadScheduled();
+		return () => {
+			draftScope++;
+			cancelRecording();
+		};
 	});
 
 	async function doSchedule(fireAtIso: string): Promise<void> {
@@ -472,10 +477,13 @@
 	// A reused composer starts a fresh draft for each channel and thread.
 	let lastTypingAt = 0;
 	let draftScope = 0;
+	let prevDraftKey: string | undefined;
 
 	$effect.pre(() => {
-		channelId;
-		parentId;
+		const key = draftKey;
+		if (key === prevDraftKey) return;
+		prevDraftKey = key;
+		draftScope++;
 		lastTypingAt = 0;
 		value = '';
 		mentions = [];
@@ -487,7 +495,6 @@
 		scheduleMenuOpen = false;
 		customScheduleOpen = false;
 		void tick().then(() => taEl?.focus());
-		return () => { draftScope++; };
 	});
 
 	function closeMentions(): void {
@@ -496,7 +503,10 @@
 		mentionCandidates = [];
 	}
 
+	let prevCanBroadcast: boolean | undefined;
 	$effect.pre(() => {
+		if (canBroadcast === prevCanBroadcast) return;
+		prevCanBroadcast = canBroadcast;
 		if (!canBroadcast) {
 			broadcast = null;
 			closeMentions();
@@ -750,7 +760,7 @@
 						<Icon name="FileText" size={16} />
 						<span class="composer__attachment-name">{p.name}</span>
 						<span class="composer__attachment-size">{formatBytes(p.size)}</span>
-						{#if !chatStore.attachmentsEnabled}
+						{#if !chatStore.attachmentsEnabled || noAttachments}
 							<span class="composer__attachment-error">{t('chat.attach.unavailable')}</span>
 						{:else if p.status === 'failed'}
 							<span class="composer__attachment-error">{p.error}</span>

@@ -91,6 +91,9 @@
 		if (original.some(({ field }) => !fields.includes(field))) {
 			return 'Source headers changed. Rebind the pivot table to its source.';
 		}
+		if (original.some(({ aggregation }) => !aggregations.includes(aggregation))) {
+			return 'This pivot table uses an unsupported aggregation.';
+		}
 		if (original.some(({ field }, index) => original.findIndex((item) => item.field === field) !== index)) {
 			return 'This builder supports one placement per field.';
 		}

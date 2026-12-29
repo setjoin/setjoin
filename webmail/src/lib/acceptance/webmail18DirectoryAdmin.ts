@@ -200,9 +200,11 @@ function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange
 	const { name, domain, proposedDomain, before, after } = change;
 	if (change.builtin || change.affectsActor || !name.trim() || domain === null || proposedDomain !== domain
 		|| !after.length || hasMissingEntry(operator.domains) || new SvelteSet(after).size !== after.length) return null;
-	const grant = operator.domains.find(d => inTenant(operator, d) && d.id === domain);
+	const grants = operator.domains.filter(d => inTenant(operator, d) && d.id === domain);
+	if (grants.length !== 1) return null;
+	const [grant] = grants;
 	// Both sides matter: replacing the list can silently remove a more privileged grant.
-	if (!grant || hasMissingEntry(grant.permissions) || hasMissingEntry(operator.permissions)
+	if (hasMissingEntry(grant.permissions) || hasMissingEntry(operator.permissions)
 		|| ![...before, ...after].every(p => validRef(p) && grant.permissions.includes(p)
 		&& operator.permissions.includes(p) && !['roles.manage', 'system.config', 'system.upgrade'].includes(p))) {
 		return null;

@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { SvelteDate } from 'svelte/reactivity';
+	import { get } from 'svelte/store';
 	import {
 		Dialog, Table, Button, Input, Select,
 		Badge, EmptyState, Spinner, showToast, IconButton,
@@ -9,6 +10,7 @@
 	} from '$lib/components/ui';
 	import { listIPRules, createIPRule, deleteIPRule, type IPRule, type IPRuleCreateRequest } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { parseError } from '$lib/errors';
 	import Icon from '$lib/components/Icon.svelte';
 
@@ -40,6 +42,7 @@
 	let saving = $state(false);
 	let formError = $state('');
 	let deleteConfirmId = $state<number | null>(null);
+	let confirmSession = get(jmapSession);
 	let deleting = $state(false);
 	const canWrite = $derived(hasPermission($adminPermissions, 'security.write'));
 	let loadGeneration = 0;
@@ -116,13 +119,15 @@
 			// Confirm — capture rule data before deletion for undo
 			const deletedRule = rules.find(r => r.id === id);
 			deleteConfirmId = null;
-			if (!deletedRule) return;
+			const session = get(jmapSession);
+			if (!deletedRule || !session || session !== confirmSession) return;
 			deleting = true;
 			try {
 				await deleteIPRule(id);
 				showToast(`IP rule deleted: ${deletedRule.cidr}`, {
 					actionLabel: 'Undo',
 					onAction: async () => {
+						if (get(jmapSession) !== session || !hasPermission(get(adminPermissions), 'security.write')) return;
 						try {
 							// Undo fidelity: recreate the rule exactly as it was —
 							// restoring expiresAt keeps a time-bounded rule from
@@ -148,6 +153,7 @@
 				deleting = false;
 			}
 		} else {
+			confirmSession = get(jmapSession);
 			deleteConfirmId = id;
 		}
 	}

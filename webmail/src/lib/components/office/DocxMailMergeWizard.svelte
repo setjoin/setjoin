@@ -105,8 +105,17 @@
 		label: !supported(item) ? `${item.name} · Unsupported source`
 			: item.format === 'xlsx' ? `${item.name} · XLSX · ${item.sheet}` : `${item.name} · CSV`
 	})));
+	const validHeaders = $derived.by(() => {
+		const names = new SvelteSet<string>();
+		for (const header of source?.headers ?? []) {
+			const name = header.toLowerCase();
+			if (!name.trim() || names.has(name)) return false;
+			names.add(name);
+		}
+		return true;
+	});
 	const columns = $derived([{ value: '', label: 'Choose a column' },
-		...(source?.headers ?? []).map(value => ({ value, label: value }))]);
+		...(validHeaders ? source?.headers ?? [] : []).map(value => ({ value, label: value }))]);
 
 	function matchColumn(name: string) {
 		return source?.headers.find(header => header.toLowerCase() === name.toLowerCase()) ?? '';
@@ -126,7 +135,7 @@
 		}
 		return true;
 	});
-	const mapped = $derived(!!source?.rows.length && supported(source) && validRowIndices && !!recipientColumn && mapping.every(Boolean));
+	const mapped = $derived(!!source?.rows.length && supported(source) && validHeaders && validRowIndices && !!recipientColumn && mapping.every(Boolean));
 
 	function setColumn(value: string, index?: number) {
 		if (locked || step !== 0) return;
@@ -385,6 +394,7 @@
 				</div>
 				{#if !supported(source)}<p role="alert">Choose a CSV file or an XLSX worksheet.</p>
 				{:else if !source.rows.length}<p role="alert">This source has no recipients.</p>
+				{:else if !validHeaders}<p role="alert">This source has blank or duplicate column names.</p>
 				{:else if !validRowIndices}<p role="alert">This source has invalid or duplicate row numbers.</p>
 				{:else if !mapped}<p>Choose a column for each field. Optional values may be blank.</p>{/if}
 			{/if}

@@ -44,10 +44,11 @@ function grantPreview(preset: 'viewer' | 'editor' = 'viewer', propagation: 'self
 }
 
 async function selectBob() {
-	render(NodeAccessDrawer, { node, onClose: vi.fn() });
+	const view = render(NodeAccessDrawer, { node, onClose: vi.fn() });
 	await fireEvent.click(await screen.findByRole('button', { name: 'Add people' }));
 	await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
 	await fireEvent.click(await screen.findByRole('button', { name: /Bob/ }));
+	return view;
 }
 
 describe('NodeAccessDrawer', () => {
@@ -91,6 +92,35 @@ describe('NodeAccessDrawer', () => {
 			expectedEpoch: '8', idempotencyKey: '00000000-0000-4000-8000-000000000001',
 		}));
 		expect(h.get).toHaveBeenCalledTimes(2);
+	});
+
+	it('preserves a pending grant review across a same-node metadata refresh', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof grantPreview>>();
+		h.preview.mockReturnValueOnce(pending.promise);
+		const view = await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await view.rerender({ node: { ...node, name: 'Revised.docx' } });
+		expect(h.get).toHaveBeenCalledOnce();
+		pending.resolve(grantPreview());
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grant access' }));
+		expect(h.grant).toHaveBeenCalledWith(12, expect.objectContaining({ subjectId: '23', expectedEpoch: '8' }));
+	});
+
+	it('requires an offered preset after a conflict withdraws the selected one', async () => {
+		h.get.mockResolvedValueOnce(detail()).mockResolvedValueOnce(detail({ epoch: '9', presets: ['viewer'] }));
+		h.preview.mockResolvedValueOnce(grantPreview('editor'));
+		h.grant.mockRejectedValueOnce(new DriveError({ status: 409, code: 'BZ254', detail: 'epoch conflict' }));
+		await selectBob();
+		await fireEvent.click(screen.getByRole('radio', { name: /Editor/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grant access' }));
+		const review = await screen.findByRole('button', { name: 'Review grant' });
+		expect(review).toBeDisabled();
+		expect(screen.queryByRole('radio', { name: /Editor/ })).toBeNull();
+		await fireEvent.click(screen.getByRole('radio', { name: /Viewer/ }));
+		expect(review).toBeEnabled();
+		await fireEvent.click(review);
+		expect(h.preview).toHaveBeenLastCalledWith(12, expect.objectContaining({ preset: 'viewer' }));
 	});
 
 	it('requires a fresh preview when the preset changes while review is pending', async () => {
@@ -347,6 +377,29 @@ describe('NodeAccessDrawer', () => {
 		expect(screen.queryByRole('button', { name: 'Request access' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Submit request' })).toBeNull();
 		expect(screen.queryByLabelText('Business reason')).toBeNull();
+	});
+
+	it('locks the submitted reason through preview and restores it after a failed request', async () => {
+		const preview = Promise.withResolvers<{ requestable: boolean }>();
+		const write = Promise.withResolvers<never>();
+		h.previewRequest.mockReturnValueOnce(preview.promise);
+		h.createRequest.mockReturnValueOnce(write.promise);
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		const toggle = await screen.findByRole('button', { name: 'Request access' });
+		await fireEvent.click(toggle);
+		const reason = screen.getByLabelText('Business reason');
+		await fireEvent.input(reason, { target: { value: 'Quarterly review' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Submit request' }));
+		expect(reason).toBeDisabled();
+		expect(toggle).toBeDisabled();
+		preview.resolve({ requestable: true });
+		await vi.waitFor(() => expect(h.createRequest).toHaveBeenCalledOnce());
+		expect(reason).toBeDisabled();
+		write.reject(new Error('offline'));
+		await screen.findByRole('alert');
+		expect(reason).toBeEnabled();
+		expect(reason).toHaveValue('Quarterly review');
+		expect(toggle).toBeEnabled();
 	});
 
 	it('previews and submits a bounded self download request', async () => {

@@ -177,14 +177,15 @@ export function simulateChange(
 ) {
 	const { operation, id, decision } = request;
 	const incomplete = hasMissingEntry(editor.rows);
-	const existing = incomplete ? undefined : editor.rows.find(row => row.id === id);
+	const [existing, duplicate] = incomplete ? [] : editor.rows.filter(row => row.id === id);
 	const target = operation === 'delete' ? existing : operation === 'undo' ? editor.undo : editor.draft;
 	const finish = (result: 'blocked' | 'confirm' | 'cancelled' | 'failed' | 'success', next = editor) =>
 		snapshot({
 			editor: next, operation, result, retry: result === 'failed',
 			kind: editor.kind, name: target ? nameOf(target) : '', id
 		});
-	if (incomplete || !target || target.kind !== editor.kind || target.id !== id || !editor.writable
+	if (incomplete || duplicate || (typeof id === 'number' && !Number.isSafeInteger(id))
+		|| !target || target.kind !== editor.kind || target.id !== id || !editor.writable
 		|| editor.phase === 'failed' || editor.phase === 'loading') return finish('blocked');
 	if (decision === 'cancel') return finish('cancelled');
 	if (operation === 'save') {

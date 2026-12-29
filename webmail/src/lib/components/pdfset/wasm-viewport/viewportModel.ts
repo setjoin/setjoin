@@ -72,7 +72,12 @@ function boundedTextLayer(runs: readonly TextRun[], tile: Tile): TextRun[] | nul
 
 function redactionBanner(audit: RedactionAudit | null | undefined): RedactionBanner {
 	if (audit == null) return { status: 'unverified', canDownloadOrExport: false };
-	if (audit.true_burn === true && audit.faux_redaction_count === 0
+	const fields = ['true_burn', 'faux_redaction_count', 'recoverable_text_count'];
+	const ownData = typeof audit === 'object' && !Array.isArray(audit) && fields.every(key => {
+		const field = Object.getOwnPropertyDescriptor(audit, key);
+		return field !== undefined && Object.hasOwn(field, 'value');
+	});
+	if (ownData && audit.true_burn === true && audit.faux_redaction_count === 0
 		&& audit.recoverable_text_count === 0) {
 		return { status: 'verified', canDownloadOrExport: true };
 	}

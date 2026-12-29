@@ -307,12 +307,13 @@ export function notificationClick(
 	if (inFlight.includes(id)) return report(items, 'in-flight');
 	if (hasMissingEntry(inFlight)) return report(items, 'invalid', null, link);
 	const accountId = discovery?.primaryAccounts?.[MAIL];
-	const account = accountId && discovery?.accounts?.[accountId];
+	const account = typeof accountId === 'string' ? discovery?.accounts?.[accountId] : undefined;
+	const mail = account?.accountCapabilities?.[MAIL];
 	if (!discovery || discovery.path !== webmail12.discovery || discovery.redirected !== false ||
 		(discovery.apiUrl !== '/jmap' && discovery.apiUrl !== origin + '/jmap') ||
-		!accountId || !/^[1-9]\d{0,18}$/.test(accountId) ||
+		typeof accountId !== 'string' || !/^[1-9]\d{0,18}$/.test(accountId) ||
 		(accountId.length === 19 && accountId > '9223372036854775807') ||
 		!account || account.isPersonal !== true || account.isReadOnly !== false ||
-		!account.accountCapabilities?.[MAIL]) return report(items, 'session-failed', null, link);
+		!mail || typeof mail !== 'object' || Array.isArray(mail)) return report(items, 'session-failed', null, link);
 	return move(items, { accountId, messageId: id }, null, receipt, link);
 }

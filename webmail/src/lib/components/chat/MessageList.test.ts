@@ -190,6 +190,29 @@ describe('MessageList', () => {
 		expect(screen.getByText('New messages ↓ (3)')).toBeTruthy();
 	});
 
+	it('marks the jump to latest even when the resized viewport no longer scrolls', async () => {
+		chatStore.activeChannelId = 1;
+		chatStore.conversations = [conv({ changeSeq: 2 })];
+		chatStore.messagesByChannel[1] = [msg()];
+		chatStore.setAtBottom(false);
+		render(MessageList, { channelId: 1 });
+		await tick();
+		chatStore.applyIncrementalReplay(1, { messages: [msg({ messageId: 2, seq: 2 })], cursor: 2 });
+		await tick();
+		const log = screen.getByTestId('message-list-scroll');
+		stubScrollMetrics(log, { clientHeight: 300, scrollTop: 0 });
+		const mark = vi.spyOn(chatStore, 'markReadDebounced');
+		try {
+			await fireEvent.click(screen.getByTestId('jump-pill'));
+			await tick();
+			expect(chatStore.atBottom).toBe(true);
+			expect(screen.queryByTestId('jump-pill')).toBeNull();
+			expect(mark).toHaveBeenCalledWith(1, 2);
+		} finally {
+			mark.mockRestore();
+		}
+	});
+
 	it('skips edited replies and removes both new-message cues when the last live arrival disappears', async () => {
 		chatStore.activeChannelId = 1;
 		chatStore.conversations = [conv({ lastReadSeq: 2 })];
@@ -211,6 +234,30 @@ describe('MessageList', () => {
 		expect(screen.getByTestId('msg-3')).toBeTruthy();
 		expect(screen.queryByTestId('jump-pill')).toBeNull();
 		expect(screen.queryByTestId('new-divider')).toBeNull();
+	});
+
+	it('blocks retry while the channel is read-only and keeps the failed send available to discard', async () => {
+		const retry = vi.spyOn(chatStore, 'retry');
+		try {
+			chatStore.conversations = [conv()];
+			chatStore.messagesByChannel[1] = [{ ...msg({ messageId: -1 }), status: 'failed', clientId: 'c1' }];
+			const view = render(MessageList, { channelId: 1 });
+			const button = screen.getByLabelText('Retry');
+			expect(button).toBeEnabled();
+			chatStore.conversations = [conv({ postPermission: 'admins' })];
+			await tick();
+			expect(button).toBeDisabled();
+			await view.rerender({ canModerate: true });
+			expect(button).toBeEnabled();
+			chatStore.conversations = [conv({ federatedRoomId: 'room@hub.test', federatedRoomRemoved: true })];
+			await tick();
+			expect(button).toBeDisabled();
+			await fireEvent.click(button);
+			expect(retry).not.toHaveBeenCalled();
+			expect(screen.getByLabelText('Discard')).toBeEnabled();
+		} finally {
+			retry.mockRestore();
+		}
 	});
 
 	it('never uses a failed send or its retry as a read divider or history cursor', async () => {

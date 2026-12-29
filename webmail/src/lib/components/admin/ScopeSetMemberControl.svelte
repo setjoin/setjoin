@@ -25,7 +25,8 @@
 </script>
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Tabs, Tooltip, Button, Input, Spinner, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -66,7 +67,7 @@
 	let activeTab = $state<SourceTab>('departments');
 
 	// ── Departments (reuse DepartmentTreePicker; resolve names via the tree) ──
-	let deptMap = $state<Map<number, { name: string; userCount: number }>>(new Map());
+	let deptMap = $state.raw(new SvelteMap<number, { name: string; userCount: number }>());
 	let deptTreeEmpty = $state(false);
 	let deptFetchFailed = $state(false);
 	// Bound to the embedded picker; an $effect lifts each pick into a chip then resets.
@@ -82,6 +83,11 @@
 	let peopleResults = $state<AdminUser[]>([]);
 	let peopleLoading = $state(false);
 	let peopleDebounce: ReturnType<typeof setTimeout> | null = null;
+	let searchGeneration = 0;
+	onDestroy(() => {
+		searchGeneration++;
+		if (peopleDebounce) clearTimeout(peopleDebounce);
+	});
 
 	// ── Rejection announcement (polite) ──
 	let announce = $state('');
@@ -95,7 +101,7 @@
 	onMount(() => {
 		void adminDeptTree()
 			.then((nodes) => {
-				const map = new Map<number, { name: string; userCount: number }>();
+				const map = new SvelteMap<number, { name: string; userCount: number }>();
 				const walk = (ns: TreeNode[]) => {
 					for (const n of ns) {
 						map.set(n.id, { name: n.name, userCount: n.userCount });
@@ -159,11 +165,12 @@
 	}
 
 	function addMember(m: ScopeChipMember) {
-		if (has(m.memberType, m.memberId)) return;
+		if (saving || has(m.memberType, m.memberId)) return;
 		members = [...members, m];
 	}
 
 	function removeMember(m: ScopeChipMember) {
+		if (saving) return;
 		members = members.filter((x) => !(x.memberType === m.memberType && x.memberId === m.memberId));
 		// Act-then-undo (reversible — DESIGN.md §6), not a confirm.
 		showToast(t('admin.scope_sets.member_removed', { name: m.name }), {
@@ -204,17 +211,20 @@
 
 	function onPeopleInput() {
 		if (peopleDebounce) clearTimeout(peopleDebounce);
-		peopleDebounce = setTimeout(() => void runPeopleSearch(), 250);
+		const request = ++searchGeneration;
+		peopleResults = [];
+		peopleLoading = true;
+		peopleDebounce = setTimeout(() => void runPeopleSearch(request), 250);
 	}
 
-	async function runPeopleSearch() {
-		peopleLoading = true;
+	async function runPeopleSearch(request: number) {
 		try {
-			peopleResults = await adminUserList(peopleQuery || undefined);
+			const results = await adminUserList(peopleQuery || undefined);
+			if (request === searchGeneration) peopleResults = results;
 		} catch {
-			peopleResults = [];
+			if (request === searchGeneration) peopleResults = [];
 		} finally {
-			peopleLoading = false;
+			if (request === searchGeneration) peopleLoading = false;
 		}
 	}
 
@@ -251,13 +261,13 @@
 		<span class="ssm-label-hint">— {t('admin.scope_sets.members_hint')}</span>
 	</span>
 
-	<div class="ssm-tabs">
+	<div class="ssm-tabs" inert={saving}>
 		<Tabs items={TABS} active={activeTab} onChange={(id: string) => (activeTab = id as SourceTab)} />
 	</div>
 
 	<!-- ── Departments tab ──────────────────────────────────────────────── -->
 	{#if activeTab === 'departments'}
-		<div class="ssm-pane">
+		<div class="ssm-pane" inert={saving}>
 			{#if deptTreeEmpty && !deptFetchFailed}
 				<div class="ssm-note ssm-note--info" role="note">
 					<span class="ssm-note-dot"></span>
@@ -305,7 +315,7 @@
 									</button>
 								</Tooltip>
 							{:else}
-								<Button variant="secondary" size="sm" disabled={added} onclick={() => addGroup(g)}>
+								<Button variant="secondary" size="sm" disabled={saving || added} onclick={() => addGroup(g)}>
 									{added ? t('admin.scope_sets.added') : t('admin.scope_sets.add')}
 								</Button>
 							{/if}
@@ -328,6 +338,7 @@
 				label={t('admin.scope_sets.people_search')}
 				placeholder={t('admin.scope_sets.people_search_placeholder')}
 				bind:value={peopleQuery}
+				disabled={saving}
 				oninput={onPeopleInput}
 			/>
 			{#if peopleLoading}
@@ -351,7 +362,7 @@
 									</button>
 								</Tooltip>
 							{:else}
-								<Button variant="secondary" size="sm" disabled={added} onclick={() => addPerson(u)}>
+								<Button variant="secondary" size="sm" disabled={saving || added} onclick={() => addPerson(u)}>
 									{added ? t('admin.scope_sets.added') : t('admin.scope_sets.add')}
 								</Button>
 							{/if}
@@ -382,6 +393,7 @@
 						<button
 							type="button"
 							class="ssm-chip-x"
+							disabled={saving}
 							aria-label={t('admin.scope_sets.remove_member', { name: m.name })}
 							onclick={() => removeMember(m)}
 						>

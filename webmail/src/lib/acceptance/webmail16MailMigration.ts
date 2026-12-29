@@ -296,6 +296,7 @@ type Pair = Readonly<{ sourceEmail: string; targetEmail: string }>;
 export function migrationCsv(
 	text: string, scope: CsvScope, existing: readonly Pair[], confirmation?: CsvScope
 ) {
+	if (hasMissingEntry(existing)) return Object.freeze({ ok: false, error: 'incomplete_targets' } as const);
 	const parsed = validateCsv(text, {
 		sourceType: scope.source, authMode: scope.authMode,
 		existingTargets: existing.map(({ sourceEmail, targetEmail }) => ({ sourceEmail, targetEmail }))

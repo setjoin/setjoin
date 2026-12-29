@@ -55,6 +55,20 @@ describe('XlsxChartInspector', () => {
 		expect(table).toHaveTextContent('1 · 8, 2 · 12, 5 · 10');
 	});
 
+	it.each([{ type: 'radar' }, { type: '' }, { legend: 'topRight' }])(
+		'withholds preview and save for unsupported settings %o until a supported chart arrives', async settings => {
+			const { chart, readRange, onSave, rerender } = setup(settings as Partial<XlsxChartConfig>);
+			expect(screen.getByRole('status')).toHaveTextContent('Unsupported chart type or legend position');
+			expect(screen.queryByRole('img')).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Save chart' })).toBeNull();
+			expect(readRange).not.toHaveBeenCalled();
+			expect(onSave).not.toHaveBeenCalled();
+			await rerender({ chart: { ...chart, type: 'column', legend: 'right' } });
+			expect(screen.getByRole('img')).toHaveAccessibleName(/Column chart/);
+			expect(button('Save chart')).toBeEnabled();
+		}
+	);
+
 	it('updates chart geometry, titles and legend without mutating the supplied chart', async () => {
 		const { chart, onSave } = setup();
 		const svg = screen.getByRole('img');

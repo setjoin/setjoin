@@ -320,6 +320,25 @@ describe('PPTX media and narration', () => {
 		expect(button('Save changes')).toBeDisabled();
 	});
 
+	it('keeps trim and caption edits across equivalent refreshes and a delayed save echo', async () => {
+		const { rerender, onSave } = setup();
+		await input(trim('start'), '1');
+		await fireEvent.click(button('Save changes'));
+		expect(await screen.findByText('Media changes saved.')).toBeInTheDocument();
+		await input(trim('start'), '2');
+		await fireEvent.click(button('Attach captions'));
+		await input(screen.getByRole('textbox', { name: 'WebVTT track' }), webvtt);
+		await rerender({ clips: [{ ...audio }, { ...video }] });
+		expect(screen.getByRole('textbox', { name: 'WebVTT track' })).toHaveValue(webvtt);
+		await rerender({ clips: [{ ...audio, startMs: 1000 }, { ...video }] });
+		await fireEvent.click(button('Apply captions'));
+		expect(trim('start')).toHaveValue(2);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenLastCalledWith(42, [
+			{ ...audio, startMs: 2000, captions: { language: 'en', webvtt } }, video
+		]);
+	});
+
 	it('keeps the save lock and uses the latest host clips when the save resolves', async () => {
 		const { rerender, onSave, onExport } = setup();
 		const save = Promise.withResolvers<void>();

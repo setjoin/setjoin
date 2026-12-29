@@ -15,7 +15,9 @@
 	// open appears without a second fetch. The seed only supplies which ids
 	// belong to this thread and their fallback content before the channel
 	// array catches up.
+	import { onDestroy } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
+	import { authGeneration } from '$lib/stores/auth';
 	import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
@@ -56,28 +58,37 @@
 
 	let seedRows = $state<StoreMessage[]>([]);
 	let loading = $state(true);
+	let prevKey: { scope: string; generation: number } | undefined;
+	onDestroy(() => { prevKey = undefined; });
 
 	$effect.pre(() => {
 		const pid = parentId;
 		const cid = channelId;
-		let current = true;
+		const key = { scope: `${cid}:${pid}`, generation: $authGeneration };
+		const sameThread = prevKey?.scope === key.scope;
+		if (sameThread && prevKey?.generation === key.generation) return;
+		prevKey = key;
 		seedRows = [];
+		if (sameThread) {
+			// Retire the previous login's selection without requesting it again.
+			loading = false;
+			return;
+		}
 		loading = true;
 		chatApi
 			.threadMessages(pid)
 			.then((rows) => {
-				if (!current) return;
+				if (prevKey !== key) return;
 				seedRows = rows
 					.filter((m) => m.channelId === cid && (m.messageId === pid || m.parentMessageId === pid))
 					.map((m) => ({ ...m, status: 'sent' as const }));
 			})
 			.catch(() => {
-				if (current) seedRows = [];
+				if (prevKey === key) seedRows = [];
 			})
 			.finally(() => {
-				if (current) loading = false;
+				if (prevKey === key) loading = false;
 			});
-		return () => { current = false; };
 	});
 
 	// Pillar C2 Task 7 — same signal MessageList derives, threaded to this

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { tick } from 'svelte';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import MessageRow, { sameGroup } from './MessageRow.svelte';
 import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 import type { ChatAttachment, ChatMessage } from '$lib/chat/api';
@@ -296,6 +296,24 @@ describe('MessageRow', () => {
 			await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
 		});
 
+		it('shares the edit and delete lock between timeline and thread until the request settles', async () => {
+			const request = Promise.withResolvers<void>();
+			chatStore.deleteMessage = vi.fn().mockReturnValueOnce(request.promise);
+			const timeline = render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			const thread = within(render(MessageRow, { ...baseProps, isMine: true, message: msg() }).container);
+			await fireEvent.click(within(timeline.container).getByLabelText('More actions'));
+			await fireEvent.click(within(timeline.container).getByText('Delete'));
+			await timeline.unmount();
+			await fireEvent.click(thread.getByLabelText('More actions'));
+			expect(thread.getByText('Edit')).toBeDisabled();
+			expect(thread.getByText('Delete')).toBeDisabled();
+			await fireEvent.click(thread.getByText('Delete'));
+			expect(chatStore.deleteMessage).toHaveBeenCalledExactlyOnceWith(1, 1);
+			request.reject(chatError('BZ161', 'access denied'));
+			await waitFor(() => expect(thread.getByText('Edit')).toBeEnabled());
+			expect(thread.getByText('Delete')).toBeEnabled();
+		});
+
 		it('blocks another delete or edit until a pending delete fails', async () => {
 			const request = Promise.withResolvers<void>();
 			chatStore.deleteMessage = vi.fn().mockReturnValueOnce(request.promise);
@@ -519,6 +537,11 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		await fireEvent.click(screen.getByText('Save message'));
 		await fireEvent.click(more);
 		expect(screen.getByText('Remove from saved')).toBeDisabled();
+		const thread = within(render(MessageRow, { ...baseProps, message: msg(), canModerate: true }).container);
+		await fireEvent.click(thread.getByLabelText('More actions'));
+		expect(thread.getByText('Pin message')).toBeDisabled();
+		expect(thread.getByText('Save message')).toBeDisabled();
+		await fireEvent.click(thread.getByLabelText('More actions'));
 		pin.resolve({ pinned: true });
 		save.reject(chatError('BZ161', 'access denied'));
 		await waitFor(() => expect(screen.getByText('Save message')).toBeEnabled());

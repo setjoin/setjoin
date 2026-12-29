@@ -103,6 +103,11 @@ it('blocks a second reaction on the pending row and releases it after rollback a
 	expect(other).toBeDisabled();
 	expect(picker).toBeDisabled();
 	expect(picker).toHaveAttribute('aria-busy', 'true');
+	const duplicate = render(MessageList, { channelId: 7 });
+	const copy = within(duplicate.container);
+	expect(copy.getByRole('button', { name: '🎉 1' })).toBeDisabled();
+	expect(copy.getByRole('button', { name: 'Add a reaction' })).toBeDisabled();
+	await duplicate.unmount();
 	await fireEvent.click(pendingPill);
 	expect(toggle.mock.calls).toEqual([[71, '👍']]);
 

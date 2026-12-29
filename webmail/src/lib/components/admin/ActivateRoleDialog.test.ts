@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { SvelteDate } from 'svelte/reactivity';
 import { formatDate, setLocale } from '$lib/i18n';
 import type { MyRole } from '$lib/admin/client';
 
@@ -78,7 +79,7 @@ describe('ActivateRoleDialog', () => {
 	it('a tokenRefreshRequired response triggers the refresh path', async () => {
 		const fetchMock = vi.fn((url: string) =>
 			String(url).includes('/activate')
-				? okJson({ activatedUntil: new Date(Date.now() + 3_600_000).toISOString(), tokenRefreshRequired: true })
+				? okJson({ activatedUntil: new SvelteDate(Date.now() + 3_600_000).toISOString(), tokenRefreshRequired: true })
 				: okJson({})
 		);
 		vi.stubGlobal('fetch', fetchMock);
@@ -113,7 +114,7 @@ describe('ActivateRoleDialog', () => {
 	it.each(['invalid receipt', 'refresh failed'] as const)(
 		'keeps an unresolved activation out of the success path when %s', async (mode) => {
 			const body = mode === 'refresh failed'
-				? { activatedUntil: new Date(Date.now() + 3_600_000).toISOString(), tokenRefreshRequired: true }
+				? { activatedUntil: new SvelteDate(Date.now() + 3_600_000).toISOString(), tokenRefreshRequired: true }
 				: { pendingApproval: true, tokenRefreshRequired: true };
 			const request = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 200 }));
 			vi.stubGlobal('fetch', request);
@@ -153,6 +154,37 @@ describe('ActivateRoleDialog', () => {
 		expect(refreshSession).not.toHaveBeenCalled();
 	});
 
+	it('keeps the reason and unresolved activation locked across same-role refreshes', async () => {
+		const request = vi.fn().mockResolvedValue(Response.json({}, { status: 503 }));
+		vi.stubGlobal('fetch', request);
+		const props = { role: role(), onClose: vi.fn(), onActivated: vi.fn() };
+		const view = render(Dlg, { props });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Monthly review' } });
+		await view.rerender({ ...props, role: role() });
+		expect(screen.getByRole('textbox')).toHaveValue('Monthly review');
+		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+		await screen.findByRole('button', { name: 'Refresh' });
+		await view.rerender({ ...props, role: role({ maxDurationMinutes: 120 }) });
+		expect(screen.getByRole('textbox')).toHaveValue('Monthly review');
+		expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+		expect(screen.queryByRole('button', { name: 'Activate' })).toBeNull();
+		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it('ignores a late approval response after switching roles', async () => {
+		const pending = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(Response.json({}, { status: 503 })));
+		const props = { role: role(), onClose: vi.fn(), onActivated: vi.fn() };
+		const view = render(Dlg, { props });
+		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+		await view.rerender({ ...props, role: role({}, { roleGroupId: 8 }) });
+		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+		pending.resolve(Response.json({ status: 'pending_approval', pendingApproval: true }, { status: 202 }));
+		await screen.findByRole('button', { name: 'Refresh' });
+		expect(props.onActivated).not.toHaveBeenCalled();
+	});
+
 	it('only sends one request when activation is pressed twice before a response', async () => {
 		let finish!: (response: Response) => void;
 		const inFlight = new Promise<Response>((resolve) => { finish = resolve; });
@@ -164,7 +196,7 @@ describe('ActivateRoleDialog', () => {
 		activate.click();
 		activate.click();
 		await waitFor(() => expect(activate).toBeDisabled());
-		finish(new Response(JSON.stringify({ activatedUntil: new Date(Date.now() + 3_600_000).toISOString() })));
+		finish(new Response(JSON.stringify({ activatedUntil: new SvelteDate(Date.now() + 3_600_000).toISOString() })));
 		await waitFor(() => expect(onActivated).toHaveBeenCalledOnce());
 		expect(request).toHaveBeenCalledOnce();
 	});

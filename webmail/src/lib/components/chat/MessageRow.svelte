@@ -1,6 +1,14 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
+
+	// The timeline and thread can both render the same root.
+	const pendingMutations = new SvelteSet<string>();
+	const pendingReactions = new SvelteSet<string>();
+	const pendingPins = new SvelteSet<string>();
+	const pendingSaves = new SvelteSet<string>();
+
 	// A null author ID is shared by remote senders and system markers.
 	export const GROUP_WINDOW_MS = 5 * 60 * 1000;
 	export function sameGroup(prev: { authorId: number | null; createdAt: string } | undefined, cur: { authorId: number | null; createdAt: string }): boolean {
@@ -29,6 +37,7 @@
 	// (react/reply/pin/save/translate/edit/delete, read receipts).
 	import { chatStore, chatErrorMessage, chatErrorReason, type StoreMessage } from '$lib/chat/store.svelte';
 	import { renderChatMarkdown } from '$lib/chat/markdown';
+	import { authGeneration } from '$lib/stores/auth';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
@@ -75,11 +84,12 @@
 		onOpenThread?: (messageId: number) => void;
 	} = $props();
 
+	const rowKey = $derived(`${$authGeneration}:${channelId}:${message.messageId}`);
 	let editing = $state(false);
-	let mutationPending = $state(false);
+	const mutationPending = $derived(pendingMutations.has(rowKey));
 	let draft = $state('');
 	let reactPopoverOpen = $state(false);
-	let reactionPending = $state(false);
+	const reactionPending = $derived(pendingReactions.has(rowKey));
 	let moreOpen = $state(false);
 	let rootEl = $state<HTMLDivElement | undefined>();
 
@@ -102,21 +112,26 @@
 	// — admin-gating would make pin dead-on-arrival where users pin most.
 	// chatStore.conversations already carries `kind` (T5 envelope); no new
 	// prop needed to know it. ────────────────────────────────────────────
-	let convKind = $derived(chatStore.conversations.find((c) => c.channelId === channelId)?.kind ?? 'channel');
+	const conversation = $derived(chatStore.conversations.find((c) => c.channelId === channelId));
+	let convKind = $derived(conversation?.kind ?? 'channel');
+	const canRetry = $derived(isFailed && !!message.clientId && !conversation?.federatedRoomRemoved &&
+		!(convKind === 'channel' && conversation?.postPermission === 'admins' && !canModerate) &&
+		!(message.pendingAttachmentPayload?.length && (isFederatedRoom || !chatStore.attachmentsEnabled)));
 	let canPin = $derived(isLive && (convKind === 'channel' ? canModerate : true));
 	let canSave = $derived(isLive);
 	let canTranslate = $derived(isLive);
 	let hasOverflow = $derived(canPin || canSave || canTranslate || canEdit || canDelete);
 	let saved = $state(false);
-	let pinPending = $state(false);
-	let savePending = $state(false);
+	const pinPending = $derived(pendingPins.has(rowKey));
+	const savePending = $derived(pendingSaves.has(rowKey));
 
 	async function doTogglePin(): Promise<void> {
 		if (pinPending || !canPin) return;
 		moreOpen = false;
 		const rows = chatStore.messagesByChannel[channelId];
 		if (!rows) return;
-		pinPending = true;
+		const key = rowKey;
+		pendingPins.add(key);
 		const id = message.messageId;
 		const idx = rows.findIndex((r) => r.messageId === id);
 		const seq = rows[idx]?.seq;
@@ -135,14 +150,15 @@
 			// feedback. Toast instead, matching the standard chat error idiom.
 			showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
-			pinPending = false;
+			pendingPins.delete(key);
 		}
 	}
 
 	async function doToggleSave(): Promise<void> {
 		if (savePending || !canSave) return;
 		moreOpen = false;
-		savePending = true;
+		const key = rowKey;
+		pendingSaves.add(key);
 		const before = saved;
 		saved = !before;
 		try {
@@ -152,7 +168,7 @@
 			saved = before;
 			showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
-			savePending = false;
+			pendingSaves.delete(key);
 		}
 	}
 
@@ -393,7 +409,8 @@
 		const submitted = draft;
 		const body = submitted.trim();
 		if (!body) return;
-		mutationPending = true;
+		const key = rowKey;
+		pendingMutations.add(key);
 		// A4a Task 13: the store re-throws (chatStore.editMessage has no
 		// try/catch of its own) — a gxp channel's BZ193 used to leave the edit
 		// box just sitting there with no signal at all. The box now STAYS OPEN
@@ -404,7 +421,7 @@
 		} catch (err) {
 			showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
-			mutationPending = false;
+			pendingMutations.delete(key);
 		}
 	}
 
@@ -414,13 +431,14 @@
 
 	async function doDelete(): Promise<void> {
 		if (!canDelete || mutationPending) return;
-		mutationPending = true;
+		const key = rowKey;
+		pendingMutations.add(key);
 		try {
 			await chatStore.deleteMessage(channelId, message.messageId);
 		} catch (err) {
 			showToast(chatErrorMessage(err), { variant: 'danger' });
 		} finally {
-			mutationPending = false;
+			pendingMutations.delete(key);
 		}
 	}
 
@@ -452,7 +470,8 @@
 	async function react(emoji: string): Promise<void> {
 		// A rollback restores every reaction on this row, so other emoji must wait too.
 		if (!canReact || reactionPending) return;
-		reactionPending = true;
+		const key = rowKey;
+		pendingReactions.add(key);
 		reactPopoverOpen = false;
 		try {
 			await chatStore.toggleReaction(channelId, message.messageId, emoji);
@@ -463,12 +482,12 @@
 			const reason = err instanceof chatApi.ChatError ? chatErrorReason(err.code) : undefined;
 			showToast(reason ? `${guidance} ${reason}` : guidance, { variant: 'danger' });
 		} finally {
-			reactionPending = false;
+			pendingReactions.delete(key);
 		}
 	}
 
 	function retry(): void {
-		if (message.clientId) chatStore.retry(message.clientId);
+		if (canRetry && message.clientId) chatStore.retry(message.clientId);
 	}
 
 	function discard(): void {
@@ -697,7 +716,7 @@
 			{#if failedReason}
 				<span class="mrow__failed-reason">{failedReason}</span>
 			{/if}
-			<button type="button" class="mrow__btn" aria-label={t('common.retry')} onclick={retry}>
+			<button type="button" class="mrow__btn" aria-label={t('common.retry')} disabled={!canRetry} onclick={retry}>
 				<Icon name="RotateCcw" size={14} />
 				{t('common.retry')}
 			</button>

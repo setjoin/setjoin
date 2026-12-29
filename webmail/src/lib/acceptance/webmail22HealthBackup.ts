@@ -192,6 +192,10 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 	if (!validId(sequence) || sequence <= previous.sequence) return previous;
 	const validTime = Number.isFinite(instant(at));
 	if (!validTime && event.type !== 'accepted') {
+		if (previous.trackedId !== null && (event.type === 'poll-failed'
+			|| (event.type === 'poll' && event.row.id === previous.trackedId))) {
+			return Object.freeze({ ...previous, sequence, interrupted: true });
+		}
 		if (previous.state === 'restricted' || (event.type !== 'list' && event.type !== 'list-failed')) return previous;
 		return Object.freeze({ ...previous, sequence, state: 'failed' });
 	}
@@ -218,6 +222,8 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 	const byId = new SvelteMap(previous.rows.map(entry => [entry.row.id, entry.row] as const));
 	const invalid = ids.size !== incoming.length || incoming.some(row => {
 		if (row?.kind !== previous.kind || !validId(row.id)) return true;
+		if (!['running', 'completed', 'failed'].includes(row.status)
+			&& !(row.kind === 'backup' && row.status === 'pending')) return true;
 		const old = byId.get(row.id);
 		if (old && !active(old) && old.status !== row.status) return true;
 		if (old?.status === 'running' && row.status === 'pending') return true;

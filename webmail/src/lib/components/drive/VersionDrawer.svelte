@@ -271,15 +271,17 @@
 	let labelValue = $state('');
 	let labelBusy = $state(false);
 	let labelGeneration = 0;
+	let previousLabelKey: string | undefined;
 	$effect(() => {
-		void fileId;
-		void open;
-		void canWrite;
+		const key = JSON.stringify([fileId, open, canWrite]);
+		if (previousLabelKey === key) return;
+		previousLabelKey = key;
+		labelGeneration++;
 		addingLabelFor = null;
 		labelValue = '';
 		labelBusy = false;
-		return () => { labelGeneration++; };
 	});
+	$effect(() => () => { labelGeneration++; });
 
 	// ── H0: normalized file history ──────────────────────────────────────────
 	// History is deliberately additive.  The existing version/branch actions
@@ -427,16 +429,16 @@
 			if (isHistoryNotFound(e)) {
 				historyStatus = 'not-found';
 				historyError = '';
-			} else {
+			} else if (isUnauthorizedError(e) || isAccessLostError(e)) {
 				historyStatus = 'error';
-				if (isUnauthorizedError(e) || isAccessLostError(e)) {
-					historyItems = [];
-					historyError = t(editorErrorKey(e));
-					if (isUnauthorizedError(e)) onSessionExpired?.();
-					else onAccessLost?.(e);
-				} else {
-					historyError = t(editorErrorKey(e, 'drive.history.loadFailed'));
-				}
+				historyItems = [];
+				historyError = t(editorErrorKey(e));
+				if (isUnauthorizedError(e)) onSessionExpired?.();
+				else onAccessLost?.(e);
+			} else {
+				const status = (e as { status?: number } | null)?.status;
+				if (reset || (status != null && status >= 400 && status < 500)) historyStatus = 'error';
+				historyError = t(editorErrorKey(e, 'drive.history.loadFailed'));
 			}
 		} finally {
 			if (requestId === historyRequestId) historyLoadingMore = false;
@@ -559,7 +561,9 @@
 	}
 
 	async function removeVersionLabel(versionId: number, label: string, trigger: HTMLButtonElement): Promise<void> {
+		if (labelBusy) return;
 		const generation = labelGeneration;
+		labelBusy = true;
 		try {
 			await api.removeLabel(versionId, label);
 			if (generation !== labelGeneration) return;
@@ -570,6 +574,8 @@
 			onLabelsChanged?.();
 		} catch (e) {
 			if (generation === labelGeneration) reject('label-' + versionId, e);
+		} finally {
+			if (generation === labelGeneration) labelBusy = false;
 		}
 	}
 
@@ -759,6 +765,16 @@
 		{/if}
 
 		{#if historyStatus === 'ready'}
+			{#snippet historyPagination()}
+				{#if historyHasMore}
+					<Button variant="ghost" size="sm" onclick={loadMoreHistory} disabled={historyLoadingMore}>
+						{historyLoadingMore ? t('drive.history.loadingMore') : t('drive.history.loadMore')}
+					</Button>
+				{/if}
+				{#if historyError}
+					<p class="vd__history-error" role="alert">{historyError}</p>
+				{/if}
+			{/snippet}
 			<Tabs
 				items={historyTabs}
 				active={historyTab}
@@ -832,14 +848,7 @@
 						</ol>
 					{/if}
 
-					{#if historyHasMore}
-						<Button variant="ghost" size="sm" onclick={loadMoreHistory} disabled={historyLoadingMore}>
-							{historyLoadingMore ? t('drive.history.loadingMore') : t('drive.history.loadMore')}
-						</Button>
-					{/if}
-					{#if historyError}
-						<p class="vd__history-error" role="alert">{historyError}</p>
-					{/if}
+					{@render historyPagination()}
 				</section>
 			{:else}
 				<section class="vd__details" aria-label={t('drive.history.details.label')}>
@@ -880,6 +889,7 @@
 							{/each}
 						</ul>
 					{/if}
+					{@render historyPagination()}
 				</section>
 			{/if}
 		{:else if historyStatus === 'error'}
@@ -944,6 +954,7 @@
 												<button
 													type="button"
 													class="vd__label-remove"
+													aria-disabled={labelBusy}
 													aria-label={t('drive.label.remove', { label })}
 													aria-describedby={description('label-' + version.id)}
 													onclick={(event) => removeVersionLabel(version.id, label, event.currentTarget)}

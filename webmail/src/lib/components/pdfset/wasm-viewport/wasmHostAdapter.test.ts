@@ -172,6 +172,51 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(createWorker).toHaveBeenCalledOnce();
 	});
 
+	it('does not dispatch when reading the render extent revokes the channel', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		const bounds = new Proxy(extent, {
+			get(target, key) {
+				if (key === 'x') host.close();
+				return Reflect.get(target, key);
+			}
+		});
+		await expect(host.render(input, bounds, dispatch)).rejects.toThrow('Cancelled');
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Closed');
+	});
+
+	it('holds the render lock while reading the request', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		let nested!: ReturnType<typeof host.render>;
+		const request = new Proxy(input, {
+			get(target, key) {
+				if (key === 'page') nested = host.render(input, extent, dispatch);
+				return Reflect.get(target, key);
+			}
+		});
+		const pending = host.render(request, extent, dispatch);
+		await expect(nested).rejects.toThrow('Busy');
+		await expect(pending).resolves.toEqual({ sequence: 1, tile });
+		expect(dispatch).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
+	it('rejects an interaction if the channel closes while reading its point', async () => {
+		const host = createWasmHostAdapter(options);
+		const { sequence } = await host.render(input, extent, success);
+		const point = new Proxy(extent, {
+			get(target, key) {
+				if (key === 'x') host.close();
+				return Reflect.get(target, key);
+			}
+		});
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence, point })).toThrow('Closed');
+	});
+
 	it('stops a worker cancelled during startup before posting any message', async () => {
 		const host = createWasmHostAdapter(options);
 		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
@@ -183,6 +228,22 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(worker.postMessage).not.toHaveBeenCalled();
 		expect(worker.terminate).toHaveBeenCalledOnce();
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('withholds shared memory if worker startup reaches the deadline before the timer runs', async () => {
+		const host = createWasmHostAdapter(options);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const createWorker = () => {
+			clock.mockReturnValue(100 + options.budget.timeoutMs);
+			return worker;
+		};
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		await expect(pending).rejects.toThrow('Timeout');
+		expect(vi.getTimerCount()).toBe(0);
+		await expect(host.render(input, extent, success)).rejects.toThrow('Closed');
 	});
 
 	it('removes listeners and skips dispatch when cancelled during listener setup', async () => {

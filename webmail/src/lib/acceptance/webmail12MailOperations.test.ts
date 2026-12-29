@@ -309,6 +309,12 @@ describe('W12 T73 · synthetic notification archive', () => {
 			{ ...session, accounts: {} }, { ...session, primaryAccounts: { [capability]: '7' } },
 			{ ...session, accounts: { '42': { ...account, isReadOnly: true } } },
 			{ ...session, accounts: { '42': { ...account, accountCapabilities: {} } } },
+			{ ...session, primaryAccounts: { [capability]: 42 as unknown as string } },
+			...['false', []].map(value => ({
+				...session, accounts: { '42': { ...account, accountCapabilities: {
+					[capability]: value as unknown as Record<string, unknown>
+				} } }
+			})),
 		];
 		for (const discovery of failures) {
 			expect(archive(mail, discovery, archived)).toEqual({

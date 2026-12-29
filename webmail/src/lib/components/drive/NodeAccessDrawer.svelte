@@ -37,6 +37,7 @@
 	let searchGeneration = 0;
 	let accessRequestSeq = 0;
 	let nodeGen = 0;
+	const nodeId = $derived(node.id);
 	let lastNodeId: number | null = null;
 	let addPanelEl = $state<HTMLDivElement | null>(null);
 	let addTriggerWrapEl = $state<HTMLDivElement | null>(null);
@@ -45,9 +46,10 @@
 	// Each draft edit or access reload produces a new snapshot. Keep its
 	// identity through preview and confirmation, even if an edit is undone.
 	const grantDraft = $derived.by(() => {
-		if (!selected || !access?.canManage || !access.writesEnabled || access.nodeId !== String(node.id)) return null;
+		if (!selected || !access?.canManage || !access.writesEnabled || access.nodeId !== String(nodeId)
+			|| !access.presets.includes(preset)) return null;
 		return {
-			nodeId: node.id, spaceId: access.spaceId, expectedEpoch: access.epoch,
+			nodeId, spaceId: access.spaceId, expectedEpoch: access.epoch,
 			body: { subjectKind: selected.kind, subjectId: selected.id, preset, scope },
 		};
 	});
@@ -176,11 +178,9 @@
 	}
 
 	$effect(() => {
-		const currentId = node.id;
-		if (lastNodeId !== null && lastNodeId !== currentId) {
-			resetAllForNodeSwitch();
-		}
-		lastNodeId = currentId;
+		if (lastNodeId === nodeId) return;
+		if (lastNodeId !== null) resetAllForNodeSwitch();
+		lastNodeId = nodeId;
 		void load();
 	});
 	onDestroy(() => { nodeGen += 1; });
@@ -556,7 +556,7 @@
 			<section class="nad__section nad__actions">
 				<Button variant="ghost" onclick={() => (explainOpen = !explainOpen)}><Icon name="Info" size={14} />{t('drive.access.why')}</Button>
 				{#if access.canManage && access.writesEnabled}<Button variant="ghost" disabled={inheritanceBusy} onclick={() => previewInheritance(!(access?.inheritanceBroken ?? false))}><Icon name={access.inheritanceBroken ? 'ShieldCheck' : 'Shield'} size={14} />{access.inheritanceBroken ? t('drive.access.resumeInheritance') : t('drive.access.stopInheritance')}</Button>{/if}
-				{#if access.governanceEnabled && $user?.userId != null}<Button variant="ghost" onclick={() => { requestOpen = !requestOpen; mutationError = ''; }}><Icon name="Inbox" size={14} />{t('drive.access.request')}</Button>{/if}
+				{#if access.governanceEnabled && $user?.userId != null}<Button variant="ghost" disabled={requesting} onclick={() => { requestOpen = !requestOpen; mutationError = ''; }}><Icon name="Inbox" size={14} />{t('drive.access.request')}</Button>{/if}
 				{#if inheritanceError && inheritancePreview === null}
 					<div class="nad__inline-error" role="alert">
 						<p class="nad__error-text">{inheritanceError}</p>
@@ -564,7 +564,7 @@
 					</div>
 				{/if}
 				{#if explainOpen}<div class="nad-explain">{#if access.sources.length === 0}<p>{t('drive.access.noSource')}</p>{:else}<ul>{#each access.sources as source, i (`${source.capability}-${source.sourceKind}-${i}`)}<li><strong>{t(`drive.access.capability.${source.capability}`)}</strong><span>{t(`drive.access.source.${source.sourceKind}`)}</span></li>{/each}</ul>{/if}</div>{/if}
-				{#if requestOpen}<div class="nad-form"><p class="nad__request-summary">{t('drive.access.requestSummary', { name: node.name })}</p><Input label={t('drive.access.requestReason')} bind:value={requestReason} minlength={8} maxlength={1000} />{#if showRequestTooShort}<p class="nad__status" role="status">{t('drive.access.requestReasonTooShort')}</p>{/if}{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}<Button variant="primary" disabled={requesting || !reasonValid} onclick={submitRequest}>{requesting ? t('common.loading') : t('drive.access.submitRequest')}</Button></div>{/if}
+				{#if requestOpen}<div class="nad-form"><p class="nad__request-summary">{t('drive.access.requestSummary', { name: node.name })}</p><Input label={t('drive.access.requestReason')} bind:value={requestReason} disabled={requesting} minlength={8} maxlength={1000} />{#if showRequestTooShort}<p class="nad__status" role="status">{t('drive.access.requestReasonTooShort')}</p>{/if}{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}<Button variant="primary" disabled={requesting || !reasonValid} onclick={submitRequest}>{requesting ? t('common.loading') : t('drive.access.submitRequest')}</Button></div>{/if}
 			</section>
 		</div>
 	{/if}

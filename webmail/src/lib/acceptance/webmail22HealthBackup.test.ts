@@ -144,6 +144,30 @@ describe('T59 and T64 – run receipts', () => {
 		}
 	});
 
+	it('keeps a newer malformed poll from letting an older completion release the start lock', () => {
+		const running = receiveRuns(emptyRuns('scan'), 1, first, { type: 'list', rows: [scan] });
+		const completed = { type: 'poll', row: { ...scan, status: 'completed' } } as const;
+		for (const event of [{ type: 'poll', row: scan }, { type: 'poll-failed' }] as const) {
+			const interrupted = receiveRuns(running, 3, '2024-06-15T17:00:25', event);
+			expect(runView(interrupted, null, true, context)).toMatchObject({
+				pollId: scan.id, interrupted: true, recheck: true, canStart: false
+			});
+			expect(receiveRuns(interrupted, 2, later, completed)).toBe(interrupted);
+			expect(runView(receiveRuns(interrupted, 4, later, completed), null, true, context).canStart).toBe(true);
+		}
+	});
+
+	it('does not treat an unknown backup status as a terminal result', () => {
+		const running = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [backup] });
+		const row = { ...backup, status: 'unknown' } as unknown as typeof backup;
+		for (const event of [{ type: 'list', rows: [row] }, { type: 'poll', row }] as const) {
+			const next = receiveRuns(running, 2, later, event);
+			expect(runView(next, null, true, context)).toMatchObject({
+				pollId: backup.id, current: { status: 'running' }, recheck: true, canStart: false
+			});
+		}
+	});
+
 	it('keeps cluster retries independent and requires a successful empty list', () => {
 		const initial = emptyRuns('scan');
 		const failed = receiveRuns(initial, 1, first, { type: 'list-failed' });
