@@ -63,6 +63,13 @@ complete server audit of one rewritten revision, matching burns, zero faux
 redactions and zero recoverable text. Surviving probes in the PDF, extracted
 text or decoded objects block approval. The guard performs no storage writes.
 
+The redaction guard reads each stream to its declared byte length and checks
+the delimited `endstream` there, allowing one intervening line ending. A text
+literal inside the stream may contain that word. Ambiguous closing lines and
+invalid extents fail. An indirect `/Length` must resolve to a unique standalone
+integer object with the matching generation, even for forward references.
+At most 65,536 indirect stream lengths may await confirmation.
+
 ## [COM add-in comparison (I12 Stage A, #1125)](OFFICE.md#com-add-in-comparison-i12-stage-a-1125)
 
 ## [PdfSet sidecar (P01)](OFFICE.md#pdfset-sidecar-p01)

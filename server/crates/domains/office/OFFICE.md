@@ -41,7 +41,13 @@ After every edit or combine, the service checks the returned path against
 the admitted path and reopens the file for bounded P01 admission. Only a
 `SafeEditable` PDF without signature markers passes. Missing, rejected,
 read-only or signature-marked output fails with `MalformedOutput`. Oversized
-output fails with `OutputLimitExceeded`. Raster renders skip PDF admission.
+output fails with `OutputLimitExceeded`.
+
+For every renderer, the service requires the exact requested path and
+rechecks the canonical path under the work root after dispatch. The new
+file must be regular, nonempty and within the service's `max_bytes`.
+CLI renders must also meet the CLI file limit. This check skips PDF
+admission and does not decode or verify pixels.
 
 `PdfcraftCliSidecar` clears the inherited environment and requires a
 configured executable. It limits captured stdout (`max_stdout_bytes`, 64 KiB
@@ -101,9 +107,11 @@ use synthetic captures. Live corpus qualification remains pending.
 [`pdf_oracle_harness::evaluate`](src/pdf_oracle_harness.rs) compares captured
 pdfcraft output with PDF24, Stirling PDF and Acrobat Pro in memory. Supply the
 original fixture bytes and one observation per engine with its version, input
-SHA-256 and execution time. Missing evidence grades `Incomplete`. A pdfcraft
-token leak in extracted text or decoded object streams always grades
-`FailCriticalFauxRedaction`. Envelope probes compare the recovered plaintext
+SHA-256 and execution time. For redaction probes, check extracted text and
+decoded object streams before grading missing evidence. A pdfcraft token leak
+always grades `FailCriticalFauxRedaction`. A leak confined to a reference
+grades `Fail`, even with missing captures. Otherwise missing evidence grades
+`Incomplete`. Envelope probes compare the recovered plaintext
 and its SHA-256 with the original signed PDF. Record each verdict once with
 `Scorecard::record` and export the counts with `to_json`.
 
