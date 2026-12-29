@@ -694,11 +694,67 @@ pub(crate) fn reason_problem(
     }
 }
 
+pub(crate) fn protection_response<T, E>(
+    audit: CommandOutcome<T, E>,
+    c: &RequestContext,
+    id: &str,
+    denied: impl FnOnce() -> Response<Body>,
+) -> Response<Body> {
+    match audit {
+        CommandOutcome::Committed(_) => denied(),
+        CommandOutcome::RolledBack(_) => c.problem(500, "protection audit failed", id),
+        CommandOutcome::Unknown { .. } => crate::admin_identity_v2::unknown_outcome(c, id),
+    }
+}
+
 #[cfg(test)]
 mod response_projection {
     use super::{internal_problem, missing_audit_reason};
     use crate::problems::response_projection::*;
     use serde_json::json;
+    use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[tokio::test]
+    async fn protection_denial_requires_a_committed_audit() {
+        let ctx = context();
+        let path = "/admin/users/42";
+        let render = |audit| {
+            super::protection_response(audit, &ctx, REQUEST_ID, || {
+                super::reducer(403, "BZ065", "protected", "review", path, &ctx, REQUEST_ID)
+            })
+        };
+        assert_reducer(
+            render(CommandOutcome::Committed(())),
+            "BZ065",
+            403,
+            "protected",
+            path,
+            "review",
+        )
+        .await;
+        assert_problem(
+            render(CommandOutcome::RolledBack(Rejection::Body(failure(
+                "XX000",
+            )))),
+            500,
+            "protection audit failed",
+            "",
+            None,
+            json!({}),
+        )
+        .await;
+        assert_problem(
+            render(CommandOutcome::Unknown {
+                operation: setjoin_contracts::ids::OperationId([1; 16]),
+            }),
+            503,
+            "operation outcome unknown",
+            "",
+            None,
+            json!({}),
+        )
+        .await;
+    }
 
     #[test]
     fn blank_or_unreadable_audit_reason_requires_policy_check() -> Result<(), crate::BoxError> {

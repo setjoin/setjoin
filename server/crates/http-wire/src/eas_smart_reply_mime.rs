@@ -324,6 +324,7 @@ impl<'a> Headers<'a> {
             }
         }
         if multipart {
+            mime.push_str("Content-Transfer-Encoding: 8bit\r\n");
             mime.push_str(&format!(
                 "Content-Type: multipart/mixed; boundary=\"{BOUNDARY}\"\r\n\r\n"
             ));
@@ -405,6 +406,7 @@ fn validate_part(part: &str) -> Result<(), Error> {
         "Content-Language",
     ];
     let mut seen = [false; FIELDS.len()];
+    let mut encoding = "7bit";
     for line in headers.split("\r\n") {
         let (name, value) = line.split_once(':').ok_or(Error::InvalidAttachment)?;
         mail::validate_header(name, value).map_err(|_| Error::InvalidAttachment)?;
@@ -418,20 +420,18 @@ fn validate_part(part: &str) -> Result<(), Error> {
         }
         *present = true;
         let value = value.trim_matches([' ', '\t']);
-        let valid = match *field {
-            "Content-Type" => is_leaf_type(value),
-            "Content-Transfer-Encoding" => {
-                valid_text_encoding(value, body)
-                    || value.eq_ignore_ascii_case("quoted-printable")
-                    || value.eq_ignore_ascii_case("base64")
-            }
-            _ => true,
-        };
-        if !valid {
-            return Err(Error::InvalidAttachment);
+        match *field {
+            "Content-Type" if !is_leaf_type(value) => return Err(Error::InvalidAttachment),
+            "Content-Transfer-Encoding" => encoding = value,
+            _ => {}
         }
     }
     if !seen[0] && !seen[1] {
+        return Err(Error::InvalidAttachment);
+    }
+    let encoded = encoding.eq_ignore_ascii_case("quoted-printable")
+        || encoding.eq_ignore_ascii_case("base64");
+    if !(valid_text_encoding(encoding, body) || (encoded && body.is_ascii())) {
         return Err(Error::InvalidAttachment);
     }
     if body.split("\r\n").any(|line| {
@@ -791,13 +791,43 @@ mod tests {
     }
 
     #[test]
+    fn forward_declares_eight_bit_multipart_for_utf8_text() {
+        let original = SourceMessage {
+            text: Some("café"),
+            attachments: Some(&[BINARY]),
+            ..ORIGINAL
+        };
+        let mail = compose(
+            &mut active(),
+            &DEVICE,
+            KEY,
+            MAILBOX,
+            Some(original),
+            FORWARD,
+        )
+        .unwrap();
+        let (headers, body) = mail.mime.split_once("\r\n\r\n").unwrap();
+        assert!(headers
+            .lines()
+            .any(|h| h == "Content-Transfer-Encoding: 8bit"));
+        assert!(body.contains("café"));
+        assert!(body.contains(BINARY));
+    }
+
+    #[test]
     fn forward_checks_transfer_encoding_and_rejects_encoded_composites() {
+        assert_eq!(
+            validate_part("Content-Type: text/plain; charset=utf-8\r\n\r\ncafé"),
+            Err(Error::InvalidAttachment)
+        );
         for (encoding, body, expected) in [
             ("7Bit", "ASCII", Ok(())),
             ("7bit", "café", Err(Error::InvalidAttachment)),
             ("8bit", "café", Ok(())),
             ("Quoted-Printable", "caf=C3=A9", Ok(())),
+            ("quoted-printable", "café", Err(Error::InvalidAttachment)),
             ("BASE64", "YQ==", Ok(())),
+            ("base64", "café", Err(Error::InvalidAttachment)),
             ("binary", "x", Err(Error::InvalidAttachment)),
             ("8bit; extra", "x", Err(Error::InvalidAttachment)),
         ] {

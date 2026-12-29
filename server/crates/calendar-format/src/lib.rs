@@ -61,6 +61,7 @@ pub fn split_components(data: &str) -> Vec<String> {
 fn component_blocks(data: &str) -> (Vec<String>, bool) {
     let mut components = Vec::new();
     let mut current = String::new();
+    let mut in_calendar = false;
     let mut in_tz = false;
     let mut depth = 0usize;
     let mut lines = data.split_inclusive('\n').peekable();
@@ -100,10 +101,15 @@ fn component_blocks(data: &str) -> (Vec<String>, bool) {
         if in_tz {
             continue;
         }
-        if matches!(marker, "BEGIN:VCALENDAR" | "END:VCALENDAR")
-            || trimmed.starts_with("VERSION:")
-            || trimmed.starts_with("PRODID:")
-        {
+        if matches!(marker, "BEGIN:VCALENDAR" | "END:VCALENDAR") {
+            let opening = marker == "BEGIN:VCALENDAR";
+            if depth != 0 || in_calendar == opening {
+                return (components, false);
+            }
+            in_calendar = opening;
+            continue;
+        }
+        if trimmed.starts_with("VERSION:") || trimmed.starts_with("PRODID:") {
             continue;
         }
         if matches!(marker, "BEGIN:VEVENT" | "BEGIN:VTODO" | "BEGIN:VJOURNAL") {
@@ -122,7 +128,7 @@ fn component_blocks(data: &str) -> (Vec<String>, bool) {
             }
         }
     }
-    (components, depth == 0 && !in_tz)
+    (components, depth == 0 && !in_tz && !in_calendar)
 }
 
 /// Return logical content lines using the same continuation handling as
@@ -199,11 +205,35 @@ pub fn parse_objects(data: &str) -> Result<Vec<Event>, &'static str> {
     Ok(objects)
 }
 
+fn calendar_boundary(
+    lines: &[String],
+    index: usize,
+    marker: &str,
+    start: &mut Option<usize>,
+) -> Result<(), &'static str> {
+    if marker == "BEGIN:VCALENDAR" {
+        if start.replace(index).is_some() {
+            return Err("nested VCALENDAR");
+        }
+    } else {
+        let begin = start.take().ok_or("unexpected END:VCALENDAR")?;
+        if lines[..begin]
+            .iter()
+            .chain(&lines[index + 1..])
+            .any(|s| !s.trim().is_empty())
+        {
+            return Err("content outside VCALENDAR");
+        }
+    }
+    Ok(())
+}
+
 fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
     let mut objects: Vec<Event> = Vec::new();
     let mut current: Option<Event> = None;
+    let mut calendar_start = None;
     let (mut in_tz, mut in_alarm) = (false, false);
-    for raw in lines {
+    for (index, raw) in lines.iter().enumerate() {
         let marker = component_marker(trim_space(raw));
         let line = marker.as_str();
         if line == "BEGIN:VTIMEZONE" {
@@ -221,6 +251,10 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             continue;
         }
         if in_tz {
+            continue;
+        }
+        if matches!(line, "BEGIN:VCALENDAR" | "END:VCALENDAR") {
+            calendar_boundary(lines, index, line, &mut calendar_start)?;
             continue;
         }
         if matches!(line, "BEGIN:VEVENT" | "BEGIN:VTODO" | "BEGIN:VJOURNAL") {
@@ -266,7 +300,7 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             component_line(event, raw)?;
         }
     }
-    if current.is_some() || in_tz {
+    if current.is_some() || in_tz || calendar_start.is_some() {
         return Err("unterminated calendar component");
     }
     if objects.is_empty() {
@@ -856,7 +890,9 @@ fn group_series(events: Vec<Event>) -> Result<Vec<Event>, &'static str> {
     // wins). It cannot also identify the master of a recurring series.
     let mut master_uids = HashMap::new();
     for master in &mut masters {
-        let recurring = master.component == "VEVENT" && !master.rrule.is_empty();
+        let is_event = master.component == "VEVENT";
+        let has_rule = is_event && !master.rrule.is_empty();
+        let recurring = has_rule || (is_event && master.migration.contains_key("rdate"));
         if master_uids
             .insert(master.uid.as_str(), recurring)
             .is_some_and(|prior| prior || recurring)
@@ -864,11 +900,11 @@ fn group_series(events: Vec<Event>) -> Result<Vec<Event>, &'static str> {
             return Err("ambiguous series master");
         }
         if let Some(instances) = detached.get_mut(&master.uid) {
-            if instances.is_empty() || !recurring {
+            if instances.is_empty() || !has_rule {
                 return Err("ambiguous series master");
             }
             master.detached = Some(std::mem::take(instances).into_values().collect());
-        } else if recurring {
+        } else if has_rule {
             master.detached = Some(Vec::new());
         }
     }
@@ -1024,6 +1060,7 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     let mut method = String::new();
     let mut events = Vec::new();
     let mut current = None;
+    let mut calendar_start = None;
     let mut in_timezone = false;
     let lines = unfold(data);
     for (index, raw) in lines.iter().enumerate() {
@@ -1067,6 +1104,9 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
             continue;
         }
         match component_marker(line).as_str() {
+            marker @ ("BEGIN:VCALENDAR" | "END:VCALENDAR") => {
+                calendar_boundary(&lines, index, marker, &mut calendar_start)?;
+            }
             "BEGIN:VEVENT" => {
                 if current.replace(index + 1).is_some() {
                     return Err("nested VEVENT");
@@ -1076,8 +1116,14 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
                 let start = current.take().ok_or("unexpected END:VEVENT")?;
                 events.push(parse_itip_event(&lines[start..index])?);
             }
+            marker if current.is_none() && !marker.is_empty() => {
+                return Err("invalid iTIP component");
+            }
             _ => {}
         }
+    }
+    if calendar_start.is_some() {
+        return Err("unterminated VCALENDAR");
     }
     if in_timezone {
         return Err("unterminated VTIMEZONE");
@@ -1438,6 +1484,27 @@ mod tests {
     }
 
     #[test]
+    fn subscription_requires_balanced_calendar_wrappers_before_refresh() {
+        let opening = "begin:vcal\r\n endar\r\n";
+        let closing = "END:VCALENDAR\r\n";
+        let complete = format!("{opening}{MASTER}{MOVED}{closing}");
+        let (events, errors) = split_and_parse(complete.as_bytes());
+        assert_eq!(errors, 0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].detached.as_ref().map(Vec::len), Some(1));
+        for body in [
+            format!("{opening}{MASTER}"),
+            format!("{MASTER}{closing}"),
+            format!("{opening}{complete}{closing}"),
+            format!("{opening}BEGIN:VEVENT\nUID:u\n{closing}END:VEVENT\n"),
+        ] {
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty(), "{body}");
+            assert_eq!(errors, 1);
+        }
+    }
+
+    #[test]
     fn folded_utf8_preserves_text_at_the_octet_boundary() {
         // Eight property bytes, 63 ASCII bytes and a four-byte scalar.
         let prefix = "x".repeat(63);
@@ -1583,6 +1650,22 @@ mod tests {
             ),
             format!("{master}{}", moved.replace("END:VEVENT", "")),
             format!("BEGIN:VEVENT\nUID:u\nEND:VEVENT\n{moved}"),
+        ] {
+            assert!(parse_objects(&body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn caldav_cannot_join_components_from_separate_calendars() {
+        let open = "BEGIN:VCALENDAR\n";
+        let close = "END:VCALENDAR\n";
+        let wrapped = format!("{open}{MASTER}{MOVED}{close}");
+        assert_eq!(parse_objects(&wrapped).unwrap().len(), 2);
+        for body in [
+            format!("{open}{MASTER}{close}{open}{MOVED}{close}"),
+            format!("{open}{MASTER}{close}{MOVED}"),
+            format!("{MOVED}{open}{MASTER}{close}"),
+            format!("{open}{MASTER}"),
         ] {
             assert!(parse_objects(&body).is_err(), "{body}");
         }
@@ -2036,6 +2119,27 @@ mod tests {
     }
 
     #[test]
+    fn itip_method_and_event_must_belong_to_the_same_calendar() {
+        let event = "BEGIN:VEVENT\nUID:u\nEND:VEVENT\n";
+        let method = "METHOD:CANCEL\n";
+        let open = "BEGIN:VCALENDAR\n";
+        let close = "END:VCALENDAR\n";
+        assert!(parse_itip(&format!("{method}{event}")).is_ok());
+        assert!(parse_itip(&format!("\n{open}{method}{event}{close}\n")).is_ok());
+        for body in [
+            format!("{open}{method}{close}{open}{event}{close}"),
+            format!("{method}{open}{event}{close}"),
+            format!("{open}{method}{close}{event}"),
+            format!("{open}{method}{event}"),
+            format!("{method}{event}{close}"),
+            format!("{open}{method}{open}{event}{close}{close}"),
+            format!("{open}BEGIN:VTODO\n{method}END:VTODO\n{event}{close}"),
+        ] {
+            assert!(parse_itip(&body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
     fn itip_ignores_timezone_contents_when_selecting_method_and_events() {
         let zone = "BEGIN:VTIMEZONE\nBEGIN:STANDARD\nMETHOD:CANCEL\nEND:STANDARD\nEND:VTIMEZONE\n";
         let event = "BEGIN:VEVENT\nUID:actual\nEND:VEVENT\n";
@@ -2087,6 +2191,24 @@ mod tests {
             assert_eq!(change["start"], "2026-03-09T15:00:00Z");
             assert_eq!(change["end"], utc);
         }
+    }
+
+    #[test]
+    fn subscription_rejects_duplicate_masters_with_rdates_even_without_a_rule() {
+        let plain = "BEGIN:VEVENT\nUID:u\nDTSTART:20260301T090000Z\nEND:VEVENT\n";
+        let recurring = plain.replace("END:VEVENT", "RDATE:20260302T090000Z\nEND:VEVENT");
+        for body in [
+            format!("{plain}{recurring}"),
+            format!("{recurring}{plain}"),
+            format!("{recurring}{recurring}"),
+        ] {
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty(), "{body}");
+            assert_eq!(errors, 1);
+        }
+        let (events, errors) = split_and_parse(format!("{plain}{plain}").as_bytes());
+        assert_eq!(errors, 0);
+        assert_eq!(events.len(), 2);
     }
 
     #[test]
