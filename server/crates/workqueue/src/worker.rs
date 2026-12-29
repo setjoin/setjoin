@@ -136,6 +136,13 @@ impl WorkQueue {
     /// Claim up to `spec.batch` due pending work items via `work_queue_claim`.
     /// Undecodable payloads are dead-lettered in the claim transaction.
     pub async fn claim(&self, spec: &ClaimSpec) -> Result<Vec<WorkItem>, WorkQueueError> {
+        self.claim_with_count(spec).await.map(|(items, _)| items)
+    }
+
+    async fn claim_with_count(
+        &self,
+        spec: &ClaimSpec,
+    ) -> Result<(Vec<WorkItem>, usize), WorkQueueError> {
         if spec.worker_id.trim().is_empty() {
             return Err(WorkQueueError::InvalidArgument(
                 "worker_id must not be empty".into(),
@@ -168,7 +175,7 @@ impl WorkQueue {
             }
         }
         tx.commit().await?;
-        Ok(items)
+        Ok((items, rows.len()))
     }
 
     /// Claim due items with heterogeneous per-kind concurrency caps.
@@ -829,9 +836,14 @@ impl WorkScheduledActionConsumer {
             if shutdown.is_cancelled() {
                 break;
             }
-            let items = self.queue.claim(&spec).await?;
-            let Some(item) = items.into_iter().next() else {
+            let (items, claimed) = self.queue.claim_with_count(&spec).await?;
+            if claimed == 0 {
                 break;
+            }
+            let Some(item) = items.into_iter().next() else {
+                // The claim transaction already dead-lettered this item.
+                executed += 1;
+                continue;
             };
             let outcome = self
                 .queue

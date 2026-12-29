@@ -507,6 +507,43 @@ async fn malformed_scheduled_action_is_dead_lettered_once_without_a_cast_error()
 }
 
 #[tokio::test]
+async fn drain_counts_quarantined_claims_without_stopping_or_exceeding_the_batch() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-drain-quarantine") else {
+        return;
+    };
+    let owner = db.connect().await.expect("owner connect");
+    clean_tables(&owner).await;
+    let queue = WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 2).expect("worker pool"));
+    let nested = (0..130).fold(json!(0), |v, _| serde_json::Value::Array(vec![v]));
+    let poison = WorkRequest::new("scheduled_action.snooze", json!({"nested": nested}));
+    for _ in 0..2 {
+        queue.enqueue(&poison).await.expect("enqueue poison");
+    }
+    queue
+        .enqueue(&WorkRequest::new("scheduled_action.snooze", json!({})))
+        .await
+        .expect("enqueue decodable action with missing ID");
+    let consumer = WorkScheduledActionConsumer::new(
+        queue.clone(),
+        WorkConsumerConfig {
+            worker_id: "drain-quarantine".into(),
+            batch: 2,
+            ..WorkConsumerConfig::default()
+        },
+        None,
+    );
+    assert_eq!(consumer.drain_once().await.expect("first pass"), 2);
+    let stats = queue.stats().await.expect("stats");
+    assert_eq!((stats.pending, stats.leased), (1, 0));
+    assert_eq!(consumer.drain_once().await.expect("second pass"), 1);
+    assert_eq!(consumer.drain_once().await.expect("empty pass"), 0);
+    let stats = queue.stats().await.expect("stats");
+    assert_eq!((stats.pending, stats.leased, stats.dead_letters), (0, 0, 3));
+    clean_tables(&owner).await;
+}
+
+#[tokio::test]
 async fn drain_does_not_count_a_rolled_back_settlement() {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("workqueue-drain-rollback") else {
