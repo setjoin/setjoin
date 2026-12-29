@@ -240,6 +240,18 @@ describe('trace-evidence', () => {
 		})).toBeNull();
 	});
 
+	it('rejects explicit match flags that contradict the enforced policy ID', () => {
+		const result = { matched_policy: 2, decision: 'block' };
+		const skipped = { policy_id: 1, name: 'Skipped', priority: 1, outcome: 'skipped', matched: false };
+		const applied = { policy_id: 2, name: 'Enforced', priority: 2, outcome: 'applied', matched: true };
+		expect(readSimulateEvidence({ ...result, evaluated: [skipped, { ...applied, matched: false }] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...skipped, matched: true }, applied] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [skipped, applied] })?.trace).toMatchObject([
+			{ policy_id: 1, matched: false },
+			{ policy_id: 2, matched: true }
+		]);
+	});
+
 	it('rejects legacy highlights that contradict the first report-only decision', () => {
 		const result = { matched_policy: null, decision: 'applied' };
 		const skipped = { policy_id: 1, name: 'Skipped', priority: 1, outcome: 'skipped', matched: true };
