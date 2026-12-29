@@ -77,12 +77,33 @@ pub async fn list_spaces(
     .await
 }
 
+fn validate_space_policy(body: &Value) -> Result<(), StatementFailure> {
+    if !body.is_object()
+        || ["classification", "wormMode"]
+            .iter()
+            .any(|&key| !body[key].is_null() && !body[key].is_string())
+        || ["retentionDays", "vaultQuotaMb"].iter().any(|&key| {
+            !body[key].is_null() && body[key].as_i64().is_none_or(|n| i32::try_from(n).is_err())
+        })
+    {
+        return Err(StatementFailure {
+            sqlstate: Some("BZ252".into()),
+            hint: None,
+            message: "invalid Drive space policy".into(),
+        });
+    }
+    Ok(())
+}
+
 pub async fn create_space(
     factory: &TxFactory,
     user: &UserPrincipal,
     body: &Value,
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
+    if let Err(error) = validate_space_policy(body) {
+        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error));
+    }
     let actor = user.user().get();
     let name = body["name"].as_str().unwrap_or("");
     let classification = body["classification"]
@@ -138,6 +159,9 @@ pub async fn patch_policy(
     body: &Value,
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
+    if let Err(error) = validate_space_policy(body) {
+        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error));
+    }
     let actor = user.user().get();
     let policy = body.get("exportPolicy").unwrap_or(&json!({})).to_string();
     let retention = body["retentionDays"].as_i64();
@@ -855,6 +879,27 @@ pub async fn preview_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_space_policy_values_cannot_fall_back_to_defaults() {
+        assert!(validate_space_policy(&json!({})).is_ok());
+        assert!(validate_space_policy(&json!({
+            "classification": "gxp", "wormMode": "compliance",
+            "retentionDays": 30, "vaultQuotaMb": null
+        }))
+        .is_ok());
+        for bad in [
+            json!({"classification": ["gxp"]}),
+            json!({"wormMode": true}),
+            json!({"retentionDays": 1.5}),
+            json!({"retentionDays": u64::MAX}),
+            json!({"vaultQuotaMb": "100"}),
+            json!({"vaultQuotaMb": i64::from(i32::MAX) + 1}),
+        ] {
+            let error = validate_space_policy(&bad).unwrap_err();
+            assert_eq!(error.sqlstate.as_deref(), Some("BZ252"));
+        }
+    }
 
     #[test]
     fn malformed_parent_ids_cannot_select_the_space_root() {
