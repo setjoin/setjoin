@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+
 // Preview vocabulary only. The server owns the effective capability, CompanyTx
 // and per-company grants. Module visibility never authorizes a data operation.
 const navigation = [
@@ -46,7 +48,7 @@ function utcInstant(value: unknown): value is string {
 	}
 	const ms = Date.parse(value);
 	const canonical = value.length === 20 ? value.slice(0, -1) + '.000Z' : value;
-	return Number.isFinite(ms) && new Date(ms).toISOString() === canonical;
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString() === canonical;
 }
 
 export function validateErpShell(snapshot: unknown): ErpShellView {
@@ -64,20 +66,21 @@ export function validateErpShell(snapshot: unknown): ErpShellView {
 		return { state: 'unavailable' };
 	}
 
-	const roles = new Set<string>();
+	const roles = new SvelteMap<string, boolean>();
 	for (const binding of bindings) {
 		if (
 			hasFields(binding, 'tenantId', 'companyId', 'subjectId', 'active', 'role') &&
-			binding.active === true && typeof binding.role === 'string' &&
+			typeof binding.role === 'string' &&
 			binding.tenantId === session.tenantId && binding.companyId === session.companyId &&
 			binding.subjectId === session.subjectId
 		) {
-			roles.add(binding.role);
+			// A conflicting grant cannot override revocation in the same snapshot.
+			roles.set(binding.role, binding.active === true && roles.get(binding.role) !== false);
 		}
 	}
 
 	const modules = navigation
-		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.has(role)))
+		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.get(role) === true))
 		.map(([id]) => id);
 	if (!modules.length) return { state: 'denied' };
 	return { state: 'ready', companyName: session.companyName.trim(), asOf, modules };

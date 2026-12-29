@@ -1,3 +1,4 @@
+import { SvelteDate } from 'svelte/reactivity';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { v030CompanyTx, type V030Routes } from '$lib/api/erp/v030CompanyTx';
 import {
@@ -60,7 +61,7 @@ describe('ERP partner and document numbering scope (#1939)', () => {
 		const roles = await client.companyTxEnter(north);
 		const member = { ...north, subjectId: 'member' };
 		const snapshot: ErpShellSnapshot = {
-			enabled: true, asOf: new Date(sequence.asOfMs).toISOString(),
+			enabled: true, asOf: new SvelteDate(sequence.asOfMs).toISOString(),
 			session: { ...member, companyName: 'North', guest: false },
 			bindings: roles.map(role => ({ ...member, role, active: true }))
 		};
