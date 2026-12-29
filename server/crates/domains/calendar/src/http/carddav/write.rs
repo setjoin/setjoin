@@ -1,10 +1,9 @@
 //! CardDAV conditional writes and per-item reducer responses.
 use super::super::{caldav::write::etag_preconditions, contacts_vcard};
-use super::{read_body, reply, MOUNT};
+use super::{contact_etag, read_body, reply, MOUNT};
 use crate::carddav::{self, Operation};
 use crate::http::{random_operation, Body, RequestContext};
 use crate::sql;
-use hyper::header::HeaderValue;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -223,12 +222,10 @@ pub(super) async fn handle(
                 .query_contract(&sql::CARDDAV_GET_CONTACT, &[&book, &uid, &actor])
                 .await?;
             let (id, tag) = contact_version(&rows)?.ok_or(WriteError(500))?;
-            if id != saved_id || tag.is_empty() {
+            if id != saved_id {
                 return Err(WriteError(500));
             }
-            let tag = format!("\"{tag}\"")
-                .parse::<HeaderValue>()
-                .map_err(|_| WriteError(500))?;
+            let tag = contact_etag(tag).ok_or(WriteError(500))?;
             let status = if matches!(kind, Operation::Create) {
                 201
             } else {
@@ -255,6 +252,17 @@ pub(super) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderValue;
+
+    #[test]
+    fn saved_contact_etag_must_round_trip_through_if_match() {
+        for tag in ["", "a b", "a\"b", "a\tb"] {
+            assert!(contact_etag(tag).is_none(), "{tag:?}");
+        }
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("if-match", contact_etag("a,b").unwrap());
+        assert!(operation_for(&headers, true, Some((42, "a,b"))).is_ok());
+    }
 
     #[test]
     fn put_and_delete_evaluate_the_locked_contact_version() {
