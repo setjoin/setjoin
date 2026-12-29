@@ -26,7 +26,7 @@ use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// Current schema extractor version stamped into `public.search_extracted_text`.
-pub const EXTRACTOR_VERSION: i16 = 3;
+pub const EXTRACTOR_VERSION: i16 = 4;
 
 /// Hard input payload cap (20 MiB). Inputs larger than this yield `TruncatedLimit`.
 pub const MAX_EXTRACT_INPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -1264,6 +1264,8 @@ fn extract_ooxml_xlsx_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                 let local = xml_local_name(qname.as_ref());
                 if local == b"t" || local == b"v" {
                     in_text = true;
+                } else if local == b"rPh" {
+                    out.push(' ');
                 }
             }
             Ok(Event::End(e)) => {
@@ -1271,6 +1273,7 @@ fn extract_ooxml_xlsx_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                 let local = xml_local_name(qname.as_ref());
                 if local == b"t" || local == b"v" {
                     in_text = false;
+                } else if local == b"c" {
                     out.push(' ');
                 } else if local == b"row" || local == b"si" {
                     out.push('\n');
@@ -1300,14 +1303,16 @@ fn extract_ooxml_pptx_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                 let local = xml_local_name(qname.as_ref());
                 if local == b"t" {
                     in_text = true;
+                } else if local == b"br" {
+                    out.push('\n');
                 }
             }
+            Ok(Event::Empty(e)) if xml_local_name(e.name().as_ref()) == b"br" => out.push('\n'),
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let local = xml_local_name(qname.as_ref());
                 if local == b"t" {
                     in_text = false;
-                    out.push(' ');
                 } else if local == b"p" {
                     out.push('\n');
                 }
@@ -1888,6 +1893,37 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("OpenDocument Compliance Memo"));
+    }
+
+    #[test]
+    fn rich_text_runs_preserve_words_and_explicit_boundaries() {
+        let xlsx = make_zip(&[
+            (
+                "xl/sharedStrings.xml",
+                br#"<sst><si><r><t>Rev</t></r><r><rPr><b/></rPr><t>enue</t></r></si><si><t>Next</t></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<worksheet><sheetData><row><c t="inlineStr"><is><r><t>Fore</t></r><r><t>cast</t></r></is></c><c><v>42</v></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        let result = extract_bytes(&xlsx, None, Some("sheet.xlsx"));
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(
+            result.extracted_text.as_deref(),
+            Some("Revenue\nNext\nForecast 42")
+        );
+
+        let pptx = make_zip(&[(
+            "ppt/slides/slide1.xml",
+            br#"<a:txBody xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>Fore</a:t></a:r><a:r><a:rPr b="1"/><a:t>cast</a:t></a:r><a:br/><a:r><a:t>Next</a:t></a:r><a:br><a:rPr/></a:br><a:r><a:t>Line</a:t></a:r></a:p><a:p><a:r><a:t>End</a:t></a:r></a:p></a:txBody>"#,
+        )]);
+        let result = extract_bytes(&pptx, None, Some("deck.pptx"));
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(
+            result.extracted_text.as_deref(),
+            Some("Forecast\nNext\nLine\nEnd")
+        );
     }
 
     #[test]

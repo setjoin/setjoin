@@ -630,8 +630,8 @@ where
         lease_lost: Option<Arc<AtomicBool>>,
     ) -> Result<IndexBatchSummary, SearchError> {
         let lease_ref = lease_lost.as_deref();
-        // Seamlessly pick up any strictly newer epoch committed on disk by `mailctl search rebuild`.
-        let _ = self.engine.reload_if_disk_epoch_advanced();
+        self.engine.reload_if_disk_epoch_advanced()?;
+        let upsert_fence = self.engine.upsert_fence();
         let limit = payload
             .batch_limit
             .unwrap_or(DEFAULT_INDEX_BATCH_LIMIT)
@@ -759,7 +759,7 @@ where
             check_lease_alive(lease_ref)?;
             total_upserted += self
                 .engine
-                .upsert_batch_checked(chunk, lease_lost.clone())
+                .upsert_batch_fenced(chunk, lease_lost.clone(), upsert_fence.clone())
                 .await?;
         }
         summary.upserted_docs = total_upserted;

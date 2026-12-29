@@ -502,6 +502,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_upserts_cannot_restore_a_purge_in_the_same_epoch() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let live = TantivySearchEngine::open_or_degraded(cfg.clone());
+        live.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let peer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        let docs = std::slice::from_ref(&doc);
+        let queued = live.upsert_batch(docs);
+        live.commit_generation().await.expect("advance");
+        assert_eq!(queued.await.expect("ordinary generation change"), 1);
+
+        let before_hydration = live.upsert_fence();
+        let local = live.upsert_batch(docs);
+        let remote = peer.upsert_batch(docs);
+        live.evict_and_compact(std::slice::from_ref(&doc.key))
+            .await
+            .expect("purge");
+        let purged = live.current_manifest().expect("purged");
+        assert!(matches!(local.await, Err(SearchError::Unavailable(_))));
+        assert!(matches!(remote.await, Err(SearchError::Unavailable(_))));
+        assert!(matches!(
+            live.upsert_batch_fenced(docs, None, before_hydration).await,
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(purged.clone()));
+        assert!(!reopened.contains_doc_key(&doc.key).expect("purged key"));
+        assert!(peer.reload_if_disk_epoch_advanced().expect("refresh"));
+        assert_eq!(peer.current_manifest(), Some(purged));
+    }
+
+    #[tokio::test]
+    async fn readers_reject_unfinished_and_regressed_purge_manifests() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let base = writer.rebuild_epoch(&[], 1, None).expect("publish");
+        let reader = TantivySearchEngine::open_read_only(cfg).expect("reader");
+        let write = |m: &EpochManifest| {
+            let json = serde_json::to_vec(m).expect("json");
+            std::fs::write(writer.current_manifest_path(), json).expect("write manifest");
+        };
+        let mut dirty = base.clone();
+        dirty.purge_count += 1;
+        dirty.clean_shutdown = false;
+        write(&dirty);
+        assert!(reader.load_snapshot().as_ref().is_none());
+        assert_eq!(reader.current_manifest(), Some(base.clone()));
+        let recovered = writer.try_load_current().expect("recover");
+        assert!(reader.reload_if_disk_epoch_advanced().expect("refresh"));
+        write(&base);
+        assert!(reader.load_snapshot().as_ref().is_none());
+        assert!(writer.load_snapshot().as_ref().is_none());
+        assert_eq!(writer.current_manifest(), Some(recovered));
+        assert!(matches!(
+            writer.commit_generation().await,
+            Err(SearchError::CorruptIndex(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshots_and_incremental_writes_reject_same_epoch_schema_drift() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let mut manifest = engine.rebuild_epoch(&[], 1, None).expect("publish");
+        manifest.schema_hash.push('0');
+        let current = serde_json::to_vec(&manifest).expect("json");
+        std::fs::write(engine.current_manifest_path(), &current).expect("change schema");
+        assert!(engine.load_snapshot().as_ref().is_none());
+        assert!(matches!(
+            engine.commit_generation().await,
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert_eq!(
+            std::fs::read(engine.current_manifest_path()).expect("read"),
+            current
+        );
+    }
+
+    #[tokio::test]
     async fn exhausted_epoch_or_generation_preserves_the_published_index() {
         let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
         let docs = std::slice::from_ref(&doc);
@@ -989,6 +1080,7 @@ mod tests {
 
         // Corrupt CURRENT JSON on disk -> fresh open degrades cleanly to Tier-1!
         std::fs::write(dir.path().join("CURRENT"), b"{corrupt json").expect("corrupt CURRENT");
+        assert!(engine.load_snapshot().as_ref().is_none());
         let reopened = Arc::new(TantivySearchEngine::open_or_degraded(cfg.clone()));
         assert!(!reopened.health().is_healthy());
 
