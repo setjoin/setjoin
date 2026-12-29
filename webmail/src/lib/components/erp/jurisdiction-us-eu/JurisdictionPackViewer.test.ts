@@ -85,6 +85,35 @@ describe('JurisdictionPackViewer', () => {
 		expect(screen.getByText('Mehrwertsteuer (MwSt.)')).toBeVisible();
 	});
 
+	it('clears inherited or unreadable entries and recovers when an own entry arrives', async () => {
+		const { rerender } = render(JurisdictionPackViewer, { enabled: true });
+		const status = screen.getByRole('status');
+		expect(screen.getByText('Sales tax')).toBeVisible();
+
+		const inherited = Object.create(baselinePacks) as Partial<typeof baselinePacks>;
+		await rerender({ enabled: true, packs: inherited });
+		expect(status).toHaveTextContent('United States · Pack missing or invalid');
+		expect(screen.queryByText('Sales tax')).toBeNull();
+		expect(status.querySelector('time')).toBeNull();
+
+		const packs = {
+			US: baselinePacks.US,
+			get EU(): never {
+				throw new Error('Snapshot unavailable');
+			}
+		};
+		await rerender({ enabled: true, packs });
+		expect(screen.getByText('Sales tax')).toBeVisible();
+		await fireEvent.click(screen.getByRole('radio', { name: 'European Union' }));
+		expect(status).toHaveTextContent('European Union · Pack missing or invalid');
+		expect(screen.queryByText('Sales tax')).toBeNull();
+		expect(status.querySelector('time')).toBeNull();
+
+		await rerender({ enabled: true, packs: baselinePacks });
+		expect(status).toHaveTextContent('European Union · Sample revision');
+		expect(screen.getByText('Peppol e-invoicing')).toBeVisible();
+	});
+
 	it('hides stale details for invalid or missing snapshots and recovers on replacement', async () => {
 		const { rerender } = render(JurisdictionPackViewer, { enabled: true });
 		const status = screen.getByRole('status');
