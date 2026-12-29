@@ -18,6 +18,10 @@ export type CardResult =
 const cardMime = /^text\/(?:x-)?vcard(?: *; *charset *= *(?:utf-8|"utf-8"))?$/i;
 const disallowedText = /[\p{Bidi_Control}\p{Cs}\uFFFD]/u;
 
+export function hasVisibleText(text: string): boolean {
+	return /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text);
+}
+
 function externalHost(host: string): boolean {
 	return host.length <= 253 && /\.[a-z]{2,63}$/i.test(host) &&
 		!/\.(?:localhost|local|internal|lan|home|arpa)$/i.test(host) &&
@@ -56,7 +60,7 @@ export function sanitizeVCard(input: string, mimeType: string): CardResult {
 		// Enforces the wire, unfolded line, property and list limits before extra scans.
 		const preview = parseVCard(input);
 		const { fields } = preview;
-		if (!fields.displayName.trim() || disallowedText.test(input) ||
+		if (!hasVisibleText(fields.displayName) || disallowedText.test(input) ||
 			!validPhoto(input, fields.photoUrl) || !fields.urls.every(httpsReference)) {
 			return { kind: 'invalid' };
 		}
@@ -71,7 +75,7 @@ const unavailable: MapContext = { online: false, serviceAvailable: false };
 
 export function isValidPostalAddress(address: unknown): address is string {
 	// Check for lone surrogates before stripping line breaks can join two invalid halves.
-	return typeof address === 'string' && address.length <= 1024 && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(address) &&
+	return typeof address === 'string' && address.length <= 1024 && hasVisibleText(address) &&
 		!disallowedText.test(address) && !/\p{Cc}/u.test(address.replace(/\r?\n/g, ''));
 }
 
