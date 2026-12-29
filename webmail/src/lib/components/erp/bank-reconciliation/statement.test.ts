@@ -217,6 +217,17 @@ describe('statement parser', () => {
 		});
 	});
 
+	it.each(['<NtryRef>T2</NtryRef>', ''])(
+		'rejects a repeated CAMT entry servicer reference regardless of NtryRef %#', id => {
+			const first = entry.replace('</BookgDt>', '</BookgDt><AcctSvcrRef>B1</AcctSvcrRef>');
+			const second = first.replace('<NtryRef>T1</NtryRef>', id).replace('B1', ' B1 ');
+			expect(parseStatement('CAMT', camt.replace(entry, first + second)))
+				.toStrictEqual({ ok: false, error: 'duplicate', row: 2 });
+			expect(parseStatement('CAMT', camt.replace(entry, first + second.replace('B1', 'B2'))))
+				.toMatchObject({ ok: true, lines: [{ id: 'T1' }, { id: id ? 'T2' : 'B2' }] });
+		}
+	);
+
 	it('accepts a single alternative CAMT account identifier', () => {
 		const input = camt.replace('<IBAN>A1</IBAN>', '<Othr><Id>A2</Id></Othr>');
 		expect(parseStatement('CAMT', input)).toMatchObject({ ok: true, accountId: 'A2' });

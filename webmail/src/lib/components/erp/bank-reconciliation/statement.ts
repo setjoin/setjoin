@@ -251,6 +251,7 @@ function camt(source: string) {
 	if (entries.length !== count) throw new InvalidStatement('structure');
 	// Only an omitted account currency allows the first booking to establish it.
 	let statementCurrency = optionalValue(account, 'Ccy');
+	const servicerRefs = new SvelteSet<string>();
 	const rows = entries.map((entry, index) => {
 		const amount = child(entry, 'Amt');
 		const direction = value(entry, 'CdtDbtInd');
@@ -279,8 +280,13 @@ function camt(source: string) {
 		const tx = details.length === 1 ? details[0] : undefined;
 		const refs = tx && child(tx, 'Refs');
 		const reference = value(refs, 'EndToEndId');
+		const servicerRef = value(entry, 'AcctSvcrRef');
+		if (servicerRef) {
+			if (servicerRefs.has(servicerRef)) throw new InvalidStatement('duplicate', index + 1);
+			servicerRefs.add(servicerRef);
+		}
 		return {
-			id: value(entry, 'NtryRef') || value(entry, 'AcctSvcrRef') || value(refs, 'AcctSvcrRef'),
+			id: value(entry, 'NtryRef') || servicerRef || value(refs, 'AcctSvcrRef'),
 			date: date ?? dateTime?.slice(0, 10) ?? '',
 			currency, amount: (direction === 'DBIT' ? '-' : '') + text,
 			reference: reference === 'NOTPROVIDED' ? '' : reference,
