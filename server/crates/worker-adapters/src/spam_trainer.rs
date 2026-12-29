@@ -2,6 +2,7 @@
 //! `setjoin_mail_security::worker::spam_trainer`.
 
 use crate::blob_store::S3Store;
+use setjoin_contracts::json::Object;
 use setjoin_mail_security::http::input::SpamTrain;
 use setjoin_mail_security::worker::spam_trainer::{
     BoxFuture, SpamModelRecord, SpamTrainerObjectStore, SpamTrainerRunner, SpamTrainerStore,
@@ -165,6 +166,17 @@ pub struct SpamTrainer {
     runner: SpamTrainerRunner<GatewaySpamTrainerStore, GatewaySpamObjectStore>,
 }
 
+fn enqueue_notification(send: &tokio::sync::mpsc::Sender<SpamTrain>, payload: &str) {
+    match serde_json::from_str::<Object<SpamTrain>>(payload) {
+        Ok(Object(event)) => {
+            if send.try_send(event).is_err() {
+                eprintln!("spam trainer: event queue full; dropping event: {NAME}");
+            }
+        }
+        Err(e) => eprintln!("spam trainer: invalid notification: {e}"),
+    }
+}
+
 impl SpamTrainer {
     pub fn new(pool: WorkerPool, store: Option<S3Store>) -> Self {
         Self {
@@ -204,14 +216,7 @@ impl SpamTrainer {
                 };
                 backoff = Duration::from_secs(1);
                 while let Some(notification) = listener.recv().await {
-                    match serde_json::from_str::<SpamTrain>(notification.payload()) {
-                        Ok(event) => {
-                            if send.try_send(event).is_err() {
-                                eprintln!("spam trainer: event queue full; dropping event: {NAME}");
-                            }
-                        }
-                        Err(e) => eprintln!("spam trainer: invalid notification: {e}"),
-                    }
+                    enqueue_notification(&send, notification.payload());
                 }
                 let _ = listener.close().await;
                 tokio::time::sleep(backoff).await;
@@ -238,14 +243,7 @@ impl SpamTrainer {
             };
             while let Some(event) = sub.recv().await {
                 if let setjoin_pg::ListenEvent::Notification(notification) = event {
-                    match serde_json::from_str::<SpamTrain>(&notification.payload) {
-                        Ok(event) => {
-                            if send.try_send(event).is_err() {
-                                eprintln!("spam trainer: event queue full; dropping event: {NAME}");
-                            }
-                        }
-                        Err(e) => eprintln!("spam trainer: invalid notification: {e}"),
-                    }
+                    enqueue_notification(&send, &notification.payload);
                 }
             }
         };
@@ -261,6 +259,16 @@ impl SpamTrainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_rejects_positional_training_events() {
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        enqueue_notification(&send, "[1,10,true]");
+        assert!(matches!(
+            receive.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
 
     #[tokio::test]
     async fn spam_trainer_tick_and_load_fail_closed_on_unreachable_pool() {

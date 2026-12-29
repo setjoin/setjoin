@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::cron_catalog::Credential;
-use crate::supervisor::TaskCtx;
+use crate::supervisor::{SafeScheduleLeaseGuard, TaskCtx};
 
 /// Default lease duration (seconds) for claimed schedule rows.
 pub const DEFAULT_LEASE_SECS: i32 = 30;
@@ -454,13 +454,11 @@ impl ScheduleRunner {
             if let Some(task) = self.tasks.get(&row.task_name).cloned() {
                 let ctx_clone = ctx.clone();
                 let lease_secs = self.config.lease_secs;
-                set.spawn(async move {
-                    run_claimed_task(ctx_clone, task, row, lease_secs).await;
-                });
+                set.spawn(run_claimed_task(ctx_clone, task, row, lease_secs));
             }
         }
         let mut result = Ok(());
-        join_schedules(&mut set, &mut result).await;
+        join_schedules(&mut set, &mut result, RunMode::Once).await;
         result.map(|()| count)
     }
 
@@ -474,20 +472,20 @@ impl ScheduleRunner {
             return Ok(());
         }
 
-        let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut in_flight = JoinSet::new();
         let mut result = Ok(());
         let mut ticker = tokio::time::interval(self.config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             while let Some(res) = in_flight.try_join_next() {
-                record_schedule_exit(res, &mut result);
+                record_schedule_exit(res, &mut result, RunMode::Continuous);
             }
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => break,
                 Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    record_schedule_exit(res, &mut result);
+                    record_schedule_exit(res, &mut result, RunMode::Continuous);
                 }
                 _ = ticker.tick() => {
                     if ctx.cancel.is_cancelled() {
@@ -508,9 +506,7 @@ impl ScheduleRunner {
                                 if let Some(task) = self.tasks.get(&row.task_name).cloned() {
                                     let ctx_clone = ctx.clone();
                                     let lease_secs = self.config.lease_secs;
-                                    in_flight.spawn(async move {
-                                        run_claimed_task(ctx_clone, task, row, lease_secs).await;
-                                    });
+                                    in_flight.spawn(run_claimed_task(ctx_clone, task, row, lease_secs));
                                 }
                             }
                         }
@@ -527,30 +523,53 @@ impl ScheduleRunner {
         // lease release can hand them off immediately.
         tokio::select! {
             biased;
-            _ = join_schedules(&mut in_flight, &mut result) => {}
+            _ = join_schedules(&mut in_flight, &mut result, RunMode::Continuous) => {}
             _ = ctx.abort_inflight.cancelled() => {
                 in_flight.abort_all();
-                join_schedules(&mut in_flight, &mut result).await;
+                join_schedules(&mut in_flight, &mut result, RunMode::Continuous).await;
             }
         }
         result
     }
 }
 
-async fn join_schedules(tasks: &mut JoinSet<()>, result: &mut Result<(), String>) {
+#[derive(Clone, Copy)]
+enum RunMode {
+    Once,
+    Continuous,
+}
+
+async fn join_schedules(
+    tasks: &mut JoinSet<Result<(), String>>,
+    result: &mut Result<(), String>,
+    mode: RunMode,
+) {
     while let Some(joined) = tasks.join_next().await {
-        record_schedule_exit(joined, result);
+        record_schedule_exit(joined, result, mode);
     }
 }
 
 fn record_schedule_exit(
-    joined: Result<(), tokio::task::JoinError>,
+    joined: Result<Result<(), String>, tokio::task::JoinError>,
     result: &mut Result<(), String>,
+    mode: RunMode,
 ) {
-    let Err(error) = joined else { return };
-    if error.is_panic() {
-        eprintln!("worker_schedules task {} failed to join", error.id());
-        *result = Err("scheduled task failed to join".into());
+    let error = match joined {
+        Ok(Err(error)) => {
+            eprintln!("worker_schedules: {error}");
+            if matches!(mode, RunMode::Continuous) {
+                return;
+            }
+            error
+        }
+        Err(error) if error.is_panic() => {
+            eprintln!("worker_schedules task {} failed to join", error.id());
+            "scheduled task failed to join".into()
+        }
+        _ => return,
+    };
+    if result.is_ok() {
+        *result = Err(error);
     }
 }
 
@@ -608,6 +627,26 @@ impl HeartbeatGuard {
             let _ = handle.await;
         }
     }
+
+    async fn settle(
+        self,
+        name: &str,
+        local_cancel: &CancellationToken,
+        lease_guard: Option<SafeScheduleLeaseGuard>,
+        settlement: impl Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        self.stop().await;
+        // A heartbeat already in flight can report loss after the handler returns.
+        let result = if local_cancel.is_cancelled() {
+            Err(lease_lost(name))
+        } else {
+            settlement.await
+        };
+        if let Some(guard) = lease_guard {
+            guard.disarm();
+        }
+        result
+    }
 }
 
 impl Drop for HeartbeatGuard {
@@ -621,11 +660,27 @@ impl Drop for HeartbeatGuard {
 
 enum AtomicSqlOutcome {
     Completed,
-    LeaseLost,
+    Unfenced(String),
     AdvisoryBusy,
 }
 
-async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, lease_secs: i32) {
+fn lease_lost(name: &str) -> String {
+    format!("{name}: worker schedule lease lost")
+}
+
+fn unfenced(guard: Option<SafeScheduleLeaseGuard>, error: String) -> Result<(), String> {
+    if let Some(guard) = guard {
+        guard.disarm();
+    }
+    Err(error)
+}
+
+async fn run_claimed_task(
+    ctx: TaskCtx,
+    task: ScheduledTask,
+    row: ScheduleRow,
+    lease_secs: i32,
+) -> Result<(), String> {
     let started = Instant::now();
     let timeout = Duration::from_secs(row.timeout_secs.clamp(1, 600) as u64);
     let local_cancel = CancellationToken::new();
@@ -665,11 +720,11 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             // across long SQL so heartbeats renew freely!).
             let exec_res = tokio::select! {
                 biased;
-                _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
+                _ = local_cancel.cancelled() => return unfenced(lease_guard, lease_lost(&row.task_name)),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
                     // Keep lease_guard armed for supervisor shutdown release.
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, run_worker_sql_atomic(&ctx, &row, sql, started)) => {
                     match res {
@@ -680,13 +735,14 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 }
             };
             match exec_res {
-                Ok(AtomicSqlOutcome::Completed) | Ok(AtomicSqlOutcome::LeaseLost) => {
+                Ok(AtomicSqlOutcome::Completed) => {
                     hb_guard.stop().await;
                     if let Some(guard) = lease_guard {
                         guard.disarm();
                     }
-                    return;
+                    return Ok(());
                 }
+                Ok(AtomicSqlOutcome::Unfenced(error)) => return unfenced(lease_guard, error),
                 Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
                 Err(pair) => Some(pair),
             }
@@ -695,25 +751,17 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             sql,
             credential: ScheduleCredential::Owner,
         } => {
-            let Some(owner_pool) = &ctx.owner_pool else {
-                hb_guard.stop().await;
-                let _ = ctx
-                    .schedule_store
-                    .release(&row.task_name, row.fencing_token, &ctx.node_id)
-                    .await;
-                if let Some(guard) = lease_guard {
-                    guard.disarm();
-                }
-                return;
-            };
             let exec_res = tokio::select! {
                 biased;
-                _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
+                _ = local_cancel.cancelled() => return unfenced(lease_guard, lease_lost(&row.task_name)),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, async {
+                    let Some(owner_pool) = &ctx.owner_pool else {
+                        return Ok(AtomicSqlOutcome::AdvisoryBusy);
+                    };
                     let mut tx = owner_pool
                         .begin_read_write_bounded(timeout)
                         .await
@@ -741,32 +789,24 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                         return Ok(AtomicSqlOutcome::AdvisoryBusy);
                     }
                     // Verify schedule lease is still fenced to this node BEFORE executing DDL.
-                    match ctx
-                        .schedule_store
-                        .heartbeat(&row.task_name, row.fencing_token, &ctx.node_id, lease_secs)
-                        .await
-                    {
-                        Ok(true) => {}
-                        _ => {
-                            let _ = tx.rollback().await;
-                            return Ok(AtomicSqlOutcome::LeaseLost);
-                        }
+                    let renew = || async {
+                        let result = ctx.schedule_store
+                            .heartbeat(&row.task_name, row.fencing_token, &ctx.node_id, lease_secs)
+                            .await;
+                        check_fence(&row.task_name, "heartbeat", result)
+                    };
+                    if let Err(error) = renew().await {
+                        let _ = tx.rollback().await;
+                        return Ok(AtomicSqlOutcome::Unfenced(error));
                     }
                     if let Err(err) = tx.execute(sql, &[]).await {
                         let _ = tx.rollback().await;
                         return Err(err.message);
                     }
                     // Re-verify schedule lease is still fenced to this node BEFORE committing DDL.
-                    match ctx
-                        .schedule_store
-                        .heartbeat(&row.task_name, row.fencing_token, &ctx.node_id, lease_secs)
-                        .await
-                    {
-                        Ok(true) => {}
-                        _ => {
-                            let _ = tx.rollback().await;
-                            return Ok(AtomicSqlOutcome::LeaseLost);
-                        }
+                    if let Err(error) = renew().await {
+                        let _ = tx.rollback().await;
+                        return Ok(AtomicSqlOutcome::Unfenced(error));
                     }
                     tx.commit().await.map_err(|e| e.message)?;
                     Ok(AtomicSqlOutcome::Completed)
@@ -780,13 +820,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             };
             match exec_res {
                 Ok(AtomicSqlOutcome::Completed) => Some((ScheduleOutcome::Ok, String::new())),
-                Ok(AtomicSqlOutcome::LeaseLost) => {
-                    hb_guard.stop().await;
-                    if let Some(guard) = lease_guard {
-                        guard.disarm();
-                    }
-                    return;
-                }
+                Ok(AtomicSqlOutcome::Unfenced(error)) => return unfenced(lease_guard, error),
                 Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
                 Err(pair) => Some(pair),
             }
@@ -795,10 +829,10 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             let fut = handler(ctx.clone(), row.clone(), local_cancel.clone());
             let exec_res = tokio::select! {
                 biased;
-                _ = local_cancel.cancelled() => Err((ScheduleOutcome::Cancelled, "lease lost during execution".to_owned())),
+                _ = local_cancel.cancelled() => return unfenced(lease_guard, lease_lost(&row.task_name)),
                 _ = ctx.abort_inflight.cancelled() => {
                     hb_guard.stop().await;
-                    return;
+                    return Ok(());
                 }
                 res = tokio::time::timeout(timeout, fut) => {
                     match res {
@@ -816,25 +850,35 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
         }
     };
 
-    hb_guard.stop().await;
+    hb_guard
+        .settle(
+            &row.task_name,
+            &local_cancel,
+            lease_guard,
+            settle_schedule(&ctx, &row, started, finish_via_complete),
+        )
+        .await
+}
 
+async fn settle_schedule(
+    ctx: &TaskCtx,
+    row: &ScheduleRow,
+    started: Instant,
+    finish_via_complete: Option<(ScheduleOutcome, String)>,
+) -> Result<(), String> {
     let Some((outcome, err_msg)) = finish_via_complete else {
-        if let Err(error) = ctx
+        let released = ctx
             .schedule_store
             .release(&row.task_name, row.fencing_token, &ctx.node_id)
-            .await
-        {
-            eprintln!("release busy schedule {}: {error}", row.task_name);
-        }
-        if let Some(guard) = lease_guard {
-            guard.disarm();
-        }
-        return;
+            .await;
+        return check_fence(&row.task_name, "release", released);
     };
     let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
-    let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec).await;
+    let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec)
+        .await
+        .map_err(|error| format!("schedule clock {}: {error}", row.task_name))?;
     let err_opt = (!err_msg.is_empty()).then_some(err_msg.as_str());
-    let _ = ctx
+    let completed = ctx
         .schedule_store
         .complete(
             &row.task_name,
@@ -846,8 +890,18 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             &next_due,
         )
         .await;
-    if let Some(guard) = lease_guard {
-        guard.disarm();
+    check_fence(&row.task_name, "complete", completed)
+}
+
+fn check_fence(
+    name: &str,
+    operation: &str,
+    result: Result<bool, impl std::fmt::Display>,
+) -> Result<(), String> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(lease_lost(name)),
+        Err(error) => Err(format!("{operation} schedule {name}: {error}")),
     }
 }
 
@@ -908,7 +962,7 @@ async fn run_worker_sql_attempt(
     };
     let Some(vrow) = verified.first() else {
         let _ = tx.rollback().await;
-        return Ok(AtomicSqlOutcome::LeaseLost);
+        return Ok(AtomicSqlOutcome::Unfenced(lease_lost(&row.task_name)));
     };
     let db_now_str: String = vrow.try_get(0).unwrap_or_default();
 
@@ -973,18 +1027,18 @@ async fn run_worker_sql_attempt(
         Ok(AtomicSqlOutcome::Completed)
     } else {
         let _ = tx.rollback().await;
-        Ok(AtomicSqlOutcome::LeaseLost)
+        Ok(AtomicSqlOutcome::Unfenced(lease_lost(&row.task_name)))
     }
 }
 
-async fn compute_next_due_rfc3339(store: &ScheduleStore, spec: &str) -> String {
+async fn compute_next_due_rfc3339(store: &ScheduleStore, spec: &str) -> Result<String, String> {
     let now_utc = store
         .db_now_utc()
         .await
-        .ok()
-        .and_then(|s| s.parse::<Timestamp>().ok())
-        .unwrap_or_else(Timestamp::now);
-    next_due_or_retry(spec, now_utc).to_string()
+        .map_err(|error| error.to_string())?
+        .parse::<Timestamp>()
+        .map_err(|error| error.to_string())?;
+    Ok(next_due_or_retry(spec, now_utc).to_string())
 }
 
 fn next_due_or_retry(spec: &str, now_utc: Timestamp) -> Timestamp {
@@ -1000,24 +1054,81 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn heartbeat_loss_blocks_settlement_even_while_stopping() {
+        for (before, during) in [(true, false), (false, true), (false, false)] {
+            let leases = crate::supervisor::SafeLeaseRegistry::default();
+            let guard = leases.track_schedule("job".into(), 17);
+            let local_cancel = CancellationToken::new();
+            if before {
+                local_cancel.cancel();
+            }
+            let stop = CancellationToken::new();
+            let stopping = stop.clone();
+            let lost = local_cancel.clone();
+            let heartbeat = HeartbeatGuard {
+                stop,
+                handle: Some(tokio::spawn(async move {
+                    stopping.cancelled().await;
+                    if during {
+                        lost.cancel();
+                    }
+                })),
+            };
+            let mut attempted = false;
+            let result = heartbeat
+                .settle("job", &local_cancel, Some(guard), async {
+                    attempted = true;
+                    Ok(())
+                })
+                .await;
+            if before || during {
+                assert_eq!(result, Err("job: worker schedule lease lost".into()));
+                assert!(!attempted);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(attempted);
+            }
+            assert!(leases.take_schedule_leases().is_empty());
+        }
+    }
+
+    #[test]
+    fn settlement_errors_keep_first_cause_only_for_one_shot_runs() {
+        let mut once = Ok(());
+        let mut continuous = Ok(());
+        for result in [Err("connection closed"), Ok(false), Ok(true)] {
+            let settlement = check_fence("job", "complete", result);
+            record_schedule_exit(Ok(settlement.clone()), &mut once, RunMode::Once);
+            record_schedule_exit(Ok(settlement), &mut continuous, RunMode::Continuous);
+        }
+        assert_eq!(once, Err("complete schedule job: connection closed".into()));
+        assert_eq!(continuous, Ok(()));
+        assert_eq!(
+            check_fence("job", "release", Ok::<_, String>(false)),
+            Err("job: worker schedule lease lost".into())
+        );
+    }
+
+    #[tokio::test]
     async fn schedule_join_reports_panics_and_drains_siblings() {
-        let mut tasks = JoinSet::<()>::new();
+        let mut tasks = JoinSet::new();
         tasks.spawn(async { panic!("failed schedule") });
         let finished = CancellationToken::new();
         let sibling = finished.clone();
         tasks.spawn(async move {
             tokio::task::yield_now().await;
             sibling.cancel();
+            Ok(())
         });
         let mut result = Ok(());
-        join_schedules(&mut tasks, &mut result).await;
+        join_schedules(&mut tasks, &mut result, RunMode::Continuous).await;
         assert_eq!(result, Err("scheduled task failed to join".into()));
         assert!(finished.is_cancelled());
 
         tasks.spawn(std::future::pending());
         tasks.abort_all();
         let mut aborted = Ok(());
-        join_schedules(&mut tasks, &mut aborted).await;
+        join_schedules(&mut tasks, &mut aborted, RunMode::Continuous).await;
         assert_eq!(aborted, Ok(()));
     }
 
