@@ -70,6 +70,55 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.queryByRole('combobox')).toBeNull();
 	});
 
+	it('distinguishes same-name companies by exact ID when switching and viewing a report', async () => {
+		const first = { ...group, companyId: '9223372036854775806', companyName: 'Linden' };
+		const second = { ...first, companyId: '9223372036854775807' };
+		const firstLabel = `Linden (${first.companyId})`;
+		const secondLabel = `Linden (${second.companyId})`;
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second], children: draft } });
+		const status = screen.getByRole('status');
+		await fireEvent.click(company(firstLabel));
+		expect(status).toHaveTextContent(`working in ${firstLabel} as CFO`);
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'First draft' } });
+
+		const report = screen.getByRole('combobox');
+		expect(report).toHaveValue(first.companyId);
+		expect(within(report).getByRole('option', { name: secondLabel })).toHaveValue(second.companyId);
+		await fireEvent.change(report, { target: { value: second.companyId } });
+		expect(status).toHaveTextContent(`viewing ${secondLabel} from ${firstLabel}`);
+		expect(status).toHaveTextContent('Read only');
+		expect(screen.getByRole('textbox')).toHaveValue('');
+
+		await fireEvent.click(company(secondLabel));
+		expect(company(secondLabel)).toBeChecked();
+		expect(status).toHaveTextContent(`working in ${secondLabel} as CFO`);
+		expect(status).not.toHaveTextContent('Read only');
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Second draft' } });
+		await fireEvent.click(company(firstLabel));
+		expect(screen.getByRole('combobox')).toHaveValue(first.companyId);
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
+	it('updates ambiguous labels on refresh without discarding a draft in the same company', async () => {
+		const first = { ...group, companyName: 'Linden Works' };
+		const input = { ...props, memberships: [first, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Linden Works'));
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+
+		await view.rerender({ ...input, memberships: [{ ...b, companyName: ' Linden  Works ' }, first] });
+		expect(company('Linden Works (a)')).toBeChecked();
+		expect(company('Linden Works (b)')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Linden Works (a) as CFO');
+		expect(screen.getByRole('textbox')).toBe(editor);
+
+		await view.rerender(input);
+		expect(company('Linden Works')).toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Linden Works as CFO');
+		expect(screen.getByRole('textbox')).toHaveValue('Unsaved');
+	});
+
 	it('limits reporting to group reads and resets the target when switching companies', async () => {
 		render(CompanyTxSwitcher, { props: { ...props, memberships: [group, b] } });
 		const status = screen.getByRole('status');

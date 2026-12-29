@@ -169,6 +169,41 @@ describe('customer invoice preview', () => {
 		expect(screen.queryByRole('table')).toBeNull();
 	});
 
+	it('keeps one-cent changes exact in the installments and total when replacing an invoice', async () => {
+		// For both the total and the first installment, the adjacent amounts coincide as floats in euros.
+		const first = {
+			...invoice, totalMinor: Number.MAX_SAFE_INTEGER - 1,
+			terms: [{ days: 0, shareBps: 9800 }, { days: 30, shareBps: 200 }]
+		};
+		const { rerender } = render(CustomerInvoicePreview, {
+			props: { enabled: true, ...access, invoice: first }
+		});
+		function amounts() {
+			return within(screen.getByRole('table')).getAllByRole('cell', { name: /EUR/ })
+				.map(cell => cell.textContent?.replace(/\s+/g, ' ').trim());
+		}
+
+		expect(amounts()).toStrictEqual([
+			'EUR 88,270,552,696,461.70', 'EUR 1,801,439,850,948.20', 'EUR 90,071,992,547,409.90'
+		]);
+		await rerender({ invoice: { ...first, totalMinor: Number.MAX_SAFE_INTEGER } });
+		expect(amounts()).toStrictEqual([
+			'EUR 88,270,552,696,461.71', 'EUR 1,801,439,850,948.20', 'EUR 90,071,992,547,409.91'
+		]);
+
+		setLocale('de');
+		await tick();
+		expect(amounts()).toStrictEqual([
+			'88.270.552.696.461,71 EUR', '1.801.439.850.948,20 EUR', '90.071.992.547.409,91 EUR'
+		]);
+		await rerender({ invoice: null });
+		expect(screen.queryByRole('table')).toBeNull();
+		await rerender({ invoice: first });
+		expect(amounts()).toStrictEqual([
+			'88.270.552.696.461,70 EUR', '1.801.439.850.948,20 EUR', '90.071.992.547.409,90 EUR'
+		]);
+	});
+
 	it('switches copy, UTC dates and currency in place with the active locale', async () => {
 		render(CustomerInvoicePreview, { props: { enabled: true, ...access, invoice: { ...invoice, taxId: null } } });
 		const region = screen.getByRole('region');

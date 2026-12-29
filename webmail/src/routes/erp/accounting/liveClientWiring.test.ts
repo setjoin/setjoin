@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -23,6 +23,19 @@ function scoped(companyId = '9007199254740993', periodId = '41') {
 			period: { companyId, id: periodId, start: '2026-04-01', end: '2026-04-30', state: 'open' as const }
 		}
 	};
+}
+
+function chartPreview(companyId: string, revenue: string) {
+	const scope = scoped(companyId);
+	const accounts = { cash: '1001', revenue };
+	const voucher = Object.freeze({
+		companyId, reference: 'JV-41', date: '2026-04-30', currency: 'CNY', status: 'draft' as const,
+		lines: Object.freeze([
+			Object.freeze({ account: accounts.cash, debit: '125', credit: '' }),
+			Object.freeze({ account: accounts.revenue, debit: '', credit: '125' })
+		])
+	});
+	return { ...scope, snapshot: { ...scope.snapshot, accounts, voucher } };
 }
 
 const data = { ...scoped(), liveClient };
@@ -224,6 +237,124 @@ describe('Accounting live client', () => {
 		await rerender({ data: { enabled: true, liveClient } });
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(fiscalPeriodTransition).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		{ cash: '   ', revenue: '6001' },
+		{ cash: '1001', revenue: '' },
+		{ cash: '1001', revenue: '1001' },
+		// A host snapshot can contain a number despite the string contract.
+		Object.defineProperty({ cash: '1001', revenue: '6001' }, 'revenue', { value: 6001 })
+	])('withholds an invalid local chart %o until corrected', async accounts => {
+		const scope = scoped();
+		const invalid = { ...scope, snapshot: { ...scope.snapshot, accounts } };
+		const { rerender } = render(Page, { props: { data: invalid } });
+		expect(screen.queryByRole('term')).toBeNull();
+		expect(screen.queryByRole('heading', { name: 'Chart of accounts' })).toBeNull();
+		expect(start()).toBeEnabled();
+
+		const corrected = { ...scope.snapshot, accounts: { cash: '01001', revenue: '1001' } };
+		await rerender({ data: { ...scope, snapshot: corrected } });
+		expect(screen.getAllByRole('term').map(term => term.textContent)).toEqual(['01001', '1001']);
+		expect(start()).toBeEnabled();
+
+		// The live period view never uses the optional preview chart.
+		await rerender({ data: { ...invalid, liveClient } });
+		expect(screen.queryByRole('term')).toBeNull();
+		expect(start()).toBeEnabled();
+		expect(fiscalPeriodTransition).not.toHaveBeenCalled();
+	});
+
+	it('keeps the local snapshot unavailable if a chart field is missing or an accessor', async () => {
+		const initial = chartPreview('9007199254740993', '6001');
+		const { rerender } = render(Page, { props: { data: initial } });
+		const read = vi.fn(() => '6001');
+		const missing = { ...initial.snapshot.accounts };
+		Reflect.deleteProperty(missing, 'revenue');
+		for (const accounts of [
+			missing,
+			withInheritedGetter(initial.snapshot.accounts, 'revenue', read),
+			Object.defineProperty({ ...initial.snapshot.accounts }, 'revenue', { get: read })
+		]) {
+			await rerender({ data: { ...initial, snapshot: { ...initial.snapshot, accounts } } });
+			expect(screen.getByRole('status')).toHaveTextContent('Accounting unavailable');
+			expect(screen.queryByRole('term')).toBeNull();
+			expect(screen.queryByRole('textbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+			await rerender({ data: initial });
+			expect(start()).toBeEnabled();
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(fiscalPeriodTransition).not.toHaveBeenCalled();
+	});
+
+	it('preserves the draft and closing history through a chart-only refresh and correction', async () => {
+		const initial = chartPreview('9007199254740993', '6001');
+		const { rerender } = render(Page, { props: { data: initial } });
+		const account = () => screen.getByRole('textbox', { name: 'Account 1' });
+		const auditEntry = () => within(screen.getByRole('list', { name: 'Audit history' })).getByRole('listitem');
+		await fireEvent.input(account(), { target: { value: '1099' } });
+		await fireEvent.click(start());
+		const at = auditEntry().querySelector('time[datetime]')?.getAttribute('datetime');
+		expect(at).toBeTruthy();
+		function expectClosing() {
+			const period = screen.getByRole('region', { name: 'Fiscal period' });
+			expect(within(period).getByRole('status')).toHaveTextContent('Closing');
+			const entry = auditEntry();
+			expect(entry).toHaveTextContent('Open → Closing');
+			expect(entry).toHaveTextContent('reviewer');
+			expect(entry.querySelector('time[datetime]')?.getAttribute('datetime')).toBe(at);
+		}
+		expect(account()).toHaveValue('1099');
+		expectClosing();
+
+		for (const revenue of ['', '1001', undefined]) {
+			const accounts = revenue === undefined ? undefined : { ...initial.snapshot.accounts, revenue };
+			await rerender({ data: { ...initial, snapshot: { ...initial.snapshot, accounts } } });
+			expect(screen.queryByRole('term')).toBeNull();
+			expect(account()).toHaveValue('1099');
+			expectClosing();
+
+			await rerender({ data: initial });
+			expect(screen.getAllByRole('term').map(term => term.textContent)).toEqual(['1001', '6001']);
+			expect(account()).toHaveValue('1099');
+			expectClosing();
+		}
+
+		const original = initial.snapshot.voucher;
+		const voucher = { ...original, lines: [{ ...original.lines[0], account: '1100' }, original.lines[1]] };
+		await rerender({ data: { ...initial, snapshot: { ...initial.snapshot, voucher } } });
+		expect(screen.getByText(original.reference)).toBeInTheDocument();
+		expect(account()).toHaveValue('1100');
+		expectClosing();
+		expect(fiscalPeriodTransition).not.toHaveBeenCalled();
+	});
+
+	it('refreshes shared account codes and local history for the same period in another company', async () => {
+		const chart = () => screen.getAllByRole('term').map(term =>
+			[term.textContent, term.nextElementSibling?.textContent]
+		);
+		const first = chartPreview('9007199254740993', '6001');
+		const { rerender } = render(Page, { props: { data: first } });
+		expect(chart()).toEqual([['1001', 'Cash'], ['6001', 'Sales revenue']]);
+		const account = screen.getByRole('textbox', { name: 'Account 1' });
+		await fireEvent.input(account, { target: { value: '1099' } });
+		expect(account).toHaveValue('1099');
+		await fireEvent.click(start());
+		expect(screen.getByRole('list', { name: 'Audit history' })).toHaveTextContent('Open → Closing');
+
+		await rerender({ data: chartPreview('9007199254740992', '7001') });
+		expect(chart()).toEqual([['1001', 'Cash'], ['7001', 'Sales revenue']]);
+		expect(screen.getByRole('textbox', { name: 'Account 1' })).toHaveValue('1001');
+		expect(screen.getByRole('textbox', { name: 'Account 2' })).toHaveValue('7001');
+		expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
+		expect(start()).toBeEnabled();
+
+		await rerender({ data: scoped(first.activeCompanyId) });
+		expect(screen.queryByRole('term')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(start()).toBeEnabled();
+		expect(fiscalPeriodTransition).not.toHaveBeenCalled();
 	});
 
 	it('keeps a scoped snapshot local without a client and discards it on scope loss', async () => {

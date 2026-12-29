@@ -138,7 +138,7 @@ export class V034RequestError extends Error {
 function encode(reducer: V034Reducer, request: CompanyRequest) {
 	const input: Record<string, unknown> = { ...request };
 	const tenantId = String(validateTenantId(text(input.tenantId)));
-	const headers = buildCompanyHeaders(text(input.companyId));
+	const headers = { 'X-Tenant-Id': tenantId, ...buildCompanyHeaders(text(input.companyId)) };
 	const body: Record<string, Scalar> = { tenantId, companyId: headers['X-Company-Id'] };
 	const parsers: FieldParsers = fields[reducer];
 	for (const [key, parse] of Object.entries(parsers)) {

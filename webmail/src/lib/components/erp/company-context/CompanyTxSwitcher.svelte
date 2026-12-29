@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Radio, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import {
@@ -9,6 +10,7 @@
 		companyTxScopeKey,
 		validateCompanyTx,
 		type CompanyContext,
+		type CompanyMembership,
 		type CompanyTx,
 	} from './companyTx';
 	import { messages } from './copy';
@@ -25,6 +27,15 @@
 	const copy = $derived(messages[$locale]);
 	const context = $derived({ enabled, userId, memberships });
 	const companies = $derived(companyMatrix(context));
+	const showCompanyIds = $derived.by(() => {
+		const names = companies.map(({ companyName }) => companyName.trim().replace(/\s+/g, ' ').normalize());
+		return new SvelteSet(names).size < names.length;
+	});
+
+	function companyLabel({ companyName, companyId }: CompanyMembership) {
+		// Qualify the whole list on a collision in case a name already ends in another company's ID.
+		return showCompanyIds ? `${companyName.trim()} (${companyId})` : companyName;
+	}
 
 	type Selection = { userId: string; activeCompanyId: string; targetCompanyId: string };
 	let selection = $state<Selection | 'denied' | null>(null);
@@ -87,7 +98,7 @@
 									<th scope="row">
 										<Radio
 											name={uid}
-											label={company.companyName}
+											label={companyLabel(company)}
 											value={company.companyId}
 											checked={company === active}
 											onchange={activate}
@@ -104,7 +115,7 @@
 					{#if canConsolidate}
 						<Select
 							label={copy.report}
-							options={companies.map((row) => ({ value: row.companyId, label: row.companyName }))}
+							options={companies.map((row) => ({ value: row.companyId, label: companyLabel(row) }))}
 							value={target?.companyId}
 							onchange={(event) => viewCompany(event.currentTarget.value)}
 						/>
@@ -116,9 +127,9 @@
 				<p role="status" aria-live="polite" aria-atomic="true">
 					{#if tx && active && target}
 						{#if active === target}
-							{copy.current(active.companyName, roleNames(tx.roles))}
+							{copy.current(companyLabel(active), roleNames(tx.roles))}
 						{:else}
-							{copy.consolidating(active.companyName, target.companyName)}
+							{copy.consolidating(companyLabel(active), companyLabel(target))}
 						{/if}
 						{#if tx.readOnly}<strong>{copy.readOnly}</strong>{/if}
 					{:else if !companies.length}

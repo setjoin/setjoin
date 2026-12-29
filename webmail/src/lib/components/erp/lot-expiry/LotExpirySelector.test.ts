@@ -97,6 +97,31 @@ describe('LotExpirySelector', () => {
 		expect(screen.getByText('Access revoked.')).toBeVisible();
 	});
 
+	it('rechecks a retained lot when reservations consume its last units before a pick', async () => {
+		const onPick = vi.fn();
+		let reserved = 0;
+		const retained = Object.freeze({ ...lot, get available() { return lot.available - reserved; } });
+		const { rerender } = render(LotExpirySelector, { ...access, stock: [retained, serial], onPick });
+		const button = screen.getByRole('button', { name: 'Select Lot L-1' });
+		expect(button).toHaveAccessibleDescription(/Available 4/);
+
+		reserved = 4;
+		await fireEvent.click(button);
+		expect(onPick).not.toHaveBeenCalled();
+		expect(button).toBeDisabled();
+		expect(button).toHaveAccessibleDescription(/Available 0.*Out of stock/);
+		expect(screen.getByRole('status')).toHaveTextContent(/Recommended.*S-2/);
+
+		reserved = 1;
+		await rerender({ stock: [serial, retained] });
+		expect(button).toBeEnabled();
+		expect(button).toHaveAccessibleDescription(/Available 3/);
+		await fireEvent.click(button);
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(retained);
+		expect(button).toHaveAttribute('aria-pressed', 'true');
+	});
+
 	it('replaces revoked stock with opaque tombstones and never restores the old pick', async () => {
 		const onPick = vi.fn();
 		const privateLot = { ...lot, number: 'L-789', available: 9182.5 };

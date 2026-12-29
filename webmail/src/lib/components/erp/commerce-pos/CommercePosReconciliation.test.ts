@@ -96,6 +96,60 @@ describe('CommercePosReconciliation', () => {
 		});
 	});
 
+	it('retries a failed local preview with the exact payment after a language switch', async () => {
+		const payment = { ...session.payments[0], amountMinor: '9007199254740993' };
+		const drawer = { ...session, currency: 'KWD', minorDigits: 3, openingMinor: '0', payments: [payment] };
+		onPreview.mockImplementationOnce(() => { throw new Error('local preview detail'); });
+		render(CommercePosReconciliation, { props: { ...props, session: drawer } });
+		const status = screen.getByRole('status');
+		const button = action();
+		await enter('9007199254740,992');
+		expect(status).toHaveTextContent('-KWD 0.001');
+		expect(button).toBeDisabled();
+		await enter('9007199254740,993');
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('The preview failed. Please try again.');
+		expect(status).not.toHaveTextContent(/local preview detail|session remains open/);
+		expect(button).toHaveAccessibleName('Retry preview');
+		expect(button).toBeEnabled();
+
+		setLocale('zh');
+		await tick();
+		expect(status).toHaveTextContent('预览失败。请您重试。');
+		expect(button).toHaveAccessibleName('重新预览');
+		setLocale('de');
+		await tick();
+		expect(status).toHaveTextContent('Die Vorschau ist fehlgeschlagen');
+		expect(button).toHaveAccessibleName('Vorschau erneut anzeigen');
+		expect(field()).toHaveValue('9007199254740,993');
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('9.007.199.254.740,993 KWD');
+		expect(button).toHaveAccessibleName('Vorschau anzeigen');
+		expect(button).toBeDisabled();
+		const receipt = {
+			sessionId: 'shift-a', revision: 'version-a', currency: 'KWD', minorDigits: 3,
+			expectedMinor: 9007199254740993n, countedMinor: 9007199254740993n
+		};
+		expect(onPreview.mock.calls).toEqual([[receipt], [receipt]]);
+	});
+
+	it('clears retry feedback when the cashier edits the count', async () => {
+		onPreview.mockImplementationOnce(() => { throw new Error(); });
+		render(CommercePosReconciliation, { props });
+		await enter('125.45');
+		await fireEvent.click(action());
+		expect(action()).toHaveAccessibleName('Retry preview');
+		await enter('125.44');
+		expect(screen.getByRole('status')).toHaveTextContent('-USD 0.01');
+		expect(action()).toHaveAccessibleName('Preview reconciliation');
+		expect(action()).toBeDisabled();
+		await enter('125.45');
+		expect(screen.getByRole('status')).toHaveTextContent('The cash matches');
+		expect(action()).toBeEnabled();
+		expect(onPreview).toHaveBeenCalledTimes(1);
+	});
+
 	it('displays an exact large balance and clears the receipt when the revision changes', async () => {
 		const large = { ...session, payments: [], openingMinor: '9007199254740993' };
 		const { rerender } = render(CommercePosReconciliation, { props: { ...props, session: large } });

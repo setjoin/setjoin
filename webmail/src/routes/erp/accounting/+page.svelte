@@ -142,6 +142,14 @@
 		return { scopeKey, actorId, membership, period, fx, voucher, accounts };
 	});
 
+	// A chart refresh must not reseed the draft for the same immutable voucher.
+	const previewVoucher = $derived(view?.voucher);
+
+	function hasChartCodes({ cash, revenue }: NonNullable<AccountingSnapshot['accounts']>) {
+		return typeof cash === 'string' && !!cash.trim() &&
+			typeof revenue === 'string' && !!revenue.trim() && cash !== revenue;
+	}
+
 	// Equivalent refreshes keep the submission lock. Losing access ends this lifetime
 	// even if the same company and period are subsequently selected again.
 	const context = $derived(view && client ? JSON.stringify([
@@ -206,7 +214,7 @@
 			</Card>
 		{:else}
 			{@const company = { status: 'active', companyId: view.period.companyId, identityId: view.actorId } as const}
-			{#if view.accounts}
+			{#if view.accounts && hasChartCodes(view.accounts)}
 				<Card title={labels.chart}>
 					<dl>
 						<dt>{view.accounts.cash}</dt>
@@ -217,7 +225,7 @@
 				</Card>
 			{/if}
 			{#key tenantId}
-				<JournalVoucher enabled {company} voucher={view.voucher} />
+				<JournalVoucher enabled {company} voucher={previewVoucher} />
 				<FiscalPeriods enabled activeCompanyId={company.companyId} actorId={view.actorId}
 					membership={view.membership} period={view.period} fx={view.fx} canReopen={view === demo} />
 			{/key}

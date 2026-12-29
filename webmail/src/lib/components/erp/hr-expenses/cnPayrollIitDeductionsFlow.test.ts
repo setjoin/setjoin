@@ -92,7 +92,9 @@ describe('CN social insurance and cumulative IIT (#1982)', () => {
 
 		const post = {
 			method: 'POST', cache: 'no-store',
-			headers: { 'X-Company-Id': company.companyId, 'content-type': 'application/json' },
+			headers: {
+				'X-Tenant-Id': company.tenantId, 'X-Company-Id': company.companyId, 'content-type': 'application/json'
+			},
 			onError: problemFromResponse, signal: undefined, stillCurrent: undefined
 		};
 		expect(send.mock.calls).toStrictEqual([
