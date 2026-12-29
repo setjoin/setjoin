@@ -94,6 +94,9 @@ impl Numbering {
                 if child(n, "numStyleLink")?.is_some() {
                     return Err(Error::Invalid("numStyleLink"));
                 }
+                if let Some(style) = value(n, "styleLink")? {
+                    styles.get(Kind::Numbering, style)?;
+                }
                 let mut levels = BTreeMap::new();
                 for l in children(n, "lvl") {
                     let i = index(l)?;

@@ -542,6 +542,13 @@ fn only_complete_consistent_reducer_receipts_are_admitted() {
         .unwrap();
     let reply = json!({"versionId":43,"conflict":true,"branchId":7,"responseClass":"branched","replayed":false});
     let receipt = saved.receipt(reply.clone()).unwrap();
+    for id in [41, 42] {
+        let mut stale = reply.clone();
+        stale["versionId"] = json!(id);
+        assert!(saved.receipt(stale.clone()).is_err());
+        stale["replayed"] = json!(true);
+        assert!(saved.receipt(stale).is_err());
+    }
     assert_eq!(receipt.branch_id, Some(7));
     assert_eq!(receipt.content_sha256, token_hash_bytes(saved.bytes()));
     assert_eq!(receipt.size, saved.bytes().len());

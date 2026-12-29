@@ -149,10 +149,18 @@ pub(crate) fn parse_slide_with_number(
             if c_sld.replace(candidate).is_some() {
                 return Err(slide_reason(format!("{part}: duplicate p:cSld")));
             }
+            if clr_map_ovr != 0 || transition.is_some() {
+                return Err(slide_reason(format!("{part}: p:cSld must come first")));
+            }
         } else if is_el(candidate, PM_NS, "clrMapOvr") {
             clr_map_ovr += 1;
             if clr_map_ovr > 1 {
                 return Err(slide_reason(format!("{part}: duplicate p:clrMapOvr")));
+            }
+            if transition.is_some() {
+                return Err(slide_reason(format!(
+                    "{part}: p:clrMapOvr follows transition"
+                )));
             }
         } else if is_el(candidate, PM_NS, "timing") {
             if timing.replace(candidate).is_some() {
@@ -198,6 +206,9 @@ pub(crate) fn parse_slide_with_number(
             background += 1;
             if background > 1 {
                 return Err(slide_reason(format!("{part}: duplicate p:bg")));
+            }
+            if sp_tree.is_some() {
+                return Err(slide_reason(format!("{part}: p:bg follows p:spTree")));
             }
         } else if is_el(candidate, PM_NS, "spTree") {
             if sp_tree.replace(candidate).is_some() {

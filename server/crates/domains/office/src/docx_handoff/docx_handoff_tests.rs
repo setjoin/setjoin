@@ -338,6 +338,7 @@ fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
     let replay = DocxReceipt::decode(
         &json!({"versionId":12,"branchId":41,"replayed":true,"conflict":true}),
         ActorId::new(17).unwrap(),
+        VersionId::new(10).unwrap(),
     )
     .unwrap();
     let operation = OperationId([9; 16]);
@@ -366,9 +367,17 @@ fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
 #[test]
 fn actual_v013_receipt_shapes_and_malformed_results() {
     let actor = ActorId::new(17).unwrap();
+    let base = VersionId::new(10).unwrap();
     for (class, conflict, branch) in [("accepted", false, None), ("branched", true, Some(41))] {
         let mut result = json!({"versionId":12,"branchId":branch,"replayed":false,"conflict":conflict,"responseClass":class});
-        let receipt = DocxReceipt::decode(&result, actor).unwrap();
+        let receipt = DocxReceipt::decode(&result, actor, base).unwrap();
+        for id in [9, 10] {
+            let mut stale = result.clone();
+            stale["versionId"] = json!(id);
+            assert!(DocxReceipt::decode(&stale, actor, base).is_err());
+            stale["replayed"] = json!(true);
+            assert!(DocxReceipt::decode(&stale, actor, base).is_err());
+        }
         assert_eq!(receipt.author_user_id, actor);
         assert_eq!(receipt.version_id.get(), 12);
         assert_eq!(receipt.response_class, class);
@@ -376,18 +385,18 @@ fn actual_v013_receipt_shapes_and_malformed_results() {
         assert!(!receipt.replayed);
         let mut inconsistent = result.clone();
         inconsistent["branchId"] = if conflict { Value::Null } else { json!(41) };
-        assert!(DocxReceipt::decode(&inconsistent, actor).is_err());
+        assert!(DocxReceipt::decode(&inconsistent, actor, base).is_err());
         inconsistent["replayed"] = json!(true);
         inconsistent
             .as_object_mut()
             .unwrap()
             .remove("responseClass");
-        assert!(DocxReceipt::decode(&inconsistent, actor).is_err());
+        assert!(DocxReceipt::decode(&inconsistent, actor, base).is_err());
         result.as_object_mut().unwrap().remove("responseClass");
-        assert!(DocxReceipt::decode(&result, actor).is_err());
+        assert!(DocxReceipt::decode(&result, actor, base).is_err());
         result["replayed"] = json!(true);
         assert_eq!(
-            DocxReceipt::decode(&result, actor).unwrap(),
+            DocxReceipt::decode(&result, actor, base).unwrap(),
             DocxReceipt {
                 replayed: true,
                 ..receipt
@@ -402,17 +411,19 @@ fn actual_v013_receipt_shapes_and_malformed_results() {
         ] {
             let mut bad = result.clone();
             bad[field] = value;
-            assert!(DocxReceipt::decode(&bad, actor).is_err());
+            assert!(DocxReceipt::decode(&bad, actor, base).is_err());
         }
     }
     assert!(DocxReceipt::decode(
-        &json!({"versionId":1,"branchId":null,"replayed":true,"conflict":true}),
-        actor
+        &json!({"versionId":12,"branchId":null,"replayed":true,"conflict":true}),
+        actor,
+        base
     )
     .is_err());
     assert!(DocxReceipt::decode(
-        &json!({"versionId":1,"replayed":true,"conflict":false}),
-        actor
+        &json!({"versionId":12,"replayed":true,"conflict":false}),
+        actor,
+        base
     )
     .is_err());
 }

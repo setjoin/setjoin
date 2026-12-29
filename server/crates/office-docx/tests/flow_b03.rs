@@ -436,6 +436,30 @@ fn promoting_an_inserted_continuation_keeps_only_the_label() -> Result<(), FlowE
 }
 
 #[test]
+fn moving_cell_paragraphs_cannot_drop_inherited_space_preservation() -> Result<(), FlowError> {
+    let start = merged(START, "A")
+        .replacen("<w:tc>", "<w:tc xml:space='preserve'>", 1)
+        .replace("group", " group ");
+    let input = support::package_with_body(&table(&(start + &merged(CONT, "B"))));
+    let mut doc = FlowDocument::open(&input)?;
+    assert!(matches!(
+        doc.delete_row(0, 0),
+        Err(FlowError::Invalid("row promotion would change XML scope"))
+    ));
+    assert_eq!(doc.save()?, input);
+
+    let lower = row("", " label ").replace("<w:tr>", "<w:tr xml:space='preserve'>");
+    let input = support::package_with_body(&table(&(row("", "top") + &lower)));
+    let mut doc = FlowDocument::open(&input)?;
+    assert!(matches!(
+        doc.merge_vertical(0, 0..2, 0),
+        Err(FlowError::Invalid(_))
+    ));
+    assert_eq!(doc.save()?, input);
+    Ok(())
+}
+
+#[test]
 fn grid_edits_reject_data_loss_and_promote_restart() {
     let mut d = fixture(&table(
         &(merged(START, "a") + &merged(CONT, "b") + &merged(CONT, "c")),

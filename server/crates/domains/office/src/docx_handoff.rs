@@ -344,10 +344,15 @@ pub struct DocxReceipt {
 }
 
 impl DocxReceipt {
-    fn decode(value: &Value, author_user_id: ActorId) -> Result<Self, StatementFailure> {
+    fn decode(
+        value: &Value,
+        author_user_id: ActorId,
+        base: VersionId,
+    ) -> Result<Self, StatementFailure> {
         let version_id = value["versionId"]
             .as_i64()
             .and_then(|id| VersionId::new(id).ok())
+            .filter(|id| *id > base)
             .ok_or_else(invalid)?;
         let branch_id = match value.get("branchId") {
             Some(Value::Null) => None,
@@ -436,7 +441,7 @@ impl DocxSave<'_> {
                         ],
                     )
                     .await?;
-                let receipt = DocxReceipt::decode(&super::decode(&rows)?, self.actor)?;
+                let receipt = DocxReceipt::decode(&super::decode(&rows)?, self.actor, self.base)?;
                 if receipt.replayed {
                     // V013 returns before consuming claims on replay. Force
                     // rollback even for ACL writers who cannot SELECT receipts.

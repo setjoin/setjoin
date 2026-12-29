@@ -3,7 +3,7 @@ use super::*;
 use crate::archive::write_editable;
 use crate::media::inspect;
 use crate::model::{is_allowed_part, ro, ReadOnlyCode};
-use crate::ooxml::{append_child_markup, children_named, splice};
+use crate::ooxml::{append_child_markup, splice};
 use crate::Bounds;
 use MediaError::InvalidPresentation;
 
@@ -198,14 +198,7 @@ fn append_root(entries: &mut Entries, part: &str, markup: &str) -> Result<()> {
 fn append_picture(entries: &mut Entries, part: &str, markup: &str) -> Result<()> {
     let text = part_text(entries, part)?;
     let doc = parse_xml(part, text)?;
-    let mut tree = doc.root_element();
-    for name in ["cSld", "spTree"] {
-        let children = children_named(tree, PM_NS, name);
-        let [only] = children.as_slice() else {
-            return Err(InvalidPresentation);
-        };
-        tree = *only;
-    }
+    let tree = shape_tree(doc.root_element())?;
     let updated = if let Some(ext) = child(tree, PM_NS, "extLst") {
         let at = ext.range().start;
         splice(text, at, at, markup)

@@ -156,7 +156,7 @@ impl FlowDocument {
                     .find(|r| r.column == c.column && r.merge == Some(VerticalMerge::Restart))
                 {
                     if source.scoped || c.scoped {
-                        return Err(Invalid("row promotion would change namespace scope"));
+                        return Err(Invalid("row promotion would change XML scope"));
                     }
                     patches.push((
                         c.merge_tag.clone().ok_or(Invalid("merge tag"))?,

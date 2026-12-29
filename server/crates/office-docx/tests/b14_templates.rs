@@ -658,6 +658,32 @@ fn missing_dependencies_leave_both_inputs_available_for_recovery() {
 }
 
 #[test]
+fn template_switch_cannot_orphan_abstract_numbering_style_links() -> Result<(), Error> {
+    let original = changed(NUM, "<w:lvl ", "<w:styleLink w:val='List'/><w:lvl ");
+    let mut doc = TemplateDocument::open(&original)?;
+    let mut donor = parts();
+    replace(&mut donor, STYLE, r#"w:styleId="List""#, "w:styleId='Alt'");
+    replace(
+        &mut donor,
+        STYLE,
+        r#"<w:numPr><w:numId w:val="7"/></w:numPr>"#,
+        "",
+    );
+    let donor = package(donor);
+    TemplateDocument::open(&donor)?;
+    assert_eq!(
+        doc.apply(Change::Template(&donor)),
+        Err(Error::Missing {
+            kind: "style",
+            id: "List".into()
+        })
+    );
+    assert_eq!(doc.save(), original);
+    assert!(!doc.undo()?);
+    Ok(())
+}
+
+#[test]
 fn template_switch_cannot_orphan_numbering_character_styles() -> Result<(), Error> {
     let mut files = parts();
     replace(

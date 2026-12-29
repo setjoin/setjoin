@@ -297,7 +297,7 @@ impl PreparedSave<'_> {
     fn receipt(&self, result: Value) -> Result<Receipt, StatementFailure> {
         let version_id = result["versionId"]
             .as_i64()
-            .filter(|v| *v > 0)
+            .filter(|v| *v > self.base)
             .ok_or_else(invalid)?;
         let replayed = result["replayed"].as_bool().ok_or_else(invalid)?;
         let conflict = result["conflict"].as_bool().ok_or_else(invalid)?;
