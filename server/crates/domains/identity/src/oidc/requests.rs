@@ -62,8 +62,16 @@ impl Authorization {
                 row.try_get($i).map_err(|_| invalid())?
             };
         }
-        let challenge_method = if row.len() > 12 { g!(12) } else { String::new() };
-        let prompt = if row.len() > 13 { g!(13) } else { String::new() };
+        let challenge_method = if row.len() > 12 {
+            g!(12)
+        } else {
+            String::new()
+        };
+        let prompt = if row.len() > 13 {
+            g!(13)
+        } else {
+            String::new()
+        };
         let max_age = if row.len() > 14 { g!(14) } else { None };
         let created_at = if row.len() > 15 {
             g!(15)

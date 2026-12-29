@@ -129,6 +129,18 @@ pub async fn create_request(
     .await
 }
 
+fn completion_auth_time(
+    claim: Option<&serde_json::Value>,
+    now: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    let Some(claim) = claim else {
+        return Some(now);
+    };
+    let seconds = claim.as_u64()?;
+    let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))?;
+    (seconds > 0 && time <= now).then_some(time)
+}
+
 /// The session is the only source of user and authentication context. An
 /// unbound request capability can be claimed once; nobody may replace a bind.
 pub async fn complete_request(
@@ -140,13 +152,10 @@ pub async fn complete_request(
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(session.user()) else {
         return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
     };
-    let time = session
-        .claims()
-        .get("auth_time")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|n| *n > 0)
-        .map(|n| std::time::UNIX_EPOCH + std::time::Duration::from_secs(n as u64))
-        .unwrap_or_else(std::time::SystemTime::now);
+    let now = std::time::SystemTime::now();
+    let Some(time) = completion_auth_time(session.claims().get("auth_time"), now) else {
+        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
+    };
     let acr = if session.text("acr").is_empty() {
         "aal1"
     } else {
@@ -354,5 +363,34 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
         Some(HTTP)
     } else {
         Some(CUSTOM)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion_auth_time;
+    use serde_json::json;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn completion_only_defaults_absent_auth_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(completion_auth_time(None, now), Some(now));
+        assert_eq!(completion_auth_time(Some(&json!(100)), now), Some(now));
+        assert_eq!(
+            completion_auth_time(Some(&json!(42)), now),
+            Some(UNIX_EPOCH + Duration::from_secs(42))
+        );
+        for invalid in [
+            json!(null),
+            json!("42"),
+            json!(-1),
+            json!(0),
+            json!(101),
+            json!(i64::MAX),
+            json!(u64::MAX),
+        ] {
+            assert_eq!(completion_auth_time(Some(&invalid), now), None);
+        }
     }
 }
