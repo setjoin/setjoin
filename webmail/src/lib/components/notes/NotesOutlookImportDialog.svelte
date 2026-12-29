@@ -34,6 +34,7 @@
 	import { noteText } from '$lib/notes/types';
 	import ImportCorrection from './outlook-import/ImportCorrection.svelte';
 	import { copy } from './outlook-import/copy';
+	import { validBatchMetadata } from './outlook-import/outlookImport';
 
 	interface Props {
 		/** Supply the batch and its items together, refreshed after each accepted write. */
@@ -50,7 +51,8 @@
 	let request = $state.raw<OutlookImportRequest>();
 	let phase = $state<'idle' | 'sending' | 'failed' | 'sent' | 'rejected'>('idle');
 	const locked = $derived(phase !== 'idle' && phase !== 'rejected');
-	const active = $derived(['staged', 'running', 'paused'].includes(batch.status));
+	const validBatch = $derived(validBatchMetadata(batch));
+	const active = $derived(validBatch && ['staged', 'running', 'paused'].includes(batch.status));
 	const canRun = $derived(active && batch.pendingCount > 0 && validRevision(batch.revision));
 	const conflicts = $derived(active && batch.conflictCount > 0
 		? items.filter(item => item.state === 'conflict_diff') : []);
@@ -82,7 +84,9 @@
 
 	// Only a change to the submitted batch or item can retire its retry key.
 	const batchKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status]));
-	const ambiguousRequest = $derived(!identitiesValid && (request?.kind === 'correct' || request?.kind === 'resolve'));
+	const ambiguousRequest = $derived(!active
+		|| (request?.kind === 'correct' && target?.itemId !== request.itemId)
+		|| (request?.kind === 'resolve' && current?.itemId !== request.itemId));
 	let submittedKey = $state('');
 	function reviewKey(kind: OutlookImportRequest['kind']) {
 		if (kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
@@ -97,7 +101,7 @@
 			prevKey = batchKey;
 			confirming = false;
 		}
-		if (!request || (!batchChanged && ambiguousRequest) || submittedKey === reviewKey(request.kind)) return;
+		if (!request || (!batchChanged && locked && ambiguousRequest) || submittedKey === reviewKey(request.kind)) return;
 		request = undefined;
 		phase = 'idle';
 	});
@@ -107,6 +111,7 @@
 	}
 
 	const status = $derived.by(() => {
+		if (!validBatch) return t('notes.unavailable');
 		switch (batch.status) {
 			case 'staged': return msg('Pending', '等待导入', 'Ausstehend');
 			case 'running': return msg('Running', '导入中', 'Läuft');
@@ -178,6 +183,7 @@
 
 	function correct(record: Schema['Notes.ImportRecord']) {
 		if (locked || !target || !validRevision(target.revision) || !validRevision(batch.revision)) return;
+		invalidId = target.itemId;
 		void send({ kind: 'correct', batchId: batch.batchId, itemId: target.itemId,
 			idempotencyKey: crypto.randomUUID(), body: { expectedRevision: target.revision, record } });
 	}
@@ -224,7 +230,8 @@
 							options={invalid.map(item => ({ value: item.itemId, label: label(item) }))} />
 						<p>{reason}</p>
 						{#key correctionKey}
-							<ImportCorrection rawPayload={target.rawPayload} onCorrect={correct}
+							<ImportCorrection rawPayload={request?.kind === 'correct' && submittedKey === reviewKey('correct')
+								? request.body.record : target.rawPayload} onCorrect={correct}
 								disabled={locked || !validRevision(target.revision) || !validRevision(batch.revision)} />
 						{/key}
 						{#if phase === 'rejected' && request?.kind === 'correct'}
@@ -303,7 +310,7 @@
 	{/snippet}
 </Dialog>
 
-{#if confirming}
+{#if confirming && active}
 	<Dialog open title={msg('Cancel import?', '取消导入？', 'Import abbrechen?')} onClose={() => { confirming = false; }}>
 		{#snippet children()}
 			{msg('All remaining notes in this batch will be discarded. Imported notes will stay.',
