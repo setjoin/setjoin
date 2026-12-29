@@ -383,6 +383,9 @@ fn canonical_document_rejects_unknown_or_dangerous_content() {
 
 #[test]
 fn link_validation_enforces_scheme_and_length_rules() {
+    let prefix = "https://example.com/";
+    let exact = format!("{prefix}{}", "a".repeat(LINK_MAX - prefix.len()));
+    assert!(validate_href(&exact).is_ok());
     assert!(validate_href("https://example.com/path?q=1").is_ok());
     assert!(validate_href("https://example.com?q=1#part").is_ok());
     assert!(validate_href("http://example.com").is_ok());
@@ -398,6 +401,10 @@ fn link_validation_enforces_scheme_and_length_rules() {
         "https://?q=1",
         "http://#part",
         "https://exa mple.com",
+        " https://example.com",
+        "mailto:user@example.com ",
+        "https://example.com/a\u{00a0}b",
+        &format!("{exact} "),
         "https://example.com/\u{0007}",
         &format!("https://example.com/{}", "a".repeat(2_048)),
     ] {

@@ -176,7 +176,17 @@ impl<V: PasswordVerifier> ProtectedSection<V> {
         expected_head: i64,
         source: i64,
     ) -> Result<i64, RecoveryError> {
+        self.restore_selection(page, access, Some((expected_head, source)))
+    }
+
+    pub(crate) fn restore_selection(
+        &mut self,
+        page: &mut ProtectedPage,
+        access: Access<'_>,
+        selection: Option<(i64, i64)>,
+    ) -> Result<i64, RecoveryError> {
         self.with_access(page.scope, access, |live| {
+            let (expected_head, source) = selection.ok_or(RecoveryError::Unavailable)?;
             if live.actor != live.key.owner && live.grants.get(&live.actor) != Some(&Role::Editor) {
                 return Err(RecoveryError::Forbidden);
             }

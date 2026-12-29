@@ -157,6 +157,9 @@ impl NotesWorkspace {
 
     /// The only input to shared search is the authorized canonical projection.
     pub fn shared_index(&self, access: &LiveAccess) -> Result<SharedIndexDoc, RecoveryError> {
+        if access.protection != crate::recovery::Protection::Open {
+            return Err(RecoveryError::Unavailable);
+        }
         let page = self.current(access)?;
         Ok(SharedIndexDoc::from_page(page.title, page.search_text))
     }
@@ -538,6 +541,24 @@ mod tests {
         }
         live.grants.clear();
         assert!(workspace.shared_index(&live).is_err());
+    }
+
+    #[test]
+    fn personal_unlock_allows_page_access_but_not_shared_indexing() {
+        let mut live = access(PageId::SharedCopy([1; 16]));
+        let mut page = revision(1, draft(Visibility::Shared, "Protected"));
+        page.grants.insert(9, Role::Reader);
+        live.grants.clone_from(&page.grants);
+        let workspace = NotesWorkspace::load(live.key, &[page]).unwrap();
+        for actor in [live.key.owner, 9] {
+            live.actor = actor;
+            live.protection = Protection::UnlockedFor(actor);
+            assert!(workspace.checkpoint(&live).is_ok());
+            assert!(matches!(
+                workspace.shared_index(&live),
+                Err(RecoveryError::Unavailable)
+            ));
+        }
     }
 
     #[test]
