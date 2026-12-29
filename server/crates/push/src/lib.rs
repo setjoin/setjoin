@@ -409,6 +409,12 @@ fn bearer_token<'a>(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or(missing)?;
+    if let Some(kind) = value.get("token_type") {
+        let kind = kind.as_str().unwrap_or_default();
+        if !kind.eq_ignore_ascii_case("Bearer") {
+            return Err("oauth2: invalid bearer token type");
+        }
+    }
     // RFC 6750 section 2.1 permits padding only after a nonempty token.
     let data = token.trim_end_matches('=');
     if data.is_empty()
@@ -554,6 +560,28 @@ mod tests {
             assert_eq!(hex(&vec![0xab; size], limit), Some("ab".repeat(size)));
             assert_eq!(hex(&vec![0xab; size + 1], limit), None);
         }
+    }
+
+    #[test]
+    fn oauth_requires_bearer_when_token_type_is_present() -> Result<(), String> {
+        let mut response = json!({"access_token": "fixture", "expires_in": 60});
+        assert!(fcm_token(&response, 100)?.reusable(100));
+        response["token_type"] = json!("bEaReR");
+        assert!(fcm_token(&response, 100)?.reusable(100));
+        for kind in [
+            json!("MAC"),
+            json!("Bearer "),
+            json!(""),
+            json!(null),
+            json!(1),
+        ] {
+            response["token_type"] = kind;
+            assert_eq!(
+                fcm_token(&response, 100).err().as_deref(),
+                Some("oauth2: invalid bearer token type")
+            );
+        }
+        Ok(())
     }
 
     #[test]
