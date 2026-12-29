@@ -62,13 +62,14 @@ async fn every<F, Fut>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     if immediate {
-        tokio::select! { _ = &mut stop => return, _ = body() => {} }
+        tokio::select! { biased; _ = &mut stop => return, _ = async { body().await } => {} }
     }
     loop {
         tokio::select! {
+            biased;
             _ = &mut stop => return,
             _ = ticker.tick() => {
-                tokio::select! { _ = &mut stop => return, _ = body() => {} }
+                tokio::select! { biased; _ = &mut stop => return, _ = async { body().await } => {} }
             }
         }
     }
@@ -917,6 +918,16 @@ fn now_micros() -> i64 {
 
 const TRANSITION_BATCH: usize = 100;
 const MAX_SESSION_EVICTION_ATTEMPTS: i32 = 60;
+const SETTLE_SESSION_EVICTION: &str = "
+    UPDATE identity_session_eviction_intents
+       SET completed_at = CASE WHEN $5 THEN statement_timestamp() END,
+           next_attempt_at = CASE WHEN $5 THEN statement_timestamp()
+               WHEN $6::integer IS NULL THEN 'infinity'::timestamptz
+               ELSE statement_timestamp() + make_interval(secs => $6::integer) END,
+           last_error = $7
+     WHERE id = $1 AND attempt_count = $2 AND room_name = $3 AND identity = $4
+       AND completed_at IS NULL
+     RETURNING id";
 
 struct Effect {
     transition_id: String,
@@ -1143,58 +1154,40 @@ impl IdentityTransitions {
             Some(rooms) => rooms.remove(room, identity).await,
             None => Err("LiveKit is not configured".to_owned()),
         };
-        let succeeded = removed.is_ok();
-        if succeeded && now_micros() >= retry_until {
-            if let Err(error) = query_rw(
-                &self.db,
-                "UPDATE identity_session_eviction_intents SET completed_at=statement_timestamp(), next_attempt_at=statement_timestamp(),last_error=NULL WHERE id=$1",
-                &[(&id, Type::INT8)],
-            )
-            .await
-            {
-                eprintln!("identity session eviction completion failed intent_id={id}: {error}");
-            }
-            return;
-        }
-        let mut delay: i32 = 5;
-        let mut last_error = String::new();
-        if let Err(error) = &removed {
-            delay = (attempts.max(1) * 5).min(60);
-            last_error = error.clone();
-            // Bounded retry: past the cap the intent is parked beyond every claim window.
-            if attempts >= MAX_SESSION_EVICTION_ATTEMPTS {
-                match query_rw(
-                    &self.db,
-                    "UPDATE identity_session_eviction_intents SET next_attempt_at='infinity', last_error=NULLIF($2,'') WHERE id=$1",
-                    &[(&id, Type::INT8), (&last_error, Type::TEXT)],
-                )
-                .await
-                {
-                    Ok(_) => {
-                        eprintln!("identity session eviction intent exhausted, dead-lettered intent_id={id} room={room} identity={identity} attempts={attempts} last_error={last_error}");
-                        return;
-                    }
-                    Err(error) => {
-                        eprintln!("identity session eviction dead-letter failed intent_id={id}: {error}")
-                    }
-                }
-            }
-        }
-        if let Err(error) = query_rw(
+        let last_error = removed.err();
+        let completed = last_error.is_none() && now_micros() >= retry_until;
+        let delay = match &last_error {
+            Some(_) if attempts >= MAX_SESSION_EVICTION_ATTEMPTS => None,
+            Some(_) => Some((attempts.max(1) * 5).min(60)),
+            None if completed => None,
+            None => Some(5),
+        };
+        match query_rw(
             &self.db,
-            "UPDATE identity_session_eviction_intents SET next_attempt_at=statement_timestamp()+make_interval(secs=>$2), last_error=NULLIF($3,'') WHERE id=$1",
+            SETTLE_SESSION_EVICTION,
             &[
                 (&id, Type::INT8),
+                (&attempts, Type::INT4),
+                (&room, Type::TEXT),
+                (&identity, Type::TEXT),
+                (&completed, Type::BOOL),
                 (&delay, Type::INT4),
                 (&last_error, Type::TEXT),
             ],
         )
         .await
         {
-            eprintln!("identity session eviction reschedule failed intent_id={id}: {error}");
-        }
-        if let Err(error) = removed {
-            eprintln!("identity session eviction failed intent_id={id} room={room} identity={identity} attempt={attempts} retry_in={delay}s: {error}");
+            Err(error) => {
+                eprintln!("identity session eviction settlement failed intent_id={id}: {error}");
+            }
+            Ok(rows) if rows.len() != 1 => {
+                eprintln!("identity session eviction claim lost intent_id={id}");
+            }
+            Ok(_) if last_error.is_some() => match delay {
+                Some(secs) => eprintln!("identity session eviction failed intent_id={id} attempt={attempts} retry_in={secs}s"),
+                None => eprintln!("identity session eviction intent exhausted, dead-lettered intent_id={id} attempts={attempts}"),
+            },
+            Ok(_) => {}
         }
     }
 
@@ -1219,6 +1212,19 @@ fn is_uuid(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_preempts_immediate_and_due_admin_dispatch() {
+        let interval = Duration::from_secs(1);
+        let mut dispatched = 0;
+        let mut tick = || {
+            dispatched += 1;
+            std::future::ready(())
+        };
+        every(interval, true, std::future::ready(()), &mut tick).await;
+        every(interval, false, tokio::time::sleep(interval), tick).await;
+        assert_eq!(dispatched, 0);
+    }
 
     #[test]
     fn eap_completion_requires_one_readable_applied_count() {
@@ -1264,6 +1270,75 @@ mod tests {
                 assert_eq!(changed, expected, "job {id}");
             }
         }
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_eviction_rejects_stale_or_mismatched_settlement() {
+        let Some(dsn) = std::env::var("DB_WORKER_DSN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            assert!(
+                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
+                "session eviction test requires DB_WORKER_DSN"
+            );
+            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=session_eviction");
+            return;
+        };
+        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
+        let mut tx = pool.begin_read_write().await.unwrap();
+        for sql in [
+            "SET LOCAL search_path = pg_temp",
+            "CREATE TEMP TABLE identity_session_eviction_intents ON COMMIT DROP AS
+             SELECT id::bigint, 61 AS attempt_count, 'room'::text AS room_name,
+                    'member'::text AS identity, NULL::timestamptz AS completed_at,
+                    now() AS next_attempt_at, NULL::text AS last_error
+             FROM (VALUES (1), (2), (3)) v(id)",
+        ] {
+            tx.execute(sql, &[]).await.unwrap();
+        }
+        for (id, attempt, room, identity, done, delay, expected) in [
+            (1_i64, 60_i32, "room", "member", false, None, 0),
+            (1, 61, "other", "member", true, None, 0),
+            (1, 61, "room", "other", true, None, 0),
+            (1, 61, "room", "member", false, None, 1),
+            (1, 60, "room", "member", true, None, 0),
+            (1, 60, "room", "member", false, Some(5_i32), 0),
+            (2, 61, "room", "member", true, None, 1),
+            (2, 61, "room", "member", false, Some(5), 0),
+            (3, 61, "room", "member", false, Some(5), 1),
+        ] {
+            let error = (!done && delay.is_none()).then_some("failed");
+            let rows = tx
+                .query(
+                    SETTLE_SESSION_EVICTION,
+                    &[
+                        (&id, Type::INT8),
+                        (&attempt, Type::INT4),
+                        (&room, Type::TEXT),
+                        (&identity, Type::TEXT),
+                        (&done, Type::BOOL),
+                        (&delay, Type::INT4),
+                        (&error, Type::TEXT),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), expected);
+        }
+        let rows = tx
+            .query(
+                "SELECT id FROM identity_session_eviction_intents WHERE
+                 (id=1 AND completed_at IS NULL AND next_attempt_at='infinity' AND last_error='failed')
+                 OR (id=2 AND completed_at IS NOT NULL AND last_error IS NULL)
+                 OR (id=3 AND completed_at IS NULL AND last_error IS NULL
+                     AND next_attempt_at >= now()+interval '5 seconds' AND isfinite(next_attempt_at))",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
         tx.rollback().await.unwrap();
     }
 
