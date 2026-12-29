@@ -90,9 +90,7 @@ pub fn diagnose(
                 findings.push(Finding::Dead { rule_id });
             }
         }
-        let Some(terms) = conjunction(rule.conditions) else {
-            continue;
-        };
+        let terms = conjunction(rule.conditions);
         if !rule.dismissed {
             if let Some((by, _)) = stops
                 .iter()
@@ -101,7 +99,7 @@ pub fn diagnose(
                 findings.push(Finding::Shadowed { rule_id, by: *by });
             }
         }
-        if rule.stop_processing && !terms.excludes_protected {
+        if rule.stop_processing && !terms.has_other_conditions {
             stops.push((rule_id, terms.equalities));
         }
     }
@@ -185,54 +183,49 @@ fn stable_equality(leaf: &RuleConditionLeaf) -> Option<Equality<'_>> {
     Some((field, operand))
 }
 
-// The replay exception narrows a later rule without relaxing its required
-// equalities. It cannot prove an earlier stop because protection can change.
+// Extra conjuncts can only narrow the target. A stop, however, must be
+// proved in full, so even a protected-mail exception disqualifies it.
 #[derive(Default)]
 struct Conjunction<'a> {
     equalities: Vec<Equality<'a>>,
-    excludes_protected: bool,
+    has_other_conditions: bool,
 }
 
-fn conjunction(program: &RuleConditionProgram) -> Option<Conjunction<'_>> {
+fn conjunction(program: &RuleConditionProgram) -> Conjunction<'_> {
     let mut terms = Conjunction::default();
     match program {
-        RuleConditionProgram::RuleConditionNodeArray(nodes) => collect(nodes, &mut terms)?,
-        RuleConditionProgram::RuleConditionGroup(group) => {
-            collect(and_children(group)?, &mut terms)?
-        }
-        RuleConditionProgram::RuleConditionLeaf(leaf) => {
-            terms.equalities.push(stable_equality(leaf)?)
+        RuleConditionProgram::RuleConditionNodeArray(nodes) => terms.collect(nodes),
+        RuleConditionProgram::RuleConditionGroup(group) => terms.group(group),
+        RuleConditionProgram::RuleConditionLeaf(leaf) => terms.leaf(leaf),
+    }
+    terms
+}
+
+impl<'a> Conjunction<'a> {
+    fn leaf(&mut self, leaf: &'a RuleConditionLeaf) {
+        if let Some(equality) = stable_equality(leaf) {
+            self.equalities.push(equality);
+        } else {
+            self.has_other_conditions = true;
         }
     }
-    Some(terms)
-}
 
-fn and_children(group: &RuleConditionGroup) -> Option<&[RuleConditionNode]> {
-    matches!(group.operator, None | Some(RuleConditionOperator::AND)).then_some(&group.conditions)
-}
-
-fn replay_exception(group: &RuleConditionGroup) -> bool {
-    group.operator == Some(RuleConditionOperator::NOT)
-        && matches!(
-            group.conditions.as_slice(),
-            [RuleConditionNode::RuleConditionLeaf(leaf)]
-                if leaf.field == "protected" && leaf.op == "is_true" && leaf.value.is_none()
-        )
-}
-
-fn collect<'a>(nodes: &'a [RuleConditionNode], terms: &mut Conjunction<'a>) -> Option<()> {
-    for node in nodes {
-        match node {
-            RuleConditionNode::RuleConditionLeaf(leaf) => {
-                terms.equalities.push(stable_equality(leaf)?)
-            }
-            RuleConditionNode::RuleConditionGroup(group) if replay_exception(group) => {
-                terms.excludes_protected = true;
-            }
-            RuleConditionNode::RuleConditionGroup(group) => collect(and_children(group)?, terms)?,
+    fn group(&mut self, group: &'a RuleConditionGroup) {
+        if matches!(group.operator, None | Some(RuleConditionOperator::AND)) {
+            self.collect(&group.conditions);
+        } else {
+            self.has_other_conditions = true;
         }
     }
-    Some(())
+
+    fn collect(&mut self, nodes: &'a [RuleConditionNode]) {
+        for node in nodes {
+            match node {
+                RuleConditionNode::RuleConditionLeaf(leaf) => self.leaf(leaf),
+                RuleConditionNode::RuleConditionGroup(group) => self.group(group),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

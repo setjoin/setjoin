@@ -277,6 +277,45 @@ mod tests {
     }
 
     #[test]
+    fn extra_conditions_can_narrow_a_shadowed_rule_but_cannot_prove_a_stop() {
+        let sender = json!({"field":"from_addr","op":"equals","value":"a@example.org"});
+        let subject = json!({"field":"subject","op":"contains","value":"report"});
+        let attached = json!({"field":"has_attachments","op":"is_true"});
+        let either = json!({"operator":"OR","conditions":[subject, attached]});
+        let broad = serde_json::from_value(sender.clone()).unwrap();
+        let mut stop = rule(8, 0, &broad);
+        stop.stop_processing = true;
+        let shadow = Finding::Shadowed { rule_id: 2, by: 8 };
+        for program in [
+            json!([subject, sender]),
+            json!({"operator":"AND","conditions":[sender, either]}),
+            json!([{"operator":"NOT","conditions":[subject]}, {"conditions":[sender]}]),
+        ] {
+            let narrow = serde_json::from_value(program).unwrap();
+            let mut rows = [rule(2, 1, &narrow), stop.clone()];
+            assert_eq!(findings(&rows), [shadow]);
+            rows[0].conditions = &broad;
+            rows[1].conditions = &narrow;
+            assert!(findings(&rows).is_empty());
+        }
+
+        let any = all_mail();
+        let conditional = serde_json::from_value(json!({
+            "operator":"OR","conditions":[sender, subject]
+        }))
+        .unwrap();
+        stop.conditions = &any;
+        let mut rows = [rule(2, 1, &conditional), stop];
+        let review = diagnose(owner(), &snapshot(&rows)).unwrap();
+        let merge = offered(&review, shadow, Choice::Merge);
+        rows[1].conditions = &broad;
+        assert_eq!(
+            confirm(owner(), &snapshot(&rows), merge, Some(merge)),
+            Err(Rejection::Unavailable)
+        );
+    }
+
+    #[test]
     fn partial_overlap_or_unproven_conditions_cannot_shadow() {
         let sender = json!({"field":"sender_domain","op":"equals","value":"example.org"});
         let subject = json!({"field":"subject","op":"equals","value":"report"});
