@@ -130,6 +130,18 @@ function int32(value: unknown): number {
 	throw new TypeError('Expected ERP i32');
 }
 
+function cnVatRateBp(value: unknown): number {
+	const rate = int32(value);
+	if (![0, 600, 900, 1300].includes(rate)) throw new TypeError('Invalid CN VAT rate');
+	return rate;
+}
+
+function contractDigest(value: unknown): string {
+	const digest = text(value);
+	if (!/^[0-9a-f]{64}$/.test(digest)) throw new TypeError('Invalid contract digest');
+	return digest;
+}
+
 function flag(value: unknown = false): boolean {
 	if (typeof value !== 'boolean') throw new TypeError('Expected ERP boolean');
 	return value;
@@ -245,10 +257,10 @@ export function createV033OpsCnClient(routes: V033Routes) {
 			subId: id, state: text
 		}, unit),
 		cnEinvoiceIssue: bind<CnEinvoiceIssueRequest, string>(routes.erp_cn_einvoice_issue, {
-			invoiceId: id, fapiaoCode: text, fapiaoNumber: text, vatRateBp: int32, isRedLetter: flag
+			invoiceId: id, fapiaoCode: text, fapiaoNumber: text, vatRateBp: cnVatRateBp, isRedLetter: flag
 		}, id),
 		cnSealRecord: bind<CnSealRecordRequest, string>(routes.erp_cn_seal_record, {
-			sealKind: text, contractDigestSha256: text, requestedBy: id
+			sealKind: text, contractDigestSha256: contractDigest, requestedBy: id
 		}, id)
 	};
 }

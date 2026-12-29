@@ -56,6 +56,39 @@ describe('CompanyTx seal ledger projection', () => {
 		expect(validatePreview(recorded, entry.id, 'Repeat')).toBeNull();
 	});
 
+	it('pins a preview to the verified receipt and archive even if the host reuses its objects', () => {
+		const host = fixture();
+		const ledger = projectLedger(true, host.context, host.snapshot);
+		host.entry.seal.id = 'other-seal';
+		host.entry.approval.id = 'other-approval';
+		host.entry.pdfSet.id = 'other-receipt';
+		host.entry.pdfSet.signedSha256 = 'c'.repeat(64);
+		host.entry.driveVersion.id = 'other-version';
+
+		const preview = validatePreview(ledger, entry.id, 'Review');
+		expect(preview).toStrictEqual({
+			contractId: entry.id, sealId: seal.id, approvalId: approval.id,
+			pdfSetReceiptId: pdfSet.id, driveVersionId: driveVersion.id,
+			signedSha256: driveVersion.sha256, note: 'Review'
+		});
+		expect(Object.isFrozen(preview)).toBe(true);
+		expect(validatePreview(projectLedger(true, host.context, host.snapshot), entry.id, 'Review')).toBeNull();
+	});
+
+	it('keeps recorded evidence immutable and closed to repeat use', () => {
+		const record = { ...usage };
+		const ledger = project({ usage: record });
+		record.operator = 'Changed';
+		const row = ledger?.rows[0];
+		if (!row || !('stage' in row) || row.stage !== 'recorded') throw new Error('Expected a recorded use');
+		expect(row.evidence.usage).toStrictEqual(usage);
+		for (const value of [ledger, ledger?.rows, row, row.seal, row.approval, row.evidence,
+			row.evidence.pdfSet, row.evidence.driveVersion, row.evidence.usage]) {
+			expect(Object.isFrozen(value)).toBe(true);
+		}
+		expect(validatePreview(ledger, entry.id, 'Repeat')).toBeNull();
+	});
+
 	it('rejects inconsistent approvals, signatures, archived bytes and audit chronology', () => {
 		const cases: Partial<SealContract>[] = [
 			{ sourceSha256: 'c'.repeat(64) },

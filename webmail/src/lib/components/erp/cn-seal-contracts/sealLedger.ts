@@ -2,6 +2,8 @@
 // snapshot and must recheck access in the single database for every real operation.
 // PRC Electronic Signature Law, arts. 5, 6 and 13: preserve identifiable, intact
 // records. PdfSet Sign owns verification of the signed bytes and signer.
+import { SvelteSet } from 'svelte/reactivity';
+
 type Company = { tenantId: string; companyId: string };
 type Principal = Company & { identityId: string };
 
@@ -71,7 +73,7 @@ export type SealLedger = {
 	rows: readonly (LedgerRow | Tombstone)[];
 };
 
-const revoked: Tombstone = { access: 'revoked' };
+const revoked: Tombstone = Object.freeze({ access: 'revoked' });
 
 function present(value: string): boolean {
 	return typeof value === 'string' && value.trim().length > 0 && value === value.trim();
@@ -92,7 +94,13 @@ function visible<T extends Visible>(scope: Company, item: T | Tombstone): item i
 
 function projectRow(scope: Company, entry: SealContract | Tombstone): LedgerRow | Tombstone {
 	if (!visible(scope, entry)) return revoked;
-	const { id, number, counterparty, purpose, seal, approval, pdfSet, driveVersion, usage } = entry;
+	// Validate the same flat records the preview will use, leaving the host's snapshot mutable.
+	const { id, number, counterparty, purpose, sourceSha256 } = entry;
+	const seal = Object.freeze({ ...entry.seal });
+	const approval = Object.freeze({ ...entry.approval });
+	const pdfSet = entry.pdfSet === null ? null : Object.freeze({ ...entry.pdfSet });
+	const driveVersion = entry.driveVersion === null ? null : Object.freeze({ ...entry.driveVersion });
+	const usage = entry.usage === null ? null : Object.freeze({ ...entry.usage });
 	if (
 		!visible(scope, seal) || !visible(scope, approval) ||
 		(pdfSet !== null && !visible(scope, pdfSet)) ||
@@ -104,7 +112,7 @@ function projectRow(scope: Company, entry: SealContract | Tombstone): LedgerRow 
 
 	const row = { id, number, counterparty, purpose, seal, approval };
 	const mismatch = { ...row, stage: 'mismatch', evidence: null } as const;
-	if (!digest(entry.sourceSha256) || approval.sourceSha256 !== entry.sourceSha256) return mismatch;
+	if (!digest(sourceSha256) || approval.sourceSha256 !== sourceSha256) return mismatch;
 	if (approval.decision === 'pending' || approval.decision === 'rejected') {
 		if (approval.approvedAt !== null || pdfSet || driveVersion || usage) return mismatch;
 		return { ...row, stage: approval.decision, evidence: null };
@@ -115,16 +123,17 @@ function projectRow(scope: Company, entry: SealContract | Tombstone): LedgerRow 
 	// Compare the immutable archived version with the signed output, never the source PDF.
 	if (
 		!pdfSet || !driveVersion || pdfSet.verified !== true ||
-		pdfSet.approvalId !== approval.id || pdfSet.sourceSha256 !== entry.sourceSha256 ||
+		pdfSet.approvalId !== approval.id || pdfSet.sourceSha256 !== sourceSha256 ||
 		!timestamp(pdfSet.signedAt) || pdfSet.signedAt < approval.approvedAt || !present(pdfSet.signer) ||
-		!digest(pdfSet.signedSha256) || pdfSet.signedSha256 === entry.sourceSha256 ||
+		!digest(pdfSet.signedSha256) || pdfSet.signedSha256 === sourceSha256 ||
 		pdfSet.signedSha256 !== driveVersion.sha256 || !Number.isSafeInteger(pdfSet.signedBytes) ||
 		pdfSet.signedBytes <= 0 || pdfSet.signedBytes !== driveVersion.byteLength ||
 		(usage && (!timestamp(usage.recordedAt) || usage.recordedAt < pdfSet.signedAt ||
 			!present(usage.operator) || usage.signedSha256 !== pdfSet.signedSha256))
 	) return mismatch;
 
-	return { ...row, stage: usage ? 'recorded' : 'ready', evidence: { pdfSet, driveVersion, usage } };
+	const evidence = Object.freeze({ pdfSet, driveVersion, usage });
+	return { ...row, stage: usage ? 'recorded' : 'ready', evidence };
 }
 
 export function projectLedger(
@@ -141,16 +150,16 @@ export function projectLedger(
 	) return null;
 
 	const rows: (LedgerRow | Tombstone)[] = [];
-	const ids = new Set<string>();
+	const ids = new SvelteSet<string>();
 	for (const entry of snapshot.entries) {
 		const row = projectRow(context, entry);
 		if ('stage' in row) {
 			if (ids.has(row.id)) return null;
 			ids.add(row.id);
 		}
-		rows.push(row);
+		rows.push(Object.freeze(row));
 	}
-	return { canPreview: context.capability === 'preview', rows };
+	return Object.freeze({ canPreview: context.capability === 'preview', rows: Object.freeze(rows) });
 }
 
 export type SealPreview = Readonly<{
@@ -175,7 +184,7 @@ export function validatePreview(
 	}
 	const row = ledger.rows.find((item) => 'stage' in item && item.id === contractId);
 	if (!row || !('stage' in row) || row.stage !== 'ready') return null;
-	return {
+	return Object.freeze({
 		contractId: row.id,
 		sealId: row.seal.id,
 		approvalId: row.approval.id,
@@ -183,5 +192,5 @@ export function validatePreview(
 		driveVersionId: row.evidence.driveVersion.id,
 		signedSha256: row.evidence.pdfSet.signedSha256,
 		note: note.trim()
-	};
+	});
 }

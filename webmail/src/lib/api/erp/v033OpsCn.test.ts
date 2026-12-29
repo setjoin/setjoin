@@ -128,6 +128,23 @@ describe('V033 reducer contracts', () => {
 });
 
 describe('V033 request validation', () => {
+	it('rejects malformed contract digests without normalizing the seal evidence', async () => {
+		for (const contractDigestSha256 of [
+			'', digest.slice(1), digest + '0', digest.toUpperCase(), 'g'.repeat(64), digest + '\n'
+		]) {
+			await expect(api.cnSealRecord({ ...seal, contractDigestSha256 }, enabled)).rejects.toThrow(TypeError);
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('rejects percentages and unsupported VAT basis points before red-letter issuance', async () => {
+		for (const vatRateBp of [-600, 6, 9, 13, 500, 600.5, 1301]) {
+			const request = { ...invoice, isRedLetter: true, vatRateBp };
+			await expect(api.cnEinvoiceIssue(request, enabled)).rejects.toThrow(TypeError);
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it.each(['', '0', '03', '-1', '1.0', '9223372036854775808', '1\n'])(
 		'rejects noncanonical scope, required and optional IDs %j before dispatch', async value => {
 			await expect(api.expenseClaimApprove({ ...approval, tenantId: value }, enabled)).rejects.toThrow(TypeError);
