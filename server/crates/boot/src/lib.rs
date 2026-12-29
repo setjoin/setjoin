@@ -130,6 +130,14 @@ async fn run_database(
 ) -> Result<BootPosture, Refusal> {
     let encryption = database_setting("DB_ENCRYPTION_KEY")?.unwrap_or_default();
     let audit_hmac = database_setting("AUDIT_HMAC_KEY")?.unwrap_or_default();
+    let config_path = if subsystems.auth {
+        std::env::var_os("CONFIG_PATH")
+            .map(OsString::into_string)
+            .transpose()
+            .map_err(|_| refuse(1, "CONFIG_PATH must be valid UTF-8"))?
+    } else {
+        None
+    };
     if subsystems.http || subsystems.auth || subsystems.protocols {
         let configured = std::env::var("GEOIP_DB_PATH").unwrap_or_default();
         let path = if configured.is_empty() {
@@ -248,7 +256,7 @@ async fn run_database(
         if store.abort_stale().await.is_err() {
             log("WARN", "startup: stale multipart abort encountered errors");
         }
-        store.ping(&db).await;
+        store.ping(&db, !mode.is_empty()).await;
         let days = if mode.is_empty() {
             2557
         } else {
@@ -264,8 +272,7 @@ async fn run_database(
             })?;
     }
     let generated_db_key = if subsystems.auth {
-        let path = std::env::var("CONFIG_PATH")
-            .ok()
+        let path = config_path
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/etc/mail/config.env".into());
         secrets::bootstrap(std::path::Path::new(&path))

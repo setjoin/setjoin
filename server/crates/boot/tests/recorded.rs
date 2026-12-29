@@ -152,6 +152,25 @@ fn observe(case: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn worm_health_probe_recreates_missing_bucket_with_object_lock() {
+    let _serial = serial();
+    let r = observe(serde_json::json!({
+        "id": "worm-missing-after-listing",
+        "storage": {"missing_after_listing": true},
+        "env": {"WORM_MODE": "compliance"}
+    }));
+    assert_eq!(r["exit"], 0, "{r}");
+    let locks: Vec<_> = r["storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "PUT" && call["operation"] == "bucket")
+        .map(|call| call["lock"].as_str())
+        .collect();
+    assert_eq!(locks, [Some("true")]);
+}
+
+#[test]
 fn runtime_does_not_depend_on_the_partition_ddl_function() {
     let _serial = serial();
     let r = observe(serde_json::json!({
