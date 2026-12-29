@@ -97,6 +97,21 @@ describe('MarketingEventsPanel', () => {
 		expect(status).toHaveTextContent('Please select a contact');
 	});
 
+	it('clears a completed preview when the event start cannot be converted to a string', async () => {
+		const input = props();
+		const { rerender, container } = render(MarketingEventsPanel, input);
+		await choose('a');
+		await fireEvent.click(invite());
+		expect(screen.getByRole('status')).toHaveTextContent('Invitation preview for Alex');
+
+		const start = { toString: null } as unknown as string;
+		await rerender({ snapshot: { ...input.snapshot, event: { ...input.snapshot.event, start } } });
+		expectTombstone(container);
+		await rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Please select a contact');
+		expect(input.onpreview).toHaveBeenCalledTimes(1);
+	});
+
 	it('captures each native reference before clearing the selected contact', async () => {
 		const input = props();
 		render(MarketingEventsPanel, input);

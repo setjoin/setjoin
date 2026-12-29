@@ -1,3 +1,4 @@
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 import type { CalendarEvent, ContactCard, Email } from '$lib/types/jmap';
 
 // Display fences only. The host supplies one authenticated CompanyTx projection.
@@ -49,10 +50,11 @@ function present(value: string): boolean {
 }
 
 // Accept UTC instants only. Date.parse alone normalizes impossible calendar days.
-function validStart(start: string): boolean {
+function validStart(start: unknown): boolean {
+	if (typeof start !== 'string') return false;
 	if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(start)) return false;
 	const ms = Date.parse(start);
-	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === start.slice(0, 19);
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString().slice(0, 19) === start.slice(0, 19);
 }
 
 // A stale or revoked link invalidates the whole projection. Never retain partial
@@ -69,7 +71,7 @@ export function visibleCampaign(context?: PreviewContext, snapshot?: Scoped<Camp
 		event.seatsRemaining < 0 || typeof event.registrationOpen !== 'boolean' ||
 		!Array.isArray(snapshot.recipients)) return null;
 
-	const contacts = new Map<string, Recipient>();
+	const contacts = new SvelteMap<string, Recipient>();
 	for (const person of recipients) {
 		if (!matches(context, person) || !present(person.id) || !present(person.displayName) ||
 			contacts.has(person.id) || typeof person.registered !== 'boolean' ||
