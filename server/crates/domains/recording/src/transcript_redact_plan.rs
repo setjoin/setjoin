@@ -4,6 +4,7 @@
 //! views on error. This neither changes originals nor grants playback.
 #![forbid(unsafe_code)]
 
+use crate::caption_sync_guard::has_caption_text;
 use crate::transcript_retention_plan::{
     plan_transcript_retention, Action, Consent, LegalHold, Participant,
     PlanError as RetentionError, RecordingSnapshot, RetentionPolicy, SpeakerSegment, MAX_SEGMENTS,
@@ -283,7 +284,7 @@ fn merge_spans<T: Copy + Ord>(spans: &mut Vec<Range<T>>) {
 fn reviewed_text(row: &TranscriptSegment<'_>, masked: bool) -> Result<Option<Box<str>>, PlanError> {
     let text = row.text;
     if text.len() > MAX_SEGMENT_BYTES
-        || text.trim().is_empty()
+        || !has_caption_text(text)
         || text.chars().any(|c| {
             c.is_control()
                 || matches!(
@@ -324,14 +325,14 @@ fn reviewed_text(row: &TranscriptSegment<'_>, masked: bool) -> Result<Option<Box
         let prefix = text
             .get(cursor..span.start)
             .ok_or(PlanError::InvalidPiiRange)?;
-        has_speech |= !prefix.trim().is_empty();
+        has_speech |= has_caption_text(prefix);
         visible.push_str(prefix);
         visible.push_str(REDACTED);
         cursor = span.end;
     }
     let suffix = text.get(cursor..).ok_or(PlanError::InvalidPiiRange)?;
     // Neither generated markers nor whitespace between masks count as speech.
-    if !has_speech && suffix.trim().is_empty() {
+    if !has_speech && !has_caption_text(suffix) {
         return Ok(None);
     }
     visible.push_str(suffix);
@@ -684,6 +685,24 @@ mod tests {
     }
 
     #[test]
+    fn invisible_remainders_cannot_reveal_masked_cues_or_number_speakers() -> Result<(), PlanError>
+    {
+        let roster = [participant(7), participant(8)];
+        let rows = [
+            TranscriptSegment {
+                pii_bytes: Some(&[3..6, 8..11]),
+                ..row(8, 0, 10, "\u{2800}one\u{034f}two\u{fe0f}")
+            },
+            row(7, 10, 20, "first"),
+        ];
+        let result = excerpts(grant(snapshot(&roster, &rows)))?;
+        assert_eq!(result.segments().len(), 1);
+        assert_eq!(result.segments()[0].speaker_number, Some(1));
+        assert_eq!(result.segments()[0].text.as_ref(), "first");
+        Ok(())
+    }
+
+    #[test]
     fn hidden_lengths_and_identities_do_not_affect_output_or_numbering() -> Result<(), PlanError> {
         let preview = |secret: &str, id| {
             let hidden = Participant {
@@ -888,6 +907,7 @@ mod tests {
         for invalid in [
             "",
             " ",
+            "\u{034f}\u{2800}\u{fe0f}",
             "a\nb",
             "a\u{202e}b",
             &"x".repeat(MAX_SEGMENT_BYTES + 1),

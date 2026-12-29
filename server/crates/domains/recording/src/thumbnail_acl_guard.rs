@@ -110,10 +110,8 @@ impl ThumbnailAclGuard {
         requested_ttl_secs: i64,
         authorize: impl FnOnce(RecordingId) -> Option<ThumbnailSnapshot<'a>>,
     ) -> Result<ThumbnailPlan, Denied> {
-        if now_secs < self.last_now_secs {
-            return Err(Denied);
-        }
-        self.last_now_secs = now_secs;
+        let regressed = now_secs < self.last_now_secs;
+        self.last_now_secs = self.last_now_secs.max(now_secs);
         let current = authorize(self.recording).ok_or(Denied)?;
         let playback = &current.playback;
         if playback.tenant_id != self.tenant_id
@@ -129,7 +127,8 @@ impl ThumbnailAclGuard {
 
         // Retain valid withdrawals even when thumbnail delivery is denied.
         self.advance(playback)?;
-        if playback.fence.hold != LegalHold::Clear
+        if regressed
+            || playback.fence.hold != LegalHold::Clear
             || !playback.participant.may_view
             || playback.participant.consent != Consent::Granted
             || !current.allow_thumbnails
@@ -441,6 +440,22 @@ mod tests {
         for expired in [9, 10] {
             assert_eq!(expiry(10, 60, 60, expired), Err(Denied));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rollback_cannot_hide_a_thumbnail_withdrawal() -> Result<(), Denied> {
+        let mut guard = guard();
+        let gap = 19..20;
+        let clear = |_| Some(snapshot(SINGLE, &[]));
+        let withdrawn = |_| Some(snapshot(SINGLE, from_ref(&gap)));
+        assert!(guard.evaluate(10, 1, clear)?.expires_at_secs().is_some());
+        assert!(guard.evaluate(8, 1, withdrawn).is_err());
+        assert!(guard.evaluate(9, 1, withdrawn).is_err());
+        assert!(guard.evaluate(10, 1, clear).is_err());
+        let plan = guard.evaluate(10, 1, withdrawn)?;
+        assert_eq!(plan.tiles(), &[Masked]);
+        assert_eq!(plan.expires_at_secs(), None);
         Ok(())
     }
 
