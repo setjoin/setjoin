@@ -97,6 +97,13 @@ describe('lifecycle and dunning', () => {
 		expect(actions.filter(action => transition(cancelled, action))).toEqual([]);
 	});
 
+	it('rejects a draft with a price change before activation', () => {
+		const draft = valid({ status: 'draft' });
+		const inconsistent = { ...draft, priceSince: draft.periodEnd };
+		expect(transition(inconsistent, 'activate')).toBeNull();
+		expect(transition(inconsistent, 'cancel')).toBeNull();
+	});
+
 	it('holds at the threshold, also on initial load, until settlement and explicit resume', () => {
 		const first = valid({ failedPayments: 1 });
 		expect(transition(valid(), 'fail')).toEqual(first);
@@ -170,6 +177,14 @@ describe('UTC proration', () => {
 		for (const periodEnd of [state.periodStart, '2028-03-31', '2028-04-31']) {
 			expect(prorate({ ...state, periodEnd }, '1500', state.periodStart)).toBeNull();
 		}
+	});
+
+	it('keeps the date floor on an unchanged quote even at the renewal boundary', () => {
+		const quote = previewPriceChange(state, '1000', state.periodEnd);
+		if (!quote) throw new Error('Expected a valid unchanged quote');
+		expect(quote.proration).toMatchObject({ effectiveOn: state.periodEnd, adjustmentMinor: 0n });
+		expect(quote.next).toEqual(state);
+		expect(previewPriceChange(quote.next, '1500', '2028-04-16')?.proration.adjustmentMinor).toBe(250n);
 	});
 
 	it('prevents backdating a second change and resets the date floor on renewal', () => {
