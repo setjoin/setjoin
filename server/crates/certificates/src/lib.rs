@@ -126,10 +126,7 @@ fn pem_decode(data: &[u8]) -> Option<(Block, &[u8])> {
         }
         let kind = &type_line[..type_line.len() - DASHES.len()];
         let mut headers = 0;
-        loop {
-            if rest.is_empty() {
-                return None;
-            }
+        while end_index > 0 {
             let (line, next, consumed) = get_line(rest);
             if !line.contains(&b':') {
                 break;
