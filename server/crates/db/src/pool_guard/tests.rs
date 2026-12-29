@@ -306,6 +306,30 @@ fn refuses_sql_text_arguments_on_static_read_pools() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_whole_relation_xml_exports_on_static_read_pools() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT table_to_xml($1::regclass, true, false, '')",
+            "SELECT pg_catalog.TABLE_TO_XML_AND_XMLSCHEMA($1::regclass, true, false, '')",
+            "SELECT schema_to_xml($1::name, true, false, '')",
+            "SELECT pg_catalog.SCHEMA_TO_XML_AND_XMLSCHEMA($1::name, true, false, '')",
+            "SELECT database_to_xml(true, false, '')",
+            "SELECT pg_catalog.DATABASE_TO_XML_AND_XMLSCHEMA(true, false, '')",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT xmlelement(NAME item, $1::text)")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_held_cursor_exports_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {
