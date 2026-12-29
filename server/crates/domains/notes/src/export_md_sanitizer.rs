@@ -102,6 +102,15 @@ fn dns_name(host: &str) -> bool {
         })
 }
 
+fn split_unescaped(input: &str, delimiter: char) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    input.split_once(|c| {
+        let end = !escaped && c == delimiter;
+        escaped = !escaped && c == '\\';
+        end
+    })
+}
+
 // Typed references are excluded before resolution. Also omit labels from
 // explicit mail links pasted into otherwise ordinary text.
 fn mail_target(raw: &str) -> bool {
@@ -109,7 +118,7 @@ fn mail_target(raw: &str) -> bool {
     // Angle-bracketed destinations can themselves contain spaces.
     let raw = raw.trim();
     let url = if let Some(inner) = raw.strip_prefix('<') {
-        inner.split_once('>').map_or(inner, |(url, _)| url)
+        split_unescaped(inner, '>').map_or(inner, |(url, _)| url)
     } else {
         raw.split_whitespace().next().unwrap_or_default()
     };
@@ -270,7 +279,10 @@ impl Export {
         if mail_target(url) {
             return Ok(());
         }
-        if !safe_destination(url, image) || label.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        if !safe_destination(url, image)
+            || split_unescaped(label, '[').is_some()
+            || label.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        {
             return self.text(label);
         }
         match self.format {
@@ -312,15 +324,8 @@ impl Export {
                 input = rest;
                 continue;
             };
-            // A backslash can escape a bracket or another backslash.
-            let mut escaped = false;
-            let end = after
-                .find(|c| {
-                    let delimiter = !escaped && matches!(c, '[' | ']');
-                    escaped = !escaped && c == '\\';
-                    delimiter
-                })
-                .unwrap_or(after.len());
+            let escaped = prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+            let end = label_end(after, escaped)?;
             let (label, rest) = after
                 .split_at_checked(end)
                 .ok_or(NotesError::InvalidDocument)?;
@@ -344,6 +349,34 @@ impl Export {
         }
         self.text(input)
     }
+}
+
+// A bracketed phrase can be part of a private label. Do not emit a prefix
+// before finding its destination. Nested links are outside the simple subset.
+fn label_end(input: &str, escaped_opener: bool) -> Result<usize, NotesError> {
+    let mut depth = 0usize;
+    let mut chars = input.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' if escaped_opener => return Ok(index),
+            '[' => {
+                depth = depth
+                    .checked_add(1)
+                    .filter(|n| *n <= CONTENT_DEPTH_MAX)
+                    .ok_or(NotesError::DocumentTooLarge)?;
+            }
+            ']' if depth == 0 => return Ok(index),
+            ']' if chars.as_str().starts_with(['(', ':']) => {
+                return Err(NotesError::InvalidDocument);
+            }
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    Ok(input.len())
 }
 
 // Keep Markdown inside markup inert, including images in comments or quoted
@@ -380,9 +413,26 @@ fn html_literal(input: &str) -> Result<(&str, &str), NotesError> {
 // Consume even rejected destinations in full, including nested parentheses.
 // Never resume parsing in the middle of a malformed target.
 fn destination(input: &str) -> Result<(&str, &str), NotesError> {
+    let rest = match input.trim_start().strip_prefix('<') {
+        Some(inner) => {
+            let (_, tail) = split_unescaped(inner, '>').ok_or(NotesError::InvalidDocument)?;
+            tail
+        }
+        None => input,
+    };
     let mut depth = 0usize;
-    for (index, c) in input.char_indices() {
+    let mut chars = rest.chars();
+    let mut after_space = false;
+    while let Some(c) = chars.next() {
         match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' | '\'' if after_space && depth == 0 => {
+                let (_, tail) =
+                    split_unescaped(chars.as_str(), c).ok_or(NotesError::InvalidDocument)?;
+                chars = tail.chars();
+            }
             '(' => {
                 depth = depth
                     .checked_add(1)
@@ -390,17 +440,18 @@ fn destination(input: &str) -> Result<(&str, &str), NotesError> {
                     .ok_or(NotesError::DocumentTooLarge)?;
             }
             ')' if depth == 0 => {
-                let (url, rest) = input
-                    .split_at_checked(index)
+                let tail = chars.as_str();
+                let url = input
+                    .len()
+                    .checked_sub(tail.len() + 1)
+                    .and_then(|end| input.get(..end))
                     .ok_or(NotesError::InvalidDocument)?;
-                return Ok((
-                    url,
-                    rest.strip_prefix(')').ok_or(NotesError::InvalidDocument)?,
-                ));
+                return Ok((url, tail));
             }
             ')' => depth = depth.checked_sub(1).ok_or(NotesError::InvalidDocument)?,
             _ => {}
         }
+        after_space = c.is_whitespace();
     }
     Err(NotesError::InvalidDocument)
 }
@@ -558,6 +609,11 @@ mod tests {
             "  <https://example.org/api/notes/by-mail>\t'title'  ",
             "<https://example.org/a b/mail-refs>",
             "https://example.org/api/notes/page/mail-refs (title)",
+            r"setjoin://mail/a\)private",
+            " <setjoin://mail/a)private>",
+            r"<https://example.org/a\>b)/mail-refs/42>",
+            r#"EmailReference:id "a\")private""#,
+            "setjoin://mail/id 'a)private'",
         ] {
             let raw = format!("a[subject]({target})![name]({target})b");
             assert_eq!(render(&raw, Format::Markdown).unwrap(), "ab", "{target:?}");
@@ -567,6 +623,25 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    #[test]
+    fn bracketed_mail_labels_are_redacted_as_a_unit() -> Result<(), NotesError> {
+        let raw = "a[Review [Q1]](setjoin://mail/id)![File [v2] copy](EmailReference:id)b";
+        assert_eq!(render(raw, Format::Markdown)?, "ab");
+        assert_eq!(render(raw, Format::Html)?, "<p>ab</p>");
+        let image = "![File [v2]](https://example.org/image)";
+        assert_eq!(render(image, Format::Html)?, "<p>File [v2]</p>");
+        for format in [Format::Markdown, Format::Html] {
+            for malformed in [
+                "[outer [subject](EmailReference:id)](https://example.org)",
+                "[subject](<setjoin://mail/id)",
+                "[subject](setjoin://mail/id 'unfinished)",
+            ] {
+                assert_eq!(render(malformed, format), Err(NotesError::InvalidDocument));
+            }
+        }
+        Ok(())
     }
 
     #[test]
