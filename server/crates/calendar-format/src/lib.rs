@@ -296,6 +296,9 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             continue;
         }
         if let Some(event) = current.as_mut() {
+            if !line.is_empty() {
+                return Err("invalid component nesting");
+            }
             component_line(event, raw)?;
         }
     }
@@ -461,6 +464,9 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
     } else if property == "ATTENDEE" {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid ATTENDEE")?;
         let email = calendar_address(value);
+        if email.trim().is_empty() {
+            return Err("invalid ATTENDEE");
+        }
         let (mut cn, mut role, mut status, mut rsvp) = ("", None, None, None);
         for param in name.split(unquoted(';')).skip(1) {
             let (key, value) = param.split_once('=').ok_or("invalid ATTENDEE parameter")?;
@@ -1407,6 +1413,24 @@ mod tests {
     }
 
     #[test]
+    fn attendee_requires_an_address_after_mailto() {
+        for line in [
+            "ATTENDEE:",
+            "ATTENDEE:mailto:",
+            "ATTENDEE;RSVP=TRUE:MaIl\r\n To: ",
+        ] {
+            let moved = MOVED.replace("END:VEVENT", &format!("{line}\nEND:VEVENT"));
+            assert_eq!(parse_component(&moved).unwrap_err(), "invalid ATTENDEE");
+            assert!(parse_itip(&format!("METHOD:REPLY\n{moved}")).is_err());
+            let series = format!("{MASTER}{moved}");
+            assert!(parse_objects(&series).is_err());
+            let (events, errors) = split_and_parse(series.as_bytes());
+            assert!(events.is_empty());
+            assert_eq!(errors, 1);
+        }
+    }
+
+    #[test]
     fn attendee_reply_parameters_preserve_defaults_and_explicit_values() {
         let body = "BEGIN:VEVENT\r\nUID:u\r\n\
             ATTENDEE;RSVP=FALSE;PARTSTAT=ACCEPTED:mailto:a@example.test\r\n\
@@ -1660,6 +1684,24 @@ mod tests {
         assert_eq!(rows[0]["recurrenceId"], "2026-03-02T09:00:00Z");
         assert_eq!(rows[0]["start"], "2026-03-02T13:00:00Z");
         assert!(rows[0].get("detached").is_none());
+    }
+
+    #[test]
+    fn nested_component_cannot_supply_the_uid_of_an_exception() {
+        let moved = MOVED.replace(
+            "UID:weekly",
+            "begin:vfree\r\n busy\nUID:weekly\nEND:VFREEBUSY",
+        );
+        assert_eq!(
+            parse_component(&moved).unwrap_err(),
+            "invalid component nesting"
+        );
+        let series = format!("{MASTER}{moved}");
+        assert!(parse_objects(&series).is_err());
+        assert!(parse_itip(&format!("METHOD:REQUEST\n{series}")).is_err());
+        let (events, errors) = split_and_parse(series.as_bytes());
+        assert!(events.is_empty());
+        assert_eq!(errors, 1);
     }
 
     #[test]
