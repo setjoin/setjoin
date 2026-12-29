@@ -773,7 +773,10 @@ describe("Office provider qualification UI", () => {
     expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
   });
 
-  it("does not report activation success when the reloaded provider has a different generation", async () => {
+  it.each([
+    { field: "generation", patch: { generation: activeState.providers[0].generation + 1 } },
+    { field: "active qualification", patch: { activeQualificationId: passedQualificationId } },
+  ])("does not report activation success when the reloaded provider has a different $field", async ({ patch }) => {
     const eligibleState = {
       ...structuredClone(state),
       providers: [{ ...provider, activeQualificationId: qualificationId }],
@@ -783,7 +786,7 @@ describe("Office provider qualification UI", () => {
       ...structuredClone(activeState),
       providers: activeState.providers.map((candidate) => ({
         ...candidate,
-        generation: candidate.generation + 1,
+        ...patch,
       })),
     };
     api.get

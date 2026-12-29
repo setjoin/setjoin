@@ -288,6 +288,7 @@
 				(officeState?.providers ?? []).some((candidate) =>
 					candidate.providerId === target.provider.providerId &&
 					candidate.routeState === 'active_for_scope' &&
+					candidate.activeQualificationId === target.qualification.qualificationId &&
 					candidate.generation === expectedGeneration &&
 					candidate.configSha256 === target.provider.configSha256
 				);

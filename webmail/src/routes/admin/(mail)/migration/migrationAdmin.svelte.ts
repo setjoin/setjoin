@@ -284,7 +284,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		}),
 		m365: endpointDraft(m365, ['cloud'], () => {
 			m365.clientSecret = '';
-			clearCredentials();
+			if (sourceKey === 'm365') clearCredentials();
 		}),
 	};
 
@@ -379,7 +379,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				authMode: forms.authMode,
 			};
 		}
-		return { cloud: forms.m365.cloud, clientId: forms.m365.clientId, clientSecret: forms.m365.clientSecret };
+		return { cloud: forms.m365.cloud, clientId: forms.m365.clientId, clientSecret: forms.m365.clientSecret, tenantId: forms.m365.tenantId };
 	}
 
 	function applySourceConfig(key: SourceKey, raw: Record<string, unknown>) {

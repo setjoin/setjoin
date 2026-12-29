@@ -1063,6 +1063,28 @@ describe('T54 M365 disconnect and recheck', () => {
 		expect(admin.forms.m365.tenantId).toBe('');
 	});
 
+	it('D2: a late M365 cloud recheck preserves credentials entered after switching to IMAP', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		mocks.deleteSource.mockRejectedValueOnce(statusError(503));
+		await admin.disconnectM365();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const recheck = admin.recheckM365();
+		admin.switchSource('imap');
+		await flush();
+		addTargets(admin, 1);
+		mocks.onCredentialsCleared.mockClear();
+
+		pending.resolve({ ...sourceConfigs.m365, cloud: 'china' });
+		await recheck;
+		expect(admin.forms.m365.cloud).toBe('china');
+		expect(admin.sourceKey).toBe('imap');
+		expect(mocks.onCredentialsCleared).not.toHaveBeenCalled();
+		expect(admin.canStart).toBe(true);
+	});
+
 	it('D2: a disconnect settled while on another tab stays in the M365 slot and never touches that tab', async () => {
 		const { admin, mocks } = makeHarness();
 		mocks.getSourceConfig.mockResolvedValue(null);
@@ -1394,6 +1416,27 @@ describe('T54 start command state machine', () => {
 		expect(admin.targets).toHaveLength(2);
 		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
 		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
+	});
+
+	it('St5: a tenant-only M365 reload retires a pending Start receipt without clearing targets', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		admin.addTarget({ sourceEmail: 'source@test', targetEmail: 'target@test' });
+		const pending = deferred<Response>();
+		mocks.startMigration.mockReturnValueOnce(pending.promise);
+		const run = admin.startMigration();
+		mocks.getSourceConfig.mockResolvedValueOnce({ ...sourceConfigs.m365, tenant_id: 'next-tenant' });
+		await admin.loadSource();
+		expect(admin.forms.m365.tenantId).toBe('next-tenant');
+
+		pending.resolve(response({ status: 'pending', ids: ['11'] }, 201));
+		await run;
+		expect(admin.start.phase).toBe('idle');
+		expect(admin.lastAccepted).toBeNull();
+		expect(admin.targets).toHaveLength(1);
+		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
+		expect(mocks.readJobs).toHaveBeenCalledOnce();
 	});
 
 	it('St5: changing source settings while Start waits discards a late rejection and does not bind its receipt to the new draft', async () => {
