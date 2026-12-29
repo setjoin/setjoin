@@ -361,7 +361,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                    ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
                     'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81', 0),
                    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
-                    '1fe5b3b7181f2f8c876a5b0e3bb36261769f13bb7fe76f61b920bf15bfc27e53', 5),
+                    '5daf82cf61655bb2eee42cefe14128a29aa8cd2851da0dbd9fdf6666789b1e60', 5),
                    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
                     '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e', 0),
                    ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',

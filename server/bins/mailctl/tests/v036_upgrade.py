@@ -2174,7 +2174,7 @@ WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions
      'boolean', 'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81'),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
      true, false, true, false, 5, 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone',
-     'bigint', '1fe5b3b7181f2f8c876a5b0e3bb36261769f13bb7fe76f61b920bf15bfc27e53'),
+     'bigint', '5daf82cf61655bb2eee42cefe14128a29aa8cd2851da0dbd9fdf6666789b1e60'),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
      false, true, true, false, 0, NULL::text,
      'bigint', '41845a84fdc5c15fd28a4425d40eee3422ff54d0ff8836a8111c871a739819b6'),

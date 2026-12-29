@@ -13991,6 +13991,7 @@ BEGIN
   --    We build a separate array of external recipients for the outbound queue.
   DECLARE
     v_external_rcpts TEXT[] := ARRAY[]::TEXT[];
+    v_local_delivered BOOLEAN := FALSE;
   BEGIN
     FOREACH v_rcpt IN ARRAY v_rcpts
     LOOP
@@ -14011,6 +14012,10 @@ BEGIN
           'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,false,0,NULL,NULL,NULL,NULL,NULL,
           p_is_encrypted,p_source_message_id,p_source_received_at,p_mailbox_id,NULL,
           CASE WHEN p_user_id IS NOT NULL THEN v_envelope_from END);
+        -- A group can expand to zero or more delivered and discarded copies.
+        v_local_delivered := v_local_delivered
+          OR v_delivery @> '{"outcome":"delivered"}'::jsonb
+          OR v_delivery @> '{"leaves":[{"outcome":"delivered"}]}'::jsonb;
         IF v_vacation THEN
           SELECT v_creates || COALESCE(jsonb_agg(jsonb_build_object(
             'mailbox_id',leaf->'subject_mailbox_id','message_id',leaf->'message_id',
@@ -14042,10 +14047,11 @@ BEGIN
            v_requires_binarymime);
       END IF;
     END IF;
-    -- 9. The Sent copy is provisional until every recipient is handed off.
-    -- A local-only send has no undoable queue row, even with a future date.
+    -- 9. Undo cannot retract a local copy, even while SMTP is deferred.
+    -- A local-only send still has no undoable queue row.
     IF cardinality(v_rcpts) > 0 AND
-       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
+       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0
+        OR v_local_delivered) THEN
       UPDATE public.messages SET submission_handed_off = true
        WHERE mailbox_id = p_mailbox_id AND id = v_message_id AND received_at = now();
       IF v_parent_id IS NOT NULL THEN
@@ -16646,7 +16652,7 @@ BEGIN
         ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
          'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
-         '1fe5b3b7181f2f8c876a5b0e3bb36261769f13bb7fe76f61b920bf15bfc27e53', 5),
+         '5daf82cf61655bb2eee42cefe14128a29aa8cd2851da0dbd9fdf6666789b1e60', 5),
         ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
          '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e', 0),
         ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
