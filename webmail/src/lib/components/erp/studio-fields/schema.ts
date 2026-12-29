@@ -104,10 +104,20 @@ export function validateSchema(input: unknown): SchemaResult {
 	}
 }
 
+function denseLength(input: readonly unknown[]): number | undefined {
+	const keys = Reflect.ownKeys(input);
+	const count = keys.length - 1;
+	for (const key of keys) {
+		if (key === 'length') continue;
+		if (typeof key !== 'string' || !/^(0|[1-9]\d*)$/.test(key) || Number(key) >= count) return undefined;
+	}
+	return count;
+}
+
 function validateFields(input: unknown): SchemaResult {
 	if (!Array.isArray(input)) return { ok: false, error: 'invalidField' };
-	const count = Reflect.ownKeys(input).length - 1;
-	if (input.length !== count || !hasDataValue(input, 'length', count)) {
+	const count = denseLength(input);
+	if (count === undefined || input.length !== count || !hasDataValue(input, 'length', count)) {
 		return { ok: false, error: 'invalidField' };
 	}
 	const fields: StudioField[] = [];
@@ -149,7 +159,7 @@ function validateFields(input: unknown): SchemaResult {
 			return { ok: false, error: 'invalidWorkflow' };
 		}
 	}
-	if (!hasDataValue(input, 'length', count) || Reflect.ownKeys(input).length !== count + 1) {
+	if (!hasDataValue(input, 'length', count) || denseLength(input) !== count) {
 		return { ok: false, error: 'invalidField' };
 	}
 	return { ok: true, fields };

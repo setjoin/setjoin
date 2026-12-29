@@ -70,6 +70,15 @@ describe('Studio schema validation', () => {
 		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
 	});
 
+	it.each([1, 2])('rejects company metadata in place of an array index on key scan %i', (scan) => {
+		const rows = Object.assign([field], { companyId: 'other' });
+		let reads = 0;
+		const input = new Proxy(rows, {
+			ownKeys: () => ++reads === scan ? ['length', 'companyId'] : ['length', '0']
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it('does not accept a partial schema when the input shrinks during validation', () => {
 		const rows: unknown[] = [];
 		const first = new Proxy(field, {
