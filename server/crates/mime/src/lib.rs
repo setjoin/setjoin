@@ -258,6 +258,10 @@ fn decode_header_word(raw: &[u8]) -> Result<Vec<u8>, WordError> {
 // RFC 2047 §5 permits words in display names and comments. Decoding the
 // whole field before parsing would let encoded text supply mailbox syntax.
 fn address_field(name: &str) -> bool {
+    let name = match name.split_once('-') {
+        Some((prefix, field)) if prefix.eq_ignore_ascii_case("Resent") => field,
+        _ => name,
+    };
     ["From", "Sender", "Reply-To", "To", "Cc", "Bcc"]
         .iter()
         .any(|field| name.eq_ignore_ascii_case(field))
