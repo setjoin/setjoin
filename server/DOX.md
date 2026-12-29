@@ -391,11 +391,16 @@ requests get a read-only token and no secrets (the lane needs none); caches are 
   affect unrelated cases. `scripts/nextest-db-wrapper.sh` (experimental
   `wrapper-scripts`) re-points every inherited DSN env var (`TEST_DB_DSN`, `DB_DSN`, `DB_DIRECT_DSN`,
   `DB_APP_DSN`, `DB_WORKER_DSN`, ...) from the base database to an isolated database for each test.
-  The [lane profile](.config/nextest.toml) routes the three
-  [notification listener tests](tests/conformance/DOX.md#notification-boundaries)
-  and the [identity result projection case](crates/domains/identity/DOX.md#database-result-decoding)
-  through this wrapper by exact name. Other in-memory harness tests still run
-  with the base database closed and without a private database.
+  The [lane profile](.config/nextest.toml) routes integration tests through
+  `lane-db`. Register database-backed unit tests by exact binary ID and full
+  test name in both `lane-db` and the complementary `lane-cov` filter.
+  The [archive smoke test](../scripts/ci/test-lane-nextest.py) pairs database
+  cases with in-memory controls from the same modules. Examples include
+  [notification listeners](tests/conformance/DOX.md#notification-boundaries),
+  [identity results](crates/domains/identity/DOX.md#database-result-decoding)
+  and [SMTP routing and submission](crates/protocols/smtp/DOX.md#verification).
+  In-memory controls run with the base database closed and without a private
+  database.
   In parallel non-quick runs (`LANE_DB_POOL=1`, default), `scripts/ci/server-rust-parallel-lane.sh`
   pre-creates `LANE_JOBS` reusable slot databases (`<prefix>slot_0..N-1`) from the template and
   generates a self-contained SQL reset script (`scripts/ci/lane-db-pool-meta.py`, `$LANE_DB_POOL_META`)
