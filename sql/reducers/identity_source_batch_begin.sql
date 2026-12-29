@@ -21,7 +21,6 @@ DECLARE
     v_entry JSONB;
     v_batch identity_source_batches%ROWTYPE;
     v_replayed BOOLEAN;
-    v_existing identity_source_inbox%ROWTYPE;
 BEGIN
     IF p_source_id IS NULL OR p_expected_generation IS NULL
        OR p_batch_id IS NULL OR p_remote_cursor IS NULL
@@ -125,51 +124,48 @@ BEGIN
                       HINT = '{"type":"identity_source_invalid","field":"entries"}';
         END IF;
 
-        SELECT * INTO v_existing
-        FROM identity_source_inbox
-        WHERE source_id = p_source_id
-          AND batch_id = p_batch_id
-          AND object_key = v_entry->>'objectKey';
-
-        IF (v_batch.state = 'completed'
-            AND (NOT FOUND OR v_existing.state NOT IN ('applied','quarantined')))
-           OR (FOUND AND (
-               v_existing.source_generation <> p_expected_generation
-               OR v_existing.remote_cursor_digest <> v_cursor_digest
-               OR v_existing.immutable_subject <> v_entry->>'immutableSubject'
-               OR v_existing.sanitized_payload <> v_entry->'payload'
-           )) THEN
+        -- An accepted page has fixed membership, even while it drains.
+        IF v_replayed THEN
+            PERFORM 1 FROM identity_source_inbox
+            WHERE source_id = p_source_id
+              AND batch_id = p_batch_id
+              AND object_key = v_entry->>'objectKey'
+              AND source_generation = p_expected_generation
+              AND remote_cursor_digest = v_cursor_digest
+              AND immutable_subject = v_entry->>'immutableSubject'
+              AND sanitized_payload = v_entry->'payload'
+              AND (v_batch.state <> 'completed' OR state IN ('applied','quarantined'));
+        ELSE
+            INSERT INTO identity_source_inbox (
+                source_id, batch_id, object_key, source_generation,
+                remote_cursor, remote_cursor_digest, immutable_subject,
+                sanitized_payload
+            ) VALUES (
+                p_source_id, p_batch_id, v_entry->>'objectKey',
+                p_expected_generation, p_remote_cursor, v_cursor_digest,
+                v_entry->>'immutableSubject', v_entry->'payload'
+            )
+            ON CONFLICT (source_id, batch_id, object_key) DO NOTHING;
+        END IF;
+        IF NOT FOUND THEN
             RAISE EXCEPTION 'identity source entry key was reused with different input'
                 USING ERRCODE = 'BZ240',
                       HINT = '{"type":"identity_idempotency_conflict","field":"objectKey"}';
         END IF;
-
-        CONTINUE WHEN v_batch.state = 'completed';
-
-        INSERT INTO identity_source_inbox (
-            source_id, batch_id, object_key, source_generation,
-            remote_cursor, remote_cursor_digest, immutable_subject,
-            sanitized_payload
-        ) VALUES (
-            p_source_id, p_batch_id, v_entry->>'objectKey',
-            p_expected_generation, p_remote_cursor, v_cursor_digest,
-            v_entry->>'immutableSubject', v_entry->'payload'
-        )
-        ON CONFLICT (source_id, batch_id, object_key) DO NOTHING;
     END LOOP;
 
-    IF v_batch.state = 'completed' THEN
-        -- Every supplied key matched a terminal row. Check for omitted keys
-        -- and extra stored rows before returning the historical receipt.
-        IF (SELECT count(DISTINCT value->>'objectKey')
-              FROM jsonb_array_elements(p_entries)) <> v_count
-           OR (SELECT count(*) FROM identity_source_inbox
-               WHERE source_id = p_source_id AND batch_id = p_batch_id) <> v_count THEN
-            RAISE EXCEPTION 'identity source entry key was reused with different input'
-                USING ERRCODE = 'BZ240',
-                      HINT = '{"type":"identity_idempotency_conflict","field":"objectKey"}';
-        END IF;
-    ELSE
+    -- Even a new UUID can have orphan inbox rows. A retry must also name
+    -- each stored key exactly once, in any order.
+    IF (SELECT count(*) FROM identity_source_inbox
+        WHERE source_id = p_source_id AND batch_id = p_batch_id) <> v_count
+       OR (v_replayed AND (SELECT count(DISTINCT value->>'objectKey')
+                             FROM jsonb_array_elements(p_entries)) <> v_count) THEN
+        RAISE EXCEPTION 'identity source entry key was reused with different input'
+            USING ERRCODE = 'BZ240',
+                  HINT = '{"type":"identity_idempotency_conflict","field":"objectKey"}';
+    END IF;
+
+    IF NOT v_replayed THEN
         UPDATE identity_sources
            SET pending_cursor = p_remote_cursor,
                pending_cursor_digest = v_cursor_digest,
