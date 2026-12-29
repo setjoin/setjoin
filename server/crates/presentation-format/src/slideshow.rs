@@ -3024,6 +3024,165 @@ mod playback_tests {
     }
 
     #[test]
+    fn timed_entrance_matches_sequential_and_jump_frames() {
+        use crate::ltsc_2024_transitions::{verify_dual_screen, PlaybackError};
+
+        const P: DisplayId = DisplayId(1);
+        const A: DisplayId = DisplayId(2);
+        let mut snapshot = crate::tests::standard_deck().snapshot();
+        let target = &mut snapshot.slides[3];
+        target.transition = Some(
+            SlideTransition::new(TransitionEffect::Fade { thru_blk: false }).with_duration_ms(80),
+        );
+        target.animations = AnimationTimeline::new(vec![AnimationStep {
+            delay_ms: 150,
+            ..entrance(3, AnimationStartMode::WithPrevious, 40)
+        }])
+        .unwrap();
+        let mut source = SlideshowDeck::from_snapshot(&snapshot);
+        for (index, id) in [256, 257, 258, 259].into_iter().enumerate() {
+            source
+                .set_speaker_notes(index, format!("Private prompt {id}"))
+                .unwrap();
+        }
+        let mut show = SlideshowController::new(source.clone(), FocusTarget::new("deck"));
+        for display in [P, A] {
+            show.handle_display_event(DisplayEvent::DisplayAttached {
+                display,
+                primary: display == P,
+            });
+        }
+
+        let mut trace = vec![show.enter_fullscreen().unwrap()];
+        assert_eq!(show.current_slide_id(), Some(SlideId(256)));
+        trace.push(show.next_slide().unwrap());
+        assert_eq!(show.current_slide_id(), Some(SlideId(258)));
+        for jump in [false, true] {
+            let entry = if jump {
+                trace.push(show.jump_to(0).unwrap());
+                assert_eq!(show.current_slide_id(), Some(SlideId(256)));
+                assert!(show.animations().starts().is_empty());
+                assert!(show.animations().active_frames().is_empty());
+                show.jump_to(3).unwrap()
+            } else {
+                show.next_slide().unwrap()
+            };
+            assert_eq!(show.current_slide_id(), Some(SlideId(259)));
+            assert_eq!(lines(&entry), ["Next Steps"]);
+            assert!(show.animations().starts().is_empty());
+            let entered_at = entry.timer.elapsed();
+            trace.push(entry);
+
+            // Measure from each navigation command, independently of the player clock.
+            let mut elapsed_us = 0_u64;
+            let ticks: &[u64] = if jump {
+                &[229_999]
+            } else {
+                &[79_999, 1, 149_999]
+            };
+            for &delta in ticks {
+                let update = show.tick(Duration::from_micros(delta));
+                elapsed_us += delta;
+                assert!(update.audience_frames.is_empty());
+                let current = update.presenter_frames[0].current_slide();
+                assert_eq!(current.lines, ["Next Steps"]);
+                assert!(show.animations().starts().is_empty());
+                if elapsed_us < 80_000 {
+                    assert!(matches!(
+                        update.transition_state.status,
+                        TransitionPlaybackStatus::Active {
+                            elapsed_ms: 79,
+                            duration_ms: 80,
+                            ..
+                        }
+                    ));
+                    assert_eq!(show.animations().current_index(), None);
+                } else {
+                    assert!(matches!(
+                        update.transition_state.status,
+                        TransitionPlaybackStatus::Completed {
+                            auto_advance_armed_ms: None,
+                            ..
+                        }
+                    ));
+                    assert_eq!(show.animations().current_index(), Some(3));
+                    assert_eq!(show.animations().elapsed_ms(), (elapsed_us - 80_000) / 1_000);
+                }
+                trace.push(update);
+            }
+            assert_eq!(elapsed_us, 229_999);
+            if jump {
+                let before = trace.last().unwrap();
+                let clock = show.animations().elapsed_ms();
+                let starts = show.animations().starts().to_vec();
+                assert_eq!(
+                    show.jump_to(1),
+                    Err(SlideshowError::SlideHidden { index: 1 })
+                );
+                assert_eq!(show.current_index(), before.current_slide);
+                assert_eq!(show.timer(), before.timer);
+                assert_eq!(show.transition_state(), before.transition_state);
+                assert_eq!(show.animations().elapsed_ms(), clock);
+                assert_eq!(show.animations().starts(), starts);
+            }
+
+            let reveal = show.tick(Duration::from_micros(1));
+            elapsed_us += 1;
+            assert_eq!(elapsed_us, 230_000);
+            let presenter = &reveal.presenter_frames[0];
+            assert_eq!(
+                presenter.timer().elapsed() - entered_at,
+                Duration::from_micros(elapsed_us)
+            );
+            assert_eq!(reveal.audience_frames.len(), 1);
+            assert_eq!(
+                lines(&reveal),
+                [
+                    "Next Steps",
+                    "Owners confirm dates.",
+                    "Publish the final deck."
+                ]
+            );
+            assert_eq!(presenter.speaker_notes().as_str(), "Private prompt 259");
+            assert_eq!(show.animations().elapsed_ms(), 150);
+            assert_eq!(show.animations().starts().len(), 1);
+            let start = show.animations().starts()[0];
+            assert_eq!(start.slide, SlideId(259));
+            assert_eq!(start.step, 0);
+            assert_eq!(start.target, ObjectId(3));
+            assert_eq!((start.scheduled_ms, start.started_ms), (150, 150));
+            assert_eq!(start.started_ms, elapsed_us / 1_000 - 80);
+            assert!(start.within_tolerance(50));
+            assert!(start.within_tolerance(250));
+            assert!(!start.within_tolerance(49));
+            assert!(!start.within_tolerance(251));
+            assert_eq!(show.animations().active_frames().len(), 1);
+            trace.push(reveal);
+        }
+
+        // Consecutive frame numbers also rule out output from the rejected jump.
+        assert_eq!(verify_dual_screen(&source, P, A, &trace), Ok(()));
+        let mut missing = trace.clone();
+        missing.last_mut().unwrap().audience_frames.clear();
+        assert_eq!(
+            verify_dual_screen(&source, P, A, &missing),
+            Err(PlaybackError::MissingFrame)
+        );
+        assert_eq!(verify_dual_screen(&source, P, A, &trace), Ok(()));
+
+        let exit = show.exit_fullscreen().unwrap();
+        assert_eq!(exit.audience_frames.len(), 1);
+        assert_eq!(exit.audience_frames[0].destination().id(), A);
+        assert!(exit.audience_frames[0].is_blank());
+        assert!(exit.presenter_frames.is_empty());
+        assert!(exit.transition_state.is_clean());
+        assert_eq!(show.animations().current_index(), None);
+        assert!(show.animations().active_frames().is_empty());
+        assert_eq!(exit.focus_restored, Some(FocusTarget::new("deck")));
+        assert_eq!(show.exit_fullscreen(), Err(SlideshowError::NotPresenting));
+    }
+
+    #[test]
     fn pause_during_transition_defers_zero_delay_entry_until_resume() {
         let mut show = show(
             vec![entrance(3, AnimationStartMode::WithPrevious, 20)],
