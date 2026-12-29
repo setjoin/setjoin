@@ -595,6 +595,9 @@ async fn read_bounded(
     mut response: reqwest::Response,
     max: usize,
 ) -> Result<Option<Vec<u8>>, String> {
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("unexpected partial Microsoft response".into());
+    }
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Ok(None);
     }
@@ -744,9 +747,13 @@ fn sync_changes(message: &Element) -> Result<Vec<(String, String, bool)>, String
         };
         let id = field.attr("Id")?;
         validate_id(id)?;
+        let version = field.optional_attr("ChangeKey");
+        if let Some(key) = version {
+            validate_id(key)?;
+        }
         result.push((
             id.into(),
-            field.attr("ChangeKey").unwrap_or_default().into(),
+            version.unwrap_or_default().into(),
             change.name == "t:Delete",
         ));
     }
@@ -1040,6 +1047,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_content_cannot_pass_as_a_complete_graph_message() -> Result<(), String> {
+        let prefix = &RAW[..RAW.len() - 2];
+        validate_mail(prefix)?;
+        let mut response = hyper::Response::new(prefix.to_vec());
+        *response.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
+        let result = bounded(response.into(), RAW.len(), "oversized").await;
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn streamed_body_limit_counts_across_chunks() -> Result<(), String> {
         let response = || {
             let chunks = ["abc", "def"].map(|part| {
@@ -1316,6 +1334,23 @@ mod tests {
         ] {
             assert!(parse_items(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn sync_delete_distinguishes_missing_and_invalid_change_keys() -> Result<(), String> {
+        let parse = |attr: &str| {
+            let changes = format!(
+                r#"<m:Changes><t:Delete><t:ItemId Id="id"{attr}/></t:Delete></m:Changes>"#
+            );
+            let reply = soap("SyncFolderItems", &changes);
+            sync_changes(&single(&reply, "SyncFolderItems")?)
+        };
+        assert!(parse("")?[0].1.is_empty());
+        assert_eq!(parse(r#" ChangeKey="v1""#)?[0].1, "v1");
+        for key in ["", " ", " v1", ".."] {
+            assert!(parse(&format!(r#" ChangeKey="{key}""#)).is_err());
+        }
+        Ok(())
     }
 
     #[test]
