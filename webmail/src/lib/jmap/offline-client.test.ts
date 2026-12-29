@@ -678,37 +678,85 @@ describe('personal offline mutations', () => {
 		return { inbox, email, archive, close };
 	}
 
-	it('queues only the cached Inbox removal and replays it exactly once after a restart', async () => {
+	// #756, Webmail DOX, Personal queue receipts. Simulate a renderer module
+	// reload while keeping the same in-memory SQLite database.
+	async function replayCachedArchive(receiptId: string) {
 		const local = await cachedArchive();
+		let pending: StoredOp;
 		try {
 			await expect(local.archive()).resolves.toEqual({ pending: true });
 			expect(local.inbox.selectedEmail).toBe(local.email);
 			expect(online.loadSession).not.toHaveBeenCalled();
 			expect(online.emailSet).not.toHaveBeenCalled();
 			expect(db._actionQueue).toHaveLength(1);
-			expect(db._actionQueue[0]).toMatchObject({ type: 'emailSetUpdate', status: 'pending' });
-			expect(JSON.parse(db._actionQueue[0].payload)).toEqual({
+			pending = db._actionQueue[0];
+			expect(pending).toMatchObject({ type: 'emailSetUpdate', status: 'pending', attempts: 0, last_error: '' });
+			expect(JSON.parse(pending.payload)).toEqual({
 				id: '42', patch: { 'mailboxIds/11': null }, acct: null,
 				_sjOwner: { v: 1, origin: owner.origin, userId: owner.userId, mailboxId: owner.mailboxId },
 			});
 		} finally {
+			vi.mocked(network.isOnline).mockReturnValue(false);
 			local.close();
 		}
 
-		// Recreate the renderer modules against the same SQLite queue.
+		// resetModules retains the mocked stores and their subscribers. Retire
+		// any waiting drain before publishing the replacement lease.
+		admission.set(null);
+		(lifecycle.mailLoginGeneration as Writable<number>).update(n => n + 1);
 		vi.resetModules();
+		const link = vi.mocked((await import('$lib/offline/network')).isOnline);
+		link.mockReturnValue(false);
 		const resumed = await import('./offline-client');
 		const session = await import('$lib/offline/personalSession');
-		(session.personalLease as Writable<PersonalLease | null>).set({ ...owner });
 		const wire = await import('./client');
-		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
+		const queue = (await import('$lib/offline/store')).getStore()!.personalQueue!;
+		const settle = vi.spyOn(queue, 'settle');
+		let atDispatch: StoredOp[] | undefined;
+		let currentAtDispatch: boolean | undefined;
 		vi.mocked(wire.loadSession).mockResolvedValue(discovery());
-		vi.mocked(wire.emailSet).mockResolvedValue({ accountId: '71', updated: { '42': null } });
+		vi.mocked(wire.emailSet).mockImplementation(async (_create, _update, _destroy, _account, current) => {
+			atDispatch = db._actionQueue;
+			currentAtDispatch = current?.();
+			return { accountId: '71', updated: { [receiptId]: null } };
+		});
+		const successor = { ...owner };
+		(session.personalLease as Writable<PersonalLease | null>).set(successor);
+		expect(wire.loadSession).not.toHaveBeenCalled();
+		expect(wire.emailSet).not.toHaveBeenCalled();
+		expect(db._actionQueue).toEqual([pending]);
+
+		link.mockReturnValue(true);
 		await resumed.replayPendingActions();
+		const claimed = [{ ...pending, status: 'awaiting_receipt' }];
+		expect(wire.loadSession).toHaveBeenCalledExactlyOnceWith({ fresh: true, stillCurrent: expect.any(Function) });
+		expect(currentAtDispatch).toBe(true);
+		expect(atDispatch).toEqual(claimed);
+		expect(wire.emailSet).toHaveBeenCalledTimes(1);
+		const afterReply = db._actionQueue;
+		expect(db._issues).toEqual([]);
 		await resumed.replayPendingActions();
 		expect(wire.emailSet).toHaveBeenCalledTimes(1);
 		expect(wire.emailSet).toHaveBeenCalledWith(null, { '42': { 'mailboxIds/11': null } }, null, '71', expect.any(Function));
+		expect(db._issues).toEqual([]);
+		return { pending, claimed, afterReply, settle, successor };
+	}
+
+	it('queues only the cached Inbox removal and replays it exactly once after a restart', async () => {
+		const { pending, afterReply, settle, successor } = await replayCachedArchive('42');
+		expect(settle).toHaveBeenCalledExactlyOnceWith(successor, expect.objectContaining({
+			id: pending.id, type: pending.type, personal: true,
+		}), 'ack');
+		await expect(settle.mock.results[0].value).resolves.toBe('committed');
+		expect(afterReply).toEqual([]);
 		expect(db._actionQueue).toEqual([]);
+	});
+
+	it('keeps the cached Inbox removal claimed without resending after a receipt for another message', async () => {
+		const { claimed, afterReply, settle } = await replayCachedArchive('43');
+		expect(settle).not.toHaveBeenCalled();
+		expect(afterReply).toEqual(claimed);
+		expect(db._actionQueue).toEqual(claimed);
 	});
 
 	it.each(['lease', 'workspace', 'logout', 'quota'])('does not claim a cached Archive after %s failure', async failure => {
