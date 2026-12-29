@@ -17,7 +17,8 @@
 	}
 
 	let { enabled = false, scopeKey = null, snapshot = null, onPreview }: Props = $props();
-	const board = $derived(enabled ? prepareBoard(scopeKey, snapshot) : null);
+	const isEnabled = $derived(enabled === true);
+	const board = $derived(isEnabled ? prepareBoard(scopeKey, snapshot) : null);
 	let previews = $state.raw<DispatchPreview[]>([]);
 	let selectedId = $state('');
 	let feedback = $state<'pending' | 'failed' | 'expired' | 'success' | null>(null);
@@ -29,12 +30,18 @@
 	const overdue = $derived(view?.tickets.filter((ticket) => ticket.due < now).length ?? 0);
 	const available = $derived(view?.slots.some((slot) => !slot.blocked && slot.start > now));
 	const unassigned = $derived(view?.tickets.some((ticket) => !ticket.assigned && !ticket.proposed));
-	const ui = $derived({
-		text: copy[$locale],
-		date: new Intl.DateTimeFormat(localeCode(), {
+	const ui = $derived.by(() => {
+		const code = localeCode();
+		const options: Intl.DateTimeFormatOptions = {
 			timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric',
 			hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-		})
+		};
+		const seconds = new Intl.DateTimeFormat(code, options);
+		const milliseconds = new Intl.DateTimeFormat(code, { ...options, fractionalSecondDigits: 3 });
+		return {
+			text: copy[$locale],
+			format: (ms: number) => (ms % 1000 === 0 ? seconds : milliseconds).format(ms)
+		};
 	});
 
 	function reset() {
@@ -85,7 +92,7 @@
 	}
 </script>
 
-{#if enabled}
+{#if isEnabled}
 	{@const t = ui.text}
 	<div class="board" lang={$locale}>
 		{#if view}
@@ -118,7 +125,7 @@
 									<strong><code>{ticket.id}</code> {ticket.subject}</strong>
 									<span class="meta">
 										{t.deadline}
-										<time datetime={ticket.dueUtc}>{ui.date.format(ticket.due)} UTC</time>
+										<time datetime={ticket.dueUtc}>{ui.format(ticket.due)} UTC</time>
 									</span>
 									<div class="countdown">
 										<Badge
@@ -154,8 +161,8 @@
 				<Card title={t.calendar} flush>
 					<ul>
 						{#each view.slots as slot (slot.id)}
-							{@const start = ui.date.format(slot.start)}
-							{@const end = ui.date.format(slot.end)}
+							{@const start = ui.format(slot.start)}
+							{@const end = ui.format(slot.end)}
 							<li>
 								<div class="details">
 									<strong>{slot.technicianName}</strong>
