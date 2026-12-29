@@ -958,6 +958,137 @@ describe('offline local rescan', () => {
 	});
 });
 
+describe('F02 cold restart (#966)', () => {
+	const startup = { trigger: 'startup', watchEvents: [] } as const;
+
+	it('uploads a file created while stopped once and adopts the server node after restart', () => {
+		const created = fileNode(42, 'fresh.txt');
+		const localScan = { entries: [local(created)], complete: true };
+		const first = reconcileOfflineRestart(makeRequest({ startup, localScan }));
+		expect(first.actions).toEqual([{
+			kind: 'upload_new', relPath: created.name, entryKind: 'file',
+			contentSha256: created.contentSha256, sizeBytes: created.sizeBytes,
+		}]);
+		expect(first.mapping).toEqual([]);
+
+		// The upload landed before the new node ID was saved locally.
+		const recovered = reconcileOfflineRestart(makeRequest({
+			startup, localScan, baseline: { entries: first.mapping },
+			remote: {
+				cursor: first.cursor.next, listing: listing([created]),
+				changeFeed: okFeed([{ nodeId: 42, op: 'create', seq: 1 }], 'c3'),
+			},
+		}));
+		expect(recovered.actions).toEqual([{
+			kind: 'rebuild_mapping', nodeId: 42, relPath: 'fresh.txt', entryKind: 'file',
+		}]);
+		expect(recovered.mapping).toEqual([tracked(created)]);
+		expect(recovered.cursor.next).toBe('c3');
+
+		const replay = reconcileOfflineRestart(makeRequest({
+			startup, localScan, baseline: { entries: recovered.mapping },
+			remote: { cursor: recovered.cursor.next, listing: listing([created]), changeFeed: okFeed([], 'c4') },
+		}));
+		expect(replay.actions).toEqual([]);
+		expect(replay.mapping).toEqual(recovered.mapping);
+		expect(replay.cursor.next).toBe('c4');
+	});
+
+	it('uploads a tracked edit once and keeps the same node and local mtime across the server echo', () => {
+		const base = mappedBase();
+		const edited = fileNode(1, 'a.txt', { headVersionId: 11, contentSha256: shaOf('offline edit') });
+		const localScan = { entries: [local(edited, 'a.txt', { mtimeMs: 2000 })], complete: true };
+		const first = reconcileOfflineRestart(makeRequest({
+			startup, localScan, baseline: { entries: [base.trackedEntry] },
+			remote: { cursor: 'c1', listing: listing([base.node]), changeFeed: okFeed() },
+		}));
+		expect(first.actions).toEqual([{
+			kind: 'upload_modified', nodeId: 1, relPath: 'a.txt',
+			contentSha256: edited.contentSha256, sizeBytes: edited.sizeBytes,
+		}]);
+		const echo = reconcileOfflineRestart(makeRequest({
+			startup, localScan, baseline: { entries: first.mapping },
+			remote: {
+				cursor: first.cursor.next, listing: listing([edited]),
+				changeFeed: okFeed([{ nodeId: 1, op: 'update', seq: 1 }], 'c3'),
+			},
+		}));
+		expect(echo.actions).toEqual([]);
+		expect(echo.mapping).toEqual([tracked(edited, 'a.txt', 2000)]);
+		expect(echo.cursor.next).toBe('c3');
+
+		const replay = reconcileOfflineRestart(makeRequest({
+			startup, localScan, baseline: { entries: echo.mapping },
+			remote: { cursor: echo.cursor.next, listing: listing([edited]), changeFeed: okFeed([], 'c4') },
+		}));
+		expect(replay.actions).toEqual([]);
+		expect(replay.mapping).toEqual(echo.mapping);
+		expect(replay.cursor.next).toBe('c4');
+	});
+
+	it('keeps the old head when matching bytes lack a download grant', () => {
+		const base = mappedBase();
+		const denied = fileNode(1, 'a.txt', { headVersionId: 11, capabilities: ['read_metadata'] });
+		const result = reconcileOfflineRestart(makeRequest({
+			startup, baseline: { entries: [base.trackedEntry] },
+			localScan: { entries: [base.localEntry], complete: true },
+			remote: { cursor: 'c1', listing: listing([denied]), changeFeed: okFeed() },
+		}));
+		expect(result.actions).toEqual([]);
+		expect(result.mapping).toEqual([base.trackedEntry]);
+		expect(result.blocked).toMatchObject([{ nodeId: 1, code: 'download_not_granted' }]);
+		expect(result.cursor.next).toBe('c1');
+	});
+
+	it('defers a possible rename on a partial scan instead of creating a duplicate node', () => {
+		const base = mappedBase();
+		const entries = [local(base.node, 'renamed.txt')];
+		const request = makeRequest({
+			startup, baseline: { entries: [base.trackedEntry] },
+			localScan: { entries, complete: false },
+			remote: { cursor: 'c1', listing: listing([base.node]), changeFeed: okFeed() },
+		});
+		const partial = reconcileOfflineRestart(request);
+		expect(partial.actions).toEqual([]);
+		expect(partial.mapping).toEqual([base.trackedEntry]);
+		expect(partial.blocked).toMatchObject([
+			{ relPath: 'a.txt', code: 'scan_incomplete' },
+			{ relPath: 'renamed.txt', code: 'scan_incomplete' },
+		]);
+		expect(partial.cursor.next).toBe('c1');
+		const retry = reconcileOfflineRestart({ ...request, localScan: { entries, complete: true } });
+		expect(retry.actions).toEqual([{
+			kind: 'move_rename', nodeId: 1, fromRelPath: 'a.txt', toRelPath: 'renamed.txt',
+		}]);
+		expect(retry.mapping).toEqual([tracked(base.node, 'renamed.txt')]);
+	});
+
+	it('preserves a missing file until a complete remote snapshot confirms the unchanged node', () => {
+		const base = mappedBase();
+		const keep = fileNode(2, 'keep.txt');
+		const entries = [base.trackedEntry, tracked(keep)];
+		const restart = (complete: boolean, changes: DriveChange[] = []) => reconcileOfflineRestart(makeRequest({
+			startup, baseline: { entries }, localScan: { entries: [local(keep)], complete: true },
+			remote: { cursor: 'c1', listing: listing([base.node, keep], complete), changeFeed: okFeed(changes) },
+		}));
+		const partial = restart(false);
+		expect(partial.actions).toEqual([]);
+		expect(partial.mapping).toEqual(entries);
+		expect(partial.blocked).toMatchObject([{ nodeId: 1, status: 'deferred', code: 'remote_partial_listing' }]);
+		expect(partial.cursor.next).toBe('c1');
+
+		const skewed = restart(true, [{ nodeId: 3, op: 'create', seq: 1 }]);
+		expect(skewed.actions).toEqual([]);
+		expect(skewed.mapping).toEqual(entries);
+		expect(skewed.blocked).toMatchObject([{ nodeId: 1, status: 'deferred', code: 'remote_snapshot_integrity' }]);
+		expect(skewed.cursor.next).toBe('c1');
+
+		const confirmed = restart(true);
+		expect(confirmed.actions).toEqual([{ kind: 'propagate_local_delete', nodeId: 1, relPath: 'a.txt' }]);
+		expect(confirmed.mapping).toEqual([tracked(keep)]);
+	});
+});
+
 // ── proactive startup rescan ───────────────────────────────────────────────
 
 describe('proactive startup reconciliation', () => {
