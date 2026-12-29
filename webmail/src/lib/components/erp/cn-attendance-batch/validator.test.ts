@@ -20,6 +20,29 @@ describe('CompanyTx projection', () => {
 		expect(previewData({ ...context, [key]: ' ' }, { ...snapshot, [key]: ' ' })).toBeNull();
 	});
 
+	it('requires every granted queue and ignores queues outside the grant', () => {
+		const missingOrders = { ...snapshot, orders: null } as unknown as typeof snapshot;
+		const missingExceptions = { ...snapshot, exceptions: undefined } as unknown as typeof snapshot;
+		expect(previewData(context, missingOrders)).toBeNull();
+		expect(previewData(context, missingExceptions)).toBeNull();
+		expect(previewData({ ...context, canDistribute: false }, missingOrders))
+			.toEqual({ exceptions: [exception], orders: null });
+		expect(previewData({ ...context, canReviewAttendance: false }, missingExceptions))
+			.toEqual({ exceptions: null, orders: [order] });
+	});
+
+	it('withholds malformed days and instants without coercing objects to strings', () => {
+		const malformed = { toString: null } as unknown as string;
+		expect(previewData(context, { ...snapshot, exceptions: [{ ...exception, startUtc: malformed }] })).toBeNull();
+		expect(previewData(context, { ...snapshot, orders: [{ ...order, dispatchOn: malformed }] })).toBeNull();
+	});
+
+	it.each(['tenantId', 'companyId'] as const)('rejects direct drafts with a blank %s even on matching stock', (key) => {
+		const batches = order.batches.map((batch) => ({ ...batch, [key]: ' ' }));
+		expect(validateDistribution({ ...order, [key]: ' ', batches }, '1')).toEqual({ error: 'unavailable' });
+		expect(validateReview({ ...exception, [key]: ' ' }, 'approve', 'Checked')).toEqual({ error: 'unavailable' });
+	});
+
 	it('rejects mixed companies, foreign stock and ambiguous selections', () => {
 		const batch = order.batches[0];
 		expect(previewData(context, { ...snapshot, exceptions: [{ ...exception, companyId: 'other' }] })).toBeNull();
@@ -89,5 +112,22 @@ describe('batch expiry and distribution', () => {
 
 	it.each(['', '0', '-1', '1.5', '1e1', ' 3', '13', '9007199254740992'])('rejects quantity %j', (quantity) => {
 		expect(validateDistribution(order, quantity)).toEqual({ error: 'invalidUnits' });
+	});
+
+	it('rejects non-string quantities before numeric conversion', () => {
+		for (const quantity of [3, ['3'], { toString: null }]) {
+			expect(validateDistribution(order, quantity as unknown as string)).toEqual({ error: 'invalidUnits' });
+		}
+	});
+
+	it('allocates the largest exact quantity without rounding the remaining unit', () => {
+		const outstanding = Number.MAX_SAFE_INTEGER;
+		const batches = [order.batches[0], { ...order.batches[3], available: outstanding - 1 }];
+		expect(validateDistribution({ ...order, outstanding, batches }, String(outstanding))).toEqual({
+			intent: {
+				kind: 'distribution', orderId: order.id,
+				allocations: [{ batchId: 'first', units: outstanding - 1 }, { batchId: 'later', units: 1 }]
+			}
+		});
 	});
 });

@@ -85,7 +85,8 @@
 		const intent = result.intent;
 		feedback = 'pending';
 		try {
-			await onPreview?.(intent);
+			// Keep the validated draft intact if the observer mutates its copy and fails.
+			await onPreview?.(structuredClone(intent));
 			if (source !== data) return;
 			clearDraft();
 			feedback = 'done';
