@@ -217,7 +217,15 @@ describe('PartyMaster', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
 		const missingSeries = { ...sequence };
 		Reflect.deleteProperty(missingSeries, 'series');
-		for (const invalid of [missingSeries, { ...sequence, series: ' Hidden ', lastNumber: 90 }]) {
+		for (const invalid of [
+			missingSeries,
+			{ ...sequence, series: ' Hidden ', lastNumber: 90 },
+			{ ...sequence, series: 'INV\u200B', lastNumber: 40 },
+			{ ...sequence, series: 'IN\u2060V', lastNumber: 40 },
+			{ ...sequence, series: 'IN\uFEFFV', lastNumber: 40 },
+			{ ...sequence, series: 'INV\u202E' },
+			{ ...sequence, series: 'IN\nV' }
+		]) {
 			await rerender({ ...props, sequence: invalid });
 			expect(screen.getByRole('status')).toHaveTextContent('The document sequence is invalid.');
 			expect(screen.getByRole('button')).toBeDisabled();
