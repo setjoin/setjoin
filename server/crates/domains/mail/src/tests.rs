@@ -305,6 +305,15 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
         "team@.example.test",
         "team@example..test",
         "team@example.test.",
+        "\"team@example.test",
+        "team\"@example.test",
+        "\"te\"am\"@example.test",
+        "\"team\\\"@example.test",
+        "<team@example.test>",
+        "team@[example.test",
+        "team@example.test]",
+        "team@[]",
+        "team@[[example.test]]",
     ] {
         let actions = [Action::ForwardTo(address)];
         let draft = Row {
@@ -330,6 +339,8 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
             actions: &[
                 Action::ForwardTo("team.mail@example.test"),
                 Action::ForwardTo("\"team..mail\"@example.test"),
+                Action::ForwardTo("\"te\\\"am\"@example.test"),
+                Action::ForwardTo("team@[IPv6:2001:db8::1]"),
             ],
         },
         ..STEP
@@ -481,6 +492,40 @@ fn changed_rules_cannot_inherit_or_assert_recovery_evidence() -> Result<(), Erro
     };
     assert!(!oversized.controls(AUTH)?.can_undo);
     assert_eq!(e.edit(AUTH, oversized), Err(Error::ReadOnly));
+    Ok(())
+}
+
+#[test]
+fn rule_draft_cannot_reuse_undo_evidence_from_an_intermediate_refresh() -> Result<(), Error> {
+    let row = |stop_processing| Row {
+        item: Item::Rule(Rule {
+            flat_lossless: true,
+            conditions: "[]",
+            stop_processing,
+            ..NESTED
+        }),
+        ..RULE
+    };
+    let original = row(true);
+    let changed = row(false);
+    let mut e = loaded(original)?;
+    e.edit(AUTH, original)?;
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[changed]))?;
+    e.edit(AUTH, changed)?;
+    assert_eq!(e.save(AUTH), Err(Error::Conflict));
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[original]))?;
+    let save = e.save(AUTH)?;
+    e.finish(AUTH, save, true)?;
+    let review = e.review(AUTH, changed.id)?;
+    assert_eq!(
+        e.delete(AUTH, &review, false),
+        Err(Error::ConfirmationRequired)
+    );
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[changed]))?;
+    assert!(e.review(AUTH, changed.id)?.undoable);
     Ok(())
 }
 
