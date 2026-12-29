@@ -193,10 +193,10 @@ impl ChannelInviteLinkGuard {
         let token: &[u8; 32] = token.try_into().map_err(|_| Denial::Forbidden)?;
         let digest = CtOutput::<Sha256>::new(Sha256::digest(token));
         let invite = self.find(link)?;
-        if invite.digest != digest || invite.revoked {
+        if invite.digest != digest {
             return Err(Denial::Forbidden);
         }
-        if now_secs >= invite.expires_at_secs || invite.uses >= invite.max_uses {
+        if invite.revoked || now_secs >= invite.expires_at_secs || invite.uses >= invite.max_uses {
             // A verified retry must not let rollback revive another expired link.
             self.last_secs = now_secs;
             return Err(Denial::Forbidden);
@@ -518,6 +518,24 @@ mod tests {
         assert_eq!(guard.redeem(JOINER, short, &TOKEN, 19), Err(Forbidden));
         assert_eq!(guard.find(short)?.uses, 0);
         assert_eq!(guard.find(long)?.uses, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_link_retry_fences_rollback_for_other_links() -> Result<(), Denial> {
+        let (mut guard, short) = issued();
+        let request = Issue {
+            ttl_secs: 20,
+            ..REQUEST
+        };
+        let revoked = guard.issue(ADMIN, request, &[8; 32], 10)?;
+        guard.revoke(ADMIN, revoked)?;
+        assert_eq!(guard.redeem(JOINER, revoked, &TOKEN, 20), Err(Forbidden));
+        guard.redeem(JOINER, short, &TOKEN, 19)?;
+        assert_eq!(guard.redeem(JOINER, revoked, &[8; 32], 20), Err(Forbidden));
+        assert_eq!(guard.redeem(JOINER, short, &TOKEN, 19), Err(Forbidden));
+        assert_eq!(guard.find(short)?.uses, 1);
+        assert_eq!(guard.find(revoked)?.uses, 0);
         Ok(())
     }
 

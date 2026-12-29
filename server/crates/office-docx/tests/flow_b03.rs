@@ -421,6 +421,21 @@ fn split_kept_and_oversized_rows_preserve_every_line_once() {
 }
 
 #[test]
+fn promoting_an_inserted_continuation_keeps_only_the_label() -> Result<(), FlowError> {
+    let grid = table(&(merged(START, "a") + &merged(CONT, "b")));
+    let mut doc = FlowDocument::open(&package(&grid, REL))?;
+    doc.insert_row(0, 1, &["", "", "new"])?;
+    let mut inserted = FlowDocument::open(&doc.save()?)?;
+    inserted.delete_row(0, 0)?;
+    let reopened = FlowDocument::open(&inserted.save()?)?;
+    let label = &reopened.table(0)?.rows[0].cells[0];
+    assert_eq!(label.merge, Some(VerticalMerge::Restart));
+    assert_eq!(label.paragraphs.len(), 1);
+    assert_eq!(label.paragraphs[0].runs[0].text, "group");
+    Ok(())
+}
+
+#[test]
 fn grid_edits_reject_data_loss_and_promote_restart() {
     let mut d = fixture(&table(
         &(merged(START, "a") + &merged(CONT, "b") + &merged(CONT, "c")),

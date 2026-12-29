@@ -665,6 +665,10 @@ fn package_requires_manifest_attributes_on_their_declaring_elements() {
         ));
     }
     for extra in [
+        r#"<Default ContentType="application/xml"/>"#,
+        r#"<Default Extension="png"/>"#,
+        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+        r#"<Default Extension="RELS" ContentType="text/plain"/>"#,
         r#"<Override ContentType="application/xml"/>"#,
         r#"<Override PartName="/word/document.xml"/>"#,
         r#"<Override PartName="//word/document.xml" ContentType="application/xml"/>"#,

@@ -202,7 +202,9 @@ fn metadata(parts: &mut Parts) -> Result<()> {
         };
         let mut found = false;
         for n in root.children().filter(|n| {
-            n.has_tag_name((TYPES, "Override")) && n.attribute("PartName") == Some(&path)
+            n.has_tag_name((TYPES, "Override"))
+                && n.attribute("PartName")
+                    .is_some_and(|part| part.eq_ignore_ascii_case(&path))
         }) {
             if found || n.attribute("ContentType") != Some(&mime) {
                 return Err(Error::Invalid("part content type"));

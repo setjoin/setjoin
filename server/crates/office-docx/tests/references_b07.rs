@@ -265,6 +265,31 @@ fn imports_sparse_permuted_notes_and_keeps_custom_separator_and_rich_xml() {
 }
 
 #[test]
+fn saving_notes_reuses_case_equivalent_content_type_overrides() -> Result<(), ReferenceError> {
+    let body = r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
+    let notes = format!(
+        r#"<w:footnotes xmlns:w="{WML}"><w:footnote w:id="1"><w:p><w:r><w:t>old</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+    );
+    let types = support::content_types().replace(
+        "</Types>",
+        r#"<Override PartName="/Word/Footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+    );
+    let input = package_with_parts(
+        body,
+        &[
+            ("[Content_Types].xml", types.as_bytes()),
+            (FOOT, notes.as_bytes()),
+        ],
+    );
+    let mut doc = Doc::open(&input)?;
+    doc.set_note_text(0, "new")?;
+    let saved = doc.save()?;
+    assert_eq!(part(&saved, "[Content_Types].xml"), types);
+    assert_eq!(Doc::open(&saved)?.notes()[0].text, "new");
+    Ok(())
+}
+
+#[test]
 fn note_replacement_rejects_uncovered_text_without_renumbering() -> Result<(), ReferenceError> {
     let direct = "<x:p><x:r><x:t>first</x:t></x:r></x:p>";
     let table = "<x:tbl><x:tr><x:tc><x:p><x:r><x:t>cell</x:t></x:r></x:p></x:tc></x:tr></x:tbl>";
