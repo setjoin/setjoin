@@ -45,10 +45,13 @@ describe('ERP shell visibility', () => {
 				this.asOf = snapshot.asOf;
 				return snapshot.session;
 			},
-			get bindings() {
-				this.asOf = 'invalid';
-				return snapshot.bindings;
-			}
+			bindings: [{
+				...sales,
+				get active(): boolean {
+					input.asOf = 'invalid';
+					return true;
+				}
+			}]
 		};
 		expect(validateErpShell(input)).toStrictEqual({ state: 'unavailable' });
 	});
@@ -162,6 +165,16 @@ describe('ERP shell visibility', () => {
 		}
 	});
 
+	it('rejects a proxy that reports a revoked binding as active', () => {
+		const revoked = new Proxy({ ...sales, active: false }, {
+			get(target, key, receiver) {
+				return key === 'active' ? true : Reflect.get(target, key, receiver);
+			}
+		});
+		expect(validateErpShell({ ...snapshot, bindings: [sales, revoked] }))
+			.toStrictEqual({ state: 'unavailable' });
+	});
+
 	it('rejects a proxy that underreports the binding length to hide a revocation', () => {
 		for (const index of [1, 2]) {
 			const rows = [sales];
@@ -201,6 +214,19 @@ describe('ERP shell visibility', () => {
 			{ ...sales, active: false }
 		];
 		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'unavailable' });
+	});
+
+	it('rejects a session getter that turns a revocation into a grant', () => {
+		const revoked = { ...sales, active: false };
+		const session = {
+			...snapshot.session,
+			get companyName() {
+				revoked.active = true;
+				return snapshot.session.companyName;
+			}
+		};
+		expect(validateErpShell({ ...snapshot, session, bindings: [sales, revoked] }))
+			.toStrictEqual({ state: 'unavailable' });
 	});
 
 	it('rejects in-place edits that turn a later revocation into a grant', () => {
