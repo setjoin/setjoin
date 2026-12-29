@@ -137,7 +137,9 @@ pub async fn handle(
         };
         let parsed = xml::parse(&bytes).ok().filter(|p| p.name == "propfind");
         let req = xml::requested(parsed.as_ref());
-        let (path, parts) = MOUNT.path(&r);
+        let Some((path, parts)) = MOUNT.propfind_path(&r) else {
+            return reply(404, String::new(), None, c.scheme, id);
+        };
         if parts.first().is_some_and(|p| p == "gal") {
             return gal::propfind(
                 tx,

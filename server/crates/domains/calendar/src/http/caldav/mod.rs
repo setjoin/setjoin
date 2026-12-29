@@ -165,7 +165,9 @@ async fn propfind(
     request: &Request<Body>,
     req: Option<&[&str]>,
 ) -> Result<Vec<xml::Element>, StatementFailure> {
-    let (path, parts) = MOUNT.path(request);
+    let Some((path, parts)) = MOUNT.propfind_path(request) else {
+        return Ok(vec![]);
+    };
     let depth = request.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0");
     let mut responses = vec![];
     if parts.is_empty() {

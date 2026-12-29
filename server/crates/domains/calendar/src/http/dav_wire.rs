@@ -123,6 +123,11 @@ impl Mount {
         (format!("/{}", parts.join("/")), parts)
     }
 
+    pub(super) fn propfind_path(&self, r: &Request<Body>) -> Option<(String, Vec<String>)> {
+        let (path, parts) = self.path(r);
+        (parts.len() <= 2).then_some((path, parts))
+    }
+
     pub(super) fn body_error(
         &self,
         status: u16,
@@ -161,6 +166,26 @@ impl Mount {
 mod tests {
     use super::*;
     use crate::http::caldav::xml;
+
+    #[test]
+    fn propfind_never_selects_a_resource_for_a_descendant_path() {
+        for (mount, resource) in [
+            (Mount("/caldav"), "42/day.ics"),
+            (Mount("/carddav"), "42/person.vcf"),
+            (Mount("/carddav"), "gal/u42.vcf"),
+        ] {
+            let target = |suffix: &str| {
+                let request = Request::builder()
+                    .method("PROPFIND")
+                    .uri(format!("{}/{resource}{suffix}", mount.0))
+                    .body(reply(200, String::new(), None, "https", "test".into()).into_body())
+                    .unwrap();
+                mount.propfind_path(&request)
+            };
+            assert!(target("").is_some());
+            assert!(target("/child").is_none());
+        }
+    }
 
     #[test]
     fn sync_withholds_the_delta_for_an_empty_resource_uid() {

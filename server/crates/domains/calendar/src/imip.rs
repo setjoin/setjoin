@@ -449,17 +449,38 @@ pub(super) fn mime_display_name(name: &str) -> String {
     quoted
 }
 
-fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
-    if !(0..=i64::from(i32::MAX)).contains(&p.sequence) {
+pub(super) fn validate_invite_fields(
+    sequence: i64,
+    status: &str,
+    all_day: bool,
+    start: (CivilDateTime, Timestamp),
+    end: (CivilDateTime, Timestamp),
+) -> Result<(), &'static str> {
+    if !(0..=i64::from(i32::MAX)).contains(&sequence) {
         return Err("invalid sequence");
     }
-    if !p.status.is_empty()
+    if !status.is_empty()
         && !["tentative", "confirmed", "cancelled"]
             .iter()
-            .any(|status| p.status.eq_ignore_ascii_case(status))
+            .any(|allowed| status.eq_ignore_ascii_case(allowed))
     {
         return Err("invalid event status");
     }
+    // A timed instant omits DTEND. Explicit ends must increase at wire precision.
+    let second = |t: Timestamp| t.as_nanosecond().div_euclid(1_000_000_000);
+    let valid = if all_day {
+        start.0.date() < end.0.date()
+    } else {
+        start.1 == end.1 || second(start.1) < second(end.1)
+    };
+    if !valid {
+        return Err("invalid event interval");
+    }
+    Ok(())
+}
+
+fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
+    validate_invite_fields(p.sequence, p.status, p.all_day, p.start, p.end)?;
     let now = Timestamp::now();
     let nanos = i64::try_from(now.as_nanosecond()).unwrap_or(0);
     let mut boundary = String::from("mailserver-imip-");
@@ -729,6 +750,9 @@ fn build_itip_calendar(
         for (property, (wall, instant), keep_zone) in
             [("DTSTART", p.start, anchor), ("DTEND", p.end, false)]
         {
+            if property == "DTEND" && p.start.1 == p.end.1 {
+                continue;
+            }
             cal.push_str(property);
             // RFC 5545 clients resolve a repeated wall time to its first instant.
             if keep_zone || zone.to_ambiguous_timestamp(wall).compatible()? == instant {
@@ -745,8 +769,10 @@ fn build_itip_calendar(
     } else {
         cal.push_str("DTSTART:");
         push_ical_utc(&mut cal, p.start.1);
-        cal.push_str("\r\nDTEND:");
-        push_ical_utc(&mut cal, p.end.1);
+        if p.start.1 != p.end.1 {
+            cal.push_str("\r\nDTEND:");
+            push_ical_utc(&mut cal, p.end.1);
+        }
         cal.push_str("\r\n");
     }
 
@@ -1088,6 +1114,53 @@ mod tests {
             build_invite_mime(&event.to_string()),
             Err("invalid event status")
         ));
+    }
+
+    #[test]
+    fn invitations_require_increasing_endpoints_at_calendar_precision() {
+        for (all_day, start, end) in [
+            (false, "2026-12-02T10:00:00Z", "2026-12-02T11:00:00+02:00"),
+            (false, "2026-12-02T10:00:00.1Z", "2026-12-02T10:00:00.9Z"),
+            (true, "2026-12-02T00:00:00+08:00", "2026-12-02T23:00:00Z"),
+        ] {
+            let payload = serde_json::json!({
+                "uid":"slot", "start":start, "end":end, "allDay":all_day,
+                "organizerEmail":"host@example.test", "attendeeEmail":"guest@example.test",
+                "attendees":[{"email":"guest@example.test"}]
+            })
+            .to_string();
+            assert!(matches!(
+                build_invite_mime(&payload),
+                Err("invalid event interval")
+            ));
+            assert!(matches!(
+                build_counter_mime(&payload),
+                Err("invalid event interval")
+            ));
+            assert!(
+                matches!(booking_mail::invite(&payload), Err(e) if e == "invalid event interval")
+            );
+        }
+    }
+
+    #[test]
+    fn timed_instant_omits_dtend_in_utc_and_named_zones() {
+        for zone in ["UTC", "Asia/Shanghai"] {
+            let payload = serde_json::json!({
+                "uid":"instant", "timezone":zone,
+                "start":"2026-12-02T10:00:00Z", "end":"2026-12-02T18:00:00+08:00",
+                "organizerEmail":"host@example.test", "attendees":[{"email":"guest@example.test"}]
+            })
+            .to_string();
+            for mime in [
+                Imip::invite(&payload).unwrap().mime,
+                booking_mail::invite(&payload).unwrap().unwrap().mime,
+            ] {
+                let (_, event) = mime.split_once("BEGIN:VEVENT\r\n").unwrap();
+                assert!(event.contains("\r\nDTSTART"));
+                assert!(!event.contains("\r\nDTEND"));
+            }
+        }
     }
 
     #[test]
