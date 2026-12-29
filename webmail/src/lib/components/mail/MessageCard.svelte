@@ -102,10 +102,6 @@
 	const policy = $derived(messagePolicy(email));
 	const forwardBlocked = $derived(isCiphertext(source) || contextForwardBlocked || blocks(policy, 'forward'));
 	const downloadBlocked = $derived(!!readMail(source, accountId, 'attachment').error || blocks(policy, 'download'));
-	$effect(() => {
-		if (downloadBlocked) previewAtt = null;
-		if (access.error) showDelivery = false;
-	});
 	// Quoted-tail visibility (WAVE-5 #6). Per-card; the pill toggles it.
 	let showQuoted = $state(false);
 	// #11 inline "Add to Contacts": which attachment (by blobId) is mid-import,
@@ -113,7 +109,18 @@
 	let addingContactBlobId = $state<string | null>(null);
 	const lifetime = new AbortController();
 	const login = mailLoginSignal();
-	const importSignal = AbortSignal.any([login, lifetime.signal]);
+	let activeImport: AbortController | null = null;
+	let previousAttachmentKey: string | undefined;
+	$effect.pre(() => {
+		const key = JSON.stringify([accountId, source.id, downloadBlocked, !!access.error]);
+		if (key === previousAttachmentKey) return;
+		previousAttachmentKey = key;
+		if (access.error) showDelivery = false;
+		previewAtt = null;
+		activeImport?.abort();
+		activeImport = null;
+		addingContactBlobId = null;
+	});
 	onDestroy(() => lifetime.abort());
 
 	// Image + PDF preview inline; everything else stays a plain download. v1 is
@@ -134,10 +141,13 @@
 	// {imported,skipped,errors} result. Reuses the same import surface CsvImportModal
 	// drives, so jmap_state/push already fire on a successful import.
 	async function addToContacts(att: Attachment) {
+		if (login.aborted || lifetime.signal.aborted || downloadBlocked || activeImport) return;
+		const controller = new AbortController();
+		activeImport = controller;
+		const importSignal = AbortSignal.any([login, lifetime.signal, controller.signal]);
 		const mailbox = accountId;
 		const message = source.id;
 		const current = () => !importSignal.aborted && !downloadBlocked && mailbox === accountId && message === source.id;
-		if (!current() || addingContactBlobId) return;
 		addingContactBlobId = att.blobId;
 		try {
 			if (get(addressBooks).length === 0) await loadAddressBooks();
@@ -168,7 +178,10 @@
 		} catch {
 			if (current()) showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 		} finally {
-			addingContactBlobId = null;
+			if (activeImport === controller) {
+				activeImport = null;
+				addingContactBlobId = null;
+			}
 		}
 	}
 

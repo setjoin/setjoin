@@ -215,6 +215,24 @@ describe('DeliveryPanel', () => {
 		await waitFor(() => expect(screen.getByRole('list')).toBeInTheDocument());
 	});
 
+	it.each([
+		['Subject: Real\n\n', 'Real'],
+		['Subject: Real\r\n\n', 'Real'],
+		['Subject: Real\n\r\n', 'Real'],
+		['\r\n', 'No headers match your filter.'],
+	])('ends headers at the first empty line in %j even when the body uses CRLF', async (prefix, expected) => {
+		http.request.mockResolvedValue({ text: async () => prefix + 'From: body-only\r\n\r\ntail' });
+		render(DeliveryPanel, { emailId: 'raw', rawUrl: '/messages/raw', open: true, onClose: vi.fn() });
+		await screen.findByRole('list');
+		await fireEvent.click(screen.getByRole('tab', { name: 'Headers' }));
+		expect(await screen.findByText(expected)).toBeInTheDocument();
+		expect(screen.getByRole('tabpanel')).not.toHaveTextContent('body-only');
+		await fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+		expect(screen.getByRole('tabpanel')).not.toHaveTextContent('body-only');
+		await fireEvent.click(screen.getByRole('button', { name: /Show body/ }));
+		expect(screen.getByRole('tabpanel')).toHaveTextContent('From: body-only tail');
+	});
+
 	it('loads raw source lazily once and shares it between Headers and Raw tabs', async () => {
 		render(DeliveryPanel, { emailId: 'raw', rawUrl: '/messages/raw', open: true, onClose: vi.fn() });
 		await screen.findByRole('list');

@@ -411,7 +411,7 @@ describe('MessageCard SplitButton Reply/Reply All (#739)', () => {
 });
 
 describe('MessageCard vCard attachment import', () => {
-	it.each(['logout', 'unmount'] as const)('does not post a late vCard after %s', async (retire) => {
+	it.each(['logout', 'unmount', 'download revocation and restoration'] as const)('does not post a late vCard after %s', async (retire) => {
 		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
 		const body = Promise.withResolvers<Blob>();
 		const response = new Response();
@@ -419,17 +419,24 @@ describe('MessageCard vCard attachment import', () => {
 		const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
 			String(input).startsWith('/jmap/download/') ? response : Response.json([]));
 		vi.stubGlobal('fetch', fetchMock);
+		const email: Email = {
+			...makeEmail('<p>Contact</p>'),
+			attachments: [{ blobId: 'card', type: 'text/vcard', name: 'alice.vcf', size: 64 }],
+		};
 		const view = render(MessageCard, {
-			email: {
-				...makeEmail('<p>Contact</p>'),
-				attachments: [{ blobId: 'card', type: 'text/vcard', name: 'alice.vcf', size: 64 }],
-			},
+			email,
 			accountId: 'acc-1', expanded: true, onToggle: noop, onReply: noop, onForward: noop,
 		});
 		await fireEvent.click(screen.getByRole('button', { name: /add to contacts/i }));
 		await waitFor(() => expect(read).toHaveBeenCalledOnce());
 		if (retire === 'logout') endMailLogin();
-		else view.unmount();
+		else if (retire === 'unmount') view.unmount();
+		else {
+			await view.rerender({ email: { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } } });
+			expect(screen.queryByRole('button', { name: /add to contacts/i })).toBeNull();
+			await view.rerender({ email });
+			expect(screen.getByRole('button', { name: /add to contacts/i })).toBeEnabled();
+		}
 		body.resolve(new Blob(['BEGIN:VCARD\nEND:VCARD']));
 		await body.promise;
 		await tick();

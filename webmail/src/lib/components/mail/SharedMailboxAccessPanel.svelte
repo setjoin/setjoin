@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
 
 	const permissions = ['FullAccess', 'SendAs', 'SendOnBehalf'] as const;
@@ -31,10 +32,12 @@
 			|| !Array.isArray(value.grants)
 			|| (value.sentCopyMode !== undefined && value.sentCopyMode !== 'delegate_only'
 				&& !modes.includes(value.sentCopyMode))) return false;
-		if (!value.grants.every(grant => typeof grant?.email === 'string' && grant.email.trim()
-			&& Number.isSafeInteger(grant.userId) && grant.userId > 0
-			&& permissions.includes(grant.permission))) return false;
-		return new Set(value.grants.map(grantKey)).size === value.grants.length;
+		for (const grant of value.grants) {
+			if (typeof grant?.email !== 'string' || !grant.email.trim()
+				|| !Number.isSafeInteger(grant.userId) || grant.userId <= 0
+				|| !permissions.includes(grant.permission)) return false;
+		}
+		return new SvelteSet(value.grants.map(grantKey)).size === value.grants.length;
 	}
 
 	function grantKey(grant: Grant) {
@@ -151,11 +154,19 @@
 	const email = $derived(draft.email.trim());
 	const duplicate = $derived(current?.grants.some(grant =>
 		grant.email.toLowerCase() === email.toLowerCase() && grant.permission === permission));
-	const selected = $derived(current?.grants.find(grant => grant.userId === draft.revoke?.userId
-		&& grant.permission === draft.revoke.permission && grant.email === draft.revoke.email));
+	function reviewedGrant() {
+		const reviewed = draft.revoke;
+		return reviewed && current?.grants.some(grant => grant.userId === reviewed.userId
+			&& grant.permission === reviewed.permission && grant.email === reviewed.email) ? reviewed : null;
+	}
+	const selected = $derived(reviewedGrant());
 
+	let prevKey: Grant | null = null;
 	$effect(() => {
-		if (draft.revoke && !selected) draft.revoke = null;
+		const expired = selected ? null : draft.revoke;
+		if (prevKey === expired) return;
+		prevKey = expired;
+		if (expired) draft.revoke = null;
 	});
 
 	function revokeLabel(grant: Grant) {
@@ -195,6 +206,11 @@
 	async function confirmRevoke() {
 		if (!current || !selected || disabled) return;
 		const context = draft;
+		if (!validMailbox(current) || current.id !== context.target || !reviewedGrant()) {
+			context.revoke = null;
+			context.status = 'failed';
+			return;
+		}
 		void save({ mailboxId: current.id, type: 'revoke', userId: selected.userId, permission: selected.permission });
 		// The triggering row can disappear, so leave focus at the start of the updated list.
 		await tick();

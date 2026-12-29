@@ -91,6 +91,12 @@ describe('inbox rule preview', () => {
 		})?.findings).toEqual([{ kind: 'silent-external-forward', ruleId: 2, relatedRuleIds: [] }]);
 	});
 
+	it('rejects missing destination or match entries instead of reporting a clean rule', () => {
+		const forwards = Array<InboxRule['forwards'][number]>(1);
+		expect(reviewInboxRules(scope, snapshot(rule(1, { forwards })))).toBeNull();
+		expect(reviewInboxRules(scope, snapshot(rule(1, { matchClasses: Array<string>(1) })))).toBeNull();
+	});
+
 	it('distinguishes missing evidence from a clean or empty snapshot', () => {
 		expect(reviewInboxRules(scope, snapshot())).toMatchObject({ enabled: 0, findings: [] });
 		expect(reviewInboxRules(scope, snapshot(rule(1)))).toMatchObject({ incomplete: false, findings: [] });
