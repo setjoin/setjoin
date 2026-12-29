@@ -544,6 +544,22 @@ fn package_main_relationship_requires_one_internal_binding_and_unique_ids() {
             main.replace("word/document.xml", "//word/document.xml"),
         ),
         (
+            "empty path segment",
+            main.replace("word/document.xml", "word//document.xml"),
+        ),
+        (
+            "directory target",
+            main.replace("word/document.xml", "word/document.xml/"),
+        ),
+        (
+            "terminal dot",
+            main.replace("word/document.xml", "word/document.xml/."),
+        ),
+        (
+            "terminal parent",
+            main.replace("word/document.xml", "word/document.xml/child/.."),
+        ),
+        (
             "UNC path",
             main.replace("word/document.xml", r"\\word\document.xml"),
         ),

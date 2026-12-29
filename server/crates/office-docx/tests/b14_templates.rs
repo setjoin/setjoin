@@ -684,6 +684,37 @@ fn template_switch_cannot_orphan_abstract_numbering_style_links() -> Result<(), 
 }
 
 #[test]
+fn template_switch_cannot_orphan_control_character_styles() -> Result<(), Error> {
+    let mut files = parts();
+    replace(
+        &mut files,
+        STYLE,
+        "</w:styles>",
+        "<w:style w:type='character' w:styleId='Placeholder'/></w:styles>",
+    );
+    replace(
+        &mut files,
+        DOC,
+        "<w:sdtPr>",
+        "<w:sdtPr><w:rPr><w:rStyle w:val='Placeholder'/></w:rPr>",
+    );
+    let original = package(files);
+    let mut doc = TemplateDocument::open(&original)?;
+    let donor = package(parts());
+    TemplateDocument::open(&donor)?;
+    assert_eq!(
+        doc.apply(Change::Template(&donor)),
+        Err(Error::Missing {
+            kind: "style",
+            id: "Placeholder".into()
+        })
+    );
+    assert_eq!(doc.save(), original);
+    assert!(!doc.undo()?);
+    Ok(())
+}
+
+#[test]
 fn template_switch_cannot_orphan_numbering_character_styles() -> Result<(), Error> {
     let mut files = parts();
     replace(
