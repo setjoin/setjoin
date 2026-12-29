@@ -402,9 +402,7 @@ pub fn extract_user_fields(req: &User) -> UserFields {
         .as_ref()
         .map(|n| (n.given.clone(), n.family.clone()))
         .unwrap_or_default();
-    let mut email = req
-        .emails
-        .first()
+    let mut email = wire::primary_email(&req.emails)
         .map(|e| e.value.clone())
         .unwrap_or_default();
     if email.is_empty() {
@@ -775,6 +773,51 @@ mod tests {
                 .value,
             "true"
         );
+    }
+
+    #[test]
+    fn scim_upserts_keep_the_explicit_primary_across_reordering_and_patch() {
+        use serde_json::json;
+        let primary = json!({"value": "work@example.org", "primary": true});
+        let other = json!({"value": "other@example.org", "primary": false});
+        for emails in [json!([other, primary]), json!([primary, other])] {
+            let user = wire::decode_user(&json!({"emails": emails})).unwrap();
+            assert_eq!(extract_user_fields(&user).primary_email, "work@example.org");
+        }
+        let mut user = wire::decode_user(&json!({"emails": [other]})).unwrap();
+        assert_eq!(
+            extract_user_fields(&user).primary_email,
+            "other@example.org"
+        );
+        let ops = wire::decode_patch(&json!({"Operations": [
+            {"op": "replace", "path": "emails", "value": [{"type": "home"}, primary]}
+        ]}))
+        .unwrap();
+        let touched = patch::apply_user(&mut user, &ops).unwrap();
+        assert!(touched.contains("emails"));
+        assert_eq!(extract_user_fields(&user).primary_email, "work@example.org");
+    }
+
+    #[test]
+    fn invalid_primary_email_rejects_the_upsert_and_rolls_back_patch() {
+        use serde_json::json;
+        let primary = json!({"value": "work@example.org", "primary": true});
+        for emails in [
+            json!([primary, {"value": "other@example.org", "primary": true}]),
+            json!([{"value": "other@example.org"}, {"primary": true}]),
+        ] {
+            assert!(wire::decode_user(&json!({"emails": emails})).is_err());
+            let mut user = wire::decode_user(&json!({"active": true})).unwrap();
+            let ops = wire::decode_patch(&json!({"Operations": [
+                {"op": "replace", "path": "active", "value": false},
+                {"op": "replace", "path": "emails", "value": emails}
+            ]}))
+            .unwrap();
+            let err = patch::apply_user(&mut user, &ops).unwrap_err();
+            assert_eq!((err.status, err.scim_type), (400, "invalidValue"));
+            assert_eq!(user.active, Some(true));
+            assert!(user.emails.is_empty());
+        }
     }
 
     #[test]

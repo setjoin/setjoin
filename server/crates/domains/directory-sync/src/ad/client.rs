@@ -3,7 +3,9 @@
 //! Transport is implicit TLS on port 636 (the legacy handler path has no other
 //! mode); servers come from `ad_sync_ldap_host` or from DNS SRV discovery of
 //! `_ldap._tcp.<domain>`, and a bind never happens on a plain connection.
-use crate::ldap::client::{first_value, normalize_dn, search_paged, ClientError, LdapClient};
+use crate::ldap::client::{
+    first_value, normalize_dn, search_paged, validate_scalar, ClientError, LdapClient,
+};
 use crate::ldap::filter;
 use ldap3::{Ldap, Scope, SearchEntry, SearchOptions};
 use std::collections::HashMap;
@@ -422,6 +424,7 @@ impl AdClient {
             }
             for entry in entries {
                 let entry = SearchEntry::construct(entry);
+                validate_scalar(&entry, &self.subject_attribute)?;
                 let subject = immutable_subject(&entry, &self.subject_attribute);
                 if !subject.is_empty() {
                     by_dn.insert(normalize_dn(&entry.dn), subject);
@@ -642,6 +645,9 @@ fn immutable_subject(entry: &SearchEntry, attribute: &str) -> String {
 /// (logged and skipped, #183) and an unparsable `userAccountControl` is a logged fail-closed error.
 fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool), ClientError> {
     crate::ldap::client::validate_text(entry, Some(attribute))?;
+    for name in [attribute, "uSNChanged", "userAccountControl"] {
+        validate_scalar(entry, name)?;
+    }
     let get = |name: &str| first_value(entry, name);
     let mut user = AdUser {
         dn: entry.dn.clone(),
@@ -716,6 +722,37 @@ pub fn known_manager_subjects(users: &mut [AdUser]) -> (HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_ad_anchor_cursor_and_disable_flag_abort_the_entry() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::from([(
+                "proxyAddresses".into(),
+                vec!["SMTP:a@example.org".into(), "smtp:b@example.org".into()],
+            )]),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let (user, include) = user_from_entry(&entry, SUBJECT_ATTRIBUTE).unwrap();
+        assert!(include);
+        assert_eq!(user.proxy_addresses.len(), 2);
+        for (key, values) in [
+            ("uSNChanged", ["1", "2"]),
+            ("userAccountControl", ["512", "514"]),
+        ] {
+            entry.attrs.insert(key.into(), values.map(String::from).into());
+            assert!(matches!(
+                user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+                Err(ClientError::Search(_))
+            ));
+            entry.attrs.remove(key);
+        }
+        entry.attrs.insert("OBJECTGUID".into(), vec!["a".repeat(16)]);
+        assert!(matches!(
+            user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+            Err(ClientError::Search(_))
+        ));
+    }
 
     #[test]
     fn binary_guid_does_not_mask_undecodable_ad_fields() {
