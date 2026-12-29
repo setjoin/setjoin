@@ -23,6 +23,17 @@ impl Version {
         }
         Some(Self(parts))
     }
+
+    fn successor(mut self) -> Option<Self> {
+        for part in self.0.iter_mut().rev() {
+            let (next, carry) = part.overflowing_add(1);
+            *part = next;
+            if !carry {
+                return Some(self);
+            }
+        }
+        None
+    }
 }
 
 /// Declaration order is increasing enforcement priority.
@@ -154,12 +165,12 @@ impl OverrideRule<'_> {
         }
         let min = parse_bound(self.min_version).ok_or(Reason::InvalidPolicy)?;
         let max = parse_bound(self.max_version).ok_or(Reason::InvalidPolicy)?;
-        let valid = match (min, max) {
-            (Unbounded, _) | (_, Unbounded) => true,
-            (Included(lo), Included(hi)) => lo <= hi,
-            (Included(lo) | Excluded(lo), Included(hi) | Excluded(hi)) => lo < hi,
+        let first = match min {
+            Unbounded => Version([0; 4]),
+            Included(lo) => lo,
+            Excluded(lo) => lo.successor().ok_or(Reason::InvalidPolicy)?,
         };
-        if !valid {
+        if !(min, max).contains(&first) {
             return Err(Reason::InvalidPolicy);
         }
         Ok((min, max).contains(&version))
@@ -499,6 +510,7 @@ mod tests {
             (Excluded("1.9"), Unbounded, false),
             (Unbounded, Excluded("1.09"), false),
             (Excluded("1.8"), Excluded("1.10"), true),
+            (Excluded("1.8.4294967295.4294967295"), Included("1.9"), true),
             (Included("1.9.0.1"), Unbounded, false),
             (Unbounded, Included("1.8.99"), false),
         ] {
@@ -535,6 +547,19 @@ mod tests {
             OverrideRule {
                 min_version: Included("2"),
                 max_version: Excluded("2.0"),
+                ..block
+            },
+            OverrideRule {
+                min_version: Excluded("1.9"),
+                max_version: Excluded("1.9.0.1"),
+                ..block
+            },
+            OverrideRule {
+                max_version: Excluded("0"),
+                ..block
+            },
+            OverrideRule {
+                min_version: Excluded("4294967295.4294967295.4294967295.4294967295"),
                 ..block
             },
             OverrideRule {

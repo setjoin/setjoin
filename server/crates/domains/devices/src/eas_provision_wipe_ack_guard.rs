@@ -323,7 +323,7 @@ impl Guard {
         // missing receipt. Never accept older projections after that point.
         let replaced = match self.wipe {
             WipePhase::Requested { delivery, .. } | WipePhase::Acknowledged { delivery, .. } => {
-                live.wipe.is_some_and(|current| current != delivery.wipe)
+                live.wipe != Some(delivery.wipe)
             }
             _ => false,
         };
@@ -371,7 +371,16 @@ impl Guard {
         if request.binding != self.binding || delivery.is_some_and(|d| !self.matches_wipe(d.wipe)) {
             return Err(Denial::BindingMismatch);
         }
+        let lost_command = live.wipe.is_none()
+            && matches!(
+                self.wipe,
+                WipePhase::Requested { .. } | WipePhase::Acknowledged { .. }
+            );
         match self.observe(live) {
+            Err(Denial::WipePending) if lost_command && delivery.is_some() => {
+                access.authorize(self.binding, request.event)?;
+                return Err(Denial::InvalidEvidence);
+            }
             Err(Denial::WipePending)
                 if delivery.is_some() && !matches!(self.wipe, WipePhase::Closed) => {}
             Err(Denial::WipePending) if matches!(self.wipe, WipePhase::Requested { .. }) => {
@@ -1254,6 +1263,40 @@ mod tests {
     }
 
     #[test]
+    fn losing_the_ledger_command_prevents_stale_receipt_and_execution() {
+        let mut g = guard();
+        deliver(&mut g, sent()).unwrap();
+        assert_eq!(g.observe(live()), Err(Denial::WipePending));
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 11),
+            Err(Denial::WipePending)
+        );
+
+        let mut g = guard();
+        deliver(&mut g, sent()).unwrap();
+        g.apply(pending(), owner(), receipt(sent()), 11).unwrap();
+        let mut acked = pending();
+        acked.device.state = Some(State::WipeAcknowledged(WipeLevel::Device));
+        acked.device.remote_wipe = RemoteWipe::Acked;
+        assert_eq!(
+            g.observe(Live {
+                wipe: None,
+                ..acked
+            }),
+            Err(Denial::WipePending)
+        );
+        let execution = request(Event::Executed {
+            delivery: sent(),
+            ack_sha256: [1; 32],
+            execution_sha256: [2; 32],
+        });
+        assert_eq!(
+            g.apply(acked, owner(), execution, 12),
+            Err(Denial::WipePending)
+        );
+    }
+
+    #[test]
     fn a_replaced_command_cannot_be_acknowledged_by_replaying_the_old_snapshot() {
         let mut g = guard();
         deliver(&mut g, sent()).unwrap();
@@ -1263,6 +1306,12 @@ mod tests {
             g.apply(current, owner(), receipt(sent()), 11),
             Err(Denial::InvalidEvidence)
         );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 11),
+            Err(Denial::WipePending)
+        );
+        let mut g = guard();
+        deliver(&mut g, sent()).unwrap();
         current.wipe = Some(Wipe {
             generation: 8,
             ..sent().wipe
