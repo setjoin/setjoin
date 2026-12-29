@@ -31,6 +31,8 @@ const knock = vi.fn();
 const guestPoll = vi.fn();
 const startRecording = vi.fn();
 const stopRecording = vi.fn();
+const openBreakouts = vi.fn();
+const closeBreakouts = vi.fn();
 const joinBreakout = vi.fn();
 const startCaptions = vi.fn();
 const stopCaptions = vi.fn();
@@ -57,6 +59,8 @@ vi.mock('$lib/meet/api', async () => {
 		guestPoll: (...a: unknown[]) => guestPoll(...a),
 		startRecording: (...a: unknown[]) => startRecording(...a),
 		stopRecording: (...a: unknown[]) => stopRecording(...a),
+		openBreakouts: (...a: unknown[]) => openBreakouts(...a),
+		closeBreakouts: (...a: unknown[]) => closeBreakouts(...a),
 		joinBreakout: (...a: unknown[]) => joinBreakout(...a),
 		startCaptions: (...a: unknown[]) => startCaptions(...a),
 		stopCaptions: (...a: unknown[]) => stopCaptions(...a),
@@ -1555,6 +1559,56 @@ describe('MeetApp — breakout retro fixes', () => {
 		expect(screen.queryByTestId('breakouts-join-10')).toBeNull();
 		await fireEvent.click(screen.getByLabelText('Breakout rooms'));
 		expect(screen.getByTestId('breakouts-join-10')).toBeVisible();
+	});
+
+	it.each(['open', 'close-all'])('keeps a pending breakout %s locked across panel dismissal and applies its result while hidden', async (action) => {
+		const rooms = [{ breakoutId: 10, idx: 1, title: 'Room A' }];
+		const m = meeting({ breakoutsEnabled: true, breakouts: action === 'open' ? [] : rooms });
+		join.mockResolvedValueOnce({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
+		const pending = Promise.withResolvers<unknown>();
+		const request = action === 'open' ? openBreakouts : closeBreakouts;
+		request.mockReturnValueOnce(pending.promise);
+		await toPreJoin(m);
+		await clickPreJoinJoin();
+		const toggle = await screen.findByLabelText('Breakout rooms');
+		const button = () => screen.getByTestId(`breakouts-${action}`);
+		await fireEvent.click(toggle);
+		await fireEvent.click(button());
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		await fireEvent.click(toggle);
+		expect(button()).toBeDisabled();
+		await fireEvent.click(button());
+		expect(request).toHaveBeenCalledOnce();
+		await fireEvent.click(toggle);
+		pending.resolve(action === 'open' ? { breakouts: rooms } : undefined);
+		await pending.promise;
+		await flushUI();
+		await fireEvent.click(toggle);
+		expect(screen.getByTestId(action === 'open' ? 'breakouts-close-all' : 'breakouts-open')).toBeEnabled();
+	});
+
+	it('removes an open breakout panel when a meeting refresh disables breakouts', async () => {
+		const { MeetStore } = await import('$lib/meet/store.svelte');
+		let owner!: InstanceType<typeof MeetStore>;
+		const load = MeetStore.prototype.loadMeetings;
+		const capture = vi.spyOn(MeetStore.prototype, 'loadMeetings').mockImplementation(function (this: InstanceType<typeof MeetStore>) {
+			owner = this;
+			return load.call(this);
+		});
+		const m = meeting({ breakoutsEnabled: true });
+		join.mockResolvedValueOnce({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
+		try {
+			await toPreJoin(m);
+		} finally {
+			capture.mockRestore();
+		}
+		await clickPreJoinJoin();
+		await fireEvent.click(await screen.findByLabelText('Breakout rooms'));
+		expect(screen.getByTestId('breakouts-open')).toBeEnabled();
+		owner.meeting = { ...m, breakoutsEnabled: false };
+		await flushUI();
+		expect(screen.queryByLabelText('Breakout rooms')).toBeNull();
+		expect(screen.queryByTestId('breakouts-open')).toBeNull();
 	});
 
 	// eng finding #7/#11: currentBreakoutId must seed from the FRESH join

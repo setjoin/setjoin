@@ -49,6 +49,7 @@
 	let selectionStale = $state(false);
 	let versions = $state<DriveVersion[] | null>(null);
 	let versionId = $state<number | null>(null);
+	let spacesRequest = 0;
 	let treeRequest = 0;
 	let versionRequest = 0;
 
@@ -64,19 +65,22 @@
 	}
 
 	async function loadSpaces(): Promise<void> {
+		const request = ++spacesRequest;
 		spacesLoading = true;
 		spacesError = false;
 		try {
-			spaces = await driveApi.listSpaces();
+			const list = await driveApi.listSpaces();
+			if (request !== spacesRequest) return;
+			spaces = list;
 			if (spaces.length > 0 && spaceId === null) {
 				await selectSpace(spaces[0].id);
 			} else if (spaceId !== null) {
 				await loadTree();
 			}
 		} catch {
-			spacesError = true;
+			if (request === spacesRequest) spacesError = true;
 		} finally {
-			spacesLoading = false;
+			if (request === spacesRequest) spacesLoading = false;
 		}
 	}
 
@@ -171,6 +175,11 @@
 
 	onMount(() => {
 		void loadSpaces();
+		return () => {
+			spacesRequest++;
+			treeRequest++;
+			versionRequest++;
+		};
 	});
 </script>
 
