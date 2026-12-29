@@ -917,7 +917,12 @@ impl AuthServer {
         Self::mux_reply(&req, allow)
     }
     pub async fn handle(&self, req: Request<Body>) -> Response<Body> {
-        boxed(|| self.handle_inner(req)).await
+        let head = req.method() == Method::HEAD;
+        let mut reply = boxed(|| self.handle_inner(req)).await;
+        if head && !reply.body().is_end_stream() {
+            set_content_length_head(&mut reply);
+        }
+        reply
     }
     async fn handle_inner(&self, req: Request<Body>) -> Response<Body> {
         if req.uri().path() == "/auth/identity-links"
@@ -2444,6 +2449,34 @@ mod unit_tests {
         let mut s = AuthServer::new(pool);
         s.config = config;
         s
+    }
+
+    #[tokio::test]
+    async fn head_preserves_get_length_without_returning_a_body() -> Result<(), Error> {
+        let server = test_server(Config::for_secret(String::new()));
+        for (path, status) in [
+            ("/keys", 404u16),
+            ("/auth/saml/example/acs", 405),
+            ("/auth/webauthn/credentials", 401),
+            ("/auth/totp/setup", 503),
+            ("/auth/oidc/providers", 200),
+        ] {
+            let request =
+                |method: Method| Request::builder().method(method).uri(path).body(body(""));
+            let get = server.handle(request(Method::GET)?).await;
+            assert_eq!(get.status(), status, "{path}");
+            let (mut parts, payload) = get.into_parts();
+            let payload = payload.collect().await?.to_bytes();
+            assert!(!payload.is_empty(), "{path}");
+            parts.headers.insert("content-length", payload.len().into());
+
+            let head = server.handle(request(Method::HEAD)?).await;
+            assert_eq!(head.status(), status, "{path}");
+            assert_eq!(head.headers(), &parts.headers, "{path}");
+            let bytes = head.into_body().collect().await?.to_bytes();
+            assert!(bytes.is_empty(), "{path}");
+        }
+        Ok(())
     }
 
     fn jwt_header(token: &str) -> Value {
