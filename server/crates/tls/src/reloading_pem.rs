@@ -101,7 +101,7 @@ impl FileSig {
     }
 }
 
-fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+fn read_bounded_pem(path: &Path, label: &str, expected: FileSig) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{label} {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{label} {}: not a regular file", path.display()));
@@ -112,6 +112,9 @@ fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("{label} {}: {e}", path.display()))?;
     if !fmeta.is_file() {
         return Err(format!("{label} {}: not a regular file", path.display()));
+    }
+    if FileSig::from_metadata(&fmeta) != expected {
+        return Err(format!("{label} {}: changed before read", path.display()));
     }
     let mut buf = Vec::new();
     file.take((1u64 << 20) + 1)
@@ -156,8 +159,13 @@ pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Certifie
     Ok(Arc::new(certified))
 }
 
-fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, String> {
-    let cert_bytes = read_bounded_pem(cert_path, "TLS certificate")?;
+fn load_pair(
+    cert_path: &Path,
+    key_path: &Path,
+    cert_sig: FileSig,
+    key_sig: FileSig,
+) -> Result<Arc<CertifiedKey>, String> {
+    let cert_bytes = read_bounded_pem(cert_path, "TLS certificate", cert_sig)?;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("TLS certificate {}: {e}", cert_path.display()))?;
@@ -168,7 +176,7 @@ fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, Str
         ));
     }
     validate_chain_tail(&chain)?;
-    let key_bytes = read_bounded_pem(key_path, "TLS key")?;
+    let key_bytes = read_bounded_pem(key_path, "TLS key", key_sig)?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
@@ -176,6 +184,11 @@ fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, Str
     certified
         .keys_match()
         .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
+    if FileSig::read(cert_path).ok() != Some(cert_sig)
+        || FileSig::read(key_path).ok() != Some(key_sig)
+    {
+        return Err("TLS certificate/key pair changed during load".into());
+    }
     Ok(Arc::new(certified))
 }
 
@@ -239,7 +252,7 @@ impl ReloadingPem {
             .map_err(|e| format!("TLS certificate {}: {e}", cert_path.display()))?;
         let key_sig =
             FileSig::read(&key_path).map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
-        let certified = load_pair(&cert_path, &key_path)?;
+        let certified = load_pair(&cert_path, &key_path, cert_sig, key_sig)?;
         Ok(Self {
             cert_path,
             key_path,
@@ -313,7 +326,7 @@ impl ReloadingPem {
         }
 
         self.reload_attempts.fetch_add(1, Ordering::Relaxed);
-        match load_pair(&self.cert_path, &self.key_path) {
+        match load_pair(&self.cert_path, &self.key_path, new_cert_sig, new_key_sig) {
             Ok(new_certified) => {
                 let mut w = self.state.write().unwrap_or_else(|e| e.into_inner());
                 w.certified = Arc::clone(&new_certified);
@@ -370,7 +383,38 @@ impl rustls::client::ResolvesClientCert for ReloadingPem {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_pem_pair;
+    use super::{load_pair, validate_pem_pair, FileSig};
+
+    #[test]
+    fn valid_pair_cannot_be_loaded_under_stale_file_signatures() {
+        use std::fs;
+
+        let pair = rcgen::generate_simple_self_signed(["mail.example.test".to_owned()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("setjoin-tls-sigs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        fs::write(&cert, pair.cert.pem()).unwrap();
+        fs::write(&key, pair.signing_key.serialize_pem()).unwrap();
+        let old_cert = FileSig::read(&cert).unwrap();
+        let old_key = FileSig::read(&key).unwrap();
+
+        // Change both lengths between stat and open without invalidating either PEM.
+        fs::write(&cert, format!("{}\n", pair.cert.pem())).unwrap();
+        fs::write(&key, format!("{}\n", pair.signing_key.serialize_pem())).unwrap();
+        let new_cert = FileSig::read(&cert).unwrap();
+        let new_key = FileSig::read(&key).unwrap();
+        let stale_cert = load_pair(&cert, &key, old_cert, new_key);
+        let stale_key = load_pair(&cert, &key, new_cert, old_key);
+        let current = load_pair(&cert, &key, new_cert, new_key);
+        fs::remove_file(cert).unwrap();
+        fs::remove_file(key).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert!(stale_cert.is_err());
+        assert!(stale_key.is_err());
+        assert_eq!(current.unwrap().cert[0], *pair.cert.der());
+    }
 
     #[test]
     fn validate_pem_pair_checks_cert_key_and_matching_pair() {
