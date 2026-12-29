@@ -26,6 +26,17 @@ fn main() -> io::Result<()> {
         "Float64(f64)",
         "Float64(#[serde(serialize_with = \"crate::wire::finite_float\")] f64)",
     )?;
+    let bindings = "pub extra: BTreeMap<String, Option<String>>";
+    replace_once(
+        &mut source,
+        bindings,
+        &format!("#[serde(deserialize_with = \"crate::wire::unique_rule_map\")]\n    {bindings}"),
+    )?;
+    replace_once(
+        &mut source,
+        "deserialize_with = \"deserialize_optional_non_null\"\n    )]\n    pub params:",
+        "deserialize_with = \"crate::wire::rule_params\"\n    )]\n    pub params:",
+    )?;
     let mut output = String::from("pub mod generated {\n");
     for item in source.split("\n\n") {
         let wrapper = if item.contains("pub struct ") {

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 // Derived struct visitors accept sequences too. Forward only maps, keeping
 // Serde's field handling and duplicate detection on the original input.
 macro_rules! wire_object {
@@ -114,10 +116,81 @@ pub(crate) fn finite_float<S: serde::Serializer>(
     serializer.serialize_f64(*value)
 }
 
+// A duplicate forwarding field must not succeed on the template bindings
+// branch of AdminRuleCreateBody. BTreeMap normally keeps the last value.
+pub(crate) fn unique_rule_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    use serde::de::{MapAccess, Visitor};
+    use std::marker::PhantomData;
+
+    struct RuleMap<V>(PhantomData<V>);
+
+    impl<'de, V: serde::Deserialize<'de>> Visitor<'de> for RuleMap<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a rule parameter object with unique keys")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate rule parameter"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+
+    deserializer.deserialize_map(RuleMap(PhantomData))
+}
+
+pub(crate) fn rule_params<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    unique_rule_map(deserializer).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::generated::*;
     use serde_json::json;
+
+    #[test]
+    fn duplicate_forwarding_fields_cannot_fall_back_to_bindings() -> Result<(), serde_json::Error> {
+        for wire in [
+            r#"{"address":"first","address":"second"}"#,
+            r#"{"address":"first","\u0061ddress":"second"}"#,
+            r#"{"label":null,"label":"second"}"#,
+        ] {
+            assert!(serde_json::from_str::<TemplateBindings>(wire).is_err());
+            assert!(serde_json::from_str::<AdminRuleCreateBody>(wire).is_err());
+        }
+        assert!(matches!(
+            serde_json::from_str::<AdminRuleCreateBody>(r#"{"address":"first"}"#)?,
+            AdminRuleCreateBody::ForwardingCreate(_)
+        ));
+        let valid = json!({"label":null,"other":"value"});
+        let body: AdminRuleCreateBody = serde_json::from_value(valid.clone())?;
+        assert_eq!(serde_json::to_value(body)?, valid);
+        Ok(())
+    }
+
+    #[test]
+    fn rule_action_params_require_unique_keys_when_present() -> Result<(), serde_json::Error> {
+        for params in [r#"{"tag":"first","t\u0061g":"second"}"#, "null", "[]"] {
+            let wire = format!(r#"{{"actions":[{{"type":"tag","params":{params}}}]}}"#);
+            assert!(serde_json::from_str::<RuleUpdateInput>(&wire).is_err());
+        }
+        let valid = json!({"actions":[{"type":"tag","params":{"tag":"first"}},{"type":"stop"}]});
+        let patch: RuleUpdateInput = serde_json::from_value(valid.clone())?;
+        assert_eq!(serde_json::to_value(patch)?, valid);
+        Ok(())
+    }
 
     #[test]
     fn string_enums_preserve_exact_wire_names() -> Result<(), serde_json::Error> {
