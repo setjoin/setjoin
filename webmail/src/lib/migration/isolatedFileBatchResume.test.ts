@@ -316,6 +316,24 @@ describe('H05 file and version checkpoints', () => {
 		}
 	});
 
+	it('fences a sibling key claimed by a misdirected receipt before or after its miss', () => {
+		const initial = start([first, other]);
+		for (const batch of [initial, step(initial, 1, miss).checkpoint]) {
+			const receipt = receiptFor(batch, 1);
+			const conflict = step(batch, 0, { type: 'lookup', receipt }).checkpoint;
+			for (const event of [miss, { ...read, after: other }, {
+				type: 'lookup', receipt: { ...receipt, targetVersionId: 'replacement' },
+			}] as const) {
+				const result = step(conflict, 1, event);
+				expect(result.write).toBeNull();
+				expect(result.checkpoint.cursor).toBe(0);
+				expect(result.checkpoint.items[1].state).toStrictEqual({
+					status: 'quarantined', reason: 'receipt-conflict',
+				});
+			}
+		}
+	});
+
 	it('blocks missing, conflicting, misbound and reused target receipts', () => {
 		const batch = start([first, other]);
 		const receipt = receiptFor(batch, 0);

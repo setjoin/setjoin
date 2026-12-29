@@ -82,6 +82,20 @@ describe('H14 synthetic exit drill and source retention', () => {
 		expect(build(allMigrated, asOf).exitBlockers).toEqual([]);
 	});
 
+	it('does not reuse signed array evidence for a scalar ID split into characters', () => {
+		const ids = ['a', 'b'];
+		const input = { ...batch, sourceIds: ids, verifiedExportIds: ids, migratedIds: ids, unmigrated: [] };
+		const reviews = reviewsFor(input);
+		for (const field of ['sourceIds', 'verifiedExportIds', 'migratedIds']) {
+			const changed = { ...input };
+			Reflect.set(changed, field, 'ab');
+			expect(build(changed, asOf, reviews)).toMatchObject({
+				exportComplete: field === 'migratedIds', accountedFor: field === 'verifiedExportIds',
+				reviewTarget: null, syntheticDecision: 'pending',
+			});
+		}
+	});
+
 	it('flags unsafe custody on the affected row and withholds the exit request', () => {
 		for (const change of [
 			{ evidencePath: '' }, { evidencePath: '../thread-2' }, { evidencePath: 'archive/\nfile' },

@@ -123,6 +123,16 @@ describe('silent channel history import (H06, #1184)', () => {
 		expect(archive.messages).toEqual([root]);
 	});
 
+	it('never replaces an unreadable prior archive with a fresh batch', () => {
+		const previous = { ...restore().archive };
+		Reflect.deleteProperty(previous, 'messages');
+		for (const mode of ['preview', 'restore'] as const) {
+			expect(channelHistoryImportSilent({ ...request, mode }, previous)).toStrictEqual({
+				status: 'blocked', reason: 'invalid-source', notifications: silent,
+			});
+		}
+	});
+
 	it('keeps the first occurrence of each attachment ID before comparing retries', () => {
 		const message = { ...reply, attachmentIds: [3, 1, 3, 1] };
 		const { archive } = restore({ ...request, messages: [message] });
@@ -146,6 +156,7 @@ describe('silent channel history import (H06, #1184)', () => {
 			{ ...request, sourceId: 'another-source' }, { ...request, teamId: 6 },
 			...[
 				{ channelId: 8 }, { originalAuthorId: 0 }, { seq: NaN }, { messageId: -1 },
+				{ attachmentIds: Array<number>(1) },
 				{ sentAt: '2024-02-30' }, { editedAt: '2024-06-14' }, { deletedAt: '2024-06-15' },
 			].map((change) => ({ ...request, messages: [gap, { ...reply, ...change }] })),
 		]) {

@@ -58,6 +58,25 @@ describe('H07 imported channel references', () => {
 		});
 	});
 
+	it('withholds the replacement when any reference slot is missing', () => {
+		for (const references of [Array<typeof message>(1), [message]]) {
+			references.length = 2;
+			const result = reconcileCrossSystemRefs({ ...fixture, references });
+			expect(result.problems).toContain('broken-reference');
+			expect(result.reissue).toBeNull();
+			for (const ref of result.references) expect(ref.newUri).toBeNull();
+		}
+	});
+
+	it('rejects a non-string replacement even when all observations share it', () => {
+		const uri = [mapping.newUri];
+		const replacement = { ...target };
+		const entry = { ...mapping };
+		Reflect.set(replacement, 'uri', uri);
+		Reflect.set(entry, 'newUri', uri);
+		blocked({ target: replacement, client: replacement, uriMap: [entry] }, 'broken-reference');
+	});
+
 	it('allows an expired old link when the replacement is still valid', () => {
 		const report = reconcileCrossSystemRefs({
 			...fixture, uriMap: [{ ...mapping, disposition: 'expired' }],

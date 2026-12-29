@@ -120,8 +120,10 @@ function matches(lock: Snapshot, snapshot: Snapshot): boolean {
 // Consume exactly one receipt per expected key. Equal counts alone can hide
 // duplicates, omissions and receipts belonging to another entry.
 function indexBy<T, K>(rows: readonly T[], key: (row: T) => K) {
+	if (!Array.isArray(rows)) return null;
 	const index = new Map<K, T>();
 	for (const row of rows) {
+		if (!row) return null;
 		const id = key(row);
 		if (index.has(id)) return null;
 		index.set(id, row);
@@ -130,6 +132,7 @@ function indexBy<T, K>(rows: readonly T[], key: (row: T) => K) {
 }
 
 function transferred(sessions: SessionTransfer, freezeId: string, from: 'source' | 'target'): boolean {
+	if (!sessions || !Array.isArray(sessions.activeIds)) return false;
 	const receipts = indexBy(sessions.handoffs, row => row.sessionId);
 	if (sessions.inventoryComplete !== true || !receipts) return false;
 	for (const id of sessions.activeIds) {
@@ -152,8 +155,9 @@ function checkChanges(batch: TeamBatchScenario, writers: ReadonlyMap<string, Wri
 	}
 
 	const results = indexBy(scan.results, row => row.seq);
-	if (!results) return blocked('change-mismatch');
+	if (!results || !Array.isArray(batch.changes)) return blocked('change-mismatch');
 	for (const change of batch.changes) {
+		if (!change) return blocked('change-mismatch');
 		const { seq, writerId, operation, channelId, messageId, authorId, membershipWindowId } = change;
 		const row = results.get(seq);
 		if (!row || !Number.isSafeInteger(seq) || seq <= 0 || seq > locked.throughSeq
@@ -170,7 +174,7 @@ function checkChanges(batch: TeamBatchScenario, writers: ReadonlyMap<string, Wri
 			|| row.archive.readOnly !== true)) return blocked('archive', seq);
 
 		const files = indexBy(row.files, file => file.referenceId);
-		if (!files) return blocked('file-reference', seq);
+		if (!files || !Array.isArray(change.fileReferenceIds)) return blocked('file-reference', seq);
 		for (const id of change.fileReferenceIds) {
 			if (!present(id) || files.get(id)?.result !== 'verified') return blocked('file-reference', seq, id);
 			files.delete(id);

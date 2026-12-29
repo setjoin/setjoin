@@ -64,7 +64,7 @@ function validId(id: string): boolean {
 
 // Only opaque, non-routable fixture URLs. No token, query or fragment normalization.
 function validUri(uri: string): boolean {
-	return /^https:\/\/[a-z0-9-]+\.invalid(?:\/[A-Za-z0-9_-]+)+$/.test(uri);
+	return typeof uri === 'string' && /^https:\/\/[a-z0-9-]+\.invalid(?:\/[A-Za-z0-9_-]+)+$/.test(uri);
 }
 
 function sameVersion(expected: FileVersion, observed: FileVersion): boolean {
@@ -82,7 +82,9 @@ function resolveReferences(review: CrossSystemReview, problems: Set<Problem>) {
 		// Never select a winner from conflicting evidence.
 		mappings.set(oldUri, mappings.has(oldUri) ? null : mapping);
 	}
-	if (!references.length) problems.add('no-references');
+	const present = references.filter(Boolean);
+	if (!present.length) problems.add('no-references');
+	if (present.length !== references.length) problems.add('broken-reference');
 
 	function referenceProblem(ref: MessageReference, mapping: UriMapping | null | undefined) {
 		if (!validId(ref.channelId) || !validId(ref.messageId) || !validUri(ref.oldUri)) {
@@ -98,7 +100,7 @@ function resolveReferences(review: CrossSystemReview, problems: Set<Problem>) {
 		return null;
 	}
 
-	return references.map((ref) => {
+	return present.map((ref) => {
 		const { channelId, messageId, oldUri, fileId, versionId } = ref;
 		const mapping = mappings.get(oldUri);
 		const reason = referenceProblem(ref, mapping);

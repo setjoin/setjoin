@@ -38,6 +38,19 @@ describe('T09 synthetic failure after target acceptance', () => {
 		});
 	});
 
+	it('does not count a scalar manifest or receipt as separate single-character inserts', () => {
+		const input = {
+			...sample, sourceIds: ['a', 'b'], checkpoint: 0, resume: { from: 0, writtenIds: ['a', 'b'] },
+			readback: ['a', 'b', 'new'].map(readable),
+		};
+		expect(assess(input).comparison).toBe('matching');
+		const changed = { ...input };
+		Reflect.set(changed, 'sourceIds', 'ab');
+		expect(assess(changed)).toMatchObject({ comparison: 'incomplete', gaps: ['manifest'] });
+		Reflect.set(input.resume, 'writtenIds', 'ab');
+		expect(assess(input)).toMatchObject({ comparison: 'incomplete', gaps: ['resume'] });
+	});
+
 	it('detects committed prefix replay and skipped inserts even with a clean final inventory', () => {
 		expect(assess({ resume: { from: 1, writtenIds: ['old-b', 'new'] } })).toMatchObject({
 			comparison: 'different', differences: ['resume-offset', 'resume-writes'],
