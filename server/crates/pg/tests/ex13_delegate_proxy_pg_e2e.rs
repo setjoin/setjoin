@@ -236,26 +236,29 @@ async fn with_accounts(
     }
 }
 
+fn envelope(scope: &VerifiedMailbox) -> CommandEnvelope<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&scope.mailbox().get().to_be_bytes());
+    id[8..].copy_from_slice(&SEQ.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    CommandEnvelope {
+        operation: OperationId(id),
+        authority: scope.authority(),
+        binding: accepted_contract(),
+        payload_digest: Digest([0x13; 32]),
+        command: (),
+    }
+}
+
 async fn write(
     app: &AppPool,
     scope: &VerifiedMailbox,
     sql: &'static str,
     params: &[Param<'_>],
 ) -> Result<Row, StatementFailure> {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let mut id = [0; 16];
-    id[..8].copy_from_slice(&scope.mailbox().get().to_be_bytes());
-    id[8..].copy_from_slice(&SEQ.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-    let envelope = CommandEnvelope {
-        operation: OperationId(id),
-        authority: scope.authority(),
-        binding: accepted_contract(),
-        payload_digest: Digest([0x13; 32]),
-        command: (),
-    };
     match app
         .run_mailbox_write_pipelined(
-            &envelope,
+            &envelope(scope),
             scope,
             Instant::now() + Duration::from_secs(10),
             sql,
@@ -332,6 +335,37 @@ async fn worker_client(test: &str) -> Option<Client> {
         .unwrap();
     assert!(role.get::<_, bool>(0), "expected dedicated setjoin_worker");
     Some(worker)
+}
+
+#[tokio::test]
+async fn mailbox_prelock_allows_full_access_to_a_personal_mailbox() {
+    with_accounts(
+        "ex13_delegate_prelock",
+        [None, None],
+        async |app, owner, delegate| {
+            grant(app, owner, delegate, "full_access").await;
+            let scope = delegate.select(owner);
+            let out = app
+                .run_mailbox_effect_write(
+                    &envelope(&scope),
+                    &scope,
+                    Instant::now() + Duration::from_secs(10),
+                    async |tx| {
+                        tx.prelock_mailbox_hierarchy().await?;
+                        let mailbox = tx.mailbox().get();
+                        tx.execute(
+                            "UPDATE public.mailboxes SET jmap_email_state = jmap_email_state + 1
+                             WHERE id = $1",
+                            &[(&mailbox, Type::INT8)],
+                        )
+                        .await
+                    },
+                )
+                .await;
+            assert!(matches!(out, CommandOutcome::Committed(1)), "{out:?}");
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

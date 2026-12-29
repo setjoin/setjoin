@@ -2615,6 +2615,34 @@ async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
 }
 
 #[tokio::test]
+async fn mailbox_prelock_rolls_back_if_mailbox_disappears_after_begin() {
+    let Some(fx) = setup_fixture("mailbox_prelock").await else {
+        return;
+    };
+    let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
+    let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        MailboxId::new(fx.mailbox_a).unwrap(),
+        Generation(1),
+    );
+    let env = make_envelope(mb.authority());
+    let out = pool
+        .run_mailbox_write(&env, &mb, deadline(), async move |tx| {
+            // Remove the fixture on its independent connection after the preamble.
+            fx.cleanup().await;
+            assert!(tx.prelock_mailbox_hierarchy().await.is_err());
+            Ok::<_, ()>(())
+        })
+        .await;
+    assert!(matches!(
+        out,
+        CommandOutcome::RolledBack(Rejection::Statement(err))
+            if err.message == "refused by executor: mailbox lock unavailable"
+    ));
+}
+
+#[tokio::test]
 async fn phase546a_effect_writes_lock_order_semaphore_iterated_and_pre_auth() {
     use setjoin_pg::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
     let Some(mut fx) = setup_fixture("546a_effect_preauth").await else {
