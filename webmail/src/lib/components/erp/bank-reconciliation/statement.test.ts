@@ -185,6 +185,20 @@ describe('statement parser', () => {
 	});
 
 	it.each([
+		['OFX', ofx.replace('<BANKACCTFROM>', '').replace('</BANKACCTFROM>', '')],
+		['CAMT', camt.replace('<Acct>', '').replace('</Acct>', '')],
+		['CAMT', camt.replace('<Acct><Id>', '').replace('</Id></Acct>', '')],
+		['CAMT', camt.replace('<Acct><Id><IBAN>A1</IBAN></Id></Acct>', '<Othr><Id>A2</Id></Othr>')]
+	] satisfies [StatementFormat, string][])('rejects an unwrapped %s account instead of returning an empty account ID %#', (format, input) => {
+		expect(parseStatement(format, input)).toStrictEqual({ ok: false, error: 'structure', row: undefined });
+	});
+
+	it('keeps a scalar CAMT statement ID separate from the account ID', () => {
+		expect(parseStatement('CAMT', camt.replace('<Stmt>', '<Stmt><Id>Statement1</Id>')))
+			.toMatchObject({ ok: true, accountId: 'A1' });
+	});
+
+	it.each([
 		['OFX', xmlOfx.replace('<STMTRS>', '<BANKACCTFROM><ACCTID>B</ACCTID></BANKACCTFROM><STMTRS>')],
 		['CAMT', camt.replace('<Stmt><Acct>', '<Acct>').replace('</Acct>', '</Acct><Stmt>')],
 		['CAMT', camt.replace('</Stmt>', '</Stmt><Acct><Id><IBAN>B</IBAN></Id></Acct>')]

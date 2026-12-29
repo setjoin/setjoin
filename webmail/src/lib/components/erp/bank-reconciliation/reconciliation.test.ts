@@ -131,6 +131,12 @@ describe('reconciliation preview', () => {
 		}
 	});
 
+	it.each([undefined, null, 'OPEN'])('rejects a competing ledger entry with an invalid status %#', status => {
+		const invalid = { ...ledger, id: 'L2', status } as unknown as LedgerEntry;
+		expect(reconcile(scope, statement(), [ledger, invalid])).toStrictEqual({ ok: false, error: 'ledger' });
+		expect(rank([ledger, { ...invalid, companyId: 'other' }])).toEqual(rank([ledger]));
+	});
+
 	it('rejects an invalid ledger date without coercing an object to a string', () => {
 		const invalid = { ...ledger, id: 'L2', date: { toString: null } } as unknown as LedgerEntry;
 		expect(reconcile(scope, statement(), [ledger, invalid])).toStrictEqual({ ok: false, error: 'ledger' });

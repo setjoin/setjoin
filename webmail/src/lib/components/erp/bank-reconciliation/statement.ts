@@ -225,6 +225,7 @@ function ofx(source: string) {
 	}
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
+	if (child(statement, 'ACCTID')) throw new InvalidStatement('structure');
 	const account = statementAccount(statement, 'BANKACCTFROM');
 	const accountId = value(account, 'ACCTID');
 	if (account && !validId(accountId)) throw new InvalidStatement('structure');
@@ -260,6 +261,10 @@ function camt(source: string) {
 	const report = child(root, 'BkToCstmrStmt');
 	const statement = report && child(report, 'Stmt');
 	if (!statement) throw new InvalidStatement('structure');
+	// Stmt/Id is a scalar statement ID. An account identifier requires its Acct wrapper.
+	if (child(statement, 'IBAN') || child(statement, 'Othr') || child(statement, 'Id')?.childElementCount) {
+		throw new InvalidStatement('structure');
+	}
 	const account = statementAccount(statement, 'Acct');
 	const identifier = account && child(account, 'Id');
 	const iban = optionalValue(identifier, 'IBAN');

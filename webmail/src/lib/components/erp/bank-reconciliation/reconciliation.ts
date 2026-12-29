@@ -80,7 +80,8 @@ export function reconcile(
 		if (!sameScope(entry, scope)) continue;
 		if (!validId(entry.id) || ids.has(entry.id)) return { ok: false, error: 'ledger' };
 		ids.add(entry.id);
-		if (entry.status !== 'open') continue;
+		if (entry.status === 'reconciled') continue;
+		if (entry.status !== 'open') return { ok: false, error: 'ledger' };
 		if (!validDate(entry.date) || !validCurrency(entry.currency) || typeof entry.amountMinor !== 'bigint'
 			|| typeof entry.reference !== 'string') return { ok: false, error: 'ledger' };
 		const bucket = buckets.get(key(entry)) ?? [];
