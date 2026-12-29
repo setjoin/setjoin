@@ -12,6 +12,7 @@ use setjoin_contracts::{
     ids::{ActorId, MailboxId},
 };
 use setjoin_http_adapters::{
+    exchange_protocol_router::ExchangeAuth,
     mapi_dispatch::{Admission, MapiDispatchService, Operation, Reply, Scope, Session},
     Body,
 };
@@ -19,6 +20,9 @@ use setjoin_http_wire::{
     mapi_http as mapi, mapi_nspi as nspi, mapi_rop::EMPTY_HANDLE, mapi_rop_codec as rop,
 };
 use std::panic::{resume_unwind, AssertUnwindSafe};
+
+#[path = "support/exchange_auth.rs"]
+mod exchange_auth;
 
 const STORE: &str = "/mapi/emsmdb/";
 const DIRECTORY: &str = "/mapi/nspi/";
@@ -327,6 +331,118 @@ async fn connect_execute_private_logon_and_disconnect() {
         transport
             .reject(execute(&requests), StatusCode::FORBIDDEN)
             .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retained_execute_preserves_refusals_and_evicts_only_on_revocation() {
+    use setjoin_authz::auth_authority::AuthFuture;
+    use setjoin_http_adapters::{
+        exchange_protocol_router::{ExchangeProtocolRouter, ProtocolHost, ProtocolSurfaceFlags},
+        mapi_dispatch::{DispatchError, MapiBinding},
+        ClientIdentity, RequestContext,
+    };
+    use setjoin_identity::exchange_auth_profile::ExchangeProtocol;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    struct Host<'a> {
+        principal: &'a MailboxPrincipal,
+        key: AuthorityKey,
+        scope: Scope<'static>,
+        session: Mutex<Session<'static>>,
+        calls: AtomicUsize,
+    }
+
+    impl ProtocolHost for Host<'_> {
+        fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+            assert_eq!(protocol, ExchangeProtocol::MapiHttp);
+            let tenant = self.scope.context.tenant_id();
+            Some(exchange_auth::bearer(protocol, tenant, self.key, "session"))
+        }
+
+        fn mailbox(&self) -> Option<&MailboxPrincipal> {
+            Some(self.principal)
+        }
+
+        fn mapi_execute_binding(&self) -> Option<(AuthorityKey, MapiBinding<'_>)> {
+            Some((
+                self.key,
+                MapiBinding {
+                    mailbox_dn: DN,
+                    scope: self.scope,
+                    session: &self.session,
+                },
+            ))
+        }
+
+        fn execute_mapi<'a>(
+            &'a self,
+            _: &'a MailboxPrincipal,
+            _: Scope<'a>,
+            op: Operation<'a>,
+        ) -> AuthFuture<'a, Result<Reply<'static>, DispatchError>> {
+            assert!(matches!(op, Operation::Execute { .. }));
+            let error = match self.calls.fetch_add(1, Ordering::Relaxed) {
+                0 => DispatchError::Unavailable,
+                1 => DispatchError::Forbidden,
+                _ => panic!("revoked transport reached the backend"),
+            };
+            Box::pin(std::future::ready(Err(error)))
+        }
+    }
+
+    with_transport("mapiretained", async |transport| {
+        transport.open().await;
+        let principal = &transport.principal;
+        let key = AuthorityKey {
+            actor: principal.actor(),
+            scope: ResourceScope::Mailbox(principal.mailbox()),
+            generation: principal.generation(),
+        };
+        let scope = transport.scope;
+        let fresh = Session::new(principal, scope).unwrap();
+        let mut host = Host {
+            principal,
+            key,
+            scope,
+            session: Mutex::new(std::mem::replace(&mut transport.session, fresh)),
+            calls: AtomicUsize::new(0),
+        };
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        let ctx = RequestContext {
+            identity: ClientIdentity {
+                client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                proto: "https",
+            },
+        };
+        for (status, calls) in [
+            (StatusCode::SERVICE_UNAVAILABLE, 1),
+            (StatusCode::FORBIDDEN, 2),
+            (StatusCode::FORBIDDEN, 2),
+        ] {
+            let mut request = execute(&[logon(0, DN)]);
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_static("Bearer fixture"),
+            );
+            request.extensions_mut().insert(key);
+            let reply = router.dispatch(request, &ctx, "retained", &mut host).await;
+            assert_eq!(reply.status(), status);
+            assert_eq!(host.calls.load(Ordering::Relaxed), calls);
+            assert_eq!(reply.headers()["x-responsecode"], "1");
+            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+            assert!(!reply.headers().contains_key(header::CONTENT_TYPE));
+            assert!(reply
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
     })
     .await;
 }
@@ -971,6 +1087,24 @@ mod ics {
                 host.calls,
                 ["load", "page", "cas", "commit", "push", "deliver"]
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn emsmdb_revocation_blocks_ics_before_loading() {
+        with_transport("icsrevoked", async |transport| {
+            let generation = transport.principal.generation();
+            transport
+                .reject(connect(OTHER), StatusCode::FORBIDDEN)
+                .await;
+            let mut host = Host::new(transport);
+            let reply = host
+                .dispatch(transport, OstOperation::Edit, Some(KEY), generation)
+                .await;
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+            assert!(reply.extensions().get::<SyncReceipt>().is_none());
+            assert!(host.calls.is_empty());
         })
         .await;
     }
