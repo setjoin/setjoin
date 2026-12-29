@@ -19,7 +19,7 @@
 	} = $props();
 
 	const statusId = $props.id();
-	const series = $derived(sequence.series);
+	const series = $derived(validSequence(sequence) ? sequence.series : '');
 	// A refreshed snapshot can contain a new party object with the same fields.
 	const { name, taxId, customer, vendor, employee } = $derived(party);
 	const session = $derived({
@@ -30,12 +30,16 @@
 	let draft = $state(untrack(() => ({ ...session.partner })));
 	const previous = $derived(session.previews.get(series) ?? null);
 	let showPreview = $state(false);
+	let prevKey: { session: typeof session; series: string } | undefined;
 
 	// Grant loss unmounts this editor. Reset all fields together on a direct
 	// owner, partner or series switch, but keep edits through counter refreshes.
 	$effect.pre(() => {
-		void series;
-		draft = { ...session.partner };
+		const prior = prevKey?.session === session ? prevKey : null;
+		if (prior?.series === series) return;
+		// An invalid snapshot cannot establish a series change.
+		if (!prior || (prior.series && series)) draft = { ...session.partner };
+		prevKey = { session, series: series || prior?.series || '' };
 		showPreview = false;
 	});
 
@@ -43,7 +47,7 @@
 	const error = $derived(next.ok ? null : next.error);
 	const text = $derived(copy[$locale]);
 	const asOf = $derived.by(() => {
-		if (!validSequence(sequence)) return '';
+		if (!series) return '';
 		// localeCode reads the store synchronously. Track live switches explicitly.
 		void $locale;
 		return new Intl.DateTimeFormat(localeCode(), {
