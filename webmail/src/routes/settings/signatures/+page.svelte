@@ -252,6 +252,7 @@
 				default_for: next,
 			},
 		});
+		if (disposed) return;
 		if (result.ok) await load();
 		else showToast(t('settings.signatures.saveError'));
 	}

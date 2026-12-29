@@ -394,6 +394,24 @@ describe('Signatures settings card (Task 3)', () => {
 		expect(toasts.find((item) => item.message === t('settings.signatures.saveError'))).toBeUndefined();
 	});
 
+	it('ignores a failed default change after leaving signatures', async () => {
+		const pending = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/settings/signatures-list') return Response.json(SIGS);
+			if (init?.method === 'PUT') return pending.promise;
+			return Response.json({});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const { unmount } = render(SignaturesPage);
+		await fireEvent.click(await screen.findByTestId('sig-default-reply-1'));
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/settings/signatures', expect.objectContaining({ method: 'PUT' })));
+		unmount();
+		pending.resolve(new Response(null, { status: 503 }));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(fetchMock.mock.calls.filter(([url]) => url === '/api/settings/signatures-list')).toHaveLength(1);
+		expect(toasts.some((toast) => toast.message === t('settings.signatures.saveError'))).toBe(false);
+	});
+
 	it('does not reload or announce an error when unmounted during a confirmed delete', async () => {
 		let resolveDelete!: (value: Response) => void;
 		const deletePending = new Promise<Response>((resolve) => { resolveDelete = resolve; });

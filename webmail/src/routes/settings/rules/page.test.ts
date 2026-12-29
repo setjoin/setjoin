@@ -400,6 +400,23 @@ describe('/settings/rules', () => {
 		expect(await screen.findByText(sampleRule.name)).toBeInTheDocument();
 	});
 
+	it('focuses Retry when the list fails after a confirmed delete and retries only the read', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@example.test' } }] };
+		api.listRules.mockResolvedValueOnce([forwardRule]).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([]);
+		render(RulesPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('rules.delete') }));
+		const retry = await screen.findByTestId('rules-retry-btn');
+		await waitFor(() => expect(retry).toHaveFocus());
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent(t('rules.readFailed'));
+		await fireEvent.click(retry);
+		expect(await screen.findByText(t('rules.empty'))).toBeVisible();
+		expect(api.listRules).toHaveBeenCalledTimes(3);
+		expect(api.deleteRule).toHaveBeenCalledExactlyOnceWith(sampleRule.id);
+	});
+
 	it('restores raw condition arrays the flat editor cannot edit', async () => {
 		const conditions = [{ operator: 'OR', conditions: sampleRule.conditions }];
 		api.listRules.mockResolvedValue([{ ...sampleRule, conditions }]);

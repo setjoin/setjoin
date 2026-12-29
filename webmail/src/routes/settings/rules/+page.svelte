@@ -579,7 +579,7 @@
 			() => showToast(t('rules.deleted'))
 		);
 		if (signal.aborted) return;
-		if (ok) {
+		if (ok && !loadFailed) {
 			deletePrompt = null;
 			await focusAfterDelete(pending.trigger);
 			return;
