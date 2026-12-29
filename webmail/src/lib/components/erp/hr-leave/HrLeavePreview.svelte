@@ -40,7 +40,7 @@
 					<div><dt>{copy.managers}</dt><dd>{copy.count(directory.managerCount)}</dd></div>
 				</dl>
 				{#key snapshot.scopeKey}
-					<LeavePlanner {directory} {copy} {onpreview} />
+					<LeavePlanner {directory} snapshot={enabled === true ? snapshot : null} {copy} {onpreview} />
 				{/key}
 			{/if}
 		</Card>

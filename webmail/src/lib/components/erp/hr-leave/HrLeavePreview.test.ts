@@ -164,6 +164,36 @@ describe('HR leave preview', () => {
 		});
 	});
 
+	it.each([
+		{ change: 'scope switch', next: { ...snapshot, scopeKey: 'second' } },
+		{ change: 'removal', next: { ...snapshot, employees: snapshot.employees.slice(1) } },
+		{ change: 'duplicate ID', next: { ...snapshot, employees: [lead, lead] } },
+		{ change: 'balance reduction', next: { ...snapshot, employees: [{ ...lead, availableDays: 1 }] } },
+		{
+			change: 'new booking',
+			next: {
+				...snapshot,
+				employees: [{ ...lead, timeOff: [{ start: '2028-03-06', endExclusive: '2028-03-07' }] }],
+			},
+		},
+	])('blocks a cached preview after a $change before rerender', async ({ next }) => {
+		const onpreview = vi.fn();
+		let live = snapshot;
+		const source = {
+			get scopeKey() { return live.scopeKey; },
+			get employees() { return live.employees; },
+		};
+		render(HrLeavePreview, { props: { enabled: true, snapshot: source, onpreview } });
+		await selectEmployee();
+		await enterDates('2028-03-03', '2028-03-06');
+		const button = screen.getByRole('button');
+		expect(button).toBeEnabled();
+
+		live = next;
+		await fireEvent.click(button);
+		expect(onpreview).not.toHaveBeenCalled();
+	});
+
 	it('rechecks a live balance update before forwarding a preview', async () => {
 		const onpreview = vi.fn();
 		const { rerender } = render(HrLeavePreview, { props: { ...props, onpreview } });
