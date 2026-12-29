@@ -105,6 +105,32 @@ describe('AvailabilityResults', () => {
 		expect(onPick).toHaveBeenCalledExactlyOnceWith(late);
 	});
 
+	it('dates overnight slots, conflicts and gaps in the selected zone and updates them in place', async () => {
+		const busy = [{ start: '2026-06-16T04:15:00Z', end: '2026-06-16T04:30:00Z' }];
+		const slot = { ...edtSlot, start: '2026-06-16T03:45:00Z', end: busy[0].start, contiguousFreeMinutes: 45 };
+		const onPick = vi.fn();
+		const { rerender } = render(AvailabilityResults, {
+			result: {
+				...result, slots: [slot],
+				windows: [{
+					start: '2026-06-16T03:30:00Z', end: '2026-06-16T05:00:00Z',
+					people: [{ index: 0, state: 'known', busy }]
+				}]
+			},
+			labels: [], checkedAt: null, zone: ZONE, onPick
+		});
+		expect(screen.getByRole('heading', { name: /Mon, Jun 15/ })).toHaveTextContent('23:30 – Tue, Jun 16 01:00');
+		expect(screen.getByText(/^Busy:/)).toHaveTextContent('Busy: Tue, Jun 16 00:15 – 00:30');
+		expect(screen.getByText(/^Free:/)).toHaveTextContent('Free: 23:30 – Tue, Jun 16 00:15, Tue, Jun 16 00:30 – 01:00');
+		const button = screen.getByRole('button');
+		expect(button).toHaveTextContent('23:45 – Tue, Jun 16 00:15');
+		await rerender({ zone: 'UTC' });
+		expect(button).toHaveTextContent('03:45 – 04:15');
+		expect(screen.getByText(/^Busy:/)).toHaveTextContent('Busy: 04:15 – 04:30');
+		await fireEvent.click(button);
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(slot);
+	});
+
 	it('disables slot buttons while rechecking and marks the picking slot', () => {
 		const pickingKey = `${edtSlot.windowIndex}-${edtSlot.start}-${edtSlot.end}`;
 		renderResults({ loading: true, pickingKey });

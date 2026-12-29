@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import RecurrencePreview from './RecurrencePreview.svelte';
 import type { DelegateScope } from './preview';
@@ -45,6 +45,38 @@ describe('RecurrencePreview', () => {
 		expect(rows[2]).not.toHaveTextContent('Duplicate');
 		expect(screen.getByText('No delegate for this calendar')).toBeVisible();
 		expect(within(panel).queryByRole('button')).toBeNull();
+	});
+
+	it('distinguishes a move between the two local 01:30 starts during a clock rollback', () => {
+		const Formatter = Intl.DateTimeFormat;
+		const local = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(function (
+			locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions
+		) {
+			return new Formatter(locales, { timeZone: 'America/New_York', ...options });
+		});
+		try {
+			const start = '2026-11-01T05:30:00Z';
+			render(RecurrencePreview, {
+				series: { ...series, start },
+				overrides: [{ uid: series.uid, recurrenceId: start, start: '2026-11-01T06:30:00Z' }]
+			});
+			const [original, moved] = screen.getByRole('listitem').querySelectorAll('time');
+			expect(original).toHaveTextContent('01:30:00 GMT-4');
+			expect(moved).toHaveTextContent('01:30:00 GMT-5');
+		} finally {
+			local.mockRestore();
+		}
+	});
+
+	it('shows a move within the same second at the precision of the exception', () => {
+		const start = '2026-01-12T09:00:00.125Z';
+		render(RecurrencePreview, {
+			series: { ...series, start },
+			overrides: [{ uid: series.uid, recurrenceId: start, start: '2026-01-12T09:00:00.750Z' }]
+		});
+		const [original, moved] = screen.getByRole('listitem').querySelectorAll('time');
+		expect(original).toHaveTextContent('.125');
+		expect(moved).toHaveTextContent('.750');
 	});
 
 	it('distinguishes unverified occurrences from orphans and clears stale scope on a calendar change', async () => {
