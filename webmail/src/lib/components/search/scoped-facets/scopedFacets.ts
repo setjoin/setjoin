@@ -47,12 +47,15 @@ function validKey(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
 
-function itemKey(ref: SearchRef): { key: string; kind: SearchKind } | null {
+function itemKey(ref: SearchRef): { key: string; kind: SearchKind; explicit: boolean } | null {
 	if (!ref) return null;
+	// Inherited keys can invalidate conflicting grants, but can never authorize a hit.
+	const ownKind = Object.hasOwn(ref, 'kind');
 	const kind = ref.kind;
 	if (!kinds.includes(kind)) return null;
+	const ownId = Object.hasOwn(ref, 'id');
 	const id = ref.id;
-	return validKey(id) ? { key: `${kind}:${id}`, kind } : null;
+	return validKey(id) ? { key: `${kind}:${id}`, kind, explicit: ownKind && ownId } : null;
 }
 
 function hasOwnRef(ref: SearchRef): boolean {
@@ -61,6 +64,11 @@ function hasOwnRef(ref: SearchRef): boolean {
 
 function own<T extends object, K extends keyof T>(record: T, field: K): T[K] | undefined {
 	return Object.hasOwn(record, field) ? record[field] : undefined;
+}
+
+function canSearchScope(scopeKey: string, page: SearchPage, acl: SearchAclSnapshot): boolean {
+	return own(acl, 'scopeKey') === scopeKey && own(acl, 'canSearch') === true
+		&& own(page, 'scopeKey') === scopeKey;
 }
 
 /**
@@ -73,8 +81,7 @@ export function projectScopedFacets(
 	page: SearchPage,
 	acl?: SearchAclSnapshot | null,
 ): ScopedResults {
-	if (!validKey(scopeKey) || !acl || own(acl, 'scopeKey') !== scopeKey || own(acl, 'canSearch') !== true
-		|| !page || own(page, 'scopeKey') !== scopeKey) {
+	if (!validKey(scopeKey) || !acl || !page || !canSearchScope(scopeKey, page, acl)) {
 		return { rows: [], facets: [] };
 	}
 	const decisions = own(acl, 'grants');
@@ -92,16 +99,19 @@ export function projectScopedFacets(
 
 	const grants = new SvelteMap<string, Pick<SearchGrant, 'version' | 'canReadSnippet'> | null>();
 	for (const grant of snapshot) {
-		const key = itemKey(grant)?.key;
-		if (!key) continue;
-		const version = !grants.has(key) && hasOwnRef(grant) && own(grant, 'canReadTitle') === true
+		const identity = itemKey(grant);
+		if (!identity) continue;
+		const { key, explicit } = identity;
+		const version = !grants.has(key) && explicit && hasOwnRef(grant) && own(grant, 'canReadTitle') === true
 			? own(grant, 'version') : undefined;
 		grants.set(key, validKey(version)
 			? { version, canReadSnippet: own(grant, 'canReadSnippet') === true }
 			: null);
 	}
 	if (decisions.length !== decisionCount
-		|| snapshot.some((grant, i) => !Object.hasOwn(decisions, i) || decisions[i] !== grant)) {
+		|| snapshot.some((grant, i) => !Object.hasOwn(decisions, i) || decisions[i] !== grant)
+		|| own(acl, 'grants') !== decisions || own(page, 'hits') !== hits
+		|| !canSearchScope(scopeKey, page, acl)) {
 		return { rows: [], facets: [] };
 	}
 
@@ -112,7 +122,7 @@ export function projectScopedFacets(
 		const hit = hits[i];
 		if (!hit || !hasOwnRef(hit)) continue;
 		const identity = itemKey(hit);
-		if (!identity) continue;
+		if (!identity?.explicit) continue;
 		const { key, kind } = identity;
 		const grant = grants.get(key);
 		if (!grant || grant.version !== own(hit, 'version')) continue;
