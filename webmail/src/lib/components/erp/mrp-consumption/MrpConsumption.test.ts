@@ -121,6 +121,37 @@ describe('raw material consumption preview', () => {
 		expect(screen.queryByLabelText(en.reason)).toBeNull();
 	});
 
+	it('keeps identical normalized lines reviewed until the values or context change', async () => {
+		const onPreview = vi.fn<(preview: ConsumptionPreview) => void>();
+		const { rerender } = render(MrpConsumption, { ...props, onPreview });
+		await enter(en.consumed, '3');
+		await enter(en.scrap, '1');
+		await enter(en.reason, 'Cut ends');
+		await fireEvent.click(button(en.review));
+		await enter(en.reason, ' Cut ends ');
+		expect(status()).toHaveTextContent(en.reviewed);
+		expect(button(en.review)).toBeDisabled();
+		await fireEvent.click(button(en.review));
+		expect(onPreview).toHaveBeenCalledTimes(1);
+
+		await enter(en.consumed, '2');
+		expect(button(en.review)).toBeEnabled();
+		await enter(en.consumed, '3');
+		expect(button(en.review)).toBeDisabled();
+		await enter(en.reason, 'Damaged');
+		expect(button(en.review)).toBeEnabled();
+		await fireEvent.click(button(en.review));
+		expect(onPreview).toHaveBeenCalledTimes(2);
+
+		await rerender({ identityKey: 'operator-b' });
+		await enter(en.consumed, '3');
+		await enter(en.scrap, '1');
+		await enter(en.reason, 'Damaged');
+		expect(button(en.review)).toBeEnabled();
+		await fireEvent.click(button(en.review));
+		expect(onPreview).toHaveBeenCalledTimes(3);
+	});
+
 	it('switches language, UTC date and exact integer formatting without losing the draft', async () => {
 		const large = 9_007_199_254_740_993n;
 		render(MrpConsumption, {

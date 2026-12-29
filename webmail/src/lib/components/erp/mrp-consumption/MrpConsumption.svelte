@@ -49,7 +49,18 @@
 
 	type Review = { preview: ConsumptionPreview; phase: 'pending' | 'reviewed' | 'failed' };
 	let review = $state.raw<Review | null>(null);
-	const phase = $derived(review?.preview === preview ? review?.phase : undefined);
+	const phase = $derived.by(() => {
+		if (!review || !preview) return undefined;
+		if (review.preview === preview) return review.phase;
+		// The snapshot is fixed until reset. Compare normalized inputs after a successful review.
+		const previous = review.preview.lines;
+		if (review.phase !== 'reviewed' || previous.length !== preview.lines.length) return undefined;
+		return preview.lines.every((line, index) => {
+			const prior = previous[index];
+			return line.materialId === prior.materialId && line.consumed === prior.consumed &&
+				line.scrap === prior.scrap && line.reason === prior.reason;
+		}) ? 'reviewed' : undefined;
+	});
 	const busy = $derived(phase === 'pending');
 
 	function reset() {
