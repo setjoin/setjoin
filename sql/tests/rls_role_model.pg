@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(24);
+SELECT plan(25);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -116,6 +116,19 @@ SELECT ok(
      FROM pg_proc p WHERE p.oid='public.jmap_email_set_update(bigint,jsonb)'::regprocedure),
   'Email/set still requires an authenticated mailbox and an explicit update map');
 
+SELECT is(
+  (SELECT count(*) FROM (VALUES
+      ('public.jmap_calendar_event_get(bigint,bigint[])',0,NULL::text),
+      ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)',
+       4,'''{}''::jsonb, NULL::bigint, NULL::integer, false')
+    ) expected(signature,defaults,expressions)
+    JOIN pg_proc p ON p.oid=to_regprocedure(expected.signature)
+    WHERE NOT p.proisstrict AND NOT p.proretset AND p.prorettype='jsonb'::regtype
+      AND p.pronargdefaults=expected.defaults
+      AND pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM expected.expressions
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']),
+  2::bigint, 'personal event reads and occurrence edits retain their call signatures and settings');
+
 -- V036 direct grants are distinct from inherited worker execution.
 WITH expected(signature, app_entry) AS (VALUES
   ('public.blob_live_catalog()', false),
@@ -130,6 +143,7 @@ WITH expected(signature, app_entry) AS (VALUES
   ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true),
   ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
   ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false),
+  ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)', true),
   ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
   ('public.meeting_join_request_create(text,text,bigint)', true),
   ('public.meeting_join_request_poll(text,bigint,text)', true),
@@ -187,6 +201,7 @@ WITH expected(signature,app_entry,worker_entry) AS (VALUES
   ('public.drive_worm_policy(text,text)', false, true),
   ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true),
   ('public.jmap_email_recover(bigint,bigint[])', true, true),
+  ('public.jmap_calendar_event_get(bigint,bigint[])', true, true),
   ('public.jmap_email_set_update(bigint,jsonb)', true, true),
   ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false),
   ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true),

@@ -41,6 +41,11 @@ LIVE = "public.blob_live_catalog()"
 LOBBY = "public.meeting_join_request_create(text,text,bigint)"
 POLICY = "public.trg_drive_worm_policy_fn()"
 REFCOUNT = "public.trg_drive_vc_refcount_inc_fn()"
+EVENT_GET = "public.jmap_calendar_event_get(bigint,bigint[])"
+OCCURRENCE = (
+    "public.jmap_calendar_event_set_occurrence("
+    "bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)"
+)
 EMAIL_UPDATE = "public.jmap_email_set_update(bigint,jsonb)"
 SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
 CHAT = "public.chat_channel_set_classification(bigint,bigint,text)"
@@ -61,10 +66,14 @@ ALLOCATION_INDEX = "erp_bank_statement_full_invoice_uidx"
 ERP_FAILURE = "V036 requires the ERP allocation indexes, isolation and migration guards"
 DRIVE_FAILURE = "V036 requires isolated Drive data and exact retention triggers"
 ACL_FAILURE = "V036 unexpected owner, settings or privileges"
-BATCH_PREFLIGHT_FAILURE = (
+DEFINER_PREFLIGHT = (
     "schema owner preflight failed: non-extension SECURITY DEFINER function(s) have "
-    "PUBLIC EXECUTE or unpinned search_path: " + BATCH.removeprefix("public.")
+    "PUBLIC EXECUTE or unpinned search_path: "
 )
+BATCH_PREFLIGHT_FAILURE = DEFINER_PREFLIGHT + BATCH.removeprefix("public.")
+OCCURRENCE_PREFLIGHT_FAILURE = DEFINER_PREFLIGHT + OCCURRENCE.removeprefix(
+    "public."
+).replace("timestamptz", "timestamp with time zone")
 QUEUE_FAILURE = (
     "V036 requires persistent queues, matching defaults and an available outbound ID"
 )
@@ -360,6 +369,26 @@ FROM public.calendars c WHERE c.id IN (73621,73622);
 INSERT INTO public.calendar_events(calendar_id,uid,title,etag,start_at,end_at)
 SELECT c.id,'event-'||c.id,'Existing event',NULL,'2024-01-01 09:00Z','2024-01-01 10:00Z'
 FROM public.calendars c WHERE c.id IN (73621,73622,73623);
+
+-- Independent, stored V035 rows. The fourth calendar has no subscription.
+-- Both live exceptions also have EXDATEs. July 4 is a pure exclusion.
+INSERT INTO public.calendars(id,mailbox_id,name,timezone)
+VALUES (73624,73613,'Stored series','Europe/London'),(73625,73612,'Foreign series','Europe/London');
+INSERT INTO public.calendar_events
+    (id,calendar_id,uid,title,start_at,end_at,timezone,rrule,transp,exdate,etag)
+SELECT id,cal,key,key,'2026-07-01 09:00Z','2026-07-01 10:00Z','Europe/London',
+       'FREQ=DAILY;COUNT=4',opacity,dates,key||'-master'
+FROM (VALUES
+    (74801,73624,'busy-master','OPAQUE',ARRAY['2026-07-02 09:00Z','2026-07-04 09:00Z']::timestamptz[]),
+    (74803,73624,'free-master','TRANSPARENT',ARRAY['2026-07-02 09:00Z']::timestamptz[]),
+    (74805,73624,'new-move','OPAQUE',NULL),
+    (74806,73625,'busy-master','OPAQUE',NULL)
+) AS masters(id,cal,key,opacity,dates);
+INSERT INTO public.calendar_events
+    (id,calendar_id,uid,title,start_at,end_at,timezone,transp,recurrence_override,parent_event_uid,etag)
+SELECT id,73624,key,key,'2026-07-02 10:00Z','2026-07-02 11:00Z','Europe/London',
+       opacity,'2026-07-02 09:00Z',key,key||'-move'
+FROM (VALUES (74802,'busy-master','TRANSPARENT'),(74804,'free-master','OPAQUE')) AS moved(id,key,opacity);
 
 INSERT INTO public.blobs (sha256,minio_ref,size_bytes)
 SELECT repeat(k,64),'blobs/'||repeat(k,64),10 FROM unnest(ARRAY['c','d','e','f']) k;
@@ -934,6 +963,217 @@ def exercise_open_page(worker, history):
     require(open_page_history(worker) == history, "retry changed AD page membership")
 
 
+CALENDAR_SCOPE = """
+    BEGIN;
+    SET LOCAL TIME ZONE 'UTC';
+    SET LOCAL app.current_user_id='73603';
+    SET LOCAL app.current_mailbox_id='73613';
+    SET LOCAL app.current_tenant_id='73600';
+"""
+
+
+def calendar_history(worker):
+    # Read durable notify_intents outside the app's deny-all policy.
+    # Include complete rows after committed edits, no-ops and refusals.
+    result = sql(
+        worker,
+        """
+        BEGIN;
+        SET LOCAL TIME ZONE 'UTC';
+        SELECT jsonb_build_object(
+            'calendar',to_jsonb(c),
+            'state',public.entity_state(c.mailbox_id,'CalendarEvent'),
+            'events',(SELECT jsonb_object_agg(e.id::text,to_jsonb(e) ORDER BY e.id)
+                        FROM public.calendar_events e WHERE e.calendar_id=c.id),
+            'journal',(SELECT jsonb_agg(j ORDER BY j.state_seq,j.entity_id)
+                         FROM public.jmap_changes_journal j
+                        WHERE j.mailbox_id=c.mailbox_id AND j.datatype='CalendarEvent'
+                          AND j.collection_id=c.id),
+            'pushes',COALESCE((SELECT jsonb_agg(n ORDER BY n.id) FROM public.notify_intents n
+                              WHERE n.channel='calendar:'||c.mailbox_id),'[]'::jsonb))
+          FROM public.calendars c WHERE c.id=73624 AND c.mailbox_id=73613;
+        COMMIT;
+        """,
+    )
+    return json.loads(result.splitlines()[-2])
+
+
+def calendar_call(app, statement):
+    result = sql(app, CALENDAR_SCOPE + statement + "; COMMIT;")
+    return json.loads(result.splitlines()[-2])
+
+
+def check_stored_moves(app, worker, history, *, upgraded):
+    require(calendar_history(worker) == history, "stored series changed before read")
+    response = calendar_call(
+        app,
+        "SELECT public.jmap_calendar_event_get(73613,ARRAY[74801,74802,74803,74804,74806]::bigint[])",
+    )
+    events = {item["id"]: item for item in response["list"]}
+    require(
+        response["accountId"] == "73613"
+        and response["state"] == str(history["state"])
+        and response["notFound"] == ["74806"]
+        and len(response["list"]) == 4,
+        "personal calendar read escaped its mailbox or changed state",
+    )
+    key = "2026-07-02T10:00:00"
+    for master, detached, original, moved in (
+        ("74801", "74802", "busy", "free"),
+        ("74803", "74804", "free", "busy"),
+    ):
+        patch = {
+            "start": "2026-07-02T10:00:00+00:00",
+            "end": "2026-07-02T11:00:00+00:00",
+        }
+        if upgraded:
+            patch["freeBusyStatus"] = moved
+        expected = {key: patch}
+        if master == "74801":
+            expected["2026-07-04T10:00:00"] = {"excluded": True}
+        require(
+            events[master]["freeBusyStatus"] == original
+            and events[master]["recurrenceOverrides"] == expected
+            and events[detached]["recurrenceId"] == key
+            and events[detached]["freeBusyStatus"] == moved,
+            f"wrong detached transparency on {master} (upgraded={upgraded})",
+        )
+    require(calendar_history(worker) == history, "calendar read changed evidence")
+
+
+def replay_occurrence(app, worker, history):
+    moved = next(
+        e for e in history["events"].values() if e["parent_event_uid"] == "new-move"
+    )
+    status = "free" if moved["transp"] == "TRANSPARENT" else "busy"
+    # Omission, including the default patch, preserves the stored snapshot.
+    patch = json.dumps({"freeBusyStatus": status})
+    for suffix in ("", f",'{patch}'"):
+        receipt = calendar_call(
+            app,
+            "SELECT public.jmap_calendar_event_set_occurrence("
+            f"73613,74805,'2026-07-02 09:00Z','this'{suffix})",
+        )
+        require(
+            receipt
+            == {
+                "ok": True,
+                "eventId": str(moved["id"]),
+                "scope": "this",
+                "newState": str(history["calendar"]["jmap_state"]),
+                "invitePayload": None,
+            }
+            and calendar_history(worker) == history,
+            "occurrence replay changed rows, ETags, sequence, journal or notifications",
+        )
+
+    current = calendar_call(
+        app, "SELECT public.jmap_calendar_event_get(73613,ARRAY[74805]::bigint[])"
+    )
+    expected = {
+        "start": "2026-07-02T10:00:00+00:00",
+        "end": "2026-07-02T11:00:00+00:00",
+    }
+    if status == "free":
+        expected["freeBusyStatus"] = "free"
+    require(
+        current["list"][0]["recurrenceOverrides"] == {"2026-07-02T10:00:00": expected}
+        and calendar_history(worker) == history,
+        "new override did not reflect the effective free/busy difference",
+    )
+
+
+def exercise_calendar(app, worker, history):
+    check_stored_moves(app, worker, history, upgraded=True)
+    sql(
+        app,
+        CALENDAR_SCOPE
+        + """
+        DO $denied$
+        BEGIN
+            BEGIN
+                PERFORM public.jmap_calendar_event_set_occurrence(73613,74806,'2026-07-02 09:00Z','this','{}');
+                RAISE EXCEPTION 'foreign calendar edit granted';
+            EXCEPTION WHEN SQLSTATE 'BZ001' THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.jmap_calendar_event_set_occurrence(73613,74805,'2026-07-02 09:00Z','this','{}',73601);
+                RAISE EXCEPTION 'forged occurrence actor granted';
+            EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+            END;
+            BEGIN
+                PERFORM public.jmap_calendar_event_set_occurrence(
+                    73613,74805,'2026-07-02 09:00Z','this','{}',73603,7,true);
+                RAISE EXCEPTION 'app supplied worker sequence';
+            EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+            END;
+        END $denied$;
+        COMMIT;
+        """,
+    )
+    require(calendar_history(worker) == history, "refused calendar edit left effects")
+    for action, patch, opacity in (
+        (
+            "created",
+            '{"start":"2026-07-02T10:00Z","end":"2026-07-02T11:00Z","freeBusyStatus":"free"}',
+            "TRANSPARENT",
+        ),
+        ("updated", '{"freeBusyStatus":"busy"}', "OPAQUE"),
+    ):
+        receipt = calendar_call(
+            app,
+            "SELECT public.jmap_calendar_event_set_occurrence("
+            f"73613,74805,'2026-07-02 09:00Z','this','{patch}')",
+        )
+        after = calendar_history(worker)
+        master = after["events"]["74805"]
+        moved = after["events"][receipt["eventId"]]
+        if action == "updated":
+            previous = history["events"][receipt["eventId"]]
+            require(moved["etag"] != previous["etag"], "unchanged occurrence ETag")
+        require(
+            receipt["ok"] is True
+            and receipt["scope"] == "this"
+            and receipt["invitePayload"] is None
+            and receipt["newState"] == str(after["calendar"]["jmap_state"])
+            and len(after["events"]) == 6
+            and all(
+                after["events"][key] == history["events"][key]
+                for key in ("74801", "74802", "74803", "74804")
+            )
+            and master["transp"] == "OPAQUE"
+            and master["exdate"] == ["2026-07-02T09:00:00+00:00"]
+            and master["etag"] != history["events"]["74805"]["etag"]
+            and moved["parent_event_uid"] == "new-move"
+            and moved["etag"]
+            and moved["jmap_state"] == (1 if action == "created" else 2)
+            and moved["recurrence_override"] == "2026-07-02T09:00:00+00:00"
+            and moved["start_at"] == "2026-07-02T10:00:00+00:00"
+            and moved["end_at"] == "2026-07-02T11:00:00+00:00"
+            and moved["transp"] == opacity
+            and moved["sequence"] == (1 if action == "created" else 2),
+            f"invalid {action} calendar override",
+        )
+        require(
+            after["calendar"]["jmap_state"] == history["calendar"]["jmap_state"] + 1
+            and after["state"] == history["state"] + 2
+            and after["journal"][:-2] == history["journal"]
+            and [(j["entity_id"], j["op"]) for j in after["journal"][-2:]]
+            == [(74805, "updated"), (moved["id"], action)]
+            and after["pushes"][:-1] == history["pushes"]
+            and json.loads(after["pushes"][-1]["payload"])
+            == {
+                "event": "event_updated",
+                "calendar_id": 73624,
+                "event_id": moved["id"],
+            },
+            "calendar edit lost its exact journal or notification",
+        )
+        replay_occurrence(app, worker, after)
+        history = after
+    return history
+
+
 def deliver_legacy_wipes(worker):
     # The V035 guard checks device identity and rejects acknowledgement
     # in the same transaction as delivery. Preserve the actual commit cut.
@@ -1246,6 +1486,7 @@ DEFINERS = """
         ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true),
         ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
         ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false),
+        ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)', true),
         ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
         ('public.meeting_join_request_create(text,text,bigint)', true),
         ('public.meeting_join_request_poll(text,bigint,text)', true),
@@ -1274,9 +1515,9 @@ DEFINERS = """
 
 
 MAILBOX_INVOKERS = f"""
-    SELECT count(*)=3 AND bool_and((
+    SELECT count(*)=4 AND bool_and((
         NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
-        AND (p.oid<>'{EMAIL_UPDATE}'::regprocedure OR
+        AND (p.oid NOT IN ('{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure) OR
              (p.pronargdefaults=0 AND p.proargdefaults IS NULL AND NOT p.proisstrict))
         AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
@@ -1288,7 +1529,7 @@ MAILBOX_INVOKERS = f"""
                FROM aclexplode(p.proacl) g)
     ) IS TRUE)
     FROM pg_proc p WHERE p.oid IN ('{MAILBOX_QUERY}'::regprocedure,'{MAILBOX_DELTA}'::regprocedure,
-                                   '{EMAIL_UPDATE}'::regprocedure)
+                                   '{EMAIL_UPDATE}'::regprocedure,'{EVENT_GET}'::regprocedure)
 """
 
 
@@ -1464,17 +1705,23 @@ def refusal_state(dsn, upgraded):
         if upgraded
         else None
     )
-    return snapshot(dsn), catalog, claims, drive_state(dsn)
+    return snapshot(dsn), catalog, claims, drive_state(dsn), calendar_history(dsn)
 
 
-def inspect_target(owner, valid, *, append_valid=True, source=False):
+def inspect_target(owner, valid, *, append_valid=True, source=False, v035_valid=True):
     # The column contract applies even when ordinary role repair is allowed.
     grants = "false" if source else "true"
     flags = sql(
         owner,
         f"PREPARE probe(boolean) AS {INSPECT}; EXECUTE probe({grants})",
     )
-    expected = ["t"] * 5 + ["t" if valid else "f", "t" if append_valid else "f"]
+    # Both versions protect occurrence execution. Only V036 also inspects
+    # the direct owner grant, the exact declaration and the getter.
+    expected = ["t"] * 4 + [
+        "t" if v035_valid else "f",
+        "t" if valid else "f",
+        "t" if append_valid else "f",
+    ]
     require(flags.splitlines()[-1].split("|") == expected, flags)
 
 
@@ -1509,12 +1756,14 @@ def standalone(owner, failure=None, *, source=GRANTS):
         )
 
 
-def reject_drift(dsn, owner, run, damage, repair, failure, *, upgraded, local=True):
+def reject_drift(
+    dsn, owner, run, damage, repair, failure, *, upgraded, local=True, v035_valid=True
+):
     sql(owner, damage)
     try:
         before = refusal_state(dsn, upgraded)
         if upgraded:
-            inspect_target(owner, False)
+            inspect_target(owner, False, v035_valid=v035_valid)
             for action in ("provision-roles", "provision-roles", "apply"):
                 run(action, failure=failure, current=True)
                 require(refusal_state(dsn, True) == before, (action, damage))
@@ -1900,6 +2149,7 @@ def exercise_replay_drift(dsn, owner, run):
         (BATCH, "DEFAULT NULL::uuid", "DEFAULT gen_random_uuid()"),
         (MAILBOX_QUERY, "DEFAULT 0", "DEFAULT 1"),
         (MAILBOX_DELTA, "DEFAULT '0'::text", "DEFAULT '1'::text"),
+        (OCCURRENCE, "DEFAULT false", "DEFAULT true"),
     ):
         saved = sql(owner, f"SELECT pg_get_functiondef('{signature}'::regprocedure)")
         for old, new in (
@@ -1918,6 +2168,19 @@ def exercise_replay_drift(dsn, owner, run):
                 upgraded=True,
             )
 
+    saved = sql(owner, f"SELECT pg_get_functiondef('{EVENT_GET}'::regprocedure)")
+    stale = saved.replace("END, v_free_busy_status)", "END, NULL)", 1)
+    require(stale != saved, "missing event override comparison")
+    reject_drift(
+        dsn,
+        owner,
+        run,
+        stale,
+        saved,
+        "V036 enrollment or retention definition drift",
+        upgraded=True,
+    )
+
     saved = sql(owner, f"SELECT pg_get_functiondef('{EMAIL_UPDATE}'::regprocedure)")
     stale = saved.replace("COALESCE(v_added_location, v_old_folder)", "v_old_folder", 1)
     require(stale != saved, "missing Archive Undo implementation")
@@ -1932,20 +2195,20 @@ def exercise_replay_drift(dsn, owner, run):
     )
 
 
-def exercise_batch_preflight(dsn, owner, run):
+def exercise_definer_preflight(dsn, owner, run, signature, diagnostic):
     # A pending apply checks every definer before entering the migration.
     # Exercise both SQL guards independently against the same damaged ACL.
-    sql(owner, f"GRANT EXECUTE ON FUNCTION {BATCH} TO PUBLIC")
+    sql(owner, f"GRANT EXECUTE ON FUNCTION {signature} TO PUBLIC")
     try:
         before = refusal_state(dsn, False)
-        run(failure=BATCH_PREFLIGHT_FAILURE, preflight=True)
-        require(refusal_state(dsn, False) == before, "AD preflight changed V035")
+        run(failure=diagnostic, preflight=True)
+        require(refusal_state(dsn, False) == before, "preflight changed V035")
         migration = ROOT / "sql/dbschema" / CATALOG[35][1]
         for source in (migration.read_text("utf-8"), GRANTS):
-            standalone(owner, f"{ACL_FAILURE} for {BATCH}", source=source)
-            require(refusal_state(dsn, False) == before, "AD ACL refusal changed V035")
+            standalone(owner, f"{ACL_FAILURE} for {signature}", source=source)
+            require(refusal_state(dsn, False) == before, "ACL refusal changed V035")
     finally:
-        sql(dsn, f"REVOKE EXECUTE ON FUNCTION {BATCH} FROM PUBLIC")
+        sql(dsn, f"REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC")
 
 
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
@@ -1954,6 +2217,10 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (BANK_IMPORT, "pg_monitor", False),
         ("public.erp_migration_mapping_guard()", "pg_monitor", False),
         (BATCH, "pg_monitor", False),
+        (EVENT_GET, "PUBLIC", False),
+        (EVENT_GET, "setjoin_worker", True),
+        (OCCURRENCE, "pg_monitor", False),
+        (OCCURRENCE, "setjoin_app", True),
         (EMAIL_UPDATE, "PUBLIC", False),
         (EMAIL_UPDATE, "setjoin_app", True),
         (MAILBOX_QUERY, "pg_monitor", False),
@@ -1972,11 +2239,15 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (EAS_APPLY, "pg_monitor", False),
     ]
     if not upgraded:
-        exercise_batch_preflight(dsn, owner, run)
+        exercise_definer_preflight(dsn, owner, run, BATCH, BATCH_PREFLIGHT_FAILURE)
+        exercise_definer_preflight(
+            dsn, owner, run, OCCURRENCE, OCCURRENCE_PREFLIGHT_FAILURE
+        )
     else:
         cases.extend(
             [
                 (BATCH, "PUBLIC", False),
+                (OCCURRENCE, "PUBLIC", False),
                 (LIVE, "PUBLIC", False),
                 (POLICY, "PUBLIC", False),
                 (POLICY, "pg_monitor", False),
@@ -2001,7 +2272,14 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
             grant += " WITH GRANT OPTION"
             revoke = "GRANT OPTION FOR " + revoke
         reject_drift(
-            dsn, owner, run, grant, "REVOKE " + revoke, ACL_FAILURE, upgraded=upgraded
+            dsn,
+            owner,
+            run,
+            grant,
+            "REVOKE " + revoke,
+            ACL_FAILURE,
+            upgraded=upgraded,
+            v035_valid=(fn, role) != (OCCURRENCE, "PUBLIC"),
         )
 
 
@@ -2686,10 +2964,10 @@ def rehearse(binary, dsn, owner, app, worker):
                 proc.returncode == 1 and failure in proc.stderr,
                 f"expected {action} refusal {failure} ({proc.returncode}) {proc.stderr}",
             )
-            if failure == BATCH_PREFLIGHT_FAILURE:
+            if failure in (BATCH_PREFLIGHT_FAILURE, OCCURRENCE_PREFLIGHT_FAILURE):
                 require(
                     proc.stderr.strip() == f"Error: {failure}",
-                    f"unexpected AD preflight diagnostic: {proc.stderr}",
+                    f"unexpected definer preflight diagnostic: {proc.stderr}",
                 )
             if failure == "(SQLSTATE 23505)":
                 require(ALLOCATION_INDEX in proc.stderr, "unexpected unique index")
@@ -2713,6 +2991,8 @@ def rehearse(binary, dsn, owner, app, worker):
     old_token = cached_root_query(app)
     history = seed_ad_history(worker)
     pending = seed_open_page(worker)
+    events = calendar_history(worker)
+    check_stored_moves(app, worker, events, upgraded=False)
     deliver_legacy_wipes(worker)
     before = snapshot(dsn)
     before_drive = drive_state(dsn)
@@ -2807,6 +3087,7 @@ def rehearse(binary, dsn, owner, app, worker):
     require(ad_evidence(worker) == history, "ledger rejection changed AD history")
     require(open_page_history(worker) == pending, "ledger rejection changed AD work")
     require(archive_history(worker) == archived, "ledger rejection changed Archive")
+    check_stored_moves(app, worker, events, upgraded=False)
     check_state(dsn, worker, upgraded=False)
     sql(
         owner,
@@ -2824,6 +3105,7 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_open_page(worker, pending)
     exercise_archive(app, worker, archived)
     exercise_batch_limits(worker, history)
+    events = exercise_calendar(app, worker, events)
     require(
         f"  applied {CATALOG[35][1]}\n" in output,
         "mailctl did not report the expected V036 apply",
@@ -2877,7 +3159,17 @@ def rehearse(binary, dsn, owner, app, worker):
         live_claim(worker) == checkpoint, "grant refusal changed a delivery checkpoint"
     )
     # Effective owner access through membership must not hide missing direct grants.
-    for function in (LIVE, COPY, POLICY, REFCOUNT, CHAT, EAS_APPLY, EAS_BOUND, BATCH):
+    for function in (
+        LIVE,
+        COPY,
+        POLICY,
+        REFCOUNT,
+        CHAT,
+        EAS_APPLY,
+        EAS_BOUND,
+        BATCH,
+        OCCURRENCE,
+    ):
         sql(owner, f"REVOKE EXECUTE ON FUNCTION {function} FROM setjoin_owner")
         require(
             sql(
@@ -2900,6 +3192,8 @@ def rehearse(binary, dsn, owner, app, worker):
         REVOKE EXECUTE ON FUNCTION {CONTACT}, {RECOVER}, {VANISHED} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {MAILBOX_QUERY}, {MAILBOX_DELTA} FROM setjoin_app, setjoin_worker;
         REVOKE EXECUTE ON FUNCTION {EMAIL_UPDATE} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {EVENT_GET} FROM setjoin_app, setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {OCCURRENCE} FROM setjoin_app;
         GRANT EXECUTE ON FUNCTION {BATCH} TO setjoin_app;
         GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY}, {CHAT}, {EAS_TRANSITION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EAS_BOUND}, {BANK_IMPORT} FROM setjoin_app;
@@ -2914,7 +3208,7 @@ def rehearse(binary, dsn, owner, app, worker):
         ALTER FUNCTION public.mail_vacation_reply(bigint,text,text) RESET app.smtp_vacation_creates;
     """,
     )
-    inspect_target(owner, False)
+    inspect_target(owner, False, v035_valid=False)
     stamps = "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
     installed = sql(dsn, stamps)
     for _ in range(2):
@@ -2925,6 +3219,8 @@ def rehearse(binary, dsn, owner, app, worker):
         exercise_ad_retry(worker, history)
         exercise_open_page(worker, pending)
         exercise_archive(app, worker, archived)
+        check_stored_moves(app, worker, events, upgraded=True)
+        replay_occurrence(app, worker, events)
         require(
             live_claim(worker) == checkpoint,
             "provisioning changed the live delivery checkpoint",
@@ -2952,18 +3248,20 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_recovery_journal(app)
     exercise_erp_contract(dsn, app)
     exercise_smtp_recipients(worker)
-    # Replay the three candidate source files, never the predecessor in
+    # Replay the candidate source files, never the predecessor in
     # REDUCERS_ROOT. Examine the private footer before repair can hide drift.
     for _ in range(2):
         for reducer in (
             "identity_source_batch_begin.sql",
             "jmap_mailbox.sql",
             "jmap_email.sql",
+            "jmap_calendar.sql",
+            "calendar_recurrence.sql",
         ):
             standalone(
                 owner, source=(ROOT / "sql/reducers" / reducer).read_text("utf-8")
             )
-        require(sql(owner, DEFINERS) == "t", "reload exposed the AD staging definer")
+        require(sql(owner, DEFINERS) == "t", "reload changed worker definer grants")
         run("provision-roles")
         inspect_target(owner, True)
         check_state(dsn, worker, upgraded=True)
@@ -2971,6 +3269,8 @@ def rehearse(binary, dsn, owner, app, worker):
         exercise_ad_retry(worker, history)
         exercise_open_page(worker, pending)
         exercise_archive(app, worker, archived)
+        check_stored_moves(app, worker, events, upgraded=True)
+        replay_occurrence(app, worker, events)
         require(sql(dsn, stamps) == installed, "reducer reload changed the ledger")
         require(snapshot(dsn) == with_claim, "reducer reload changed protected rows")
         require(live_claim(worker) == checkpoint, "reducer reload changed a live claim")

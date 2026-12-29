@@ -344,6 +344,10 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                     'd72a2aeedf9b87a978dc4c2b4c6a1adc9fae3a4a945469324fd0f192f1d4568b', 0),
                    ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)',
                     'c03fa35802192ee47b765dea47395f6c63bab95315c887cc6b40cfc716460ba7', 1),
+                   ('public.jmap_calendar_event_get(bigint,bigint[])',
+                    '435c3191b5f7e30155c0c4ae17007fbe4d3259f55228beff7ba8de54c723b395', 0),
+                   ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)',
+                    'a800f841174f9f2e49f71750c3d8369df77a31401af2408c45481a52a3cd76e0', 4),
                    ('public.jmap_email_set_update(bigint,jsonb)',
                     'ec30491d263dce4c3ed34b4907eb3d86d8a5d1b810b1330d9cd556fed4d705df', 0),
                    ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)',
@@ -360,10 +364,13 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                  LEFT JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure(wanted.signature)
                  WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
                     OR (p.proname IN ('identity_source_batch_begin','jmap_email_set_update',
+                                      'jmap_calendar_event_get','jmap_calendar_event_set_occurrence',
                                       'jmap_mailbox_query','jmap_mailbox_query_changes')
                         AND (p.proisstrict OR p.proretset OR p.prorettype<>'jsonb'::regtype
                              OR pg_catalog.pg_get_expr(p.proargdefaults,0) IS DISTINCT FROM CASE p.proname
                                WHEN 'identity_source_batch_begin' THEN 'NULL::uuid'
+                               WHEN 'jmap_calendar_event_get' THEN NULL::text
+                               WHEN 'jmap_calendar_event_set_occurrence' THEN '''{}''::jsonb, NULL::bigint, NULL::integer, false'
                                WHEN 'jmap_email_set_update' THEN NULL::text
                                WHEN 'jmap_mailbox_query' THEN 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'
                                WHEN 'jmap_mailbox_query_changes' THEN 'NULL::jsonb, NULL::jsonb, ''0''::text'
@@ -550,7 +557,9 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
     ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
+    ('public.jmap_calendar_event_get(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)', true, true, true, true, false, NULL),
     ('public.jmap_calendar_event_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
     ('public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_read_state(bigint)', true, true, false, false, false, NULL),
