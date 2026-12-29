@@ -137,6 +137,7 @@ describe('payroll run validation', () => {
 			{ tenantId: '\u200B' }, { companyId: 'company\u0000-a' }, { identityId: 'viewer\u202E-a' },
 			{ tenantId: 'tenant\u00AD-a' }, { identityId: 'viewer\u2062-a' },
 			{ companyId: 'company\u2063-a' }, { companyId: 'company\u206A-a' },
+			{ companyId: '\uFFFA' },
 			{ companyId: 'company\uD800-a' }, { identityId: 'viewer\uDC00-a' },
 			{ tenantId: 'tenant\u{E0020}-a' },
 			{ companyId: ' ' }, { identityId: ' ' }, { tenantId: '\u2800' }, { authGeneration: -1 },
@@ -263,6 +264,7 @@ describe('payroll run validation', () => {
 			'\u200B', '\u200D \u200C', '\u2800 \u200B\u2800', 'E-\u200B01', 'E-\uFEFF01', 'E-\n01', 'E-\u202E10',
 			'E-\u202801', 'E-\u202901', 'E-\u00AD01', 'E-\u206001', 'E-\u206101',
 			'E-\u206201', 'E-\u206301', 'E-\u206401', 'E-\u206501', 'E-\u206A01', 'E-\u206F01',
+			'E-\uFFF901', 'E-\uFFFA01', 'E-\uFFFB01',
 			'E-\u{E0001}01', 'E-\u{E0020}01', 'E-\u{E007F}01'
 		]) {
 			expect(validatePayrollRun(scope, { ...run, employees: [basic, { ...insured, employeeId }] }))
