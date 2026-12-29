@@ -423,9 +423,6 @@ impl CaNamedLocationCidrGuard {
         authorize: impl FnOnce(i64) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
         let floor = self.check(live, now, authorize)?;
-        if location_id <= 0 {
-            return Err(Denial::InvalidLocation);
-        }
         // Revalidate only when the floor tightens. An invalidated list
         // cannot become valid again without an authorized replacement.
         if floor != self.held_floor
@@ -437,6 +434,10 @@ impl CaNamedLocationCidrGuard {
         self.held_floor = floor;
         self.last_now = now;
 
+        // The selector does not determine whether the server limits apply.
+        if location_id <= 0 {
+            return Err(Denial::InvalidLocation);
+        }
         // Disjoint sorted ranges leave at most one possible match, the
         // last network starting at or before the canonical peer.
         let ip = peer.to_canonical();
@@ -822,6 +823,26 @@ mod tests {
             assert_eq!(g.install(LIVE, &[broad], 3, authorized), Err(InvalidCidr));
         }
         assert_eq!(g.match_peer(LIVE, 1, PEER, 2, authorized), Ok(()));
+    }
+
+    #[test]
+    fn invalid_location_does_not_discard_validated_limits() {
+        let mut g = guard();
+        assert_eq!(g.install(LIVE, &[SITE], 0, authorized), Ok(()));
+        let live = Live {
+            policy: Some(Policy {
+                min_ipv4_prefix: 32,
+                ..POLICY
+            }),
+            ..LIVE
+        };
+        assert_eq!(
+            g.match_peer(live, 0, PEER, 1, authorized),
+            Err(InvalidLocation)
+        );
+        assert_eq!(g.match_peer(LIVE, 1, PEER, 0, authorized), Err(InvalidClock));
+        assert_eq!(g.match_peer(LIVE, 1, PEER, 1, authorized), Err(NotTrusted));
+        assert_eq!(g.install(LIVE, &[SITE], 1, authorized), Err(InvalidCidr));
     }
 
     #[test]

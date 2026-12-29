@@ -127,6 +127,9 @@ impl DeviceTrustFloorGuard {
         {
             return Err(Denial::InvalidPolicy);
         }
+        // Retain the validated policy even if the proof's expiry overflows.
+        // Only an admitted proof can raise the floor beyond the policy minimum.
+        self.floor = self.floor.max(policy.min_os_version);
         let fresh_proof = match evidence.attestation {
             Some(proof) => {
                 let expires_at = proof
@@ -139,9 +142,6 @@ impl DeviceTrustFloorGuard {
             None => None,
         };
 
-        // A stronger policy sticks even if this device falls short. Only
-        // an admitted proof can raise the floor beyond the policy minimum.
-        self.floor = self.floor.max(policy.min_os_version);
         if matches!(evidence.state, DeviceState::Unknown) {
             return Err(Denial::UnknownState);
         }
@@ -397,7 +397,12 @@ mod tests {
             min_os_version: [16, 0, 0, 0],
             ..POLICY
         };
-        for attestation in [None, Some(PROOF)] {
+        let overflowing = Attestation {
+            attested_at: i64::MAX,
+            os_version: [u32::MAX; 4],
+            ..PROOF
+        };
+        for attestation in [None, Some(PROOF), Some(overflowing)] {
             let mut guard = guard();
             let evidence = DeviceEvidence {
                 attestation,
@@ -415,6 +420,12 @@ mod tests {
                 guard.evaluate(TARGET, renewed, POLICY, 161),
                 Err(Denial::BelowOsFloor)
             );
+            let compliant = active(Attestation {
+                attested_at: 161,
+                os_version: raised.min_os_version,
+                ..PROOF
+            });
+            assert_eq!(guard.evaluate(TARGET, compliant, POLICY, 161), Ok(()));
         }
     }
 

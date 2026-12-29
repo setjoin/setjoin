@@ -176,6 +176,16 @@ pub enum Why {
     Found(String),
 }
 
+// SELECT EXISTS always returns one boolean, even for an unknown account.
+fn why_user_exists(
+    result: Result<Vec<setjoin_pg::Row>, StatementFailure>,
+) -> Result<bool, StatementFailure> {
+    match result?.as_slice() {
+        [row] => row.try_get(0).map_err(bad),
+        _ => Err(invalid()),
+    }
+}
+
 /// `GET .../why-lookup`: resolves the user (numeric id first, then lower-cased email) and reads
 /// the window's rows.
 pub async fn why(
@@ -188,12 +198,11 @@ pub async fn why(
     let mut user_id = 0i64;
     if !user.is_empty() {
         if let Ok(id) = user.parse::<i64>() {
-            let found = factory
-                .run_admin_read_contract(admin, &sql::USER_EXISTS, &[&id])
-                .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-                .unwrap_or(false);
+            let found = why_user_exists(
+                factory
+                    .run_admin_read_contract(admin, &sql::USER_EXISTS, &[&id])
+                    .await,
+            )?;
             if !found {
                 return Ok(Why::NotFound);
             }
@@ -535,4 +544,20 @@ async fn time_to_first_policy(
         .map(|r| r.try_get::<_, Option<i64>>(0).map_err(bad))
         .transpose()
         .map(Option::flatten)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_why_lookup_preserves_read_errors_and_rejects_missing_results() {
+        let failure = StatementFailure {
+            sqlstate: Some("57014".into()),
+            ..invalid()
+        };
+        let error = why_user_exists(Err(failure)).unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("57014"));
+        assert!(why_user_exists(Ok(Vec::new())).is_err());
+    }
 }
