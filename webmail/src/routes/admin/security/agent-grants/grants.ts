@@ -1,5 +1,6 @@
 import type { AdminAgentGrantItem, AdminAgentGrantsResponse } from '$lib/admin/agentAccess';
 import { AGENT_SCOPE_GROUPS, isAgentScope, type AgentScopeGroupId } from '$lib/agent/scopes';
+import { parseAdminTimestamp } from '../../adminTimestamp';
 
 export type Grant = Pick<AdminAgentGrantItem,
 	'id' | 'clientId' | 'userId' | 'userEmail' | 'name' | 'scopes' | 'expiresAt'
@@ -22,7 +23,7 @@ function validRef(value: string) {
 }
 
 export function active(grant: Grant, now: number) {
-	return grant.revokedAt === null && validId(now) && Date.parse(grant.expiresAt) > now;
+	return grant.revokedAt === null && validId(now) && parseAdminTimestamp(grant.expiresAt) > now;
 }
 
 // Project only the fields displayed in this view. Never retain token metadata.
@@ -40,7 +41,7 @@ export function grantPage(data: AdminAgentGrantsResponse) {
 			typeof item.allowDelegatedMailboxes !== 'boolean' ||
 			!Number.isSafeInteger(item.pendingActionCount) || item.pendingActionCount < 0 ||
 			!Array.isArray(item.scopes) || !item.scopes.every(validRef) ||
-			typeof item.expiresAt !== 'string' || !Number.isFinite(Date.parse(item.expiresAt)) ||
+			!Number.isFinite(parseAdminTimestamp(item.expiresAt)) ||
 			item.revokedAt !== null) return null;
 		ids.add(item.id);
 		const { id, userId, userEmail, name, clientId, scopes, expiresAt,

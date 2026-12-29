@@ -310,6 +310,22 @@ describe('Exchange T52 assessment selection', () => {
     expect(await screen.findByText('Claim snapshot resolved')).toBeInTheDocument();
   });
 
+  it('keeps the historical run through an uncertain resolution and a failed retry read', async () => {
+    await mount();
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Run' }), { target: { value: '14' } });
+    api.resolve.mockRejectedValueOnce(new Error('Synthetic outage'));
+    api.runs.mockRejectedValueOnce(new Error('Run lookup failed'));
+    api.audit.mockResolvedValueOnce(auditFor(14));
+    await fireEvent.click(screen.getByRole('button', { name: 'Resolve claim snapshot' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(api.runs).toHaveBeenCalledTimes(2));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#14 · ready'));
+    await fireEvent.click(screen.getByRole('button', { name: 'View audit' }));
+    expect(api.audit.mock.calls[0]?.[0]).toBe(14);
+    expect(api.resolve).toHaveBeenCalledTimes(1);
+  });
+
   it('allows a retry after a rejected decision', async () => {
     api.decision.mockRejectedValueOnce(Object.assign(new Error('Synthetic rejection'), { status: 400 })).mockResolvedValueOnce({ run_id: 17, capability_id: 'EX-CALENDAR-VISIBILITY', outcome_mapping: 'native', decision: 'accepted' });
     await mount();

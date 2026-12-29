@@ -350,6 +350,33 @@ describe('chat compliance admin page', () => {
 		expect(trigger.closest('tr')).not.toHaveAttribute('role');
 	});
 
+	it('keeps Save locked after a late preview from a closed editor or a failed refresh', async () => {
+		const { fn, state } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Retention policies'));
+		await fireEvent.click(await view.findByLabelText('Edit'));
+		const pending = Promise.withResolvers<ReturnType<typeof jsonRes>>();
+		fn.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(view.getByText('Preview impact'));
+		await fireEvent.click(view.getByText('Cancel'));
+		await fireEvent.click(view.getByLabelText('Edit'));
+		const save = view.getByRole('button', { name: 'Save' });
+		const preview = view.getByRole('button', { name: 'Preview impact' });
+		expect(preview).toBeEnabled();
+		pending.resolve(jsonRes({ channels: [], totalMessages: 100, totalChannels: 2 }));
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(save).toBeDisabled();
+		await fireEvent.click(preview);
+		await waitFor(() => expect(save).toBeEnabled());
+		fn.mockResolvedValueOnce(jsonRes({}, 500));
+		await fireEvent.click(preview);
+		await waitFor(() => expect(preview).toBeEnabled());
+		expect(save).toBeDisabled();
+		expect(view.queryByText(/500 messages across 3 channels/)).toBeNull();
+		expect(state.updateBodies).toEqual([]);
+	});
+
 	it('a policy edit that shortens retention shows the re-arm warning and re-renders effectiveAt from the response', async () => {
 		const { fn } = makeFetchMock();
 		vi.stubGlobal('fetch', fn);

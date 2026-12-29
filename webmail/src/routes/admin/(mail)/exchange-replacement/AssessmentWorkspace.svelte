@@ -99,7 +99,10 @@
 			}
 			runId = keepRun ?? rows[0]?.id ?? null;
 		} catch (cause) {
-			if (current.stillCurrent() && !denied(cause)) failed = true;
+			if (current.stillCurrent() && !denied(cause)) {
+				runId = keepRun ?? null;
+				failed = true;
+			}
 		} finally {
 			if (current.stillCurrent()) loading = false;
 		}
@@ -256,7 +259,7 @@
 	{#if failed || error}
 		<div role="alert">
 			<span>{t('admin.assessment.' + (error || 'failed'))}</span>
-			{#if failed}<Button variant="secondary" onclick={() => load()}>{t('admin.assessment.retry')}</Button>{/if}
+			{#if failed}<Button variant="secondary" onclick={() => load(undefined, runId)}>{t('admin.assessment.retry')}</Button>{/if}
 		</div>
 	{/if}
 	{#key sequence}

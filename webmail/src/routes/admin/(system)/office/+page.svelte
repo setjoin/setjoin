@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { parseAdminId } from '../../adminId';
+	import { parseAdminTimestamp } from '../../adminTimestamp';
 	import {
 		adminFeatureSet,
 		adminOfficeActivateProvider,
@@ -56,7 +58,7 @@
 	let nextQualificationExpiry = $derived.by(() => {
 		let earliest: number | null = null;
 		for (const qualification of officeState?.qualifications ?? []) {
-			const expiresAt = Date.parse(qualification.expiresAt);
+			const expiresAt = parseAdminTimestamp(qualification.expiresAt);
 			if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) continue;
 			if (earliest === null || expiresAt < earliest) earliest = expiresAt;
 		}
@@ -175,8 +177,8 @@
 	async function qualify(): Promise<void> {
 		if (saving || !qualificationTarget) return;
 		const target = qualificationTarget;
-		const syntheticReceiptId = Number(receiptId);
-		if (!Number.isSafeInteger(syntheticReceiptId) || syntheticReceiptId <= 0 || !reason.trim()) {
+		const syntheticReceiptId = parseAdminId(receiptId);
+		if (syntheticReceiptId === null || !reason.trim()) {
 			mutationError = t('admin.office.receipt_required');
 			return;
 		}
@@ -343,7 +345,7 @@
 		if (active) {
 			if (active.status === 'failed') return { state: 'failed' };
 			if (active.status === 'expired') return { state: 'expired' };
-			const expiresAt = Date.parse(active.expiresAt);
+			const expiresAt = parseAdminTimestamp(active.expiresAt);
 			if (!Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 				return { state: 'expired' };
 			}
@@ -356,7 +358,7 @@
 		if (!latest) return { state: 'none' };
 		if (latest.status === 'failed') return { state: 'failed' };
 		if (latest.status === 'expired') return { state: 'expired' };
-		const expiresAt = Date.parse(latest.expiresAt);
+		const expiresAt = parseAdminTimestamp(latest.expiresAt);
 		if (!Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 			return { state: 'expired' };
 		}
@@ -389,7 +391,7 @@
 			}
 		}
 		const qualification = assessment.qualification;
-		const expiresAt = Date.parse(qualification.expiresAt);
+		const expiresAt = parseAdminTimestamp(qualification.expiresAt);
 		const stillEligible =
 			qualification.qualificationId === target.qualification.qualificationId &&
 			qualification.providerId === target.provider.providerId &&

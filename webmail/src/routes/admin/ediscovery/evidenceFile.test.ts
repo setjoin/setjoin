@@ -138,6 +138,14 @@ describe('deliverEvidenceFile', () => {
 		await expectNoDownload();
 	});
 
+	it('accepts a leap day in the custody timestamp and export filename', async () => {
+		const bytes = concatBytes(encoder.encode(custodyHeader().replace('2026-01-02', '2028-02-29')), payload);
+		const response = ok(bytes, { 'content-disposition': 'attachment; filename=ediscovery-20280229-000000.mbox' });
+		await deliverEvidenceFile(response, CASE_ID, SELECTION, new AbortController().signal, () => true);
+		expect(clickedAnchors).toHaveLength(1);
+		await waitFor(() => expect(revokeObjectURLMock).toHaveBeenCalledTimes(1));
+	});
+
 	it('rejects a non-MBOX media type without a download', async () => {
 		await expect(
 			deliverEvidenceFile(ok(fixtureBytes, { 'content-type': 'text/html' }), CASE_ID, SELECTION, new AbortController().signal, () => true),
@@ -276,6 +284,8 @@ describe('deliverEvidenceFile', () => {
 		}],
 		['an absent Content-Disposition', () => new Response(fixtureBytes, { status: 200, headers: { 'content-type': 'application/mbox' } })],
 		['a malformed Content-Disposition', () => ok(fixtureBytes, { 'content-disposition': 'attachment; filename' })],
+		['an impossible custody date', () => ok(concatBytes(encoder.encode(custodyHeader().replace('2026-01-02', '2026-02-29')), payload))],
+		['an impossible filename date', () => ok(fixtureBytes, { 'content-disposition': 'attachment; filename=ediscovery-20260431-000000.mbox' })],
 		['a non-accepted filename', () => ok(fixtureBytes, { 'content-disposition': 'attachment; filename=evidence-20260102-000000.mbox' })],
 	] as const)('rejects %s before handoff', async (_name, makeResponse) => {
 		const response = makeResponse();

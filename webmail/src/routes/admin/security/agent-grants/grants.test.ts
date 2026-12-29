@@ -102,6 +102,7 @@ describe('agent grant boundaries', () => {
 		for (const row of [
 			{ ...full, revokedAt: '2026-01-01T11:59:59Z' },
 			{ ...full, expiresAt: '2026-01-01T12:00:00Z' },
+			{ ...full, expiresAt: '2026-02-29T12:00:00Z' },
 			{ ...full, expiresAt: 'invalid' }
 		]) {
 			expect(reviewGrant(row, now, evidence)).toStrictEqual({
@@ -133,7 +134,7 @@ describe('admin review and immediate revocation', () => {
 		expect(grantPage({ ...page, total: 0 })).toBeNull();
 		for (const change of [
 			{ id: '../other' }, { userId: 0 }, { userEmail: '' }, { pendingActionCount: -1 },
-			{ revokedAt: item.createdAt }, { expiresAt: '' }, { scopes: [''] }
+			{ revokedAt: item.createdAt }, { expiresAt: '' }, { expiresAt: '2026-04-31T00:00:00Z' }, { scopes: [''] }
 		]) {
 			expect(grantPage({ ...page, grants: [{ ...item, ...change }] })).toBeNull();
 		}

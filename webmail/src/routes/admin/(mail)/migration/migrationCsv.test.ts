@@ -164,6 +164,26 @@ describe('T55-P2 CSV row classification', () => {
 		expect(preview.validEntries).toEqual([{ sourceEmail: 'a@x.test', targetEmail: 'b@x.test' }]);
 	});
 
+	it('counts quoted empty and whitespace fields as malformed rows, including at EOF', () => {
+		const preview = previewOf(validateCsv('source_email,target_email,password\n""\n   \n"  "', context()));
+		expect(preview.rows.map(row => [row.line, row.reason])).toEqual([[2, 'columns'], [4, 'columns']]);
+		expect(preview.counts.needsCorrection).toBe(2);
+	});
+
+	it('does not expose a shifted password as an address when the column count is wrong', () => {
+		const preview = previewOf(validateCsv('source_email,target_email,password\na@x.test,shifted-value', context()));
+		expect(preview.rows[0]).toMatchObject({ status: 'needsCorrection', reason: 'columns' });
+		expect(JSON.stringify(preview.rows)).not.toContain('shifted-value');
+		expect(preview.validEntries).toEqual([]);
+	});
+
+	it('preserves quoted CRLF and CR while counting physical lines only once', () => {
+		const input = 'source_email,target_email,password\r\na@x.test,b@x.test,"a\r\nb\rc"\r\nc@x.test,d@x.test,';
+		const preview = previewOf(validateCsv(input, context()));
+		expect(preview.validEntries[0].password).toBe('a\r\nb\rc');
+		expect(preview.rows.map(row => [row.line, row.reason])).toEqual([[2, null], [5, 'missing_password']]);
+	});
+
 	it('preserves the exact password field including surrounding spaces', () => {
 		const preview = previewOf(
 			validateCsv('source_email,target_email,password\na@x.test,b@x.test," pw "\n', context({ sourceType: 'ews', authMode: 'per_user' })),

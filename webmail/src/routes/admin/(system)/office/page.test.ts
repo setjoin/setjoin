@@ -202,6 +202,11 @@ describe("Office provider qualification UI", () => {
     await fireEvent.click(within(dialog).getByRole("button", { name: "Save configuration" }));
     await waitFor(() => expect(api.configure).toHaveBeenCalled());
     await fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
+    for (const value of ["17.0000000000000001", "0x11", "1e2"]) {
+      await fireEvent.input(within(dialog).getByLabelText("Synthetic save receipt ID"), { target: { value } });
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Run qualification" }));
+      expect(api.qualify).not.toHaveBeenCalled();
+    }
     await fireEvent.input(within(dialog).getByLabelText("Synthetic save receipt ID"), { target: { value: "17" } });
     await fireEvent.input(within(dialog).getByLabelText("Audit reason"), { target: { value: "accept synthetic save" } });
     await fireEvent.click(within(dialog).getByRole("button", { name: "Run qualification" }));
@@ -294,6 +299,12 @@ describe("Office provider qualification UI", () => {
     {
       label: "an expired passed qualification",
       qualification: { ...validQualification, expiresAt: "2020-01-01T00:00:00Z" },
+      activeQualificationId: qualificationId,
+      expected: "Expired",
+    },
+    {
+      label: "a qualification with an impossible expiry date",
+      qualification: { ...validQualification, expiresAt: "2099-02-29T00:00:00Z" },
       activeQualificationId: qualificationId,
       expected: "Expired",
     },

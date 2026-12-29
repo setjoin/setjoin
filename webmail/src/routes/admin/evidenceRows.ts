@@ -1,3 +1,5 @@
+import { parseAdminTimestamp } from './adminTimestamp';
+
 export type MailRow = { id: number; subject: string; from: string; mailbox: string; receivedAt: string };
 export type Criteria = { keywords: string; fromAddr?: string; dateFrom?: string; dateTo?: string };
 export type ActiveCase = { id: number; name: string };
@@ -38,7 +40,7 @@ export function readRows(value: unknown): MailRow[] {
 		const mailbox = row.mailbox;
 		const receivedAt = row.receivedAt;
 		if (!id(rowId) || !text(subject) || !text(from) || !text(mailbox) || !text(receivedAt)) fail();
-		if (!mailbox.trim() || !receivedAt.trim() || !Number.isFinite(Date.parse(receivedAt))) fail();
+		if (!mailbox.trim() || !Number.isFinite(parseAdminTimestamp(receivedAt))) fail();
 		if (seen.has(rowId)) fail();
 		seen.add(rowId);
 		rows.push({ id: rowId, subject, from, mailbox, receivedAt });
