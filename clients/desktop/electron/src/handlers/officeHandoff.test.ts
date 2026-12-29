@@ -254,10 +254,87 @@ describe("OfficeHandoff", () => {
 		recovery.settle.mockRejectedValueOnce(new Error("denied"));
 		await expect(handoff.run()).rejects.toThrow(/^Office handoff cleanup failed$/);
 		await handoff.dispose();
+		expect(handoff.needsCleanup).toBe(false);
 		const [op] = recovery.save.mock.calls[0];
 		expect(recovery.settle.mock.calls).toEqual([[op], [op]]);
 		expect(upload).toHaveBeenCalledOnce();
 		expect(cleanup).toEqual(["wipe", "unlock"]);
+		expect(recovery.purge).not.toHaveBeenCalled();
+	});
+
+	// Under clients/DOX.md (Offline Office recovery), a receipt settles one
+	// operation and document revocation must also remove its other pending edits.
+	it.each(["pending", "completed", "settle failed", "purge failed"] as const)(
+		"drains the document purge when revocation joins a settlement retry (%s)",
+		async (scenario) => {
+			const { handoff, recovery, upload, cleanup } = fixture();
+			recovery.settle.mockRejectedValueOnce(new Error("private adapter detail"));
+			await expect(handoff.run()).rejects.toThrow(/^Office handoff cleanup failed$/);
+			expect(handoff.needsCleanup).toBe(true);
+
+			const entered = gate();
+			const settle = gate();
+			const purge = gate();
+			recovery.settle.mockImplementationOnce(() => {
+				entered.release();
+				return scenario === "settle failed" ? settle.wait.then(fail) : settle.wait;
+			});
+			recovery.purge.mockImplementationOnce(() =>
+				scenario === "purge failed" ? purge.wait.then(fail) : purge.wait,
+			);
+			const finished = vi.fn();
+			const closing = handoff.dispose().finally(finished);
+			await entered.wait;
+			// Queue behind the settlement continuation but before the shared retry exits.
+			const revoking =
+				scenario === "completed" ? settle.wait.then(() => handoff.revoke()) : handoff.revoke();
+			const joined = Promise.allSettled([closing, revoking.finally(finished)]);
+			expect(recovery.purge).not.toHaveBeenCalled();
+			settle.release();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(finished).not.toHaveBeenCalled();
+			expect(handoff.state).toBe("Revoked");
+			expect(handoff.needsCleanup).toBe(true);
+			expect(recovery.purge).toHaveBeenCalledExactlyOnceWith(scope);
+			purge.release();
+
+			const expected =
+				scenario === "settle failed" || scenario === "purge failed"
+					? { status: "rejected", reason: new Error("Office handoff cleanup failed") }
+					: { status: "fulfilled", value: undefined };
+			expect(await joined).toEqual([expected, expected]);
+			expect(handoff.needsCleanup).toBe(scenario === "purge failed");
+			await Promise.all([handoff.dispose(), handoff.revoke(), handoff.revoke()]);
+			expect(handoff.needsCleanup).toBe(false);
+			expect(handoff.state).toBe("Revoked");
+			expect(recovery.purge.mock.calls).toEqual(
+				scenario === "purge failed" ? [[scope], [scope]] : [[scope]],
+			);
+			const [op] = recovery.save.mock.calls[0];
+			expect(recovery.settle.mock.calls).toEqual([[op], [op]]);
+			expect(recovery.save).toHaveBeenCalledOnce();
+			expect(upload).toHaveBeenCalledOnce();
+			expect(cleanup).toEqual(["wipe", "unlock"]);
+		},
+	);
+
+	it("retains an unconfirmed edit through concurrent retries of ordinary shutdown", async () => {
+		const { handoff, deps, recovery, upload } = fixture();
+		let snapshot: Buffer | undefined;
+		recovery.save.mockImplementation(async (_, bytes) => {
+			snapshot = Buffer.from(bytes);
+		});
+		upload.mockResolvedValueOnce("Unconfirmed");
+		const unlock = vi.spyOn(deps, "unlock").mockRejectedValueOnce(new Error("busy"));
+		await expect(handoff.run()).rejects.toThrow(/^Office handoff cleanup failed$/);
+		expect(handoff.needsCleanup).toBe(true);
+		await Promise.all([handoff.dispose(), handoff.dispose()]);
+		expect(handoff.needsCleanup).toBe(false);
+		expect(unlock).toHaveBeenCalledTimes(2);
+		expect(recovery.save).toHaveBeenCalledOnce();
+		expect(snapshot).toEqual(Buffer.from("edited"));
+		expect(upload).toHaveBeenCalledOnce();
+		expect(recovery.settle).not.toHaveBeenCalled();
 		expect(recovery.purge).not.toHaveBeenCalled();
 	});
 

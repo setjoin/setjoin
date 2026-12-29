@@ -146,13 +146,16 @@ export class OfficeHandoff {
 
 	async #drain() {
 		if (!this.#finished) await this.#running;
-		if (!this.needsCleanup) return;
-		this.#retry ??= Promise.resolve()
-			.then(() => this.#cleanup(true))
-			.finally(() => {
-				this.#retry = undefined;
-			});
-		await this.#retry;
+		// Revocation can add a purge as a shared retry finishes. Every waiter
+		// must recheck after success. Failures still require an explicit retry.
+		while (this.needsCleanup) {
+			this.#retry ??= Promise.resolve()
+				.then(() => this.#cleanup(true))
+				.finally(() => {
+					this.#retry = undefined;
+				});
+			await this.#retry;
+		}
 	}
 
 	async #execute(): Promise<TransferOutcome> {
@@ -312,13 +315,20 @@ export class OfficeHandoff {
 			failed = true;
 		}
 		try {
+			if (!this.#purge && this.#confirmed) {
+				await this.#deps.recovery.settle(this.#confirmed);
+				this.#confirmed = undefined;
+			}
+		} catch {
+			failed = true;
+		}
+		// A denial during settlement requires a document purge even if settlement failed.
+		try {
 			if (this.#purge) {
 				await this.#deps.recovery.purge(this.scope);
 				this.#purge = false;
-			} else if (this.#confirmed) {
-				await this.#deps.recovery.settle(this.#confirmed);
+				this.#confirmed = undefined;
 			}
-			this.#confirmed = undefined;
 		} catch {
 			failed = true;
 		}
