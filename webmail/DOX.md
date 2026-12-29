@@ -362,6 +362,14 @@ teardown, audit persistence and isolated Teams comparison remain pending.
 
 ### App shell (`src/routes/+layout.svelte`)
 
+The signed-in shell loads the [navigation drawer, command palette, keyboard
+shortcuts and welcome tour](src/lib/components/shellOverlays.ts) together.
+Public login skips this import. The rail, topbar, quick commands and route
+render independently. If a user opens a dialog while the import is pending,
+the shared dialog keeps focus and accepts Escape. Import failure offers
+Retry. Leaving the shell clears pending requests. Guest restrictions still
+apply when the views mount. See the [layout tests](src/routes/layout.test.ts).
+
 On an authenticated guest visit to exactly `/meet`, keep the requested link
 while session discovery is pending. Mount the route child only when the existing
 guest app list includes Meet. Denied or unresolved access after discovery uses

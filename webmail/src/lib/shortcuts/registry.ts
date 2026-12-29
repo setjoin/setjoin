@@ -3,32 +3,19 @@
  * Mail, and Meet shortcuts. Consumed by CommandPalette and KeyboardShortcutsDialog.
  */
 
-export type ShortcutCategory = 'global' | 'mail' | 'meet';
+import {
+	COMMAND_PALETTE_SHORTCUT, formatShortcut, isApplePlatform, type ShortcutCategory, type ShortcutDef,
+} from './format';
 
-export interface ShortcutDef {
-	id: string;
-	category: ShortcutCategory;
-	/** Primary key token matching KeyboardEvent.key (or display token). */
-	key: string;
-	/** True when the shortcut uses Cmd on Apple platforms and Ctrl elsewhere. */
-	mod?: boolean;
-	/** Optional multiple key caps for paired navigation shortcuts (e.g. arrows). */
-	keys?: readonly string[];
-	/** Translation key describing the action. */
-	labelKey: string;
-}
+export {
+	formatShortcut, formatShortcutParts, isApplePlatform, type ShortcutCategory, type ShortcutDef,
+} from './format';
 
 export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = ['global', 'mail', 'meet'];
 
 export const SHORTCUT_REGISTRY: readonly ShortcutDef[] = [
 	// ── Global ──
-	{
-		id: 'global.command_palette',
-		category: 'global',
-		key: 'k',
-		mod: true,
-		labelKey: 'shortcuts.global.command_palette',
-	},
+	COMMAND_PALETTE_SHORTCUT,
 	{
 		id: 'global.shortcuts',
 		category: 'global',
@@ -147,46 +134,6 @@ export const SHORTCUT_REGISTRY: readonly ShortcutDef[] = [
 ];
 
 const SHORTCUT_BY_ID = new Map(SHORTCUT_REGISTRY.map((s) => [s.id, s]));
-
-/** Detect whether the current host uses Apple Command (⌘) modifier conventions. */
-export function isApplePlatform(
-	nav: Pick<Navigator, 'platform' | 'userAgent'> | null | undefined =
-		typeof navigator !== 'undefined' ? navigator : null
-): boolean {
-	if (!nav) return false;
-	const platform = (nav.platform ?? '').toUpperCase();
-	if (platform.includes('MAC') || platform.includes('IPHONE') || platform.includes('IPAD') || platform.includes('IPOD')) {
-		return true;
-	}
-	return /Mac|iPhone|iPad|iPod/i.test(nav.userAgent ?? '');
-}
-
-function displayKeyToken(key: string): string {
-	return key.length === 1 ? key.toUpperCase() : key;
-}
-
-/** Return individual display key-cap tokens for a shortcut definition. */
-export function formatShortcutParts(
-	def: Pick<ShortcutDef, 'key' | 'mod' | 'keys'>,
-	apple: boolean = isApplePlatform()
-): string[] {
-	if (def.keys && def.keys.length > 0) {
-		return [...def.keys];
-	}
-	const keyToken = displayKeyToken(def.key);
-	if (def.mod) {
-		return [apple ? `⌘${keyToken}` : `Ctrl+${keyToken}`];
-	}
-	return [keyToken];
-}
-
-/** Format a shortcut definition into a compact human-readable label. */
-export function formatShortcut(
-	def: Pick<ShortcutDef, 'key' | 'mod' | 'keys'>,
-	apple: boolean = isApplePlatform()
-): string {
-	return formatShortcutParts(def, apple).join(' / ');
-}
 
 /** Format a registered shortcut by id, returning '' if not found. */
 export function formatShortcutById(id: string, apple: boolean = isApplePlatform()): string {

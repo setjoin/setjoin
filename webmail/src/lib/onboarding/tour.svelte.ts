@@ -1,8 +1,8 @@
-// Welcome-tour persistence, request signal, and one per-host run controller.
+// Welcome-tour persistence and one per-host run controller.
 // DOM-free so state transitions unit-test by direct calls.
-// Do not mutate `tourRequest` from outside — use requestTour()/consumeRequest().
 
 import type { TourStep } from './steps';
+export { consumeRequest, requestTour, shouldAutoRequestTour, tourRequest } from './request.svelte';
 
 const SEEN_PREFIX = 'sj-welcome-tour:';
 
@@ -38,28 +38,9 @@ export type TourPhase =
 	| 'skipped'
 	| 'failed-safe';
 
-export const tourRequest = $state<{
-	pending: boolean;
-	force: boolean;
-	trigger: HTMLElement | null;
-}>({ pending: false, force: false, trigger: null });
-
 // Compatibility signal for shell observers and existing tests. It no longer
 // makes the application inert; the per-host controller is authoritative.
 export const tourUi = $state<{ active: boolean }>({ active: false });
-
-export function requestTour(force = false): void {
-	tourRequest.force = force;
-	tourRequest.trigger =
-		force && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-			? document.activeElement
-			: null;
-	tourRequest.pending = true;
-}
-
-export function consumeRequest(): void {
-	tourRequest.pending = false;
-}
 
 export interface TourRunState {
 	phase: TourPhase;
@@ -203,20 +184,4 @@ export function createTourRun(
 		},
 	};
 	return controller;
-}
-
-export function shouldAutoRequestTour(o: {
-	authInitializing: boolean;
-	authenticated: boolean;
-	pathname: string;
-	email: string | undefined;
-	alreadyRequested: boolean;
-}): boolean {
-	return (
-		!o.alreadyRequested &&
-		!o.authInitializing &&
-		o.authenticated &&
-		o.pathname.startsWith('/inbox') &&
-		!!o.email
-	);
 }
