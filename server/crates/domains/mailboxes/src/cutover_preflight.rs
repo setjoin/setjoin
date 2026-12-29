@@ -79,6 +79,7 @@ pub fn evaluate(mut input: Preflight<'_>) -> PreflightReport {
     if let Err(error) = input.shadow.transition(epoch, Transition::Cutover) {
         blockers.insert(match error {
             MigrationError::SyncIncomplete => Blocker::FoldersNotCaughtUp,
+            MigrationError::MeetingMismatch => Blocker::UnexplainedLoss,
             MigrationError::EpochOverflow | MigrationError::StaleEpoch => {
                 Blocker::InvalidAuthorityEpoch
             }
@@ -128,7 +129,7 @@ pub fn evaluate(mut input: Preflight<'_>) -> PreflightReport {
 mod tests {
     use super::*;
     use crate::{
-        migration_shadow::{SyncPage, Tombstone, Watermark},
+        migration_shadow::{RecurringMeeting, SeriesIdentity, SyncPage, Tombstone, Watermark},
         permission_migrator::{map_permissions, ExchangePermission},
         three_way_reconcile::{reconcile, EntityKey, Entry},
         write_fence::Approver,
@@ -298,6 +299,28 @@ mod tests {
             input.shadow.stage_page("second", &from, next).unwrap();
             blocked(input, Blocker::FoldersNotCaughtUp);
         }
+    }
+
+    #[test]
+    fn unresolved_meeting_in_shadow_reports_reconciliation_loss() {
+        let evidence = Evidence::signed();
+        let mut input = evidence.input();
+        let meeting = RecurringMeeting {
+            master: SeriesIdentity {
+                uid: "series",
+                global_object_id: &[],
+            },
+            original_starts: &[],
+            recurrence_ids: &[],
+            exdates: &[],
+        };
+        assert_eq!(
+            input
+                .shadow
+                .reconcile_meeting("first", "series", &meeting, &meeting),
+            Err(MigrationError::MeetingMismatch)
+        );
+        blocked(input, Blocker::UnexplainedLoss);
     }
 
     #[test]

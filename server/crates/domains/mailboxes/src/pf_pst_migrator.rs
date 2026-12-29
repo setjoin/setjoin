@@ -484,9 +484,17 @@ fn bare_smtp(address: &str) -> bool {
 fn normalized(field: MailField, value: &str) -> String {
     let key = value.trim().to_lowercase();
     if field == MailField::Address {
-        if let Some(address) = key.strip_prefix("smtp:") {
-            return address.trim().to_owned();
+        let address = key.strip_prefix("smtp:").unwrap_or(&key).trim();
+        if address.starts_with('"') && !address.contains(':') {
+            if let Some(decoded) = setjoin_mime::parse_address(address.as_bytes())
+                .ok()
+                .filter(|parsed| parsed.name.is_empty())
+                .and_then(|parsed| String::from_utf8(parsed.address).ok())
+            {
+                return decoded;
+            }
         }
+        return address.to_owned();
     }
     key
 }
@@ -734,6 +742,35 @@ mod tests {
         let result = plan(&inventory, 1);
         assert!(result.is_ready());
         assert_eq!(result.folders[0].folder.mail.as_ref(), Some(&identity));
+    }
+
+    #[test]
+    fn quoted_smtp_local_cannot_bypass_a_reserved_address() {
+        for (primary, reserved) in [
+            ("\"Team\"@example.org", "SMTP:team@example.org"),
+            ("team@example.org", "smtp:\"Team\"@example.org"),
+        ] {
+            let inventory = Inventory {
+                folders: vec![PublicFolder {
+                    mail: Some(mail("team", primary, &[])),
+                    ..folder("a", None, 1)
+                }],
+                reserved_addresses: vec![reserved.into()],
+                mailboxes: vec![mailbox(1, 1, 0)],
+                ..Inventory::default()
+            };
+            let result = plan(&inventory, 1);
+            assert!(!result.is_ready());
+            assert_eq!(
+                result.remediation,
+                [Remediation::MailConflict {
+                    field: MailField::Address,
+                    normalized: "team@example.org".into(),
+                    folders: vec!["a"],
+                    reserved: true,
+                }]
+            );
+        }
     }
 
     #[test]
