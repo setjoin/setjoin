@@ -122,9 +122,9 @@ impl<'a> Call<'a> {
             "title":title,"status":"needs-action","priority":0,"categories":[],"checklist":[],
             "jmap_state":n,"sort_order":n,"created_at":timestamp,"updated_at":timestamp});
         if self.case.name == "task-set-offsets" {
-            fields["start_at"] = json!("2030-02-02T00:00:00+00:00");
-            fields["due_at"] = json!("2030-02-02T02:00:00+00:00");
-            fields["reminder_at"] = json!("2030-02-02T01:00:00+00:00");
+            fields["start_at"] = json!("2019-02-02T00:00:00+00:00");
+            fields["due_at"] = json!("2019-02-02T02:00:00+00:00");
+            fields["reminder_at"] = json!("2019-02-02T01:00:00+00:00");
         }
         e.insert("tasks", json!({"id":id}), fields)?;
         let state = e.journal(mailbox, "Task", id, "created", None)?;

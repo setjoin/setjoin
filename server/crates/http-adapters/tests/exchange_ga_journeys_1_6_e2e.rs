@@ -1139,11 +1139,12 @@ async fn calendar(lab: &Lab, attendee: &fixture::Account, email: &str) {
         "authenticatedSender": lab.email})
     .to_string();
     let mut created = None;
+    // Both iTIP messages describe the same Monday, 10:00–10:30 UTC.
     for (method, sequence, status) in [("REQUEST", 0, "confirmed"), ("CANCEL", 1, "cancelled")] {
         let ics = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\n\
             BEGIN:VEVENT\r\nUID:lab-meeting\r\nSEQUENCE:{sequence}\r\n\
-            SUMMARY:Review\r\nDTSTART:20300107T100000Z\r\nDTEND:20300107T103000Z\r\n\
+            SUMMARY:Review\r\nDTSTART:20190107T100000Z\r\nDTEND:20190107T103000Z\r\n\
             ORGANIZER:mailto:{}\r\nATTENDEE:mailto:{email}\r\nSTATUS:{}\r\n\
             END:VEVENT\r\nEND:VCALENDAR\r\n",
             lab.email,
@@ -1163,13 +1164,20 @@ async fn calendar(lab: &Lab, attendee: &fixture::Account, email: &str) {
         assert_eq!(event.uid, "lab-meeting");
         assert_eq!(event.sequence, sequence);
         assert_eq!(event.status, status);
+        let start = jiff::Timestamp::from_second(event.start.unwrap())
+            .unwrap()
+            .to_string();
+        let end = jiff::Timestamp::from_second(event.end.unwrap())
+            .unwrap()
+            .to_string();
+        assert_eq!(start, "2019-01-07T10:00:00Z");
+        assert_eq!(end, "2019-01-07T10:30:00Z");
         assert_eq!(event.migration["organizer_email"], lab.email);
         assert_eq!(event.attendees[0]["email"], email);
         if action == "REQUEST" {
             let payload = json!({
                 "uid": event.uid, "sequence": event.sequence, "title": event.title,
-                "start": jiff::Timestamp::from_second(event.start.unwrap()).unwrap().to_string(),
-                "end": jiff::Timestamp::from_second(event.end.unwrap()).unwrap().to_string(),
+                "start": start, "end": end,
                 "timeZone":"UTC", "status":event.status,
                 "organizerEmail": lab.email, "attendees":event.attendees,
             })

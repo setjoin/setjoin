@@ -263,11 +263,12 @@ fn explicit_denial_and_mailbox_grants_require_a_valid_complete_acl() {
 const TARGET: &str = "<t:Mailbox><t:Address>owner@example.test</t:Address></t:Mailbox>";
 
 fn scheduled(internal: &str, external: &str) -> String {
+    // One nanosecond on a Tuesday leap day, with different fractional widths.
     soap(&format!(
         "<m:SetUserOofSettingsRequest>{TARGET}<t:UserOofSettings>\
          <t:OofState>Scheduled</t:OofState><t:ExternalAudience>Known</t:ExternalAudience>\
-         <t:Duration><t:StartTime>2028-02-29T12:00:00.1Z</t:StartTime>\
-         <t:EndTime>2028-02-29T12:00:00.100000001Z</t:EndTime></t:Duration>\
+         <t:Duration><t:StartTime>1972-02-29T12:00:00.1Z</t:StartTime>\
+         <t:EndTime>1972-02-29T12:00:00.100000001Z</t:EndTime></t:Duration>\
          <t:InternalReply><t:Message>{internal}</t:Message></t:InternalReply>\
          <t:ExternalReply><t:Message>{external}</t:Message></t:ExternalReply>\
          </t:UserOofSettings></m:SetUserOofSettingsRequest>"
@@ -286,6 +287,13 @@ fn oof_counts_each_utf8_reply_before_escaping_and_rechecks_stored_values() {
         panic!("expected a scheduled Set request");
     };
     assert_eq!(mailbox, "owner@example.test");
+    assert_eq!(
+        settings.duration,
+        Some(oof::Duration {
+            start: "1972-02-29T12:00:00.1Z",
+            end: "1972-02-29T12:00:00.100000001Z",
+        })
+    );
     let ack = oof::encode_set_response();
     assert_eq!(
         response_codes(&ack, Operation::SetUserOofSettings),

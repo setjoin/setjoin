@@ -1260,13 +1260,15 @@ mod basic_tests {
             ).await?;
             let (sub, cal) = (created.get::<_,i64>(0), created.get::<_,i64>(1));
             let href = format!("/caldav/{cal}/weekly.ics");
+            // December 2015 has four Mondays starting on the 7th. Only the
+            // second occurrence moves, to Wednesday the 23rd.
             let series = r#"[{
                 "uid":"weekly","title":"Master","timeZone":"UTC","recurrenceRule":"FREQ=WEEKLY;COUNT=4",
-                "start":"2026-12-07T09:00:00Z","end":"2026-12-07T10:00:00Z",
-                "exdates":["2026-12-28T09:00:00Z"],
-                "detached":[{"uid":"weekly","title":"Moved","timeZone":"UTC","recurrenceId":"2026-12-14T09:00:00Z",
-                             "start":"2026-12-23T09:00:00Z","end":"2026-12-23T10:00:00Z"},
-                            {"uid":"weekly","recurrenceId":"2026-12-21T09:00:00Z","status":"cancelled"}]
+                "start":"2015-12-07T09:00:00Z","end":"2015-12-07T10:00:00Z",
+                "exdates":["2015-12-28T09:00:00Z"],
+                "detached":[{"uid":"weekly","title":"Moved","timeZone":"UTC","recurrenceId":"2015-12-14T09:00:00Z",
+                             "start":"2015-12-23T09:00:00Z","end":"2015-12-23T10:00:00Z"},
+                            {"uid":"weekly","recurrenceId":"2015-12-21T09:00:00Z","status":"cancelled"}]
             }]"#;
             let refresh = "SELECT calendar_subscription_refresh($1,$2,$3::text::jsonb)";
             owner.query_one(refresh, &[&sub, &cal, &series]).await?;
@@ -1275,10 +1277,10 @@ mod basic_tests {
             let original = headers["etag"].to_str()?.to_owned();
             assert!(original.len() > 2 && original.starts_with('"') && original.ends_with('"'));
             assert_eq!(data.matches("BEGIN:VEVENT").count(), 2);
-            assert!(data.contains("RECURRENCE-ID:20261214T090000Z"));
-            assert!(data.contains("DTSTART:20261223T090000Z"));
-            assert!(data.contains("EXDATE:20261221T090000Z"));
-            assert!(data.contains("EXDATE:20261228T090000Z"));
+            assert!(data.contains("RECURRENCE-ID:20151214T090000Z"));
+            assert!(data.contains("DTSTART:20151223T090000Z"));
+            assert!(data.contains("EXDATE:20151221T090000Z"));
+            assert!(data.contains("EXDATE:20151228T090000Z"));
 
             let changed = series.replace("Moved", "Changed");
             owner.query_one(refresh, &[&sub, &cal, &changed]).await?;
@@ -1297,12 +1299,12 @@ mod basic_tests {
                 call("REPORT", format!("/caldav/{cal}/"), body, None)
             };
             for (attrs, want) in [
-                (r#"start="20261208T000000Z""#,403),
-                (r#"end="20261230T000000Z""#,403),
-                (r#"start="" end="20261230T000000Z""#,400),
-                (r#"start="20261301T000000Z" end="20261230T000000Z""#,400),
-                (r#"start="20261230T000000Z" end="20261230T000000Z""#,400),
-                (r#"start="20261230T000000Z" end="20261201T000000Z""#,400),
+                (r#"start="20151208T000000Z""#,403),
+                (r#"end="20151230T000000Z""#,403),
+                (r#"start="" end="20151230T000000Z""#,400),
+                (r#"start="20151301T000000Z" end="20151230T000000Z""#,400),
+                (r#"start="20151230T000000Z" end="20151230T000000Z""#,400),
+                (r#"start="20151230T000000Z" end="20151201T000000Z""#,400),
                 ("",400),
             ] {
                 let (status, _, body) = report(attrs).await?;
@@ -1313,7 +1315,7 @@ mod basic_tests {
                 }
             }
             for day in [14,21,23,28] {
-                let attrs = format!(r#"start="202612{day}T000000Z" end="202612{day}T235959Z""#);
+                let attrs = format!(r#"start="201512{day}T000000Z" end="201512{day}T235959Z""#);
                 let (status, _, body) = report(&attrs).await?;
                 assert_eq!(status, 207, "{body}");
                 assert_eq!(body.matches("weekly.ics").count(), usize::from(day == 23), "{body}");
