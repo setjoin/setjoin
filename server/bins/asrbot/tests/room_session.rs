@@ -86,6 +86,49 @@ async fn mismatched_room_ends_before_negotiation_or_recognition() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_leave_before_the_first_offer_gets_a_client_leave() {
+    use futures_util::{SinkExt, StreamExt};
+    use prost::Message as _;
+    use setjoin_asrbot::lk_proto as lk;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let sessions = Sessions::with_parts(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        1,
+        Arc::new(Client::new("invalid")),
+        loopback_options(),
+    );
+    let peer = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let join = serde_json::json!({"join": {
+            "room": {"name": "meeting-1"},
+            "participant": {"sid": "PA_bot"},
+            "subscriberPrimary": true
+        }});
+        socket.send(Message::text(join.to_string())).await.unwrap();
+        socket.send(Message::text(r#"{"leave":{}}"#)).await.unwrap();
+        let reply = socket.next().await.unwrap().unwrap().into_data();
+        assert!(matches!(
+            lk::SignalRequest::decode(reply).unwrap().message,
+            Some(lk::signal_request::Message::Leave(leave))
+                if leave.reason == lk::DisconnectReason::ClientInitiated as i32
+        ));
+    };
+    let run = sessions.run(
+        CancellationToken::new(),
+        "meeting-1".into(),
+        "room-token".into(),
+    );
+    tokio::time::timeout(CONNECT_TIMEOUT, async { tokio::join!(peer, run) })
+        .await
+        .expect("server Leave must end the join without waiting for a peer connection");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
     assert_media_stopped(None).await;
 }
@@ -103,6 +146,14 @@ async fn a_second_signal_cannot_overwrite_a_server_leave() {
     let message = tokio_tungstenite::tungstenite::Message::text(
         r#"{"leave":{"reason":"PARTICIPANT_REMOVED"},"update":{"participants":[]}}"#,
     );
+    assert_media_stopped(Some(message)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_update_cannot_overwrite_a_server_leave() {
+    // Leave(reason = PARTICIPANT_REMOVED) followed by an empty Update in one frame.
+    let frame = vec![0x42_u8, 2, 0x10, 4, 0x2a, 0];
+    let message = tokio_tungstenite::tungstenite::Message::binary(frame);
     assert_media_stopped(Some(message)).await;
 }
 
