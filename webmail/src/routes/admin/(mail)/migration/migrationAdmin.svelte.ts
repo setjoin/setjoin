@@ -349,10 +349,15 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		return isSupportedImapTlsMode(forms.imap.tlsMode);
 	}
 
+	function ewsUsername(): string {
+		const { domain, user } = forms.ews;
+		return domain ? `${domain}\\${user}` : user;
+	}
+
 	function ewsPayload() {
 		return {
 			serverURL: forms.ews.url,
-			username: `${forms.ews.domain}\\${forms.ews.user}`,
+			username: ewsUsername(),
 			password: forms.ews.password,
 			authMode: forms.authMode,
 			insecureSkipVerify: false,
@@ -823,7 +828,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			payload.tls_mode = forms.imap.tlsMode;
 		} else if (key === 'ews') {
 			payload.ews_url = forms.ews.url;
-			payload.ews_username = `${forms.ews.domain}\\${forms.ews.user}`;
+			payload.ews_username = ewsUsername();
 			payload.ews_password = forms.ews.password;
 		}
 		return payload;
@@ -1024,6 +1029,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 
 	return {
 		setAuthMode,
+		ewsUsername,
 		get ewsStartBlocked() { return ewsStartBlocked; },
 		get targetAuthMode() { return targetAuthMode; },
 		get needsPassword() { return needsPassword; },

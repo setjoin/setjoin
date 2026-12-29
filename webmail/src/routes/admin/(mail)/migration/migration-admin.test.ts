@@ -74,16 +74,22 @@ describe('admin migration workflows', () => {
 		expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), 'migration-template.csv');
 	});
 
-	it('configures EWS per-user credentials, adds a bounded target, and starts migration', async () => {
+	it.each(['CORP\\svc', 'svc@example.test'])('preserves EWS username %s through connection test, save and per-user migration', async (username) => {
 		await renderPage();
+		api.getConfig.mockResolvedValueOnce({ serverURL: 'https://exchange.test/EWS/Exchange.asmx', username, authMode: 'impersonation' });
 		await fireEvent.click(screen.getByRole('button', { name: 'Exchange EWS' }));
 		await waitFor(() => expect(screen.getByDisplayValue('https://exchange.test/EWS/Exchange.asmx')).toBeInTheDocument());
 		await fireEvent.click(screen.getByLabelText('Per-User Credentials'));
 		// S19: saving requires re-entering the service-account password — a blank
 		// save would clear the stored credential.
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'svc-pass' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+		await waitFor(() => {
+			const call = vi.mocked(fetch).mock.calls.find(([url]) => String(url) === '/api/admin/migration/test-connection');
+			expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ source_type: 'ews', username });
+		});
 		await fireEvent.click(screen.getByRole('button', { name: 'Save EWS Config' }));
-		await waitFor(() => expect(api.saveEWS).toHaveBeenCalledWith(expect.objectContaining({ serverURL: 'https://exchange.test/EWS/Exchange.asmx', username: 'CORP\\svc', authMode: 'per_user', password: 'svc-pass' })));
+		await waitFor(() => expect(api.saveEWS).toHaveBeenCalledWith(expect.objectContaining({ serverURL: 'https://exchange.test/EWS/Exchange.asmx', username, authMode: 'per_user', password: 'svc-pass' })));
 		await fireEvent.click(screen.getByRole('button', { name: '+ Add User' }));
 		await fireEvent.input(screen.getByLabelText('Source Email'), { target: { value: ' source@test ' } });
 		await fireEvent.input(screen.getByLabelText('Target Email'), { target: { value: ' target@test ' } });
@@ -93,7 +99,7 @@ describe('admin migration workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Start Migration (1 user)' }));
 		await waitFor(() => {
 			const call = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url]) => String(url) === '/api/admin/migration/start');
-			expect(JSON.parse(String(call?.[1]?.body))).toEqual(expect.objectContaining({ source_type: 'ews', auth_mode: 'per_user', targets: [{ source_email: 'source@test', target_email: 'target@test', password: 'source password' }] }));
+			expect(JSON.parse(String(call?.[1]?.body))).toEqual(expect.objectContaining({ source_type: 'ews', ews_username: username, auth_mode: 'per_user', targets: [{ source_email: 'source@test', target_email: 'target@test', password: 'source password' }] }));
 		});
 	});
 
@@ -259,6 +265,9 @@ describe('T54 migration source configuration and start result visibility', () =>
 
 	it('R2: a failed refresh keeps rows and last-updated time, labels the list stale, and Retry replaces it', async () => {
 		let jobsCalls = 0;
+		const retry = deferred<unknown>();
+		const refresh = deferred<unknown>();
+		const retryRequest = vi.fn(() => retry.promise);
 		const replacement = {
 			...jobs[0], id: 9, user_id: 19, source_type: 'imap', status: 'failed', error_log: ['brand-new-error'],
 		};
@@ -268,10 +277,10 @@ describe('T54 migration source configuration and start result visibility', () =>
 			if (url === '/api/admin/migration/jobs') {
 				jobsCalls += 1;
 				if (jobsCalls === 1) return ok(jobs);
-				if (jobsCalls === 2) return ok({}, 500);
+				if (jobsCalls === 2) return refresh.promise;
 				return ok([replacement]);
 			}
-			if (url === '/api/admin/migration/jobs/2/retry' && init?.method === 'POST') return ok({});
+			if (url === '/api/admin/migration/jobs/2/retry' && init?.method === 'POST') return retryRequest();
 			throw new Error(`Unstubbed fetch: ${url}`);
 		}));
 		await renderPage();
@@ -280,8 +289,17 @@ describe('T54 migration source configuration and start result visibility', () =>
 		expect(updatedBefore).not.toBe('Last updated: Not yet');
 
 		// A job action triggers a refresh; that refresh fails.
-		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		const retryJob = screen.getByRole('button', { name: 'Retry' });
+		await fireEvent.click(retryJob);
+		expect(retryJob).toBeDisabled();
+		await fireEvent.click(retryJob);
+		expect(retryRequest).toHaveBeenCalledTimes(1);
+		retry.resolve(ok({}));
+		await waitFor(() => expect(jobsCalls).toBe(2));
+		expect(retryJob).toBeDisabled();
+		refresh.resolve(ok({}, 500));
 		await waitFor(() => expect(screen.getByText('Could not refresh the migration jobs')).toBeInTheDocument());
+		expect(retryJob).toBeDisabled();
 		expect(screen.getAllByText('Failed').length).toBeGreaterThan(0);
 		expect(screen.queryByText('No migration jobs yet')).not.toBeInTheDocument();
 		expect(screen.getByText(/^Last updated:/).textContent).toBe(updatedBefore);
@@ -291,6 +309,7 @@ describe('T54 migration source configuration and start result visibility', () =>
 		await fireEvent.click(within(staleAlert).getByRole('button', { name: 'Retry' }));
 		await waitFor(() => expect(screen.queryByText('Could not refresh the migration jobs')).not.toBeInTheDocument());
 		await waitFor(() => expect(screen.getByText('9')).toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
 		// T55: rows are not clickable buttons; details open through the explicit control.
 		await fireEvent.click(screen.getByRole('button', { name: 'Details for job 9' }));
 		await waitFor(() => expect(screen.getByText('brand-new-error')).toBeInTheDocument());
