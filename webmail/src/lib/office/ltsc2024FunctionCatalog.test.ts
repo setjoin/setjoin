@@ -199,6 +199,47 @@ describe('C10 LTSC 2024 function catalog', () => {
 		expect(result.gaps).toEqual([]);
 	});
 
+	it('keeps an unexplained reopen value change pending when availability matches', () => {
+		const saved = structuredClone(plan);
+		const initial = reconcile(plan);
+		expect(initial).toMatchObject({
+			gaps: [],
+			rows: [{
+				name: 'SUM', status: 'version-locked', gaps: [],
+				checks: ['input', 'wizard', 'reopen'].map(operation => ({
+					operation, finding: 'matched', reference: observed, actual: observed
+				}))
+			}]
+		});
+
+		function withReopenValue(value: string) {
+			const reopen = { ...observations.reopen, actual: { available: true, value } };
+			return structuredClone({ ...plan, reviews: [{ ...review, observations: { ...observations, reopen } }] });
+		}
+		const rejected = reconcile(withReopenValue('4'));
+		const [pending] = rejected.rows;
+		expect(pending).toMatchObject({ name: 'SUM', status: 'pending', gaps: ['unexplained-difference'] });
+		for (const operation of ['input', 'wizard']) {
+			expect(pending.checks.find(check => check.operation === operation)?.finding).toBe('matched');
+		}
+		expect(pending.checks.find(check => check.operation === 'reopen')).toMatchObject({
+			steps: observations.reopen.steps, finding: 'unexplained',
+			reference: { available: true, value: '3' }, actual: { available: true, value: '4' },
+			difference: null, approvedDecisionId: null
+		});
+
+		const restored = reconcile(withReopenValue('3'));
+		expect(restored).toEqual(initial);
+		expect(plan).toEqual(saved);
+		expect(initial.rows[0].checks.find(check => check.operation === 'reopen')?.actual?.value).toBe('3');
+		expect(pending.checks.find(check => check.operation === 'reopen')?.actual?.value).toBe('4');
+		expect(pending.status).toBe('pending');
+		for (const report of [initial, rejected, restored]) {
+			expect(Object.isFrozen(report)).toBe(true);
+			expect(report).toMatchObject({ enabled: false, signOff: 'pending' });
+		}
+	});
+
 	it('freezes detached snapshots without freezing caller data', () => {
 		const original = { ...observed };
 		const input = { ...observations.input, reference: original };
