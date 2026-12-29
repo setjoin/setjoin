@@ -26,6 +26,7 @@ const GC_BATCH: i64 = 200;
 // can outlive the shared claim when the same user saves another target.
 const GC_DELETE_CHUNK: &str = "DELETE FROM drive_chunks c
     WHERE c.scope_key=$1 AND c.sha256=$2 AND c.ref_count=0
+      AND (c.retain_until IS NULL OR c.retain_until <= now())
       AND EXISTS (SELECT 1 FROM drive_chunk_gc_queue q
                    WHERE q.scope_key=c.scope_key AND q.sha256=c.sha256)
       AND NOT EXISTS (SELECT 1 FROM drive_upload_claims cl
@@ -34,6 +35,11 @@ const GC_DELETE_CHUNK: &str = "DELETE FROM drive_chunks c
       AND NOT EXISTS (SELECT 1 FROM drive_upload_authorizations a
                        WHERE a.scope_key=c.scope_key AND a.sha256=c.sha256
                          AND a.expires_at > now())";
+const GC_DEQUEUE: &str = "DELETE FROM drive_chunk_gc_queue q
+    WHERE q.scope_key=$1 AND q.sha256=$2
+      AND NOT EXISTS (SELECT 1 FROM drive_chunks c
+                       WHERE c.scope_key=q.scope_key AND c.sha256=q.sha256
+                         AND c.ref_count=0 AND c.retain_until > now())";
 const WORM_RETRY_BATCH: i64 = 200;
 const CANONICAL_BATCH: usize = 200;
 const PREVIEW_BATCH: i64 = 5;
@@ -64,10 +70,9 @@ pub fn parse_canonical_chunk_key(key: &str) -> Option<(&str, &str)> {
         return Some((scope, sha));
     }
     let bytes = scope.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b's' || bytes[1] == b'0' {
+    if bytes.len() < 2 || bytes[0] != b's' || !matches!(bytes[1], b'1'..=b'9') {
         return None;
     }
-    // Go's strconv.ParseInt also accepts a leading sign; non-positive is refused.
     match scope[1..].parse::<i64>() {
         Ok(space) if space > 0 => Some((scope, sha)),
         _ => None,
@@ -226,7 +231,7 @@ impl DriveMaintenance {
                     Ok(mut tx) => {
                         match tx
                             .execute(
-                                "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
+                                GC_DEQUEUE,
                                 &[(&r.scope, Type::TEXT), (&r.sha, Type::TEXT)],
                             )
                             .await
@@ -256,7 +261,7 @@ impl DriveMaintenance {
         Ok(())
     }
 
-    /// Recheck references, queue membership and upload proofs in the locked
+    /// Recheck retention, references, queue membership and upload proofs in the locked
     /// DELETE. Only a committed row deletion permits removing the object.
     async fn gc_delete_one(&self, r: &GcRow) {
         let (scope, sha) = (&r.scope, &r.sha);
@@ -283,13 +288,7 @@ impl DriveMaintenance {
         };
         // Discard stale queue entries as registration does. The sweep queues
         // unreferenced chunks again once their upload proofs expire.
-        if let Err(e) = tx
-            .execute(
-                "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
-                &params(),
-            )
-            .await
-        {
+        if let Err(e) = tx.execute(GC_DEQUEUE, &params()).await {
             eprintln!("drive worker: gc dequeue failed: {}", e.message);
             let _ = tx.rollback().await;
             return;
@@ -939,6 +938,19 @@ fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String
 mod tests {
     use super::*;
 
+    #[test]
+    fn orphan_reaper_requires_canonical_space_ids() {
+        let sha = "a".repeat(64);
+        for scope in ["s+1", "s+01", "s01", "s0", "s-1", "s9223372036854775808"] {
+            let key = format!("drive/{scope}/{sha}");
+            assert_eq!(parse_canonical_chunk_key(&key), None, "{scope}");
+        }
+        for scope in ["g", "s1", "s9223372036854775807"] {
+            let key = format!("drive/{scope}/{sha}");
+            assert_eq!(parse_canonical_chunk_key(&key), Some((scope, sha.as_str())));
+        }
+    }
+
     #[tokio::test]
     async fn queued_zero_ref_chunk_survives_live_upload_proofs() {
         let Some(dsn) = std::env::var("DB_WORKER_DSN")
@@ -958,8 +970,9 @@ mod tests {
         // made before the last manifest release queues the shared chunk.
         for sql in [
             "CREATE TEMP TABLE drive_chunks ON COMMIT DROP AS
-             SELECT 'g'::text AS scope_key, sha256, 1::bigint AS ref_count
-               FROM (VALUES ('fresh'), ('boundary'), ('bound'), ('expired')) v(sha256)",
+             SELECT 'g'::text AS scope_key, sha256, 1::bigint AS ref_count,
+                    NULL::timestamptz AS retain_until
+               FROM (VALUES ('fresh'), ('boundary'), ('bound'), ('expired'), ('retained')) v(sha256)",
             "CREATE TEMP TABLE drive_upload_claims ON COMMIT DROP AS
              SELECT * FROM (VALUES ('g','fresh',now()),
                                    ('g','boundary',now() - interval '7 days'),
@@ -971,15 +984,29 @@ mod tests {
             "UPDATE pg_temp.drive_chunks SET ref_count=0",
             "CREATE TEMP TABLE drive_chunk_gc_queue ON COMMIT DROP AS
              SELECT scope_key, sha256 FROM pg_temp.drive_chunks",
+            "UPDATE pg_temp.drive_chunks SET retain_until=now() + interval '1 hour'
+              WHERE sha256='retained'",
+            "UPDATE pg_temp.drive_chunks SET retain_until=now() WHERE sha256='expired'",
         ] {
             tx.execute(sql, &[]).await.unwrap();
         }
-        for (sha, expected) in [("fresh", 0), ("boundary", 0), ("bound", 0), ("expired", 1)] {
+        for (sha, expected) in [
+            ("fresh", 0),
+            ("boundary", 0),
+            ("bound", 0),
+            ("retained", 0),
+            ("expired", 1),
+        ] {
             let deleted = tx
                 .execute(GC_DELETE_CHUNK, &[(&"g", Type::TEXT), (&sha, Type::TEXT)])
                 .await
                 .unwrap();
             assert_eq!(deleted, expected, "{sha}");
+            let dequeued = tx
+                .execute(GC_DEQUEUE, &[(&"g", Type::TEXT), (&sha, Type::TEXT)])
+                .await
+                .unwrap();
+            assert_eq!(dequeued, if sha == "retained" { 0 } else { 1 }, "{sha}");
         }
         tx.rollback().await.unwrap();
     }

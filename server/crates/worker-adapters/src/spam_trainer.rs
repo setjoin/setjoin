@@ -2,6 +2,7 @@
 //! `setjoin_mail_security::worker::spam_trainer`.
 
 use crate::blob_store::S3Store;
+use setjoin_contracts::json::Object;
 use setjoin_mail_security::http::input::SpamTrain;
 use setjoin_mail_security::worker::spam_trainer::{
     BoxFuture, SpamModelRecord, SpamTrainerObjectStore, SpamTrainerRunner, SpamTrainerStore,
@@ -165,6 +166,10 @@ pub struct SpamTrainer {
     runner: SpamTrainerRunner<GatewaySpamTrainerStore, GatewaySpamObjectStore>,
 }
 
+fn decode_notification(payload: &str) -> Result<SpamTrain, serde_json::Error> {
+    serde_json::from_str::<Object<SpamTrain>>(payload).map(|event| event.0)
+}
+
 impl SpamTrainer {
     pub fn new(pool: WorkerPool, store: Option<S3Store>) -> Self {
         Self {
@@ -176,7 +181,12 @@ impl SpamTrainer {
     }
 
     pub fn on_notification(&mut self, payload: &str) {
-        self.runner.on_notification(payload);
+        match decode_notification(payload) {
+            Ok(event) => {
+                self.runner.collect(event);
+            }
+            Err(e) => eprintln!("spam trainer: invalid notification: {e}"),
+        }
     }
 
     pub async fn tick(&mut self) {
@@ -204,7 +214,7 @@ impl SpamTrainer {
                 };
                 backoff = Duration::from_secs(1);
                 while let Some(notification) = listener.recv().await {
-                    match serde_json::from_str::<SpamTrain>(notification.payload()) {
+                    match decode_notification(notification.payload()) {
                         Ok(event) => {
                             if send.try_send(event).is_err() {
                                 eprintln!("spam trainer: event queue full; dropping event: {NAME}");
@@ -238,7 +248,7 @@ impl SpamTrainer {
             };
             while let Some(event) = sub.recv().await {
                 if let setjoin_pg::ListenEvent::Notification(notification) = event {
-                    match serde_json::from_str::<SpamTrain>(&notification.payload) {
+                    match decode_notification(&notification.payload) {
                         Ok(event) => {
                             if send.try_send(event).is_err() {
                                 eprintln!("spam trainer: event queue full; dropping event: {NAME}");
@@ -261,6 +271,20 @@ impl SpamTrainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spam_training_requires_a_named_object() {
+        let event = decode_notification(r#"{"user_id":1,"message_id":10,"is_spam":true}"#).unwrap();
+        assert_eq!(
+            (event.user_id, event.message_id, event.is_spam),
+            (1, 10, true)
+        );
+        assert!(decode_notification("[1,10,true]").is_err());
+        assert!(
+            decode_notification(r#"{"user_id":1,"user_id":2,"message_id":10,"is_spam":true}"#)
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn spam_trainer_tick_and_load_fail_closed_on_unreachable_pool() {
