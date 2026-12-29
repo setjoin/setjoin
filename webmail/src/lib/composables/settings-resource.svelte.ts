@@ -136,17 +136,6 @@ export function createSettingsResource<TData>(
 		};
 	}
 
-	/**
-	 * True when the thrown error is a CANCELLATION of this call — either this
-	 * lane's own controller (supersede) or the call's external signal (unmount)
-	 * aborted it. An AbortError with both signals live-and-well is the seam's
-	 * own timeout bound, which is a real failure and must surface as one.
-	 */
-	function isCancellation(err: unknown, controller: AbortController, external: AbortSignal | null | undefined): boolean {
-		if (!(err instanceof DOMException) || err.name !== 'AbortError') return false;
-		return controller.signal.aborted || external?.aborted === true;
-	}
-
 	/** Display-safe normalization: the seam already authored every message it raises. */
 	function displayMessage(err: unknown): string {
 		return parseError(err).message;
@@ -160,15 +149,19 @@ export function createSettingsResource<TData>(
 		loadController = controller;
 		pending = true;
 		error = '';
-		const request: SettingsRequest = { ...config.load, ...overrides };
+		// Cancellation can race a successful response or reject with any reason.
+		// A timeout inside the HTTP seam leaves the supplied signal live.
+		let options: HttpOptions | undefined;
+		const cancelled = () => loadController !== controller || options?.signal?.aborted === true;
 		try {
-			const result = await typedFetch<TData>(request.url, toHttpOptions(request, controller.signal));
-			if (loadController !== controller) return null; // superseded — newer call owns state
+			const request = { ...config.load, ...overrides };
+			options = toHttpOptions(request, controller.signal);
+			const result = await typedFetch<TData>(request.url, options);
+			if (cancelled()) return null;
 			data = result;
 			return result;
 		} catch (err) {
-			if (loadController !== controller) return null; // superseded
-			if (isCancellation(err, controller, request.signal)) return null; // cancelled — not a failure
+			if (cancelled()) return null;
 			error = displayMessage(err);
 			return null;
 		} finally {
@@ -187,31 +180,20 @@ export function createSettingsResource<TData>(
 		saveController = controller;
 		saving = true;
 		saveError = '';
+		let options: HttpOptions | undefined;
+		const cancelled = () => saveController !== controller || options?.signal?.aborted === true;
 		try {
-			const res = await httpRequest(request.url, toHttpOptions(request, controller.signal));
-			if (saveController !== controller) return { ok: false }; // superseded
+			options = toHttpOptions(request, controller.signal);
+			const res = await httpRequest(request.url, options);
+			if (cancelled()) return { ok: false };
 			if (request.parse === 'json') {
 				const decoded = (await res.json()) as TResult;
-				// Decoding may outlive supersede/cleanup/unmount; the stale success
-				// must not be reported as the lane's current result.
-				if (
-					saveController !== controller ||
-					controller.signal.aborted ||
-					request.signal?.aborted === true
-				) {
-					return { ok: false };
-				}
+				if (cancelled()) return { ok: false };
 				return { ok: true, data: decoded };
-			}
-			// The no-content path still must not report success when the call was
-			// cancelled while the response was in flight.
-			if (controller.signal.aborted || request.signal?.aborted === true) {
-				return { ok: false };
 			}
 			return { ok: true, data: undefined as TResult };
 		} catch (err) {
-			if (saveController !== controller) return { ok: false }; // superseded
-			if (isCancellation(err, controller, request.signal)) return { ok: false }; // cancelled
+			if (cancelled()) return { ok: false };
 			saveError = displayMessage(err);
 			return { ok: false };
 		} finally {

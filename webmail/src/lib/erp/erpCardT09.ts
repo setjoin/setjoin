@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // Stage-0 pure synthetic TypeScript ERP boundary model for one custom field.
 const posture = Object.freeze({
 	enabled: false, g0Status: 'no-go', liveVerification: 'pending'
@@ -93,13 +95,13 @@ function id(value: unknown): value is string {
 }
 
 function distinct(ids: readonly string[]): boolean {
-	return Array.isArray(ids) && new Set(ids).size === ids.length && [...ids].every(id);
+	return Array.isArray(ids) && new SvelteSet(ids).size === ids.length && [...ids].every(id);
 }
 
 function date(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(value)) return false;
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === value;
 }
 
 function revision(value: number): boolean {
@@ -125,11 +127,11 @@ function authorized({ snapshot, tx, grant }: T09Scenario): boolean {
 
 // Compare each observation independently against the preregistered synthetic attempt.
 function matchesReceipts({ tx, receipts }: T09Scenario, outcome: Outcome): boolean {
-	const expected = new Map<string, string>(Object.entries(prerequisites));
+	const expected = new SvelteMap<string, string>(Object.entries(prerequisites));
 	expected.set('reference', outcome);
 	expected.set('rust', outcome);
 	if (!Array.isArray(receipts) || receipts.length !== expected.size) return false;
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const r of receipts) {
 		if (!r || !id(r.id) || seen.has(r.id) || r.authSource !== 'normal'
 			|| !sameScope(tx.scope, r.scope) || r.operationId !== tx.operationId
@@ -164,7 +166,7 @@ function validOperation(op: T09Operation): boolean {
 }
 
 function checkValues(rows: readonly Row[], definition: Definition): Outcome | null {
-	const seen = new Set<string | number>();
+	const seen = new SvelteSet<string | number>();
 	for (const { value } of rows) {
 		if (value === null) {
 			if (definition.required) return 'missing-value';
@@ -183,7 +185,7 @@ function checkValues(rows: readonly Row[], definition: Definition): Outcome | nu
 function validSnapshot(s: T09Snapshot): boolean {
 	if (!revision(s.revision) || !distinct(s.otherFieldKeys) || !distinct(s.referenceIds)
 		|| !Array.isArray(s.rows)) return false;
-	const ids = new Set<string>();
+	const ids = new SvelteSet<string>();
 	for (const row of s.rows) {
 		if (!row || !id(row.rowId) || ids.has(row.rowId)
 			|| !revision(row.revision) || row.revision === 0) return false;
@@ -193,8 +195,9 @@ function validSnapshot(s: T09Snapshot): boolean {
 		return s.revision === 0 && s.definition === null && s.referenceIds.length === 0
 			&& s.rows.every(row => row.value === null);
 	}
-	return (s.state === 'active' || (s.state === 'withdrawn' && s.referenceIds.length === 0))
-		&& s.revision > 0 && !s.otherFieldKeys.includes(s.scope.fieldKey)
+	return ((s.state === 'active' && s.revision > 0)
+		|| (s.state === 'withdrawn' && s.revision >= 2 && s.referenceIds.length === 0))
+		&& !s.otherFieldKeys.includes(s.scope.fieldKey)
 		&& validDefinition(s.definition) && checkValues(s.rows, s.definition) === null;
 }
 
@@ -254,7 +257,7 @@ export function modelErpCardT09(input: T09Scenario) {
 		|| (op.action === 'write' ? !changes.length : changes.length !== s.rows.length)) {
 		return blocked('operation');
 	}
-	const pending = new Map<string, Row>();
+	const pending = new SvelteMap<string, Row>();
 	let previous = '';
 	for (const change of changes) {
 		if (!change || !id(change.rowId) || change.rowId <= previous || !revision(change.revision)) {

@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 /** H03 Stage 0. IDs and sequence positions belong to a synthetic source inventory. */
 export type TeamsChannelKind = 'standard' | 'private' | 'shared';
 
@@ -65,7 +67,7 @@ function positive(value: number): boolean {
 }
 
 function uniqueIds(ids: readonly number[]): boolean {
-	return ids.every(positive) && new Set(ids).size === ids.length;
+	return Array.isArray(ids) && [...ids].every(positive) && new SvelteSet(ids).size === ids.length;
 }
 
 function budget(estimate: number | null, limit: number | null) {

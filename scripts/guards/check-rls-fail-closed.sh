@@ -47,15 +47,17 @@ shopt -u nullglob
 if [ "${#scan_dirs[@]}" -lt 2 ]; then
   report "expected server/bins/*/src directories under $SERVER_RUST_DIR"
 else
-  while IFS= read -r match; do
-    [ -z "$match" ] && continue
-    report "production entrypoint references WarnReleaseN: $match"
-  done < <(grep -rn 'WarnReleaseN' "${scan_dirs[@]}" 2>/dev/null || true)
-
-  while IFS= read -r match; do
-    [ -z "$match" ] && continue
-    report "production entrypoint references retired run_with_mode: $match"
-  done < <(grep -rn 'run_with_mode' "${scan_dirs[@]}" 2>/dev/null || true)
+  for token in WarnReleaseN run_with_mode; do
+    status=0
+    matches="$(grep -rn "$token" "${scan_dirs[@]}")" || status=$?
+    if ((status > 1)); then
+      report "production entrypoint scan for $token failed (grep exit $status)"
+    elif ((status == 0)); then
+      label="$token"
+      [[ "$token" == run_with_mode ]] && label="retired $token"
+      report "production entrypoint references $label: $matches"
+    fi
+  done
 fi
 
 # 2. BootPosture::bare() must use FailClosedReleaseNPlus1.
@@ -73,6 +75,7 @@ else
 fi
 
 # 3. install.sh must refuse --permissive-dsn / PERMISSIVE_DSN and exit 2.
+exit_two='_preflight_rc[}]?"?[[:space:]]*-eq[[:space:]]*2([^[:digit:]]|$)'
 if [ ! -f "$INSTALL_SH" ]; then
   report "missing $INSTALL_SH"
 else
@@ -82,7 +85,7 @@ else
   if grep -Fq 'permissive-dsn posture: no constrained roles' "$INSTALL_SH"; then
     report "install.sh still contains retired permissive credential heredoc"
   fi
-  if grep -Eq '_preflight_rc"?[[:space:]]*-eq[[:space:]]*2' "$INSTALL_SH"; then
+  if grep -Eq "$exit_two" "$INSTALL_SH"; then
     report "install.sh still treats mailctl schema preflight exit 2 as advisory"
   fi
   if ! grep -Fq 'die "--permissive-dsn was retired' "$INSTALL_SH"; then
@@ -97,7 +100,7 @@ fi
 if [ ! -f "$UPGRADE_SH" ]; then
   report "missing $UPGRADE_SH"
 else
-  if grep -Eq '_preflight_rc"?[[:space:]]*-eq[[:space:]]*2' "$UPGRADE_SH"; then
+  if grep -Eq "$exit_two" "$UPGRADE_SH"; then
     report "upgrade.sh still treats mailctl schema preflight exit 2 as advisory"
   fi
   # Inspect the refresh path only. Restoring a saved receipt is a separate

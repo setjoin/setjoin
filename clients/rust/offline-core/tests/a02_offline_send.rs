@@ -2325,6 +2325,57 @@ impl A02Transport for RetiringTransport<'_> {
 }
 
 #[test]
+fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
+    for matching in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a02-overlap");
+        let (owner, session) = stage_sample(core.clone());
+        let inbox = SyntheticInbox::default();
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let lost = session
+            .attempt_send_queued("q", &inbox, NOW_MS + 1)
+            .unwrap();
+        assert_eq!(lost.state, A02OutboxState::Unconfirmed);
+        let receipt = format!("received-{}", queued.operation_id);
+        let settle = || {
+            let first = session
+                .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+                .unwrap();
+            assert_eq!(first.state, A02OutboxState::Confirmed);
+        };
+        let slower = RetiringTransport {
+            retire: &settle,
+            deny_verify: false,
+            retire_on_lookup: Some(ReceiptLookup::Committed {
+                receipt_id: if matching {
+                    receipt.clone()
+                } else {
+                    "other".into()
+                },
+                attachment_digest: queued.attachment_digest,
+            }),
+        };
+        let result = session.reconcile_unconfirmed("q", &slower, NOW_MS + 2);
+        let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
+        assert_eq!(stored.receipt_id.as_ref(), Some(&receipt));
+        assert_eq!(stored.updated_at, NOW_MS + 3);
+        assert_eq!(stored.operation_id, queued.operation_id);
+        if matching {
+            assert_eq!(result, Ok(stored));
+        } else {
+            assert!(matches!(result, Err(A02Error::Integrity(_))));
+        }
+        assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+        core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 5)
+            .unwrap();
+        assert_eq!(
+            session.reconcile_unconfirmed("q", &slower, NOW_MS + 5),
+            Err(A02Error::AuthRevoked)
+        );
+    }
+}
+
+#[test]
 fn a02_send_right_revocation_withholds_mail_but_preserves_settlement() {
     for during_lookup in [true, false] {
         let dir = tempfile::tempdir().unwrap();

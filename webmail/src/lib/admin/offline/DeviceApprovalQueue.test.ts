@@ -89,6 +89,22 @@ describe('DeviceApprovalQueue', () => {
     expect(getByLabelText(/approve offline.*alice/i)).toBeTruthy();
   });
 
+  it('keeps every missing device read-only until the list is replaced', async () => {
+    const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockRejectedValue({ status: 404 });
+    const devices = [dev(), dev({ id: 6, user_id: 8, user_email: 'bob@example.test', device_name: 'Bob Pixel' })];
+    const props = { devices, loading: false, error: '', canWrite: true };
+    const page = render(DeviceApprovalQueue, props);
+
+    await fireEvent.click(page.getByLabelText(/approve offline.*alice/i));
+    await vi.waitFor(() => expect(page.queryByLabelText(/approve offline.*alice/i)).toBeNull());
+    await fireEvent.click(page.getByLabelText(/approve offline.*bob/i));
+    await vi.waitFor(() => expect(page.queryAllByRole('button', { name: actionButtons })).toHaveLength(0));
+    expect(approve.mock.calls.map(([id]) => id)).toEqual([5, 6]);
+
+    await page.rerender({ ...props, devices: [...devices] });
+    expect(page.getAllByRole('button', { name: actionButtons })).toHaveLength(4);
+  });
+
   it('REVOKE: confirm button stays disabled until the device name is typed exactly', async () => {
     const { getByRole, getByLabelText } = render(DeviceApprovalQueue, {
       devices: [dev({ offline_approval: 'approved' })], loading: false, error: '', canWrite: true,
@@ -128,6 +144,13 @@ describe('DeviceApprovalQueue', () => {
     });
     expect(getByRole('navigation', { name: /pagination/i })).toBeTruthy();
     expect(getByText(/showing 25 of 412/i)).toBeTruthy();
+  });
+
+  it.each([0, -1, 0.5, NaN])('uses the default page size for %s', (pageSize) => {
+    const devices = Array.from({ length: 26 }, (_, i) => dev({ id: i + 1 }));
+    const page = render(DeviceApprovalQueue, { devices, loading: false, error: '', pageSize });
+    expect(page.getByText(/showing 25 of 26/i)).toBeTruthy();
+    expect(page.getAllByText('alice@corp.example')).toHaveLength(25);
   });
 
   it('COUNT plural: one device uses the singular ICU form', () => {

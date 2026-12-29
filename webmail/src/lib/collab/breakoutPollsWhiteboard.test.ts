@@ -131,6 +131,13 @@ describe('poll publication', () => {
 		expect(projectRoomPoll(host, host, poll)?.results).toBeNull();
 	});
 
+	it('withholds all named results if a voter list is missing', () => {
+		const votersByOption = [[41]];
+		votersByOption.length = 2;
+		const poll = { ...room, pollId: 3, identity: 'named', phase: 'published', audience: 'room', votersByOption } as const;
+		expect(projectRoomPoll(seat, member, poll)?.results).toBeNull();
+	});
+
 	it('whitelists only fixed-order anonymous counts, including for hosts', () => {
 		const counts = [3, 0, 4];
 		const extra = { ...anonymous, counts, votersByOption: [[41]], audit: { userId: 41 }, votedAt: '2024-06-15' };

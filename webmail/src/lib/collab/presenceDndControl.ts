@@ -64,6 +64,7 @@ function latest<T extends Observation>(
 	let newest: T | undefined;
 	let conflict = false;
 	for (const item of observations) {
+		if (!item) return undefined;
 		if (
 			item.tenantId !== input.subject.tenantId ||
 			item.memberId !== input.subject.memberId ||

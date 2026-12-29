@@ -117,6 +117,40 @@ describe('setup readiness page', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
+	it('retries a blocked redirect after the open setup endpoint retires', async () => {
+		const replace = vi.fn().mockImplementationOnce(() => {
+			throw new DOMException('Navigation blocked', 'SecurityError');
+		});
+		Object.defineProperty(window, 'location', {
+			value: { host: 'localhost', origin: 'http://localhost', href: 'http://localhost/setup', replace },
+			writable: true,
+			configurable: true,
+		});
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(Response.json({ initialized: false }))
+			.mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+			.mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		render(SetupPage);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for local setup');
+		expect(replace).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(replace).toHaveBeenCalledExactlyOnceWith('/');
+		expect(screen.getByRole('status')).toHaveTextContent('temporarily unavailable');
+
+		await vi.advanceTimersByTimeAsync(1999);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(replace).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(replace.mock.calls).toEqual([['/'], ['/']]);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(replace).toHaveBeenCalledTimes(2);
+	});
+
 	it.each([404, 503])('keeps polling on an initial %i', async (code) => {
 		const replace = vi.fn();
 		Object.defineProperty(window, 'location', {

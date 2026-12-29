@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
+import { SvelteSet } from 'svelte/reactivity';
 
 // H13 Stage 0. Synthetic evidence only. A preview never grants access or releases a source.
 type Operation = 'archive' | 'convert';
@@ -85,7 +86,7 @@ function matches(source: ArtifactRef, receipt: ArtifactRef): boolean {
 }
 
 function validIds(ids: readonly number[]): boolean {
-	return new Set(ids).size === ids.length && ids.every(validId);
+	return Array.isArray(ids) && [...ids].every(validId) && new SvelteSet(ids).size === ids.length;
 }
 
 function isSubset(original: readonly number[], proposed: readonly number[]): boolean {
@@ -101,10 +102,12 @@ function assess(item: RecordingMigrationItem, asOf: string, duplicate: boolean):
 	const { source, approval, operation, candidate, sourceReview } = item;
 	const { meetingId, artifactId, kind, revision, expiresOn, holdIds } = source;
 	const issues: Issue[] = [];
-	const validRef = validId(meetingId) && validId(artifactId) && validId(revision);
+	const validRef = validId(meetingId) && validId(artifactId) && validId(revision)
+		&& ['recording', 'transcript', 'captions', 'investigation'].includes(kind);
 	if (!validRef) issues.push('invalid-reference');
 	if (duplicate) issues.push('duplicate-source');
-	if (!approval || approval.approved !== true || !matches(source, approval)
+	if ((operation !== 'archive' && operation !== 'convert')
+		|| !approval || approval.approved !== true || !matches(source, approval)
 		|| !validId(source.custodianId) || approval.custodianId !== source.custodianId
 		|| approval.operation !== operation || approval.sourceSha256 !== source.sha256) {
 		issues.push('approval');
@@ -141,8 +144,8 @@ function assess(item: RecordingMigrationItem, asOf: string, duplicate: boolean):
 		if (operation === 'convert' && candidate.conversionVerified !== true) issues.push('conversion');
 		if (candidate.expiresOn !== expiresOn) issues.push('retention-changed');
 		for (const access of ['playback', 'search', 'export'] as const) {
-			const original = source.audience[access];
-			const proposed = candidate.audience[access];
+			const original = source.audience?.[access];
+			const proposed = candidate.audience?.[access];
 			if (!validIds(original) || !validIds(proposed) || !isSubset(original, proposed)) {
 				issues.push(`${access}-audience`);
 			}

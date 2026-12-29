@@ -88,6 +88,7 @@ export function startFilePostCutover(scope: FileScope, initial: FileVersion | nu
 		requirePosition(version);
 		requireName(name);
 		requireId(contentId);
+		if (!Array.isArray(readers)) throw new TypeError('Invalid readers');
 		for (const reader of readers) requireId(reader);
 		baseline = Object.freeze({ version, name, contentId, readers: sortedIds(readers) });
 	}

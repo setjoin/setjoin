@@ -1,4 +1,6 @@
 // G21 Stage 0. Synthetic observations only. No client decision grants live access.
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 interface Channel {
 	readonly tenantId: number;
 	readonly channelId: number;
@@ -27,7 +29,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
 
 function validDay(day: string): boolean {
 	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-	const date = new Date(day);
+	const date = new SvelteDate(day);
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
 }
 
@@ -65,16 +67,25 @@ export interface PolicySnapshot extends Target {
 	}[];
 }
 
+function validIds(ids: readonly number[]): boolean {
+	if (!Array.isArray(ids)) return false;
+	for (const id of ids) if (!validId(id)) return false;
+	return true;
+}
+
 function validSnapshot(snapshot: PolicySnapshot): boolean {
+	// Missing coverage cannot establish that a hold was released.
+	if (!Array.isArray(snapshot.holds)) return false;
+	for (const hold of snapshot.holds) {
+		if (!hold || !validId(hold.caseId) || (hold.state !== 'active' && hold.state !== 'released')
+			|| !validIds(hold.subjectIds)) return false;
+	}
 	return validId(snapshot.tenantId) && validId(snapshot.channelId)
 		&& validId(snapshot.recordId) && validId(snapshot.revision)
 		&& validDay(snapshot.asOf)
 		&& (snapshot.retainUntil === null || validDay(snapshot.retainUntil))
 		&& (snapshot.expireOn === null || validDay(snapshot.expireOn))
-		&& snapshot.affectedUserIds.every(validId)
-		&& snapshot.holds.every((hold) => validId(hold.caseId)
-			&& (hold.state === 'active' || hold.state === 'released')
-			&& hold.subjectIds.every(validId));
+		&& validIds(snapshot.affectedUserIds);
 }
 
 /** Internal lifecycle preview. Never include these outcomes in a member projection. */
@@ -115,11 +126,11 @@ export interface PolicyReview extends Target {
 }
 
 function inScope(snapshot: PolicySnapshot, actor: PolicyActor): boolean {
-	return validId(actor.userId) && sameChannel(snapshot, actor);
+	return validId(actor.userId) && sameChannel(snapshot, actor) && Array.isArray(actor.permissions);
 }
 
 function assignedCase(snapshot: PolicySnapshot, actor: PolicyActor, caseId: number) {
-	if (!validId(caseId) || !actor.caseIds.includes(caseId)) return undefined;
+	if (!validId(caseId) || !Array.isArray(actor.caseIds) || !actor.caseIds.includes(caseId)) return undefined;
 	const coverage = snapshot.holds.filter((hold) => hold.caseId === caseId);
 	if (coverage.some((hold) => hold.subjectIds.includes(actor.userId))) return undefined;
 	return coverage.find((hold) => hold.state === 'active');
@@ -127,14 +138,14 @@ function assignedCase(snapshot: PolicySnapshot, actor: PolicyActor, caseId: numb
 
 /** A reviewer can inspect assigned metadata without gaining investigation or export rights. */
 export function policyReport(snapshot: PolicySnapshot, actor: PolicyActor, caseId: number | null) {
-	if (!inScope(snapshot, actor) || !validSnapshot(snapshot)) return null;
+	if (!inScope(snapshot, actor) || !validSnapshot(snapshot) || !Array.isArray(actor.reportFields)) return null;
 	const fields = actor.reportFields;
 	if (caseId === null) {
 		if (!actor.permissions.includes('retain') && !actor.permissions.includes('delete')) return null;
 		return Object.freeze({
 			...(fields.includes('channelId') && { channelId: snapshot.channelId }),
 			...(fields.includes('affectedUserIds') && {
-				affectedUserIds: Object.freeze([...new Set(snapshot.affectedUserIds)]),
+				affectedUserIds: Object.freeze([...new SvelteSet(snapshot.affectedUserIds)]),
 			}),
 			...(fields.includes('retainUntil') && { retainUntil: snapshot.retainUntil }),
 			...(fields.includes('expireOn') && { expireOn: snapshot.expireOn }),

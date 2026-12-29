@@ -109,6 +109,20 @@ describe('setjoin theme tokens', () => {
 		expect(globalCss).toMatch(/\[data-density="compact"\]\s*\{[^}]*--row-height:\s*30px/);
 	});
 
+	it('loads dark shadow overrides after the equally specific light defaults', () => {
+		const imports = stripComments(globalCss);
+		const spacing = imports.indexOf("@import './spacing.css'");
+		expect(spacing).toBeGreaterThanOrEqual(0);
+		expect(imports.indexOf("@import './colors.css'")).toBeGreaterThan(spacing);
+
+		const defaults = parseDecls(rootBlock(spacingCss));
+		for (const token of ['--shadow-xs', '--shadow-sm', '--shadow-md', '--shadow-lg']) {
+			expect(defaults[token]).toBeDefined();
+			expect(darkOverrides[token]).toBeDefined();
+			expect(darkOverrides[token]).not.toBe(defaults[token]);
+		}
+	});
+
 	it('spacing.css defines default density layout tokens while keeping control heights fixed', () => {
 		const spacingDecls = parseDecls(rootBlock(spacingCss));
 		expect(spacingDecls['--row-height']).toBe('36px');

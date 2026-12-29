@@ -6,9 +6,8 @@ const deliveryEdgeClient = createEdgeClient({
 });
 
 export async function messageTrace(id: string, signal?: AbortSignal): Promise<Trace> {
-	// openapi-fetch percent-encodes path parameters via encodeURIComponent at this
-	// boundary — a malformed id cannot escape the /api/messages/ prefix; anything
-	// else fails closed with a scoped 404/401 at the gateway.
+	// encodeURIComponent leaves dot segments for the URL parser to resolve.
+	if (!id || id === '.' || id === '..') throw new TypeError('Invalid message ID');
 	const { data, error, response } = await deliveryEdgeClient.GET('/api/messages/{emailId}/trace', {
 		params: { path: { emailId: id } },
 		signal

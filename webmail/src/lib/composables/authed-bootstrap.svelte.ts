@@ -52,15 +52,15 @@ export interface AuthedBootstrapOptions {
 }
 
 /**
- * True only when the just-finished probe produced a FRESH session document.
+ * Return the fresh session document so the caller can verify it is still current.
  * A failed probe retains the previous store value — a reference-equal stale
  * session or null — and neither is authentication proof.
  */
-async function sessionProven(): Promise<boolean> {
+async function probeSession() {
 	const before = get(jmapSession);
 	await loadSessionStore();
 	const after = get(jmapSession);
-	return after !== null && after !== before;
+	return after !== before ? after : null;
 }
 
 /**
@@ -78,9 +78,10 @@ export function authedBootstrap(
 		void (async () => {
 			// The probe runs before the loader and is itself cancellable context:
 			// an unmount during the probe skips the loader entirely.
-			const proven = await sessionProven();
+			const proven = await probeSession();
 			if (controller.signal.aborted) return;
-			if (!proven) {
+			// The session can be cleared or replaced while the probe promise settles.
+			if (!proven || get(jmapSession) !== proven) {
 				options.onUnproven?.();
 				return;
 			}

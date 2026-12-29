@@ -175,7 +175,8 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
         || rest.contains('#')
         || rest.contains('@')
         || rest.contains('|')
-        || rest.chars().any(char::is_whitespace)
+        || rest.contains(['\\', '<', '>', '^'])
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(OfflineError::Database(
             "A01 owner origin must be a bare canonical origin".into(),
@@ -185,7 +186,7 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
         let close = inner
             .find(']')
             .ok_or_else(|| OfflineError::Database("A01 owner origin has invalid host".into()))?;
-        if close == 0 {
+        if inner[..close].parse::<std::net::Ipv6Addr>().is_err() {
             return Err(OfflineError::Database(
                 "A01 owner origin has invalid host".into(),
             ));
@@ -205,7 +206,8 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
     }
     let mut parts = rest.split(':');
     let host = parts.next().unwrap_or("");
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains(['[', ']'])
+    {
         return Err(OfflineError::Database(
             "A01 owner origin has invalid host".into(),
         ));
@@ -225,23 +227,15 @@ fn validate_origin(origin: &str, allow_dev_loopback: bool) -> Result<(), Offline
     }
     if allow_dev_loopback {
         if let Some(rest) = origin.strip_prefix("http://") {
-            let mut parts = rest.splitn(2, ':');
-            let host = parts.next().unwrap_or("");
-            let port = parts.next();
-            let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
-            if !loopback {
-                return Err(OfflineError::Database(
-                    "A01 owner origin only allows loopback http in dev mode".into(),
-                ));
+            if ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+                rest.strip_prefix(*host)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
+            }) {
+                return validate_host_port(rest);
             }
-            if let Some(port) = port {
-                if !valid_port(port) {
-                    return Err(OfflineError::Database(
-                        "A01 owner origin has invalid port".into(),
-                    ));
-                }
-            }
-            return Ok(());
+            return Err(OfflineError::Database(
+                "A01 owner origin only allows loopback http in dev mode".into(),
+            ));
         }
     }
     Err(OfflineError::Database(
@@ -2329,15 +2323,28 @@ mod tests {
             "https://mail.example.test/path",
             "https://mail.example.test?q=1",
             "https://mail.example.test#frag",
+            "https://mail.example.test\\path",
+            "https://mail.example.test\0",
+            "https://[bogus]",
+            "https://mail.example.test]",
             "http://mail.example.test",
         ] {
             assert!(make_owner_id(origin, 7, "101").is_err(), "{origin}");
+            assert!(parse_owner_id(&format!("v1|{origin}|7|101")).is_err());
         }
         for account in ["0", "01", "abc", ""] {
             assert!(make_owner_id("https://mail.example.test", 7, account).is_err());
         }
         assert!(make_owner_id("https://mail.example.test", 0, "101").is_err());
         assert!(make_owner_id_dev_loopback("http://127.0.0.1:8080", 7, "101").is_ok());
+        for origin in ["http://[::1]", "http://[::1]:8080"] {
+            assert!(make_owner_id(origin, 7, "101").is_err());
+            let dev = make_owner_id_dev_loopback(origin, 7, "101").unwrap();
+            assert_eq!(parse_owner_id(&dev).unwrap().origin, origin);
+        }
+        for origin in ["http://[::2]", "http://[::1]:0", "http://[::1]extra"] {
+            assert!(make_owner_id_dev_loopback(origin, 7, "101").is_err());
+        }
     }
 
     #[test]

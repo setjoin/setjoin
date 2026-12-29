@@ -77,6 +77,22 @@ describe('H08 synthetic file batch freeze', () => {
 		}
 	});
 
+	it('rejects a scalar file selection instead of approving its individual characters', () => {
+		const input = { ...plan };
+		Reflect.set(input, 'approvedFileIds', 'ab');
+		expect(freezeFileBatch(input, proof)).toMatchObject({ phase: 'blocked', reason: 'invalid-scope' });
+	});
+
+	it('rejects a null write side throughout the read-only window', () => {
+		const request = { ...sourceWrite };
+		Reflect.set(request, 'side', null);
+		for (const state of [freeze(), cutoverFileBatch(freeze(), { ...review, complete: false }),
+			freezeFileBatch(plan, { ...proof, browserWrite: true })]) {
+			expect(state.writer).toBeNull();
+			expect(fileBatchWriteVerdict(state, request)).toBe('reject');
+		}
+	});
+
 	it('checks both read-only fences and the exact freeze attempt again at handoff', () => {
 		for (const evidence of [
 			null, { ...proof, batchId: 'other' }, { ...proof, freezeId: 'window-1' },
@@ -145,6 +161,19 @@ describe('H08 final inventory and sole writer', () => {
 			]) {
 				const result = cutoverFileBatch(freeze(), { ...review, [side]: { ...review[side], ...change } });
 				expect(result).toMatchObject({ phase: 'paused', reason: 'invalid-manifest', writer: null });
+			}
+		}
+	});
+
+	it('pauses on missing grants or manifest evidence without publishing a checkpoint', () => {
+		for (const side of ['source', 'target'] as const) {
+			const malformed = { ...report };
+			Reflect.set(malformed, 'grants', null);
+			for (const evidence of [null, { ...review[side], files: null },
+				{ ...review[side], files: [notes, malformed] }]) {
+				const result = cutoverFileBatch(freeze(), { ...review, [side]: evidence });
+				expect(result).toMatchObject({ phase: 'paused', reason: 'invalid-manifest', writer: null });
+				expect(result).not.toHaveProperty('checkpoint');
 			}
 		}
 	});

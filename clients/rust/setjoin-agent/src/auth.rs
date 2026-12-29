@@ -22,6 +22,7 @@ struct ProtectedResourceMeta {
 
 #[derive(Deserialize)]
 struct AuthServerMeta {
+    issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
 }
@@ -29,9 +30,29 @@ struct AuthServerMeta {
 #[derive(Deserialize)]
 struct OAuthTokenResp {
     access_token: String,
+    token_type: Option<String>,
     expires_in: Option<u64>,
     refresh_token: Option<String>,
     scope: Option<String>,
+}
+
+impl OAuthTokenResp {
+    fn parse(body: &[u8]) -> Result<Self, CliError> {
+        let token: Self = serde_json::from_slice(body)?;
+        if token.access_token.trim().is_empty()
+            || token
+                .refresh_token
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+            || token
+                .token_type
+                .as_ref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("Bearer"))
+        {
+            return Err(CliError::Auth("invalid OAuth token response".into()));
+        }
+        Ok(token)
+    }
 }
 
 pub fn pkce_verifier() -> String {
@@ -75,6 +96,9 @@ pub fn login_with_token(
     }
 
     let me: Value = serde_json::from_slice(&resp.body)?;
+    if !me.is_object() {
+        return Err(CliError::Auth("invalid identity response".into()));
+    }
     let scopes = extract_scopes(&me);
     let session = SessionConfig {
         server_url: base.clone(),
@@ -194,7 +218,7 @@ pub fn login_with_oauth(
         });
     }
 
-    let tok: OAuthTokenResp = serde_json::from_slice(&tok_resp.body)?;
+    let tok = OAuthTokenResp::parse(&tok_resp.body)?;
     let scopes: Vec<String> = tok
         .scope
         .as_deref()
@@ -283,21 +307,23 @@ pub fn refresh_session(
         });
     }
 
-    let tok: OAuthTokenResp = serde_json::from_slice(&resp.body)?;
-    session.access_token = tok.access_token;
+    let tok = OAuthTokenResp::parse(&resp.body)?;
+    let mut next = session.clone();
+    next.access_token = tok.access_token;
     if let Some(rt) = tok.refresh_token {
-        session.refresh_token = Some(rt);
+        next.refresh_token = Some(rt);
     }
-    if let Some(secs) = tok.expires_in {
-        session.expires_at_epoch_secs = Some(now_epoch_secs().saturating_add(secs));
-    }
+    next.expires_at_epoch_secs = tok
+        .expires_in
+        .map(|secs| now_epoch_secs().saturating_add(secs));
     if let Some(sc) = tok.scope {
-        session.scopes = sc.split_whitespace().map(str::to_owned).collect();
+        next.scopes = sc.split_whitespace().map(str::to_owned).collect();
     }
 
     if let Some(p) = cfg_path {
-        save_session(p, session)?;
+        save_session(p, &next)?;
     }
+    *session = next;
     Ok(())
 }
 
@@ -320,8 +346,7 @@ impl AuthedClient {
                 if now_epoch_secs().saturating_add(30) >= exp
                     && self.session.refresh_token.is_some()
                 {
-                    let _ =
-                        refresh_session(&self.http, self.cfg_path.as_deref(), &mut self.session);
+                    refresh_session(&self.http, self.cfg_path.as_deref(), &mut self.session)?;
                 }
             }
         }
@@ -375,6 +400,9 @@ fn discover_oauth(http: &HttpClient, base: &str) -> Result<(String, AuthServerMe
     let prm = prm.ok_or_else(|| {
         CliError::Auth("server did not return RFC 9728 protected-resource metadata".into())
     })?;
+    if prm.resource != format!("{base}/mcp") {
+        return Err(CliError::Auth("OAuth resource mismatch".into()));
+    }
     let auth_server = prm.authorization_servers.first().ok_or_else(|| {
         CliError::Auth("protected-resource metadata missing authorization_servers".into())
     })?;
@@ -409,6 +437,9 @@ fn discover_oauth(http: &HttpClient, base: &str) -> Result<(String, AuthServerMe
         let resp = http.request("GET", &url, &[("Accept", "application/json")], None)?;
         if resp.status == 200 {
             let meta: AuthServerMeta = serde_json::from_slice(&resp.body)?;
+            if &meta.issuer != auth_server {
+                return Err(CliError::Auth("OAuth issuer mismatch".into()));
+            }
             return Ok((prm.resource, meta));
         }
     }

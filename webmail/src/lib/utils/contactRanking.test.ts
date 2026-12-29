@@ -82,6 +82,14 @@ describe('auto-complete cache', () => {
 		expect(suggestRecipients('carol@').map((s) => s.email)).toContain('carol@x.test');
 	});
 
+	it('returns no suggestions for a negative limit instead of slicing from the end', () => {
+		recordSend('alice@x.test');
+		recordSend('bob@x.test');
+		expect(suggestRecipients('', -1)).toEqual([]);
+		expect(suggestRecipients('', 0)).toEqual([]);
+		expect(suggestRecipients('', 1).map((s) => s.email)).toEqual(['alice@x.test']);
+	});
+
 	it('removes an entry so it no longer suggests', () => {
 		recordSend('dave@x.test', 'Dave');
 		removeRecipient(' DAVE@X.TEST ');
@@ -124,6 +132,42 @@ describe('auto-complete cache', () => {
 		expect(suggestRecipients('bad@')).toHaveLength(0);
 		expect(getSendCount('bad@x.test')).toBe(0);
 		expect(getSendCount('num@x.test')).toBe(3); // legacy numeric entries keep working
+	});
+
+	it('rejects malformed cache rows before searching names and ranking recipients', () => {
+		const account = nextIdentity();
+		user.set(account);
+		const key = `setjoin-contact-frequencies:email:${account.email}`;
+		const at = Date.now();
+		localStorage.setItem(key, JSON.stringify({
+			'bad@x.test': { count: 4, at, name: {} },
+			'future@x.test': { count: 9, at: at + 365 * 86400000 },
+			'fraction@x.test': { count: 1.5, at },
+			'negative@x.test': -1,
+			'missing-domain@': 3,
+			'not-an-address': 2,
+			' Upper@x.test ': 2,
+			'valid@x.test': { count: 1, at, name: 'Keeper', source: 'directory' },
+			'legacy@x.test': 2
+		}));
+		const valid = { email: 'valid@x.test', count: 1, name: 'Keeper', source: 'directory' };
+		expect(suggestRecipients('keeper')).toEqual([valid]);
+		expect(suggestRecipients('', 10)).toEqual([{ email: 'legacy@x.test', count: 2, name: '' }, valid]);
+
+		localStorage.setItem(key, JSON.stringify([3]));
+		expect(suggestRecipients('')).toEqual([]);
+	});
+
+	it('keeps directory validation when a counter reaches its maximum', () => {
+		const account = nextIdentity();
+		user.set(account);
+		localStorage.setItem(`setjoin-contact-frequencies:email:${account.email}`, JSON.stringify({
+			'dir@x.test': { count: Number.MAX_SAFE_INTEGER, at: Date.now(), source: 'directory' }
+		}));
+		recordSend('dir@x.test', 'Dir', 'external');
+		expect(suggestRecipients('dir')).toEqual([
+			{ email: 'dir@x.test', name: 'Dir', count: Number.MAX_SAFE_INTEGER, source: 'directory' }
+		]);
 	});
 
 	it('treats the legacy shared store as residue: never read, evicted on identity acquisition', () => {
@@ -189,5 +233,12 @@ describe('auto-complete cache', () => {
 		})).toBe('main@corp.test');
 		expect(cardPrimaryEmail({ addresses: [{ email: 'only@corp.test' }] })).toBe('only@corp.test');
 		expect(cardPrimaryEmail({})).toBe('');
+	});
+
+	it('prefers the person’s primary address over a mailbox-primary alias', () => {
+		expect(cardPrimaryEmail({ addresses: [
+			{ email: 'alias@x.test', type: 'alias', isPrimary: true },
+			{ email: 'person@x.test', type: 'primary', isPrimary: true }
+		] })).toBe('person@x.test');
 	});
 });

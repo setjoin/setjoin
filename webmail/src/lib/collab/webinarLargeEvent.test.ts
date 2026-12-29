@@ -100,6 +100,12 @@ describe('webinar privacy and moderated questions', () => {
 	it('rejects conflicting roles and ambiguous moderation records', () => {
 		const conflict = { ...attendee, role: 'speaker' } as const;
 		const invalid = { kind: 'blocked', reason: 'invalid-snapshot' } as const;
+		const registrations = [...event.registrations];
+		const questions = [...event.questions];
+		registrations.length += 1;
+		questions.length += 1;
+		expect(previewWebinar({ ...event, registrations }, viewer)).toStrictEqual(invalid);
+		expect(previewWebinar({ ...event, questions }, organizer)).toStrictEqual(invalid);
 		expect(previewWebinar({ ...event, registrations: [attendee, conflict] }, viewer)).toEqual(invalid);
 		expect(previewWebinar({ ...event, organizerId: 2 }, viewer)).toEqual(invalid);
 		expect(previewWebinar({

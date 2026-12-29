@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	DEFAULT_RECOVERY_BASE_MS,
 	DEFAULT_RECOVERY_MAX_MS,
@@ -59,7 +60,8 @@ export type SingleRuntimeSyncCandidate = Readonly<{
 }>;
 
 function singleRuntime(runtime: Runtime): boolean {
-	const binaries = new Set(runtime.binaries);
+	if (!Array.isArray(runtime?.binaries)) return false;
+	const binaries = new SvelteSet(runtime.binaries);
 	return binaries.size === runtime.binaries.length &&
 		binaries.has('setjoind') && binaries.has('mailctl') &&
 		binaries.size === (binaries.has('asrbotd') ? 3 : 2) &&
@@ -69,6 +71,7 @@ function singleRuntime(runtime: Runtime): boolean {
 }
 
 function namedRelease(release: ReleaseMetadata): boolean {
+	if (typeof release?.version !== 'string' || typeof release.sourceCommit !== 'string') return false;
 	// deploy/packages/inventory.py uses unpadded months and a u16 patch.
 	const version = /^\d{4}\.(?:[1-9]|1[0-2])\.(0|[1-9]\d{0,4})$/.exec(release.version);
 	return version !== null && Number(version[1]) <= 65535 &&
@@ -117,14 +120,15 @@ const verification = Object.freeze({
 /** A matching fixture cannot authorize installation, enable rollout or prove a live check. */
 export function assessSingleRuntimeSync(candidate: SingleRuntimeSyncCandidate) {
 	const { runtime, release, sync, offlinePolicy } = candidate;
+	const hasIndex = release?.sha256 != null;
 	const gates = Object.freeze({
 		singleRuntime: singleRuntime(runtime),
 		namedRelease: namedRelease(release),
-		deliveryIndex: Object.keys(release.sha256).length === deliveryObjects.length &&
+		deliveryIndex: hasIndex && Object.keys(release.sha256).length === deliveryObjects.length &&
 			deliveryObjects.every((key) => hasHash(release, key)),
-		pinnedImages: pinnedImages(release),
-		coordinator: coordinatorMatches(sync),
-		offlinePolicy: plainPolicy(offlinePolicy)
+		pinnedImages: hasIndex && pinnedImages(release),
+		coordinator: sync != null && coordinatorMatches(sync),
+		offlinePolicy: offlinePolicy != null && plainPolicy(offlinePolicy)
 	});
 	return Object.freeze({
 		stage: 'stage-0',

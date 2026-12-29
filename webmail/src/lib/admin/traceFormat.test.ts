@@ -43,9 +43,9 @@ describe('trace format helpers', () => {
 		expect(traceEventLabel(status)).toBe(zh);
 	});
 
-	it('keeps unknown queue statuses raw and neutral', () => {
-		expect(traceEventLabel('future_queue_status')).toBe('future_queue_status');
-		expect(traceEventVariant('future_queue_status')).toBe('neutral');
+	it.each(['future_queue_status', 'constructor', 'toString', '__proto__'])('keeps unknown status %s raw and neutral', (status) => {
+		expect(traceEventLabel(status)).toBe(status);
+		expect(traceEventVariant(status)).toBe('neutral');
 	});
 
 	it('formats date, 24h seconds and zone with the live locale, and marks invalid input', () => {

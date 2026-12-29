@@ -173,6 +173,21 @@ for (const kind of ['call', 'channel-meeting'] as const) {
 			refused(revoked, { ...grant, revision: revoked.revision }, 'stale');
 		});
 
+		it('fences early window loss and ignores repeated teardown for a retired grant', () => {
+			const loss = { ...scope, type: 'window-lost', generation: 1 } as const;
+			const lost = stepScreenShare(idle, loss);
+			expect(lost).toMatchObject({
+				outcome: 'window-lost', visibleWindowId: null, state: { phase: 'idle', generation: 1 },
+			});
+			refused(lost.state, grant, 'stale');
+			refused(lost.state, { ...grant, revision: lost.state.revision }, 'stale');
+			refused(lost.state, loss, 'stale');
+			refused(lost.state, { ...loss, type: 'revoke' }, 'stale');
+			const next = stepScreenShare(lost.state, { ...grant, generation: 2, revision: lost.state.revision });
+			expect(next.outcome).toBe('authorized');
+			refused(next.state, loss, 'stale');
+		});
+
 		it('reconnects idle and rejects old grants, approvals and delayed authorization', () => {
 			const offline = stepScreenShare(controlled, { ...scope, type: 'disconnect' });
 			expect(offline).toMatchObject({

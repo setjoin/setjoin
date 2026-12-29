@@ -81,7 +81,22 @@ describe('scheduleIdle', () => {
 		expect(cb).toHaveBeenCalledTimes(1);
 
 		cancel();
-		expect(cancelIdle).toHaveBeenCalledWith(42);
+		cancel();
+		expect(cancelIdle).toHaveBeenCalledExactlyOnceWith(42);
+	});
+
+	it('suppresses a cancelled idle callback even without native cancellation', () => {
+		const requestIdle = vi.fn().mockReturnValue(42);
+		vi.stubGlobal('requestIdleCallback', requestIdle);
+		vi.stubGlobal('cancelIdleCallback', undefined);
+		const work = vi.fn();
+		const cancel = scheduleIdle(work);
+		expect(requestIdle).toHaveBeenCalledTimes(1);
+		const scheduled = requestIdle.mock.calls[0][0] as () => void;
+
+		cancel();
+		scheduled();
+		expect(work).not.toHaveBeenCalled();
 	});
 
 	it('falls back to setTimeout when requestIdleCallback is unavailable and clears on cancel', () => {
@@ -188,6 +203,56 @@ describe('scheduleRailBadgeHydration', () => {
 		expect(fetchApprovals).toHaveBeenCalledTimes(1);
 		expect(fetchChat).toHaveBeenCalledTimes(1);
 		expect(onApprovalsCount).not.toHaveBeenCalled();
+	});
+
+	it('continues with other badges when a probe throws before returning a promise', async () => {
+		const fetchApprovals = vi.fn(() => {
+			throw new Error('approvals unavailable');
+		});
+		const onApprovalsCount = vi.fn();
+		const fetchChat = vi.fn().mockResolvedValue(undefined);
+		const fetchAgentPending = vi.fn().mockResolvedValue(undefined);
+		scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: true,
+			agentPendingEnabled: true,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchApprovals,
+			onApprovalsCount,
+			fetchChat,
+			fetchAgentPending,
+		});
+
+		await vi.runAllTimersAsync();
+		expect(fetchApprovals).toHaveBeenCalledTimes(1);
+		expect(onApprovalsCount).not.toHaveBeenCalled();
+		expect(fetchChat).toHaveBeenCalledTimes(1);
+		expect(fetchAgentPending).toHaveBeenCalledTimes(1);
+	});
+
+	it('stops before fetching or starting later badges if a start callback cleans up', async () => {
+		const fetchApprovals = vi.fn();
+		const onChatStarted = vi.fn();
+		const fetchChat = vi.fn();
+		const onApprovalsStarted = vi.fn();
+		const cleanup = scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: true,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			onApprovalsStarted,
+			fetchApprovals,
+			onChatStarted,
+			fetchChat,
+		});
+		onApprovalsStarted.mockImplementation(cleanup);
+
+		await vi.runAllTimersAsync();
+		expect(onApprovalsStarted).toHaveBeenCalledTimes(1);
+		expect(fetchApprovals).not.toHaveBeenCalled();
+		expect(onChatStarted).not.toHaveBeenCalled();
+		expect(fetchChat).not.toHaveBeenCalled();
 	});
 
 	it('cancels pending idle schedule and aborts in-flight probes on cleanup', async () => {

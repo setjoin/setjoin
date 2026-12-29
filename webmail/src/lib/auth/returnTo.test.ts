@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SvelteMap } from 'svelte/reactivity';
 import {
 	buildLoginHrefWithReturnTo,
 	clearPendingLoginReturnTo,
@@ -129,7 +130,7 @@ describe('oidcReturnToParam', () => {
 
 describe('pending SSO returnTo storage', () => {
 	function memoryStorage() {
-		const values = new Map<string, string>();
+		const values = new SvelteMap<string, string>();
 		return {
 			getItem: (key: string) => values.get(key) ?? null,
 			setItem: (key: string, value: string) => void values.set(key, value),
@@ -137,7 +138,7 @@ describe('pending SSO returnTo storage', () => {
 		};
 	}
 
-	it('remembers, consumes once and expires unsafe or stale targets', () => {
+	it('remembers, consumes once and rejects invalid or stale targets', () => {
 		const storage = memoryStorage();
 		const now = 1_000_000;
 		expect(rememberPendingLoginReturnTo('/agent/confirm/abc', storage, now)).toBe(true);
@@ -154,6 +155,33 @@ describe('pending SSO returnTo storage', () => {
 		expect(rememberPendingLoginReturnTo('/agent/confirm/abc', storage, 1000)).toBe(true);
 		clearPendingLoginReturnTo(storage);
 		expect(consumePendingLoginReturnTo(storage, 2000)).toBeNull();
+	});
+
+	it('discards the old task if a replacement is rejected or cannot be stored', () => {
+		const storage = memoryStorage();
+		expect(rememberPendingLoginReturnTo('/agent/confirm/old', storage, 1000)).toBe(true);
+		expect(rememberPendingLoginReturnTo('/inbox', storage, 1001)).toBe(false);
+		expect(consumePendingLoginReturnToResult(storage, 1002)).toEqual({ status: 'none' });
+
+		expect(rememberPendingLoginReturnTo('/agent/confirm/old', storage, 1000)).toBe(true);
+		const full = {
+			...storage,
+			setItem: () => {
+				throw new Error('quota exceeded');
+			},
+		};
+		expect(rememberPendingLoginReturnTo('/agent/confirm/new', full, 1001)).toBe(false);
+		expect(consumePendingLoginReturnToResult(storage, 1002)).toEqual({ status: 'none' });
+	});
+
+	it('accepts exactly ten minutes of remaining lifetime and rejects more', () => {
+		const storage = memoryStorage();
+		const target = '/agent/confirm/abc';
+		expect(rememberPendingLoginReturnTo(target, storage, 1000)).toBe(true);
+		expect(consumePendingLoginReturnTo(storage, 1000)).toBe(target);
+		expect(rememberPendingLoginReturnTo(target, storage, 1000)).toBe(true);
+		expect(consumePendingLoginReturnToResult(storage, 999)).toEqual({ status: 'invalid' });
+		expect(consumePendingLoginReturnToResult(storage, 1000)).toEqual({ status: 'none' });
 	});
 
 	it('reports none when no pending target is stored', () => {

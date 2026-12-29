@@ -90,7 +90,7 @@ grep -Fq 'No space left on device' "$FX/out"
 expect_prior
 rm "$B/cp"
 
-for point in 'daemon-reload' 'enable setjoind.socket' 'start setjoind.service' jwks; do
+for point in 'daemon-reload' 'enable setjoind.socket' 'start setjoind.service' http-transfer ready-transfer jwks; do
   FAIL_AT="$point" refuse refresh-setjoind-env
   [ -f "$S/once" ]
   expect_prior

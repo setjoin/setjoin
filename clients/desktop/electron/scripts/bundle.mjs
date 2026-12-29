@@ -10,9 +10,11 @@
 // check-electron-patch-cadence.mjs) import dist/security/fuses.js and
 // dist/security/patch-cadence.js directly, independent of main.js — those
 // output paths must keep existing or packaging breaks.
+import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 
 const common = {
+	absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
 	bundle: true,
 	platform: 'node',
 	format: 'cjs',

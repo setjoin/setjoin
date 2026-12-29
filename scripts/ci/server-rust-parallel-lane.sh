@@ -10,7 +10,8 @@
 #
 # Inputs (the workflow exports them; a dev host sets them by hand):
 #   LANE_PG_HOST/LANE_PG_PORT/LANE_PG_USER/PGPASSWORD   superuser of a throwaway cluster
-#   LANE_DB_PREFIX    database name prefix, must contain `_e2e_` (default gofree_e2e_lane_);
+#   LANE_DB_PREFIX    up to 39 ASCII letters, digits, hyphens or underscores, including
+#                     `_e2e_` (default gofree_e2e_lane_);
 #                     this script drops and recreates ONLY ${prefix}tpl, ${prefix}base,
 #                     ${prefix}slot_<N> pool slots, and sweeps ${prefix}<24 hex> clones —
 #                     never any other database
@@ -57,6 +58,12 @@ PORT="${LANE_PG_PORT:?LANE_PG_PORT is required}"
 PGU="${LANE_PG_USER:-postgres}"
 PREFIX="${LANE_DB_PREFIX:-gofree_e2e_lane_}"
 case "$PREFIX" in *_e2e_*) ;; *) echo "LANE_DB_PREFIX must contain _e2e_ (load-test-schema.sh guard)" >&2; exit 2 ;; esac
+# The sweep uses the prefix literally in a regex. Reserve 24 of PostgreSQL's
+# 63 identifier bytes for clone IDs so names cannot be truncated.
+if ! (LC_ALL=C; [[ "$PREFIX" =~ ^[a-zA-Z0-9_-]{1,39}$ ]]); then
+  echo "invalid LANE_DB_PREFIX for lane database names" >&2
+  exit 2
+fi
 : "${PGPASSWORD:?PGPASSWORD is required}"
 export PGPASSWORD
 TPL="${PREFIX}tpl" BASE="${PREFIX}base"
@@ -134,30 +141,38 @@ docker image inspect setjoin-ci-linux-tc:local-amd64 >/dev/null 2>&1 || { echo "
 
 sweep_lane_dbs() {
   local label="$1" pattern="^${PREFIX}([0-9a-f]{24}|slot_[0-9]+)\$" found db
-  found="$(psql -h "$HOST" -p "$PORT" -U "$PGU" -d postgres -X -At -c "SELECT datname FROM pg_database WHERE datname ~ '$pattern'" 2>/dev/null || true)"
+  local failed=0
+  found="$(admin -At -c "SELECT datname FROM pg_database WHERE datname ~ '$pattern'")" || {
+    echo "lane: cannot list clone/slot databases ($label)" >&2
+    return 1
+  }
   if [[ -n "$found" ]]; then
-    echo "lane: $(wc -l <<<"$found" | tr -d ' ') clone/slot database(s) swept ($label)"
+    echo "lane: sweeping $(wc -l <<<"$found" | tr -d ' ') clone/slot database(s) ($label)"
     while read -r db; do
       [[ -n "$db" ]] || continue
-      admin -c "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" >/dev/null 2>&1 || true
+      admin -c "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" || failed=1
     done <<<"$found"
   fi
+  return "$failed"
 }
 
 POOL_DIR=""
 DAV_DIR=""
 cleanup_lane_pool() {
+  local failed=0
   if [[ -n "$DAV_DIR" && -d "$DAV_DIR" ]]; then
-    rm -rf -- "$DAV_DIR"
+    rm -rf -- "$DAV_DIR" || failed=1
     DAV_DIR=""
   fi
   if [[ -n "$POOL_DIR" && -d "$POOL_DIR" ]]; then
-    rm -rf "$POOL_DIR" 2>/dev/null || true
+    rm -rf -- "$POOL_DIR" || failed=1
     POOL_DIR=""
   fi
-  sweep_lane_dbs "exit"
+  sweep_lane_dbs "exit" || failed=1
+  return "$failed"
 }
-trap cleanup_lane_pool EXIT
+# Early exits already failed. Keep the original status if cleanup also fails.
+trap 'status=$?; cleanup_lane_pool || exit "$status"' EXIT
 
 # Only the shard with the catalog probe runs nested offline Cargo builds.
 # Populate the same job-local registry using the checked-in workspace lock.
@@ -237,7 +252,7 @@ if [[ "$rc" -eq 0 && -n "${LANE_SHARD:-}" ]]; then
     --clean --output "$ART/rust-coverage.json" 2>&1 | tee -a "$ART/lane.log" || rc=$?
 fi
 
-cleanup_lane_pool
+if ! cleanup_lane_pool && [[ "$rc" -eq 0 ]]; then rc=1; fi
 trap - EXIT
 if [[ "$rc" -eq 0 ]]; then
   if [[ -n "${LANE_SHARD:-}" ]]; then

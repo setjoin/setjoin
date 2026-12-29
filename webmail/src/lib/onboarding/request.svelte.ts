@@ -34,7 +34,7 @@ export function shouldAutoRequestTour(o: {
 		!o.alreadyRequested &&
 		!o.authInitializing &&
 		o.authenticated &&
-		o.pathname.startsWith('/inbox') &&
-		!!o.email
+		(o.pathname === '/inbox' || o.pathname.startsWith('/inbox/')) &&
+		!!o.email?.trim()
 	);
 }

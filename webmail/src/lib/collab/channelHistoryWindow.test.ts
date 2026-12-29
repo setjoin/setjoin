@@ -103,6 +103,10 @@ describe('channel history for an internal member (#1175)', () => {
 			message(30.5, { messageId: 201 }), message(NaN, { messageId: 202 }),
 		])).toEqual([message(31)]);
 		expect(read(31, ledger, [message(9), message(30, { messageId: 109 })])).toEqual([]);
+		expect(read(31, ledger, [message(30), message(30, { messageId: 131 })])).toStrictEqual([]);
+		const incomplete = [message(30)];
+		incomplete.length = 2;
+		expect(read(31, ledger, incomplete)).toStrictEqual([]);
 	});
 
 	it('freezes owned metadata and drops embedded previews and retention fields', () => {
@@ -115,5 +119,11 @@ describe('channel history for an internal member (#1175)', () => {
 		expect(Object.isFrozen(rows[0])).toBe(true);
 		expect(Object.isFrozen(rows[0].attachmentIds)).toBe(true);
 		expect(Object.isFrozen(read(31, null))).toBe(true);
+	});
+
+	it('drops self and forward links without losing an earlier target on a reversed page', () => {
+		const earlier = message(30, { quotedMessageId: 130, parentMessageId: 131 });
+		const later = message(31, { quotedMessageId: 130, parentMessageId: 130 });
+		expect(read(31, ledger, [later, earlier])).toStrictEqual([later, message(30)]);
 	});
 });

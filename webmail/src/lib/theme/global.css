@@ -4,9 +4,10 @@
 
 @import './fonts.css';
 @import './fonts-cjk.generated.css';
+/* Dark shadows in colors.css must follow the equally specific :root defaults. */
+@import './spacing.css';
 @import './colors.css';
 @import './typography.css';
-@import './spacing.css';
 @import './base.css';
 @import './forced-colors.css';
 

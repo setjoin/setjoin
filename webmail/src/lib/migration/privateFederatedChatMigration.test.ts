@@ -137,6 +137,21 @@ describe('private chat migration preview (#1192)', () => {
 			.toMatchObject({ disposition: 'source-read-only', reason: 'excluded-records', participants: [] });
 	});
 
+	it('withholds all histories on gaps in the roster, attachments or reader evidence', () => {
+		const participants = [first];
+		participants.length = 2;
+		expect(preview({ ...direct, participants })).toStrictEqual(invalidRoster);
+		for (const patch of [
+			{ attachments: Array<typeof file>(1) },
+			{ readers: participants },
+			{ attachments: [{ ...file, readers: participants }] },
+		]) {
+			expect(preview({ ...direct, messages: [{ ...message, ...patch }] })).toStrictEqual({
+				disposition: 'blocked', reason: 'invalid-history', participants: [], effects: noEffects,
+			});
+		}
+	});
+
 	it('withholds the entire projection for mixed, ambiguous or future history', () => {
 		for (const messages of [
 			[message, { ...message, chatId: 13, messageId: 32 }],

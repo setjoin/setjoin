@@ -224,7 +224,7 @@ export function assessIdentityMappingDisposition(inventory: MigrationInventory) 
 		mappings: Object.freeze(mappings),
 		dispositions: Object.freeze(dispositions),
 		cutoverBlocked: dispositions.length === 0 || mappings.some(row => row.issue !== null)
-			|| dispositions.some(row => row.issue !== null),
+			|| [...dispositions].some(row => !row || row.issue !== null),
 		comparison: 'pending' as const
 	});
 }

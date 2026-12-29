@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 /** G23 Stage 0. A declaration describes responsibility only. Nothing here can dispatch. */
 const capabilities = Object.freeze(['telephony', 'emergency-calling', 'meeting-room'] as const);
 export type Capability = (typeof capabilities)[number];
@@ -55,7 +57,7 @@ export function querySiteCapabilities(
 	}
 
 	const scope = capabilities.filter((item) => provider.scope.includes(item));
-	const devices = scope.includes('meeting-room') ? [...new Set(provider.roomDeviceRefs)] : [];
+	const devices = scope.includes('meeting-room') ? [...new SvelteSet(provider.roomDeviceRefs)] : [];
 	return Object.freeze<SiteCapabilities>({
 		siteRef: site,
 		status: 'declared',

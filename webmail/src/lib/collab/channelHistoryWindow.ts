@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** Synthetic channel positions share one order for admissions, removals and messages. */
 export interface ChannelHistorySnapshot {
 	readonly channelId: number;
@@ -62,26 +64,33 @@ export function channelHistoryWindow(
 	const joinedSeq = currentJoin(snapshot, intervals);
 	if (joinedSeq === null) return EMPTY;
 
-	const seen = new Set<number>();
-	const visible = new Set<number>();
+	const seen = new SvelteSet<number>();
+	const positions = new SvelteSet<number>();
+	const visible = new SvelteMap<number, number>();
 	const rows: ChannelHistoryMessage[] = [];
 	for (const message of messages) {
+		if (!message) return EMPTY;
 		if (message.channelId !== snapshot.channelId) continue;
 		const { messageId, seq } = message;
 		if (!positive(messageId) || seen.has(messageId)) return EMPTY;
 		seen.add(messageId);
 		if (!positive(seq) || seq < joinedSeq || seq > snapshot.throughSeq) continue;
-		visible.add(messageId);
+		if (positions.has(seq)) return EMPTY;
+		positions.add(seq);
+		visible.set(messageId, seq);
 		rows.push(message);
 	}
 
-	const target = (id: number | null) => id !== null && visible.has(id) ? id : null;
+	function target(id: number | null, seq: number) {
+		const position = id === null ? undefined : visible.get(id);
+		return position !== undefined && position < seq ? id : null;
+	}
 	return Object.freeze(rows.map((row) => Object.freeze({
 		channelId: row.channelId,
 		messageId: row.messageId,
 		seq: row.seq,
-		quotedMessageId: target(row.quotedMessageId),
-		parentMessageId: target(row.parentMessageId),
+		quotedMessageId: target(row.quotedMessageId, row.seq),
+		parentMessageId: target(row.parentMessageId, row.seq),
 		attachmentIds: Object.freeze(row.attachmentIds.filter(positive)),
 	})));
 }

@@ -6,6 +6,7 @@ import {
 	__handleRawMessage,
 	subscribeControl,
 	subscribeType,
+	subscribeEvent,
 	createWebSocketHub,
 } from './websocket';
 import { drainPendingActions } from '$lib/jmap/offline-client';
@@ -205,6 +206,54 @@ describe('websocket hub', () => {
 		expect(calHits).toHaveLength(1);
 		expect(calHits[0].Calendar).toBe('9');
 		expect(emailHits).toHaveLength(1);
+	});
+
+	it('drops malformed envelopes and state maps without disrupting the next push', () => {
+		const email = vi.fn();
+		const event = vi.fn();
+		const inherited = vi.fn();
+		subscribe(['Email'], email);
+		subscribe(['constructor'], inherited);
+		subscribeEvent('DriveWatch', event);
+		__handleRawMessage('null');
+		__handleRawMessage(JSON.stringify({ '@type': 'DriveWatch', event: [] }));
+		for (const changed of [
+			[{ Email: '1' }], { '': { Email: '1' } }, { u1: 'bad' }, { u1: { Email: 1 } },
+			{ u1: { Email: '1', Mailbox: null } }
+		]) {
+			__handleRawMessage(JSON.stringify({ '@type': 'StateChange', changed }));
+		}
+		expect(event).not.toHaveBeenCalled();
+		expect(email).not.toHaveBeenCalled();
+		__handleRawMessage(stateChange({ Email: '2' }).data);
+		expect(email).toHaveBeenCalledExactlyOnceWith({ Email: '2' });
+		expect(inherited).not.toHaveBeenCalled();
+	});
+
+	it('cancels reconnect when a connection-state listener logs out during close', () => {
+		const hub = createWebSocketHub();
+		hub.subscribe(['Email'], vi.fn());
+		current().onopen?.();
+		hub.subscribeConnectionState(connected => { if (!connected) hub.disconnect(); });
+		current().close();
+		vi.runAllTimers();
+		expect(instances).toHaveLength(1);
+		expect(hub.isConnected()).toBe(false);
+	});
+
+	it('retires the opening socket when a listener logs out before the first drain', async () => {
+		const hub = createWebSocketHub();
+		vi.mocked(drainPendingActions).mockClear();
+		hub.subscribeConnectionState(connected => { if (connected) hub.disconnect(); });
+		hub.subscribe(['Email'], vi.fn());
+		current().onopen?.();
+		await vi.runAllTimersAsync();
+		expect(drainPendingActions).not.toHaveBeenCalled();
+		const onReconnect = vi.fn();
+		hub.subscribe(['Email'], vi.fn(), { onReconnect });
+		current().onopen?.();
+		expect(onReconnect).not.toHaveBeenCalled();
+		hub.disconnect();
 	});
 
 	it('unsubscribe stops delivery to that listener', () => {

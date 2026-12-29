@@ -1,5 +1,7 @@
 // SP-0 synthetic records only. Actor IDs, signatures and SHA-256 digests are
 // fixture inputs. This module has no authority to authenticate or promote them.
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 type Outcome = 'allowed' | 'denied' | 'unavailable';
 
 export type EvidenceScope = Readonly<{
@@ -75,7 +77,7 @@ function exactFields(value: object, keys: readonly string[]): boolean {
 
 function validDay(day: string): boolean {
 	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-	const date = new Date(day);
+	const date = new SvelteDate(day);
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
 }
 
@@ -153,8 +155,8 @@ export function createEvidenceLedger(actors: {
 	verifiers: readonly number[];
 	reviewers: readonly number[];
 }): EvidenceLedger {
-	const verifiers = new Set(actors.verifiers);
-	const reviewers = new Set(actors.reviewers);
+	const verifiers = new SvelteSet(actors.verifiers);
+	const reviewers = new SvelteSet(actors.reviewers);
 
 	function ledger(entries: readonly EvidenceEntry[]): EvidenceLedger {
 		function append(input: EvidenceEntry): EvidenceLedger {

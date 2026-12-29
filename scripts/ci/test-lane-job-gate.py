@@ -618,6 +618,23 @@ class FailedLaterApi(unittest.TestCase):
             self.call([self.S], {self.S: '{"workflow_runs": [{"id": 1}]}'})[0]
         )  # no head_sha
         self.assertIsNone(self.call([self.S], {self.S: "[]"})[0])  # not an object
+        self.assertIsNone(self.call([self.S], {self.S: '{"workflow_runs": {}}'})[0])
+
+    def test_ambiguous_completion_keeps_all_later_entries(self):
+        for conclusion in (None, "", " ", False, {}):
+            with self.subTest(conclusion=conclusion):
+                answers = {
+                    self.S: api_body(api_run(9, self.S, "completed", "failure")),
+                    self.T: api_body(api_run(10, self.T, "completed", conclusion)),
+                }
+                self.assertIsNone(self.call([self.S, self.T], answers)[0])
+
+    def test_run_ids_must_order_numerically(self):
+        runs = api_body(
+            api_run("9", self.S, "completed", "failure"),
+            api_run("10", self.S, "in_progress"),
+        )
+        self.assertIsNone(self.call([self.S], {self.S: runs})[0])
 
     def test_one_failing_sha_makes_the_whole_answer_unknown(self):
         out, calls = self.call(

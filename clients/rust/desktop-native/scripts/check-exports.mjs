@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -40,12 +41,27 @@ const expected = [
 	'vaultOpen',
 ].sort();
 
-const actual = Object.keys(binding).sort();
-if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-	throw new Error(`desktop-native export drift\nexpected: ${expected.join(',')}\nactual:   ${actual.join(',')}`);
+function checkExports(candidate) {
+	const actual = Object.keys(candidate).sort();
+	if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+		throw new Error(`desktop-native export drift\nexpected: ${expected.join(',')}\nactual:   ${actual.join(',')}`);
+	}
+	for (const name of expected) {
+		if (typeof candidate[name] !== 'function') {
+			throw new TypeError(`desktop-native export ${name} must be a function`);
+		}
+	}
 }
+
+checkExports(binding);
+// A generated loader can still assign the key when the native method is missing.
+assert.throws(() => checkExports({ ...binding, dbQuery: undefined }), {
+	name: 'TypeError',
+	message: 'desktop-native export dbQuery must be a function',
+});
+
 if (binding.vaultIsUnlocked() !== false) {
 	throw new Error('fresh desktop-native binding must start with the vault locked');
 }
 
-console.log(`desktop-native exports OK: ${actual.length} exact functions; fresh vault locked`);
+console.log(`desktop-native exports OK: ${expected.length} exact functions; fresh vault locked`);

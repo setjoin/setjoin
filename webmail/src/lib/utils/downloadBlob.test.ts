@@ -18,6 +18,15 @@ describe('downloadBlob', () => {
 		clickSpy.mockRestore();
 	});
 
+	it('removes the anchor and revokes its URL when the click fails', () => {
+		const failure = new Error('download blocked');
+		clickSpy.mockImplementationOnce(() => { throw failure; });
+		expect(() => downloadBlob(new Blob(['x']), 'a.csv')).toThrow(failure);
+		expect(document.querySelector('a[download="a.csv"]')).toBeNull();
+		expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+		expect(revokeObjectURL).toHaveBeenCalledWith('blob:x');
+	});
+
 	it('creates, clicks, and cleans up a temporary download anchor', () => {
 		const blob = new Blob(['x']);
 		let appended: HTMLAnchorElement | null = null;

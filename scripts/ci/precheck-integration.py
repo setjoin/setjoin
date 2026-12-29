@@ -331,10 +331,10 @@ def _validate_sel(sel):
             names.append(t)
             if m is not None:
                 names.append(m)
-    bad = [x for x in names if not NAME.match(x)]
+    bad = [x for x in names if not NAME.fullmatch(x)]
     if bad:
         raise SystemExit(
-            f"precheck-integration: unsafe package or target name(s): {bad}"
+            f"precheck-integration: invalid package or target name(s): {bad}"
         )
 
 
@@ -425,12 +425,12 @@ def catalog_issues(pkgs, read, compiled):
 
 
 def plan(outdir, base):
-    changed = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+    paths = subprocess.run(
+        ["git", "diff", "--name-only", "-z", f"{base}...HEAD"],
         check=True,
         capture_output=True,
-        text=True,
-    ).stdout.splitlines()
+    ).stdout
+    changed = [os.fsdecode(path) for path in paths.split(b"\0") if path]
     sel, notes = {}, []
     _, note = code_files(changed)
     if note:
@@ -800,13 +800,14 @@ def selftest():
     for bad_sel in (
         {"setjoind": [("x; rm -rf /", None)]},
         {"setjoind": [("suite_chat", "bad;mod")]},
+        {"setjoind": [("suite_chat\n", None)]},
     ):
         try:
             cargo_args(bad_sel)
-            print(f"FAIL unsafe-name accepted: {bad_sel}")
+            print(f"FAIL invalid name accepted: {bad_sel}")
             fails += 1
         except SystemExit:
-            print("ok   unsafe-name rejected")
+            print("ok   invalid name rejected")
     return 1 if fails else 0
 
 

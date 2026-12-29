@@ -16,8 +16,13 @@ export function scheduleIdle(fn: () => void, fallbackDelayMs = DEFAULT_FALLBACK_
 		cancelIdleCallback?: (id: number) => void;
 	};
 	if (typeof g.requestIdleCallback === 'function') {
-		const id = g.requestIdleCallback(() => fn(), { timeout: DEFAULT_IDLE_TIMEOUT_MS });
+		let cancelled = false;
+		const id = g.requestIdleCallback(() => {
+			if (!cancelled) fn();
+		}, { timeout: DEFAULT_IDLE_TIMEOUT_MS });
 		return () => {
+			if (cancelled) return;
+			cancelled = true;
 			if (typeof g.cancelIdleCallback === 'function') {
 				g.cancelIdleCallback(id);
 			}
@@ -57,43 +62,43 @@ export function scheduleRailBadgeHydration(params: RailBadgeHydrationParams): ()
 	}
 
 	const controller = new AbortController();
-	let cancelled = false;
+	const { signal } = controller;
+
+	async function probe<T>(
+		fetchBadge: (signal: AbortSignal) => Promise<T>,
+		started?: () => void,
+		publish?: (data: T) => void,
+	): Promise<void> {
+		if (signal.aborted) return;
+		try {
+			started?.call(params);
+			if (signal.aborted) return;
+			const data = await fetchBadge.call(params, signal);
+			if (!signal.aborted) publish?.(data);
+		} catch {
+			// A synchronous throw or rejected probe must not interrupt other badges.
+		}
+	}
 
 	const cancelIdle = scheduleIdle(() => {
-		if (cancelled || controller.signal.aborted) return;
-
 		if (shouldProbeApprovals && params.fetchApprovals) {
-			params.onApprovalsStarted?.();
-			void params
-				.fetchApprovals(controller.signal)
-				.then((data) => {
-					if (cancelled || controller.signal.aborted) return;
-					const count = countPendingApprovals(data?.pendingForMe ?? [], params.userEmail, params.userId);
-					params.onApprovalsCount?.(count);
-				})
-				.catch(() => {
-					// Background rail badge probes never surface user-facing errors.
-				});
+			void probe(params.fetchApprovals, params.onApprovalsStarted, (data) => {
+				const count = countPendingApprovals(data?.pendingForMe ?? [], params.userEmail, params.userId);
+				params.onApprovalsCount?.(count);
+			});
 		}
 
 		if (shouldProbeChat && params.fetchChat) {
-			params.onChatStarted?.();
-			void params.fetchChat(controller.signal).catch(() => {
-				// Background rail badge probes never surface user-facing errors.
-			});
+			void probe(params.fetchChat, params.onChatStarted);
 		}
 
 		if (shouldProbeAgentPending && params.fetchAgentPending) {
-			params.onAgentPendingStarted?.();
-			void params.fetchAgentPending(controller.signal).catch(() => {
-				// Background rail badge probes never surface user-facing errors.
-			});
+			void probe(params.fetchAgentPending, params.onAgentPendingStarted);
 		}
 	});
 
 	return () => {
-		cancelled = true;
-		cancelIdle();
 		controller.abort();
+		cancelIdle();
 	};
 }

@@ -128,6 +128,16 @@ describe('static migration boundaries', () => {
 		});
 	}
 
+	it('blocks standalone XLM4 file operations even in a VBA export', () => {
+		for (const text of ['=FOPEN("fixture")', '=FWRITE(1,"fixture")', '=FREAD(1,2)', '=FCLOSE(1)']) {
+			const result = inspect(text);
+			expect(result).toMatchObject({ verdict: 'Blocked', nativeFunction: null });
+			for (const category of ['xlm4', 'filesystem']) {
+				expect(result.findings).toContainEqual({ category, line: 1, endLine: 1, text });
+			}
+		}
+	});
+
 	it('blocks legacy sheets by kind, including empty sheets, and records overlapping dependencies', () => {
 		expect(inspect('', 'xlm4').verdict).toBe('Blocked');
 		const sheet = inspect('A1 =REGISTER("fixture")\nA2 =EXEC("fixture")\nA3 =FOPEN("fixture")', 'xlm4');

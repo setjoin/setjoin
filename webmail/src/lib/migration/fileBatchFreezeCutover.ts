@@ -78,6 +78,8 @@ function validId(id: string): boolean {
 	return typeof id === 'string' && canonicalStableId(id) !== null;
 }
 
+const isArray: (value: unknown) => value is readonly unknown[] = Array.isArray;
+
 function uniqueIds(ids: readonly string[]): boolean {
 	return new Set(ids).size === ids.length && [...ids].every(validId);
 }
@@ -106,9 +108,10 @@ export function freezeFileBatch(plan: FileBatchPlan, proof: FreezeEvidence | nul
 	if (plan.fileCutoverApproved !== true) return block('not-approved');
 	if (plan.syntheticSource !== true || plan.isolatedTarget !== true) return block('unsafe-environment');
 	const { batchId, freezeId, approvedFileIds, retained } = plan;
-	if (!validId(batchId) || !validId(freezeId) || !approvedFileIds.length
+	if (!validId(batchId) || !validId(freezeId) || !isArray(approvedFileIds) || !approvedFileIds.length
+		|| !isArray(retained) || retained.some(row => !row || !validId(row.approvedReadOnlyLocation))
 		|| !uniqueIds([...approvedFileIds, ...retained.map((row) => row.fileId)])
-		|| retained.some((row) => !validId(row.approvedReadOnlyLocation))) return block('invalid-scope');
+	) return block('invalid-scope');
 
 	const problem = freezeProblem(plan, proof);
 	if (problem === 'freeze-unconfirmed') return block(problem);
@@ -127,12 +130,12 @@ function validDigest(value: string): boolean {
 }
 
 function indexManifest(manifest: Manifest, scope: Scope): ReadonlyMap<string, FileSnapshot> | null {
-	if (!sameWindow(scope, manifest) || !validId(manifest.revision)
-		|| manifest.files.length !== scope.approvedFileIds.length) return null;
+	if (!manifest || !sameWindow(scope, manifest) || !validId(manifest.revision)
+		|| !isArray(manifest.files) || manifest.files.length !== scope.approvedFileIds.length) return null;
 	const files = new Map<string, FileSnapshot>();
 	for (const file of manifest.files) {
 		if (!file || files.has(file.fileId) || !validDigest(file.contentDigest)
-			|| !validDigest(file.historyDigest) || !uniqueIds(file.grants)) return null;
+			|| !validDigest(file.historyDigest) || !isArray(file.grants) || !uniqueIds(file.grants)) return null;
 		files.set(file.fileId, file);
 	}
 	return files;
@@ -195,7 +198,7 @@ export function fileBatchWriteVerdict(
 	state: FileBatchState,
 	request: WindowKey & Readonly<{ fileId: string; side: 'source' | 'target' }>,
 ): 'allow' | 'reject' {
-	if (state.phase === 'blocked' || !sameWindow(state.scope, request)
+	if (state.phase === 'blocked' || state.writer === null || !sameWindow(state.scope, request)
 		|| !state.scope.approvedFileIds.includes(request.fileId)) return 'reject';
 	return state.writer === request.side ? 'allow' : 'reject';
 }

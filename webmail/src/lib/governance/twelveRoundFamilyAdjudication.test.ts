@@ -116,6 +116,22 @@ describe('J02 synthetic twelve-round review', () => {
 		}
 	});
 
+	it('withholds every approval for empty slots in otherwise complete input tables', () => {
+		const signed = approve(review());
+		const cases: readonly [Partial<TwelveRoundDossier>, string][] = [
+			[{ originals: Array<FamilyCandidate>(1).concat(originals) }, 'expected-65-unique-originals'],
+			[{ downgrades: Array<DowngradeProposal>(1).concat(downgrades) }, 'expected-17-unique-downgrades'],
+			[{ reviews: Array<FamilyReview>(1).concat(signed) }, 'invalid-review-ids']
+		];
+		for (const [change, problem] of cases) {
+			const result = adjudicate({ ...dossier, reviews: [signed], ...change });
+			expect(result.problems).toEqual([problem]);
+			expect(result.rows).toHaveLength(65);
+			expect(result.rows.every(row => row.ownerTarget === null && row.status === 'pending')).toBe(true);
+			expect(result.commitments).toEqual([]);
+		}
+	});
+
 	it('requires first-round IDs even when the unverified checklist is empty', () => {
 		const signed = approve(review());
 		const input = {

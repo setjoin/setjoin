@@ -9,5 +9,8 @@ export function blockDialogShortcuts(node: HTMLElement, allowHelpToggle = false)
 		if (allowHelpToggle && event.key === '?') return;
 		if (event.key.length === 1 && !event.ctrlKey && !event.metaKey) event.stopPropagation();
 	});
-	return { destroy };
+	return {
+		update(next = false) { allowHelpToggle = next; },
+		destroy,
+	};
 }

@@ -71,6 +71,18 @@ describe('J01 first-round candidate review', () => {
 		});
 	});
 
+	it('reports the original missing from a sparse submission list and rejects extra empty slots', () => {
+		const reviews = submissions();
+		const gap = Array<FirstRoundReview>(1);
+		const incomplete = adjudicateFirstRound(gap.concat(reviews.slice(1)), asOf, originals);
+		expect(incomplete).toMatchObject({
+			rosterStatus: 'mismatch', missingOriginalIds: ['fixture-1'], missing: 1, reviewed: 67, complete: false
+		});
+		expect(adjudicateFirstRound(gap.concat(reviews), asOf, originals)).toMatchObject({
+			rosterStatus: 'mismatch', missingOriginalIds: [], missing: 0, reviewed: 68, complete: false
+		});
+	});
+
 	it('keeps the original place missing when a different candidate has its own matching signature', () => {
 		for (const originalId of ['fixture-69', 'fixture-068', 'FIXTURE-68']) {
 			const rows = submissions();

@@ -238,7 +238,7 @@ async function dispatchClaim(
 	// its readback to the same target and command here before any network I/O.
 	if (claim.id !== row.id || claim.type !== row.type ||
 		destination(claim, lease, session) !== account ||
-		(delegated && JSON.stringify(claim.payload) !== JSON.stringify(row.payload))) return;
+		JSON.stringify(claim.payload) !== JSON.stringify(row.payload)) return;
 	if (!await verifyPersonalLease(lease) || !permitted()) return;
 	let outcome: ReturnType<typeof classifyReceipt>;
 	try {

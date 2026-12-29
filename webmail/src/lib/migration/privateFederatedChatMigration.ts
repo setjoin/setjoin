@@ -54,6 +54,13 @@ function positive(id: number): boolean {
 	return Number.isSafeInteger(id) && id > 0;
 }
 
+const isArray: (value: unknown) => value is readonly unknown[] = Array.isArray;
+
+function validReaders(record: SourceRecord): boolean {
+	return isArray(record.readers) && [...record.readers].every(reader =>
+		reader && positive(reader.organizationId) && positive(reader.userId));
+}
+
 function sourceKey({ organizationId, userId }: Identity): string {
 	return `${organizationId}:${userId}`;
 }
@@ -61,8 +68,9 @@ function sourceKey({ organizationId, userId }: Identity): string {
 function reviewRoster(snapshot: PrivateChatMigrationSnapshot): RosterIssue | readonly ReviewedParticipant[] {
 	const { kind, participants, homeOrganizationId, chatId, throughSeq } = snapshot;
 	if (!positive(homeOrganizationId) || !positive(chatId) || !positive(throughSeq)
-		|| (kind !== 'dm' && kind !== 'group_dm')
+		|| (kind !== 'dm' && kind !== 'group_dm') || !isArray(participants)
 		|| (kind === 'dm' ? participants.length !== 2 : participants.length < 3)
+		|| ![...participants].every(Boolean)
 		|| !participants.some((p) => p.organizationId === homeOrganizationId)) return 'invalid-roster';
 
 	const sources = new Set<string>();
@@ -108,15 +116,18 @@ export function previewPrivateFederatedChatMigration(snapshot: PrivateChatMigrat
 	if (snapshot.privateChatApproved !== true) return stop('private-approval-required');
 	const roster = reviewRoster(snapshot);
 	if (typeof roster === 'string') return stop(roster);
+	if (!isArray(snapshot.messages)) return stop('invalid-history');
 
 	const seen = new Set<number>();
 	let excludedMessages = 0;
 	let excludedAttachments = 0;
 	for (const message of snapshot.messages) {
+		if (!message || !validReaders(message)) return stop('invalid-history');
 		const { messageId, sentSeq, attachments } = message;
 		if (message.chatId !== snapshot.chatId || !positive(messageId) || seen.has(messageId)
 			|| !positive(sentSeq) || sentSeq > snapshot.throughSeq
-			|| attachments.some((file) => !positive(file.attachmentId))
+			|| !isArray(attachments)
+			|| [...attachments].some((file) => !file || !positive(file.attachmentId) || !validReaders(file))
 			|| new Set(attachments.map((file) => file.attachmentId)).size !== attachments.length) {
 			return stop('invalid-history');
 		}

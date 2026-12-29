@@ -213,6 +213,31 @@ describe('V030 request lifetime', () => {
 		expect(response.bodyUsed).toBe(false);
 	});
 
+	it('leaves a stale membership problem unread after a company switch', async () => {
+		const context = { ...session };
+		const response = Response.json({ code: 'membership_conflict' }, { status: 409 });
+		send.mockImplementationOnce(async (_, options) => {
+			context.companyId = '2';
+			throw await options?.onError?.(response);
+		});
+		await expect(v030CompanyTx(routes, context).companyGrantMembership(membership))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
+	it('discards a failed body read when the grant is revoked', async () => {
+		const context = { ...session };
+		const response = Response.json(['viewer']);
+		vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+			context.enabled = false;
+			throw new TypeError('Body read failed');
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(v030CompanyTx(routes, context).currentCompanyRoles())
+			.rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it('rejects a 204 after switching companies even when the guard still returns true', async () => {
 		const context = { ...session };
 		const reply = Promise.withResolvers<Response>();

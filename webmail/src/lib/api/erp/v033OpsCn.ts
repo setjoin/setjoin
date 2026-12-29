@@ -182,7 +182,7 @@ function encode<T extends CompanyRequest>(request: T, fields: Fields<T>) {
 
 async function readResult(response: Response): Promise<unknown> {
 	if (response.status === 204) return null;
-	if (!response.ok || response.status === 202) throw new Error('Unconfirmed ERP command');
+	if (response.status !== 200 && response.status !== 201) throw new Error('Unconfirmed ERP command');
 	try {
 		return await response.json();
 	} catch (cause) {
@@ -205,13 +205,14 @@ function bind<T extends CompanyRequest, R>(
 
 		const { signal, stillCurrent } = options;
 		const requireCurrent = () => {
-			if (signal?.aborted || (stillCurrent && !stillCurrent())) {
+			if (signal?.aborted || (stillCurrent !== undefined && stillCurrent() !== true)) {
 				throw new DOMException('Operation expired', 'AbortError');
 			}
 		};
-		let response: Response;
+		requireCurrent();
+		let data: unknown;
 		try {
-			response = await httpRequest(path, {
+			const response = await httpRequest(path, {
 				method: 'POST', cache: 'no-store', headers, body: dto.body,
 				signal, stillCurrent,
 				onError: res => {
@@ -219,13 +220,14 @@ function bind<T extends CompanyRequest, R>(
 					return problemFromResponse(res);
 				}
 			});
+			requireCurrent();
+			data = await readResult(response);
 		} catch (cause) {
+			if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
 			requireCurrent();
 			if (cause instanceof ProblemError) throw new V033ProblemError(cause);
 			throw cause;
 		}
-		requireCurrent();
-		const data = await readResult(response);
 		requireCurrent();
 		return result(data);
 	};

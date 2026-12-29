@@ -41,7 +41,7 @@ describe('synthetic scripts, cloud flows and Python calculations', () => {
 		}
 	});
 
-	it('rejects unsafe, unknown and contradictory paths even with approvals', () => {
+	it('rejects prohibited, unknown and contradictory paths even with approvals', () => {
 		const cases: AutomationSample[] = [
 			{ ...script, kind: 'cloud-connector' }, { ...script, kind: 'python-in-excel' },
 			{ ...connector, destination: 'unknown' }, { ...python, destination: 'connector-provider' },

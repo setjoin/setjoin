@@ -76,17 +76,26 @@ function samePackage(a: ComAddinPackage, b: ComAddinPackage): boolean {
 	return identity.every(key => Object.hasOwn(a, key) && Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
-function metadata(trace: ComAddinTrace) {
-	const { sampleId, inputSha256, build, role, language, region, configurationId, original } = trace;
-	const packageInfo = original && Object.freeze({
-		kind: original.kind, progId: original.progId, sha256: original.sha256, signer: original.signer,
-		application: original.application, bitness: original.bitness
-	});
-	return Object.freeze({ sampleId, inputSha256, build, role, language, region, configurationId, original: packageInfo });
+function capture<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Pick<T, K> {
+	const values = {} as Pick<T, K>;
+	for (const key of keys) {
+		const field = Object.getOwnPropertyDescriptor(source, key);
+		if (!field || !Object.hasOwn(field, 'value')) throw new TypeError('Invalid COM trace');
+		values[key] = field.value;
+	}
+	return values;
+}
+
+function traceData(trace: ComAddinTrace) {
+	const { steps, original, ...sample } = capture(trace, [...sampleFields, 'build', 'original', 'steps']);
+	if (!Array.isArray(steps)) throw new TypeError('Invalid COM trace');
+	const metadata = Object.freeze({ ...sample, original: original && Object.freeze(capture(original, identity)) });
+	return { metadata, steps };
 }
 
 function preflight(
-	reference: ComAddinTrace, candidate: ComAddinTrace, context: ComAddinContext, approved: boolean
+	reference: Omit<ComAddinTrace, 'steps'>, candidate: Omit<ComAddinTrace, 'steps'>,
+	context: ComAddinContext, approved: boolean
 ): StopReason | null {
 	if (context.host === 'missing') return 'host-missing';
 	if (context.host === 'crashed') return 'host-crashed';
@@ -140,37 +149,39 @@ function advance(state: State, phase: Phase): State | null {
 	}
 }
 
-function snapshot(step: ComAddinStep | undefined): ComAddinStep | null {
-	if (!step) return null;
-	for (const key of fields) {
-		const field = Object.getOwnPropertyDescriptor(step, key);
-		if (!field || !Object.hasOwn(field, 'value') ||
-			(typeof field.value !== 'string' && field.value !== null)) throw new TypeError('Invalid COM trace');
-	}
-	const { phase, member, input, output, outcome, sessionAfter } = step;
-	if (!identifier(sessionAfter) || !identifier(phase) ||
-		!['ok', 'host-missing', 'host-crashed', 'access-denied', 'call-failed'].includes(outcome)) {
+function snapshot(steps: readonly ComAddinStep[], index: number): ComAddinStep | null {
+	const slot = Object.getOwnPropertyDescriptor(steps, index);
+	if (!slot) return null;
+	if (!Object.hasOwn(slot, 'value')) throw new TypeError('Invalid COM trace');
+	const observation: ComAddinStep | undefined = slot.value;
+	if (!observation) return null;
+	const step = capture(observation, fields);
+	if (!fields.every(key => typeof step[key] === 'string' || step[key] === null) ||
+		!identifier(step.sessionAfter) || !identifier(step.phase) ||
+		!['ok', 'host-missing', 'host-crashed', 'access-denied', 'call-failed'].includes(step.outcome)) {
 		throw new TypeError('Invalid COM observation');
 	}
-	return Object.freeze({ phase, member, input, output, outcome, sessionAfter });
+	return Object.freeze(step);
 }
 
 /** Compare one synthetic command session. Even an exact trace cannot authorize native execution. */
 export function inspectComAddinBoundary(
 	reference: ComAddinTrace, candidate: ComAddinTrace, context: ComAddinContext
 ) {
-	const original = reference.original;
+	const expectedTrace = traceData(reference);
+	const actualTrace = traceData(candidate);
+	const original = expectedTrace.metadata.original;
 	const matches = original && Array.isArray(context.allowlist)
 		? context.allowlist.filter(rule => samePackage(rule.original, original)) : [];
 	const grants: readonly Grant[] | null = matches.length === 1 && Array.isArray(matches[0].operations)
 		? matches[0].operations : null;
-	let stop = preflight(reference, candidate, context, grants !== null);
+	let stop = preflight(expectedTrace.metadata, actualTrace.metadata, context, grants !== null);
 	let state: State = 'initial';
 	const rows = [];
-	const count = Math.max(reference.steps.length, candidate.steps.length);
+	const count = Math.max(expectedTrace.steps.length, actualTrace.steps.length);
 	for (let index = 0; index < count; index++) {
-		const expected = snapshot(reference.steps[index]);
-		const actual = snapshot(candidate.steps[index]);
+		const expected = snapshot(expectedTrace.steps, index);
+		const actual = snapshot(actualTrace.steps, index);
 		const differences = fields.filter(key => expected?.[key] !== actual?.[key]);
 		const grant = expected && grants ? grantFor(expected, grants) : null;
 		const skipped: boolean = stop !== null;
@@ -183,6 +194,7 @@ export function inspectComAddinBoundary(
 			else if (['discovery', 'load', 'release', 'unload'].includes(actual.phase)
 				? actual.member !== null : !grant) stop = 'access-denied';
 			else if (actual.outcome !== 'ok') stop = actual.outcome;
+			else if (expected.outcome !== 'ok') stop = expected.outcome;
 			else state = next;
 		}
 		rows.push(Object.freeze({
@@ -194,7 +206,7 @@ export function inspectComAddinBoundary(
 	if (!stop && state !== 'unloaded') stop = 'incomplete-trace';
 	const different = rows.some(row => row.differences.length > 0);
 	return Object.freeze({
-		reference: metadata(reference), candidate: metadata(candidate),
+		reference: expectedTrace.metadata, candidate: actualTrace.metadata,
 		rows: Object.freeze(rows), stop, session: stop ? 'stopped' : 'unloaded',
 		traceComparison: stop ? 'stopped' : different ? 'different' : 'identical',
 		nativeExecution: 'blocked', originalCompatibility: 'unverified'

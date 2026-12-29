@@ -54,7 +54,7 @@ const CANDIDATES: Candidate[] = [
 
 export interface LocalOfficeLauncher {
 	available(): Promise<LocalOfficeApp[]>;
-	open(appId: LocalOfficeAppId, filePath: string): Promise<void>;
+	open(appId: LocalOfficeAppId, filePath: string, assertActive?: () => void): Promise<void>;
 }
 
 async function executable(pathname: string): Promise<boolean> {
@@ -93,12 +93,12 @@ export function createLocalOfficeLauncher(
 	async function target(candidate: Candidate, family?: OfficeFamily): Promise<{ command: string; prefix: string[] } | null> {
 		if (platform === 'darwin') {
 			const app = (family && candidate.macApps?.[family]) ?? candidate.macApps?.all;
-			if (app && await canExecute(path.join('/Applications', `${app}.app`))) {
+			if (app && await canExecute(path.posix.join('/Applications', `${app}.app`))) {
 				return { command: '/usr/bin/open', prefix: ['-a', app] };
 			}
 			if (!family && candidate.macApps) {
 				for (const candidateApp of Object.values(candidate.macApps)) {
-					if (candidateApp && await canExecute(path.join('/Applications', `${candidateApp}.app`))) {
+					if (candidateApp && await canExecute(path.posix.join('/Applications', `${candidateApp}.app`))) {
 						return { command: '/usr/bin/open', prefix: ['-a', candidateApp] };
 					}
 				}
@@ -109,6 +109,8 @@ export function createLocalOfficeLauncher(
 			: Object.values(candidate.executables);
 		for (const group of executableGroups) {
 			for (const pathname of group) {
+				// A Windows command is relative on POSIX. A POSIX path lacks a Windows drive.
+				if (platform === 'win32' ? !/^[a-z]:\\/i.test(pathname) : !path.posix.isAbsolute(pathname)) continue;
 				if (await canExecute(pathname)) return { command: pathname, prefix: [] };
 			}
 		}
@@ -123,13 +125,14 @@ export function createLocalOfficeLauncher(
 			}
 			return found;
 		},
-		async open(appId, filePath) {
+		async open(appId, filePath, assertActive) {
 			const candidate = CANDIDATES.find((item) => item.id === appId);
 			if (!candidate) throw new Error('office-local: unsupported application');
 			const family = officeFamily(filePath);
 			if (!family) throw new Error('office-local: unsupported Office file family');
 			const resolved = await target(candidate, family);
 			if (!resolved) throw new Error('office-local: application is not installed');
+			assertActive?.();
 			await run(resolved.command, [...resolved.prefix, filePath]);
 		},
 	};

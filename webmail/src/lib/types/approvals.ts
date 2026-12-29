@@ -14,7 +14,9 @@ export const approvalConsumerLabels = {
 export type ConsumerType = keyof typeof approvalConsumerLabels;
 
 export function isPersonalApproval(request: ApprovalRequest): boolean {
-	return Object.hasOwn(approvalConsumerLabels, request.consumerType);
+	if (!request || !Object.hasOwn(request, 'consumerType')) return false;
+	const { consumerType } = request;
+	return typeof consumerType === 'string' && Object.hasOwn(approvalConsumerLabels, consumerType);
 }
 
 export interface DriveAccessApprovalPayload {

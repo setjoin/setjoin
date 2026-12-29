@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BookingFeatureOffError, listBookingPages, upsertBookingPage } from './booking';
+import { BookingFeatureOffError, deleteBookingPage, listBookingPages, upsertBookingPage } from './booking';
 
 const config = {
 	slug: 'weekly-review', title: 'Review', timezone: 'Europe/Berlin',
@@ -48,6 +48,32 @@ describe('owner booking receipts (#897)', () => {
 		await expect(upsertBookingPage(config)).rejects.toMatchObject({ status: 503 });
 		await expect(upsertBookingPage(config)).rejects.toBeInstanceOf(Error);
 		expect(fetch).toHaveBeenCalledTimes(4);
+	});
+
+	it('matches an update to the ID sent even if the draft changes before the receipt', async () => {
+		const draft = { ...config, id: '7' };
+		vi.mocked(fetch).mockResolvedValueOnce(Response.json({ id: '8' }));
+		const pending = upsertBookingPage(draft);
+		draft.id = '8';
+		await expect(pending).rejects.toThrow('Unconfirmed booking page save');
+		expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({ ...config, id: '7' });
+	});
+
+	it.each(['', '0', '-1', '01'])('rejects invalid update and deletion ID %j before dispatch', async id => {
+		await expect(upsertBookingPage({ ...config, id })).rejects.toThrow('Invalid booking page ID');
+		await expect(deleteBookingPage(id)).rejects.toThrow('Invalid booking page ID');
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it('rejects partial lists and pending deletions without replaying the write', async () => {
+		vi.mocked(fetch)
+			.mockResolvedValueOnce(Response.json([], { status: 206 }))
+			.mockResolvedValueOnce(new Response(null, { status: 202 }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		await expect(listBookingPages()).rejects.toThrow('Booking request failed');
+		await expect(deleteBookingPage('7')).rejects.toThrow('Unconfirmed booking page deletion');
+		expect(fetch).toHaveBeenCalledTimes(2);
+		await expect(deleteBookingPage('8')).resolves.toBeUndefined();
 	});
 
 	it('distinguishes list feature-off from a refused update', async () => {

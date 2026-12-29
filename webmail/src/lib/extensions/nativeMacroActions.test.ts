@@ -105,6 +105,23 @@ describe('native expense workflows', () => {
 		expect(overflow.audit[0]).toMatchObject({ outcome: 'overflow', failedStep: 'sum-cents' });
 	});
 
+	it('uses the recorded amount count and retires the previous review on inspection failure', () => {
+		const prior = previewNativeMacro(initial, post, access);
+		const oversized = new Proxy(Array<number>(1001).fill(1), {
+			get: (items, key) => key === 'length' ? 1 : Reflect.get(items, key)
+		});
+		const revoked = Proxy.revocable(post, {});
+		revoked.revoke();
+		for (const input of [{ ...post, amountsCents: oversized }, revoked.proxy]) {
+			const result = previewNativeMacro(prior, input, access);
+			expectUnchanged(prior, result);
+			expect(result.audit.at(-1)?.outcome).toBe('invalid-input');
+			expect(executeNativeMacro(result, access, confirmation(prior)).audit.at(-1)?.outcome).toBe('stale-preview');
+		}
+		const amountsCents = Array<number>(1000).fill(1);
+		expect(previewNativeMacro(initial, { ...post, amountsCents }, access).pending?.calculation.totalCents).toBe(1000);
+	});
+
 	it('requires exactly one approval per macro, report and recipient, including at execution', () => {
 		const dryRun = previewNativeMacro(initial, notify, access);
 		const [postGrant, writeGrant, notifyGrant] = access.grants;

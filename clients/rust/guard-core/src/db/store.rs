@@ -5,7 +5,7 @@ use aes_gcm::{
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 // Nonce prefix length for AES-256-GCM
 const NONCE_LEN: usize = 12;
@@ -106,7 +106,8 @@ pub fn get_totp_uri(conn: &Connection, key: &[u8; 32], id: &str) -> Result<Strin
             [id],
             |r| r.get(0),
         )
-        .map_err(|_| GuardError::NotFound)?;
+        .optional()?
+        .ok_or(GuardError::NotFound)?;
     let plain = decrypt(key, &uri_enc)?;
     String::from_utf8(plain).map_err(|e| GuardError::Crypto(e.to_string()))
 }
@@ -142,7 +143,7 @@ pub fn meta_get(
             [meta_kv_key(name)],
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     match stored {
         None => Ok(None),
         Some(b64) => dec_text(key, &b64).map(Some),

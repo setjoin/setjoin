@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { SvelteSet } from 'svelte/reactivity';
-import { t, setLocale, registerBundle, localeCode, meta, formatNumber, formatDate, formatRelativeTime, formatMessage, dir } from './index';
+import {
+	t, setLocale, switchLocale, bootstrapLocale, registerBundle, localeCode, meta, formatNumber,
+	formatDate, formatRelativeTime, formatMessage, dir, type Locale
+} from './index';
 
 describe('i18n framework', () => {
 	beforeEach(() => {
@@ -10,6 +13,64 @@ describe('i18n framework', () => {
 	// ── Active-catalog switching (test setup preloads isolated chunks) ──
 
 	describe('preloaded catalog switching', () => {
+		it('keeps the previous locale if persistence fails', async () => {
+			const error = new DOMException('Storage full', 'QuotaExceededError');
+			vi.stubGlobal('localStorage', { setItem() { throw error; } });
+			try {
+				await expect(switchLocale('de')).rejects.toBe(error);
+				expect(localeCode()).toBe('en-US');
+				expect(t('tags.Inbox')).toBe('Inbox');
+				expect(document.documentElement.lang).toBe('en');
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('keeps a committed switch when the push worker has detached', async () => {
+			const postMessage = vi.fn(() => { throw new DOMException('Detached', 'InvalidStateError'); });
+			vi.stubGlobal('navigator', { serviceWorker: { controller: { postMessage } } });
+			try {
+				await switchLocale('de');
+				expect(postMessage).toHaveBeenCalledWith({ type: 'SETJOIN_PUSH_LOCALE', locale: 'de' });
+				expect(localeCode()).toBe('de-DE');
+				expect(t('tags.Inbox')).toBe('Posteingang');
+				expect(document.documentElement.lang).toBe('de');
+				expect(localStorage.getItem('locale')).toBe('de');
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('waits for the winning catalog when a switch supersedes bootstrap', async () => {
+			const boot = bootstrapLocale('de');
+			const pending = switchLocale('zh');
+			expect(await boot).toBe('zh');
+			expect(t('tags.Inbox')).toBe('收件箱');
+			expect(document.documentElement.lang).toBe('zh');
+			await pending;
+		});
+
+		it('does not let pending loads overwrite a newer synchronous choice', async () => {
+			const boot = bootstrapLocale('en');
+			const pending = switchLocale('de');
+			setLocale('zh');
+			await pending;
+			expect(await boot).toBe('zh');
+			expect(localeCode()).toBe('zh-CN');
+			expect(t('tags.Inbox')).toBe('收件箱');
+			expect(document.documentElement.lang).toBe('zh');
+			expect(localStorage.getItem('locale')).toBe('zh');
+		});
+
+		it('rejects inherited locale names before reading the catalog cache', async () => {
+			const invalid = 'constructor' as Locale;
+			expect(() => setLocale(invalid)).toThrow('Unsupported locale');
+			await expect(switchLocale(invalid)).rejects.toThrow('Unsupported locale');
+			expect(localeCode()).toBe('en-US');
+			expect(t('tags.Inbox')).toBe('Inbox');
+			expect(localStorage.getItem('locale')).toBe('en');
+		});
+
 		it('zh and de resolve synchronously after the test-only preload', () => {
 			setLocale('zh');
 			expect(t('tags.Inbox')).not.toBe('tags.Inbox'); // resolved, not the raw key
@@ -114,6 +175,8 @@ describe('i18n framework', () => {
 
 		it('returns key string when no translation exists', () => {
 			expect(t('tags.UnknownTag')).toBe('tags.UnknownTag');
+			expect(t('constructor')).toBe('constructor');
+			expect(t('__proto__', {})).toBe('__proto__');
 		});
 	});
 
@@ -408,6 +471,14 @@ describe('i18n framework', () => {
 	// ── A6: t() with ICU auto-detection ──
 
 	describe('t() with ICU auto-detection (A6)', () => {
+		it('inserts mail fields literally without expanding replacement tokens or nested parameters', () => {
+			const sender = '$& {subject}';
+			const subject = "$$ $` $' {sender}";
+			const expected = `message from ${sender}: ${subject}`;
+			expect(t('inbox.row.read', { sender, subject })).toBe(expected);
+			expect(t('inbox.row.read', { subject, sender })).toBe(expected);
+		});
+
 		it('detects plural syntax and delegates to formatMessage', () => {
 			registerBundle('de', {
 				'test.plural': '{count, plural, =0{No users} one{1 user} other{{count} users}}',
@@ -474,6 +545,20 @@ describe('i18n framework', () => {
 	// ── B1: detectLocale browser-language auto-detection (§11.2) ──
 
 	describe('detectLocale() — browser language detection', () => {
+		it.each([
+			{ languages: ['fr', 'EN-GB', 'de', 'zh'], expected: 'en' },
+			{ languages: ['fr', 'de-AT', 'en'], expected: 'de' }
+		])('uses the first supported browser preference in $languages when storage is denied', async ({ languages, expected }) => {
+			const { detectLocale } = await import('./index');
+			vi.stubGlobal('navigator', { languages });
+			vi.stubGlobal('localStorage', { getItem() { throw new DOMException('Denied', 'SecurityError'); } });
+			try {
+				expect(detectLocale()).toBe(expected);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
 		it('returns stored locale when localStorage has a valid value', async () => {
 			const { detectLocale } = await import('./index');
 			localStorage.setItem('locale', 'zh');

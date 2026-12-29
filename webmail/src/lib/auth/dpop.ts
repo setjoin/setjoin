@@ -9,6 +9,7 @@
 // login. getOrCreateDpopKey() (create-or-reuse, used by login) and peekDpopKey()
 // (reuse-only, used by the http client so an anonymous request never triggers
 // key generation) share one cached in-memory promise on top of that store.
+import { SvelteSet } from 'svelte/reactivity';
 import { bufferToBase64url } from '$lib/utils/base64url';
 
 export function publicJwkForCnf(jwk: JsonWebKey): JsonWebKey {
@@ -57,6 +58,9 @@ let cachedAccessToken: string | null | undefined;
  * binding the server verifier enforces. Pass null to forget (logout).
  */
 export function rememberAccessTokenForProofs(token: string | null): void {
+	// Logout or a newer bind supersedes any recovery of the previous session.
+	recoveryInFlight?.controller.abort();
+	recoveryInFlight = null;
 	cachedAccessToken = token && token.length > 0 ? token : null;
 	try {
 		if (cachedAccessToken === null) {
@@ -115,7 +119,7 @@ export const RECOVERY_TIMEOUT_MS = 10_000;
  *  cross-realm event synthesis). */
 export const recoveryTimeout = { ms: RECOVERY_TIMEOUT_MS };
 
-/** Why a recovery failed. `aborted` = a CALLER's cancellation; `timeout` = the
+/** Why a recovery failed. `aborted` = caller cancellation or session change. `timeout` = the
  *  recovery's own hard bound; `unavailable` = a network/transport failure. */
 export type DpopRecoveryFailure = 'timeout' | 'aborted' | 'unavailable';
 
@@ -142,7 +146,10 @@ export class DpopRecoveryError extends Error {
 	}
 }
 
-let recoveryInFlight: Promise<string | null> | null = null;
+let recoveryInFlight: {
+	controller: AbortController;
+	promise: Promise<string | null>;
+} | null = null;
 
 // ── Rotation observers (r4 §3.1 lifecycle fencing) ──────────────────────────
 //
@@ -155,7 +162,7 @@ let recoveryInFlight: Promise<string | null> | null = null;
 // one this page remembered (a first bind on a freshly opened tab — no previous
 // token — is not a rotation and notifies nothing).
 type AccessTokenRotationObserver = (previous: string, recovered: string) => void;
-const rotationObservers = new Set<AccessTokenRotationObserver>();
+const rotationObservers = new SvelteSet<AccessTokenRotationObserver>();
 
 /**
  * Registers a callback fired when the recovery discovers the shared session's
@@ -209,24 +216,36 @@ export function recoverAccessTokenForProofs(signal?: AbortSignal): Promise<strin
 	if (signal?.aborted) return Promise.reject(new DpopRecoveryError('aborted'));
 	if (!recoveryInFlight) {
 		const timeout = AbortSignal.timeout(recoveryTimeout.ms);
-		const wire = signal ? AbortSignal.any([timeout, signal]) : timeout;
-		recoveryInFlight = (async () => {
+		const controller = new AbortController();
+		const wire = AbortSignal.any(
+			signal ? [timeout, controller.signal, signal] : [timeout, controller.signal]
+		);
+		// IndexedDB and WebCrypto do not accept the wire's abort signal.
+		const interrupted = new Promise<never>((_, reject) => {
+			wire.addEventListener('abort', () => reject(wire.reason), { once: true });
+		});
+		const promise = (async () => {
 			try {
 				const headers: Record<string, string> = {};
-				const key = await peekDpopKey();
+				const key = await Promise.race([peekDpopKey(), interrupted]);
 				if (key) {
 					// ath-less by construction: the token string is what this call
 					// recovers; the server's recovery admission binds the proof to
 					// cnf.jkt without the ath claim. The htu mirrors http.ts's
 					// signing (client-facing scheme + host + path).
-					headers['DPoP'] = await key.sign('GET', `https://${location.host}${SESSION_TOKEN_PATH}`);
+					headers['DPoP'] = await Promise.race([
+						key.sign('GET', `https://${location.host}${SESSION_TOKEN_PATH}`),
+						interrupted
+					]);
 				}
+				wire.throwIfAborted();
 				const res = await fetch(SESSION_TOKEN_PATH, {
 					method: 'GET',
 					headers,
 					credentials: 'include',
 					signal: wire
 				});
+				wire.throwIfAborted();
 				if (!res.ok) return null;
 				// Error contract (r5): a COMPLETED body with unusable content is
 				// the server-refusal shape (resolve null below), while a body
@@ -238,20 +257,21 @@ export function recoverAccessTokenForProofs(signal?: AbortSignal): Promise<strin
 				// rejecting typed. Completion and parseability are therefore
 				// checked SEPARATELY: res.text() rejects only when the body does
 				// not complete (its rejection falls into the shared
-				// classification below — signal aborted > bound > unavailable;
-				// note "already read"/mid-stream failures and network errors are
-				// all TypeErrors here, and ALL of them are loud), and only a
+				// classification below — signal aborted > bound > unavailable), and only a
 				// resolved string goes to JSON.parse, whose SyntaxError means
 				// the body completed but carries no usable token.
+				const body = await res.text();
+				wire.throwIfAborted();
 				let data: { access_token?: unknown } | null = null;
 				try {
-					data = JSON.parse(await res.text()) as { access_token?: unknown };
+					data = JSON.parse(body) as { access_token?: unknown };
 				} catch (err) {
 					if (!(err instanceof SyntaxError)) throw err;
 				}
 				const token = typeof data?.access_token === 'string' ? data.access_token : '';
 				if (!token) return null;
 				const previous = accessTokenForProofs();
+				recoveryInFlight = null;
 				rememberAccessTokenForProofs(token);
 				// A DIFFERENT token means the shared cookie rotated under this
 				// page while it held a stale ath source: notify lifecycle
@@ -264,20 +284,21 @@ export function recoverAccessTokenForProofs(signal?: AbortSignal): Promise<strin
 				// Classification: the caller's cancellation wins over the bound,
 				// the bound over generic transport failure. The shared promise
 				// rejects with the typed error so ALL waiters settle.
-				if (signal?.aborted) throw new DpopRecoveryError('aborted', err);
+				if (signal?.aborted || controller.signal.aborted) throw new DpopRecoveryError('aborted', err);
 				if (timeout.aborted) throw new DpopRecoveryError('timeout', err);
 				throw new DpopRecoveryError('unavailable', err);
 			} finally {
-				recoveryInFlight = null;
+				if (recoveryInFlight?.controller === controller) recoveryInFlight = null;
 			}
 		})();
+		recoveryInFlight = { controller, promise };
 	}
 	// Per-caller settle-by-abort: a caller that cancelled while sharing a
 	// recovery it did not start must not wait out the shared fetch (bounded
 	// only by the timeout). Its own signal settles it immediately; the shared
 	// fetch keeps running for the remaining waiters.
-	if (!signal) return recoveryInFlight;
-	const shared = recoveryInFlight;
+	const shared = recoveryInFlight.promise;
+	if (!signal) return shared;
 	if (signal.aborted) return Promise.reject(new DpopRecoveryError('aborted'));
 	return new Promise<string | null>((resolve, reject) => {
 		const onAbort = () => reject(new DpopRecoveryError('aborted'));
@@ -300,7 +321,8 @@ function signer(privateKey: CryptoKey, jwk: JsonWebKey): DpopKey['sign'] {
 		const header = { typ: 'dpop+jwt', alg: 'ES256', jwk: publicJwkForCnf(jwk) };
 		const payload: Record<string, unknown> = {
 			htm,
-			htu,
+			// RFC 9449 §4.2 excludes the query and fragment from the target URI.
+			htu: htu.split(/[?#]/, 1)[0],
 			iat: Math.floor(Date.now() / 1000),
 			jti: crypto.randomUUID()
 		};
@@ -367,16 +389,34 @@ async function loadStoredEntry(): Promise<StoredEntry | null> {
 		const req = tx.objectStore(STORE_NAME).get(RECORD_ID);
 		req.onsuccess = () => resolve((req.result as StoredEntry | undefined) ?? null);
 		req.onerror = () => reject(req.error);
+		tx.onabort = () => reject(tx.error);
 	});
 }
 
-async function storeEntry(entry: StoredEntry): Promise<void> {
+async function storeEntry(entry: StoredEntry, replace: boolean): Promise<StoredEntry> {
 	const db = await openDpopDB();
 	return new Promise((resolve, reject) => {
 		const tx = db.transaction(STORE_NAME, 'readwrite');
-		tx.objectStore(STORE_NAME).put(entry, RECORD_ID);
-		tx.oncomplete = () => resolve();
+		const store = tx.objectStore(STORE_NAME);
+		// Another tab may have committed a key since our initial lookup.
+		// Recheck and insert in one serialized readwrite transaction.
+		const req = store.get(RECORD_ID);
+		let selected = entry;
+		req.onsuccess = () => {
+			if (!replace && req.result) {
+				selected = req.result as StoredEntry;
+				return;
+			}
+			try {
+				store.put(entry, RECORD_ID);
+			} catch (err) {
+				// Some browsers cannot structured-clone a CryptoKey.
+				reject(err);
+			}
+		};
+		tx.oncomplete = () => resolve(selected);
 		tx.onerror = () => reject(tx.error);
+		tx.onabort = () => reject(tx.error);
 	});
 }
 
@@ -388,6 +428,7 @@ async function deleteStoredEntry(): Promise<void> {
 		tx.objectStore(STORE_NAME).delete(RECORD_ID);
 		tx.oncomplete = () => resolve();
 		tx.onerror = () => reject(tx.error);
+		tx.onabort = () => reject(tx.error);
 	});
 }
 
@@ -402,13 +443,18 @@ async function deleteStoredEntry(): Promise<void> {
 // IndexedDB check happens (at most) once per page load, memoized in `pending`.
 let resolvedKey: DpopKey | null | undefined;
 let pending: Promise<DpopKey | null> | null = null;
+let creating: Promise<DpopKey> | null = null;
+let keyGeneration = 0;
+let deleteFailed = Promise.resolve(false);
 
 function resolveKey(): Promise<DpopKey | null> {
 	if (!pending) {
+		const generation = keyGeneration;
 		pending = (typeof indexedDB === 'undefined' ? Promise.resolve(null) : loadStoredEntry())
 			.then((entry) => (entry ? { jwk: entry.jwk, sign: signer(entry.pair.privateKey, entry.jwk) } : null))
 			.catch(() => null)
 			.then((key) => {
+				if (generation !== keyGeneration) return null;
 				resolvedKey = key;
 				return key;
 			});
@@ -446,17 +492,27 @@ export function peekDpopKeySync(): DpopKey | null | undefined {
  * in-memory-only key for the current page session — binding still works
  * within that session, it just re-issues cnf on the next reload.
  */
-export async function getOrCreateDpopKey(): Promise<DpopKey> {
-	const existing = await peekDpopKey();
-	if (existing) return existing;
-	const { pair, jwk } = await generateKeyPair();
-	const key: DpopKey = { jwk, sign: signer(pair.privateKey, jwk) };
-	resolvedKey = key;
-	pending = Promise.resolve(key);
-	await storeEntry({ pair, jwk }).catch(() => {
-		// ponytail: storage failure degrades to a fresh key each reload — see doc above.
+export function getOrCreateDpopKey(): Promise<DpopKey> {
+	if (creating) return creating;
+	const generation = keyGeneration;
+	const checkGeneration = () => {
+		if (generation !== keyGeneration) throw new DOMException('DPoP key reset', 'AbortError');
+	};
+	creating = (async () => {
+		const existing = await peekDpopKey();
+		checkGeneration();
+		if (existing) return existing;
+		const generated = await generateKeyPair();
+		const replace = await deleteFailed;
+		checkGeneration();
+		const { pair, jwk } = await storeEntry(generated, replace).catch(() => generated);
+		checkGeneration();
+		resolvedKey = { jwk, sign: signer(pair.privateKey, jwk) };
+		return resolvedKey;
+	})().finally(() => {
+		if (generation === keyGeneration) creating = null;
 	});
-	return key;
+	return creating;
 }
 
 /**
@@ -469,10 +525,12 @@ export async function getOrCreateDpopKey(): Promise<DpopKey> {
  * reused only until a successful teardown run).
  */
 export async function resetDpopKey(): Promise<void> {
+	keyGeneration++;
+	creating = null;
 	resolvedKey = null;
 	pending = null;
 	rememberAccessTokenForProofs(null); // the bound token rotates with the key
-	await deleteStoredEntry().catch(() => {
-		// ponytail: best-effort — see doc above.
-	});
+	// A failed delete must not make the next create reuse the retired key.
+	deleteFailed = deleteStoredEntry().then(() => false, () => true);
+	await deleteFailed;
 }

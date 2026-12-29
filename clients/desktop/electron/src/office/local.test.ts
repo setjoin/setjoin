@@ -28,6 +28,17 @@ describe('local Office application routing', () => {
 		expect(run).toHaveBeenCalledWith(expect.stringMatching(/POWERPNT\.EXE$/), ['C:\\mirror\\briefing.pptx']);
 	});
 
+	it.each([
+		['linux', 'microsoft-office', '/mirror/report.docx'],
+		['win32', 'libreoffice', 'C:\\mirror\\report.docx'],
+	] as const)('skips foreign executable paths on %s', async (platform, appId, file) => {
+		const run = vi.fn(async () => undefined);
+		const launcher = createLocalOfficeLauncher(platform, async () => true, run);
+		expect((await launcher.available()).map(app => app.id)).not.toContain(appId);
+		await expect(launcher.open(appId, file)).rejects.toThrow('application is not installed');
+		expect(run).not.toHaveBeenCalled();
+	});
+
 	it('does not invoke a generic application for a non-Office extension', async () => {
 		const run = vi.fn(async () => undefined);
 		const launcher = createLocalOfficeLauncher('linux', async () => true, run);

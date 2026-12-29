@@ -9,7 +9,7 @@ export function mentionsAttachment(subject: string, body: string, locale: string
 	// Strip URLs so "…/attachments/…" paths don't trigger a false positive.
 	const text = `${subject}\n${body}`.replace(/https?:\/\/\S+/gi, ' ');
 	const localized = PATTERNS[locale];
-	const patterns = localized && localized !== PATTERNS.en
+	const patterns = Array.isArray(localized) && localized !== PATTERNS.en
 		? [...localized, ...PATTERNS.en]
 		: PATTERNS.en;
 	return patterns.some((re) => re.test(text));

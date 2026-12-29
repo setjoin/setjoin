@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	inspectComAddinBoundary, type ComAddinContext, type ComAddinPackage, type ComAddinStep, type ComAddinTrace
 } from './comAddinBoundary';
@@ -163,6 +163,12 @@ describe('synthetic original COM boundary', () => {
 				differences: ['output', 'outcome', 'sessionAfter'], status: 'stopped'
 			});
 			expect(result.rows.slice(4).every(row => row.status === 'skipped')).toBe(true);
+			const referenceFailure = inspectComAddinBoundary({ ...reference, steps: failed }, candidate, context);
+			expect(referenceFailure).toMatchObject({ session: 'stopped', stop: outcome, traceComparison: 'stopped' });
+			expect(referenceFailure.rows[3]).toMatchObject({
+				status: 'stopped', expected: { sessionAfter: 'disconnected' }, actual: { sessionAfter: 'active' }
+			});
+			expect(referenceFailure.rows.slice(4).every(row => row.status === 'skipped')).toBe(true);
 		});
 	}
 
@@ -174,6 +180,28 @@ describe('synthetic original COM boundary', () => {
 		}
 		expect(review({}, { steps: [] }).stop).toBe('incomplete-trace');
 		expect(review({}, { steps: [...steps, steps[3]] }).stop).toBe('invalid-order');
+	});
+
+	it('rejects accessor-backed metadata and step slots without invoking them', () => {
+		const read = vi.fn(() => steps[3]);
+		const build = vi.fn(() => candidate.build);
+		const copy = Object.defineProperty(steps.slice(), 3, { get: read });
+		expect(() => review({}, { steps: copy })).toThrow(TypeError);
+		expect(() => inspectComAddinBoundary({ ...reference, steps: copy }, candidate, context)).toThrow(TypeError);
+		const trace = Object.defineProperty({ ...candidate }, 'build', { get: build });
+		expect(() => inspectComAddinBoundary(reference, trace, context)).toThrow(TypeError);
+		expect(read).not.toHaveBeenCalled();
+		expect(build).not.toHaveBeenCalled();
+	});
+
+	it('compares the recorded step values even when property reads differ', () => {
+		const copy = steps.slice();
+		copy[3] = new Proxy({ ...steps[3], output: 'Other' }, {
+			get: (_, key) => Reflect.get(steps[3], key)
+		});
+		const result = review({}, { steps: copy });
+		expect(result.traceComparison).toBe('different');
+		expect(result.rows[3]).toMatchObject({ differences: ['output'], actual: { output: 'Other' } });
 	});
 
 	it('freezes detached records and refuses accessor-backed observations', () => {

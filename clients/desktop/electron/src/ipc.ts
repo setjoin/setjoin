@@ -83,9 +83,15 @@ export function registerHandler(
 			throw new Error(`ipc: invalid arguments for channel ${channel}`);
 		}
 		const binding = active;
-		const result = await handler(...args);
-		if (binding !== active || !allowed(event)) throw new Error('ipc: sender retired');
-		return result;
+		const assertCurrent = () => {
+			if (binding !== active || !allowed(event)) throw new Error('ipc: sender retired');
+		};
+		// Electron forwards handler errors as replies too.
+		try {
+			return await handler(...args);
+		} finally {
+			assertCurrent();
+		}
 	});
 	registeredChannels.add(channel);
 }

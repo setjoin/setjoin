@@ -36,6 +36,12 @@ pub fn dispatch(args: &[String]) -> Result<i32, CliError> {
         print_help();
         return Ok(0);
     }
+    if rest.len() > 1 && matches!(rest[0].as_str(), "logout" | "whoami" | "refresh") {
+        return Err(CliError::InvalidArgs(format!(
+            "unexpected {} argument",
+            rest[0]
+        )));
+    }
 
     let cfg_path = resolve_config_path(globals.config.as_deref())?;
     let http = HttpClient::new()?;
@@ -116,6 +122,10 @@ struct GlobalFlags {
     json: bool,
 }
 
+pub(crate) fn flag_value(value: Option<&String>) -> Option<&String> {
+    value.filter(|v| !v.trim().is_empty() && !v.starts_with("--") && *v != "-h" && *v != "-q")
+}
+
 fn extract_global_flags(args: &[String]) -> Result<(GlobalFlags, Vec<String>), CliError> {
     let mut globals = GlobalFlags {
         config: None,
@@ -136,22 +146,19 @@ fn extract_global_flags(args: &[String]) -> Result<(GlobalFlags, Vec<String>), C
                 i += 1;
             }
             "--config" => {
-                let v = args
-                    .get(i + 1)
+                let v = flag_value(args.get(i + 1))
                     .ok_or_else(|| CliError::InvalidArgs("--config requires a path".into()))?;
                 globals.config = Some(PathBuf::from(v));
                 i += 2;
             }
             "--server" => {
-                let v = args
-                    .get(i + 1)
+                let v = flag_value(args.get(i + 1))
                     .ok_or_else(|| CliError::InvalidArgs("--server requires a URL".into()))?;
                 globals.server = Some(v.clone());
                 i += 2;
             }
             "--token" => {
-                let v = args
-                    .get(i + 1)
+                let v = flag_value(args.get(i + 1))
                     .ok_or_else(|| CliError::InvalidArgs("--token requires a value".into()))?;
                 globals.token = Some(v.clone());
                 i += 2;
@@ -219,7 +226,7 @@ fn cmd_login(
         match args[i].as_str() {
             "--client-id" => {
                 client_id = Some(
-                    args.get(i + 1)
+                    flag_value(args.get(i + 1))
                         .ok_or_else(|| {
                             CliError::InvalidArgs("--client-id requires a value".into())
                         })?
@@ -229,7 +236,7 @@ fn cmd_login(
             }
             "--scope" => {
                 scope = Some(
-                    args.get(i + 1)
+                    flag_value(args.get(i + 1))
                         .ok_or_else(|| CliError::InvalidArgs("--scope requires a value".into()))?
                         .clone(),
                 );
@@ -262,6 +269,11 @@ fn cmd_login(
         .ok_or_else(|| CliError::InvalidArgs("login requires --server <url>".into()))?;
 
     if let Some(tok) = globals.token.as_deref() {
+        if !args.is_empty() {
+            return Err(CliError::InvalidArgs(
+                "personal token login cannot use OAuth flags".into(),
+            ));
+        }
         return login_with_token(http, Some(cfg_path), server, tok);
     }
 

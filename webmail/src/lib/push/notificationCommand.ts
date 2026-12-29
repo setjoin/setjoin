@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export type NotificationCommand =
 	| { kind: 'focus'; targetUrl: string }
 	| { kind: 'archive'; messageId: string; targetUrl: string };
@@ -30,7 +32,7 @@ type NotificationNavigationOutcome = Exclude<NotificationCommandOutcome, { kind:
 
 type MethodResponse = [string, Record<string, unknown>, string];
 
-const inFlightCommands = new Map<string, Promise<NotificationCommandOutcome>>();
+const inFlightCommands = new SvelteMap<string, Promise<NotificationCommandOutcome>>();
 
 async function readJsonObject(response: Response): Promise<Record<string, unknown> | null> {
 	try {
@@ -43,10 +45,8 @@ async function readJsonObject(response: Response): Promise<Record<string, unknow
 	}
 }
 
-function commandKey(command: NotificationCommand): string {
-	return command.kind === 'archive'
-		? `archive:${command.messageId}:${command.targetUrl}`
-		: `focus:${command.targetUrl}`;
+function commandKey(command: NotificationCommand, origin: string): string {
+	return JSON.stringify([origin, command.kind, command.kind === 'archive' ? command.messageId : null, command.targetUrl]);
 }
 
 function exactMethod(
@@ -69,6 +69,8 @@ function exactMethod(
 function safeTarget(targetUrl: string, origin: string): URL | null {
 	try {
 		const target = new URL(targetUrl, origin);
+		if (target.protocol !== 'https:' && target.protocol !== 'http:') return null;
+		if (target.username || target.password) return null;
 		return target.origin === origin ? target : null;
 	} catch {
 		return null;
@@ -105,7 +107,7 @@ async function focusSafely(
 	origin: string,
 ): Promise<NotificationNavigationOutcome> {
 	const target = safeTarget(targetUrl, origin);
-	if (!target) return { kind: 'failed', reason: 'unsafe-target' };
+	if (!target) return { kind: 'failed', reason: 'invalid-target' };
 
 	let windows: NotificationWindowClient[];
 	try {
@@ -127,9 +129,11 @@ async function focusSafely(
 	const idleInbox = windows.find((candidate) => isIdleInbox(candidate, origin));
 	if (idleInbox?.navigate) {
 		try {
-			await idleInbox.navigate(target.href);
-			await idleInbox.focus();
-			return { kind: 'focused' };
+			// WindowClient.navigate can resolve to null after a cross-origin redirect.
+			if ((await idleInbox.navigate(target.href)) !== null) {
+				await idleInbox.focus();
+				return { kind: 'focused' };
+			}
 		} catch {
 			// Fall through to one bounded openWindow attempt.
 		}
@@ -149,6 +153,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonemptyId(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0 && value === value.trim();
+}
+
+// RFC 8620 section 1.2. An Id is also a single, unescaped patch path segment.
+function isJmapId(value: unknown): value is string {
+	return typeof value === 'string' && /^[A-Za-z0-9_-]{1,255}$/.test(value);
 }
 
 function validateSession(sessionBody: Record<string, unknown>, origin: string): { accountId: string; apiUrl: URL } | null {
@@ -180,6 +189,7 @@ async function archiveViaJmap(
 	fetchPort: NotificationFetchPort,
 	origin: string,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+	if (!isJmapId(messageId)) return { ok: false, reason: 'invalid-message-id' };
 	let sessionResponse: Response;
 	try {
 		sessionResponse = await fetchPort(new URL('/.well-known/jmap', origin).href, { method: 'GET', cache: 'no-store', redirect: 'error' });
@@ -220,13 +230,13 @@ async function archiveViaJmap(
 	const emails = emailResponse.list;
 	const mailboxes = mailboxResponse.list;
 	if (!Array.isArray(emails) || !Array.isArray(mailboxes)) return { ok: false, reason: 'invalid-mail-state-response' };
-	const mailboxIds = new Set<string>();
+	const mailboxIds = new SvelteSet<string>();
 	let inboxId: string | null = null;
 	for (const mailbox of mailboxes) {
 		if (!isRecord(mailbox)) return { ok: false, reason: 'invalid-mail-state-response' };
 		const id = mailbox.id;
 		const role = mailbox.role;
-		if (!isNonemptyId(id) || (role !== null && !isNonemptyId(role)) || mailboxIds.has(id)) return { ok: false, reason: 'invalid-mail-state-response' };
+		if (!isJmapId(id) || (role !== null && !isNonemptyId(role)) || mailboxIds.has(id)) return { ok: false, reason: 'invalid-mail-state-response' };
 		mailboxIds.add(id);
 		if (role === 'inbox') {
 			if (inboxId !== null) return { ok: false, reason: 'invalid-mail-state-response' };
@@ -236,24 +246,27 @@ async function archiveViaJmap(
 	if (!inboxId) return { ok: false, reason: 'inbox-not-found' };
 	if (!emails.length) return { ok: false, reason: 'message-not-found' };
 	if (emails.length !== 1) return { ok: false, reason: 'invalid-mail-state-response' };
+	// The only requested Email was returned and Mailbox/get requested all IDs.
+	for (const { notFound } of [emailResponse, mailboxResponse]) {
+		if (notFound != null && (!Array.isArray(notFound) || notFound.length !== 0)) {
+			return { ok: false, reason: 'invalid-mail-state-response' };
+		}
+	}
 	const email = emails[0];
 	if (!isRecord(email)) return { ok: false, reason: 'invalid-mail-state-response' };
 	const emailId = email.id;
 	const rawMailboxIds = email.mailboxIds;
 	const keywords = email.keywords;
 	if (emailId !== messageId || !isRecord(rawMailboxIds) || !isRecord(keywords)) return { ok: false, reason: 'invalid-mail-state-response' };
-	const emailMailboxIds: Record<string, boolean> = Object.create(null);
 	for (const [id, member] of Object.entries(rawMailboxIds)) {
 		if (member !== true || !mailboxIds.has(id)) return { ok: false, reason: 'invalid-mail-state-response' };
-		emailMailboxIds[id] = true;
 	}
 	for (const [keyword, enabled] of Object.entries(keywords)) {
 		if (keyword.trim().length === 0 || enabled !== true) return { ok: false, reason: 'invalid-mail-state-response' };
 	}
-	if (!Object.hasOwn(emailMailboxIds, inboxId)) return { ok: true };
-	// This command archives only from the verified Inbox. The role-only
-	// projection cannot distinguish a label named Archive from a folder.
-	delete emailMailboxIds[inboxId];
+	if (!Object.hasOwn(rawMailboxIds, inboxId)) return { ok: true };
+	// Replacing mailboxIds would overwrite label edits made after Email/get.
+	const update = { [messageId]: { [`mailboxIds/${inboxId}`]: null } };
 
 	let setResponse: Response;
 	try {
@@ -263,7 +276,7 @@ async function archiveViaJmap(
 			redirect: 'error',
 			body: JSON.stringify({
 				using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-				methodCalls: [['Email/set', { accountId, update: { [messageId]: { mailboxIds: emailMailboxIds } } }, 'set']],
+				methodCalls: [['Email/set', { accountId, update }, 'set']],
 			}),
 		});
 	} catch {
@@ -313,7 +326,7 @@ export function runNotificationCommand(
 	clientsPort: NotificationClientsPort,
 	origin: string,
 ): Promise<NotificationCommandOutcome> {
-	const key = commandKey(command);
+	const key = commandKey(command, origin);
 	const existing = inFlightCommands.get(key);
 	if (existing) return existing;
 	const promise = executeNotificationCommand(command, fetchPort, clientsPort, origin).finally(() => {

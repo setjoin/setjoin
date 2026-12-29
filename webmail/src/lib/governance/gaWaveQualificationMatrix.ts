@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 // #796 Stage 0. The recorded verdicts come from PROGRAM_STATUS and the W6 record.
 // A fresh synthetic checklist never changes a recorded verdict or authorizes rollout.
 type WaveId = 'W0' | 'W1' | 'W2' | 'W3' | 'W4' | 'W5' | 'W6';
@@ -127,13 +129,13 @@ function matchesMedia(expected?: Media, actual?: Media): boolean {
 	if (!expected || !actual) return false;
 	const { baselineIndex, patchIndex } = expected;
 	return baselineIndex !== patchIndex && [baselineIndex, patchIndex].every(index =>
-		/^[a-f0-9]{64}$/.test(index) && index !== gaScope.v340Index
+		typeof index === 'string' && /^[a-f0-9]{64}$/.test(index) && index !== gaScope.v340Index
 	) && actual.baselineIndex === baselineIndex && actual.patchIndex === patchIndex;
 }
 
 export function gaWaveQualificationMatrix(input: QualificationInput = {}) {
 	const core = input.core ?? [];
-	const completed = new Set<WaveId>();
+	const completed = new SvelteSet<WaveId>();
 	const waves = gaWaves.map(wave => {
 		const blockedBy = Object.freeze(wave.requires.filter(id => !completed.has(id)));
 		const gates: readonly CoreGate[] = wave.gates;
@@ -150,7 +152,7 @@ export function gaWaveQualificationMatrix(input: QualificationInput = {}) {
 	});
 	const missing = Object.freeze(coreGates.filter(gate => !passed(core, gate)));
 
-	const reviewed = new Set<number>();
+	const reviewed = new SvelteSet<number>();
 	const lab = exchangeGates.map(gate => {
 		const blockedBy = Object.freeze(gate.requires.filter(issue => !reviewed.has(issue)));
 		const row = passed(input.exchange ?? [], gate.id);

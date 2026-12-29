@@ -111,12 +111,12 @@ export function stepScreenShare(state: ScreenShareState, event: ScreenShareEvent
 		case 'reconnect':
 			return phase === 'disconnected' ? clear('reconnected', 'idle') : result('wrong-phase');
 		case 'revoke':
-			// Even a revocation delivered before its grant must fence that grant out.
-			if (!positiveId(event.generation) || event.generation < generation) return result('stale');
-			return clear('revoked', phase === 'disconnected' ? phase : 'idle', event.generation);
 		case 'window-lost':
-			if (!grant || event.generation !== generation) return result('stale');
-			return clear('window-lost', 'idle');
+			// A teardown can arrive before authorization for the same generation.
+			if (!positiveId(event.generation) || event.generation < generation) return result('stale');
+			if (!grant && event.generation === generation) return result('stale');
+			return clear(event.type === 'revoke' ? 'revoked' : 'window-lost',
+				phase === 'disconnected' ? phase : 'idle', event.generation);
 		case 'authorize': {
 			if (phase !== 'idle') return result('wrong-phase');
 			if (event.revision !== state.revision || !positiveId(event.generation)

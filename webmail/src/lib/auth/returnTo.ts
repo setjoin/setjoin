@@ -94,7 +94,11 @@ export function rememberPendingLoginReturnTo(
 	now = Date.now(),
 ): boolean {
 	const safe = parseLoginReturnTo(candidate);
-	if (!safe || !storage) return false;
+	if (!storage) return false;
+	if (!safe) {
+		clearPendingLoginReturnTo(storage);
+		return false;
+	}
 	try {
 		storage.setItem(
 			PENDING_RETURN_TO_KEY,
@@ -102,6 +106,8 @@ export function rememberPendingLoginReturnTo(
 		);
 		return true;
 	} catch {
+		// A failed replacement can leave the previous task in storage.
+		clearPendingLoginReturnTo(storage);
 		return false;
 	}
 }
@@ -130,7 +136,8 @@ export function consumePendingLoginReturnToResult(
 		if (
 			typeof parsed.expiresAt !== 'number' ||
 			!Number.isFinite(parsed.expiresAt) ||
-			parsed.expiresAt <= now
+			parsed.expiresAt <= now ||
+			parsed.expiresAt > now + PENDING_RETURN_TO_TTL_MS
 		) {
 			return { status: 'invalid' };
 		}

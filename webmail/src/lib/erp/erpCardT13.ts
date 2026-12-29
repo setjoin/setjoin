@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 // T13 Stage-0 pure synthetic ERP boundary. A match confers no execution authority.
 const posture = Object.freeze({
 	enabled: false, g0Status: 'no-go', liveVerification: 'pending'
@@ -83,7 +85,7 @@ function id(value: unknown): value is string {
 }
 
 function uniqueIds(values: readonly string[]): boolean {
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const value of values) {
 		if (!id(value) || seen.has(value)) return false;
 		seen.add(value);
@@ -93,7 +95,7 @@ function uniqueIds(values: readonly string[]): boolean {
 
 function date(value: unknown): boolean {
 	if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
-	const day = new Date(value + 'T00:00:00Z');
+	const day = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
 }
 
@@ -113,6 +115,7 @@ function sameScope(a: Scope, b: Scope): boolean {
 function validControl(control: Control): boolean {
 	const { field, type, defaultValue, relation, writable } = control;
 	if (typeof writable !== 'boolean') return false;
+	if ((field === 'orderDate' || field === 'quantity') && !writable) return false;
 	if (field === 'product') {
 		return type === 'relation' && id(relation) && (defaultValue === null || id(defaultValue));
 	}
@@ -134,7 +137,7 @@ function item(line: T13Line, day: string): boolean {
 }
 
 function validWarnings(step: T13Step): boolean {
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const warning of step.warnings) {
 		if (!warning || !id(warning.code) || !step.lines.some(line => line.key === warning.lineKey)
 			|| typeof warning.message !== 'string' || !warning.message.trim()) return false;

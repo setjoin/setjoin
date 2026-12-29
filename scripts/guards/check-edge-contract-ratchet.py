@@ -185,7 +185,9 @@ def scan_webmail_bindings(
             # Reject ANY raw fetch / httpRequest / typedFetch call targeting a contracted path.
             for match in LEGACY_FETCH_CALL_RE.finditer(text):
                 raw_path = match.group(1)
-                norm_path = normalize_path(raw_path)
+                # Only the path selects a route. Normalize template expressions
+                # first so optional chaining inside `${...}` keeps its segment.
+                norm_path = re.split(r"[?#]", normalize_path(raw_path), maxsplit=1)[0]
                 matching_ops = sorted(
                     op for op in openapi_ops if op.split(" ", 1)[1] == norm_path
                 )
@@ -288,6 +290,8 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        if args.diff_base is not None and not args.diff_base.strip():
+            raise ValueError("--diff-base must not be blank")
         entries = load_routes(repo_root, catalog=args.catalog)
         if args.diff_base:
             commit = verify_git_ref(repo_root, args.diff_base)

@@ -40,7 +40,9 @@ export async function saveQuickStep(qs: {
 	icon: string;
 	actions: QuickStepAction[];
 }): Promise<string> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const args: Record<string, unknown> = {
 		accountId,
 		name: qs.name,
@@ -55,14 +57,18 @@ export async function saveQuickStep(qs: {
 
 /** Delete a quick step by id. */
 export async function deleteQuickStep(id: string): Promise<void> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const data = await jmapCall([['QuickStep/set', { accountId, id, destroy: true }, '0']]);
 	assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
 /** Run a quick step macro against one of the account's messages. */
 export async function applyQuickStep(id: string, messageId: string): Promise<void> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const data = await jmapCall([['QuickStep/apply', { accountId, id, messageId }, '0']]);
 	assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }

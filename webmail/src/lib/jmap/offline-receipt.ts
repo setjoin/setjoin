@@ -73,7 +73,8 @@ export function classifyReceipt(
 		} else if (mode === 'updated' && key === 'updated' && value === null) {
 			outcome = 'ack';
 		} else if (mode === 'created' && key === 'created' &&
-			record(value) && Object.hasOwn(value, 'id') && typeof value.id === 'string' && value.id.trim()) {
+			record(value) && Object.hasOwn(value, 'id') && typeof value.id === 'string' &&
+			/^[A-Za-z0-9_-]{1,255}$/.test(value.id)) {
 			if (action.type === 'emailSubmissionSet') {
 				const submission = action.payload.sub as Record<string, unknown>;
 				if ('emailId' in value && value.emailId !== submission.emailId) return null;

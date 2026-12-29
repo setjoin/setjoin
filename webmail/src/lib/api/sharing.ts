@@ -49,48 +49,67 @@ export interface SharingOverview {
 const sharingError = (r: Response) => problemDetail(r, `Sharing request failed (${r.status})`);
 const sharingEdge = createEdgeClient({ onError: sharingError });
 
+function requireSharingId(id: number) {
+	if (!Number.isSafeInteger(id) || id <= 0) throw new TypeError('Invalid sharing ID');
+}
+
 export async function getSharingOverview(signal?: AbortSignal): Promise<SharingOverview> {
 	const { data, error, response } = await sharingEdge.GET('/api/me/sharing', { signal });
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response, `Sharing request failed (${response.status})`);
 	}
-	return data as SharingOverview;
+	const overview = data as SharingOverview;
+	if (response.status !== 200 || !overview || typeof overview.defaultsEnabled !== 'boolean'
+		|| !Array.isArray(overview.delegates) || !Array.isArray(overview.calendarGrants)
+		|| !Array.isArray(overview.myDefaults) || !Array.isArray(overview.inheritedDefaults)) {
+		throw new Error('Invalid sharing overview');
+	}
+	return overview;
 }
 
 export async function grantDelegate(granteeEmail: string, permission: DelegatePermission): Promise<void> {
 	const { error, response } = await sharingEdge.POST('/api/me/sharing/delegates', {
 		body: { granteeEmail, permission }
 	});
-	if (!response.ok || error !== undefined) {
+	if (!response.ok || error !== undefined || ![200, 201, 204].includes(response.status)) {
 		throw toEdgeProblemError(error, response, `Sharing request failed (${response.status})`);
 	}
 }
 
 export async function revokeDelegate(userId: number): Promise<void> {
+	requireSharingId(userId);
 	const { error, response } = await sharingEdge.DELETE('/api/me/sharing/delegates/{userId}', {
 		params: { path: { userId } }
 	});
-	if (!response.ok || error !== undefined) {
+	if (!response.ok || error !== undefined || ![200, 204].includes(response.status)) {
 		throw toEdgeProblemError(error, response, `Sharing request failed (${response.status})`);
 	}
 }
 
 /** Upsert the caller's own user-scope default. audienceRef 0 for audience='everyone' (server resolves the domain, D7). */
 export async function setMyDefault(audience: SharingAudience, audienceRef: number, level: SharingLevel): Promise<number> {
+	if (audience === 'everyone') {
+		if (audienceRef !== 0) throw new TypeError('Invalid sharing audience');
+	} else {
+		requireSharingId(audienceRef);
+	}
 	const { data, error, response } = await sharingEdge.PUT('/api/me/sharing/default', {
 		body: { audience, audienceRef, level }
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response, `Sharing request failed (${response.status})`);
 	}
+	if (!data || (response.status !== 200 && response.status !== 201)) throw new Error('Unconfirmed sharing default');
+	requireSharingId(data.id);
 	return data.id;
 }
 
 export async function clearMyDefault(id: number): Promise<void> {
+	requireSharingId(id);
 	const { error, response } = await sharingEdge.DELETE('/api/me/sharing/default/{id}', {
 		params: { path: { id } }
 	});
-	if (!response.ok || error !== undefined) {
+	if (!response.ok || error !== undefined || ![200, 204].includes(response.status)) {
 		throw toEdgeProblemError(error, response, `Sharing request failed (${response.status})`);
 	}
 }

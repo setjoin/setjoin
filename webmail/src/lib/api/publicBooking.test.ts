@@ -94,6 +94,13 @@ describe('public booking write receipts (#897)', () => {
 		expect(fetch).toHaveBeenCalledTimes(2);
 	});
 
+	it.each(['', '.', '..'])('refuses a missing or relative slug %j before dispatch', async slug => {
+		await expect(getBookingPage(slug)).rejects.toBeInstanceOf(BookingNotFoundError);
+		await expect(getBookingSlots(slug, '2026-03-07', '2026-03-14')).rejects.toBeInstanceOf(BookingNotFoundError);
+		await expect(submitBooking(slug, submission)).rejects.toBeInstanceOf(BookingNotFoundError);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
 	it('distinguishes a private or unavailable page from a valid empty response', async () => {
 		vi.mocked(fetch)
 			.mockResolvedValueOnce(new Response(null, { status: 404 }))
@@ -103,6 +110,22 @@ describe('public booking write receipts (#897)', () => {
 		await expect(getBookingSlots('sample', '2026-03-07', '2026-03-14')).resolves.toEqual([]);
 		await expect(getBookingSlots('sample', '2026-03-07', '2026-03-14')).rejects.toBeInstanceOf(Error);
 		expect(fetch).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([
+		['2026-03-08T08:00:00', '2026-03-08T08:30:00'],
+		['2026-02-30T08:00:00Z', '2026-02-30T08:30:00Z'],
+		['2026-03-08', '2026-03-09']
+	])('rejects a slot without a valid instant at %s', async (start, end) => {
+		vi.mocked(fetch).mockResolvedValueOnce(Response.json([{ start, end }]));
+		await expect(getBookingSlots('sample', '2026-03-01', '2026-03-09'))
+			.rejects.toThrow('Unexpected public booking response');
+	});
+
+	it('compares repeated local times by their offsets and retains the wire values', async () => {
+		const slots = [{ start: '2026-11-01T01:45:00-04:00', end: '2026-11-01T01:15:00-05:00' }];
+		vi.mocked(fetch).mockResolvedValueOnce(Response.json(slots));
+		await expect(getBookingSlots('sample', '2026-11-01', '2026-11-02')).resolves.toEqual(slots);
 	});
 
 	it('accepts nullable description data and a confirmed booking without a cancellation action', async () => {

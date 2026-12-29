@@ -6,6 +6,7 @@
 
 <script lang="ts">
   import { tick, onDestroy, untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { t, formatNumber, formatRelativeTime, localeCode } from '$lib/i18n';
   import { Button, Badge, Card, Input, EmptyState, Spinner, Dialog, IconButton, Pagination } from '$lib/components/ui';
   import {
@@ -37,7 +38,7 @@
   let accessLost = $state(false);
   let unconfirmed = $state(false);
   let staleList = $state(false);
-  let unavailableId = $state<number | null>(null);
+  const unavailableIds = new SvelteSet<number>();
   let actionAlert = $state('');
   let actionBusy = $state(false);
   const busy = $derived(actionBusy);
@@ -54,7 +55,7 @@
 
   let page = $state(1);
   let pageSizeLocal = $state(25);
-  $effect(() => { pageSizeLocal = pageSize; });
+  $effect(() => { pageSizeLocal = Number.isSafeInteger(pageSize) && pageSize > 0 ? pageSize : 25; });
   let liveStatus = $state(''); let liveAssertive = $state('');
   let narrow = $state(false); let coarse = $state(false); let reducedMotion = $state(false);
   const compact = $derived(narrow || coarse);
@@ -149,7 +150,7 @@
       && Boolean(a.wipe_requested) === Boolean(b.wipe_requested) && (a.wipe_acked_at ?? '') === (b.wipe_acked_at ?? '');
   }
   function writableCurrent(device: OfflinePendingDevice): OfflinePendingDevice | null {
-    if (!hasCurrentList || !canWrite || destroyed || isCurrent?.() === false || unavailableId === device.id) return null;
+    if (!hasCurrentList || !canWrite || destroyed || isCurrent?.() === false || unavailableIds.has(device.id)) return null;
     if (!isUsableDevice(device)) return null;
     const current = devices.find((row) => row.id === device.id);
     return current && sameRecord(current, device) ? current : null;
@@ -217,7 +218,7 @@
   }
   function handleDenied(): void {
     if (destroyed) return;
-    accessLost = true; unconfirmed = false; unavailableId = null; clearDialogs(); actionAlert = ''; liveStatus = ''; liveAssertive = '';
+    accessLost = true; unconfirmed = false; unavailableIds.clear(); clearDialogs(); actionAlert = ''; liveStatus = ''; liveAssertive = '';
     dialogTrigger = null; dialog = null; publishEpoch++; releaseBusy(); onDenied?.();
   }
   function handleFailure(e: unknown, kind: ActionKind, target: OfflinePendingDevice, token: number, epoch: number): void {
@@ -227,7 +228,7 @@
     const message = failureMessage(failure);
     liveStatus = ''; liveAssertive = message;
     if (failure === 'missing') {
-      unavailableId = target.id; clearDialogs(); actionAlert = message; restoreFocus(); return;
+      unavailableIds.add(target.id); clearDialogs(); actionAlert = message; restoreFocus(); return;
     }
     if (kind === 'deny' && denyTarget?.id === target.id) denyError = message;
     else if (kind === 'revoke' && revokeTarget?.id === target.id) revokeError = t('admin.offline.devices.revoke.failed', { message });
@@ -301,10 +302,10 @@
     publishEpoch++;
     untrack(releaseBusy);
     const hadDialog = untrack(() => denyTarget !== null || revokeTarget !== null || wipeTarget !== null);
-    untrack(() => clearDialogs()); actionAlert = ''; liveStatus = ''; liveAssertive = ''; unavailableId = null;
+    untrack(() => clearDialogs()); actionAlert = ''; liveStatus = ''; liveAssertive = '';
     if (authorityChanged) { page = 1; staleList = true; unconfirmed = false; }
     if (loadingChanged && l) staleList = true;
-    if (devicesChanged) { staleList = false; unconfirmed = false; }
+    if (devicesChanged) { staleList = false; unconfirmed = false; unavailableIds.clear(); }
     if (e !== '') staleList = true;
     if (loadingChanged && !l && e === '' && !authorityChanged) staleList = false;
     if (hadDialog) restoreFocus();

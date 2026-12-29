@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { AuditEntry } from './audit';
 import { localeCode, t } from '$lib/i18n';
 
@@ -82,9 +83,11 @@ export function validateAuditList(payload: unknown): AuditListValidation {
 	if (rawItems === null) return { ok: true, items: [], total };
 	if (!Array.isArray(rawItems)) return { ok: false };
 	const items: AuditEntry[] = [];
+	const ids = new SvelteSet<number>();
 	for (const raw of rawItems) {
 		const entry = validateAuditEntry(raw);
-		if (!entry) return { ok: false };
+		if (!entry || ids.has(entry.id)) return { ok: false };
+		ids.add(entry.id);
 		items.push(entry);
 	}
 	if (items.length > total) return { ok: false };

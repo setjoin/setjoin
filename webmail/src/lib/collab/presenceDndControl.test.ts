@@ -114,6 +114,15 @@ describe('G08 manual override and reset', () => {
 		})).toStrictEqual({ presence: 'available', freeBusy: 'unknown' });
 	});
 
+	it('treats an incomplete observation list as an unknown source', () => {
+		const calendar = [busy];
+		const manual = [dnd];
+		calendar.length = 2;
+		manual.length = 2;
+		expect(resolve({ calendar })).toStrictEqual({ presence: 'available', freeBusy: 'unknown' });
+		expect(resolve({ manual })).toStrictEqual({ presence: 'busy', freeBusy: 'busy' });
+	});
+
 	it('accepts duplicates and drops conflicting same-time observations in either order', () => {
 		const clear = { ...cancel, atMs: dnd.atMs };
 		expect(resolve({ manual: [dnd, dnd] })?.presence).toBe('dnd');

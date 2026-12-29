@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** J01 Stage 0. Supplied records and owner attestations are synthetic. */
 export const FIRST_ROUND_SIZE = 68;
 
@@ -67,7 +69,7 @@ function validOriginalId(id: string | null): id is string {
 
 function indexOriginals(originals: readonly FirstRoundOriginal[]) {
 	if (!Array.isArray(originals) || originals.length !== FIRST_ROUND_SIZE) return null;
-	const index = new Map<string, FirstRoundOriginal>();
+	const index = new SvelteMap<string, FirstRoundOriginal>();
 	for (const original of originals) {
 		if (!validOriginalId(original?.originalId) || index.has(original.originalId)) return null;
 		if ('proposedVerdict' in original) return null;
@@ -85,7 +87,7 @@ const originalFields: readonly (keyof CandidateFacts)[] = [
 
 function validDay(day: string): boolean {
 	if (!present(day) || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000')) return false;
-	const date = new Date(day);
+	const date = new SvelteDate(day);
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
 }
 
@@ -191,23 +193,24 @@ export function adjudicateFirstRound(
 	originals?: readonly FirstRoundOriginal[]
 ) {
 	const roster = originals === undefined ? undefined : indexOriginals(originals);
-	const counts = new Map<string, number>();
-	for (const { candidate: { originalId } } of reviews) {
+	const submissions = reviews.filter(review => review?.candidate != null);
+	const counts = new SvelteMap<string, number>();
+	for (const { candidate: { originalId } } of submissions) {
 		if (validOriginalId(originalId)) counts.set(originalId, (counts.get(originalId) ?? 0) + 1);
 	}
 	const missingOriginalIds = roster ? Object.freeze([...roster.keys()].filter(id => !counts.has(id))) : null;
-	const rows = reviews.map((review) => {
+	const rows = submissions.map((review) => {
 		const id = review.candidate.originalId;
 		return reviewCandidate(review, (counts.get(id) ?? 0) > 1, asOf, roster);
 	});
-	const apps = new Set(rows.map(({ candidate }) => candidate.app));
+	const apps = new SvelteSet(rows.map(({ candidate }) => candidate.app));
 	const byApp = Array.from(apps, (app) => {
 		const candidates = rows.filter((row) => row.candidate.app === app);
 		const pending = candidates.filter((row) => row.verdict === null).length;
 		return Object.freeze({ app, candidates: Object.freeze(candidates), pending });
 	});
 	const reviewed = rows.filter((row) => row.verdict !== null).length;
-	const matched = missingOriginalIds?.length === 0 && rows.length === FIRST_ROUND_SIZE &&
+	const matched = missingOriginalIds?.length === 0 && reviews.length === FIRST_ROUND_SIZE &&
 		rows.every(row => !row.blockers.includes('original-mismatch'));
 	return Object.freeze({
 		expected: FIRST_ROUND_SIZE,

@@ -55,13 +55,13 @@ run_check() {
 
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
-    case "$file" in
+    rel="${file#"$base"/}"
+    case "$rel" in
       */tests/*) continue ;;
     esac
     count="$(grep -o 'WorkerDatabase::from_dsns' "$file" | wc -l | tr -d '[:space:]')"
     [[ "$count" =~ ^[0-9]+$ ]] || continue
     [[ "$count" -gt 0 ]] || continue
-    rel="${file#"$base"/}"
     found=$((found + 1))
     total_calls=$((total_calls + count))
     if ! cap="$(max_allowed_for "$rel")"; then
@@ -94,17 +94,22 @@ if [[ "${1:-}" == "--self-test" ]]; then
 
   mkdir -p "$tmp/bins/setjoind/src" "$tmp/crates/http-adapters/src"
 
-  # (b) New un-allowlisted file must fail.
-  cat >"$tmp/bins/setjoind/src/rogue_worker.rs" <<'EOF'
+  # (b) Only tests directories inside the scan root are exempt.
+  fixture="$tmp/tests/checkout"
+  mkdir -p "$fixture/bins/setjoind/src" "$fixture/crates/demo/tests"
+  cat >"$fixture/bins/setjoind/src/rogue_worker.rs" <<'EOF'
 fn rogue() {
     let _ = WorkerDatabase::from_dsns("postgres://x", None);
 }
 EOF
-  if run_check "$tmp" >/dev/null 2>&1; then
-    echo "check-worker-supervisor --self-test: FAILED (planted new file violation was not caught)" >&2
+  status=0
+  output="$(run_check "$fixture" 2>&1)" || status=$?
+  if [[ "$status" != 1 || "$output" != *"VIOLATION: new legacy WorkerDatabase::from_dsns call site: bins/setjoind/src/rogue_worker.rs"* ]]; then
+    echo "check-worker-supervisor --self-test: FAILED (expected production violation under tests ancestor): $output" >&2
     exit 1
   fi
-  rm -f "$tmp/bins/setjoind/src/rogue_worker.rs"
+  mv "$fixture/bins/setjoind/src/rogue_worker.rs" "$fixture/crates/demo/tests/"
+  run_check "$fixture" >/dev/null
 
   # (c) Two calls on a SINGLE line in a synthetic allowlisted file (ceiling 1) must fail.
   ALLOWLIST=("crates/http-adapters/src/telemetry.rs:1")

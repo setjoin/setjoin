@@ -162,6 +162,13 @@ describe('G05 synthetic team membership', () => {
 		expect(Object.isFrozen(result)).toBe(true);
 	});
 
+	it('blocks an incomplete replay after a private grant without publishing the partial roster', () => {
+		const changes: MembershipChange[] = [...initial];
+		changes.length += 1;
+		expect(modelTeamMembership({ enabled: true, creatorId: owner, changes }, invited))
+			.toStrictEqual({ kind: 'blocked' });
+	});
+
 	it('freezes the entire projection and isolates independent replays', () => {
 		const result = view(invited);
 		expect(Object.isFrozen(result)).toBe(true);

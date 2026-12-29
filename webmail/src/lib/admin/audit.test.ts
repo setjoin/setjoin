@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { validateAuditList } from './auditReview';
 import {
 	auditActionChip,
 	severityBadgeVariant,
@@ -10,6 +11,16 @@ import {
 	formatAuditTime,
 	formatAuditTarget,
 } from './audit';
+
+describe('validateAuditList', () => {
+	it('rejects duplicate verification identities even when the total matches', () => {
+		const entry = { id: 1, occurredAt: '2026-01-01T00:00:00Z', userEmail: '', ip: '', action: 'user.create' };
+		const other = { ...entry, id: 2, action: 'user.update' };
+		const list = { items: [entry, other], total: 2 };
+		expect(validateAuditList(list)).toEqual({ ok: true, ...list });
+		expect(validateAuditList({ items: [entry, { ...other, id: 1 }], total: 2 })).toEqual({ ok: false });
+	});
+});
 
 describe('severityBadgeVariant', () => {
 	it('maps danger → danger', () => {

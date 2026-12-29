@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** G16 Stage 0. One synthetic meeting snapshot, with no authority over live media. */
 export type MeetingCapability = 'recording' | 'transcription' | 'liveCaptions';
 type Consent = 'granted' | 'refused' | 'withdrawn';
@@ -50,7 +52,7 @@ export interface CapabilityDecision {
 }
 
 function consentStatus(participants: readonly ConsentParticipant[], capability: MeetingCapability): ConsentStatus {
-	const choices = participants.map(person => person.consent[capability]);
+	const choices = participants.map(person => person.consent?.[capability]);
 	if (choices.includes('withdrawn')) return 'withdrawn';
 	if (choices.includes('refused')) return 'refused';
 	return choices.length && choices.every(choice => choice === 'granted') ? 'granted' : 'missing';
@@ -58,7 +60,7 @@ function consentStatus(participants: readonly ConsentParticipant[], capability: 
 
 function utcMillis(value: string): number {
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString() === value ? time : NaN;
 }
 
 function deletionStatus(evidence: CapabilityEvidence | undefined): DeletionStatus {
@@ -89,10 +91,10 @@ function decide(
 		: now >= expiry ? 'expired' : 'current';
 
 	// A host's meeting role never adds a reader or supplies a missing vote.
-	const audience = policy?.audienceIds ?? [];
+	const audience: string[] = Array.isArray(policy?.audienceIds) ? [...policy.audienceIds] : [];
 	const validAudience = consent !== 'invalid-roster' && consent !== 'guest-present'
-		&& new Set(audience).size === audience.length && audience.every(id => participantIds.has(id));
-	const policyAudienceIds = Object.freeze(validAudience ? [...audience] : []);
+		&& new SvelteSet(audience).size === audience.length && audience.every(id => participantIds.has(id));
+	const policyAudienceIds = Object.freeze(validAudience ? audience : []);
 	const authorized = spC === 'approved' && consent === 'granted' && retention === 'current'
 		&& policyAudienceIds.length > 0 && deletion === 'none' && typeof evidence?.legalHold === 'boolean';
 	const inFlight = activity === 'requested' || activity === 'active' || activity === 'stopping';
@@ -114,9 +116,16 @@ export function recordingTranscriptConsent(
 	snapshot: MeetingConsentSnapshot,
 ): Readonly<Record<MeetingCapability, CapabilityDecision>> {
 	const { participants, capabilities } = snapshot;
-	const ids = new Set(participants.map(person => person.id));
-	const invalid = ids.size !== participants.length || participants.some(({ id }) => !id || id.trim() !== id);
-	const guest = participants.some(person => person.role === 'guest');
+	const ids = new SvelteSet<string>();
+	let guest = false;
+	// Iterate every slot. Array callbacks skip missing participants and their votes.
+	for (const person of participants) {
+		if (!person || typeof person.id !== 'string' || !person.id || person.id.trim() !== person.id
+			|| !['host', 'cohost', 'participant', 'guest'].includes(person.role)) break;
+		ids.add(person.id);
+		if (person.role === 'guest') guest = true;
+	}
+	const invalid = ids.size !== participants.length;
 	const now = utcMillis(snapshot.asOf);
 	function project(key: MeetingCapability): CapabilityDecision {
 		const consent = invalid ? 'invalid-roster' : guest ? 'guest-present' : consentStatus(participants, key);
