@@ -64,6 +64,10 @@ describe('DocxMacroRefusalPanel', () => {
 		['duplicate finding', { ...scan, findings: ['ActiveX', 'ActiveX'] }],
 		['oversized collection', { ...scan, findings: [...scan.findings, 'Vba'] }],
 		['invalid permission', { ...scan, safePreviewAvailable: 'true' }],
+		['inherited preview permission', Object.setPrototypeOf({
+			documentName: scan.documentName, findings: scan.findings
+		}, { safePreviewAvailable: true })],
+		['inherited finding', { ...scan, findings: Object.setPrototypeOf(new Array<string>(1), ['Vba']) }],
 		['blank label', { ...scan, documentName: '\u202e \u0000' }],
 		['oversized label', { ...scan, documentName: 'a'.repeat(513) }],
 		['path instead of name', { ...scan, documentName: 'folder\\private.docm' }]

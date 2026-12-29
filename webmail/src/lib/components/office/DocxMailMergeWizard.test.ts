@@ -285,6 +285,36 @@ describe('DOCX mail merge', () => {
 		expect(onPrepare).toHaveBeenCalledOnce();
 	});
 
+	it('blocks ambiguous merge fields and requires a fresh review after correction', async () => {
+		const { rerender, placeholders, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		await rerender({ placeholders: [placeholders[0], { name: 'Name', required: false }] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate merge fields');
+		expect(tab('Recipients')).toBeDisabled();
+		expect(button('Preview recipients')).toBeDisabled();
+		expect(onPrepare).toHaveBeenCalledOnce();
+		await rerender({ placeholders: [{ name: null as unknown as string, required: true }] });
+		expect(screen.getByLabelText('Recipient email')).toBeDisabled();
+		expect(button('Preview recipients')).toBeDisabled();
+		await rerender({ placeholders });
+		await prepare();
+		expect(check()).not.toBeChecked();
+		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
+	it('blocks a missing header before matching columns', () => {
+		const headers = [...csv.headers];
+		Reflect.deleteProperty(headers, 1);
+		setup(approved, [{ ...csv, headers }]);
+		expect(screen.getByRole('alert')).toHaveTextContent('blank or duplicate column names');
+		expect(button('Preview recipients')).toBeDisabled();
+	});
+
 	it('invalidates approval when an excluded row shares a prepared row number', async () => {
 		const { rerender, onPrepare, onDispatch } = setup();
 		await prepare();

@@ -205,6 +205,16 @@ describe('Workbook structure', () => {
 		expect(screen.queryByText('Local_Rate')).toBeNull();
 	});
 
+	it('requires a unique worksheet match for a qualified name', async () => {
+		const onSave = vi.fn<(next: XlsxEntry[]) => void>();
+		render(Panel, { entries: [rate], sheetNames: ['Data', 'DATA'], onSave });
+		await fireEvent.click(tab('Defined names'));
+		await fireEvent.click(button('Edit Rate · Workbook'));
+		await input('Refers to', 'Data!A1');
+		await invalid('Refers to', /worksheet in this workbook/);
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('checks quoted worksheet names even without a sheet list', async () => {
 		const onSave = vi.fn<(next: XlsxEntry[]) => void>();
 		render(Panel, { entries: [rate], onSave });
@@ -281,6 +291,21 @@ describe('Workbook structure', () => {
 		expect(onSave.mock.calls[0][0][0]).toMatchObject({
 			criteria: { type: 'date', min: '2024-02-29', max: '2024-03-01' }
 		});
+	});
+
+	it('distinguishes comparison operators from quoted text and sheet names', async () => {
+		const { onSave } = mount();
+		await startRule('custom');
+		await input('Error message', 'Check the value.');
+		await input('Formula', '=E2==3');
+		await invalid('Formula', /operator/);
+		await input('Formula', "=E2='text'");
+		await invalid('Formula', /quotation/);
+		expect(onSave).not.toHaveBeenCalled();
+		const formula = "=AND(E2=\"==\",'Order log'!A1=3)";
+		await input('Formula', formula);
+		await save();
+		expect(onSave.mock.calls[0][0][0]).toMatchObject({ criteria: { type: 'custom', formula } });
 	});
 
 	it('checks custom formula structure and passes the condition as text', async () => {

@@ -18,7 +18,8 @@ describe('validateThreeWayMatch', () => {
 		}
 		for (const company of [
 			' ', '\u0085', '\u200B', '\u034F \uFE0F', 'C-17\u0085', '\u200BC-17', 'C\u0000-17', 'C\uD800-17',
-			'\u2800', 'C\u2800-17', 'C\u2028-17', 'C\u2029-17'
+			'\u2800', 'C\u2800-17', 'C\u2028-17', 'C\u2029-17',
+			'\u034F C-17', 'C-17 \uFE0F'
 		]) {
 			input.companyId = company;
 			expect(validateThreeWayMatch(input, company)).toEqual(unavailable);
@@ -144,6 +145,7 @@ describe('validateThreeWayMatch', () => {
 
 	it.each([
 		['zero-width characters', '\u200B', '\u2060'],
+		['padding hidden by ignorable marks', 'B-37 \uFE0F', '\u034F A-1'],
 		['Braille blank', '\u2800', 'A\u2800-1'],
 		['embedded line separator', 'B\u2028-37', 'A\u2028-1'],
 		['embedded paragraph separator', 'B\u2029-37', 'A\u2029-1']

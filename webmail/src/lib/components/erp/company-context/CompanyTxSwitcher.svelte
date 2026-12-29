@@ -7,6 +7,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import {
 		companyMatrix,
+		companyNameKey,
 		companyTxScopeKey,
 		validateCompanyTx,
 		type CompanyContext,
@@ -48,7 +49,7 @@
 	const context = $derived({ enabled: enabled === true && !stale, userId, memberships });
 	const companies = $derived(context.enabled ? snapshotCompanies : []);
 	const showCompanyIds = $derived.by(() => {
-		const names = companies.map(({ companyName }) => companyName.trim().replace(/\s+/g, ' ').normalize());
+		const names = companies.map(({ companyName }) => companyNameKey(companyName));
 		return new SvelteSet(names).size < names.length;
 	});
 

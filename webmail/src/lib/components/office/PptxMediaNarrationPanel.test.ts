@@ -94,6 +94,20 @@ describe('PPTX media and narration', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ startMs: null }, { endMs: '12000' }, { autoplay: 'false' }, { kind: 'unknown' },
+		{ name: null }, { captions: { language: 'en', webvtt: null } }
+	])('blocks malformed clip settings before drafting %o', async change => {
+		const malformed = { ...video, ...change } as unknown as PptxMediaClip;
+		const { rerender, onSave } = setup({ clips: [audio, malformed], permission: 'granted' });
+		expect(screen.getByRole('alert')).toHaveTextContent('Media unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ clips: [audio, video] });
+		expect(button('Save changes')).toBeDisabled();
+		expect(button('Export')).toBeEnabled();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('aborts recording when a refresh makes clip identity ambiguous', async () => {
 		const { rerender, onRecord } = setup({ permission: 'granted' });
 		const take = Promise.withResolvers<void>();

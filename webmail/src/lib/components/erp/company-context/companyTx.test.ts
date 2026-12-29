@@ -75,6 +75,22 @@ describe('CompanyTx preflight', () => {
 		expect(validateCompanyTx({ ...input, targetCompanyId: id }).tx).toBeNull();
 	});
 
+	it('rejects invisible identifiers and blank labels even when the requested IDs match', () => {
+		for (const row of [
+			{ ...a, userId: '\u200b' },
+			{ ...a, companyId: 'a\u200b' },
+			{ ...a, companyName: ' \u200b \u2060 ' },
+		]) {
+			const input = {
+				...request, userId: row.userId, memberships: [row],
+				activeCompanyId: row.companyId, targetCompanyId: row.companyId,
+			};
+			expect(companyMatrix(input)).toEqual([]);
+			expect(validateCompanyTx({ ...input, operation: 'write' }))
+				.toEqual({ tx: null, denial: 'unavailable' });
+		}
+	});
+
 	it('rejects revoked, ambiguous, roleless and other-user memberships without fallback', () => {
 		const revoked: CompanyMembership = { ...a, status: 'revoked' };
 		const cases: CompanyMembership[][] = [

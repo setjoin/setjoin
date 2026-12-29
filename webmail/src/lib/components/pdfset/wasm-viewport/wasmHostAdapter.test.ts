@@ -120,6 +120,18 @@ describe('PdfSet WASM host startup', () => {
 		expect(() => createWasmHostAdapter(config)).toThrow(error);
 	});
 
+	it('rejects a page range expanded in place while reading the render budget', () => {
+		const document = { ...options.document };
+		const budget = {
+			...options.budget,
+			get timeoutMs() {
+				document.pageCount += 1;
+				return options.budget.timeoutMs;
+			}
+		};
+		expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
+	});
+
 	it.each([{ pageCount: 1 }, { authorized: false }])(
 		'rejects an in-place change to %j during the final document read', change => {
 			const document = { ...options.document };
@@ -325,6 +337,26 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(worker.terminate).toHaveBeenCalledOnce();
 		expect(worker.dispatchEvent(new Event('error', { cancelable: true }))).toBe(true);
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('rejects a tile delivered during listener setup before posting the render request', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const listen = worker.addEventListener.bind(worker);
+		vi.spyOn(worker, 'addEventListener').mockImplementation((type, listener) => {
+			listen(type, listener);
+			if (type === 'message') {
+				worker.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } }));
+			}
+		});
+		await expect(renderWorkerTile(host, { input, extent, createWorker: () => worker }))
+			.rejects.toThrow('InvalidReply');
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(worker.dispatchEvent(new Event('error', { cancelable: true }))).toBe(true);
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Stale');
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
 	});
 
 	it('stops a worker if listener setup fails before dispatch', async () => {

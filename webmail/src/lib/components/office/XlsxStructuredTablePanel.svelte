@@ -46,7 +46,7 @@
 		const sheet = match[1]?.replaceAll("''", "'") ?? match[2];
 		if (!sheet) return true;
 		if (sheet.length > 31 || /^'|'$|[\\/?*:[\]]|\p{Cc}/u.test(sheet) || !sheet.trim()) return false;
-		return !sheets || sheets.some((s) => s.toLowerCase() === sheet.toLowerCase());
+		return !sheets || sheets.filter((s) => s.toLowerCase() === sheet.toLowerCase()).length === 1;
 	}
 
 	function validDate(value: string) {
@@ -70,7 +70,7 @@
 		const expression = value.slice(1).replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g,
 			token => token.startsWith('"') ? 'x' : token);
 		if (/[[\]]|#REF!/i.test(expression)) return 'Use valid A1 references in this workbook.';
-		const body = expression.replace(/'(?:[^']|'')*'/g, 'x');
+		const body = expression.replace(/'(?:[^']|'')*'(?=!)/g, 'x');
 		if (/["']/.test(body)) return 'Close the quotation marks in the formula.';
 		let depth = 0;
 		for (const token of body) {
@@ -78,7 +78,7 @@
 			if (token === ')' && --depth < 0) break;
 		}
 		if (depth !== 0) return 'Match each opening parenthesis with a closing parenthesis.';
-		if (/^\s*[*/^&=<>:,!]|[+\-*/^&=<>:,!]\s*(?:\)|$)/.test(body)) return 'Complete the formula after the operator.';
+		if (/==|^\s*[*/^&=<>:,!]|[+\-*/^&=<>:,!]\s*(?:\)|$)/.test(body)) return 'Complete the formula after the operator.';
 	}
 
 	function title(entry: XlsxEntry) {

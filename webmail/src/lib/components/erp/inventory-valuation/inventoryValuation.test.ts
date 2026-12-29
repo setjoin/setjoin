@@ -172,6 +172,18 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it.each(['2024-02-28', '2024-02-30'])('rejects a backdated or impossible issue date %s without partial totals', (issueDate) => {
+		const { entries } = calculate('fifo', [receipt('1', '5'), issue('1')]);
+		expect(checkPostingBalance([entries[0], { ...entries[1], date: issueDate }])).toEqual({
+			balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n
+		});
+	});
+
+	it('rejects a zero-cost issue before the first same-day receipt', () => {
+		const { entries } = calculate('fifo', [receipt('1', '0'), issue('1')]);
+		expect(checkPostingBalance([entries[1], entries[0]]).balanced).toBe(false);
+	});
+
 	it('rejects a negative inventory value even when a later same-day receipt covers it', () => {
 		const { entries, balance } = calculate('fifo', [
 			receipt('1', '4'), issue('1'), receipt('1', '5'), issue('1')

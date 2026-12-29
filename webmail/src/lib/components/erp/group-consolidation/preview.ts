@@ -51,6 +51,10 @@ function validId(value: string): boolean {
 		!/[\u2800\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
+function displayKey(value: string): string {
+	return value.normalize('NFC').replace(/ {2,}/g, ' ');
+}
+
 function validDay(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) {
 		return false;
@@ -85,7 +89,7 @@ export function validateConsolidationPreview(
 	for (const id of scope.companyIds) {
 		if (!validId(id)) return { status: 'unavailable' };
 	}
-	const companyKeys = new SvelteSet(scope.companyIds.map(id => id.normalize('NFC')));
+	const companyKeys = new SvelteSet(scope.companyIds.map(displayKey));
 	if (companyKeys.size !== scope.companyIds.length) return { status: 'unavailable' };
 	const companies = new SvelteSet<string>(scope.companyIds);
 	if (!companies.has(scope.activeCompanyId) || !snapshot || snapshot.scopeKey !== scope.scopeKey ||
@@ -116,7 +120,7 @@ export function validateConsolidationPreview(
 		else totalMinor += BigInt(eliminationMinor);
 		rows.push({ reference, creditorId, debtorId, receivableMinor, payableMinor, eliminationMinor });
 	}
-	const references = new SvelteSet(rows.map(row => row.reference.normalize('NFC')));
+	const references = new SvelteSet(rows.map(row => displayKey(row.reference)));
 	if (references.size !== rows.length) return { status: 'unavailable' };
 	return {
 		status: rows.length === 0 ? 'empty' : reviewCount > 0 ? 'review' : 'matched',

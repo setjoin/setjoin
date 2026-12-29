@@ -19,6 +19,9 @@
 
 	function readReport(input: DocxTableSafetyReport | null) {
 		if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+		const fields = ['maxNestingDepth', 'depthLimit', 'maxGridSpan', 'spanLimit',
+			'gridCells', 'mergedCells', 'refusedVMerge', 'refusedGridSpan'];
+		if (!fields.every(key => Object.hasOwn(input, key))) return null;
 		const { maxNestingDepth, depthLimit, maxGridSpan, spanLimit,
 			gridCells, mergedCells, refusedVMerge, refusedGridSpan } = input;
 		const counts = [maxNestingDepth, depthLimit, maxGridSpan, spanLimit,

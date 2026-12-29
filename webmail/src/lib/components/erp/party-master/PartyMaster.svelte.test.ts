@@ -223,6 +223,13 @@ describe('PartyMaster', () => {
 			{ ...sequence, series: 'INV\u200B', lastNumber: 40 },
 			{ ...sequence, series: 'IN\u2060V', lastNumber: 40 },
 			{ ...sequence, series: 'IN\uFEFFV', lastNumber: 40 },
+			{ ...sequence, series: 'INV\uFE0F', lastNumber: 40 },
+			{ ...sequence, series: 'IN\u200DV', lastNumber: 40 },
+			{ ...sequence, series: 'IN\u2800V', lastNumber: 40 },
+			{ ...sequence, series: 'IN\u0600V', lastNumber: 40 },
+			{ ...sequence, series: 'IN\uD800V', lastNumber: 40 },
+			{ ...sequence, series: 'IN\u2028V', lastNumber: 40 },
+			{ ...sequence, series: 'IN\u2029V', lastNumber: 40 },
 			{ ...sequence, series: 'INV\u202E' },
 			{ ...sequence, series: 'IN\nV' }
 		]) {

@@ -64,9 +64,17 @@ describe('validateConsolidationPreview', () => {
 		)).toEqual({ status: 'unavailable' });
 	});
 
-	it('rejects canonically equivalent companies while requiring exact grant membership', () => {
-		const creditorId = 'Caf\u00e9';
-		const debtorId = 'Cafe\u0301';
+	it('withholds the total when references collapse to the same table text', () => {
+		expect(check(
+			{ ...balance, reference: 'IC 101' },
+			{ ...balance, reference: 'IC  101' }
+		)).toEqual({ status: 'unavailable' });
+	});
+
+	it.each([
+		{ difference: 'Unicode composition', creditorId: 'Caf\u00e9', debtorId: 'Cafe\u0301' },
+		{ difference: 'repeated spaces', creditorId: 'South Ltd', debtorId: 'South  Ltd' }
+	])('rejects company IDs differing only in $difference and requires exact grants', ({ creditorId, debtorId }) => {
 		const grant = { ...scope, companyIds: ['North', creditorId, debtorId] };
 		expect(validateConsolidationPreview(true, grant, {
 			...snapshot, balances: [{ ...balance, creditorId, debtorId }]

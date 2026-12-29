@@ -127,6 +127,11 @@
 		for (const clip of clips) {
 			const id = clip?.objectId;
 			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || ids.has(id)) return false;
+			if (typeof clip.name !== 'string' || (clip.kind !== 'audio' && clip.kind !== 'video') ||
+				typeof clip.durationMs !== 'number' || typeof clip.startMs !== 'number' || typeof clip.endMs !== 'number' ||
+				typeof clip.muted !== 'boolean' || typeof clip.looping !== 'boolean' || typeof clip.autoplay !== 'boolean') return false;
+			if (clip.captions !== undefined && (typeof clip.captions?.language !== 'string' ||
+				typeof clip.captions.webvtt !== 'string')) return false;
 			ids.add(id);
 		}
 		return true;
@@ -248,7 +253,7 @@
 	{#if revoked}
 		<p role="alert">Access to this presentation was revoked.</p>
 	{:else if !validIds}
-		<p role="alert">Media unavailable. Check the slide ID and make sure each clip has a unique object ID.</p>
+		<p role="alert">Media unavailable. Check the slide ID, clip settings and each clip’s unique object ID.</p>
 	{:else}
 		{#if readOnly}<p>Read-only presentation</p>{/if}
 		{#if current}

@@ -55,9 +55,12 @@ export function checkPostingBalance(entries: readonly JournalEntry[]) {
 	let debitMinor = 0n;
 	let creditMinor = 0n;
 	let inventoryMinor = 0n;
-	let balanced = entries.length > 0;
+	let balanced = entries[0]?.kind === 'receipt';
+	let previousDate: string | undefined;
 	for (const entry of entries) {
 		if (!Array.isArray(entry?.lines)) return invalid;
+		if (!validDate(entry.date) || (previousDate !== undefined && entry.date < previousDate)) return invalid;
+		previousDate = entry.date;
 		if (entry.kind !== 'receipt' && entry.kind !== 'issue') return invalid;
 		const debitAccount = entry.kind === 'receipt' ? 'inventory' : 'cogs';
 		const creditAccount = entry.kind === 'receipt' ? 'receiptsClearing' : 'inventory';

