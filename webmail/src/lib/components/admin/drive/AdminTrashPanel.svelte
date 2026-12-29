@@ -31,7 +31,7 @@
 	let restoring = $state(false);
 	let trashRequestSeq = 0;
 
-	async function load() {
+	async function load(unknownOutcome = false) {
 		const targetSpaceId = spaceId;
 		const requestId = ++trashRequestSeq;
 		loading = true;
@@ -39,7 +39,7 @@
 			const res = await api.trashAdminList(targetSpaceId);
 			if (requestId !== trashRequestSeq || spaceId !== targetSpaceId) return;
 			items = res.items;
-			error = '';
+			error = unknownOutcome ? t('drive.errors.unknownOutcome') : '';
 		} catch (e) {
 			if (requestId !== trashRequestSeq || spaceId !== targetSpaceId) return;
 			items = [];
@@ -49,8 +49,10 @@
 		}
 	}
 
+	let prevKey: number | undefined;
 	$effect(() => {
-		void spaceId; // re-run on space switch
+		if (spaceId === prevKey) return;
+		prevKey = spaceId;
 		items = [];
 		error = '';
 		restoreTarget = null;
@@ -58,7 +60,10 @@
 		void load();
 	});
 
+	let prevCanManage: boolean | undefined;
 	$effect(() => {
+		if (canManage === prevCanManage) return;
+		prevCanManage = canManage;
 		if (!canManage) restoreTarget = null;
 	});
 
@@ -90,8 +95,7 @@
 			if (generation === trashRequestSeq) restoring = false;
 		}
 		if (refresh && generation === trashRequestSeq && spaceId === targetSpaceId) {
-			await load();
-			if (unknownOutcome && spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
+			await load(unknownOutcome);
 		}
 	}
 

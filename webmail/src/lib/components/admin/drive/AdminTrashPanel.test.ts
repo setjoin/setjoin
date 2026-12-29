@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import AdminTrashPanel from './AdminTrashPanel.svelte';
 
 const api = vi.hoisted(() => ({
@@ -119,6 +120,27 @@ describe('AdminTrashPanel', () => {
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' }).at(-1)!);
 		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledTimes(2));
 		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('timed out'));
+	});
+
+	it('drops a late restore warning after leaving and returning to the same space', async () => {
+		const refresh = Promise.withResolvers<{ items: typeof item[] }>();
+		api.purgeRestore.mockRejectedValueOnce(new DOMException('aborted', 'AbortError'));
+		const view = render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore' }));
+		api.trashAdminList.mockReturnValueOnce(refresh.promise);
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' }).at(-1)!);
+		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledTimes(2));
+
+		api.trashAdminList.mockResolvedValueOnce({ items: [] })
+			.mockResolvedValueOnce({ items: [{ ...item, id: 42, name: 'Current.pdf' }] });
+		await view.rerender({ spaceId: 8, canManage: true });
+		await view.rerender({ spaceId: 7, canManage: true });
+		expect(await screen.findByText('Current.pdf')).toBeInTheDocument();
+		refresh.resolve({ items: [item] });
+		await refresh.promise;
+		await tick();
+		expect(screen.getByText('Current.pdf')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('resets restoring after a successful restore refresh so a second restore remains enabled', async () => {

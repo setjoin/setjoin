@@ -260,6 +260,29 @@ describe('Irreversible MX cutover', () => {
 		expect(button('Start wave 2')).toBeEnabled();
 	});
 
+	it('rejects delayed wave and MX actions before the first local request', async () => {
+		const switched = { ...plan, mxTarget: 'setjoin' as const };
+		const { rerender, onStartBatch, onMxCutover } = setup(
+			{ ...switched, revision: 9 }, [pilot, { ...staff, phase: 'migrating' }]
+		);
+		await rerender({ plan: { ...plan, domain: 'other.example.org' }, batches });
+		expect(review()).toBeEnabled();
+
+		await rerender({ plan: { ...switched, domain: plan.domain.toUpperCase(), revision: 8 } });
+		const start = button('Start wave 2');
+		expect(start).toBeDisabled();
+		await fireEvent.click(start);
+		expect(onStartBatch).not.toHaveBeenCalled();
+		await rerender({ plan });
+		expect(review()).toBeDisabled();
+		await fireEvent.click(review());
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onMxCutover).not.toHaveBeenCalled();
+
+		await rerender({ plan: { ...switched, revision: 10 } });
+		expect(button('Start wave 2')).toBeEnabled();
+	});
+
 	it('does not restart a migrating wave from a delayed post-cutover revision', async () => {
 		const { onMxCutover, onStartBatch, rerender } = setup();
 		let resolve!: () => void;
@@ -303,9 +326,9 @@ describe('Irreversible MX cutover', () => {
 	});
 
 	it('withdraws stale confirmations and preserves focus even when the opener disappears', async () => {
-		const { onMxCutover, rerender } = setup();
+		const { onMxCutover, rerender } = setup({ revision: plan.revision - 1 });
 		for (const update of [
-			{ plan: { ...plan, revision: 8 } }, { plan: { ...plan, domain: 'other.example.org' } },
+			{ plan }, { plan: { ...plan, domain: 'other.example.org' } },
 			{ plan: { ...plan, mailFlow: 'down' as const } }, { onMxCutover: undefined },
 			{ batches: [pilot, { ...staff, mailboxCount: 500 }] }, { batches: null }
 		]) {

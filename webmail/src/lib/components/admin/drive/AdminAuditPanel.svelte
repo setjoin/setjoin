@@ -109,8 +109,10 @@
 		}
 	}
 
+	let prevKey: number | undefined;
 	$effect(() => {
-		void spaceId; // re-run only on space switch
+		if (spaceId === prevKey) return;
+		prevKey = spaceId;
 		untrack(() => {
 			auditRequestSeq += 1;
 			alarmsRequestSeq += 1;
@@ -167,7 +169,7 @@
 	const updatingAlarms = new SvelteSet<number>();
 	let firedFeed = $state<DriveAuditRow[]>([]);
 
-	async function loadAlarms() {
+	async function loadAlarms(unknownOutcome = false) {
 		const targetSpaceId = spaceId;
 		const requestId = ++alarmsRequestSeq;
 		updatingAlarms.clear();
@@ -176,6 +178,7 @@
 			const nextAlarms = await api.listAuditAlarms();
 			if (requestId !== alarmsRequestSeq || spaceId !== targetSpaceId) return;
 			alarms = nextAlarms;
+			if (unknownOutcome && !error) error = t('drive.errors.unknownOutcome');
 		} catch (e) {
 			if (requestId !== alarmsRequestSeq || spaceId !== targetSpaceId) return;
 			alarms = [];
@@ -198,7 +201,7 @@
 	}
 
 	async function toggleAlarmEnabled(alarm: DriveAuditAlarm) {
-		if (!canManage || updatingAlarms.has(alarm.id)) return;
+		if (!canManage || alarmSaving || updatingAlarms.has(alarm.id)) return;
 		const targetSpaceId = spaceId;
 		const generation = alarmsRequestSeq;
 		const previous = alarm.enabled;
@@ -223,11 +226,15 @@
 	let alarmThreshold = $state('5');
 	let alarmWindow = $state('10');
 	let alarmSaving = $state(false);
+	const alarmBusy = $derived(alarmSaving || updatingAlarms.size > 0);
 	let deleteTarget = $state<DriveAuditAlarm | null>(null);
 	const alarmValid = $derived(canManage && auditActions.includes(alarmPattern) && alarmPattern !== '' &&
 		[Number(alarmThreshold), Number(alarmWindow)].every((n) => Number.isSafeInteger(n) && n > 0));
 
+	let prevCanManage: boolean | undefined;
 	$effect(() => {
+		if (canManage === prevCanManage) return;
+		prevCanManage = canManage;
 		if (!canManage) {
 			showAlarmDialog = false;
 			deleteTarget = null;
@@ -244,7 +251,7 @@
 	}
 
 	async function submitAlarm() {
-		if (!showAlarmDialog || alarmSaving || !alarmValid) return;
+		if (!showAlarmDialog || alarmBusy || !alarmValid) return;
 		const targetSpaceId = spaceId;
 		const generation = alarmsRequestSeq;
 		let refresh = false;
@@ -274,13 +281,15 @@
 
 	async function confirmDeleteAlarm() {
 		const target = deleteTarget;
-		if (!canManage || !target || !alarms.some((a) => a.id === target.id)) {
+		if (!canManage || alarmBusy || !target || !alarms.some((a) => a.id === target.id)) {
 			deleteTarget = null;
 			return;
 		}
 		const targetSpaceId = spaceId;
 		const generation = alarmsRequestSeq;
+		let unknownOutcome = false;
 		deleteTarget = null;
+		alarmSaving = true;
 		try {
 			await api.deleteAuditAlarm(target.id);
 			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
@@ -289,13 +298,15 @@
 		} catch (e) {
 			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
 				if (isUnknownOutcomeError(e)) {
-					await loadAlarms();
-					if (spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
+					unknownOutcome = true;
 				} else {
 					error = driveErrorMessage(e);
 				}
 			}
+		} finally {
+			if (generation === alarmsRequestSeq) alarmSaving = false;
 		}
+		if (unknownOutcome) await loadAlarms(true);
 	}
 
 	// ── live "DriveAlarm" popups (admin-only — the WS channel itself is
@@ -439,7 +450,7 @@
 		<div class="aap__toolbar">
 			<h2 class="aap__title">{t('drive.audit.alarms.title')}</h2>
 			{#if canManage}
-				<Button variant="primary" size="sm" onclick={openCreateAlarm}>{t('drive.audit.alarms.create')}</Button>
+				<Button variant="primary" size="sm" disabled={alarmBusy} onclick={openCreateAlarm}>{t('drive.audit.alarms.create')}</Button>
 			{/if}
 		</div>
 
@@ -459,12 +470,12 @@
 						<span class="aap__alarm-meta">{t('drive.audit.alarms.window')}: {alarm.windowMinutes}m</span>
 						<Switch
 							checked={alarm.enabled}
-							disabled={!canManage || updatingAlarms.has(alarm.id)}
+							disabled={!canManage || alarmSaving || updatingAlarms.has(alarm.id)}
 							label={t('drive.audit.alarms.enabled')}
 							onchange={() => toggleAlarmEnabled(alarm)}
 						/>
 						{#if canManage}
-							<Button variant="ghost" size="sm" onclick={() => (deleteTarget = alarm)}>
+							<Button variant="ghost" size="sm" disabled={alarmBusy} onclick={() => (deleteTarget = alarm)}>
 								{t('drive.audit.alarms.delete')}
 							</Button>
 						{/if}
@@ -505,7 +516,7 @@
 		<Input label={t('drive.audit.alarms.window')} type="number" min="1" bind:value={alarmWindow} />
 	</div>
 	{#snippet footer()}
-		<Button variant="primary" disabled={alarmSaving || !alarmValid} onclick={submitAlarm}>{t('drive.audit.alarms.create')}</Button>
+		<Button variant="primary" disabled={alarmBusy || !alarmValid} onclick={submitAlarm}>{t('drive.audit.alarms.create')}</Button>
 		<Button variant="secondary" onclick={() => (showAlarmDialog = false)}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>

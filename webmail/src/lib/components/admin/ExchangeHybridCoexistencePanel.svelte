@@ -164,18 +164,20 @@
 	});
 
 	type Result = 'pending' | 'sent' | 'failed';
-	const operations = new SvelteMap<string, { revision: number; latest: number; batchId?: string; result: Result }>();
+	const operations = new SvelteMap<string, { revision: number; batchId?: string; result: Result }>();
 	const operation = $derived(checkpoint && operations.get(checkpoint.domain.toLowerCase()));
+	const revisions = new SvelteMap<string, number>();
+	const latest = $derived(checkpoint ? revisions.get(checkpoint.domain.toLowerCase()) ?? -1 : -1);
 	$effect.pre(() => {
-		// A delayed poll must not reopen a wave after a newer revision showed progress.
-		if (checkpoint && operation) {
-			operation.latest = Math.max(operation.latest, checkpoint.revision);
+		// Progress can precede the first request from this panel.
+		if (checkpoint && checkpoint.revision > latest) {
+			revisions.set(checkpoint.domain.toLowerCase(), checkpoint.revision);
 		}
 	});
 	const result = $derived.by(() => {
+		if (checkpoint && checkpoint.revision < latest) return operation?.result ?? 'noPlan';
 		if (!operation || !checkpoint || typeof waves === 'string') return;
-		if (operation.result === 'pending' || checkpoint.revision <= operation.revision ||
-			checkpoint.revision < operation.latest) return operation.result;
+		if (operation.result === 'pending' || checkpoint.revision <= operation.revision) return operation.result;
 		// A new revision alone does not establish that the requested transition occurred.
 		const unchanged = operation.batchId
 			? waves.next?.id === operation.batchId && waves.next.phase === 'ready'
@@ -219,7 +221,7 @@
 
 	async function request(current: Checkpoint, send: () => void | Promise<void>, batchId?: string) {
 		const key = current.domain.toLowerCase();
-		const pending = { revision: current.revision, latest: current.revision, batchId, result: 'pending' as const };
+		const pending = { revision: current.revision, batchId, result: 'pending' as const };
 		operations.set(key, pending);
 		void tick().then(() => status?.focus());
 		try {
@@ -227,9 +229,9 @@
 			operations.set(key, { ...pending, result: 'sent' });
 		} catch {
 			// A refresh received before the failure cannot reconcile an uncertain request.
-			const revision = checkpoint?.domain.toLowerCase() === key
-				? Math.max(pending.latest, checkpoint.revision) : pending.latest;
-			operations.set(key, { revision, latest: revision, batchId, result: 'failed' });
+			const revision = Math.max(current.revision, revisions.get(key) ?? 0,
+				checkpoint?.domain.toLowerCase() === key ? checkpoint.revision : 0);
+			operations.set(key, { revision, batchId, result: 'failed' });
 		}
 	}
 
