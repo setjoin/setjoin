@@ -108,7 +108,11 @@ async fn non_unicode_environment_is_refused_without_echoing_input() {
 
     let key = OsStr::new("GATEWAY_MAX_CONNECTIONS");
     let invalid = OsStr::from_bytes(b"invalid-marker-\xff");
-    for (name, value) in [(key, invalid), (invalid, key)] {
+    for (name, value) in [
+        (key, invalid),
+        (invalid, key),
+        (OsStr::new("NOTIFY_SOCKET"), invalid),
+    ] {
         let mut child = Command::new(common::setjoind_bin())
             .arg("--subsystems=http")
             .env_clear()

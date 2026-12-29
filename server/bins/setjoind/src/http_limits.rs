@@ -204,7 +204,7 @@ impl Activity {
                         }))
                         .chain(
                             (state.requests.is_empty()
-                                && state.pending_write.is_none()
+                                && (state.pending_write.is_none() || !state.response_unflushed)
                                 && state.header.is_none())
                             .then_some(state.idle_since + self.limits.idle),
                         )
@@ -500,6 +500,31 @@ mod tests {
             },
         ] {
             assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_control_write_cannot_suspend_idle_but_response_flush_keeps_write_budget() {
+        let limits = HttpLimits {
+            idle: Duration::from_secs(4),
+            write: Duration::from_secs(10),
+            ..HttpLimits::default()
+        };
+        for control in [true, false] {
+            let activity = Activity::new(limits);
+            activity.input(true);
+            let start = Instant::now();
+            let (request, _) = activity.start(true);
+            drop(request);
+            activity.write_started();
+            if control {
+                activity.write_flushed();
+                tokio::time::advance(limits.idle / 2).await;
+                activity.write_started();
+            }
+            activity.expired().await;
+            let budget = if control { limits.idle } else { limits.write };
+            assert!((budget..=budget + Duration::from_millis(1)).contains(&start.elapsed()));
         }
     }
 

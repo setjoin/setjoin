@@ -219,6 +219,8 @@ pub fn run_cli() -> ExitCode {
     };
 
     // Capture and scrub NOTIFY_SOCKET immediately so child processes never inherit it.
+    let invalid_notify_socket =
+        std::env::var_os("NOTIFY_SOCKET").is_some_and(|s| s.to_str().is_none());
     let sd_notify = SdNotify::from_env_and_scrub();
 
     if let Some(error) = crate::routes::override_error_from_env() {
@@ -251,6 +253,10 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if invalid_notify_socket {
+        eprintln!("setjoind: environment names and values must be UTF-8");
+        return ExitCode::FAILURE;
+    }
     let mut environment = Vec::new();
     for (name, value) in std::env::vars_os() {
         let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
