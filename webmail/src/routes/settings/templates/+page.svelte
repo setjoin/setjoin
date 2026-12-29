@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Button, Input, Textarea, Dialog, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -55,7 +56,7 @@
 		if (!value || typeof value !== 'object') return null;
 		const row = value as Record<string, unknown>;
 		if (
-			(typeof row.id !== 'string' && typeof row.id !== 'number') ||
+			(typeof row.id === 'string' ? !row.id.trim() : !Number.isSafeInteger(row.id)) ||
 			typeof row.name !== 'string' ||
 			typeof row.subject !== 'string' ||
 			typeof row.bodyHtml !== 'string'
@@ -102,9 +103,18 @@
 		try {
 			const rows = await emailTemplateList();
 			if (disposed || seq !== loadSeq) return;
-			templates = rows;
+			if (!Array.isArray(rows)) throw new Error('Invalid template list');
+			const ids = new SvelteSet<string>();
+			const verified: EmailTemplate[] = [];
+			for (const row of rows) {
+				const template = asTemplateRow(row);
+				if (!template || ids.has(template.id)) throw new Error('Invalid template record');
+				ids.add(template.id);
+				verified.push(template);
+			}
+			templates = verified;
 			const editingId = editing?.id ?? '';
-			if (editing && editingId !== '' && !rows.some((tpl) => tpl.id === editingId)) {
+			if (editing && editingId !== '' && !ids.has(editingId)) {
 				if (dirty) {
 					// The record vanished server-side while the user had unsaved
 					// edits: keep the draft open and warn instead of discarding it.
@@ -180,7 +190,7 @@
 	}
 
 	function startEdit(tpl: EmailTemplate, trigger: HTMLElement | null) {
-		if (saving || deleting || deletePrompt || replacePrompt || switchPrompt) return;
+		if (!canSave || deletePrompt || replacePrompt || switchPrompt) return;
 		requestSwitch(() => beginEdit(tpl), trigger);
 	}
 
@@ -214,9 +224,13 @@
 			return;
 		}
 		const payload: SavePayload = { name, subject: editing.subject, bodyHtml: editing.bodyHtml };
-		const editingId = editing.id;
-		const existing = templates.find((tpl) => tpl.name === name && tpl.id !== editingId);
-		if (existing) {
+		const matches = templates.filter((tpl) => tpl.name === name);
+		if (matches.length > 1) {
+			formError = t('templates.save_failed', { name });
+			return;
+		}
+		const existing = matches[0];
+		if (existing && existing.id !== editing.id) {
 			replacePrompt = { existing: { ...existing }, payload, trigger };
 			return;
 		}
@@ -292,6 +306,11 @@
 	function confirmReplace() {
 		const pending = replacePrompt;
 		if (!pending || saving || deleting) return;
+		if (!editing || editing.name.trim() !== pending.payload.name ||
+			editing.subject !== pending.payload.subject || editing.bodyHtml !== pending.payload.bodyHtml) {
+			cancelReplace();
+			return;
+		}
 		replacePrompt = null;
 		void performSave(pending.payload);
 	}
@@ -309,7 +328,7 @@
 	}
 
 	function startDelete(tpl: EmailTemplate, trigger: HTMLElement | null) {
-		if (saving || deleting || deletePrompt || switchPrompt || replacePrompt) return;
+		if (!canSave || deletePrompt || switchPrompt || replacePrompt) return;
 		if (dirty && editing && editing.id === tpl.id) {
 			switchPrompt = {
 				run: () => {
@@ -413,7 +432,7 @@
 								<Button
 									size="sm"
 									variant="ghost"
-									disabled={saving || deleting}
+									disabled={!canSave}
 									onclick={(event) => startEdit(tpl, event.currentTarget)}
 								>
 									{t('templates.edit')}
@@ -423,7 +442,7 @@
 									variant="ghost"
 									class="sj-tpl-delete-btn"
 									data-testid={`tpl-delete-${tpl.id}`}
-									disabled={saving || deleting}
+									disabled={!canSave}
 									aria-label={`${t('templates.delete')} ${tpl.name} (${tpl.id})`}
 									onclick={(event) => startDelete(tpl, event.currentTarget)}
 								>

@@ -164,6 +164,33 @@ describe('Templates settings page', () => {
 		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
 	});
 
+	it.each([
+		{ id: '' }, { id: Number.MAX_SAFE_INTEGER + 1 }, { id: TEMPLATES[0].id }, { name: null }
+	])('locks the previous rows through a malformed refresh and pending retry %#', async fields => {
+		const retry = Promise.withResolvers<EmailTemplate[]>();
+		emailTemplateList.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockResolvedValueOnce([TEMPLATES[0], { ...TEMPLATES[1], ...fields }])
+			.mockReturnValueOnce(retry.promise);
+		render(TemplatesPage);
+		const edit = await screen.findAllByRole('button', { name: i18n.t('templates.edit') });
+		await fireEvent.click(edit[0]);
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(i18n.t('templates.load_failed'));
+		const remove = screen.getByTestId('tpl-delete-tpl-102');
+		expect(remove).toBeDisabled();
+		expect(edit[1]).toBeDisabled();
+		await fireEvent.click(within(alert).getByRole('button', { name: i18n.t('templates.retry') }));
+		expect(remove).toBeDisabled();
+		remove.removeAttribute('disabled');
+		await fireEvent.click(remove);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		retry.resolve(cloneTemplates(TEMPLATES));
+		await waitFor(() => expect(edit[1]).toBeEnabled());
+		expect(emailTemplateSet).toHaveBeenCalledOnce();
+		expect(emailTemplateDelete).not.toHaveBeenCalled();
+	});
+
 	it('keeps a new draft but requires a successful name lookup before allowing replacement', async () => {
 		const retry = Promise.withResolvers<EmailTemplate[]>();
 		emailTemplateList.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(retry.promise);
@@ -503,6 +530,41 @@ describe('Templates settings page', () => {
 		await waitFor(() =>
 			expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument()
 		);
+	});
+
+	it('blocks a name-only save when two stored templates share the name', async () => {
+		emailTemplateList.mockResolvedValueOnce(cloneTemplates(DUPLICATE_NAME_TEMPLATES));
+		render(TemplatesPage);
+		const edit = await screen.findAllByRole('button', { name: i18n.t('templates.edit') });
+		await fireEvent.click(edit[0]);
+		const subject = screen.getByLabelText(i18n.t('templates.subject'));
+		await fireEvent.input(subject, { target: { value: 'Revised order' } });
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		expect(screen.getByRole('alert')).toHaveTextContent(
+			i18n.t('templates.save_failed', { name: DUPLICATE_NAME_TEMPLATES[0].name })
+		);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		expect(subject).toHaveValue('Revised order');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+	});
+
+	it('withdraws replacement if the draft changes during confirmation', async () => {
+		render(TemplatesPage);
+		await screen.findByTestId('tpl-delete-tpl-101');
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: TEMPLATES[0].name },
+		});
+		const subject = screen.getByLabelText(i18n.t('templates.subject'));
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		const dialog = await screen.findByRole('dialog', { name: i18n.t('templates.replace_title') });
+		await fireEvent.input(subject, { target: { value: 'Newer subject' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.replace') }));
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		expect(subject).toHaveValue('Newer subject');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
 	});
 
 	it('asks before saving a duplicate template name and cancel keeps the draft without writing', async () => {

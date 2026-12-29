@@ -65,6 +65,45 @@ describe('/settings/rules', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it.each([
+		{ rules: [{ ...sampleRule, id: null }] },
+		{ rules: [{ ...sampleRule, id: Number.MAX_SAFE_INTEGER + 1 }] },
+		{ rules: [{ ...sampleRule, name: null }] },
+		{ rules: [sampleRule, { ...sampleRule, name: 'Another rule' }] }
+	])('blocks malformed rule records until a fresh read %#', async ({ rules }) => {
+		api.listRules.mockResolvedValueOnce(rules);
+		render(RulesPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('rules.readFailed'));
+		expect(screen.getByTestId('rules-new-btn')).toBeDisabled();
+		expect(screen.queryByRole('switch')).toBeNull();
+		await fireEvent.click(screen.getByTestId('rules-retry-btn'));
+		expect(await screen.findByRole('switch', { name: sampleRule.name })).toBeEnabled();
+		expect(api.createRule).not.toHaveBeenCalled();
+		expect(api.updateRule).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ status: 'done' },
+		{ status: 'done', processed: -1 },
+		{ status: 'done', processed: '4' },
+		{ status: 'done', processed: 4, truncated: 'false' },
+		{ status: 'processing', processed: 1, totalEstimate: 1.5 },
+		{ processed: 4 }
+	])('stops polling without announcing success for a malformed sweep receipt %#', async receipt => {
+		api.applyRuleRetro.mockResolvedValue({ actionId: 'sweep-7', status: 'queued' });
+		api.getApplyStatus.mockResolvedValue(receipt);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		vi.useFakeTimers();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to existing mail' }));
+		await vi.advanceTimersByTimeAsync(250);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply now' }));
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(screen.getByRole('status')).toHaveTextContent(t('rules.applyFailed'));
+		expect(api.getApplyStatus).toHaveBeenCalledTimes(1);
+		expect(toasts).toHaveLength(0);
+	});
+
 	it('shows live sweep progress beyond two minutes and polls until completion', async () => {
 		api.applyRuleRetro.mockResolvedValue({ actionId: 'sweep-7', status: 'queued' });
 		api.getApplyStatus.mockResolvedValue({ status: 'processing', processed: 200, totalEstimate: 405 });
