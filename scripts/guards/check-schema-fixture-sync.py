@@ -491,20 +491,19 @@ def _collect_reducer_functions(root: Path) -> dict[str, dict[int, list[str]]]:
     return fn_sources
 
 
-def _extract_preflight_bodies(migration_text: str) -> list[str]:
-    # Strip comments across the entire migration before extracting $preflight$.
-    stripped = strip_sql_comments(migration_text)
-    bodies: list[str] = []
+def _extract_preflight_bodies(migration_text: str) -> Iterator[tuple[str, str]]:
+    """Yield each preflight and the SQL preceding it in this migration."""
     tag_len = len(PREFLIGHT_TAG)
-    for kind, value in _iter_sql_tokens(stripped):
+    offset = 0
+    for kind, value in _iter_sql_tokens(migration_text):
         if (
             kind == "dollar"
             and len(value) >= 2 * tag_len
             and value.startswith(PREFLIGHT_TAG)
             and value.endswith(PREFLIGHT_TAG)
         ):
-            bodies.append(value[tag_len:-tag_len])
-    return bodies
+            yield value[tag_len:-tag_len], migration_text[:offset]
+        offset += len(value)
 
 
 def _parse_regproc_literal(literal: str) -> tuple[str, str, int | None] | None:
@@ -525,14 +524,97 @@ def _parse_regproc_literal(literal: str) -> tuple[str, str, int | None] | None:
     return None
 
 
-def _iter_regproc_refs(preflight_body: str) -> Iterator[tuple[str, str]]:
+def _iter_regproc_refs(preflight_body: str) -> Iterator[tuple[str, str, bool]]:
     body = _mask_comments_and_dollar_quotes(preflight_body)
+    code = _mask_sql_literals(preflight_body)
     for fn_label, pattern in (
         ("to_regprocedure", TO_REGPROCEDURE_RE),
         ("to_regproc", TO_REGPROC_RE),
     ):
         for m in pattern.finditer(body):
-            yield (fn_label, m.group(1))
+            # Only a direct missing-function check that raises can establish
+            # a prerequisite. Keep name-only, bare and inverse probes strict.
+            required = (
+                fn_label == "to_regprocedure"
+                and re.search(
+                    r"\b(?:IF|OR)\s+(?:pg_catalog\s*\.\s*)?$", code[: m.start()], re.I
+                )
+                is not None
+                and re.match(
+                    r"\s*IS\s+NULL\s+(?:OR\b[^;]*?)?THEN\s+RAISE\s+EXCEPTION\b",
+                    code[m.end() :],
+                    re.I,
+                )
+                is not None
+            )
+            yield (fn_label, m.group(1), required)
+
+
+def _migration_statements(text: str) -> Iterator[str]:
+    """Split only on top-level semicolons, retaining quoted names and bodies."""
+    parts: list[str] = []
+    for kind, token in _iter_sql_tokens(text):
+        if kind != "code":
+            parts.append(" " if kind == "comment" else token)
+            continue
+        first, *rest = token.split(";")
+        parts.append(first)
+        for part in rest:
+            yield "".join(parts).strip()
+            parts = [part]
+
+
+def _earlier_migration_defines(
+    migrations: list[tuple[int, Path]],
+    version: int,
+    prefix: str,
+    fn_name: str,
+    literal: str,
+) -> bool:
+    """Prove a public input signature from earlier top-level migration DDL.
+
+    load-test-schema.sh and install.sh run the numbered catalog before replay.
+    Only accept explicit schema names and simple types with optional p_ names.
+    Unknown declarations cannot prove an overload by arity alone.
+    """
+    head = REGPROC_HEAD_RE.fullmatch(literal)
+    if not head or not head["schema"]:
+        return False
+    args = re.fullmatch(r"\(([^()]*)\)\s*", head["rest"])
+    if not args:
+        return False
+    types = [t.strip() for t in args[1].split(",")] if args[1].strip() else []
+    if not all(re.fullmatch(r"[a-z_]\w*(?:\[\])*", t, re.I) for t in types):
+        return False
+    params = r"\s*,\s*".join(rf"(?:IN\s+)?(?:p_\w+\s+)?{re.escape(t)}" for t in types)
+    signature = re.compile(rf"\s*{params}\s*\)\s*RETURNS\b", re.I)
+
+    # Search backwards so a removal after a matching definition invalidates
+    # the proof. A drop or rename of an uncertain overload fails closed.
+    for number, path in reversed(migrations):
+        if number > version:
+            continue
+        text = prefix if number == version else _read_lf(path)
+        if fn_name.lower() not in text.lower():
+            continue
+        for statement in reversed(list(_migration_statements(text))):
+            if fn_name.lower() not in statement.lower():
+                continue
+            if re.search(r"\bDROP\s+(?:FUNCTION|ROUTINE)\b", statement, re.I) or (
+                re.search(r"\bALTER\s+(?:FUNCTION|ROUTINE)\b", statement, re.I)
+                and re.search(r"\b(?:RENAME\s+TO|SET\s+SCHEMA)\b", statement, re.I)
+            ):
+                return False
+            ddl = CREATE_FN_RE.match(statement)
+            if (
+                number < version
+                and ddl
+                and _unquote_ident(ddl["schema"] or "") == "public"
+                and _unquote_ident(ddl["name"]) == fn_name
+                and signature.match(statement, ddl.end())
+            ):
+                return True
+    return False
 
 
 def check_preflight_reducer_collisions(root: Path) -> list[str]:
@@ -545,14 +627,18 @@ def check_preflight_reducer_collisions(root: Path) -> list[str]:
     if not reducer_fns:
         return errors
 
-    for mig_path in sorted(dbschema_dir.glob("V*.sql")):
-        ver_match = MIGRATION_NAME_RE.match(mig_path.name)
-        if not ver_match or int(ver_match.group(1)) < 12:
+    migrations = sorted(
+        (int(match[1]), path)
+        for path in dbschema_dir.glob("V*.sql")
+        if (match := MIGRATION_NAME_RE.match(path.name))
+    )
+    for version, mig_path in migrations:
+        if version < 12:
             continue
         text = _read_lf(mig_path)
         rel = str(mig_path.relative_to(root)).replace("\\", "/")
-        for pf_body in _extract_preflight_bodies(text):
-            for fn_label, literal in _iter_regproc_refs(pf_body):
+        for pf_body, prefix in _extract_preflight_bodies(text):
+            for fn_label, literal, required in _iter_regproc_refs(pf_body):
                 parsed = _parse_regproc_literal(literal)
                 if parsed is None:
                     continue
@@ -566,13 +652,18 @@ def check_preflight_reducer_collisions(root: Path) -> list[str]:
                     matched_sources = sorted(
                         {src for paths in by_arity.values() for src in paths}
                     )
-                if matched_sources:
+                if matched_sources and not (
+                    required
+                    and _earlier_migration_defines(
+                        migrations, version, prefix, fn_name, literal
+                    )
+                ):
                     sources = ", ".join(matched_sources)
                     errors.append(
                         f"[check-3] {rel} $preflight$ references reducer function "
-                        f"'{literal}' via {fn_label}(); reload-reducers.sh "
-                        f"defines {fn_name} in {sources} before forward "
-                        f"migrations apply"
+                        f"'{literal}' via {fn_label}() without a proven "
+                        f"earlier migration prerequisite; reload-reducers.sh "
+                        f"replays {sources} after forward migrations"
                     )
     return errors
 
@@ -1026,6 +1117,74 @@ def _run_self_test() -> int:
         expect_fail(name, root, "V019__array_default.sql")
 
     record_case("check3-array-default-param", case_array_default_param)
+
+    # V015 installs a typed Notes helper that V018 requires before reducer replay.
+    # Mirror the loader's order without depending on a particular function name.
+    helper = (
+        "CREATE OR REPLACE FUNCTION public.mail_helper(\n"
+        "  p_user BIGINT, p_box BIGINT, p_id BIGINT, p_at TIMESTAMPTZ\n"
+        ") RETURNS boolean LANGUAGE sql AS $$ SELECT true; $$;\n"
+    )
+    signature = "public.mail_helper(bigint,bigint,bigint,timestamptz)"
+    probe = f"to_regprocedure('{signature}')"
+
+    def prerequisite_case(
+        label: str,
+        *,
+        earlier: str = helper,
+        between: str = "",
+        prefix: str = "",
+        current: str = "",
+        later: str = "",
+        condition: str = f"{probe} IS NULL",
+        passes: bool = False,
+    ) -> None:
+        def exercise(root: Path, name: str) -> None:
+            _write_lf(root / "sql/reducers/mail_helper.sql", helper)
+            schema = root / "sql/dbschema"
+            _write_lf(schema / "V015__provider.sql", earlier)
+            _write_lf(schema / "V017__change.sql", between)
+            _write_lf(
+                schema / "V018__consumer.sql",
+                f"{prefix}DO $preflight$\nBEGIN\n"
+                f"  IF false OR {condition}\n"
+                "     OR false THEN\n"
+                "    RAISE EXCEPTION 'missing prerequisite';\n"
+                "  END IF;\nEND;\n$preflight$;\n" + current,
+            )
+            _write_lf(schema / "V019__later.sql", later)
+            if passes:
+                expect_pass(name, root)
+            else:
+                expect_fail(name, root, "[check-3] sql/dbschema/V018__consumer.sql")
+
+        record_case(f"check3-prerequisite-{label}", exercise)
+
+    prerequisite_case("earlier-exact", passes=True)
+    prerequisite_case("qualified", condition=f"pg_catalog.{probe} IS NULL", passes=True)
+    prerequisite_case("reducer-only", earlier="")
+    prerequisite_case("same-version", earlier="", current=helper)
+    prerequisite_case("future", earlier="", later=helper)
+    prerequisite_case("wrong-type", earlier=helper.replace("TIMESTAMPTZ", "TEXT"))
+    prerequisite_case("wrong-schema", earlier=helper.replace("public.", "other."))
+    prerequisite_case("unqualified-ddl", earlier=helper.replace("public.", ""))
+    unqualified = probe.replace("public.", "")
+    prerequisite_case("unqualified-probe", condition=f"{unqualified} IS NULL")
+    prerequisite_case("shadowed-probe", condition=f"other.{probe} IS NULL")
+    prerequisite_case("comment", earlier=f"/* {helper} */")
+    prerequisite_case("literal", earlier=f"SELECT $msg$; {helper} $msg$;")
+    prerequisite_case("identifier", earlier=f'SELECT 1 AS "; {helper} ";')
+    drop = f"DROP FUNCTION IF EXISTS {signature};\n"
+    prerequisite_case("dropped", between=drop)
+    prerequisite_case("dropped-before-preflight", prefix=drop)
+    prerequisite_case("dropped-after-preflight", current=drop, passes=True)
+    prerequisite_case("dropped-in-block", between=f"DO $$ BEGIN {drop} END; $$;")
+    prerequisite_case("renamed", between=f"ALTER FUNCTION {signature} RENAME TO old;")
+    prerequisite_case("restored", between=drop + helper, passes=True)
+    prerequisite_case("inverse", condition=f"{probe} IS NOT NULL")
+    prerequisite_case("negated", condition=f"NOT {probe} IS NULL")
+    prerequisite_case("name-only", condition="to_regproc('public.mail_helper') IS NULL")
+    prerequisite_case("mixed", condition=f"{probe} IS NULL OR {probe} IS NOT NULL")
 
     # 22. Check 4: duplicate GLOSSARY.md fails.
     def case_duplicate_glossary(root: Path, name: str) -> None:
