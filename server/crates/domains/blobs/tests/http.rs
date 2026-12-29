@@ -390,6 +390,7 @@ async fn malformed_committed_job_ids_cannot_release_staging() {
         r#"{"promoteWorkItemId":"9"}"#,
         r#"{"promoteWorkItemId":9,"verifyWorkItemId":false}"#,
         r#"{"promoteWorkItemId":0}"#,
+        r#"{"promoteWorkItemId":9,"verifyWorkItemId":9}"#,
         r#"{"verifyWorkItemId":8,"verifyWorkItemId":null}"#,
     ] {
         let db = MockBlobDb {

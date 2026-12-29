@@ -787,8 +787,7 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
                     swept += 1;
                     METRICS.staging_swept_total.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(BlobDeleteOutcome::WormLocked403 { .. }) => {}
-                Err(_) => {
+                Ok(BlobDeleteOutcome::WormLocked403 { .. }) | Err(_) => {
                     deferred += 1;
                     METRICS
                         .sweep_s3_errors_total

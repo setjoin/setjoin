@@ -31,6 +31,9 @@ impl ObjectStore for Storage {
             if key.ends_with("/refused") {
                 return Err("storage refused deletion".into());
             }
+            if key.ends_with("/locked") {
+                return Err("Object Lock".into());
+            }
             self.staged.lock().unwrap().remove(key);
             Ok(())
         })
@@ -189,10 +192,12 @@ impl BlobGcStore for State {
 
 #[tokio::test]
 async fn failed_staging_keys_are_reported_after_independent_cleanup() {
+    let locked = "tmp/blob-upload/locked".to_owned();
     let refused = "tmp/blob-upload/refused".to_owned();
     let unknown = "tmp/blob-upload/unknown".to_owned();
     let store = Arc::new(Storage {
         staged: Mutex::new(BTreeSet::from([
+            locked.clone(),
             refused.clone(),
             unknown.clone(),
             "tmp/blob-upload/unused".to_owned(),
@@ -208,10 +213,10 @@ async fn failed_staging_keys_are_reported_after_independent_cleanup() {
     let error = runner.tick_with_mode(GcMode::Live).await.unwrap_err();
     assert_eq!(
         *store.staged.lock().unwrap(),
-        BTreeSet::from([refused, unknown])
+        BTreeSet::from([locked, refused, unknown])
     );
     assert_eq!(*extracted_text.lock().unwrap(), 0);
-    assert_eq!(error, "blob GC deferred 2 staging keys");
+    assert_eq!(error, "blob GC deferred 3 staging keys");
 }
 
 #[tokio::test]

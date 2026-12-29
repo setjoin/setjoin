@@ -515,6 +515,9 @@ impl S3Store {
                 .small_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(replaced) = cache.entries.remove(key) {
+                cache.bytes -= replaced.bytes.len();
+            }
             while cache.bytes + bytes.len() > 512 << 20 && !cache.entries.is_empty() {
                 let Some(oldest) = cache
                     .entries
@@ -537,7 +540,6 @@ impl S3Store {
                     expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
                 },
             );
-            // Match Go's accounting even when an expired entry is overwritten.
             cache.bytes += bytes.len();
         }
         Ok(BlobDownload::Buffered {
@@ -611,15 +613,15 @@ impl S3Store {
             )
             .await
             .map_err(|_| 500u16)?;
-            let part = request.response_data(true).await.map_err(|_| 500u16)?;
-            if part.status_code() != 200 {
+            let part = request.response().await.map_err(|_| 500u16)?;
+            if part.status() != reqwest::StatusCode::OK {
                 return Err(500u16);
             }
-            let etag = part
-                .as_str()
-                .map_err(|_| 500u16)?
+            let etag = single_strong_s3_etag(part.headers())
+                .ok_or(500u16)?
                 .trim_matches('"')
                 .to_owned();
+            part.bytes().await.map_err(|_| 500u16)?;
             let result = bucket
                 .complete_multipart_upload(
                     key,
@@ -1418,6 +1420,9 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     continue;
                 }
                 if !out.is_list_versions_result {
+                    if matches!(name, b"Version" | b"DeleteMarker" | b"ListVersionsResult") {
+                        return Err("version data in unversioned S3 listing".into());
+                    }
                     continue;
                 }
                 match (container, depth, name) {
@@ -1447,6 +1452,17 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     (Container::Version | Container::DeleteMarker, 3, b"LastModified") => {
                         field = Field::LastModified
                     }
+                    (
+                        _,
+                        _,
+                        b"Version"
+                        | b"DeleteMarker"
+                        | b"IsTruncated"
+                        | b"NextKeyMarker"
+                        | b"NextVersionIdMarker"
+                        | b"ListVersionsResult"
+                        | b"ListBucketResult",
+                    ) => return Err("misplaced ListObjectVersions element".into()),
                     _ => field = Field::None,
                 }
                 if field != Field::None {
@@ -1460,6 +1476,12 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     }
                     seen.push(field);
                 }
+            }
+            Ok(Event::Text(e)) if depth <= 1 && !e.iter().all(u8::is_ascii_whitespace) => {
+                return Err("unexpected text in ListObjectVersions XML".into());
+            }
+            Ok(Event::GeneralRef(_) | Event::CData(_)) if depth <= 1 => {
+                return Err("unexpected content in ListObjectVersions XML".into());
             }
             Ok(Event::Text(e)) => {
                 let text = e
@@ -1615,6 +1637,12 @@ fn is_strong_s3_etag(tag: &str) -> bool {
     tag.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
+fn single_strong_s3_etag(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    let mut tags = headers.get_all("etag").into_iter();
+    let tag = tags.next()?.to_str().ok()?;
+    (tags.next().is_none() && is_strong_s3_etag(tag)).then_some(tag)
 }
 
 fn matches_content_range(value: &str, start: u64, end: u64) -> bool {
@@ -2027,12 +2055,7 @@ impl S3Store {
         match status {
             200 => {
                 // A conditional delete must match exactly one observed object.
-                let mut tags = headers.get_all("etag").into_iter();
-                let etag = tags
-                    .next()
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|tag| is_strong_s3_etag(tag))
-                    .filter(|_| tags.next().is_none())
+                let etag = single_strong_s3_etag(&headers)
                     .ok_or("S3 head missing a single strong ETag")?;
                 Ok(Some(etag.to_owned()))
             }
@@ -3562,6 +3585,11 @@ mod tests {
             "<Error><Code>InternalError</Code></Error>",
             "<ListBucketResult>",
             "<ListVersionsResult/><ListBucketResult/>",
+            "<ListVersionsResult/>truncated",
+            "<ListVersionsResult>error</ListVersionsResult>",
+            "&#65;<ListVersionsResult/>",
+            "<ListVersionsResult/><![CDATA[extra]]>",
+            "<ListVersionsResult><Wrapper><IsTruncated>true</IsTruncated></Wrapper></ListVersionsResult>",
             "<ListVersionsResult><IsTruncated/></ListVersionsResult>",
             "<ListVersionsResult><IsTruncated>maybe</IsTruncated></ListVersionsResult>",
             "<ListVersionsResult><IsTruncated>false<flag/></IsTruncated></ListVersionsResult>",
@@ -3639,6 +3667,15 @@ mod tests {
     #[test]
     fn version_listing_rejects_incomplete_identities_before_sweeping() {
         for element in ["Version", "DeleteMarker"] {
+            for wrapper in ["ListBucketResult", "ListVersionsResult", "Wrapper"] {
+                let xml = format!(
+                    "<ListVersionsResult><{wrapper}><{element}><Key>key</Key><VersionId>v1</VersionId>\
+                     </{element}></{wrapper}></ListVersionsResult>"
+                );
+                assert!(super::parse_list_versions_xml(&xml).is_err(), "{xml}");
+            }
+            let xml = format!("<ListBucketResult><{element}/></ListBucketResult>");
+            assert!(super::parse_list_versions_xml(&xml).is_err(), "{xml}");
             for duplicate in ["<Key>other</Key>", "<VersionId>2</VersionId>"] {
                 let xml = format!(
                     "<ListVersionsResult><{element}><Key>key</Key><VersionId>v1</VersionId>\
@@ -3820,6 +3857,121 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshing_an_expired_blob_counts_only_the_replacement() {
+        use std::net::Ipv4Addr;
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = S3Store::new(&endpoint, "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        let peer = async {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(|_| async {
+                    let response = Response::builder()
+                        .header("content-length", "3")
+                        .body(Full::new(Bytes::from_static(b"abc")))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let downloads = async {
+            for _ in 0..2 {
+                assert!(matches!(
+                    store.download("key", true).await,
+                    Ok(super::BlobDownload::Buffered { bytes, .. }) if bytes == b"abc"
+                ));
+                let mut cache = store.small_cache.lock().unwrap();
+                assert_eq!(cache.bytes, 3);
+                cache.entries.get_mut("key").unwrap().expires = std::time::Instant::now();
+            }
+        };
+        tokio::time::timeout(super::DEFAULT_S3_HTTP_TIMEOUT, async {
+            tokio::join!(peer, downloads);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_chunk_aborts_without_one_strong_part_etag() {
+        use http_body_util::BodyExt;
+        use hyper::Method;
+        use std::net::Ipv4Addr;
+
+        const START: &[u8] = b"<InitiateMultipartUploadResult><Bucket>mailblobs</Bucket>\
+            <Key>chunk</Key><UploadId>partid</UploadId></InitiateMultipartUploadResult>";
+        const CASES: &[(&[&str], bool)] = &[
+            (&[], false),
+            (&["W/\"weak\""], false),
+            (&["\"\"extra\"\""], false),
+            (&["\"a\", \"b\""], false),
+            (&["\"a\"", "\"b\""], false),
+            (&["\"a,b\""], true),
+        ];
+        for &(tags, valid) in CASES {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let store = S3Store::new(&endpoint, "mailblobs", "", "")
+                .unwrap()
+                .with_region("us-east-1".into());
+            let peer = async {
+                let finish = if valid { Method::POST } else { Method::DELETE };
+                for method in [Method::POST, Method::PUT, finish] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| {
+                        assert_eq!(req.method(), &method, "{tags:?}");
+                        let mut response = Response::builder();
+                        let query = req.uri().query().unwrap();
+                        let body = if query.contains("uploads") {
+                            Bytes::from_static(START)
+                        } else {
+                            assert!(query.contains("uploadId=partid"));
+                            if method == Method::PUT {
+                                for tag in tags {
+                                    response = response.header("etag", *tag);
+                                }
+                            } else if method == Method::DELETE {
+                                response = response.status(204);
+                            }
+                            Bytes::new()
+                        };
+                        async move {
+                            req.into_body().collect().await.unwrap();
+                            let response = response.body(Full::new(body)).unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                }
+            };
+            let upload = store.stage_drive_chunk("chunk", async { Ok(vec![1]) });
+            let ((), result) = tokio::time::timeout(super::DEFAULT_S3_HTTP_TIMEOUT, async {
+                tokio::join!(peer, upload)
+            })
+            .await
+            .unwrap();
+            let expected = if valid { Ok(vec![1]) } else { Err(500) };
+            assert_eq!(result, expected, "{tags:?}");
+        }
     }
 
     #[tokio::test]
