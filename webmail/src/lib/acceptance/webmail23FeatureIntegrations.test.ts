@@ -252,6 +252,15 @@ describe('W23 T66 synthetic webhook operations', () => {
 		secret: 'synthetic-only-value', reloaded: newRow } as const;
 	const delivery = { eventType: 'mail.sent', status: 'delivered', createdAt: '2024-06-15T00:00:00Z' };
 
+	it('blocks webhook creation when a string impersonates a subscription list', () => {
+		for (const result of ['ready', 'empty', 'unexpected']) {
+			const state = subscriptions(result as unknown as typeof a[]);
+			expect(state).toMatchObject({ status: 'failed', rows: [] });
+			expect(reviewWebhook(state, create).review).toBeNull();
+		}
+		expect(reviewWebhook(subscriptions([]), create).review).toMatchObject(create);
+	});
+
 	it('distinguishes retry and successful empty reads and exposes every event selection', () => {
 		for (const status of ['failed', 'loading'] as const) {
 			const state = subscriptions(status);
@@ -286,7 +295,7 @@ describe('W23 T66 synthetic webhook operations', () => {
 		expect(submitWebhook(busy, admin)).toBe(busy);
 		expect(reviewWebhook(busy, { kind: 'delete', id: a.id })).toBe(busy);
 		for (const invalid of [null, { ...receipt, id: 0 }, { ...receipt, url: a.url },
-			{ ...receipt, secret: '' }]) {
+			{ ...receipt, secret: '' }, { ...receipt, secret: null as unknown as string }]) {
 			expect(settleWebhook(busy, request, invalid)).toMatchObject({
 				result: 'failed', review: create, pending: null, oneTimeSecret: null
 			});
@@ -323,7 +332,7 @@ describe('W23 T66 synthetic webhook operations', () => {
 			...receipt, reloaded: { ...newRow, isActive: false }
 		}).result).toBe('inactive');
 		for (const url of ['https://user:private@hooks.test/', 'https://hooks.test/?key=private',
-			'https://.test/', 'https://hooks..test/']) {
+			'https://.test/', 'https://hooks..test/', [a.url] as unknown as string]) {
 			expect(reviewWebhook(list, { ...create, url }).review).toBeNull();
 			expect(subscriptions([{ ...a, url }]).rows).toEqual([]);
 		}
@@ -347,6 +356,13 @@ describe('W23 T66 synthetic webhook operations', () => {
 		const revoked = openLog(retry, a.id, false);
 		expect(receiveLog(revoked, required(retry.log), [delivery]).log).toBeNull();
 		expect(openLog(retry, a.id, 'false' as unknown as boolean).log).toBeNull();
+	});
+
+	it('clears the prior review and blocks submission for an unknown action', () => {
+		const reviewed = reviewWebhook(list, create);
+		const invalid = reviewWebhook(reviewed, { kind: 'unexpected' as 'rotate', id: a.id });
+		expect(invalid).toMatchObject({ result: 'failed', review: null });
+		expect(submitWebhook(invalid, admin).pending).toBeNull();
 	});
 
 	it('previews consequences and keeps the subscription on cancellation or failure', () => {

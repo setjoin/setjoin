@@ -30,6 +30,7 @@ function unique(values: readonly string[]) {
 
 // Restrict fixture destinations to public test labels. Never echo credentials or signed URLs.
 function fixtureUrl(value: string) {
+	if (typeof value !== 'string') return false;
 	try {
 		const url = new URL(value);
 		return url.protocol === 'https:' && url.hostname.endsWith('.test') &&
@@ -273,10 +274,11 @@ function subscription({ id, url, eventTypes, isActive }: Subscription) {
 
 export function subscriptions(result: ReadResult<Subscription>): Hooks {
 	const rows = typeof result === 'string' ? [] : result;
-	const valid = !hasMissingEntry(rows) && rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
-		typeof row.isActive === 'boolean' && fixtureUrl(row.url) && unique(row.eventTypes)) &&
+	const valid = typeof result !== 'string' && !hasMissingEntry(rows) &&
+		rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
+			typeof row.isActive === 'boolean' && fixtureUrl(row.url) && unique(row.eventTypes)) &&
 		new SvelteSet(rows.map(row => row.id)).size === rows.length;
-	const status: Hooks['status'] = typeof result === 'string' ? result
+	const status: Hooks['status'] = result === 'loading' ? 'loading'
 		: !valid ? 'failed' : rows.length ? 'ready' : 'empty';
 	return Object.freeze({ status, rows: Object.freeze(valid ? rows.map(subscription) : []), log: null, review: null,
 		pending: null, result: null, created: null, oneTimeSecret: null, lastConfirmed: null });
@@ -303,7 +305,8 @@ export function receiveLog(state: Hooks, request: Log, result: readonly Delivery
 
 export function reviewWebhook(state: Hooks, action: Action): Hooks {
 	if (state.pending || state.status === 'loading' || state.status === 'failed') return state;
-	const target = action.kind === 'create' ? action : state.rows.find(row => row.id === action.id);
+	const target = action.kind === 'create' ? action
+		: action.kind === 'rotate' || action.kind === 'delete' ? state.rows.find(row => row.id === action.id) : null;
 	if (!target || !fixtureUrl(target.url) || !unique(target.eventTypes) ||
 		(action.kind === 'create' && !target.eventTypes.length)) {
 		return Object.freeze({ ...state, review: null, result: 'failed', created: null, oneTimeSecret: null });
@@ -343,7 +346,7 @@ export function settleWebhook(state: Hooks, request: Request, receipt: HookRecei
 		return Object.freeze({ ...done, rows, status: rows.length ? 'ready' : 'empty',
 			log: state.log?.id === review.id ? null : state.log, result: 'deleted' });
 	}
-	if (!receipt.secret.trim()) return failed;
+	if (typeof receipt.secret !== 'string' || !receipt.secret.trim()) return failed;
 	const oneTimeSecret: Hooks['oneTimeSecret'] = '••••';
 	if (receipt.kind === 'rotate') return Object.freeze({ ...done, result: 'rotated', oneTimeSecret });
 	const { id, url, reloaded } = receipt;
