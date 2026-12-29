@@ -224,6 +224,29 @@ describe('ShareCalendarDialog', () => {
 		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
 	});
 
+	it('withholds defaults when an inherited grant is missing', async () => {
+		getSharingOverview.mockResolvedValueOnce({ ...OVERVIEW_OFF, defaultsEnabled: true, inheritedDefaults: [null] });
+		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', onClose: vi.fn() });
+		await screen.findByText('bob@x.test');
+		await tick();
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+	});
+
+	it.each([
+		{ audience: null }, { audience: 'other' }, { level: null }, { ownerScope: 'org' }
+	])('withholds malformed saved visibility rules instead of defaulting to everyone %#', async invalid => {
+		getSharingOverview.mockResolvedValueOnce({
+			...OVERVIEW_OFF, defaultsEnabled: true,
+			myDefaults: [{ id: 3, ownerScope: 'user', audience: 'ou', audienceRef: 5, level: 'read', ...invalid }]
+		});
+		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', onClose: vi.fn() });
+		await screen.findByText('bob@x.test');
+		await tick();
+		expect(screen.queryByRole('radiogroup')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+		expect(setMyDefault).not.toHaveBeenCalled();
+	});
+
 	it('renders the section when enabled and saves the picked audience + level', async () => {
 		getSharingOverview.mockResolvedValue({ ...OVERVIEW_OFF, defaultsEnabled: true });
 		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', onClose: () => {} });

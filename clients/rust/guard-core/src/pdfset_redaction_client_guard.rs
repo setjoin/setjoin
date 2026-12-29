@@ -87,7 +87,7 @@ pub fn verify_redacted_copy<'a>(
     let (Pdf::SafeEditable(source), Pdf::SafeEditable(copy)) = (source, copy) else {
         return Err(Denial::InvalidPdf);
     };
-    check_pdf(source)?;
+    let source_revision = check_pdf(source)?;
     check_pdf(copy)?;
     let audit = audit.ok_or(Denial::MissingAudit)?;
     if !audit.passed || audit.source_sha256 != sha256(source) || audit.copy_sha256 != sha256(copy) {
@@ -100,7 +100,7 @@ pub fn verify_redacted_copy<'a>(
         return Err(Denial::RecoverableText);
     }
     if audit.revision_count != 1
-        || copy.starts_with(source)
+        || copy.starts_with(source_revision)
         || !(1..=MAX_TARGETS).contains(&targets.len())
         || targets.len() != audit.burned.len()
     {
@@ -145,7 +145,7 @@ fn check_probe(bytes: &[u8], probe: &[u8], budget: &mut usize) -> Result<(), Den
 
 // Match the P01 size and framing windows as a sanity check. Object admission
 // and signature verification remain upstream.
-fn check_pdf(bytes: &[u8]) -> Result<(), Denial> {
+fn check_pdf(bytes: &[u8]) -> Result<&[u8], Denial> {
     if !(1..=MAX_PDF_BYTES).contains(&bytes.len()) {
         return Err(Denial::InvalidPdf);
     }
@@ -173,7 +173,8 @@ fn check_pdf(bytes: &[u8]) -> Result<(), Denial> {
     if !end.ends_with(b"\n%%EOF") && !end.ends_with(b"\r%%EOF") {
         return Err(Denial::InvalidPdf);
     }
-    Ok(())
+    let trailing = trailer.len() - end.len();
+    Ok(&bytes[..bytes.len() - trailing])
 }
 
 #[cfg(test)]

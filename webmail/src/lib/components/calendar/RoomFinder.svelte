@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Spinner, EmptyState } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { listResources } from '$lib/stores/calendar';
@@ -48,9 +49,14 @@
 			.finally(() => { if (lookup === current) loading = false; });
 	});
 
+	const roomCounts = $derived.by(() => {
+		const counts = new SvelteMap<string, number>();
+		for (const room of rooms) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
+		return counts;
+	});
 	const visibleRooms = $derived(
 		Number.isSafeInteger(capacityFilter) && capacityFilter >= 0
-			? rooms.filter((r) => r.resourceType === 'room' &&
+			? rooms.filter((r) => r.resourceType === 'room' && roomCounts.get(r.id) === 1 &&
 				(!capacityFilter || (Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter)))
 			: []
 	);

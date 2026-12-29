@@ -236,7 +236,28 @@ describe('SharedCalendarAclDialog', () => {
 		await rerender({ entries: [...entries] });
 		expect(roleFor(alex)).toHaveValue('write');
 		expect(button('Save changes')).toBeEnabled();
+		await fireEvent.click(button('Save changes'));
 		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent('Calendar access changed');
+		await rerender({ entries: [{ email: alex, role: 'delegate' }] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: alex, role: 'write' }]);
+	});
+
+	it('does not replay a revoked grant when saving an unrelated draft addition', async () => {
+		const { onSave, rerender } = setup();
+		await addPerson(sam);
+		await rerender({ entries: [] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent('Calendar access changed');
+		expect(roleFor(sam)).toHaveValue('free_busy');
+
+		await rerender({ open: false });
+		await rerender({ open: true });
+		await addPerson(sam);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: sam, role: 'free_busy' }]);
 	});
 
 	it('keeps the error and announces a successful retry when onSave replaces entries', async () => {

@@ -33,6 +33,7 @@
 		en: {
 			limited: 'Limited details',
 			duplicate: 'This email address already has access.',
+			conflict: 'Calendar access changed. Reopen this dialog to review the latest grants.',
 			remove: 'Saving changes will remove calendar access for',
 			added: 'Added',
 			removed: 'Marked for removal'
@@ -40,6 +41,7 @@
 		zh: {
 			limited: '有限的详细信息',
 			duplicate: '此邮箱地址已有访问权限。',
+			conflict: '日历权限已更改。请重新打开此对话框，查看最新权限。',
 			remove: '保存更改后，以下用户将失去日历访问权限',
 			added: '已添加',
 			removed: '已标记为移除'
@@ -47,6 +49,7 @@
 		de: {
 			limited: 'Eingeschränkte Details',
 			duplicate: 'Diese E-Mail-Adresse hat bereits Zugriff.',
+			conflict: 'Die Kalenderberechtigungen haben sich geändert. Öffnen Sie den Dialog erneut, um sie zu prüfen.',
 			remove: 'Beim Speichern verliert diese Person den Kalenderzugriff',
 			added: 'Hinzugefügt',
 			removed: 'Zum Entfernen vorgemerkt'
@@ -71,7 +74,7 @@
 	let removal = $state<string | null>(null);
 	let discarding = $state(false);
 	let saving = $state(false);
-	let failed = $state(false);
+	let failed = $state<false | 'write' | 'conflict'>(false);
 	let announcement = $state('');
 	let addForm = $state<HTMLFormElement>();
 	let feedback: HTMLDivElement;
@@ -86,12 +89,17 @@
 
 	// Parent updates to entries, including during onSave, belong to the same session.
 	let session: { open: boolean; calendarName: string; canManage: boolean } | undefined;
+	let deferred: CalendarAclEntry[] | undefined;
 	$effect(() => {
 		const starting = !session || session.open !== open
 			|| session.calendarName !== calendarName || session.canManage !== canManage;
 		const incoming = open ? entries.map(entry => ({ ...entry })) : [];
 		// Refresh clean rows without replaying parent data when a save finishes.
-		if (!starting && untrack(() => dirty || saving || discarding)) return;
+		if (!starting && untrack(() => dirty || saving || discarding)) {
+			deferred = incoming;
+			return;
+		}
+		deferred = undefined;
 		const target = untrack(() => removal);
 		if (target && !incoming.some(entry => entry.email === target)) removal = null;
 		baseline = incoming;
@@ -167,6 +175,17 @@
 
 	async function save() {
 		if (!editable || !dirty) return;
+		// A full-list write would replay grants revoked while the draft was open.
+		if (deferred) {
+			const latest = new SvelteMap(deferred.map(entry => [entry.email, entry.role] as const));
+			if (latest.size !== deferred.length || latest.size !== baseline.length ||
+				baseline.some(entry => latest.get(entry.email) !== entry.role)) {
+				failed = 'conflict';
+				feedback.focus();
+				return;
+			}
+			deferred = undefined;
+		}
 		const current = session;
 		saving = true;
 		failed = false;
@@ -177,7 +196,7 @@
 			baseline = draft;
 			announcement = t('settings.saved');
 		} catch {
-			if (current === session) failed = true;
+			if (current === session) failed = 'write';
 		} finally {
 			if (current === session) saving = false;
 		}
@@ -251,7 +270,7 @@
 				{#if saving}
 					{t('common.saving')}
 				{:else if failed}
-					<span class="error">{t('mail.write_failed')}</span>
+					<span class="error">{failed === 'conflict' ? copy.conflict : t('mail.write_failed')}</span>
 				{:else}
 					{announcement}
 				{/if}

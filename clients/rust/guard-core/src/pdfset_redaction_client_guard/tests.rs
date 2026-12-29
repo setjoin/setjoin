@@ -114,7 +114,10 @@ fn malformed_pdf_framing_blocks_even_matching_evidence() {
 fn final_marker_may_start_exactly_at_the_trailer_window_edge() {
     let mut bytes = b"%PDF-1.7\rstartxref\r42\r%%EOF".to_vec();
     bytes.resize(bytes.len() + FRAME_WINDOW - 5, 0);
-    assert_eq!(check_pdf(&bytes), Ok(()));
+    assert_eq!(
+        check_pdf(&bytes),
+        Ok(&b"%PDF-1.7\rstartxref\r42\r%%EOF"[..])
+    );
     bytes.push(b'\n');
     assert_eq!(check_pdf(&bytes), Err(Denial::InvalidPdf));
 }
@@ -209,6 +212,31 @@ fn unchanged_or_incremental_output_is_never_a_burn() {
                 SafeEditable(SOURCE),
                 SafeEditable(bytes),
                 TARGETS,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
+fn changing_trailing_whitespace_cannot_hide_a_retained_revision() {
+    let revision = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF".as_slice();
+    let source = [revision, b"\r\n\0"].concat();
+    let targets = &TARGETS[..1];
+    for suffix in [b"".as_slice(), b"\n", b"\n/Prev 7\n%%EOF\n"] {
+        let copy = [revision, suffix].concat();
+        let audit = RedactionAudit {
+            source_sha256: sha256(&source),
+            copy_sha256: sha256(&copy),
+            burned: targets,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(&source),
+                SafeEditable(&copy),
+                targets,
                 Some(&audit)
             ),
             Err(Denial::IncompleteBurn)

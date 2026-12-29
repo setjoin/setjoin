@@ -149,7 +149,7 @@ pub fn reconcile(source: &[Entry], canonical: &[Entry], client: &[Entry]) -> Rep
 
     let mut discrepancies = Vec::new();
     for (key, views) in index {
-        if matches!(views.source, Observation::Present(_))
+        if matches!(views.source, Observation::Present(digest) if digest != [0; 32])
             && views.source == views.canonical
             && views.source == views.client
         {
@@ -250,6 +250,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn matching_zero_digests_do_not_establish_attachment_equality() {
+        let entries = [attachment("a", "1", 0), attachment("a", "2", 7)];
+        let report = reconcile(&entries, &entries, &entries);
+        assert!(!report.cutover_allowed());
+        assert_eq!(report.unexplained_loss(), 1);
+        assert_eq!(report.discrepancies()[0].key, entries[0].key);
     }
 
     #[test]

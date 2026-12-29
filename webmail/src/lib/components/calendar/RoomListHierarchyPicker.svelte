@@ -22,6 +22,7 @@
 </script>
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { locale, t } from '$lib/i18n';
 	import { normalize } from '$lib/validation';
 
@@ -65,6 +66,15 @@
 	const floors = $derived(building?.floors ?? []);
 	const invalid = $derived(!Number.isSafeInteger(capacity) || (capacity ?? 0) < 1);
 	const term = $derived(normalize(query).toLowerCase());
+	const roomCounts = $derived.by(() => {
+		const counts = new SvelteMap<string, number>();
+		for (const site of buildings) {
+			for (const floor of site.floors) {
+				for (const room of floor.rooms) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
+			}
+		}
+		return counts;
+	});
 	const rooms = $derived.by(() => {
 		if (invalid || capacity === undefined) return [];
 		const matches: { room: Room; location: string }[] = [];
@@ -74,6 +84,7 @@
 				if (floorId && floor.id !== floorId) continue;
 				const location = `${site.name} · ${floor.name}`;
 				for (const room of floor.rooms) {
+					if (roomCounts.get(room.id) !== 1) continue;
 					if (!Number.isSafeInteger(room.capacity) || room.capacity < capacity) continue;
 					if (!required.every((feature) => room.equipment.includes(feature))) continue;
 					if (term && !normalize(`${room.name} ${location}`).toLowerCase().includes(term)) continue;

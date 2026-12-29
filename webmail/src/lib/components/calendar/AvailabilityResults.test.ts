@@ -224,6 +224,22 @@ describe('AvailabilityResults', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
+	it('withholds suggestions for an unrecognized state or missing busy list', async () => {
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		expect(screen.getAllByRole('button')).toHaveLength(2);
+		for (const person of [{ index: 0, state: 'unavailable', busy: [] }, { index: 0, state: 'known' }]) {
+			await rerender({ result: {
+				...result, windows: [{ ...result.windows[0], people: [person] }]
+			} as AvailabilityResult });
+			expect(screen.getByText('Unknown')).toBeVisible();
+			expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+			expect(screen.queryByRole('button')).toBeNull();
+			expect(screen.queryByText('Free')).toBeNull();
+		}
+	});
+
 	it('withholds stale options for missing windows or incomplete and ambiguous rosters', async () => {
 		const { rerender } = render(AvailabilityResults, {
 			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()

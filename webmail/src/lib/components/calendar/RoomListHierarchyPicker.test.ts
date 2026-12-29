@@ -82,6 +82,20 @@ describe('RoomListHierarchyPicker', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('No rooms match these filters.');
 	});
 
+	it('retires a room when a conflicting copy appears outside the selected building', async () => {
+		const { building, results, rerender } = setup();
+		await fireEvent.change(building, { target: { value: 'north' } });
+		expect(results.getByRole('button', { name: /Cedar/ })).toBeEnabled();
+		await rerender({ buildings: [buildings[0], {
+			...buildings[1],
+			floors: [{ ...buildings[1].floors[0], rooms: [{ ...cedar, availability: 'busy' }] }]
+		}] });
+		expect(results.queryByText('Cedar')).toBeNull();
+		expect(results.getByText('Pine')).toBeVisible();
+		await rerender({ buildings });
+		expect(results.getByRole('button', { name: /Cedar/ })).toBeEnabled();
+	});
+
 	it('scopes floors to the current building and resets even a shared floor ID', async () => {
 		const { building, floor, results } = setup();
 		expect(floor).toBeDisabled();

@@ -27,7 +27,9 @@ export interface DelegateScope {
 // null is a confirmed empty grant. Missing or unrelated evidence stays unknown.
 export function previewDelegate(calendarId: string, scope?: DelegateScope | null) {
 	if (scope === null) return null;
-	if (!scope || !calendarId.trim() || scope.calendarId !== calendarId || !scope.email.trim() ||
+	if (!scope || typeof calendarId !== 'string' || !calendarId.trim() || scope.calendarId !== calendarId ||
+		typeof scope.email !== 'string' || !scope.email.trim() ||
+		!['free_busy', 'limited_details', 'read', 'write', 'delegate'].includes(scope.role) ||
 		typeof scope.canRespondOnBehalf !== 'boolean' || typeof scope.canViewPrivate !== 'boolean') {
 		return undefined;
 	}

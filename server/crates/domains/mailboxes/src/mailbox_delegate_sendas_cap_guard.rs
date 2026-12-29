@@ -329,11 +329,7 @@ impl Policy {
         active
             .try_reserve(count.min(self.max_delegates))
             .map_err(|_| Denial::AllocationFailed)?;
-        for row in rows {
-            if digest(row.audit_sha256)? == *key {
-                return Err(Denial::Replay);
-            }
-        }
+        crate::mailbox_delegate_audit_pin_guard::check_roster_digests(rows, key)?;
         for row in std::iter::once(&proposed).chain(rows) {
             let dir = row.directory;
             let tenant = self.binding.tenant_id;
@@ -776,6 +772,16 @@ mod tests {
         assert!(g.held_floor == held);
         assert_eq!((g.last_now, g.used.len()), (5, 1));
         assert_eq!(admit(&mut g, &s, 5), Err(Replay));
+    }
+
+    #[test]
+    fn existing_send_rights_cannot_share_an_audit_digest() {
+        let mut g = guard();
+        let proposed = grant(2, SendAs, 1);
+        let mut rows = [grant(2, SendOnBehalf, 2), grant(3, SendOnBehalf, 2)];
+        assert_eq!(admit(&mut g, &live(proposed, &rows), 1), Err(Replay));
+        rows[1] = grant(3, SendOnBehalf, 3);
+        assert_eq!(admit(&mut g, &live(proposed, &rows), 1), Ok(()));
     }
 
     #[test]

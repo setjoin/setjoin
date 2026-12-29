@@ -38,7 +38,7 @@ export interface WasmRenderContext {
 
 // Accept a deny-only policy for an isolated renderer with preloaded assets.
 // Reject duplicate directives, source exceptions and additional policies.
-function zeroEgress(policy: string | undefined): boolean {
+function zeroEgress(policy: unknown): boolean {
 	if (typeof policy !== 'string' || /[^\t\x20-\x7e]/.test(policy)) return false;
 	const seen: string[] = [];
 	for (const directive of policy.toLowerCase().split(';')) {
@@ -53,7 +53,7 @@ function zeroEgress(policy: string | undefined): boolean {
 
 function requireRendererPolicy(options: WasmHostOptions) {
 	if (Object.getOwnPropertyDescriptor(options, 'enabled')?.value !== true) throw new Error('Disabled');
-	if (!zeroEgress(options.rendererCsp)) throw new Error('InvalidCsp');
+	if (!zeroEgress(Object.getOwnPropertyDescriptor(options, 'rendererCsp')?.value)) throw new Error('InvalidCsp');
 }
 
 /**
@@ -72,10 +72,10 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	const { memoryPages, timeoutMs } = budget;
 	const version = { ...document, admission };
 	// Reading viewport inputs and copying the version can synchronously change policy or grants.
-	requireRendererPolicy(options);
 	if (options.document !== document || pdfAdmissionState(document).admission !== admission) {
 		throw new Error('Rejected');
 	}
+	requireRendererPolicy(options);
 	const bridge = openWasmViewport(version, { memoryPages, timeoutMs }, 'wasmQualification');
 	const size = Object.freeze(view.tile);
 	const initial = Math.ceil(size.width * size.height * 4 / PAGE_BYTES);
@@ -154,6 +154,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		} catch (error) {
 			// A failed dispatcher or an unidentifiable reply cannot consume its own token.
 			bridge.retire(request.sequence);
+			if (!signal.aborted) checkDeadline();
 			// A worker that failed to stop may still write to this channel's shared memory.
 			if (error instanceof WorkerTerminationError) close('Trap');
 			throw error;

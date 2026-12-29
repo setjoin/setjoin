@@ -454,7 +454,7 @@ describe('MirrorService', () => {
 	])('blocks uploads despite risk acceptance when the ACL mode is $reason', async ({ rows }) => {
 		const fetchFn = vi.fn(async () => jsonResponse([
 			{ id: 2, name: 'Other', aclMode: 'acl' },
-			...rows.map(row => ({ id: 1, name: 'Team', ...row })),
+			...rows.map(row => ({ id: 1, name: 'Team', classification: 'regular', ...row })),
 		]));
 		const svc = new MirrorService({
 			native: fakeNative(), userDataDir, mirrorBase, fetchFn,
@@ -473,6 +473,26 @@ describe('MirrorService', () => {
 			expect(space.state).toBe('policy-blocked');
 			expect(space.aclMode).toBeUndefined();
 			expect(fetchFn).toHaveBeenCalledOnce();
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it.each(['secure', 'gxp', 'unknown', undefined])('refuses a plaintext root for classification %s', async classification => {
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase,
+			fetchFn: fakeFetch([{ id: 1, name: 'Team', classification }]),
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		try {
+			await svc.configure({
+				serverOrigin: 'https://drive.example.test',
+				spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }],
+			});
+			await svc.refreshToken(fakeJwt(1), '2099-01-01T00:00:00Z');
+			expect((await svc.status()).perSpace).toMatchObject([{ spaceId: 1, state: 'policy-blocked' }]);
+			expect(svc.activeRoots()).toEqual([]);
+			expect(await readdir(mirrorBase)).toEqual([]);
 		} finally {
 			await svc.stop();
 		}
@@ -552,6 +572,24 @@ describe('MirrorService', () => {
 			unmanagedAclRiskAccepted: true,
 		})]);
 		expect((await stat(rootOf(svc))).isDirectory()).toBe(true);
+	});
+
+	it('rejects conflicting approvals for one space before changing the selection', async () => {
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, fetchFn: fakeFetch([]),
+			deviceLabel: 'd', locale: 'en', openPath: () => {},
+		});
+		const serverOrigin = 'https://drive.example.test';
+		try {
+			await svc.configure({ serverOrigin, spaces: [{ spaceId: 2, excludes: [] }] });
+			await expect(svc.configure({ serverOrigin, spaces: [
+				{ spaceId: 1, excludes: ['private'], acceptUnmanagedAclRisk: false },
+				{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true },
+			] })).rejects.toThrow('Duplicate Drive space');
+			expect((await svc.status()).perSpace.map(space => space.spaceId)).toEqual([2]);
+		} finally {
+			await svc.stop();
+		}
 	});
 
 	it('vault-locked: native.dbOpen throwing degrades every space to vault-locked, never throws itself', async () => {
@@ -2236,6 +2274,10 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', loseMembershipDuringLookup: true,
 		},
 		{
+			name: 'cancels Office launch when approval is withdrawn while membership is offline', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', withdrawDuringLookup: true,
+		},
+		{
 			name: 'cancels Office launch when the Windows snapshot revokes this node during editor lookup',
 			file: 'report.docx', localBytes: 'x', baseVersionId: 1, error: 'session changed during open',
 			revokeDuringLookup: true,
@@ -2308,6 +2350,14 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 					baseFetch = fakeFetch([]);
 					await svc.configure(cfg);
 					expect((await svc.status()).perSpace[0].state).toBe('policy-blocked');
+				}
+				if ('withdrawDuringLookup' in scenario && scenario.withdrawDuringLookup) {
+					baseFetch = async () => { throw new Error('offline'); };
+					await svc.configure({ ...cfg, spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: false }] });
+					expect(svc.activeRoots()).toEqual([]);
+					expect((await svc.status()).perSpace).toMatchObject([
+						{ spaceId: 1, state: 'policy-blocked', unmanagedAclRiskAccepted: false },
+					]);
 				}
 				if (typeof edit === 'string') await writeFile(path.join(rootOf(svc), file), edit);
 				if ('redirectDuringLookup' in scenario && scenario.redirectDuringLookup) {
