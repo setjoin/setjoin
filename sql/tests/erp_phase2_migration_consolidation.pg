@@ -1,7 +1,7 @@
 -- ERP Phase 2 (#1992). Run after role replay and shared fixtures.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(118);
+SELECT plan(150);
 SELECT mk_account('erp34-admin') AS admin_box, mk_account('erp34-book') AS book_box,
        mk_account('erp34-reader') AS reader_box, mk_account('erp34-approver') AS approver_box,
        mk_account('erp34-other') AS outside_box \gset
@@ -24,6 +24,15 @@ INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,grant
          (:tenant,:cb,:reader,'group_consolidation_readonly',:admin),
          (:tenant,:ca,:approver,'approver',:admin),(:tenant,:ca,:book,'accountant',:admin),
          (:tenant,:cb,:outside,'sales',:admin);
+
+-- #1992 and ARCH-049. A target is identified by tenant, company, kind and ID.
+-- Give both sides of the existing duplicate-ID tests real party targets.
+INSERT INTO erp_parties (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:ca,1,'P','Alpha One',true,false,'CNY'),
+         (:tenant,:ca,2,'Q','Alpha Two',true,false,'CNY'),
+         (:tenant,:cb,1,'P','Beta One',true,false,'CNY'),
+         (:tenant,:cb,9007199254740993,'Q','Beta Two',true,false,'CNY'),
+         (:other,:cc,9007199254740994,'P','Foreign One',true,false,'CNY');
 
 -- Colliding references in B must stay invisible to the same actor in A.
 INSERT INTO erp_migration_batches (tenant_id,company_id,source_ref,created_by)
@@ -341,5 +350,116 @@ SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant |
   1::bigint,'one elimination notification');
 SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :cb),
   0::bigint,'no notification for the counterparty company');
+
+-- #1992. An upgrade may find a batch frozen under the old rules. Check both
+-- transitions independently so fixing freeze alone cannot mask a bad cutover.
+INSERT INTO erp_migration_batches (tenant_id,company_id,source_ref,created_by,state)
+  VALUES (:tenant,:ca,'old-empty',:admin,'frozen') RETURNING batch_id AS old_empty \gset
+-- Model old unverified mappings without disabling the triggers. Each batch
+-- has a valid first party and another party that now exists only in B.
+INSERT INTO erp_parties (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:ca,9007199254740993,'OLD','Old target',true,false,'CNY');
+INSERT INTO erp_migration_batches (tenant_id,company_id,source_ref,created_by)
+  VALUES (:tenant,:ca,'old-staging',:admin) RETURNING batch_id AS old_staging \gset
+INSERT INTO erp_migration_batches (tenant_id,company_id,source_ref,created_by)
+  VALUES (:tenant,:ca,'old-frozen',:admin) RETURNING batch_id AS old_frozen \gset
+INSERT INTO erp_migration_mappings (tenant_id,company_id,batch_id,entity_kind,legacy_id,target_id)
+  VALUES (:tenant,:ca,:old_staging,'party','valid',1),
+         (:tenant,:ca,:old_staging,'party','stale',9007199254740993),
+         (:tenant,:ca,:old_frozen,'party','valid',1),
+         (:tenant,:ca,:old_frozen,'party','stale',9007199254740993);
+UPDATE erp_migration_batches SET state='frozen'
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:old_frozen;
+DELETE FROM erp_parties WHERE tenant_id=:tenant AND company_id=:ca AND party_id=9007199254740993;
+INSERT INTO erp_consolidation_groups (tenant_id,company_id,group_code,currency_code,owner_user_id)
+  VALUES (:tenant,:cb,'FX','USD',:admin);
+SELECT count(*) AS previous_notices FROM notify_intents
+  WHERE channel='erp:' || :tenant || ':' || :ca
+    AND payload::jsonb->>'event' IN ('migration_batch.transition','migration_mapping.add','intercompany_elimination.post') \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:admin::text,true),set_config('app.erp_company_tx','',true);
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['company_admin'],'migration recovery uses a live admin in A');
+SELECT erp_migration_batch_create(:tenant,:ca,'new-empty') AS new_empty \gset
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'frozen')$$,:tenant,:ca,:new_empty),
+  '42501','ERP access denied','an empty staging batch cannot freeze');
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'frozen')$$,:tenant,:ca,:new_empty),
+  '42501','ERP access denied','retry cannot freeze an empty batch');
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'cutover')$$,:tenant,:ca,:old_empty),
+  '42501','ERP access denied','a previously frozen empty batch cannot cut over');
+SELECT ok((SELECT state='staging' AND NOT write_fenced FROM erp_migration_batches
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:new_empty),'failed freeze leaves staging writable');
+SELECT ok((SELECT state='frozen' AND write_fenced FROM erp_migration_batches
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:old_empty),'failed cutover retains the old fence');
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'frozen')$$,:tenant,:ca,:old_staging),
+  '42501','ERP access denied','freeze rechecks every staged party in A');
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'cutover')$$,:tenant,:ca,:old_frozen),
+  '42501','ERP access denied','cutover rechecks every frozen party in A');
+SELECT ok((SELECT state='staging' AND NOT write_fenced FROM erp_migration_batches
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:old_staging),'stale target leaves staging unfenced');
+SELECT ok((SELECT state='frozen' AND write_fenced FROM erp_migration_batches
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:old_frozen),'stale target leaves frozen batch fenced');
+
+SELECT erp_migration_batch_create(:tenant,:ca,'party-import') AS party_batch \gset
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0007',NULL)$$,
+  :tenant,:ca,:party_batch),'23502',NULL,'null target retains its not-null error');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0007',0)$$,
+  :tenant,:ca,:party_batch),'23514',NULL,'zero target retains its check error');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0007',9007199254740995)$$,
+  :tenant,:ca,:party_batch),'42501','ERP access denied','unresolved party ID is rejected');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0008',9007199254740993)$$,
+  :tenant,:ca,:party_batch),'42501','ERP access denied','a party only in B cannot satisfy an A mapping');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0009',9007199254740994)$$,
+  :tenant,:ca,:party_batch),'42501','ERP access denied','a party only in a foreign tenant cannot satisfy an A mapping');
+SELECT is((SELECT count(*) FROM erp_migration_mappings
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:party_batch),0::bigint,'no unresolved mapping survives');
+SELECT lives_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0007',1)$$,:tenant,:ca,:party_batch),
+  'the same opaque legacy ID can be corrected to a local party after rejection');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','0007',1)$$,:tenant,:ca,:party_batch),
+  '23505',NULL,'an exact duplicate keeps the existing mapping conflict');
+SELECT ok((SELECT count(*)=1 AND bool_and(legacy_id='0007' AND entity_kind='party' AND target_id=1)
+  FROM erp_migration_mappings WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:party_batch),
+  'only the corrected local mapping persists');
+
+-- Both companies use CNY locally. B also has a different group in CNY.
+-- Neither fact makes its FX/USD group a member of the FX/CNY reporting scope.
+SELECT erp_consolidation_group_create(:tenant,:ca,'FX','CNY') AS fx_a \gset
+SELECT erp_consolidation_group_create(:tenant,:ca,'REPORT','USD') AS report_a \gset
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'REPORT1',30,30)$$,
+  :tenant,:ca,:report_a,:cb),'42501','ERP access denied','another group in USD cannot stand in for REPORT');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'FX1',30,30)$$,
+  :tenant,:ca,:fx_a,:cb),'42501','ERP access denied','a same-code counterparty group must match reporting currency');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'FX1',30,30)$$,
+  :tenant,:ca,:fx_a,:cb),'42501','ERP access denied','retry cannot post a currency-mismatched elimination');
+SELECT is((SELECT count(*) FROM erp_intercompany_eliminations
+  WHERE tenant_id=:tenant AND company_id=:ca AND group_id=:fx_a),0::bigint,'mismatch leaves no elimination');
+SELECT lives_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'FX1',30,30)$$,
+  :tenant,:ca,:ga,:cb),'the same actor and reference can post to matching G/CNY groups');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM admin_audit_log
+  WHERE user_id=:admin AND after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text
+    AND ((action='erp.migration_batch.transition' AND target_id IN (:new_empty,:old_empty,:old_staging,:old_frozen))
+      OR (action='erp.intercompany_elimination.post' AND after_state->>'group_id' IN (:fx_a::text,:report_a::text))
+      OR (action='erp.migration_mapping.add' AND after_state->>'batch_id'=:party_batch::text
+          AND after_state->>'target_id' IS DISTINCT FROM '1'))),0::bigint,'rejected changes leave no success audit');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload::jsonb->>'event' IN ('migration_batch.transition','migration_mapping.add','intercompany_elimination.post')),
+  :previous_notices::bigint+2,'only the corrected mapping and matching elimination add notifications');
+
+INSERT INTO erp_consolidation_groups (tenant_id,company_id,group_code,currency_code,owner_user_id)
+  VALUES (:tenant,:cb,'REPORT','USD',:admin);
+SET LOCAL ROLE setjoin_app;
+SELECT lives_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'REPORT1',30,30)$$,
+  :tenant,:ca,:report_a,:cb),'the exact post succeeds after B registers REPORT/USD despite local CNY');
+SELECT lives_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'rolled_back')$$,:tenant,:ca,:old_empty),
+  'an empty frozen batch can still roll back');
+SELECT lives_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'rolled_back')$$,:tenant,:ca,:old_frozen),
+  'a frozen batch with an unresolved party can still roll back');
+SELECT is((SELECT count(*) FROM erp_migration_mappings
+  WHERE tenant_id=:tenant AND company_id=:ca AND batch_id=:old_frozen),2::bigint,'rollback keeps both old mappings');
+SELECT lives_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'product','0007',9007199254740995)$$,
+  :tenant,:ca,:new_empty),'a failed empty freeze still permits another entity kind with no party match');
+SELECT lives_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'frozen')$$,:tenant,:ca,:new_empty),
+  'a retry can freeze the populated non-party batch');
+RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;
