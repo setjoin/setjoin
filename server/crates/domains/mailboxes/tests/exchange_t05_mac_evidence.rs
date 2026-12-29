@@ -161,7 +161,8 @@ enum Cache {
 
 fn cache_result(reopen: Reopen) -> Result<Cache, Gap> {
     let reads = match reopen.probe {
-        Probe::NotRun | Probe::AfterRefill => return Ok(Cache::NotRun),
+        // A changed cache ID still proves replacement without usable offline reads.
+        Probe::NotRun | Probe::AfterRefill => [Read::NotRun; 2],
         Probe::Unsupported => return Ok(Cache::Unsupported),
         Probe::FullDownload => return Ok(Cache::Rebuilt),
         Probe::Offline(reads) => reads,
@@ -294,6 +295,11 @@ fn profile_identity_is_independent_of_offline_bodies_and_cache_replacement() {
         // Even identical bodies in a replacement cache do not prove reuse.
         check(43, REOPEN.probe, Cache::Rebuilt);
         check(0, REOPEN.probe, Cache::NotRun);
+        check(43, Probe::Unsupported, Cache::Unsupported);
+        for probe in [Probe::NotRun, Probe::AfterRefill] {
+            check(0, probe, Cache::NotRun);
+            check(43, probe, Cache::Rebuilt);
+        }
     }
 }
 
