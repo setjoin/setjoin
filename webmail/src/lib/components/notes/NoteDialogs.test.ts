@@ -123,6 +123,26 @@ describe('Copy to shared notebook', () => {
 		expect(props.onCopy).toHaveBeenCalledOnce();
 	});
 
+	it.each(['notebook', 'section'])('revokes approval when a refresh duplicates the selected %s ID', async kind => {
+		const props = copyProps();
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		expect(button('Copy page')).toBeEnabled();
+
+		await rerender({ destinations: kind === 'notebook'
+			? [book, { ...book, title: 'Other team', members: [{ ...book.members[0], userId: 'kim' }] }]
+			: [{ ...book, sections: [...book.sections, { id: 'minutes', title: 'Other minutes' }] }] });
+		expect(screen.queryByRole('checkbox')).toBeNull();
+		expect(screen.getByRole('dialog')).not.toHaveTextContent(/Opening|Closing/);
+		expect(button('Copy page')).toBeDisabled();
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).not.toHaveBeenCalled();
+
+		await rerender({ destinations: props.destinations });
+		expect(button('Copy page')).toBeDisabled();
+	});
+
 	it('keeps a pending and submitted copy locked across equivalent refreshes', async () => {
 		const props = copyProps();
 		const copy = Promise.withResolvers<void>();
