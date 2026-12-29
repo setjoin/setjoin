@@ -248,8 +248,22 @@ fn check_url_text(raw: &str) -> Result<(), Denial> {
     {
         return Err(Denial::InvalidUrl);
     }
+    // Form queries give a bare key the same empty value as "key=".
+    // Split the wire query first so a fragment or encoded '&' in a value
+    // cannot turn an ordinary word into a bare destination key.
+    let target = raw.split_once('#').map_or(raw, |(target, _)| target);
+    if let Some((_, query)) = target.split_once('?') {
+        for pair in query.split('&') {
+            if !pair.contains('=') && redirect_key(decode(pair)?.as_ref()) {
+                return Err(Denial::OpenRedirect);
+            }
+        }
+    }
     if let Some((_, query)) = decoded.split_once(['?', '#']) {
-        if query.split(['?', '#', '&', ';']).any(redirect_param) {
+        if query.split(['?', '#', '&', ';']).any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(key, _)| redirect_key(key))
+        }) {
             return Err(Denial::OpenRedirect);
         }
     }
@@ -339,10 +353,7 @@ fn decode(raw: &str) -> Result<Cow<'_, str>, Denial> {
 
 // Treat recognized destination parameters as evidence even for an empty,
 // relative or duplicate value. Never follow an embedded destination.
-fn redirect_param(pair: &str) -> bool {
-    let Some((key, _)) = pair.split_once('=') else {
-        return false;
-    };
+fn redirect_key(key: &str) -> bool {
     let key = key.trim_matches([' ', '+']);
     let key = key.strip_suffix("[]").unwrap_or(key);
     [
@@ -654,6 +665,9 @@ mod tests {
             "q=a&%72eDiReCt_UrI=https%3A%2F%2Fexample.com",
             "q=1;returnTo=/path",
             "dest=",
+            "dest",
+            "q=1&%4Eext",
+            "url%5B%5D#section",
             "url=a&url=b",
             "r=//example.org/",
             "redirect%5B%5D=//example.org/",
@@ -662,10 +676,15 @@ mod tests {
             let url = format!("{END}?{query}");
             assert_eq!(g.evaluate(&[direct(&url)]), Err(Denial::OpenRedirect));
         }
-        assert_eq!(
-            g.evaluate(&[direct("https://example.org/?nextPage=1&q=redirect")])?,
-            Risk::default()
-        );
+        for suffix in [
+            "?nextPage=1&q=redirect",
+            "?nextPage",
+            "#next",
+            "?q=a%26dest",
+        ] {
+            let url = format!("{END}{suffix}");
+            assert_eq!(g.evaluate(&[direct(&url)])?, Risk::default());
+        }
         Ok(())
     }
 
