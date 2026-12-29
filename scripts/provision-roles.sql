@@ -387,7 +387,7 @@ BEGIN
                  'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])')
            AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
                  pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') =
-               'd887f09b331cb5458940d59b472e166e6a4d1981505d19990d70bcd1c35a6565'
+               '2d9c8425f60615e550bdf0566937c66059a2a2bf8c2e5aa2d8e257e2024acdcc'
       )
     ) THEN
       RAISE EXCEPTION 'V036 IMAP APPEND Message-ID metadata differs from the installed ledger';

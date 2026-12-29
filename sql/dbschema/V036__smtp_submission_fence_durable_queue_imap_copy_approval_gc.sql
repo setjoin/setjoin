@@ -3457,7 +3457,7 @@ DECLARE
     v_floor bigint;
     v_uid bigint;
     v_message public.messages%ROWTYPE;
-    v_attachments bigint;
+    v_attachment_counts bigint[];
 BEGIN
     -- V035 binds positive app.current_user_id, app.current_mailbox_id and
     -- app.current_tenant_id to enabled principals and an active binding.
@@ -3584,6 +3584,31 @@ BEGIN
         RAISE EXCEPTION 'IMAP COPY UID exhausted'
             USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
     END IF;
+
+    -- V035 serializes attachment edits on the locked parents. Validate every
+    -- source before advancing UIDNEXT or charging quota. SMTP delivery and
+    -- submission may keep all parts in the original MIME object. FETCH checks
+    -- its bytes and digest. A wire key never excuses a broken detached row.
+    SELECT array_agg(parts.total ORDER BY i.ord) INTO v_attachment_counts
+      FROM unnest(p_message_ids, p_received_ats) WITH ORDINALITY i(id, at_time, ord)
+      JOIN public.messages m ON (m.id, m.received_at) = (i.id, i.at_time)
+      CROSS JOIN LATERAL (
+          SELECT count(*) AS total, count(b.sha256) AS live
+            FROM public.message_attachments a
+            LEFT JOIN public.blobs b ON b.sha256 = a.blob_sha256 AND b.size_bytes = a.size_bytes
+              AND public.blob_gc_lock_key(a.blob_sha256) = ANY(v_keys)
+              AND NOT EXISTS (SELECT 1 FROM public.blob_gc_state g
+                              WHERE g.blob_sha256 = a.blob_sha256 AND g.gc_state = 'purging')
+           WHERE (a.message_id, a.received_at) = (m.id, m.received_at)
+      ) parts
+     WHERE m.mailbox_id = p_mailbox_id AND parts.total = parts.live
+       AND (NOT m.has_attachments OR parts.total > 0
+            OR (m.size_bytes > 0 AND m.raw_ref COLLATE "C" ~ '^(inbound|blobs)/[0-9a-f]{64}$'));
+    IF cardinality(v_attachment_counts) IS DISTINCT FROM v_count THEN
+        RAISE EXCEPTION 'IMAP COPY attachment unavailable'
+            USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
+    END IF;
+
     UPDATE public.tags SET imap_uid_next = v_floor + 1
      WHERE mailbox_id = p_mailbox_id AND id = p_destination_tag_id AND imap_uid_next <= v_floor;
 
@@ -3671,11 +3696,8 @@ BEGIN
                  > (dst.action = 'hold', coalesce(message_retention_tags.expires_at, 'infinity'::timestamptz))
          );
 
-        -- V035 serializes attachment changes on the locked parent. Keep its
-        -- normal recoverable preimages for historical held messages.
-        SELECT count(*) INTO v_attachments FROM public.message_attachments a
-          JOIN public.messages m ON (m.id, m.received_at) = (a.message_id, a.received_at)
-         WHERE m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at;
+        -- Recheck publication at insert and keep the normal V035 recoverable
+        -- preimages for historical held messages.
         INSERT INTO public.message_attachments (
             message_id, received_at, blob_sha256, filename, content_id, content_type, disposition, size_bytes
         )
@@ -3690,11 +3712,7 @@ BEGIN
                            WHERE g.blob_sha256 = a.blob_sha256 AND g.gc_state = 'purging')
          ORDER BY a.id;
         GET DIAGNOSTICS v_locked = ROW_COUNT;
-        -- Inbound SMTP stores the entire wire MIME under inbound/<sha256>.
-        -- Its attachment flag describes parts inside that object. Every
-        -- detached row, when present, must still match a live blob above.
-        IF v_locked <> v_attachments OR (v_message.has_attachments AND v_attachments = 0
-           AND NOT (v_message.size_bytes > 0 AND v_message.raw_ref COLLATE "C" ~ '^inbound/[0-9a-f]{64}$')) THEN
+        IF v_locked IS DISTINCT FROM v_attachment_counts[ordinal] THEN
             RAISE EXCEPTION 'IMAP COPY attachment unavailable'
                 USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
         END IF;
@@ -12824,7 +12842,7 @@ BEGIN
                'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])')
          AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
                pg_catalog.replace(p.prosrc,chr(13),''),'UTF8')),'hex') =
-             'd887f09b331cb5458940d59b472e166e6a4d1981505d19990d70bcd1c35a6565'
+             '2d9c8425f60615e550bdf0566937c66059a2a2bf8c2e5aa2d8e257e2024acdcc'
     )
   ) THEN
     RAISE EXCEPTION 'V036 IMAP APPEND Message-ID metadata differs from the installed ledger';
