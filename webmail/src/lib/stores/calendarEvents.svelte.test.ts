@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { SvelteDate } from 'svelte/reactivity';
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import type { CalendarEvent, JmapSession } from '$lib/types/jmap';
 
 const calendarEventQuery = vi.fn();
@@ -31,7 +31,7 @@ function ev(id: string, overrides: Partial<CalendarEvent> = {}): CalendarEvent {
 	return { id, calendarId: 'cal1', title: id, start: '2026-07-06T09:00:00.000Z', ...overrides };
 }
 
-const RANGE = { start: new Date('2026-07-01'), end: new Date('2026-08-01') };
+const RANGE = { start: new SvelteDate('2026-07-01'), end: new SvelteDate('2026-08-01') };
 
 function session(accountId = '71'): JmapSession {
 	return {
@@ -276,8 +276,8 @@ describe('CalendarEventsStore before UI discovery', () => {
 
 	it('snapshots caller dates before discovery and reuses those dates on reload', async () => {
 		const store = new CalendarEventsStore();
-		const start = new Date(RANGE.start);
-		const end = new Date(RANGE.end);
+		const start = new SvelteDate(RANGE.start.getTime());
+		const end = new SvelteDate(RANGE.end.getTime());
 		const pending = store.load(start, end);
 		start.setUTCMonth(7);
 		end.setUTCMonth(8);
@@ -444,7 +444,7 @@ describe('CalendarEventsStore personal windows', () => {
 		const ownerEmail = 'shared@example.test';
 		store.sharedOwners.set([ownerEmail]);
 		jmapCall.mockImplementationOnce(async () => {
-			store.removeCalendars(new Set(['retired']));
+			store.removeCalendars(new SvelteSet(['retired']));
 			return reply('query', { position: 0, total: 0, ids: [] });
 		}).mockResolvedValueOnce(reply('getShared', {
 			ownerEmail, list: [ev('retired', { calendarId: 'retired' }), ev('current', { calendarId: 'current' })]
@@ -480,11 +480,11 @@ describe('CalendarEventsStore personal windows', () => {
 	const weekly = ev('59310', {
 		start: '2026-06-29T09:00:00Z', end: '2026-06-29T10:00:00Z', timeZone: 'UTC', recurrenceRule: 'FREQ=WEEKLY'
 	});
-	const july8 = new Date('2026-07-08T00:00:00Z');
-	const july15 = new Date('2026-07-15T00:00:00Z');
+	const july8 = new SvelteDate('2026-07-08T00:00:00Z');
+	const july15 = new SvelteDate('2026-07-15T00:00:00Z');
 	const firstStart = '2026-07-06T09:00:00.000Z';
 	const nextStart = '2026-07-13T09:00:00.000Z';
-	const history = new Date(RANGE.start.getTime() - 36_600 * 86_400_000);
+	const history = new SvelteDate(RANGE.start.getTime() - 36_600 * 86_400_000);
 
 	function queryCall(after: Date, before: Date, position = 0) {
 		const filter = { after: after.toISOString(), before: before.toISOString() };
@@ -528,6 +528,38 @@ describe('CalendarEventsStore personal windows', () => {
 			queryCall(RANGE.start, july15), getCall(weekly.id),
 			queryCall(july8, july15), getCall(weekly.id)
 		]);
+	});
+
+	it('publishes fresh matched and fallback occurrences together only after a complete retry', async () => {
+		const store = new CalendarEventsStore();
+		const other = ev('59312', {
+			start: '2026-06-30T23:00:00Z', end: RANGE.start.toISOString(), timeZone: 'UTC', recurrenceRule: 'FREQ=WEEKLY'
+		});
+		rows([weekly, other]);
+		await store.load(RANGE.start, july8);
+		const confirmed = store.events;
+		const otherStart = '2026-07-07T23:00:00.000Z';
+		expect(confirmed.map(e => e.start)).toEqual([firstStart, otherStart]);
+
+		const matched = { ...weekly, title: 'Matched' };
+		const fallback = { ...other, title: 'Fallback' };
+		rows([matched]);
+		jmapCall.mockResolvedValueOnce(reply('get', { list: [] }));
+		await expect(store.reload()).rejects.toThrow('Incomplete calendar result');
+		expect(store.events).toBe(confirmed);
+		expect(store.dataVersion).toBe(1);
+		expect(store.loading).toBe(false);
+
+		rows([matched]);
+		jmapCall.mockResolvedValueOnce(reply('get', { list: [fallback] }));
+		await store.reload();
+		const calls = [queryCall(RANGE.start, july8), getCall(weekly.id), getCall(other.id)];
+		expect(jmapCall.mock.calls.slice(2).map(([batch]) => batch[0])).toEqual([...calls, ...calls]);
+		expect(store.events.map(e => [e.id, e.start, e.title])).toEqual([
+			[weekly.id, firstStart, matched.title], [other.id, otherStart, fallback.title]
+		]);
+		expect(store.dataVersion).toBe(2);
+		expect(store.loading).toBe(false);
 	});
 
 	it('fetches only the missing earlier master after an indexed match on the second page', async () => {
@@ -844,7 +876,7 @@ describe('CalendarEventsStore personal windows', () => {
 			recurrenceRule: 'FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4',
 			recurrenceOverrides: { '2026-03-09T09:00:00': { excluded: true } }
 		})]);
-		await store.load(new Date('2026-03-03'), new Date('2026-04-01'));
+		await store.load(new SvelteDate('2026-03-03'), new SvelteDate('2026-04-01'));
 		expect(store.events.map(e => e.start)).toEqual(['2026-03-04T14:00:00.000Z', '2026-03-11T13:00:00.000Z']);
 	});
 
@@ -1000,7 +1032,7 @@ describe('CalendarEventsStore — patches', () => {
 	});
 
 	it('clears previous-range events when switching ranges and a query fails, while keeping same-range events on failed reload', async () => {
-		const juneRange = { start: new Date('2026-06-01'), end: new Date('2026-07-01') };
+		const juneRange = { start: new SvelteDate('2026-06-01'), end: new SvelteDate('2026-07-01') };
 		const store = new CalendarEventsStore();
 		await store.load(RANGE.start, RANGE.end);
 		expect(store.events.map((e) => e.id)).toEqual(['e1']);

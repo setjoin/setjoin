@@ -13,6 +13,7 @@
 // nodeId-keyed contract (`readLocalManifest`/`putLocal` take no relPath).
 import { boundedConflictSiblingName, branchSiblingName, conflictSiblingName, dedupeName, fitConflictSiblingParts, MAX_NODE_NAME_CHARS, parseOwnConflictSuffix, splitExt } from './names.js';
 import { DriveApiError, type PutVersionBody, type PutVersionResult, type VersionMeta } from './protocol.js';
+import { parseRetryAfterMs } from './resume.js';
 import type { SqlMirrorIndex } from './schema.js';
 import type {
 	AccessInvalidationPage,
@@ -827,7 +828,15 @@ export class SyncEngine {
 				} else if (err instanceof DriveApiError && (err.status === 403 || err.status === 404)) {
 					issues++;
 					await this.quarantineRejectedOutbound(row);
-				} else if (err instanceof DriveApiError && err.status < 500) {
+				} else if (err instanceof DriveApiError && err.status === 429) {
+					const receivedAt = this.d.now();
+					const retryAfterMs = parseRetryAfterMs(err.retryAfter, receivedAt) ?? 0;
+					const retryAt = Math.min(Number.MAX_SAFE_INTEGER, receivedAt + retryAfterMs);
+					// SqlMirrorIndex.bump adds this backoff itself. Shift its start only
+					// by the excess so the two delays overlap instead of stacking.
+					const backoffMs = Math.min(2 ** (row.attempts + 1), 300) * 1000;
+					await this.d.index.bump(row.id, Math.max(receivedAt, retryAt - backoffMs), this.d.spaceId);
+				} else if (err instanceof DriveApiError && err.status >= 400 && err.status < 500) {
 					issues++;
 					const payload = row.payload as { nodeId?: number; branchId?: number };
 					let relPath = '';
@@ -838,7 +847,7 @@ export class SyncEngine {
 								: ((await this.d.index.getMirror(payload.nodeId))?.relPath ?? '');
 					}
 					await this.recordIssue(mapErrorToIssueCode(err), relPath, err.message);
-					await this.d.index.ack(row.id); // a 4xx never retry-loops
+					await this.d.index.ack(row.id); // terminal client rejection
 				} else {
 					await this.d.index.bump(row.id, now); // 5xx / network — capped backoff
 				}

@@ -106,13 +106,13 @@ async function readWindow(
 
 // Only remember which earlier rows were masters. Re-read their details, and
 // discard the index on any change to the login, mailbox or CalendarEvent state.
-type SeriesIndex = {
+type SeriesIndex = Readonly<{
 	login: AbortSignal;
 	accountId: string;
 	state: string;
 	through: number;
-	ids: string[];
-};
+	ids: readonly string[];
+}>;
 
 // Do calendar arithmetic in the series' local clock, independent of the
 // browser zone. As in calendar_wall_instant, prefer the earlier fold instant
@@ -315,10 +315,12 @@ async function readPersonalEvents(
 		}
 	};
 
-	const seen = new SvelteSet<string>();
+	// Only IDs from this query count toward pagination. An indexed master
+	// may match once here even when its stored interval predates the filter.
+	const queryIds = new SvelteSet<string>();
 	let snapshot: { state: string; total: number } | undefined;
 	do {
-		const position = seen.size;
+		const position = queryIds.size;
 		const filter = { after: cached ? new SvelteDate(cached.through).toISOString() : historyStart, before: window.before };
 		const page = await readWindow(scope, 'CalendarEvent/query', { filter, position, limit: PAGE_SIZE });
 		if (!current()) return;
@@ -329,13 +331,13 @@ async function readPersonalEvents(
 			throw new Error('Invalid calendar page');
 		}
 		for (const id of ids) {
-			if (!validId(id) || seen.has(id)) throw new Error('Invalid calendar event IDs');
-			seen.add(id);
+			if (!validId(id) || queryIds.has(id)) throw new Error('Invalid calendar event IDs');
+			queryIds.add(id);
 		}
 		if (!snapshot && cached && cached.state !== state) {
 			// A new or edited master may now precede the cached boundary.
 			cached = undefined;
-			seen.clear();
+			queryIds.clear();
 			continue;
 		}
 		snapshot ??= { state, total };
@@ -343,11 +345,9 @@ async function readPersonalEvents(
 		if (!ids.length) break;
 		await fetchRows(ids, state);
 		if (!current()) return;
-	} while (!snapshot || seen.size < snapshot.total);
+	} while (!snapshot || queryIds.size < snapshot.total);
 	if (cached) {
-		// A matching occurrence can return an earlier master on any page.
-		// Its fresh details already passed the same checks as the fallback.
-		const missing = cached.ids.filter(id => !seen.has(id));
+		const missing = cached.ids.filter(id => !queryIds.has(id));
 		for (let i = 0; i < missing.length; i += PAGE_SIZE) {
 			await fetchRows(missing.slice(i, i + PAGE_SIZE), cached.state);
 			if (!current()) return;
