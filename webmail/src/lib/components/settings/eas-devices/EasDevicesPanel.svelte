@@ -6,7 +6,7 @@
 	import { locale } from '$lib/i18n';
 	import { messages } from './copy';
 	import {
-		canSubmit, confirmationWord, posture, reconcile, transition,
+		canSubmit, confirmationWord, openWipePanel, posture,
 		type EasDevice, type RequestWipe, type WipeResult
 	} from './partnership';
 
@@ -19,6 +19,7 @@
 	const uid = $props.id();
 	const confirmationId = `${uid}-confirmation`;
 	const copy = $derived(messages[$locale]);
+	const { reconcile, transition } = openWipePanel();
 	let model = $state.raw(untrack(() => reconcile(devices)));
 	let canRequest = $state(untrack(() => typeof onRequestWipe === 'function'));
 	let prevKey: RequestWipe | undefined;

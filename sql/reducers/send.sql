@@ -548,6 +548,7 @@ BEGIN
   --    We build a separate array of external recipients for the outbound queue.
   DECLARE
     v_external_rcpts TEXT[] := ARRAY[]::TEXT[];
+    v_local_delivered BOOLEAN := FALSE;
   BEGIN
     FOREACH v_rcpt IN ARRAY v_rcpts
     LOOP
@@ -568,6 +569,10 @@ BEGIN
           'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,false,0,NULL,NULL,NULL,NULL,NULL,
           p_is_encrypted,p_source_message_id,p_source_received_at,p_mailbox_id,NULL,
           CASE WHEN p_user_id IS NOT NULL THEN v_envelope_from END);
+        -- A group can expand to zero or more delivered and discarded copies.
+        v_local_delivered := v_local_delivered
+          OR v_delivery @> '{"outcome":"delivered"}'::jsonb
+          OR v_delivery @> '{"leaves":[{"outcome":"delivered"}]}'::jsonb;
         IF v_vacation THEN
           SELECT v_creates || COALESCE(jsonb_agg(jsonb_build_object(
             'mailbox_id',leaf->'subject_mailbox_id','message_id',leaf->'message_id',
@@ -599,10 +604,11 @@ BEGIN
            v_requires_binarymime);
       END IF;
     END IF;
-    -- 9. The Sent copy is provisional until every recipient is handed off.
-    -- A local-only send has no undoable queue row, even with a future date.
+    -- 9. Undo cannot retract a local copy, even while SMTP is deferred.
+    -- A local-only send still has no undoable queue row.
     IF cardinality(v_rcpts) > 0 AND
-       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
+       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0
+        OR v_local_delivered) THEN
       UPDATE public.messages SET submission_handed_off = true
        WHERE mailbox_id = p_mailbox_id AND id = v_message_id AND received_at = now();
       IF v_parent_id IS NOT NULL THEN

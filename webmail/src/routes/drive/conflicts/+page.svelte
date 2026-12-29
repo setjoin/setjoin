@@ -57,6 +57,7 @@
 	} : null);
 	let snapshot = $state.raw<DriveConflictSnapshot | null>(null);
 	let reviewing = $state(false);
+	let pending = $state.raw<AbortController>();
 	let completed = $state.raw<{
 		session: NonNullable<typeof session>;
 		targets: {
@@ -69,6 +70,13 @@
 	const current = $derived(session && snapshot && session.owner === snapshot.owner
 		&& session.generation === snapshot.authGeneration && session.revision === snapshot.discoveryRevision
 		? snapshot.current : undefined);
+
+	function closeReview() {
+		reviewing = false;
+		const request = untrack(() => pending);
+		pending = undefined;
+		request?.abort();
+	}
 
 	$effect.pre(() => {
 		snapshot = null;
@@ -83,10 +91,16 @@
 		const unsubscribe = untrack(() => queue?.subscribe(value => {
 			if (login.aborted || signal.aborted) return;
 			snapshot = value && { ...value };
+			// Hide the dialog during an outage, but keep the request and the
+			// last published head so a replacement still cancels it on restore.
+			if (value === null) {
+				reviewing = false;
+				return;
+			}
 			const next = untrack(() => current);
 			if (next === prevKey && next?.kind === previous?.kind && next?.fileName === previous?.fileName
 				&& next?.copyName === previous?.copyName && next?.onResolve === previous?.onResolve) return;
-			reviewing = false;
+			closeReview();
 			prevKey = next;
 			previous = next ? { ...next } : null;
 			if (next === null) completed = undefined;
@@ -94,7 +108,7 @@
 		function revoke() {
 			revoked = true;
 			snapshot = null;
-			reviewing = false;
+			closeReview();
 			completed = undefined;
 			unsubscribe?.();
 		}
@@ -105,6 +119,7 @@
 		}
 		login.addEventListener('abort', revoke, { once: true, signal });
 		return () => {
+			closeReview();
 			if (!login.aborted) unsubscribe?.();
 		};
 	});
@@ -131,7 +146,7 @@
 				<p role="status">{current === null ? copy.empty : copy.unavailable}</p>
 			{:else}
 				{#key current}
-					<Button aria-haspopup="dialog" disabled={resolved} onclick={() => reviewing = true}>{copy.review}</Button>
+					<Button aria-haspopup="dialog" disabled={!!pending || resolved} onclick={() => reviewing = true}>{copy.review}</Button>
 					{#if reviewing}
 						{@const shown = current}
 						<DriveSyncConflictDialog
@@ -142,18 +157,25 @@
 							onResolve={async (resolution, cancel) => {
 								const head = shown;
 								const active = session;
-								if (!active || head !== current || !reviewing || resolved) return;
-								const signal = AbortSignal.any([active.login, cancel]);
+								if (!active || head !== current || !reviewing || pending || resolved) return;
+								// Dialog teardown also aborts cancel during a temporary outage.
+								cancel.throwIfAborted();
+								const request = new AbortController();
+								const signal = AbortSignal.any([active.login, request.signal]);
 								signal.throwIfAborted();
 								const target = { kind: head.kind, fileName: head.fileName, copyName: head.copyName };
-								await head.onResolve(resolution, signal);
-								if (!signal.aborted && reviewing && session === active && head === current) {
+								pending = request;
+								try {
+									await head.onResolve(resolution, signal);
+									if (signal.aborted || session !== active) return;
 									const targets = completedTargets.filter(entry => entry.head.deref() !== undefined);
 									targets.push({ head: new WeakRef(head), target });
 									completed = { session: active, targets };
+								} finally {
+									if (pending === request) pending = undefined;
 								}
 							}}
-							onClose={() => reviewing = false}
+							onClose={closeReview}
 						/>
 					{/if}
 				{/key}

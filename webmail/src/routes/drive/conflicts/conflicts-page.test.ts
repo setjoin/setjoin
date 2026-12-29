@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale, t } from '$lib/i18n';
@@ -47,7 +48,7 @@ function mountQueue(kind: Conflict['kind'] = 'RenameConflictCopy') {
 	const current = { kind, fileName: 'Notes.txt', copyName: 'Notes (2).txt', onResolve };
 	const queue = writable<DriveConflictSnapshot | null>({ ...scope, current });
 	const subscribe = vi.spyOn(queue, 'subscribe');
-	const view = render(ConflictsPage, { context: new Map([[driveConflictQueue, queue]]) });
+	const view = render(ConflictsPage, { context: new SvelteMap([[driveConflictQueue, queue]]) });
 	return { ...view, queue, subscribe, current, onResolve };
 }
 
@@ -59,7 +60,7 @@ describe('/drive/conflicts', () => {
 			rotateLoginActivity()(2);
 			return unsubscribe;
 		});
-		const { unmount } = render(ConflictsPage, { context: new Map([[driveConflictQueue, { subscribe }]]) });
+		const { unmount } = render(ConflictsPage, { context: new SvelteMap([[driveConflictQueue, { subscribe }]]) });
 		expect(unsubscribe).toHaveBeenCalledOnce();
 		expect(screen.getByRole('alert')).toBeVisible();
 		expect(screen.queryByRole('link')).toBeNull();
@@ -76,7 +77,7 @@ describe('/drive/conflicts', () => {
 			t('common.loading');
 			return vi.fn();
 		});
-		render(ConflictsPage, { context: new Map([[driveConflictQueue, { subscribe }]]) });
+		render(ConflictsPage, { context: new SvelteMap([[driveConflictQueue, { subscribe }]]) });
 		setLocale('de');
 		await tick();
 		expect(subscribe).toHaveBeenCalledOnce();
@@ -254,6 +255,70 @@ describe('/drive/conflicts', () => {
 		expect(button('Review conflict')).toBeDisabled();
 
 		queue.set({ ...scope, current: { ...current } });
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+	});
+
+	it('keeps a merge locked when the host withdraws the queue before returning success', async () => {
+		const { queue, current, onResolve } = mountQueue('ThreeWayMerge');
+		const apply = vi.fn();
+		onResolve.mockImplementationOnce((resolution, signal) => {
+			signal.throwIfAborted();
+			apply(resolution);
+			queue.set(null);
+		});
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Merge changes'));
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+
+		queue.set({ ...scope, current });
+		await tick();
+		const review = button('Review conflict');
+		expect(review).toBeDisabled();
+		await fireEvent.click(review);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onResolve).toHaveBeenCalledOnce();
+		expect(apply).toHaveBeenCalledOnce();
+		expect(apply).toHaveBeenCalledWith('ThreeWayMerge');
+
+		queue.set({ ...scope, current: null });
+		queue.set({ ...scope, current });
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+	});
+
+	it('blocks another merge through an outage until the pending request fails', async () => {
+		const { queue, current, onResolve } = mountQueue('ThreeWayMerge');
+		const pending = Promise.withResolvers<void>();
+		onResolve.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Merge changes'));
+		queue.set(null);
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onResolve.mock.calls[0][1].aborted).toBe(false);
+		queue.set({ ...scope, current });
+		await tick();
+		expect(button('Review conflict')).toBeDisabled();
+
+		pending.reject(new Error('Merge failed'));
+		await tick();
+		expect(button('Review conflict')).toBeEnabled();
+	});
+
+	it('aborts a pending merge on Escape and ignores its late success', async () => {
+		const { onResolve } = mountQueue('ThreeWayMerge');
+		const pending = Promise.withResolvers<void>();
+		onResolve.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Merge changes'));
+		await fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+		expect(onResolve.mock.calls[0][1].aborted).toBe(true);
+		expect(screen.queryByRole('dialog')).toBeNull();
+
+		pending.resolve();
+		await pending.promise;
 		await tick();
 		expect(button('Review conflict')).toBeEnabled();
 	});

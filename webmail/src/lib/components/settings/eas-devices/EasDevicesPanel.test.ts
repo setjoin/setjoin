@@ -4,7 +4,7 @@ import { fromStore, get, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import EasDevicesPanel from './EasDevicesPanel.svelte';
-import type { EasDevice, RequestWipe, WipeResult } from './partnership';
+import { resetWipeSession, type EasDevice, type RequestWipe, type WipeResult } from './partnership';
 
 const phone: EasDevice = {
 	deviceId: 'Phone-7', enrollmentId: 'enrollment-1', partnership: 'active',
@@ -20,6 +20,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	resetWipeSession();
 	setLocale('en');
 	vi.unstubAllGlobals();
 	expect(network).not.toHaveBeenCalled();
@@ -302,6 +303,71 @@ describe('ActiveSync device settings', () => {
 		resolve('accepted');
 		await tick();
 		expect(screen.queryByRole('status')).toBeNull();
+	});
+
+	it('keeps an in-flight wipe closed across remount and a late refusal', async () => {
+		const { onRequestWipe, resolve } = pendingRequest();
+		const first = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		await requestWipe();
+		await first.unmount();
+		expect(onRequestWipe.mock.calls[0][1].aborted).toBe(true);
+
+		const replacement = vi.fn<RequestWipe>();
+		render(EasDevicesPanel, { props: { devices: [{ ...phone }, tablet], onRequestWipe: replacement } });
+		const status = screen.getByRole('status', { name: 'Phone-7' });
+		expect(status).toHaveTextContent('could not be verified');
+		expect(screen.queryByRole('button', { name: /Phone-7/ })).toBeNull();
+		expect(screen.getByRole('button', { name: /Tablet/ })).toBeEnabled();
+		resolve('rejected');
+		await tick();
+		expect(status).toHaveTextContent('could not be verified');
+		expect(screen.queryByRole('button', { name: /Phone-7/ })).toBeNull();
+		expect(onRequestWipe).toHaveBeenCalledTimes(1);
+		expect(replacement).not.toHaveBeenCalled();
+	});
+
+	it('blocks a blind retry after timeout and remount until the session is reset', async () => {
+		const onRequestWipe = vi.fn<RequestWipe>().mockRejectedValue(new Error('timeout'));
+		const first = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		await requestWipe();
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('could not be verified'));
+		await first.unmount();
+
+		const reopened = render(EasDevicesPanel, { props: { devices: [{ ...phone }], onRequestWipe } });
+		expect(screen.getByRole('status')).toHaveTextContent('could not be verified');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(onRequestWipe).toHaveBeenCalledTimes(1);
+		await reopened.unmount();
+
+		resetWipeSession();
+		render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		expect(screen.getByRole('button', { name: /Phone-7/ })).toBeEnabled();
+	});
+
+	it('preserves wipe progress across stale remounts without blocking a new enrollment', async () => {
+		const onRequestWipe = vi.fn<RequestWipe>().mockResolvedValue('accepted');
+		const first = render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		await requestWipe();
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Request accepted'));
+		await first.unmount();
+
+		for (const [partnership, label] of [
+			['active', 'Request accepted'],
+			['wipePending', 'Wipe pending'],
+			['active', 'Wipe pending'],
+			['wiped', 'Wipe completed'],
+			['active', 'Wipe completed']
+		] as const) {
+			const devices = [{ ...phone, partnership }];
+			const panel = render(EasDevicesPanel, { props: { devices, onRequestWipe } });
+			expect(screen.getByRole('status')).toHaveTextContent(label);
+			expect(screen.queryByRole('button')).toBeNull();
+			await panel.unmount();
+		}
+		const devices = [{ ...phone, enrollmentId: 'new-enrollment' }];
+		render(EasDevicesPanel, { props: { devices, onRequestWipe } });
+		expect(screen.getByRole('button', { name: /Phone-7/ })).toBeEnabled();
+		expect(onRequestWipe).toHaveBeenCalledTimes(1);
 	});
 
 	it('requires fresh confirmation after refusal and closes on an uncertain outcome', async () => {

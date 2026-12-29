@@ -97,6 +97,11 @@ function readDevices(devices: readonly EasDevice[] | null, evidence: Denial[]): 
 const fences = ['uncertain', 'accepted', 'wipePending', 'wipeAcknowledged', 'wiped', 'revoked'] as const;
 type Fence = (typeof fences)[number];
 
+function advance(locks: SvelteMap<string, Fence>, enrollmentId: string, next: Fence) {
+	const known = untrack(() => locks.get(enrollmentId));
+	if (!known || fences.indexOf(next) > fences.indexOf(known)) locks.set(enrollmentId, next);
+}
+
 type Flow =
 	| { phase: 'idle' }
 	| { phase: 'confirming'; device: EasDevice; typed: string }
@@ -108,10 +113,11 @@ export interface State {
 	readonly flow: Flow;
 }
 
-export function reconcile(devices: State['rows'], prior?: State, sameHandler = false): State {
+export function reconcile(
+	devices: State['rows'], prior?: State, sameHandler = false, locks = new SvelteMap(prior?.fences)
+): State {
 	const evidence: Denial[] = [];
 	const rows = readDevices(devices, evidence);
-	const locks = new SvelteMap(prior?.fences);
 	let flow: Flow = { phase: 'idle' };
 	if (sameHandler && rows && prior && prior.flow.phase !== 'idle') {
 		const target = prior.flow.device;
@@ -126,11 +132,11 @@ export function reconcile(devices: State['rows'], prior?: State, sameHandler = f
 		}
 	}
 	// Losing the request context cannot establish that the command failed.
-	if (prior?.flow.phase === 'sending' && flow !== prior.flow) locks.set(prior.flow.device.enrollmentId, 'uncertain');
+	if (prior?.flow.phase === 'sending' && flow !== prior.flow) {
+		advance(locks, prior.flow.device.enrollmentId, 'uncertain');
+	}
 	for (const { enrollmentId, fence: next } of evidence) {
-		const fence = !rows && next !== 'revoked' ? 'uncertain' : next;
-		const known = untrack(() => locks.get(enrollmentId));
-		if (!known || fences.indexOf(fence) > fences.indexOf(known)) locks.set(enrollmentId, fence);
+		advance(locks, enrollmentId, !rows && next !== 'revoked' ? 'uncertain' : next);
 	}
 	return { rows, fences: locks, flow };
 }
@@ -139,7 +145,8 @@ export function posture(state: State, device: EasDevice) {
 	const { flow } = state;
 	const local = flow.phase !== 'idle' && flow.device === device ? flow.phase : null;
 	const fence = state.fences.get(device.enrollmentId);
-	const partnership = fence ?? (local === 'sending' ? 'sending' : device.partnership);
+	const partnership = local === 'sending' && (!fence || fence === 'uncertain')
+		? 'sending' : fence ?? device.partnership;
 	// A denied device may still hold mail. Renewal requires prior activation.
 	const negotiating = partnership === 'unprovisioned' || partnership === 'provisionPending';
 	const eligible = device.canWipe && (partnership === 'active' || partnership === 'blocked'
@@ -168,7 +175,7 @@ type Event =
 	| { type: 'cancel' | 'submit' }
 	| { type: 'result'; request: Flow; result: WipeResult | 'uncertain' };
 
-export function transition(state: State, event: Event): State {
+export function transition(state: State, event: Event, session?: SvelteMap<string, Fence>): State {
 	const { flow } = state;
 	switch (event.type) {
 		case 'review':
@@ -182,14 +189,37 @@ export function transition(state: State, event: Event): State {
 				? { ...state, flow: { phase: 'cancelled', device: flow.device } } : state;
 		case 'submit':
 			if (flow.phase !== 'confirming' || !canSubmit(state)) return state;
+			// Only the submitting panel knows the call is still live. Other mounts must assume uncertainty.
+			session?.set(flow.device.enrollmentId, 'uncertain');
 			return { ...state, flow: { phase: 'sending', device: flow.device } };
 		case 'result': {
 			if (flow.phase !== 'sending' || flow !== event.request) return state;
-			if (event.result === 'rejected') return { ...state, flow: { phase: 'rejected', device: flow.device } };
-			const locks = new SvelteMap(state.fences);
+			const { enrollmentId } = flow.device;
+			const locks = session ?? new SvelteMap(state.fences);
+			if (event.result === 'rejected') {
+				if (locks.get(enrollmentId) === 'uncertain') locks.delete(enrollmentId);
+				return { ...state, fences: locks, flow: { phase: 'rejected', device: flow.device } };
+			}
 			const result = event.result === 'accepted' || event.result === 'revoked' ? event.result : 'uncertain';
-			locks.set(flow.device.enrollmentId, result);
+			advance(locks, enrollmentId, result);
 			return { ...state, fences: locks, flow: { phase: 'idle' } };
 		}
 	}
+}
+
+// Enrollment IDs are globally unique. Never retain device rows, drafts or handlers across mounts.
+let sessionFences = new SvelteMap<string, Fence>();
+
+export function resetWipeSession() {
+	// Retired panels and late results keep their old map.
+	sessionFences = new SvelteMap<string, Fence>();
+}
+
+export function openWipePanel() {
+	const locks = typeof window === 'undefined' ? new SvelteMap<string, Fence>() : sessionFences;
+	return {
+		reconcile: (devices: State['rows'], prior?: State, sameHandler = false) =>
+			reconcile(devices, prior, sameHandler, locks),
+		transition: (state: State, event: Event) => transition(state, event, locks)
+	};
 }

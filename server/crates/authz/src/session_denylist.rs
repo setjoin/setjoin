@@ -51,10 +51,23 @@ struct DenylistState {
     protocol_rows: RevocationIndex,
     loaded: bool,
     listening: bool,
-    generation: u64,
     next_session: u64,
     sessions: HashMap<u64, LiveSession>,
     protocol_registry: Option<Arc<dyn ProtocolSessionSink>>,
+}
+
+impl DenylistState {
+    fn merge_snapshot(&mut self, mut rows: Vec<SessionRevocation>, now: i128) {
+        prune_protocol_rows(self, now);
+        for row in &rows {
+            insert_revocation(&mut self.protocol_rows, row.clone(), now);
+        }
+        // Transactions can commit in reverse start order, so even a quiet
+        // snapshot can omit a later cutoff. Keep each until dominated or expired.
+        rows.append(&mut self.rows);
+        self.rows = compact_rows(rows, now);
+        self.loaded = true;
+    }
 }
 
 /// Process-local revocation mirror and registry of stateful sessions.
@@ -161,31 +174,17 @@ impl SessionDenylist {
         }
     }
 
-    /// One Go-equivalent reconciliation tick. Failed reads keep the previous
-    /// snapshot; a concurrent notification cannot be overwritten by a stale read.
+    /// Merge a successful read with all live revocations observed by this process.
+    /// Failed reads leave the previous snapshot intact.
     pub async fn refresh_once(&self) -> Result<(), DenylistError> {
         let _guard = self.refresh_gate.lock().await;
-        let generation = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation;
-        let mut rows = self
+        let rows = self
             .db
             .active_session_revocations()
             .await
             .map_err(|e| std::io::Error::other(e.message))?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = utc_nanos(Timestamp::now());
-        prune_protocol_rows(&mut state, now);
-        for row in &rows {
-            insert_revocation(&mut state.protocol_rows, row.clone(), now);
-        }
-        if state.generation != generation {
-            rows.extend(state.rows.clone());
-        }
-        state.rows = compact_rows(rows, now);
-        state.loaded = true;
+        state.merge_snapshot(rows, utc_nanos(Timestamp::now()));
         let registry_snapshot = state.protocol_registry.as_ref().map(|registry| {
             let rows = state
                 .protocol_rows
@@ -250,7 +249,6 @@ impl SessionDenylist {
         let mut rows = std::mem::take(&mut state.rows);
         rows.push(row);
         state.rows = compact_rows(rows, now);
-        state.generation = state.generation.wrapping_add(1);
         let closures = take_revoked_sessions(&mut state);
         drop(state);
         if let Some((registry, row)) = event {
@@ -558,23 +556,66 @@ mod tests {
         SessionDenylist::new(AdminWorkerPool::from_dsn("postgres://localhost:1/db", 1).unwrap())
     }
 
+    fn all_notification(cutoff: Timestamp, expiry: Timestamp) -> String {
+        serde_json::json!({
+            "user_id": 42,
+            "scope": "all",
+            "not_before": cutoff.to_string(),
+            "expires_at": expiry.to_string(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn quiet_reload_preserves_inverted_cutoffs_until_their_own_expiry() {
+        let denylist = test_denylist();
+        let reload = |rows, at, expected: usize| {
+            let mut state = denylist.state.lock().unwrap();
+            state.merge_snapshot(rows, utc_nanos(at));
+            assert_eq!(state.rows.len(), expected);
+            assert_eq!(state.protocol_rows.values().flatten().count(), expected);
+        };
+        let later = Timestamp::now();
+        let issued = later.checked_sub(jiff::Span::new().seconds(1)).unwrap();
+        let earlier = later.checked_sub(jiff::Span::new().seconds(2)).unwrap();
+        let short = later.checked_add(jiff::Span::new().hours(1)).unwrap();
+        let long = later.checked_add(jiff::Span::new().hours(2)).unwrap();
+        reload(vec![], earlier, 0);
+        for (cutoff, expiry) in [(later, short), (earlier, long)] {
+            denylist
+                .apply_notification(&all_notification(cutoff, expiry))
+                .unwrap();
+        }
+        assert!(denylist.is_revoked(42, "", "", issued));
+
+        // The earlier transaction committed last, replacing the later cutoff.
+        let surviving = SessionRevocation {
+            user_id: 42,
+            scope: "all".into(),
+            jti: String::new(),
+            family: String::new(),
+            not_before_nanos: utc_nanos(earlier),
+            expires_at_nanos: Some(utc_nanos(long)),
+        };
+        reload(vec![surviving], Timestamp::now(), 2);
+        assert!(denylist.is_revoked(42, "", "", issued));
+        assert!(!denylist.is_revoked(43, "", "", issued));
+
+        reload(vec![], short, 1);
+        assert!(!denylist.is_revoked(42, "", "", issued));
+        assert!(denylist.is_revoked(42, "", "", earlier));
+        reload(vec![], long, 0);
+        assert!(!denylist.is_revoked(42, "", "", earlier));
+    }
+
     #[test]
     fn inverted_all_revocations_survive_either_order_until_their_own_expiry() {
         let later = Timestamp::now();
         let earlier = later.checked_sub(jiff::Span::new().seconds(1)).unwrap();
         let short = later.checked_add(jiff::Span::new().hours(1)).unwrap();
         let long = later.checked_add(jiff::Span::new().hours(2)).unwrap();
-        let notification = |cutoff: Timestamp, expiry: Timestamp| {
-            serde_json::json!({
-                "user_id": 42,
-                "scope": "all",
-                "not_before": cutoff.to_string(),
-                "expires_at": expiry.to_string(),
-            })
-            .to_string()
-        };
-        let newer = notification(later, short);
-        let older = notification(earlier, long);
+        let newer = all_notification(later, short);
+        let older = all_notification(earlier, long);
         for (first, second) in [(&newer, &older), (&older, &newer)] {
             let denylist = test_denylist();
             let sink = Arc::new(MockSink {

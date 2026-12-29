@@ -1,0 +1,59 @@
+-- NoUndoAndDeliver: a deferred SMTP row cannot retract a local delivery.
+BEGIN;
+SELECT plan(7);
+SELECT mk_account('undo-sender') AS box, mk_account('undo-local') AS recipient \gset
+SELECT user_id AS actor, domain_id AS tenant, email AS sender FROM public.mailboxes WHERE id=:box \gset
+SELECT email AS local_addr FROM public.mailboxes WHERE id=:recipient \gset
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'box';
+SET LOCAL app.current_tenant_id = :'tenant';
+SELECT public.jmap_email_set_create(:box,jsonb_object_agg(label,jsonb_build_object(
+    'mailboxIds',jsonb_build_object(public.get_tag_id('Drafts',:box)::text,true),
+    'from',jsonb_build_array(jsonb_build_object('email',:'sender')),
+    'to',recipients,'subject',label,
+    'bodyValues','{"text":{"partId":"text","value":"body"}}'::jsonb
+))) AS drafts FROM (VALUES
+    ('mixed',jsonb_build_array(jsonb_build_object('email',:'local_addr'),
+                               jsonb_build_object('email','mixed@remote.test'))),
+    ('control','[{"email":"control@remote.test"}]'::jsonb)
+) d(label,recipients) \gset
+
+SET LOCAL ROLE setjoin_worker;
+SELECT public.jmap_email_submission_set(:box,:actor,jsonb_build_object(
+    'mixed',jsonb_build_object('emailId',:'drafts'::jsonb#>>'{created,mixed,id}',
+                              'onSendUndoWindowSeconds',60),
+    'control',jsonb_build_object('emailId',:'drafts'::jsonb#>>'{created,control,id}',
+                                'onSendUndoWindowSeconds',60)
+)) AS submissions \gset
+SELECT is(:'submissions'::jsonb->'notCreated','{}'::jsonb,'both owner submissions succeed');
+SELECT (:'submissions'::jsonb#>>'{created,mixed,id}')::bigint AS mixed,
+       (:'submissions'::jsonb#>>'{created,control,id}')::bigint AS control \gset
+SELECT ok((SELECT submission_handed_off FROM public.messages WHERE mailbox_id=:box AND id=:mixed),
+          'local delivery closes the mixed undo window immediately');
+SELECT id AS queued FROM public.outbound_queue
+ WHERE mailbox_id=:box AND message_pk=:mixed AND status='deferred' AND attempt_count=0
+   AND next_attempt_at=now()+interval '60 seconds' AND rcpt_addrs=ARRAY['mixed@remote.test'] \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT public.undo_send(%s,%s)',:box,:mixed),
+    'BZ022','Undo window has expired','mixed submission refuses undo before SMTP release');
+SELECT is((public.undo_send(:box,:control)->>'undone')::boolean,true,
+          'external-only submission remains undoable');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT count(*) FROM public.messages m
+           JOIN public.messages s ON s.mailbox_id=:box AND s.id=:mixed AND s.message_id=m.message_id
+           WHERE m.mailbox_id=:recipient AND NOT m.is_deleted),1::bigint,
+          'the local recipient retains one visible copy');
+SELECT ok(EXISTS(SELECT FROM public.outbound_queue
+                 WHERE mailbox_id=:box AND message_pk=:mixed AND id=:queued
+                   AND status='deferred' AND attempt_count=0
+                   AND next_attempt_at=now()+interval '60 seconds'),
+          'refusing undo preserves the original deferred SMTP row');
+SELECT is((SELECT count(*) FROM public.outbound_queue WHERE mailbox_id=:box AND message_pk=:control),
+          0::bigint,'successful undo removes the external-only queue row');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;
