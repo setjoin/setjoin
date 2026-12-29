@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { planWorkOrder, validateBom, type BomEdge, type WorkOrder } from './bom';
+import { parseQuantity, planWorkOrder, validateBom, type BomEdge, type WorkOrder } from './bom';
 
 function edge(parentId: string, componentId: string, quantity = 1): BomEdge {
 	return { parentId, componentId, quantity };
@@ -8,6 +8,16 @@ function edge(parentId: string, componentId: string, quantity = 1): BomEdge {
 function order(edges: readonly BomEdge[], quantity = 2): WorkOrder {
 	return { reference: 'WO-1', productId: 'A', quantity, edges };
 }
+
+describe('parseQuantity', () => {
+	it('accepts equivalent decimal spellings and rejects lost significant digits', () => {
+		expect(parseQuantity('001.5000e-1')).toBe(0.15);
+		expect(parseQuantity('1.0000000000000002')).toBe(1.0000000000000002);
+		for (const text of ['1.0000000000000001', '9007199254740993', '6e-324']) {
+			expect(parseQuantity(text)).toEqual({ ok: false, issue: 'range', path: [] });
+		}
+	});
+});
 
 describe('validateBom', () => {
 	it('rejects empty identifiers and self references after trimming', () => {
@@ -85,6 +95,24 @@ describe('planWorkOrder', () => {
 					] }
 				]
 			}
+		});
+	});
+
+	it('multiplies decimal quantities without carrying binary rounding into the next level', () => {
+		const edges = [edge('A', 'B', 0.1), edge('B', 'C', 10)];
+		expect(planWorkOrder(order(edges, 3))).toMatchObject({
+			ok: true,
+			root: { children: [{ required: 0.3, children: [{ required: 3 }] }] }
+		});
+	});
+
+	it('rejects a rounded whole-unit product but keeps an exact product above the same boundary', () => {
+		const edges = [edge('A', 'B', 3), edge('B', 'C', 3_002_399_751_580_331)];
+		expect(planWorkOrder(order(edges, 1))).toEqual({
+			ok: false, issue: 'range', path: ['B', 'C']
+		});
+		expect(planWorkOrder(order([edge('A', 'B', 2)], 2 ** 52))).toMatchObject({
+			ok: true, root: { children: [{ required: 2 ** 53 }] }
 		});
 	});
 

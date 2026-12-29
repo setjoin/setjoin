@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { Button, Input, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
-	import { planWorkOrder, type BomFailure, type BomNode, type WorkOrder } from './bom';
+	import { parseQuantity, planWorkOrder, type BomFailure, type BomNode, type WorkOrder } from './bom';
 	import { copy } from './copy';
 
 	interface Props {
@@ -31,14 +31,21 @@
 	const plan = $derived(planWorkOrder(draft));
 	const problem = $derived(plan.ok ? rejected : plan);
 	const canUndo = $derived(draft.edges.length > workOrder.edges.length);
-	const candidate = $derived({
-		parentId,
-		componentId: componentId.trim(),
-		quantity: Number(quantity)
-	});
 
 	function add(event: SubmitEvent) {
 		event.preventDefault();
+		if (!(event.currentTarget instanceof HTMLFormElement)) return;
+		// The bound number may already have lost digits present in the input.
+		const field = event.currentTarget.elements.namedItem('quantity');
+		const amount = parseQuantity(field instanceof HTMLInputElement ? field.value : '');
+		const id = componentId.trim();
+		if (typeof amount !== 'number') {
+			rejected = id
+				? { ...amount, path: [parentId, id] }
+				: { ok: false, issue: 'missingPart', path: [] };
+			return;
+		}
+		const candidate = { parentId, componentId: id, quantity: amount };
 		const next = { ...draft, edges: [...draft.edges, candidate] };
 		const checked = planWorkOrder(next);
 		if (!checked.ok) {
@@ -119,6 +126,7 @@
 				/>
 				<Input
 					label={labels.quantityLabel}
+					name="quantity"
 					type="number"
 					step="any"
 					bind:value={quantity}
