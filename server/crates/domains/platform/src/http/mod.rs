@@ -232,6 +232,12 @@ enum Import {
 
 use setjoin_http_wire::input::read_capped;
 
+fn redacted_import(text: &str, exported: bool) -> bool {
+    text == config::REDACTED
+        || (!exported
+            && serde_json::from_str::<String>(text).is_ok_and(|value| value == config::REDACTED))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_import(
     factory: &TxFactory,
@@ -278,7 +284,7 @@ async fn run_import(
             let Ok(encoded) = serde_json::from_str::<String>(raw) else {
                 return invalid();
             };
-            if encoded == config::REDACTED {
+            if redacted_import(&encoded, exported) {
                 skipped += 1;
                 continue;
             }
@@ -1009,5 +1015,22 @@ pub async fn handle_authorized(
         Action::BackupDownload => status_problem(501, "download not yet implemented", c.scheme, id),
         Action::BackupDelete => status_problem(501, "delete not yet implemented", c.scheme, id),
         _ => status_problem(500, "database error", c.scheme, id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redacted_import;
+
+    #[test]
+    fn direct_import_skips_json_encoded_redaction_without_decoding_export_strings() {
+        for exported in [false, true] {
+            assert!(redacted_import("[ENCRYPTED]", exported));
+        }
+        assert!(redacted_import(r#""[ENCRYPTED]""#, false));
+        assert!(redacted_import(r#" "\u005bENCRYPTED]" "#, false));
+        assert!(!redacted_import(r#""[ENCRYPTED]""#, true));
+        assert!(!redacted_import(r#""[ENCRYPTED]" true"#, false));
+        assert!(!redacted_import(r#""[ENCRYPTED] suffix""#, false));
     }
 }
