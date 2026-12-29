@@ -90,6 +90,16 @@ fn resolve_incremental_bare_key(
     preferred_src == hash
 }
 
+fn check_publication(config: &BTreeMap<String, ConfigEntry>) -> Result<(), String> {
+    // Match restore's JSONB parser, but leave protected-value checks to recovery and restore.
+    for (key, entry) in config {
+        if key.is_empty() || serde_json::from_str::<serde_json::Value>(&entry.value).is_err() {
+            return Err("config.json contains an invalid key or unreadable JSONB value".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_metadata_sizes(config: usize, signed_index: usize) -> Result<(), String> {
     if config > crate::restore::MAX_METADATA_BYTES {
         return Err("config.json exceeds restore size limit".into());
@@ -540,6 +550,11 @@ impl Engine {
                     .await
             }
         };
+        if let Err(e) = check_publication(&config) {
+            return self
+                .fail(id, vec![e], blobs.len() as i32, copied, skipped)
+                .await;
+        }
         let config = json(&config).into_bytes();
         let stamp = jiff::Timestamp::now()
             .to_zoned(jiff::tz::TimeZone::UTC)
@@ -909,24 +924,21 @@ async fn replicate(
     }
     // Check the source pointers under the same lock as their publication.
     let _guard = publication.lock().await;
+    // Same-second runs also share timestamped keys. Verify every source before replacing any.
     let mut pending = Vec::new();
     for (key, size, hash) in objects {
-        let result = async {
-            let bytes = backup.get(&key, size).await?;
-            if bytes.len() != size || digest(&bytes) != hash {
-                return Err("source changed after publication".to_string());
+        match backup.get(&key, size).await {
+            Ok(bytes) if bytes.len() == size && digest(&bytes) == hash => {
+                pending.push((key, bytes));
             }
-            // A later source failure must leave the previous config/index pair intact.
-            if key == "config.json" || !pending.is_empty() {
-                pending.push((key.clone(), bytes));
-                return Ok(());
+            Ok(_) => {
+                eprintln!("replica manifest {key}: source changed after publication");
+                return;
             }
-            replica.put(&key, bytes).await
-        }
-        .await;
-        if let Err(e) = result {
-            eprintln!("replica manifest {key}: {e}");
-            return;
+            Err(e) => {
+                eprintln!("replica manifest {key}: {e}");
+                return;
+            }
         }
     }
     for (key, bytes) in pending {
@@ -948,6 +960,29 @@ mod tests {
         assert_eq!(super::parse_signing_seed(&raw), Some(vec![0xab; 32]));
         raw.replace_range(30..32, "+1");
         assert!(super::parse_signing_seed(&raw).is_none());
+    }
+
+    #[test]
+    fn publication_checks_jsonb_without_reinterpreting_encrypted_rows() -> Result<(), String> {
+        let row = |key: &str, value: &str, encrypted| {
+            BTreeMap::from([(
+                key.to_owned(),
+                super::ConfigEntry {
+                    value: value.to_owned(),
+                    encrypted,
+                },
+            )])
+        };
+        let synthetic = row("fixture", r#"{"n": 1}"#, true);
+        super::check_publication(&synthetic)?;
+        assert_eq!(
+            super::json(&synthetic),
+            r#"{"fixture":{"value":"{\"n\": 1}","encrypted":true}}"#
+        );
+        let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        assert!(super::check_publication(&row("setting", &deep, false)).is_err());
+        assert!(super::check_publication(&row("", "true", false)).is_err());
+        Ok(())
     }
 
     #[test]
@@ -985,6 +1020,7 @@ mod tests {
         let (_target, target, _) = verified_fixture().await;
         let latest = "backup-manifest.json";
         let config = "config.json";
+        let stamped = "config-20260102T000000Z.json";
         let blob = Blob {
             hash: digest(b"new"),
             minio_ref: String::new(),
@@ -998,12 +1034,15 @@ mod tests {
                 target.clone(),
                 vec![blob.clone()],
                 vec![
+                    (stamped.into(), 3, digest(b"cfg")),
                     (config.into(), 3, digest(b"cfg")),
                     (latest.into(), 3, digest(b"new")),
                 ],
                 &publication,
             )
         };
+        target.put(stamped, b"old".to_vec()).await?;
+        source.put(stamped, b"cfg".to_vec()).await?;
         target.put(latest, b"old".to_vec()).await?;
         source.put(latest, b"new".to_vec()).await?;
         source.put(config, b"cfg".to_vec()).await?;
@@ -1014,6 +1053,7 @@ mod tests {
         source.put(&key, b"new".to_vec()).await?;
         source.delete(config).await?;
         run().await;
+        assert_eq!(target.get(stamped, 3).await?, b"old");
         assert_eq!(target.get(&key, 3).await?, b"new");
         assert_eq!(target.get(latest, 3).await?, b"old");
         for bytes in [b"cf".as_slice(), b"bad", b"cfg2"] {
@@ -1026,11 +1066,13 @@ mod tests {
         target.put(config, b"old".to_vec()).await?;
         source.put(latest, b"bad".to_vec()).await?;
         run().await;
+        assert_eq!(target.get(stamped, 3).await?, b"old");
         assert_eq!(target.get(config, 3).await?, b"old");
         assert_eq!(target.get(latest, 3).await?, b"old");
 
         source.put(latest, b"new".to_vec()).await?;
         run().await;
+        assert_eq!(target.get(stamped, 3).await?, b"cfg");
         assert_eq!(target.get(config, 3).await?, b"cfg");
         assert_eq!(target.get(latest, 3).await?, b"new");
         Ok(())
