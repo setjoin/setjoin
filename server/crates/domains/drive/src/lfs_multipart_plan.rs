@@ -109,7 +109,7 @@ impl MultipartUpload {
     ) -> Result<Self, UploadError> {
         let authority = access
             .current
-            .filter(|key| matches!(key.scope, ResourceScope::Drive(_)))
+            .filter(|key| key.generation.0 != 0 && matches!(key.scope, ResourceScope::Drive(_)))
             .ok_or(UploadError::AuthorityLost)?;
         if upload_id.0 == [0; 16] {
             return Err(UploadError::InvalidUploadId);
@@ -493,7 +493,7 @@ mod tests {
         let mut upload = single();
         upload.record_part(access(), 1, b"abc", "ok", ABC).unwrap();
         assert_eq!(upload.complete(access(), [b"abd"]), Err(PartHashMismatch));
-        let mut wrong_oid = plan(&"0".repeat(64), 3, MIN_PART_BYTES).unwrap();
+        let mut wrong_oid = plan(&"1".repeat(64), 3, MIN_PART_BYTES).unwrap();
         wrong_oid
             .record_part(access(), 1, b"abc", "ok", ABC)
             .unwrap();
@@ -502,6 +502,16 @@ mod tests {
             Err(ObjectHashMismatch)
         );
         assert_eq!(wrong_oid.state(), UploadState::Aborted);
+    }
+
+    #[test]
+    fn zero_generation_cannot_start_multipart_staging() {
+        let mut invalid = access();
+        invalid.current.as_mut().unwrap().generation = Generation(0);
+        assert_eq!(
+            MultipartUpload::new(ID, invalid, ABC, 3, MIN_PART_BYTES, 10).err(),
+            Some(AuthorityLost)
+        );
     }
 
     #[test]

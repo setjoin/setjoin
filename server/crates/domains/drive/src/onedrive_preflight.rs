@@ -340,7 +340,7 @@ fn inventory<'a>(
             desktop_visible, ..
         } = file.state
         {
-            if !live_paths.insert(file.path) {
+            if !live_paths.insert(file.path.to_lowercase()) {
                 return Err(PreflightError::PathCollision);
             }
             if desktop_visible {
@@ -697,6 +697,27 @@ mod tests {
             ]),
             Err(PathCollision)
         );
+    }
+
+    #[test]
+    fn live_paths_collide_across_case_variants_but_keep_original_spelling() {
+        for path in ["/Project/TEAM/Budget.xlsx", "/Project/Team"] {
+            let other = CloudFile {
+                object_id: "01B",
+                path,
+                ..FILE
+            };
+            assert_eq!(scan(&[FILE, other]), Err(PathCollision));
+            let files = [
+                CloudFile {
+                    state: SourceState::Deleted,
+                    ..FILE
+                },
+                other,
+            ];
+            let report = scan(&files).unwrap();
+            assert_eq!(report.cloud["01B"].file.path, path);
+        }
     }
 
     #[test]

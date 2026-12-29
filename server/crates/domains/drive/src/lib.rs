@@ -80,15 +80,17 @@ use setjoin_pg::{CommandOutcome, Row, SqlContract, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
-fn has_file_directory_collision(paths: &std::collections::BTreeSet<&str>) -> bool {
+fn has_file_directory_collision<T: Ord + std::borrow::Borrow<str>>(
+    paths: &std::collections::BTreeSet<T>,
+) -> bool {
     use std::ops::Bound::{Included, Unbounded};
 
     paths.iter().any(|path| {
-        let prefix = format!("{path}/");
+        let prefix = format!("{}/", path.borrow());
         paths
             .range::<str, _>((Included(prefix.as_str()), Unbounded))
             .next()
-            .is_some_and(|candidate| candidate.starts_with(prefix.as_str()))
+            .is_some_and(|candidate| candidate.borrow().starts_with(prefix.as_str()))
     })
 }
 
