@@ -1,5 +1,6 @@
 import type { DriveVersion } from '$lib/drive/api';
 import type { Locale } from '$lib/i18n';
+import { uniqueRelationshipIds } from '../compatibility';
 
 // The native open receipt carries no verified macro-to-action mapping.
 // Neither package metadata nor URL parameters can establish native_action_equivalent.
@@ -95,7 +96,7 @@ const packageLinks: Record<string, string> = {
 };
 
 function supportedRelationships(root: Element, names: readonly string[], main: boolean) {
-	if (root.namespaceURI !== relationships || root.localName !== 'Relationships') return false;
+	if (root.namespaceURI !== relationships || root.localName !== 'Relationships' || !uniqueRelationshipIds(root.children)) return false;
 	let documents = 0;
 	for (const rel of Array.from(root.children)) {
 		if (rel.namespaceURI !== relationships || rel.localName !== 'Relationship'

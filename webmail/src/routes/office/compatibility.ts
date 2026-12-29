@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { listVersions } from '$lib/drive/api';
 import type { Locale } from '$lib/i18n';
 import { OfficeApiError, type OpenVersion } from '$lib/office/nativeOfficeApi';
@@ -27,6 +28,16 @@ export async function readProtection(pin: OpenVersion, signal: AbortSignal): Pro
 	if (flags.includes(true)) return 'protected';
 	if (pin.family === 'xlsx' && row.branchId !== null) return 'unknown';
 	return flags.every(flag => flag === false) ? 'clear' : 'unknown';
+}
+
+export function uniqueRelationshipIds(links: Iterable<Element>) {
+	const ids = new SvelteSet<string>();
+	for (const link of links) {
+		const id = link.getAttribute('Id');
+		if (!id || /\s/.test(id) || ids.has(id)) return false;
+		ids.add(id);
+	}
+	return true;
 }
 
 // Verify only the bounded XML bytes actually read by the preview.

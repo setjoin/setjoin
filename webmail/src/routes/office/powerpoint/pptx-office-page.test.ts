@@ -50,16 +50,17 @@ function slideXml(shapes: string, attrs = '', extra = '') {
 }
 
 // File order deliberately differs from presentation order.
-function deckZip(first: string, second: string, third: string, linkAttribute = '') {
+function deckZip(first: string, second: string, third: string, { linkAttribute = '', extraLink = '', lastId = '256' } = {}) {
 	const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 	return officeZip({
 		'ppt/presentation.xml': `<p:presentation xmlns:p="${ppt}" xmlns:r="${r}"><p:sldIdLst>
-			<p:sldId id="258" r:id="c"/><p:sldId id="257" r:id="b"/><p:sldId id="256" r:id="a"/>
+			<p:sldId id="258" r:id="c"/><p:sldId id="257" r:id="b"/><p:sldId id="${lastId}" r:id="a"/>
 		</p:sldIdLst></p:presentation>`,
 		'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 			<Relationship Id="a" Type="${r}/slide" Target="slides/slide1.xml"/>
 			<Relationship Id="b" Type="${r}/slide" Target="slides/slide2.xml"/>
 			<Relationship Id="c" Type="${r}/slide" Target="slides/slide3.xml" ${linkAttribute}/>
+			${extraLink}
 		</Relationships>`,
 		'ppt/slides/slide1.xml': third,
 		'ppt/slides/slide2.xml': second,
@@ -198,7 +199,7 @@ describe('/office/powerpoint', () => {
 	it.each(['xmlns="urn:example"', 'TargetMode="unknown"'])(
 		'withholds slide text for an invalid slide relationship with %s', async attribute => {
 			const slide = slideXml('<p:sp><p:txBody><a:p><a:r><a:t>Unlinked text</a:t></a:r></a:p></p:txBody></p:sp>');
-			const contentBase64 = deckZip(slide, slideXml(''), slideXml(''), attribute);
+			const contentBase64 = deckZip(slide, slideXml(''), slideXml(''), { linkAttribute: attribute });
 			vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
 			const { container } = render(PowerPoint);
 			expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
@@ -206,6 +207,23 @@ describe('/office/powerpoint', () => {
 			expect(container).not.toHaveTextContent('Unlinked text');
 		}
 	);
+
+	it('withholds the deck when a non-slide relationship reuses a slide ID', async () => {
+		const link = '<Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>';
+		const contentBase64 = deckZip(slideXml(''), slideXml(''), slideXml(''), { extraLink: link });
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		render(PowerPoint);
+		expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
+		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
+	});
+
+	it.each(['255', '2147483648', '257'])('rejects slide ID %s outside the range or reused from a hidden slide', async lastId => {
+		const contentBase64 = deckZip(slideXml(''), slideXml('', 'show="0"'), slideXml(''), { lastId });
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		render(PowerPoint);
+		expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
+		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
+	});
 
 	it('previews visible slide text in deck order and exports the pinned PDF', async () => {
 		const { container } = render(PowerPoint);
