@@ -22,6 +22,23 @@ pub enum Action<'a> {
     MarkRead,
 }
 
+fn valid_address_literal(inner: &str) -> bool {
+    // RFC 5321 §4.1.3 permits one to three decimal digits per IPv4 octet.
+    match inner.split_once(':') {
+        None => {
+            inner.split('.').count() == 4
+                && inner.split('.').all(|part| {
+                    part.len() <= 3
+                        && part.bytes().all(|b| b.is_ascii_digit())
+                        && part.parse::<u8>().is_ok()
+                })
+        }
+        Some((tag, value)) => {
+            tag.eq_ignore_ascii_case("IPv6") && value.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+    }
+}
+
 fn valid_forward_parts(user: &str, domain: &str) -> bool {
     let dot_atom = |part: &str| {
         !part.contains(['"', '\\', '[', ']', '(', ')', '<', '>', ':'])
@@ -38,8 +55,17 @@ fn valid_forward_parts(user: &str, domain: &str) -> bool {
         return false;
     }
     match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        Some(inner) => !inner.is_empty() && !inner.contains(['[', ']', '\\']),
-        None => dot_atom(domain),
+        Some(inner) => valid_address_literal(inner),
+        None => domain.split('.').all(|label| {
+            // RFC 5321 §4.1.2. The DNS octet limit applies to the ASCII form.
+            !label.is_empty()
+                && (!label.is_ascii() || label.len() <= 63)
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-')
+        }),
     }
 }
 

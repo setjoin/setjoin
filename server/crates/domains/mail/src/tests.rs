@@ -342,6 +342,7 @@ fn forwarding_enforces_smtp_octet_limits_on_save_and_reload() -> Result<(), Erro
 
 #[test]
 fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Error> {
+    let oversized_label = format!("team@{}.test", "a".repeat(64));
     for address in [
         "@example.test",
         "team@",
@@ -351,6 +352,11 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
         "team@.example.test",
         "team@example..test",
         "team@example.test.",
+        "team@-example.test",
+        "team@mail.example-.test",
+        "team@bad_name.test",
+        "team@example.test/path",
+        oversized_label.as_str(),
         "\"team@example.test",
         "team\"@example.test",
         "\"te\"am\"@example.test",
@@ -360,6 +366,12 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
         "team@example.test]",
         "team@[]",
         "team@[[example.test]]",
+        "team@[example.test]",
+        "team@[192.0.2.256]",
+        "team@[2001:db8::1]",
+        "team@[IPv6:2001:db8:::1]",
+        "team@[IPv6:]",
+        "team@[unknown:value]",
     ] {
         let actions = [Action::ForwardTo(address)];
         let draft = Row {
@@ -384,8 +396,11 @@ fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Er
             icon: "Forward",
             actions: &[
                 Action::ForwardTo("team.mail@example.test"),
+                Action::ForwardTo("team_name+alerts@mail-2.example.test"),
+                Action::ForwardTo("team@bücher.test"),
                 Action::ForwardTo("\"team..mail\"@example.test"),
                 Action::ForwardTo("\"te\\\"am\"@example.test"),
+                Action::ForwardTo("team@[192.0.2.1]"),
                 Action::ForwardTo("team@[IPv6:2001:db8::1]"),
             ],
         },
