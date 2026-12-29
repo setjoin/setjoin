@@ -172,6 +172,7 @@
 	}
 </script>
 
+{#key accountId}
 <section class="planner" aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">
@@ -270,6 +271,7 @@
 		</div>
 	{/if}
 </section>
+{/key}
 
 <style>
 	.planner {
