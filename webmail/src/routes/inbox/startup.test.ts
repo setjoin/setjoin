@@ -215,6 +215,50 @@ it('releases the personal list while the initial shared mailbox work lookup is s
 	expect(route.messageList.mock.lastCall?.[0].loading).toBe(false);
 });
 
+it('publishes shared work for all loaded threads only after the last batch arrives', async () => {
+	route.url += '?mbx=shared';
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.mailWork).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const list = route.messageList.mock.lastCall?.[0];
+	const ids = Array.from({ length: 257 }, (_, i) => String(i + 1));
+	store.threadList = ids.map(id => ({ id, emails: [] }));
+	const first = { threadId: '1' };
+	const last = { threadId: '257' };
+	let finish!: () => void;
+	route.mailWork.mockResolvedValueOnce({ list: [first] }).mockReturnValueOnce(new Promise(resolve => {
+		finish = () => resolve({ list: [last] });
+	}));
+	await list.actions.onLoadMore();
+	await tick();
+	expect(route.mailWork.mock.calls.slice(1)).toEqual([
+		['shared', ids.slice(0, 256)],
+		['shared', ['257']],
+	]);
+	expect(list.workByThread).toEqual({});
+	finish();
+	await vi.waitFor(() => expect(list.workByThread).toEqual({ '1': first, '257': last }));
+});
+
+it('stops a paged work lookup when the shared mailbox changes', async () => {
+	route.url += '?mbx=shared';
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.mailWork).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	store.threadList = Array.from({ length: 257 }, (_, i) => ({ id: String(i + 1), emails: [] }));
+	let finish!: () => void;
+	route.mailWork.mockReturnValueOnce(new Promise(resolve => {
+		finish = () => resolve({ list: [{ threadId: '1' }] });
+	}));
+	await route.messageList.mock.lastCall?.[0].actions.onLoadMore();
+	expect(route.mailWork).toHaveBeenCalledTimes(2);
+	route.navigate('https://example.test/inbox');
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledWith(null, expect.anything()));
+	finish();
+	await tick();
+	expect(route.mailWork).toHaveBeenCalledTimes(2);
+});
+
 it.each(['bundle', 'row', 'failed bundle'])('respects a newer %s selection when a newsletter lookup resolves late', async source => {
 	inbox = mount(Inbox, { target });
 	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));

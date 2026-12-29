@@ -210,17 +210,22 @@
 			mailWorkFilter = 'all';
 			return;
 		}
-		const ids = store.threadList.map((thread) => thread.id).slice(0, 256);
-		if (ids.length === 0) {
-			mailWorkByThread = {};
-			return;
-		}
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && !signal.aborted && !store.accessRevoked &&
+			epoch === mailWorkLoadEpoch && accountId === mbxParam && accountId === store.accountOverride;
+		if (!current()) return;
+		const ids = store.threadList.map((thread) => thread.id);
+		const items: MailWorkItem[] = [];
+		const batchSize = 256;
 		try {
-			const projection = await mailWorkGet(accountId, ids);
-			if (!mountedLogin() || epoch !== mailWorkLoadEpoch || accountId !== mbxParam) return;
-			mailWorkByThread = Object.fromEntries(projection.list.map((item) => [item.threadId, item]));
+			for (let offset = 0; offset < ids.length; offset += batchSize) {
+				const projection = await mailWorkGet(accountId, ids.slice(offset, offset + batchSize));
+				if (!current()) return;
+				items.push(...projection.list);
+			}
+			mailWorkByThread = Object.fromEntries(items.map((item) => [item.threadId, item]));
 		} catch {
-			if (mountedLogin() && epoch === mailWorkLoadEpoch && accountId === mbxParam) mailWorkByThread = {};
+			if (current()) mailWorkByThread = {};
 		}
 	}
 
