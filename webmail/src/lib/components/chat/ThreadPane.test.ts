@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import ThreadPane from './ThreadPane.svelte';
 import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
+import { reset as endLogin } from '$lib/stores/auth';
 import type { ChatMessage } from '$lib/chat/api';
 
 const threadMessages = vi.fn();
@@ -16,6 +17,7 @@ vi.mock('$lib/chat/api', async () => {
 	return {
 		...actual,
 		threadMessages: (...a: unknown[]) => threadMessages(...a),
+		sendTyping: vi.fn().mockResolvedValue(undefined),
 		listScheduled: (...a: unknown[]) => listScheduled(...a),
 	};
 });
@@ -58,6 +60,22 @@ afterEach(() => {
 });
 
 describe('ThreadPane', () => {
+	it('drops the draft and late thread response when a login ends with the same channel and parent IDs', async () => {
+		const first = Promise.withResolvers<StoreMessage[]>();
+		threadMessages.mockReturnValueOnce(first.promise);
+		render(ThreadPane, { parentId: 1, channelId: 1, onClose: vi.fn() });
+		await fireEvent.input(screen.getByTestId('composer-input'), { target: { value: 'private draft' } });
+		expect(threadMessages).toHaveBeenCalledExactlyOnceWith(1);
+		endLogin();
+		await tick();
+		first.resolve([msg({ body: 'late reply', messageId: 2, parentMessageId: 1 })]);
+		await first.promise;
+		await tick();
+		expect(threadMessages).toHaveBeenCalledTimes(1);
+		expect(screen.queryByText('late reply')).toBeNull();
+		expect(screen.getByTestId('composer-input')).toHaveValue('');
+	});
+
 	it('drops the prior seed immediately and ignores late replies after switching threads', async () => {
 		const pending = Promise.withResolvers<StoreMessage[]>();
 		threadMessages.mockResolvedValueOnce([msg({ body: 'first root' })])

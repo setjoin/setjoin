@@ -193,9 +193,13 @@
 	}
 
 	function jumpToBottom(): void {
+		const revision = historyRevision;
 		chatStore.setAtBottom(true);
 		void tick().then(() => {
-			if (containerEl) containerEl.scrollTop = containerEl.scrollHeight;
+			if (!containerEl || revision !== historyRevision) return;
+			containerEl.scrollTop = containerEl.scrollHeight;
+			// A resized viewport may already fit the list and emit no scroll event.
+			markReadIfEligible();
 		});
 	}
 

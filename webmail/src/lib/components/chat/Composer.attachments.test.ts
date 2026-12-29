@@ -6,6 +6,7 @@ import { chatStore, pendingKey } from '$lib/chat/store.svelte';
 import * as drive from '$lib/drive/api';
 import * as upload from '$lib/drive/upload';
 import Composer from './Composer.svelte';
+import MessageRow from './MessageRow.svelte';
 
 const thread = { channelId: 1, parentId: 9 };
 const key = pendingKey(thread.channelId, thread.parentId);
@@ -178,6 +179,26 @@ it('keeps both recordings and a picked audio file distinct through chip retry, r
 	expect(pending()).toEqual([]);
 });
 
+it('blocks a queued recording and upload retry after the channel becomes a federated room', async () => {
+	const view = render(Composer, thread);
+	await queueClip('clip.webm', 500);
+	vi.mocked(drive.headChunk).mockRejectedValueOnce(new Error('Upload failed'));
+	await attach(pdf());
+	await screen.findByLabelText('Retry report.pdf');
+	await fireEvent.input(input(), { target: { value: 'Draft' } });
+	await view.rerender({ noAttachments: true });
+	expect(screen.queryByLabelText('Retry report.pdf')).toBeNull();
+	expect(send()).toBeDisabled();
+	await fireEvent.keyDown(input(), { key: 'Enter' });
+	expect(api.sendMessage).not.toHaveBeenCalled();
+	expect(input()).toHaveValue('Draft');
+	await fireEvent.click(screen.getByLabelText('Remove clip.webm'));
+	await fireEvent.click(screen.getByLabelText('Remove report.pdf'));
+	await fireEvent.click(send());
+	await expectReceipt(1);
+	expect(api.sendMessage).toHaveBeenCalledExactlyOnceWith(1, 'Draft', 9, [], null, [], undefined, undefined);
+});
+
 it('allows one text-only send after Drive turns off with a failed recording and a ready PDF', async () => {
 	vi.mocked(drive.headChunk).mockRejectedValueOnce(new Error('Upload failed'));
 	const view = render(Composer, thread);
@@ -264,7 +285,20 @@ it('keeps an ordinary rejected submit on its own retryable timeline row', async 
 		msgType: 'text', body: 'Report attached', pendingAttachmentPayload: [{ name: 'report.pdf' }],
 	});
 	expect(pending()).toEqual([]);
-	await chatStore.retry(failed.clientId!);
+	const row = render(MessageRow, {
+		channelId: 1, message: failed, isMine: true, canModerate: false, showHeader: true, authorName: 'Me',
+	});
+	const retry = screen.getByLabelText('Retry');
+	await refreshAttachments(false);
+	expect(retry).toBeDisabled();
+	await refreshAttachments(true);
+	await row.rerender({ isFederatedRoom: true });
+	expect(retry).toBeDisabled();
+	await fireEvent.click(retry);
+	expect(api.sendMessage).toHaveBeenCalledTimes(1);
+	await row.rerender({ isFederatedRoom: false });
+	expect(retry).toBeEnabled();
+	await fireEvent.click(retry);
 	await expectReceipt(1);
 	expect(vi.mocked(api.sendMessage).mock.calls[1]).toEqual(vi.mocked(api.sendMessage).mock.calls[0]);
 	expect(drive.headChunk).toHaveBeenCalledTimes(1);

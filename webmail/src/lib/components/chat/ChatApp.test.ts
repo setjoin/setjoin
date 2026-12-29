@@ -24,6 +24,7 @@ const joinChannel = vi.fn();
 const openDM = vi.fn();
 const openFederatedDM = vi.fn();
 const listMessages = vi.fn();
+const threadMessages = vi.fn();
 const sinceMessages = vi.fn();
 // A3 QoL Task 15: Composer's onMount now calls chatStore.loadScheduled() (the
 // "N scheduled" chip), which reaches this route whenever ChatApp mounts a
@@ -48,8 +49,10 @@ vi.mock('$lib/chat/api', async () => {
 		openDM: (...a: unknown[]) => openDM(...a),
 		openFederatedDM: (...a: unknown[]) => openFederatedDM(...a),
 		listMessages: (...a: unknown[]) => listMessages(...a),
+		threadMessages: (...a: unknown[]) => threadMessages(...a),
 		sinceMessages: (...a: unknown[]) => sinceMessages(...a),
 		listScheduled: (...a: unknown[]) => listScheduled(...a),
+		sendTyping: vi.fn().mockResolvedValue(undefined),
 		getFederationRoomRoster: (...a: unknown[]) => getFederationRoomRoster(...a),
 	};
 });
@@ -786,6 +789,54 @@ describe('ChatApp', () => {
 		await waitFor(() => expect(listMembers).toHaveBeenCalledWith(1, { signal: expect.any(AbortSignal), stillCurrent: expect.any(Function) }));
 		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
 		expect(screen.queryByText('Select a conversation')).toBeNull();
+	});
+
+	it('keeps the next draft and the send lock through a same-channel metadata refresh', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof chatStore.send>>>();
+		const send = vi.spyOn(chatStore, 'send').mockReturnValue(receipt.promise);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		const input = await screen.findByTestId('composer-input');
+		await fireEvent.input(input, { target: { value: 'first' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(send).toHaveBeenCalledExactlyOnceWith('first', null, [], null);
+		await fireEvent.input(input, { target: { value: 'next' } });
+		chatStore.conversations = [conv({ name: 'renamed' })];
+		await screen.findAllByText('renamed');
+		expect(input).toHaveValue('next');
+		expect(screen.getByLabelText('Send')).toBeDisabled();
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(send).toHaveBeenCalledOnce();
+		receipt.reject(new Error('No receipt'));
+		await waitFor(() => expect(screen.getByLabelText('Send')).toBeEnabled());
+		expect(screen.getByTestId('composer-input')).toHaveValue('next');
+	});
+
+	it('keeps an inline edit on a thread-only reply when conversation metadata refreshes', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const root = {
+			messageId: 1, channelId: 1, seq: 1, authorId: 43, authorExternal: false, authorRemoved: false,
+			parentMessageId: null, msgType: 'text', broadcast: null, body: 'root', editedAt: null,
+			deletedAt: null, createdAt: '2026-07-20T00:00:00Z', reactions: [], mentionsMe: false,
+			replyCount: 1, lastReplyAt: null,
+		};
+		listMessages.mockResolvedValueOnce([root]);
+		threadMessages.mockResolvedValue([root, {
+			...root, messageId: 2, seq: 2, parentMessageId: 1, authorId: 42, body: 'reply', replyCount: 0,
+		}]);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await fireEvent.click(await screen.findByLabelText('Reply in thread'));
+		const reply = within(await screen.findByTestId('msg-2'));
+		await fireEvent.click(reply.getByLabelText('More actions'));
+		await fireEvent.click(reply.getByText('Edit'));
+		await fireEvent.input(reply.getByRole('textbox'), { target: { value: 'unfinished' } });
+		chatStore.conversations = [conv({ name: 'renamed' })];
+		await screen.findAllByText('renamed');
+		expect(threadMessages).toHaveBeenCalledExactlyOnceWith(1);
+		expect(within(screen.getByTestId('msg-2')).getByRole('textbox')).toHaveValue('unfinished');
 	});
 
 	// grill Q5: a DM's header offers "Add people…"; a channel's never does.
