@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 export type StatementFormat = 'CSV' | 'OFX' | 'CAMT';
 export type StatementError = 'empty' | 'limit' | 'structure' | 'date' | 'amount' | 'currency' | 'duplicate';
 
@@ -15,7 +17,7 @@ export type StatementResult =
 	| { ok: false; error: StatementError; row?: number };
 
 const maxRows = 250;
-const currencies = new Set(Intl.supportedValuesOf('currency'));
+const currencies = new SvelteSet(Intl.supportedValuesOf('currency'));
 
 export function fractionDigits(currency: string): number {
 	return new Intl.NumberFormat(undefined, { style: 'currency', currency })
@@ -25,7 +27,7 @@ export function fractionDigits(currency: string): number {
 export function validDate(date: string): boolean {
 	if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
 	const day = Date.parse(date);
-	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === date;
+	return Number.isFinite(day) && new SvelteDate(day).toISOString().slice(0, 10) === date;
 }
 
 export function validId(id: string): boolean {
@@ -78,13 +80,15 @@ function csvRows(source: string): string[][] {
 			}
 		} else if (char === ',' || char === '\n' || char === '\r') {
 			row.push(field.trim());
+			if (char !== ',') {
+				// A quoted empty field is a record and must pass the column count check.
+				if (closed || row.length > 1 || row[0]) rows.push(row);
+				if (rows.length > maxRows + 1) throw new InvalidStatement('limit');
+				row = [];
+				if (char === '\r' && source[i + 1] === '\n') i++;
+			}
 			field = '';
 			closed = false;
-			if (char === ',') continue;
-			if (row.length > 1 || row[0]) rows.push(row);
-			if (rows.length > maxRows + 1) throw new InvalidStatement('limit');
-			row = [];
-			if (char === '\r' && source[i + 1] === '\n') i++;
 		} else if (closed || (char === '"' && field)) {
 			throw new InvalidStatement('structure', rows.length);
 		} else if (char === '"') quoted = true;
@@ -94,21 +98,30 @@ function csvRows(source: string): string[][] {
 	return rows;
 }
 
+const formulaPrefix = /^[\s\p{Cc}\p{Cf}]*[=+@-]/u;
+
 function csv(source: string) {
 	const [header, ...records] = csvRows(source);
 	if (!header) throw new InvalidStatement('structure');
 	const names = header.map(name => name.toLowerCase());
 	const required = ['id', 'date', 'amount', 'currency'];
-	if (new Set(names).size !== names.length || required.some(key => !names.includes(key))
+	if (new SvelteSet(names).size !== names.length || required.some(key => !names.includes(key))
 		|| names.some(name => ![...required, 'reference', 'description'].includes(name))) {
 		throw new InvalidStatement('structure');
 	}
 	const rows = records.map((fields, index) => {
 		if (fields.length !== names.length) throw new InvalidStatement('structure', index + 1);
 		const get = (name: string) => fields[names.indexOf(name)] ?? '';
+		const id = get('id');
+		const reference = get('reference');
+		const description = get('description');
+		// Escaping a key could change which transaction matches. Only escape free text.
+		if (formulaPrefix.test(id) || formulaPrefix.test(reference)) {
+			throw new InvalidStatement('structure', index + 1);
+		}
 		return {
-			id: get('id'), date: get('date'), amount: get('amount'), currency: get('currency'),
-			reference: get('reference'), description: get('description')
+			id, date: get('date'), amount: get('amount'), currency: get('currency'), reference,
+			description: formulaPrefix.test(description) ? "'" + description : description
 		};
 	});
 	return { rows, accountId: '' };
@@ -227,7 +240,7 @@ export function parseStatement(format: StatementFormat, input: string): Statemen
 	try {
 		const { rows, accountId } = { CSV: csv, CAMT: camt, OFX: ofx }[format](source);
 		if (!rows.length) throw new InvalidStatement('empty');
-		const ids = new Set<string>();
+		const ids = new SvelteSet<string>();
 		const lines = rows.map(({ amount, ...line }, index) => {
 			const row = index + 1;
 			if (!validId(line.id) || line.reference.length > 256 || line.description.length > 1024) {

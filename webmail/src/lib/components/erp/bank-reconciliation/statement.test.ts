@@ -32,6 +32,54 @@ describe('statement parser', () => {
 		expect(result.ok && result.lines.map(line => line.amountMinor)).toEqual([115n, 15n, -1005n]);
 	});
 
+	it('escapes CSV descriptions after unquoting without changing signed amounts or quoted keys', () => {
+		const text = [
+			csv + ',reference,description',
+			'"A,1",2026-01-01,"-0.010",USD,"R,1"," \t=SUM(1,2)"',
+			'B,2026-01-02,+1.000,JPY,,+2+3',
+			'C,2026-01-03,-0.001,KWD,,-1+2',
+			'D,2026-01-04,1,EUR,,"\u200B @SUM(1)"',
+			"E,2026-01-05,2,EUR,,'=1+2"
+		].join('\r\n');
+		const result = parseStatement('CSV', text);
+		expect(result.ok && result.lines.map(({ id, reference, description, amountMinor }) =>
+			[id, reference, description, amountMinor])).toEqual([
+			['A,1', 'R,1', "'=SUM(1,2)", -1n],
+			['B', '', "'+2+3", 1n],
+			['C', '', "'-1+2", -1n],
+			['D', '', "'\u200B @SUM(1)", 100n],
+			['E', '', "'=1+2", 200n]
+		]);
+	});
+
+	it.each([
+		['"=SUM(1,2)",2026-01-02,1,USD,R2', 'structure'],
+		['B,2026-01-02,1,USD,"\t@SUM(1)"', 'structure'],
+		['B,2026-01-02,1,USD,R,2', 'structure'],
+		['B;2026-01-02;1;USD;R2', 'structure'],
+		['B,2026-01-02,1,USD,"R2"x', 'structure'],
+		['""', 'structure'],
+		['B,2026-01-02,"1,25",USD,R2', 'amount'],
+		['B,2026-01-02,"1,000.00",USD,R2', 'amount'],
+		['B,2026-01-02,(1.25),USD,R2', 'amount'],
+		['B,2026-01-02,1.25-,USD,R2', 'amount'],
+		['B,2026-01-02,--1.25,USD,R2', 'amount'],
+		['B,2026-01-02,-1+2,USD,R2', 'amount'],
+		['B,2026-01-02,-0.000,USD,R2', 'amount'],
+		['B,2026-01-02,-1.001,USD,R2', 'amount'],
+		['B,2026-01-02,1,usd,R2', 'currency']
+	])('rejects the entire CSV at the invalid second movement %#', (invalid, error) => {
+		const text = [
+			csv + ',reference', 'A,2026-01-01,1,USD,"R,1"', '', invalid, 'C,2026-01-03,3,USD,R3'
+		].join('\r\n');
+		expect(parseStatement('CSV', text)).toStrictEqual({ ok: false, error, row: 2 });
+	});
+
+	it('rejects a description that would exceed its limit after formula escaping', () => {
+		const text = csv + ',description\nA,2026-01-01,1,USD,=' + '1'.repeat(1023);
+		expect(parseStatement('CSV', text)).toStrictEqual({ ok: false, error: 'structure', row: 1 });
+	});
+
 	it('applies the import bound to significant minor units', () => {
 		expect(parseStatement('CSV', csv + '\nA,2026-01-01,-009999999999999.990,USD'))
 			.toMatchObject({ ok: true, lines: [{ amountMinor: -999_999_999_999_999n }] });
