@@ -58,6 +58,15 @@ describe('Non-escalating delegate review', () => {
 		expect(check({})).toMatchObject({ guard: 'matched', readyForReview: true });
 	});
 
+	it('blocks a placeholder trustee hash even when the delegate mapping agrees', () => {
+		const trusteeHash = '0'.repeat(64);
+		const fullAccess = { ...mailbox.fullAccess, items: [trusteeHash] };
+		expect(check({
+			estate: { ...estate, mailbox: { ...mailbox, fullAccess } },
+			delegates: [{ ...reader, trusteeHash }, sender]
+		})).toMatchObject({ guard: 'invalidRows', readyForReview: false });
+	});
+
 	it('combines explicit grants for a single trustee independent of order', () => {
 		const linked = {
 			...mailbox, recipientTypeDetails: 'LinkedMailbox', grantSendOnBehalfTo: mailbox.sendAs
@@ -129,6 +138,12 @@ describe('Persisted write fence', () => {
 			const invalid = { ...persistedFence, ...delta };
 			expect(check({ expectedFence: invalid, persistedFence: invalid }).fence).toBe('unverified');
 		}
+	});
+
+	it.each(['checkpointSha256', 'propertiesSha256'] as const)('blocks matching placeholder %s values', key => {
+		const invalid = { ...persistedFence, [key]: '0'.repeat(64) };
+		expect(check({ expectedFence: invalid, persistedFence: invalid }))
+			.toMatchObject({ fence: 'unverified', readyForReview: false, fenceEpoch: undefined, authorityEpoch: undefined });
 	});
 
 	it.each(['cutover', 'targetFrozen', 'rolledBack'] as const)('shows %s without allowing freeze review', (phase) => {

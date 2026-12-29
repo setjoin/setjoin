@@ -252,6 +252,19 @@ describe('inventory live stock moves', () => {
 		expect(screen.getByRole('button', action)).toBeEnabled();
 	});
 
+	it.each(['qtyMilli', 'unitCostMinor'] as const)('withholds moves with an inexact numeric %s', async field => {
+		const data = inventory();
+		const { container, rerender } = render(Page, { props: { data } });
+		for (const value of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+			await rerender({ data: refresh(data, { [field]: value }) });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(container).not.toHaveTextContent(request.referenceKey);
+		}
+		await rerender({ data: refresh(data, { [field]: 9007199254740992n }) });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
 	it.each(['qtyMilli', 'unitCostMinor'] as const)('distinguishes adjacent large bigint values for %s', async field => {
 		const data = inventory();
 		const post = data.liveClient.stockMovePost.mockResolvedValueOnce('81234');

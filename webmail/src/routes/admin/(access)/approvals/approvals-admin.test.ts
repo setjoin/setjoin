@@ -375,7 +375,8 @@ describe('approvals admin page', () => {
 			const userId = editor.getByRole('spinbutton', { name: 'User ID' });
 			expect(userId).toBeRequired();
 			expect(save).toBeDisabled();
-			for (const id of ['-1', '2.5', '9007199254740992']) {
+			const invalidIds = ['-1', '2.5', '9007199254740992', '1.0000000000000001', '1e2'];
+			for (const id of invalidIds) {
 				await fireEvent.input(userId, { target: { value: id } });
 				expect(save).toBeDisabled();
 			}
@@ -386,6 +387,10 @@ describe('approvals admin page', () => {
 				const reference = editor.getByRole('spinbutton', { name: kind });
 				expect(reference).toBeRequired();
 				expect(save).toBeDisabled();
+				for (const id of invalidIds) {
+					await fireEvent.input(reference, { target: { value: id } });
+					expect(save).toBeDisabled();
+				}
 				await fireEvent.input(reference, { target: { value: '5' } });
 				expect(save).toBeEnabled();
 			}

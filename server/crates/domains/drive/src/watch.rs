@@ -30,12 +30,11 @@ enum Event {
 fn event(payload: &str) -> Option<(i64, Event)> {
     let value = setjoin_contracts::json::parse_json::<Value>(payload.as_bytes()).ok()?;
     let fields = value.as_object()?;
-    let space = fields.get("spaceId")?.as_i64()?;
+    let positive = |key: &str| fields.get(key)?.as_i64().filter(|id| *id > 0);
+    let space = positive("spaceId")?;
     let event = match fields.len() {
-        2 => Event::Change(fields.get("seq")?.as_i64()?),
-        3 if fields.get("kind")?.as_str()? == "lock" => {
-            Event::Lock(fields.get("nodeId")?.as_i64()?)
-        }
+        2 => Event::Change(positive("seq")?),
+        3 if fields.get("kind")?.as_str()? == "lock" => Event::Lock(positive("nodeId")?),
         _ => return None,
     };
     Some((space, event))
@@ -197,6 +196,28 @@ impl DriveWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_events_require_positive_ids_and_sequences_before_lookup() {
+        for invalid in [0, -1, i64::MIN] {
+            for payload in [
+                serde_json::json!({"spaceId": invalid, "seq": 1}),
+                serde_json::json!({"spaceId": 1, "seq": invalid}),
+                serde_json::json!({"spaceId": invalid, "kind": "lock", "nodeId": 1}),
+                serde_json::json!({"spaceId": 1, "kind": "lock", "nodeId": invalid}),
+            ] {
+                assert!(event(&payload.to_string()).is_none());
+            }
+        }
+        assert!(matches!(
+            event(r#"{"spaceId":1,"seq":1}"#),
+            Some((1, Event::Change(1)))
+        ));
+        assert!(matches!(
+            event(r#"{"spaceId":1,"kind":"lock","nodeId":1}"#),
+            Some((1, Event::Lock(1)))
+        ));
+    }
 
     #[tokio::test]
     async fn failed_lock_notification_does_not_suppress_the_next_event() -> Result<(), Error> {

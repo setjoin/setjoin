@@ -111,7 +111,8 @@
 		const send = subscriptionTransition;
 		if (!send || !request || !controller || (status !== 'idle' && status !== 'error')) return;
 		const key = context;
-		const { signal } = controller;
+		const current = controller;
+		const { signal } = current;
 		const stillCurrent = () => !signal.aborted && send === subscriptionTransition && key === context;
 		status = 'pending';
 		try {
@@ -122,6 +123,7 @@
 			// The transport can reject before the V033 client receives a problem response.
 			const failure = error instanceof V033ProblemError ? error.problem : error;
 			status = isAccessDenied(failure) ? 'stale' : 'error';
+			if (status === 'stale') current.abort();
 		}
 	}
 </script>

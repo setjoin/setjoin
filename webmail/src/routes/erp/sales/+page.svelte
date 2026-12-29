@@ -51,10 +51,14 @@
 	let { data = { enabled: false } }: { data?: SalesData } = $props();
 	const enabled = $derived(routeEnabled(data));
 	const title = $derived(copy[$locale].modules.sales[0]);
-	const available = $derived(enabled && !own(data, 'revoked'));
+	const available = $derived(enabled && (own(data, 'revoked') === false || !Object.hasOwn(data, 'revoked')));
 	const client = $derived(available ? own(data, 'liveClient') : undefined);
 	const salesOrderConfirm = $derived(own(client, 'salesOrderConfirm'));
-	const company = $derived(enabled ? own(data, 'activeCompanyId') : undefined);
+	const company = $derived.by(() => {
+		if (!enabled) return undefined;
+		const id = own(data, 'activeCompanyId');
+		return id === undefined && Object.hasOwn(data, 'activeCompanyId') ? null : id;
+	});
 	let companyRequired = $state(false);
 	$effect.pre(() => {
 		if (company !== undefined) companyRequired = true;
@@ -66,7 +70,7 @@
 		if (company === null || company === '' || (companyRequired && company === undefined)) return {};
 		// A cleared snapshot must not resurrect older, individually supplied previews.
 		const supplied = own(data, 'snapshot');
-		const source = supplied === undefined ? data : supplied;
+		const source = supplied === undefined && !Object.hasOwn(data, 'snapshot') ? data : supplied;
 		if (!source) return {};
 		const pipeline = preview(source, 'pipeline');
 		const quotation = preview(source, 'quotation');

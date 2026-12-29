@@ -398,6 +398,8 @@ fn action(value: &Value) -> Result<Action, LfsError> {
                         | "upgrade"
                         | "keep-alive"
                         | "proxy-connection"
+                        | "proxy-authenticate"
+                        | "proxy-authorization"
                 )
                 || headers.insert(name, text.to_owned()).is_some()
             {
@@ -767,7 +769,15 @@ mod tests {
 
     #[test]
     fn rejects_hop_by_hop_action_headers_case_insensitively() {
-        for name in ["TE", "Trailer", "UpGrade", "Keep-Alive", "Proxy-Connection"] {
+        for name in [
+            "TE",
+            "Trailer",
+            "UpGrade",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Proxy-Authenticate",
+            "pRoXy-Authorization",
+        ] {
             let value = json!({"href":HREF, "header":{(name):"value"}});
             assert!(matches!(action(&value), Err(LfsError::InvalidAction)));
         }
