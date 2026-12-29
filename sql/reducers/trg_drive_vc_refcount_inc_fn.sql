@@ -10,6 +10,26 @@ BEGIN
   IF TG_RELID <> 'public.drive_version_chunks'::regclass OR TG_OP <> 'INSERT' OR TG_WHEN <> 'AFTER' THEN
     RAISE EXCEPTION 'unexpected manifest trigger binding' USING ERRCODE='42501';
   END IF;
+  -- Consume only the authenticated author's live proof for this content
+  -- key, before locking its chunk. Branch merges copy existing content.
+  -- A readable reference or a repeated digest may have no proof to spend.
+  IF NEW.stream='content' AND NULLIF(current_setting('app.current_user_id',true),'') IS NOT NULL THEN
+    DELETE FROM public.drive_upload_authorizations ua
+     USING public.drive_file_versions v
+      JOIN public.drive_nodes n ON n.id=v.file_node_id AND n.space_id=v.space_id
+      JOIN public.drive_spaces s ON s.id=v.space_id
+      JOIN public.drive_acl_generations g ON g.space_id=s.id
+     WHERE v.id=NEW.version_id AND v.merged_from_version_id IS NULL
+       AND NEW.ordinal::bigint*v.chunk_size<v.size_bytes
+       AND v.author_user_id::text=current_setting('app.current_user_id',true)
+       AND ua.user_id=v.author_user_id AND ua.space_id=v.space_id AND ua.target_node_id=v.file_node_id
+       AND ua.scope_key=NEW.scope_key AND ua.sha256=NEW.chunk_sha256
+       AND ua.scope_key=CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END
+       AND s.acl_mode='acl' AND ua.acl_epoch=g.epoch AND ua.expires_at>now()
+       AND n.kind='file' AND n.deleted_at IS NULL AND n.purged_at IS NULL
+       AND NOT public.is_guest_account(ua.user_id)
+       AND public.drive_runtime_has_node_capability(ua.user_id,n.id,'modify_content');
+  END IF;
   UPDATE public.drive_chunks SET ref_count=ref_count+1
    WHERE scope_key=NEW.scope_key AND sha256=NEW.chunk_sha256;
   IF NEW.scope_key='g' AND NEW.stream='content' THEN

@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(21);
+SELECT plan(46);
 UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive','feature.drive_compliance');
 SELECT mk_account('drs-owner') AS mo, mk_account('drs-viewer') AS mv,
        repeat('f2',32) AS sha \gset
@@ -78,5 +78,187 @@ SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid),20::bigint,'replay
 SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id=:sid AND action='version.create'),3::bigint,
   'only the two uploads and accepted restore emit version audit');
 RESET ROLE;
+SELECT ok(NOT EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND space_id=:sid AND target_node_id=:fid AND sha256=:'sha'),
+  'the fixture confirms physical removal of the restored file authorization');
+
+-- A later PUT can bind the exact same bytes. Retrying the earlier restore
+-- must stop at its receipt, leaving both new proofs available for a save.
+SET LOCAL ROLE setjoin_app;
+SELECT drive_chunk_register_bound(:owner,:sid,:fid,:epoch,:'sha',10);
+SELECT drive_file_restore_prepare(:owner,:fid,:'body') AS retry \gset
+SELECT is(:'retry'::jsonb,:'replay'::jsonb,'re-registering bytes leaves the restore receipt unchanged');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND space_id=:sid AND target_node_id=:fid AND acl_epoch=:epoch
+    AND scope_key='s'||:sid AND sha256=:'sha')
+  AND EXISTS (SELECT FROM drive_upload_claims
+  WHERE user_id=:owner AND scope_key='s'||:sid AND sha256=:'sha'),
+  'restore replay preserves the newer binding and claim');
+
+-- A regular space shares claims across files. Until a readable version
+-- exists, neither another editor's proof nor another target suffices.
+SELECT drive_space_create(:owner,'Direct saves','regular') AS space \gset
+SELECT drive_member_grant(:owner,:space,:viewer,'editor');
+SELECT drive_node_create(:owner,:space,NULL,'file','direct.bin') AS file,
+       drive_node_create(:owner,:space,NULL,'file','sibling.bin') AS sibling \gset
+UPDATE drive_spaces SET acl_mode='acl' WHERE id=:space AND owner_user_id=:owner;
+SELECT drive_acl_epoch(:space) AS gen, repeat('a6',32) AS digest, repeat('a7',32) AS spare \gset
+SELECT jsonb_build_array(jsonb_build_object('sha256',:'digest','size',4194304)) AS item \gset
+SELECT format('SELECT drive_file_put_version(%s,%s,%L,8388608,NULL,NULL,%L,NULL,NULL)',
+  :owner,:file,repeat('a8',32),:'item'::jsonb || :'item'::jsonb) AS save \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT drive_chunk_register_bound(:viewer,:space,:file,:gen,:'digest',4194304);
+SELECT throws_ok(:'save','42501',NULL,'a second editor cannot attribute a save to the owner');
+SELECT set_config('app.current_user_id','',true);
+SELECT throws_ok(:'save','42501',NULL,'an empty app actor cannot save');
+SELECT set_config('app.current_user_id',:'owner',true);
+SELECT drive_chunk_register_bound(:owner,:space,:sibling,:gen,:'digest',4194304);
+SELECT throws_ok(:'save','BZ144',NULL,'a shared claim and unrelated proofs cannot prove unreadable bytes');
+SELECT drive_chunk_register_bound(:owner,:space,:file,:gen,:'digest',4194304);
+SELECT drive_chunk_register_bound(:owner,:space,:file,:gen,:'spare',10);
+SELECT ok(current_user='setjoin_app' AND EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:file AND scope_key='g' AND sha256=:'digest'),
+  'the constrained app sees its own live proof before the save');
+WITH removed AS (
+  DELETE FROM drive_upload_authorizations WHERE user_id=:owner AND target_node_id=:file
+    AND scope_key='g' AND sha256=:'digest' RETURNING 1
+) SELECT is(count(*),0::bigint,'the app cannot directly delete even its own proof') FROM removed;
+WITH changed AS (
+  UPDATE drive_upload_authorizations SET acl_epoch=acl_epoch+1 WHERE user_id=:owner
+    AND target_node_id=:file AND scope_key='g' AND sha256=:'digest' RETURNING 1
+) SELECT is(count(*),0::bigint,'the app cannot rewrite its proof') FROM changed;
+SELECT throws_ok(format($q$INSERT INTO drive_upload_authorizations
+  (scope_key,sha256,user_id,space_id,target_node_id,acl_epoch) VALUES ('g',%L,%s,%s,%s,%s)$q$,
+  :'spare',:owner,:space,:sibling,:gen),'42501',NULL,'the app cannot mint a sibling proof');
+RESET ROLE;
+
+-- Model a retained authorization under a different physical key. Fail
+-- after the manifest and quota writes, checking consumption before rollback.
+SELECT drive_chunk_register(:owner,:foreign_sid,:'digest',4194304);
+INSERT INTO drive_upload_authorizations(scope_key,sha256,user_id,space_id,target_node_id,acl_epoch)
+VALUES ('s'||:foreign_sid,:'digest',:owner,:space,:file,:gen);
+CREATE FUNCTION pg_temp.reject_drive_head() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (
+    SELECT FROM public.drive_upload_authorizations ua
+    JOIN public.drive_version_chunks vc ON vc.scope_key=ua.scope_key AND vc.chunk_sha256=ua.sha256
+    WHERE vc.version_id=NEW.head_version_id AND vc.stream='content'
+      AND ua.user_id::text=current_setting('app.current_user_id')
+      AND ua.space_id=NEW.space_id AND ua.target_node_id=NEW.node_id
+  ) THEN
+    RAISE EXCEPTION 'proof still present at head write';
+  END IF;
+  RAISE EXCEPTION 'late head write failure';
+END;
+$$;
+CREATE TRIGGER reject_drive_head AFTER UPDATE OF head_version_id ON drive_files
+  FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_drive_head();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'save','P0001','late head write failure','a late error follows proof consumption');
+RESET ROLE;
+DROP TRIGGER reject_drive_head ON drive_files;
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND space_id=:space AND target_node_id=:file AND acl_epoch=:gen
+    AND scope_key='g' AND sha256=:'digest')
+  AND EXISTS (SELECT FROM drive_upload_claims WHERE user_id=:owner AND scope_key='g' AND sha256=:'digest'),
+  'late failure restores the exact authorization and global claim');
+SELECT ok((SELECT used_bytes=0 FROM drive_spaces WHERE id=:space)
+  AND (SELECT head_version_id IS NULL FROM drive_files WHERE node_id=:file)
+  AND NOT EXISTS (SELECT FROM drive_file_versions WHERE space_id=:space AND file_node_id=:file)
+  AND (SELECT ref_count=0 FROM drive_chunks WHERE scope_key='g' AND sha256=:'digest'),
+  'late failure restores quota, head, versions and chunk references');
+
+SET LOCAL ROLE setjoin_app;
+SELECT lives_ok(:'save','the original proof still permits a repeated digest in one manifest');
+RESET ROLE;
+SELECT ok(NOT EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND space_id=:space AND target_node_id=:file AND scope_key='g' AND sha256=:'digest')
+  AND NOT EXISTS (SELECT FROM drive_upload_claims WHERE user_id=:owner AND scope_key='g' AND sha256=:'digest')
+  AND (SELECT ref_count=2 FROM drive_chunks WHERE scope_key='g' AND sha256=:'digest'),
+  'the direct save consumes both proofs once and retains both ordinals');
+SELECT is((SELECT count(*) FROM drive_upload_authorizations WHERE space_id=:space AND (
+     (user_id=:viewer AND target_node_id=:file AND scope_key='g' AND sha256=:'digest')
+  OR (user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest')
+  OR (user_id=:owner AND target_node_id=:file AND scope_key='g' AND sha256=:'spare')
+  OR (user_id=:owner AND target_node_id=:file AND scope_key='s'||:foreign_sid AND sha256=:'digest'))),
+  4::bigint,'another author, target, digest and scope retain their proofs');
+
+-- Exercise the trigger independently of the app reducer's entry check.
+-- An editor adding a reference to another author's version cannot spend
+-- that author's proof. A preview and an unscoped insert cannot either.
+SELECT head_version_id AS direct FROM drive_files WHERE node_id=:file AND space_id=:space \gset
+SET LOCAL ROLE setjoin_app;
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+VALUES (:direct,'preview',0,'g',:'spare');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:file AND scope_key='g' AND sha256=:'spare'),
+  'preview insertion leaves the matching authorization intact');
+INSERT INTO drive_file_versions(file_node_id,space_id,content_sha256,size_bytes,author_user_id)
+VALUES (:file,:space,:'spare',10,:owner) RETURNING id AS foreign_author \gset
+SELECT set_config('app.current_user_id',:'viewer',true);
+SET LOCAL ROLE setjoin_app;
+INSERT INTO drive_version_chunks(version_id,ordinal,scope_key,chunk_sha256)
+VALUES (:foreign_author,0,'g',:'spare');
+RESET ROLE;
+SELECT set_config('app.current_user_id','',true);
+INSERT INTO drive_file_versions(file_node_id,space_id,content_sha256,size_bytes,author_user_id)
+VALUES (:file,:space,:'spare',10,:owner) RETURNING id AS unscoped \gset
+INSERT INTO drive_version_chunks(version_id,ordinal,scope_key,chunk_sha256)
+VALUES (:unscoped,0,'g',:'spare');
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:file AND scope_key='g' AND sha256=:'spare'),
+  'a different actor or an absent actor cannot spend the version author proof through the trigger');
+SET LOCAL ROLE setjoin_worker;
+SELECT drive_file_put_version(:owner,:file,:'spare',10,NULL,:direct,
+  jsonb_build_array(jsonb_build_object('sha256',:'spare','size',10)),NULL,NULL) AS trusted \gset
+RESET ROLE;
+SELECT ok(:'trusted'::jsonb @> '{"replayed":false}' AND NOT EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:file AND scope_key='g' AND sha256=:'spare'),
+  'a trusted worker save without app context consumes its current binding');
+
+-- The first direct save made the digest downloadable. Each subsequent
+-- save uses a new parent, so a receipt cannot mask a missing proof check.
+SELECT format('SELECT drive_file_put_version(%s,%s,%L,4194304,NULL,
+  (SELECT head_version_id FROM drive_files WHERE node_id=%s),%L,NULL,NULL)',
+  :owner,:sibling,:'digest',:sibling,:'item') AS reuse \gset
+UPDATE drive_acl_generations SET epoch=epoch+1 WHERE space_id=:space;
+SELECT set_config('app.current_user_id',:'owner',true);
+SET LOCAL ROLE setjoin_app;
+SELECT lives_ok(:'reuse','downloadable bytes need no current upload proof');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest' AND acl_epoch=:gen),
+  'readable fallback preserves the prior ACL generation');
+SELECT set_config('app.current_user_id','',true);
+SET LOCAL ROLE setjoin_worker;
+:reuse;
+RESET ROLE;
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest' AND acl_epoch=:gen),
+  'an unscoped worker save also preserves the prior ACL generation');
+UPDATE drive_upload_authorizations
+   SET acl_epoch=:gen+1, created_at=now()-interval '1 hour', expires_at=now()
+ WHERE user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest';
+SELECT set_config('app.current_user_id',:'owner',true);
+SET LOCAL ROLE setjoin_app;
+SELECT lives_ok(:'reuse','downloadable bytes remain available at the exact proof expiry boundary');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest' AND expires_at=now()),
+  'readable fallback preserves an expired authorization');
+UPDATE drive_upload_authorizations SET expires_at=now()+interval '1 hour'
+ WHERE user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest';
+UPDATE drive_spaces SET acl_mode='legacy' WHERE id=:space AND owner_user_id=:owner;
+SET LOCAL ROLE setjoin_app;
+:reuse;
+RESET ROLE;
+SELECT ok((SELECT count(*)=4 FROM drive_file_versions WHERE space_id=:space AND file_node_id=:sibling)
+  AND EXISTS (SELECT FROM drive_upload_authorizations
+  WHERE user_id=:owner AND target_node_id=:sibling AND scope_key='g' AND sha256=:'digest' AND acl_epoch=:gen+1),
+  'a legacy-mode save leaves inactive ACL evidence alone');
+
 SELECT * FROM finish();
 ROLLBACK;

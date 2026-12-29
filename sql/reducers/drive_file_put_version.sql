@@ -28,6 +28,13 @@ DECLARE
   v_saved_size bigint; v_saved_at timestamptz;
   v_key record;
 BEGIN
+  -- A readable chunk can prove possession independently of an upload.
+  -- It cannot authorize attributing a save to a different app actor.
+  IF current_user = 'setjoin_app' AND (p_user_id IS NULL OR
+     p_user_id::text IS DISTINCT FROM current_setting('app.current_user_id',true)) THEN
+    RAISE EXCEPTION 'actor does not match authenticated context' USING ERRCODE='42501';
+  END IF;
+
   -- The first lookup only identifies the tree. Re-read the file and ACL
   -- generation under that reservation before locking any ref or checkout.
   SELECT n.space_id INTO v_space FROM public.drive_nodes n
@@ -266,10 +273,22 @@ BEGIN
   DELETE FROM public.drive_upload_claims
    WHERE user_id = p_user_id AND scope_key = v_scope
      AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
-  DELETE FROM public.drive_upload_authorizations
-   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
-     AND scope_key=v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+  -- App authorizations are SELECT-only under FORCE RLS. The content
+  -- trigger consumes them with the authenticated version author below.
+  -- Worker callbacks without an app identity use the actor checked under
+  -- the tree and generation locks above, before acquiring chunk locks.
+  IF current_user = 'setjoin_worker' AND v_acl_mode='acl'
+     AND NULLIF(current_setting('app.current_user_id',true),'') IS NULL THEN
+    DELETE FROM public.drive_upload_authorizations ua
+     USING public.drive_nodes n
+     WHERE ua.user_id=p_user_id AND ua.space_id=v_space AND ua.target_node_id=p_file_node_id
+       AND ua.scope_key=v_scope AND ua.acl_epoch=v_acl_epoch AND ua.expires_at>now()
+       AND ua.sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c)
+       AND n.id=ua.target_node_id AND n.space_id=ua.space_id
+       AND n.kind='file' AND n.deleted_at IS NULL AND n.purged_at IS NULL
+       AND NOT public.is_guest_account(ua.user_id)
+       AND public.drive_runtime_has_node_capability(ua.user_id,n.id,'modify_content');
+  END IF;
 
   INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
   SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
