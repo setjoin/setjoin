@@ -804,14 +804,15 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- jmap_calendar_event_get: return CalendarEvent objects.
-CREATE OR REPLACE FUNCTION jmap_calendar_event_get(
+CREATE OR REPLACE FUNCTION public.jmap_calendar_event_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[]
-) RETURNS JSONB AS $$
+) RETURNS JSONB SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_result    JSONB := '[]'::JSONB;
   v_row       RECORD;
   v_attendees JSONB;
+  v_free_busy_status TEXT;
   v_state     BIGINT;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
@@ -835,6 +836,13 @@ BEGIN
     FROM event_attendees ea
     WHERE ea.event_id = v_row.id;
 
+    -- Compare the same Show As values that a direct read of each row returns.
+    v_free_busy_status := CASE
+      WHEN v_row.status = 'tentative' THEN 'tentative'
+      WHEN v_row.transp = 'TRANSPARENT' THEN 'free'
+      ELSE 'busy'
+    END;
+
     v_result := v_result || jsonb_build_object(
       'id', v_row.id::TEXT,
       'calendarId', v_row.calendar_id::TEXT,
@@ -848,14 +856,7 @@ BEGIN
       'isAllDay', v_row.all_day,
       'timeZone', v_row.timezone,
       'status', v_row.status,
-      -- freeBusyStatus (RFC 8984): free ↔ TRANSPARENT, busy ↔ OPAQUE. A
-      -- tentative-status event reports 'tentative' regardless of transp
-      -- (mirrors calendar_freebusy's status→tentative mapping).
-      'freeBusyStatus', CASE
-        WHEN v_row.status = 'tentative' THEN 'tentative'
-        WHEN v_row.transp = 'TRANSPARENT' THEN 'free'
-        ELSE 'busy'
-      END,
+      'freeBusyStatus', v_free_busy_status,
       -- privacy (RFC 8984 JSCalendar) ← iCal CLASS: PRIVATE→private, CONFIDENTIAL→secret, else public.
       'privacy', CASE v_row.classification
         WHEN 'PRIVATE' THEN 'private' WHEN 'CONFIDENTIAL' THEN 'secret' ELSE 'public' END,
@@ -884,7 +885,12 @@ BEGIN
                 'end',         o.end_at,
                 'location',    NULLIF(o.location, v_row.location),
                 'description', NULLIF(o.description, v_row.description),
-                'status',      NULLIF(o.status, v_row.status))))
+                'status',      NULLIF(o.status, v_row.status),
+                'freeBusyStatus', NULLIF(CASE
+                  WHEN o.status = 'tentative' THEN 'tentative'
+                  WHEN o.transp = 'TRANSPARENT' THEN 'free'
+                  ELSE 'busy'
+                END, v_free_busy_status))))
             FROM calendar_events o
             WHERE o.calendar_id = v_row.calendar_id AND o.uid = v_row.uid   -- R1: same owner-scoped calendar
               AND o.recurrence_override IS NOT NULL

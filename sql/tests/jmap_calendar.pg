@@ -5,7 +5,7 @@
 -- both bump calendar jmap_state scoped by the account; coincident ids would mask the bug where
 -- that bump (or the destroy itself) was scoped by user_id instead of mailbox_id.
 BEGIN;
-SELECT plan(117);
+SELECT plan(125);
 
 INSERT INTO domains (name, is_local) VALUES ('cal2.test', TRUE), ('cal2-sister.test', TRUE);
 -- ADR-004: the owner carries a sister-domain alias + a UPN; a delegate naming the
@@ -859,6 +859,84 @@ SELECT is(jmap_calendar_event_query(:peer_mb, :'day_filter')->'ids',
 SELECT set_config('app.current_user_id', '', true), set_config('app.current_mailbox_id', '', true);
 SELECT is(jmap_calendar_event_query(:query_mb, :'day_filter')->>'total',
   '0', 'missing application scope exposes no personal count');
+RESET ROLE;
+
+-- sql/REFERENCE.md defines recurrenceOverrides as patches against the master.
+-- Seed existing rows directly so the Show As contract in reducers/CONTRACTS.md
+-- is tested independently of how an occurrence is written.
+INSERT INTO calendar_events (id, calendar_id, uid, title, start_at, end_at,
+                             timezone, rrule, status, transp, exdate) VALUES
+  (59340, 59300, 'fb-busy', 'Busy', '2032-01-01 14:00Z', '2032-01-01 15:00Z',
+   'America/New_York', 'FREQ=DAILY;COUNT=5', 'confirmed', 'OPAQUE',
+   ARRAY['2032-01-02 14:00Z','2032-01-04 14:00Z']::timestamptz[]),
+  (59341, 59300, 'fb-free', 'Free', '2032-01-01 15:00Z', '2032-01-01 16:00Z',
+   'America/New_York', 'FREQ=DAILY;COUNT=3', 'confirmed', 'TRANSPARENT', NULL),
+  (59342, 59300, 'fb-tent', 'Maybe', '2032-01-01 16:00Z', '2032-01-01 17:00Z',
+   'America/New_York', 'FREQ=DAILY;COUNT=3', 'tentative', 'TRANSPARENT', NULL),
+  (59343, 59301, 'fb-busy', 'Other', '2032-01-01 14:00Z', '2032-01-01 15:00Z',
+   'America/New_York', 'FREQ=DAILY;COUNT=5', 'confirmed', 'OPAQUE', NULL);
+
+INSERT INTO calendar_events (id, calendar_id, uid, title, recurrence_override,
+                             start_at, end_at, timezone, status, transp) VALUES
+  (59350, 59300, 'fb-busy', 'Busy', '2032-01-02 14:00Z',
+   '2032-01-02 17:00Z', '2032-01-02 18:00Z', 'America/New_York', 'confirmed', 'TRANSPARENT'),
+  (59351, 59300, 'fb-busy', 'Busy', '2032-01-03 14:00Z',
+   '2032-01-03 17:00Z', '2032-01-03 18:00Z', 'America/New_York', 'confirmed', 'OPAQUE'),
+  (59352, 59300, 'fb-free', 'Free', '2032-01-02 15:00Z',
+   '2032-01-02 18:00Z', '2032-01-02 19:00Z', 'America/New_York', 'confirmed', 'OPAQUE'),
+  (59353, 59300, 'fb-free', 'Free', '2032-01-03 15:00Z',
+   '2032-01-03 18:00Z', '2032-01-03 19:00Z', 'America/New_York', 'tentative', 'TRANSPARENT'),
+  (59354, 59300, 'fb-tent', 'Maybe', '2032-01-02 16:00Z',
+   '2032-01-02 19:00Z', '2032-01-02 20:00Z', 'America/New_York', 'confirmed', 'TRANSPARENT'),
+  (59355, 59300, 'fb-tent', 'Maybe', '2032-01-03 16:00Z',
+   '2032-01-03 19:00Z', '2032-01-03 20:00Z', 'America/New_York', 'tentative', 'OPAQUE'),
+  (59356, 59301, 'fb-busy', 'Other', '2032-01-04 14:00Z',
+   '2032-01-04 17:00Z', '2032-01-04 18:00Z', 'America/New_York', 'confirmed', 'TRANSPARENT'),
+  (59357, 59301, 'fb-busy', 'Other', '2032-01-05 14:00Z',
+   '2032-01-05 17:00Z', '2032-01-05 18:00Z', 'America/New_York', 'confirmed', 'TRANSPARENT');
+
+-- Pin JSON timestamp rendering. Recurrence keys use the original New York wall time.
+SET LOCAL TIME ZONE 'UTC';
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'query_user', true);
+SELECT set_config('app.current_mailbox_id', :'query_mb', true);
+SELECT entity_state(:query_mb, 'CalendarEvent') AS fb_state \gset
+SELECT jmap_calendar_event_get(:query_mb,
+  ARRAY[59340,59341,59342,59350,59352,59353,59354,59355,59330]::bigint[]) AS fb_get \gset
+SELECT jsonb_object_agg(ev->>'id', ev) AS fb_events
+  FROM jsonb_array_elements(:'fb_get'::jsonb->'list') AS item(ev) \gset
+
+SELECT is(:'fb_get'::jsonb->'notFound', '["59330"]'::jsonb,
+  'the personal getter excludes a foreign event even under an active read grant');
+SELECT is(jsonb_array_length(:'fb_get'::jsonb->'list'), 8,
+  'the personal getter returns only the requested owned masters and detached rows');
+SELECT ok(:'fb_events'::jsonb @> '{
+  "59340":{"freeBusyStatus":"busy"},
+  "59341":{"freeBusyStatus":"free"},
+  "59342":{"freeBusyStatus":"tentative"}}'::jsonb,
+  'one get computes Show As independently for each master');
+SELECT is(:'fb_events'::jsonb #> '{59340,recurrenceOverrides}', '{
+  "2032-01-02T09:00:00":{"start":"2032-01-02T17:00:00+00:00","end":"2032-01-02T18:00:00+00:00","freeBusyStatus":"free"},
+  "2032-01-03T09:00:00":{"start":"2032-01-03T17:00:00+00:00","end":"2032-01-03T18:00:00+00:00"},
+  "2032-01-04T09:00:00":{"excluded":true}}'::jsonb,
+  'only this calendar supplies free moves or replaces EXDATEs, and an unchanged busy move omits Show As');
+SELECT is(:'fb_events'::jsonb #> '{59341,recurrenceOverrides}', '{
+  "2032-01-02T10:00:00":{"start":"2032-01-02T18:00:00+00:00","end":"2032-01-02T19:00:00+00:00","freeBusyStatus":"busy"},
+  "2032-01-03T10:00:00":{"start":"2032-01-03T18:00:00+00:00","end":"2032-01-03T19:00:00+00:00","status":"tentative","freeBusyStatus":"tentative"}}'::jsonb,
+  'a free series exposes a busy move and a tentative move even when the latter stays transparent');
+SELECT is(:'fb_events'::jsonb #> '{59342,recurrenceOverrides}', '{
+  "2032-01-02T11:00:00":{"start":"2032-01-02T19:00:00+00:00","end":"2032-01-02T20:00:00+00:00","status":"confirmed","freeBusyStatus":"free"},
+  "2032-01-03T11:00:00":{"start":"2032-01-03T19:00:00+00:00","end":"2032-01-03T20:00:00+00:00"}}'::jsonb,
+  'leaving tentative restores free while remaining tentative omits Show As despite a transparency change');
+SELECT ok(:'fb_events'::jsonb @> '{
+  "59350":{"recurrenceId":"2032-01-02T09:00:00","freeBusyStatus":"free","recurrenceOverrides":null},
+  "59352":{"recurrenceId":"2032-01-02T10:00:00","freeBusyStatus":"busy","recurrenceOverrides":null},
+  "59353":{"recurrenceId":"2032-01-03T10:00:00","freeBusyStatus":"tentative"},
+  "59354":{"recurrenceId":"2032-01-02T11:00:00","freeBusyStatus":"free"},
+  "59355":{"recurrenceId":"2032-01-03T11:00:00","freeBusyStatus":"tentative"}}'::jsonb,
+  'direct detached reads retain the original local recurrence ID and the effective Show As');
+SELECT is(entity_state(:query_mb, 'CalendarEvent'), :fb_state::bigint,
+  'reading masters and detached events preserves CalendarEvent state');
 RESET ROLE;
 
 SELECT * FROM finish();
