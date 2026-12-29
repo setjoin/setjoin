@@ -362,6 +362,7 @@ fn mailbox(tenant: i64, address: &str) -> Result<String, Denial> {
 fn loop_headers(headers: &[(String, String)]) -> bool {
     const MARKERS: &[&str] = &[
         "X-Loop",
+        crate::transport_redirect_loop_hdr_guard::HEADER,
         "X-Setjoin-Loop",
         "X-Setjoin-Rule-Loop",
         "X-Setjoin-Mailflow-Loop",
@@ -917,6 +918,7 @@ mod tests {
     fn loop_fields_veto_even_empty_values_and_cannot_be_removed_on_retry() -> Result<(), Denial> {
         for name in [
             "x-LoOp",
+            "x-Setjoin-Loop-Hop",
             "X-Setjoin-RULE-Loop",
             "X-Setjoin-Transport-Rule-Hop",
             "x-setjoin-transport-rule-loop",

@@ -1212,7 +1212,11 @@ impl ExpansionContext<'_> {
             .saturating_mul(2);
         self.collector.charge(merge_cost.max(1))?;
         for &region in &expansion.regions {
-            output.record_region(region);
+            if output.in_if_result && matches!(program, Expr::Reference(_)) {
+                output.regions.insert(region);
+            } else {
+                output.record_region(region);
+            }
         }
         output
             .used_names
@@ -3191,6 +3195,31 @@ mod tests {
             );
         }
         assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn if_defers_self_reads_through_named_references_until_selected() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_defined_name("Here", "=$A$1")?;
+        book.set_formula(0, addr("A1"), "=IF(B1,Here,42)")?;
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Number(42.0))
+        );
+
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(true))?;
+        let cycle = CellLocation {
+            sheet_index: 0,
+            address: addr("A1"),
+        };
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        book.set_formula(0, addr("A1"), "=IF(B1,Here,42)+Here")?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
         Ok(())
     }
 

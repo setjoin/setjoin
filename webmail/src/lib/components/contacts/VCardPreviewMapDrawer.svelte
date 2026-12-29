@@ -85,14 +85,15 @@
 	const provider = $derived(parseProvider(mapProviderUrl));
 	// A refreshed contact object with the same ID must not release an in-flight export.
 	const contactId = $derived(contact.id);
-	const card = $derived({ open, id: contactId, text: vCardText });
+	const cardKey = $derived(JSON.stringify([open, contactId, vCardText]));
 	const hasText = $derived(Boolean(vCardText.trim()));
 	let exportPhase = $state<ExportPhase | null>(null);
 	const busy = $derived(exportPhase === 'copying' || exportPhase === 'downloading');
 	let pending = $state.raw<{ id: string; address: string; endpoint: string; failed?: boolean } | null>(null);
 
 	$effect(() => {
-		if (!card.open) return;
+		void cardKey;
+		if (!open) return;
 		return () => {
 			exportPhase = null;
 			pending = null;
@@ -101,13 +102,14 @@
 
 	async function exportCard(action: 'copy' | 'download') {
 		if (!open || busy || !hasText) return;
-		const original = card;
+		const originalKey = cardKey;
+		const originalText = vCardText;
 		exportPhase = action === 'copy' ? 'copying' : 'downloading';
 		try {
-			await (action === 'copy' ? onCopy : onDownload)(original.text);
-			if (card === original) exportPhase = action === 'copy' ? 'copied' : 'downloaded';
+			await (action === 'copy' ? onCopy : onDownload)(originalText);
+			if (cardKey === originalKey) exportPhase = action === 'copy' ? 'copied' : 'downloaded';
 		} catch {
-			if (card === original) exportPhase = 'failed';
+			if (cardKey === originalKey) exportPhase = 'failed';
 		}
 	}
 

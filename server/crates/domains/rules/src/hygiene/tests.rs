@@ -228,6 +228,34 @@ fn every_probe_must_scan_the_same_population_even_after_a_safe_prefix() {
 }
 
 #[test]
+fn equal_scan_counts_cannot_hide_incompatible_replay_samples() {
+    let rows = recent_filings_of_old_mail();
+    let probes = triage(NOW, rows[2], &rows, &Dismissals::new()).unwrap();
+    let inputs = probes.inputs();
+    let hit = RuleReplayResult {
+        total_scanned: 1,
+        ..result(false)
+    };
+    let first = report(&inputs[0], &hit);
+    let mut later = hit.clone();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        Some(&inputs[0])
+    );
+    later.sample_matches[0].message_id += 1;
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+    later.sample_matches[0].message_id -= 1;
+    later.sample_matches[0].subject = "changed".into();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+}
+
+#[test]
 fn a_dismissed_sibling_address_vetoes_only_the_shared_domain_in_its_mailbox() {
     // #768. The only recent domain hit is a sender the mailbox owner dismissed.
     let rows = recent_filings_of_old_mail();

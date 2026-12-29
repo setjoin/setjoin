@@ -261,9 +261,11 @@ fn check_headers(headers: &[(&str, &str)], prior_hops: usize) -> Result<(), Deni
         {
             return Err(Denial::InvalidHeaders);
         }
-        if LOOP_MARKERS
-            .iter()
-            .any(|key| name.eq_ignore_ascii_case(key))
+        if (prior_hops == 0
+            && name.eq_ignore_ascii_case(crate::transport_redirect_loop_hdr_guard::HEADER))
+            || LOOP_MARKERS
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
         {
             return Err(Denial::LoopMarker);
         }
@@ -633,6 +635,10 @@ mod tests {
         }
         assert_eq!(
             check_headers(&[("X-Setjoin-Rule-Loop", "")], 0),
+            Err(LoopMarker)
+        );
+        assert_eq!(
+            check_headers(&[("x-Setjoin-Loop-Hop", "opaque")], 0),
             Err(LoopMarker)
         );
         Ok(())

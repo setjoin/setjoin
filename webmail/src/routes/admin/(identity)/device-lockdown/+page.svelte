@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { adminFetch } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
 	import {
@@ -48,6 +49,7 @@
 	const SKELETON: Record<string, unknown>[] = Array.from({ length: 6 }, (_, i) => ({ _i: i }));
 
 	let loading = $state(true);
+	let queueGeneration = 0;
 	let error = $state('');
 	let entries = $state<DeviceRow[]>([]);
 	let appliedState = $state('enrolled');
@@ -56,7 +58,7 @@
 	let stateFilter = $state('enrolled');
 	let searchQuery = $state('');
 	let activeTab = $state('queue');
-	let busyId = $state<number | null>(null);
+	const approving = new SvelteSet<number>();
 	let liveMsg = $state('');
 	let reducedMotion = $state(false);
 
@@ -95,6 +97,7 @@
 	];
 
 	async function load() {
+		const generation = ++queueGeneration;
 		loading = true;
 		error = '';
 		try {
@@ -110,33 +113,40 @@
 				const res = await adminFetch('/admin/devices/queue?' + params.toString());
 				return await res.json() as DeviceRow[];
 			}));
+			if (generation !== queueGeneration) return;
 			isPartial = lists.some((list) => list.length >= LIMIT);
 			entries = lists.flat();
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === queueGeneration) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (generation === queueGeneration) loading = false;
 		}
 	}
 
 	async function approve(row: DeviceRow) {
-		busyId = row.id;
+		if (approving.has(row.id)) return;
+		approving.add(row.id);
 		try {
 			await adminFetch(`/admin/devices/${row.id}/approve`, { method: 'POST' });
-			entries = entries.filter((e) => e.id !== row.id);
-			if (isPartial || !appliedState) await load();
-			if (submittedUser === String(row.user_id) && !byUserLoading) submittedUser = '';
+			if (submittedUser === String(row.user_id)) {
+				++lookupGeneration;
+				byUserLoading = false;
+				submittedUser = '';
+			}
+			if (loading || isPartial || appliedState !== 'enrolled') await load();
+			else entries = entries.filter((e) => e.id !== row.id);
 			liveMsg = t('admin.device_lockdown.approved_announce', {
 				user: row.user_display_name ?? row.user_email,
 			});
 		} catch (e) {
 			showToast(parseError(e).message);
 		} finally {
-			busyId = null;
+			approving.delete(row.id);
 		}
 	}
 
 	function openRevoke(row: DeviceRow) {
+		if (approving.has(row.id)) return;
 		revokeTarget = row;
 		revokeToken = '';
 		revokeReason = '';
@@ -177,9 +187,9 @@
 	}
 
 	async function lookupUser() {
-		if (!validUser || byUserLoading) return;
-		const generation = ++lookupGeneration;
 		const user = byUserQuery.trim();
+		if (!validUser || (byUserLoading && submittedUser === user)) return;
+		const generation = ++lookupGeneration;
 		submittedUser = user;
 		byUserEntries = [];
 		byUserLoading = true;
@@ -357,10 +367,10 @@
 											<Button
 												variant="primary"
 												size="sm"
-												disabled={busyId === dr.id}
+												disabled={approving.has(dr.id)}
 												onclick={() => approve(dr)}
 											>
-												{#if busyId === dr.id}
+												{#if approving.has(dr.id)}
 													<Spinner size={16} />
 												{/if}
 												{t('admin.device_lockdown.action.approve')}
@@ -371,7 +381,7 @@
 													device: dr.device_name || String(dr.id),
 												})}
 												size="md"
-												disabled={busyId === dr.id}
+												disabled={approving.has(dr.id)}
 												onclick={() => openRevoke(dr)}
 											>
 												<Icon name="ShieldX" size={16} strokeWidth={1.75} />
@@ -439,6 +449,7 @@
 														device: dr.device_name || String(dr.id),
 													})}
 													size="md"
+													disabled={approving.has(dr.id)}
 													onclick={() => openRevoke(dr)}
 												>
 													<Icon name="ShieldX" size={16} strokeWidth={1.75} />

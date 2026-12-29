@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -295,6 +295,7 @@ fn read_style(node: Node<'_, '_>, sheet: &mut Styles) -> Result<(), Error> {
 
 fn read_group(node: Node<'_, '_>, out: &mut Formatting) -> Result<(), Error> {
     let group = node.tag_name().name();
+    let mut seen = BTreeSet::new();
     for field in node
         .children()
         .filter(|n| n.tag_name().namespace() == Some(W))
@@ -312,15 +313,22 @@ fn read_group(node: Node<'_, '_>, out: &mut Formatting) -> Result<(), Error> {
         if matches!(name, "pStyle" | "rStyle" | "tblStyle" | "sectPr" | "rPr") {
             continue;
         }
+        if !seen.insert(name) {
+            return Err(Error::Invalid("duplicate property"));
+        }
         if matches!(
             name,
             "numPr" | "pBdr" | "tblBorders" | "tcBorders" | "tblCellMar" | "tcMar"
         ) {
             let prefix = format!("{group}.{name}");
+            let mut parts = BTreeSet::new();
             for part in field
                 .children()
                 .filter(|n| n.tag_name().namespace() == Some(W))
             {
+                if !parts.insert(part.tag_name().name()) {
+                    return Err(Error::Invalid("duplicate property"));
+                }
                 read_leaf(part, &prefix, out)?;
             }
         } else if !field.children().any(|n| n.is_element()) {
@@ -660,6 +668,8 @@ mod tests {
             "<w:style w:styleId='A'><w:basedOn w:val='A'/><w:basedOn w:val='B'/></w:style>",
             "<w:style w:styleId='A'><w:rPr><w:b w:val='invalid'/></w:rPr></w:style>",
             "<w:style w:styleId='A'><w:rPr><w:b/><w:b/></w:rPr></w:style>",
+            "<w:style w:styleId='A'><w:pPr><w:spacing w:before='40'/><w:spacing w:after='60'/></w:pPr></w:style>",
+            "<w:style w:styleId='A'><w:pPr><w:pBdr><w:top w:val='single'/><w:top w:sz='4'/></w:pBdr></w:pPr></w:style>",
             "<w:docDefaults/><w:docDefaults/>",
         ] {
             assert!(parse(body).is_err(), "{body}");

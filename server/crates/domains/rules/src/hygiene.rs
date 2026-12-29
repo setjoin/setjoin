@@ -319,6 +319,7 @@ impl Probes {
         }
         // The reducer selects the recent population before testing any predicate.
         let total_scanned = reports.first()?.result.total_scanned;
+        let mut population = BTreeMap::new();
         let mut suggestion = None;
         for (input, report) in self.inputs.iter().zip(reports) {
             if report.mailbox != self.mailbox
@@ -326,7 +327,7 @@ impl Probes {
                 || report.days != 90
                 || report.input != input
                 || report.result.total_scanned != total_scanned
-                || !complete(input, report.result)
+                || !complete(input, report.result, &mut population)
             {
                 return None;
             }
@@ -341,8 +342,14 @@ impl Probes {
     }
 }
 
+type ReplayHeaders<'a> = BTreeMap<(i64, &'a String), (&'a String, &'a String)>;
+
 // Mirror public.rule_personal_replay's count relationships and sample caps.
-fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
+fn complete<'a>(
+    input: &RuleReplayInput,
+    result: &'a RuleReplayResult,
+    population: &mut ReplayHeaders<'a>,
+) -> bool {
     use setjoin_edge_contract::generated::{RuleConditionNode, RuleConditionOperator};
 
     if !(0..=1000).contains(&result.total_scanned)
@@ -425,7 +432,18 @@ fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
             return false;
         }
     }
-    usize::try_from(result.match_count).is_ok_and(|count| samples.len() <= count)
+    if !usize::try_from(result.match_count).is_ok_and(|count| samples.len() <= count) {
+        return false;
+    }
+    for (key, header) in samples {
+        if population
+            .insert(key, header)
+            .is_some_and(|prior| prior != header)
+        {
+            return false;
+        }
+    }
+    usize::try_from(result.total_scanned).is_ok_and(|count| population.len() <= count)
 }
 
 /// Include all recent deliveries, even ordinary mail from a bulk sender.

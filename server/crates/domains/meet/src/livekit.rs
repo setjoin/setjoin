@@ -472,13 +472,20 @@ impl LiveKit {
     }
 
     pub async fn stop_egress(&self, egress_id: &str) -> Result<(), ()> {
-        self.twirp(
-            "Egress",
-            "StopEgress",
-            json!({"roomRecord":true}),
-            json!({"egressId":egress_id}),
-        )
-        .await
+        let out = self
+            .twirp_call(
+                "Egress",
+                "StopEgress",
+                json!({"roomRecord":true}),
+                json!({"egressId":egress_id}),
+            )
+            .await
+            .map_err(|_| ())?;
+        if out.as_object().is_some_and(|fields| fields.is_empty()) {
+            return Ok(());
+        }
+        let (id, _, _) = egress_entry(&out)?;
+        (id == egress_id).then_some(()).ok_or(())
     }
 
     /// Go's `ListRooms`: every room name live on the SFU.
@@ -561,7 +568,7 @@ impl LiveKit {
         let Some(raw) = authorization.filter(|v| !v.is_empty()) else {
             return false;
         };
-        if self.secret.is_empty() {
+        if self.key.is_empty() || self.secret.is_empty() {
             return false;
         }
         let parts: Vec<&str> = raw.split('.').collect();
@@ -596,7 +603,7 @@ impl LiveKit {
         let at = now() as u64;
         let numeric = |name: &str| -> Result<Option<f64>, ()> {
             match claims.get(name) {
-                None | Some(Value::Null) => Ok(None),
+                None => Ok(None),
                 Some(v) => v.as_f64().map(Some).ok_or(()),
             }
         };
@@ -1119,6 +1126,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recording_stop_rejects_malformed_or_mismatched_replies() {
+        let invalid = [
+            "",
+            "{",
+            "null",
+            "[]",
+            r#"{"code":"unavailable"}"#,
+            r#"{"egressId":"EG_other"}"#,
+            r#"{"egressId":"EG_other","egressId":"EG_live"}"#,
+            r#"{"egressId":"EG_live","egress_id":"EG_other"}"#,
+            r#"{"egressId":"EG_live","status":"UNKNOWN"}"#,
+        ];
+        let valid = ["{}", r#"{"egressId":"EG_live","status":"EGRESS_ENDING"}"#];
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/StopEgress",
+            invalid.into_iter().chain(valid),
+        )
+        .await;
+        for body in invalid {
+            assert!(client.stop_egress("EG_live").await.is_err(), "{body}");
+        }
+        for body in valid {
+            assert!(client.stop_egress("EG_live").await.is_ok(), "{body}");
+        }
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn recording_start_requires_a_usable_egress_id() {
         let invalid = [
             "{}",
@@ -1293,6 +1328,34 @@ mod tests {
         assert!(lk.captions_ready().await.is_err());
         let _ = srv.await;
         assert!(lk.captions_ready().await.is_err());
+    }
+
+    #[test]
+    fn webhook_requires_a_configured_issuer_and_numeric_time_claims_when_present() {
+        let secret = format!(
+            "{:x}",
+            u128::from_be_bytes(crate::http::random_16().unwrap())
+        );
+        let client = LiveKit::new("test", &secret, "", false, false);
+        let body = br#"{"event":"participant_left"}"#;
+        let digest = STANDARD.encode(Sha256::digest(body));
+        let mut claims = json!({"iss":"test","sha256":digest});
+        let verify = |receiver: &LiveKit, claims: &Value| {
+            let token = client.sign(claims).unwrap();
+            receiver.verify_webhook(Some(&token), body)
+        };
+        assert!(verify(&client, &claims));
+        claims["nbf"] = json!(0);
+        claims["exp"] = json!(now() + 3600);
+        assert!(verify(&client, &claims));
+        for name in ["exp", "nbf"] {
+            let mut invalid = claims.clone();
+            invalid[name] = Value::Null;
+            assert!(!verify(&client, &invalid), "{name}");
+        }
+        claims["iss"] = json!("");
+        let missing_key = LiveKit::new("", &secret, "", false, false);
+        assert!(!verify(&missing_key, &claims));
     }
 
     #[test]

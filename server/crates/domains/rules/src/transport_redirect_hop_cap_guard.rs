@@ -409,6 +409,7 @@ impl Batch<'_> {
 // Fixed vetoes. Rules cannot rename, replace or opt out of these checks.
 const LOOP_MARKERS: &[&str] = &[
     "X-Loop",
+    crate::transport_redirect_loop_hdr_guard::HEADER,
     "X-Setjoin-Loop",
     "X-Setjoin-Rule-Loop",
     "X-Setjoin-Forward-Loop",
@@ -1141,6 +1142,7 @@ mod tests {
         for field in [
             ("x-LOOP", ""),
             ("X-Loop", "opaque"),
+            ("x-Setjoin-Loop-Hop", "opaque"),
             ("X-Setjoin-Transport-Rule-Loop", "1"),
             ("aUto-Submitted", "auto-generated"),
             ("Auto-Submitted", "auto-replied; x=y"),

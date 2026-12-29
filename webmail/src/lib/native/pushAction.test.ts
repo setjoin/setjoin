@@ -33,6 +33,7 @@ describe('native push actions', () => {
 		vi.mocked(goto).mockRejectedValueOnce(new Error('cancelled'));
 		bridge.__setjoinPushAction!('archive', 'a');
 		await Promise.resolve();
+		await Promise.resolve();
 		expect(consumePendingPushAction()).toBeNull();
 	});
 
@@ -41,6 +42,7 @@ describe('native push actions', () => {
 		vi.mocked(goto).mockRejectedValueOnce(new Error('superseded'));
 		bridge.__setjoinPushAction!('archive', 'a');
 		bridge.__setjoinPushAction!('archive', 'a');
+		await Promise.resolve();
 		await Promise.resolve();
 		expect(consumePendingPushAction()).toEqual({ actionId: 'archive', messageId: 'a' });
 		expect(consumePendingPushAction()).toBeNull();

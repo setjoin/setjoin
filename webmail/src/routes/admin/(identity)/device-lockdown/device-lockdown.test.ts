@@ -52,6 +52,49 @@ describe('device lockdown admin page', () => {
 		expect(screen.queryByText('Alice')).toBeNull();
 	});
 
+	it('keeps each approval locked across concurrent rows and both tabs until it settles', async () => {
+		const first = Promise.withResolvers<ReturnType<typeof response>>();
+		const second = Promise.withResolvers<ReturnType<typeof response>>();
+		client.adminFetch.mockResolvedValueOnce(response([rows[0], { ...rows[1], enroll_state: 'enrolled' }]))
+			.mockReturnValueOnce(first.promise)
+			.mockReturnValueOnce(second.promise)
+			.mockResolvedValueOnce(response([rows[0]]));
+		render(DeviceLockdownPage);
+		const [alice, bob] = await screen.findAllByRole('button', { name: 'Approve' });
+		await fireEvent.click(alice);
+		await fireEvent.click(bob);
+		expect(alice).toBeDisabled();
+		expect(bob).toBeDisabled();
+		second.resolve(response({}));
+		await waitFor(() => expect(screen.queryByText('bob@example.test')).toBeNull());
+		expect(screen.getByRole('button', { name: /Approve/ })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: "View Alice's devices" }));
+		expect(await screen.findByRole('button', { name: 'Revoke Alice Mac' })).toBeDisabled();
+		first.resolve(response({}));
+		expect(await screen.findByText("Approved Alice's device.")).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Revoke Alice Mac' })).toBeNull();
+	});
+
+	it('supersedes a queue read started before approval completed', async () => {
+		const approval = Promise.withResolvers<ReturnType<typeof response>>();
+		const stale = Promise.withResolvers<ReturnType<typeof response>>();
+		client.adminFetch.mockResolvedValueOnce(response([rows[0]]))
+			.mockReturnValueOnce(approval.promise)
+			.mockReturnValueOnce(stale.promise)
+			.mockResolvedValueOnce(response([]));
+		render(DeviceLockdownPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		approval.resolve(response({}));
+		expect(await screen.findByText(/all caught up/i)).toBeVisible();
+		stale.resolve(response([rows[0]]));
+		await stale.promise;
+		await fireEvent.click(screen.getByRole('tab', { name: 'By user' }));
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		expect(screen.getByText(/all caught up/i)).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+	});
+
 	it('requires reason and type-to-confirm, then keeps a failed revoke inline', async () => {
 		client.adminFetch.mockImplementation(async (path: string) => {
 			if (path.startsWith('/admin/devices/queue?')) return response(rows);
@@ -76,6 +119,44 @@ describe('device lockdown admin page', () => {
 		await waitFor(() => expect(client.adminFetch).toHaveBeenCalledWith('/admin/devices?user_id=42'));
 		expect(screen.getByRole('tab', { name: 'By user' })).toHaveAttribute('aria-selected', 'true');
 		expect(screen.getByText('Bob Laptop')).toBeInTheDocument();
+	});
+
+	it('starts the newly selected user lookup while the previous one is pending', async () => {
+		const stale = Promise.withResolvers<ReturnType<typeof response>>();
+		render(DeviceLockdownPage);
+		const view = await screen.findByRole('button', { name: "View Alice's devices" });
+		client.adminFetch.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(response([rows[1]]));
+		await fireEvent.click(view);
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		await fireEvent.click(screen.getByRole('button', { name: /view bob@example\.test/i }));
+		expect(client.adminFetch).toHaveBeenLastCalledWith('/admin/devices?user_id=43');
+		expect(await screen.findByText('Bob Laptop')).toBeVisible();
+		stale.resolve(response([rows[0]]));
+		await stale.promise;
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		await fireEvent.click(screen.getByRole('tab', { name: 'By user' }));
+		expect(screen.getByText('Bob Laptop')).toBeVisible();
+	});
+
+	it('retires a pending user lookup when the device is approved from the queue', async () => {
+		const stale = Promise.withResolvers<ReturnType<typeof response>>();
+		render(DeviceLockdownPage);
+		const view = await screen.findByRole('button', { name: "View Alice's devices" });
+		client.adminFetch.mockReturnValueOnce(stale.promise);
+		await fireEvent.click(view);
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+		expect(await screen.findByText("Approved Alice's device.")).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('tab', { name: 'By user' }));
+		expect(screen.getByRole('button', { name: 'Look up' })).toBeEnabled();
+		client.adminFetch.mockResolvedValueOnce(response([{ ...rows[0], enroll_state: 'approved' }]));
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		expect(await screen.findByText('Approved')).toBeVisible();
+		stale.resolve(response([rows[0]]));
+		await stale.promise;
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		await fireEvent.click(screen.getByRole('tab', { name: 'By user' }));
+		expect(screen.getByText('Approved')).toBeVisible();
 	});
 
 	it('only declares no matches for the submitted ID and keeps errors distinct', async () => {

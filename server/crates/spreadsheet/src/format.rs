@@ -382,7 +382,14 @@ pub fn is_date_format_code(code: &str) -> bool {
             }
             'y' | 'Y' | 'd' | 'D' => date_token = true,
             'h' | 'H' | 's' | 'S' => time_token = true,
-            'm' | 'M' => month_token = true,
+            'm' | 'M' => {
+                let mut width = 1usize;
+                while chars.next_if(|c| c.eq_ignore_ascii_case(&'m')).is_some() {
+                    width += 1;
+                }
+                date_token |= width >= 3;
+                month_token = true;
+            }
             _ => {}
         }
     }
@@ -430,6 +437,16 @@ mod tests {
                 !is_date_format_code(code),
                 "{code:?} must not be a date format"
             );
+        }
+    }
+
+    #[test]
+    fn month_names_remain_calendar_fields_alongside_time() {
+        for code in ["mmm hh:mm", "MMMM h:mm AM/PM", "hh:mm Mmm"] {
+            assert!(is_date_format_code(code), "{code}");
+        }
+        for code in [r#""mmm" hh:mm"#, r"\mmm:ss", "[h]:mm:ss", "mmss.0"] {
+            assert!(!is_date_format_code(code), "{code}");
         }
     }
 

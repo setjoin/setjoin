@@ -185,7 +185,6 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
             || current.hold != LegalHold::Clear
             || current.grant_expires_at_secs <= 0
             || request.exp_s > current.grant_expires_at_secs
-            || request.name.len() != "seg-00000000000000000000.m4s".len()
         {
             return Err(Denied);
         }
@@ -199,7 +198,10 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         // A trusted clock observation survives expiry denials and pruning.
         // Otherwise a clock rollback could resurrect an expired signature.
         self.last_now_secs = now_secs;
-        if now_secs >= current.grant_expires_at_secs || request.exp_s <= now_secs {
+        if now_secs >= current.grant_expires_at_secs
+            || request.exp_s <= now_secs
+            || request.name.len() != "seg-00000000000000000000.m4s".len()
+        {
             return Err(Denied);
         }
 
@@ -250,8 +252,8 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         now_secs: i64,
         signature_hex: &str,
     ) -> Result<(), Denied> {
-        let tag = Digest::from_hex(signature_hex).map_err(|_| Denied)?;
         let input = self.checked_input(request, current, now_secs)?;
+        let tag = Digest::from_hex(signature_hex).map_err(|_| Denied)?;
         self.mac.verify_slice(&input, &tag.0)?;
         if self.used.contains(&input) {
             return Err(Denied);
@@ -513,6 +515,20 @@ mod tests {
         assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
         let mut fresh = Guard::new(1, &KEY).unwrap();
         assert_eq!(fresh.verify(request(), live, 199, TAG), Ok(()));
+    }
+
+    #[test]
+    fn malformed_segment_fields_at_expiry_cannot_reopen_a_url_on_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = access(&playlist);
+        for (name, tag) in [(NAME, ""), ("", TAG)] {
+            let mut guard = Guard::new(1, &KEY).unwrap();
+            let malformed = SegmentRequest { name, ..request() };
+            assert!(guard.sign(request(), live, 199).is_ok());
+            assert_eq!(guard.verify(malformed, live, 200, tag), Err(Denied));
+            assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+            assert!(guard.used.is_empty());
+        }
     }
 
     #[test]

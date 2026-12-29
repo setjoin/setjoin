@@ -383,6 +383,12 @@ fn append_action(
             ));
         }
         (InboxRule, "MoveToFolder") => {
+            if actions
+                .iter()
+                .any(|a| matches!(a.r#type.as_str(), "move_to" | "archive"))
+            {
+                return Err("resolve to one destination folder");
+            }
             let values = strings(&clause.value)?;
             let [folder] = values.as_slice() else {
                 return Err("resolve to one destination folder");
@@ -680,6 +686,23 @@ mod tests {
             assert!(downstream.translated.is_none());
             assert_eq!(downstream.remediation.len(), 1);
             assert_eq!(downstream.remediation[0].name, "EarlierStopProcessingRules");
+        }
+    }
+
+    #[test]
+    fn repeated_folder_moves_block_the_whole_stop_and_later_drafts() {
+        for (first, second) in [("Sales", "Archive"), ("Archive", "Sales")] {
+            let mut stop = rule(InboxRule, 1);
+            stop.actions = vec![
+                clause("MoveToFolder", json!(first)),
+                clause("MarkAsRead", json!(true)),
+                clause("MoveToFolder", json!(second)),
+            ];
+            let plan = translate_rules(&[rule(InboxRule, 2), stop]);
+            assert!(plan.iter().all(|r| r.translated.is_none()));
+            assert_eq!(plan[0].remediation[0].source, Source::Action(2));
+            assert_eq!(plan[0].remediation[0].name, "MoveToFolder");
+            assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
         }
     }
 
