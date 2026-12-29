@@ -138,7 +138,7 @@ describe('T38 Stage-0 synthetic service quotation', () => {
 		}
 	});
 
-	it('fails closed on duplicate products, invalid units, stale offers and unsafe arithmetic', () => {
+	it('fails closed on duplicate products, invalid units, stale offers and arithmetic overflow', () => {
 		for (const change of [
 			{ productId: '' }, { kind: 'stock' }, { invoiceOn: 'delivered' }, { currency: 'EUR' },
 			{ companyId: 'company-b' }, { fieldsPermitted: false }, { baseCategory: 'weight' },
@@ -190,6 +190,18 @@ describe('T38 Stage-0 synthetic service quotation', () => {
 			expect(modelErpCardT38(context, { ...refresh, ...current(revised), terms: fresh }))
 				.toMatchObject({ reason: 'invalid-terms' });
 		}
+	});
+
+	it('reserves a revision for lookup before locking a confirmation', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		const draft = { ...advance(create), revision: max - 2 };
+		expect(modelErpCardT38(context, submit({ ...draft, revision: max - 1 })))
+			.toEqual({ status: 'blocked', reason: 'stale-revision' });
+		const quote = advance(submit(draft));
+		expect(quote).toMatchObject({ phase: 'awaiting-receipt', revision: max - 1 });
+		expect(advance({
+			...current(quote), action: 'lookup', receipts: [{ ...receipt, draftRevision: draft.revision }]
+		})).toMatchObject({ phase: 'confirmed', revision: max, receiptId: receipt.receiptId });
 	});
 
 	it('locks uncertain requests until exactly one matching receipt resolves the original result', () => {

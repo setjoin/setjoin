@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // Stage-0 pure synthetic ERP boundary. Replay a complete purchase book from revision zero.
 export const erpCardT44b = Object.freeze({
 	card: 'T44.b',
@@ -113,7 +115,7 @@ function id(value: string): boolean {
 
 function day(value: string): boolean {
 	if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
-	const date = new Date(value + 'T00:00:00Z');
+	const date = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
@@ -240,14 +242,14 @@ export function modelErpCardT44b(book: T44bScenario) {
 	if (!validBook(book)) return blocked('invalid-book');
 
 	const postings: Posting[] = [];
-	const purchases = new Map<string, PurchaseLine>();
-	const balances = new Map<string, Balance>();
-	const bills = new Map<string, Readonly<{ key: string; remaining: number }>>();
-	const supplierReferences = new Set<string>();
-	const draftIds = new Set<string>();
-	const voucherIds = new Set<string>();
-	const receiptIds = new Set<string>();
-	const sourceReceipts = new Set<string>();
+	const purchases = new SvelteMap<string, PurchaseLine>();
+	const balances = new SvelteMap<string, Balance>();
+	const bills = new SvelteMap<string, Readonly<{ key: string; businessDay: string; remaining: number }>>();
+	const supplierReferences = new SvelteSet<string>();
+	const draftIds = new SvelteSet<string>();
+	const voucherIds = new SvelteSet<string>();
+	const receiptIds = new SvelteSet<string>();
+	const sourceReceipts = new SvelteSet<string>();
 	let lastDay = '';
 	let lastLock = '';
 	let total = 0;
@@ -294,13 +296,13 @@ export function modelErpCardT44b(book: T44bScenario) {
 		} else if (direction === 'supplier-credit' || direction === 'reversal') {
 			if (!originalVoucherId || !id(originalVoucherId)) return blocked('invalid-credit');
 			const bill = bills.get(originalVoucherId);
-			if (!bill || bill.key !== key || quantity > bill.remaining ||
+			if (!bill || bill.key !== key || draft.businessDay < bill.businessDay || quantity > bill.remaining ||
 				(direction === 'reversal' && (source.status !== 'cancelled' || quantity !== bill.remaining))) {
 				return blocked('invalid-credit');
 			}
 			const remaining = bill.remaining - quantity;
 			taxMinor = tax(source, bill.remaining) - tax(source, remaining);
-			bills.set(originalVoucherId, { key, remaining });
+			bills.set(originalVoucherId, { ...bill, remaining });
 		} else return blocked('invalid-draft');
 
 		const netMinor = source.unitMinor * quantity;
@@ -323,7 +325,7 @@ export function modelErpCardT44b(book: T44bScenario) {
 		const posting = snapshot(source, draft, receipt, lines);
 		postings.push(posting);
 		purchases.set(source.purchaseId, posting.source);
-		if (direction === 'bill') bills.set(receipt.voucherId, { key, remaining: quantity });
+		if (direction === 'bill') bills.set(receipt.voucherId, { key, businessDay: draft.businessDay, remaining: quantity });
 		supplierReferences.add(reference);
 		draftIds.add(draft.draftId);
 		voucherIds.add(receipt.voucherId);

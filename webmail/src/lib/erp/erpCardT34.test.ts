@@ -164,6 +164,11 @@ describe('T34.AC2 generation and download each recheck current evidence', () => 
 		blocked('cancelled', create, cancel, generate, download);
 		blocked('cancelled', create, generate, cancel, download);
 		blocked('invalid-job', create, { ...cancel, jobId: 'other' });
+		const cancelled = modelErpCardT34([create, generate, cancel]);
+		expect(cancelled).toMatchObject({ status: 'cancelled', retention: 'retained' });
+		for (const on of [create.on, file.retainUntil]) {
+			expect(modelErpCardT34([create, generate, cancel, { ...download, on }])).toStrictEqual(cancelled);
+		}
 		for (const [on, retention] of [[file.expiresOn, 'retained'], [file.retainUntil, 'removal-due']]) {
 			expect(modelErpCardT34([create, generate, { ...download, on }])).toMatchObject({
 				status: 'expired-file', expiresOn: file.expiresOn, retainUntil: file.retainUntil,

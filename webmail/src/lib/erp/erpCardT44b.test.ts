@@ -232,6 +232,18 @@ describe('T44.AC2.b · denied postings add no debt', () => {
 });
 
 describe('T44.AC3.b · linked credits and cancellation', () => {
+	it('rejects a credit or reversal dated before its original bill even with a matching receipt', () => {
+		function backdate(entry: T44bEntry): T44bEntry {
+			const day = '2024-06-14';
+			return {
+				...entry, draft: { ...entry.draft, businessDay: day },
+				receipt: { ...entry.receipt, businessDay: day }
+			};
+		}
+		reject('invalid-credit', first, backdate(credit));
+		reject('invalid-credit', first, credit, backdate(reversal));
+	});
+
 	it('flags a remaining excess without silently writing down the payable', () => {
 		const partial = { ...credit, source: { ...credit.source, netReceived: 4, returned: 3 } };
 		expect(replay(first, partial)).toMatchObject({

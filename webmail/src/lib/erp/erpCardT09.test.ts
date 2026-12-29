@@ -144,6 +144,7 @@ describe('T09.AC2 synthetic upgrade and withdrawal', () => {
 	});
 
 	it('protects references and retains values in a withdrawn snapshot that rejects writes', () => {
+		blocked(scenario(write, 'inactive', { ...active, state: 'withdrawn' }), 'snapshot');
 		replay(scenario(withdraw, 'referenced', { ...active, referenceIds: ['view-a'] }), 'referenced');
 		const retired = replay(scenario(withdraw), 'accepted');
 		expect(retired).toEqual({ ...active, state: 'withdrawn', revision: 2 });

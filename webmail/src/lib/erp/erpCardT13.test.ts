@@ -151,6 +151,14 @@ describe('T13 synthetic purchase form comparison', () => {
 		blocked({ candidate: { ...candidate, controls: [...rest, rest[0]] } }, 'trace');
 	});
 
+	it('rejects matching traces that edit a read-only control', () => {
+		for (const field of ['orderDate', 'quantity'] as const) {
+			const controls = original.controls.map(c => c.field === field ? { ...c, writable: false } : c);
+			blocked({ original: { ...original, controls }, candidate: { ...candidate, controls } }, 'reference');
+			different({ ...candidate, controls }, field, 'writable');
+		}
+	});
+
 	it('locates transient differences even if both final snapshots agree', () => {
 		different(changeStep(candidate, 'ordinary', { lines: [{ ...first, productId: 'product-9' }] }), 'ordinary', 'line');
 		different(changeStep(candidate, 'section', { lines: [first, first] }), 'section', 'line');

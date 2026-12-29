@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** Stage-0 pure synthetic TypeScript ERP boundary model. No live execution. */
 export const erpCardT38 = Object.freeze({
 	enabled: false, g0Status: 'no-go', liveVerification: 'pending'
@@ -140,7 +142,7 @@ function id(value: string): boolean {
 
 function day(value: string): boolean {
 	return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
-		&& Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+		&& Number.isFinite(Date.parse(value)) && new SvelteDate(value).toISOString().slice(0, 10) === value;
 }
 
 function positive(value: number): boolean {
@@ -157,7 +159,7 @@ function list(value: readonly unknown[]): boolean {
 }
 
 function distinctIds(values: readonly string[]): boolean {
-	return list(values) && values.length > 0 && new Set(values).size === values.length
+	return list(values) && values.length > 0 && new SvelteSet(values).size === values.length
 		&& Array.from(values).every(id);
 }
 
@@ -169,7 +171,7 @@ function admitted(context: T38Context): boolean {
 		|| formalSale?.card !== 'T38' || formalSale.companyId !== context.companyId
 		|| !['limited', 'G2-GO'].includes(formalSale.permission)
 		|| !list(scenarios) || scenarios.length !== 8) return false;
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const sample of scenarios) {
 		if (!sample || !['T22', 'T23'].includes(sample.card) || ![1, 2, 3, 4].includes(sample.scenario)
 			|| sample.result !== 'passed' || !id(sample.inputSummaryId)) return false;
@@ -208,7 +210,7 @@ function price(terms: T38Terms, company: string, on: string, limit: number): Pri
 		customerId: partner.customerId, companyId: company, relationshipId: partner.relationshipId,
 		relationshipRevision: partner.relationshipRevision, eligible: true, fieldsPermitted: true
 	});
-	const products = new Set<string>();
+	const products = new SvelteSet<string>();
 	const lines: T38Terms['lines'][number][] = [];
 	let totalCents = 0;
 	for (const line of terms.lines) {
@@ -223,7 +225,7 @@ function price(terms: T38Terms, company: string, on: string, limit: number): Pri
 			|| !positive(line.quantity) || !basisPoints(line.discountBps)) return 'invalid-terms';
 		if (item.validUntil < on) return 'expired';
 		if (line.discountBps > limit) return 'discount';
-		// Round half up once per line. Reject unsafe intermediate values before rounding.
+		// Round half up once per line. Check for overflow before rounding.
 		const gross = line.quantity * item.baseUnitsPerUnit * item.basePriceCents;
 		const scaled = gross * (10000 - line.discountBps) + 5000;
 		if (!positive(gross) || !positive(scaled)) return 'invalid-terms';
@@ -282,7 +284,7 @@ function canRefresh(previous: PricedTerms, current: PricedTerms): boolean {
 function clearToCancel(quote: T38Quote, snapshot: Downstream): boolean {
 	if (snapshot?.complete !== true || snapshot.companyId !== quote.companyId || snapshot.quoteId !== quote.quoteId
 		|| snapshot.revision !== quote.revision || !list(snapshot.documents)) return false;
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const doc of snapshot.documents) {
 		if (doc?.state !== 'void' || !id(doc.id) || seen.has(doc.id)) return false;
 		seen.add(doc.id);
@@ -339,6 +341,8 @@ export function modelErpCardT38(context: T38Context, command: T38Command) {
 		return accepted({ ...quote, revision, reviewedOn: today, terms });
 	}
 	if (!id(command.requestId)) return blocked('invalid-quote');
+	// A pending confirmation must leave one revision for receipt lookup.
+	if (!positive(revision + 1)) return blocked('stale-revision');
 	// Both sides are canonical projections. Equal totals alone do not preserve the promise.
 	if (JSON.stringify(quote.terms) !== JSON.stringify(terms)) return blocked('revalidate');
 	return accepted({ ...quote, revision, phase: 'awaiting-receipt', requestId: command.requestId });
