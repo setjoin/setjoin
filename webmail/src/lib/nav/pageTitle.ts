@@ -179,7 +179,7 @@ const details: [RegExp, string][] = [
 export function pageTitle(pathname: string, errorStatus = 0): string {
 	if (errorStatus) return t(errorStatus === 404 ? 'errors.not_found.title' : 'errors.route.title') + ' · Setjoin';
 	const path = pathname.replace(/\/+$/, '') || '/';
-	if (path === '/pdf') return 'PdfSet / 版集 · Setjoin';
+	if (path === '/pdf') return 'PdfSet / ' + t('suite.app.pdf.formal') + ' · Setjoin';
 	const key = labels.get(path) ?? details.find(([pattern]) => pattern.test(path))?.[1];
 	if (!key) return t('shell.view_unknown');
 	if (key === 'shell.page.settings_about') return t(key);

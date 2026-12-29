@@ -49,7 +49,7 @@ afterEach(() => {
 describe('PdfSet Phase A', () => {
 	it('names the sample shell and its rendering boundary without simulating a document', () => {
 		const { container } = openShell();
-		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('PdfSet / 版集');
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('PdfSet / 合集 PDF');
 		expect(screen.getByText(/Phase A/)).toBeVisible();
 		expect(screen.getByText(/Phase B.*WASM.*#1521/)).toBeVisible();
 		expect(container.querySelector('canvas, iframe, object, embed')).toBeNull();

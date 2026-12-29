@@ -196,6 +196,42 @@ describe('Monthly report PDF draft', () => {
 		expect(onGenerate).not.toHaveBeenCalled();
 	});
 
+	it('requires a fresh verification when the folder disappears before a missing reply', async () => {
+		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
+		const pending = Promise.withResolvers<Verification>();
+		const originalReceipt = { ...saved };
+		onVerify.mockReturnValueOnce(pending.promise);
+
+		await fireEvent.click(verify());
+		expect(onVerify).toHaveBeenCalledExactlyOnceWith(request);
+		await rerender({ draftFolder: null });
+		pending.resolve(missing);
+		await pending.promise;
+		await tick();
+
+		expect(timeline()).toHaveTextContent('does not match');
+		expect(timeline()).not.toHaveTextContent('No draft was found');
+		expect(announcement()).toHaveTextContent('Restore the original workbook and draft folder to verify.');
+		expect(verify()).toBeDisabled();
+		expect(generate()).toBeDisabled();
+
+		await rerender({ draftFolder: { id: request.folderId, name: 'Finance drafts' } });
+		expect(announcement()).toHaveTextContent('does not match');
+		expect(verify()).toBeEnabled();
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(generate());
+		expect(onGenerate).not.toHaveBeenCalled();
+		expect(onVerify).toHaveBeenCalledTimes(1);
+
+		await fireEvent.click(verify());
+		expect(onVerify.mock.calls).toEqual([[request], [request]]);
+		expect(announcement()).toHaveTextContent('Verified May.pdf. Nothing was sent.');
+		expect(screen.queryByRole('button', { name: 'Verify draft' })).toBeNull();
+		expect(generate()).toBeDisabled();
+		expect(onGenerate).not.toHaveBeenCalled();
+		expect(saved).toEqual(originalReceipt);
+	});
+
 	it('collapses recovery on Escape and returns focus without unlocking generation', async () => {
 		const { onVerify } = mount({ interrupted: true });
 		const toggle = screen.getByRole('button', { name: 'Resume interrupted run' });

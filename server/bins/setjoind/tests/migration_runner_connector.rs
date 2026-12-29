@@ -153,23 +153,30 @@ async fn resumes_only_within_the_same_uid_validity() {
         .unwrap();
         c
     };
-    let same = all(&mut resume(77)).await.unwrap();
+    let assert_resumed = |batches: &[Batch]| {
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].items.iter().map(|i| i.uid).collect::<Vec<_>>(),
+            [4, 5]
+        );
+    };
+    assert_resumed(&all(&mut resume(77)).await.unwrap());
+
+    // EXAMINE must reject the new generation before emitting any batch or checkpoint.
+    let changed = resume(78).next_batch().await;
     assert_eq!(
-        same[0].items.iter().map(|i| i.uid).collect::<Vec<_>>(),
-        [4, 5]
+        changed.err().as_deref(),
+        Some("IMAP folder \"INBOX\": UIDVALIDITY changed, controlled resynchronization required")
     );
-    let changed = all(&mut resume(78)).await.unwrap();
+
+    // A rejected legacy restore must leave the previous durable checkpoint intact.
+    let mut legacy = resume(77);
+    let bare_uid = BTreeMap::from([("INBOX".to_owned(), 3)]);
     assert_eq!(
-        changed[0].items.len(),
-        5,
-        "a new UIDVALIDITY restarts the folder"
+        legacy.restore(&bare_uid, &[]).unwrap_err(),
+        "IMAP folder \"INBOX\": legacy UID lacks UIDVALIDITY, controlled resynchronization required"
     );
-    // A cursor without UIDVALIDITY also starts a new generation.
-    let mut legacy = ImapConnector::new(config(port, "pw"), dialer(server.address, "10.1.2.3"));
-    legacy
-        .restore(&BTreeMap::from([("INBOX".to_owned(), 3)]), &[])
-        .unwrap();
-    assert_eq!(all(&mut legacy).await.unwrap()[0].items.len(), 5);
+    assert_resumed(&all(&mut legacy).await.unwrap());
 }
 
 #[tokio::test]

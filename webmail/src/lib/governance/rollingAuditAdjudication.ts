@@ -51,9 +51,9 @@ function identity(value: string): string {
 	return value.normalize('NFKC').trim().toLowerCase();
 }
 
-// Separate release channels and version pairs even when they mention the same change.
+// Within a release channel, a version and a service change can describe the same update.
 function sameChange(a: RollingCandidate, b: RollingCandidate): boolean {
-	return a.source === b.source && a.kind === b.kind &&
+	return a.source === b.source &&
 		identity(a.product) === identity(b.product) && identity(a.scope) === identity(b.scope) &&
 		identity(a.changeId) === identity(b.changeId) &&
 		a.fromVersion.trim() === b.fromVersion.trim() && a.toVersion.trim() === b.toVersion.trim();

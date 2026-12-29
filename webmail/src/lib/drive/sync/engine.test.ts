@@ -113,6 +113,7 @@ class FakeHttp implements DriveHttpLike {
 
 class MemContentStore implements MirrorContentStore {
 	manifests = new Map<number, Manifest>();
+	manifestReads: number[] = [];
 	putLocalCalls: { nodeId: number; plan: Manifest | DownloadPlan }[] = [];
 	putLocalThrowsOnce = false;
 	removedNodes: number[] = [];
@@ -142,6 +143,7 @@ class MemContentStore implements MirrorContentStore {
 			: { contentSha256: plan.contentSha256, size: plan.size, chunks: [] });
 	}
 	async readLocalManifest(nodeId: number): Promise<Manifest | null> {
+		this.manifestReads.push(nodeId);
 		return this.manifests.get(nodeId) ?? null;
 	}
 	async *localChanges(): AsyncIterable<never> {}
@@ -1398,7 +1400,7 @@ describe('SyncEngine — upload rejections', () => {
 	});
 
 	it('a 5xx backs off instead of dequeuing', async () => {
-		const { engine, http, index } = await makeHarness();
+		const { engine, http, store, index } = await makeHarness();
 		await index.setCursor(1, '0');
 		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
 		await index.upsertMirror({
@@ -1412,11 +1414,136 @@ describe('SyncEngine — upload rejections', () => {
 			materializedOfVersion: null,
 		});
 		await index.enqueue(1, 'upsert', { nodeId: 1 });
+		store.manifests.set(1, { contentSha256: 'new', size: 1, chunks: [{ sha256: 'c1', size: 1 }] });
+		http.presentChunks.add('c1');
 		http.putVersionThrows = new DriveApiError(503, 'about:blank');
 
 		const res = await engine.syncOnce();
+		expect(http.putVersionCalls).toHaveLength(1);
 		expect(res.issues).toBe(0); // not an issue yet — it's a transient failure
 		expect(await index.due(1_000_000, 10)).toHaveLength(0); // in backoff, not immediately due
+		expect(await index.hasPendingUpsert(1)).toBe(true);
+	});
+
+	it('keeps a failed upload until its own space confirms the retry', async () => {
+		const db = memDb();
+		await applySchema(db);
+		const index = new SqlMirrorIndex(db);
+		let now = 1_000_000;
+
+		// Desktop roots share the index, but each reads its own local files.
+		async function makeRoot(spaceId: number) {
+			await index.setCursor(spaceId, '0');
+			const http = new FakeHttp();
+			http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+			const store = new MemContentStore();
+			const engine = new SyncEngine({
+				spaceId, index, http, store, deviceLabel: 'desktop',
+				isExcluded: () => false, todayYmd: () => '2026-07-09', now: () => now,
+			});
+			return { engine, http, store };
+		}
+		const owner = await makeRoot(1);
+		const sibling = await makeRoot(2);
+
+		async function sha256(text: string) {
+			const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+			return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+		}
+		const nodeId = 71;
+		const relPath = 'draft.txt';
+		const base = await sha256('base');
+		const edit = await sha256('edit');
+		const baseline = {
+			nodeId, spaceId: 1, relPath, diskSha256: base, diskSize: 4, diskMtimeMs: 1,
+			baseVersionId: 5, materializedOfVersion: null,
+		};
+		await index.upsertNode(meta({
+			nodeId, name: relPath, contentSha256: base, sizeBytes: 4, headVersionId: 5,
+			capabilities: ['modify_content'],
+		}));
+		await index.upsertMirror(baseline);
+		owner.store.manifests.set(nodeId, { contentSha256: edit, size: 4, chunks: [{ sha256: edit, size: 4 }] });
+		owner.http.presentChunks.add(edit);
+
+		async function snapshot(spaceId: number) {
+			return {
+				state: await index.getSyncState(spaceId),
+				issues: await index.issues(spaceId),
+				quarantine: await db.query('SELECT id FROM dc_quarantine WHERE space_id = ?', [spaceId]),
+			};
+		}
+		const before = [await snapshot(1), await snapshot(2)];
+		await owner.engine.onLocalChange({ kind: 'upsert', relPath });
+
+		// Inspect deferred rows too. An empty due batch alone could mean a lost upload.
+		const pending = () => index.due(Number.MAX_SAFE_INTEGER, 2, 1);
+		const queued = await pending();
+		expect(queued).toEqual([{
+			id: expect.any(Number), spaceId: 1, kind: 'upsert', payload: { nodeId }, attempts: 0, nextAttemptMs: 0,
+		}]);
+		const retry = { ...queued[0], attempts: 1, nextAttemptMs: 1_002_000 };
+		const request = {
+			nodeId,
+			body: {
+				baseVersionId: 5, contentSha256: edit, size: 4, deviceLabel: 'desktop',
+				manifest: [{ sha256: edit, size: 4 }],
+			},
+		};
+
+		async function expectIsolatedQueue(expected: typeof queued) {
+			expect({
+				ownerQueue: await pending(),
+				siblingQueue: await index.due(Number.MAX_SAFE_INTEGER, 2, 2),
+				siblingReads: sibling.store.manifestReads,
+				siblingUploads: sibling.http.putVersionCalls,
+			}).toEqual({ ownerQueue: expected, siblingQueue: [], siblingReads: [], siblingUploads: [] });
+			expect([await snapshot(1), await snapshot(2)]).toEqual(before);
+			expect(await index.branchMirrorsForNode(nodeId)).toEqual([]);
+			expect(owner.store.manifests.get(nodeId)).toEqual({
+				contentSha256: edit, size: 4, chunks: [{ sha256: edit, size: 4 }],
+			});
+			expect(sibling.store.manifests.size).toBe(0);
+			for (const { http, store } of [owner, sibling]) {
+				expect(http).toMatchObject({ createNodeCalls: [], trashNodeCalls: [], renameNodeCalls: [], moveNodeCalls: [] });
+				expect(store).toMatchObject({
+					putLocalCalls: [], removedNodes: [], removedPaths: [], movedCalls: [], revokeCalls: [],
+					renamedToSibling: [], materializedVersions: [], pushedChunks: [], pushedChunksAtPath: [],
+				});
+			}
+		}
+		async function expectDeferred() {
+			expect(owner.http.putVersionCalls).toEqual([request]);
+			expect(await index.getMirror(nodeId)).toEqual(baseline);
+			await expectIsolatedQueue([retry]);
+		}
+		async function expectConfirmed() {
+			expect(owner.http.putVersionCalls).toEqual([request, request]);
+			expect(await index.getMirror(nodeId)).toEqual({ ...baseline, baseVersionId: 6, diskSha256: edit });
+			await expectIsolatedQueue([]);
+		}
+
+		owner.http.putVersionThrows = new DriveApiError(503, 'about:blank');
+		expect(await owner.engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 0 });
+		await expectDeferred();
+
+		now = 1_001_999;
+		expect(await owner.engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 0 });
+		await expectDeferred();
+
+		// The sibling polls first at the deadline. Its empty store cannot acknowledge this edit.
+		now = 1_002_000;
+		expect(await sibling.engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 0 });
+		await expectDeferred();
+
+		owner.http.putVersionThrows = null;
+		owner.http.putVersionResult = { versionId: 6, headVersionId: 6, conflict: false, branchId: null, wormPending: false };
+		expect(await owner.engine.syncOnce()).toMatchObject({ uploaded: 1, issues: 0 });
+		await expectConfirmed();
+
+		expect(await owner.engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 0 });
+		expect(await sibling.engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 0 });
+		await expectConfirmed();
 	});
 });
 

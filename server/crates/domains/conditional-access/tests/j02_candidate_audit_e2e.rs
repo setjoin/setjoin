@@ -448,6 +448,71 @@ fn original_keys_must_be_unique_in_scope_and_link_to_the_correct_source() {
 }
 
 #[test]
+fn rejects_empty_required_checklist_even_when_other_list_covers_all_ids() {
+    let ids = originals();
+    let mut batch = Batch::new(&ids);
+    batch.baseline.push(&ids[64]);
+    let mut input = batch.dossier();
+    input.still_pending.ids = &[];
+    let draft = audit(input, &[]);
+    let receipts = [receipt(&draft, 0)];
+    let original = audit(input, &receipts);
+    let rows = original.rows();
+    assert_eq!(rows.len(), 65);
+    assert_eq!(original.standalone_features(), 63);
+    assert_eq!(original.pending_downgrades().next(), None);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.candidate.key.original_id, ids[i].as_str());
+        assert!(row.in_baseline);
+        assert_eq!(row.in_first_round, i >= 63);
+    }
+    assert_eq!(
+        rows[0].status,
+        Status::Reduced {
+            scope: "Desktop only"
+        }
+    );
+    for row in &rows[63..] {
+        assert_eq!(row.status, Status::ReferenceOnly);
+        assert!(row.approval_target.is_none());
+    }
+
+    let check_rejection = |invalid: Dossier<'_>| {
+        assert_eq!(
+            verify(TENANT, OWNER, &invalid, &receipts).unwrap_err(),
+            AuditError::InvalidChecklist
+        );
+        let restored = audit(input, &receipts);
+        assert_eq!(restored.standalone_features(), 63);
+        assert_eq!(restored.pending_downgrades().next(), None);
+        assert_eq!(restored.rows().len(), rows.len());
+        for (actual, expected) in restored.rows().iter().zip(rows) {
+            assert_eq!(actual.candidate.key, expected.candidate.key);
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.approval_target, expected.approval_target);
+            assert_eq!(actual.in_baseline, expected.in_baseline);
+            assert_eq!(actual.in_first_round, expected.in_first_round);
+        }
+    };
+
+    let mut no_first_round = input;
+    no_first_round.first_round.ids = &[];
+    check_rejection(no_first_round);
+
+    let mut overlap = input;
+    overlap.first_round.ids = input.baseline.ids;
+    let references = audit(overlap, &receipts);
+    assert_eq!(references.rows().len(), 65);
+    for row in references.rows() {
+        assert!(row.in_baseline && row.in_first_round);
+        assert_eq!(row.status, Status::ReferenceOnly);
+        assert!(row.approval_target.is_none());
+    }
+    overlap.baseline.ids = &[];
+    check_rejection(overlap);
+}
+
+#[test]
 fn byte_limits_are_inclusive_and_malformed_links_fail_even_on_held_rows() {
     let ids = originals();
     let max_id = "é".repeat(MAX_ID_BYTES / 2);
