@@ -48,7 +48,7 @@ export type ConsolidationPreview =
 
 function validId(value: string): boolean {
 	return typeof value === 'string' && value === value.trim() &&
-		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) && !/[\p{Cc}\p{Cf}]/u.test(value);
+		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 }
 
 function validDay(value: string): boolean {

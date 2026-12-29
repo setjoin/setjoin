@@ -46,6 +46,16 @@ describe('validateConsolidationPreview', () => {
 		})).toEqual({ status: 'unavailable' });
 	});
 
+	it('rejects an unpaired surrogate in a granted debtor ID but accepts a valid pair', () => {
+		function withDebtor(debtorId: string) {
+			return validateConsolidationPreview(true, { ...scope, companyIds: ['North', debtorId] }, {
+				...snapshot, balances: [{ ...balance, debtorId }]
+			});
+		}
+		expect(withDebtor('South-\ud840')).toEqual({ status: 'unavailable' });
+		expect(withDebtor('South-\ud840\udc00')).toMatchObject({ status: 'matched' });
+	});
+
 	it.each(['2027-02-29', '2028-02-30', '2028-2-9', '2028-02-29T00:00Z', '0000-01-01'])(
 		'rejects invalid or ambiguous reporting date %s', asOf => {
 			expect(validateConsolidationPreview(true, scope, { ...snapshot, asOf }))
@@ -69,6 +79,8 @@ describe('validateConsolidationPreview', () => {
 		{ reference: ' ' },
 		{ reference: '\ufe0f' },
 		{ reference: 'IC-\u202e23' },
+		{ reference: 'IC-\ud800' },
+		{ reference: 'IC-\udc00' },
 		{ payableMinor: -1 },
 		{ receivableMinor: 1.5 },
 		{ payableMinor: Number.NaN },
