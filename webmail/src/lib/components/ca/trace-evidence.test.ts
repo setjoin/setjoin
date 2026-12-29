@@ -232,6 +232,9 @@ describe('trace-evidence', () => {
 			expect(readSimulateEvidence({
 				matched_policy: 2, decision: 'block', evaluated: [{ ...row, outcome }]
 			})).toBeNull();
+			expect(readSimulateEvidence({
+				matched_policy: 2, decision: 'block', evaluated: [row, { ...row, outcome }]
+			})).toBeNull();
 		}
 	});
 

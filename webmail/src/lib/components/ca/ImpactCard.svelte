@@ -63,7 +63,9 @@
 		liveLoading = true;
 		liveError = '';
 		try {
+			if (!Number.isSafeInteger(policyId) || policyId <= 0) throw new Error('invalid policy id');
 			const res = await adminFetch(`/admin/conditional-access/policies/${policyId}/impact?window=7d`);
+			if (res.status !== 200) throw new Error(String(res.status));
 			const body: unknown = await res.json();
 			// Guard the evidence surface: an unvalidated body must not render as
 			// authoritative numbers (same class of bug as the promote-gate input).

@@ -239,10 +239,9 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 	// Dropping a row can change the first would_* decision or fabricate an empty trace.
 	if (trace.length !== value.evaluated.length) return null;
 	if (trace.some((row) => row.outcome === 'applied' && row.policy_id !== matchedPolicyId)) return null;
-	const matchedRow =
-		matchedPolicyId === null
-			? undefined
-			: trace.find((row) => row.policy_id === matchedPolicyId);
+	const matchedRows = trace.filter((row) => row.policy_id === matchedPolicyId);
+	if (matchedRows.length > 1) return null;
+	const matchedRow = matchedRows[0];
 	if (matchedRow && (matchedRow.outcome === 'skipped' || matchedRow.outcome === 'excluded' ||
 		matchedRow.outcome.startsWith('would_'))) return null;
 	return {

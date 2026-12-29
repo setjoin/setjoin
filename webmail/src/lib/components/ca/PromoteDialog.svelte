@@ -8,7 +8,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Spinner, Badge } from '$lib/components/ui';
 	import { Checkbox } from '$lib/components/ui';
 	import { t, formatNumber } from '$lib/i18n';
@@ -72,15 +72,16 @@
 		if (b.admin_users.length !== b.would_block_admins || b.blocked_users.length !== b.shown) return null;
 		// The sample can overlap the uncapped admin list. Neither list may
 		// duplicate a keyed row or contradict the admin warning.
-		const admins = new SvelteSet<number>();
+		const admins = new SvelteMap<number, string>();
 		for (const user of b.admin_users) {
 			if (!user.is_admin || admins.has(user.id)) return null;
-			admins.add(user.id);
+			admins.set(user.id, user.address);
 		}
 		const seen = new SvelteSet<number>();
 		let nonAdmins = 0;
 		for (const user of b.blocked_users) {
 			if (seen.has(user.id) || user.is_admin !== admins.has(user.id)) return null;
+			if (user.is_admin && admins.get(user.id) !== user.address) return null;
 			seen.add(user.id);
 			if (!user.is_admin) nonAdmins++;
 		}
@@ -164,7 +165,7 @@
 			? true
 			: isCaution
 				? ackChecked
-				: (ackChecked && typeConfirm.trim() === policyName))
+				: (ackChecked && policyName !== '' && typeConfirm.trim() === policyName))
 	);
 
 	// Check if we should block the confirm (impact-fetch failure — §e)
@@ -205,6 +206,7 @@
 		loadState = 'loading';
 
 		try {
+			if (!Number.isSafeInteger(policyId) || policyId <= 0) throw new Error('invalid policy id');
 			// POST confirm:false — the server's PURE PREVIEW arm: 409 blast radius
 			// at would_block>0, 200 zeroed preview at would_block==0. It must never
 			// mutate; promotion happens only via the separate confirm:true call.
@@ -229,7 +231,7 @@
 					throw new Error('promote preview returned a non-JSON body');
 				}
 				const parsed = parsePromotePreview(body);
-				if (!parsed || (res.status === 409 && parsed.would_block_users === 0)) {
+				if (!parsed || res.status !== (parsed.would_block_users > 0 ? 409 : 200)) {
 					throw new Error(`promote preview body failed validation (status ${res.status})`);
 				}
 				if (generation !== previewGeneration) return; // re-check after the await
@@ -251,18 +253,21 @@
 	// status fallback behind it. Runs inside httpRequest's onError, so the seam
 	// throws exactly this display-safe message.
 	async function promoteProblemOnError(r: Response): Promise<string> {
-		let detail = '';
 		try {
 			const err = await r.json();
-			detail = err?.hint ?? err?.detail ?? err?.message ?? '';
+			for (const detail of [err?.hint, err?.detail, err?.message]) {
+				if (typeof detail === 'string' && detail.trim()) return detail;
+			}
 		} catch { /* non-JSON body — use the status fallback */ }
-		return detail || t('admin.ca.error.save', { status: String(r.status) });
+		return t('admin.ca.error.save', { status: String(r.status) });
 	}
 
 	async function confirmPromote() {
 		if (!canConfirm || confirmBlocked) return;
 		const generation = previewGeneration;
 		promoting = true;
+		// A lost response can still mean the promotion committed.
+		submitted = true;
 		promoteError = '';
 
 		try {
@@ -272,9 +277,6 @@
 				onError: promoteProblemOnError,
 			});
 			if (generation !== previewGeneration) return;
-			// Do not reuse a submitted preview while the parent refreshes. A 202
-			// acknowledges the request without confirming enforcement.
-			submitted = true;
 			if (res.status !== 200 && res.status !== 204) {
 				promoteError = t('admin.ca.error.save', { status: String(res.status) });
 				return;
@@ -494,6 +496,9 @@
 			{#if promoteError}
 				<div id={errorId} class="promote-error" role="alert" data-testid="promote-error">
 					{promoteError}
+					<Button variant="ghost" size="sm" onclick={loadPreview} data-testid="promote-check-impact">
+						{t('admin.ca.promote.check_impact')}
+					</Button>
 				</div>
 			{/if}
 		{/if}
