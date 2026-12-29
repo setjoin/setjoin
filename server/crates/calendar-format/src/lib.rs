@@ -501,6 +501,17 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
             }
             _ => return Err("duplicate endpoint"),
         }
+        if let Some(start) = ev.start {
+            if ev.end.is_some_and(|end| end <= start) {
+                return Err("DTEND must follow DTSTART");
+            }
+            if let Some(due) = ev.migration.get("due_at").and_then(|v| v.as_str()) {
+                // Both values use the same fixed-width UTC representation.
+                if due <= rfc3339(start).as_str() {
+                    return Err("DUE must follow DTSTART");
+                }
+            }
+        }
     }
     // SEQUENCE, ORGANIZER, ATTENDEE, PRIORITY, PERCENT-COMPLETE, COMPLETED and the
     // other DUE forms stay out of subscription JSON.
@@ -1125,6 +1136,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
                         || key.trim() != key
                         || !value.starts_with('"')
                         || !value.ends_with('"')
+                        || unquote(value).contains(['"', ','])
                         || !value
                             .get(1..8)
                             .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
@@ -1706,6 +1718,44 @@ mod tests {
     }
 
     #[test]
+    fn explicit_ends_must_follow_the_start_in_either_property_order() {
+        for (kind, end) in [("VEVENT", "DTEND"), ("VTODO", "DUE")] {
+            for (start, finish) in [
+                (";VALUE=DATE:20260308", ";VALUE=DATE:20260308"),
+                (":20260308T080000Z", ":20260308T075959Z"),
+                (
+                    ";TZID=Eastern Standard Time:20260308T023000",
+                    ":20260308T073000Z",
+                ),
+            ] {
+                for fields in [
+                    format!("DTSTART{start}\n{end}{finish}"),
+                    format!("{end}{finish}\nDTSTART{start}"),
+                ] {
+                    let body = format!("BEGIN:{kind}\nUID:u\n{fields}\nEND:{kind}\n");
+                    assert!(parse_component(&body).is_err(), "{fields}");
+                    assert!(parse_objects(&body).is_err(), "{fields}");
+                    if kind == "VEVENT" {
+                        assert!(parse_itip(&format!("METHOD:REQUEST\n{body}")).is_err());
+                    }
+                    let (feed, errors) = split_and_parse(body.as_bytes());
+                    assert!(feed.is_empty());
+                    assert_eq!(errors, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn end_order_uses_instants_across_the_autumn_fold() {
+        let body = "BEGIN:VEVENT\nUID:u\nDTEND:20261101T011500-0500\n\
+            DTSTART;TZID=Eastern Standard Time:20261101T013000\nEND:VEVENT";
+        let event = parse_component(body).unwrap();
+        assert_eq!(rfc3339(event.start.unwrap()), "2026-11-01T05:30:00Z");
+        assert_eq!(rfc3339(event.end.unwrap()), "2026-11-01T06:15:00Z");
+    }
+
+    #[test]
     fn endpoint_allows_empty_tzid_as_utc_while_recurrence_rejects_it() {
         let body = "BEGIN:VEVENT\nUID:empty-tz\nDTSTART:20261202T110000Z\n\
             DTEND;TZID=;VALUE=DATE-TIME:20261202T120000\nEND:VEVENT\n";
@@ -2128,6 +2178,25 @@ mod tests {
         assert_eq!(event.sequence, 3);
         assert_eq!(event.migration["sent_by"], "writer@example.test");
         assert_eq!(event.attendees[0]["email"], "guest@example.test");
+    }
+
+    #[test]
+    fn itip_sent_by_accepts_only_one_quoted_address_after_unfolding() {
+        let cancel = |sender: &str| {
+            parse_itip(&format!(
+                "METHOD:CANCEL\r\nBEGIN:VEVENT\r\nUID:u\r\n\
+                 ORGANIZER;CN=\"Owner, A\";SENT-BY={sender}:mailto:owner@example.test\r\nEND:VEVENT"
+            ))
+        };
+        for senders in [
+            "\"mailto:one@example.test\",\r\n\t\"mailto:two@example.test\"",
+            "\"mailto:one@example.test,\r\n two@example.test\"",
+        ] {
+            assert_eq!(cancel(senders).unwrap_err(), "invalid SENT-BY");
+        }
+        let (_, event) = cancel("\"mailto:one@\r\n example.test\"").unwrap();
+        assert_eq!(event.migration["sent_by"], "one@example.test");
+        assert_eq!(event.migration["organizer_name"], "Owner, A");
     }
 
     #[test]
