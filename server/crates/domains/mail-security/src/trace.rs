@@ -465,10 +465,12 @@ pub async fn timeline(
     let rcpts: Vec<String> = row.try_get(4).map_err(bad)?;
     let queued: String = row.try_get(5).map_err(bad)?;
     let pk: Option<i64> = row.try_get(6).map_err(bad)?;
+    // A hold retains the original timestamp for recovery only.
+    let next = (status != "uncertain").then_some(next);
     out += &format!(
         "\"queue\":{{\"status\":{},\"attemptCount\":{attempts},\"nextAttemptAt\":{},\"lastError\":{},\"rcptAddrs\":[{}],\"queuedAt\":{}}},\"multiRecipient\":{}",
         s(&status),
-        s(&next),
+        opt_str(&next),
         opt_str(&last),
         rcpts.iter().map(|r| s(r)).collect::<Vec<_>>().join(","),
         s(&queued),
@@ -738,8 +740,8 @@ mod tests {
     const SETTLED: &str = "2026-01-01T01:00:01Z";
     const RETRY: &str = "2026-01-01T01:01:00Z";
 
-    // Both trace routes read one latest row per email even when several copies
-    // share the same attempt number. Any of those rows can win the tie.
+    // Pick the first reply so rotating the input exercises each latest outcome.
+    // The mounted route tests check the database order for a shared attempt number.
     fn repeated_trace(overall: &str, replies: &[(&str, i32)], user: bool) -> Vec<Recipient> {
         let email = "same@dest.test".to_owned();
         let attempts = replies

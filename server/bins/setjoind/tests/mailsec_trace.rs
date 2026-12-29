@@ -154,6 +154,43 @@ case!(user_huge_id, "user", "huge-id");
 case!(user_negative_id, "user", "negative-id");
 case!(user_plus_id, "user", "plus-id");
 
+// The admin timeline and Sent trace read the same persisted recipient evidence.
+case!(timeline_copies_delivered, "timeline", "copies-delivered");
+case!(user_copies_delivered, "user", "sent-copies-delivered");
+case!(timeline_copies_sending, "timeline", "copies-sending");
+case!(user_copies_sending, "user", "sent-copies-sending");
+case!(timeline_copies_pending, "timeline", "copies-pending");
+case!(user_copies_pending, "user", "sent-copies-pending");
+case!(timeline_copies_deferred, "timeline", "copies-deferred");
+case!(user_copies_deferred, "user", "sent-copies-deferred");
+case!(
+    timeline_deferred_ack,
+    "timeline",
+    "copies-deferred-ack-last"
+);
+case!(user_deferred_ack, "user", "sent-copies-deferred-ack-last");
+case!(timeline_copies_retry, "timeline", "copies-retry");
+case!(user_copies_retry, "user", "sent-copies-retry");
+case!(timeline_copies_bounce, "timeline", "copies-bounce");
+case!(user_copies_bounce, "user", "sent-copies-bounce");
+case!(timeline_last_ack, "timeline", "copies-bounce-ack-last");
+case!(user_last_ack, "user", "sent-copies-bounce-ack-last");
+case!(timeline_ack_hold, "timeline", "copies-hold");
+case!(user_ack_hold, "user", "sent-copies-hold");
+case!(timeline_recovered_hold, "timeline", "copies-recovered");
+case!(user_recovered_hold, "user", "sent-copies-recovered");
+case!(timeline_crash_hold, "timeline", "copies-reset");
+case!(user_crash_hold, "user", "sent-copies-reset");
+case!(timeline_bare_hold, "timeline", "copies-bare");
+case!(user_bare_hold, "user", "sent-copies-bare");
+case!(timeline_unlinked_hold, "timeline", "copies-unlinked");
+case!(timeline_hold_bad_next, "timeline", "copies-bad-next");
+case!(user_hold_bad_next, "user", "sent-copies-bad-next");
+case!(timeline_ordinary_refusal, "timeline", "copies-ordinary");
+case!(user_ordinary_refusal, "user", "sent-copies-ordinary");
+case!(timeline_hold_near_miss, "timeline", "copies-near-miss");
+case!(user_hold_near_miss, "user", "sent-copies-near-miss");
+
 case!(timeline_incomplete_event, "timeline", "bad-event");
 case!(timeline_incomplete_latest, "timeline", "bad-latest");
 case!(timeline_incomplete_history, "timeline", "bad-history");

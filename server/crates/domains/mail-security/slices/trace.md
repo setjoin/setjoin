@@ -19,9 +19,22 @@
 - Timeline: latest `outbound_queue` row per `message_id` by `queued_at`; with a `message_pk` it adds
   the cross-mailbox recipients (problems first). `recipients` is `omitempty`, so the retention-skew
   case answers only `detailExpired:true`.
-- An `uncertain` outbound envelope holds its remaining recipient positions.
-  Both timelines retain attempt history and report those positions as uncertain,
-  with no delivery or retry time inferred from an earlier copy of the address.
+- Both timelines keep one row per remaining [recipient position](../../../protocols/smtp/src/outbound/DOX.md#commit-and-retry).
+  Copies of an address share history. One row carries the diagnostics, ordered
+  by attempt number and then log ID. A settled delivery with an accepted
+  result covers repeated copies. Only Sent can supply the queue settlement time
+  for another copy. While sending, one acceptance covers only one position.
+  On an ordinary pending or deferred envelope, positions without address history
+  stay queued.
+- On partial delivery, remaining positions with address history show `deferred`
+  even after an admin retry returns the queue to `pending`. A bounce ends retries
+  for all remaining positions. Keep a previous acceptance in the history alone
+  when reporting a retry or bounce.
+- Both timelines report `uncertain` for held positions, including pending or deferred
+  rows with [legacy recovery markers](../../../protocols/smtp/src/outbound/DOX.md#claims-and-recovery)
+  before the sweep. Keep attempt history and return null delivery and retry
+  times for those positions. The admin queue also shows `uncertain` with a null `nextAttemptAt`
+  and retains the original diagnostic. Sent never exposes that diagnostic.
 - User trace (`GET /messages/{emailId}/trace`, token only): the message must sit in one of the
   user's mailboxes (`mb.user_id`; else 404). A `Sent` system tag means the per-recipient outbound view
   (queue row by `message_pk`+mailbox, attempts by mailbox); otherwise Rust fetches the header block from

@@ -1491,11 +1491,24 @@ pub const TRACE_TIMELINE_EVENTS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Match smtp_outbound_recover even between a restore and the next sweep.
+// The sender needs the effective state, never the private queue diagnostic.
+macro_rules! trace_queue_status {
+    () => {
+        "CASE WHEN status IN ('pending','deferred') AND ( \
+           last_error IN ('reset by startup_recovery after crash','failed to mark delivered') \
+           OR last_error LIKE 'failed to mark delivered:%') \
+         THEN 'uncertain' ELSE status END AS status"
+    };
+}
+
 pub const TRACE_TIMELINE_QUEUE: SqlContract = SqlContract {
     id: "mail_security.trace_timeline_queue",
     domain: "mail-security",
     sql: concat!(
-        "SELECT status, attempt_count, ",
+        "SELECT ",
+        trace_queue_status!(),
+        ", attempt_count, ",
         pg_rfc3339!("next_attempt_at"),
         ", last_error, rcpt_addrs, ",
         pg_rfc3339!("queued_at"),
@@ -1543,7 +1556,7 @@ pub const TRACE_DELIVERY_LATEST_ADMIN: SqlContract = SqlContract {
         "SELECT DISTINCT ON (recipient_email) recipient_email, mx_host, smtp_code, smtp_text, ",
         pg_rfc3339!("attempted_at"),
         ", outcome FROM delivery_attempts WHERE message_pk = $1 ",
-        "ORDER BY recipient_email, attempt_number DESC"
+        "ORDER BY recipient_email, attempt_number DESC, id DESC"
     ),
     params: &[Type::INT8],
     columns: TRACE_DELIVERY_LATEST_COLUMNS,
@@ -1560,7 +1573,7 @@ pub const TRACE_DELIVERY_HISTORY_ADMIN: SqlContract = SqlContract {
         pg_rfc3339!("attempted_at"),
         ", mx_host, smtp_code, smtp_text, outcome, tls ",
         "FROM delivery_attempts WHERE message_pk = $1 ",
-        "ORDER BY recipient_email, attempt_number ASC"
+        "ORDER BY recipient_email, attempt_number ASC, id ASC"
     ),
     params: &[Type::INT8],
     columns: TRACE_DELIVERY_HISTORY_COLUMNS,
@@ -1605,7 +1618,9 @@ pub const TRACE_USER_OUTBOUND_QUEUE: SqlContract = SqlContract {
     id: "mail_security.trace_user_outbound_queue",
     domain: "mail-security",
     sql: concat!(
-        "SELECT status, ",
+        "SELECT ",
+        trace_queue_status!(),
+        ", ",
         pg_rfc3339!("next_attempt_at"),
         ", ",
         pg_rfc3339!("delivered_at"),
@@ -1631,7 +1646,7 @@ pub const TRACE_DELIVERY_LATEST_USER: SqlContract = SqlContract {
         "SELECT DISTINCT ON (recipient_email) recipient_email, mx_host, smtp_code, smtp_text, ",
         pg_rfc3339!("attempted_at"),
         ", outcome FROM delivery_attempts WHERE message_pk = $1 AND mailbox_id = $2 ",
-        "ORDER BY recipient_email, attempt_number DESC"
+        "ORDER BY recipient_email, attempt_number DESC, id DESC"
     ),
     params: &[Type::INT8, Type::INT8],
     columns: TRACE_DELIVERY_LATEST_COLUMNS,
@@ -1648,7 +1663,7 @@ pub const TRACE_DELIVERY_HISTORY_USER: SqlContract = SqlContract {
         pg_rfc3339!("attempted_at"),
         ", mx_host, smtp_code, smtp_text, outcome, tls ",
         "FROM delivery_attempts WHERE message_pk = $1 AND mailbox_id = $2 ",
-        "ORDER BY recipient_email, attempt_number ASC"
+        "ORDER BY recipient_email, attempt_number ASC, id ASC"
     ),
     params: &[Type::INT8, Type::INT8],
     columns: TRACE_DELIVERY_HISTORY_COLUMNS,
