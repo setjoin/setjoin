@@ -255,7 +255,7 @@ pub async fn preview(
 
 pub fn ack_input(body: &[u8]) -> Result<serde_json::Value, String> {
     let out = decode(body, &[("device_id", super::input::Kind::Int)], &[])?;
-    if out.get("device_id").and_then(|v| v.as_i64()).unwrap_or(0) == 0 {
+    if out.get("device_id").and_then(|v| v.as_i64()).unwrap_or(0) <= 0 {
         return Err("device_id required".into());
     }
     Ok(out.into())
@@ -274,4 +274,25 @@ pub fn format_size_buckets(row: &Row) -> Result<String, StatementFailure> {
         ));
     }
     Ok(format!("{{\"buckets\":[{}]}}\n", buckets.join(",")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ack_input;
+
+    #[test]
+    fn wipe_ack_requires_a_positive_device_id() {
+        for body in [
+            "{}",
+            r#"{"device_id":0}"#,
+            r#"{"device_id":-1}"#,
+            r#"{"device_id":-9223372036854775808}"#,
+        ] {
+            assert_eq!(ack_input(body.as_bytes()), Err("device_id required".into()));
+        }
+        for id in [1, i64::MAX] {
+            let body = serde_json::json!({ "device_id": id });
+            assert_eq!(ack_input(body.to_string().as_bytes()), Ok(body));
+        }
+    }
 }

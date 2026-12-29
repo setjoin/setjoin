@@ -337,6 +337,21 @@ impl PolicyFields {
         if self.passcode_min_length.is_some_and(|n| n < 0) {
             return Some(("passcode_min_length", "must be >= 0"));
         }
+        // Both policy writes narrow these fields to int4. scope_id stays bigint.
+        for (field, value) in [
+            ("priority", self.priority),
+            ("passcode_min_length", self.passcode_min_length),
+            ("passcode_max_age_days", self.passcode_max_age_days),
+            ("passcode_history_count", self.passcode_history_count),
+            ("max_failed_attempts", self.max_failed_attempts),
+            ("inactivity_lock_mins", self.inactivity_lock_mins),
+            ("heartbeat_interval_secs", self.heartbeat_interval_secs),
+            ("grace_period_mins", self.grace_period_mins),
+        ] {
+            if value.is_some_and(|n| i32::try_from(n).is_err()) {
+                return Some((field, "must fit a signed 32-bit integer"));
+            }
+        }
         None
     }
 }
@@ -533,4 +548,36 @@ pub async fn reorder_policies(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PolicyFields;
+
+    #[test]
+    fn policy_integer_limits_match_both_write_contracts() {
+        let validate = |field: &str, value: i64| {
+            let body = format!(r#"{{"{field}":{value}}}"#);
+            PolicyFields::decode(body.as_bytes()).unwrap().validate()
+        };
+        let min = i64::from(i32::MIN);
+        let max = i64::from(i32::MAX);
+        for field in [
+            "priority",
+            "passcode_min_length",
+            "passcode_max_age_days",
+            "passcode_history_count",
+            "max_failed_attempts",
+            "inactivity_lock_mins",
+            "heartbeat_interval_secs",
+            "grace_period_mins",
+        ] {
+            for value in [min - 1, max + 1] {
+                assert_eq!(validate(field, value).map(|(name, _)| name), Some(field));
+            }
+            assert_eq!(validate(field, max), None);
+        }
+        assert_eq!(validate("priority", min), None);
+        assert_eq!(validate("scope_id", i64::MAX), None);
+    }
 }

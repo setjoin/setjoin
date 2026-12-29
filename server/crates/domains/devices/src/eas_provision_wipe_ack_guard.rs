@@ -376,7 +376,7 @@ impl Guard {
             result => result?,
         }
         access.authorize(self.binding, request.event)?;
-        if delivery.map(|d| d.wipe) != live.wipe {
+        if delivery.is_some() != live.wipe.is_some() {
             return Err(Denial::InvalidEvidence);
         }
         match live.device.state {
@@ -446,8 +446,8 @@ impl Guard {
         Ok(deadline)
     }
 
-    /// Apply one event under the enrollment lock. Check all correlations
-    /// before consulting either latch. Never advance time from a bad policy.
+    /// Apply one event under the enrollment lock. Check the binding and
+    /// authority before observing time. Never advance time from a bad policy.
     pub fn apply(
         &mut self,
         live: Live,
@@ -458,6 +458,10 @@ impl Guard {
         self.check_access(live, access, request)?;
         let policy = live.policy;
         let deadline = self.check_window(policy, request.event, now)?;
+        // A stale echo for this enrollment cannot undo a tighter live deadline.
+        if request.event.delivery().map(|d| d.wipe) != live.wipe {
+            return Err(Denial::InvalidEvidence);
+        }
         match request.event {
             Event::Offer(key) => {
                 if key.0 <= self.key_floor || key.0 == u32::MAX {
@@ -1121,6 +1125,28 @@ mod tests {
             Err(Denial::InvalidEvidence)
         );
         assert_eq!(g.apply(pending(), owner(), receipt(retry), 21), Ok(()));
+    }
+
+    #[test]
+    fn stale_wipe_echo_cannot_hide_expiry_or_a_tighter_deadline() {
+        let mut g = guard();
+        deliver(&mut g, sent()).unwrap();
+        let mut shorter = pending();
+        shorter.policy.ack_ttl_secs = 2;
+        let mut stale = sent();
+        stale.wipe.generation -= 1;
+        assert_eq!(
+            g.apply(shorter, owner(), receipt(stale), 12),
+            Err(Denial::InvalidEvidence)
+        );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 11),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 12),
+            Err(Denial::Expired)
+        );
     }
 
     #[test]

@@ -177,12 +177,15 @@ pub fn plan<'a>(
 impl Checkpoint<'_> {
     fn validate(self) -> Result<(), Denial> {
         let last = self.last_issued.0;
+        // Before first activation a denial can only follow a temporary offer.
+        let requires_offer = self.state == ProvisionPending
+            || (!self.has_been_active && matches!(self.state, Blocked | Quarantined));
         if self.policy_version == 0
             || (self.wipe_delivered && self.state != WipePending)
             || (self.has_been_active && last < 2)
             || (self.state == Active && !self.has_been_active)
-            || (self.state == ProvisionPending
-                && (last == 0 || last == u32::MAX || (self.has_been_active && last < 3)))
+            || (requires_offer && !(1..u32::MAX).contains(&last))
+            || (self.state == ProvisionPending && self.has_been_active && last < 3)
         {
             return Err(Denial::InvalidCheckpoint);
         }
@@ -470,6 +473,25 @@ mod tests {
                 has_been_active,
                 ..row
             });
+        }
+    }
+
+    #[test]
+    fn admin_wipe_requires_a_possible_key_history_for_denied_devices() {
+        for state in [Blocked, Quarantined] {
+            for floor in [0, u32::MAX] {
+                let invalid = Row {
+                    state,
+                    ..enroll(floor)
+                };
+                assert_eq!(
+                    run(invalid, Grant::AdminWipe, RequestWipe).err(),
+                    Some(Denial::InvalidCheckpoint)
+                );
+            }
+            // A previously active device can be denied on its last final key.
+            let active = activate(offer(enroll(u32::MAX - 2)));
+            arm(Row { state, ..active });
         }
     }
 

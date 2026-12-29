@@ -292,6 +292,10 @@ impl Guard {
         let deadline = now
             .checked_add(i64::from(self.ack_ttl_secs))
             .ok_or(Denial::InvalidClock)?;
+        // Missing device state cannot turn back a delivered command's clock.
+        if matches!(self.phase, Phase::Delivered(_)) {
+            self.last_seen = now;
+        }
         if device.state.is_none() {
             return Err(Denial::MissingEvidence);
         }
@@ -309,10 +313,7 @@ impl Guard {
         let expires_at = self.check_exchange(device, None, now)?;
         let wipe = match self.phase {
             Phase::Requested(wipe) => wipe,
-            Phase::Delivered(sent) if now < sent.expires_at => {
-                self.last_seen = now;
-                return Ok(sent);
-            }
+            Phase::Delivered(sent) if now < sent.expires_at => return Ok(sent),
             Phase::Delivered(sent) => sent.wipe,
             _ => return Err(Denial::NoDelivery),
         };
@@ -340,7 +341,6 @@ impl Guard {
         let Phase::Delivered(sent) = self.phase else {
             return Err(Denial::NoDelivery);
         };
-        self.last_seen = now;
         if now >= sent.expires_at {
             return Err(Denial::Expired);
         }
@@ -833,6 +833,35 @@ mod tests {
         );
         assert_eq!(
             guard.acknowledge(live(), next, AccountOnlyWipe, true, 41),
+            Ok(())
+        );
+        assert!(guard.is_fenced());
+    }
+
+    #[test]
+    fn missing_device_state_at_expiry_cannot_revive_a_delivery() {
+        let mut guard = requested();
+        let sent = guard.deliver(live(), 10).unwrap();
+        let missing = Device {
+            state: None,
+            ..live()
+        };
+        assert_eq!(
+            guard.acknowledge(missing, sent, AccountOnlyWipe, true, 40),
+            Err(Denial::MissingEvidence)
+        );
+        assert_eq!(
+            guard.acknowledge(live(), sent, AccountOnlyWipe, true, 39),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(
+            guard.acknowledge(live(), sent, AccountOnlyWipe, true, 40),
+            Err(Denial::Expired)
+        );
+        let retry = guard.deliver(live(), 40).unwrap();
+        assert!(retry != sent);
+        assert_eq!(
+            guard.acknowledge(live(), retry, AccountOnlyWipe, true, 41),
             Ok(())
         );
         assert!(guard.is_fenced());
