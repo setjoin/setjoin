@@ -524,26 +524,48 @@ export class InboxStore {
 				);
 				if (!current()) return;
 				const subIds = subResult.ids;
+				if (!Array.isArray(subIds) || subIds.some(id => typeof id !== 'string' || !id.trim()) ||
+					new SvelteSet(subIds).size !== subIds.length) throw new Error('Invalid scheduled query');
 				if (subIds.length > 0) {
 					const submissions = await emailSubmissionGet(subIds, signal);
 					if (!current()) return;
-					const emailIds = submissions.map((s) => s.emailId);
-					const fetched = await emailGet(emailIds, undefined, signal);
-					if (!current()) return;
-					syncExec?.fence?.assertCommitAllowed();
-					fetched.forEach(flags.apply);
-					this.emails = reset ? fetched : [...this.emails, ...fetched];
+					if (!Array.isArray(submissions) || submissions.length !== subIds.length) {
+						throw new Error('Invalid scheduled submissions');
+					}
+					const bySubmission = new SvelteMap<string, string>();
 					const next = { ...this.scheduledMap };
 					for (const sub of submissions) {
+						if (!sub || typeof sub !== 'object' || Array.isArray(sub) || !('id' in sub) ||
+							typeof sub.id !== 'string' || typeof sub.emailId !== 'string' || !sub.emailId.trim() ||
+							(sub.sendAt != null && typeof sub.sendAt !== 'string')) throw new Error('Invalid scheduled submissions');
+						bySubmission.set(sub.id, sub.emailId);
 						if (sub.sendAt) next[sub.emailId] = sub.sendAt;
 					}
+					const ids = subIds.map(id => {
+						const emailId = bySubmission.get(id);
+						if (!emailId || this.#pageIds.has(emailId)) throw new Error('Invalid scheduled submissions');
+						return emailId;
+					});
+					const remaining = new SvelteSet(ids);
+					if (remaining.size !== ids.length) throw new Error('Invalid scheduled submissions');
+					const rows = await emailGet(ids, undefined, signal);
+					if (!current()) return;
+					if (!Array.isArray(rows) || rows.length !== ids.length ||
+						rows.some(row => !row || typeof row !== 'object' || !remaining.delete(row.id))) {
+						throw new Error('Invalid scheduled messages');
+					}
+					const fetched = inQueryOrder(ids, rows);
+					syncExec?.fence?.assertCommitAllowed();
+					for (const id of ids) this.#pageIds.add(id);
+					fetched.forEach(flags.apply);
+					this.emails = reset ? fetched : [...this.emails, ...fetched];
 					this.scheduledMap = next;
 				} else if (reset) {
 					this.emails = [];
 				}
 				this.currentPosition = (subResult.position ?? this.currentPosition) + subIds.length;
 				this.totalEmails = subResult.total ?? 0;
-				this.hasMore = this.currentPosition < this.totalEmails;
+				this.hasMore = subIds.length > 0 && this.currentPosition < this.totalEmails;
 			} else if ((!this.online || offline.effectiveOffline) && !this.tagFilter && this.view === 'inbox' && !this.accountOverride) {
 				// Only the unfiltered personal Inbox has local membership data.
 				this.#emailState = null;
@@ -721,7 +743,13 @@ export class InboxStore {
 		try {
 			const [thread] = await threadGet([threadId], account, signal);
 			if (!stillCurrent()) return;
-			if (thread?.id !== threadId || !thread.emailIds?.includes(email.id)) {
+			if (thread?.id !== threadId || !Array.isArray(thread.emailIds) || !thread.emailIds.includes(email.id) ||
+				thread.emailIds.some(id => typeof id !== 'string' || !id.trim())) {
+				this.threadEmails = [this.selectedEmail ?? email];
+				return;
+			}
+			const remaining = new SvelteSet(thread.emailIds);
+			if (remaining.size !== thread.emailIds.length) {
 				this.threadEmails = [this.selectedEmail ?? email];
 				return;
 			}
@@ -730,7 +758,6 @@ export class InboxStore {
 				accountId ? { accountId, errorPolicy: 'throw', stillCurrent } : account);
 			if (!stillCurrent()) return;
 			// Consume each requested ID once so duplicate cards cannot share a key.
-			const remaining = new SvelteSet(thread.emailIds);
 			if (!msgs.some(msg => msg.id === email.id) ||
 				msgs.some(msg => !remaining.delete(msg.id) || (msg.threadId || msg.id) !== threadId)) {
 				const fallback = this.selectedEmail ?? email;

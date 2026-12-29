@@ -230,6 +230,17 @@ describe('computeMutualFree', () => {
 		}))).toEqual([]);
 	});
 
+	it('distinguishes missing or malformed busy data from a confirmed free room', () => {
+		const room = { id: '1', name: 'Room', busyIntervals: [] };
+		expect(computeMutualFree(state({ selectedRoom: room }))[0].roomFree).toBe(true);
+		for (const intervals of [null, [null], [{ start: 1, end: 2 }]]) {
+			const busyIntervals = intervals as unknown as BusyInterval[];
+			expect(toBuckets(busyIntervals, rangeStart, rangeEnd)).toEqual([]);
+			expect(computeMutualFree(state({ selectedRoom: { ...room, busyIntervals } }))).toEqual([]);
+			expect(computeMutualFree(state({ attendees: new SvelteMap([['a@example.test', busyIntervals]]) }))).toEqual([]);
+		}
+	});
+
 	it('returns one big free slot when no attendees and no room', () => {
 		const result = computeMutualFree(state());
 		// 10 hours = one contiguous 600-min free block

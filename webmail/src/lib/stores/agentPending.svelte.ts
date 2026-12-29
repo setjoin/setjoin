@@ -85,12 +85,16 @@ class AgentPendingStore {
 					return;
 				}
 
-				const list = data.actions ?? [];
+				const list = data.actions;
+				if (!Array.isArray(list) || list.some(action => !action || typeof action !== 'object' ||
+					typeof action.actionId !== 'string' || !action.actionId.trim() ||
+					typeof action.status !== 'string' || !action.status.trim())) {
+					throw new Error('Invalid pending actions');
+				}
+				const count = data.pendingCount ?? list.filter(action => action.status === 'pending').length;
+				if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid pending count');
 				this.actions = list;
-				this.pendingCount =
-					typeof data.pendingCount === 'number'
-						? data.pendingCount
-						: list.filter((a) => a.status === 'pending').length;
+				this.pendingCount = count;
 				this.disabled = false;
 				this.error = null;
 			} catch (err) {
