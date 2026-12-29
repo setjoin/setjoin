@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::dvr_seek_window::{DvrSeekWindow, PlaybackSnapshot, SeekError, SeekTarget};
-use crate::hls_segment_manifest::{ManifestEntry, SegmentManifest};
+use crate::hls_segment_manifest::{ManifestEntry, Segment, SegmentManifest};
 use crate::playback_token_guard::{PlaybackGrant, PlaybackPolicy};
 use crate::watermark_burn_policy::Scope;
 use setjoin_contracts::{
@@ -52,7 +52,7 @@ struct LiveSession {
     grant: PlaybackGrant,
     window: DvrSeekWindow,
     sequences: Option<(u64, u64)>,
-    cached: Option<SegmentAdmission>,
+    cached: Option<Segment>,
 }
 
 // SegmentManifest generates unique, sorted seg-<20 digits>.m4s basenames.
@@ -139,6 +139,12 @@ impl HlsSegmentAclGuard {
             return Err(Denied);
         }
         let entry = lookup(current.playlist, name);
+        if let (Some(previous), Some(row)) = (&live.cached, entry) {
+            if previous.sequence == row.segment.sequence && previous != &row.segment {
+                self.revoke();
+                return Err(Denied);
+            }
+        }
         let start = entry.map_or(playback.window_us.start, |row| row.segment.pts_us);
         let duration = entry.map_or(0, |row| row.segment.duration_us);
         let end = start.checked_add(duration).ok_or(Denied)?;
@@ -187,12 +193,14 @@ impl HlsSegmentAclGuard {
             sha256: Digest::from_hex(&segment.sha256).map_err(|_| Denied)?,
             expires_at_secs: live.grant.expires_at_secs(),
         };
-        if cached != Some(admission)
-            && read_sha256(self.scope, &entry.filename) != Some(admission.sha256)
-        {
-            return Err(Denied);
+        if cached.as_ref() == Some(segment) {
+            live.cached = cached;
+        } else {
+            if read_sha256(self.scope, &entry.filename) != Some(admission.sha256) {
+                return Err(Denied);
+            }
+            live.cached = Some(segment.clone());
         }
-        live.cached = Some(admission);
         Ok(admission)
     }
 }
@@ -200,7 +208,7 @@ impl HlsSegmentAclGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hls_segment_manifest::{build_segment_manifest, ManifestFence, Segment};
+    use crate::hls_segment_manifest::{build_segment_manifest, ManifestError, ManifestFence};
     use crate::playback_token_guard::{PlaybackBinding, MAX_TTL};
     use crate::transcript_retention_plan::{Consent, LegalHold, Participant};
     use setjoin_contracts::{
@@ -499,6 +507,28 @@ mod tests {
         assert!(guard
             .admit(SECOND, 4, |_| Some(snapshot(&advanced, &[])), measure)
             .is_ok());
+    }
+
+    #[test]
+    fn cached_fragment_cannot_move_out_of_a_withdrawal_on_retry() -> Result<(), ManifestError> {
+        let list = playlist();
+        let f = fence();
+        for (start, duration, gap) in [(10, 9, 19..20), (11, 10, 10..11)] {
+            let mut guard = guard();
+            warm(&mut guard, &list);
+            let mut segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
+            segments[0].pts_us = start;
+            segments[0].duration_us = duration;
+            segments[1].pts_us = start + duration;
+            segments[1].duration_us = 30 - segments[1].pts_us;
+            let changed = build_segment_manifest(f.recording, f.authority, &segments, |_| Some(f))?;
+            let gaps = [gap];
+            assert!(guard
+                .admit(FIRST, 2, |_| Some(snapshot(&changed, &gaps)), no_read)
+                .is_err());
+            assert!(guard.live.is_none());
+        }
+        Ok(())
     }
 
     #[test]
