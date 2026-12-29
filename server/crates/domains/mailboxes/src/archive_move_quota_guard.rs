@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::archive_mailbox_policy::{
-    ArchiveMailbox, Binding, Error as ArchiveError, Mailbox, SourceAction, State,
+    ArchiveMailbox, Binding, Error as ArchiveError, Mailbox, SourceAction,
 };
 use crate::recoverable_items::Hold;
 use std::collections::HashMap;
@@ -111,7 +111,7 @@ pub fn plan(
         return Err(Error::InvalidPolicy);
     }
     // Validate the directory binding and active store before inspecting rows.
-    live.plan_expansion(primary, 0).map_err(Error::Archive)?;
+    live.require_active(primary).map_err(Error::Archive)?;
     if items.is_empty() || items.len() > policy.max_batch_items {
         return Err(Error::BatchCount);
     }
@@ -192,15 +192,7 @@ impl Plan {
             return Err(Error::InvalidScope);
         }
         // Primary cleanup consumes no archive quota, even if limits fell after the copy.
-        if primary != live.binding.primary {
-            return Err(Error::Archive(ArchiveError::InvalidScope));
-        }
-        match live.state {
-            State::Active => {}
-            State::Disabled => return Err(Error::Archive(ArchiveError::Disabled)),
-            State::Revoked => return Err(Error::Archive(ArchiveError::Revoked)),
-            State::Unprovisioned => return Err(Error::Archive(ArchiveError::Unprovisioned)),
-        }
+        live.require_active(primary).map_err(Error::Archive)?;
         let original = self
             .items
             .get(&current.message_id)
@@ -236,7 +228,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive_mailbox_policy::AutoExpand;
+    use crate::archive_mailbox_policy::{AutoExpand, State};
     use crate::mailbox_quota::{MailboxQuotas, Thresholds};
 
     const PRIMARY: Mailbox = Mailbox {
@@ -697,6 +689,15 @@ mod tests {
         }
         let cleanup =
             |live: &ArchiveMailbox| admitted.source_action(PRIMARY, live, ITEM, Some(COPY), 11);
+        for capacity_bytes in [0, live.archive_used_bytes - 1] {
+            assert_eq!(
+                cleanup(&ArchiveMailbox {
+                    capacity_bytes,
+                    ..live
+                }),
+                Err(Error::Archive(ArchiveError::InvalidCapacity))
+            );
+        }
         let foreign = Item {
             mailbox: FOREIGN,
             ..ITEM

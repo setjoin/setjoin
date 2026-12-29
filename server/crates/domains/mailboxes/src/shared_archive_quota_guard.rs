@@ -257,11 +257,14 @@ impl SharedArchiveQuotaGuard {
         }
         // Never credit apparent reclamation of held copies in this generation.
         let held_floor = self.held_floor.max(usage.held_bytes);
-        let projected_archive_bytes = usage
+        let used = usage
             .active_bytes
             .checked_add(held_floor)
-            .and_then(|used| used.checked_add(added))
             .ok_or(Denial::Overflow)?;
+        let projected_archive_bytes = used.checked_add(added).ok_or(Denial::Overflow)?;
+        if used > MAX_QUOTA_BYTES {
+            return Err(Denial::InvalidUsage);
+        }
         self.held_floor = held_floor;
         self.last_now = now;
         if archive_quota_bytes < held_floor {
@@ -605,6 +608,39 @@ mod tests {
             Err(Denial::Overflow)
         );
         assert_eq!((g.held_floor, g.last_now), (20, 2));
+    }
+
+    #[test]
+    fn unrepresentable_usage_cannot_raise_the_held_floor_or_clock() {
+        let mut g = SharedArchiveQuotaGuard::new(binding(), MAX_QUOTA_BYTES).unwrap();
+        let op = Operation::SetQuota {
+            bytes: MAX_QUOTA_BYTES,
+        };
+        for (active_bytes, held_bytes) in [(0, MAX_QUOTA_BYTES + 1), (1, MAX_QUOTA_BYTES)] {
+            let invalid = Snapshot {
+                usage: Some(Usage {
+                    active_bytes,
+                    held_bytes,
+                    ..USAGE
+                }),
+                ..live()
+            };
+            assert_eq!(
+                g.check(&invalid, op, MAX_TIME, allow),
+                Err(Denial::InvalidUsage)
+            );
+            assert_eq!((g.held_floor, g.last_now), (0, 0));
+        }
+        let exact = Snapshot {
+            usage: Some(Usage {
+                active_bytes: 1,
+                held_bytes: MAX_QUOTA_BYTES - 1,
+                ..USAGE
+            }),
+            ..live()
+        };
+        let decision = g.check(&exact, op, 1, allow).unwrap();
+        assert_eq!(decision.projected_archive_bytes, MAX_QUOTA_BYTES);
     }
 
     #[test]

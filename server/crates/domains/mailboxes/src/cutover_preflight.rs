@@ -98,7 +98,9 @@ pub fn evaluate(mut input: Preflight<'_>) -> PreflightReport {
         let mut fence = input.fence;
         if let Err(error) = fence.cutover(checkpoint.clone(), input.owners, receipt, input.now) {
             blockers.insert(match error {
-                FenceError::EpochMismatch => Blocker::InvalidAuthorityEpoch,
+                FenceError::EpochMismatch | FenceError::EpochOverflow => {
+                    Blocker::InvalidAuthorityEpoch
+                }
                 FenceError::InvalidCheckpoint => Blocker::InvalidCheckpoint,
                 FenceError::DuplicateApprover => Blocker::DuplicateApprover,
                 FenceError::InvalidSignature => Blocker::InvalidSignature,
@@ -162,9 +164,13 @@ mod tests {
 
     impl Evidence {
         fn signed() -> Self {
+            Self::signed_at_epoch(2)
+        }
+
+        fn signed_at_epoch(authority_epoch: u64) -> Self {
             let checkpoint = CutoverCheckpoint {
                 run_id: 7,
-                authority_epoch: 2,
+                authority_epoch,
                 evidence_sha256: [3; 32],
                 cutover_at: 100,
                 rollback_until: 200,
@@ -247,6 +253,21 @@ mod tests {
         let mut input = evidence.input();
         input.fence = WriteFence::new(8, 1).unwrap();
         blocked(input, Blocker::InvalidCheckpoint);
+    }
+
+    #[test]
+    fn cutover_must_leave_an_epoch_for_rollback() {
+        for next in [u64::MAX - 1, u64::MAX] {
+            let evidence = Evidence::signed_at_epoch(next);
+            let mut input = evidence.input();
+            input.shadow = shadow(next - 1);
+            input.fence = WriteFence::new(7, next - 1).unwrap();
+            if next == u64::MAX {
+                blocked(input, Blocker::InvalidAuthorityEpoch);
+            } else {
+                assert!(evaluate(input).is_ready());
+            }
+        }
     }
 
     #[test]

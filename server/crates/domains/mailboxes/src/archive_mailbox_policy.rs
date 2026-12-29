@@ -174,7 +174,7 @@ impl ArchiveMailbox {
         Ok(())
     }
 
-    fn require_active(&self, primary: Mailbox) -> Result<(), Error> {
+    pub(crate) fn require_active(&self, primary: Mailbox) -> Result<(), Error> {
         self.check(primary)?;
         if self.state != State::Active {
             return Err(Error::Unprovisioned);
