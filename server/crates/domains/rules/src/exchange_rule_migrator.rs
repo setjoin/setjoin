@@ -335,6 +335,10 @@ fn predicate(clause: &Clause, kind: RuleKind) -> Result<Node, &'static str> {
                 address(value)?;
             } else if name == "SenderDomainIs" && !valid_domain(value) {
                 return Err("provide an exact sender domain without wildcards");
+            } else if matches!(name, "SubjectContainsWords" | "FromAddressContainsWords")
+                && value.chars().any(char::is_control)
+            {
+                return Err("supply subject and sender search terms without control characters");
             }
             // eval_condition implements contains with LIKE, including its escape character.
             let literal = if op == "contains" {
@@ -703,6 +707,24 @@ mod tests {
             assert!(downstream.translated.is_none());
             assert_eq!(downstream.remediation.len(), 1);
             assert_eq!(downstream.remediation[0].name, "EarlierStopProcessingRules");
+        }
+    }
+
+    #[test]
+    fn malformed_header_search_terms_block_the_stop_and_later_drafts() {
+        for name in [
+            "ExceptIfSubjectContainsWords",
+            "ExceptIfFromAddressContainsWords",
+        ] {
+            let mut stop = rule(InboxRule, 1);
+            stop.predicates = vec![clause(name, json!(["keep", "urgent\r\n"]))];
+            stop.actions = vec![clause("DeleteMessage", json!(true))];
+            let plan = translate_rules(&[rule(InboxRule, 2), stop]);
+            assert!(plan.iter().all(|r| r.translated.is_none()));
+            assert_eq!(plan[0].remediation.len(), 1);
+            assert_eq!(plan[0].remediation[0].source, Source::Predicate(0));
+            assert_eq!(plan[0].remediation[0].name, name);
+            assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
         }
     }
 
