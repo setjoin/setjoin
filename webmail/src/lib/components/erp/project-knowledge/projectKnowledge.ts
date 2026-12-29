@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // #1981, ARCH-049. The host supplies a single CompanyTx read model from the
 // authenticated session. This preview has no authority to grant access or persist links.
 type Scope = Readonly<{ tenantId: string; companyId: string }>;
@@ -59,8 +61,9 @@ function readable(record: Item): record is Reference & Granted {
 
 function validDay(day: string): boolean {
 	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-	const time = Date.parse(day);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+	const date = new SvelteDate(day);
+	// HTML time dates require a positive year, even though ISO parsing accepts year zero.
+	return date.getUTCFullYear() > 0 && date.toISOString().slice(0, 10) === day;
 }
 
 /** Join only current, unambiguous references. Never pass source records through to the UI. */
@@ -75,7 +78,7 @@ export function validateProjectKnowledge(
 	if (!Array.isArray(snapshot.milestones) || !Array.isArray(snapshot.pages)) return null;
 	if (!inScope(tx, project) || !readable(project)) return null;
 
-	const byId = new Map<string, PageChoice | null>();
+	const byId = new SvelteMap<string, PageChoice | null>();
 	for (const page of pages) {
 		if (!inScope(tx, page) || !validId(page.id)) continue;
 		byId.set(page.id, !byId.has(page.id) && readable(page)
@@ -84,7 +87,7 @@ export function validateProjectKnowledge(
 	}
 
 	const rows: (MilestoneRow | Tombstone)[] = [];
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const row of milestones) {
 		if (!inScope(tx, row) || row.projectId !== project.id) continue;
 		if (seen.has(row.id)) return null;
