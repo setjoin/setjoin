@@ -57,6 +57,19 @@ describe('PdfSet signing order', () => {
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
 	});
 
+	it('rejects a pending position beyond the length even when its descriptor agrees', () => {
+		const signers = new Proxy([first, second], {
+			get(target, key) {
+				return key === 'length' ? 1 : Reflect.get(target, key);
+			},
+			getOwnPropertyDescriptor(target, key) {
+				const field = Reflect.getOwnPropertyDescriptor(target, key);
+				return key === 'length' ? { ...field, value: 1 } : field;
+			}
+		});
+		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
+
 	it('rejects a signed replacement for a stored pending signer or timestamp', () => {
 		const signers = new Proxy([first, second], {
 			get(target, key) {

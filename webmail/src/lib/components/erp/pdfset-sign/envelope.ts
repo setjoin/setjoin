@@ -102,8 +102,16 @@ function utcMillis(value: string): number {
 function signingOrder(signers: readonly Signer[]) {
 	if (!Array.isArray(signers)) return null;
 	const length = signers.length;
-	if (!Number.isSafeInteger(length) || length < 1 ||
+	const maxArrayLength = 2 ** 32 - 1;
+	if (!Number.isSafeInteger(length) || length < 1 || length > maxArrayLength ||
 		Object.getOwnPropertyDescriptor(signers, 'length')?.value !== length) return null;
+	// A proxy can underreport both length reads while still exposing later positions.
+	for (const key of Object.getOwnPropertyNames(signers)) {
+		const index = Number(key);
+		if (Number.isInteger(index) && index >= length && index < maxArrayLength && String(index) === key) {
+			return null;
+		}
+	}
 	const seen = new SvelteSet<string>();
 	const steps: Step[] = [];
 	let signedCount = 0;
