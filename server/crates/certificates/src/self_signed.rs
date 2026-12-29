@@ -166,7 +166,15 @@ fn valid_dns(name: &str) -> bool {
         Some(host) => host,
         None => name,
     };
+    let numeric = |label: &str| {
+        label.bytes().all(|b| b.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .or_else(|| label.strip_prefix("0X"))
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
     host.bytes().any(|b| b.is_ascii_alphabetic())
+        && !host.split('.').all(numeric)
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
