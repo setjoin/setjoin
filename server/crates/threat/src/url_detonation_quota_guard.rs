@@ -201,7 +201,7 @@ impl UrlDetonationQuotaGuard {
 
     // Even a rejected operation observes time for other outstanding attempts.
     fn observe_time(&mut self, now_ms: i64) {
-        if now_ms.checked_add(DAY_MS).is_some() {
+        if !self.tenants.is_empty() && now_ms.checked_add(DAY_MS).is_some() {
             self.last_ms = self.last_ms.max(now_ms);
         }
     }
@@ -213,9 +213,7 @@ impl UrlDetonationQuotaGuard {
         now_ms: i64,
     ) -> Result<Attempt, Denial> {
         // Preserve elapsed time for outstanding attempts even on early rejection.
-        if !self.tenants.is_empty() {
-            self.observe_time(now_ms);
-        }
+        self.observe_time(now_ms);
         let tenant = policy.tenant_id;
         if tenant <= 0 {
             return Err(Denial::InvalidTenant);
@@ -265,10 +263,10 @@ impl UrlDetonationQuotaGuard {
     }
 
     fn check_chain(&mut self, attempt: &mut Attempt, now_ms: i64) -> Result<(), Denial> {
+        self.observe_time(now_ms);
         if !Arc::ptr_eq(&self.identity, &attempt.issuer) {
             return Err(Denial::InvalidState);
         }
-        self.observe_time(now_ms);
         if let Phase::Failed(reason) = attempt.phase {
             return Err(reason);
         }
@@ -935,6 +933,21 @@ mod tests {
         guard.dispatch(&mut second, &[PUBLIC], 100).unwrap();
         assert_eq!(guard.finish(&mut first, 110), Err(Denial::TimedOut));
         assert_eq!(guard.finish(&mut second, 109), Err(Denial::TimedOut));
+    }
+
+    #[test]
+    fn rejected_foreign_attempt_preserves_local_deadlines() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut local = guard.admit(POLICY, URL, 0).unwrap();
+        guard.dispatch(&mut local, &[PUBLIC], 0).unwrap();
+        let mut issuer = UrlDetonationQuotaGuard::default();
+        let mut foreign = issuer.admit(POLICY, NEXT, 10).unwrap();
+        issuer.dispatch(&mut foreign, &[PUBLIC], 10).unwrap();
+
+        assert_eq!(guard.finish(&mut foreign, 100), Err(Denial::InvalidState));
+        assert_eq!(guard.finish(&mut local, 99), Err(Denial::TimedOut));
+        assert_eq!(issuer.finish(&mut foreign, 100), Ok(()));
+        assert!(guard.admit(POLICY, NEXT, 100).is_ok());
     }
 
     #[test]

@@ -133,14 +133,14 @@ fn read_bounded_pem(path: &Path, label: &str, expected: FileSig) -> Result<Vec<u
 // PEM decoding only checks the envelope. CertifiedKey checks the leaf against
 // the key, so parse the rest before publishing the chain. This does not verify trust.
 fn validate_chain_encoding(chain: &[CertificateDer<'_>]) -> Result<(), String> {
-    // rustls limits the encoded certificate_list to 64 KiB. TLS 1.3 adds
-    // a three-byte DER length and a two-byte extensions length per entry.
-    let mut remaining: usize = 64 * 1024;
+    // Budget the complete TLS 1.3 Certificate against rustls's MAX_HANDSHAKE_SIZE:
+    // handshake header, empty request context and certificate_list length.
+    let mut remaining: usize = 0xffff - (4 + 1 + 3);
     for (index, cert) in chain.iter().enumerate() {
         remaining = remaining
-            .checked_sub(3 + 2)
+            .checked_sub(3 + 2) // DER length and empty extensions length
             .and_then(|bytes| bytes.checked_sub(cert.len()))
-            .ok_or_else(|| "TLS certificate list exceeds 64 KiB".to_owned())?;
+            .ok_or_else(|| "TLS Certificate message exceeds 65535 bytes".to_owned())?;
         if index != 0 {
             rustls::server::ParsedCertificate::try_from(cert)
                 .map_err(|_| "invalid certificate DER in chain".to_owned())?;
@@ -404,7 +404,18 @@ impl rustls::client::ResolvesClientCert for ReloadingPem {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_pair, validate_pem_pair, FileSig};
+    use super::{load_pair, validate_chain_encoding, validate_pem_pair, CertificateDer, FileSig};
+
+    #[test]
+    fn tls13_certificate_budget_includes_handshake_and_list_framing() {
+        let pair = rcgen::generate_simple_self_signed(["mail.example.test".to_owned()]).unwrap();
+        let issuer = pair.cert.der();
+        // Only CertifiedKey parses the leaf, so vary its length independently of DER.
+        let max_leaf = 65_535 - 8 - 2 * 5 - issuer.len();
+        let chain = |len| [CertificateDer::from(vec![0; len]), issuer.clone()];
+        assert!(validate_chain_encoding(&chain(max_leaf)).is_ok());
+        assert!(validate_chain_encoding(&chain(max_leaf + 1)).is_err());
+    }
 
     #[test]
     fn valid_pair_cannot_be_loaded_under_stale_file_signatures() {

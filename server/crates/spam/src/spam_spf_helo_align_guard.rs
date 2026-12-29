@@ -515,6 +515,7 @@ fn domain(raw: &str, is_domain: fn(&str) -> bool) -> Result<String, Denial> {
                 | "arpa"
                 | "onion"
                 | "invalid"
+                | "alt"
                 | "test"
                 | "example"
         )
@@ -1082,6 +1083,24 @@ mod tests {
             guard.check(&true, &admin, tightened, MAIL, WINDOW_SECONDS),
             Ok(())
         );
+    }
+
+    #[test]
+    fn matching_spf_pass_cannot_admit_alt_helo_when_alignment_is_off() {
+        let mut current = live();
+        current.policy.require_alignment = false;
+        let mut guard = build(BINDING, current.policy).unwrap();
+        let helo = "mx.AlT";
+        let request = Request {
+            helo,
+            spf: Verification { helo, ..MAIL.spf },
+            ..MAIL
+        };
+        assert_eq!(
+            guard.check(&true, &admin(), current, request, 0),
+            Err(InvalidDomain)
+        );
+        assert_eq!(guard.check(&true, &admin(), current, MAIL, 0), Ok(()));
     }
 
     #[test]
