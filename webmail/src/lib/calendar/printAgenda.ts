@@ -1,3 +1,4 @@
+import { SvelteDate } from 'svelte/reactivity';
 import { localeCode, t } from '$lib/i18n';
 import { escapeHtml, openPrintWindow } from '$lib/utils/printWindow';
 import type { CalendarEvent } from '$lib/types/jmap';
@@ -6,22 +7,39 @@ import type { CalendarEvent } from '$lib/types/jmap';
 // shared-calendar-controlled, so nothing is ever written raw — escapeHtml escapes
 // every interpolated field.
 
-function fmtDate(iso: string | undefined): string {
-	if (!iso) return '';
-	return new Date(iso).toLocaleDateString(localeCode(), {
-		weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+function startTime(iso: string): number {
+	// Sort a floating calendar day at local midnight alongside timed events.
+	return Date.parse(DATE_ONLY.test(iso) ? `${iso}T00:00:00` : iso);
+}
+
+function fmtDate(date: Date, dateOnly = false): string {
+	return date.toLocaleDateString(localeCode(), {
+		weekday: 'short', month: 'short', day: 'numeric', year: 'numeric',
+		// ISO date-only strings parse at UTC midnight and have no local offset.
+		timeZone: dateOnly ? 'UTC' : undefined
 	});
 }
 
-function fmtTime(iso: string | undefined): string {
-	if (!iso) return '';
-	return new Date(iso).toLocaleTimeString(localeCode(), { hour: 'numeric', minute: '2-digit', hour12: true });
+function fmtTime(date: Date, showOffset: boolean): string {
+	return date.toLocaleTimeString(localeCode(), {
+		hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+		timeZoneName: showOffset ? 'shortOffset' : undefined
+	});
 }
 
 function whenLabel(ev: CalendarEvent): string {
-	if (ev.isAllDay) return `${fmtDate(ev.start)} (${t('calendar.print_all_day')})`;
-	const end = ev.end ? ` – ${fmtTime(ev.end)}` : '';
-	return `${fmtDate(ev.start)}, ${fmtTime(ev.start)}${end}`;
+	const start = new SvelteDate(ev.start);
+	const startDay = fmtDate(start, DATE_ONLY.test(ev.start));
+	if (ev.isAllDay) return `${startDay} (${t('calendar.print_all_day')})`;
+	const end = ev.end ? new SvelteDate(ev.end) : null;
+	// A repeated local hour can otherwise make the end appear earlier than the start.
+	const showOffset = end !== null && start.getTimezoneOffset() !== end.getTimezoneOffset();
+	const label = `${startDay}, ${fmtTime(start, showOffset)}`;
+	if (!end) return label;
+	const endDay = fmtDate(end);
+	return `${label} – ${endDay === startDay ? '' : endDay + ', '}${fmtTime(end, showOffset)}`;
 }
 
 /**
@@ -35,7 +53,7 @@ function whenLabel(ev: CalendarEvent): string {
 export function printAgenda(events: CalendarEvent[], title: string): void {
 	const rows = events
 		.slice()
-		.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
+		.sort((a, b) => startTime(a.start) - startTime(b.start))
 		.map((ev) => {
 			const attendees = (ev.attendees ?? [])
 				.map((a) => a.name || a.email || '')
@@ -68,7 +86,7 @@ export function printAgenda(events: CalendarEvent[], title: string): void {
   h1 { font-size: 18px; margin: 0 0 16px; }
   table.sj-agenda { width: 100%; border-collapse: collapse; }
   table.sj-agenda th, table.sj-agenda td { border-bottom: 1px solid #ccc; padding: 8px 10px; vertical-align: top; font-size: 13px; }
-  .sj-agenda-when { text-align: start; font-weight: normal; white-space: nowrap; color: #555; width: 220px; }
+  .sj-agenda-when { text-align: start; font-weight: normal; color: #555; width: 220px; }
   .sj-agenda-title { font-weight: 600; }
   .sj-agenda-loc, .sj-agenda-att { font-size: 12px; color: #555; }
   .sj-agenda-desc { font-size: 12px; color: #333; white-space: pre-wrap; margin-top: 2px; }
