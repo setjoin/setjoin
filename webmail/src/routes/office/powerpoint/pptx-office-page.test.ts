@@ -5,7 +5,7 @@ import { page } from '$app/state';
 import { getNodesMeta, listVersions, type DriveNodeMeta } from '$lib/drive/api';
 import { t } from '$lib/i18n';
 import { exportOfficePdf, OfficeApiError, openOfficeDocument } from '$lib/office/nativeOfficeApi';
-import type { AuthUser } from '$lib/stores/auth';
+import { authGeneration, type AuthUser } from '$lib/stores/auth';
 import { downloadBlob } from '$lib/utils/downloadBlob';
 import PowerPoint from './+page.svelte';
 import { driveVersion, officeZip } from '../compatibility.fixtures';
@@ -19,8 +19,8 @@ vi.mock('$app/state', async () => {
 	return { page: { url: new SvelteURL('https://example.test/office/powerpoint') } };
 });
 vi.mock('$lib/stores/auth', async () => {
-	const { readable } = await import('svelte/store');
-	return { user: readable(session.user, set => set(session.user)) };
+	const { readable, writable } = await import('svelte/store');
+	return { user: readable(session.user, set => set(session.user)), authGeneration: writable(1) };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { readable } = await import('svelte/store');
@@ -94,6 +94,7 @@ function expectReadOnly() {
 
 beforeEach(() => {
 	vi.resetAllMocks();
+	authGeneration.set(1);
 	session.login = new AbortController();
 	session.user = { accountType: 'member' };
 	session.guest = false;
@@ -184,7 +185,8 @@ describe('/office/powerpoint', () => {
 		expect(openOfficeDocument).not.toHaveBeenCalled();
 	});
 
-	it.each([{ nodeId: 18 }, { name: 'Review.docx' }, { headVersionId: null }, { capabilities: [] }])(
+	it.each([{ nodeId: 18 }, { name: 'Review.docx' }, { headVersionId: null }, { capabilities: [] },
+		{ spaceId: 0 }, { spaceId: 1.5 }, { name: [file.name] as unknown as string }])(
 		'requires matching authorized Drive metadata and a real version %j', async change => {
 			vi.mocked(getNodesMeta).mockResolvedValue([{ ...file, ...change }]);
 			render(PowerPoint);
@@ -335,6 +337,23 @@ describe('/office/powerpoint', () => {
 		await fireEvent.click(toolbarExport());
 		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
 		expect(screen.queryByRole('button', { name: t('common.retry') })).toBeNull();
+		expect(screen.queryByText(file.name)).toBeNull();
+		expect(downloadBlob).not.toHaveBeenCalled();
+	});
+
+	it('discards an in-flight PDF when the same account enters a new auth generation', async () => {
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof exportOfficePdf>>>();
+		vi.mocked(exportOfficePdf).mockReturnValueOnce(pending.promise);
+		render(PowerPoint);
+		await screen.findByText(file.name);
+		await fireEvent.click(toolbarExport());
+		vi.mocked(getNodesMeta).mockResolvedValueOnce([{ ...file, capabilities: [] }]);
+		authGeneration.set(2);
+		await tick();
+		expect(vi.mocked(exportOfficePdf).mock.calls[0][1].aborted).toBe(true);
+		pending.resolve({ ...target, pdfBase64: 'JVBERi0xLjc=' });
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
+		expect(getNodesMeta).toHaveBeenCalledTimes(2);
 		expect(screen.queryByText(file.name)).toBeNull();
 		expect(downloadBlob).not.toHaveBeenCalled();
 	});

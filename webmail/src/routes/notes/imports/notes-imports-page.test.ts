@@ -11,7 +11,12 @@ const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
 		user: writable<AuthUser | null>(null),
+		authenticated: writable(true),
+		authInitializing: writable(false),
+		impersonating: writable(false),
 		authGeneration: writable(1),
+		jmapSession: writable<{ username: string } | null>(null),
+		mailLoginSignal: vi.fn<() => AbortSignal>(),
 		discoveryRevision: writable(1),
 		sessionResolved: writable(false),
 		isGuestSession: writable(false),
@@ -21,10 +26,11 @@ const stores = await vi.hoisted(async () => {
 });
 vi.mock('$lib/stores/auth', () => stores);
 vi.mock('$lib/stores/session', () => stores);
+vi.mock('$lib/offline/mailLogin', () => ({ mailLoginSignal: stores.mailLoginSignal }));
 vi.mock('$lib/sync/webmail/runtime.svelte', () => ({ getWebmailSyncCoordinator: () => stores }));
 vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
 
-const member: AuthUser = { email: 'member@example.test', isAdmin: false, hasMailbox: true };
+const member: AuthUser = { email: 'member@example.test', accountType: 'member', isAdmin: false, hasMailbox: true };
 const base = '/api/notes/imports';
 const batch = {
 	batchId: 'batch-a', revision: 4, status: 'staged', createdAt: '2026-01-03T10:00:00Z',
@@ -49,6 +55,11 @@ async function open() {
 
 beforeEach(() => {
 	stores.user.set(member);
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
+	stores.impersonating.set(false);
+	stores.jmapSession.set({ username: member.email });
+	stores.mailLoginSignal.mockReturnValue(new AbortController().signal);
 	stores.sessionResolved.set(true);
 	stores.isGuestSession.set(false);
 	stores.effectiveCaps.set({ enabledApps: ['notes'] });
@@ -68,6 +79,13 @@ afterEach(() => {
 describe('Notes import access', () => {
 	it.each([
 		['unresolved session', () => stores.sessionResolved.set(false)],
+		['authentication in progress', () => stores.authInitializing.set(true)],
+		['signed out with a cached profile', () => stores.authenticated.set(false)],
+		['missing account type', () => stores.user.set({ ...member, accountType: undefined })],
+		['impersonation', () => stores.impersonating.set(true)],
+		['missing discovery', () => stores.jmapSession.set(null)],
+		['mismatched discovery', () => stores.jmapSession.set({ username: 'other@example.test' })],
+		['ended login', () => stores.mailLoginSignal.mockReturnValue(AbortSignal.abort())],
 		['signed out', () => stores.user.set(null)],
 		['guest account', () => stores.user.set({ ...member, accountType: 'guest' })],
 		['guest session', () => stores.isGuestSession.set(true)],
@@ -83,8 +101,50 @@ describe('Notes import access', () => {
 		expect(stores.onNotesInvalidated).not.toHaveBeenCalled();
 	});
 
+	it('clears the review and waits for discovery belonging to the replacement user', async () => {
+		list();
+		reply(batch);
+		await open();
+		const email = 'other@example.test';
+		stores.user.set({ ...member, email });
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(http).toHaveBeenCalledTimes(2);
+		expect(stores.onNotesInvalidated).toHaveBeenCalledOnce();
+		list([]);
+		stores.jmapSession.set({ username: email });
+		await screen.findByText('No Outlook note imports yet');
+		expect(http).toHaveBeenCalledTimes(3);
+	});
+
+	it('aborts the active request on login teardown before any store changes', async () => {
+		const login = new AbortController();
+		stores.mailLoginSignal.mockReturnValue(login.signal);
+		const off = vi.fn();
+		stores.onNotesInvalidated.mockReturnValue(off);
+		const pending = Promise.withResolvers<Response>();
+		http.mockReturnValueOnce(pending.promise);
+		render(Page);
+		const signal = http.mock.calls[0][1]?.signal;
+		login.abort();
+		expect(signal?.aborted).toBe(true);
+		await tick();
+		expect(off).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('button')).toBeNull();
+		const late = Response.json({ items: [batch], nextCursor: null });
+		pending.resolve(late);
+		await vi.waitFor(() => expect(late.bodyUsed).toBe(true));
+		expect(http).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it.each([
-		['user', () => stores.user.set({ ...member, email: 'other@example.test' })],
+		['user', () => {
+			const email = 'other@example.test';
+			stores.user.set({ ...member, email });
+			stores.jmapSession.set({ username: email });
+		}],
 		['login', () => stores.authGeneration.set(2)],
 		['discovery', () => stores.discoveryRevision.set(2)]
 	] as const)('ignores late lists after replacing the %s', async (_, replace) => {
@@ -272,8 +332,47 @@ describe('Paused Outlook imports with only invalid notes', () => {
 
 describe('Outlook import review', () => {
 	it.each([
+		['empty page with continuation', { items: [], nextCursor: 'more' }],
+		['missing cursor', { items: [batch] }],
+		['non-string cursor', { items: [batch], nextCursor: 7 }],
+		['blank cursor', { items: [batch], nextCursor: ' ' }],
+		['blank batch ID', { items: [{ ...batch, batchId: ' ' }], nextCursor: null }],
+		['non-string batch ID', { items: [{ ...batch, batchId: 1 }], nextCursor: null }],
+		['non-string timestamp', { items: [{ ...batch, createdAt: 1 }], nextCursor: null }],
+		['negative imported count', { items: [{ ...batch, importedCount: -1 }], nextCursor: null }],
+		['excess imported count', { items: [{ ...batch, importedCount: 3 }], nextCursor: null }]
+	] as const)('rejects a malformed batch list with %s', async (_, data) => {
+		reply(data);
+		render(Page);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load imports');
+		expect(screen.queryByText('No Outlook note imports yet')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Review import|Load more imports/ })).toBeNull();
+		expect(http).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects a cursor cycle before exposing more rows and clears cursor history on retry', async () => {
+		list([batch], 'a');
+		list([{ ...batch, batchId: 'batch-b' }], 'b');
+		list([{ ...batch, batchId: 'batch-c' }], 'a');
+		list([batch], 'a');
+		render(Page);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Load more imports' }));
+		await screen.findByRole('button', { name: 'Review import 2' });
+		await fireEvent.click(button('Load more imports'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load imports');
+		expect(screen.queryByRole('button', { name: /Review import|Load more imports/ })).toBeNull();
+		await fireEvent.click(button('Retry'));
+		await screen.findByRole('button', { name: 'Load more imports' });
+		expect(screen.getAllByRole('button', { name: /Review import/ })).toHaveLength(1);
+		expect(http.mock.calls.map(([url]) => url)).toEqual([base, base + '?cursor=a', base + '?cursor=b', base]);
+	});
+
+	it.each([
 		['wrong batch', { ...batch, batchId: 'other' }],
 		['outdated revision', { ...batch, revision: 3 }],
+		['fractional duplicate count', { ...batch, duplicateCount: 0.5 }],
+		['negative resolved count', { ...batch, resolvedCount: -1 }],
+		['excess skipped count', { ...batch, skippedCount: 3 }],
 		['incomplete conflict list', { ...batch, pendingCount: 1, conflictCount: 1 }]
 	] as const)('does not expose actions for a %s', async (_, detail) => {
 		list();

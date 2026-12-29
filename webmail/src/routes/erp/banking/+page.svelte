@@ -7,6 +7,7 @@
 	import { hasScope } from '$lib/components/erp/bank-reconciliation/reconciliation';
 	import { Button, Card, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { ownData as ownValue, routeEnabled } from '../ownData';
 
 	type Snapshot = Pick<ComponentProps<typeof BankReconciliationPanel>, 'scope' | 'ledger'>;
 	interface BankingData extends Snapshot {
@@ -17,13 +18,7 @@
 
 	let { data = { enabled: false } }: { data?: BankingData } = $props();
 
-	function ownValue<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		if (source == null) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : undefined;
-	}
-
-	const enabled = $derived(ownValue(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? ownValue(data, 'liveClient') : undefined);
 	const snapshot = $derived(enabled ? ownValue(data, 'snapshot') : undefined);
 	const ledger = $derived(enabled ? ownValue(data, 'ledger') ?? ownValue(snapshot, 'ledger') : undefined);
@@ -32,8 +27,8 @@
 	const scopeFields = ['tenantId', 'companyId', 'identityId', 'capabilityKey', 'accountId'] as const;
 	const scope = $derived.by(() => {
 		if (!enabled) return null;
-		const source = client || Object.prototype.hasOwnProperty.call(data, 'scope') ? data : snapshot;
-		const candidate = ownValue(source, 'scope');
+		const direct = ownValue(data, 'scope');
+		const candidate = client || Object.hasOwn(data, 'scope') ? direct : ownValue(snapshot, 'scope');
 		if (!candidate || typeof candidate !== 'object') return null;
 		// hasScope and the panel read these fields directly.
 		if ('revoked' in candidate && ownValue(candidate, 'revoked') === undefined) return null;

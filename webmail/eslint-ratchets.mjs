@@ -130,7 +130,7 @@ const RATCHET_RULE_MESSAGES = {
 	unknownOccurrence:
 		'{{label}} occurrence [{{fingerprint}}] in {{file}} is not in the frozen baseline multiset — replacing an old occurrence at an unchanged count fails this ratchet. {{guidance}} Baseline reason: {{reason}}',
 	staleBaseline:
-		'{{label}} baseline for {{file}} has stale occurrence(s) [{{missing}}] that no longer exist — shrink or remove the baseline entry in the same change. Baseline reason: {{reason}}',
+		'{{label}} baseline for {{file}} has stale occurrence(s) [{{missing}}] that no longer exist — shrink or remove the baseline entry in the same change. Baseline reason: {{reason}}'
 };
 
 function resolveWebmailSrcRelPath(context) {
@@ -402,26 +402,6 @@ assertRatchetBaselineFilesExist(REQUIRE_EACH_KEY_BASELINE, webmailRootDir, 'requ
 
 // ── Frozen prefer-svelte-reactivity baseline (65 files / 186 legacy sites) ──
 export const PREFER_SVELTE_REACTIVITY_BASELINE = {
-	"src/lib/chat/store.svelte.ts": {
-		"occurrences": [
-			"new Date()",
-			"new Date()",
-			"new Date()",
-			"new Date()",
-			"new Map<string, ReturnType<typeof setTimeout>>()",
-			"new Map<number, Promise<number>>()",
-			"new Map<string, Promise<void>>()",
-			"new Map<string, AbortController>()",
-			"new Map<number, number>()",
-			"new Map<number, number>()",
-			"new Map<number, number>()",
-			"new Set<number>()",
-			"new Set<number>()",
-			"new Set<number>()",
-			"new Set(rows.map((r) => r.messageId))"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/components/CalendarApp.svelte": {
 		"occurrences": [
 			"new Date($selectedDate)",
@@ -478,16 +458,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/components/admin/AccessReviewCampaign.svelte": {
-		"occurrences": [
-			"new Set(selected)",
-			"new Set(selected)",
-			"new Set(selected)",
-			"new Set(busyItems)",
-			"new Set(busyItems)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/components/admin/DepartmentTreePicker.svelte": {
 		"occurrences": [
 			"new Set<number>()",
@@ -499,15 +469,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/components/admin/RoleEditorDialog.svelte": {
 		"occurrences": [
 			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/admin/RoleMembersPanel.svelte": {
-		"occurrences": [
-			"new Map<number, string>()",
-			"new Map<string, number[]>()",
-			"new Set(bulkSelectedIds)",
-			"new Set(selectedIds)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -529,64 +490,9 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/components/admin/drive/AdminAuditPanel.svelte": {
-		"occurrences": [
-			"new Set(expanded)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/chat/ChannelList.svelte": {
-		"occurrences": [
-			"new Set<number>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/chat/Composer.svelte": {
-		"occurrences": [
-			"new Date()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/chat/SearchView.svelte": {
-		"occurrences": [
-			"new Map<number, ChatMessage[]>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/chat/ThreadPane.svelte": {
-		"occurrences": [
-			"new Map<number, StoreMessage>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/drive/DriveApp.svelte": {
-		"occurrences": [
-			"new Map<number, number>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/drive/DriveQuickView.svelte": {
-		"occurrences": [
-			"new Map<string, DriveQuickViewItem[]>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/drive/DriveTree.svelte": {
-		"occurrences": [
-			"new Map()",
-			"new Set()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/components/drive/VersionDrawer.svelte": {
 		"occurrences": [
 			"new Map<number | null, DriveVersion[]>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/mail/MailWorkRail.svelte": {
-		"occurrences": [
-			"new Date(to)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -597,42 +503,9 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/components/mail/ReadingPane.svelte": {
-		"occurrences": [
-			"new Map<string, string[]>()",
-			"new Set(expandedIds)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/components/meet/CaptionsOverlay.svelte": {
 		"occurrences": [
 			"new Map<string, CaptionSegment>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/meet/MeetingRoom.svelte": {
-		"occurrences": [
-			"new Map<number, string>()",
-			"new Map<string, string>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/meet/SemanticReplayPanel.svelte": {
-		"occurrences": [
-			"new Map<number, ReturnType<typeof replayFidelityNotice>>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/ui/Toast.svelte": {
-		"occurrences": [
-			"new Set(pendingActions)",
-			"new Set(pendingActions)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/components/ui/toasts.svelte.ts": {
-		"occurrences": [
-			"new Map<number, TimerState>()"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -732,13 +605,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/routes/+page.svelte": {
 		"occurrences": [
 			"new URLSearchParams({ provider: name })"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/(access)/chat-compliance/EDiscoveryPanel.svelte": {
-		"occurrences": [
-			"new Set<number>()",
-			"new Set(excludedChannelIds)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -1085,7 +951,7 @@ export const ratchetedNoRawTitleAttrRule = {
 				});
 			},
 		};
-	},
+	}
 };
 
 export const setjoinRatchetPlugin = {
@@ -1093,5 +959,5 @@ export const setjoinRatchetPlugin = {
 		'require-each-key': ratchetedRequireEachKeyRule,
 		'prefer-svelte-reactivity': ratchetedPreferSvelteReactivityRule,
 		'no-raw-title-attr': ratchetedNoRawTitleAttrRule,
-	},
+	}
 };

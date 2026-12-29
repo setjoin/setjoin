@@ -16,6 +16,8 @@
 			const image = context.createImageData(canvas.width, canvas.height);
 			image.data.set(pixels);
 			context.putImageData(image, 0, 0);
+			// Clear the previous page even when the next paint is skipped or fails.
+			return () => context.clearRect(0, 0, canvas.width, canvas.height);
 		} catch {
 			props.onPaintError?.();
 		}

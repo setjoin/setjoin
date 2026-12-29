@@ -674,11 +674,18 @@ async fn begin_write_with_retry_opts(
     let preamble_step = preamble.to_step().map_err(Rejection::Statement)?;
 
     for attempt in 0..2 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(Rejection::Authority(LifecycleError::DeadlineElapsed));
         }
-        let lease = pool.get().await.map_err(|_| Rejection::Unavailable)?;
+        let lease = tokio::time::timeout_at(deadline.into(), pool.get())
+            .await
+            .map_err(|_| Rejection::Authority(LifecycleError::DeadlineElapsed))?
+            .map_err(|_| Rejection::Unavailable)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            lease.keep();
+            return Err(Rejection::Authority(LifecycleError::DeadlineElapsed));
+        }
         let begin_sql = build_begin_sql_with_idle_timeout(
             "BEGIN READ WRITE",
             remaining,
@@ -745,6 +752,44 @@ enum TxFailure {
     Statement(StatementFailure),
     Authority(LifecycleError),
     CommitRefused(String),
+}
+
+// Dropping just the borrowed statement future leaves the transaction alive
+// and the server may still execute it. Only a completed await disarms rollback.
+async fn track_write<T>(
+    failure: &mut Option<TxFailure>,
+    statement: impl std::future::Future<Output = T>,
+) -> T {
+    struct Pending<'a>(Option<&'a mut Option<TxFailure>>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(slot) = self.0.take() {
+                *slot = Some(TxFailure::Statement(StatementFailure::refused(
+                    "write statement cancelled",
+                )));
+            }
+        }
+    }
+    let mut pending = Pending(Some(failure));
+    let result = statement.await;
+    pending.0 = None;
+    result
+}
+
+// A refused contract must block commit just like a local SQL admission error,
+// even if the command body handles the error and returns a value.
+fn write_contract_params<'a>(
+    failure: &mut Option<TxFailure>,
+    contract: &'static SqlContract,
+    values: &[&'a (dyn ToSql + Sync)],
+    allowed: &[SqlScope],
+    message: &'static str,
+) -> Result<Vec<Param<'a>>, StatementFailure> {
+    check_contract_scope(contract, allowed, message)
+        .and_then(|()| zip_contract_params(contract, values))
+        .inspect_err(|err| {
+            failure.get_or_insert_with(|| TxFailure::Statement(err.clone()));
+        })
 }
 
 impl<M: sealed::TxMode> MailboxTx<M> {
@@ -860,12 +905,13 @@ impl MailboxTx<ReadWrite> {
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
+        let params = write_contract_params(
+            &mut self.failure,
             contract,
+            values,
             &[SqlScope::MailboxReadOnly, SqlScope::MailboxReadWrite],
             "contract scope mismatch for MailboxTx<ReadWrite>",
         )?;
-        let params = zip_contract_params(contract, values)?;
         self.query(contract.sql, &params).await
     }
 
@@ -876,12 +922,13 @@ impl MailboxTx<ReadWrite> {
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, StatementFailure> {
-        check_contract_scope(
+        let params = write_contract_params(
+            &mut self.failure,
             contract,
+            values,
             &[SqlScope::MailboxReadWrite],
             "contract scope mismatch for MailboxTx<ReadWrite>::execute_contract",
         )?;
-        let params = zip_contract_params(contract, values)?;
         self.execute(contract.sql, &params).await
     }
 
@@ -929,10 +976,11 @@ impl MailboxTx<ReadWrite> {
         {
             return Ok(false);
         }
-        let rows = self
-            .lease
-            .client()
-            .query_typed(
+        let actor = self.actor().get();
+        let mailbox = self.mailbox().get();
+        let rows = track_write(
+            &mut self.failure,
+            self.lease.client().query_typed(
                 "SELECT pg_catalog.set_config('app.current_device_id', d.id::text, true)
                    FROM public.devices d
                    JOIN public.mailboxes m ON m.user_id = d.user_id
@@ -950,15 +998,16 @@ impl MailboxTx<ReadWrite> {
                     AND NULLIF(pg_catalog.current_setting('app.current_impersonator_id',true),'') IS NULL
                     AND NULLIF(pg_catalog.current_setting('app.current_device_id',true),'') IS NULL",
                 &[
-                    (&self.actor().get(), Type::INT8),
-                    (&self.mailbox().get(), Type::INT8),
+                    (&actor, Type::INT8),
+                    (&mailbox, Type::INT8),
                     (&tenant, Type::INT8),
                     (&device, Type::INT8),
                     (&fingerprint, Type::TEXT),
                 ],
-            )
-            .await
-            .map_err(|err| self.rw_failure(InteractiveStmtError::Driver(err)))?;
+            ),
+        )
+        .await
+        .map_err(|err| self.rw_failure(InteractiveStmtError::Driver(err)))?;
         Ok(rows.len() == 1)
     }
 
@@ -999,9 +1048,12 @@ impl MailboxTx<ReadWrite> {
         params: &[Param<'_>],
     ) -> Result<(Vec<Row>, u64), StatementFailure> {
         self.check_rw_authority()?;
-        run_interactive_statement(&self.lease, sql, params, false)
-            .await
-            .map_err(|err| self.rw_failure(err))
+        track_write(
+            &mut self.failure,
+            run_interactive_statement(&self.lease, sql, params, false),
+        )
+        .await
+        .map_err(|err| self.rw_failure(err))
     }
 
     async fn finish_rw<T, E>(
@@ -1166,12 +1218,13 @@ impl UserTx<ReadWrite> {
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
+        let params = write_contract_params(
+            &mut self.failure,
             contract,
+            values,
             &[SqlScope::UserScoped],
             "contract scope mismatch for UserTx<ReadWrite>",
         )?;
-        let params = zip_contract_params(contract, values)?;
         self.query(contract.sql, &params).await
     }
 
@@ -1182,12 +1235,13 @@ impl UserTx<ReadWrite> {
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, StatementFailure> {
-        check_contract_scope(
+        let params = write_contract_params(
+            &mut self.failure,
             contract,
+            values,
             &[SqlScope::UserScoped],
             "contract scope mismatch for UserTx<ReadWrite>::execute_contract",
         )?;
-        let params = zip_contract_params(contract, values)?;
         self.execute(contract.sql, &params).await
     }
 
@@ -1210,7 +1264,12 @@ impl UserTx<ReadWrite> {
                 return Err(StatementFailure::refused("authority check failed"));
             }
         }
-        match run_interactive_statement(&self.lease, sql, params, false).await {
+        match track_write(
+            &mut self.failure,
+            run_interactive_statement(&self.lease, sql, params, false),
+        )
+        .await
+        {
             Ok(v) => Ok(v),
             Err(err) => {
                 if err.is_transport_loss() || self.lease.is_closed() {
@@ -1460,12 +1519,13 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
+        let params = write_contract_params(
+            &mut self.failure,
             contract,
+            values,
             &[SqlScope::AdminRead, SqlScope::AdminWrite],
             "contract scope mismatch for AdminWriteTx",
         )?;
-        let params = zip_contract_params(contract, values)?;
         self.query(contract.sql, &params).await
     }
 
@@ -1476,12 +1536,13 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, StatementFailure> {
-        check_contract_scope(
+        let params = write_contract_params(
+            &mut self.failure,
             contract,
+            values,
             &[SqlScope::AdminWrite],
             "contract scope mismatch for AdminWriteTx::execute_contract",
         )?;
-        let params = zip_contract_params(contract, values)?;
         self.execute(contract.sql, &params).await
     }
 
@@ -1505,7 +1566,12 @@ impl<A: sealed::AuditState> AdminWriteTx<A> {
             self.failure = Some(TxFailure::Authority(e));
             return Err(StatementFailure::refused("authority check failed"));
         }
-        match run_interactive_statement(&self.lease, sql, params, false).await {
+        match track_write(
+            &mut self.failure,
+            run_interactive_statement(&self.lease, sql, params, false),
+        )
+        .await
+        {
             Ok(v) => Ok(v),
             Err(err) => {
                 if err.is_transport_loss() || self.lease.is_closed() {
@@ -1893,6 +1959,7 @@ pub struct WorkerTx {
     lease: ManagedLease,
     read_only: bool,
     submission_key: Option<String>,
+    incomplete: bool,
 }
 
 #[cfg(feature = "worker-pool")]
@@ -1933,15 +2000,34 @@ pub type WorkerRowStream<'tx> =
 
 #[cfg(feature = "worker-pool")]
 impl WorkerTx {
+    // PostgreSQL answers COMMIT in an aborted transaction with a successful
+    // ROLLBACK tag. batch_execute discards that tag. Arm before the first
+    // await so a dropped future or partially consumed stream also blocks commit.
+    fn check_complete(&self) -> Result<(), StatementFailure> {
+        if self.incomplete {
+            return Err(StatementFailure::refused("incomplete worker statement"));
+        }
+        Ok(())
+    }
+
+    async fn run_statement(
+        &mut self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<(Vec<Row>, u64), StatementFailure> {
+        self.check_complete()?;
+        self.incomplete = true;
+        let result = run_interactive_statement(&self.lease, sql, params, self.read_only).await;
+        self.incomplete = matches!(result, Err(InteractiveStmtError::Driver(_)));
+        result.map_err(InteractiveStmtError::into_failure)
+    }
+
     pub async fn query(
         &mut self,
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        run_interactive_statement(&self.lease, sql, params, self.read_only)
-            .await
-            .map(|(rows, _)| rows)
-            .map_err(InteractiveStmtError::into_failure)
+        self.run_statement(sql, params).await.map(|(rows, _)| rows)
     }
 
     /// Stream an admitted SELECT using the same unnamed protocol as `query`.
@@ -1950,16 +2036,36 @@ impl WorkerTx {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<WorkerRowStream<'tx>, StatementFailure> {
+        use futures_util::Stream;
+        use std::task::Poll;
+
+        self.check_complete()?;
         admit_select(sql).map_err(StatementFailure::refused)?;
         let encoded = pre_encode_params(params)?;
         let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+        self.incomplete = true;
         let stream = self
             .lease
             .client()
             .query_typed_raw(sql, typed)
             .await
             .map_err(|e| StatementFailure::from_db(&e))?;
-        Ok(Box::pin(stream.map_err(|e| StatementFailure::from_db(&e))))
+        let mut stream = Box::pin(stream);
+        let mut failed = false;
+        Ok(Box::pin(futures_util::stream::poll_fn(
+            move |cx| match stream.as_mut().poll_next(cx) {
+                Poll::Ready(None) => {
+                    self.incomplete = failed;
+                    Poll::Ready(None)
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    failed = true;
+                    Poll::Ready(Some(Err(StatementFailure::from_db(&err))))
+                }
+                Poll::Ready(Some(Ok(row))) => Poll::Ready(Some(Ok(row))),
+                Poll::Pending => Poll::Pending,
+            },
+        )))
     }
 
     pub async fn execute(
@@ -1972,10 +2078,7 @@ impl WorkerTx {
                 "worker read-only transaction refuses execute",
             ));
         }
-        run_interactive_statement(&self.lease, sql, params, false)
-            .await
-            .map(|(_, n)| n)
-            .map_err(InteractiveStmtError::into_failure)
+        self.run_statement(sql, params).await.map(|(_, n)| n)
     }
 
     /// Execute a static [`SqlContract`] scoped to [`SqlScope::WorkerBypass`]
@@ -2077,6 +2180,9 @@ impl WorkerTx {
         operation: OperationId,
         value: T,
     ) -> CommandOutcome<T, StatementFailure> {
+        if let Err(failure) = self.check_complete() {
+            return CommandOutcome::RolledBack(Rejection::Statement(failure));
+        }
         match self.commit().await {
             Ok(()) => CommandOutcome::Committed(value),
             Err(e) => match e.sqlstate {
@@ -2102,6 +2208,8 @@ impl WorkerTx {
             ));
         }
         let value = if skip { "true" } else { "false" };
+        self.check_complete()?;
+        self.incomplete = true;
         let stream = self
             .lease
             .client()
@@ -2121,6 +2229,7 @@ impl WorkerTx {
             .map_err(|e| StatementFailure::from_db(&e))?
             .is_some()
         {}
+        self.incomplete = false;
         Ok(())
     }
 
@@ -2135,6 +2244,8 @@ impl WorkerTx {
                 "worker read-only transaction refuses set_smtp_dlp_attachments",
             ));
         }
+        self.check_complete()?;
+        self.incomplete = true;
         let stream = self
             .lease
             .client()
@@ -2151,6 +2262,7 @@ impl WorkerTx {
             .map_err(|e| StatementFailure::from_db(&e))?
             .is_some()
         {}
+        self.incomplete = false;
         Ok(())
     }
 
@@ -2171,6 +2283,8 @@ impl WorkerTx {
         if raw_ref.is_empty() || message_id.is_empty() {
             return Err(invalid());
         }
+        self.check_complete()?;
+        self.incomplete = true;
         let stream = self
             .lease
             .client()
@@ -2209,6 +2323,7 @@ impl WorkerTx {
             }
             staged = true;
         }
+        self.incomplete = false;
         if !staged {
             return Err(invalid());
         }
@@ -2251,6 +2366,8 @@ impl WorkerTx {
         }
         // The fixed setting is never available through caller-supplied SQL.
         // A second handoff on this reservation must not replace the first.
+        self.check_complete()?;
+        self.incomplete = true;
         let stream = self
             .lease
             .client()
@@ -2274,6 +2391,7 @@ impl WorkerTx {
         {
             rows += 1;
         }
+        self.incomplete = false;
         if rows != 1 {
             return Err(StatementFailure::refused(
                 "fresh SMTP submission reservation and verified heads required",
@@ -2283,6 +2401,7 @@ impl WorkerTx {
     }
 
     pub async fn commit(self) -> Result<(), StatementFailure> {
+        self.check_complete()?;
         match self.lease.client().batch_execute("COMMIT").await {
             Ok(()) => {
                 if !self.lease.is_closed() {
@@ -2655,7 +2774,8 @@ impl AppPool {
     /// effect transactions (`run_*_effect_write`) so slow peripheral I/O
     /// cannot exhaust `AppPool` (#546a).
     pub fn with_effect_concurrency(mut self, max_concurrent: usize) -> Self {
-        self.effect_sem = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        let permits = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        self.effect_sem = Arc::new(Semaphore::new(permits));
         self
     }
 
@@ -4999,8 +5119,20 @@ impl WorkerPool {
         if let Err(e) = envelope.validate(authority, accepted_contract()) {
             return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(e)));
         }
-        self.run_user_write(actor, envelope.operation, deadline, sql, params, decode)
-            .await
+        if actor != authority.actor {
+            return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(
+                setjoin_contracts::error::ContractError::StaleAuthority,
+            )));
+        }
+        self.run_user_write(
+            authority.actor,
+            envelope.operation,
+            deadline,
+            sql,
+            params,
+            decode,
+        )
+        .await
     }
 
     /// Fail-closed boot check verifying that this worker pool's PostgreSQL role
@@ -5061,6 +5193,7 @@ impl WorkerPool {
             lease,
             read_only: false,
             submission_key: None,
+            incomplete: false,
         })
     }
 
@@ -5168,6 +5301,7 @@ impl WorkerPool {
                         lease,
                         read_only: false,
                         submission_key: None,
+                        incomplete: false,
                     });
                 }
                 Ok((Err(e), _)) if attempt == 0 && e.as_db_error().is_none() => {
@@ -5248,6 +5382,7 @@ impl WorkerPool {
                 lease,
                 read_only: true,
                 submission_key: None,
+                incomplete: false,
             });
         }
         Err(StatementFailure::refused("worker pool unavailable"))

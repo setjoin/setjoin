@@ -12,7 +12,6 @@
 		loadSession,
 		emailGet,
 		FULL_EMAIL_PROPS,
-		getAccountId,
 		getDelegatedAccounts,
 		isJmapMethodError,
 	} from '$lib/jmap/client';
@@ -34,6 +33,7 @@
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
+	import { tagChangeConfirmed, type TagChange } from './tagReceipt';
 	import { tomorrowMorning } from '$lib/stores/tagHelpers';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
@@ -334,7 +334,8 @@
 	// Only an account change requires fresh folders. The mounted palette
 	// follows exactly the same filter and selection path as the sidebar.
 	let mbxInitialized = false;
-	let foldersReady = false;
+	let foldersReady = $state(false);
+	const listReady = $derived(localInbox || (foldersReady && store.accountOverride === mbxParam));
 	$effect(() => {
 		const mbx = mbxParam;
 		const folder = folderParam;
@@ -414,7 +415,7 @@
 	// loadEmails surfaces store errors onto the page error banner (the store
 	// rethrows non-abort failures so the page owns the user-facing message).
 	async function loadEmails(reset = true) {
-		if (cacheUnavailable) return;
+		if (cacheUnavailable || !listReady) return;
 		const epoch = workspaceEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === workspaceEpoch && !store.accessRevoked;
@@ -439,6 +440,10 @@
 	/** Retry a failed list read/folder load; a confirmed retry restores ?t= like
 	 *  a first load or a WS reload does. */
 	async function retryList(reset = true) {
+		if (!mbxInitialized && !localInbox) {
+			if (!initialLoad && mountedLogin()) await startInbox();
+			return;
+		}
 		if (store.listIssue === 'folders') return switchContext(mbxParam);
 		const current = routeCurrent();
 		const epoch = paneEpoch;
@@ -491,6 +496,7 @@
 
 	// ── View / tag selection ──
 	function selectView(v: ViewId) {
+		if (!listReady) return;
 		// An explicit destination replaces the previous query (#947): keeping an old
 		// `in:` scope would silently override the chosen view (and hide Trash's
 		// /recover link). Searches typed while in All Mail still keep its scope
@@ -503,6 +509,7 @@
 	}
 
 	function selectTag(tagId: string) {
+		if (!listReady) return;
 		// Choosing a label is an explicit range choice; an old `in:` search must not
 		// override it. Typing a label (or text/date) from the All Mail search box
 		// keeps All Mail's scope.
@@ -788,9 +795,6 @@
 	}
 
 	async function createTag(name: string, color?: string) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		if (!name.trim()) return;
 		const create: { name: string; color?: string } = { name: name.trim() };
 		if (color) create.color = color;
@@ -808,21 +812,33 @@
 		await mailboxSet({ destroy: [id] });
 	}
 
-	// Shared Mailbox/set caller (create/update/destroy of user tags), then reload.
-	async function mailboxSet(args: Record<string, unknown>) {
+	// User tags belong to the personal mailbox that supplied the folder list.
+	async function mailboxSet(args: TagChange) {
+		if (inSharedContext || !foldersReady || !guardMutate()) return;
+		const accountId = accountIdVal;
+		const owner = workspace();
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && owner() && !signal.aborted &&
+			accountId === onlineMailPrimary($jmapSession);
+		if (!accountId || !current()) return;
 		try {
-			await loadSession();
-			await httpRequest('/jmap', {
+			const response = await typedFetch<unknown>('/jmap', {
 				method: 'POST',
+				signal, stillCurrent: current,
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					using: ['urn:ietf:params:jmap:mail'],
-					methodCalls: [['Mailbox/set', { accountId: await getAccountId(), ...args }, 't1']],
+					methodCalls: [['Mailbox/set', { accountId, ...args }, 't1']],
 				}),
 			});
+			if (!current()) return;
+			if (!tagChangeConfirmed(response, accountId, args)) {
+				store.error = t('mail.write_failed');
+				return;
+			}
 			await store.refreshMailboxes();
 		} catch (e) {
-			store.error = parseError(e).message;
+			if (current()) store.error = parseError(e).message;
 		}
 	}
 
@@ -1054,7 +1070,7 @@
 	// ── Thread actions ──
 	function toggleThread(threadId: string) {
 		const t = store.threads.get(threadId);
-		if (t) { t.expanded = !t.expanded; store.threads = new Map(store.threads); }
+		if (t) { t.expanded = !t.expanded; store.threads = new SvelteMap(store.threads); }
 	}
 
 	async function muteThread(threadId: string) {
@@ -1461,6 +1477,8 @@
 			goto('/apps');
 			return;
 		}
+		initialLoad = true;
+		store.listIssue = null;
 		try {
 			if (localInbox) {
 				await loadEmails();
@@ -1483,8 +1501,9 @@
 			loadQuickSteps();
 
 			await initial;
-		} catch (e) {
-			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.error = parseError(e).message;
+		} catch {
+			// Discovery must finish before Retry can select a mailbox or query its list.
+			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.listIssue = 'folders';
 		} finally {
 			if (attempt === readEpoch) initialLoad = false;
 		}
@@ -1703,6 +1722,7 @@
 				<Select
 					class="sj-inbox__sort"
 					aria-label={t('inbox.sort_by')}
+					disabled={!listReady}
 					value={store.sortProperty}
 					options={[
 						{ value: 'receivedAt', label: t('inbox.sort_date_received') },
@@ -1716,6 +1736,7 @@
 				/>
 				<IconButton
 					class="sj-inbox__sort-direction"
+					disabled={!listReady}
 					label={store.sortAsc ? t('inbox.sort_ascending') : t('inbox.sort_descending')}
 					size="md"
 					onclick={() => store.setSort(store.sortProperty, !store.sortAsc)}
@@ -1854,7 +1875,7 @@
 					<span class="sj-inbox__shared-strip-text">
 						{t('inbox.shared.strip', { name: sharedScope.label, level: sharedPermissionLabel })}
 					</span>
-					<IconButton label={t('inbox.shared.refresh')} size="sm" onclick={() => loadEmails()}>
+					<IconButton label={t('inbox.shared.refresh')} size="sm" disabled={!listReady} onclick={() => loadEmails()}>
 						<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 					</IconButton>
 				</div>

@@ -3,8 +3,9 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svel
 import type { AuthUser } from '$lib/stores/auth';
 
 const mocks = await vi.hoisted(async () => {
-	const { writable } = await import('svelte/store');
+	const { fromStore, writable } = await import('svelte/store');
 	const actionId = '11111111-1111-4111-8111-111111111111';
+	const params = fromStore(writable({ actionId }));
 	const alice: AuthUser = {
 		userId: 101,
 		email: 'alice@example.test',
@@ -27,7 +28,8 @@ const mocks = await vi.hoisted(async () => {
 		goto: vi.fn(),
 		clearLocalAuthSession: vi.fn(),
 		page: {
-			params: { actionId },
+			get params() { return params.current; },
+			set params(value: { actionId: string }) { params.current = value; },
 			url: new URL(`https://mail.example/agent/confirm/${actionId}`),
 		},
 		user: writable<AuthUser | null>(alice),
@@ -598,6 +600,47 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
 	});
 
+	it('keeps the rejection draft on refresh but never sends it for a different action', async () => {
+		const nextId = '22222222-2222-4222-8222-222222222222';
+		mocks.httpRequest
+			.mockResolvedValueOnce(json(pendingAction()))
+			.mockResolvedValueOnce(json(pendingAction({ summary: 'Refreshed action' })))
+			.mockResolvedValueOnce(json(pendingAction({ actionId: nextId, summary: 'Next action' })))
+			.mockResolvedValueOnce(json({
+				actionId: nextId, status: 'rejected', decidedAt: '2026-12-24T09:00:00Z',
+				resultSummary: null, errorDetail: null,
+			}));
+		render(ConfirmPage);
+		await fireEvent.input(await screen.findByTestId('agent-confirm-reason-input'), {
+			target: { value: 'First action only' },
+		});
+		await fireEvent.click(screen.getByTestId('agent-confirm-refresh-btn'));
+		await screen.findAllByText('Refreshed action');
+		expect(screen.getByTestId('agent-confirm-reason-input')).toHaveValue('First action only');
+
+		mocks.page.params = { actionId: nextId };
+		await screen.findAllByText('Next action');
+		expect(screen.getByTestId('agent-confirm-reason-input')).toHaveValue('');
+		await fireEvent.click(screen.getByTestId('agent-confirm-reject-btn'));
+		await waitFor(() => expect(screen.getByTestId('agent-confirm-status-badge')).toHaveTextContent('Rejected'));
+		expect(mocks.httpRequest).toHaveBeenCalledTimes(4);
+		expect(mocks.httpRequest).toHaveBeenLastCalledWith(
+			`/api/v1/agent/confirm/${nextId}`,
+			expect.objectContaining({ method: 'POST', body: JSON.stringify({ decision: 'reject' }) }),
+		);
+	});
+
+	it.each([{ payload: null }, { payload: 'missing' }, { payload: [] }])(
+		'refuses a non-object payload ($payload) before rendering decisions', async ({ payload }) => {
+			mocks.httpRequest.mockResolvedValueOnce(json(pendingAction({ payload })));
+			render(ConfirmPage);
+			expect(await screen.findByTestId('agent-confirm-error')).toBeVisible();
+			expect(screen.queryByTestId('agent-confirm-approve-btn')).toBeNull();
+			expect(screen.queryByTestId('agent-confirm-reject-btn')).toBeNull();
+			expect(mocks.httpRequest).toHaveBeenCalledTimes(1);
+		},
+	);
+
 	it('shows recipients before technical identifiers and excludes unreviewed fields', async () => {
 		mocks.httpRequest.mockResolvedValue(json(pendingAction({
 			payload: { to: ['recipient@example.test'], privateNote: 'hidden-test-value' },
@@ -617,6 +660,16 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: /calendar/i }));
 		expect(mocks.goto).toHaveBeenCalledWith('/calendar');
 		expect(screen.queryByTestId('agent-confirm-approve-btn')).toBeNull();
+	});
+
+	it('keeps a pending action available through the last millisecond before expiry', async () => {
+		const expiry = Date.parse('2026-12-24T09:00:00Z');
+		vi.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+		mocks.httpRequest.mockResolvedValueOnce(json(pendingAction({ expiresAt: '2026-12-24T09:00:00Z' })));
+		render(ConfirmPage);
+		expect(await screen.findByTestId('agent-confirm-approve-btn')).toBeEnabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeEnabled();
+		expect(screen.getByTestId('agent-confirm-countdown')).toHaveTextContent('00:01');
 	});
 
 	it('checks expiry at click time even before the countdown ticks', async () => {

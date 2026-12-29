@@ -32,6 +32,11 @@ describe('reconciliation preview', () => {
 			.toEqual({ ok: false, error: 'scope' });
 	});
 
+	it.each([null, undefined, false, 0])('refuses malformed account IDs at runtime %#', accountId => {
+		const malformed = { ...statement(), accountId } as unknown as ReturnType<typeof statement>;
+		expect(reconcile(scope, malformed, [ledger])).toStrictEqual({ ok: false, error: 'scope' });
+	});
+
 	it('excludes other tenants, companies, identities, capabilities and accounts before looking at ledger data', () => {
 		const rows = rank([
 			{ ...ledger, tenantId: 'other' }, { ...ledger, companyId: 'other' },
@@ -87,4 +92,12 @@ describe('reconciliation preview', () => {
 		const invalid = { ...ledger, amountMinor } as unknown as LedgerEntry;
 		expect(reconcile(scope, statement(), [invalid])).toEqual({ ok: false, error: 'ledger' });
 	});
+
+	it.each([{ currency: ['USD'] }, { currency: 'usd' }, { currency: 'ZZZ' }])(
+		'rejects invalid ledger currency before constructing a match key %#', change => {
+			const invalid = { ...ledger, id: 'L2', ...change } as unknown as LedgerEntry;
+			expect(reconcile(scope, statement(), [ledger, invalid])).toStrictEqual({ ok: false, error: 'ledger' });
+			expect(rank([ledger, { ...invalid, companyId: 'other' }])).toEqual(rank([ledger]));
+		}
+	);
 });

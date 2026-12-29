@@ -45,6 +45,17 @@ fn bounds(range: &xml::Input) -> Result<(String, String), FilterError> {
     }
 }
 
+fn free_busy_bounds(root: &xml::Input) -> Result<(String, String), FilterError> {
+    let mut ranges = root
+        .children
+        .iter()
+        .filter(|n| n.name == "time-range" && n.ns == xml::CAL);
+    let (Some(range), None) = (ranges.next(), ranges.next()) else {
+        return Err(FilterError::Invalid);
+    };
+    bounds(range)
+}
+
 fn query_filters(root: &xml::Input) -> Result<QueryFilters, FilterError> {
     let mut range = None;
     let mut filters = QueryFilters::default();
@@ -229,11 +240,7 @@ pub(super) async fn handle(
         );
     }
     let responses = if freebusy {
-        let range = root
-            .children
-            .iter()
-            .find(|n| n.name == "time-range" && n.ns == xml::CAL);
-        let Ok(range) = range.map(bounds).transpose() else {
+        let Ok(range) = free_busy_bounds(&root) else {
             return reply(400, String::new(), None, c.scheme, id);
         };
         free_busy(tx, auth, user, &client_ip, calendar, range).await
@@ -292,11 +299,8 @@ async fn free_busy(
     user: &UserPrincipal,
     client_ip: &str,
     calendar: i64,
-    range: Option<(String, String)>,
+    (start, end): (String, String),
 ) -> Result<Vec<xml::Element>, StatementFailure> {
-    let Some((start, end)) = range else {
-        return Ok(vec![]);
-    };
     let Some(cal) = crate::dav::calendar(tx, user, calendar).await? else {
         return Ok(vec![]);
     };
@@ -335,19 +339,11 @@ async fn free_busy(
         return Ok(vec![]);
     };
     let raw: &str = row.try_get(0).map_err(|_| crate::invalid())?;
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
-    enum Availability {
-        Known {
-            #[serde(rename = "userId")]
-            user_id: String,
-            intervals: Vec<super::ical::BusyInterval>,
-        },
-        Unknown {
-            intervals: (),
-        },
-    }
-    let results: Vec<Availability> = serde_json::from_str(raw).map_err(|_| crate::invalid())?;
+    let Some(intervals) =
+        super::ical::owner_intervals(raw, cal.mailbox).map_err(|_| crate::invalid())?
+    else {
+        return Ok(vec![]);
+    };
     let owners = tx
         .run_user_read_contract(user, &crate::sql::DAV_OWNER_EMAIL, &[&cal.mailbox, &uid])
         .await?;
@@ -358,29 +354,15 @@ async fn free_busy(
     if email.is_empty() {
         return Ok(vec![]);
     }
-    let want_owner = cal.mailbox.to_string();
-    let mut responses = vec![];
-    for entry in results {
-        // Only disclose the requested owner's availability.
-        let (user_id, intervals) = match entry {
-            Availability::Known { user_id, intervals } => (user_id, intervals),
-            // Withhold the response element. Empty VFREEBUSY would claim free time.
-            Availability::Unknown { intervals: () } => continue,
-        };
-        if user_id != want_owner {
-            continue;
-        }
-        responses.push(xml::response(
-            &format!("mailto:{email}"),
-            vec![xml::property(
-                "calendar-data",
-                super::ical::vfreebusy(&intervals),
-            )],
-            vec![],
-            false,
-        ));
-    }
-    Ok(responses)
+    Ok(vec![xml::response(
+        &format!("mailto:{email}"),
+        vec![xml::property(
+            "calendar-data",
+            super::ical::vfreebusy(&intervals),
+        )],
+        vec![],
+        false,
+    )])
 }
 
 async fn multiget_events(
@@ -484,6 +466,30 @@ mod tests {
         assert_eq!(range.attr("start"), "20261201T000000Z");
         assert_eq!(range.attr("end"), "20261202T000000Z");
         assert_eq!(comps, vec!["VEVENT"]);
+    }
+
+    #[test]
+    fn free_busy_requires_exactly_one_caldav_time_range() {
+        let parse = |ranges: &str| {
+            let doc = format!(
+                r#"<free-busy-query xmlns="{}">{ranges}</free-busy-query>"#,
+                xml::CAL
+            );
+            free_busy_bounds(&xml::parse(doc.as_bytes()).unwrap())
+        };
+        let range = r#"<time-range start="20261201T000000Z" end="20261202T000000Z"/>"#;
+        assert_eq!(
+            parse(range),
+            Ok(("2026-12-01T00:00:00Z".into(), "2026-12-02T00:00:00Z".into()))
+        );
+        for invalid in [
+            "",
+            r#"<time-range xmlns="DAV:" start="20261201T000000Z" end="20261202T000000Z"/>"#,
+            &range.repeat(2),
+            &format!("{range}<time-range/>"),
+        ] {
+            assert_eq!(parse(invalid), Err(FilterError::Invalid));
+        }
     }
 
     #[test]

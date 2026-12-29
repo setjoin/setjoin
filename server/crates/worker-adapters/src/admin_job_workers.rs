@@ -76,6 +76,14 @@ async fn every<F, Fut>(
 
 // ---------------------------------------------------------------- bulk-role-jobs
 
+// Rollback releases the claim. A peer may have finished the job before this update.
+const MARK_BULK_ERROR: &str =
+    "UPDATE bulk_role_jobs SET status='error', updated_at=now(), error=$2 \
+                               WHERE id=$1 AND status='queued'";
+const MARK_EAP_ERROR: &str =
+    "UPDATE eap_apply_jobs SET status='error', updated_at=now(), error=$2 \
+                              WHERE id=$1 AND status='queued'";
+
 /// Claim, apply and settle a bulk role assignment in one
 /// transaction so the row stays locked for the whole run.
 pub struct BulkRoleJobs {
@@ -207,7 +215,7 @@ impl BulkRoleJobs {
                 }
                 if let Err(mark) = query_rw(
                     &self.db,
-                    "UPDATE bulk_role_jobs SET status='error', updated_at=now(), error=$2 WHERE id=$1",
+                    MARK_BULK_ERROR,
                     &[(&id, Type::INT8), (&text, Type::TEXT)],
                 )
                 .await
@@ -409,7 +417,7 @@ impl EapJobs {
                 let _ = tx.rollback().await;
                 if let Err(update) = query_rw(
                     &self.db,
-                    "UPDATE eap_apply_jobs SET status = 'error', error = $2, updated_at = now() WHERE id = $1",
+                    MARK_EAP_ERROR,
                     &[(&job, Type::INT8), (&error, Type::TEXT)],
                 )
                 .await
@@ -1201,6 +1209,42 @@ fn is_uuid(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn post_rollback_error_only_marks_the_still_queued_job() {
+        let Some(dsn) = std::env::var("DB_WORKER_DSN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            assert!(
+                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
+                "admin job settlement test requires DB_WORKER_DSN"
+            );
+            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=admin_job_settlement");
+            return;
+        };
+        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
+        let mut tx = pool.begin_read_write().await.unwrap();
+        for sql in [
+            "SET LOCAL search_path = pg_temp",
+            "CREATE TEMP TABLE bulk_role_jobs ON COMMIT DROP AS
+             SELECT id::bigint, status, now() AS updated_at, NULL::text AS error
+             FROM (VALUES (1,'queued'), (2,'running'), (3,'done'), (4,'error')) v(id,status)",
+            "CREATE TEMP TABLE eap_apply_jobs ON COMMIT DROP AS TABLE pg_temp.bulk_role_jobs",
+        ] {
+            tx.execute(sql, &[]).await.unwrap();
+        }
+        for sql in [MARK_BULK_ERROR, MARK_EAP_ERROR] {
+            for (id, expected) in [(2_i64, 0), (3, 0), (4, 0), (1, 1), (1, 0)] {
+                let changed = tx
+                    .execute(sql, &[(&id, Type::INT8), (&"failed", Type::TEXT)])
+                    .await
+                    .unwrap();
+                assert_eq!(changed, expected, "job {id}");
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     async fn admin_job_workers_fail_closed_on_unreachable_pool() {

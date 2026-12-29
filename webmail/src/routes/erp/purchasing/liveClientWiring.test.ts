@@ -247,6 +247,30 @@ describe('Purchasing live approval', () => {
 		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
 	});
 
+	it.each(['render', 'submit', 'receipt'])('withdraws the order when the session check throws at %s', async stage => {
+		const data = purchasing();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const fail = () => { throw new Error('session detail'); };
+		if (stage === 'render') data.approval.stillCurrent.mockImplementation(fail);
+		const { container } = render(Page, { props: { data } });
+		if (stage !== 'render') {
+			expect(approve()).toBeEnabled();
+			if (stage === 'submit') data.approval.stillCurrent.mockImplementation(fail);
+			await fireEvent.click(approve());
+		}
+		if (stage === 'receipt') {
+			expect(approve()).toBeDisabled();
+			data.approval.stillCurrent.mockImplementation(fail);
+			pending.resolve();
+			await waitFor(expectStale);
+			expect(send.mock.calls[0][1].stillCurrent()).toBe(false);
+		}
+		expectStale();
+		expect(container).not.toHaveTextContent(/session detail|Approved/);
+		expect(send).toHaveBeenCalledTimes(stage === 'receipt' ? 1 : 0);
+	});
+
 	it('withdraws an idle order as soon as the grant is aborted', async () => {
 		const data = purchasing();
 		render(Page, { props: { data } });

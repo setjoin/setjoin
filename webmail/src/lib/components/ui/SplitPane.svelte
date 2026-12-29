@@ -43,7 +43,7 @@
 	function loadRatio(): number {
 		try {
 			const raw = localStorage.getItem(storageKey);
-			const r = raw == null ? NaN : parseFloat(raw);
+			const r = Number(raw);
 			return Number.isFinite(r) && r > 0 && r < 1 ? r : defaultRatio;
 		} catch {
 			return defaultRatio;

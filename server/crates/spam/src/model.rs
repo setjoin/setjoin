@@ -104,6 +104,15 @@ fn headers(raw: &[u8]) -> (HashMap<Vec<u8>, Vec<u8>>, &[u8]) {
             continue;
         };
         let name = to_lower(trim_space(&line[..at]));
+        // Only these fields feed the model. Retaining arbitrary names also
+        // rehashes an unbounded key for every continuation of that field.
+        if !matches!(
+            name.as_slice(),
+            b"from" | b"subject" | b"content-type" | b"message-id" | b"date"
+        ) {
+            last.clear();
+            continue;
+        }
         if out.contains_key(&name) {
             // Duplicate header is ignored; do not let its continuation lines mutate
             // the first retained header (#320).
@@ -301,11 +310,11 @@ fn features(raw: &[u8], key: u32) -> Vec<usize> {
     }
     for url in URL.find_iter(raw) {
         if let Some((host, path)) = url_parts(url.as_bytes()) {
-            let parts: Vec<_> = host.split(|b| *b == b'.').collect();
-            if parts.len() >= 2 {
-                let mut s = parts[parts.len() - 2].to_vec();
+            let mut labels = host.rsplit(|b| *b == b'.');
+            if let (Some(last), Some(previous)) = (labels.next(), labels.next()) {
+                let mut s = previous.to_vec();
                 s.push(b'.');
-                s.extend_from_slice(parts[parts.len() - 1]);
+                s.extend_from_slice(last);
                 token(b"url:", &s);
             }
             for part in path.split(|b| *b == b'/').filter(|s| !s.is_empty()) {
@@ -392,7 +401,12 @@ impl Model {
         {
             for v in table.iter_mut() {
                 *v = f64::from_le_bytes(*chunks.next().unwrap());
-                if !v.is_finite() || (i == 2 && *v < 0.) {
+                // A prediction can sum SIZE distinct weights. Leave the
+                // same headroom for z, which feeds the next weight update.
+                if !v.is_finite()
+                    || (i < 2 && v.abs() > f64::MAX / SIZE as f64)
+                    || (i == 2 && *v < 0.)
+                {
                     return Err("invalid spam model numeric state");
                 }
             }
@@ -447,6 +461,44 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_model_rejects_finite_coefficients_that_overflow_training() {
+        let mut sealed = Model::new(8).save();
+        let weight = 16 + 8 * feature_index(feature_key(8), b"miss:mid");
+        // At n = 0 a unit gradient multiplies the weight by ten.
+        for (offset, value) in [(weight, f64::MAX), (weight + 8 * SIZE, -f64::MAX)] {
+            sealed[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                Model::load(8, &sealed).err(),
+                Some("invalid spam model numeric state")
+            );
+            sealed[offset..offset + 8].fill(0);
+        }
+        assert!(Model::load(8, &sealed).is_ok());
+    }
+
+    #[test]
+    fn scoring_retains_only_feature_headers_and_scans_urls_in_ignored_fields() {
+        let key = feature_key(8);
+        let fields = "From: a@example.org\r\nSubject: First\r\nContent-Type: text/plain\r\n\
+                      Message-ID: <a@example.org>\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\n";
+        let extra = format!(
+            "X-{}: https://{}example.org/path\r\n{}",
+            "a".repeat(900),
+            "a.".repeat(256),
+            "\tcontinued\r\n".repeat(128)
+        );
+        let raw = format!("{fields}{extra}\r\nhello");
+        let (retained, body) = headers(raw.as_bytes());
+        assert_eq!(retained.len(), 5);
+        assert_eq!(retained, headers(fields.as_bytes()).0);
+        assert_eq!(body, b"hello");
+        let expected = format!("{fields}X-Link: https://example.org/path\r\n\r\nhello");
+        let actual = features(raw.as_bytes(), key);
+        assert_eq!(actual, features(expected.as_bytes(), key));
+        assert!(actual.contains(&feature_index(key, b"url:example.org")));
+    }
 
     #[test]
     fn duplicate_header_continuation_does_not_mutate_first_header() {

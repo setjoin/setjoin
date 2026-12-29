@@ -32,7 +32,8 @@
 	// protocol-relative host, blob:/data:/javascript: scheme, bare id) falls
 	// back to the initials avatar so a future caller cannot introduce a remote
 	// or scheme-smuggled image source.
-	const safeSrc = $derived(/^\/(?!\/)/.test(src) ? src : '');
+	// URL parsing treats backslashes as separators and drops tabs and line breaks.
+	const safeSrc = $derived(/^\/(?![\\/])/.test(src) && !/[\t\r\n]/.test(src) ? src : '');
 	const bg = $derived(safeSrc ? 'var(--surface-sunken)' : avatarHue(name));
 	const effectivePresence = $derived(resolveLocalPresence({ presence, federated, external }));
 	const statusLabel = $derived(

@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** Live session context. Rotate the version when grants change, including re-grants. */
 export interface VendorPaymentAccess {
 	readonly activeCompanyId: string;
@@ -66,12 +68,16 @@ function positiveMinor(value: string): bigint | null {
 }
 
 function text(value: string): string {
-	return typeof value === 'string' ? value.trim() : '';
+	// trim() alone leaves zero-width characters and other invisible controls.
+	if (typeof value !== 'string' || !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value)) return '';
+	return value.trim();
 }
 
 function validDate(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const date = new Date(value);
+	// HTML calendar dates require a positive year, even though JS accepts year zero.
+	if (value.startsWith('0000-')) return false;
+	const date = new SvelteDate(value);
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
@@ -104,8 +110,8 @@ export function validateVendorPaymentRun(run: VendorPaymentRun | null): ReleaseC
 	if (declaredTotalMinor === null) return unavailable('invalidTotal');
 
 	const payments: Preview['payments'] = [];
-	const invoices = new Set<string>();
-	const issues = new Set<ReleaseIssue>();
+	const invoices = new SvelteSet<string>();
+	const issues = new SvelteSet<ReleaseIssue>();
 	let totalMinor = 0n;
 	for (const payment of run.payments) {
 		const invoiceId = text(payment?.invoiceId);

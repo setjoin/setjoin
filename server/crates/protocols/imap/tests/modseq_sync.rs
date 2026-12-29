@@ -701,7 +701,10 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
                  RENAME TO saved_vanished;
                CREATE FUNCTION public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])
                  RETURNS jsonb LANGUAGE sql STABLE AS $$
-                 SELECT '{"resyncRequired":false,"vanished":[1,"invalid"]}'::jsonb $$"#,
+                 SELECT CASE WHEN $5 IS NULL
+                   THEN '{"resyncRequired":false,"vanished":[1,"invalid"]}'::jsonb
+                   ELSE '{"resyncRequired":false,"vanished":[1,4294967296]}'::jsonb
+                 END $$"#,
         )
         .await
         .expect("install malformed delta in isolated database");
@@ -709,6 +712,13 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         &mut conn,
         &format!("f1 UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
         "f1",
+    )
+    .await;
+    // Validate the whole payload before filtering to the requested UIDs.
+    let overflow = send_cmd(
+        &mut conn,
+        &format!("f1b UID FETCH 1:2 FLAGS (CHANGEDSINCE {ms1} VANISHED)\r\n"),
+        "f1b",
     )
     .await;
     let bad_select = send_cmd(
@@ -726,6 +736,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         .await
         .expect("restore vanished delta");
     assert_eq!(bad_fetch, "f1 NO Server error\r\n");
+    assert_eq!(overflow, "f1b NO Server error\r\n");
     assert_eq!(
         bad_select,
         "* OK [CLOSED] Previous mailbox closed\r\nf2 NO Server error\r\n"

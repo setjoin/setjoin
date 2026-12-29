@@ -34,6 +34,7 @@ describe('validateVendorPaymentRun', () => {
 	it.each([
 		{ preparerId: '', releaserId: 'user-2', issue: 'missingActors' },
 		{ preparerId: 'user-1', releaserId: '  ', issue: 'missingActors' },
+		{ preparerId: 'user-1', releaserId: ' \u200B\u2060 ', issue: 'missingActors' },
 		{ preparerId: 'user-1', releaserId: 'user-1', issue: 'sameActor' },
 		{ preparerId: ' user-1', releaserId: 'USER-1 ', issue: 'sameActor' }
 	])('requires two distinct IDs ($preparerId, $releaserId)', ({ preparerId, releaserId, issue }) => {
@@ -62,7 +63,10 @@ describe('validateVendorPaymentRun', () => {
 	it('never presents a partial total for an empty, incomplete or mixed-currency run', () => {
 		expect(validateVendorPaymentRun({ ...run, payments: [] }))
 			.toEqual({ preview: null, issues: ['empty'] });
-		for (const payment of [{ ...second, invoiceId: '' }, { ...second, vendorName: ' ' }]) {
+		for (const payment of [
+			{ ...second, invoiceId: '' }, { ...second, vendorName: ' ' },
+			{ ...second, invoiceId: '\u200B' }, { ...second, vendorName: '\u0085' }
+		]) {
 			expect(validateVendorPaymentRun({ ...run, payments: [first, payment] }))
 				.toEqual({ preview: null, issues: ['invalidPayment'] });
 		}
@@ -71,9 +75,15 @@ describe('validateVendorPaymentRun', () => {
 		})).toEqual({ preview: null, issues: ['currencyMismatch'] });
 	});
 
+	it('rejects year zero without excluding the first valid calendar year', () => {
+		expect(validateVendorPaymentRun({ ...run, paymentDate: '0000-01-01' }))
+			.toEqual({ preview: null, issues: ['invalidRun'] });
+		expect(validateVendorPaymentRun({ ...run, paymentDate: '0001-01-01' }).issues).toEqual([]);
+	});
+
 	it('rejects missing snapshots, invalid IDs, malformed currencies and impossible dates', () => {
 		for (const input of [
-			null, { ...run, runId: ' ' }, { ...run, currency: 'EU' },
+			null, { ...run, runId: ' ' }, { ...run, runId: '\uFE0F' }, { ...run, currency: 'EU' },
 			{ ...run, paymentDate: '2027-02-29' }, { ...run, paymentDate: '2028-02-29T00:00Z' }
 		]) {
 			expect(validateVendorPaymentRun(input)).toEqual({ preview: null, issues: ['invalidRun'] });

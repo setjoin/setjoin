@@ -170,6 +170,19 @@ describe('Protected section and page recovery', () => {
 		expect(screen.queryByRole('list')).toBeNull();
 	});
 
+	it('keeps bookmarks redacted after a refresh observes expiry before the timer fires', async () => {
+		const { status, rerender, container } = setup(page);
+		vi.setSystemTime(page.relockAtMs);
+		await rerender({ snapshot: { ...page } });
+		expect(status).toHaveTextContent('Please unlock');
+		vi.setSystemTime(start + 1000);
+		await fireEvent(window, new Event('pageshow'));
+		await rerender({ snapshot: { ...page } });
+		expect(status).toHaveTextContent('Please unlock');
+		expect(container.innerHTML).not.toMatch(/Agenda|Decision|00:01:15/);
+		expect(screen.queryByRole('list')).toBeNull();
+	});
+
 	it('prevents duplicate requests and translates the same live status and focused control', async () => {
 		const { onRequest, status, rerender, container } = setup(locked);
 		const attempt = Promise.withResolvers<void>();

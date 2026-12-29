@@ -4,6 +4,7 @@ import {
 } from '$lib/pdfset/wasmViewportBridge';
 import { pdfAdmissionState, type PdfAdmissionVersion } from '../../office/pdf-admission/admission';
 import { viewportModel, type Tile, type ViewportProps } from './viewportModel';
+import { WorkerTerminationError } from './wasmWorker';
 
 const PAGE_BYTES = 65_536;
 const DENY_DIRECTIVES = new SvelteSet([
@@ -76,7 +77,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	const assets = { wasmPath, integrity, admission, tile: size, channelSignal: channel.signal } as const;
 	let abortRender: ((error: Error) => void) | undefined;
 
-	function close(reason: 'Cancelled' | 'Timeout') {
+	function close(reason: 'Cancelled' | 'Timeout' | 'Trap') {
 		if (!channelMemory) return;
 		channelMemory = undefined;
 		const error = new Error(reason);
@@ -116,6 +117,8 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		} catch (error) {
 			// A failed dispatcher or an unidentifiable reply cannot consume its own token.
 			bridge.retire(request.sequence);
+			// A worker that failed to stop may still write to this channel's shared memory.
+			if (error instanceof WorkerTerminationError) close('Trap');
 			throw error;
 		} finally {
 			if (!signal.aborted) clearTimeout(timer);

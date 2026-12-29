@@ -348,6 +348,9 @@ describe('ChannelList', () => {
 			});
 			const input = screen.getByPlaceholderText('Search messages');
 			await fireEvent.input(input, { target: { value: 'deploy' } });
+			await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+			await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+			expect(onSearch).not.toHaveBeenCalled();
 			await fireEvent.keyDown(input, { key: 'Enter' });
 			expect(onSearch).toHaveBeenCalledWith('deploy');
 		});

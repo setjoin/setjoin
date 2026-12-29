@@ -62,6 +62,14 @@ describe('validateSuiteBindings', () => {
 		}
 	});
 
+	it('requires a positive year for the HTML time element', () => {
+		expect(rows({ ...item, updatedAt: '0000-01-01T00:00:00Z' })).toStrictEqual([hidden]);
+		const updatedAt = '0001-01-01T00:00:00Z';
+		expect(rows({ ...item, updatedAt })).toStrictEqual([{
+			kind: 'visible', app: item.app, itemId: item.itemId, label: item.label, updatedAt, linked: true,
+		}]);
+	});
+
 	it('fails closed on unrecognized input at runtime', () => {
 		for (const raw of [
 			null, { ...item, app: 'Other' }, { ...item, access: undefined },

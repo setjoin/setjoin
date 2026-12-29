@@ -15,6 +15,7 @@
 	import VendorRfq from '$lib/components/erp/vendor-rfq/VendorRfq.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
+	import { routeEnabled } from '../ownData';
 
 	interface PurchasingSnapshot {
 		rfq?: Omit<ComponentProps<typeof VendorRfq>, 'enabled'>;
@@ -55,12 +56,20 @@
 	let { data = { enabled: false } }: { data?: PurchasingData } = $props();
 	const orderDescription = $props.id();
 	const title = $derived(copy[$locale].modules.purchasing[0]);
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
 	const approval = $derived(client ? own(data, 'approval') : undefined);
 	const revoked = $derived(enabled ? own(data, 'revoked') : undefined);
 	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
 	const activeCompanyId = $derived(enabled ? own(data, 'activeCompanyId') : undefined);
+
+	function currentGrant(check: () => boolean) {
+		try {
+			return check() === true;
+		} catch {
+			return false;
+		}
+	}
 
 	// Keep a distinct lifetime even if the user switches back to the same order.
 	const live = $derived.by(() => {
@@ -74,7 +83,7 @@
 		if (!(grant instanceof AbortSignal) || grant.aborted || typeof send !== 'function'
 			|| !idempotencyKey || !poId || tenantId !== own(request, 'tenantId')
 			|| activeCompanyId !== own(request, 'companyId')
-			|| typeof stillCurrent !== 'function' || stillCurrent() !== true) return null;
+			|| typeof stillCurrent !== 'function' || !currentGrant(stillCurrent)) return null;
 		return {
 			send, request: { tenantId, companyId: activeCompanyId, poId }, idempotencyKey,
 			stillCurrent, grant, controller: new AbortController()
@@ -103,7 +112,7 @@
 		if (!scope || status !== 'idle') return;
 		const { signal } = scope.controller;
 		const stillCurrent = () => !signal.aborted && scope === live && status !== 'stale'
-			&& !scope.grant.aborted && scope.stillCurrent() === true;
+			&& !scope.grant.aborted && currentGrant(scope.stillCurrent);
 		if (!stillCurrent()) {
 			status = 'stale';
 			return;

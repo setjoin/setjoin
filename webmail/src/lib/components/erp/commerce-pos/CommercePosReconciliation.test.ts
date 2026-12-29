@@ -96,6 +96,42 @@ describe('CommercePosReconciliation', () => {
 		});
 	});
 
+	it('keeps a completed preview locked on unchanged input until the count is edited', async () => {
+		render(CommercePosReconciliation, { props });
+		await enter('125.45');
+		await fireEvent.click(action());
+		await enter('125.45');
+		expect(screen.getByRole('status')).toHaveTextContent('The session remains open');
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onPreview).toHaveBeenCalledTimes(1);
+
+		await enter('125.44');
+		expect(screen.getByRole('status')).toHaveTextContent('-USD 0.01');
+		expect(action()).toBeDisabled();
+		await enter('125.45');
+		expect(action()).toBeEnabled();
+		await fireEvent.click(action());
+		expect(onPreview).toHaveBeenCalledTimes(2);
+	});
+
+	it('blocks reentry and drops a stale receipt if the preview callback edits the draft', async () => {
+		render(CommercePosReconciliation, { props });
+		await enter('125.45');
+		const input = screen.getByRole<HTMLInputElement>('textbox');
+		const button = action();
+		onPreview.mockImplementationOnce(() => {
+			input.value = '125,45';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			button.click();
+		});
+		await fireEvent.click(button);
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		expect(input).toHaveValue('125,45');
+		expect(screen.getByRole('status')).toHaveTextContent('The cash matches');
+		expect(button).toBeEnabled();
+	});
+
 	it('retries a failed local preview with the exact payment after a language switch', async () => {
 		const payment = { ...session.payments[0], amountMinor: '9007199254740993' };
 		const drawer = { ...session, currency: 'KWD', minorDigits: 3, openingMinor: '0', payments: [payment] };

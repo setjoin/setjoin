@@ -15,6 +15,7 @@
 	import WarehouseRouting from '$lib/components/erp/warehouses/WarehouseRouting.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { routeEnabled } from '../ownData';
 
 	// The host supplies current access independently of any retained inventory records.
 	interface InventoryData {
@@ -54,7 +55,7 @@
 	}
 
 	let { data = { enabled: false } }: { data?: InventoryData } = $props();
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const title = $derived(copy[$locale].modules.inventory[0]);
 	const labels = $derived({
 		en: {
@@ -77,15 +78,18 @@
 	const host = $derived(enabled ? data : undefined);
 	const activeTenantId = $derived(own(host, 'activeTenantId'));
 	const activeCompanyId = $derived(own(host, 'activeCompanyId'));
-	const actorId = $derived(own(host, 'actorId'));
-	const identityId = $derived(own(host, 'identityId'));
+	function identity(value: string | null | undefined) {
+		return typeof value === 'string' && value.trim() ? value : null;
+	}
+	const actorId = $derived(identity(own(host, 'actorId')));
+	const identityId = $derived(identity(own(host, 'identityId')));
 	const client = $derived(own(host, 'liveClient'));
 	const grant = $derived(record(own(host, 'moveGrant'), 'companyId', 'actorId', 'canPost', 'revoked'));
 
 	const candidate = $derived.by(() => {
 		const stockMovePost = own(client, 'stockMovePost');
 		if (!client || typeof stockMovePost !== 'function' || !activeTenantId || !activeCompanyId
-			|| !actorId?.trim() || !identityId?.trim() || grant?.canPost !== true || grant.revoked !== false
+			|| !actorId || !identityId || grant?.canPost !== true || grant.revoked !== false
 			|| grant.companyId !== activeCompanyId || grant.actorId !== actorId) return null;
 
 		const move = own(host, 'liveMove');

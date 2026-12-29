@@ -15,12 +15,9 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
     if !positional.is_empty() {
         return Err("unexpected positional arguments".into());
     }
-    let duration = parse_duration(value(&fs, "expiry")).map_err(|_| {
-        format!(
-            "invalid value {:?} for flag -expiry: parse error",
-            value(&fs, "expiry")
-        )
-    })?;
+    let raw = fs.get("expiry").map_or("0", String::as_str);
+    let duration = parse_duration(raw)
+        .map_err(|_| format!("invalid value {raw:?} for flag -expiry: parse error"))?;
     let name = value(&fs, "name");
     let source = value(&fs, "source");
     let policy = fs
@@ -93,7 +90,7 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
 
 // Operator duration grammar: signed sequences of decimal values with unit suffixes.
 fn parse_duration(raw: &str) -> Result<i64, ()> {
-    if raw.is_empty() || matches!(raw, "0" | "+0" | "-0") {
+    if matches!(raw, "0" | "+0" | "-0") {
         return Ok(0);
     }
     let (negative, mut rest) = if let Some(v) = raw.strip_prefix('-') {
@@ -101,7 +98,10 @@ fn parse_duration(raw: &str) -> Result<i64, ()> {
     } else {
         (false, raw.strip_prefix('+').unwrap_or(raw))
     };
-    let mut total = 0_f64;
+    if rest.is_empty() {
+        return Err(());
+    }
+    let mut total = 0_i128;
     while !rest.is_empty() {
         let n = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -109,32 +109,45 @@ fn parse_duration(raw: &str) -> Result<i64, ()> {
         if n == 0 {
             return Err(());
         }
-        let amount: f64 = rest[..n].parse().map_err(|_| ())?;
+        let amount = &rest[..n];
+        let (whole, fraction) = amount.split_once('.').unwrap_or((amount, ""));
+        if (whole.is_empty() && fraction.is_empty()) || fraction.contains('.') {
+            return Err(());
+        }
         rest = &rest[n..];
         let (unit, scale) = [
-            ("ns", 1.),
-            ("us", 1e3),
-            ("µs", 1e3),
-            ("μs", 1e3),
-            ("ms", 1e6),
-            ("s", 1e9),
-            ("m", 60e9),
-            ("h", 3600e9),
+            ("ns", 1_i128),
+            ("us", 1_000),
+            ("µs", 1_000),
+            ("μs", 1_000),
+            ("ms", 1_000_000),
+            ("s", 1_000_000_000),
+            ("m", 60_000_000_000),
+            ("h", 3_600_000_000_000),
         ]
         .into_iter()
         .find(|(u, _)| rest.starts_with(u))
         .ok_or(())?;
-        total += (amount * scale).trunc();
+        let units = if whole.is_empty() {
+            0
+        } else {
+            whole.parse::<u64>().map_err(|_| ())?
+        };
+        // Truncate each component to nanoseconds without rounding at the i64 limit.
+        let nanos = fraction.bytes().rev().fold(0, |acc, digit| {
+            (acc + i128::from(digit - b'0') * scale) / 10
+        });
+        total += i128::from(units) * scale + nanos;
+        if total > i128::from(i64::MAX) + 1 {
+            return Err(());
+        }
         rest = &rest[unit.len()..];
     }
-    if !total.is_finite() || total > i64::MAX as f64 {
+    // Only an actual zero may select a non-expiring token.
+    if total == 0 && raw.bytes().any(|b| matches!(b, b'1'..=b'9')) {
         return Err(());
     }
-    Ok(if negative {
-        -(total as i64)
-    } else {
-        total as i64
-    })
+    i64::try_from(if negative { -total } else { total }).map_err(|_| ())
 }
 
 async fn list() -> Result<(), String> {
@@ -186,4 +199,24 @@ async fn list() -> Result<(), String> {
         println!("\n{count} token(s)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration;
+
+    #[test]
+    fn token_expiry_requires_a_duration_and_preserves_nanosecond_bounds() {
+        for raw in ["", "+", "-", ".s", "1..2h", "0.1ns", "-0.9ns"] {
+            assert_eq!(parse_duration(raw), Err(()), "{raw}");
+        }
+        assert_eq!(parse_duration("0"), Ok(0));
+        assert_eq!(parse_duration("0.0s"), Ok(0));
+        assert_eq!(parse_duration("1h30m"), Ok(5_400_000_000_000));
+        assert_eq!(parse_duration("-.5s"), Ok(-500_000_000));
+        assert_eq!(parse_duration("9223372036.854775807s"), Ok(i64::MAX));
+        assert_eq!(parse_duration("9223372036.854775807s1ns"), Err(()));
+        assert_eq!(parse_duration("9223372036854775808ns"), Err(()));
+        assert_eq!(parse_duration("-9223372036854775808ns"), Ok(i64::MIN));
+    }
 }

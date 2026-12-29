@@ -226,6 +226,8 @@ fn commit_failure_only_allows_reset_after_definite_abort() {
     let now = Instant::now();
     for (state, outcome, disposition) in [
         (Some("40001"), RolledBack, VerifyDriverReset),
+        (Some("40003"), Unknown, Quarantine),
+        (Some("40!01"), Unknown, Quarantine),
         (Some("23505"), RolledBack, VerifyDriverReset),
         (Some("40"), Unknown, Quarantine),
         (Some("08006"), Unknown, Quarantine),
@@ -243,6 +245,31 @@ fn commit_failure_only_allows_reset_after_definite_abort() {
         assert_eq!(tx.phase(), Phase::Terminal(outcome));
         assert_eq!(tx.connection_disposition(), Quarantine);
     }
+}
+
+#[tokio::test]
+async fn worker_rejects_actor_substitution_before_sql_admission() {
+    use setjoin_pg::{CommandOutcome, Rejection};
+
+    let pool = WorkerPool::from_dsn(WORKER, 1).unwrap();
+    let request = request();
+    let result = pool
+        .run_enveloped_write(
+            &request,
+            request.authority,
+            ActorId::new(8).unwrap(),
+            Instant::now() + Duration::from_secs(1),
+            "",
+            &[],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(
+            ContractError::StaleAuthority
+        )))
+    ));
 }
 
 #[test]

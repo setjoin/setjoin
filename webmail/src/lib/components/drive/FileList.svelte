@@ -46,12 +46,25 @@
 	let renamingId = $state<number | null>(null);
 	let renameValue = $state('');
 
+	$effect(() => {
+		if (renamingId !== null && (deletedView || !nodes.some(n => n.id === renamingId && allows(n, 'rename')))) {
+			renamingId = null;
+			renameValue = '';
+		}
+	});
+
 	function startRename(node: DriveNode) {
+		if (deletedView || !allows(node, 'rename')) return;
 		renamingId = node.id;
 		renameValue = node.name;
 	}
 
+	function focusInput(input: HTMLInputElement) {
+		input.focus();
+	}
+
 	function commitRename(node: DriveNode) {
+		if (renamingId !== node.id || deletedView || !allows(node, 'rename')) return;
 		const v = renameValue.trim();
 		renamingId = null;
 		if (v && v !== node.name) onRename(node, v);
@@ -67,14 +80,16 @@
 		<ul class="fl__rows">
 			{#each nodes as node (node.id)}
 				<li class="fl-row">
-					{#if renamingId === node.id}
+					{#if renamingId === node.id && !deletedView && allows(node, 'rename')}
 						<Icon name={node.kind === 'folder' ? 'Folder' : 'FileText'} size={16} />
 						<input
 							class="fl-row__rename"
+							use:focusInput
+							aria-label={t('drive.tree.rename')}
 							bind:value={renameValue}
 							onblur={() => commitRename(node)}
 							onkeydown={(e) => {
-								if (e.key === 'Enter') commitRename(node);
+								if (e.key === 'Enter' && !e.isComposing) commitRename(node);
 								if (e.key === 'Escape') renamingId = null;
 							}}
 						/>
@@ -84,7 +99,7 @@
 							data-drive-node-id={node.id}
 							onclick={(event) => (node.kind === 'folder' ? onOpenFolder(node.id) : onSelectFile(node, event.currentTarget))}
 							onkeydown={(e) => {
-								if (e.key === 'F2' && allows(node, 'rename')) startRename(node);
+								if (e.key === 'F2') startRename(node);
 								if (e.key === 'Delete' && allows(node, 'delete') && !deletedView) onTrash(node);
 							}}
 						>

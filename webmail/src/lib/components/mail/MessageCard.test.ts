@@ -8,6 +8,14 @@ import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
 import { addressBooks } from '$lib/stores/contacts';
+import { endMailLogin } from '$lib/offline/personalSession';
+import { showToast } from '$lib/components/ui';
+import { t } from '$lib/i18n';
+
+vi.mock('$lib/components/ui', async (importOriginal) => ({
+	...await importOriginal<typeof import('$lib/components/ui')>(),
+	showToast: vi.fn(),
+}));
 
 const { loadAddressBooksSpy } = vi.hoisted(() => ({
 	loadAddressBooksSpy: vi.fn(),
@@ -362,7 +370,41 @@ describe('MessageCard SplitButton Reply/Reply All (#739)', () => {
 });
 
 describe('MessageCard vCard attachment import', () => {
-	it('downloads the vCard attachment via httpRequest and posts it to contacts import', async () => {
+	it.each(['logout', 'unmount'] as const)('does not post a late vCard after %s', async (retire) => {
+		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
+		const body = Promise.withResolvers<Blob>();
+		const response = new Response();
+		const read = vi.spyOn(response, 'blob').mockReturnValue(body.promise);
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
+			String(input).startsWith('/jmap/download/') ? response : Response.json([]));
+		vi.stubGlobal('fetch', fetchMock);
+		const view = render(MessageCard, {
+			email: {
+				...makeEmail('<p>Contact</p>'),
+				attachments: [{ blobId: 'card', type: 'text/vcard', name: 'alice.vcf', size: 64 }],
+			},
+			accountId: 'acc-1', expanded: true, onToggle: noop, onReply: noop, onForward: noop,
+		});
+		await fireEvent.click(screen.getByRole('button', { name: /add to contacts/i }));
+		await waitFor(() => expect(read).toHaveBeenCalledOnce());
+		if (retire === 'logout') endMailLogin();
+		else view.unmount();
+		body.resolve(new Blob(['BEGIN:VCARD\nEND:VCARD']));
+		await body.promise;
+		await tick();
+		const download = fetchMock.mock.calls.find(([url]) => String(url).startsWith('/jmap/download/'));
+		expect(download?.[1]?.signal?.aborted).toBe(true);
+		expect(fetchMock.mock.calls.some(([url]) => String(url) === '/api/contacts/import/vcf')).toBe(false);
+	});
+
+	it.each([
+		{ receipt: { imported: 1 }, success: true },
+		{ receipt: { imported: 2 }, success: true },
+		{ receipt: {}, success: false },
+		{ receipt: { imported: -1 }, success: false },
+		{ receipt: { imported: '1' }, success: false },
+	])('reports a vCard import only for a positive count in $receipt', async ({ receipt, success }) => {
+		vi.mocked(showToast).mockClear();
 		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
 		const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -379,7 +421,7 @@ describe('MessageCard vCard attachment import', () => {
 				});
 			}
 			if (url === '/api/contacts/import/vcf') {
-				return new Response(JSON.stringify({ imported: 1 }), {
+				return new Response(JSON.stringify(receipt), {
 					status: 200,
 					headers: { 'content-type': 'application/json' },
 				});
@@ -420,6 +462,10 @@ describe('MessageCard vCard attachment import', () => {
 		expect(importCall?.[1]?.body).toBeInstanceOf(FormData);
 		const form = importCall?.[1]?.body as FormData;
 		expect(form.get('addressBookId')).toBe('ab-1');
+		await waitFor(() => expect(showToast).toHaveBeenCalledExactlyOnceWith(
+			t(success ? 'inbox.add_to_contacts_success' : 'inbox.add_to_contacts_failed'),
+			{ variant: success ? 'success' : 'danger' },
+		));
 	});
 });
 

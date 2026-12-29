@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { SvelteDate } from 'svelte/reactivity';
 import { goto } from '$app/navigation';
 import { resetStores } from '$lib/test-utils';
 import { authenticated, authInitializing, authResolution, user, type AuthUser } from '$lib/stores/auth';
@@ -107,7 +108,7 @@ describe('Recover deleted items page', () => {
 
 	it('renders deleted rows with accessible per-row select checkboxes and the reported remaining time', async () => {
 		vi.useFakeTimers({ toFake: ['Date'] });
-		vi.setSystemTime(new Date('2026-06-05T09:00:00Z'));
+		vi.setSystemTime(Date.parse('2026-06-05T09:00:00Z'));
 		const api = mailbox();
 		render(RecoverPage);
 		expect(await screen.findByText('Old report')).toBeVisible();
@@ -129,6 +130,14 @@ describe('Recover deleted items page', () => {
 		}));
 		await waitFor(() => expect(result()).toHaveTextContent(/Recovered.*Old report/));
 		expect(api.discover).toHaveBeenCalledTimes(1);
+	});
+
+	it('uses fresh personal discovery while the shell session is pending', async () => {
+		jmapSession.set(null);
+		const api = mailbox();
+		render(RecoverPage);
+		expect(await screen.findByText('Old report')).toBeVisible();
+		expect(api.calls).toEqual([{ method: 'Email/deletedQuery', accountId: '41', limit: 100, position: 0 }]);
 	});
 
 	it('waits for a confirmed mailbox before redirecting or reading', async () => {
@@ -339,6 +348,12 @@ describe('Recover deleted items page', () => {
 		{ kind: 'contradiction', response: () => reply('Email/purge', {
 			accountId: '41', purged: ['501'], notPurged: { '501': { type: 'notFound' } }
 		}) },
+		{ kind: 'non-string rejection', response: () => reply('Email/purge', {
+			accountId: '41', purged: [], notPurged: { '501': { type: true } }
+		}) },
+		{ kind: 'blank rejection', response: () => reply('Email/purge', {
+			accountId: '41', purged: [], notPurged: { '501': { type: ' ' } }
+		}) },
 		{ kind: 'unknown commit', response: () => new Response(null, { status: 503 }) }
 	])('never reports purge success or retries the command on $kind', async ({ response }) => {
 		const api = mailbox();
@@ -350,6 +365,43 @@ describe('Recover deleted items page', () => {
 		await waitFor(() => expect(result()).toHaveTextContent(/Unconfirmed.*Old report/));
 		expect(result()).not.toHaveTextContent(/Purged.*Old report/);
 		expect(api.write).toHaveBeenCalledTimes(1);
+	});
+
+	it('withdraws an open purge review when the same primary becomes read-only', async () => {
+		const api = mailbox();
+		render(RecoverPage);
+		await screen.findByText('Old report');
+		await fireEvent.click(check(/Old report/));
+		await fireEvent.click(button(/Purge selected/));
+		const oldConfirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Purge' });
+		const restricted = discovery();
+		restricted.accounts['41'].isReadOnly = true;
+		jmapSession.set(restricted);
+		await fireEvent.click(oldConfirm);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(api.write).not.toHaveBeenCalled();
+		expect(button('Recover')).toBeDisabled();
+		expect(button('Purge')).toBeDisabled();
+		jmapSession.set(discovery());
+		await waitFor(() => expect(check(/Old report/)).not.toBeChecked());
+		expect(api.read).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ reason: 'a different username on the same account', session: discovery('41', 'other@test.local') },
+		{ reason: 'no personal primary', session: { ...discovery(), primaryAccounts: {} } }
+	])('retires the reviewed rows when the shell reports $reason', async ({ session }) => {
+		const api = mailbox();
+		render(RecoverPage);
+		await screen.findByText('Old report');
+		await fireEvent.click(button('Purge'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		jmapSession.set(session);
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('Old report')).toBeNull();
+		expect(api.read).toHaveBeenCalledTimes(1);
+		expect(api.write).not.toHaveBeenCalled();
 	});
 
 	it('invalidates the open purge review and selection on a primary mailbox change', async () => {
@@ -395,7 +447,7 @@ describe('Recover deleted items page', () => {
 		const deletedAt = EMAIL.deletedAt;
 		const api = mailbox();
 		// Compare the same instant in the test host's zone across live locale switches.
-		const displayTime = (tag: string) => new Date(deletedAt).toLocaleString(tag, {
+		const displayTime = (tag: string) => new SvelteDate(deletedAt).toLocaleString(tag, {
 			dateStyle: 'medium', timeStyle: 'short', hour12: false
 		}).replace(/\s+/g, ' ');
 		render(RecoverPage);

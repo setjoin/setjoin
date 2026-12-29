@@ -41,23 +41,25 @@
 	}: Props = $props();
 
 	let open = $state(false);
-	let activeIndex = $state(0);
+	let activeId = $state<string>();
+	const activeIndex = $derived(items.findIndex((item) => item.id === activeId && !item.disabled));
 	let root = $state<HTMLDivElement | null>(null);
 	let triggerEl = $state<HTMLButtonElement | null>(null);
 	let itemEls = $state<HTMLButtonElement[]>([]);
 
 	function focusItem(i: number) {
 		if (i < 0 || i >= items.length) return;
-		activeIndex = i;
-		itemEls[activeIndex]?.focus();
+		activeId = items[i].id;
+		itemEls[i]?.focus();
 	}
 
 	async function openMenu(key: 'Home' | 'End') {
 		const idx = nextEnabledMenuIndex(items, -1, key);
 		if (idx === -1) return;
+		activeId = items[idx].id;
 		open = true;
 		await tick();
-		focusItem(idx);
+		if (open) itemEls[activeIndex]?.focus();
 	}
 
 	function close(refocusTrigger: boolean) {
@@ -99,7 +101,7 @@
 	}
 
 	$effect(() => {
-		if (open && (disabled || !items.some((item) => !item.disabled))) close(!disabled);
+		if (open && (disabled || activeIndex === -1)) close(!disabled);
 	});
 
 	$effect(() => {

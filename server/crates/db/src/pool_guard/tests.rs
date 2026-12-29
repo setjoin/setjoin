@@ -222,6 +222,26 @@ fn refuses_role_and_session_control_everywhere() -> Result<(), GuardError> {
 }
 
 #[test]
+fn rejects_channel_truncation_for_quoted_and_unquoted_names() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    let direct = session(Direct);
+    let name = "a".repeat(63);
+    for verb in ["LISTEN", "UNLISTEN", "NOTIFY"] {
+        for quote in ["", "\""] {
+            let exact = format!("{verb} {quote}{name}{quote};");
+            guard.check_query(Direct, &direct, &exact)?;
+            let overlong = format!("{verb} {quote}{name}b{quote};");
+            assert_eq!(
+                guard.check_query(Direct, &direct, &overlong),
+                Err(GuardError::QueryRefused(Direct)),
+                "{overlong}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn separates_reads_from_direct_notifications() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for sql in ["LISTEN events", "unlisten events;", "NOTIFY events"] {

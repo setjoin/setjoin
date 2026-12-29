@@ -18,6 +18,7 @@ pub struct OtherRequest {
     pub raw_account_id: String,
     pub client_id: String,
     pub method: &'static str,
+    pub max_changes: Option<usize>,
     pub args: OtherArgs,
 }
 
@@ -70,6 +71,7 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
             raw_account_id,
             client_id: client_id.to_owned(),
             method,
+            max_changes: None,
             args: OtherArgs::Invalid(msg),
         })
     };
@@ -99,21 +101,27 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
         }
     };
 
+    let max_changes = match (method, fields.get("maxChanges")) {
+        ("Thread/changes" | "Mailbox/changes", Some(raw)) => match i64_field(raw.get()) {
+            Ok(None) => None,
+            Ok(Some(n)) => match usize::try_from(n) {
+                Ok(limit) if limit > 0 => Some(limit),
+                _ => return invalid(raw_account_id, "maxChanges must be positive".into()),
+            },
+            Err(msg) => return invalid(raw_account_id, msg),
+        },
+        _ => None,
+    };
     let (mut bad, mut too_many) = (Vec::new(), false);
     let read = match method {
         "Thread/get" => match get_strings("ids") {
             Ok(ids) => Read::ThreadGet(ids),
             Err(msg) => return invalid(raw_account_id, msg),
         },
-        "Thread/changes" => {
-            if let Err(msg) = get_i64("maxChanges") {
-                return invalid(raw_account_id, msg);
-            }
-            match get_string("sinceState") {
-                Ok(since) => Read::ThreadChanges(since),
-                Err(msg) => return invalid(raw_account_id, msg),
-            }
-        }
+        "Thread/changes" => match get_string("sinceState") {
+            Ok(since) => Read::ThreadChanges(since),
+            Err(msg) => return invalid(raw_account_id, msg),
+        },
         "SearchSnippet/get" => {
             let raw_ids = match get_strings("emailIds") {
                 Ok(ids) => ids,
@@ -145,7 +153,9 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
                 Ok(props) => props,
                 Err(msg) => return invalid(raw_account_id, msg),
             };
-            too_many = raw_ids.as_ref().is_some_and(|ids| ids.len() > 256);
+            too_many = raw_ids
+                .as_ref()
+                .is_some_and(|ids| ids.len() > super::get::MAX_IDS);
             let ids = raw_ids.map(|raw| {
                 raw.into_iter()
                     .filter_map(|id| match super::get::parse_id(&id) {
@@ -176,20 +186,15 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
                 limit,
             }
         }
-        "Mailbox/changes" => {
-            if let Err(msg) = get_i64("maxChanges") {
-                return invalid(raw_account_id, msg);
-            }
-            match get_string("sinceState") {
-                Ok(since) => Read::Changes(since),
-                Err(msg) => return invalid(raw_account_id, msg),
-            }
-        }
+        "Mailbox/changes" => match get_string("sinceState") {
+            Ok(since) => Read::Changes(since),
+            Err(msg) => return invalid(raw_account_id, msg),
+        },
         "Mailbox/queryChanges" => match get_string("sinceQueryState") {
             Ok(since) => Read::QueryChanges {
                 filter: raw_json(fields.get("filter").map(Box::as_ref)),
                 sort: raw_json(fields.get("sort").map(Box::as_ref)),
-                since: if since.is_empty() { "0".into() } else { since },
+                since,
             },
             Err(msg) => return invalid(raw_account_id, msg),
         },
@@ -199,12 +204,38 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
         raw_account_id,
         client_id: client_id.to_owned(),
         method,
+        max_changes,
         args: OtherArgs::Valid {
             read,
             bad,
             too_many,
         },
     })
+}
+
+/// The Thread and Mailbox reducers take only a mailbox and a cursor. Never
+/// truncate a complete delta and publish a state that skips the remaining IDs.
+pub(super) fn check_change_limit(raw: &str, max_changes: Option<usize>) -> Result<(), String> {
+    let Some(limit) = max_changes else {
+        return Ok(());
+    };
+    let page: serde_json::Value = setjoin_contracts::json::parse_json(raw.as_bytes())
+        .map_err(|_| super::ws_request::server_fail())?;
+    let mut count = 0;
+    for key in ["created", "updated", "destroyed"] {
+        count += page[key]
+            .as_array()
+            .ok_or_else(super::ws_request::server_fail)?
+            .len();
+    }
+    if count > limit {
+        return Err(super::reply::jmap_error_json(
+            "cannotCalculateChanges",
+            400,
+            "change set exceeds maxChanges",
+        ));
+    }
+    Ok(())
 }
 
 /// A root listing has a versioned state specific to Mailbox/queryChanges.
@@ -251,6 +282,48 @@ mod tests {
             panic!("unexpected argument error");
         };
         valid_since_state(&read)
+    }
+
+    #[test]
+    fn change_limits_cover_the_complete_delta_without_releasing_a_partial_state() {
+        let page = r#"{"newState":"9","created":["a"],"updated":["b"],"destroyed":["c"]}"#;
+        for method in ["Thread/changes", "Mailbox/changes"] {
+            let call = |limit: Value| {
+                let args = json!({"accountId":"12","sinceState":"5","maxChanges":limit});
+                classify_call(method, &args.to_string(), "c").unwrap()
+            };
+            for bad in [json!(0), json!(-1), json!(1.5), json!("1")] {
+                assert!(matches!(call(bad).args, OtherArgs::Invalid(_)));
+            }
+            assert_eq!(call(Value::Null).max_changes, None);
+            assert_eq!(check_change_limit(page, call(json!(3)).max_changes), Ok(()));
+            let error = check_change_limit(page, call(json!(2)).max_changes).unwrap_err();
+            let error: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(
+                error["type"],
+                "urn:ietf:params:jmap:error:cannotCalculateChanges"
+            );
+            assert!(error.get("newState").is_none());
+        }
+        assert_eq!(
+            check_change_limit(r#"{"created":[],"updated":[]}"#, Some(1)),
+            Err(super::super::ws_request::server_fail())
+        );
+    }
+
+    #[test]
+    fn mailbox_query_changes_requires_a_supplied_state_even_at_zero() {
+        for args in [
+            json!({}),
+            json!({"sinceQueryState":null}),
+            json!({"sinceQueryState":""}),
+        ] {
+            assert!(!accepted("Mailbox/queryChanges", args));
+        }
+        assert!(accepted(
+            "Mailbox/queryChanges",
+            json!({"sinceQueryState":"0"})
+        ));
     }
 
     #[test]

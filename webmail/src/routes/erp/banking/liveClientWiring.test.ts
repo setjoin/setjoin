@@ -139,6 +139,18 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 
+	it('withdraws the retained preview when the host adds a revocation in place', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		const host = proxy({ enabled: true, snapshot });
+		render(Page, { props: { data: host } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		Object.assign(host, { scope: { revoked: true } });
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Access revoked');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
 	it('creates only on explicit submission, prevents duplicates and clears the receipt on grant rotation', async () => {
 		const held = Promise.withResolvers<string>();
 		journalCreate.mockReturnValueOnce(held.promise);

@@ -175,6 +175,20 @@ enum Authentication {
     Reply(u16, &'static str, &'static str),
 }
 
+fn accepts_content_type(r: &Request<Body>) -> bool {
+    if matches!(*r.method(), Method::GET | Method::HEAD | Method::DELETE) {
+        return true;
+    }
+    let mut types = r.headers().get_all(hyper::header::CONTENT_TYPE).into_iter();
+    let Some(value) = types.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or_default().trim();
+    types.next().is_none()
+        && (media_type.eq_ignore_ascii_case("application/scim+json")
+            || media_type.eq_ignore_ascii_case("application/json"))
+}
+
 impl Handler {
     async fn authenticate(&self, headers: &hyper::HeaderMap) -> Authentication {
         let header = headers
@@ -234,23 +248,12 @@ impl Handler {
             Authentication::Token(token) => token,
             Authentication::Reply(status, detail, kind) => return out.error(status, detail, kind),
         };
-        if !matches!(*r.method(), Method::GET | Method::DELETE) {
-            let ok = r
-                .headers()
-                .get(hyper::header::CONTENT_TYPE)
-                .map(|v| v.as_bytes())
-                .is_some_and(|ct| {
-                    !ct.is_empty()
-                        && (ct.starts_with(CONTENT_TYPE.as_bytes())
-                            || ct.starts_with(b"application/json"))
-                });
-            if !ok {
-                return out.error(
-                    400,
-                    "Content-Type must be application/scim+json",
-                    "invalidValue",
-                );
-            }
+        if !accepts_content_type(&r) {
+            return out.error(
+                400,
+                "Content-Type must be application/scim+json",
+                "invalidValue",
+            );
         }
         let id = path_id(r.uri().path());
         match what {
@@ -1335,7 +1338,7 @@ fn uuid(mut b: [u8; 16]) -> String {
     )
 }
 
-/// `startIndex` (>=1, default 1) and `count` (1..=1000, default 100), as Go's `Atoi` parse.
+/// RFC 7644 §3.4.2.4 treats a nonpositive count as a request for totals only.
 fn paging(r: &Request<Body>) -> (i64, i64) {
     let number = |name: &str| {
         input::query(r.uri(), name)
@@ -1343,9 +1346,7 @@ fn paging(r: &Request<Body>) -> (i64, i64) {
             .and_then(|v| scim::atoi(&v))
     };
     let start = number("startIndex").filter(|n| *n >= 1).unwrap_or(1);
-    let count = number("count")
-        .filter(|n| (1..=1000).contains(n))
-        .unwrap_or(100);
+    let count = number("count").filter(|n| *n <= 1000).unwrap_or(100).max(0);
     (start, count)
 }
 
@@ -1382,4 +1383,55 @@ async fn body(r: &mut Request<Body>) -> Result<Value, Bad> {
             }
         })?;
     setjoin_http_wire::input::parse_json(&bytes).map_err(|_| Bad::Syntax)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paging_preserves_count_only_requests_and_page_bounds() -> Result<(), crate::BoxError> {
+        for path in ["/scim/v2/Users", "/scim/v2/Groups"] {
+            for (query, expected) in [
+                ("count=0", (1, 0)),
+                ("startIndex=5&count=-1", (5, 0)),
+                ("startIndex=0&count=1", (1, 1)),
+                ("startIndex=2&count=1000", (2, 1000)),
+                ("count=1001", (1, 100)),
+                ("startIndex=3", (3, 100)),
+            ] {
+                let request = Request::builder()
+                    .uri(format!("{path}?{query}"))
+                    .body(Default::default())?;
+                assert_eq!(paging(&request), expected, "{path}?{query}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn content_type_matches_the_method_and_exact_media_type() -> Result<(), crate::BoxError> {
+        for method in [Method::GET, Method::HEAD, Method::DELETE] {
+            let request = Request::builder().method(method).body(Default::default())?;
+            assert!(accepts_content_type(&request));
+        }
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            let mut request = Request::builder().method(method).body(Default::default())?;
+            assert!(!accepts_content_type(&request));
+            for (value, accepted) in [
+                ("application/json-patch+json", false),
+                ("application/scim+jsonx", false),
+                ("Application/JSON; charset=utf-8", true),
+                ("application/scim+json", true),
+            ] {
+                request.headers_mut().insert("content-type", value.parse()?);
+                assert_eq!(accepts_content_type(&request), accepted, "{value}");
+            }
+            request
+                .headers_mut()
+                .append("content-type", "application/json".parse()?);
+            assert!(!accepts_content_type(&request));
+        }
+        Ok(())
+    }
 }

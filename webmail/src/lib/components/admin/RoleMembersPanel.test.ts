@@ -663,6 +663,33 @@ describe('RoleMembersPanel — OU scope picker on single-assign', () => {
 		vi.mocked(adminUserList).mockResolvedValue([MANAGEABLE_USER]);
 	});
 
+	it('only offers manageable users and drops an obsolete selection and late search results', async () => {
+		const { adminUserList } = await import('$lib/admin/client');
+		const { adminAssignMember } = await import('$lib/admin/roles');
+		const pending = Promise.withResolvers<typeof MANAGEABLE_USER[]>();
+		vi.mocked(adminUserList)
+			.mockResolvedValueOnce([MANAGEABLE_USER, UNMANAGEABLE_USER])
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce([UNMANAGEABLE_USER]);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add member'));
+		const option = await view.findByRole('option', { name: MANAGEABLE_USER.email });
+		expect(view.queryByRole('option', { name: UNMANAGEABLE_USER.email })).toBeNull();
+		await fireEvent.change(option.closest('select')!, { target: { value: String(MANAGEABLE_USER.id) } });
+		const search = view.container.querySelector('.sj-assign-form input')!;
+		await fireEvent.input(search, { target: { value: 'dave' } });
+		expect(adminUserList).toHaveBeenLastCalledWith('dave');
+		expect(view.queryByRole('option', { name: MANAGEABLE_USER.email })).toBeNull();
+		await fireEvent.input(search, { target: { value: 'carol' } });
+		expect(adminUserList).toHaveBeenLastCalledWith('carol');
+		pending.resolve([MANAGEABLE_USER]);
+		await tick();
+		expect(view.queryByRole('option', { name: MANAGEABLE_USER.email })).toBeNull();
+		expect(view.queryByRole('option', { name: UNMANAGEABLE_USER.email })).toBeNull();
+		await fireEvent.click(view.getByRole('button', { name: 'Assign' }));
+		expect(adminAssignMember).not.toHaveBeenCalled();
+	});
+
 	it('single-assign form renders the DepartmentTreePicker under a Scope section', async () => {
 		const { default: RoleMembersPanel } = await import('./RoleMembersPanel.svelte');
 		const { container } = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });

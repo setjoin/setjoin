@@ -18,10 +18,8 @@ import { escapeHtml } from '$lib/utils/printWindow';
 
 // Opaque, order-preserving placeholders so later passes (links, bold/italic,
 // lists) never re-parse markdown syntax that lives inside code or an
-// already-built anchor. U+0000 is not a character chat text contains and
-// escapeHtml() never produces it, so it's a safe, collision-free delimiter
-// (unlike a printable marker, it can't collide with digits already present
-// in the message body).
+// already-built anchor. Reserve U+0000 for internal use by replacing input
+// NULs before any pass can interpret them as references into the vault.
 const NUL = '\u0000';
 const PLACEHOLDER_RE = new RegExp(`${NUL}(\\d+)${NUL}`, 'g');
 
@@ -114,7 +112,7 @@ function applyLists(text: string): string {
 }
 
 export function renderChatMarkdown(body: string): string {
-    const escaped = escapeHtml(body);
+    const escaped = escapeHtml(body.replaceAll(NUL, '\uFFFD'));
     const vault = makeVault();
 
     // Fenced code first (spans lines, must not be touched by anything else),

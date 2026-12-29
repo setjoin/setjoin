@@ -2,7 +2,7 @@
 //! and runs the complete change in one scoped transaction (#345).
 use crate::{
     hierarchy::{mailbox_name, Folder, Tree},
-    messages::{parse_seq_set, resolve_seq_set, Msg},
+    messages::{parse_seq_set, resolve_seq_set, valid_uid, Msg},
     session::Session,
 };
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
@@ -45,10 +45,6 @@ struct Input {
     ids: Vec<i64>,
     recvs: Vec<String>,
     sources: Vec<i64>,
-}
-
-fn valid_uid(value: i64) -> bool {
-    (1..=i64::from(u32::MAX)).contains(&value)
 }
 
 // Read exactly one destination. Joining words or trimming quotes can turn an
@@ -213,34 +209,7 @@ async fn copy_in_tx(
     // Recheck the name under the reducer's tag lock. A concurrent rename must
     // not redirect this command. Verify the destination's own effective UIDs.
     dest.revalidate(tx, target, Some(source)).await?;
-    let visible = tx
-        .query(
-            "WITH dest AS MATERIALIZED (\
-               SELECT id, (public.imap_membership_uid_readiness(id)->>'ready')::boolean AS ready \
-                 FROM tags WHERE mailbox_id = $1 AND id = $2 AND imap_uid_validity = $3 \
-                    AND imap_expose\
-             ) \
-             SELECT CASE WHEN d.ready THEN mt.imap_uid ELSE m.imap_uid END \
-               FROM unnest($4::bigint[], $5::text[]::timestamptz[]) WITH ORDINALITY AS i(mid, rat, ord) \
-               JOIN messages m ON m.id = i.mid AND m.received_at = i.rat AND m.mailbox_id = $1 \
-               JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-               JOIN dest d ON d.id = mt.tag_id \
-              WHERE mt.is_primary AND NOT m.is_deleted ORDER BY i.ord",
-            &[
-                (&mailbox, Type::INT8),
-                (&dest_id, Type::INT8),
-                (&validity, Type::INT8),
-                (&copies, Type::INT8_ARRAY),
-                (&input.recvs, Type::TEXT_ARRAY),
-            ],
-        )
-        .await?;
-    if visible.len() != destinations.len()
-        || visible
-            .iter()
-            .zip(&destinations)
-            .any(|(row, uid)| row.try_get::<_, i64>(0).ok() != Some(*uid))
-    {
+    if destination_uids(tx, dest, &copies, &input.recvs, None).await? != destinations {
         return Err(Abort::Failed);
     }
     Ok(Moved {
@@ -252,27 +221,70 @@ async fn copy_in_tx(
     })
 }
 
-/// MOVE in legacy mode keeps the source UID. Membership mode pairs
-/// each input ordinal with the inserted membership's UID or fails the command.
-fn destination_uids(
-    input: &Input,
-    membership: bool,
-    inserted: &HashMap<(i64, String), i64>,
+/// Resolve COPYUID in source order under the destination's own UID mode.
+/// A MOVE also needs a matching membership receipt for every original identity.
+async fn destination_uids(
+    tx: &mut MailboxTx<ReadWrite>,
+    dest: &Folder,
+    ids: &[i64],
+    recvs: &[String],
+    inserted: Option<&HashMap<(i64, String), i64>>,
 ) -> Result<Vec<i64>, Abort> {
-    if !membership {
-        return Ok(input.sources.clone());
+    if !valid_uid(dest.validity)
+        || recvs.len() != ids.len()
+        || inserted.is_some_and(|rows| rows.len() != ids.len())
+    {
+        return Err(Abort::Failed);
     }
-    input
-        .ids
-        .iter()
-        .zip(&input.recvs)
-        .map(|(id, recv)| {
-            inserted
-                .get(&(*id, recv.clone()))
-                .copied()
-                .ok_or(Abort::Failed)
-        })
-        .collect()
+    let visible = tx
+        .query(
+            "WITH dest AS MATERIALIZED (\
+               SELECT id, imap_uid_next, (public.imap_membership_uid_readiness(id)->>'ready')::boolean AS ready \
+                 FROM tags WHERE mailbox_id = $1 AND id = $2 AND imap_uid_validity = $3 \
+                    AND imap_expose\
+             ) \
+             SELECT CASE WHEN d.ready THEN mt.imap_uid ELSE m.imap_uid END, mt.imap_uid, d.imap_uid_next \
+               FROM unnest($4::bigint[], $5::text[]::timestamptz[]) WITH ORDINALITY AS i(mid, rat, ord) \
+               JOIN messages m ON m.id = i.mid AND m.received_at = i.rat AND m.mailbox_id = $1 \
+               JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+               JOIN dest d ON d.id = mt.tag_id \
+              WHERE mt.is_primary AND NOT m.is_deleted AND d.ready IS NOT NULL \
+                AND (d.ready OR NOT EXISTS ( \
+                    SELECT 1 FROM messages other JOIN message_tags link \
+                      ON (link.message_id, link.received_at) = (other.id, other.received_at) \
+                     WHERE other.mailbox_id = $1 AND link.tag_id = d.id AND link.is_primary \
+                       AND other.imap_uid = m.imap_uid \
+                       AND (other.id, other.received_at) <> (m.id, m.received_at) \
+                )) ORDER BY i.ord",
+            &[
+                (&dest.mailbox, Type::INT8),
+                (&dest.id, Type::INT8),
+                (&dest.validity, Type::INT8),
+                (&ids, Type::INT8_ARRAY),
+                (&recvs, Type::TEXT_ARRAY),
+            ],
+        )
+        .await?;
+    if visible.len() != ids.len() {
+        return Err(Abort::Failed);
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut uids = Vec::with_capacity(ids.len());
+    for (idx, row) in visible.iter().enumerate() {
+        let uid = row.try_get::<_, i64>(0).map_err(|_| Abort::Failed)?;
+        let next = row.try_get::<_, i64>(2).map_err(|_| Abort::Failed)?;
+        if !valid_uid(uid) || !valid_uid(next) || uid >= next || !seen.insert(uid) {
+            return Err(Abort::Failed);
+        }
+        if let Some(receipts) = inserted {
+            let assigned = row.try_get::<_, i64>(1).map_err(|_| Abort::Failed)?;
+            if receipts.get(&(ids[idx], recvs[idx].clone())) != Some(&assigned) {
+                return Err(Abort::Failed);
+            }
+        }
+        uids.push(uid);
+    }
+    Ok(uids)
 }
 
 async fn memberships(
@@ -289,7 +301,11 @@ async fn memberships(
             .ok()
             .flatten()
             .ok_or_else(|| crate::messages::failure("row scan failed"))?;
-        out.insert((row.get::<_, i64>(0), row.get::<_, String>(1)), uid);
+        let bad = |_| crate::messages::failure("invalid MOVE identity");
+        let key = (row.try_get(0).map_err(bad)?, row.try_get(1).map_err(bad)?);
+        if !valid_uid(uid) || out.insert(key, uid).is_some() {
+            return Err(crate::messages::failure("invalid MOVE membership"));
+        }
     }
     Ok(out)
 }
@@ -376,6 +392,11 @@ async fn transfer_in_tx(
         return Ok(moved);
     }
     let dest = destination?.ok_or(Abort::Failed)?;
+    if targets.iter().any(|m| !valid_uid(m.uid))
+        || targets.windows(2).any(|pair| pair[0].uid >= pair[1].uid)
+    {
+        return Err(Abort::Failed);
+    }
     let dest_id = dest.id;
     let group = &dest.group;
     moved.validity = dest.validity;
@@ -481,7 +502,8 @@ async fn transfer_in_tx(
             )
             .await?;
         }
-        moved.destinations = destination_uids(&input, membership, &inserted)?;
+        moved.destinations =
+            destination_uids(tx, dest, &input.ids, &input.recvs, Some(&inserted)).await?;
         moved.count = input.ids.len();
         return Ok(moved);
     }
@@ -509,7 +531,8 @@ async fn transfer_in_tx(
         ],
     )
     .await?;
-    moved.destinations = destination_uids(&input, membership, &inserted)?;
+    moved.destinations =
+        destination_uids(tx, dest, &input.ids, &input.recvs, Some(&inserted)).await?;
     // A non-location MOVE needs a precise 'updated' delta and source removal
     // metadata for QRESYNC at the same state sequence.
     let tag_arg: Option<i64> = None;
@@ -561,12 +584,7 @@ impl Session {
             }
         };
         let ranges = parse_seq_set(set);
-        if ranges.is_empty()
-            || set.split([',', ':']).any(|n| n.starts_with('0'))
-            || ranges
-                .iter()
-                .any(|r| r.lo > i64::from(u32::MAX) || r.hi > i64::from(u32::MAX))
-        {
+        if ranges.is_empty() {
             self.reply(tag, "BAD Invalid sequence number");
             return;
         }

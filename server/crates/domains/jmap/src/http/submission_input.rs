@@ -97,6 +97,13 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
                     input.email = v;
                 }
             }
+            // The submission writer has no locked state comparison. Never
+            // turn a conditional send into an unconditional one.
+            "ifInState" if method == "EmailSubmission/set" && raw != "null" => {
+                return Err(Failure::invalid(
+                    "EmailSubmission/set does not support ifInState",
+                ))
+            }
             "create" if method == "EmailSubmission/set" => input.create = Some(raw.into()),
             "onSuccessUpdateEmail" if method == "EmailSubmission/set" => {
                 input.on_success_update_email = (raw != "null").then(|| raw.to_owned())
@@ -162,4 +169,34 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
         }
     }
     Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::submission::{classify_call, Arguments};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn conditional_submission_is_rejected_before_send() {
+        let classify = |token: Value| {
+            let args = json!({
+                "accountId":"12", "ifInState":token, "create":{"a":{"emailId":"5"}}
+            });
+            classify_call("EmailSubmission/set", &args.to_string(), "s").unwrap()
+        };
+        for token in [json!("0"), json!(""), json!(7), json!(false)] {
+            let request = classify(token);
+            let error = request.early_error().unwrap();
+            assert_eq!(error.kind, "invalidArguments");
+            assert_eq!(error.status, 400);
+            assert_eq!(
+                error.detail,
+                "EmailSubmission/set does not support ifInState"
+            );
+        }
+        assert!(matches!(
+            classify(Value::Null).args,
+            Arguments::Set(Ok(Some(_)))
+        ));
+    }
 }

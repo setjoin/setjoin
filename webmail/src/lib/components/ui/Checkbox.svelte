@@ -43,6 +43,8 @@
 
 	function handleChange(e: Event & { currentTarget: EventTarget & HTMLInputElement }) {
 		checked = e.currentTarget.checked;
+		// Native activation clears the mixed state even when the caller keeps it set.
+		e.currentTarget.indeterminate = indeterminate;
 		onchange?.(e);
 	}
 

@@ -250,7 +250,11 @@ impl Scenario<'_> {
                 no_store,
                 json!({"maxBytes":72,"minLength":8,"requireDigit":true,"requireLowercase":true,"requireSpecial":true,"requireUppercase":true}),
             ),
-            PolicyHead => problem(uri, 405, "Method not allowed"),
+            PolicyHead => {
+                let mut reply = problem(uri, 405, "Method not allowed");
+                reply.1["allow"] = json!("GET");
+                reply
+            }
             Jwks => (
                 200,
                 json!({"content-type":"application/json","cache-control":"public, max-age=300"}),

@@ -14,15 +14,17 @@
 		indeterminate?: boolean;
 	} = $props();
 
-	const clamped = $derived(Math.min(Math.max(value, 0), max));
-	const pct = $derived(max > 0 ? (clamped / max) * 100 : 0);
+	const validMax = $derived(Number.isFinite(max) && max > 0);
+	const limit = $derived(validMax ? max : 100);
+	const clamped = $derived(validMax && Number.isFinite(value) ? Math.min(Math.max(value, 0), limit) : 0);
+	const pct = $derived((clamped / limit) * 100);
 </script>
 
 <div
 	class="sj-progress"
 	role="progressbar"
 	aria-valuemin={0}
-	aria-valuemax={max}
+	aria-valuemax={limit}
 	aria-valuenow={indeterminate ? undefined : clamped}
 	aria-label={label}
 >

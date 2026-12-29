@@ -66,6 +66,9 @@ describe('DocxReferencesDrawer', () => {
 			const citations = tab(/Citations/);
 			const captions = tab(/Captions/);
 			notes.focus();
+			expect(await fireEvent.keyDown(notes, { key: 'ArrowLeft', altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(notes, { key: 'ArrowRight', isComposing: true })).toBe(true);
+			expect(notes).toHaveAttribute('aria-selected', 'true');
 			await fireEvent.keyDown(notes, { key: 'ArrowLeft' });
 			expect(captions).toHaveFocus();
 			expect(captions).toHaveAttribute('aria-selected', 'true');

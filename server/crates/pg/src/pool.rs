@@ -461,6 +461,18 @@ impl SetjoinPool {
         prepared_mode: PreparedStatementMode,
         plan_cache_hint: PlanCacheHint,
     ) -> Result<Self, ConfigError> {
+        // Read and handshake deadlines reserve up to two statement windows.
+        if timeouts
+            .statement
+            .checked_mul(2)
+            .and_then(|budget| std::time::Instant::now().checked_add(budget))
+            .is_none()
+        {
+            return Err(ConfigError("statement deadline out of range".into()));
+        }
+        if max_size > Semaphore::MAX_PERMITS {
+            return Err(ConfigError("pool capacity out of range".into()));
+        }
         let mut pg_config = connection_config(dsn).map_err(|e| ConfigError(e.to_string()))?;
         apply_pool_socket_defaults(&mut pg_config);
         let manager = SetjoinManager {

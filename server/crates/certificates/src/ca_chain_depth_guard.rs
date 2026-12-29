@@ -300,15 +300,7 @@ fn strong_signature(algorithm: &AlgorithmIdentifier<'_>) -> bool {
                 .mask_gen_algorithm()
                 .is_ok_and(|mask| mask.mgf == oid! {1.2.840.113549.1.1.8} && mask.hash == *hash);
     }
-    [
-        ids::OID_PKCS1_SHA256WITHRSA,
-        ids::OID_PKCS1_SHA384WITHRSA,
-        ids::OID_PKCS1_SHA512WITHRSA,
-        ids::OID_SIG_ECDSA_WITH_SHA256,
-        ids::OID_SIG_ECDSA_WITH_SHA384,
-        ids::OID_SIG_ECDSA_WITH_SHA512,
-    ]
-    .contains(&algorithm.algorithm)
+    crate::key_usage_constraint_guard::sha2_rsa_pkcs1_or_ecdsa(algorithm)
 }
 
 #[cfg(test)]
@@ -555,6 +547,26 @@ mod tests {
                 "1.2.3.4",
             ] {
                 chain[index].signature = seq(&[&id(oid)]);
+                assert_eq!(
+                    check(&chain, START),
+                    Err(Denial::WeakOrUnsupportedSignature)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signature_parameters_are_checked_at_every_depth() {
+        let rsa = id("1.2.840.113549.1.1.11");
+        let ec = id("1.2.840.10045.4.3.2");
+        for index in 0..3 {
+            let mut chain = path(3);
+            for algorithm in [seq(&[&rsa]), seq(&[&rsa, b"\x05\x00"]), seq(&[&ec])] {
+                chain[index].signature = algorithm;
+                assert_eq!(check(&chain, START), Ok(()));
+            }
+            for algorithm in [seq(&[&rsa, b"\x02\x01\x01"]), seq(&[&ec, b"\x05\x00"])] {
+                chain[index].signature = algorithm;
                 assert_eq!(
                     check(&chain, START),
                     Err(Denial::WeakOrUnsupportedSignature)

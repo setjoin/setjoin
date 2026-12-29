@@ -37,7 +37,7 @@
 		? inspectLedger(ledger, measuredManifestSha256) : null);
 	const report = $derived(result && 'totals' in result ? result : null);
 	const session = $derived(report?.command && !readOnly && onBatch
-		? { report, command: report.command, run: onBatch } : null);
+		? { ledger, report, command: report.command, run: onBatch } : null);
 
 	type Phase = 'previewing' | 'review' | 'previewFailed' | 'applying' | 'requested' | 'uncertain';
 	type Request = {
@@ -46,10 +46,10 @@
 		preview?: ReturnType<typeof reviewPreview>;
 	};
 	let request = $state.raw<Request | null>(null);
-	// A replacement snapshot or access change invalidates both the review and any late reply.
-	const current = $derived(request?.owner === session ? request : null);
-	const busy = $derived(current?.phase === 'previewing' || current?.phase === 'applying');
-	const locked = $derived(busy || current?.phase === 'requested' || current?.phase === 'uncertain');
+	// Reviews expire with access. A submitted write stays locked until the host replaces the ledger.
+	const write = $derived(request?.phase === 'applying' || request?.phase === 'requested' || request?.phase === 'uncertain');
+	const current = $derived((write ? request?.owner.ledger === ledger : request?.owner === session) ? request : null);
+	const locked = $derived(current !== null && (write || current.phase === 'previewing'));
 
 	async function run(dryRun: boolean) {
 		const owner = session;
@@ -58,7 +58,7 @@
 		request = { owner, phase: dryRun ? 'previewing' : 'applying' };
 		try {
 			const response = await owner.run({ ...owner.command, dryRun });
-			if (session !== owner) return;
+			if (request.owner !== owner || (dryRun && session !== owner)) return;
 			if (dryRun) {
 				const preview = reviewPreview(owner.report, response);
 				request = { owner, phase: preview ? 'review' : 'previewFailed', preview };
@@ -66,7 +66,9 @@
 				request = { owner, phase: 'requested' };
 			}
 		} catch {
-			if (session === owner) request = { owner, phase: dryRun ? 'previewFailed' : 'uncertain' };
+			if (request.owner === owner && (!dryRun || session === owner)) {
+				request = { owner, phase: dryRun ? 'previewFailed' : 'uncertain' };
+			}
 		}
 	}
 </script>

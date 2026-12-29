@@ -418,7 +418,7 @@ pub fn spec(case: &str) -> Spec {
             jmap("Mailbox/changes", &format!(r#"{{"accountId":"{}","sinceState":"0","maxChanges":1}}"#, fx.a.mailbox))
         }),
         "mailbox-query-changes" => Spec::new("POST /jmap Mailbox/queryChanges", "mailbox-query-changes", |fx| {
-            jmap("Mailbox/queryChanges", &format!(r#"{{"accountId":"{}","filter":{{"role":"inbox"}},"sort":[]}}"#, fx.a.mailbox))
+            jmap("Mailbox/queryChanges", &format!(r#"{{"accountId":"{}","filter":{{"role":"inbox"}},"sort":[],"sinceQueryState":"0"}}"#, fx.a.mailbox))
         }),
         "mailbox-get-ids" => Spec::new("POST /jmap Mailbox/get", "mailbox-get-ids", |fx| {
             jmap("Mailbox/get", &format!(r#"{{"accountId":"{}","ids":["{}","{}","bad","999999999"],"properties":["name"]}}"#, fx.a.mailbox, fx.a.label, fx.f.as_ref().unwrap().label))

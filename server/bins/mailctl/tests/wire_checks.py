@@ -3,7 +3,52 @@
 import base64
 import json
 
-from cli_contract import admin, api, check, pretty
+from cli_contract import admin, api, check, pretty, prompt
+
+
+def check_migration_jobs(binary, observe):
+    def run(*args, replies=()):
+        return observe(binary, {"args": ["migration", *args], "responses": replies})
+
+    check(run("list", "7"), code=1, err="Error: migration list accepts no arguments\n")
+    for action in ("status", "cancel"):
+        check(run(action), code=1, err="Error: job ID required\n")
+        check(
+            run(action, "7", "8"),
+            code=1,
+            err="Error: expected exactly one job ID\n",
+        )
+        for bad in ("", "0", "-1", "+1", "7/8", "7?x", "7#x", "9223372036854775808"):
+            check(
+                run(action, bad),
+                code=1,
+                err="Error: job ID must be a positive decimal identifier\n",
+            )
+    job_id = "9223372036854775807"
+    check(
+        run("cancel", "--json", job_id, replies=[{"status": 204, "body": ""}]),
+        calls=[admin("POST", f"migration/jobs/{job_id}/cancel")],
+    )
+
+
+def check_confirmation(binary, observe):
+    for flags in (["---yes"], ["-y", "--yes=false"], ["--yes", "-y=false"]):
+        check(
+            observe(binary, {"args": ["system", "stop", *flags]}),
+            code=1,
+            err=prompt("Stop system") + "Error: cancelled\n",
+        )
+    check(
+        observe(
+            binary,
+            {
+                "args": ["system", "stop", "--json", "-y", "--"],
+                "responses": [{"body": '{"status":"queued"}'}],
+            },
+        ),
+        calls=[admin("POST", "system/stop", {"drain_timeout_sec": 30})],
+        out=pretty({"status": "queued"}),
+    )
 
 
 def check_bulk(binary, observe):
@@ -254,6 +299,8 @@ def check_user_lookup(binary, observe):
 
 
 def check_wire(binary, observe):
+    check_migration_jobs(binary, observe)
+    check_confirmation(binary, observe)
     check(
         observe(
             binary,

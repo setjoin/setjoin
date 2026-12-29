@@ -19,6 +19,10 @@ export type StatementResult =
 const maxRows = 250;
 const currencies = new SvelteSet(Intl.supportedValuesOf('currency'));
 
+export function validCurrency(currency: string): boolean {
+	return currencies.has(currency);
+}
+
 export function fractionDigits(currency: string): number {
 	return new Intl.NumberFormat(undefined, { style: 'currency', currency })
 		.resolvedOptions().maximumFractionDigits ?? 2;
@@ -195,6 +199,9 @@ function ofx(source: string) {
 	if (statements.length !== 1) throw new InvalidStatement('structure');
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
+	const account = child(statement, 'BANKACCTFROM');
+	const accountId = value(account, 'ACCTID');
+	if (account && !validId(accountId)) throw new InvalidStatement('structure');
 	const list = child(statement, 'BANKTRANLIST');
 	if (!list) throw new InvalidStatement('structure');
 	const count = root.getElementsByTagNameNS('*', 'STMTTRN').length;
@@ -202,6 +209,10 @@ function ofx(source: string) {
 	const transactions = children(list, 'STMTTRN');
 	if (transactions.length !== count) throw new InvalidStatement('structure');
 	const rows = transactions.map((transaction, index) => {
+		// Corrections refer to an earlier FITID and cannot be ranked as new movements.
+		if (child(transaction, 'CORRECTFITID') || child(transaction, 'CORRECTACTION')) {
+			throw new InvalidStatement('structure', index + 1);
+		}
 		const posted = value(transaction, 'DTPOSTED');
 		const date = /^(\d{4})(\d{2})(\d{2})(?:(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?:\.\d+)?(?:\[[^\]]+\])?)?$/.exec(posted);
 		if (!date) throw new InvalidStatement('date', index + 1);
@@ -213,8 +224,10 @@ function ofx(source: string) {
 			description: [value(transaction, 'NAME'), value(transaction, 'MEMO')].filter(Boolean).join(' · ')
 		};
 	});
-	return { rows, accountId: value(child(statement, 'BANKACCTFROM'), 'ACCTID') };
+	return { rows, accountId };
 }
+
+const bookingTimestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?$/;
 
 function camt(source: string) {
 	const root = xml(source, 'Document');
@@ -223,29 +236,39 @@ function camt(source: string) {
 	if (!statement) throw new InvalidStatement('structure');
 	const account = child(statement, 'Acct');
 	const identifier = account && child(account, 'Id');
-	const accountId = value(identifier, 'IBAN') || value(identifier && child(identifier, 'Othr'), 'Id');
+	const iban = optionalValue(identifier, 'IBAN');
+	const other = identifier && child(identifier, 'Othr');
+	const accountId = iban ?? value(other, 'Id');
+	if (account && (!validId(accountId) || (iban !== undefined && other))) {
+		throw new InvalidStatement('structure');
+	}
+	const count = root.getElementsByTagNameNS('*', 'Ntry').length;
+	if (count > maxRows) throw new InvalidStatement('limit');
 	const entries = children(statement, 'Ntry');
-	if (entries.length > maxRows) throw new InvalidStatement('limit');
+	if (entries.length !== count) throw new InvalidStatement('structure');
 	// Only an omitted account currency allows the first booking to establish it.
 	let statementCurrency = optionalValue(account, 'Ccy');
 	const rows = entries.map((entry, index) => {
 		const amount = child(entry, 'Amt');
 		const direction = value(entry, 'CdtDbtInd');
 		const booking = child(entry, 'BookgDt');
-		const dateTime = value(booking, 'DtTm');
-		const date = value(booking, 'Dt');
-		if (dateTime && (date || !dateTime.includes('T') || !Number.isFinite(Date.parse(dateTime)))) {
+		const dateTime = optionalValue(booking, 'DtTm');
+		const date = optionalValue(booking, 'Dt');
+		// Date.parse accepts missing seconds and offsets beyond the XML Schema limit.
+		if (dateTime !== undefined && (date !== undefined || !bookingTimestamp.test(dateTime))) {
 			throw new InvalidStatement('date', index + 1);
 		}
 		const status = child(entry, 'Sts');
 		const code = status?.childElementCount ? value(status, 'Cd') : value(entry, 'Sts');
-		if (code !== 'BOOK') throw new InvalidStatement('structure', index + 1);
+		if (code !== 'BOOK' || !status || status.childElementCount > 1 || status.textContent?.trim() !== code) {
+			throw new InvalidStatement('structure', index + 1);
+		}
 		const text = value(entry, 'Amt');
 		if (!/^(CRDT|DBIT)$/.test(direction) || !/^\d/.test(text)) {
 			throw new InvalidStatement('amount', index + 1);
 		}
 		const currency = amount?.getAttribute('Ccy') ?? '';
-		if (!currencies.has(currency)) throw new InvalidStatement('currency', index + 1);
+		if (!validCurrency(currency)) throw new InvalidStatement('currency', index + 1);
 		statementCurrency ??= currency;
 		if (currency !== statementCurrency) throw new InvalidStatement('currency', index + 1);
 		// One entry is one bank movement. Do not attribute a batch to its first transaction.
@@ -255,7 +278,7 @@ function camt(source: string) {
 		const reference = value(refs, 'EndToEndId');
 		return {
 			id: value(entry, 'NtryRef') || value(entry, 'AcctSvcrRef') || value(refs, 'AcctSvcrRef'),
-			date: date || dateTime.split('T')[0],
+			date: date ?? dateTime?.slice(0, 10) ?? '',
 			currency, amount: (direction === 'DBIT' ? '-' : '') + text,
 			reference: reference === 'NOTPROVIDED' ? '' : reference,
 			description: value(entry, 'AddtlNtryInf') || value(tx && child(tx, 'RmtInf'), 'Ustrd')
@@ -281,7 +304,7 @@ export function parseStatement(format: StatementFormat, input: string): Statemen
 			if (ids.has(line.id)) throw new InvalidStatement('duplicate', row);
 			ids.add(line.id);
 			if (!validDate(line.date)) throw new InvalidStatement('date', row);
-			if (!currencies.has(line.currency)) throw new InvalidStatement('currency', row);
+			if (!validCurrency(line.currency)) throw new InvalidStatement('currency', row);
 			return { ...line, amountMinor: amountMinor(amount, line.currency, row) };
 		});
 		return { ok: true, lines, accountId };

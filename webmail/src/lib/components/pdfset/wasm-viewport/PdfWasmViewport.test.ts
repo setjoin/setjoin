@@ -102,6 +102,7 @@ describe('PdfWasmViewport', () => {
 
 	afterEach(() => {
 		cleanup();
+		vi.restoreAllMocks();
 		setLocale('en');
 		vi.unstubAllGlobals();
 		expect(network).not.toHaveBeenCalled();
@@ -122,6 +123,34 @@ describe('PdfWasmViewport', () => {
 		await rerender({ enabled: false });
 		expect(container.childElementCount).toBe(0);
 		expect(container.textContent).toBe('');
+	});
+
+	it('clears painted pixels when the host withdraws them or supplies an incomplete replacement', async () => {
+		const { width, height } = ready.tile;
+		const pixels = new Uint8ClampedArray(width * height * 4).fill(255);
+		const context = {
+			createImageData: () => ({ data: new Uint8ClampedArray(pixels.length) }),
+			putImageData: vi.fn(),
+			clearRect: vi.fn()
+		};
+		vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+			.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+		const onPaintError = vi.fn();
+		const { rerender } = render(PdfWasmViewport, { props: { ...ready, pixels, onPaintError } });
+		expect(context.putImageData).toHaveBeenCalledOnce();
+		expect(context.clearRect).not.toHaveBeenCalled();
+
+		await rerender({ pixels: undefined });
+		expect(context.clearRect).toHaveBeenCalledExactlyOnceWith(0, 0, width, height);
+		expect(onPaintError).not.toHaveBeenCalled();
+
+		await rerender({ pixels });
+		expect(context.putImageData).toHaveBeenCalledTimes(2);
+		await rerender({ pixels: pixels.subarray(1) });
+		expect(context.clearRect).toHaveBeenCalledTimes(2);
+		expect(context.clearRect).toHaveBeenLastCalledWith(0, 0, width, height);
+		expect(context.putImageData).toHaveBeenCalledTimes(2);
+		expect(onPaintError).toHaveBeenCalledOnce();
 	});
 
 	it('mirrors bounded text in reading order and treats markup as plain text', () => {

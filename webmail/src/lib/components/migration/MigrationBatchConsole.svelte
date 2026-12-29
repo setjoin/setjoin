@@ -21,6 +21,7 @@
 </script>
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Dialog, ListSkeleton, Select, Table } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 
@@ -63,14 +64,15 @@
 	let risk = $state<Risk>('All batches');
 	let status = $state('');
 	const tabs = $state<HTMLButtonElement[]>([]);
-	let review = $state.raw<BatchCommand & Pick<MigrationBatch, 'name' | 'status' | 'silentNotifications'> | null>(null);
+	type Review = BatchCommand & Pick<MigrationBatch, 'name' | 'status' | 'silentNotifications'>;
+	let review = $state.raw<Review | null>(null);
 	let acknowledged = $state(false);
 	let invalid = $state(false);
 	let acknowledgement = $state<HTMLInputElement>();
 	let activeRequest = $state.raw<BatchCommand | null>(null);
 	const busy = $derived(activeRequest !== null);
 	let failed = $state(false);
-	let notice = $state('');
+	let notice = $state.raw<{ message: string; target?: Review } | null>(null);
 
 	// Count each batch once at its highest severity. Missing evidence never counts as ready.
 	function severity(batch: MigrationBatch): Risk {
@@ -86,7 +88,9 @@
 	const visible = $derived(batches.filter(batch =>
 		(!status || status === batch.status) && (risk === 'All batches' || severity(batch) === risk)
 	));
-	const canManage = $derived(!revoked && !readOnly && !loading && !error && !!onAction);
+	// Filters must not hide a conflicting record for the same command target.
+	const duplicateIds = $derived(new SvelteSet(batches.map(batch => batch.batchId)).size !== batches.length);
+	const canManage = $derived(!revoked && !readOnly && !loading && !error && !duplicateIds && !!onAction);
 
 	function allowed(batch: MigrationBatch) {
 		return canManage && severity(batch) !== 'Blockers' && !!batch.revision.trim() && !!batch.batchId.trim();
@@ -115,7 +119,7 @@
 	function begin(batch: MigrationBatch) {
 		const action = statuses[batch.status].action;
 		if (!action || !allowed(batch) || busy || review) return;
-		notice = '';
+		notice = null;
 		invalid = false;
 		failed = false;
 		acknowledged = false;
@@ -123,17 +127,22 @@
 		review = { batchId, revision, name, status, silentNotifications, action };
 	}
 
+	function matches(batch: MigrationBatch, target: Review) {
+		return batch.batchId === target.batchId && batch.revision === target.revision &&
+			batch.status === target.status && batch.name === target.name &&
+			batch.silentNotifications === target.silentNotifications;
+	}
+
 	const current = $derived(review && visible.find(batch => batch.batchId === review?.batchId));
-	const valid = $derived(review && current && allowed(current) &&
-		current.revision === review.revision && current.status === review.status &&
-		current.name === review.name && current.silentNotifications === review.silentNotifications);
+	const valid = $derived(review && current && allowed(current) && matches(current, review));
 
 	$effect(() => {
-		if (!canManage) notice = '';
+		const target = notice?.target;
+		if (!canManage || (target && !batches.some(batch => matches(batch, target)))) notice = null;
 		if (review && !valid) {
 			activeRequest = null;
 			review = null;
-			if (canManage) notice = 'Batch changed. Review the latest details before trying again.';
+			if (canManage) notice = { message: 'Batch changed. Review the latest details before trying again.' };
 		}
 	});
 
@@ -151,7 +160,7 @@
 		try {
 			await onAction({ batchId, revision, action });
 			if (activeRequest !== request || !valid) return;
-			notice = `${actions[action].label} requested for ${request.name}.`;
+			notice = { message: `${actions[action].label} requested for ${request.name}.`, target: request };
 			review = null;
 		} catch {
 			if (activeRequest === request) failed = true;
@@ -167,8 +176,8 @@
 		<p role="alert">Access to migration batches has been revoked.</p>
 	{:else if loading}
 		<ListSkeleton variant="table" label="Loading migration batches" />
-	{:else if error}
-		<p role="alert" lang={$locale}>{error}</p>
+	{:else if error || duplicateIds}
+		<p role="alert" lang={error ? $locale : 'en'}>{error || 'Duplicate batch IDs. Reload the batch list.'}</p>
 		{#if onReload}<Button variant="secondary" onclick={onReload}>Reload batches</Button>{/if}
 	{:else if !batches.length}
 		<p role="status" aria-live="polite">No migration batches yet.</p>
@@ -243,7 +252,7 @@
 			{/if}
 		</div>
 	{/if}
-	<p role="status" aria-live="polite">{notice}</p>
+	<p role="status" aria-live="polite">{notice?.message ?? ''}</p>
 </section>
 
 {#if review && valid}

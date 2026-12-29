@@ -14,6 +14,18 @@
 	import Icon from '$lib/components/Icon.svelte';
 
 	const reason = $derived(page.url.searchParams.get('reason') ?? 'unknown');
+	let navigation = $state<'idle' | 'pending' | 'failed'>('idle');
+
+	async function signIn() {
+		if (navigation === 'pending') return;
+		navigation = 'pending';
+		try {
+			await goto('/', { replaceState: true });
+			navigation = 'idle';
+		} catch {
+			navigation = 'failed';
+		}
+	}
 </script>
 
 <div class="se-page" data-testid="security-event-page">
@@ -62,10 +74,12 @@
 					size="lg"
 					class="se-btn-full"
 					autofocus
-					onclick={() => goto('/', { replaceState: true })}
+					disabled={navigation === 'pending'}
+					aria-live="polite"
+					onclick={signIn}
 					data-testid="security-event-sign-in"
 				>
-					{t('security_event.sign_in')}
+					{navigation === 'failed' ? t('common.retry') : t('security_event.sign_in')}
 				</Button>
 			</div>
 		</div>

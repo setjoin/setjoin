@@ -56,6 +56,36 @@ describe('Resizer', () => {
 		expect(onDragEnd).toHaveBeenCalledTimes(1);
 	});
 
+	it('accepts only the initiating pointer and ends once on capture loss', async () => {
+		const onDragStart = vi.fn();
+		const onDrag = vi.fn();
+		const onDragEnd = vi.fn();
+		render(Resizer, { label: 'Resize', onDragStart, onDrag, onDragEnd });
+		const sep = screen.getByRole('separator');
+		function pointer(type: string, pointerId: number, clientX: number, button = 0) {
+			const event = new MouseEvent(type, { bubbles: true, clientX, button });
+			Object.defineProperty(event, 'pointerId', { value: pointerId });
+			return fireEvent(sep, event);
+		}
+		await pointer('pointerdown', 1, 100, 2);
+		expect(onDragStart).not.toHaveBeenCalled();
+		await pointer('pointerdown', 1, 100);
+		await pointer('pointerdown', 2, 400);
+		await pointer('pointermove', 2, 410);
+		await pointer('pointercancel', 2, 410);
+		expect(onDragStart).toHaveBeenCalledTimes(1);
+		expect(onDrag).not.toHaveBeenCalled();
+		expect(onDragEnd).not.toHaveBeenCalled();
+		await pointer('pointermove', 1, 115);
+		expect(onDrag).toHaveBeenCalledWith(15);
+		await pointer('lostpointercapture', 1, 115);
+		expect(onDragEnd).toHaveBeenCalledTimes(1);
+		await pointer('pointermove', 1, 130);
+		await pointer('pointerup', 1, 130);
+		expect(onDrag).toHaveBeenCalledTimes(1);
+		expect(onDragEnd).toHaveBeenCalledTimes(1);
+	});
+
 	it('does not report moves before pointerdown', async () => {
 		const onDrag = vi.fn();
 		render(Resizer, { label: 'Resize', onDrag });

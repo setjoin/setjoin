@@ -66,7 +66,7 @@
 
 	let expiresAtMs = $derived(preview ? Date.parse(preview.expiresAt) : Number.NaN);
 	let remainingSeconds = $derived(
-		Number.isFinite(expiresAtMs) ? Math.max(0, Math.floor((expiresAtMs - nowMs) / 1000)) : 0
+		Number.isFinite(expiresAtMs) ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000)) : 0
 	);
 	let isExpiredClient = $derived(
 		preview?.status === 'pending' && remainingSeconds <= 0
@@ -253,6 +253,11 @@
 					errorState = 'disabled';
 					return;
 				}
+				if (!data.payload || typeof data.payload !== 'object' || Array.isArray(data.payload)) {
+					errorState = 'error';
+					errorMessage = t('agent.confirm.load_error');
+					return;
+				}
 				preview = data;
 				return;
 			}
@@ -343,6 +348,8 @@
 		const key = `${actionId}|${currentIdentity}`;
 		if (key !== lastLoadedKey) {
 			lastLoadedKey = key;
+			rejectReason = '';
+			rejectReasonError = '';
 			void loadPreview(actionId);
 		}
 	});

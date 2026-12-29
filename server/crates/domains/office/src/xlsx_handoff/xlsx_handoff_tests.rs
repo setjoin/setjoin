@@ -530,6 +530,13 @@ fn only_complete_consistent_reducer_receipts_are_admitted() {
         .receipt(json!({"versionId":43,"conflict":false,"branchId":null,"replayed":true}))
         .unwrap();
     assert!(replay.replayed);
+    let mut replay = reply.clone();
+    replay["replayed"] = json!(true);
+    assert!(saved.receipt(replay.clone()).unwrap().replayed);
+    replay["responseClass"] = json!("accepted");
+    assert!(saved.receipt(replay.clone()).is_err());
+    replay["responseClass"] = Value::Null;
+    assert!(saved.receipt(replay).is_err());
     for field in [
         "versionId",
         "branchId",

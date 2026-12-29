@@ -6,6 +6,8 @@
 	import { jmapSession, sessionResolved, effectiveCaps, loadSessionStore } from '$lib/stores/session';
 	import { captureMailOwner, mailLoginGeneration } from '$lib/offline/personalSession';
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { derived as derivedStore, get } from 'svelte/store';
 	import Icon from '$lib/components/Icon.svelte';
 	import { Button } from '$lib/components/ui';
 	import type { ComponentProps } from 'svelte';
@@ -42,16 +44,35 @@
 
 	const owner = $derived($user ? authIdentity($user) : null);
 	const guest = $derived($user?.accountType === 'guest' || $jmapSession?.isGuest === true);
+
+	type Discovery = { owner: string; generation: number; previous: JmapSession | null; pending: boolean };
+	let request = $state.raw<Discovery | null>(null);
+	const pendingReads = new SvelteSet<Discovery>();
+
+	// Snapshot the login at publication. Without a username, a reply could
+	// belong to any outstanding launcher read, including a previous guest's.
+	const discovery = derivedStore(jmapSession, (doc) => {
+		const account = get(user);
+		if (!doc || !account) return null;
+		const identity = authIdentity(account);
+		const generation = get(mailLoginGeneration);
+		if (doc.username == null) {
+			for (const read of pendingReads) {
+				if (read.owner !== identity || read.generation !== generation) return null;
+			}
+		}
+		return { doc, owner: identity, generation };
+	});
 	const currentSession = $derived.by(() => {
-		const doc = $jmapSession;
-		if (!doc || !$user) return null;
+		if (!$discovery || !$user) return null;
+		if ($discovery.owner !== owner || $discovery.generation !== $mailLoginGeneration) return null;
+		const { doc } = $discovery;
+		if (doc.isGuest !== undefined && typeof doc.isGuest !== 'boolean') return null;
 		// Only the minimal guest document can omit the member's username.
 		if (doc.isGuest === true && $user.accountType === 'guest' && doc.username == null) return doc;
 		return doc.username && doc.username === $user.email ? doc : null;
 	});
 
-	type Discovery = { owner: string; generation: number; previous: JmapSession | null; pending: boolean };
-	let request = $state.raw<Discovery | null>(null);
 	const currentRequest = $derived(
 		request && request.owner === owner && request.generation === $mailLoginGeneration ? request : null
 	);
@@ -95,8 +116,13 @@
 		request = attempt;
 		// The shared store settles even after a failed read. Only a new owned
 		// document can confirm an empty map or permit the independent admin tile.
-		await loadSessionStore();
-		if (request === attempt) request = { ...attempt, pending: false };
+		pendingReads.add(attempt);
+		try {
+			await loadSessionStore();
+		} finally {
+			pendingReads.delete(attempt);
+			if (request === attempt) request = { ...attempt, pending: false };
+		}
 	}
 
 	onMount(() => {

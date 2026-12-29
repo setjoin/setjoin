@@ -30,10 +30,23 @@ describe('CompanyTx preview boundary', () => {
 		for (const key of ['tenantId', 'companyId', 'identityId'] as const) {
 			expect(visibleSnapshot(true, true, { ...scope, [key]: 'other' }, snapshot)).toBeNull();
 			expect(visibleSnapshot(true, true, { ...scope, [key]: ' ' }, { ...snapshot, [key]: ' ' })).toBeNull();
+			expect(visibleSnapshot(true, true, { ...scope, [key]: 42 }, snapshot)).toBeNull();
 		}
 		expect(visibleSnapshot(true, true, scope, { kind: 'revoked' })).toBeNull();
 		expect(validateTravel(draft, { kind: 'revoked' })).toEqual({ ok: false, issue: 'unavailable' });
 		expect(validateTravel(draft, null)).toEqual({ ok: false, issue: 'unavailable' });
+	});
+
+	it('requires actual history and charge lists even for a personally paid receipt', () => {
+		const claim = { ...draft, lines: [personal] };
+		for (const change of [{ usedFapiao: '' }, { usedFapiao: null }, { charges: {} }, { charges: null }]) {
+			const incomplete = { ...snapshot, ...change } as unknown as ExpenseSnapshot;
+			expect(visibleSnapshot(true, true, scope, incomplete)).toBeNull();
+			expect(validateTravel(claim, incomplete)).toEqual({ ok: false, issue: 'unavailable' });
+		}
+		expect(validateTravel(claim, { ...snapshot, usedFapiao: [], charges: [] })).toMatchObject({
+			ok: true, preview: { reimbursementFen: 24009n }
+		});
 	});
 });
 
@@ -140,6 +153,18 @@ describe('receipt and corporate card controls', () => {
 		}
 		expect(validateTravel(draft, { ...snapshot, usedFapiao: ['invalid'] }))
 			.toEqual({ ok: false, issue: 'unavailable' });
+		const malformed = { ...snapshot, usedFapiao: [null] } as unknown as ExpenseSnapshot;
+		expect(validateTravel(draft, malformed)).toEqual({ ok: false, issue: 'unavailable' });
+	});
+
+	it('excludes unrenderable card options without losing other charges', () => {
+		const other = { ...charge, id: 'charge-b' };
+		for (const change of [{ transactionDate: [charge.transactionDate] }, { reference: { toString: null } }]) {
+			const malformed = { ...charge, ...change } as unknown as CardCharge;
+			const charges = [malformed, other];
+			expect(eligibleCharges(charges)).toEqual([other]);
+			expect(validateTravel(draft, { ...snapshot, charges })).toEqual({ ok: false, issue: 'charge', line: 0 });
+		}
 	});
 
 	it('requires one unambiguous, posted, unreconciled CNY charge', () => {

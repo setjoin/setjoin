@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { SvelteDate } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import VendorPaymentRunPreview from './VendorPaymentRunPreview.svelte';
@@ -37,7 +38,7 @@ afterEach(() => {
 function expectedDate() {
 	return new Intl.DateTimeFormat(localeCode(), {
 		timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric'
-	}).format(new Date('2028-03-01T00:00:00Z'));
+	}).format(new SvelteDate('2028-03-01T00:00:00Z'));
 }
 
 function expectTombstone(container: Element, message = 'This item is unavailable.') {
@@ -65,16 +66,16 @@ describe('VendorPaymentRunPreview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Please review');
 	});
 
-	it('fails closed without live access or with blank scope on both sides', async () => {
+	it.each(['', ' ', '\u200B\u2060'])('denies missing access and matching blank scope %j', async blank => {
 		const view = render(VendorPaymentRunPreview, { enabled: true, run });
 		expectTombstone(view.container);
 		await view.rerender({
-			enabled: true, access: { ...access, activeCompanyId: ' ' }, run: { ...run, companyId: ' ' }
+			enabled: true, access: { ...access, activeCompanyId: blank }, run: { ...run, companyId: blank }
 		});
 		expectTombstone(view.container);
 		for (const key of ['identityId', 'capabilityVersion'] as const) {
 			await view.rerender({
-				enabled: true, access: { ...access, [key]: '' }, run: { ...run, [key]: '' }
+				enabled: true, access: { ...access, [key]: blank }, run: { ...run, [key]: blank }
 			});
 			expectTombstone(view.container);
 		}

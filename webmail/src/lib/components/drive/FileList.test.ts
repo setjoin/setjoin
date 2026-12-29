@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import FileList from './FileList.svelte';
 import type { DriveNode } from '$lib/drive/api';
 
@@ -166,6 +166,27 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		// Readable properties remain inspectable; mutations inside the drawer
 		// independently require canManage/writesEnabled from the server.
 		expect(screen.getByRole('button', { name: 'Properties and permissions' })).toBeTruthy();
+	});
+
+	it('prevents F2 in trash and retires a pending rename when permission disappears', async () => {
+		const props = {
+			nodes: [node()], loading: false, deletedView: true, onOpenFolder: noop, onSelectFile: noop,
+			onRename: vi.fn(), onTrash: noop, onRestore: noop, onDestroy: noop,
+		};
+		const { rerender } = render(FileList, props);
+		const renameKey = () => fireEvent.keyDown(screen.getByRole('button', { name: /report\.xlsx/ }), { key: 'F2' });
+		await renameKey();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ ...props, deletedView: false });
+		await renameKey();
+		const input = screen.getByRole('textbox', { name: 'Rename' });
+		expect(input).toHaveFocus();
+		await fireEvent.input(input, { target: { value: 'draft.xlsx' } });
+		await rerender({ ...props, deletedView: false, nodes: [node({ capabilities: ['read_metadata'] })] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ ...props, deletedView: false });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(props.onRename).not.toHaveBeenCalled();
 	});
 
 	it('renders ListSkeleton instead of a centered spinner while loading', () => {

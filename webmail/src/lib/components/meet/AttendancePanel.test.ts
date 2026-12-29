@@ -59,6 +59,22 @@ describe('AttendancePanel', () => {
 		expect(text.split('\n')[0]).toBe('name,role,guest,joined,left,duration');
 	});
 
+	it('quotes a bare carriage return in a name and doubles embedded quotes', async () => {
+		const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+		vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+		render(AttendancePanel, { attendance: [
+			row({ displayName: 'A\rB' }),
+			row({ identity: 'u:2', displayName: 'C, "D"' }),
+		] });
+		await fireEvent.click(screen.getByText('Export CSV'));
+		const text = await (create.mock.calls[0][0] as Blob).text();
+		expect(text.split('\n').slice(1)).toEqual([
+			'"A\rB",host,false,2026-07-15T10:00:00Z,2026-07-15T10:30:00Z,30m',
+			'"C, ""D""",host,false,2026-07-15T10:00:00Z,2026-07-15T10:30:00Z,30m',
+		]);
+	});
+
 	it('renders nothing when attendance is empty (the anti-oracle)', () => {
 		const { container } = render(AttendancePanel, { attendance: [] });
 		expect(container.textContent?.trim()).toBe('');

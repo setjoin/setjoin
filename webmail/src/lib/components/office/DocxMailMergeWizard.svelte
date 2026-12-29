@@ -86,7 +86,7 @@
 	const busy = $derived(pending !== undefined);
 	let problem = $state('');
 	let cancelling = $state(false);
-	let confirmed = $state(false);
+	let confirmedPolicy = $state<string>();
 	let review = $state.raw<{ digest: string; planKey: string }>();
 	let dispatched = $state.raw<{ digest: string; rows: { rowIndex: number; recipient: string }[] }>();
 	// Forget recipients on revocation without reopening an uncertain dispatch.
@@ -169,13 +169,16 @@
 	} : undefined);
 
 	// The host may republish equivalent source objects when an approval or receipt arrives.
-	const planKey = $derived(JSON.stringify(plan));
+	const planKey = $derived(JSON.stringify(plan && [plan, ready]));
 	const current = $derived(batch && batch.sha256 === (dispatched?.digest ?? review?.digest) ? batch : undefined);
 	const validPolicy = $derived(current && validEmail(current.sender) && (current.policy === 'selfConfirm' ||
 		(current.policy === 'dualReview' && !!current.reviewer?.trim())));
 	const canApprove = $derived(!locked && step === 2 && review?.planKey === planKey && !!plan &&
 		validPolicy && current?.delivery === 'unconfirmed');
 	const approved = $derived(canApprove && current?.approval === 'approved');
+	const policyKey = $derived(approved && current
+		? JSON.stringify([current.sender, current.policy, current.reviewer]) : undefined);
+	const confirmed = $derived(policyKey !== undefined && confirmedPolicy === policyKey);
 
 	$effect.pre(() => {
 		if (readOnly || revoked) {
@@ -193,13 +196,20 @@
 	});
 
 	$effect(() => {
-		if (!approved) confirmed = false;
+		if (!confirmed) confirmedPolicy = undefined;
 		if (readOnly || revoked || review?.planKey !== planKey) review = undefined;
 		if (revoked || readOnly || !canControl) cancelling = false;
 	});
 
 	const reports = $derived.by(() => {
-		const receipts = new SvelteMap(current?.receipts.map(item => [item.rowIndex, item] as const));
+		const receipts = new SvelteMap<number, MergeBatch['receipts'][number] | null>();
+		for (const receipt of current?.receipts ?? []) {
+			const previous = receipts.get(receipt.rowIndex);
+			if (previous === undefined) receipts.set(receipt.rowIndex, receipt);
+			else if (previous && (previous.recipient !== receipt.recipient || previous.state !== receipt.state)) {
+				receipts.set(receipt.rowIndex, null);
+			}
+		}
 		return (dispatched?.rows ?? []).map(row => {
 			const receipt = receipts.get(row.rowIndex);
 			const receiptState = receipt?.recipient === row.recipient ? receipt.state : undefined;
@@ -227,13 +237,13 @@
 		step = index;
 		page = 1;
 		problem = '';
-		confirmed = false;
+		confirmedPolicy = undefined;
 		if (index < 2) review = undefined;
 		void tick().then(() => document.getElementById(tabId(index))?.focus());
 	}
 
 	function navigate(event: KeyboardEvent) {
-		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const enabled = steps.map((_, i) => i).filter(available);
 		const position = enabled.indexOf(step);
 		let index: number;
@@ -404,7 +414,7 @@
 					<p>Batch SHA-256 <code>{current.sha256}</code></p>
 					{#if current.approval === 'approved'}
 						<Checkbox label={`I confirm dispatch to ${audience}`} disabled={!approved}
-							checked={confirmed} onchange={e => { if (approved) confirmed = e.currentTarget.checked; }} />
+							checked={confirmed} onchange={e => { confirmedPolicy = e.currentTarget.checked ? policyKey : undefined; }} />
 					{:else if ['rejected', 'invalidated', 'revoked'].includes(current.approval)}
 						<p role="alert">Return to recipients to prepare a new batch.</p>
 					{/if}

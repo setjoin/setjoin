@@ -52,11 +52,17 @@
 	let verifyState = $state<'idle' | 'verifying' | 'clean' | 'broken' | 'error'>('idle');
 	let verifyResult = $state<AuditVerifyResult | null>(null);
 
-	// Reset all per-space local form state whenever a different space is
-	// selected — otherwise a half-filled upgrade form from space A would leak
-	// into space B's panel.
+	// Retire pending results even when the operator returns to the same space.
+	let generation = 0;
+	const spaceId = $derived(space.id);
+	const classification = $derived(space.classification);
 	$effect(() => {
-		void space.id;
+		void spaceId;
+		void classification;
+		void canManage;
+		void canView;
+		upgrading = false;
+		savingKnobs = false;
 		upgradeTarget = '';
 		upgradeRetentionDays = '';
 		upgradeWormMode = 'governance';
@@ -68,10 +74,16 @@
 		knobsSaved = false;
 		verifyState = 'idle';
 		verifyResult = null;
+		return () => { generation++; };
 	});
 
+	function validDays(days: number) {
+		return Number.isSafeInteger(days) && days >= 1;
+	}
+
 	let upgradeValid = $derived(
-		upgradeTarget !== '' && (upgradeTarget !== 'gxp' || Number(upgradeRetentionDays) >= 1),
+		canManage && upgradeTarget !== '' && upgradeOptions.includes(upgradeTarget) &&
+			(upgradeTarget !== 'gxp' || validDays(Number(upgradeRetentionDays))),
 	);
 
 	function openUpgradeConfirm() {
@@ -81,6 +93,8 @@
 	}
 
 	async function confirmUpgrade() {
+		if (!showUpgradeConfirm || !upgradeValid || upgrading) return;
+		const request = generation;
 		upgrading = true;
 		upgradeError = '';
 		try {
@@ -90,18 +104,20 @@
 				fields.wormMode = upgradeWormMode;
 			}
 			await api.patchSpace(space.id, fields);
+			if (request !== generation) return;
 			showUpgradeConfirm = false;
 			onchanged();
 		} catch (e) {
-			upgradeError = driveErrorMessage(e);
+			if (request === generation) upgradeError = driveErrorMessage(e);
 		} finally {
-			upgrading = false;
+			if (request === generation) upgrading = false;
 		}
 	}
 
 	async function saveKnobs() {
 		const days = Number(knobRetentionDays);
-		if (!(days >= 1)) return;
+		if (!canManage || classification !== 'gxp' || savingKnobs || !validDays(days)) return;
+		const request = generation;
 		savingKnobs = true;
 		knobsError = '';
 		knobsSaved = false;
@@ -111,23 +127,32 @@
 				retentionDays: days,
 				wormMode: knobWormMode,
 			});
+			if (request !== generation) return;
 			knobsSaved = true;
 			onchanged();
 		} catch (e) {
-			knobsError = driveErrorMessage(e);
+			if (request === generation) knobsError = driveErrorMessage(e);
 		} finally {
-			savingKnobs = false;
+			if (request === generation) savingKnobs = false;
 		}
 	}
 
 	async function runVerifyChain() {
+		if (!canView || verifyState === 'verifying') return;
+		const request = generation;
 		verifyState = 'verifying';
 		verifyResult = null;
 		try {
-			verifyResult = await api.verifyAuditChain(space.id);
-			verifyState = verifyResult.broken.length > 0 ? 'broken' : 'clean';
+			const result = await api.verifyAuditChain(space.id);
+			if (request !== generation) return;
+			if (!Array.isArray(result.broken) || !Number.isSafeInteger(result.checked) || result.checked < 0) {
+				verifyState = 'error';
+				return;
+			}
+			verifyResult = result;
+			verifyState = result.broken.length > 0 ? 'broken' : 'clean';
 		} catch {
-			verifyState = 'error';
+			if (request === generation) verifyState = 'error';
 		}
 	}
 
@@ -184,7 +209,7 @@
 					bind:value={knobRetentionDays}
 				/>
 				<Select label={t('drive.compliance.worm_mode')} bind:value={knobWormMode} options={WORM_MODE_OPTIONS} />
-				<Button variant="secondary" size="sm" disabled={savingKnobs} onclick={saveKnobs}>
+				<Button variant="secondary" size="sm" disabled={savingKnobs || !validDays(Number(knobRetentionDays))} onclick={saveKnobs}>
 					{t('drive.compliance.knobsSave')}
 				</Button>
 			</div>

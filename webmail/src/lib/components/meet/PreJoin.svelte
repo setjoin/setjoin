@@ -29,7 +29,15 @@
 	function loadPrefs(): StoredPrefs {
 		try {
 			const raw = localStorage.getItem(PREFS_KEY);
-			if (raw) return JSON.parse(raw) as StoredPrefs;
+			if (raw) {
+				const saved: Partial<StoredPrefs> | null = JSON.parse(raw);
+				if (saved && typeof saved.micOn === 'boolean' && typeof saved.camOn === 'boolean'
+					&& (saved.audioDeviceId === null || typeof saved.audioDeviceId === 'string')
+					&& (saved.videoDeviceId === null || typeof saved.videoDeviceId === 'string')) {
+					const { micOn, camOn, audioDeviceId, videoDeviceId } = saved;
+					return { micOn, camOn, audioDeviceId, videoDeviceId };
+				}
+			}
 		} catch {
 			/* ignore corrupt/absent storage — defaults below */
 		}

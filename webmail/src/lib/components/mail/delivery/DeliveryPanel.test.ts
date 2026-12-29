@@ -2,6 +2,7 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/svelte/svel
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import DeliveryPanel from './DeliveryPanel.svelte';
 import { messageTrace } from '$lib/api/delivery';
+import { tick } from 'svelte';
 import type { Trace } from '$lib/types/delivery';
 
 const http = vi.hoisted(() => ({ request: vi.fn() }));
@@ -94,6 +95,36 @@ describe('DeliveryPanel', () => {
 		]
 	};
 
+	it('ignores a late bounce after reopening the same message', async () => {
+		const late = Promise.withResolvers<Trace>();
+		mockTrace.mockReturnValueOnce(late.promise).mockResolvedValueOnce(inboundTrace);
+		const view = render(DeliveryPanel, { emailId: '11', open: true, onResend: vi.fn(), onClose: vi.fn() });
+		await view.rerender({ open: false });
+		await view.rerender({ open: true });
+		await screen.findByRole('list');
+		expect(mockTrace).toHaveBeenCalledTimes(2);
+		late.resolve(bouncedTrace);
+		await late.promise;
+		await tick();
+		expect(screen.queryByText('1 bounced')).toBeNull();
+		expect(screen.queryByRole('button', { name: /resend/i })).toBeNull();
+		expect(screen.getByText('hops')).toBeInTheDocument();
+	});
+
+	it('keeps an uncertain hold out of the retry count and success verdict', async () => {
+		mockTrace.mockResolvedValue({
+			direction: 'outbound', overallStatus: 'uncertain', recipients: [{
+				email: 'held@example.test', status: 'deferred', mxHost: null, deliveredAt: null,
+				nextAttemptAt: null, lastSmtpCode: null, lastSmtpText: null, attempts: [],
+			}],
+		});
+		const view = render(DeliveryPanel, { emailId: 'held', open: true, onClose: vi.fn() });
+		await screen.findByRole('list');
+		expect(screen.getByRole('button', { name: /held@example.test, Unknown/ })).toBeInTheDocument();
+		expect(screen.queryByText(/retrying/i)).toBeNull();
+		expect(view.container.querySelector('.dp__digest-icon--warn')).toBeInTheDocument();
+	});
+
 	it('shows a Resend button in the bounced digest and fires onResend', async () => {
 		mockTrace.mockResolvedValue(bouncedTrace);
 		const onResend = vi.fn();
@@ -131,6 +162,7 @@ describe('DeliveryPanel', () => {
 		});
 		render(DeliveryPanel, { emailId: '10', rawUrl: '/messages/10/download', open: true, onClose: () => {} });
 		await waitFor(() => expect(screen.getByText(/Per-recipient detail is no longer available/i)).toBeTruthy());
+		expect(screen.queryByText('0 of 0 delivered')).toBeNull();
 		// NOT an error
 		expect(screen.queryByText(/Couldn't load delivery/i)).toBeNull();
 	});
@@ -290,6 +322,18 @@ describe('DeliveryPanel', () => {
 		expect(screen.getByText(/Subject: Fresh/)).toBeInTheDocument();
 		expect(screen.queryByText(/Subject: Stale/)).toBeNull();
 		expect(http.request).toHaveBeenCalledTimes(3);
+	});
+
+	it('discards raw source when another message uses the same URL', async () => {
+		const view = render(DeliveryPanel, { emailId: 'first', rawUrl: '/raw', open: true, onClose: vi.fn() });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+		await screen.findByText(/Subject: Test/);
+		await view.rerender({ emailId: 'second' });
+		expect(screen.queryByText(/Subject: Test/)).toBeNull();
+		http.request.mockResolvedValueOnce({ text: async () => 'Subject: Second' });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+		expect(await screen.findByText(/Subject: Second/)).toBeInTheDocument();
+		expect(http.request).toHaveBeenCalledTimes(2);
 	});
 
 	it('keeps one raw request in flight when switching between lazy tabs', async () => {

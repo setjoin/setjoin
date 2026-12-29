@@ -12,6 +12,7 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import { Card, Button, Input, Textarea } from '$lib/components/ui';
 	import { locale, localeCode, t } from '$lib/i18n';
@@ -47,7 +48,7 @@
 	let selectedSlot = $state<BookingSlot | null>(null);
 	let email = $state('');
 	let name = $state('');
-	let answers = $state<Record<string, string>>({});
+	const answers = new SvelteMap<string, string>();
 	let website = $state(''); // honeypot
 	let submitting = $state(false);
 	let submitError = $state('');
@@ -72,7 +73,7 @@
 			name = '';
 			website = '';
 			submitError = '';
-			answers = {};
+			answers.clear();
 			void load(target, true);
 		});
 		return () => { request++; };
@@ -91,6 +92,12 @@
 			const { from, to } = queryDates(week, info.timezone, language);
 			const available = await getBookingSlots(target, from, to);
 			if (!current()) return;
+			// A retry can replace the form. Keep drafts only for unchanged prompts.
+			if (refreshMeta && meta) {
+				for (const { id: key, label } of meta.questions) {
+					if (!info.questions.some((q) => q.id === key && q.label === label)) answers.delete(key);
+				}
+			}
 			meta = info;
 			slots = available.filter((slot) => {
 				const start = Date.parse(slot.start);
@@ -126,7 +133,7 @@
 		const target = slug;
 		const current = () => id === request && target === slug;
 		const slot = { ...selectedSlot };
-		const payload = { start: slot.start, email, name, answers: { ...answers }, website };
+		const payload = { start: slot.start, email, name, answers: Object.fromEntries(answers), website };
 		submitting = true;
 		submitError = '';
 		try {
@@ -233,8 +240,8 @@
 								label={q.label}
 								required={q.required}
 								disabled={submitting}
-								value={answers[q.id] ?? ''}
-								oninput={(e2) => (answers[q.id] = e2.currentTarget.value)}
+								value={answers.get(q.id) ?? ''}
+								oninput={(e2) => answers.set(q.id, e2.currentTarget.value)}
 							/>
 						{/each}
 						<!-- Keep the honeypot out of the accessibility and tab order. -->

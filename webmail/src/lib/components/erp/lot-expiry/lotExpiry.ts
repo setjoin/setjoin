@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** The company and signed-in identity for which the host obtained this stock. */
 export interface StockScope {
 	readonly companyId: string;
@@ -38,6 +40,8 @@ export function scopedLots(stock: readonly StockRecord[], scope: StockScope, tod
 }
 
 export interface LotChoice {
+	/** Snapshot the validated identity even if the host reuses the stock object. */
+	readonly key: string;
 	readonly stock: TrackedStock;
 	readonly expiry: number | null;
 	readonly blocked: 'invalidExpiry' | 'expired' | 'invalidQuantity' | 'unavailable' | null;
@@ -49,7 +53,7 @@ function utcMidnight(day: string): number | null {
 	}
 	const time = Date.parse(day + 'T00:00:00Z');
 	// Date.parse can silently roll February 30 into March.
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day ? time : null;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === day ? time : null;
 }
 
 function blockReason(stock: TrackedStock, expiry: number | null, today: number): LotChoice['blocked'] {
@@ -66,7 +70,6 @@ export function validateLots(stock: readonly TrackedStock[], todayUtc: string): 
 	const today = utcMidnight(todayUtc);
 	if (today === null || !Array.isArray(stock)) return null;
 
-	const seen = new Set<string>();
 	const choices: LotChoice[] = [];
 	for (const item of stock) {
 		if (!item || item.revoked !== false || (item.tracking !== 'lot' && item.tracking !== 'serial') ||
@@ -74,11 +77,10 @@ export function validateLots(stock: readonly TrackedStock[], todayUtc: string): 
 			return null;
 		}
 		const key = item.tracking + ':' + item.number;
-		if (seen.has(key)) return null;
-		seen.add(key);
 		const expiry = utcMidnight(item.expiresOn);
-		choices.push({ stock: item, expiry, blocked: blockReason(item, expiry, today) });
+		choices.push({ key, stock: item, expiry, blocked: blockReason(item, expiry, today) });
 	}
+	if (new SvelteSet(choices.map(row => row.key)).size !== choices.length) return null;
 
 	return choices.sort((a, b) => {
 		if ((a.blocked === null) !== (b.blocked === null)) return a.blocked === null ? -1 : 1;

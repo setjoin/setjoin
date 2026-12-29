@@ -60,12 +60,20 @@
 		? JSON.stringify([record.tenantId, record.companyId, record.recordId])
 		: null);
 	let panel = $state<HTMLElement>();
+	let focusedAction = $state<string>();
 
-	// The host owns edits. Only a focused action can carry over to a reused row.
+	// A press must not finish on another record or on the opposite action.
+	function actionKey(row: VisibleReference) {
+		return JSON.stringify([editScope, row.app, row.itemId, row.linked]);
+	}
+
+	// Move focus before the scoped action disappears.
 	$effect.pre(() => {
-		void editScope;
-		const focused = document.activeElement;
-		if (focused instanceof HTMLButtonElement && panel?.contains(focused)) panel.focus();
+		if (focusedAction === undefined) return;
+		if (view.kind === 'ready' && view.rows.some(row =>
+			row.kind === 'visible' && actionKey(row) === focusedAction
+		)) return;
+		if (panel?.contains(document.activeElement)) panel.focus();
 	});
 
 	const status = $derived.by(() => {
@@ -100,7 +108,7 @@
 			<p role="status" aria-live="polite" aria-atomic="true">{status}</p>
 			{#if view.kind === 'ready' && view.rows.length}
 				<ul>
-					{#each view.rows as row, index (row.kind === 'visible' ? `${row.app}:${row.itemId}` : index)}
+					{#each view.rows as row, index (row.kind === 'visible' ? actionKey(row) : index)}
 						<li>
 							{#if row.kind === 'tombstone'}
 								<span class="unavailable">{copy.hidden}</span>
@@ -113,7 +121,11 @@
 										<span>{copy.updated} <time datetime={row.updatedAt}>{copy.date.format(Date.parse(row.updatedAt))} UTC</time></span>
 									</div>
 								</div>
-								<div class="actions">
+								<div
+									class="actions"
+									onfocusin={() => { focusedAction = actionKey(row); }}
+									onfocusout={() => { focusedAction = undefined; }}
+								>
 									{#if row.linked}
 										<Badge variant="success" dot label={copy.linked} />
 									{:else if !editable}

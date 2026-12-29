@@ -356,7 +356,7 @@ describe('ChatStore', () => {
 		expect(store.messagesByChannel[10].map((row) => row.messageId)).toEqual([41, 42]);
 	});
 
-	it.each(['reload', 'reset'])('ignores a receipt when the pending row is absent after %s', async (mode) => {
+	it.each(['reload', 'reset'])('keeps the server row when a matching receipt arrives after %s', async (mode) => {
 		const receipt = deferred<{ messageId: number; seq: number }>();
 		sendMessage.mockReturnValueOnce(receipt.promise);
 		const store = new ChatStore();
@@ -383,6 +383,70 @@ describe('ChatStore', () => {
 		expect(store.messagesByChannel[10]).toHaveLength(1);
 		expect(store.messagesByChannel[10][0].status).toBe('failed');
 		expect(store.messagesByChannel[10][0].body).toBe('important text');
+	});
+
+	it.each(['latest', 'jump'])('preserves failed and pending sends across a %s window load', async (mode) => {
+		const page = deferred<ChatMessage[]>();
+		const receipt = deferred<never>();
+		listMessages.mockReturnValueOnce(page.promise);
+		sendMessage.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(receipt.promise)
+			.mockResolvedValueOnce({ messageId: 8, seq: 8 });
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		await expect(store.send('first')).rejects.toThrow('offline');
+		const loading = mode === 'latest' ? store.openChannel(10) : store.openChannelAt(10, 7);
+		const sending = store.send('second', 7, [99]);
+		const clientId = store.messagesByChannel[10][1].clientId!;
+		page.resolve([msg({ messageId: 7, seq: 7 })]);
+		await loading;
+		expect(store.messagesByChannel[10].map((row) => row.status)).toEqual(['sent', 'failed', 'sending']);
+		receipt.reject(new Error('offline'));
+		await expect(sending).rejects.toThrow('offline');
+		expect(store.messagesByChannel[10][2]).toMatchObject({ body: 'second', clientId, status: 'failed' });
+		await store.retry(clientId);
+		expect(sendMessage.mock.calls[2]).toEqual(sendMessage.mock.calls[1]);
+		expect(store.messagesByChannel[10][2]).toMatchObject({ status: 'sent', messageId: 8 });
+		expect(store.messagesByChannel[10][2]).not.toHaveProperty('clientId');
+		expect(store.messagesByChannel[10][1]).toMatchObject({ body: 'first', status: 'failed' });
+	});
+
+	it('ignores a jump that resolves after a newer open of the same channel', async () => {
+		const page = deferred<ChatMessage[]>();
+		listMessages.mockReturnValueOnce(page.promise).mockResolvedValueOnce([msg({ messageId: 7, seq: 7 })]);
+		const store = new ChatStore();
+		const jump = store.openChannelAt(10, 1);
+		await store.openChannel(10);
+		page.resolve([msg()]);
+		await jump;
+		expect(store.focusedMessageId).toBeNull();
+		expect(store.messagesByChannel[10].map((row) => row.messageId)).toEqual([7]);
+	});
+
+	it('keeps simultaneous optimistic rows distinct and ignores stale discard actions', async () => {
+		vi.useFakeTimers();
+		sendMessage.mockResolvedValueOnce({ messageId: 7, seq: 7 }).mockResolvedValueOnce({ messageId: 8, seq: 8 });
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		const root = store.send('root');
+		const reply = store.send('reply', 1);
+		const [first, second] = store.messagesByChannel[10];
+		expect(first.messageId).not.toBe(second.messageId);
+		store.discard(first.clientId!);
+		await Promise.all([root, reply]);
+		store.discard(second.clientId!);
+		expect(store.messagesByChannel[10].map((row) => row.messageId)).toEqual([7, 8]);
+	});
+
+	it.each([
+		{}, { messageId: 0, seq: 1 }, { messageId: 1.5, seq: 1 }, { messageId: 1, seq: 0 },
+		{ messageId: 1, seq: Number.MAX_SAFE_INTEGER }, { messageId: 1, seq: '2' },
+	])('keeps the retry buffer for an invalid send receipt %j', async (receipt) => {
+		sendMessage.mockResolvedValueOnce(receipt);
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		await expect(store.send('keep me')).rejects.toMatchObject({ name: 'ChatReceiptError' });
+		expect(store.messagesByChannel[10]).toMatchObject([{ body: 'keep me', status: 'failed' }]);
+		expect(store.getReplayCursor(10)).toBe(0);
 	});
 
 	// A4a Task 13: a rate-limited (BZ196) send used to become a failed row
@@ -677,6 +741,81 @@ describe('ChatStore', () => {
 		expect(store.conversations[0].unreadCount).toBe(0); // caught up to changeSeq
 	});
 
+	it('keeps a confirmed read and clears its mention through an older conversation refresh', async () => {
+		const pending = deferred<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
+		listConversations.mockReturnValueOnce(pending.promise);
+		const store = new ChatStore();
+		store.selfUserId = 7;
+		store.conversations = [conv({ hasMention: true })];
+		const loading = store.loadConversations();
+		const read = { event: 'read', channelId: 10, messageId: null, userId: 7 };
+		await store.applyEvent({ ...read, seq: 5 });
+		expect(store.railBadge).toEqual({ count: 0, hasMention: false });
+		await store.applyEvent({ ...read, seq: 3 });
+		pending.resolve({ conversations: [conv({ hasMention: true })], attachmentsEnabled: true });
+		await loading;
+		expect(store.conversations[0]).toMatchObject({ lastReadSeq: 5, unreadCount: 0, hasMention: false });
+
+		listConversations.mockResolvedValueOnce({
+			conversations: [conv({ changeSeq: 6, lastReadSeq: 5, unreadCount: 1, hasMention: true })],
+			attachmentsEnabled: true,
+		});
+		await store.loadConversations();
+		expect(store.railBadge).toEqual({ count: 1, hasMention: true });
+	});
+
+	it('ignores invalid read sequences without displacing a valid debounced read', async () => {
+		vi.useFakeTimers();
+		Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+		markRead.mockResolvedValueOnce(undefined);
+		const store = new ChatStore();
+		store.selfUserId = 7;
+		store.activeChannelId = 10;
+		store.conversations = [conv({ hasMention: true })];
+		store.markReadDebounced(10, 5);
+		for (const seq of [0, -1, 5.5, NaN, Infinity, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
+			store.markReadDebounced(10, seq);
+			await store.applyEvent({ event: 'read', channelId: 10, messageId: null, userId: 7, seq });
+			await store.applyEvent({ event: 'member_read', channelId: 10, messageId: null, userId: 8, seq });
+		}
+		expect(store.conversations[0]).toMatchObject({ lastReadSeq: 0, unreadCount: 3, hasMention: true });
+		expect(store.peerReadSeq).toEqual({});
+		await vi.advanceTimersByTimeAsync(500);
+		expect(markRead).toHaveBeenCalledExactlyOnceWith(10, 5);
+		expect(store.railBadge).toEqual({ count: 0, hasMention: false });
+	});
+
+	it.each(['switch', 'revoke', 'late receipt', 'failure'])('does not confirm a stale or failed read (%s)', async (mode) => {
+		vi.useFakeTimers();
+		Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+		const ack = deferred<void>();
+		markRead.mockReturnValueOnce(ack.promise);
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		store.conversations = [conv({ hasMention: true })];
+		store.markReadDebounced(10, 5);
+		if (mode === 'switch') store.activeChannelId = 11;
+		if (mode === 'revoke') {
+			store.revokeChannelScope(10);
+			store.activeChannelId = 10;
+		}
+		await vi.advanceTimersByTimeAsync(500);
+		if (mode === 'switch' || mode === 'revoke') {
+			expect(markRead).not.toHaveBeenCalled();
+			return;
+		}
+		expect(markRead).toHaveBeenCalledExactlyOnceWith(10, 5);
+		if (mode === 'late receipt') {
+			store.revokeChannelScope(10);
+			store.conversations = [conv({ hasMention: true })];
+			ack.resolve();
+		} else {
+			ack.reject(new Error('offline'));
+		}
+		await flushPromises();
+		expect(store.conversations[0]).toMatchObject({ lastReadSeq: 0, unreadCount: 3, hasMention: true });
+	});
+
 	it('applyEvent(read) syncs the conversation watermark monotonically for self-attributed frames', async () => {
 		const store = new ChatStore();
 		store.selfUserId = 7;
@@ -934,6 +1073,68 @@ describe('ChatStore', () => {
 		expect(store.messagesByChannel[10][0].reactions).toEqual([]);
 	});
 
+	it.each(['prepend', 'replay'])('only rolls back the pending reaction after a %s', async (mode) => {
+		const receipt = deferred<never>();
+		toggleReaction.mockReturnValueOnce(receipt.promise);
+		const store = new ChatStore();
+		const original = msg({ messageId: 2, seq: 2 });
+		store.replaceChannelSnapshot(10, [original]);
+		const pending = store.toggleReaction(10, 2, '👍');
+		const reactions = [{ emoji: '👍', count: 2, mine: true }];
+		if (mode === 'prepend') {
+			listMessages.mockResolvedValueOnce([msg()]);
+			await store.loadOlderMessages(10, 2);
+		} else {
+			store.applyIncrementalReplay(10, replay([{ ...original, reactions }]));
+		}
+		receipt.reject(new Error('offline'));
+		await expect(pending).rejects.toThrow('offline');
+		expect(store.messagesByChannel[10].at(-1)?.reactions).toEqual(mode === 'prepend' ? [] : reactions);
+	});
+
+	it('keeps deletion redaction through an older edit receipt and stale replay', async () => {
+		const edit = deferred<{ seq: number }>();
+		editMessage.mockReturnValueOnce(edit.promise);
+		deleteMessage.mockResolvedValueOnce({ seq: 3 });
+		const store = new ChatStore();
+		const original = msg({
+			payload: { durationMs: 1200 },
+			attachments: [{ id: 1, fileNodeId: 2, filename: 'clip', contentType: 'audio/webm', sizeBytes: 20 }],
+		});
+		store.replaceChannelSnapshot(10, [original]);
+		const editing = store.editMessage(10, 1, 'late');
+		await store.deleteMessage(10, 1);
+		edit.resolve({ seq: 2 });
+		await editing;
+		store.applyIncrementalReplay(10, replay([original]));
+		expect(store.messagesByChannel[10][0]).toMatchObject({
+			seq: 3, body: '', attachments: [], payload: null, deletedAt: expect.any(String),
+		});
+	});
+
+	it.each(['edit', 'delete'])('rejects a synthetic sequence on a %s receipt without changing the row', async (mode) => {
+		const store = new ChatStore();
+		store.replaceChannelSnapshot(10, [msg()]);
+		(mode === 'edit' ? editMessage : deleteMessage).mockResolvedValueOnce({ seq: Number.MAX_SAFE_INTEGER });
+		const pending = mode === 'edit' ? store.editMessage(10, 1, 'new') : store.deleteMessage(10, 1);
+		await expect(pending).rejects.toMatchObject({ name: 'ChatReceiptError' });
+		expect(store.messagesByChannel[10]).toEqual([{ ...msg(), status: 'sent' }]);
+	});
+
+	it.each(['edit', 'delete'])('fences a late %s receipt across revocation of the same channel', async (mode) => {
+		const receipt = deferred<{ seq: number }>();
+		const store = new ChatStore();
+		store.replaceChannelSnapshot(10, [msg()]);
+		(mode === 'edit' ? editMessage : deleteMessage).mockReturnValueOnce(receipt.promise);
+		const pending = mode === 'edit' ? store.editMessage(10, 1, 'old') : store.deleteMessage(10, 1);
+		store.revokeChannelScope(10);
+		const current = msg({ body: 'current' });
+		store.replaceChannelSnapshot(10, [current]);
+		receipt.resolve({ seq: 2 });
+		await pending;
+		expect(store.messagesByChannel[10]).toEqual([{ ...current, status: 'sent' }]);
+	});
+
 	it('editMessage() updates the row body/seq/editedAt in place on success', async () => {
 		editMessage.mockResolvedValue({ seq: 9 });
 		const store = new ChatStore();
@@ -1054,6 +1255,24 @@ describe('ChatStore attachments', () => {
 
 		expect(store.pendingAttachments['10:root'][0].status).toBe('ready');
 		expect(ensureSpace).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['reset', 'revoke', 'remove'])('never starts a PUT after %s while HEAD is pending', async (mode) => {
+		const head = deferred<boolean>();
+		headChunk.mockReturnValueOnce(head.promise);
+		const store = new ChatStore();
+		store.activeChannelId = 10;
+		const [upload] = store.addAttachments(10, null, [file('pending.txt')]);
+		const sending = store.send('with file');
+		await vi.waitFor(() => expect(headChunk).toHaveBeenCalledTimes(1));
+		if (mode === 'reset') store.reset();
+		else if (mode === 'revoke') store.revokeChannelScope(10);
+		else store.removeAttachment(10, null, store.pendingAttachments['10:root'][0].clientId);
+		head.resolve(false);
+		await Promise.all([upload, sending]);
+		expect(putChunk).not.toHaveBeenCalled();
+		expect(sendMessage).not.toHaveBeenCalled();
+		expect(store.pendingAttachments).toEqual({});
 	});
 
 	it('removeAttachment cancels an in-flight multi-chunk upload (AbortSignal) — the 2nd chunk never uploads', async () => {

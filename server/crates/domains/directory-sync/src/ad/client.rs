@@ -312,7 +312,7 @@ impl AdClient {
         if cfg.subject_attribute != SUBJECT_ATTRIBUTE && cfg.subject_attribute != CONSISTENCY_GUID {
             return Err("AD immutable subject attribute is invalid".into());
         }
-        if !cfg.user_filter.is_empty() && filter::compile(&cfg.user_filter).is_none() {
+        if crate::ldap::admit_filter(&cfg.user_filter).is_err() {
             return Err("AD user filter is invalid".into());
         }
         Ok(Self {
@@ -641,6 +641,7 @@ fn immutable_subject(entry: &SearchEntry, attribute: &str) -> String {
 /// Go `userFromEntry`; `include` is false for an unparsable `uSNChanged`
 /// (logged and skipped, #183) and an unparsable `userAccountControl` is a logged fail-closed error.
 fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool), ClientError> {
+    crate::ldap::client::validate_text(entry, Some(attribute))?;
     let get = |name: &str| first_value(entry, name);
     let mut user = AdUser {
         dn: entry.dn.clone(),
@@ -715,6 +716,26 @@ pub fn known_manager_subjects(users: &mut [AdUser]) -> (HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_guid_does_not_mask_undecodable_ad_fields() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let (user, include) = user_from_entry(&entry, SUBJECT_ATTRIBUTE).unwrap();
+        assert!(include);
+        assert_eq!(user.object_guid, "ffffffff-ffff-ffff-ffff-ffffffffffff");
+        for name in ["UserAccountControl", "uSNChanged", "proxyAddresses"] {
+            entry.bin_attrs.insert(name.into(), vec![vec![0xff]]);
+            assert!(matches!(
+                user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+                Err(ClientError::Search(_))
+            ));
+            entry.bin_attrs.remove(name);
+        }
+    }
 
     #[test]
     fn sscanf_matches_go() {

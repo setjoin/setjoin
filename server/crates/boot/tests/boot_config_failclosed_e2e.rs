@@ -121,6 +121,10 @@ fn legacy_edge_validation_does_not_require_stage_b_dsns() {
 
 #[test]
 fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
+    assert_eq!(
+        config(&[("DB_DSN", " \t ")]).validate_credentials(false),
+        Err("DB_DSN is required".into())
+    );
     let host = config(&[("DB_DSN", APP)]);
     for key in ["db.direct_dsn", "db.worker_dsn", "db.owner_dsn"] {
         assert_eq!(host.string(key), "");
@@ -152,6 +156,42 @@ fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
         owner_only.validate_runtime_dsns(),
         Err("DB_OWNER_DSN must be absent from runtime units")
     );
+}
+
+#[test]
+fn yaml_cannot_publish_a_second_value_for_a_validated_setting() {
+    let settings = [
+        ("DB_DSN".into(), APP.into()),
+        ("TLS_KEY".into(), "key".into()),
+    ];
+    for yaml in [
+        "db_dsn: ''",
+        "db_owner_dsn: null",
+        "db:\n  worker:\n    dsn: other",
+        "DB:\n  DIRECT_DSN: other",
+        "tls:\n  key_file: other",
+    ] {
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &settings).err().as_deref(),
+            Some("ambiguous startup environment setting")
+        );
+    }
+    let host = HostConfig::parse_ordered("db:\n  dsn: original", &settings).unwrap();
+    assert_eq!(host.explicit("db.dsn").as_deref(), Some(APP));
+}
+
+#[test]
+fn invalid_environment_entries_fail_before_installation() {
+    for yaml in [
+        "'invalid=name': value",
+        r#""invalid\0name": value"#,
+        r#"hostname: "invalid\0value""#,
+    ] {
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &[]).err().as_deref(),
+            Some("invalid startup environment name or value")
+        );
+    }
 }
 
 // Re-execute just this test so parallel tests never share a changed environment.
@@ -210,6 +250,58 @@ async fn invalid_runtime_settings_refuse_before_io_without_echoing_input() {
         assert!(output.status.success(), "child failed for {name}");
         let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(event, serde_json::json!({"level":"ERROR","msg":expected}));
+    }
+}
+
+#[tokio::test]
+async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "legacy_bare_boot_requires_absent_or_empty_request_dsn";
+    const INVALID: &str = "runtime database settings must be valid UTF-8";
+    if let Ok(case) = std::env::var(CHILD) {
+        let result = run_for_subsystems(Subsystems::parse("workers").unwrap(), true).await;
+        if case == "bare" {
+            assert!(result.is_ok());
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code, 1);
+            assert_eq!(err.message, INVALID);
+        }
+        return;
+    }
+    for case in [
+        "absent",
+        "empty",
+        "DB_DSN",
+        "DB_WORKER_DSN",
+        "DB_OWNER_DSN",
+        "DB_ENCRYPTION_KEY",
+        "AUDIT_HMAC_KEY",
+    ] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", NAME, "--nocapture"]).env_clear();
+        let bare = matches!(case, "absent" | "empty");
+        if bare {
+            child.env(CHILD, "bare");
+            if case == "empty" {
+                child.env("DB_DSN", "");
+            }
+        } else {
+            child
+                .env(CHILD, "refuse")
+                .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+                .env(case, OsString::from_vec(vec![0xff]));
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "child failed for {case}");
+        if bare {
+            assert!(output.stderr.is_empty());
+        } else {
+            let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+        }
     }
 }
 

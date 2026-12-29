@@ -27,7 +27,7 @@ pub fn problem_of(error: &Rejection<StatementFailure>) -> Option<Problem> {
     }
     let v: serde_json::Value = serde_json::from_str(&e.message).ok()?;
     Some(Problem {
-        status: v["status"].as_u64()? as u16,
+        status: super::problem_status(&v["status"])?,
         detail: v["detail"].as_str()?.to_owned(),
     })
 }

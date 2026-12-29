@@ -268,6 +268,16 @@ mod tests {
             NormalizedQuery::parse("abc\0def"),
             Err(QueryValidationError::ControlCharacter)
         );
+        for control in '\u{7f}'..='\u{9f}' {
+            assert_eq!(
+                NormalizedQuery::parse(&format!("abc{control}def")),
+                Err(QueryValidationError::ControlCharacter)
+            );
+        }
+        assert_eq!(
+            NormalizedQuery::parse("abc\tdef\n").map(|q| q.terms().to_vec()),
+            Ok(vec!["abc".to_owned(), "def".to_owned()])
+        );
     }
 
     #[test]
@@ -383,6 +393,45 @@ mod tests {
                 "punctuation query {punct:?} must fail closed (0 hits), got {:?}",
                 batch.keys
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_epoch_or_generation_preserves_the_published_index() {
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        let docs = std::slice::from_ref(&doc);
+        for max_epoch in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let cfg = SearchConfig {
+                tier2_enabled: true,
+                index_dir: dir.path().to_owned(),
+                ..SearchConfig::default()
+            };
+            let engine = TantivySearchEngine::open_or_degraded(cfg.clone());
+            let manifest = if max_epoch {
+                let mut staging = engine.begin_rebuild_at_min_epoch(u64::MAX).expect("stage");
+                staging.add_batch(docs).expect("add");
+                engine.commit_rebuild(staging, None).expect("publish")
+            } else {
+                let manifest = engine.rebuild_epoch(docs, u64::MAX, None).expect("publish");
+                assert!(matches!(
+                    engine.delete_batch(std::slice::from_ref(&doc.key)).await,
+                    Err(SearchError::Unavailable(_))
+                ));
+                manifest
+            };
+            assert!(matches!(
+                engine.rebuild_epoch(&[], 0, None),
+                Err(SearchError::Unavailable(_))
+            ));
+            let staging = engine.begin_rebuild().expect("stage");
+            assert!(matches!(
+                engine.commit_rebuild(staging, None),
+                Err(SearchError::Unavailable(_))
+            ));
+            let reopened = TantivySearchEngine::open_or_degraded(cfg);
+            assert_eq!(reopened.current_manifest(), Some(manifest));
+            assert!(reopened.contains_doc_key(&doc.key).expect("original key"));
         }
     }
 
@@ -888,6 +937,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overfetch_rejects_oversized_batches_and_bounds_fallback_pages() {
+        let engine = Tier1PgSearchEngine::new(
+            PgSearchCapabilities::default(),
+            Arc::new(|query: &CandidateQuery| {
+                let count = query.effective_limit() + 1;
+                Box::pin(async move {
+                    let key = DocumentKey::Mail {
+                        mailbox_id: 4,
+                        id: 1,
+                        received_at: Timestamp::UNIX_EPOCH,
+                    };
+                    Ok(CandidateBatch {
+                        keys: vec![key; count],
+                        generation: 1,
+                        continuation: None,
+                        tier: SearchTier::Tier2Tantivy,
+                        degraded: false,
+                    })
+                })
+            }),
+        );
+        let mut query = mail_query(4, "invoice");
+        for metadata_only in [false, true] {
+            query.metadata_only = metadata_only;
+            let page = execute_overfetch_page(
+                &engine,
+                &query,
+                2,
+                |_| async { Ok(vec![99]) },
+                || async { Ok(vec![1, 2, 3]) },
+            )
+            .await
+            .expect("bounded fallback");
+            assert_eq!(page.items, [1, 2]);
+            assert_eq!(page.tier, SearchTier::Tier1Pg);
+            assert_eq!(page.degraded, !metadata_only);
+            assert_eq!(page.inspected_candidates, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn overfetch_pagination_caps_total_candidates_and_falls_back() {
         assert_eq!(overfetch_limit(10), 64);
         assert_eq!(overfetch_limit(50), 150);
@@ -1163,6 +1253,20 @@ mod tests {
         .is_ok());
 
         // Outside ±30s replay window -> rejected
+        for (clock, timestamp) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN)] {
+            assert_eq!(
+                verify_rpc_request(
+                    secret,
+                    "POST",
+                    INTERNAL_SEARCH_CANDIDATES_PATH,
+                    Some(&timestamp.to_string()),
+                    None,
+                    body,
+                    clock,
+                ),
+                Err(RpcAuthError::TimestampOutOfWindow)
+            );
+        }
         assert_eq!(
             verify_rpc_request(
                 secret,

@@ -109,14 +109,7 @@ impl<'a> AuthResultsSpoofGuard<'a> {
         let mut methods_left = self.policy.max_methods;
         for (local, fields) in [(true, headers.local), (false, headers.before_ingress)] {
             for &body in fields {
-                // Validate even ignored comments, quoted pairs and stripped fields.
-                if !body.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
-                    return Err(Denial::InvalidHeader);
-                }
-                let mut parser = Parser {
-                    rest: body,
-                    max_depth: self.policy.max_comment_depth,
-                };
+                let mut parser = Parser::new(body, self.policy.max_comment_depth)?;
                 let id = parser.service()?;
                 if seen.iter().any(|other| id.eq_ignore_ascii_case(other)) {
                     return Err(Denial::DuplicateAuthservId);
@@ -158,12 +151,29 @@ fn valid_id(id: &str) -> bool {
             .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
+/// Check the RFC 8601 payload after the ARC instance tag. ARC can carry
+/// a pass, but only the independent chain verifier can attest to it.
+pub(super) fn validate_arc_payload(body: &str) -> Result<(), Denial> {
+    let mut parser = Parser::new(body, MAX_COMMENT_DEPTH)?;
+    parser.service()?;
+    let mut methods_left = MAX_METHODS;
+    parser.results(&mut methods_left, true)
+}
+
 struct Parser<'a> {
     rest: &'a str,
     max_depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn new(rest: &'a str, max_depth: usize) -> Result<Self, Denial> {
+        // Validate even ignored comments, quoted pairs and stripped fields.
+        if !rest.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
+            return Err(Denial::InvalidHeader);
+        }
+        Ok(Self { rest, max_depth })
+    }
+
     fn consume(&mut self, ch: char) -> bool {
         if let Some(tail) = self.rest.strip_prefix(ch) {
             self.rest = tail;
@@ -256,7 +266,7 @@ impl<'a> Parser<'a> {
         Ok(id)
     }
 
-    fn results(&mut self, methods_left: &mut usize, local: bool) -> Result<(), Denial> {
+    fn results(&mut self, methods_left: &mut usize, allow_pass: bool) -> Result<(), Denial> {
         let mut first = true;
         loop {
             let method = self.keyword()?;
@@ -280,7 +290,7 @@ impl<'a> Parser<'a> {
             }
             self.required('=')?;
             let result = self.keyword()?;
-            if !local
+            if !allow_pass
                 && result.eq_ignore_ascii_case("pass")
                 && ["dmarc", "spf", "dkim", "arc"]
                     .iter()

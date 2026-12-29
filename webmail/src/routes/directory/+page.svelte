@@ -39,7 +39,13 @@
 			if (!current()) return;
 			setDirectoryAccountId('-1');
 			const list = await directoryTree();
-			if (current()) nodes = validDepartments(list);
+			if (!current()) return;
+			if (!Array.isArray(list)) {
+				failed = true;
+				return;
+			}
+			nodes = validDepartments(list);
+			failed = list.length > 0 && nodes.length === 0;
 		} catch {
 			if (current()) failed = true;
 		} finally {

@@ -7,6 +7,7 @@
 	import { validateErpShell, type ErpRole, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
 	import { Button } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
+	import { ownData, routeEnabled } from '../ownData';
 
 	// Forward the originating V030 session's signal and abort it on revocation.
 	// The reducer methods alone cannot withdraw an already displayed preview.
@@ -41,11 +42,6 @@
 		};
 	}
 
-	function ownData<T extends object, K extends keyof T>(source: T, key: K): T[K] | undefined {
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.hasOwn(desc, 'value') ? desc.value : undefined;
-	}
-
 	// Copy only the fields used by the gate so a later role check cannot invoke a getter.
 	function ownFields<T extends object, K extends keyof T>(source: T | undefined, ...keys: K[]) {
 		if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
@@ -59,7 +55,7 @@
 	}
 
 	function ownSnapshot(snapshot: ErpShellSnapshot): ErpShellSnapshot | null {
-		if (ownData(snapshot, 'enabled') !== true) return null;
+		if (!routeEnabled(snapshot)) return null;
 		const scope = ['tenantId', 'companyId', 'subjectId'] as const;
 		const session = ownFields(ownData(snapshot, 'session'), ...scope, 'companyName', 'guest');
 		const asOf = ownData(snapshot, 'asOf');
@@ -77,7 +73,7 @@
 
 	let { data }: Props = $props();
 	const input = $derived.by(() => {
-		if (!data || ownData(data, 'enabled') !== true) return null;
+		if (!data || !routeEnabled(data)) return null;
 		const client = ownData(data, 'liveClient');
 		const snapshot = ownData(data, 'snapshot');
 		// An inherited field or accessor must not select a different preview mode.

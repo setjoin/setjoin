@@ -15,29 +15,37 @@
 
 	let { pages, selectedId, onSelect, onCommand }: Props = $props();
 	const labels = $derived(pdfLabels[$locale]);
+	const tabStopId = $derived(pages.some((page) => page.id === selectedId) ? selectedId : pages[0]?.id);
 	const hintId = $props.id();
 	let rail: HTMLOListElement;
 
-	function handleKey(event: KeyboardEvent, index: number) {
+	function handleKey(event: KeyboardEvent, id: string) {
 		if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
 			event.altKey || event.ctrlKey || event.metaKey) return;
 		const { key, shiftKey } = event;
 		const button = event.currentTarget;
 		if (!(button instanceof HTMLButtonElement)) return;
+		// A previous move can change the order before the keyed DOM updates.
+		const index = pages.findIndex((page) => page.id === id);
+		if (index < 0) return;
 
 		if (key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight') {
 			event.preventDefault();
 			const step = key === 'ArrowUp' || key === 'ArrowLeft' ? -1 : 1;
 			const next = pages[index + step];
 			if (!next) return;
+			const targetId = shiftKey ? id : next.id;
 			if (shiftKey) {
 				onCommand(step === -1 ? 'moveEarlier' : 'moveLater', index);
-				// Keyed DOM moves can drop focus in browsers that reinsert the button.
-				void tick().then(() => button.focus());
 			} else {
 				onSelect(next.id);
-				rail.querySelectorAll('button')[index + step]?.focus();
 			}
+			// Reinsertion can drop focus to the body. Respect a newer selection or focus change.
+			void tick().then(() => {
+				if (!button.isConnected || selectedId !== targetId) return;
+				if (document.activeElement !== button && document.activeElement !== document.body) return;
+				rail.querySelector<HTMLButtonElement>('button[aria-current="page"]')?.focus();
+			});
 		} else if (key === 'Delete' || key.toLowerCase() === 'r') {
 			event.preventDefault();
 			if (!event.repeat) onCommand(key === 'Delete' ? 'toggleDelete' : 'rotate', index);
@@ -55,9 +63,9 @@
 					aria-current={selectedId === page.id ? 'page' : undefined}
 					aria-describedby={hintId}
 					aria-keyshortcuts="Shift+ArrowUp Shift+ArrowDown R Delete"
-					tabindex={selectedId === page.id ? 0 : -1}
+					tabindex={tabStopId === page.id ? 0 : -1}
 					onclick={() => onSelect(page.id)}
-					onkeydown={(event) => handleKey(event, index)}
+					onkeydown={(event) => handleKey(event, page.id)}
 				>
 					<span class="position" aria-hidden="true">{index + 1}</span>
 					<span class="thumbnail" aria-hidden="true" class:deleted={page.deleted}

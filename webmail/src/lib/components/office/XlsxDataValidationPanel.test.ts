@@ -158,7 +158,7 @@ describe('validation rule editor', () => {
 		expect(within(field('Rule type')).getAllByRole('option')).toHaveLength(7);
 		expect(within(field('Operator')).getAllByRole('option')).toHaveLength(8);
 		expect(within(field('Error style')).getAllByRole('option')).toHaveLength(3);
-		for (const range of ['', 'A0', 'XFE1', 'A1048577', 'A2:A1', 'C1:A1', 'A1:B1:C1', 'Sheet2!A1']) {
+		for (const range of ['', 'A0', 'ß1', '$ı$2', 'XFE1', 'A1048577', 'A2:A1', 'C1:A1', 'A1:B1:C1', 'Sheet2!A1']) {
 			await input('Applies to', range);
 			await invalid('Applies to', /cell or range/);
 		}

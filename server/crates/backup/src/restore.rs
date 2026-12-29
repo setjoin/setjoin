@@ -44,7 +44,11 @@ pub struct Index {
 
 /// Go's `VerifyEmbeddedManifest`.
 pub fn verify_embedded(index: &Index) -> Result<(), String> {
-    if index.schema_version == 0 && index.signature.is_empty() {
+    if index.schema_version == 0
+        && index.signature.is_empty()
+        && index.signing_public_key.is_empty()
+        && index.signing_key_id.is_empty()
+    {
         return Ok(()); // legacy backup
     }
     if index.schema_version != 1
@@ -87,10 +91,15 @@ pub async fn download_manifest(backup: &Store) -> Result<Index, String> {
 
 #[derive(Deserialize)]
 struct ConfigEntry {
-    #[serde(default)]
     value: String,
-    #[serde(default)]
     encrypted: bool,
+}
+
+fn parse_config(data: &[u8]) -> Result<BTreeMap<String, ConfigEntry>, String> {
+    // Check the original entries before a map can collapse duplicate keys.
+    serde_json::from_slice::<crate::recovery::UniqueConfig>(data)
+        .map_err(|_| "parse config.json: invalid protected configuration")?;
+    serde_json::from_slice(data).map_err(|e| format!("parse config.json: {e}"))
 }
 
 /// Apply only reducer-classified safe configuration; returns how many keys were safe.
@@ -99,14 +108,13 @@ pub async fn restore_config(pool: &WorkerPool, backup: &Store) -> Result<i64, St
         .get("config.json", MAX_METADATA_BYTES)
         .await
         .map_err(|e| format!("download config.json: {e}"))?;
-    let config: BTreeMap<String, ConfigEntry> =
-        serde_json::from_slice(&data).map_err(|e| format!("parse config.json: {e}"))?;
     let manifest = download_manifest(backup)
         .await
         .map_err(|e| format!("config restore requires a verifiable backup manifest: {e}"))?;
     if manifest.config_size_bytes != data.len() as i64 || manifest.config_sha256 != digest(&data) {
         return Err("config.json does not match the signed backup manifest".into());
     }
+    let config = parse_config(&data)?;
     let mut tx = pool
         .begin_read_write()
         .await
@@ -264,7 +272,7 @@ pub fn primary_key_for_hash(hash: &str, recorded: Option<&str>) -> Result<String
         ));
     }
     let prefixed = format!("blobs/{hash}");
-    match recorded.map(str::trim).filter(|s| !s.is_empty()) {
+    match recorded {
         None => Ok(prefixed),
         Some(k) if k == hash => Ok(hash.to_owned()),
         Some(k) if k == prefixed => Ok(prefixed),
@@ -280,6 +288,9 @@ pub async fn restore_from_manifest(
     backup: &Store,
     manifest: &Index,
 ) -> (i64, Vec<String>) {
+    if let Err(err) = verify_embedded(manifest) {
+        return (0, vec![err]);
+    }
     let m = &manifest.blob_manifest;
     if m.count != m.hashes.len() as i64 || manifest.blob_count != m.hashes.len() as i64 {
         return (
@@ -287,6 +298,10 @@ pub async fn restore_from_manifest(
             vec!["backup manifest blob counts do not match the hash inventory".into()],
         );
     }
+    if m.total_size < 0 || manifest.blob_total_size_bytes != m.total_size {
+        return (0, vec!["backup manifest blob byte totals disagree".into()]);
+    }
+    let mut remaining = m.total_size as u64;
     let mut errors = Vec::new();
     let mut missing: Vec<(String, String)> = Vec::new();
     let mut seen = HashSet::new();
@@ -308,19 +323,27 @@ pub async fn restore_from_manifest(
                 continue;
             }
         };
-        let present = match primary.head(&primary_key).await {
-            Ok(size) => verify_digest_at(primary, &primary_key, h, size)
+        if let Ok(size) = primary.head(&primary_key).await {
+            if verify_digest_at(primary, &primary_key, h, size)
                 .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        if !present {
-            missing.push((h.clone(), primary_key));
+                .is_ok()
+            {
+                let Some(rest) = remaining.checked_sub(size) else {
+                    return (0, vec!["backup manifest blob size mismatch".into()]);
+                };
+                remaining = rest;
+                continue;
+            }
         }
+        missing.push((h.clone(), primary_key));
     }
-    let (restored, more) = restore_missing_blobs_with_keys(primary, backup, &missing).await;
-    errors.extend(more);
-    (restored, errors)
+    if m.primary_keys.keys().any(|hash| !seen.contains(hash)) {
+        errors.push("backup manifest primary key outside the hash inventory".into());
+    }
+    if !errors.is_empty() {
+        return (0, errors);
+    }
+    restore_checked(primary, backup, &missing, Some(remaining)).await
 }
 
 pub async fn restore_missing_blobs(
@@ -342,7 +365,16 @@ pub async fn restore_missing_blobs_with_keys(
     backup: &Store,
     items: &[(String, String)],
 ) -> (i64, Vec<String>) {
-    let mut restored = 0;
+    restore_checked(primary, backup, items, None).await
+}
+
+async fn restore_checked(
+    primary: &Store,
+    backup: &Store,
+    items: &[(String, String)],
+    mut remaining: Option<u64>,
+) -> (i64, Vec<String>) {
+    let mut verified = Vec::new();
     let mut errors = Vec::new();
     for (hash, requested_key) in items {
         let primary_key = match primary_key_for_hash(hash, Some(requested_key.as_str())) {
@@ -364,6 +396,23 @@ pub async fn restore_missing_blobs_with_keys(
             errors.push(format!("blob {hash}: backup verification: {e}"));
             continue;
         }
+        if let Some(bytes) = remaining {
+            let Some(rest) = bytes.checked_sub(size) else {
+                return (0, vec!["backup manifest blob size mismatch".into()]);
+            };
+            remaining = Some(rest);
+        }
+        verified.push((hash, primary_key, size));
+    }
+    if !errors.is_empty() {
+        return (0, errors);
+    }
+    if remaining.is_some_and(|bytes| bytes != 0) {
+        return (0, vec!["backup manifest blob size mismatch".into()]);
+    }
+    let mut restored = 0;
+    for (hash, primary_key, size) in verified {
+        let backup_key = format!("blobs/{hash}");
         if let Err(e) = primary
             .copy_from_key(backup, &backup_key, &primary_key, size)
             .await
@@ -394,6 +443,27 @@ async fn verify_digest_at(store: &Store, key: &str, hash: &str, size: u64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_requires_unambiguous_protected_configuration() -> Result<(), String> {
+        let valid = br#"{
+            "a":{"value":"1","encrypted":false},
+            "b":{"value":"\"text\"","encrypted":true}
+        }"#;
+        let config = parse_config(valid)?;
+        assert!(!config["a"].encrypted);
+        assert!(config["b"].encrypted);
+        assert_eq!(config["b"].value, r#""text""#);
+        for invalid in [
+            r#"{"a":{"value":"1"}}"#,
+            r#"{"a":{"value":"null","encrypted":true}}"#,
+            r#"{"a":{"value":"{}","encrypted":true}}"#,
+            r#"{"a":{"value":"1","encrypted":false},"a":{"value":"2","encrypted":false}}"#,
+        ] {
+            assert!(parse_config(invalid.as_bytes()).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn restore_round_trip_preserves_bare_and_prefixed_key_layouts() {

@@ -1,3 +1,5 @@
+import { SvelteMap } from 'svelte/reactivity';
+
 const kinds = ['file', 'folder', 'recording', 'transcript'] as const;
 export type SearchKind = (typeof kinds)[number];
 
@@ -50,8 +52,12 @@ function itemKey(ref: SearchRef): string | null {
 	return `${ref.kind}:${ref.id}`;
 }
 
-function permitted<T extends object>(decision: T, field: keyof T): boolean {
-	return Object.hasOwn(decision, field) && decision[field] === true;
+function hasOwnRef(ref: SearchRef): boolean {
+	return Object.hasOwn(ref, 'kind') && Object.hasOwn(ref, 'id') && Object.hasOwn(ref, 'version');
+}
+
+function own<T extends object, K extends keyof T>(record: T, field: K): T[K] | undefined {
+	return Object.hasOwn(record, field) ? record[field] : undefined;
 }
 
 /**
@@ -64,32 +70,37 @@ export function projectScopedFacets(
 	page: SearchPage,
 	acl?: SearchAclSnapshot | null,
 ): ScopedResults {
-	if (!validKey(scopeKey) || !acl || acl.scopeKey !== scopeKey || !permitted(acl, 'canSearch')
-		|| page.scopeKey !== scopeKey || !Array.isArray(acl.grants) || !Array.isArray(page.hits)) {
+	if (!validKey(scopeKey) || !acl || own(acl, 'scopeKey') !== scopeKey || own(acl, 'canSearch') !== true
+		|| !page || own(page, 'scopeKey') !== scopeKey) {
 		return { rows: [], facets: [] };
 	}
+	const decisions = own(acl, 'grants');
+	if (!Array.isArray(decisions)) return { rows: [], facets: [] };
+	const hits = own(page, 'hits');
+	if (!Array.isArray(hits)) return { rows: [], facets: [] };
 
 	// A conflicting decision must never be resolved by grant order.
-	const grants = new Map<string, SearchGrant | null>();
-	for (const grant of acl.grants) {
+	const grants = new SvelteMap<string, SearchGrant | null>();
+	for (const grant of decisions) {
 		const key = itemKey(grant);
-		if (key) grants.set(key, grants.has(key) ? null : grant);
+		if (key) grants.set(key, grants.has(key) || !hasOwnRef(grant) ? null : grant);
 	}
 
 	const rows: VisibleHit[] = [];
-	const counts = new Map<SearchKind, number>();
-	for (const hit of page.hits) {
+	const counts = new SvelteMap<SearchKind, number>();
+	for (const hit of hits) {
 		const key = itemKey(hit);
-		if (!key) continue;
+		if (!key || !hasOwnRef(hit)) continue;
 		const grant = grants.get(key);
-		if (!grant || !permitted(grant, 'canReadTitle') || !validKey(grant.version) || grant.version !== hit.version) continue;
-		if (typeof hit.title !== 'string' || !hit.title.trim()) continue;
+		if (!grant || own(grant, 'canReadTitle') !== true || !validKey(grant.version) || grant.version !== hit.version) continue;
+		const title = own(hit, 'title');
+		if (typeof title !== 'string' || !title.trim()) continue;
 
 		// Consume each grant once. Never copy raw hits, counts or denied fields.
 		grants.delete(key);
-		const snippet = permitted(grant, 'canReadSnippet') && hit.kind !== 'folder' ? hit.snippet : undefined;
+		const snippet = own(grant, 'canReadSnippet') === true && hit.kind !== 'folder' ? own(hit, 'snippet') : undefined;
 		rows.push({
-			key, kind: hit.kind, title: hit.title,
+			key, kind: hit.kind, title,
 			...(typeof snippet === 'string' && snippet.trim() ? { snippet } : {}),
 		});
 		counts.set(hit.kind, (counts.get(hit.kind) ?? 0) + 1);

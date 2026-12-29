@@ -74,7 +74,7 @@
 				if (floorId && floor.id !== floorId) continue;
 				const location = `${site.name} · ${floor.name}`;
 				for (const room of floor.rooms) {
-					if (room.capacity < capacity) continue;
+					if (!Number.isSafeInteger(room.capacity) || room.capacity < capacity) continue;
 					if (!required.every((feature) => room.equipment.includes(feature))) continue;
 					if (term && !normalize(`${room.name} ${location}`).toLowerCase().includes(term)) continue;
 					matches.push({ room, location });

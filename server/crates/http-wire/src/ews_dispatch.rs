@@ -580,10 +580,26 @@ mod read {
             return false;
         }
         let payload = state.trim_end_matches('=');
-        state.len() - payload.len() <= 2
-            && payload
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        // XML Schema base64Binary requires zero unused bits in the last sextet.
+        let padding = state.len() - payload.len();
+        if padding != 0 {
+            const ALPHABET: &str =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let Some(last) = payload.chars().next_back().and_then(|c| ALPHABET.find(c)) else {
+                return false;
+            };
+            let mask = match padding {
+                1 => 0b11,
+                2 => 0b1111,
+                _ => return false,
+            };
+            if last & mask != 0 {
+                return false;
+            }
+        }
+        payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
     }
 
     pub(super) fn decode(body: &[u8], op: Operation) -> Result<Request<'_>, Error> {
@@ -1133,6 +1149,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn item_sync_requires_zero_base64_padding_bits_in_both_directions() {
+        let xml = envelope("", SYNC);
+        let call = route(&xml).unwrap();
+        for (canonical, alias) in [("YQ==", "YR=="), ("YWI=", "YWJ=")] {
+            let response = |state| {
+                call.encode_response(Response::SyncFolderItems {
+                    changes: &[],
+                    sync_state: state,
+                    includes_last: true,
+                })
+            };
+            assert!(route(&xml.replace("YWJj", canonical)).is_ok());
+            assert!(response(canonical).is_ok());
+            assert_eq!(
+                route(&xml.replace("YWJj", alias)).err(),
+                Some(Error::InvalidReadRequest)
+            );
+            assert_eq!(response(alias), Err(Error::InvalidReadResponse));
+        }
     }
 
     #[test]

@@ -211,6 +211,51 @@ async fn copy_resolves_uid_modes_independently_and_allows_self_copy() {
 }
 
 #[tokio::test]
+async fn move_reports_the_uid_visible_after_selecting_the_destination() {
+    run_case("imap-move-uid-modes", async |owner, client, _| {
+        // Only Project falls back to message UIDs. Its live message and
+        // Inbox's UID 3 share message UID 17 across different folders.
+        owner
+            .batch_execute(
+                "UPDATE messages SET imap_uid = 17 \
+                   WHERE mailbox_id = 9345021 AND id IN (9345101,9345109); \
+                 UPDATE tags SET imap_uid_next = 41 WHERE mailbox_id = 9345021 AND name = 'Project'; \
+                 INSERT INTO imap_membership_uid_ledger(tag_id,imap_uid,message_id,received_at,active) \
+                   SELECT id,40,9345199,now(),true FROM tags \
+                   WHERE mailbox_id = 9345021 AND name = 'Project'",
+            )
+            .await
+            .unwrap();
+        inbox(client).await;
+        client.send("x UID MOVE 3 Project\r\n").await;
+        client.expect("ambiguous UID", "x NO MOVE failed").await;
+        client.send("v UID FETCH 3 UID\r\n").await;
+        client.expect("source retained", "* 1 FETCH (UID 3)").await;
+        client.expect("fetch", "v OK FETCH completed").await;
+        client.send("s SELECT Project\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client
+            .expect_all("Project", peer::selected("s", false, 2, 4444, 41))
+            .await;
+        client.send("m UID MOVE 17 Empty\r\n").await;
+        client
+            .expect("mapping", "* OK [COPYUID 6666 17 1] MOVE completed")
+            .await;
+        client.expect("source", "* 2 EXPUNGE").await;
+        client.expect("move", "m OK MOVE completed").await;
+        client.send("d SELECT Empty\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client
+            .expect_all("Empty", peer::selected("d", false, 1, 6666, 2))
+            .await;
+        client.send("f UID FETCH 1 UID\r\n").await;
+        client.expect("addressable", "* 1 FETCH (UID 1)").await;
+        client.expect("fetch", "f OK FETCH completed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn quota_failure_rolls_back_the_whole_copy_without_copyuid() {
     run_case("imap-copy-quota", async |owner, client, _| {
         owner
@@ -271,6 +316,15 @@ async fn invalid_last_destination_uid_never_publishes_a_partial_copy() {
         client.expect("UID overflow", "a NO COPY failed").await;
         client.send("u UID COPY 3 Empty\r\n").await;
         client.expect("UIDNEXT overflow", "u NO COPY failed").await;
+        client.send("m UID MOVE 3 Empty\r\n").await;
+        client.expect("no removal", "m NO MOVE failed").await;
+        client.send("f UID FETCH 3 UID\r\n").await;
+        client.expect("source retained", "* 1 FETCH (UID 3)").await;
+        client.expect("fetch", "f OK FETCH completed").await;
+        client.send("p APPEND Empty {1}\r\n").await;
+        client.expect("literal", "+ Ready for literal data").await;
+        client.send("x\r\n").await;
+        client.expect("no APPENDUID", "p NO APPEND failed").await;
         client.send("b SELECT Empty\r\n").await;
         client.expect("switch", peer::CLOSED).await;
         client

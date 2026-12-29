@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import { buildCompanyHeaders, validateTenantId } from '$lib/api/erp/shared-types';
 import {
 	matchesApproval, stockSnapshot, validateCycleCount,
@@ -33,7 +34,7 @@ const access = { revoked: false, activeCompanyId: scope.companyId, identityKey: 
 const count: CycleCount = {
 	companyId: scope.companyId, identityKey: access.identityKey, countId: 'CC-8',
 	warehouse: 'WH-1', bin: tape.bin, sku: tape.sku, expected: 12,
-	asOf: new Date(warehouse.asOfMs).toISOString()
+	asOf: new SvelteDate(warehouse.asOfMs).toISOString()
 };
 const work: WorkOrder = {
 	reference: 'WO-8', productId: 'Kit', quantity: 2,

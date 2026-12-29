@@ -1,7 +1,7 @@
 //! Folder hierarchy and status, mutable folder operations and the
 //! selected mailbox's purge and close behavior (#345).
 use crate::hierarchy::{escape, mailbox_name, Tree};
-use crate::messages::failure;
+use crate::messages::{failure, valid_uid};
 use crate::session::{split_args, Session};
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, Rejection, StatementFailure, Type};
 use std::{
@@ -127,8 +127,12 @@ impl Session {
             let value = match item.as_str() {
                 "MESSAGES" => snap.total,
                 "UNSEEN" => snap.unread,
-                "UIDVALIDITY" => snap.uid_validity,
-                "UIDNEXT" => snap.next_uid,
+                "UIDVALIDITY" if valid_uid(snap.uid_validity) => snap.uid_validity,
+                "UIDNEXT" if valid_uid(snap.next_uid) => snap.next_uid,
+                "UIDVALIDITY" | "UIDNEXT" => {
+                    self.reply(tag, "NO Server error");
+                    return;
+                }
                 "HIGHESTMODSEQ" => snap.highest_modseq,
                 _ => {
                     self.reply(tag, "BAD Unknown STATUS item");

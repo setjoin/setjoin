@@ -5,9 +5,11 @@ import {
 	browseChannels,
 	createChannel,
 	joinChannel,
+	listMessages,
 	listMembers,
 	openDM,
 	openFederatedDM,
+	readChatPage,
 	sinceMessages,
 	type ChatMessage,
 } from './api';
@@ -73,6 +75,33 @@ describe('chat replay cursor', () => {
 		await expect(request()).rejects.toMatchObject({ status: 409, code: 'cannotCalculateChanges' });
 		await expect(request()).rejects.toMatchObject({ status: 409, code: 'busy' });
 		await expect(request()).rejects.toMatchObject({ status: 409, code: '' });
+	});
+
+	it.each([
+		{ channelId: 11 }, { messageId: 6 }, { messageId: -1 }, { messageId: 0.5 },
+		{ seq: 0 }, { seq: Number.MAX_SAFE_INTEGER },
+	])('rejects an entire channel page with a mismatched or invalid row %j', async (overrides) => {
+		const rows = [message(6), { ...message(7), ...overrides }];
+		vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => Response.json(rows, { headers: {
+			'X-Setjoin-Chat-More': '0', 'X-Setjoin-Chat-Cursor': '7',
+		} })));
+		await expect(listMessages(10)).rejects.toThrow('Invalid chat message page');
+		await expect(sinceMessages(10, 5)).rejects.toThrow('Invalid chat message page');
+		await expect(readChatPage(10, 5, { maxRecords: 2, maxBytes: 4096 })).rejects.toThrow('Invalid chat message page');
+	});
+
+	it.each(['', '1e3', '0x10', String(Number.MAX_SAFE_INTEGER)])('rejects malformed bounded cursors (%s)', async (cursor) => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json([], { headers: {
+			'X-Setjoin-Chat-More': '0', 'X-Setjoin-Chat-Cursor': cursor,
+		} })));
+		await expect(readChatPage(10, null, { maxRecords: 1, maxBytes: 4096 })).rejects.toThrow();
+	});
+
+	it('rejects an empty continuation that asks for the same page again', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json([], { headers: {
+			'X-Setjoin-Chat-More': '1', 'X-Setjoin-Chat-Cursor': '5',
+		} })));
+		await expect(sinceMessages(10, 5, undefined, { maxRecords: 1, maxBytes: 4096 })).rejects.toThrow('cursor');
 	});
 
 	it('falls back monotonically to the largest safe row cursor when an older gateway omits the header', async () => {

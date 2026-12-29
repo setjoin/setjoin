@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import DirectoryPage from './+page.svelte';
+import OrgChart from '$lib/components/OrgChart.svelte';
 import type { DirectoryNode } from '$lib/stores/directory';
 
 const NODES: DirectoryNode[] = [
@@ -19,7 +20,7 @@ vi.mock('$lib/stores/directory', () => ({
 	directoryMembers: (...a: unknown[]) => directoryMembers(...a)
 }));
 // OrgChart issues its own fetch on mount; stub it.
-vi.mock('./OrgChart.svelte', () => ({ default: () => null }));
+vi.mock('$lib/components/OrgChart.svelte', () => ({ default: vi.fn(() => null) }));
 
 describe('directory page', () => {
 	beforeEach(() => {
@@ -51,6 +52,7 @@ describe('directory page', () => {
 		) as HTMLButtonElement;
 		await fireEvent.click(orgTab);
 		expect(orgTab.getAttribute('aria-selected')).toBe('true');
+		expect(OrgChart).toHaveBeenCalledOnce();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Company directory');
 	});
 
@@ -74,6 +76,23 @@ describe('directory page', () => {
 		render(DirectoryPage);
 		expect(await screen.findByText('No departments available.')).toBeVisible();
 		expect(screen.queryByText('No members in this department.')).toBeNull();
+		expect(directoryMembers).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ reason: 'a non-array response', tree: { length: 0 } },
+		{ reason: 'only invalid department IDs', tree: [{ ...NODES[0], id: '5-tail' }] }
+	])('offers retry instead of an empty tree for $reason', async ({ tree }) => {
+		directoryTree.mockResolvedValueOnce(tree);
+		render(DirectoryPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Failed to load directory.');
+		expect(screen.queryByText('No departments available.')).toBeNull();
+		expect(directoryMembers).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Engineering')).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(directoryTree).toHaveBeenCalledTimes(2);
 		expect(directoryMembers).not.toHaveBeenCalled();
 	});
 

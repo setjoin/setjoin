@@ -18,7 +18,7 @@
 
 	const text = $derived(copy[$locale]);
 	const feed = getContext<Readable<SharedSnapshot | null> | undefined>(driveSharing);
-	const scope = $derived($sessionResolved && $user && $user.accountType !== 'guest'
+	const scope = $derived($sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? {
 			accountId: authIdentity($user), authGeneration: $authGeneration,
 			discoveryRevision: $discoveryRevision, login: mailLoginSignal()
@@ -142,7 +142,8 @@
 		const interrupted = () => attempts.set(key, 'unknown');
 		signal.addEventListener('abort', interrupted, { once: true });
 		try {
-			const receipt = await source.resend(ref, signal);
+			// Keep the reviewed identity independent of the host's request object.
+			const receipt = await source.resend({ ...ref }, signal);
 			if (!signal.aborted) attempts.set(key, matchesReceipt(ref, receipt) ? 'sent' : 'unknown');
 		} catch {
 			if (!signal.aborted) attempts.set(key, 'unknown');

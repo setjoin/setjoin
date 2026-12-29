@@ -97,6 +97,7 @@
 	});
 
 	function navigate(event: KeyboardEvent, index: number) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		let next: number;
 		switch (event.key) {
 			case 'ArrowRight': next = (index + 1) % tabs.length; break;

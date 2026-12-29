@@ -1,4 +1,5 @@
-import { validDate, validId, type StatementLine, type StatementResult } from './statement';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { validCurrency, validDate, validId, type StatementLine, type StatementResult } from './statement';
 
 /** Authenticated CompanyTx snapshot. Rotate capabilityKey whenever effective access changes. */
 export interface BankScope {
@@ -68,24 +69,24 @@ export function reconcile(
 	statement: Extract<StatementResult, { ok: true }>,
 	ledger: readonly LedgerEntry[]
 ): Result {
-	if (!hasScope(scope) || (statement.accountId && statement.accountId !== scope.accountId)) {
+	if (!hasScope(scope) || (statement.accountId !== '' && statement.accountId !== scope.accountId)) {
 		return { ok: false, error: 'scope' };
 	}
-	const ids = new Set<string>();
-	const buckets = new Map<string, LedgerEntry[]>();
+	const ids = new SvelteSet<string>();
+	const buckets = new SvelteMap<string, LedgerEntry[]>();
 	for (const entry of ledger) {
 		if (!sameScope(entry, scope)) continue;
 		if (!validId(entry.id) || ids.has(entry.id)) return { ok: false, error: 'ledger' };
 		ids.add(entry.id);
 		if (entry.status !== 'open') continue;
-		if (!validDate(entry.date) || typeof entry.amountMinor !== 'bigint'
+		if (!validDate(entry.date) || !validCurrency(entry.currency) || typeof entry.amountMinor !== 'bigint'
 			|| typeof entry.reference !== 'string') return { ok: false, error: 'ledger' };
 		const bucket = buckets.get(key(entry)) ?? [];
 		bucket.push(entry);
 		buckets.set(key(entry), bucket);
 	}
 
-	const claims = new Map<string, number>();
+	const claims = new SvelteMap<string, number>();
 	const rows: MatchRow[] = [];
 	let options = 0;
 	for (const line of statement.lines) {
@@ -124,7 +125,7 @@ export function reconcile(
 /** Resolve selections against the current candidates, with no duplicate allocation. */
 export function validateSelection(rows: readonly MatchRow[], selected: readonly string[]): PreviewMatch[] | null {
 	if (rows.length !== selected.length) return null;
-	const used = new Set<string>();
+	const used = new SvelteSet<string>();
 	const pairs: PreviewMatch[] = [];
 	for (const [index, ledgerId] of selected.entries()) {
 		if (ledgerId === '') continue;

@@ -86,6 +86,7 @@
 	}
 
 	function tabKey(event: KeyboardEvent) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const count = grid.sheets.length;
 		let next: number;
 		switch (event.key) {

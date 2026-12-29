@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
+	import { parseAdminId } from '../../adminId';
 	import { goto } from '$app/navigation';
 	import { identitySections } from '$lib/components/admin/identity/sections';
 	import { page } from '$app/state';
@@ -29,12 +31,7 @@
 	// Per-user drill-down: ?user=123 shows sign-in activity for that user below the identity config.
 	// ponytail: query-param approach — no new route needed, piggybacks the identity console URL.
 	// $app/state (non-store rune) is used — it's already mocked in vitest.setup.ts.
-	const selectedUserId = $derived.by((): number | null => {
-		const raw = page.url?.searchParams?.get('user');
-		if (!raw) return null;
-		const n = parseInt(raw, 10);
-		return Number.isFinite(n) && n > 0 ? n : null;
-	});
+	const selectedUserId = $derived(parseAdminId(page.url?.searchParams?.get('user')));
 
 	let authMethods = $state<AuthMethod[]>([]);
 	let adHealth = $state<ADHealth | null>(null);
@@ -436,7 +433,7 @@
 
 	function healthColor(s: string) { return s === 'healthy' ? 'var(--success-fg)' : s === 'error' ? 'var(--danger-fg)' : 'var(--text-tertiary)'; }
 	function fmtStatus(s: string): string { return s === 'healthy' ? t('identity.page.healthHealthy') : s === 'error' ? t('identity.page.healthError') : t('identity.page.healthUnknown'); }
-	function fmtDate(iso?: string | null): string { return iso ? new Date(iso).toLocaleString(localeCode()) : t('identity.page.reasonFallback'); }
+	function fmtDate(iso?: string | null): string { return iso ? new SvelteDate(iso).toLocaleString(localeCode()) : t('identity.page.reasonFallback'); }
 
 	const tabItems = $derived<TabItem[]>([
 		{ id: 'overview', label: t('identity.page.tabModel') },

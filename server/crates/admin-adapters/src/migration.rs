@@ -945,6 +945,14 @@ fn normalize_imap_tls_mode(
     }
 }
 
+/// Preserve the first 256 IDs while distinguishing every target in a larger batch.
+fn target_operation(mut operation: [u8; 16], index: usize) -> [u8; 16] {
+    for (byte, part) in operation.iter_mut().rev().zip(index.to_le_bytes()) {
+        *byte = byte.wrapping_add(part);
+    }
+    operation
+}
+
 /// Go's `AdminAPI.Start`: one job per target, keyed on the target user so
 /// multi-target bulk starts succeed concurrently under `migration_one_active_per_user`
 /// while preserving org-wide admin authorization and verified actor provenance (#229, #317).
@@ -1063,16 +1071,13 @@ async fn start(
             }
             continue;
         };
-        // Correlate each job with its target in the batch.
-        let mut op = operation;
-        op[15] = op[15].wrapping_add(index as u8);
         let sealed_slice: &[u8] = &sealed;
         match worker_write_contract(
             &runner.worker,
             proof,
             &setjoin_mailboxes::sql::MIGRATION_INSERT_JOB,
             &[&target_user, &body.source_type, &sealed_slice, &mailbox],
-            op,
+            target_operation(operation, index),
             db::inserted_job_id,
         )
         .await
@@ -1229,6 +1234,24 @@ async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_operations_do_not_repeat_after_256_jobs() {
+        let operation = [0xff; 16];
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..=512 {
+            let id = target_operation(operation, index);
+            assert!(seen.insert(id), "duplicate operation at index {index}");
+            if index < 256 {
+                let mut original = operation;
+                original[15] = original[15].wrapping_add(index as u8);
+                assert_eq!(id, original);
+            }
+        }
+        let mut next = operation;
+        next[14] = 0;
+        assert_eq!(target_operation(operation, 256), next);
+    }
 
     fn normalize_start(json: &str) -> Result<&'static str, String> {
         let body: StartBody = serde_json::from_str(json).expect("StartBody JSON");

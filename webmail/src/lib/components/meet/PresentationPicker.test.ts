@@ -4,6 +4,7 @@
 // supported-files empty state and the named conversion failure.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import PresentationPicker from './PresentationPicker.svelte';
 import { PresentationStore } from '$lib/meet/presentationStore.svelte';
 import type { PresentationApi, PresentationManifest, PresentationPage } from '$lib/meet/presentationApi';
@@ -121,6 +122,56 @@ describe('PresentationPicker — browse', () => {
 		await waitFor(() => expect(screen.getByTestId('picker-file-12')).toBeTruthy());
 		expect(screen.queryByTestId('picker-file-13')).toBeNull(); // .docx is post-launch
 		expect(screen.getByTestId('picker-file-12').textContent).toContain('launch.pdf');
+	});
+
+	it('browses nested decks without carrying a selection across folders', async () => {
+		await mountedPicker();
+		await fireEvent.click(await screen.findByTestId('picker-file-12'));
+		await waitFor(() => expect(screen.getByTestId('picker-prepare')).toBeEnabled());
+		vi.mocked(driveApi.tree).mockResolvedValueOnce([
+			{ ...NODES[1], parentId: 11, id: 14, name: 'inside.pptx' },
+		] as never);
+		await fireEvent.click(screen.getByRole('button', { name: 'Decks' }));
+		expect(driveApi.tree).toHaveBeenLastCalledWith(1, { parent: 11 });
+		await screen.findByTestId('picker-file-14');
+		expect(screen.queryByTestId('picker-file-12')).toBeNull();
+		expect(screen.queryByTestId('picker-prepare')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Decks' }));
+		expect(driveApi.tree).toHaveBeenLastCalledWith(1, { parent: null });
+		await screen.findByTestId('picker-file-12');
+		expect(screen.queryByTestId('picker-file-14')).toBeNull();
+	});
+
+	it('ignores a late tree from a previously selected space', async () => {
+		vi.mocked(driveApi.listSpaces).mockResolvedValue([...SPACES, { ...SPACES[0], id: 2, name: 'Other' }] as never);
+		await mountedPicker();
+		const space = await screen.findByTestId('picker-space');
+		const old = Promise.withResolvers<Awaited<ReturnType<typeof driveApi.tree>>>();
+		vi.mocked(driveApi.tree).mockReturnValueOnce(old.promise);
+		await fireEvent.change(space, { target: { value: '2' } });
+		expect(driveApi.tree).toHaveBeenLastCalledWith(2, { parent: null });
+		await fireEvent.change(space, { target: { value: '1' } });
+		await screen.findByTestId('picker-file-12');
+		old.resolve([]);
+		await old.promise;
+		await tick();
+		expect(screen.getByTestId('picker-file-12')).toBeTruthy();
+	});
+
+	it('prepares only the selected file and its own version when lookups resolve out of order', async () => {
+		vi.mocked(driveApi.tree).mockResolvedValue([...NODES, { ...NODES[1], id: 14, name: 'other.pdf' }] as never);
+		const old = Promise.withResolvers<Awaited<ReturnType<typeof driveApi.listVersions>>>();
+		vi.mocked(driveApi.listVersions).mockReturnValueOnce(old.promise);
+		const prepare = vi.fn().mockRejectedValue({ code: 'documentProtected' });
+		await mountedPicker({ prepare });
+		await fireEvent.click(await screen.findByTestId('picker-file-14'));
+		await fireEvent.click(screen.getByTestId('picker-file-12'));
+		await waitFor(() => expect(screen.getByTestId('picker-prepare')).toBeEnabled());
+		old.resolve([VERSIONS[0]] as never);
+		await old.promise;
+		await tick();
+		await fireEvent.click(screen.getByTestId('picker-prepare'));
+		expect(prepare).toHaveBeenCalledExactlyOnceWith(42, { nodeId: 12, versionId: 3, manifestDigest: '' });
 	});
 
 	it('an unsupported tree shows the explanatory empty state with the Drive action', async () => {

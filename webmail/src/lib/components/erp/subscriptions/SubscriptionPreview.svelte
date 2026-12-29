@@ -46,7 +46,8 @@
 	const changed = $derived(change && change.next.priceMinor !== current?.priceMinor);
 
 	function setScenario(event: PreviewEvent | null) {
-		scenario = event;
+		// Keep the local state independent of the event handed to onPreview.
+		scenario = event && structuredClone(event);
 		priceDraft = undefined;
 		dateDraft = undefined;
 	}

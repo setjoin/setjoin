@@ -263,7 +263,7 @@ impl ListenHub {
             .send(Command::Subscribe {
                 id,
                 channel: channel.clone(),
-                capacity: capacity.max(1),
+                capacity: capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
                 reply: reply_tx,
             })
             .map_err(|_| ListenHubError::Closed)?;
@@ -381,8 +381,9 @@ impl Drop for ListenSubscription {
     }
 }
 
-fn valid_channel(channel: &str) -> bool {
-    !channel.is_empty()
+pub(crate) fn valid_channel(channel: &str) -> bool {
+    // LISTEN and UNLISTEN truncate longer identifiers, aliasing distinct keys.
+    (1..=63).contains(&channel.len())
         && channel
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c))
@@ -549,7 +550,13 @@ impl Actor {
             }
             has_connected_before = true;
 
-            let keep_running = self.run_connected(&mut conn).await;
+            // Also interrupt a LISTEN or UNLISTEN awaiting a stalled backend.
+            let shutdown = self.shutdown.clone();
+            let keep_running = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => false,
+                result = self.run_connected(&mut conn) => result,
+            };
             let _ = self.connected_tx.send(None);
             conn.close().await;
             if !keep_running {
@@ -587,7 +594,6 @@ impl Actor {
         loop {
             tokio::select! {
                 biased;
-                _ = self.shutdown.cancelled() => return false,
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(cmd) => {
@@ -781,6 +787,8 @@ mod tests {
     fn validates_channel_names() {
         assert!(valid_channel("session_revoke"));
         assert!(valid_channel("feature_toggles:v1.0-a"));
+        assert!(valid_channel(&"a".repeat(63)));
+        assert!(!valid_channel(&"a".repeat(64)));
         assert!(!valid_channel(""));
         assert!(!valid_channel("bad; DROP TABLE users;"));
         assert!(!valid_channel("bad\"quote"));
@@ -803,7 +811,53 @@ mod tests {
             hub.subscribe("bad;channel").await,
             Err(ListenHubError::InvalidChannel(_))
         ));
+        let sub = hub.subscribe_with_capacity("ok", usize::MAX).await.unwrap();
+        assert_eq!(sub.rx.max_capacity(), tokio::sync::Semaphore::MAX_PERMITS);
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_listen() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let peer = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = peer.local_addr().unwrap();
+        let dsn = format!(
+            "host={} port={} user=test sslmode=disable",
+            addr.ip(),
+            addr.port()
+        );
+        let hub = ListenHub::spawn(dsn, CancellationToken::new()).unwrap();
+        // Complete startup and hold the first simple query open without replying.
+        let mut socket = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = peer.accept().await.unwrap();
+            let size = socket.read_u32().await.unwrap() as usize;
+            socket.read_exact(&mut vec![0; size - 4]).await.unwrap();
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            hub.wait_connected().await.unwrap();
+            socket
+        })
+        .await
+        .unwrap();
+        let subscribe = hub.subscribe("pending");
+        tokio::pin!(subscribe);
+        tokio::select! {
+            _ = &mut subscribe => panic!("subscription acknowledged without LISTEN response"),
+            result = socket.read_u8() => assert_eq!(result.unwrap(), b'Q'),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing LISTEN"),
+        }
+        tokio::time::timeout(
+            DRIVER_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+            hub.shutdown(),
+        )
+        .await
+        .expect("shutdown blocked by LISTEN");
+        assert!(matches!(subscribe.await, Err(ListenHubError::Closed)));
     }
 
     #[tokio::test]

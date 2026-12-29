@@ -16,7 +16,7 @@
 // history floor). #upsertMessage is keyed on
 // messageId, so replaying the same event twice (or a reconcile racing an
 // already-applied optimistic-send ack) is a no-op merge, never a duplicate row.
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import * as chatApi from './api';
 import { ChatReplayScopes } from '$lib/sync/webmail/adapters/chatOnline';
 import type { HttpOptions } from '$lib/http';
@@ -254,29 +254,33 @@ export class ChatStore {
 	 *  loadScheduled() and refreshed by scheduleSend()/cancelScheduled(). */
 	scheduled = $state<ScheduledChatMessage[]>([]);
 
-	#typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	#typingTimers = new SvelteMap<string, ReturnType<typeof setTimeout>>();
 	#markReadTimer: ReturnType<typeof setTimeout> | null = null;
 	/** One ensureSpace() call per channel, however many files get attached. */
-	#spaceIdByChannel = new Map<number, Promise<number>>();
+	#spaceIdByChannel = new SvelteMap<number, Promise<number>>();
 	/** An upload selected before a Drive capability change needs a fresh submit. */
 	#attachmentEpoch = 0;
 	/** Lets send() await an in-flight upload before deciding ready-vs-not,
 	 *  and lets removeAttachment() cancel one still in flight. */
-	#uploadTasks = new Map<string, Promise<void>>();
-	#uploadAborts = new Map<string, AbortController>();
+	#uploadTasks = new SvelteMap<string, Promise<void>>();
+	#uploadAborts = new SvelteMap<string, AbortController>();
 	/** Server-supplied replay high-water mark, deliberately independent of
 	 *  rendered rows. A guest can have a hidden pre-floor edit/delete between
 	 *  visible rows; deriving the cursor only from rows would poll that gap
 	 *  forever. Monotonic per channel, never rewound by a stale response. */
-	#replayCursorByChannel = new Map<number, number>();
+	#replayCursorByChannel = new SvelteMap<number, number>();
 	readonly replayScopes = new ChatReplayScopes(this);
 	/** One in-flight metadata refresh plus one dirty-bit rerun per auth
 	 * generation. Per-message replay remains channel-serialized separately. */
 	#conversationReconcile: ConversationReconcileCycle | null = null;
 	/** Session-local terminal revocations. A stale/in-flight conversation response
 	 * may not reopen compose after the event has arrived. */
-	#federationRevokedChannels = new Set<number>();
+	#federationRevokedChannels = new SvelteSet<number>();
 	#conversationLoadGeneration = 0;
+	#readsDuringLoad: SvelteMap<number, number> | null = null;
+	#openGeneration = 0;
+	// Root and thread sends can start in the same millisecond.
+	#nextLocalMessageId = -1;
 	/** Monotonic browser-session generation. reset() increments it so an
 	 *  unresolved request from the prior identity can never populate state for
 	 *  the next one, even when numeric channel/message ids are reused. */
@@ -284,12 +288,12 @@ export class ChatStore {
 	/** Per-channel monotonic revocation epoch (#555): bumped synchronously on
 	 *  `scope_revoked` so late-settling fetches for that channel cannot repopulate
 	 *  evicted messages or cursors. */
-	#channelRevocationEpoch = new Map<number, number>();
+	#channelRevocationEpoch = new SvelteMap<number, number>();
 	#globalRevocationEpoch = 0;
 	/** Persistent pollId → channelId ownership index (#555): survives
 	 *  `replaceChannelSnapshot()` dropping a poll message from the timeline so
 	 *  `revokeChannelScope(channelId)` still purges every cached poll tally. */
-	#pollChannelByPollId = new Map<number, number>();
+	#pollChannelByPollId = new SvelteMap<number, number>();
 
 	/** Design F14 — total unread across every conversation + whether any of them mentions me.
 	 *  Mirrors ChannelList.svelte's showBadge() mute rules (whole-pipeline review UX #6): a
@@ -324,6 +328,7 @@ export class ChatStore {
 		this.#replayCursorByChannel.clear();
 		this.replayScopes.clear();
 		this.#conversationReconcile = null;
+		this.#readsDuringLoad = null;
 		this.#federationRevokedChannels.clear();
 		this.#channelRevocationEpoch.clear();
 		this.#pollChannelByPollId.clear();
@@ -348,9 +353,19 @@ export class ChatStore {
 	async loadConversations(opts?: HttpOptions): Promise<void> {
 		const generation = this.#sessionGeneration;
 		const loadGeneration = ++this.#conversationLoadGeneration;
-		const env = await chatApi.listConversations(opts);
+		// A self-read may land after the server took this list's snapshot.
+		const reads = new SvelteMap<number, number>();
+		this.#readsDuringLoad = reads;
+		let env: Awaited<ReturnType<typeof chatApi.listConversations>>;
+		try {
+			env = await chatApi.listConversations(opts);
+		} finally {
+			if (this.#readsDuringLoad === reads) this.#readsDuringLoad = null;
+		}
 		if (generation !== this.#sessionGeneration || loadGeneration !== this.#conversationLoadGeneration) return;
 		for (const conversation of env.conversations) {
+			const read = reads.get(conversation.channelId);
+			if (read != null) this.#applyRead(conversation, read);
 			if (this.#federationRevokedChannels.has(conversation.channelId)) {
 				conversation.federatedRoomRemoved = true;
 			}
@@ -362,24 +377,30 @@ export class ChatStore {
 
 	async openChannel(channelId: number): Promise<void> {
 		const generation = this.#sessionGeneration;
+		const openGeneration = ++this.#openGeneration;
 		const revEpoch = this.#channelRevocationEpoch.get(channelId) ?? 0;
 		this.activeChannelId = channelId;
+		this.focusedMessageId = null;
 		this.atBottom = true;
 		this.#unseenBelowIds.clear();
 		const rows = await chatApi.listMessages(channelId);
 		if (
 			generation !== this.#sessionGeneration ||
+			openGeneration !== this.#openGeneration ||
 			(this.#channelRevocationEpoch.get(channelId) ?? 0) !== revEpoch
 		) {
 			return;
 		}
 		// chat_messages_list is newest-first; reverse once here so every reader sees ASC.
-		const ordered = rows
-			.slice()
-			.reverse()
-			.map((m) => ({ ...m, status: 'sent' as const }));
-		this.#recordPollOwnership(channelId, ordered);
-		this.messagesByChannel[channelId] = ordered;
+		this.#installWindow(channelId, rows.slice().reverse());
+	}
+
+	// Replace only the server window. The local rows own the retry buffer,
+	// including sends that began while this page was loading.
+	#installWindow(channelId: number, rows: ChatMessage[]): void {
+		const local = this.messagesByChannel[channelId]?.filter((row) => row.status !== 'sent') ?? [];
+		this.#recordPollOwnership(channelId, rows);
+		this.messagesByChannel[channelId] = [...rows.map((m) => ({ ...m, status: 'sent' as const })), ...local];
 	}
 
 	/** MessageList calls this on every scroll tick (Task 14); entering "at bottom" clears the pill. */
@@ -390,7 +411,7 @@ export class ChatStore {
 
 	/** Jump-to-message substrate (Task 10's `aroundSeq` window) — the
 	 *  click-through for search hits, pins, saves, and My-Threads. Always
-	 *  REPLACES the channel's loaded rows: a jump can land far from whatever
+	 *  REPLACES the channel's server rows: a jump can land far from whatever
 	 *  was previously loaded, and merging two non-contiguous windows would
 	 *  silently fabricate a bogus ordering. Records the target row so the UI
 	 *  (Task 15's MessageList/MessageRow) can apply its focus style and
@@ -400,22 +421,23 @@ export class ChatStore {
 	 *  no separate stitch method is needed here. */
 	async openChannelAt(channelId: number, seq: number): Promise<void> {
 		const generation = this.#sessionGeneration;
+		const openGeneration = ++this.#openGeneration;
 		const revEpoch = this.#channelRevocationEpoch.get(channelId) ?? 0;
 		this.activeChannelId = channelId;
+		this.focusedMessageId = null;
 		this.atBottom = false;
 		this.#unseenBelowIds.clear();
 		const rows = await chatApi.listMessages(channelId, { aroundSeq: seq });
 		if (
 			generation !== this.#sessionGeneration ||
+			openGeneration !== this.#openGeneration ||
 			(this.#channelRevocationEpoch.get(channelId) ?? 0) !== revEpoch
 		) {
 			return;
 		}
 		// aroundSeq mode returns ascending already (chat_messages_list) —
 		// unlike the normal DESC page openChannel() reverses, no reverse here.
-		const loaded = rows.map((m) => ({ ...m, status: 'sent' as const }));
-		this.#recordPollOwnership(channelId, loaded);
-		this.messagesByChannel[channelId] = loaded;
+		this.#installWindow(channelId, rows);
 		const target = rows.find((m) => m.seq === seq);
 		this.focusedMessageId = target ? target.messageId : null;
 	}
@@ -450,7 +472,7 @@ export class ChatStore {
 		rows.push({
 			// ponytail: negative synthetic id — real chat_messages ids are positive
 			// bigints, so this can never collide; replaced with the server id on ack.
-			messageId: -Date.now(),
+			messageId: this.#nextLocalMessageId--,
 			channelId,
 			// pins the optimistic row at the tail of the ascending list until reconciled.
 			seq: Number.MAX_SAFE_INTEGER,
@@ -463,7 +485,7 @@ export class ChatStore {
 			body,
 			editedAt: null,
 			deletedAt: null,
-			createdAt: new Date().toISOString(),
+			createdAt: new SvelteDate().toISOString(),
 			reactions: [],
 			mentionsMe: false,
 			replyCount: 0,
@@ -520,7 +542,7 @@ export class ChatStore {
 		if (!this.messagesByChannel[channelId]) this.messagesByChannel[channelId] = [];
 		const rows = this.messagesByChannel[channelId];
 		rows.push({
-			messageId: -Date.now(),
+			messageId: this.#nextLocalMessageId--,
 			channelId,
 			seq: Number.MAX_SAFE_INTEGER,
 			authorId: this.selfUserId ?? 0,
@@ -532,7 +554,7 @@ export class ChatStore {
 			body: '',
 			editedAt: null,
 			deletedAt: null,
-			createdAt: new Date().toISOString(),
+			createdAt: new SvelteDate().toISOString(),
 			reactions: [],
 			mentionsMe: false,
 			replyCount: 0,
@@ -642,7 +664,7 @@ export class ChatStore {
 			const entry = rows?.find((r) => r.clientId === clientId);
 			if (!entry) return;
 			const spaceId = await this.#ensureSpaceId(channelId, generation);
-			if (generation !== this.#sessionGeneration) return;
+			if (generation !== this.#sessionGeneration || signal.aborted) return;
 			const manifest = await splitManifest(entry.file, (done) => setEntry({ progress: done }), signal);
 			setEntry({ status: 'uploading', sha256: manifest.contentSha256, manifest: manifest.chunks, progress: 0 });
 			let off = 0;
@@ -650,7 +672,9 @@ export class ChatStore {
 				if (signal.aborted) return;
 				const already = await headChunk(spaceId, chunk.sha256);
 				if (!already) {
+					if (signal.aborted) return;
 					const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(await entry.file.slice(off, off + chunk.size).arrayBuffer());
+					if (signal.aborted) return;
 					await putChunk(spaceId, chunk.sha256, bytes);
 				}
 				off += chunk.size;
@@ -744,7 +768,7 @@ export class ChatStore {
 		for (const key of Object.keys(this.messagesByChannel)) {
 			const channelId = Number(key);
 			const rows = this.messagesByChannel[channelId];
-			const idx = rows.findIndex((r) => r.clientId === clientId);
+			const idx = rows.findIndex((r) => r.clientId === clientId && r.status === 'failed');
 			if (idx >= 0) {
 				this.messagesByChannel[channelId] = [...rows.slice(0, idx), ...rows.slice(idx + 1)];
 				return;
@@ -765,12 +789,15 @@ export class ChatStore {
 		if (idx === -1) return;
 		const before = rows[idx].reactions;
 		rows[idx] = { ...rows[idx], reactions: flipReaction(before, emoji) };
+		const optimistic = rows[idx].reactions;
 		try {
 			await chatApi.toggleReaction(messageId, emoji);
 		} catch (err) {
 			if (generation !== this.#sessionGeneration) throw err;
-			const cur = rows.findIndex((r) => r.messageId === messageId);
-			if (cur >= 0) rows[cur] = { ...rows[cur], reactions: before };
+			// A prepend can move this row, and a replay can replace the
+			// reactions even at the same sequence. Undo only our own flip.
+			const current = this.messagesByChannel[channelId]?.find((r) => r.messageId === messageId);
+			if (current && current.reactions === optimistic) current.reactions = before;
 			throw err;
 		}
 	}
@@ -780,12 +807,15 @@ export class ChatStore {
 	 *  chat_message_revisions before this ever resolves (grill Q3). */
 	async editMessage(channelId: number, messageId: number, body: string): Promise<void> {
 		const generation = this.#sessionGeneration;
+		const epoch = this.#channelRevocationEpoch.get(channelId);
 		const res = await chatApi.editMessage(messageId, body);
-		if (generation !== this.#sessionGeneration) return;
+		if (generation !== this.#sessionGeneration || epoch !== this.#channelRevocationEpoch.get(channelId)) return;
 		const rows = this.messagesByChannel[channelId];
 		if (!rows) return;
 		const idx = rows.findIndex((r) => r.messageId === messageId);
-		if (idx >= 0) rows[idx] = { ...rows[idx], body, seq: res.seq, editedAt: new Date().toISOString() };
+		if (!this.#safeCursorValue(res?.seq)) throw new chatApi.ChatReceiptError();
+		if (idx < 0 || rows[idx].deletedAt != null || rows[idx].seq >= res.seq) return;
+		rows[idx] = { ...rows[idx], body, seq: res.seq, editedAt: new SvelteDate().toISOString() };
 	}
 
 	/** Author or channel owner/admin (BZ167). Blanks the row's body client-side
@@ -793,12 +823,17 @@ export class ChatStore {
 	 *  (C1, compliance); this store never sees that retained value. */
 	async deleteMessage(channelId: number, messageId: number): Promise<void> {
 		const generation = this.#sessionGeneration;
+		const epoch = this.#channelRevocationEpoch.get(channelId);
 		const res = await chatApi.deleteMessage(messageId);
-		if (generation !== this.#sessionGeneration) return;
+		if (generation !== this.#sessionGeneration || epoch !== this.#channelRevocationEpoch.get(channelId)) return;
 		const rows = this.messagesByChannel[channelId];
 		if (!rows) return;
 		const idx = rows.findIndex((r) => r.messageId === messageId);
-		if (idx >= 0) rows[idx] = { ...rows[idx], body: '', seq: res.seq, deletedAt: new Date().toISOString() };
+		if (!this.#safeCursorValue(res?.seq)) throw new chatApi.ChatReceiptError();
+		if (idx < 0 || rows[idx].seq >= res.seq) return;
+		rows[idx] = {
+			...rows[idx], body: '', attachments: [], payload: null, seq: res.seq, deletedAt: new SvelteDate().toISOString(),
+		};
 	}
 
 	async #doSend(channelId: number, clientId: string, generation: number): Promise<void> {
@@ -826,10 +861,18 @@ export class ChatStore {
 			const rows = this.messagesByChannel[channelId] ?? [];
 			const i = rows.findIndex(isPending);
 			if (i < 0) return;
+			if (!Number.isSafeInteger(res?.messageId) || res.messageId <= 0 || !this.#safeCursorValue(res.seq)) {
+				throw new chatApi.ChatReceiptError();
+			}
 			if (rows.some((r) => r.status === 'sent' && r.messageId === res.messageId)) {
 				rows.splice(i, 1);
 			} else {
-				rows[i] = { ...rows[i], messageId: res.messageId, seq: res.seq, status: 'sent' };
+				const sent: StoreMessage = { ...rows[i], messageId: res.messageId, seq: res.seq, status: 'sent' };
+				delete sent.clientId;
+				delete sent.pendingMentions;
+				delete sent.pendingAttachmentPayload;
+				delete sent.errorCode;
+				rows[i] = sent;
 			}
 		} catch (err) {
 			if (generation !== this.#sessionGeneration) throw err;
@@ -854,10 +897,11 @@ export class ChatStore {
 	/** Idempotent on messageId — a replayed or duplicate event for a row already
 	 *  present merges in place instead of appending a second copy. */
 	#upsertMessage(channelId: number, msg: ChatMessage): void {
-		this.#recordPollOwnership(channelId, [msg]);
 		if (!this.messagesByChannel[channelId]) this.messagesByChannel[channelId] = [];
 		const rows = this.messagesByChannel[channelId];
 		const idx = rows.findIndex((r) => r.messageId === msg.messageId);
+		if (idx >= 0 && rows[idx].seq > msg.seq) return;
+		this.#recordPollOwnership(channelId, [msg]);
 		if (idx >= 0) {
 			rows[idx] = { ...rows[idx], ...msg, status: 'sent' };
 			return;
@@ -931,7 +975,7 @@ export class ChatStore {
 	 */
 	replaceChannelSnapshot(channelId: number, messages: ChatMessage[], cursor?: number): void {
 		const serverRows: StoreMessage[] = [];
-		const serverIds = new Set<number>();
+		const serverIds = new SvelteSet<number>();
 		for (const raw of messages) {
 			const maybeStore = raw as Partial<StoreMessage>;
 			if (
@@ -1086,7 +1130,7 @@ export class ChatStore {
 		}
 		if (page.length === 0) return 0;
 		const rows = this.messagesByChannel[channelId] ?? (this.messagesByChannel[channelId] = []);
-		const existing = new Set(rows.map((r) => r.messageId));
+		const existing = new SvelteSet(rows.map((r) => r.messageId));
 		const toPrepend = page
 			.slice()
 			.reverse()
@@ -1131,15 +1175,24 @@ export class ChatStore {
 	}
 
 	#syncReadWatermark(channelId: number, seq: number | null, userId: number | undefined): void {
-		if (seq == null) return;
+		if (seq == null || !this.#safeCursorValue(seq)) return;
 		// Defensive self-scope check (chat_mark_read's own comment: the self-channel
 		// already guarantees only the caller's own acks arrive here, but carries
 		// userId so a client can defend even if it ever listens broader than that).
 		if (userId != null && this.selfUserId != null && userId !== this.selfUserId) return;
+		const reads = this.#readsDuringLoad;
+		if (reads) reads.set(channelId, Math.max(reads.get(channelId) ?? 0, seq));
 		const conv = this.conversations.find((c) => c.channelId === channelId);
 		if (!conv) return;
+		this.#applyRead(conv, seq);
+	}
+
+	#applyRead(conv: Conversation, seq: number): void {
 		conv.lastReadSeq = Math.max(conv.lastReadSeq, seq);
-		if (conv.lastReadSeq >= conv.changeSeq) conv.unreadCount = 0;
+		if (conv.lastReadSeq >= conv.changeSeq) {
+			conv.unreadCount = 0;
+			conv.hasMention = false;
+		}
 	}
 
 	/** Idempotent event owner. Message replay, conversation metadata refresh and
@@ -1309,12 +1362,12 @@ export class ChatStore {
 	/** Monotonic, same non-rewind guarantee as #syncReadWatermark — a stale/
 	 *  out-of-order 'member_read' ack can never move the peer's tick backward. */
 	#syncPeerReadTick(channelId: number, seq: number | null, userId: number | undefined): void {
-		if (seq == null) return;
+		if (seq == null || !this.#safeCursorValue(seq) || userId == null || !Number.isSafeInteger(userId) || userId <= 0) return;
 		// Defensive self-scope check (mirrors #syncReadWatermark's own comment):
 		// the server only ever sends 'member_read' to the OTHER DM member, but
 		// defend anyway in case a client ever listens broader than its own
 		// self-channel.
-		if (userId != null && this.selfUserId != null && userId === this.selfUserId) return;
+		if (userId === this.selfUserId) return;
 		const cur = this.peerReadSeq[channelId] ?? 0;
 		if (seq > cur) this.peerReadSeq[channelId] = seq;
 	}
@@ -1376,17 +1429,21 @@ export class ChatStore {
 	/** Visibility-gated (Design F3): only marks read while the tab is visible
 	 *  AND the viewport is at/below the bottom — never while backgrounded or scrolled up. */
 	markReadDebounced(channelId: number, seq: number): void {
-		if (!this.#canMarkRead()) return;
+		if (!this.#canMarkRead() || !this.#safeCursorValue(seq)) return;
 		if (this.#markReadTimer) clearTimeout(this.#markReadTimer);
 		const generation = this.#sessionGeneration;
+		const revEpoch = this.#channelRevocationEpoch.get(channelId);
+		const current = () => generation === this.#sessionGeneration && revEpoch === this.#channelRevocationEpoch.get(channelId);
+		const active = this.activeChannelId;
 		this.#markReadTimer = setTimeout(() => {
 			if (generation !== this.#sessionGeneration) return;
 			this.#markReadTimer = null;
-			if (!this.#canMarkRead()) return;
+			if (!current() || this.activeChannelId !== active || !this.#canMarkRead()) return;
 			const selfId = this.selfUserId ?? undefined;
-			void chatApi.markRead(channelId, seq).then(() => {
-				if (generation === this.#sessionGeneration) this.#syncReadWatermark(channelId, seq, selfId);
-			});
+			void chatApi.markRead(channelId, seq).then(
+				() => { if (current()) this.#syncReadWatermark(channelId, seq, selfId); },
+				() => { /* Keep unread state until a confirmed read. */ },
+			);
 		}, MARK_READ_DEBOUNCE_MS);
 	}
 

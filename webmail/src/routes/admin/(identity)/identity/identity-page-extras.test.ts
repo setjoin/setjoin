@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { page } from '$app/state';
+import { SvelteURLSearchParams } from 'svelte/reactivity';
 import { jmapSession } from '$lib/stores/session';
 
 const api = vi.hoisted(() => ({
@@ -91,12 +92,12 @@ describe('identity page extras — deep link and overview mount', () => {
 	});
 
 	afterEach(() => {
-		(page.url as { searchParams: URLSearchParams }).searchParams = new URLSearchParams();
+		(page.url as { searchParams: URLSearchParams }).searchParams = new SvelteURLSearchParams();
 		resetStores();
 	});
 
 	it('deep-links ?user= into the sign-in drill-down and mounts the overview console', async () => {
-		(page.url as { searchParams: URLSearchParams }).searchParams = new URLSearchParams('user=42');
+		(page.url as { searchParams: URLSearchParams }).searchParams = new SvelteURLSearchParams('user=42');
 		await renderPage();
 
 		await waitFor(() => expect(api.signIns).toHaveBeenCalledWith(42));
@@ -106,11 +107,12 @@ describe('identity page extras — deep link and overview mount', () => {
 		expect(consoleStub.mounts).toBe(1);
 	});
 
-	it('keeps the drill-down closed without a usable ?user= value', async () => {
-		(page.url as { searchParams: URLSearchParams }).searchParams = new URLSearchParams('user=nope');
+	it.each(['nope', '42junk', '1.5', '1e3', '0', '-1', '9007199254740993'])('keeps the drill-down closed for ?user=%s', async (user) => {
+		(page.url as { searchParams: URLSearchParams }).searchParams = new SvelteURLSearchParams({ user });
 		await renderPage();
 		await waitFor(() => expect(api.adConfig).toHaveBeenCalled());
 		expect(api.signIns).not.toHaveBeenCalled();
+		expect(api.sessions).not.toHaveBeenCalled();
 		expect(consoleStub.mounts).toBe(0);
 	});
 });

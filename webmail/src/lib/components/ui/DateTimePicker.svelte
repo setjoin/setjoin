@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { buildTimeSlots, combineDateTime, isFuture, toDateStr, toTimeSlot } from './datetime';
 
 	let {
@@ -19,7 +20,7 @@
 	// Capture the initial value once at construction time for controlled state.
 	// dateStr/timeStr are user-editable state; `value` is the one-time seed.
 	const { dateStr: initDate, timeStr: initTime } = (() => {
-		const seed = value ?? new Date();
+		const seed = value ?? new SvelteDate();
 		return { dateStr: toDateStr(seed), timeStr: toTimeSlot(seed) };
 	})();
 

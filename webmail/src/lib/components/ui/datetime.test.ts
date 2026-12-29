@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import { buildTimeSlots, combineDateTime, isFuture, toDateStr, toTimeSlot } from './datetime';
 
 describe('buildTimeSlots', () => {
@@ -24,6 +25,18 @@ describe('combineDateTime', () => {
 
 	it('rejects calendar rollover like Feb 31', () => {
 		expect(combineDateTime('2099-02-31', '08:00')).toBeNull();
+	});
+
+	it.each(['getHours', 'getMinutes'] as const)('rejects a local clock jump affecting %s on the same day', (method) => {
+		// Simulate a skipped local time independently of the host time zone.
+		const shifted = new SvelteDate(2099, 0, 15, 3, 30);
+		const normalized = shifted[method]();
+		const clock = vi.spyOn(SvelteDate.prototype, method).mockReturnValue(normalized);
+		try {
+			expect(combineDateTime('2099-01-15', '02:00')).toBeNull();
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it('rejects malformed input', () => {

@@ -590,6 +590,18 @@ fn begin_sql_with_idle_timeout_appends_local_guc() {
 }
 
 #[test]
+fn unrepresentable_pool_limits_fail_at_configuration() {
+    let dsn = "host=localhost";
+    let timeouts = crate::Timeouts {
+        statement: Duration::MAX,
+        ..crate::Timeouts::default()
+    };
+    assert!(crate::AppPool::from_dsn_with(dsn, 1, timeouts).is_err());
+    assert!(crate::AppPool::from_dsn(dsn, usize::MAX).is_err());
+    assert!(crate::AppPool::from_dsn(dsn, 1).is_ok());
+}
+
+#[test]
 fn try_app_pool_shares_effect_semaphore_budget() {
     use std::sync::Arc;
     let pool_a = crate::AppPool::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 2)
@@ -602,6 +614,11 @@ fn try_app_pool_shares_effect_semaphore_budget() {
     let before = pool_b.effect_sem().available_permits();
     let _permit = pool_a.effect_sem().try_acquire().expect("permit available");
     assert_eq!(pool_b.effect_sem().available_permits(), before - 1);
+    let capped = pool_b.with_effect_concurrency(usize::MAX);
+    assert_eq!(
+        capped.effect_sem().available_permits(),
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
 }
 
 #[tokio::test]

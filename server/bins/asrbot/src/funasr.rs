@@ -49,9 +49,10 @@ impl StreamSender {
     /// Queue PCM; gives up when the stream is closed or its context ends.
     pub async fn send(&self, pcm: Vec<u8>) {
         tokio::select! {
-            _ = self.tx.send(pcm) => {}
+            biased;
             _ = self.closed.cancelled() => {}
             _ = self.cancel.cancelled() => {}
+            _ = self.tx.send(pcm) => {}
         }
     }
 }
@@ -99,7 +100,18 @@ impl Recognizer for Client {
         };
         let keep_open = send_tx.clone();
         tokio::spawn(async move {
-            run.run(send_rx).await;
+            // Cover blocked handshakes and writes too. Only a normal end of
+            // speech gets time to flush queued audio and receive the final.
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => {}
+                _ = run.results.closed() => {}
+                _ = async {
+                    run.closed.cancelled().await;
+                    tokio::time::sleep(FINAL_DRAIN_GRACE).await;
+                } => {}
+                _ = run.run(send_rx) => {}
+            }
             drop(keep_open);
         });
         StreamHandle {
@@ -133,7 +145,7 @@ pub(crate) async fn dial(url: &str) -> Result<Socket, wsdial::DialError> {
 }
 
 impl Run {
-    async fn run(self, mut send_rx: mpsc::Receiver<Vec<u8>>) {
+    async fn run(&self, mut send_rx: mpsc::Receiver<Vec<u8>>) {
         loop {
             match dial(&self.url).await {
                 Err(err) => {
@@ -177,7 +189,9 @@ impl Run {
         // final arrives after close was requested and the consumer drains.
         let (read_end_tx, mut read_end_rx) = mpsc::channel::<String>(1);
         let (results, cancel) = (self.results.clone(), self.cancel.clone());
-        let reader = tokio::spawn(async move {
+        // Dropping the session must also stop a reader blocked on the socket.
+        let mut reader = tokio::task::JoinSet::new();
+        reader.spawn(async move {
             loop {
                 let message = match stream.next().await {
                     Some(Ok(message)) => message,
@@ -208,9 +222,20 @@ impl Run {
             }
         });
 
+        let mut closing = false;
         let reconnect = loop {
             tokio::select! {
-                Some(pcm) = send_rx.recv() => {
+                _ = self.closed.cancelled(), if !closing => {
+                    // Reject new audio, then consume every accepted frame before the marker.
+                    closing = true;
+                    send_rx.close();
+                }
+                pcm = send_rx.recv() => {
+                    let Some(pcm) = pcm else {
+                        let _ = sink.send(Message::text(r#"{"is_speaking":false}"#)).await;
+                        let _ = read_end_rx.recv().await;
+                        break false;
+                    };
                     if let Err(err) = sink.send(Message::binary(pcm)).await {
                         log::warn("funasr frame send failed", &[("wav_name", s(&self.wav_name)), ("err", s(err.to_string()))]);
                         break true;
@@ -222,15 +247,6 @@ impl Run {
                     }
                     break true; // a clean remote close is treated as a drop too
                 }
-                _ = self.closed.cancelled() => {
-                    let _ = sink.send(Message::text(r#"{"is_speaking":false}"#)).await;
-                    tokio::select! {
-                        _ = read_end_rx.recv() => {}
-                        _ = self.cancel.cancelled() => {}
-                        _ = tokio::time::sleep(FINAL_DRAIN_GRACE) => {}
-                    }
-                    break false;
-                }
                 _ = self.cancel.cancelled() => break false,
             }
         };
@@ -240,7 +256,7 @@ impl Run {
                 reason: "".into(),
             })))
             .await;
-        reader.abort();
+        reader.shutdown().await;
         reconnect
     }
 
@@ -264,22 +280,41 @@ impl Run {
 /// FunASR's streaming-result frame as `json.Unmarshal` into `{text, is_final}`
 /// reads it: case-insensitive keys, `null` ignored, wrong types drop the frame.
 fn decode_result(data: &[u8]) -> Option<FunResult> {
-    let value: serde_json::Value = serde_json::from_slice(data).ok()?;
-    let object = match value {
-        serde_json::Value::Null => return Some(FunResult::default()),
-        serde_json::Value::Object(object) => object,
-        _ => return None,
-    };
-    let mut result = FunResult::default();
-    for (key, value) in object {
-        match (key.to_lowercase().as_str(), value) {
-            ("text", serde_json::Value::String(text)) => result.text = text,
-            ("is_final", serde_json::Value::Bool(flag)) => result.is_final = flag,
-            ("text" | "is_final", serde_json::Value::Null) => {}
-            ("text" | "is_final", _) => return None,
-            _ => {}
+    use serde::de::{MapAccess, Visitor};
+
+    // A Value map loses earlier duplicates (including type errors) and can
+    // reorder case variants. Apply every field in wire order.
+    struct Update;
+    impl<'de> Visitor<'de> for Update {
+        type Value = FunResult;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a FunASR result object or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<FunResult, E> {
+            Ok(FunResult::default())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FunResult, A::Error> {
+            let mut result = FunResult::default();
+            while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                match (key.to_lowercase().as_str(), value) {
+                    ("text", serde_json::Value::String(text)) => result.text = text,
+                    ("is_final", serde_json::Value::Bool(flag)) => result.is_final = flag,
+                    ("text" | "is_final", serde_json::Value::Null) => {}
+                    ("text" | "is_final", _) => {
+                        return Err(serde::de::Error::custom("invalid FunASR field type"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(result)
         }
     }
+    let mut decoder = serde_json::Deserializer::from_slice(data);
+    let result = serde::Deserializer::deserialize_any(&mut decoder, Update).ok()?;
+    decoder.end().ok()?;
     Some(result)
 }
 
@@ -300,5 +335,30 @@ impl StreamCloser {
     #[doc(hidden)]
     pub fn for_test(token: CancellationToken) -> Self {
         Self(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_result_fields_cannot_hide_invalid_types_or_erase_text_with_null() {
+        for frame in [
+            r#"{"text":false,"text":"ok"}"#,
+            r#"{"is_final":1,"is_final":true}"#,
+            r#"{"text":"ok"} {}"#,
+        ] {
+            assert_eq!(decode_result(frame.as_bytes()), None);
+        }
+        let frame = br#"{"text":"old","TEXT":"new","TEXT":null,"is_final":false,"IS_FINAL":true}"#;
+        assert_eq!(
+            decode_result(frame),
+            Some(FunResult {
+                text: "new".into(),
+                is_final: true,
+                degraded: false,
+            })
+        );
     }
 }

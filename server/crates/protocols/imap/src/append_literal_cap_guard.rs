@@ -339,7 +339,7 @@ fn add_message(total: Totals, bytes: u64) -> Result<Totals, Error> {
     })
 }
 
-fn literal_size(marker: &str) -> Result<u64, Error> {
+pub(crate) fn literal_size(marker: &str) -> Result<u64, Error> {
     let digits = marker
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))

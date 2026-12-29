@@ -105,11 +105,11 @@ impl MailMergePlan {
         if self.policy != current_policy {
             return Err(PlanError::PolicyChanged);
         }
+        let mut seen = BTreeSet::new();
         if table.rows.len() != self.recipients.len()
-            || table
-                .rows
-                .iter()
-                .any(|row| !self.recipients.contains_key(&row.row_index))
+            || table.rows.iter().any(|row| {
+                !self.recipients.contains_key(&row.row_index) || !seen.insert(row.row_index)
+            })
             || drafts.keys().any(|key| !self.recipients.contains_key(key))
         {
             return Err(PlanError::RowSetMismatch);
@@ -356,6 +356,25 @@ mod tests {
             MailMergePlan::new(config, POLICY, recipients),
             Err(PlanError::UnpinnedSource)
         ));
+    }
+
+    #[test]
+    fn duplicate_row_cannot_stand_in_for_a_missing_recipient() {
+        let (template, table, config, recipients) = fixture();
+        let mut plan = MailMergePlan::new(config, POLICY, recipients).unwrap();
+        let mut duplicate = table.clone();
+        duplicate.rows[1].row_index = duplicate.rows[0].row_index;
+        let drafts = BTreeMap::new();
+        assert!(matches!(
+            plan.generate(&template, &duplicate, POLICY, &drafts),
+            Err(PlanError::RowSetMismatch)
+        ));
+        assert!(plan.previous.is_none());
+        let rows = plan.generate(&template, &table, POLICY, &drafts).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.attempt == 1 && row.item.is_some()));
     }
 
     #[test]

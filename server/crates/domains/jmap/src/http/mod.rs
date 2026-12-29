@@ -354,6 +354,56 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// Count resolved objects before a classifier can split phases, discard bad IDs
+/// or deduplicate them. A limit error belongs to this call in the ordered batch.
+fn validate_resolved_args(method: &str, raw: &str) -> Result<(), String> {
+    use serde_json::Value;
+
+    let args = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(args)) => args,
+        Ok(Value::Null) => return Ok(()),
+        _ => {
+            return Err(ws_request::method_error(
+                "invalidArguments",
+                "args must be a JSON object",
+            ))
+        }
+    };
+    let array_len = |key: &str| args.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+    match method {
+        "Email/set" | "Mailbox/set" | "EmailSubmission/set" | "Identity/set" => {
+            let map_len = |key: &str| {
+                args.get(key)
+                    .and_then(Value::as_object)
+                    .map_or(0, |items| items.len())
+            };
+            let count = map_len("create") + map_len("update") + array_len("destroy");
+            if count > crate::email_set_batch_cap_guard::MAX_OBJECTS {
+                return Err(ws_request::method_error(
+                    "requestTooLarge",
+                    "too many objects in set",
+                ));
+            }
+        }
+        // Email/get and Mailbox/get already check after account resolution.
+        "Thread/get" | "SearchSnippet/get" | "EmailSubmission/get" | "Identity/get" => {
+            let key = if method == "SearchSnippet/get" {
+                "emailIds"
+            } else {
+                "ids"
+            };
+            if array_len(key) > get::MAX_IDS {
+                return Err(ws_request::method_error(
+                    "requestTooLarge",
+                    "too many ids requested",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The command a single JMAP call is expressible as.
 enum Claimed {
     Echo {
@@ -627,17 +677,8 @@ impl JmapCommands {
                             "error".into(),
                             ws_request::method_error("unknownMethod", ""),
                         )
-                    } else if !matches!(
-                        serde_json::from_str::<serde_json::Value>(&resolved_args),
-                        Ok(serde_json::Value::Object(_) | serde_json::Value::Null)
-                    ) {
-                        (
-                            "error".into(),
-                            ws_request::method_error(
-                                "invalidArguments",
-                                "args must be a JSON object",
-                            ),
-                        )
+                    } else if let Err(error) = validate_resolved_args(&call.name, &resolved_args) {
+                        ("error".into(), error)
                     } else if call.name == "EmailSubmission/set"
                         && !vendor_mail
                         && submission::uses_inline(&resolved_args)
@@ -870,10 +911,15 @@ impl JmapCommands {
                 }
                 let raw = crate::mailbox::read(tx, &read_cap, &read).await;
                 return match raw {
-                    Ok(raw) => match get::add_not_found(&raw, &bad) {
-                        Some(result) => (request.method.into(), result),
-                        None => ("error".into(), ws_request::server_fail()),
-                    },
+                    Ok(raw) => {
+                        if let Err(error) = other::check_change_limit(&raw, request.max_changes) {
+                            return ("error".into(), error);
+                        }
+                        match get::add_not_found(&raw, &bad) {
+                            Some(result) => (request.method.into(), result),
+                            None => ("error".into(), ws_request::server_fail()),
+                        }
+                    }
                     Err(e) if e.sqlstate.as_deref() == Some("BZ040") => (
                         "error".into(),
                         reply::jmap_error_json("invalidArguments", 400, &e.message),
@@ -1497,6 +1543,75 @@ pub(super) async fn push_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolved_set_limit_counts_all_phases_before_classification() {
+        let limit = Err(ws_request::method_error(
+            "requestTooLarge",
+            "too many objects in set",
+        ));
+        let mut args = json!({
+            "accountId":"12", "create":{"a":{}}, "update":{"bad":{}},
+            "destroy":vec!["1"; 126]
+        });
+        for method in ["Email/set", "Mailbox/set", "Identity/set"] {
+            assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
+        }
+        args["destroy"].as_array_mut().unwrap().push(json!("bad"));
+        for method in ["Email/set", "Mailbox/set", "Identity/set"] {
+            assert_eq!(validate_resolved_args(method, &args.to_string()), limit);
+        }
+        assert_eq!(
+            validate_resolved_args("Core/echo", &args.to_string()),
+            Ok(())
+        );
+
+        let mut items = serde_json::Map::new();
+        for id in 1..=128 {
+            items.insert(id.to_string(), json!({"keywords/$seen":true}));
+        }
+        for (method, key) in [("Email/set", "update"), ("EmailSubmission/set", "create")] {
+            let mut args = json!({"accountId":"12", (key):items});
+            assert_eq!(validate_resolved_args(method, &args.to_string()), Ok(()));
+            args[key]["129"] = json!({"keywords/$seen":true});
+            assert_eq!(validate_resolved_args(method, &args.to_string()), limit);
+        }
+    }
+
+    #[test]
+    fn resolved_get_limit_counts_repeated_ids_from_result_references() {
+        for count in [256, 257] {
+            let prior = ws_request::Call {
+                name: "Core/echo".into(),
+                args: serde_json::value::to_raw_value(&json!({"ids":vec!["bad"; count]})).unwrap(),
+                id: "a".into(),
+            };
+            for (method, key) in [
+                ("Thread/get", "#ids"),
+                ("SearchSnippet/get", "#emailIds"),
+                ("EmailSubmission/get", "#ids"),
+                ("Identity/get", "#ids"),
+            ] {
+                let args = json!({(key):{"name":"Core/echo","resultOf":"a","path":"/ids"}});
+                let resolved =
+                    ws_request::references(&args.to_string(), std::slice::from_ref(&prior))
+                        .unwrap();
+                let result = validate_resolved_args(method, &resolved);
+                if count == 256 {
+                    assert_eq!(result, Ok(()));
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(ws_request::method_error(
+                            "requestTooLarge",
+                            "too many ids requested"
+                        ))
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn submission_metadata_contracts_exclude_mail_content() {

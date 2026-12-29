@@ -5,6 +5,8 @@
 // openPollDialog pass-through.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { clearToasts } from '$lib/components/ui';
 import MeetChatPanel from './MeetChatPanel.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { ChatMessage, RosterMember } from '$lib/chat/api';
@@ -102,6 +104,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	clearToasts();
 	vi.clearAllMocks();
 	user.set(null);
 	jmapSession.set(null);
@@ -246,6 +249,60 @@ describe('MeetChatPanel — Q&A tab (Meet B3 Task 8)', () => {
 		await fireEvent.click(screen.getByTestId('qa-item-20-toggle'));
 		await vi.waitFor(() => expect(threadMessages).toHaveBeenCalledWith(20));
 		expect(screen.getByText('Answered')).toBeTruthy(); // reply author (userId 1) is roster role 'owner'
+	});
+
+	it('allows retry after a failed thread read and accepts only live replies for this question', async () => {
+		listMembers.mockResolvedValue([HOST, MEMBER]);
+		listMessages.mockResolvedValue([fixtureMessage({ messageId: 10, seq: 1, msgType: 'question', authorId: 2 })]);
+		threadMessages.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([
+			fixtureMessage({ messageId: 11, seq: 2, parentMessageId: 10, channelId: 502, body: 'other channel' }),
+			fixtureMessage({ messageId: 12, seq: 3, parentMessageId: 20, body: 'other thread' }),
+			fixtureMessage({ messageId: 13, seq: 4, parentMessageId: 10, deletedAt: '2026-07-16', body: 'deleted' }),
+			fixtureMessage({ messageId: 14, seq: 5, parentMessageId: 10, authorId: 2, body: 'live reply' }),
+		]);
+		render(MeetChatPanel, { channelId: 501 });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Q&A' }));
+		const toggle = await screen.findByTestId('qa-item-10-toggle');
+		await fireEvent.click(toggle);
+		await vi.waitFor(() => expect(toggle).toHaveAttribute('aria-expanded', 'false'));
+		await fireEvent.click(toggle);
+		await screen.findByText('live reply');
+		expect(threadMessages.mock.calls).toEqual([[10], [10]]);
+		expect(screen.queryByText(/other channel|other thread|deleted|Answered/)).toBeNull();
+	});
+
+	it('updates the Answered badge when the roster arrives after the thread', async () => {
+		const roster = Promise.withResolvers<RosterMember[]>();
+		listMembers.mockReturnValueOnce(roster.promise);
+		listMessages.mockResolvedValue([fixtureMessage({ messageId: 10, seq: 1, msgType: 'question', authorId: 2 })]);
+		threadMessages.mockResolvedValue([fixtureMessage({ messageId: 11, seq: 2, parentMessageId: 10, body: 'answer' })]);
+		render(MeetChatPanel, { channelId: 501 });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Q&A' }));
+		await fireEvent.click(await screen.findByTestId('qa-item-10-toggle'));
+		await screen.findByText('answer');
+		expect(screen.queryByText('Answered')).toBeNull();
+		roster.resolve([HOST, MEMBER]);
+		expect(await screen.findByText('Answered')).toBeTruthy();
+	});
+
+	it('retires a pending question and its draft when switching channels', async () => {
+		const pending = Promise.withResolvers<unknown>();
+		sendMessage.mockReturnValueOnce(pending.promise);
+		const { rerender } = render(MeetChatPanel, { channelId: 501 });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Q&A' }));
+		const input = screen.getByPlaceholderText('Ask a question');
+		await fireEvent.input(input, { target: { value: 'Old question' } });
+		await fireEvent.submit(input.closest('form')!);
+		expect(input).toBeDisabled();
+		await rerender({ channelId: 502 });
+		expect(input).toHaveValue('');
+		expect(input).toBeEnabled();
+		await fireEvent.input(input, { target: { value: 'New question' } });
+		pending.resolve({ messageId: 11, seq: 1 });
+		await pending.promise;
+		await tick();
+		expect(input).toHaveValue('New question');
+		expect(sendMessage).toHaveBeenCalledOnce();
 	});
 
 	it('upvote calls the existing reaction-toggle route', async () => {

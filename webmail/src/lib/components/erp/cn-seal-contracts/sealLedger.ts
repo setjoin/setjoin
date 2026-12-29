@@ -2,7 +2,7 @@
 // snapshot and must recheck access in the single database for every real operation.
 // PRC Electronic Signature Law, arts. 5, 6 and 13: preserve identifiable, intact
 // records. PdfSet Sign owns verification of the signed bytes and signer.
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 type Company = { tenantId: string; companyId: string };
 type Principal = Company & { identityId: string };
@@ -92,8 +92,7 @@ function visible<T extends Visible>(scope: Company, item: T | Tombstone): item i
 		item.companyId === scope.companyId && present(item.id);
 }
 
-function projectRow(scope: Company, entry: SealContract | Tombstone): LedgerRow | Tombstone {
-	if (!visible(scope, entry)) return revoked;
+function projectRow(scope: Company, entry: SealContract): LedgerRow | Tombstone {
 	// Validate the same flat records the preview will use, leaving the host's snapshot mutable.
 	const { id, number, counterparty, purpose, sourceSha256 } = entry;
 	const seal = Object.freeze({ ...entry.seal });
@@ -150,12 +149,33 @@ export function projectLedger(
 	) return null;
 
 	const rows: (LedgerRow | Tombstone)[] = [];
-	const ids = new SvelteSet<string>();
+	const contracts = new SvelteMap<string, LedgerRow | Tombstone>();
+	const approvals = new SvelteSet<string>();
+	const receipts = new SvelteSet<string>();
+	const versions = new SvelteMap<string, DriveVersion>();
 	for (const entry of snapshot.entries) {
+		if (!visible<SealContract>(context, entry)) {
+			rows.push(revoked);
+			continue;
+		}
 		const row = projectRow(context, entry);
+		// A revoked link must not let another copy expose the same contract.
+		const previous = contracts.get(entry.id);
+		if (previous && ('stage' in previous || 'stage' in row)) return null;
+		contracts.set(entry.id, row);
 		if ('stage' in row) {
-			if (ids.has(row.id)) return null;
-			ids.add(row.id);
+			// Each approval names one contract and each receipt names one approval.
+			if (approvals.has(row.approval.id)) return null;
+			approvals.add(row.approval.id);
+			if (row.evidence) {
+				const { pdfSet, driveVersion } = row.evidence;
+				if (receipts.has(pdfSet.id)) return null;
+				receipts.add(pdfSet.id);
+				const version = versions.get(driveVersion.id);
+				if (version && (version.sha256 !== driveVersion.sha256 ||
+					version.byteLength !== driveVersion.byteLength)) return null;
+				versions.set(driveVersion.id, driveVersion);
+			}
 		}
 		rows.push(Object.freeze(row));
 	}

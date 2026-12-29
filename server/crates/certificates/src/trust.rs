@@ -99,8 +99,11 @@ impl TrustCache {
         let pool = Arc::new(pool);
         if !uncached {
             let mut pools = self.pools.write().expect("trust cache");
-            // An invalidation that raced this read wins: the rows may predate it.
-            if self.generation.load(Ordering::SeqCst) == generation {
+            // LISTEN can go down between checking the mode and sampling
+            // the generation after a miss. Recheck both before publishing.
+            if !self.uncached.load(Ordering::SeqCst)
+                && self.generation.load(Ordering::SeqCst) == generation
+            {
                 pools.insert(domain, pool.clone());
             }
         }
@@ -127,5 +130,35 @@ impl TrustCache {
 
     pub fn cached_domains(&self) -> usize {
         self.pools.read().expect("trust cache").len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    #[test]
+    fn cache_miss_rechecks_listener_mode_and_generation_before_publish() {
+        let cache = TrustCache::new();
+        let load = |during_read: fn(&TrustCache)| {
+            let lookup = cache.pool_with(7, async {
+                during_read(&cache);
+                Vec::new()
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(std::pin::pin!(lookup).poll(&mut cx).is_ready());
+        };
+
+        // Model the disabled flag with a still-matching generation.
+        load(|cache| cache.uncached.store(true, Ordering::SeqCst));
+        assert_eq!(cache.cached_domains(), 0);
+        cache.invalidate();
+        cache.set_cached(true);
+        load(TrustCache::invalidate);
+        assert_eq!(cache.cached_domains(), 0);
+        load(|_| {});
+        assert_eq!(cache.cached_domains(), 1);
     }
 }

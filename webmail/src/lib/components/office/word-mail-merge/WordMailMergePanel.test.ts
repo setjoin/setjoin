@@ -141,6 +141,17 @@ describe('Word mail merge approval panel', () => {
 		expect(onStage).toHaveBeenLastCalledWith({ action: 'resume', ...checkpoint, recipientCount: 12 });
 	});
 
+	it('remembers verified progress seen with read-only access when write access returns', async () => {
+		const { rerender, onStage } = mount();
+		await rerender({ readOnly: true, batch: { ...batch, delivery: 'running', revision: 4, cursor: 5 } });
+		expect(status()).toHaveTextContent('read-only');
+		await rerender({ readOnly: false, batch: paused });
+		expect(status()).toHaveTextContent('saved position could not be verified');
+		expect(safety()).toBeDisabled();
+		expect(action()).toBeDisabled();
+		expect(onStage).not.toHaveBeenCalled();
+	});
+
 	it('rejects an older pause after seeing progress, even with a matching checkpoint', async () => {
 		const { rerender, onStage } = mount({ ...batch, delivery: 'running', revision: 4, cursor: 5 });
 		await rerender({ batch: paused });
@@ -196,6 +207,24 @@ describe('Word mail merge approval panel', () => {
 		expect(action()).toBeDisabled();
 	});
 
+	it('keeps a pending request locked through a same-revision refresh and isolates its late failure', async () => {
+		const { onStage, rerender } = mount();
+		const pending = Promise.withResolvers<void>();
+		onStage.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(action());
+		await rerender({ batch: { ...batch, sender: 'other@example.org' } });
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onStage).toHaveBeenCalledOnce();
+		await rerender({ batch: { ...batch, revision: 2 } });
+		await fireEvent.click(action());
+		expect(onStage).toHaveBeenCalledTimes(2);
+		pending.reject(new Error());
+		await tick();
+		expect(status()).toHaveTextContent('Request staged');
+		expect(action()).toBeDisabled();
+	});
+
 	it('keeps an uncertain outcome locked until the host publishes a new revision', async () => {
 		const { onStage, rerender } = mount();
 		onStage.mockRejectedValueOnce(new Error('private failure detail'));
@@ -207,6 +236,11 @@ describe('Word mail merge approval panel', () => {
 		expect(status()).toHaveTextContent('read-only');
 		await rerender({ batch: { ...batch }, readOnly: false });
 		expect(action()).toBeDisabled();
+		await rerender({ batch: { ...batch, sender: 'other@example.org' } });
+		expect(status()).toHaveTextContent('Please refresh the batch');
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onStage).toHaveBeenCalledOnce();
 		await rerender({ batch: { ...batch, revision: 2 } });
 		expect(action()).toBeEnabled();
 		expect(safety()).toBeChecked();

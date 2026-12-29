@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { SvelteDate } from 'svelte/reactivity';
 import AvailabilityResults from './AvailabilityResults.svelte';
 import { setLocale } from '$lib/i18n';
 import type { AvailabilityResult, AvailabilitySlot } from '$lib/types/jmap';
@@ -14,7 +15,7 @@ function offsetLabel(iso: string): string {
 	const parts = new Intl.DateTimeFormat('en-US', {
 		timeZone: ZONE,
 		timeZoneName: 'shortOffset'
-	}).formatToParts(new Date(iso));
+	}).formatToParts(new SvelteDate(iso));
 	return parts.find((part) => part.type === 'timeZoneName')?.value ?? '';
 }
 
@@ -146,6 +147,56 @@ describe('AvailabilityResults', () => {
 		expect(screen.queryAllByRole('button')).toHaveLength(0);
 		expect(screen.queryAllByRole('link')).toHaveLength(0);
 		expect(screen.queryByRole('heading', { name: /Recommended times/ })).not.toBeInTheDocument();
+	});
+
+	it('removes previous suggestions when a participant becomes unknown even if slots remain', async () => {
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: ZONE, onPick: vi.fn()
+		});
+		expect(screen.getAllByRole('button')).toHaveLength(2);
+		await rerender({ result: {
+			...result,
+			windows: [{ ...result.windows[0], people: [{ index: 0, state: 'unknown' }] }]
+		} });
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('bounds gaps to the window and excludes unsorted, overlapping and duplicate busy intervals', () => {
+		const late = { start: EST_START, end: EST_END };
+		const busy = [
+			late, { start: EDT_START, end: EDT_END }, late,
+			{ start: '2026-11-01T05:30:00Z', end: '2026-11-01T06:00:00Z' },
+			{ start: '2026-11-01T09:00:00Z', end: '2026-11-01T10:00:00Z' }
+		];
+		render(AvailabilityResults, {
+			result: { ...result, slots: [], windows: [
+				{ ...result.windows[0], people: [{ index: 0, state: 'known', busy }] }
+			] },
+			labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		expect(screen.getByText(/^Free:/)).toHaveTextContent(/^Free: 04:00 – 05:15, 06:00 – 06:15, 06:45 – 08:00$/);
+		expect(screen.queryByText(/09:00 – 10:00/)).toBeNull();
+		expect(busy[0]).toBe(late);
+	});
+
+	it('ignores boundary-only conflicts and withholds suggestions for invalid busy evidence', async () => {
+		const availability = (start: string): AvailabilityResult => ({
+			...result,
+			windows: [{ ...result.windows[0], people: [{
+				index: 0, state: 'known', busy: [{ start, end: result.windows[0].start }]
+			}] }]
+		});
+		const { rerender } = render(AvailabilityResults, {
+			result: availability('2026-11-01T03:00:00Z'), labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		expect(screen.getByText('Free')).toBeVisible();
+		expect(screen.getByText('Free: 04:00 – 08:00')).toBeVisible();
+		expect(screen.queryByText(/03:00/)).toBeNull();
+		await rerender({ result: availability('2026-11-01T07:00:00Z') });
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+		expect(screen.queryByText(/^Free:/)).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
 	});
 
 	it('identifies a fully busy window without inventing a free gap', () => {

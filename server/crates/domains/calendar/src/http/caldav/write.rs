@@ -1497,8 +1497,32 @@ mod tests {
     }
 
     #[test]
-    fn rendered_exceptions_keep_all_day_dates_and_cancelled_slot() {
+    fn detached_start_in_second_fold_keeps_original_slot_and_effective_interval() {
         let master = json!({
+            "uid":"fold", "timezone":"America/New_York", "rrule":"FREQ=DAILY;COUNT=2",
+            "start_at":"2026-10-31T05:30:00Z", "end_at":"2026-10-31T06:00:00Z",
+            "exdate":["2026-11-01T05:30:00Z"]
+        });
+        let moved = json!({
+            "uid":"fold", "timezone":"America/New_York",
+            "recurrence_override":"2026-11-01T05:30:00Z",
+            "start_at":"2026-11-01T06:30:00Z", "end_at":"2026-11-01T07:00:00Z"
+        });
+        let ics = render(&master, &[], &[(moved, vec![])]);
+        assert!(ics.contains("DTSTART;TZID=America/New_York:20261031T013000\r\n"));
+        assert!(ics.contains("DTSTART:20261101T063000Z\r\n"));
+        assert!(ics.contains("RECURRENCE-ID:20261101T053000Z\r\n"));
+        let events = prepared(&ics).unwrap();
+        let patches = occurrence_patches(&events[0], &events);
+        assert_eq!(patches.len(), 1);
+        let patch = patches[&events[0].exdates[0]].patch();
+        assert_eq!(patch["start"], "2026-11-01T06:30:00Z");
+        assert_eq!(patch["end"], "2026-11-01T07:00:00Z");
+    }
+
+    #[test]
+    fn rendered_exceptions_keep_all_day_dates_and_cancelled_slot() {
+        let mut master = json!({
             "uid":"days", "all_day":true, "rrule":"FREQ=DAILY;COUNT=3",
             "start_at":"2026-12-01T00:00:00Z", "end_at":"2026-12-02T00:00:00Z",
             "exdate":["2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z"]
@@ -1508,8 +1532,11 @@ mod tests {
             "recurrence_override":"2026-12-02T00:00:00Z",
             "start_at":"2026-12-04T00:00:00Z", "end_at":"2026-12-05T00:00:00Z"
         });
-        let ics = render(&master, &[], &[(moved, vec![])]);
-        assert!(!ics.contains("VTIMEZONE"));
+        let overrides = [(moved, vec![])];
+        assert!(!render(&master, &[], &overrides).contains("VTIMEZONE"));
+        master["timezone"] = json!("America/New_York");
+        let ics = render(&master, &[], &overrides);
+        assert!(ics.contains("EXDATE;VALUE=DATE:20261202\r\n"));
         assert!(ics.contains("RECURRENCE-ID;VALUE=DATE:20261202\r\n"));
         assert!(ics.contains("DTSTART;VALUE=DATE:20261204\r\nDTEND;VALUE=DATE:20261205\r\n"));
         let events = prepared(&ics).unwrap();

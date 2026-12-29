@@ -182,28 +182,30 @@
 	let pending = $state(false);
 	let attempted = $state(false);
 	let failure = $state('');
-	let notice = $state('');
+	let notice = $state.raw<{ entries: readonly XlsxEntry[]; text: string }>();
 	const locked = $derived(readOnly || revoked);
 	const creating = $derived(editor?.index === -1);
 	const dialogTitle = $derived(deleting ? 'Delete ' + tab.noun : creating ? tab.add : 'Edit ' + tab.noun);
 
 	$effect(() => {
+		if (notice && notice.entries !== entries) notice = undefined;
 		// A controlled parent may publish the submitted rows before onSave resolves.
 		if (locked || (editor && !pending && editor.source !== rows)) {
 			editor = null;
 			pending = false;
 			draft = draftFor();
-			notice = '';
+			notice = undefined;
 		}
 	});
 
 	function selectTab(index: number) {
 		if (editor) return;
 		active = index;
-		notice = '';
+		notice = undefined;
 	}
 
 	function navigate(event: KeyboardEvent, index: number) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		let next: number;
 		switch (event.key) {
 			case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
@@ -224,7 +226,7 @@
 		deleting = remove;
 		attempted = false;
 		failure = '';
-		notice = '';
+		notice = undefined;
 	}
 
 	function cancel() {
@@ -317,7 +319,7 @@
 			if (session === editor) pending = false;
 		}
 		if (editor !== session || locked) return;
-		notice = deleting ? 'Deleted ' + title(session.source[session.index]) + '.' : 'Changes saved.';
+		notice = { entries, text: deleting ? 'Deleted ' + title(session.source[session.index]) + '.' : 'Changes saved.' };
 		editor = null;
 		draft = draftFor();
 		if (rows === session.source) rows = next;
@@ -330,7 +332,7 @@
 
 <section class="panel" aria-label="Workbook structure">
 	<p role="status" aria-live="polite" aria-atomic="true">
-		{revoked ? 'Workbook access revoked.' : readOnly ? 'Read-only workbook.' : notice}
+		{revoked ? 'Workbook access revoked.' : readOnly ? 'Read-only workbook.' : notice?.text}
 	</p>
 	{#if !revoked}
 		<div class="tabs" role="tablist" aria-label="Workbook tools">

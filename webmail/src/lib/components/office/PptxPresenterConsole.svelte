@@ -47,7 +47,8 @@
 
 	const paused = $derived(hostPaused ?? localPaused);
 	const blackScreen = $derived(hostBlackScreen ?? localBlackScreen);
-	const visible = $derived(slides.flatMap((slide, i) => slide.hidden ? [] : [i]));
+	const visible = $derived(slides.flatMap((slide, i) =>
+		slide.hidden === undefined || slide.hidden === false ? [i] : []));
 	const index = $derived.by(() => {
 		const selected = currentIndex ?? localIndex;
 		if (selected === undefined || selected < 0 || selected >= slides.length) return visible[0];

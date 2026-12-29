@@ -11,6 +11,7 @@ import { tick as flushUI } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { Room } from 'livekit-client';
 import { page } from '$app/state';
+import { t } from '$lib/i18n';
 import GuestJoinPage from './[slug]/+page.svelte';
 import { authenticated, authInitializing } from '$lib/stores/auth';
 
@@ -152,6 +153,7 @@ beforeEach(() => {
 	// entry from one multi-step test would otherwise leak into the next.
 	guestJoinRequest.mockReset();
 	guestPoll.mockReset();
+	gotoMock.mockReset().mockResolvedValue(undefined);
 	vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: async () => fakeStream() } });
 });
 
@@ -170,6 +172,37 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		authenticated.set(true);
 		render(GuestJoinPage);
 		await vi.waitFor(() => expect(gotoMock).toHaveBeenCalledWith('/meet?slug=meet-slug-1', { replaceState: true }));
+		expect(screen.queryByLabelText('Your name')).toBeNull();
+	});
+
+	it('retries a failed signed-in redirect without submitting a guest request', async () => {
+		authenticated.set(true);
+		gotoMock.mockRejectedValueOnce(new Error('Navigation failed'));
+		render(GuestJoinPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('common.error'));
+		expect(screen.queryByLabelText('Your name')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(gotoMock).toHaveBeenCalledTimes(2);
+		expect(gotoMock).toHaveBeenLastCalledWith('/meet?slug=meet-slug-1', { replaceState: true });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(guestJoinRequest).not.toHaveBeenCalled();
+	});
+
+	it('ignores an earlier redirect failure after the meeting link changes', async () => {
+		const link = new SvelteMap([['slug', 'meet-slug-1']]);
+		Object.defineProperty(page.params, 'slug', { configurable: true, get: () => link.get('slug') });
+		const first = Promise.withResolvers<void>();
+		gotoMock.mockReturnValueOnce(first.promise);
+		authenticated.set(true);
+		render(GuestJoinPage);
+		await vi.waitFor(() => expect(gotoMock).toHaveBeenCalledOnce());
+		link.set('slug', 'meet-slug-2');
+		await flushUI();
+		expect(gotoMock).toHaveBeenLastCalledWith('/meet?slug=meet-slug-2', { replaceState: true });
+		first.reject(new Error('Navigation cancelled'));
+		await flushUI();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByLabelText('Your name')).toBeNull();
 	});
 
 	it('submits the display-name form via guestJoinRequest and shows the shared waiting screen', async () => {
@@ -459,6 +492,46 @@ describe('guest waiting controls (#897)', () => {
 	const admission = { state: 'admitted', token: String(31), wsPath: '/rtc', expiresAt: 'later' };
 	const request = (id: number) => ({ requestId: id, secret: String(id) });
 	const exit = () => screen.getByRole('button', { name: 'Leave waiting room' });
+
+	it.each([
+		{ requestId: null, secret: String(1) },
+		request(0),
+		request(1.5),
+		request(Number.MAX_SAFE_INTEGER + 1),
+		{ requestId: 1, secret: null },
+		{ requestId: 1, secret: '  ' },
+	])('keeps the form editable without polling for invalid join response %#', async (invalid) => {
+		guestJoinRequest.mockResolvedValueOnce(invalid).mockResolvedValueOnce(request(2));
+		guestPoll.mockReturnValue(new Promise(() => {}));
+		render(GuestJoinPage);
+		await fillNameAndSubmit('Example');
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('common.error'));
+		expect(screen.getByLabelText('Your name')).toHaveValue('Example');
+		expect(screen.getByLabelText('Your name')).toBeEnabled();
+		expect(screen.queryByTestId('lobby-waiting')).toBeNull();
+		expect(guestPoll).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByText('Ask to join'));
+		await screen.findByTestId('lobby-waiting');
+		expect(guestJoinRequest).toHaveBeenCalledTimes(2);
+		expect(guestPoll).toHaveBeenCalledOnce();
+	});
+
+	it.each([request(1), { requestId: 2, secret: '' }])(
+		'keeps the expired lobby retryable after an unusable replacement %#', async (invalid) => {
+			guestJoinRequest.mockResolvedValueOnce(request(1)).mockResolvedValueOnce(invalid)
+				.mockResolvedValueOnce(request(3));
+			guestPoll.mockResolvedValueOnce({ state: 'expired' }).mockReturnValue(new Promise(() => {}));
+			render(GuestJoinPage);
+			await fillNameAndSubmit();
+			await fireEvent.click(await screen.findByRole('button', { name: 'Ask again' }));
+			expect(await screen.findByText(t('common.error'))).toHaveAttribute('role', 'alert');
+			expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('expired');
+			expect(guestPoll).toHaveBeenCalledOnce();
+			await fireEvent.click(screen.getByRole('button', { name: 'Ask again' }));
+			await vi.waitFor(() => expect(guestPoll).toHaveBeenCalledTimes(2));
+			expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('pending');
+		},
+	);
 
 	const selected = [['audioinput', 'desk-mic', true], ['videoinput', 'desk-camera', true]];
 

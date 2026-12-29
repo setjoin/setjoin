@@ -2242,9 +2242,6 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
                 "encrypted ZIP entry {name:?} is not supported"
             )));
         }
-        if name.ends_with('/') {
-            continue;
-        }
         if entries.contains_key(&name) {
             return Err(Error::Invalid(format!(
                 "package contains duplicate ZIP entry {name:?}"
@@ -2274,6 +2271,13 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             return Err(Error::LimitExceeded(format!(
                 "uncompressed parts exceed {} bytes",
                 limits.max_uncompressed_bytes
+            )));
+        }
+        // Directory entries must be empty. Still probe a declared zero and
+        // verify its CRC, just as for any other entry.
+        if name.ends_with('/') && declared != 0 {
+            return Err(Error::Invalid(format!(
+                "ZIP directory {name:?} contains data"
             )));
         }
         // The declaration now fits every applicable budget. Probe one byte
@@ -2316,6 +2320,7 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         }
         entries.insert(name, data);
     }
+    entries.retain(|name, _| !name.ends_with('/'));
 
     for required in [
         CONTENT_TYPES_PART,
@@ -2938,6 +2943,48 @@ mod tests {
                 Err(Error::LimitExceeded(_))
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn zip_directory_must_be_empty_and_pass_stream_checks() -> Result<()> {
+        let name = "folder/";
+        let mut empty = package_with_part(name, &[]);
+        Workbook::from_bytes(&empty)?;
+        let (central, local) = zip_header_offsets(&empty, name);
+        empty[central + 16] ^= 1;
+        empty[local + 14] ^= 1;
+        assert!(matches!(
+            Workbook::from_bytes(&empty),
+            Err(Error::Invalid(_))
+        ));
+
+        // Rename a regular entry in both headers to disguise its payload.
+        let mut entries = minimal_entries();
+        entries.insert("folderX".into(), vec![0; 64 * 1024]);
+        let mut bytes = zip_map(&entries);
+        let (central, local) = zip_header_offsets(&bytes, "folderX");
+        for start in [central + 46, local + 30] {
+            bytes[start..start + name.len()].copy_from_slice(name.as_bytes());
+        }
+        let limits = Limits {
+            max_part_bytes: 4096,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&bytes, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            Workbook::from_bytes(&bytes),
+            Err(Error::Invalid(_))
+        ));
+        bytes[central + 24..central + 28].fill(0);
+        bytes[local + 22..local + 26].fill(0);
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&bytes, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
         Ok(())
     }
 

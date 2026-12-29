@@ -135,6 +135,15 @@ describe('validateThreeWayMatch', () => {
 		expect(validateThreeWayMatch(input, companyId).canRelease).toBe(false);
 	});
 
+	it.each(['XXX', 'XTS'])('blocks the reserved code %s even when both documents agree', currency => {
+		const input = documents();
+		input.purchaseOrder.currency = currency;
+		input.vendorBill.currency = currency;
+		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
+			result: 'invalid', canRelease: false, rows: []
+		});
+	});
+
 	it('requires the same PO, vendor and currency', () => {
 		const input = documents();
 		for (const change of [{ orderId: 'PO-105' }, { vendorId: 'V-32' }, { currency: 'USD' }]) {

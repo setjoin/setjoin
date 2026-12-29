@@ -1,3 +1,4 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { myDayKey, updateMyDayPlanner, type MyDayPlanner, type MyDaySource } from '$lib/tasks/myDayPlanner';
 import { myDayDue, type MyDayDetails } from '$lib/tasks/myDayPreview';
 
@@ -40,20 +41,20 @@ export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], at
 		return null;
 	}
 
-	const details = new Map<string, FocusTask>();
+	const details = new SvelteMap<string, FocusTask>();
 	for (const task of tasks) {
 		if (task.accountId !== accountId) continue;
 		if (!task.id.trim() || details.has(task.id)) return null;
 		details.set(task.id, task);
 	}
-	const statuses = new Map<string, MyDaySource['status']>();
+	const statuses = new SvelteMap<string, MyDaySource['status']>();
 	for (const { id, status } of sourceTasks) {
 		if (!details.has(id) || statuses.has(id)) return null;
 		if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
 		statuses.set(id, status);
 	}
 	if (statuses.size !== details.size
-		|| new Set(taskIds).size !== taskIds.length || taskIds.some(id => !statuses.has(id))) return null;
+		|| new SvelteSet(taskIds).size !== taskIds.length || taskIds.some(id => !statuses.has(id))) return null;
 
 	const rows: ReturnType<typeof focusRow>[] = [];
 	for (const id of today.taskIds) {

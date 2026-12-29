@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { parseAdminId } from '../../adminId';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
 		Tabs,
@@ -62,13 +64,19 @@
 	let compareB = $state<AdminRole | null>(null);
 
 	let deleteTarget = $state<AdminRole | null>(null);
-	let catalog = $state<Map<string, string>>(new Map());
+	let deleting = $state(false);
+	let deleteError = $state('');
+	const catalog = new SvelteMap<string, string>();
 
 	// ── Audit policy: reason-required gate ──
 	// ponytail: fetched once on mount; false = no prompt (default policy)
 	let rolesReasonRequired = $state(false);
 
 	let canManageRoles = $derived(hasPermission($adminPermissions, 'roles.manage'));
+
+	$effect(() => {
+		if (!canManageRoles) deleteTarget = null;
+	});
 
 	let TABS: TabItem[] = $derived([
 		{ id: 'roles', label: t('admin.roles.tab_roles') },
@@ -102,12 +110,10 @@
 		const sp = $page.url.searchParams;
 		if (sp.get('tab') === 'effective') {
 			activeTab = 'effective';
-			const u = sp.get('user');
-			if (u && Number.isFinite(Number(u))) previewUserId = Number(u);
+			previewUserId = parseAdminId(sp.get('user'));
 		} else if (sp.get('tab') === 'reviews') {
 			activeTab = 'reviews';
-			const c = sp.get('campaign');
-			if (c && Number.isFinite(Number(c))) reviewCampaignId = Number(c);
+			reviewCampaignId = parseAdminId(sp.get('campaign'));
 		}
 		// ponytail: audit policy failure is non-fatal
 		void getAuditPolicy().then((p) => {
@@ -119,7 +125,7 @@
 	async function loadCatalog() {
 		try {
 			const entries = await adminPermissionCatalog();
-			catalog = new Map(entries.map((e) => [e.key, e.category]));
+			for (const entry of entries) catalog.set(entry.key, entry.category);
 		} catch {
 			/* catalog is optional — categories degrade gracefully */
 		}
@@ -167,19 +173,24 @@
 	}
 
 	function del(r: AdminRole) {
-		if (r.isBuiltin) return;
+		if (r.isBuiltin || deleting || !canManageRoles) return;
+		deleteError = '';
 		deleteTarget = r;
 	}
 
 	async function doDelete(reason?: string) {
-		if (!deleteTarget) return;
+		if (!deleteTarget || deleting || !canManageRoles) return;
+		deleting = true;
+		deleteError = '';
 		try {
 			await adminDeleteRole(deleteTarget.id, reason);
 			showToast(t('admin.roles.deleted'));
 			deleteTarget = null;
 			await loadRoles();
 		} catch (e) {
-			error = parseError(e).message;
+			deleteError = parseError(e).message;
+		} finally {
+			deleting = false;
 		}
 	}
 
@@ -244,7 +255,7 @@
 						{:else if col.key === 'sodClass'}
 							<RoleClassBadge sodClass={r.sodClass} />
 						{:else if col.key === 'permissions'}
-							{@const cats = [...new Set(r.permissions.map((p) => catalog.get(p)).filter((c): c is string => c != null))]}
+							{@const cats = [...new SvelteSet(r.permissions.map((p) => catalog.get(p)).filter((c): c is string => c != null))]}
 							{@const shown = cats.slice(0, 5)}
 							{@const extra = cats.length - shown.length}
 							<span class="sj-cat-chips">
@@ -354,12 +365,13 @@
 	<Dialog
 		open={deleteTarget != null}
 		title={t('admin.roles.confirm_delete_title')}
-		onClose={() => (deleteTarget = null)}
+		onClose={deleting ? undefined : () => (deleteTarget = null)}
 	>
 		{#snippet children()}
 			<p>{t('admin.roles.confirm_delete_body', { name: deleteTarget!.name })}</p>
+			{#if deleteError}<div class="sj-alert-danger" role="alert">{deleteError}</div>{/if}
 			{#if rolesReasonRequired}
-				<div class="sj-assign-form" style="margin-top: var(--space-3)">
+				<div class="sj-assign-form" style="margin-top: var(--space-3)" inert={deleting}>
 					<ReasonPrompt
 						area="roles"
 						onSubmit={(r) => handleDelete(r)}
@@ -370,9 +382,9 @@
 		{/snippet}
 		{#snippet footer()}
 			{#if !rolesReasonRequired}
-				<Button variant="danger" onclick={() => handleDelete()} disabled={!hasPermission($adminPermissions, 'roles.manage')}>{t('common.delete')}</Button>
+				<Button variant="danger" onclick={() => handleDelete()} disabled={deleting || !canManageRoles}>{t('common.delete')}</Button>
 			{/if}
-			<Button variant="ghost" onclick={() => (deleteTarget = null)}>{t('common.cancel')}</Button>
+			<Button variant="ghost" disabled={deleting} onclick={() => (deleteTarget = null)}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}

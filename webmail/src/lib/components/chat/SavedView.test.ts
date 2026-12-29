@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import SavedView from './SavedView.svelte';
+import { clearToasts, toasts } from '$lib/components/ui';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { ChatMessage, Conversation } from '$lib/chat/api';
 
@@ -59,6 +60,7 @@ function conv(over: Partial<Conversation> = {}): Conversation {
 const noop = vi.fn();
 
 afterEach(() => {
+	clearToasts();
 	vi.clearAllMocks();
 	chatStore.conversations = [];
 });
@@ -68,6 +70,25 @@ beforeEach(() => {
 });
 
 describe('SavedView', () => {
+	it('keeps a confirmed removal when an earlier removal fails', async () => {
+		const first = Promise.withResolvers<{ saved: boolean }>();
+		listSaves.mockResolvedValueOnce([msg({ body: 'keep' }), msg({ messageId: 2, body: 'remove' })]);
+		toggleSave.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ saved: false });
+		render(SavedView, { onJump: noop });
+		const [one, two] = await screen.findAllByLabelText('Remove from saved');
+		await fireEvent.click(one);
+		expect(one).toBeDisabled();
+		await fireEvent.click(one);
+		await fireEvent.click(two);
+		await waitFor(() => expect(screen.queryByText('remove')).toBeNull());
+		first.reject(new Error('network'));
+		await waitFor(() => expect(toasts.at(-1)?.variant).toBe('danger'));
+		expect(toggleSave.mock.calls).toEqual([[1], [2]]);
+		expect(screen.getByText('keep')).toBeTruthy();
+		expect(screen.getByLabelText('Remove from saved')).toBeEnabled();
+		expect(screen.queryByText('remove')).toBeNull();
+	});
+
 	it('loads and renders saved messages with their channel name', async () => {
 		chatStore.conversations = [conv()];
 		listSaves.mockResolvedValue([msg({ channelId: 5, body: 'remember this' })]);

@@ -296,8 +296,10 @@ fn build_invite_mime(payload: &str) -> Result<Option<Imip>, &'static str> {
     };
     let method = if p.method.eq_ignore_ascii_case("CANCEL") {
         "CANCEL"
-    } else {
+    } else if p.method.is_empty() || p.method.eq_ignore_ascii_case("REQUEST") {
         "REQUEST"
+    } else {
+        return Err("invalid invite method");
     };
 
     let shared = !p.sent_by.is_empty() && !p.sent_by.eq_ignore_ascii_case(&p.organizer_email);
@@ -442,6 +444,16 @@ fn mime_display_name(name: &str) -> String {
 }
 
 fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
+    if !(0..=i64::from(i32::MAX)).contains(&p.sequence) {
+        return Err("invalid sequence");
+    }
+    if !p.status.is_empty()
+        && !["tentative", "confirmed", "cancelled"]
+            .iter()
+            .any(|status| p.status.eq_ignore_ascii_case(status))
+    {
+        return Err("invalid event status");
+    }
     let now = Timestamp::now();
     let nanos = i64::try_from(now.as_nanosecond()).unwrap_or(0);
     let mut boundary = String::from("mailserver-imip-");
@@ -701,17 +713,25 @@ fn build_itip_calendar(
         cal.push_str("\r\nDTEND;VALUE=DATE:");
         push_ical_date(&mut cal, p.end.0);
         cal.push_str("\r\n");
-    } else if zone.is_some() {
+    } else if let Some(zone) = zone {
         let safe_tz = param_value(p.timezone);
-        cal.push_str("DTSTART;TZID=");
-        cal.push_str(&safe_tz);
-        cal.push(':');
-        push_ical_local(&mut cal, p.start.0);
-        cal.push_str("\r\nDTEND;TZID=");
-        cal.push_str(&safe_tz);
-        cal.push(':');
-        push_ical_local(&mut cal, p.end.0);
-        cal.push_str("\r\n");
+        let anchor = rule.is_some() && p.recurrence_id.is_none();
+        for (property, (wall, instant), keep_zone) in
+            [("DTSTART", p.start, anchor), ("DTEND", p.end, false)]
+        {
+            cal.push_str(property);
+            // RFC 5545 clients resolve a repeated wall time to its first instant.
+            if keep_zone || zone.to_ambiguous_timestamp(wall).compatible()? == instant {
+                cal.push_str(";TZID=");
+                cal.push_str(&safe_tz);
+                cal.push(':');
+                push_ical_local(&mut cal, wall);
+            } else {
+                cal.push(':');
+                push_ical_utc(&mut cal, instant);
+            }
+            cal.push_str("\r\n");
+        }
     } else {
         cal.push_str("DTSTART:");
         push_ical_utc(&mut cal, p.start.1);
@@ -1028,6 +1048,39 @@ mod tests {
     }
 
     #[test]
+    fn invite_rejects_reply_methods_and_invalid_revision_fields() {
+        let mut event = serde_json::json!({
+            "uid":"one", "method":"request", "sequence":i32::MAX, "status":"CONFIRMED",
+            "start":"2026-12-02T10:00:00Z", "end":"2026-12-02T11:00:00Z",
+            "organizerEmail":"host@example.test", "attendees":[{"email":"guest@example.test"}]
+        });
+        let mail = Imip::invite(&event.to_string()).unwrap();
+        assert!(mail.mime.contains("METHOD:REQUEST\r\n"));
+        assert!(mail.mime.contains("SEQUENCE:2147483647\r\n"));
+        for method in ["REPLY", "counter", "REQUEST "] {
+            event["method"] = method.into();
+            assert!(matches!(
+                build_invite_mime(&event.to_string()),
+                Err("invalid invite method")
+            ));
+        }
+        event["method"] = "REQUEST".into();
+        for sequence in [-1, i64::from(i32::MAX) + 1] {
+            event["sequence"] = sequence.into();
+            assert!(matches!(
+                build_invite_mime(&event.to_string()),
+                Err("invalid sequence")
+            ));
+        }
+        event["sequence"] = 0.into();
+        event["status"] = "confirmed\r\nSTATUS:CANCELLED".into();
+        assert!(matches!(
+            build_invite_mime(&event.to_string()),
+            Err("invalid event status")
+        ));
+    }
+
+    #[test]
     fn all_day_cancel_preserves_the_original_civil_date() {
         let payload = r#"{
             "method":"CANCEL","uid":"all-day","allDay":true,"timezone":"Asia/Shanghai",
@@ -1043,6 +1096,29 @@ mod tests {
         )));
         assert!(!mail.mime.contains("RECURRENCE-ID:"));
         assert!(!mail.mime.contains("VTIMEZONE"));
+    }
+
+    #[test]
+    fn detached_invite_disambiguates_both_sides_of_the_fall_fold() {
+        let mut event = serde_json::json!({
+            "uid":"fold", "timezone":"America/New_York",
+            "recurrenceId":"2026-11-01T05:00:00Z",
+            "start":"2026-11-01T05:15:00Z", "end":"2026-11-01T06:45:00Z",
+            "organizerEmail":"host@example.test", "attendees":[{"email":"guest@example.test"}]
+        });
+        for (start, expected) in [
+            (
+                "2026-11-01T05:15:00Z",
+                "DTSTART;TZID=America/New_York:20261101T011500",
+            ),
+            ("2026-11-01T06:15:00Z", "DTSTART:20261101T061500Z"),
+        ] {
+            event["start"] = start.into();
+            let mail = Imip::invite(&event.to_string()).unwrap();
+            assert!(mail.mime.contains(&format!(
+                "{expected}\r\nDTEND:20261101T064500Z\r\nRECURRENCE-ID:20261101T050000Z\r\n"
+            )));
+        }
     }
 
     #[test]

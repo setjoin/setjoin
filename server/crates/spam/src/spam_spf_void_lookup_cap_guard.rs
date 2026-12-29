@@ -534,7 +534,10 @@ fn valid_name(name: &str, operand: bool, is_domain: fn(&str) -> bool) -> bool {
 }
 
 fn valid_sender(sender: &str, is_domain: fn(&str) -> bool) -> bool {
-    sender.len() <= 254
+    // RFC 7208 §2.4 synthesizes this identity from HELO for a null path.
+    // The domain still has to fit DNS limits even when the identity exceeds
+    // the SMTP mailbox limit.
+    (sender.len() <= 254 || sender.starts_with("postmaster@"))
         && sender.split_once('@').is_some_and(|(local, domain)| {
             local.len() <= 64
                 && local.split('.').all(|atom| {
@@ -1151,6 +1154,25 @@ mod tests {
             .check(&true, &admin(), live(), third, REPLAY_SECONDS, &[])
             .is_ok());
         assert_eq!(g.receipts.len(), 2);
+    }
+
+    #[test]
+    fn null_path_identity_accepts_the_full_helo_domain_only() {
+        let label = "a".repeat(63);
+        let helo = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(helo.len(), 253);
+        let check = |sender: &str| {
+            let request = Request { sender, ..MAIL };
+            guard().check(&true, &admin(), live(), request, 0, &[])
+        };
+        assert_eq!(check(&format!("postmaster@{helo}")), Ok(Usage::default()));
+        for sender in [
+            format!("postmaster@{helo}b"),
+            format!("postmasterx@{helo}"),
+            format!("a@{helo}"),
+        ] {
+            assert_eq!(check(&sender), Err(InvalidEvidence));
+        }
     }
 
     #[test]

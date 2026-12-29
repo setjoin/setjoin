@@ -33,6 +33,12 @@
 	}
 
 	const index = $derived(validateAudioBookmarks(snapshot, currentTime()));
+	// A snapshot refresh can observe expiry before the timer advances now.
+	$effect.pre(() => {
+		if (index?.access === 'locked' && snapshot?.access === 'unlocked' && now < snapshot.relockAtMs) {
+			now = snapshot.relockAtMs;
+		}
+	});
 	const deadline = $derived(index?.access === 'locked' ? index.retryAtMs
 		: index?.access === 'unlocked' ? index.relockAtMs : undefined);
 

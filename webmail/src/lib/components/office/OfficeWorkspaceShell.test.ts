@@ -126,6 +126,20 @@ describe('OfficeWorkspaceShell', () => {
 		expect(trigger).not.toBeInTheDocument();
 	});
 
+	it('requires a fresh release confirmation when the editor family changes at the same pin', async () => {
+		const { rerender, onRelease } = openWorkspace({ checkout: mine });
+		await fireEvent.click(button('Release checkout'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		const releaseSheet = vi.fn();
+		await rerender({ family: 'sheet', onRelease: releaseSheet });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onRelease).not.toHaveBeenCalled();
+		expect(releaseSheet).not.toHaveBeenCalled();
+		await fireEvent.click(button('Release checkout'));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Release checkout' }));
+		expect(releaseSheet).toHaveBeenCalledExactlyOnceWith(21);
+	});
+
 	it('closes a stale release prompt and gates edits after checkout ownership changes', async () => {
 		const { rerender, onSave, onOpenDesktop, onRelease } = openWorkspace({ checkout: mine });
 		await fireEvent.click(button('Release checkout'));

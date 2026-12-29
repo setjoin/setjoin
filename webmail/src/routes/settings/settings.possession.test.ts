@@ -198,6 +198,35 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		);
 	});
 
+	it('requires a new code for the new enrollment after confirmation loses its proof', async () => {
+		mocks.setupTOTP
+			.mockResolvedValueOnce({ secret: 'First setup', provisioningUri: '', enrollmentId: 'first' })
+			.mockResolvedValueOnce({ secret: 'Second setup', provisioningUri: '', enrollmentId: 'second' });
+		mocks.confirmTOTP.mockRejectedValueOnce(new ReauthRequiredError()).mockResolvedValueOnce(undefined);
+		mocks.beginMFAReauth.mockResolvedValueOnce({ reauthToken: 'renewed', expiresIn: 300 });
+		render(Page);
+		const setup = await screen.findByText('Set up authenticator');
+		await waitFor(() => expect(setup.closest('button')).toBeEnabled());
+		await fireEvent.click(setup);
+		await fireEvent.input(await screen.findByLabelText('Verification code'), { target: { value: '123456' } });
+		await fireEvent.click(screen.getByText('Verify & enable'));
+		await screen.findByTestId('mfa-reauth-form');
+		expect(screen.queryByText('First setup')).toBeNull();
+		await fireEvent.input(screen.getByLabelText('Account password'), { target: { value: 'pw' } });
+		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
+		await screen.findByText('Second setup');
+		expect(mocks.setupTOTP).toHaveBeenNthCalledWith(2, 'renewed');
+		expect(mocks.confirmTOTP).toHaveBeenCalledTimes(1);
+		const code = screen.getByLabelText('Verification code');
+		expect(code).toHaveValue('');
+		expect(screen.getByText('Verify & enable').closest('button')).toBeDisabled();
+		await fireEvent.input(code, { target: { value: '654321' } });
+		await fireEvent.click(screen.getByText('Verify & enable'));
+		expect(mocks.confirmTOTP).toHaveBeenNthCalledWith(2, '654321', {
+			reauthToken: 'renewed', enrollmentId: 'second'
+		});
+	});
+
 	it('AUTH-GENERATION FENCING: a SAME-ACCOUNT session change (refresh/rotation) drops the displayed secret and pending handoff (§3.1, r2 defect 10)', async () => {
 		mocks.setupTOTP.mockResolvedValue({ secret: 'STALE-SESSION', provisioningUri: 'otpauth://setjoin' });
 		render(Page);

@@ -191,6 +191,7 @@ impl<'a> PagedCookieGuard<'a> {
         now: u64,
     ) -> Result<(), CookieError> {
         if current.page_size != 0 {
+            self.check_time(now)?;
             return Err(CookieError::InvalidCookie);
         }
         current.page_size = self.binding.page_size;
@@ -437,6 +438,18 @@ mod tests {
         assert_eq!(
             guard.validate_and_consume(&signer, BINDING, &cookie, 100),
             Ok(1)
+        );
+    }
+
+    #[test]
+    fn malformed_abandon_cannot_hide_expiry_from_a_later_clock_rollback() {
+        let signer = RecordedSigner::default();
+        let mut guard = guard();
+        let cookie = guard.issue(&signer, 100).unwrap();
+        assert_eq!(guard.abandon(&signer, BINDING, &cookie, 130), Err(Expired));
+        assert_eq!(
+            guard.validate_and_consume(&signer, BINDING, &cookie, 129),
+            Err(Expired)
         );
     }
 

@@ -600,20 +600,24 @@ impl Server {
                 // A Bind starts a fresh authentication exchange. Retaining the
                 // previous user on failure would retain their directory access.
                 *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
-                let password = match request.cred {
-                    LdapBindCred::Simple(p) => p,
-                    _ => String::new(),
-                };
-                let code = if request.dn.is_empty() && password.is_empty() || !secure {
-                    LdapResultCode::InappropriateAuthentication
-                } else {
-                    match self.authenticate(&request.dn, password, peer).await {
-                        Ok(bp) => {
-                            *bound.write().unwrap_or_else(|e| e.into_inner()) = Some(bp);
-                            LdapResultCode::Success
-                        }
-                        Err(code) => code,
+                let code = match request.cred {
+                    _ if !secure => LdapResultCode::InappropriateAuthentication,
+                    _ if request.version != 3 => LdapResultCode::ProtocolError,
+                    // RFC 4513 anonymous and unauthenticated Simple Binds
+                    // cannot establish a directory principal.
+                    LdapBindCred::Simple(p) if request.dn.is_empty() || p.is_empty() => {
+                        LdapResultCode::InappropriateAuthentication
                     }
+                    LdapBindCred::Simple(password) => {
+                        match self.authenticate(&request.dn, password, peer).await {
+                            Ok(bp) => {
+                                *bound.write().unwrap_or_else(|e| e.into_inner()) = Some(bp);
+                                LdapResultCode::Success
+                            }
+                            Err(code) => code,
+                        }
+                    }
+                    _ => LdapResultCode::AuthMethodNotSupported,
                 };
                 LdapOp::BindResponse(LdapBindResponse {
                     res: result(code),
@@ -723,5 +727,49 @@ fn busy(message: LdapMsg) -> LdapMsg {
         msgid: message.msgid,
         op: error_response(message.op, res),
         ctrl: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tls_bind_rejects_invalid_exchanges_before_verification() {
+        use LdapResultCode::{AuthMethodNotSupported, InappropriateAuthentication, ProtocolError};
+        let server = Server::default();
+        let bound = std::sync::RwLock::new(None);
+        let registry = Arc::new(cancel::Registry::default());
+        let name = "reader@example.test";
+        let simple = |value: &str| LdapBindCred::Simple(value.into());
+        for (version, dn, cred, expected) in [
+            (3, "", simple(""), InappropriateAuthentication),
+            (3, "", simple("x"), InappropriateAuthentication),
+            (3, name, simple(""), InappropriateAuthentication),
+            (3, name, LdapBindCred::Unsupported, AuthMethodNotSupported),
+            (2, name, simple("x"), ProtocolError),
+        ] {
+            let request = LdapMsg {
+                msgid: 1,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version,
+                    dn: dn.into(),
+                    cred,
+                }),
+                ctrl: vec![],
+            };
+            let replies = server.operation(request, true, &bound, &registry, "").await;
+            assert_eq!(
+                replies,
+                [LdapMsg {
+                    msgid: 1,
+                    op: LdapOp::BindResponse(LdapBindResponse {
+                        res: result(expected),
+                        saslcreds: None,
+                    }),
+                    ctrl: vec![],
+                }]
+            );
+        }
     }
 }

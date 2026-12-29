@@ -24,6 +24,17 @@ function send() {
 }
 
 describe('ActiveSync partnership evidence', () => {
+	it('never takes a wipe target from an inherited slot or lets an iterator hide a duplicate', () => {
+		const inherited: EasDevice[] = [];
+		inherited.length = 1;
+		Object.setPrototypeOf(inherited, [phone]);
+		const ambiguous = [phone, { ...phone, revoked: true }];
+		Object.defineProperty(ambiguous, Symbol.iterator, { value: () => [phone].values() });
+
+		expect(reconcile(inherited).rows).toBeNull();
+		expect(reconcile(ambiguous).rows).toBeNull();
+	});
+
 	it('requires an unambiguous snapshot and explicit grants', () => {
 		const inherited = { ...phone };
 		Reflect.deleteProperty(inherited, 'revoked');

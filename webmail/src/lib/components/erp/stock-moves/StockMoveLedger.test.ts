@@ -74,6 +74,7 @@ describe('StockMoveLedger', () => {
 		const current = access();
 		for (const invalid of [
 			access('   '), access('company-a', ''),
+			access('\u200b'), access('company-a', ' \u2060 '),
 			{ ...current, activeCompanyId: null },
 			{ ...current, actorId: null },
 			{ ...current, activeCompanyId: 'company-b' },
@@ -190,6 +191,26 @@ describe('StockMoveLedger', () => {
 		expect(status).toHaveTextContent('reference belongs to another move');
 		expect(rows('Available stock')).toEqual([['P1', 'A', '8']]);
 		expect(rows('Posted moves')).toHaveLength(1);
+	});
+
+	it('rejects an invisible destination without moving stock or consuming the transfer reference', async () => {
+		render(StockMoveLedger, access());
+		await receive();
+		await selectKind('transfer');
+		await enter('Move reference', 'T1');
+		await enter('Source location', 'A');
+		await enter('Destination location', ' \u200b ');
+		await post();
+		expect(screen.getByRole('status')).toHaveTextContent('Please enter the locations required for this move.');
+		expect(screen.getByRole('textbox', { name: 'Destination location' })).toHaveAttribute('aria-invalid', 'true');
+		expect(rows('Available stock')).toEqual([['P1', 'A', '8']]);
+		expect(rows('Posted moves')).toHaveLength(1);
+
+		await enter('Destination location', 'B');
+		await post();
+		expect(screen.getByRole('status')).toHaveTextContent('Move posted.');
+		expect(rows('Available stock')).toEqual([['P1', 'A', '0'], ['P1', 'B', '8']]);
+		expect(rows('Posted moves').map((row) => row[0])).toEqual(['T1', 'R1']);
 	});
 
 	it('rejects overdrafts, transfers between locations and delivers once at the stock limit', async () => {

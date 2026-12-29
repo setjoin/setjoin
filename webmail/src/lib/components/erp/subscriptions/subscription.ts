@@ -124,6 +124,7 @@ function validCurrentPeriod(state: Subscription): boolean {
 	const expected = projectBilling(state);
 	return expected !== null && state.status === expected.status &&
 		state.periodStart === expected.periodStart && state.periodEnd === expected.periodEnd &&
+		(state.status !== 'draft' || state.priceSince === state.periodStart) &&
 		validDay(state.priceSince) && state.priceSince >= state.periodStart && state.priceSince <= state.periodEnd;
 }
 
@@ -189,7 +190,10 @@ export function previewPriceChange(
 	if (!proration) return null;
 	return {
 		action: 'changePrice',
-		next: { ...state, priceMinor: proration.priceMinor, priceSince: effectiveOn },
+		next: {
+			...state, priceMinor: proration.priceMinor,
+			priceSince: proration.priceMinor === state.priceMinor ? state.priceSince : effectiveOn
+		},
 		proration
 	};
 }

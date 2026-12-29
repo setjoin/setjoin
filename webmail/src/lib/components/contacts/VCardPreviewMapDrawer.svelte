@@ -5,6 +5,7 @@
 	import { Avatar, Button, Dialog, Drawer } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import type { ContactCard } from '$lib/types/jmap';
+	import { isValidPostalAddress } from './vcard/preview';
 
 	type ExportAction = (text: string) => void | Promise<void>;
 	type ExportPhase = 'copying' | 'downloading' | 'copied' | 'downloaded' | 'failed';
@@ -34,6 +35,7 @@
 			preview: 'vCard preview', raw: 'Raw vCard', unnamed: 'Unnamed contact',
 			postal: 'Postal addresses', map: 'View map', confirm: 'Share this address?',
 			share: 'Open a new tab and send this address to', launch: 'Open map',
+			mapFailed: 'Couldn’t open the map. Check your connection and try again.',
 			noMap: 'Your organization hasn’t configured a valid HTTPS map provider.',
 			empty: 'No vCard available.', copy: 'Copy vCard', download: 'Download vCard',
 			copying: 'Copying…', downloading: 'Preparing download…', copied: 'vCard copied.',
@@ -43,6 +45,7 @@
 			preview: 'vCard 预览', raw: 'vCard 原文', unnamed: '未命名联系人',
 			postal: '邮寄地址', map: '查看地图', confirm: '共享此地址？',
 			share: '在新标签页中打开地图并将此地址发送至', launch: '打开地图',
+			mapFailed: '无法打开地图。请检查网络连接后重试。',
 			noMap: '你的组织尚未配置有效的 HTTPS 地图服务。',
 			empty: '没有可用的 vCard。', copy: '复制 vCard', download: '下载 vCard',
 			copying: '正在复制…', downloading: '正在准备下载…', copied: '已复制 vCard。',
@@ -52,6 +55,7 @@
 			preview: 'vCard-Vorschau', raw: 'vCard-Quelltext', unnamed: 'Unbenannter Kontakt',
 			postal: 'Postanschriften', map: 'Karte anzeigen', confirm: 'Adresse teilen?',
 			share: 'Neuen Tab öffnen und diese Adresse senden an', launch: 'Karte öffnen',
+			mapFailed: 'Karte konnte nicht geöffnet werden. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.',
 			noMap: 'Ihre Organisation hat keinen gültigen HTTPS-Kartendienst eingerichtet.',
 			empty: 'Keine vCard verfügbar.', copy: 'vCard kopieren', download: 'vCard herunterladen',
 			copying: 'Wird kopiert…', downloading: 'Download wird vorbereitet…', copied: 'vCard kopiert.',
@@ -60,7 +64,8 @@
 	}[$locale]);
 
 	function parseProvider(value?: string | null) {
-		if (!value || !/^https:\/\/[^/?#]/i.test(value) || /[\s\\]/.test(value)) return null;
+		if (!value || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value) ||
+			/[\s\\\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value)) return null;
 		try {
 			const url = new SvelteURL(value);
 			if (url.protocol !== 'https:' || url.username || url.password) return null;
@@ -76,13 +81,15 @@
 		|| labels.unnamed);
 	const emails = $derived(contact.emails?.length ? contact.emails
 		: contact.email ? [{ type: '', address: contact.email }] : []);
-	const addresses = $derived(contact.postalAddresses?.filter((line) => line.trim()) ?? []);
+	const addresses = $derived(contact.postalAddresses?.filter(isValidPostalAddress) ?? []);
 	const provider = $derived(parseProvider(mapProviderUrl));
-	const card = $derived({ open, id: contact.id, text: vCardText });
+	// A refreshed contact object with the same ID must not release an in-flight export.
+	const contactId = $derived(contact.id);
+	const card = $derived({ open, id: contactId, text: vCardText });
 	const hasText = $derived(Boolean(vCardText.trim()));
 	let exportPhase = $state<ExportPhase | null>(null);
 	const busy = $derived(exportPhase === 'copying' || exportPhase === 'downloading');
-	let pending = $state.raw<{ id: string; address: string; endpoint: string } | null>(null);
+	let pending = $state.raw<{ id: string; address: string; endpoint: string; failed?: boolean } | null>(null);
 
 	$effect(() => {
 		if (!card.open) return;
@@ -113,10 +120,19 @@
 
 	function launchMap() {
 		if (!canShare || !pending || !provider) return;
-		const target = new SvelteURL(provider.href);
-		target.searchParams.set('q', pending.address);
+		if (!navigator.onLine) {
+			pending = { ...pending, failed: true };
+			return;
+		}
+		try {
+			const target = new SvelteURL(provider.href);
+			target.searchParams.set('q', pending.address);
+			window.open(target.href, '_blank', 'noopener,noreferrer');
+		} catch {
+			pending = { ...pending, failed: true };
+			return;
+		}
 		pending = null;
-		window.open(target.href, '_blank', 'noopener,noreferrer');
 	}
 </script>
 
@@ -206,6 +222,9 @@
 	<Dialog open title={labels.confirm} onClose={() => pending = null} focusableBody>
 		<p>{labels.share} <strong><bdi>{provider.host}</bdi></strong></p>
 		<p class="destination" dir="auto">{pending.address}</p>
+		{#if pending.failed}
+			<p class="failed" role="alert">{labels.mapFailed}</p>
+		{/if}
 		{#snippet footer()}
 			<Button variant="secondary" onclick={() => pending = null}>{t('common.cancel')}</Button>
 			<Button onclick={launchMap}>{labels.launch}</Button>

@@ -38,6 +38,13 @@ const acl: SearchAclSnapshot = {
 };
 const empty = { rows: [], facets: [] };
 
+function inheritField<T extends object>(record: T, field: keyof T): T {
+	const fixture = { ...record };
+	Reflect.deleteProperty(fixture, field);
+	Object.setPrototypeOf(fixture, { [field]: record[field] });
+	return fixture;
+}
+
 describe('projectScopedFacets', () => {
 	it('counts only visible unique rows and keeps authorized search rank', () => {
 		const mixed = { scopeKey, total: 999, hits: [...page.hits, file, { ...file, id: 'unlisted' }] };
@@ -105,12 +112,44 @@ describe('projectScopedFacets', () => {
 	it('fails closed on malformed snapshots and non-boolean permissions', () => {
 		const malformed: readonly unknown[] = [
 			{}, Object.create(acl), { ...acl, grants: null }, { ...acl, canSearch: 'true' },
+			inheritField(acl, 'scopeKey'), inheritField(acl, 'grants'),
 			{ ...acl, grants: [Object.create(grant(file))] },
 			{ ...acl, grants: [null, { ...grant(file), canReadTitle: 1 }] },
 		];
 		for (const snapshot of malformed) {
 			expect(projectScopedFacets(scopeKey, page, snapshot as SearchAclSnapshot)).toStrictEqual(empty);
 		}
+	});
+
+	it('returns no rows or counts for missing pages and inherited page fields', () => {
+		const malformed: readonly unknown[] = [
+			null, undefined, inheritField(page, 'scopeKey'), inheritField(page, 'hits'),
+		];
+		for (const response of malformed) {
+			expect(projectScopedFacets(scopeKey, response as SearchPage, acl)).toStrictEqual(empty);
+		}
+	});
+
+	it('requires explicit item identity on both the hit and its grant', () => {
+		const allow = grant(file);
+		for (const field of ['kind', 'id', 'version'] as const) {
+			const inherited = inheritField(allow, field);
+			const hit = inheritField(file, field);
+			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+			for (const grants of [[inherited], [allow, inherited], [inherited, allow]]) {
+				expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+			}
+		}
+	});
+
+	it('omits inherited titles and previews even when the matching grant allows both', () => {
+		const missingTitle = inheritField(file, 'title');
+		const missingPreview = inheritField(file, 'snippet');
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [missingTitle] }, acl)).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [missingPreview] }, acl)).toStrictEqual({
+			rows: [{ key: 'file:drive-item', kind: 'file', title: 'Agenda' }],
+			facets: [{ kind: 'file', count: 1 }],
+		});
 	});
 });
 

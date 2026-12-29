@@ -83,6 +83,55 @@ describe('LotExpirySelector', () => {
 		expect(onPick).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ field: 'company', change: { activeCompanyId: 'company-b' }, record: { companyId: 'company-b' } },
+		{ field: 'identity', change: { identityId: 'picker-b' }, record: { identityId: 'picker-b' } },
+	])('retires a same-number control on a $field switch', async ({ change, record }) => {
+		const onPick = vi.fn();
+		const other = { ...lot, ...record };
+		const { rerender } = render(LotExpirySelector, { ...access, stock: [lot, other], onPick });
+		const previous = screen.getByRole('button', { name: 'Select Lot L-1' });
+		await rerender(change);
+		const current = screen.getByRole('button', { name: 'Select Lot L-1' });
+		expect(previous).not.toBeInTheDocument();
+		await fireEvent.click(previous);
+		expect(onPick).not.toHaveBeenCalled();
+		expect(current).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(current);
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(other);
+	});
+
+	it.each([
+		{ field: 'number', replacement: { ...serial, number: 'S-3' }, name: 'Select Serial number S-3' },
+		{ field: 'tracking', replacement: { ...serial, tracking: 'lot' as const }, name: 'Select Lot S-2' },
+	])('never transfers a click or selection when a retained record changes $field', async ({ replacement, name }) => {
+		const onPick = vi.fn();
+		let current = serial;
+		const retained = Object.freeze({
+			...serial,
+			get number() { return current.number; },
+			get tracking() { return current.tracking; },
+		});
+		const { rerender } = render(LotExpirySelector, { ...access, stock: [retained], onPick });
+		const previous = screen.getByRole('button', { name: 'Select Serial number S-2' });
+		current = replacement;
+		await fireEvent.click(previous);
+		expect(onPick).not.toHaveBeenCalled();
+		const button = screen.getByRole('button', { name });
+		expect(button).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(button);
+		expect(button).toHaveAttribute('aria-pressed', 'true');
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(replacement);
+
+		current = serial;
+		await rerender({ stock: [retained] });
+		expect(screen.getByRole('button', { name: 'Select Serial number S-2' })).toHaveAttribute('aria-pressed', 'false');
+		expect(screen.getByRole('status')).toHaveTextContent(/Recommended.*S-2/);
+		expect(onPick).toHaveBeenCalledTimes(1);
+	});
+
 	it('rechecks revocation on click before a retained row has been redrawn', async () => {
 		const onPick = vi.fn();
 		let revoked = false;

@@ -261,6 +261,32 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
         if name == "people-boolean-filter" {
             directory_contract::domain_filters(&mut socket).await;
         }
+        if name == "people" {
+            // A named rebind with no password clears the old session without
+            // recording a credential attempt against the supplied name.
+            let mut rebind = client::decode(&requests[0]);
+            let LdapOp::BindRequest(bind) = &mut rebind.op else {
+                panic!("expected Bind")
+            };
+            bind.cred = ldap3_proto::proto::LdapBindCred::Simple(String::new());
+            rebind.msgid = 524;
+            client::send(&mut socket, rebind).await;
+            assert_eq!(
+                client::receive(&mut socket).await,
+                client::message(
+                    524,
+                    client::bind(LdapResultCode::InappropriateAuthentication)
+                )
+            );
+            let mut search = client::decode(&requests[1]);
+            search.msgid = 525;
+            client::send(&mut socket, search).await;
+            let denied = client::result(LdapResultCode::InsufficentAccessRights, "");
+            assert_eq!(
+                client::receive(&mut socket).await,
+                client::message(525, LdapOp::SearchResultDone(denied))
+            );
+        }
         let target = match name {
             "compare-true" => Some((9342022_i64, "bob-alias@ldap1.test")),
             "groups-compare" => Some((9342031, "team@ldap1.test")),
@@ -294,6 +320,41 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
                 .await;
             }
         }
+        if matches!(name, "compare-true" | "contacts-compare") {
+            use LdapResultCode::{CompareTrue, InvalidAttributeSyntax, NoSuchAttribute};
+            let display = if name == "compare-true" {
+                "Bob"
+            } else {
+                "External"
+            };
+            let mut cases = vec![
+                ("unknown", display, NoSuchAttribute),
+                ("displayName", display, CompareTrue),
+                ("cn", "a\0b", InvalidAttributeSyntax),
+            ];
+            if name == "contacts-compare" {
+                cases.extend([
+                    ("telephoneNumber", "Example Inc", NoSuchAttribute),
+                    ("O", "Example Inc", CompareTrue),
+                    ("company", "example inc", CompareTrue),
+                ]);
+            }
+            for (attribute, value, code) in cases {
+                let mut message = client::decode(&requests[1]);
+                let LdapOp::CompareRequest(compare) = &mut message.op else {
+                    panic!("expected Compare")
+                };
+                compare.atype = attribute.into();
+                compare.val = value.as_bytes().to_vec();
+                message.msgid = 526;
+                client::send(&mut socket, message).await;
+                assert_eq!(
+                    client::receive(&mut socket).await,
+                    client::message(526, LdapOp::CompareResult(client::result(code, ""))),
+                    "{attribute}"
+                );
+            }
+        }
         if matches!(name, "compare-true" | "groups-compare") {
             let mut bad = client::decode(&requests[1]);
             bad.msgid = 527;
@@ -315,6 +376,18 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
                 panic!("expected search")
             };
             if name == "paged-offset" {
+                let mut abandon = client::decode(&requests[1]);
+                abandon.msgid = 529;
+                abandon.ctrl = vec![ldap3_proto::control::LdapControl::SimplePagedResults {
+                    size: 0,
+                    cookie: vec![1],
+                }];
+                client::send(&mut socket, abandon).await;
+                let refused = client::result(LdapResultCode::UnwillingToPerform, "");
+                assert_eq!(
+                    client::receive(&mut socket).await,
+                    client::message(529, LdapOp::SearchResultDone(refused))
+                );
                 // A larger page may not overrule the caller's size limit.
                 search.sizelimit = 1;
                 next.ctrl = vec![ldap3_proto::control::LdapControl::SimplePagedResults {
@@ -635,11 +708,26 @@ async fn connection_limit_backpressures_until_a_slot_is_released() {
 
 #[tokio::test]
 async fn disconnect_cancels_a_blocked_directory_query() {
+    blocked_directory_query(false).await;
+}
+
+#[tokio::test]
+async fn search_deadline_cancels_a_blocked_query_and_discards_buffered_entries() {
+    blocked_directory_query(true).await;
+}
+
+async fn blocked_directory_query(timed: bool) {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let db =
-        Db::for_case("ldap-disconnect-cancel").expect("LDAP tests require disposable PostgreSQL");
+    let case = if timed {
+        "ldap-search-deadline"
+    } else {
+        "ldap-disconnect-cancel"
+    };
+    let db = Db::for_case(case).expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
+    // Poll outside the lock transaction so each read gets fresh activity data.
+    let observer = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
@@ -678,22 +766,48 @@ async fn disconnect_cancels_a_blocked_directory_query() {
         .batch_execute("BEGIN; LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    socket
-        .write_all(&unhex(session["steps"][1]["request"].as_str().unwrap()))
-        .await
-        .unwrap();
+    if timed {
+        // Buffer domain and OU matches before reaching the locked People view.
+        let mut message = client::decode(&session["steps"][1]);
+        message.msgid = 530;
+        let LdapOp::SearchRequest(search) = &mut message.op else {
+            panic!("expected Search")
+        };
+        search.base = "dc=ldap1,dc=test".into();
+        search.scope = ldap3_proto::proto::LdapSearchScope::Subtree;
+        search.filter = ldap3_proto::proto::LdapFilter::Present("objectClass".into());
+        search.timelimit = 1;
+        client::send(&mut socket, message).await;
+    } else {
+        socket
+            .write_all(&unhex(session["steps"][1]["request"].as_str().unwrap()))
+            .await
+            .unwrap();
+    }
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                   WHERE datname=current_database() AND application_name='gofree-ldap1-cancel'
+                   AND wait_event_type='Lock')";
     let mut observed = false;
     for _ in 0..100 {
-        observed=owner.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-ldap1-cancel' AND wait_event_type='Lock')",&[]).await.unwrap().get(0);
+        observed = observer.query_one(waiting, &[]).await.unwrap().get(0);
         if observed {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    drop(socket);
+    if timed {
+        let expired = client::result(LdapResultCode::TimeLimitExceeded, "");
+        assert_eq!(
+            client::receive(&mut socket).await,
+            client::message(530, LdapOp::SearchResultDone(expired))
+        );
+        client::verify_ready(&mut socket).await;
+    } else {
+        drop(socket);
+    }
     let mut cancelled = false;
     for _ in 0..100 {
-        let active:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-ldap1-cancel' AND wait_event_type='Lock')",&[]).await.unwrap().get(0);
+        let active: bool = observer.query_one(waiting, &[]).await.unwrap().get(0);
         if !active {
             cancelled = true;
             break;
@@ -710,7 +824,7 @@ async fn disconnect_cancels_a_blocked_directory_query() {
     assert!(observed, "test did not reach the blocked real query");
     assert!(
         cancelled,
-        "disconnect left the directory query waiting for its SQL deadline"
+        "{case} left the directory query waiting for its SQL deadline"
     );
 }
 #[tokio::test]

@@ -58,9 +58,13 @@
 		void load();
 	});
 
+	$effect(() => {
+		if (!canManage) restoreTarget = null;
+	});
+
 	async function confirmRestore() {
 		const target = restoreTarget;
-		if (!target || !items.some((item) => item.id === target.id)) {
+		if (!canManage || restoring || !target || !items.some((item) => item.id === target.id)) {
 			restoreTarget = null;
 			return;
 		}
@@ -135,7 +139,7 @@
 						{item.purgedBy ?? t('drive.trash.agedOut')}
 					{:else if col.key === 'actions'}
 						{#if canManage}
-							<Button variant="ghost" size="sm" onclick={() => (restoreTarget = item)}>
+							<Button variant="ghost" size="sm" disabled={restoring} onclick={() => (restoreTarget = item)}>
 								{t('drive.trash.restore')}
 							</Button>
 						{/if}

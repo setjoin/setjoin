@@ -6,6 +6,7 @@
 use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
+use std::ffi::OsString;
 pub mod gated_services_boot;
 pub mod geoip;
 mod host_config;
@@ -88,12 +89,11 @@ pub async fn run_for_subsystems(
     if subsystems.is_empty() {
         return Err(refuse(1, "at least one subsystem must be enabled"));
     }
-    let configured = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
-    let Some(app) = configured("DB_DSN") else {
+    let Some(app) = database_setting("DB_DSN")? else {
         return Ok(BootPosture::bare());
     };
-    let worker = configured("DB_WORKER_DSN");
-    let owner = configured("DB_OWNER_DSN");
+    let worker = database_setting("DB_WORKER_DSN")?;
+    let owner = database_setting("DB_OWNER_DSN")?;
     // A missing worker must trigger the shared-role RLS diagnostic. Never use
     // the request credential to construct a worker or owner connection.
     let roles = DsnRoleSummary::from_dsns(
@@ -112,6 +112,14 @@ pub async fn run_for_subsystems(
     .await
 }
 
+fn database_setting(key: &str) -> Result<Option<String>, Refusal> {
+    std::env::var_os(key)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_string())
+        .transpose()
+        .map_err(|_| refuse(1, "runtime database settings must be valid UTF-8"))
+}
+
 async fn run_database(
     subsystems: Subsystems,
     strict_registry: bool,
@@ -120,6 +128,8 @@ async fn run_database(
     owner_dsn: Option<&str>,
     roles: DsnRoleSummary,
 ) -> Result<BootPosture, Refusal> {
+    let encryption = database_setting("DB_ENCRYPTION_KEY")?.unwrap_or_default();
+    let audit_hmac = database_setting("AUDIT_HMAC_KEY")?.unwrap_or_default();
     if subsystems.http || subsystems.auth || subsystems.protocols {
         let configured = std::env::var("GEOIP_DB_PATH").unwrap_or_default();
         let path = if configured.is_empty() {
@@ -135,8 +145,6 @@ async fn run_database(
         )
         .await;
     }
-    let encryption = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
-    let audit_hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
     let db = AppPool::from_dsn(app, 1)
         .map_err(|_| refuse(1, "database pool failed"))?
         .with_audit_keys(encryption.clone(), audit_hmac.clone());
@@ -185,10 +193,14 @@ async fn run_database(
     startup_guard::verify_schema(&versions, marker).map_err(|message| refuse(1, message))?;
     log("INFO", "database schema version verified");
     let store = if subsystems.workers || subsystems.http {
-        Some(
+        let (mode, raw_days) =
+            worm_settings(std::env::vars_os()).map_err(|message| refuse(1, message))?;
+        Some((
             storage::Store::from_env()
                 .map_err(|_| refuse(1, "object storage client init failed"))?,
-        )
+            mode,
+            raw_days,
+        ))
     } else {
         None
     };
@@ -226,8 +238,7 @@ async fn run_database(
         log("INFO", "database startup recovery completed");
         report(worker, &recovered[0].get::<_, String>(0)).await;
     }
-    if let Some(store) = &store {
-        let mode = resolve_worm_mode_from_env();
+    if let Some((store, mode, raw_days)) = store {
         if !mode.is_empty() {
             store
                 .ensure_worm_bucket()
@@ -241,7 +252,6 @@ async fn run_database(
         let days = if mode.is_empty() {
             2557
         } else {
-            let raw_days = env_last_ci("WORM_RETENTION_DAYS");
             parse_worm_retention_days(raw_days.as_deref())
                 .map_err(|_| refuse(1, "invalid WORM_RETENTION_DAYS — refusing to start"))?
         };
@@ -454,26 +464,24 @@ async fn worker_query(
     Ok(rows)
 }
 
-fn env_last_ci(target: &str) -> Option<String> {
-    std::env::vars().fold(None, |acc, (k, v)| {
-        if k.eq_ignore_ascii_case(target) {
-            Some(v)
-        } else {
-            acc
+// Preserve the storage boot path's UTF-8 requirement without env::vars()
+// panicking and printing the undecodable environment entry.
+fn worm_settings(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<(String, Option<String>), &'static str> {
+    let mut mode = String::new();
+    let mut days = None;
+    for (name, value) in vars {
+        let (Some(name), Ok(value)) = (name.to_str(), value.into_string()) else {
+            return Err("startup environment must be valid UTF-8");
+        };
+        if name.eq_ignore_ascii_case("WORM_MODE") || name.eq_ignore_ascii_case("WORM__MODE") {
+            mode = value;
+        } else if name.eq_ignore_ascii_case("WORM_RETENTION_DAYS") {
+            days = Some(value);
         }
-    })
-}
-
-fn resolve_worm_mode_from_env() -> String {
-    std::env::vars()
-        .fold(None, |acc, (k, v)| {
-            if k.eq_ignore_ascii_case("WORM_MODE") || k.eq_ignore_ascii_case("WORM__MODE") {
-                Some(v)
-            } else {
-                acc
-            }
-        })
-        .unwrap_or_default()
+    }
+    Ok((mode, days))
 }
 
 fn valid_digits_with_underscores(s: &str, allow_leading: bool, pred: fn(u8) -> bool) -> bool {
@@ -651,6 +659,34 @@ mod tests {
         assert!(verify_registry_state("enforce", "other", 0, &d, false).is_err());
         assert!(verify_registry_state("enforce", &d, 1, &d, false).is_err());
         assert!(verify_registry_state("bad", &d, 0, &d, false).is_err());
+    }
+
+    #[test]
+    fn worm_settings_preserve_alias_order_and_refuse_non_unicode_without_echo() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let vars = [
+            ("WORM_MODE".into(), "governance".into()),
+            ("worm__mode".into(), "compliance".into()),
+            ("worm_retention_days".into(), "2557".into()),
+        ];
+        assert_eq!(
+            super::worm_settings(vars.into_iter()),
+            Ok(("compliance".into(), Some("2557".into())))
+        );
+        let invalid = OsString::from_vec(vec![0xff]);
+        for entry in [
+            (invalid.clone(), "value".into()),
+            ("WORM_MODE".into(), invalid.clone()),
+            ("WORM_RETENTION_DAYS".into(), invalid.clone()),
+            ("UNRELATED".into(), invalid),
+        ] {
+            assert_eq!(
+                super::worm_settings(std::iter::once(entry)),
+                Err("startup environment must be valid UTF-8")
+            );
+        }
     }
 
     #[test]

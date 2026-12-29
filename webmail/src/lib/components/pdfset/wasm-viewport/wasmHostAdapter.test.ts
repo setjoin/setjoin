@@ -231,7 +231,26 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		host.close();
 	});
 
-	it.each(['create', 'error', 'messageerror', 'terminate'])('retires a worker on %s failure', async failure => {
+	it('closes the channel if the worker holding shared memory fails to terminate', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), {
+			postMessage: vi.fn(),
+			terminate: vi.fn(() => { throw new Error('Shutdown'); })
+		});
+		const createWorker = vi.fn(() => worker);
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		const reply = new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } });
+		worker.dispatchEvent(reply);
+		await expect(pending).rejects.toThrow('Trap');
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Closed');
+		await expect(renderWorkerTile(host, { input, extent, createWorker })).rejects.toThrow('Closed');
+		expect(createWorker).toHaveBeenCalledOnce();
+		expect(worker.postMessage).toHaveBeenCalledOnce();
+	});
+
+	it.each(['create', 'error', 'messageerror'])('retires a worker on %s failure', async failure => {
 		const host = createWasmHostAdapter(options);
 		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
 		const createWorker = () => {
@@ -240,9 +259,7 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		};
 		const pending = renderWorkerTile(host, { input, extent, createWorker });
 		const late = new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } });
-		if (failure === 'terminate') {
-			worker.terminate.mockImplementation(() => { throw new Error('Shutdown'); });
-		} else if (failure !== 'create') {
+		if (failure !== 'create') {
 			const event = new Event(failure, { cancelable: true });
 			worker.dispatchEvent(event);
 			expect(event.defaultPrevented).toBe(true);

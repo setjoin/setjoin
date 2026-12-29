@@ -27,7 +27,8 @@
 		void $locale;
 		return localeCode();
 	});
-	const hasUnknown = $derived(result.windows.some((window) => window.people.some((person) => person.state === 'unknown')));
+	const windows = $derived(result.windows.map((window) => ({ ...window, people: orderedPeople(window) })));
+	const hasUnknown = $derived(windows.some((window) => window.people.some((person) => person.state === 'unknown')));
 	const knownWithoutSlots = $derived(result.slots.length === 0 && !hasUnknown);
 
 	function zonedParts(date: Date): { year: string; month: string; day: string; hour: string; minute: string } {
@@ -120,12 +121,30 @@
 		return gaps;
 	}
 
-	function orderedPeople(window: AvailabilityWindow) {
-		return [...window.people].sort((a, b) => a.index - b.index);
+	// Status, conflicts and gaps must all describe the same checked window.
+	function orderedPeople(window: AvailabilityWindow): AvailabilityWindow['people'] {
+		const from = Date.parse(window.start);
+		const to = Date.parse(window.end);
+		return window.people.map((person) => {
+			if (person.state !== 'known') return person;
+			const busy: AvailabilityInterval[] = [];
+			for (const span of person.busy) {
+				const start = Date.parse(span.start);
+				const end = Date.parse(span.end);
+				if (!(start < end)) return { index: person.index, state: 'unknown' as const };
+				if (end <= from || start >= to) continue;
+				busy.push({
+					start: start < from ? window.start : span.start,
+					end: end > to ? window.end : span.end
+				});
+			}
+			busy.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+			return { ...person, busy };
+		}).sort((a, b) => a.index - b.index);
 	}
 
 	function busyRows(window: AvailabilityWindow): { index: number; span: AvailabilityInterval }[] {
-		return orderedPeople(window).flatMap((person) =>
+		return window.people.flatMap((person) =>
 			person.state === 'known' ? person.busy.map((span) => ({ index: person.index, span })) : []
 		);
 	}
@@ -148,11 +167,11 @@
 		<p class="roster-hint" role="status">{t('calendar.roster.withheld')}</p>
 	{/if}
 	<div class="roster-windows">
-		{#each result.windows as window, windowIndex (`${window.start}-${window.end}-${windowIndex}`)}
+		{#each windows as window, windowIndex (`${window.start}-${window.end}-${windowIndex}`)}
 			<section class="roster-window" aria-label={`${formatDay(window.start)} ${formatRange(window.start, window.end)}`}>
 				<h4>{formatDay(window.start)} · {formatRange(window.start, window.end)}</h4>
 				<ul class="roster-people" aria-label={t('calendar.roster.people')}>
-					{#each orderedPeople(window) as person (`${windowIndex}-${person.index}`)}
+					{#each window.people as person (`${windowIndex}-${person.index}`)}
 						{@const gaps = person.state === 'known' ? freeGaps(window, person.busy) : []}
 						<li class="roster-person" class:unknown={person.state === 'unknown'}>
 							<span class="roster-person-name">{personLabel(person.index)}</span>
@@ -176,7 +195,7 @@
 					<h5>{t('calendar.roster.conflicts')}</h5>
 					{#if busyRows(window).length > 0}
 						<ul class="roster-conflict-list">
-							{#each busyRows(window) as row (`${windowIndex}-${row.index}-${row.span.start}-${row.span.end}`)}
+							{#each busyRows(window) as row, index (`${windowIndex}-${row.index}-${row.span.start}-${row.span.end}-${index}`)}
 								<li class="roster-conflict-row">
 									<span>{personLabel(row.index)}</span>
 									<span>{formatRange(row.span.start, row.span.end)}</span>
@@ -193,7 +212,7 @@
 	{#if knownWithoutSlots}
 		<p class="roster-hint" role="status">{t('calendar.roster.no_match')}</p>
 	{/if}
-	{#if result.slots.length > 0}
+	{#if !hasUnknown && result.slots.length > 0}
 		<div class="roster-slots">
 			<h3>{t('calendar.roster.recommended', { n: String(result.slots.length) })}</h3>
 			{#each result.slots as slot, index (`${slot.windowIndex}-${slot.start}-${slot.end}-${index}`)}

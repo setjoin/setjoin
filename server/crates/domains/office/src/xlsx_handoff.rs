@@ -466,7 +466,8 @@ impl Prepared {
         };
         // V013 omits responseClass on replay.
         let class = if conflict { "branched" } else { "accepted" };
-        if !replayed && result["responseClass"] != class {
+        let check_class = !replayed || result.get("responseClass").is_some();
+        if check_class && result["responseClass"] != class {
             return Err(invalid());
         }
         Ok(Receipt {

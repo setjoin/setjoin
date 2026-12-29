@@ -63,6 +63,21 @@ describe('cash drawer reconciliation', () => {
 		expect(check('90071992547409.92', changes)).toEqual({ status: 'mismatch', difference: -1n });
 	});
 
+	it('rejects a drawer whose net total cannot fit in the count field', () => {
+		const max = '9'.repeat(38);
+		const drawer = {
+			currency: 'JPY', minorDigits: 0, openingMinor: max, paidInMinor: '1', paidOutMinor: '0',
+			payments: []
+		};
+		expect(inspectSession(context, { ...session, ...drawer })).toEqual({ status: 'invalid' });
+		expect(check(max, { ...drawer, paidOutMinor: '1' })).toMatchObject({
+			status: 'balanced', preview: { countedMinor: BigInt(max) }
+		});
+		expect(check('1' + '0'.repeat(36), { ...drawer, currency: 'EUR', minorDigits: 2 })).toMatchObject({
+			status: 'balanced', preview: { countedMinor: 10n ** 38n }
+		});
+	});
+
 	it('distinguishes empty from zero and respects the currency precision', () => {
 		const empty = { payments: [], openingMinor: '500', currency: 'JPY', minorDigits: 0 };
 		expect(check('', empty)).toEqual({ status: 'empty' });

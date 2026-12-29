@@ -294,12 +294,11 @@ impl LdapClient {
                 status.rc, status.text
             )));
         }
-        let users = entries
+        entries
             .into_iter()
             .take(max_entries)
             .map(|e| self.user_from_entry(&SearchEntry::construct(e)))
-            .collect();
-        Ok(users)
+            .collect()
     }
 
     /// Paged subtree search for user entries, then manager anchor resolution.
@@ -319,7 +318,10 @@ impl LdapClient {
             .paged(ldap, text, self.attrs(), page)
             .await
             .map_err(|e| ClientError::Search(format!("LDAP search: {e}")))?;
-        let mut users: Vec<LdapUser> = entries.iter().map(|e| self.user_from_entry(e)).collect();
+        let mut users = entries
+            .iter()
+            .map(|e| self.user_from_entry(e))
+            .collect::<Result<Vec<_>, _>>()?;
         self.resolve_manager_subjects(ldap, &mut users).await?;
         Ok(users)
     }
@@ -334,9 +336,10 @@ impl LdapClient {
         search_paged(ldap, &self.base_dn, filter_text, attrs, page, None).await
     }
 
-    fn user_from_entry(&self, entry: &SearchEntry) -> LdapUser {
+    fn user_from_entry(&self, entry: &SearchEntry) -> Result<LdapUser, ClientError> {
+        validate_text(entry, None)?;
         let get = |name: &str| first_value(entry, name);
-        LdapUser {
+        Ok(LdapUser {
             dn: entry.dn.clone(),
             manager_dn: get("manager"),
             email: get("mail"),
@@ -355,7 +358,7 @@ impl LdapClient {
                 &get("userAccountControl"),
             ),
             manager_subject: String::new(),
-        }
+        })
     }
 
     async fn resolve_manager_subjects(
@@ -395,6 +398,7 @@ impl LdapClient {
             }
             for entry in entries {
                 let entry = SearchEntry::construct(entry);
+                validate_text(&entry, None)?;
                 let subject = first_value(&entry, &self.subject_attribute);
                 if !subject.is_empty() {
                     by_dn.insert(normalize_dn(&entry.dn), subject);
@@ -429,7 +433,7 @@ impl LdapClient {
             if !valid_attribute_name(attribute) {
                 return Err(format!("invalid LDAP subject attribute {attribute:?}"));
             }
-            if !seen.insert(attribute.as_str()) {
+            if !seen.insert(attribute.to_ascii_lowercase()) {
                 return Err(format!("duplicate LDAP subject attribute {attribute:?}"));
             }
         }
@@ -442,6 +446,9 @@ impl LdapClient {
             .paged(ldap, text, candidates.to_vec(), 500)
             .await
             .map_err(|e| format!("LDAP immutable-anchor discovery: {e}"))?;
+        for entry in &entries {
+            validate_text(entry, None).map_err(|e| e.to_string())?;
+        }
         Ok(discovery_facts(&entries, candidates))
     }
 }
@@ -458,9 +465,10 @@ pub(crate) async fn search_paged(
 ) -> Result<Vec<SearchEntry>, String> {
     let canonical =
         filter::compile(filter_text).ok_or("LDAP Result Code 201 \"Filter Compile Error\"")?;
+    let page = i32::try_from(page).map_err(|_| "LDAP page size exceeds maxInt")?;
     let adapters: Vec<Box<dyn Adapter<'_, _, _>>> = vec![
         Box::new(EntriesOnly::new()),
-        Box::new(PagedResults::new(page as i32)),
+        Box::new(PagedResults::new(page)),
     ];
     let handle = match time_limit {
         Some(seconds) => ldap
@@ -481,6 +489,19 @@ pub(crate) async fn search_paged(
         return Err(format!("LDAP Result Code {} {:?}", done.rc, done.text));
     }
     Ok(out)
+}
+
+// ldap3 stores undecodable attributes separately. Treating these as absent
+// can turn an unreadable lock flag into an enabled account.
+pub(crate) fn validate_text(entry: &SearchEntry, binary: Option<&str>) -> Result<(), ClientError> {
+    if entry
+        .bin_attrs
+        .keys()
+        .any(|key| binary.is_none_or(|name| !key.eq_ignore_ascii_case(name)))
+    {
+        return Err(ClientError::Search("LDAP attribute is not UTF-8".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn first_value(entry: &SearchEntry, name: &str) -> String {
@@ -566,6 +587,22 @@ fn discovery_facts(entries: &[SearchEntry], candidates: &[String]) -> Vec<Anchor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undecodable_user_attributes_are_not_missing_values() {
+        let client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        for name in ["nsAccountLock", "modifyTimestamp", "mail"] {
+            let entry = SearchEntry {
+                dn: "cn=Alice".into(),
+                attrs: HashMap::new(),
+                bin_attrs: HashMap::from([(name.into(), vec![vec![0xff]])]),
+            };
+            assert!(matches!(
+                client.user_from_entry(&entry),
+                Err(ClientError::Search(_))
+            ));
+        }
+    }
 
     #[test]
     fn lock_states() {

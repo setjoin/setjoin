@@ -88,6 +88,10 @@
 		return '';
 	}
 
+	function validVolume(row: Draft) {
+		return Number.isInteger(row.volume) && row.volume >= 0 && row.volume <= 100000;
+	}
+
 	function changed(row: Draft) {
 		const clip = row.original;
 		return milliseconds(row.start) !== clip.startMs || milliseconds(row.end) !== clip.endMs
@@ -111,7 +115,7 @@
 	let selected = $state(0);
 	let current = $derived(rows[selected]);
 	let dirty = $derived(rows.some(changed));
-	let invalid = $derived(rows.some((row) => trimError(row) !== ''));
+	let invalid = $derived(rows.some((row) => trimError(row) !== '' || !validVolume(row)));
 	let format = $state<PptxExportFormat>('pptx');
 	let pending = $state.raw<{ action: Action; controller: AbortController }>();
 	let locked = $derived(readOnly || revoked || !!pending);
@@ -149,7 +153,7 @@
 	});
 
 	function navigate(event: KeyboardEvent, index: number) {
-		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const count = rows.length;
 		switch (event.key) {
 			case 'ArrowDown': selected = (index + 1) % count; break;
@@ -237,6 +241,7 @@
 						<strong>{clip.name.split(/[\\/]/).pop() || 'Untitled clip'}</strong>
 						<span>{clip.kind === 'audio' ? 'Audio' : 'Video'} · {clip.durationMs / 1000} s</span>
 						{#if trimError(row)}<Badge variant="danger" label="Check trim" />
+						{:else if !validVolume(row)}<Badge variant="danger" label="Check volume" />
 						{:else if changed(row)}<Badge variant="accent" label="Edited" />{/if}
 					</button>
 				{/each}
@@ -259,6 +264,7 @@
 				<div class="line">
 					<label for="{uid}-volume">Volume</label>
 					<input id="{uid}-volume" type="range" min="0" max="100000" step="1"
+						aria-invalid={!validVolume(current)}
 						aria-valuetext={current.volume / 1000 + '%'} bind:value={current.volume}
 						disabled={locked || current.muted} />
 					<span>{current.volume / 1000}%</span>

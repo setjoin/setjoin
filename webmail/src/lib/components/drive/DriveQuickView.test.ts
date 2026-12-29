@@ -17,6 +17,15 @@ describe('DriveQuickView', () => {
 		expect(onOpen).toHaveBeenCalledWith(shared);
 	});
 
+	it('keeps identically named spaces in separate groups', async () => {
+		const onOpen = vi.fn();
+		const other = { ...shared, spaceId: '8', nodeId: '13', name: 'Forecast.xlsx' };
+		render(DriveQuickView, { view: 'shared', items: [shared, other], loading: false, error: '', onOpen, onRetry: vi.fn(), onOpenSpace: vi.fn() });
+		expect(screen.getAllByRole('heading', { name: 'Finance' })).toHaveLength(2);
+		await fireEvent.click(screen.getByRole('button', { name: /Forecast\.xlsx/ }));
+		expect(onOpen).toHaveBeenCalledWith(other);
+	});
+
 	it('keeps an unapplied request non-navigable and offers a retry on failure', async () => {
 		const request: DriveQuickViewItem = {
 			kind: 'request', requestId: '90', nodeId: '12', spaceId: '7', name: 'Budget.xlsx',

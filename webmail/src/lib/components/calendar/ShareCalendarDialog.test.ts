@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ShareCalendarDialog from './ShareCalendarDialog.svelte';
 
 const loadShares = vi.fn(async () => [{ userEmail: 'bob@x.test', name: 'Bob', level: 'read' }]);
@@ -20,11 +21,12 @@ vi.mock('$lib/api/sharing', () => ({
 	setMyDefault: (...a: unknown[]) => setMyDefault(...(a as []))
 }));
 
+const directoryTree = vi.fn(async () => [
+	{ id: '5', name: 'Engineering', parentId: null, path: '/eng', depth: 0, memberCount: 3, hasManagers: false }
+]);
 vi.mock('$lib/stores/directory', () => ({
 	setDirectoryAccountId: () => {},
-	directoryTree: async () => [
-		{ id: '5', name: 'Engineering', parentId: null, path: '/eng', depth: 0, memberCount: 3, hasManagers: false }
-	]
+	directoryTree: () => directoryTree()
 }));
 
 const OVERVIEW_OFF = {
@@ -47,6 +49,78 @@ describe('ShareCalendarDialog', () => {
 		await waitFor(() => {
 			expect(screen.getByText('bob@x.test')).toBeTruthy();
 		});
+	});
+
+	it('ignores prior grants and visibility settings after switching calendars', async () => {
+		const grants = Promise.withResolvers<Awaited<ReturnType<typeof loadShares>>>();
+		const overview = Promise.withResolvers<typeof OVERVIEW_OFF>();
+		loadShares.mockReturnValueOnce(grants.promise);
+		getSharingOverview.mockReturnValueOnce(overview.promise);
+		const { rerender } = render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await waitFor(() => expect(loadShares).toHaveBeenCalledWith('a'));
+		await rerender({ calendarId: 'b' });
+		await screen.findByText('bob@x.test');
+		grants.resolve([{ userEmail: 'old@x.test', name: 'Old', level: 'admin' }]);
+		overview.resolve({ ...OVERVIEW_OFF, defaultsEnabled: true });
+		await tick();
+		expect(screen.queryByText('old@x.test')).toBeNull();
+		expect(screen.queryByRole('radiogroup')).toBeNull();
+		await fireEvent.click(screen.getByText('Remove'));
+		expect(revokeShare).toHaveBeenCalledWith('b', 'bob@x.test');
+	});
+
+	it('clears the draft and withholds grant actions when the new calendar fails to load', async () => {
+		const { rerender } = render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await screen.findByText('bob@x.test');
+		await fireEvent.input(screen.getByLabelText('Add person (email)'), { target: { value: 'old@x.test' } });
+		await fireEvent.change(screen.getByLabelText('access level'), { target: { value: 'admin' } });
+		loadShares.mockRejectedValueOnce(new Error('read failed'));
+		await rerender({ calendarId: 'b' });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar access.');
+		expect(screen.queryByText('bob@x.test')).toBeNull();
+		expect(screen.queryByText('Remove')).toBeNull();
+		expect(screen.getByLabelText('Add person (email)')).toHaveValue('');
+		expect(screen.getByLabelText('access level')).toHaveValue('read');
+		expect(screen.getByText('Add').closest('button')).toBeDisabled();
+	});
+
+	it('does not refresh or erase a new draft when an earlier add finishes after reopening', async () => {
+		const pending = Promise.withResolvers<void>();
+		shareCalendar.mockReturnValueOnce(pending.promise);
+		const { rerender } = render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await screen.findByText('bob@x.test');
+		await fireEvent.input(screen.getByLabelText('Add person (email)'), { target: { value: 'old@x.test' } });
+		await fireEvent.click(screen.getByText('Add'));
+		expect(shareCalendar).toHaveBeenCalledOnce();
+		await rerender({ open: false });
+		await rerender({ open: true });
+		await screen.findByText('bob@x.test');
+		await fireEvent.input(screen.getByLabelText('Add person (email)'), { target: { value: 'new@x.test' } });
+		pending.resolve();
+		await tick();
+		expect(screen.getByLabelText('Add person (email)')).toHaveValue('new@x.test');
+		expect(loadShares).toHaveBeenCalledTimes(2);
+	});
+
+	it('rejects invalid addresses and preserves grants and input on failed writes', async () => {
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await screen.findByText('bob@x.test');
+		const input = screen.getByLabelText('Add person (email)');
+		await fireEvent.input(input, { target: { value: 'invalid' } });
+		await fireEvent.click(screen.getByText('Add'));
+		expect(input).toHaveAccessibleDescription('Enter a valid email address.');
+		expect(shareCalendar).not.toHaveBeenCalled();
+		shareCalendar.mockRejectedValueOnce(new Error('denied'));
+		await fireEvent.input(input, { target: { value: 'new@x.test' } });
+		await fireEvent.click(screen.getByText('Add'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not save the change.');
+		expect(input).toHaveValue('new@x.test');
+		revokeShare.mockRejectedValueOnce(new Error('denied'));
+		await fireEvent.click(screen.getByText('Remove'));
+		expect(revokeShare).toHaveBeenCalledOnce();
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not save the change.');
+		expect(screen.getByText('bob@x.test')).toBeVisible();
+		expect(loadShares).toHaveBeenCalledOnce();
 	});
 
 	it('adds a new grant at the picked level (Full details → write)', async () => {
@@ -146,6 +220,36 @@ describe('ShareCalendarDialog', () => {
 		});
 		// inherited status line names the org baseline and the override semantics
 		expect(screen.getByText(/Org default: Free-busy — your setting overrides it/)).toBeTruthy();
+	});
+
+	it('treats an empty department list as a finished lookup', async () => {
+		directoryTree.mockResolvedValueOnce([]);
+		getSharingOverview.mockResolvedValue({
+			...OVERVIEW_OFF, defaultsEnabled: true,
+			myDefaults: [{ id: 3, ownerScope: 'user', audience: 'ou', audienceRef: 5, level: 'none' }]
+		});
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await screen.findByRole('radiogroup');
+		await tick();
+		expect(directoryTree).toHaveBeenCalledOnce();
+	});
+
+	it('rolls back to the submitted level even if the selection changed during the first save', async () => {
+		const pending = Promise.withResolvers<number>();
+		setMyDefault.mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error('save failed'));
+		getSharingOverview.mockResolvedValue({ ...OVERVIEW_OFF, defaultsEnabled: true });
+		render(ShareCalendarDialog, { open: true, calendarId: 'a', onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('radio', { name: 'Free-busy' }));
+		const save = screen.getByText('Save').closest('button')!;
+		await fireEvent.click(save);
+		expect(save).toBeDisabled();
+		await fireEvent.click(screen.getByRole('radio', { name: 'Full detail' }));
+		pending.resolve(7);
+		await waitFor(() => expect(save).toBeEnabled());
+		await fireEvent.click(save);
+		expect(setMyDefault).toHaveBeenLastCalledWith('everyone', 0, 'read');
+		await screen.findByRole('alert');
+		expect(screen.getByRole('radio', { name: 'Free-busy' })).toHaveAttribute('aria-checked', 'true');
 	});
 
 	it('keeps the prior value selected when the save fails (§6-D)', async () => {

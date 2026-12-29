@@ -197,6 +197,24 @@ describe('CommandBar', () => {
 		expect(hasActiveEscapeLayer()).toBe(false);
 	});
 
+	it.each(['menu', 'split'] as const)('tracks %s focus by ID and closes when the active option disappears', async (kind) => {
+		const command = dropdownCommand(kind);
+		const { rerender } = render(CommandBar, { label: 'Actions', items: [command] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		await fireEvent.keyDown(trigger, { key: 'ArrowUp' });
+		await tick();
+		const two = screen.getByRole('menuitem', { name: 'Two' });
+		expect(two).toHaveFocus();
+		const options = kind === 'menu' ? 'menuItems' : 'splitItems';
+		const reversed = [...command[options]!].reverse();
+		await rerender({ items: [{ ...command, [options]: reversed }] });
+		expect(two).toHaveAttribute('tabindex', '0');
+		await rerender({ items: [{ ...command, [options]: reversed.slice(1) }] });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(hasActiveEscapeLayer()).toBe(false);
+		expect(trigger).toHaveFocus();
+	});
+
 	it('enforces at most one primary button on the visible toolbar', () => {
 		const items: CommandBarItem[] = [
 			{ id: 'one', label: 'Primary One', kind: 'button', variant: 'primary', priority: 10 },
@@ -293,6 +311,43 @@ describe('CommandBar', () => {
 		expect(firstEnabledMenuitem).toHaveFocus();
 		await fireEvent.keyDown(firstEnabledMenuitem, { key: 'ArrowRight' });
 		expect(firstEnabledMenuitem).toHaveFocus();
+	});
+
+	it('keeps separators out of the overflow menu and its width reservation', async () => {
+		const separator: CommandBarItem = { id: 'sep', label: 'Separator', kind: 'separator' };
+		const { rerender } = render(CommandBar, {
+			label: 'Actions', items: [{ id: 'a', label: 'Archive', width: 70 }],
+			maxVisibleWidth: 70, overflowItems: [separator]
+		});
+		expect(screen.getByRole('button', { name: 'Archive' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+		await rerender({ items: [], overflowItems: [separator, { id: 'print', label: 'Print' }] });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		await tick();
+		expect(screen.getAllByRole('menuitem')).toHaveLength(1);
+		expect(screen.getByRole('menuitem', { name: 'Print' })).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('dispatches distinct top-level and nested %s actions with overlapping IDs', async (kind) => {
+		const onclick = vi.fn();
+		const select = vi.fn();
+		render(CommandBar, {
+			label: 'Actions', items: [],
+			overflowItems: [
+				{ id: kind + '::one', label: 'Standalone', onclick },
+				{ ...dropdownCommand(kind), onMenuSelect: select, onSplitSelect: select }
+			]
+		});
+		const more = screen.getByRole('button', { name: 'More actions' });
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'One' }));
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledWith('one');
+		expect(onclick).not.toHaveBeenCalled();
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Standalone' }));
+		expect(onclick).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledTimes(1);
 	});
 
 	it('supports explicit overflowItems fallback prop', async () => {

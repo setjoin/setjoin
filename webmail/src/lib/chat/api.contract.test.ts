@@ -87,6 +87,7 @@ describe('Chat REST helper endpoint contracts', () => {
 
 	it.each(contracts)('%s preserves its endpoint and HTTP method', async (name, args, path, method = 'GET') => {
 		const invoke = chat[name] as unknown as (...values: unknown[]) => Promise<unknown>;
+		if (name === 'listMessages') transport.mockResolvedValueOnce([]);
 		await invoke(...args);
 		expect(transport).toHaveBeenCalledTimes(1);
 		const [actualPath, options = {}] = transport.mock.calls[0] as [string, RequestInit?];
@@ -100,9 +101,11 @@ describe('Chat REST helper endpoint contracts', () => {
 	});
 
 	it.each([
-		[null, [{ seq: 11 }, { seq: 14 }], 14],
-		['18', [{ seq: 14 }], 18],
-		['bad', [{ seq: 14 }], 14],
+		[null, [{ channelId: 3, messageId: 1, seq: 11 }, { channelId: 3, messageId: 2, seq: 14 }], 14],
+		['18', [{ channelId: 3, messageId: 2, seq: 14 }], 18],
+		['bad', [{ channelId: 3, messageId: 2, seq: 14 }], 14],
+		['11', [{ channelId: 3, messageId: 2, seq: 14 }], 14],
+		['1e3', [{ channelId: 3, messageId: 2, seq: 14 }], 14],
 		['-1', [], 10],
 	])('uses a safe replay cursor for header %s', async (header, messages, expected) => {
 		responseTransport.mockResolvedValue({

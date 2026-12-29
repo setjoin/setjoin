@@ -92,6 +92,27 @@ describe('ActiveSync device settings', () => {
 		expect(onRequestWipe).not.toHaveBeenCalled();
 	});
 
+	it('rechecks the visible confirmation when the field changes without an input event', async () => {
+		const onRequestWipe = vi.fn<RequestWipe>().mockResolvedValue('accepted');
+		render(EasDevicesPanel, { props: { devices: [phone], onRequestWipe } });
+		const dialog = await openReview();
+		const field = dialog.getByRole('textbox') as HTMLInputElement;
+		const submit = dialog.getByRole('button', { name: 'Request wipe' });
+		await fireEvent.input(field, { target: { value: 'WIPE Phone-7' } });
+		expect(submit).toBeEnabled();
+
+		field.value = '';
+		await fireEvent.click(submit);
+		expect(onRequestWipe).not.toHaveBeenCalled();
+		expect(submit).toBeDisabled();
+		expect(field).toHaveValue('');
+
+		await fireEvent.input(field, { target: { value: 'WIPE Phone-7' } });
+		await fireEvent.click(submit);
+		expect(onRequestWipe).toHaveBeenCalledTimes(1);
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('announces receipt separately from completion and isolates the selected enrollment', async () => {
 		const { onRequestWipe, resolve } = pendingRequest();
 		const { rerender } = render(EasDevicesPanel, { props: { devices: [tablet, phone], onRequestWipe } });

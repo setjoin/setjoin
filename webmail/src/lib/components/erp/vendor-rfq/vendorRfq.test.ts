@@ -47,6 +47,8 @@ describe('vendor RFQ projection', () => {
 		[{ validThrough: '2026-04-30' }, 'expired'],
 		[{ validFrom: '2026-05-02', validThrough: '2026-05-31' }, 'future'],
 		[{ revision: 2 }, 'superseded'],
+		[{ revision: 4 }, 'mismatch'],
+		[{ validFrom: '0000-01-01' }, 'incomplete'],
 		[{ validFrom: '2026-02-29' }, 'incomplete'],
 		[{ validThrough: '2026-05-01T23:59:59Z' }, 'incomplete'],
 		[{ validFrom: '2026-05-02' }, 'incomplete'],
@@ -92,7 +94,7 @@ describe('vendor RFQ projection', () => {
 	it('rejects malformed requests and ambiguous vendor IDs', () => {
 		for (const change of [
 			{ quantity: 0 }, { quantity: 0.5 }, { revision: -1 }, { currency: 'ZZZ' },
-			{ asOf: '2026-04-31' }, { rfqId: ' ' }, { vendors: [vendor(), vendor()] }
+			{ asOf: '0000-01-01' }, { asOf: '2026-04-31' }, { rfqId: ' ' }, { vendors: [vendor(), vendor()] }
 		]) {
 			expect(validateVendorRfq(scope, { ...snapshot(), ...change })).toBeNull();
 		}

@@ -1955,7 +1955,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
 
             GateCredential::AttachmentToken(raw) => {
-                if req.surface != ProtocolSurface::AttachmentTransfer {
+                if req.surface != ProtocolSurface::AttachmentTransfer
+                    || !is_attachment_transfer_path(req.method, req.path)
+                {
                     return Err(GateDenial::InvalidCredential);
                 }
                 self.verify_attachment_token(raw, now)
@@ -2316,9 +2318,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
 
         let aud_ok = claims.get("aud").is_some_and(|aud| {
             aud.as_str() == Some(expected_resource)
-                || aud
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(expected_resource)))
+                || aud.as_array().is_some_and(|a| {
+                    a.iter().all(Value::is_string)
+                        && a.iter().any(|v| v.as_str() == Some(expected_resource))
+                })
         });
         if !aud_ok {
             return Err(GateDenial::InvalidCredential);
@@ -2332,7 +2335,8 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .get("iat")
             .and_then(Value::as_i64)
             .ok_or(GateDenial::InvalidCredential)?;
-        if exp <= iat || (exp - iat) > 900 || crate::numeric_date::expired(now, exp) {
+        if !matches!(exp.checked_sub(iat), Some(1..=900)) || crate::numeric_date::expired(now, exp)
+        {
             return Err(GateDenial::InvalidCredential);
         }
         if let Some(nbf_val) = claims.get("nbf").filter(|v| !v.is_null()) {
@@ -2368,12 +2372,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             return Err(GateDenial::InvalidCredential);
         }
 
-        let scope_str = str_claim("scope");
-        let token_scopes: Vec<&str> = scope_str
-            .split_whitespace()
-            .filter(|s| !s.is_empty())
-            .collect();
-        if token_scopes.is_empty() {
+        // RFC 6749 §3.3 separates nonempty scope tokens with a single ASCII space.
+        let token_scopes: Vec<&str> = str_claim("scope").split(' ').collect();
+        if token_scopes.iter().any(|scope| {
+            scope.is_empty()
+                || !scope
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+        }) {
             return Err(GateDenial::InvalidCredential);
         }
 

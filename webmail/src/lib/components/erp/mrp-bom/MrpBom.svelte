@@ -27,7 +27,7 @@
 	function currentScope() {
 		if (enabled !== true || !access || access === 'revoked') return null;
 		const keys = [access.companyId, access.identityKey, access.capabilityKey, access.scopeKey];
-		return keys.every(key => key?.trim()) ? JSON.stringify(keys) : null;
+		return keys.every(key => typeof key === 'string' && key.trim()) ? JSON.stringify(keys) : null;
 	}
 
 	// Compare grants by value and snapshots by reference so equivalent refreshes keep the draft.

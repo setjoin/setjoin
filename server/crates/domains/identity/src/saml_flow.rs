@@ -47,13 +47,6 @@ pub fn valid_relay(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
 impl Registration {
     pub fn id(&self) -> i64 {
         self.id
@@ -163,7 +156,20 @@ impl Registration {
     /// audience, purpose, subject = this relay token, and its 90 second window.
     pub fn open_tracking(&self, relay: &str, jwt: &str) -> Option<Tracking> {
         let claims = self.sp_jwt_claims(jwt)?;
-        let now = now();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        self.tracking_claims(relay, &claims, now)
+    }
+    pub(super) fn tracking_claims(
+        &self,
+        relay: &str,
+        claims: &Value,
+        now: i64,
+    ) -> Option<Tracking> {
+        let nbf = claims["nbf"].as_i64()?;
+        let exp = claims["exp"].as_i64()?;
         let audience = match &claims["aud"] {
             Value::Array(a) => a.iter().any(|v| *v == self.root),
             Value::String(s) => *s == self.root,
@@ -173,8 +179,9 @@ impl Registration {
             || !audience
             || claims["saml-authn-request"] != true
             || claims["sub"] != relay
-            || claims["exp"].as_i64()? < now
-            || claims["nbf"].as_i64()? > now + 30
+            || now >= exp
+            || nbf >= exp
+            || nbf > now.saturating_add(30)
         {
             return None;
         }

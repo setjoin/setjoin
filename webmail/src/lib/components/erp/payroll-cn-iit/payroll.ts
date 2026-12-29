@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 // ARCH-049: the host supplies an already authorized CompanyTx snapshot or null.
 // Capture the scope at fetch time. Never relabel retained data with the live scope.
 // Matching scope here only rejects stale/mixed previews. It cannot authorize a payroll run.
@@ -89,7 +91,10 @@ const brackets = [
 const topBracket = [null, 45n, 18_192_000n] as const;
 
 function validId(value: string): boolean {
-	return typeof value === 'string' && value !== '' && value.trim() === value;
+	// Reject blank labels and hidden separators without rewriting opaque IDs.
+	return typeof value === 'string' && value.trim() === value &&
+		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
+		!/[\p{Cc}\p{Bidi_Control}\u200B\uFEFF]/u.test(value);
 }
 
 function validGeneration(value: number): boolean {
@@ -180,7 +185,7 @@ export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun |
 	if (run.currency !== 'CNY') return { status: 'invalidCurrency' };
 	if (!employees.length) return { status: 'empty' };
 
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	const payslips: Payslip[] = [];
 	const totals = {
 		grossFen: 0n, employeeInsuranceFen: 0n, employerInsuranceFen: 0n,

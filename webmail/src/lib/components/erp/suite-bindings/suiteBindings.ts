@@ -1,3 +1,6 @@
+import { untrack } from 'svelte';
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+
 // ERP-02 (#1936). These are presentation inputs from the host, never grants issued by the UI.
 export const suiteApps = ['MailSet', 'DriveSet', 'Calendar', 'PdfSet', 'Approvals', 'Chat'] as const;
 export type SuiteApp = (typeof suiteApps)[number];
@@ -59,7 +62,9 @@ function validUtc(value: unknown): value is string {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) {
 		return false;
 	}
-	const date = new Date(value);
+	// HTML time elements require a positive year, even though ISO permits year zero.
+	if (value.startsWith('0000-')) return false;
+	const date = new SvelteDate(value);
 	// Date accepts rollover (for example, February 30 or hour 24).
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === value.slice(0, 19);
 }
@@ -81,11 +86,12 @@ export function validateSuiteBindings(
 
 function projectRows(record: GrantedRecord, references: readonly SuiteReference[]) {
 	// Resolve conflicts before reading display fields, even if the revoked copy comes last.
-	const counts = new Map<string, number>();
+	const counts = new SvelteMap<string, number>();
 	const keys = Array.from(references, ref => {
 		if (!ref?.app || !suiteApps.includes(ref.app) || !validId(ref.itemId)) return null;
 		const key = `${ref.app}:${ref.itemId}`;
-		counts.set(key, (counts.get(key) ?? 0) + 1);
+		// Track the host fields above, but keep temporary counter updates out of the derivation.
+		untrack(() => counts.set(key, (counts.get(key) ?? 0) + 1));
 		return key;
 	});
 

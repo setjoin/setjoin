@@ -109,6 +109,10 @@ impl ReferenceState {
         }
         let attach = intent == ReferenceIntent::Attach;
         if self.attached == attach {
+            // An attached reference must contribute to the locked global count.
+            if self.attached && self.shared_count == 0 {
+                return Err(ContractError::InvalidState);
+            }
             return Ok(ReferenceDecision::NoChange);
         }
         if !attach && self.held {

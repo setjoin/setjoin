@@ -270,7 +270,7 @@
 	const firstLimit = $derived(hasOperator ? limits.bound : draft.kind === 'List' ? limits.list : limits.formula);
 	const candidate = $derived<Rule>({
 		key: editor?.source[editor.index]?.key ?? '',
-		range: draft.range.trim().toUpperCase(),
+		range: draft.range.trim().replace(/[a-z]/g, letter => letter.toUpperCase()),
 		kind: draft.kind,
 		...(hasOperator && { operator: draft.operator }),
 		formula1: draft.kind === 'List' ? draft.formula1 : draft.formula1.trim(),

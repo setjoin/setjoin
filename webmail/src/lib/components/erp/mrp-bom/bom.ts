@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export interface BomEdge {
 	readonly parentId: string;
 	readonly componentId: string;
@@ -39,9 +41,40 @@ function positive(value: number): boolean {
 	return Number.isFinite(value) && value > 0;
 }
 
+// Normalize decimal and exponent notation without rounding the significant digits.
+function decimalParts(text: string) {
+	const [base, exponent = '0'] = text.toLowerCase().split('e');
+	const [whole, fraction = ''] = base.split('.');
+	const digits = (whole + fraction).replace(/^0+/, '');
+	let end = digits.length;
+	while (end && digits[end - 1] === '0') end--;
+	return {
+		digits: digits.slice(0, end),
+		power: Number(exponent) - fraction.length + (digits.length - end)
+	};
+}
+
+/** Reject a decimal that would be shown or emitted as a different quantity. */
+export function parseQuantity(text: string): number | BomFailure {
+	const value = Number(text);
+	if (!(value > 0)) return failure('quantity');
+	if (!Number.isFinite(value)) return failure('range');
+	const input = decimalParts(text);
+	const output = decimalParts(String(value));
+	return input.digits === output.digits && input.power === output.power ? value : failure('range');
+}
+
+function multiplyQuantities(parent: number, factor: number) {
+	const a = decimalParts(String(parent));
+	const b = decimalParts(String(factor));
+	// Both coefficients come from finite numbers, so each has at most 17 digits.
+	const product = BigInt(a.digits) * BigInt(b.digits);
+	return parseQuantity(`${product}e${a.power + b.power}`);
+}
+
 /** Inspect even disconnected subassemblies before expanding the requested root. */
 export function validateBom(edges: readonly BomEdge[]): { ok: true; graph: Graph } | BomFailure {
-	const graph: Graph = new Map();
+	const graph: Graph = new SvelteMap();
 	for (const edge of edges) {
 		const parentId = edge.parentId.trim();
 		const componentId = edge.componentId.trim();
@@ -56,8 +89,8 @@ export function validateBom(edges: readonly BomEdge[]): { ok: true; graph: Graph
 
 	// Only an edge into the current DFS path closes a cycle. A finished
 	// subassembly can be shared by separate branches of the same order.
-	const finished = new Set<string>();
-	const active = new Map<string, number>();
+	const finished = new SvelteSet<string>();
+	const active = new SvelteMap<string, number>();
 	for (const start of graph.keys()) {
 		if (finished.has(start)) continue;
 		const stack = [{ id: start, next: 0 }];
@@ -98,13 +131,13 @@ export function planWorkOrder(order: WorkOrder): Plan {
 	if (!result.ok) return result;
 
 	const root: BomNode = { id, quantity: 1, required: order.quantity, children: [] };
-	const parents = new Set([id]);
+	const parents = new SvelteSet([id]);
 	const queue = [{ node: root, depth: 0 }];
 	for (const { node, depth } of queue) {
 		for (const edge of result.graph.get(node.id) ?? []) {
 			if (queue.length >= MAX_NODES || depth >= MAX_DEPTH) return failure('tooLarge');
-			const required = node.required * edge.quantity;
-			if (!positive(required)) return failure('range', [node.id, edge.componentId]);
+			const required = multiplyQuantities(node.required, edge.quantity);
+			if (typeof required !== 'number') return failure('range', [node.id, edge.componentId]);
 
 			const child: BomNode = {
 				id: edge.componentId,

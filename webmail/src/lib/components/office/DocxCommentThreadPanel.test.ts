@@ -103,6 +103,16 @@ describe('DocxCommentThreadPanel', () => {
 		expect(screen.queryByText(thread.body)).toBeNull();
 	});
 
+	it('rechecks calendar validity when the host replaces a comment timestamp', async () => {
+		const { rerender } = setup([resolved]);
+		expect(screen.getByText('2026-10-05 09:12 UTC')).toHaveAttribute('datetime', timestampUtc);
+		await rerender({ threads: [{ ...resolved, timestampUtc: '2100-02-29T09:12:00Z' }] });
+		expect(status()).toHaveTextContent('Comments unavailable.');
+		expect(screen.queryByText(resolved.body)).toBeNull();
+		await rerender({ threads: [{ ...resolved, timestampUtc: '2000-02-29T09:12:00Z' }] });
+		expect(screen.getByText('2000-02-29 09:12 UTC')).toHaveAttribute('datetime', '2000-02-29T09:12:00Z');
+	});
+
 	it('preserves a valid leap day with fractional seconds', () => {
 		const leapDay = '2024-02-29T23:59:59.123456789Z';
 		setup([{ ...resolved, timestampUtc: leapDay }]);

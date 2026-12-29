@@ -25,6 +25,16 @@ pub(crate) struct Verdict {
     pub leaf: Vec<u8>,
     pub anchor: Vec<u8>,
 }
+impl Verdict {
+    fn apply_revocation(&mut self, revoked: Option<bool>) {
+        // Only an explicit negative blocklist result can preserve trust.
+        if revoked != Some(false) {
+            self.status = "untrusted";
+            self.leaf.clear();
+            self.anchor.clear();
+        }
+    }
+}
 impl Pipeline {
     pub async fn smime(
         &self,
@@ -92,12 +102,9 @@ impl Pipeline {
             )
             .await
             .ok()
-            .is_some_and(|r| r[0].get::<_, bool>(0));
-            if revoked {
-                verdict.status = "untrusted";
-                verdict.leaf.clear();
-                verdict.anchor.clear();
-            } else if harvest {
+            .and_then(|rows| rows.first()?.try_get::<_, bool>(0).ok());
+            verdict.apply_revocation(revoked);
+            if harvest && verdict.status == "valid" {
                 // #325: resolve recipient via alias -> direct mailbox -> catch-all.
                 let owner = crate::delivery::resolve_recipient_mailbox(pool_db, to)
                     .await
@@ -309,125 +316,122 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     data.windows(needle.len()).position(|w| w == needle)
 }
 fn separator(data: &[u8]) -> Option<(usize, usize)> {
-    find(data, b"\r\n\r\n")
-        .map(|p| (p, 4))
-        .or_else(|| find(data, b"\n\n").map(|p| (p, 2)))
+    let crlf = find(data, b"\r\n\r\n");
+    find(&data[..crlf.unwrap_or(data.len())], b"\n\n")
+        .map(|p| (p, 2))
+        .or_else(|| crlf.map(|p| (p, 4)))
 }
+
+fn content_types(unfolded: &[u8]) -> impl Iterator<Item = &[u8]> {
+    unfolded.split(|b| *b == b'\n').filter_map(|line| {
+        let i = line.iter().position(|b| *b == b':')?;
+        setjoin_mime::trim_space(&line[..i])
+            .eq_ignore_ascii_case(b"content-type")
+            .then(|| line[i + 1..].trim_ascii())
+    })
+}
+
+fn signature_type(media: &[u8]) -> bool {
+    media.eq_ignore_ascii_case(b"application/pkcs7-signature")
+        || media.eq_ignore_ascii_case(b"application/x-pkcs7-signature")
+}
+
+// RFC 2046 §5.1.1: a delimiter occupies a line and may have transport padding.
+// Keep the entity bytes intact until canonicalization.
+fn take_until_boundary<'a>(
+    body: &mut &'a [u8],
+    delimiter: &[u8],
+    closing: bool,
+) -> Option<&'a [u8]> {
+    let input = *body;
+    let mut offset = 0;
+    for line in input.split_inclusive(|&b| b == b'\n') {
+        if let Some(tail) = line.strip_prefix(delimiter) {
+            let tail = tail
+                .strip_suffix(b"\r\n")
+                .or_else(|| tail.strip_suffix(b"\n"))
+                .unwrap_or(tail);
+            let close = tail.strip_prefix(b"--");
+            if closing != close.is_some()
+                || !close
+                    .unwrap_or(tail)
+                    .iter()
+                    .all(|&b| matches!(b, b' ' | b'\t'))
+            {
+                return None;
+            }
+            *body = &input[offset + line.len()..];
+            return Some(&input[..offset]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
 /// Extract only the detached signed entity and its signature.
 fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let (header_end, header_sep) = separator(data)?;
     let headers = &data[..header_end];
-    if find(headers, b"protocol=\"application/pkcs7-signature\"").is_none()
-        && find(headers, b"protocol=\"application/x-pkcs7-signature\"").is_none()
+    // #544: use the body walkers' Content-Type and refuse ambiguous framing.
+    if content_types(&setjoin_mime::unfold_headers(headers)).count() != 1 {
+        return None;
+    }
+    let ct = setjoin_mime::extract_header(headers, "Content-Type");
+    let (media, params) = setjoin_mime::parse_media_type(&ct).ok()?;
+    if !media.eq_ignore_ascii_case(b"multipart/signed")
+        || !signature_type(params.get(b"protocol".as_slice())?)
     {
         return None;
     }
-    let boundary = {
-        // #544 (owner-approved security fix 2026-11-05): the body walkers (link
-        // rewriting, phish banners) take the first Content-Type, case-insensitive and
-        // unfolded (`setjoin_mime::extract_header`). Pick the boundary exactly the same
-        // way and refuse a second Content-Type, so the signed part and the rendered parts
-        // can never be framed by different headers.
-        let content_types = setjoin_mime::unfold_headers(headers)
-            .split(|b| *b == b'\n')
-            .filter(|line| {
-                line.iter().position(|b| *b == b':').is_some_and(|i| {
-                    setjoin_mime::trim_space(&line[..i]).eq_ignore_ascii_case(b"content-type")
-                })
-            })
-            .count();
-        if content_types != 1 {
-            return None;
-        }
-        let ct = setjoin_mime::extract_header(data, "Content-Type");
-        let (media, params) = setjoin_mime::parse_media_type(&ct).ok()?;
-        if !media.starts_with(b"multipart/") {
-            return None;
-        }
-        params.get(b"boundary".as_slice()).cloned()
-    };
-    let boundary = boundary.filter(|b| !b.is_empty())?;
+    let boundary = params
+        .get(b"boundary".as_slice())
+        .filter(|b| !b.is_empty())?;
     let mut delimiter = b"--".to_vec();
-    delimiter.extend_from_slice(&boundary);
-    // The preamble precedes the first delimiter and is never signed: text there is
-    // rendered by a walker framing the message differently.
-    let body = data.get(header_end + header_sep..)?;
-    if !find(body, &delimiter).is_some_and(|first| body[..first].trim_ascii().is_empty()) {
+    delimiter.extend_from_slice(boundary);
+
+    // RFC 1847 §2.1: exactly two parts in order, with a closing delimiter.
+    let mut body = &data[header_end + header_sep..];
+    let preamble = take_until_boundary(&mut body, &delimiter, false)?;
+    let part = take_until_boundary(&mut body, &delimiter, false)?;
+    let signature_part = take_until_boundary(&mut body, &delimiter, true)?;
+    if !preamble.trim_ascii().is_empty() || !body.trim_ascii().is_empty() {
         return None;
     }
-    let mut content = None;
-    let mut signature = None;
-    let mut closed = false;
-    let mut remaining = data;
-    while let Some(pos) = find(remaining, &delimiter) {
-        remaining = &remaining[pos + delimiter.len()..];
-        let end = find(remaining, &delimiter).unwrap_or(remaining.len());
-        let part = &remaining[..end];
-        let trimmed = part.trim_ascii_start();
-        // #544 (owner-approved security fix 2026-11-05): a signature covers only the
-        // first part. Anything after the closing delimiter, a second content part or
-        // a second signature part is unsigned bytes riding on a valid signature
-        // (replay with an extra part). Such a message is not fully signed: no verdict,
-        // so it is processed like unsigned mail.
-        if closed && !part.trim_ascii().is_empty() {
-            return None;
-        }
-        if trimmed.starts_with(b"--") && !trimmed[2..].trim_ascii().is_empty() {
-            return None;
-        }
-        if trimmed.starts_with(b"--") {
-            closed = true;
-            continue;
-        }
-        if part.trim_ascii().is_empty() {
-            continue;
-        }
-        let part = part
-            .strip_prefix(b"\r\n")
-            .or_else(|| part.strip_prefix(b"\n"))
-            .unwrap_or(part);
-        let Some((sep, len)) = separator(part) else {
-            continue;
-        };
-        let lower = setjoin_mime::to_lower(&part[..sep]);
-        if find(&lower, b"application/pkcs7-signature").is_some()
-            || find(&lower, b"application/x-pkcs7-signature").is_some()
-        {
-            if signature.is_some() {
-                return None;
-            }
-            signature = Some(
-                setjoin_mime::TransferEncoding::Base64
-                    .decode(&part[sep + len..])
-                    .ok()?,
-            );
-        } else if content.is_some() {
-            return None;
-        } else if content.is_none() {
-            let part = part
-                .strip_suffix(b"\r\n")
-                .or_else(|| part.strip_suffix(b"\n"))
-                .unwrap_or(part);
-            let mut canonical = Vec::with_capacity(part.len());
-            let mut i = 0;
-            while i < part.len() {
-                if part[i..].starts_with(b"\r\n") {
-                    i += 1;
-                }
-                if part[i] == b'\n' {
-                    canonical.extend_from_slice(b"\r\n");
-                } else {
-                    canonical.push(part[i]);
-                }
-                i += 1;
-            }
-            content = Some(canonical);
-        }
+    let (end, _) = separator(part)?;
+    let ct = setjoin_mime::extract_header(&part[..end], "Content-Type");
+    if setjoin_mime::parse_media_type(&ct).is_ok_and(|(mt, _)| signature_type(&mt)) {
+        return None;
     }
-    Some((
-        content.filter(|c| !c.is_empty())?,
-        signature.filter(|c| !c.is_empty())?,
-    ))
+    let (sep, len) = separator(signature_part)?;
+    let headers = setjoin_mime::unfold_headers(&signature_part[..sep]);
+    let mut types = content_types(&headers);
+    let (media, _) = setjoin_mime::parse_media_type(types.next()?).ok()?;
+    if !signature_type(&media) || types.next().is_some() {
+        return None;
+    }
+    let signature = setjoin_mime::TransferEncoding::Base64
+        .decode(&signature_part[sep + len..])
+        .ok()?;
+    if signature.is_empty() {
+        return None;
+    }
+    let part = part
+        .strip_suffix(b"\r\n")
+        .or_else(|| part.strip_suffix(b"\n"))?;
+    let mut canonical = Vec::with_capacity(part.len());
+    let mut i = 0;
+    while i < part.len() {
+        if part[i..].starts_with(b"\r\n") {
+            i += 1;
+        }
+        if part[i] == b'\n' {
+            canonical.extend_from_slice(b"\r\n");
+        } else {
+            canonical.push(part[i]);
+        }
+        i += 1;
+    }
+    Some((canonical, signature))
 }
 
 /// Returns true iff `data` consists of exactly one complete BER/DER ASN.1
@@ -492,9 +496,18 @@ fn is_single_asn1_element(data: &[u8]) -> bool {
 
 pub(super) fn is_signed(data: &[u8]) -> bool {
     let end = separator(data).map_or(0, |(p, _)| p);
-    let header = &data[..end];
-    find(header, b"protocol=\"application/pkcs7-signature\"").is_some()
-        || find(header, b"protocol=\"application/x-pkcs7-signature\"").is_some()
+    // Even an incomplete multipart/signed declaration requires verification for iMIP.
+    content_types(&setjoin_mime::unfold_headers(&data[..end])).any(|value| {
+        value
+            .split(|&b| b == b';')
+            .next()
+            .is_some_and(|mt| mt.trim_ascii().eq_ignore_ascii_case(b"multipart/signed"))
+            || setjoin_mime::parse_media_type(value).is_ok_and(|(_, params)| {
+                params
+                    .get(b"protocol".as_slice())
+                    .is_some_and(|protocol| signature_type(protocol))
+            })
+    })
 }
 pub(super) fn bundled_anchor(anchor: &[u8]) -> bool {
     bundled()
@@ -503,9 +516,30 @@ pub(super) fn bundled_anchor(anchor: &[u8]) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use super::{bundled, extract};
+    use super::{bundled, extract, is_signed, Verdict};
     use openssl::asn1::Asn1Time;
     use std::cmp::Ordering;
+    #[test]
+    fn revocation_requires_an_explicit_clear_result() {
+        for revoked in [None, Some(true), Some(false)] {
+            let mut verdict = Verdict {
+                status: "valid",
+                leaf: vec![1],
+                anchor: vec![2],
+                ..Default::default()
+            };
+            verdict.apply_revocation(revoked);
+            if revoked == Some(false) {
+                assert_eq!(verdict.status, "valid");
+                assert_eq!(verdict.leaf, [1]);
+                assert_eq!(verdict.anchor, [2]);
+            } else {
+                assert_eq!(verdict.status, "untrusted");
+                assert!(verdict.leaf.is_empty());
+                assert!(verdict.anchor.is_empty());
+            }
+        }
+    }
     const BUNDLE: &str = include_str!("cacert.pem");
     const AS_OF: &str = "## Certificate data from Mozilla as of: ";
     const REFRESH: &str = "refresh cacert.pem: curl -fsS https://curl.se/ca/cacert.pem -o server/crates/protocols/smtp/src/inbound/cacert.pem";
@@ -575,6 +609,42 @@ mod tests {
             assert_eq!(content, b"Content-Type: text/plain\r\n\r\nhello");
             assert_eq!(signature, b"ABC");
         }
+    }
+    #[test]
+    fn signed_pair_requires_order_and_a_complete_closing_line() {
+        for tail in ["", "--b", "--b-", "--b--junk\r\n", "--b\r\n--b--\r\n"] {
+            let data = format!("{HEAD}{SIGNED}{SIGNATURE}{tail}");
+            assert!(extract(data.as_bytes()).is_none(), "{tail:?}");
+        }
+        assert!(extract(&message(&[SIGNATURE, SIGNED], "")).is_none());
+        assert!(extract(&message(&[SIGNED, "--b\r\nextra\r\n", SIGNATURE], "")).is_none());
+        let inline = SIGNATURE.trim_end();
+        assert!(extract(&message(&[SIGNED, inline], "")).is_none());
+    }
+    #[test]
+    fn signed_mime_uses_the_first_separator_and_only_boundary_lines() {
+        let head = HEAD
+            .replace("\r\n", "\n")
+            .replace("protocol=", "Protocol=")
+            .replace("application/pkcs7", "Application/X-PKCS7");
+        let data = format!("{head}{SIGNED}a--b\r\n{SIGNATURE}--b-- \t\r\n");
+        assert!(is_signed(data.as_bytes()));
+        let (content, signature) = extract(data.as_bytes()).unwrap();
+        assert_eq!(content, b"Content-Type: text/plain\r\n\r\nhello\r\na--b");
+        assert_eq!(signature, b"ABC");
+    }
+    #[test]
+    fn signature_declarations_belong_to_their_content_types() {
+        let wrong = HEAD.replace("multipart/signed", "multipart/mixed");
+        let data = format!("{wrong}{SIGNED}{SIGNATURE}--b--\r\n");
+        assert!(is_signed(data.as_bytes()));
+        assert!(extract(data.as_bytes()).is_none());
+        let incomplete = HEAD.replace("protocol=", "other=");
+        let data = format!("{incomplete}{SIGNED}{SIGNATURE}--b--\r\n");
+        assert!(is_signed(data.as_bytes()));
+        assert!(extract(data.as_bytes()).is_none());
+        let wrong = SIGNATURE.replace("Content-Type:", "X-Note:");
+        assert!(extract(&message(&[SIGNED, &wrong], "")).is_none());
     }
     #[test]
     fn nothing_unsigned_may_ride_on_a_valid_signature() {

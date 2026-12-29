@@ -5,9 +5,9 @@
 	// pending join-request queue (admit/deny, aria-live announce on arrival)
 	// + the guestAllowed toggle (CEO #4 — flip guests on mid-meeting, the
 	// settings route; affects FUTURE knocks only, never evicts anyone
-	// already in). Calls $lib/meet/api directly (the ChannelSettingsSheet
-	// convention) — removing a decided row from its own local list on
-	// success, same optimistic-then-confirm shape as chat's toggle helpers.
+	// already in). Calls $lib/meet/api directly and hides each decided
+	// request optimistically until the host queue catches up.
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type PendingJoinRequest } from '$lib/meet/api';
 	import { Button, IconButton, Switch, EmptyState, showToast } from '$lib/components/ui';
@@ -30,28 +30,25 @@
 		onClose?: () => void;
 	} = $props();
 
-	// Seeded by the effects below, not directly from props (see
-	// ChannelSettingsSheet's identical comment on this pattern — reading a
-	// $props() value as a $state initializer only captures its value at
-	// mount and would silently go stale on prop updates).
-	let rows = $state<PendingJoinRequest[]>([]);
-	$effect(() => {
-		rows = pendingRequests;
-	});
+	// Keep the latest queue authoritative. A rejection can only reveal its
+	// own request, and only if that request is still pending in this meeting.
+	const decisions = $derived({ meetingId, hidden: new SvelteSet<number>() });
+	const rows = $derived(pendingRequests.filter((r) => !decisions.hidden.has(r.requestId)));
 
-	let guestAllowedState = $state(false);
-	$effect(() => {
-		guestAllowedState = guestAllowed;
-	});
-	let togglingGuestAccess = $state(false);
+	const access = $derived({ meetingId, guestAllowed });
+	let guestAllowedState = $derived(access.guestAllowed);
+	let toggle = $state.raw<typeof access | null>(null);
+	const togglingGuestAccess = $derived(toggle?.meetingId === meetingId);
 
 	async function decide(requestId: number, action: 'admit' | 'deny'): Promise<void> {
-		const before = rows;
-		rows = rows.filter((r) => r.requestId !== requestId); // optimistic removal
+		const current = decisions;
+		if (current.hidden.has(requestId)) return;
+		current.hidden.add(requestId);
 		try {
-			await meetApi.decideRequest(meetingId, requestId, action);
+			await meetApi.decideRequest(current.meetingId, requestId, action);
 		} catch (err) {
-			rows = before; // restore the row on failure — nothing was actually decided
+			if (decisions !== current) return;
+			current.hidden.delete(requestId);
 			// D-3: BZ199 (guest admit blocked while recording) gets its own
 			// toast so the host learns WHY the admit bounced — every other
 			// error keeps the existing silent row-restore.
@@ -62,15 +59,17 @@
 	}
 
 	async function toggleGuestAllowed(): Promise<void> {
+		if (togglingGuestAccess) return;
+		const before = access;
 		const next = !guestAllowedState;
 		guestAllowedState = next;
-		togglingGuestAccess = true;
+		toggle = before;
 		try {
-			await meetApi.setGuestAllowed(meetingId, next);
+			await meetApi.setGuestAllowed(before.meetingId, next);
 		} catch {
-			guestAllowedState = !next;
+			if (access === before) guestAllowedState = !next;
 		} finally {
-			togglingGuestAccess = false;
+			if (toggle === before) toggle = null;
 		}
 	}
 </script>

@@ -50,6 +50,21 @@ describe('validateScan', () => {
 		expect(validateScan(line.gtin, [{ ...line, sku: ' ' }])).toEqual({ ok: false, error: 'mismatch' });
 	});
 
+	it('rejects conflicting queue entries even when the catalog lists only the next product', () => {
+		const alias = { ...line, gtin: '00214321700017', bin: 'A-02' };
+		for (const other of [{ ...alias, sku: 'BOX-12' }, { ...alias, trackLots: true }]) {
+			const queue = [line, other];
+			expect(validateScan(line.gtin, queue, [line])).toEqual({ ok: false, error: 'mismatch' });
+			expect(queue.map(item => item.picked)).toEqual([0, 0]);
+		}
+	});
+
+	it('does not credit a pick without a bin identifier', () => {
+		const queue = [{ ...line, bin: '  ' }, { ...line, bin: 'A-02' }];
+		expect(validateScan(line.gtin, queue)).toEqual({ ok: false, error: 'mismatch' });
+		expect(queue.map(item => item.picked)).toEqual([0, 0]);
+	});
+
 	it('does not restore missing digits on a malformed pick line by padding it', () => {
 		expect(validateScan('02100005', [{ ...line, gtin: '2100005' }]))
 			.toEqual({ ok: false, error: 'mismatch' });
@@ -115,6 +130,21 @@ describe('previewPutaway', () => {
 	it('does not combine capacity or allocate to an unrelated bin', () => {
 		expect(previewPutaway(line, '13', rules)).toEqual({ kind: 'noSpace' });
 		expect(previewPutaway(line, '1', [])).toEqual({ kind: 'noSpace' });
+	});
+
+	it.each([1.5, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+		'ignores a bin with invalid unit capacity %s',
+		available => {
+			const invalid = { ...rules[2], available };
+			expect(previewPutaway(line, '1', [invalid])).toEqual({ kind: 'noSpace' });
+			expect(previewPutaway(line, '1', [invalid, rules[3]])).toEqual({
+				kind: 'bySku', bin: 'A-02', available: 5
+			});
+		}
+	);
+
+	it('requires a bin identifier even for an exact capacity match', () => {
+		expect(previewPutaway(line, '3', [{ ...rules[2], bin: '  ' }])).toEqual({ kind: 'noSpace' });
 	});
 
 	it.each(['', '0', '-1', '1.5', '1e1', ' 3', '9007199254740992'])(

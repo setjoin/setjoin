@@ -4,16 +4,28 @@ use serde_json::{json, Value};
 use setjoin_pg::{AuthDb, StatementFailure, Type};
 
 pub fn fresh(session: &Session) -> bool {
-    let now = std::time::SystemTime::now()
+    now().is_some_and(|at| fresh_at(session, at, 300))
+}
+
+pub(crate) fn now() -> Option<i64> {
+    let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i128;
+        .ok()?;
+    i64::try_from(elapsed.as_secs()).ok()
+}
+
+pub(crate) fn fresh_at(session: &Session, now: i64, seconds: i64) -> bool {
     matches!(session.text("acr"), "aal2" | "aal3")
         && session
             .claims()
             .get("iat")
             .and_then(Value::as_i64)
-            .is_some_and(|iat| now - iat as i128 <= 300)
+            .is_some_and(|iat| recent(iat, now, seconds))
+}
+
+fn recent(iat: i64, now: i64, seconds: i64) -> bool {
+    now.checked_sub(iat)
+        .is_some_and(|age| (0..=seconds).contains(&age))
 }
 
 pub async fn unlink(
@@ -93,6 +105,18 @@ fn unlink_result(rows: &[setjoin_pg::Row]) -> Result<String, StatementFailure> {
             hint: None,
             message: "invalid identity unlink result".into(),
         })
+}
+
+#[cfg(test)]
+#[test]
+fn link_freshness_rejects_future_and_stale_issuance() {
+    for limit in [300, 900] {
+        assert!(recent(1000, 1000, limit));
+        assert!(recent(1000 - limit, 1000, limit));
+        for iat in [i64::MIN, 999 - limit, 1001, i64::MAX] {
+            assert!(!recent(iat, 1000, limit));
+        }
+    }
 }
 
 #[cfg(test)]

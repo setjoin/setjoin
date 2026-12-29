@@ -101,7 +101,7 @@
 			id: section.id,
 			deadline: section.locked ? section.retryAtMs ?? 0 : section.relockAtMs,
 			locked: section.locked,
-			failed: false
+			failedWhileLocked: null as boolean | null
 		});
 		return row;
 	}
@@ -119,13 +119,15 @@
 		const active = document.activeElement;
 		if (active && panel?.contains(active) && active !== heading
 			&& !current?.some(row => row.id === focusedId)) heading.focus();
-		untrack(() => {
-			refreshTime();
-			// A revoked or replaced grant must not inherit a pending request.
-			for (const id of pending.keys()) {
-				if (!current?.some(row => row.id === id)) pending.delete(id);
-			}
-		});
+		untrack(refreshTime);
+	});
+
+	// Retire attempts on both server transitions and local expiry, even if the ID stays.
+	$effect.pre(() => {
+		for (const [id, attempt] of pending) {
+			const row = rows?.find(item => item.id === id);
+			if (!row || isLocked(row) !== attempt.locked) pending.delete(id);
+		}
 	});
 
 	function isLocked(row: Row) {
@@ -151,11 +153,14 @@
 		if (typeof command !== 'function') return;
 		const attempt = { locked };
 		pending.set(row.id, attempt);
-		row.failed = false;
+		row.failedWhileLocked = null;
 		try {
 			await command(row.id);
 		} catch {
-			if (pending.get(row.id) === attempt && isLocked(row) === locked) row.failed = true;
+			const current = rows?.find(item => item.id === row.id);
+			if (current && pending.get(row.id) === attempt && isLocked(current) === locked) {
+				current.failedWhileLocked = locked;
+			}
 		} finally {
 			if (pending.get(row.id) === attempt) pending.delete(row.id);
 		}
@@ -194,7 +199,7 @@
 								<span role="timer"> · {cooling ? text.retry : text.remaining} {duration(Math.ceil((row.deadline - now) / 1000))}</span>
 							{/if}
 						</p>
-						{#if row.failed}<p role="alert">{text.failed}</p>{/if}
+						{#if row.failedWhileLocked === locked}<p role="alert">{text.failed}</p>{/if}
 					</div>
 					<Button variant="secondary" id="{uid}-action-{i}"
 						aria-labelledby="{uid}-action-{i} {uid}-name-{i}" aria-describedby="{uid}-timing-{i}"

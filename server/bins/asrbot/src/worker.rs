@@ -51,7 +51,10 @@ pub fn track_admission_bound(max_active_tracks: i64) -> usize {
     if max_active_tracks <= 0 {
         return TRACK_ADMISSION_HEADROOM as usize;
     }
-    (TRACK_ADMISSION_HEADROOM * max_active_tracks) as usize
+    TRACK_ADMISSION_HEADROOM
+        .checked_mul(max_active_tracks)
+        .and_then(|bound| usize::try_from(bound).ok())
+        .unwrap_or(0)
 }
 
 /// The per-room gate applied BEFORE any decoder/task allocation: a refused
@@ -203,8 +206,9 @@ impl TrackWorker {
                 break;
             }
             let payload = tokio::select! {
-                payload = track.read_rtp() => payload,
+                biased;
                 _ = cancel.cancelled() => None,
+                payload = track.read_rtp() => payload,
             };
             // Track ended: unsubscribed, participant left, or session torn down.
             let Some(payload) = payload else { break };
@@ -249,6 +253,7 @@ impl TrackWorker {
             .stream(cancel.clone(), i64::from(opus::SAMPLE_RATE), track_id);
         let drain = tokio::spawn(read_results(
             results,
+            cancel.clone(),
             self.publish.clone(),
             self.room.clone(),
             self.identity.clone(),
@@ -272,6 +277,9 @@ impl TrackWorker {
             .await
             .is_err()
         {
+            // Dropping the handle would detach the old publisher across slot reuse.
+            drain.abort();
+            let _ = drain.await;
             log::warn(
                 "funasr final drain timed out",
                 &[("room", s(&self.room)), ("identity", s(&self.identity))],
@@ -282,12 +290,19 @@ impl TrackWorker {
 
 async fn read_results(
     mut results: tokio::sync::mpsc::Receiver<FunResult>,
+    cancel: CancellationToken,
     publish: Publish,
     room: String,
     identity: String,
     track_id: String,
 ) {
-    while let Some(result) = results.recv().await {
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = results.recv() => result,
+        };
+        let Some(result) = result else { return };
         if result.degraded {
             log::warn(
                 "funasr session degraded, reconnecting",
@@ -299,7 +314,10 @@ async fn read_results(
             continue;
         }
         let payload = cc_payload(&track_id, &identity, &result.text, result.is_final);
-        if let Err(err) = publish(payload.into_bytes()).await {
+        if let Some(Err(err)) = cancel
+            .run_until_cancelled(publish(payload.into_bytes()))
+            .await
+        {
             log::warn("cc publish failed", &[("room", s(&room)), ("err", s(err))]);
         }
     }
@@ -327,9 +345,10 @@ pub async fn publish_heartbeats(
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {
-                if let Err(err) = publish(HB_FRAME_PAYLOAD.to_vec()).await {
+                if let Some(Err(err)) = cancel.run_until_cancelled(publish(HB_FRAME_PAYLOAD.to_vec())).await {
                     log::warn("hb publish failed", &[("room", s(&room)), ("err", s(err))]);
                 }
             }

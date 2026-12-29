@@ -65,14 +65,22 @@ fn a_redirect_into_archived_sql_refuses_the_build() -> io::Result<()> {
 
 #[test]
 fn a_malformed_version_identifies_the_offending_file() -> io::Result<()> {
-    let root = source_tree()?;
-    fs::write(
-        root.path().join("sql/dbschema/Vbroken__entry.sql"),
-        "SELECT 3;",
-    )?;
-    let error = generator::migration_source(root.path()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("Vbroken__entry.sql"));
+    for name in [
+        "Vbroken__entry.sql",
+        "V002_patch.sql",
+        "V+002__patch.sql",
+        "V2__patch.sql",
+        "V0002__patch.sql",
+    ] {
+        let root = source_tree()?;
+        fs::write(root.path().join("sql/dbschema").join(name), "SELECT 2;")?;
+        let error = generator::migration_source(root.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}");
+        assert_eq!(
+            error.to_string(),
+            format!("invalid migration version: {name}")
+        );
+    }
     Ok(())
 }
 
@@ -210,7 +218,7 @@ fn external_manifest_rescans_backdated_checkouts_with_a_shared_target() -> io::R
         for version in 2..=head {
             fs::write(
                 root.path()
-                    .join(format!("sql/dbschema/V{version}__step.sql")),
+                    .join(format!("sql/dbschema/V{version:03}__step.sql")),
                 format!("SELECT {version};"),
             )?;
         }

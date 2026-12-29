@@ -4,6 +4,9 @@ use crate::{ad_schema_map::MAX_LEGACY_DN_BYTES, anr_resolver::MAX_QUERY_BYTES};
 use ldap3_proto::proto::{LdapFilter, LdapSubstringFilter};
 
 pub fn sql(f: &LdapFilter, ou: &str, start: usize, values: &mut Vec<String>) -> String {
+    if contains_nul(f) {
+        return "NULL::boolean".into();
+    }
     match f {
         LdapFilter::And(children) | LdapFilter::Or(children) => {
             let and = matches!(f, LdapFilter::And(_));
@@ -38,6 +41,21 @@ pub fn sql(f: &LdapFilter, ou: &str, start: usize, values: &mut Vec<String>) -> 
         // Unknown matching rules are Undefined, so a negation remains
         // Undefined and cannot turn an unsupported assertion into a match.
         _ => "NULL::boolean".into(),
+    }
+}
+
+// A decoded assertion may contain a literal NUL. PostgreSQL text cannot
+// represent it. Keep just that assertion Undefined, including under NOT.
+pub(super) fn contains_nul(filter: &LdapFilter) -> bool {
+    match filter {
+        LdapFilter::Equality(_, value) | LdapFilter::Approx(_, value) => value.contains('\0'),
+        LdapFilter::Substring(_, parts) => parts
+            .initial
+            .iter()
+            .chain(&parts.any)
+            .chain(&parts.final_)
+            .any(|part| part.contains('\0')),
+        _ => false,
     }
 }
 
@@ -86,7 +104,7 @@ fn assertion(
     start: usize,
     values: &mut Vec<String>,
 ) -> String {
-    let name = name.trim().to_lowercase();
+    let name = name.to_ascii_lowercase();
     if ou == "people" {
         match (name.as_str(), filter) {
             ("anr", LdapFilter::Equality(_, query)) => return anr(query, start, values),

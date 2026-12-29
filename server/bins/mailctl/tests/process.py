@@ -307,6 +307,77 @@ def observe(binary, case):
             thread.join()
 
 
+def check_direct_flags(binary):
+    from cli_contract import check, prompt
+    from commands import HELP
+
+    def run(*args):
+        return observe(binary, {"args": args})
+
+    for command, flags in (
+        ("schema provision-roles", "config-dir json rotate-passwords write-dsns y yes"),
+        ("search rebuild", "batch-size corpus index-dir json quiet s3-endpoint"),
+        ("search verify", "allow-lag index-dir json quiet sample"),
+    ):
+        help_text = HELP[command]
+        assert re.findall(r"^  -([\w-]+)", help_text, re.MULTILINE) == flags.split()
+        check(run(*command.split(), "--help"), err=help_text)
+        check(
+            run(*command.split(), "--unknown"),
+            code=2,
+            err="flag provided but not defined: -unknown\n" + help_text,
+        )
+    for action in ("check", "provision-roles"):
+        check(
+            run("schema", action, "--json", "extra"),
+            code=1,
+            err=f"Error: schema {action} accepts flags only\n",
+        )
+    check(
+        run("schema", "provision-roles", "--config-dir=", "--write-dsns"),
+        code=1,
+        err="Error: --config-dir must not be empty\n",
+    )
+    check(
+        run("schema", "provision-roles", "--yes", "-y=false"),
+        code=1,
+        err=prompt("provision native-RLS roles and grants in PostgreSQL")
+        + "Error: aborted\n",
+    )
+    check(
+        run("schema", "apply", "--handoff", "-y", "--yes=false", "--package="),
+        code=1,
+        err="Error: --handoff requires --yes\n",
+    )
+    check(
+        run("schema", "apply", "--package=", "--yes", "-y=false"),
+        code=1,
+        err="Error: package apply requires --yes\n",
+    )
+    for raw in ("", "+", "-", "0.1ns", "9223372036854775808ns"):
+        check(
+            run("scim", "create-token", "--expiry", raw),
+            code=1,
+            err=f'Error: invalid value "{raw}" for flag -expiry: parse error\n',
+        )
+    for action in ("inspect", "replay", "purge"):
+        check(
+            run("work", "dlq", action, "7", "--json", "8"),
+            code=1,
+            err="Error: unexpected extra positional argument\n",
+        )
+    check(
+        run("workq", "dlq", "purge", "7", "--yes", "-y=false"),
+        code=1,
+        err=prompt("Purge dead-letter item #7") + "Error: cancelled\n",
+    )
+    check(
+        run("work", "dlq", "replay", "--all", "-y", "--yes=false"),
+        code=1,
+        err=prompt("Replay up to 50 dead-letter item(s)") + "Error: cancelled\n",
+    )
+
+
 def load_cases():
     cases = []
     for name, count in [("cases", 274), ("cases-b", 984), ("cases-c", 31)]:
@@ -484,6 +555,7 @@ def main():
         assert not (
             Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".mailctl/config.yaml"
         ).exists(), "use an account without mailctl configuration"
+        check_direct_flags(args.binary)
     completed = set()
     for case in cases:
         try:

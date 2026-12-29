@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { formatNumber, t } from '$lib/i18n';
-	import { pageCount, rangeBounds } from './pagination';
+	import { clampPage, pageCount, rangeBounds } from './pagination';
 
 	let {
 		page,
@@ -22,6 +22,7 @@
 
 	const uid = $props.id();
 	const pages = $derived(pageCount(total, pageSize));
+	const current = $derived(clampPage(page, pages));
 	const bounds = $derived(rangeBounds(page, pageSize, total));
 	const rangeLabel = $derived(
 		bounds.empty
@@ -51,8 +52,8 @@
 		type="button"
 		class="sj-pagination__btn"
 		aria-label={t('pagination.previous_page')}
-		disabled={page <= 1}
-		onclick={() => onPageChange?.(page - 1)}
+		disabled={current <= 1}
+		onclick={current <= 1 ? undefined : () => onPageChange?.(current - 1)}
 	>
 		<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 			<path d="m15 18-6-6 6-6" />
@@ -62,8 +63,8 @@
 		type="button"
 		class="sj-pagination__btn"
 		aria-label={t('pagination.next_page')}
-		disabled={page >= pages}
-		onclick={() => onPageChange?.(page + 1)}
+		disabled={current >= pages}
+		onclick={current >= pages ? undefined : () => onPageChange?.(current + 1)}
 	>
 		<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 			<path d="m9 18 6-6-6-6" />

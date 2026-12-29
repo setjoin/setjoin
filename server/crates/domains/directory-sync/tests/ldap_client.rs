@@ -50,6 +50,12 @@ async fn run(transport: Transport) {
     client.set_subject_attribute("entryUUID").unwrap();
     let mut ldap = client.connect().await.unwrap();
     client.bind(&mut ldap).await.unwrap();
+    let before = server.log();
+    assert!(matches!(
+        client.search_users(&mut ldap, "", u32::MAX).await,
+        Err(ClientError::Search(_))
+    ));
+    assert_eq!(server.log(), before);
     let users = client.search_users(&mut ldap, "", 3).await.unwrap();
     assert_eq!(users.len(), 7);
     assert_eq!(users[1].immutable_subject, "uuid-001");
@@ -151,6 +157,13 @@ async fn discovery_reports_uniqueness() {
     );
     let mut ldap = client.connect().await.unwrap();
     client.bind(&mut ldap).await.unwrap();
+    let before = server.log();
+    let duplicate = ["entryUUID".into(), "ENTRYUUID".into()];
+    assert!(client
+        .discover_immutable_attributes(&mut ldap, "", &duplicate)
+        .await
+        .is_err());
+    assert_eq!(server.log(), before);
     let facts = client
         .discover_immutable_attributes(&mut ldap, "", &["entryUUID".into(), "mail".into()])
         .await

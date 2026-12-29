@@ -28,7 +28,7 @@
 	import { EmptyState } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 	const copy = $derived({
@@ -53,7 +53,9 @@
 	}[$locale]);
 
 	const host = getContext<MeetRecordingsHost | undefined>(MEET_RECORDINGS);
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived(!checking && $authenticated && $sessionResolved
+		&& !!$user && $user.accountType !== 'guest'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet'));
 	const owner = $derived(allowed && $user
 		? { user: $user, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision }
@@ -99,14 +101,14 @@
 			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
 		return view;
 	});
-	const denied = $derived($sessionResolved && (!allowed || loginEnded || (view !== undefined && !active)));
+	const denied = $derived(!checking && (!allowed || loginEnded || (view !== undefined && !active)));
 </script>
 
 <h1 class="sr-only">{copy.title}</h1>
 <div class="recordings">
-	<div role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+	<div role="status" aria-atomic="true" aria-busy={checking}>
 		{#if !active && !denied}
-			<EmptyState icon="Video" title={$sessionResolved ? copy.unavailable : copy.checking}
+			<EmptyState icon="Video" title={checking ? copy.checking : copy.unavailable}
 				description={allowed ? copy.detail : undefined} />
 		{/if}
 	</div>

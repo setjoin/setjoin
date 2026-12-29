@@ -324,6 +324,22 @@ describe('DriveApp', () => {
 		expect(empty).toBeInTheDocument();
 	});
 
+	it.each([['0x20', '7'], ['32', '7e0'], ['0', '7'], ['32', '-7']])(
+		'rejects malformed shared file identifiers (%s, %s) before metadata lookup',
+		async (nodeId, spaceId) => {
+			h.listDriveQuickView.mockResolvedValue([{
+				kind: 'shared', nodeId, spaceId, name: 'Shared.docx', spaceName: 'Product', nodeKind: 'file',
+			}]);
+			render(DriveApp);
+			await screen.findByText(file.name);
+			await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
+			await fireEvent.click(await screen.findByRole('button', { name: /Shared\.docx/ }));
+			expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+			expect(h.getNodesMeta).not.toHaveBeenCalled();
+			expect(h.listVersions).not.toHaveBeenCalled();
+		},
+	);
+
 	it('keeps root sync rows out while shared folder access is pending', async () => {
 		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
 		const access = Promise.withResolvers<unknown>();

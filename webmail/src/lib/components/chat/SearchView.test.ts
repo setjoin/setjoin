@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import SearchView from './SearchView.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
@@ -64,6 +65,45 @@ afterEach(() => {
 });
 
 describe('SearchView', () => {
+	it.each(['resolve', 'reject'])('ignores a superseded search on late %s', async (outcome) => {
+		const first = Promise.withResolvers<ChatMessage[]>();
+		searchMessages.mockReturnValueOnce(first.promise).mockResolvedValueOnce([msg({ body: 'current result' })]);
+		render(SearchView, { onJump: noop, initialQuery: 'old' });
+		expect(searchMessages).toHaveBeenCalledWith('old', {});
+		const input = screen.getByPlaceholderText('Search messages');
+		await fireEvent.input(input, { target: { value: 'current' } });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		expect(searchMessages).toHaveBeenCalledTimes(1);
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await screen.findByText('current result');
+		if (outcome === 'resolve') first.resolve([msg({ body: 'old result' })]);
+		else first.reject(new Error('network'));
+		await first.promise.catch(() => undefined);
+		await tick();
+		expect(screen.getByText('current result')).toBeTruthy();
+		expect(screen.queryByText('old result')).toBeNull();
+		expect(screen.queryByText('Search failed')).toBeNull();
+	});
+
+	it('pages the submitted query and discards a late page after changing scope', async () => {
+		const next = Promise.withResolvers<ChatMessage[]>();
+		searchMessages.mockResolvedValueOnce(Array.from({ length: 50 }, (_, i) => msg({ messageId: i + 2 })))
+			.mockReturnValueOnce(next.promise).mockResolvedValueOnce([msg({ body: 'new hit' })]);
+		render(SearchView, { onJump: noop, initialQuery: 'deploy', initialChannelId: 5 });
+		const more = await screen.findByText('Load more');
+		await fireEvent.input(screen.getByPlaceholderText('Search messages'), { target: { value: 'new' } });
+		await fireEvent.click(more);
+		expect(searchMessages).toHaveBeenLastCalledWith('deploy', { in: 5, before: 2 });
+		await fireEvent.click(screen.getByLabelText('This channel only'));
+		await screen.findByText('new hit');
+		expect(searchMessages).toHaveBeenLastCalledWith('new', {});
+		next.resolve([msg({ messageId: 70, body: 'stale hit' })]);
+		await next.promise;
+		await tick();
+		expect(screen.queryByText('stale hit')).toBeNull();
+		expect(screen.getByText('new hit')).toBeTruthy();
+	});
+
 	it('shows a prompt before any search has run', () => {
 		render(SearchView, { onJump: noop });
 		expect(screen.getByText('Search across your channels and direct messages')).toBeTruthy();
@@ -120,6 +160,9 @@ describe('SearchView', () => {
 		await waitFor(() => expect(toasts.at(-1)?.message).toBe('Search failed'));
 		expect(toasts.at(-1)?.variant).toBe('danger');
 		expect(screen.getByText('hit 0')).toBeTruthy(); // existing results untouched
+		searchMessages.mockResolvedValueOnce([]);
+		await fireEvent.click(screen.getByText('Load more'));
+		expect(searchMessages).toHaveBeenNthCalledWith(3, 'deploy', { before: 1 });
 	});
 
 	it('clicking a result jumps to its channel + seq', async () => {

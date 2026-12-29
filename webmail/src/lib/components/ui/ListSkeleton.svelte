@@ -17,7 +17,7 @@
 		label?: string;
 	} = $props();
 
-	let rowCount = $derived(Math.max(1, Math.floor(rows)));
+	let rowCount = $derived(Number.isFinite(rows) ? Math.max(1, Math.floor(rows)) : 5);
 	let rowIndices = $derived(Array.from({ length: rowCount }, (_, i) => i));
 	let effectiveLabel = $derived(label ?? t('loading.list'));
 </script>

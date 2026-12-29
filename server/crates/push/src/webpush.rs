@@ -5,7 +5,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature,
 };
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 fn expand(key: &[u8], info: &[u8], size: usize) -> Vec<u8> {
     let mut input = info.to_vec();
@@ -41,6 +41,10 @@ pub(crate) async fn send(
             .trim_end_matches('='),
     )
     .map_err(|e| format!("webpush send: {e}"))?;
+    // RFC 8291 section 3.2 requires a 16-octet authentication secret.
+    if auth.len() != 16 {
+        return Err("webpush send: invalid authentication secret".into());
+    }
     let rng = SystemRandom::new();
     let sender = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng)
         .map_err(|_| "webpush send: could not generate key")?;
@@ -89,6 +93,13 @@ pub(crate) async fn send(
     let host = parsed
         .host_str()
         .ok_or("webpush send: missing endpoint host")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("webpush send: invalid endpoint".into());
+    }
     let authority = parsed[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
     let audience = format!("{}://{authority}", parsed.scheme());
     let subject = if subject.starts_with("https:") {
@@ -125,17 +136,19 @@ pub(crate) async fn send(
             format!("{}://{authority}/[redacted]", parsed.scheme())
         )
     };
+    #[cfg(not(feature = "test-loopback"))]
+    let test_loopback = false;
+    #[cfg(feature = "test-loopback")]
+    let test_loopback = env("MAILCTL_TEST_WEBPUSH_LOOPBACK") == "1";
+    if parsed.scheme() != "https" && !test_loopback {
+        return Err(denied());
+    }
     let port = parsed.port_or_known_default().ok_or_else(denied)?;
     let addresses = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
         .await
         .map_err(|_| denied())?
         .collect::<Vec<_>>();
-    #[cfg(not(feature = "test-loopback"))]
-    let allow_loopback = false;
-    #[cfg(feature = "test-loopback")]
-    let allow_loopback = env("MAILCTL_TEST_WEBPUSH_LOOPBACK") == "1"
-        && addresses.iter().all(|a| a.ip().is_loopback());
-    if addresses.is_empty() || (!allow_loopback && addresses.iter().any(|a| blocked(a.ip()))) {
+    if !allowed_peer(parsed.scheme(), &addresses, test_loopback) {
         return Err(denied());
     }
     setjoin_tls::install_default_provider();
@@ -147,7 +160,7 @@ pub(crate) async fn send(
         .build()
         .map_err(|e| format!("webpush send: {}", scrub(&e.to_string())))?;
     let response = client
-        .post(endpoint)
+        .post(parsed)
         .header("TTL", "60")
         .header("Content-Encoding", "aes128gcm")
         .header("Content-Type", "application/octet-stream")
@@ -155,7 +168,7 @@ pub(crate) async fn send(
         .body(encrypted)
         .send()
         .await
-        .map_err(|e| format!("webpush send: {}", scrub(&e.to_string())))?;
+        .map_err(|e| format!("webpush send: {}", e.without_url()))?;
     let status = response.status().as_u16();
     if matches!(status, 404 | 410) {
         return Err(format!(
@@ -166,6 +179,13 @@ pub(crate) async fn send(
         return Err(format!("webpush: HTTP {status}"));
     }
     Ok(())
+}
+fn allowed_peer(scheme: &str, addresses: &[SocketAddr], test_loopback: bool) -> bool {
+    !addresses.is_empty()
+        && ((scheme == "https" && addresses.iter().all(|a| !blocked(a.ip())))
+            || (test_loopback
+                && matches!(scheme, "http" | "https")
+                && addresses.iter().all(|a| a.ip().is_loopback())))
 }
 fn blocked(ip: IpAddr) -> bool {
     match ip {
@@ -205,22 +225,62 @@ fn blocked_v4(ip: Ipv4Addr) -> bool {
     ]
     .into_iter()
     .any(|(network, bits)| {
-        number & (u32::MAX << (32 - bits)) == u32::from(network.parse::<Ipv4Addr>().unwrap())
+        let Ok(base) = network.parse::<Ipv4Addr>() else {
+            return true;
+        };
+        number & (u32::MAX << (32 - bits)) == u32::from(base)
     })
 }
 fn blocked_v6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-    {
+    // Only global unicast space. IPv4-mapped addresses were checked separately.
+    let [first, second, third, ..] = ip.segments();
+    if !(0x2000..=0x3fff).contains(&first) {
         return true;
     }
-    let number = u128::from(ip);
-    [("100::", 64), ("2001:db8::", 32), ("64:ff9b::", 96)]
-        .into_iter()
-        .any(|(network, bits)| {
-            number & (u128::MAX << (128 - bits)) == u128::from(network.parse::<Ipv6Addr>().unwrap())
-        })
+    matches!(
+        (first, second, third),
+        (0x2001, 0, _) // Teredo
+            | (0x2001, 2, 0) // benchmarking
+            | (0x2001, 0x10..=0x2f, _) // ORCHID
+            | (0x2001, 0xdb8, _) // documentation
+            | (0x2002, _, _) // 6to4
+            | (0x3fff, 0..=0x0fff, _) // documentation (RFC 9637)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_loopback_peers_can_use_cleartext() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 80));
+        let public = SocketAddr::from(([8, 8, 8, 8], 443));
+        assert!(!allowed_peer("http", &[local], false));
+        assert!(allowed_peer("http", &[local], true));
+        for test_loopback in [false, true] {
+            assert!(allowed_peer("https", &[public], test_loopback));
+            assert!(!allowed_peer("http", &[public], test_loopback));
+            assert!(!allowed_peer("https", &[public, local], test_loopback));
+            assert!(!allowed_peer("https", &[], test_loopback));
+        }
+    }
+
+    #[test]
+    fn ipv6_destination_policy_checks_reserved_prefix_boundaries() {
+        for address in [
+            Ipv6Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            Ipv6Addr::new(0x100, 1, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0),
+            Ipv6Addr::new(
+                0x3fff, 0xfff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            ),
+        ] {
+            assert!(blocked(IpAddr::V6(address)));
+        }
+        assert!(!blocked_v6(Ipv6Addr::new(0x3fff, 0x1000, 0, 0, 0, 0, 0, 0)));
+    }
 }

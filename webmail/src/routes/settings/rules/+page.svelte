@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { authenticated, authGeneration, authIdentity, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, jmapSession } from '$lib/stores/session';
 	import { personalPrimary } from '$lib/offline/personalSession';
@@ -32,7 +33,7 @@
 	// ── Rule-engine vocab (mirrors eval_condition + apply_action in rule_engine.sql) ──
 	const FIELDS = ['from_addr', 'subject', 'body', 'spam_score', 'size_bytes', 'has_attachments', 'sender_domain', 'list_id', 'to_or_cc'] as const;
 	const OPS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'gt', 'lt', 'gt_bytes', 'lt_bytes', 'is_true', 'matches_regex', 'in_list'] as const;
-	const HEADER_FIELDS = new Set<string>(['list_id', 'to_or_cc']);
+	const HEADER_FIELDS = new SvelteSet<string>(['list_id', 'to_or_cc']);
 	const HEADER_OPS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'matches_regex', 'in_list'] as const;
 	const ACTIONS = ['move_to', 'flag', 'mark_read', 'categorize', 'archive', 'mute_thread', 'delete', 'discard'] as const;
 	const RUN_ON: RunOn[] = ['server', 'client', 'both'];
@@ -127,6 +128,7 @@
 		return conditions && actions.length ? { conditions, actions } : null;
 	});
 	const previewReady = $derived(candidate !== null && reviewed === candidate);
+	const validPriority = $derived(form !== null && form.priority !== '' && Number.isSafeInteger(Number(form.priority)));
 
 	const isDirty = $derived(
 		applyDraft !== null || (form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot)
@@ -437,7 +439,7 @@
 			...preview,
 			name: f.name.trim(),
 			enabled: f.enabled,
-			priority: parseInt(f.priority, 10) || 0,
+			priority: Number(f.priority),
 			runOn: f.runOn as RunOn,
 			stopProcessing: f.stopProcessing
 		};
@@ -481,7 +483,7 @@
 	}
 
 	async function save() {
-		if (!form || saving || uncertain || !candidate || !previewReady) return;
+		if (!form || saving || uncertain || !candidate || !previewReady || !validPriority) return;
 		if (suggestedDraft && !reviewDecision(review, suggestedDraft, true)) return;
 		if (!form.name.trim()) { error = t('rules.needName'); return; }
 		const input = toInput(form, candidate);
@@ -832,7 +834,7 @@
 				</div>
 
 				<div class="sj-rules-grid">
-					<Input label={t('rules.priority')} type="number" bind:value={form.priority} />
+					<Input label={t('rules.priority')} type="number" bind:value={form.priority} aria-invalid={!validPriority} />
 					<Select label={t('rules.runOn')} options={runOnOptions} bind:value={form.runOn} />
 				</div>
 
@@ -846,7 +848,7 @@
 
 				<div class="sj-rules-form-footer">
 					<Button variant="ghost" size="sm" onclick={closeDraft}>{t('rules.cancel')}</Button>
-					<Button variant="primary" size="sm" onclick={save} disabled={saving || uncertain || !previewReady}>
+					<Button variant="primary" size="sm" onclick={save} disabled={saving || uncertain || !previewReady || !validPriority}>
 						{saving ? t('rules.saving') : t('rules.save')}
 					</Button>
 				</div>

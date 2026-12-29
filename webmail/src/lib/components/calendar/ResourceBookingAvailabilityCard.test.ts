@@ -167,6 +167,23 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(screen.getByRole('radio', { name: /09:00.*Available/ })).toBeEnabled();
 	});
 
+	it('rejects normalized and non-ISO times on either endpoint but keeps a valid leap day', async () => {
+		const { onSelect } = setup([
+			{ ...first, start: '2027-02-29T09:00:00Z', end: '2027-03-01T09:30:00Z' },
+			{ ...second, end: '2026-12-03T24:00:00Z' },
+			{ ...first, id: 'text', start: 'Dec 03, 2026 09:00:00Z' },
+			{ ...first, id: 'leap', start: '2028-02-29T23:45:00.500-02:00', end: '2028-03-01T02:15:00Z' }
+		]);
+		const invalid = screen.getAllByRole('radio', { name: /Invalid time.*Unknown/ });
+		expect(invalid).toHaveLength(3);
+		for (const radio of invalid) {
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		expect(onSelect).not.toHaveBeenCalled();
+		expect(screen.getByRole('radio', { name: /01:45.*02:15.*Available/ })).toBeEnabled();
+	});
+
 	it('requires an explicit ISO offset on each endpoint and converts signed offsets to the room zone', () => {
 		setup([
 			{ ...first, start: '2026-12-03T09:00:00' },

@@ -132,6 +132,16 @@ describe('inventory live stock moves', () => {
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 
+	it.each(['actorId', 'identityId'])('withholds the prepared move for a non-string %s', key => {
+		const data = inventory();
+		Reflect.set(data, key, 42);
+		const { container } = render(Page, { props: { data } });
+		expect(container).toHaveTextContent('We could not verify your company access.');
+		expect(container).not.toHaveTextContent(request.referenceKey);
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
 	it('reads only own warehouse scope and snapshot fields for the local preview', async () => {
 		const data = {
 			enabled: true, activeCompanyId: scope.companyId, actorId: scope.actorId, warehouseScope: scope, snapshot

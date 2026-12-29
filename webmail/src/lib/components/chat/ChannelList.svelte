@@ -10,6 +10,7 @@
 	// ponytail: "visible" == "in this list", no virtualization/viewport
 	// intersection tracking for a list this size).
 	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import type { Conversation } from '$lib/chat/api';
 	import * as chatApi from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
@@ -60,7 +61,7 @@
 
 	let searchQuery = $state('');
 	function submitSearch(e: KeyboardEvent): void {
-		if (e.key !== 'Enter') return;
+		if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
 		const q = searchQuery.trim();
 		if (q) onSearch(q);
 	}
@@ -124,7 +125,7 @@
 	}
 
 	async function pollPresence() {
-		const ids = new Set<number>();
+		const ids = new SvelteSet<number>();
 		for (const c of conversations) {
 			if (c.kind === 'channel') continue;
 			if (isFederatedOrExternal(c)) continue;

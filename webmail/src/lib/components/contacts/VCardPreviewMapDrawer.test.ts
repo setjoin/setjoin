@@ -122,6 +122,27 @@ describe('VCardPreviewMapDrawer', () => {
 		expect(screen.getByRole('status').textContent).toBe('');
 	});
 
+	it('keeps the export lock through a refresh of the same contact and card', async () => {
+		const { onCopy, onDownload, rerender } = show();
+		let finish!: () => void;
+		const request = new Promise<void>((resolve) => { finish = resolve; });
+		onCopy.mockReturnValueOnce(request);
+		await fireEvent.click(button('Copy vCard'));
+		await rerender({ contact: { ...contact, jobTitle: 'Publisher' } });
+		expect(screen.getByText('Publisher · Orchard Press')).toBeVisible();
+		expect(button('Copy vCard')).toBeDisabled();
+		expect(button('Download vCard')).toBeDisabled();
+		await fireEvent.click(button('Copy vCard'));
+		await fireEvent.click(button('Download vCard'));
+		expect(onCopy).toHaveBeenCalledExactlyOnceWith(vCardText);
+		expect(onDownload).not.toHaveBeenCalled();
+		finish();
+		await request;
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('vCard copied.');
+		expect(button('Download vCard')).toBeEnabled();
+	});
+
 	it('updates the drawer and provider guidance when the locale changes', async () => {
 		show();
 		setLocale('zh');
@@ -137,6 +158,7 @@ describe('VCardPreviewMapDrawer', () => {
 		undefined, null, '', '  ', 'http://maps.example.org', '//maps.example.org',
 		'javascript:void(0)', 'data:text/plain,map', 'https:maps.example.org', 'https:///maps.example.org',
 		'https://', 'https://bad host', 'https://user@maps.example.org', 'https://maps.example.org:bad',
+		'https://@maps.example.org', 'https://maps.example.org/find\u0000', 'https://maps.example.org/\uD800',
 	])('disables maps for an absent or invalid provider (%s)', async (endpoint) => {
 		show({ mapProviderUrl: endpoint });
 		const launch = button(/View map — 1 Oak Road/);
@@ -145,6 +167,40 @@ describe('VCardPreviewMapDrawer', () => {
 		await fireEvent.click(launch);
 		expect(screen.getAllByRole('dialog')).toHaveLength(1);
 		expect(window.open).not.toHaveBeenCalled();
+	});
+
+	it('excludes malformed postal entries and preserves a valid multiline selection', async () => {
+		const address = '1 Oak Road\nZürich';
+		const postalAddresses = ['A\u0000B', '\uD800', '\u202Eroad', '\uFFFD', 'a'.repeat(1025), address];
+		show({ contact: { ...contact, postalAddresses }, mapProviderUrl });
+		expect(screen.getAllByRole('button', { name: /View map/ })).toHaveLength(1);
+		await fireEvent.click(button(/View map — 1 Oak Road/));
+		await fireEvent.click(button('Open map'));
+		expect(window.open).toHaveBeenCalledExactlyOnceWith(
+			'https://maps.example.org/find?lang=en&q=1+Oak+Road%0AZ%C3%BCrich', '_blank', 'noopener,noreferrer',
+		);
+	});
+
+	it('rechecks connectivity on confirmation and lets the user retry a failed launch', async () => {
+		show({ mapProviderUrl });
+		await fireEvent.click(button(/View map — 1 Oak Road/));
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		await fireEvent.click(button('Open map'));
+		expect(window.open).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Couldn’t open the map.');
+		online.mockReturnValue(true);
+		vi.mocked(window.open).mockImplementationOnce(() => { throw new Error('private details'); });
+		await fireEvent.click(button('Open map'));
+		expect(window.open).toHaveBeenCalledTimes(1);
+		expect(screen.getByRole('alert')).toHaveTextContent('Couldn’t open the map.');
+		expect(screen.queryByText(/private details/)).toBeNull();
+		await fireEvent.click(button('Open map'));
+		expect(window.open).toHaveBeenCalledTimes(2);
+		expect(window.open).toHaveBeenLastCalledWith(
+			'https://maps.example.org/find?lang=en&q=1+Oak+Road', '_blank', 'noopener,noreferrer',
+		);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Open map' })).toBeNull();
 	});
 
 	it('shares only the selected address after confirmation and requires fresh consent each time', async () => {

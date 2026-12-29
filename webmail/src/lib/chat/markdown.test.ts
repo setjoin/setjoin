@@ -2,6 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { renderChatMarkdown } from './markdown';
 
 describe('renderChatMarkdown — XSS probes (Design F7)', () => {
+    it('keeps input NULs distinct from generated code and link placeholders', () => {
+        expect(renderChatMarkdown('\u00000\u0000 [`x`](https://example.com) \u00009\u0000')).toBe(
+            '\uFFFD0\uFFFD <a href="https://example.com" target="_blank" rel="noopener noreferrer"><code>x</code></a> \uFFFD9\uFFFD',
+        );
+    });
+
     it('neutralizes an <img onerror> payload', () => {
         // Escaped to inert text — "onerror=alert" surviving as plain
         // characters inside &lt;img ...&gt; is safe; a live <img> tag with a

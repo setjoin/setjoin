@@ -198,10 +198,11 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
             if !fs.positional.is_empty() {
                 return Err("schema apply does not accept positional arguments".into());
             }
-            if fs.boolean("handoff") && !fs.boolean("yes") && !fs.boolean("y") {
+            let yes = fs.boolean_alias(&["yes", "y"]).unwrap_or(false);
+            if fs.boolean("handoff") && !yes {
                 return Err("--handoff requires --yes".into());
             }
-            if fs.set("package") && !fs.boolean("yes") && !fs.boolean("y") {
+            if fs.set("package") && !yes {
                 return Err("package apply requires --yes".into());
             }
             if fs.set("package") || fs.boolean("handoff") {
@@ -228,7 +229,7 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
             let opts = crate::Options {
                 json: false,
                 quiet: false,
-                yes: fs.boolean("yes") || fs.boolean("y"),
+                yes,
             };
             opts.confirm(&format!(
                 "apply {} database schema migration(s)",
@@ -245,6 +246,9 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
         }
         ("schema", "check") => {
             let fs = crate::flags::parse("schema check", args, &[], &["json"], false);
+            if !fs.positional.is_empty() {
+                return Err("schema check accepts flags only".into());
+            }
             let db = database(true).await?;
             let setjoin_schema::SchemaState {
                 current,
@@ -347,7 +351,12 @@ fn parse_silent(
                 .map(String::as_str)
                 .ok_or_else(|| format!("flag needs an argument: -{name}"))?
         };
-        values.insert(name.to_owned(), value.to_owned());
+        let key = if name == "y" && bools.contains(&"yes") {
+            "yes"
+        } else {
+            name
+        };
+        values.insert(key.to_owned(), value.to_owned());
         i += 1;
     }
     Ok((values, Vec::new()))

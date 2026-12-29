@@ -12,7 +12,7 @@ vi.mock('$app/state', () => ({
 }));
 vi.mock('$lib/stores/auth', async () => {
 	const { readable } = await import('svelte/store');
-	return { user: readable({ accountType: 'member' }) };
+	return { user: readable({ accountType: 'member' }), authGeneration: readable(1) };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { readable } = await import('svelte/store');

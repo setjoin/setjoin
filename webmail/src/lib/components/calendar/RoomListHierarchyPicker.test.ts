@@ -73,6 +73,15 @@ function setup(directory = buildings) {
 }
 
 describe('RoomListHierarchyPicker', () => {
+	it.each([NaN, Infinity, 4.5])('withholds a room with invalid capacity %s', (capacity) => {
+		const { results } = setup([{
+			...buildings[0],
+			floors: [{ ...buildings[0].floors[0], rooms: [{ ...cedar, capacity }] }]
+		}]);
+		expect(results.queryByRole('button')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('No rooms match these filters.');
+	});
+
 	it('scopes floors to the current building and resets even a shared floor ID', async () => {
 		const { building, floor, results } = setup();
 		expect(floor).toBeDisabled();

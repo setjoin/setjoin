@@ -30,7 +30,7 @@
 		return (
 			typeof d.enabled === 'boolean' &&
 			typeof d.delegate_user_id === 'number' &&
-			Number.isInteger(d.delegate_user_id) &&
+			Number.isSafeInteger(d.delegate_user_id) &&
 			d.delegate_user_id >= 0 &&
 			typeof d.delegate_name === 'string' &&
 			typeof d.delegate_email === 'string' &&
@@ -45,6 +45,7 @@
 		return (
 			typeof m.id === 'string' &&
 			/^[1-9]\d*$/.test(m.id) &&
+			Number.isSafeInteger(Number(m.id)) &&
 			typeof m.email === 'string' &&
 			(typeof m.displayName === 'string' || m.displayName === null)
 		);

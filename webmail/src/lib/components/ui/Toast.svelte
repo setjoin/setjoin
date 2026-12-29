@@ -2,13 +2,14 @@
 
 <script lang="ts">
 	import { getContext } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { toasts, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
 	let { host = false }: { host?: boolean } = $props();
 	const rootHostPresent = getContext<boolean | undefined>(TOAST_HOST_CONTEXT) !== undefined;
-	let pendingActions = $state(new Set<number>());
+	const pendingActions = new SvelteSet<number>();
 	let politeToasts = $derived(toasts.filter((item) => item.variant !== 'danger'));
 	let assertiveToasts = $derived(toasts.filter((item) => item.variant === 'danger'));
 
@@ -24,17 +25,16 @@
 
 	async function runAction(id: number, onAction?: () => void | Promise<void>) {
 		if (!onAction || pendingActions.has(id)) return;
-		pendingActions = new Set(pendingActions).add(id);
-		pauseToast(id);
+		pendingActions.add(id);
+		pauseToast(id, 'action');
 		try {
 			await onAction();
 			dismissToast(id);
 		} catch (err) {
-			const next = new Set(pendingActions);
-			next.delete(id);
-			pendingActions = next;
-			resumeToast(id);
+			resumeToast(id, 'action');
 			showToast(actionErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingActions.delete(id);
 		}
 	}
 </script>
@@ -45,10 +45,10 @@
 		class:sj-toast--success={toast.variant === 'success'}
 		class:sj-toast--danger={toast.variant === 'danger'}
 		role={toast.variant === 'danger' ? 'alert' : 'status'}
-		onmouseenter={() => pauseToast(toast.id)}
-		onmouseleave={() => { if (!pendingActions.has(toast.id)) resumeToast(toast.id); }}
-		onfocusin={() => pauseToast(toast.id)}
-		onfocusout={() => { if (!pendingActions.has(toast.id)) resumeToast(toast.id); }}
+		onmouseenter={() => pauseToast(toast.id, 'hover')}
+		onmouseleave={() => resumeToast(toast.id, 'hover')}
+		onfocusin={() => pauseToast(toast.id, 'focus')}
+		onfocusout={() => resumeToast(toast.id, 'focus')}
 	>
 		<span class="sj-toast__msg">{toast.message}</span>
 		{#if toast.actionLabel}

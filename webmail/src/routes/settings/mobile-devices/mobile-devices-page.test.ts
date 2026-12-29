@@ -4,7 +4,7 @@ import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import * as login from '$lib/offline/mailLogin';
-import { authGeneration, user } from '$lib/stores/auth';
+import { authenticated, authGeneration, authInitializing, user } from '$lib/stores/auth';
 import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
@@ -245,6 +245,21 @@ describe('/settings/mobile-devices', () => {
 		expect(within(panel()).getByRole('alert')).toHaveTextContent('ActiveSync devices are unavailable.');
 		expect(screen.queryByRole('list')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('waits during authentication and stops waiting for discovery after sign-out', async () => {
+		await inventory();
+		expect(panel()).toBeVisible();
+		authInitializing.set(true);
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Loading...');
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+		expect(screen.queryByRole('region')).toBeNull();
+		authenticated.set(false);
+		sessionResolved.set(false);
+		authInitializing.set(false);
+		await tick();
+		expectDenied();
 	});
 
 	it('keeps the heading and both live regions through discovery, display and Mail revocation', async () => {

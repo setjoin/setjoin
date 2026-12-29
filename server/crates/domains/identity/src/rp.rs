@@ -856,7 +856,12 @@ fn parse_and_precheck_id_token(
         }
     }
     ensure_optional_string(obj, "nonce")?;
-    ensure_optional_string(obj, "at_hash")?;
+    if obj
+        .get("at_hash")
+        .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+    {
+        return Err("invalid access token hash".into());
+    }
 
     Ok(ParsedIdToken {
         alg,
@@ -940,11 +945,7 @@ fn verify_claims(parsed: &ParsedIdToken, access_token: &str, now_f64: f64) -> Re
         Some(Value::String(s)) if s == "false" => false,
         Some(_) => return Err("invalid email_verified claim".into()),
     };
-    if let Some(expected) = obj
-        .get("at_hash")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(expected) = obj.get("at_hash").and_then(Value::as_str) {
         if access_token.is_empty() {
             return Err("missing access token for at_hash".into());
         }
@@ -1046,6 +1047,10 @@ impl Provider {
                 Err(_) if style == 0 => (self.token_request(code, verifier, true).await?, 2),
                 Err(error) => return Err(error),
             };
+        // An empty bearer in a successful response is not an auth-style failure.
+        if access_token.is_empty() {
+            return Err("OIDC token exchange failed".into());
+        }
         if style == 0 {
             self.auth_style
                 .store(chosen, std::sync::atomic::Ordering::Relaxed);
@@ -1078,7 +1083,7 @@ impl Provider {
         }
         let now_f64 = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .map_err(|_| "invalid ID token verification clock")?
             .as_secs_f64();
         let email_verified = verify_claims(&parsed, &access_token, now_f64)?;
         Ok(VerifiedClaims {
@@ -1778,6 +1783,17 @@ mod wave5b_tests {
             .await
             .is_err());
 
+        // A missing optional hash is distinct from a malformed supplied hash.
+        let (provider, http) = make_claims_case(base_claims(), "");
+        assert!(provider.exchange("c", &verifier).await.is_err());
+        assert_eq!(http.paths(), vec!["/token"]);
+        for hash in [json!(""), json!(null), json!(false)] {
+            let mut claims = base_claims();
+            claims["at_hash"] = hash;
+            let (provider, http) = make_claims_case(claims, "good-at");
+            assert!(provider.exchange("c", &verifier).await.is_err());
+            assert_eq!(http.paths(), vec!["/token"]);
+        }
         // at_hash RS256 valid, mismatch, missing access_token
         let mut c_at = base_claims();
         c_at["at_hash"] = json!(compute_at_hash(Alg::Rs256, "good-at"));

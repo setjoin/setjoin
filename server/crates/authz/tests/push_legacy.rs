@@ -28,7 +28,9 @@ fn es256_sk() -> SigningKey {
 }
 
 fn sign_es256(claims: &str) -> String {
-    let h = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"ES256","kid":"{TEST_KID}","typ":"JWT"}}"#));
+    let h = URL_SAFE_NO_PAD.encode(format!(
+        r#"{{"alg":"ES256","kid":"{TEST_KID}","typ":"JWT"}}"#
+    ));
     let p = URL_SAFE_NO_PAD.encode(claims);
     let sig: Signature = es256_sk().sign(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
@@ -196,16 +198,43 @@ async fn claim_separation_for_es256_and_sm2() {
 }
 
 #[tokio::test]
+async fn push_and_drive_require_positive_subject_and_actor_before_guest_lookup() {
+    let mut missing_uid = claims(json!({}));
+    missing_uid.as_object_mut().unwrap().remove("uid");
+    for invalid in [
+        missing_uid,
+        claims(json!({"uid": null})),
+        claims(json!({"uid": 0})),
+        claims(json!({"uid": -1})),
+        claims(json!({"act": 0})),
+        claims(json!({"act": -1})),
+    ] {
+        let token = sign_es256(&invalid.to_string());
+        assert!(!admitted(&token, "mailserver").await, "{invalid}");
+        assert!(!admitted_drive(&token, "mailserver").await, "{invalid}");
+    }
+    let token = sign_es256(&claims(json!({"act": 7})).to_string());
+    assert!(admitted(&token, "mailserver").await);
+    assert!(admitted_drive(&token, "mailserver").await);
+}
+
+#[tokio::test]
 async fn drive_native_push_admitted_only_on_drive_with_drive_scope() {
     use ring::hmac;
     let sign_drive = |kid: &str, c: &Value| {
         let h = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"HS256","kid":"{kid}","typ":"JWT"}}"#));
         let p = URL_SAFE_NO_PAD.encode(c.to_string());
         let signed = format!("{h}.{p}");
-        let sig = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, SECRET), signed.as_bytes());
+        let sig = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, SECRET),
+            signed.as_bytes(),
+        );
         format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
     };
-    let scoped = sign_drive("mailserver-drive-native-1", &claims(json!({"scp": "drive"})));
+    let scoped = sign_drive(
+        "mailserver-drive-native-1",
+        &claims(json!({"scp": "drive"})),
+    );
     assert!(admitted_drive(&scoped, "mailserver").await);
     assert!(!admitted(&scoped, "mailserver").await);
 

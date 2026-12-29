@@ -191,6 +191,16 @@ pub(super) async fn secret(exec: &AuthDb, id: &str, presented: &str) -> bool {
         .await
         .unwrap_or(false)
 }
+fn matches_s256(verifier: &str, challenge: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    // RFC 7636 section 4.1 applies even when the supplied digest matches.
+    if !crate::rp::valid_verifier(verifier) {
+        return false;
+    }
+    let expected = B64.encode(Sha256::digest(verifier.as_bytes()));
+    bool::from(expected.as_bytes().ct_eq(challenge.as_bytes()))
+}
+
 pub async fn code_exchange(
     exec: &AuthDb,
     key: &SigningKey,
@@ -244,9 +254,7 @@ pub async fn code_exchange(
                 "unsupported code_challenge_method",
             ));
         }
-        use subtle::ConstantTimeEq;
-        let expected = B64.encode(Sha256::digest(get("code_verifier").as_bytes()));
-        if !bool::from(expected.as_bytes().ct_eq(request.challenge.as_bytes())) {
+        if !matches_s256(get("code_verifier"), &request.challenge) {
             return Err(OAuthError::new("invalid_grant", "invalid code_verifier"));
         }
     }
@@ -571,6 +579,22 @@ pub async fn refresh_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s256_requires_both_verifier_grammar_and_a_matching_challenge() {
+        for (verifier, valid) in [
+            ("a".repeat(42), false),
+            ("a".repeat(43), true),
+            ("-._~".repeat(32), true),
+            ("a".repeat(129), false),
+            (format!("{}=", "a".repeat(42)), false),
+            (format!("{}é", "a".repeat(42)), false),
+        ] {
+            let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+            assert_eq!(matches_s256(&verifier, &challenge), valid);
+            assert!(!matches_s256(&verifier, &"x".repeat(43)));
+        }
+    }
 
     #[test]
     fn only_openid_grants_have_id_claims_and_always_include_the_subject() {

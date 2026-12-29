@@ -49,6 +49,8 @@
 	let selectionStale = $state(false);
 	let versions = $state<DriveVersion[] | null>(null);
 	let versionId = $state<number | null>(null);
+	let treeRequest = 0;
+	let versionRequest = 0;
 
 	// Launch modes (plan "Supported document modes"): PDF and Office
 	// presentations. Everything else never renders as pickable.
@@ -81,42 +83,54 @@
 	async function selectSpace(id: number): Promise<void> {
 		spaceId = id;
 		folderStack = [];
+		await changeFolder();
+	}
+
+	async function changeFolder(): Promise<void> {
+		versionRequest++;
 		selectedNode = null;
 		versions = null;
+		versionId = null;
+		selectionStale = false;
 		await loadTree();
 	}
 
 	async function loadTree(): Promise<void> {
 		if (spaceId === null) return;
+		const request = ++treeRequest;
 		nodesLoading = true;
 		nodesError = false;
 		const parent = folderStack.length > 0 ? folderStack[folderStack.length - 1].id : null;
 		try {
 			const list = await driveApi.tree(spaceId, { parent });
+			if (request !== treeRequest) return;
 			// Stale-selection labelling: the current selection is kept even
 			// when this refresh no longer lists it.
 			const current = selectedNode;
 			selectionStale = current !== null && !list.some((n) => n.id === current.id);
-			nodes = list.filter(supportedFile).concat(current !== null && selectionStale ? [current] : []);
+			nodes = list.filter((n) => n.kind === 'folder' || supportedFile(n))
+				.concat(current !== null && selectionStale ? [current] : []);
 		} catch {
+			if (request !== treeRequest) return;
 			nodesError = true;
 			nodes = [];
 		} finally {
-			nodesLoading = false;
+			if (request === treeRequest) nodesLoading = false;
 		}
 	}
 
 	async function openFolder(node: DriveNode): Promise<void> {
 		folderStack = [...folderStack, { id: node.id, name: node.name }];
-		await loadTree();
+		await changeFolder();
 	}
 
 	async function popFolder(): Promise<void> {
 		folderStack = folderStack.slice(0, -1);
-		await loadTree();
+		await changeFolder();
 	}
 
 	async function pickFile(node: DriveNode): Promise<void> {
+		const request = ++versionRequest;
 		selectedNode = node;
 		selectionStale = false;
 		versions = null;
@@ -124,10 +138,11 @@
 		if (spaceId === null) return;
 		try {
 			const list = await driveApi.listVersions(node.id);
+			if (request !== versionRequest) return;
 			versions = list;
 			versionId = list.find((v) => v.id === node.headVersionId)?.id ?? list[0]?.id ?? null;
 		} catch {
-			versions = [];
+			if (request === versionRequest) versions = [];
 		}
 	}
 

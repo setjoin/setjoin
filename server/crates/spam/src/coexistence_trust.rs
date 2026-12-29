@@ -8,7 +8,7 @@
 //! This grants no SMTP permission, spam exemption or DMARC override.
 
 use crate::{
-    auth_results_spoof_guard::{AuthResultsSpoofGuard, Headers},
+    auth_results_spoof_guard::{validate_arc_payload, AuthResultsSpoofGuard, Headers},
     received_hop_trust_guard::{self as trace, ReceivedHopTrustGuard, TrustedRelay},
     spam_arc_cv_fail_reject_guard::{Decision as ArcDecision, MAX_ARC_I},
     spam_spf_helo_align_guard::{Binding, Spf},
@@ -316,6 +316,7 @@ fn arc_instance(name: &str, value: &str) -> Result<u64, Denial> {
         return Err(InvalidArc);
     }
     let tags = if name.eq_ignore_ascii_case("ARC-Authentication-Results") {
+        validate_arc_payload(rest).map_err(|_| InvalidArc)?;
         first
     } else {
         value
@@ -769,6 +770,12 @@ mod tests {
     #[test]
     fn arc_inconsistencies_reject_even_with_local_spf_pass() {
         let raw = format!("{RECEIVED}{}{}{FROM}\r\n", arc_set(2), arc_set(1));
+        let no_methods = raw.replacen("spf=pass", "(no checks; upstream) none", 1);
+        let proof = Evidence {
+            arc: verified(2),
+            ..evidence(&no_methods)
+        };
+        assert_eq!(decide(proof).map(|d| d.trust), Ok(Trust::InternalRelaySpf));
         for arc in [
             ArcEvidence::Absent,
             ArcEvidence::Failed,
@@ -796,6 +803,11 @@ mod tests {
             arc_set(2).replace("cv=pass;", "cv=fail;"),
             arc_set(2).replace("cv=pass;", "cv=pass; cv=pass;"),
             arc_set(2).replace("cv=pass;", ""),
+            arc_set(2).replace("relay.example; spf=pass", "relay.example"),
+            arc_set(2).replace("relay.example; spf=pass", "; spf=pass"),
+            arc_set(2).replace("relay.example; spf=pass", "i=2; relay.example; spf=pass"),
+            arc_set(2).replace("spf=pass", "(missing result)"),
+            arc_set(2).replace("spf=pass", "spf=pass; dkim="),
             arc_set(2).replace("ARC-Seal:", "ARC-Unknown:"),
             arc_set(2).replace("ARC-Seal:", "Other:"),
         ] {

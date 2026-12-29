@@ -133,6 +133,7 @@
 	}
 
 	function switchTab(event: KeyboardEvent) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		if (disabled) return;
 		if (event.key === 'Home') destination = 'Print';
 		else if (event.key === 'End') destination = 'Export to PDF';

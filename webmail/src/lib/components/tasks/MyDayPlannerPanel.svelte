@@ -55,6 +55,17 @@
 
 	let view = $derived.by(() => {
 		if (!day || !details || !current || day < current.day) return null;
+		if (myDayDue(current.day, planner.timeZone)?.day !== current.day) return null;
+		// Start fresh removes the displayed members. Never roll over a partially joined plan.
+		const unmatched = new SvelteSet<string>();
+		for (const { id, status } of current.sourceTasks) {
+			if (!id.trim() || unmatched.has(id)) return null;
+			if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
+			unmatched.add(id);
+		}
+		for (const id of current.taskIds) {
+			if (!details.has(id) || !unmatched.delete(id)) return null;
+		}
 		const today = day === current.day ? current : updateMyDayPlanner(current, { ...clock, type: 'carry-over' });
 		const members = new SvelteSet(today.taskIds);
 		const rows = today.sourceTasks.flatMap(({ id, status }) => {

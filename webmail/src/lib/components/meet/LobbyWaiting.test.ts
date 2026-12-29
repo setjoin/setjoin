@@ -131,6 +131,21 @@ describe('LobbyWaiting', () => {
 		await vi.waitFor(() => expect(screen.getByText('ask-again-marker')).toBeTruthy());
 	});
 
+	it('polls replacement credentials immediately and ignores a late admission from the old knock', async () => {
+		const previous = Promise.withResolvers<unknown>();
+		const current = Promise.withResolvers<unknown>();
+		guestPoll.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+		const onAdmitted = vi.fn();
+		const { rerender } = render(LobbyWaiting, { slug: 'sample', requestId: 1, secret: String(1), onAdmitted });
+		await rerender({ slug: 'sample', requestId: 2, secret: String(2), onAdmitted });
+		expect(guestPoll.mock.calls).toEqual([['sample', 1, String(1)], ['sample', 2, String(2)]]);
+		previous.resolve({ state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' });
+		await previous.promise;
+		expect(onAdmitted).not.toHaveBeenCalled();
+		current.resolve({ state: 'denied' });
+		await vi.waitFor(() => expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('denied'));
+	});
+
 	it('ignores an already pending admission when the waiting component is no longer mounted', async () => {
 		const result = { state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' };
 		const pending = Promise.withResolvers<typeof result>();

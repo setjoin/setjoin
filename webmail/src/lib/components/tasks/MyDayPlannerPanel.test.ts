@@ -181,6 +181,42 @@ describe('My Day planner', () => {
 		expect(checkbox('Complete — Review brief')).toBeDisabled();
 	});
 
+	it('blocks rollover until every planned member has details for this account', async () => {
+		const planner = plan(atMs - 1, 'a', 'b');
+		const onChange = vi.fn<(next: MyDayPlanner) => void>();
+		// The other account's matching ID cannot stand in for the missing member.
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks: tasks.slice(1), atMs, onChange });
+		expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByText('Foreign title')).toBeNull();
+		expect(onChange).not.toHaveBeenCalled();
+
+		await rerender({ tasks });
+		expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+		await fireEvent.click(button('Start fresh'));
+		expect(onChange).toHaveBeenCalledOnce();
+		expect(onChange.mock.calls[0][0].taskIds).toEqual([]);
+		expect(planner.taskIds).toEqual(['a', 'b']);
+	});
+
+	it('rejects invalid dates, duplicate identities and missing or invalid sources before rendering rows', async () => {
+		const planner = plan(atMs, 'a');
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs });
+		for (const patch of [
+			{ day: '2026-02-30' },
+			{ taskIds: ['a', 'a'] },
+			{ sourceTasks: planner.sourceTasks.slice(1) },
+			{ sourceTasks: [...planner.sourceTasks, planner.sourceTasks[0]] },
+			{ sourceTasks: [...planner.sourceTasks, { ...planner.sourceTasks[0], id: ' ' }] },
+			{ sourceTasks: [{ id: 'a', status: 'unknown' as MyDayPlanner['sourceTasks'][number]['status'] }] },
+		]) {
+			await rerender({ planner: { ...planner, ...patch } });
+			expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+			expect(screen.queryByRole('checkbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+	});
+
 	it('blocks writes in read-only mode and clears content and announcements on revocation', async () => {
 		const onChange = vi.fn();
 		const { rerender, container } = render(MyDayPlannerPanel, { planner: plan(atMs, 'b'), tasks, atMs, onChange });

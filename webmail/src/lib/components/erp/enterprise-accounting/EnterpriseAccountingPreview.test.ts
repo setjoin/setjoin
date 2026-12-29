@@ -108,6 +108,16 @@ describe('enterprise accounting preview', () => {
 		expect(rows[3]).toHaveTextContent('3.33');
 	});
 
+	it('updates the schedule across year 99 without adding 1900 years', async () => {
+		renderEnabled();
+		await edit('Months', '3');
+		await edit('First month', '0099-12');
+		const rows = screen.getAllByRole('row');
+		expect(rows).toHaveLength(4);
+		expect(within(rows[1]).getAllByRole('cell')[0]).toHaveTextContent(/^Dec 31, 99$/);
+		expect(screen.getByRole('status')).toHaveTextContent('Feb 28, 100');
+	});
+
 	it('recalculates depreciation as the method changes and validates only visible fields', async () => {
 		renderEnabled();
 		const status = screen.getByRole('status');

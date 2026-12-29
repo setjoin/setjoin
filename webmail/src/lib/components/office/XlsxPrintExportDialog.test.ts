@@ -63,6 +63,9 @@ describe('XLSX print area and PDF export', () => {
 			await fireEvent.keyDown(submit, { key: 'Tab' });
 			expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
 			tab('Active sheet').focus();
+			expect(await fireEvent.keyDown(tab('Active sheet'), { key: 'ArrowLeft', altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(tab('Active sheet'), { key: 'ArrowRight', isComposing: true })).toBe(true);
+			expect(tab('Active sheet')).toHaveAttribute('aria-selected', 'true');
 			await fireEvent.keyDown(tab('Active sheet'), { key: 'ArrowLeft' });
 			expect(tab('Custom print area')).toHaveFocus();
 			expect(tab('Custom print area')).toHaveAttribute('aria-selected', 'true');
@@ -161,6 +164,21 @@ describe('XLSX print area and PDF export', () => {
 		expect(onExport).toHaveBeenCalledWith(expect.objectContaining({
 			scope: 'selection', printArea: 'B2:E8', repeatHeaderRows: '2:2'
 		}));
+	});
+
+	it('enforces the inclusive repeat-row budget independently of the starting row', async () => {
+		const { form, submit, onExport } = show();
+		const rows = screen.getByLabelText('Repeat header rows');
+		for (const invalid of ['1:257', '$1048320:$1048576']) {
+			await input(rows, invalid);
+			expect(rows).toHaveAccessibleDescription(/up to 256 rows/);
+			expect(submit).toBeDisabled();
+			await fireEvent.submit(form);
+			expect(onExport).not.toHaveBeenCalled();
+		}
+		await input(rows, '$1048321:$1048576');
+		await fireEvent.click(submit);
+		expect(onExport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ repeatHeaderRows: '1048321:1048576' }));
 	});
 
 	it('blocks silent submission and requires fresh approval after scope or error changes', async () => {

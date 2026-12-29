@@ -54,6 +54,15 @@ afterEach(() => {
 });
 
 describe('MyThreadsView', () => {
+	it('keeps the thread usable when its reply timestamp is malformed', async () => {
+		listMyThreads.mockResolvedValue([thread({ lastReplyAt: 'invalid' })]);
+		const onJump = vi.fn();
+		const { container } = render(MyThreadsView, { onJump });
+		await fireEvent.click(await screen.findByText('kick off the thread'));
+		expect(container.querySelector('.threads-view__time')?.textContent).toBe('');
+		expect(onJump).toHaveBeenCalledWith(5, 10);
+	});
+
 	it('loads and renders threads with channel name, reply count and unread badge', async () => {
 		chatStore.conversations = [conv()];
 		listMyThreads.mockResolvedValue([thread()]);

@@ -31,6 +31,17 @@ describe('Avatar', () => {
 		expect(img.getAttribute('src')).toBe('/photos/priya.jpg');
 	});
 
+	it.each(['//example.invalid/photo', '/\\example.invalid/photo', '/\t/example.invalid/photo', '/\r\n/example.invalid/photo'])(
+		'falls back to initials for a non-local image path %j',
+		async (src) => {
+			const { rerender } = render(Avatar, { name: 'Priya Raman', src: '/photos/priya.jpg' });
+			expect(screen.getByAltText('Priya Raman')).toBeInTheDocument();
+			await rerender({ src });
+			expect(screen.queryByRole('img')).toBeNull();
+			expect(screen.getByText('PR')).toBeInTheDocument();
+		},
+	);
+
 	it('sizes follow the sm/md/lg/xl scale with 0.38 font ratio', () => {
 		const { container } = render(Avatar, { name: 'Ada', size: 'xl' });
 		const el = container.querySelector('.avatar') as HTMLElement;

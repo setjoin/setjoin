@@ -1794,10 +1794,13 @@ pub(crate) fn raw_json_as(
         && if_none_match
             .and_then(|v| v.to_str().ok())
             .is_some_and(|header| {
-                header
-                    .split(',')
-                    .map(|candidate| candidate.trim_matches(|c: char| c.is_ascii_whitespace()))
-                    .any(|candidate| candidate == "*" || candidate == etag)
+                // RFC 9110 §13.1.2 uses weak comparison. Only the entire field
+                // can be a wildcard, since a quoted tag may contain ",*,".
+                header.trim() == "*"
+                    || header
+                        .split(',')
+                        .map(str::trim)
+                        .any(|candidate| candidate.strip_prefix("W/").unwrap_or(candidate) == etag)
             });
     // net/http buffers 2 KiB of a handler's output; a larger single write is flushed
     // before the handler returns and is sent chunked.
@@ -1835,10 +1838,40 @@ fn positive_generation(raw: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_secret, SecretError};
+    use super::{raw_json_as, read_secret, SecretError};
+    use crate::problems::response_projection::{context, REQUEST_ID};
     use bytes::Bytes;
     use http_body_util::{BodyExt, StreamBody};
-    use hyper::{body::Frame, Request};
+    use hyper::{body::Frame, Method, Request};
+
+    #[tokio::test]
+    async fn conditional_reads_match_weak_tags_and_wildcards() -> Result<(), crate::BoxError> {
+        for (method, condition, status) in [
+            (Method::GET, r#""6", W/"7""#, 304),
+            (Method::HEAD, r#"W/"7""#, 304),
+            (Method::GET, r#""7""#, 304),
+            (Method::GET, "*", 304),
+            (Method::GET, r#""other,*,tag""#, 200),
+            (Method::GET, r#"W/"07""#, 200),
+            (Method::PUT, r#"W/"7""#, 200),
+        ] {
+            let response = raw_json_as(
+                "{}".into(),
+                200,
+                Some("7".into()),
+                &method,
+                Some(&condition.parse()?),
+                &context(),
+                REQUEST_ID,
+            );
+            assert_eq!(response.status().as_u16(), status, "{method} {condition}");
+            assert_eq!(response.headers()["etag"], r#""7""#);
+            let body = response.into_body().collect().await?.to_bytes();
+            let expected = if status == 304 { "" } else { "{}" };
+            assert_eq!(body.as_ref(), expected.as_bytes());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn binary_secret_distinguishes_an_interrupted_stream_from_overflow() {

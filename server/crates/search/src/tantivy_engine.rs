@@ -540,7 +540,7 @@ impl TantivySearchEngine {
         // CURRENT persistence (clean_shutdown == false), bump generation so new
         // index contents can never be paired with a stale generation or cursor.
         if !manifest.clean_shutdown {
-            manifest.generation = manifest.generation.saturating_add(1);
+            manifest.generation = next_counter(manifest.generation)?;
             manifest.clean_shutdown = true;
             if let Ok(_lock) = self.state.acquire_rebuild_lock() {
                 let _ = self.state.write_manifest_atomic(&manifest);
@@ -695,6 +695,14 @@ impl TantivySearchEngine {
     }
 }
 
+// Reusing an epoch can overwrite the live directory. Reusing a generation
+// leaves cursors valid for a different snapshot.
+fn next_counter(current: u64) -> Result<u64, SearchError> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| SearchError::Unavailable("search epoch or generation exhausted".to_owned()))
+}
+
 impl SharedState {
     fn current_manifest_path(&self) -> PathBuf {
         self.config.index_dir.join("CURRENT")
@@ -839,8 +847,8 @@ impl SharedState {
             .map_or(0, |e| e.manifest.generation);
         drop(loaded_snap);
 
-        let next_epoch = disk_epoch.max(mem_epoch).saturating_add(1);
-        let next_generation = generation.max(disk_gen.max(mem_gen).saturating_add(1));
+        let next_epoch = next_counter(disk_epoch.max(mem_epoch))?;
+        let next_generation = generation.max(next_counter(disk_gen.max(mem_gen))?);
         let next_dir = self.epoch_dir_path(next_epoch);
         if next_dir.exists() {
             fs::remove_dir_all(&next_dir)
@@ -992,11 +1000,8 @@ impl SharedState {
             .map_or(0, |e| e.manifest.generation);
         drop(loaded_snap);
 
-        let next_epoch = disk_epoch
-            .max(mem_epoch)
-            .saturating_add(1)
-            .max(staging.min_epoch);
-        let final_gen = disk_gen.max(mem_gen).saturating_add(1);
+        let next_epoch = next_counter(disk_epoch.max(mem_epoch))?.max(staging.min_epoch);
+        let final_gen = next_counter(disk_gen.max(mem_gen))?;
         let final_dir = self.epoch_dir_path(next_epoch);
         if final_dir.exists() {
             fs::remove_dir_all(&final_dir)
@@ -1147,7 +1152,11 @@ impl SharedState {
         Ok(())
     }
 
-    fn verify_disk_epoch_matches(&self, expected: u64) -> Result<EpochManifest, SearchError> {
+    fn prepare_generation(
+        &self,
+        loaded: &EpochManifest,
+    ) -> Result<(EpochManifest, u64), SearchError> {
+        let expected = loaded.epoch;
         let Some(disk) = self.read_disk_manifest() else {
             return Err(SearchError::StaleEpoch {
                 expected,
@@ -1160,7 +1169,8 @@ impl SharedState {
                 on_disk: disk.epoch,
             });
         }
-        Ok(disk)
+        let next_gen = next_counter(loaded.generation.max(disk.generation))?;
+        Ok((disk, next_gen))
     }
 
     fn check_lease(lease_lost: Option<&AtomicBool>) -> Result<(), SearchError> {
@@ -1191,7 +1201,7 @@ impl SharedState {
         let Some(epoch) = snapshot.as_ref().as_ref() else {
             return Err(SearchError::Unavailable("no active epoch".to_owned()));
         };
-        let mut dirty_manifest = self.verify_disk_epoch_matches(epoch.manifest.epoch)?;
+        let (mut dirty_manifest, next_gen) = self.prepare_generation(&epoch.manifest)?;
         let mut writer =
             create_bounded_writer(&epoch.index, self.config.effective_writer_heap_bytes())?;
         for doc in docs {
@@ -1209,7 +1219,7 @@ impl SharedState {
         writer
             .commit()
             .map_err(|e| SearchError::Io(format!("tantivy commit: {e}")))?;
-        self.publish_reloaded_generation_locked(epoch, dirty_manifest.generation, lease_lost)?;
+        self.publish_reloaded_generation_locked(epoch, next_gen, lease_lost)?;
         Ok(docs.len())
     }
 
@@ -1229,7 +1239,7 @@ impl SharedState {
         let Some(epoch) = snapshot.as_ref().as_ref() else {
             return Ok(0);
         };
-        let mut dirty_manifest = self.verify_disk_epoch_matches(epoch.manifest.epoch)?;
+        let (mut dirty_manifest, next_gen) = self.prepare_generation(&epoch.manifest)?;
         let mut writer =
             create_bounded_writer(&epoch.index, self.config.effective_writer_heap_bytes())?;
         for key in keys {
@@ -1242,7 +1252,7 @@ impl SharedState {
         writer
             .commit()
             .map_err(|e| SearchError::Io(format!("tantivy delete commit: {e}")))?;
-        self.publish_reloaded_generation_locked(epoch, dirty_manifest.generation, lease_lost)?;
+        self.publish_reloaded_generation_locked(epoch, next_gen, lease_lost)?;
         Ok(keys.len())
     }
 
@@ -1258,8 +1268,8 @@ impl SharedState {
         let Some(epoch) = snapshot.as_ref().as_ref() else {
             return Err(SearchError::Unavailable("no active epoch".to_owned()));
         };
-        let disk = self.verify_disk_epoch_matches(epoch.manifest.epoch)?;
-        self.publish_reloaded_generation_locked(epoch, disk.generation, lease_lost)
+        let (_, next_gen) = self.prepare_generation(&epoch.manifest)?;
+        self.publish_reloaded_generation_locked(epoch, next_gen, lease_lost)
     }
 
     /// Physically evict purged document keys and compact segments so purged document
@@ -1287,7 +1297,7 @@ impl SharedState {
         let epoch_num = epoch.manifest.epoch;
         let epoch_dir = epoch.epoch_dir.clone();
         let old_manifest = epoch.manifest.clone();
-        let mut dirty_manifest = self.verify_disk_epoch_matches(epoch_num)?;
+        let (mut dirty_manifest, next_gen) = self.prepare_generation(&old_manifest)?;
 
         let mut writer =
             create_bounded_writer(&epoch.index, self.config.effective_writer_heap_bytes())?;
@@ -1324,10 +1334,6 @@ impl SharedState {
 
         // Publish freshly reloaded generation FIRST, dropping the old snapshot/IndexReader
         // so Tantivy's ManagedDirectory GC can physically unlink every superseded segment file.
-        let next_gen = old_manifest
-            .generation
-            .max(dirty_manifest.generation)
-            .saturating_add(1);
         let mut updated = old_manifest;
         updated.generation = next_gen;
         updated.watermark_ts = Some(Timestamp::now());
@@ -1433,10 +1439,9 @@ impl SharedState {
     fn publish_reloaded_generation_locked(
         &self,
         epoch: &LoadedEpoch,
-        disk_gen: u64,
+        next_gen: u64,
         lease_lost: Option<&AtomicBool>,
     ) -> Result<u64, SearchError> {
-        let next_gen = epoch.manifest.generation.max(disk_gen).saturating_add(1);
         let mut updated = epoch.manifest.clone();
         updated.generation = next_gen;
         updated.watermark_ts = Some(Timestamp::now());
@@ -1549,14 +1554,16 @@ impl SharedState {
                         let doc: TantivyDocument = searcher
                             .doc(addr)
                             .map_err(|e| SearchError::CorruptIndex(format!("tantivy doc: {e}")))?;
-                        if let Some(raw_key) = doc
+                        // Every ranked hit consumes an offset. Skipping a broken key
+                        // would repeat hits or mint a cursor that never advances.
+                        let key = doc
                             .get_first(loaded.fields.doc_key)
                             .and_then(|v| v.as_str())
-                        {
-                            if let Some(parsed) = DocumentKey::decode_doc_key(raw_key) {
-                                keys.push(parsed);
-                            }
-                        }
+                            .and_then(DocumentKey::decode_doc_key)
+                            .ok_or_else(|| {
+                                SearchError::CorruptIndex("missing or invalid doc_key".to_owned())
+                            })?;
+                        keys.push(key);
                     }
 
                     let next_offset = offset.saturating_add(keys.len());
@@ -2079,5 +2086,50 @@ impl SearchIndexer for TantivySearchEngine {
 
     fn reload_if_disk_epoch_advanced(&self) -> Result<bool, SearchError> {
         TantivySearchEngine::reload_if_disk_epoch_advanced(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocCorpus, NormalizedQuery, ScopeHint, SearchVisibility};
+
+    #[tokio::test]
+    async fn corrupt_ranked_keys_cannot_produce_a_nonadvancing_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            query_timeout: std::time::Duration::from_secs(5),
+            ..SearchConfig::default()
+        });
+        let mut staging = engine.begin_rebuild().expect("stage");
+        let writer = staging.writer.as_mut().expect("writer");
+        for raw in [None, Some("invalid")] {
+            let mut doc = TantivyDocument::default();
+            if let Some(key) = raw {
+                doc.add_text(staging.fields.doc_key, key);
+            }
+            doc.add_text(staging.fields.corpus, "mail");
+            doc.add_text(staging.fields.visibility, "live");
+            doc.add_text(staging.fields.scope_key, "mail:4");
+            doc.add_text(staging.fields.identifiers, "invoice");
+            writer.add_document(doc).expect("add ranked hit");
+        }
+        engine.commit_rebuild(staging, None).expect("publish");
+        let query = CandidateQuery {
+            corpus: DocCorpus::Mail,
+            scope_hint: ScopeHint::Mailbox(4),
+            terms: NormalizedQuery::parse("invoice").expect("query"),
+            visibility: SearchVisibility::Live,
+            limit: 1,
+            continuation: None,
+            metadata_only: false,
+            calculate_total: false,
+        };
+        assert!(matches!(
+            engine.candidates(&query).await,
+            Err(SearchError::CorruptIndex(_))
+        ));
     }
 }

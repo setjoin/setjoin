@@ -86,6 +86,59 @@ afterEach(() => {
 });
 
 describe('MessageList', () => {
+	it('skips an invalid timestamp without losing the message or formatting a divider', () => {
+		chatStore.messagesByChannel[1] = [msg({ createdAt: 'invalid' })];
+		const { container } = render(MessageList, { channelId: 1 });
+		expect(screen.getByText('hello')).toBeTruthy();
+		expect(screen.queryByTestId('date-divider')).toBeNull();
+		expect(container.querySelector('.ml__time')?.textContent).toBe('');
+	});
+
+	it('leaves arrow keys to the inline editor', async () => {
+		chatStore.messagesByChannel[1] = [msg()];
+		render(MessageList, { channelId: 1, selfUserId: 99 });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByText('Edit'));
+		const key = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+		await fireEvent(screen.getByRole('textbox'), key);
+		expect(key.defaultPrevented).toBe(false);
+		expect(screen.getByTestId('msg-1')).not.toHaveClass('ml__row--focused');
+	});
+
+	it('does not exhaust the new channel when an earlier history read finishes empty', async () => {
+		const page = Promise.withResolvers<number>();
+		const load = vi.spyOn(chatStore, 'loadOlderMessages').mockReturnValueOnce(page.promise).mockResolvedValue(0);
+		try {
+			chatStore.messagesByChannel[1] = [msg({ seq: 5 })];
+			chatStore.messagesByChannel[2] = [msg({ channelId: 2, messageId: 7, seq: 7 })];
+			const view = render(MessageList, { channelId: 1 });
+			const log = screen.getByTestId('message-list-scroll');
+			await fireEvent.scroll(log);
+			expect(load).toHaveBeenCalledWith(1, 5);
+			await view.rerender({ channelId: 2 });
+			page.resolve(0);
+			await page.promise;
+			await tick();
+			await fireEvent.scroll(log);
+			expect(load).toHaveBeenCalledWith(2, 7);
+		} finally {
+			load.mockRestore();
+		}
+	});
+
+	it('keeps remote senders distinct and grants neither ownership when self is unknown', async () => {
+		chatStore.messagesByChannel[1] = [
+			msg({ authorId: null, federatedSenderAddr: 'one@example.test' }),
+			msg({ messageId: 2, seq: 2, authorId: null, federatedSenderAddr: 'two@example.test' }),
+		];
+		render(MessageList, { channelId: 1, selfUserId: null });
+		expect(screen.getByText('one@example.test')).toBeTruthy();
+		expect(screen.getByText('two@example.test')).toBeTruthy();
+		await fireEvent.click(screen.getAllByLabelText('More actions')[1]);
+		expect(screen.queryByText('Edit')).toBeNull();
+		expect(screen.queryByText('Delete')).toBeNull();
+	});
+
 	it('renders top-level messages only; a reply chip opens ThreadPane via onOpenThread', async () => {
 		chatStore.conversations = [conv()];
 		chatStore.messagesByChannel[1] = [

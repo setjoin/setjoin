@@ -39,7 +39,7 @@ pub(crate) async fn process(
         msg.windows(value.len())
             .any(|part| part.eq_ignore_ascii_case(value))
     };
-    if !contains(b"text/calendar") || !contains(b"method=") {
+    if !contains(b"text/calendar") {
         return;
     }
     let mut smime = None;
@@ -80,12 +80,15 @@ pub(crate) async fn process(
     } else {
         original
     };
-    let Some(decoded_calendar) = extract_calendar_utf8(raw_source) else {
+    let Some(calendar) = extract_calendar_utf8(raw_source) else {
         return;
     };
-    let Ok((method, event)) = setjoin_calendar_format::parse_itip(&decoded_calendar) else {
+    let Ok((method, event)) = setjoin_calendar_format::parse_itip(&calendar.text) else {
         return;
     };
+    if !calendar.matches_method(&method) {
+        return;
+    }
     if method == "REPLY" {
         let Some(a) = event.attendees.first() else {
             return;
@@ -301,12 +304,24 @@ fn timestamp(value: Option<i64>) -> String {
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
+
+struct CalendarPart {
+    method: Vec<u8>,
+    text: String,
+}
+impl CalendarPart {
+    // RFC 5545 §3.7.2 requires the selected part's method to match its iTIP METHOD.
+    fn matches_method(&self, method: &str) -> bool {
+        !method.is_empty() && self.method.eq_ignore_ascii_case(method.as_bytes())
+    }
+}
+
 /// #325: extract the raw `text/calendar` MIME part bytes before lossy UTF-8
 /// conversion, decode Content-Transfer-Encoding and `charset=` (e.g. ISO-8859-1),
 /// and return UTF-8 text for `parse_itip`. Uses `setjoin_mime::walk_parts` for
 /// `multipart/*` so header ordering (e.g. CTE before Content-Type), base64 parts,
 /// and trailing attachments/boundaries are handled strictly.
-fn extract_calendar_utf8(raw: &[u8]) -> Option<String> {
+fn extract_calendar_utf8(raw: &[u8]) -> Option<CalendarPart> {
     let crlf = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -325,30 +340,33 @@ fn extract_calendar_utf8(raw: &[u8]) -> Option<String> {
     let top_headers = &raw[..hdr_end];
     let top_body = &raw[hdr_end + sep_len..];
     let top_ct = setjoin_mime::extract_header(top_headers, "Content-Type");
-    let top_media = setjoin_mime::parse_media_type(&top_ct)
-        .map(|(mt, _)| setjoin_mime::to_lower(&mt))
-        .unwrap_or_default();
+    let (top_media, params) = setjoin_mime::parse_media_type(&top_ct).ok()?;
 
-    let calendar = |headers: &[u8], body: &[u8], ct: &[u8]| {
+    let calendar = |headers: &[u8], body: &[u8], ct: &[u8], method: Option<Vec<u8>>| {
+        let method = method.filter(|m| !m.is_empty())?;
         let cte = setjoin_mime::extract_header(headers, "Content-Transfer-Encoding");
         let decoded = setjoin_mime::decode_transfer_encoding(body, &cte).ok()?;
-        String::from_utf8(setjoin_mime::decode_charset(&decoded, ct))
+        let text = String::from_utf8(setjoin_mime::decode_charset(&decoded, ct))
             .ok()
-            .filter(|s| !s.contains('\0'))
+            .filter(|s| !s.contains('\0'))?;
+        Some(CalendarPart { method, text })
     };
-    if top_media == b"text/calendar" {
-        return calendar(top_headers, top_body, &top_ct);
+    if top_media.eq_ignore_ascii_case(b"text/calendar") {
+        let method = params.get(b"method".as_slice()).cloned();
+        return calendar(top_headers, top_body, &top_ct, method);
     }
-    if top_media.starts_with(b"multipart/") {
+    if top_media.to_ascii_lowercase().starts_with(b"multipart/") {
         let mut found = None;
         setjoin_mime::walk_parts(&top_ct, top_body, &mut |headers, body| {
             if found.is_some() {
                 return;
             }
             let part_ct = setjoin_mime::extract_header(headers, "Content-Type");
-            if setjoin_mime::parse_media_type(&part_ct).is_ok_and(|(mt, _)| mt == b"text/calendar")
-            {
-                found = Some(calendar(headers, body, &part_ct));
+            if let Ok((media, params)) = setjoin_mime::parse_media_type(&part_ct) {
+                if media.eq_ignore_ascii_case(b"text/calendar") {
+                    let method = params.get(b"method".as_slice()).cloned();
+                    found = Some(calendar(headers, body, &part_ct, method));
+                }
             }
         })
         .ok()?;
@@ -420,5 +438,36 @@ async fn scope(pool_db: &WorkerPool, anchor: &[u8]) -> Scope {
         Scope::Unrestricted
     } else {
         Scope::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_calendar_utf8;
+
+    #[test]
+    fn calendar_method_must_be_declared_on_the_selected_part() {
+        let missing = b"Subject: method=REQUEST\r\nContent-Type: text/calendar\r\n\r\n\
+                        METHOD:REQUEST\r\n";
+        assert!(extract_calendar_utf8(missing).is_none());
+        let nested = b"Content-Type: multipart/mixed; boundary=b; method=REQUEST\r\n\r\n\
+                       --b\r\nContent-Type: text/calendar\r\n\r\nMETHOD:REQUEST\r\n--b--\r\n";
+        assert!(extract_calendar_utf8(nested).is_none());
+    }
+
+    #[test]
+    fn calendar_method_is_case_insensitive_and_must_agree_with_itip() {
+        let single = b"Content-Type: text/calendar; METHOD=\"reQuest\"\n\nMETHOD:REQUEST\n";
+        let part = extract_calendar_utf8(single).unwrap();
+        assert_eq!(part.text, "METHOD:REQUEST\n");
+        assert!(part.matches_method("REQUEST"));
+        assert!(!part.matches_method("CANCEL"));
+
+        let nested = b"Content-Type: multipart/mixed; boundary=b; method=CANCEL\r\n\r\n\
+                       --b\r\nContent-Type: text/calendar; method=REPLY\r\n\r\n\
+                       METHOD:CANCEL\r\n--b--\r\n";
+        let part = extract_calendar_utf8(nested).unwrap();
+        assert!(part.matches_method("REPLY"));
+        assert!(!part.matches_method("CANCEL"));
     }
 }

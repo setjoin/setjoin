@@ -9,7 +9,7 @@ import VersionsPage from './+page.svelte';
 
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
-	type Account = { userId: number; accountType: 'guest' | 'member' };
+	type Account = { userId: number; accountType?: 'guest' | 'member' };
 	return {
 		user: writable<Account | null>(null),
 		authIdentity: (account: Account) => String(account.userId),
@@ -85,8 +85,9 @@ describe('/drive/versions', () => {
 		expect(request).toHaveBeenCalledTimes(3);
 	});
 
-	it.each(['signed out', 'guest account', 'guest session', 'Drive disabled'])('blocks reads for %s', mode => {
+	it.each(['signed out', 'unknown account type', 'guest account', 'guest session', 'Drive disabled'])('blocks reads for %s', mode => {
 		if (mode === 'signed out') mocks.user.set(null);
+		if (mode === 'unknown account type') mocks.user.set({ userId: 1 });
 		if (mode === 'guest account') mocks.user.set({ userId: 2, accountType: 'guest' });
 		if (mode === 'guest session') mocks.isGuestSession.set(true);
 		if (mode === 'Drive disabled') mocks.effectiveCaps.set({ enabledApps: [] });
@@ -203,6 +204,16 @@ describe('/drive/versions', () => {
 		expect(await screen.findByText('No versions yet.')).toBeVisible();
 	});
 
+	it('rejects conflicting snapshots of the same main head before showing protection', async () => {
+		const duplicate = { ...versions[1], deleteProtected: false };
+		request.mockResolvedValueOnce(Response.json([file]))
+			.mockResolvedValueOnce(Response.json([...versions, duplicate]));
+		render(VersionsPage, { props: { data: { dpvEnabled: true } } });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.queryByRole('group', { name: 'Version protection' })).toBeNull();
+		expect(screen.queryByText('Minutes')).toBeNull();
+	});
+
 	it.each([
 		{ history: versions.slice(0, 1), refs: branches },
 		{ history: versions, refs: [...branches, ...branches] },
@@ -263,13 +274,20 @@ describe('/drive/versions', () => {
 		expect(screen.queryByText('Approved')).toBeNull();
 	});
 
-	it('clears a completed graph as soon as the login ends', async () => {
+	it('clears a completed graph and keeps file navigation blocked until the session changes', async () => {
 		render(VersionsPage);
 		expect(await screen.findByText('Approved')).toBeVisible();
 		rotateLoginActivity()(2);
 		await tick();
 		expect(screen.queryByText('Minutes')).toBeNull();
 		expect(screen.queryByRole('list')).toBeNull();
+		page.url.search = '?fileId=8';
+		await tick();
+		expect(screen.getByRole('alert')).toBeVisible();
 		expect(request).toHaveBeenCalledTimes(3);
+		page.url.search = '?fileId=42';
+		mocks.authGeneration.update(value => value + 1);
+		expect(await screen.findByText('Approved')).toBeVisible();
+		expect(request).toHaveBeenCalledTimes(6);
 	});
 });

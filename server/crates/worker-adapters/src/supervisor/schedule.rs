@@ -317,7 +317,9 @@ pub fn next_due_utc(spec: &str, now_utc: Timestamp) -> Result<Timestamp, String>
         if secs <= 0 {
             return Err(format!("@every duration must be positive in {spec:?}"));
         }
-        return Ok(now_utc + SignedDuration::from_secs(secs));
+        return now_utc
+            .checked_add(SignedDuration::from_secs(secs))
+            .map_err(|_| format!("@every timestamp overflow in {spec:?}"));
     }
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -356,9 +358,12 @@ pub fn next_due_utc(spec: &str, now_utc: Timestamp) -> Result<Timestamp, String>
     let base = jiff::tz::Offset::UTC
         .to_timestamp(base_dt)
         .unwrap_or(now_utc);
-    let mut candidate = base + SignedDuration::from_secs(60);
+    let mut candidate = base;
     // Bounded search (up to 366 days of minutes = 527,040 steps).
     for _ in 0..(366 * 24 * 60) {
+        candidate = candidate
+            .checked_add(SignedDuration::from_secs(60))
+            .map_err(|_| format!("cron timestamp overflow in {spec:?}"))?;
         let dt = candidate.to_zoned(jiff::tz::TimeZone::UTC);
         let values = [
             u32::from(dt.minute() as u8),
@@ -374,7 +379,6 @@ pub fn next_due_utc(spec: &str, now_utc: Timestamp) -> Result<Timestamp, String>
         {
             return Ok(candidate);
         }
-        candidate += SignedDuration::from_secs(60);
     }
     Err(format!(
         "cron spec {spec:?} has no matching slot within 366 days"
@@ -923,9 +927,7 @@ async fn run_worker_sql_attempt(
     let now_utc = db_now_str
         .parse::<Timestamp>()
         .unwrap_or_else(|_| Timestamp::now());
-    let next_due = next_due_utc(&row.schedule_spec, now_utc)
-        .unwrap_or_else(|_| now_utc + SignedDuration::from_secs(60))
-        .to_string();
+    let next_due = next_due_or_retry(&row.schedule_spec, now_utc).to_string();
     let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
 
     let completed = match ScheduleStore::complete_tx(
@@ -963,9 +965,15 @@ async fn compute_next_due_rfc3339(store: &ScheduleStore, spec: &str) -> String {
         .ok()
         .and_then(|s| s.parse::<Timestamp>().ok())
         .unwrap_or_else(Timestamp::now);
-    next_due_utc(spec, now_utc)
-        .unwrap_or_else(|_| now_utc + SignedDuration::from_secs(60))
-        .to_string()
+    next_due_or_retry(spec, now_utc).to_string()
+}
+
+fn next_due_or_retry(spec: &str, now_utc: Timestamp) -> Timestamp {
+    next_due_utc(spec, now_utc).unwrap_or_else(|_| {
+        now_utc
+            .checked_add(SignedDuration::from_secs(60))
+            .unwrap_or(Timestamp::MAX)
+    })
 }
 
 #[cfg(test)]
@@ -976,6 +984,24 @@ mod tests {
         jiff::tz::Offset::UTC
             .to_timestamp(jiff::civil::date(y, m, d).at(h, min, s, 0))
             .unwrap()
+    }
+
+    #[test]
+    fn rejects_unrepresentable_due_times() {
+        let now = utc(2026, 10, 25, 2, 0, 0);
+        assert!(next_due_utc("@every 9223372036854775807s", now).is_err());
+        assert!(next_due_utc("@every 1s", Timestamp::MAX).is_err());
+        assert!(next_due_utc("* * * * *", Timestamp::MAX).is_err());
+        assert_eq!(
+            next_due_or_retry("* * * * *", Timestamp::MAX),
+            Timestamp::MAX
+        );
+        assert_eq!(next_due_or_retry("bad", now), utc(2026, 10, 25, 2, 1, 0));
+        let earlier = Timestamp::MAX
+            .checked_sub(SignedDuration::from_secs(120))
+            .unwrap();
+        assert!(next_due_utc("* * * * *", earlier).is_ok());
+        assert!(next_due_utc("0 0 1 1 *", earlier).is_err());
     }
 
     #[test]

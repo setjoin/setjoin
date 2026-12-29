@@ -185,6 +185,7 @@ impl Connection {
             "IDLE" if model.actor.is_none() => {
                 Err("NO [AUTHENTICATIONREQUIRED] Authenticate before IDLE")
             }
+            "IDLE" if !args.is_empty() => Err("BAD Invalid arguments"),
             "IDLE" => {
                 self.idle = Some(tag.into());
                 Ok(vec!["+ idling".into()])
@@ -202,6 +203,9 @@ impl Connection {
         let (mailbox, n) = without_end
             .rsplit_once('{')
             .ok_or("BAD Invalid literal size")?;
+        if n.len() > 10 || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("BAD Invalid literal size");
+        }
         let len = n
             .parse::<usize>()
             .ok()

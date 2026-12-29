@@ -5,6 +5,27 @@ use serde_json::Value;
 use setjoin_http_wire::input::{compact_json, read_body, read_json_body};
 
 #[test]
+fn compact_json_checks_decoded_keys_and_unicode_even_with_large_numbers() {
+    for bad in [
+        r#"{"a":1,"a":2}"#,
+        r#"[{"a":1e9999,"\u0061":2}]"#,
+        r#"{"a":["\ud800"]}"#,
+        r#"{"\udfff":1e9999}"#,
+        r#"{"n":1e9999e2}"#,
+        r#"[01]"#,
+    ] {
+        assert_eq!(compact_json(bad), None, "{bad}");
+    }
+    let nested = format!("{}1e9999{}", "[".repeat(256), "]".repeat(256));
+    assert_eq!(compact_json(&nested), None);
+    let raw = r#" [ {"a": -1.23E+9999}, {"a": "1e9999 \" \ud83d\ude00"} ] "#;
+    assert_eq!(
+        compact_json(raw).as_deref(),
+        Some(r#"[{"a":-1.23E+9999},{"a":"1e9999 \" \ud83d\ude00"}]"#)
+    );
+}
+
+#[test]
 fn compacting_jsonb_preserves_string_contents_and_number_spelling() {
     use setjoin_http_wire::input::compact_jsonb;
 
