@@ -328,7 +328,8 @@ impl VersionRelay {
         confirmed: Option<Confirmation>,
     ) -> Result<Receipt, Error> {
         let writer = self.authorize(live, Some(&edit.writer))?;
-        if !self.known_main(edit.base) || !self.known_main(Version::projected(live.projection)?) {
+        let observed = Version::projected(live.projection)?;
+        if observed.id < edit.base.id || !self.known_main(edit.base) || !self.known_main(observed) {
             return Err(Error::StaleProjection);
         }
         let size = u64::try_from(bytes.len()).map_err(|_| Error::InvalidSave)?;

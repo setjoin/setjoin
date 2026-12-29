@@ -11,7 +11,7 @@ use setjoin_presentation_format::objects::{
     MAX_TABLE_CELLS,
 };
 
-use crate::pptx_coauthor_policy::DeckVersion;
+use crate::pptx_coauthor_policy::{DeckVersion, SLIDE_IDS};
 
 pub const MAX_OBJECTS: usize = 4096;
 pub const MAX_FIELD_BYTES: usize = 65_536;
@@ -108,7 +108,7 @@ impl Snapshot<'_> {
     fn check_scope(self, version: DeckVersion, slide: SlideId) -> Result<(), Error> {
         if version.scope.tenant_id <= 0
             || self.version != version
-            || slide.get() == 0
+            || !SLIDE_IDS.contains(&slide.get())
             || self.objects.slide_id() != slide
         {
             return Err(Error::WrongScope);

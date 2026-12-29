@@ -317,6 +317,18 @@ fn embedded_objects_have_explicit_read_only_fallback_and_cannot_disappear() {
 }
 
 #[test]
+fn matching_registry_cannot_legitimize_an_out_of_range_slide_id() {
+    for id in [255, 2_147_483_648] {
+        let slide = SlideId(id);
+        let objects = ObjectRegistry::new(slide);
+        assert_eq!(
+            snapshot(&objects).check_scope(version(), slide),
+            Err(Error::WrongScope)
+        );
+    }
+}
+
+#[test]
 fn scope_checks_cover_both_inputs_and_candidate_even_with_colliding_ids() {
     let mut source = ObjectRegistry::new(A);
     let id = shape(&mut source, 0);
