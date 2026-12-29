@@ -14,9 +14,10 @@
 //! Device tokens are decrypted in SQL (`push_decrypt_token`) under the session
 //! `app.encryption_key`, so the worker database must carry the audit keys.
 //! Provider transports and capability-URL scrubbing live in `setjoin-push`.
-use crate::{blob_store::ObjectStore, guest_mail};
+use crate::{blob_store::ObjectStore, guest_mail, supervisor::legacy::drain_pending};
 use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
 use std::{future::Future, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 pub const NAME: &str = "push-intent-drain";
 pub const INTERVAL: Duration = Duration::from_secs(3);
@@ -175,31 +176,28 @@ impl PushIntentDrain {
 
     /// One tick.
     pub async fn tick(&self) {
+        self.tick_until(&CancellationToken::new()).await;
+    }
+
+    pub(crate) async fn tick_until(&self, shutdown: &CancellationToken) {
         let mut failed = false;
-        loop {
-            match self.process_one().await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    warn("pushjobs: process failed");
-                    failed = true;
-                    break;
-                }
-            }
+        if drain_pending(shutdown, || self.process_one())
+            .await
+            .is_err()
+        {
+            warn("pushjobs: process failed");
+            failed = true;
         }
         // Chat drains after mail within one tick.
-        loop {
-            match self.process_one_chat().await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    warn("pushjobs(chat): process failed");
-                    failed = true;
-                    break;
-                }
-            }
+        if drain_pending(shutdown, || self.process_one_chat())
+            .await
+            .is_err()
+        {
+            warn("pushjobs(chat): process failed");
+            failed = true;
         }
-        if !failed
+        if !shutdown.is_cancelled()
+            && !failed
             && self
                 .exec_rw(
                     "DELETE FROM chat_push_intents WHERE status IN ('done','failed') AND created_at < now() - make_interval(secs => $1)",
@@ -210,17 +208,14 @@ impl PushIntentDrain {
         {
             warn("pushjobs(chat): reap failed");
         }
-        loop {
-            match self.drain_guest_digests().await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    warn("pushjobs(guest-digest): drain failed");
-                    return;
-                }
-            }
+        if drain_pending(shutdown, || self.drain_guest_digests(shutdown))
+            .await
+            .is_err()
+        {
+            warn("pushjobs(guest-digest): drain failed");
+            return;
         }
-        if self.digest.is_some() {
+        if !shutdown.is_cancelled() && self.digest.is_some() {
             if self
                 .exec_rw(
                     "DELETE FROM guest_notification_intents WHERE sent_at IS NOT NULL AND created_at < now()-interval '7 days'",
@@ -732,7 +727,7 @@ impl PushIntentDrain {
     /// At most one guest batch; `true` means a batch was sent or terminalized
     /// and another pass may help (active/throttled/locked guests are no
     /// progress, so they cannot spin the drain loop).
-    async fn drain_guest_digests(&self) -> Result<bool, String> {
+    async fn drain_guest_digests(&self, shutdown: &CancellationToken) -> Result<bool, String> {
         let Some(digest) = &self.digest else {
             return Ok(false);
         };
@@ -745,6 +740,9 @@ impl PushIntentDrain {
             .await
             .map_err(|e| format!("guest-digest: list pending guests: {e}"))?;
         for guest in guests {
+            if shutdown.is_cancelled() {
+                return Ok(false);
+            }
             let guest: i64 = guest.get(0);
             if self.process_guest_digest(digest, guest, window).await? {
                 return Ok(true);
