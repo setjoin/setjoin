@@ -40,6 +40,14 @@ pub struct Worm {
     pub days: i64,
 }
 
+pub(crate) fn canonical_mode(mode: &str) -> Option<&'static str> {
+    match mode {
+        "governance" | "GOVERNANCE" => Some("governance"),
+        "compliance" | "COMPLIANCE" => Some("compliance"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Config {
     /// `WORM_MODE` empty: retention disabled (Go's nil registry).

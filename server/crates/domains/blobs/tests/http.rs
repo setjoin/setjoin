@@ -39,12 +39,15 @@ impl BlobHttpStore for MockBlobDb {
     fn enqueue_worm_arm<'a>(
         &'a self,
         kind: &'a str,
-        _payload_text: &'a str,
+        payload_text: &'a str,
         _idempotency_key: &'a str,
         _delay_secs: f64,
         _priority: i16,
         _max_attempts: i32,
     ) -> BoxFuture<'a, Result<i64, ()>> {
+        let payload: setjoin_blobs::retention::WormArmPayload =
+            serde_json::from_str(payload_text).unwrap();
+        assert!(matches!(payload.mode.as_str(), "governance" | "compliance"));
         self.enqueued.lock().unwrap().push(kind.to_owned());
         Box::pin(async { Ok(42) })
     }
@@ -223,6 +226,38 @@ async fn upload_rejects_sha256_mismatch_and_deletes_staging_object() {
 }
 
 #[tokio::test]
+async fn invalid_worm_policy_rejects_upload_before_staging_or_accounting() {
+    let bytes = b"protected upload";
+    let hash = sha256_hex(bytes);
+    for (mode, days) in [("legal", 7), ("", 7), ("governance", 0), ("compliance", -1)] {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/blobs/{hash}"))
+            .body(
+                Full::new(Bytes::from_static(bytes))
+                    .map_err(|n| match n {})
+                    .boxed(),
+            )
+            .unwrap();
+        let db = MockBlobDb {
+            account_outcome: Mutex::new(Some(CommandOutcome::Committed("{}".into()))),
+            ..Default::default()
+        };
+        let store = MockObjects::default();
+        let config = WormConfig::On(WormPolicy {
+            mode: mode.into(),
+            days,
+        });
+        let response = upload_blob_with_config(req, "https", &db, &store, config).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(db.account_outcome.lock().unwrap().is_some());
+        assert!(db.enqueued.lock().unwrap().is_empty());
+        assert!(store.objects.lock().unwrap().is_empty());
+        assert!(store.removed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn upload_arms_worm_promotes_and_cancels_deferred_work_when_recorded() {
     let payload = b"worm protected bytes";
     let hash = sha256_hex(payload);
@@ -262,6 +297,10 @@ async fn upload_arms_worm_promotes_and_cancels_deferred_work_when_recorded() {
     );
     assert_eq!(db.canceled.lock().unwrap().as_slice(), &[42]);
     assert_eq!(db.worm_locks.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.retained.lock().unwrap().as_slice(),
+        &[(hash.clone(), "governance".to_owned())]
+    );
     assert!(store.objects.lock().unwrap().contains_key(&hash));
     assert!(!store.removed.lock().unwrap().is_empty());
 }
