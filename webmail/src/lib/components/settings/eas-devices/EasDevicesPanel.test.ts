@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import EasDevicesPanel from './EasDevicesPanel.svelte';
@@ -190,6 +191,39 @@ describe('ActiveSync device settings', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(original).not.toHaveBeenCalled();
 		expect(replacement).not.toHaveBeenCalled();
+	});
+
+	it.each(['handler', 'grant'])('rechecks the %s when submit precedes the next render', async change => {
+		const original = vi.fn<RequestWipe>();
+		const replacement = vi.fn<RequestWipe>();
+		const host = writable({ devices: [phone], onRequestWipe: original });
+		const scope = fromStore(host);
+		const panel = mount(EasDevicesPanel, {
+			target: document.body,
+			props: {
+				get devices() { return scope.current.devices; },
+				get onRequestWipe() { return scope.current.onRequestWipe; }
+			}
+		});
+		try {
+			await tick();
+			const dialog = await openReview();
+			await fireEvent.input(dialog.getByRole('textbox'), { target: { value: 'WIPE Phone-7' } });
+			const submit = dialog.getByRole('button', { name: 'Request wipe' });
+			expect(submit).toBeEnabled();
+
+			host.set(change === 'handler'
+				? { devices: [phone], onRequestWipe: replacement }
+				: { devices: [{ ...phone, canWipe: false }], onRequestWipe: original });
+			submit.click();
+			await tick();
+
+			expect(original).not.toHaveBeenCalled();
+			expect(replacement).not.toHaveBeenCalled();
+			expect(screen.queryByRole('dialog')).toBeNull();
+		} finally {
+			await unmount(panel);
+		}
 	});
 
 	it('ignores a late refusal after revocation and a stale active snapshot', async () => {

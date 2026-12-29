@@ -34,13 +34,8 @@ function watermark(value: unknown): bigint | null {
 	return counter <= 18446744073709551615n ? counter : null;
 }
 
-/** Revocation takes precedence over stale or incomplete counters in the same snapshot. */
-export function validateEasSync(snapshot: unknown): SyncStatus {
+function readCheckpoints(snapshot: unknown): SyncStatus {
 	try {
-		const revoked = own(snapshot, 'revoked');
-		if (revoked === true) return { state: 'revoked' };
-		if (revoked !== false) return { state: 'unavailable' };
-
 		const rows: Row[] = [];
 		let confirmed = 0;
 		for (const scope of scopes) {
@@ -52,11 +47,25 @@ export function validateEasSync(snapshot: unknown): SyncStatus {
 			if (serverToDevice > 0n) confirmed++;
 			rows.push({ scope, deviceToServer, serverToDevice });
 		}
-		const current = own(snapshot, 'revoked');
-		if (current !== false) return { state: current === true ? 'revoked' : 'unavailable' };
 		return { state: 'reported', rows, confirmed };
 	} catch {
 		// An unreadable field invalidates the entire snapshot.
+		return { state: 'unavailable' };
+	}
+}
+
+/** Revocation takes precedence over stale or incomplete counters in the same snapshot. */
+export function validateEasSync(snapshot: unknown): SyncStatus {
+	try {
+		const revoked = own(snapshot, 'revoked');
+		if (revoked === true) return { state: 'revoked' };
+		if (revoked !== false) return { state: 'unavailable' };
+
+		const status = readCheckpoints(snapshot);
+		const current = own(snapshot, 'revoked');
+		if (current !== false) return { state: current === true ? 'revoked' : 'unavailable' };
+		return status;
+	} catch {
 		return { state: 'unavailable' };
 	}
 }
