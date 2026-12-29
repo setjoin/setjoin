@@ -400,6 +400,27 @@ mod tests {
     }
 
     #[test]
+    fn malformed_weights_cannot_enable_a_coding_or_range_identity() {
+        let build = Build::new();
+        let site = Website::load(&build.0).unwrap();
+        for weight in ["q=0;q=1", "q", "q=+1", "q=1e-1", "q=0.0001", "q=1.001"] {
+            for (header, range) in [
+                (format!("identity;{weight}, br"), true),
+                (format!("br;{weight}, identity;q=0, *;q=1"), false),
+            ] {
+                assert_eq!(
+                    open(&site, JS, &header, range).unwrap_err(),
+                    Rejection::NotAcceptable,
+                    "{header}, range={range}"
+                );
+            }
+        }
+        let header = "br; Q=1.000, identity;q=0.001";
+        assert_eq!(open(&site, JS, header, false).unwrap().coding, "br");
+        assert_eq!(open(&site, JS, header, true).unwrap().coding, "identity");
+    }
+
+    #[test]
     fn nan_weight_cannot_select_identity_or_override_a_valid_coding() {
         let build = Build::new();
         let site = Website::load(&build.0).unwrap();

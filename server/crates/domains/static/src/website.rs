@@ -164,30 +164,36 @@ pub struct Representation {
     pub path: String,
     pub hash: String,
 }
+// RFC 9110 §12.4.2 permits a single weight with at most three fractional digits.
+fn encoding_weight(parameter: &str) -> f64 {
+    let Some(value) = parameter.trim_start().strip_prefix("q=") else {
+        return 0.0;
+    };
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 {
+        return 0.0;
+    }
+    match whole {
+        "0" if fraction.bytes().all(|b| b.is_ascii_digit()) => value.parse().unwrap_or(0.0),
+        "1" if fraction.bytes().all(|b| b == b'0') => 1.0,
+        _ => 0.0,
+    }
+}
 pub fn choose(asset: &Asset, header: &str, range: bool) -> Option<Representation> {
     // An unknown type must never reach the gateway's content sniffing fallback.
     response_type(&asset.path)?;
     let mut values: HashMap<String, f64> = HashMap::new();
     for item in header.to_lowercase().split(',') {
-        let mut parts = item.trim().split(';');
-        let name = match parts.next().unwrap_or("").trim() {
+        let item = item.trim();
+        let (name, q) = match item.split_once(';') {
+            Some((name, weight)) => (name.trim_end(), encoding_weight(weight)),
+            None => (item, 1.0),
+        };
+        let name = match name {
             "" => continue,
             "x-gzip" => "gzip", // RFC 9110 §8.4.1.3
             name => name,
         };
-        let mut q = 1.;
-        for p in parts {
-            if let Some((key, value)) = p.trim().split_once('=') {
-                if key.trim() == "q" {
-                    q = value
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|q| (0.0..=1.0).contains(q))
-                        .unwrap_or(0.);
-                }
-            }
-        }
         match values.get_mut(name) {
             Some(old) => {
                 if q > *old {
