@@ -11,7 +11,7 @@ pub use c::registry;
 use crate::livekit::{parse_uuid, parse_webhook, GrantSpec, LiveKit, WEBHOOK_MAX_BODY};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
-use setjoin_pg::StatementFailure;
+use setjoin_pg::{AuthDb, StatementFailure, Type};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -706,7 +706,7 @@ pub(crate) fn failure(
         "BZ283" => (422, Some("local-capture-invalid"), "unprocessable"),
         "BZ284" => (403, Some("local-package-not-admitted"), "forbidden"),
         // Class-only projection: no slug table entry, so no type or code.
-        "BZ215" => (403, None, "forbidden"),
+        "BZ215" | "BZ219" | "BZ234" => (403, None, "forbidden"),
         _ => return problem(500, "request failed", path, scheme, id, language),
     };
     match slug {
@@ -780,6 +780,8 @@ pub(crate) struct Authed<'a> {
 struct Envelope {
     #[serde(rename = "roomName")]
     room_name: String,
+    #[serde(rename = "myBreakoutId")]
+    my_breakout_id: Option<i64>,
 }
 
 async fn evict_ended_rooms<'a, F>(
@@ -852,12 +854,6 @@ impl Authed<'_> {
             .map_err(|_| self.plain(500, "internal error"))
     }
 
-    pub(crate) fn mint(&self, spec: &GrantSpec) -> Result<(String, String), Response<Body>> {
-        self.livekit
-            .mint(spec)
-            .map_err(|()| self.plain(500, "internal error"))
-    }
-
     pub(crate) async fn fields(&self, r: &mut Request<Body>) -> Result<Fields, Response<Body>> {
         body_fields(r)
             .await
@@ -913,7 +909,18 @@ impl Authed<'_> {
                 if created.is_err() {
                     return Err(self.plain(502, "could not prepare the meeting room"));
                 }
-                let (token, expires) = self.mint(&spec)?;
+                let (token, expires) = self.commit(
+                    crate::mint_join(
+                        factory,
+                        user,
+                        meeting,
+                        crate::MintTarget::Assigned(parsed.my_breakout_id),
+                        &spec,
+                        livekit,
+                        operation()?,
+                    )
+                    .await,
+                )?;
                 Ok(json_reply(
                     200,
                     format!(
@@ -1110,7 +1117,18 @@ impl Authed<'_> {
                 {
                     return Err(self.plain(502, "could not prepare the breakout room"));
                 }
-                let (token, expires) = self.mint(&spec)?;
+                let (token, expires) = self.commit(
+                    crate::mint_join(
+                        factory,
+                        user,
+                        meeting,
+                        crate::MintTarget::Breakout(breakout),
+                        &spec,
+                        livekit,
+                        operation()?,
+                    )
+                    .await,
+                )?;
                 Ok(json_reply(
                     200,
                     format!(
@@ -1427,13 +1445,35 @@ pub async fn handle_public(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let out = match exec.public_lobby_poll(&slug, request, &secret).await {
-        Ok(out) => out,
-        Err(e) => return failure(&e, &path, scheme, id, language),
-    };
-    match strip_and_mint(livekit, mints, request, &out) {
+    // The executor's autocommit poll would release meeting_activity_lock
+    // before signing. Decode and sign inside one request-credential transaction.
+    let poll = AuthDb::app_only(factory.app_pool().clone())
+        .run_protocol_tx_contract(
+            &crate::sql::PUBLIC_POLL,
+            &[
+                (&slug, Type::TEXT),
+                (&request, Type::INT8),
+                (&secret, Type::TEXT),
+            ],
+            |rows| {
+                let out = crate::decode_text0(rows)?;
+                strip_and_mint(livekit, mints, request, &out).map_err(|()| crate::invalid_result())
+            },
+        )
+        .await;
+    poll_reply(poll, &path, scheme, id, language)
+}
+
+fn poll_reply(
+    poll: Result<String, StatementFailure>,
+    path: &str,
+    scheme: &'static str,
+    id: String,
+    language: &str,
+) -> Response<Body> {
+    match poll {
         Ok(body) => json_reply(200, body, scheme, id),
-        Err(()) => plain(500, "internal error", scheme, id),
+        Err(e) => failure(&e, path, scheme, id, language),
     }
 }
 
@@ -1587,6 +1627,53 @@ mod tests {
         }
         for value in [i64::MIN, min - 1, max + 1, (1_i64 << 32) + 2, i64::MAX] {
             assert_eq!(count(value), Ok(-1));
+        }
+    }
+
+    #[test]
+    fn refreshed_grant_must_match_the_prepared_room_and_actor() {
+        let grant = || super::GrantSpec {
+            identity: "u:7".into(),
+            room: "child".into(),
+            room_admin: true,
+            ttl_seconds: 60,
+            ..Default::default()
+        };
+        let prepared = grant();
+        let check = |current| crate::checked_grant(7, &prepared, &current, true);
+        assert!(check(grant()).is_ok());
+        assert!(crate::checked_grant(7, &prepared, &grant(), false).is_err());
+        for room in ["main", "another-child"] {
+            let mut moved = grant();
+            moved.room = room.into();
+            assert!(check(moved).is_err());
+        }
+        let mut demoted = grant();
+        demoted.room_admin = false;
+        assert!(check(demoted).is_err());
+        let mut other = grant();
+        other.identity = "u:8".into();
+        assert!(check(other).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoked_lobby_repoll_returns_bare_state_with_http_200() {
+        let key = format!("{:x}", u128::from_be_bytes(super::random_16().unwrap()));
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mints = MintFence::default();
+        let admitted = json!({
+            "state": "admitted",
+            "grant": {"room": "main", "identity": "g:7", "ttlSeconds": 900}
+        });
+        strip_and_mint(&livekit, &mints, 7, &admitted.to_string()).unwrap();
+        for state in ["expired", "denied"] {
+            let bare = json!({"state": state});
+            let poll = strip_and_mint(&livekit, &mints, 7, &bare.to_string())
+                .map_err(|()| crate::invalid_result());
+            let reply = super::poll_reply(poll, "/meet", "https", "meet".into(), "en");
+            assert_eq!(reply.status(), 200);
+            let raw = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(raw.as_ref(), format!("{bare}\n").as_bytes());
         }
     }
 
@@ -1779,6 +1866,8 @@ mod tests {
     async fn unclassified_meet_errors_do_not_expose_database_messages() {
         for (code, status, detail) in [
             (Some("BZ215"), 403, "forbidden"),
+            (Some("BZ219"), 403, "forbidden"),
+            (Some("BZ234"), 403, "forbidden"),
             (Some("XX000"), 500, "request failed"),
             (None, 500, "request failed"),
         ] {

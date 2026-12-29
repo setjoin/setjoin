@@ -1,8 +1,11 @@
-//! Frozen backup.Engine: one worker credential, CAS claims, manifest-last commit.
+//! Backup engine with a direct publisher session, CAS claims and manifest-last commit.
+mod publisher;
+
 use crate::{digest, json, store::Store};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+use publisher::{DirectDsn, Publisher, Session};
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use setjoin_pg::{workers::DirectListener, Type, WorkerPool};
+use setjoin_pg::{workers::DirectListener, Type, WorkerPool, WorkerTx};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -45,7 +48,7 @@ struct Index {
 }
 pub struct Engine {
     pool: WorkerPool,
-    direct: String,
+    direct: DirectDsn,
     primary: Store,
     backup: Store,
     signer: Ed25519KeyPair,
@@ -171,11 +174,8 @@ impl Engine {
         if request.is_empty() {
             return Err("DB_DSN is required for backup-engine".into());
         }
-        let direct = env("DB_DIRECT_DSN");
-        if direct.is_empty() {
-            return Err("DB_DIRECT_DSN is required for backup-engine LISTEN".into());
-        }
         let worker = env("DB_WORKER_DSN");
+        let direct = DirectDsn::new(&env("DB_DIRECT_DSN"), &worker)?;
         let pool = WorkerPool::from_dsn(&worker, 2).map_err(|e| e.to_string())?;
         let primary_endpoint =
             fallback("S3_ENDPOINT", &fallback("MINIO_ENDPOINT", "127.0.0.1:9000"));
@@ -244,43 +244,70 @@ impl Engine {
     }
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<(), String> {
         tokio::pin!(stop);
+        let publisher = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = self.direct.acquire() => result?,
+        };
         let mut initialized = false;
         let mut replicas = tokio::task::JoinSet::new();
-        let result = loop {
-            let connected = tokio::select! {
-                _ = &mut stop => break Ok(()),
-                r = DirectListener::connect(&self.direct, "backup_run") => r,
-            };
-            match connected {
-                Ok(mut listener) => {
-                    let result = tokio::select! {
-                        _ = &mut stop => Ok(()),
-                        r = self.serve(&mut listener, &mut initialized, &mut replicas) => r,
-                    };
-                    let close = listener.close().await.map_err(|e| e.to_string());
-                    if let Err(e) = result {
+        let mut active = None;
+        let work = async {
+            loop {
+                match self.direct.listen().await {
+                    Ok(listener) => {
+                        let listener = active.insert(listener);
+                        let Err(e) = self
+                            .serve(listener, &publisher, &mut initialized, &mut replicas)
+                            .await
+                        else {
+                            return;
+                        };
                         eprintln!("backup listener reconnect: {e}");
-                    } else {
-                        break close;
+                        if let Some(listener) = active.take() {
+                            let _ = listener.close().await;
+                        }
                     }
+                    Err(e) => eprintln!("backup listener: {e}"),
                 }
-                Err(e) => eprintln!("backup listener: {e}"),
-            }
-            tokio::select! {
-                _ = &mut stop => break Ok(()),
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         };
+        let result = publisher.run_locked(stop, work).await;
         replicas.shutdown().await;
+        // A concurrent disconnect can also fail close/unlock during a clean stop.
+        if let Some(listener) = active {
+            if let Err(e) = listener.close().await {
+                eprintln!("backup listener close: {e}");
+            }
+        }
+        if let Err(e) = publisher.session.release().await {
+            eprintln!("backup publisher release: {e}");
+        }
         result
     }
+
+    async fn begin_publisher_write(
+        &self,
+        publisher: &Publisher<impl Session>,
+    ) -> Result<WorkerTx, String> {
+        let tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        // Checkout can block. Probe the separate lock session after it completes.
+        if let Err(e) = publisher.ensure_connected().await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+        Ok(tx)
+    }
+
     async fn drain_pending(
         &self,
+        publisher: &Publisher<impl Session>,
         initialized: &mut bool,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
         if !*initialized {
-            let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+            let mut tx = self.begin_publisher_write(publisher).await?;
             if let Err(e) = tx
                 .query(
                     "UPDATE backup_runs SET status='pending',started_at=NULL WHERE status='running'",
@@ -315,36 +342,43 @@ impl Engine {
         };
         tx.commit().await.map_err(|e| e.message)?;
         for row in rows {
-            self.process(row.get(0), replicas).await;
+            self.process(row.get(0), publisher, replicas).await;
         }
         Ok(())
     }
     async fn serve(
         &self,
         listener: &mut DirectListener,
+        publisher: &Publisher<impl Session>,
         initialized: &mut bool,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
-        self.drain_pending(initialized, replicas).await?;
+        self.drain_pending(publisher, initialized, replicas).await?;
         while let Some(n) = listener.recv().await {
             while replicas.try_join_next().is_some() {}
             if let Ok(id) = n.payload().parse::<i64>() {
-                self.process(id, replicas).await;
+                self.process(id, publisher, replicas).await;
             }
         }
         Err("backup_run LISTEN connection closed".into())
     }
-    async fn process(&self, id: i64, replicas: &mut tokio::task::JoinSet<()>) {
-        if let Err(e) = self.process_inner(id, replicas).await {
+    async fn process(
+        &self,
+        id: i64,
+        publisher: &Publisher<impl Session>,
+        replicas: &mut tokio::task::JoinSet<()>,
+    ) {
+        if let Err(e) = self.process_inner(id, publisher, replicas).await {
             eprintln!("backup run {id}: {e}");
         }
     }
     async fn process_inner(
         &self,
         id: i64,
+        publisher: &Publisher<impl Session>,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
-        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let mut tx = self.begin_publisher_write(publisher).await?;
         let claim = match tx
             .query(
                 "UPDATE backup_runs SET status='running',started_at=now() WHERE id=$1 AND status='pending' RETURNING id",
@@ -381,7 +415,7 @@ impl Engine {
                 }
                 Err(e) => {
                     let _ = tx.rollback().await;
-                    return self.fail(id, vec![e.message], 0, 0, 0).await;
+                    return self.fail(publisher, id, vec![e.message], (0, 0, 0)).await;
                 }
             }
         };
@@ -510,10 +544,9 @@ impl Engine {
             }
             copied += 1;
         }
+        let counts = (blobs.len() as i32, copied, skipped);
         if !errors.is_empty() {
-            return self
-                .fail(id, errors, blobs.len() as i32, copied, skipped)
-                .await;
+            return self.fail(publisher, id, errors, counts).await;
         }
         let config_rows = {
             let mut tx = self
@@ -551,16 +584,10 @@ impl Engine {
                     )
                 })
                 .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                return self
-                    .fail(id, vec![e], blobs.len() as i32, copied, skipped)
-                    .await
-            }
+            Err(e) => return self.fail(publisher, id, vec![e], counts).await,
         };
         if let Err(e) = check_publication(&config) {
-            return self
-                .fail(id, vec![e], blobs.len() as i32, copied, skipped)
-                .await;
+            return self.fail(publisher, id, vec![e], counts).await;
         }
         let config = json(&config).into_bytes();
         let stamp = jiff::Timestamp::now()
@@ -591,9 +618,7 @@ impl Engine {
             STANDARD_NO_PAD.encode(self.signer.sign(json(&index).as_bytes()).as_ref());
         let signed_index = json(&index).into_bytes();
         if let Err(e) = check_metadata_sizes(config.len(), signed_index.len()) {
-            return self
-                .fail(id, vec![e], blobs.len() as i32, copied, skipped)
-                .await;
+            return self.fail(publisher, id, vec![e], counts).await;
         }
         let writes = [
             (
@@ -624,26 +649,21 @@ impl Engine {
             if self.replica.is_some() {
                 replica_objects.push((key.clone(), data.len(), digest(&data)));
             }
+            publisher.ensure_connected().await?;
             if let Err(e) = self.backup.put(&key, data).await {
                 return self
-                    .fail(
-                        id,
-                        vec![format!("{context}: {e}")],
-                        blobs.len() as i32,
-                        copied,
-                        skipped,
-                    )
+                    .fail(publisher, id, vec![format!("{context}: {e}")], counts)
                     .await;
             }
         }
-        let count = blobs.len() as i32;
+        let count = counts.0;
         let size = config.len() as i64;
         let total = index.blob_total_size_bytes;
-        match self.pool.begin_read_write().await {
+        match self.begin_publisher_write(publisher).await {
             Ok(mut tx) => {
                 let res = tx
                     .query(
-                        "UPDATE backup_runs SET status='completed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,config_size=$4,blob_total_size=$5,manifest_timestamp=$6 WHERE id=$7",
+                        "UPDATE backup_runs SET status='completed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,config_size=$4,blob_total_size=$5,manifest_timestamp=$6 WHERE id=$7 AND status='running'",
                         &[
                             (&count, Type::INT4),
                             (&copied, Type::INT4),
@@ -670,14 +690,24 @@ impl Engine {
                     }
                 }
             }
-            Err(e) => eprintln!("backup terminal completed-UPDATE failed: {}", e.message),
+            Err(e) => eprintln!("backup terminal completed-UPDATE failed: {e}"),
         }
+        publisher.ensure_connected().await?;
         if let Some(replica) = &self.replica {
             let backup = self.backup.clone();
             let replica = replica.clone();
             let publication = self.replica_publication.clone();
+            let publisher = publisher.clone();
             replicas.spawn(async move {
-                replicate(backup, replica, blobs, replica_objects, &publication).await;
+                replicate(
+                    backup,
+                    replica,
+                    blobs,
+                    replica_objects,
+                    &publication,
+                    &publisher,
+                )
+                .await;
             });
         }
         if let Err(e) = self.retention().await {
@@ -687,17 +717,16 @@ impl Engine {
     }
     async fn fail(
         &self,
+        publisher: &Publisher<impl Session>,
         id: i64,
         errors: Vec<String>,
-        count: i32,
-        copied: i32,
-        skipped: i32,
+        (count, copied, skipped): (i32, i32, i32),
     ) -> Result<(), String> {
         let errors = json(&errors);
-        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let mut tx = self.begin_publisher_write(publisher).await?;
         let res = tx
             .query(
-                "UPDATE backup_runs SET status='failed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,error_log=$4::jsonb WHERE id=$5",
+                "UPDATE backup_runs SET status='failed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,error_log=$4::jsonb WHERE id=$5 AND status='running'",
                 &[
                     (&count, Type::INT4),
                     (&copied, Type::INT4),
@@ -913,6 +942,7 @@ async fn replicate(
     blobs: Vec<Blob>,
     objects: Vec<(String, usize, String)>,
     publication: &tokio::sync::Mutex<()>,
+    publisher: &Publisher<impl Session>,
 ) {
     for blob in blobs {
         let key = format!("blobs/{}", blob.hash);
@@ -958,6 +988,9 @@ async fn replicate(
         }
     }
     for (key, bytes) in pending {
+        if publisher.ensure_connected().await.is_err() {
+            return;
+        }
         if let Err(e) = replica.put(&key, bytes).await {
             eprintln!("replica manifest {key}: {e}");
             return;
@@ -967,8 +1000,84 @@ async fn replicate(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_incremental_bare_key, resolve_primary_source_key};
-    use std::collections::{BTreeMap, BTreeSet};
+    use super::{resolve_incremental_bare_key, resolve_primary_source_key, DirectDsn, Publisher};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        future::{pending, ready},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, Default)]
+    struct TestSession {
+        disconnected: CancellationToken,
+        probes: Arc<AtomicUsize>,
+        fail_at: usize,
+    }
+
+    impl super::Session for TestSession {
+        async fn probe(&self) -> Result<(), String> {
+            if self.probes.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+                return Err("probe failed".into());
+            }
+            Ok(())
+        }
+
+        async fn connection_lost(&self) {
+            self.disconnected.cancelled().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_locked_cancels_in_flight_work_on_connection_lost() {
+        let publisher = Publisher::new(TestSession::default());
+        let dropped = CancellationToken::new();
+        let work = async {
+            let _guard = dropped.clone().drop_guard();
+            publisher.session.disconnected.cancel();
+            pending().await
+        };
+        let run = publisher.run_locked(pending(), work);
+        let result = tokio::time::timeout(Duration::from_secs(1), run).await;
+        assert!(matches!(result, Ok(Err(e)) if e == "backup publisher lock connection lost"));
+        assert!(dropped.is_cancelled());
+        assert!(publisher.ensure_connected().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_locked_stop_wins_simultaneous_disconnect() {
+        let publisher = Publisher::new(TestSession::default());
+        publisher.session.disconnected.cancel();
+        let mut started = false;
+        let result = publisher
+            .run_locked(ready(()), async { started = true })
+            .await;
+        assert_eq!(result, Ok(()));
+        assert!(!started);
+    }
+
+    #[tokio::test]
+    async fn run_locked_failed_replica_probe_stops_all_publishers() {
+        let publisher = Publisher::new(TestSession {
+            fail_at: 2,
+            ..Default::default()
+        });
+        let replica = publisher.clone();
+        let work = async {
+            assert!(publisher.ensure_connected().await.is_ok());
+            assert!(replica.ensure_connected().await.is_err());
+            assert!(publisher.ensure_connected().await.is_err());
+            pending().await
+        };
+        let run = publisher.run_locked(pending(), work);
+        let result = tokio::time::timeout(Duration::from_secs(1), run).await;
+        assert!(matches!(result, Ok(Err(_))));
+        assert_eq!(publisher.session.probes.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn signing_seed_rejects_signed_byte_pairs() {
@@ -1077,6 +1186,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replica_rechecks_lock_before_each_latest_pointer() -> Result<(), String> {
+        use super::{digest, replicate};
+        use crate::recovery::tests::verified_fixture;
+
+        let (_source, source, _) = verified_fixture().await;
+        let (_target, target, _) = verified_fixture().await;
+        let config = "config.json";
+        let manifest = "backup-manifest.json";
+        for key in [config, manifest] {
+            source.put(key, b"new".to_vec()).await?;
+        }
+        for fail_at in [1, 2] {
+            for key in [config, manifest] {
+                target.put(key, b"old".to_vec()).await?;
+            }
+            let publisher = Publisher::new(TestSession {
+                fail_at,
+                ..Default::default()
+            });
+            replicate(
+                source.clone(),
+                target.clone(),
+                vec![],
+                vec![
+                    (config.into(), 3, digest(b"new")),
+                    (manifest.into(), 3, digest(b"new")),
+                ],
+                &tokio::sync::Mutex::new(()),
+                &publisher,
+            )
+            .await;
+            let expected = if fail_at == 1 { b"old" } else { b"new" };
+            assert_eq!(target.get(config, 3).await?, expected);
+            assert_eq!(target.get(manifest, 3).await?, b"old");
+            assert_eq!(publisher.session.probes.load(Ordering::SeqCst), fail_at);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replica_publishes_only_after_matching_blobs_and_metadata() -> Result<(), String> {
         use super::{digest, replicate, Blob};
         use crate::recovery::tests::verified_fixture;
@@ -1093,6 +1242,7 @@ mod tests {
         };
         let key = format!("blobs/{}", blob.hash);
         let publication = tokio::sync::Mutex::new(());
+        let publisher = Publisher::new(TestSession::default());
         let run = || {
             replicate(
                 source.clone(),
@@ -1104,6 +1254,7 @@ mod tests {
                     (latest.into(), 3, digest(b"new")),
                 ],
                 &publication,
+                &publisher,
             )
         };
         target.put(stamped, b"old".to_vec()).await?;
@@ -1190,12 +1341,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_retention_fail_and_process_fail_closed() {
+    async fn engine_retention_fail_and_process_fail_closed() -> Result<(), String> {
         use super::Engine;
         use crate::store::Store;
         use ring::signature::Ed25519KeyPair;
         use setjoin_pg::{Timeouts, WorkerPool};
-        use std::time::Duration;
 
         let fast = WorkerPool::from_dsn_with(
             "postgres://u:p@127.0.0.1:1/db",
@@ -1216,7 +1366,7 @@ mod tests {
         let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let engine = Engine {
             pool: fast,
-            direct: String::new(),
+            direct: DirectDsn::new("host=direct", "host=worker")?,
             primary: store.clone(),
             backup: store,
             signer,
@@ -1225,18 +1375,26 @@ mod tests {
         };
         assert!(engine.retention_depths().await.is_err());
         assert!(engine.retention().await.is_err());
-        assert!(engine.fail(1, vec!["err".into()], 0, 0, 0).await.is_err());
+        let publisher = Publisher::new(TestSession::default());
+        assert!(engine
+            .fail(&publisher, 1, vec!["err".into()], (0, 0, 0))
+            .await
+            .is_err());
         let mut replicas = tokio::task::JoinSet::new();
         // Both startup and reconnect must reach the database before waiting for notifications.
         for startup_complete in [false, true] {
             let mut initialized = startup_complete;
             assert!(engine
-                .drain_pending(&mut initialized, &mut replicas)
+                .drain_pending(&publisher, &mut initialized, &mut replicas)
                 .await
                 .is_err());
             assert_eq!(initialized, startup_complete);
         }
-        assert!(engine.process_inner(1, &mut replicas).await.is_err());
+        assert!(engine
+            .process_inner(1, &publisher, &mut replicas)
+            .await
+            .is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

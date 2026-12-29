@@ -541,6 +541,78 @@ pub async fn breakout_join(
     .await
 }
 
+pub(crate) enum MintTarget {
+    Assigned(Option<i64>),
+    Breakout(Option<i64>),
+}
+
+fn checked_grant(
+    uid: i64,
+    prepared: &livekit::GrantSpec,
+    current: &livekit::GrantSpec,
+    allowed: bool,
+) -> Result<(), StatementFailure> {
+    if !allowed
+        || current.identity != format!("u:{uid}")
+        || current.identity != prepared.identity
+        || current.room != prepared.room
+        || current.room_admin != prepared.room_admin
+        || current.external != prepared.external
+        || current.recording_active != prepared.recording_active
+        || current.hidden
+    {
+        return Err(StatementFailure {
+            sqlstate: Some("BZ186".into()),
+            message: "meeting grant no longer authorized".into(),
+            hint: None,
+        });
+    }
+    Ok(())
+}
+
+/// Room preparation has already completed. Recompose the grant without
+/// repeating meeting_join's participant upsert or channel membership changes.
+pub(crate) async fn mint_join(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    id: i64,
+    target: MintTarget,
+    prepared: &livekit::GrantSpec,
+    livekit: &livekit::LiveKit,
+    operation: [u8; 16],
+) -> CommandOutcome<(String, String), StatementFailure> {
+    let uid = user.user().get();
+    let env = envelope(user, operation, "meeting_mint");
+    let (explicit, breakout) = match target {
+        MintTarget::Assigned(id) => (false, id),
+        MintTarget::Breakout(id) => (true, id),
+    };
+    factory
+        .run_user_effect_write(user, &env, deadline(), async move |tx| {
+            // meeting_breakout_join checks guest_require_grantable and
+            // guest_require_meet_ready before meeting_activity_lock, validates
+            // the requested open room, then takes the identity-person and
+            // users row locks and renews the lease via identity_media_mint_fence.
+            let rows = tx
+                .query_contract(&sql::BREAKOUT_JOIN, &[&uid, &id, &breakout])
+                .await?;
+            let current =
+                serde_json::from_str(&decode_text0(&rows)?).map_err(|_| invalid_result())?;
+            // Use a fresh statement snapshot after any lock waits. Sign only
+            // the locked grant, and expose it only on acknowledged commit.
+            let rows = tx
+                .query_contract(&sql::MINT_AUTHORITY, &[&uid, &id, &explicit, &breakout])
+                .await?;
+            let [row] = rows.as_slice() else {
+                return Err(invalid_result());
+            };
+            let allowed = row.try_get(0).map_err(|_| invalid_result())?;
+            checked_grant(uid, prepared, &current, allowed)?;
+            livekit.mint(&current).map_err(|()| invalid_result())
+        })
+        .await
+}
+
 // ---- sub-router-b (#287): recording, captions, presentation, annotation.
 
 /// The meeting's room name, read with the caller's scope (Go's

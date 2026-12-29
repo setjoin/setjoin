@@ -142,6 +142,8 @@ fn channel_member_schedules_and_controls_the_channel_owners_meeting_role() {
         ("schedule", sql::CREATE),
         ("detail", sql::GET),
         ("admit_member", sql::JOIN),
+        ("refresh_grant", sql::BREAKOUT_JOIN),
+        ("may_mint", sql::MINT_AUTHORITY),
         ("assign", sql::SET_ROLE),
         ("set_lock", sql::LOCK),
         ("remove_member", sql::KICK),
@@ -192,6 +194,59 @@ SELECT payload FROM chat_messages WHERE channel_id = :channel AND author_id = :h
 EXECUTE detail(:host, :meeting);
 EXECUTE admit_member(:host, :meeting);
 EXECUTE admit_member(:owner, :meeting);
+-- Replay changes between room preparation and the locked grant refresh.
+INSERT INTO feature_toggles(key, enabled) VALUES ('feature.meet', true), ('feature.guest_accounts', true)
+ON CONFLICT (key) DO UPDATE SET enabled = true;
+SAVEPOINT late_mint;
+EXECUTE may_mint(:owner, :meeting, false, NULL);
+SELECT meeting_breakout_open(:host, :meeting, 1) -> 0 ->> 'breakoutId' AS child \gset
+SELECT meeting_breakout_assign(:host, :meeting, :owner, :child) AS previous_room \gset
+EXECUTE may_mint(:owner, :meeting, false, NULL);
+\set ON_ERROR_STOP off
+EXECUTE refresh_grant(:owner, :meeting, NULL);
+\echo reassigned :SQLSTATE
+\set ON_ERROR_STOP on
+EXECUTE refresh_grant(:owner, :meeting, :child);
+SELECT meeting_breakout_close(:host, :meeting) AS closed \gset
+\set ON_ERROR_STOP off
+EXECUTE refresh_grant(:owner, :meeting, :child);
+\echo closed :SQLSTATE
+\set ON_ERROR_STOP on
+UPDATE meeting_participants SET left_at = now() WHERE meeting_id = :meeting AND user_id = :owner;
+EXECUTE refresh_grant(:owner, :meeting, NULL);
+EXECUTE may_mint(:owner, :meeting, true, NULL);
+EXECUTE may_mint(:owner, :meeting, false, NULL);
+UPDATE users SET enabled = false WHERE id = :owner;
+EXECUTE may_mint(:owner, :meeting, true, NULL);
+\set ON_ERROR_STOP off
+EXECUTE refresh_grant(:owner, :meeting, NULL);
+\echo disabled :SQLSTATE
+\set ON_ERROR_STOP on
+-- An old participant row alone cannot authorize a signed-in guest.
+SELECT meeting_join(:other, :meeting) AS prior_grant \gset
+INSERT INTO guest_accounts(user_id, invited_email, invited_by_email, host_domain_id, status)
+SELECT id, email, 'host@' || :'domain_name', :tenant, 'active' FROM users WHERE id = :other;
+INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES (:other, 'meet', true)
+ON CONFLICT (user_id, app) DO UPDATE SET enabled = true;
+EXECUTE may_mint(:other, :meeting, true, NULL);
+\set ON_ERROR_STOP off
+EXECUTE refresh_grant(:other, :meeting, NULL);
+\echo guest_scope :SQLSTATE
+\set ON_ERROR_STOP on
+SAVEPOINT recovery;
+INSERT INTO guest_live_eviction_intents(transition_id, guest_user_id, action, room_name, identity)
+SELECT gen_random_uuid(), :other, 'reinvite', room_name, 'u:' || :other FROM meetings WHERE id = :meeting;
+\set ON_ERROR_STOP off
+EXECUTE refresh_grant(:other, :meeting, NULL);
+\echo guest_recovery :SQLSTATE
+\set ON_ERROR_STOP on
+ROLLBACK TO recovery;
+UPDATE guest_accounts SET status = 'disabled' WHERE user_id = :other;
+\set ON_ERROR_STOP off
+EXECUTE refresh_grant(:other, :meeting, NULL);
+\echo guest_disabled :SQLSTATE
+\set ON_ERROR_STOP on
+ROLLBACK TO late_mint;
 \set ON_ERROR_STOP off
 EXECUTE assign(:owner, :meeting, 'u:' || :owner, 'cohost');
 \echo self_promotion :SQLSTATE
@@ -218,6 +273,7 @@ EXECUTE set_lock(:owner, :meeting, false);
 \echo demoted_unlock :SQLSTATE
 \set ON_ERROR_STOP on
 EXECUTE remove_member(:host, :meeting, 'u:' || :owner);
+EXECUTE may_mint(:owner, :meeting, true, NULL);
 \set ON_ERROR_STOP off
 EXECUTE admit_member(:owner, :meeting);
 \echo banned :SQLSTATE
@@ -284,6 +340,22 @@ ROLLBACK;
     };
     check_grant(parse(rows.next()), "host", "host", true);
     check_grant(parse(rows.next()), "owner", "member", false);
+    assert_eq!(rows.next(), Some("t"), "original assignment");
+    assert_eq!(rows.next(), Some("f"), "stale main room");
+    assert_eq!(rows.next(), Some("reassigned BZ201"));
+    let child: GrantSpec = serde_json::from_value(parse(rows.next())).unwrap();
+    assert!(!child.room.is_empty());
+    assert_ne!(child.room, created["roomName"].as_str().unwrap());
+    assert_eq!(rows.next(), Some("closed BZ201"));
+    check_grant(parse(rows.next()), "owner", "member", false);
+    assert_eq!(rows.next(), Some("t"), "explicit rejoin after disconnect");
+    assert_eq!(rows.next(), Some("f"), "departed ordinary join");
+    assert_eq!(rows.next(), Some("f"), "disabled user");
+    assert_eq!(rows.next(), Some("disabled BZ234"));
+    assert_eq!(rows.next(), Some("f"), "guest lost scope");
+    assert_eq!(rows.next(), Some("guest_scope BZ215"));
+    assert_eq!(rows.next(), Some("guest_recovery BZ219"));
+    assert_eq!(rows.next(), Some("guest_disabled BZ219"));
     assert_eq!(rows.next(), Some("self_promotion BZ186"));
     assert_eq!(rows.next(), Some("member_lock BZ186"));
     assert_eq!(rows.next(), Some("transfer BZ188"));
@@ -294,6 +366,7 @@ ROLLBACK;
     check_grant(parse(rows.next()), "owner", "member", false);
     assert_eq!(rows.next(), Some("demoted_unlock BZ186"));
     assert_eq!(rows.next(), created["roomName"].as_str());
+    assert_eq!(rows.next(), Some("f"), "kicked breakout rejoin");
     assert_eq!(rows.next(), Some("banned BZ186"));
     let removed = parse(rows.next());
     assert_eq!(removed.get("myRole"), Some(&Value::Null));
