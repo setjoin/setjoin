@@ -29,6 +29,7 @@
 	let firstRender = true;
 	$effect.pre(() => {
 		void context;
+		if (available) void policy?.currency;
 		if (!available || !firstRender) total = '';
 		firstRender = false;
 	});
