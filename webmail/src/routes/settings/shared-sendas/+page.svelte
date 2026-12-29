@@ -6,12 +6,12 @@
 
 	// A router remount must not revive a revoked discovery or hand it to a
 	// different member. A fresh server response has its own object identity.
-	const scopes = new WeakMap<JmapSession, { userId: number; login: AbortSignal; revoked: boolean }>();
-	function scopeFor(session: JmapSession, userId: number | undefined, login: AbortSignal) {
+	const scopes = new WeakMap<JmapSession, { userId: number; auth: number; login: AbortSignal; revoked: boolean }>();
+	function scopeFor(session: JmapSession, userId: number | undefined, auth: number, login: AbortSignal) {
 		if (!userId || !Number.isSafeInteger(userId) || userId < 1) return null;
 		const previous = scopes.get(session);
-		if (previous) return previous.userId === userId && previous.login === login ? previous : null;
-		const scope = $state({ userId, login, revoked: false });
+		if (previous) return previous.userId === userId && previous.auth === auth && previous.login === login ? previous : null;
+		const scope = $state({ userId, auth, login, revoked: false });
 		scopes.set(session, scope);
 		return scope;
 	}
@@ -95,7 +95,7 @@
 	// The invalidation signal carries no account ID. Withdraw the entire
 	// snapshot until discovery supplies a replacement.
 	const scope = $derived(typeof view === 'object' && $jmapSession
-		? scopeFor($jmapSession, $user?.userId, view.login) : null);
+		? scopeFor($jmapSession, $user?.userId, view.auth, view.login) : null);
 	const mailboxes = $derived(scope && !scope.revoked ? delegatedMailboxes($jmapSession) : []);
 	$effect.pre(() => {
 		const current = scope;

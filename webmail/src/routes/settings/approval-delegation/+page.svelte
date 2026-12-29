@@ -80,6 +80,7 @@
 	let loadInFlight = false;
 	let submittedSnapshot = $state<string | null>(null);
 	const saving = $derived(submittedSnapshot !== null);
+	let revoking = $state(false);
 	let error = $state('');
 	let loadError = $state('');
 	let savedSnapshot = $state<string | null>(null);
@@ -248,7 +249,7 @@
 			return;
 		}
 
-		const disabling = !enabled;
+		revoking = !enabled;
 		submittedSnapshot = snapshot();
 		const body: DelegationWire = {
 			enabled,
@@ -270,7 +271,7 @@
 				}
 			});
 			if (lifecycle.signal.aborted) return;
-			if (disabling) {
+			if (revoking) {
 				// The server clears the delegation row when disabled. Mirror that
 				// cleared state so re-enabling cannot reuse a revoked delegate/window.
 				savedSnapshot = snapshotOf({
@@ -299,6 +300,7 @@
 			error = parseError(e).message;
 			logger.error('settings/approval-delegation: failed to save', e);
 		} finally {
+			revoking = false;
 			submittedSnapshot = null;
 		}
 	}
@@ -341,7 +343,9 @@
 					label={t('approvalDelegation.enable_label')}
 					description={t('approvalDelegation.enable_desc')}
 					checked={enabled}
+					disabled={revoking}
 					onchange={(e) => {
+						if (revoking) return;
 						enabled = e.currentTarget.checked;
 						error = '';
 						delegateError = '';

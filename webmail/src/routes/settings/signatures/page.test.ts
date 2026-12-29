@@ -58,7 +58,14 @@ describe('Signatures settings card (Task 3)', () => {
 		expect(unload()).toBe(true);
 	});
 
-	it('waits for confirmed defaults before saving an open draft after a failed refresh', async () => {
+	it.each([
+		{ reason: 'failed request', response: () => new Response(null, { status: 503 }) },
+		{ reason: 'missing list', response: () => Response.json(null) },
+		{ reason: 'duplicate ID', response: () => Response.json([SIGS[0], { ...SIGS[1], id: 1 }]) },
+		{ reason: 'imprecise ID', response: () => Response.json([{ ...SIGS[0], id: Number.MAX_SAFE_INTEGER + 1 }]) },
+		{ reason: 'unknown default', response: () => Response.json([{ ...SIGS[0], default_for: 'all' }]) },
+		{ reason: 'invalid text', response: () => Response.json([{ ...SIGS[0], signature_text: null }]) }
+	])('waits for confirmed defaults before saving an open draft after a refresh with $reason', async ({ response }) => {
 		const refresh = Promise.withResolvers<Response>();
 		let reads = 0;
 		const writes: string[] = [];
@@ -79,8 +86,10 @@ describe('Signatures settings card (Task 3)', () => {
 		await waitFor(() => expect(reads).toBe(2));
 		const save = screen.getByTestId('sig-save-btn');
 		expect(save).toBeDisabled();
-		refresh.resolve(new Response(null, { status: 503 }));
+		refresh.resolve(response());
 		const retry = await screen.findByTestId('sig-retry-btn');
+		expect(screen.queryByTestId('sig-new-btn')).toBeNull();
+		expect(screen.queryByText(t('settings.signatures.empty'))).toBeNull();
 		expect(save).toBeDisabled();
 		save.removeAttribute('disabled');
 		await fireEvent.click(save);
