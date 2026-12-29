@@ -141,6 +141,23 @@ describe('CompareView', () => {
 		expect(revokedUrls).toEqual(createdUrls);
 	});
 
+	it.each([204, 206])('rejects an incomplete Office rendition (%s) and releases the other pane', async status => {
+		const blob = vi.fn(async () => new Blob(['partial']));
+		httpRequest.mockResolvedValueOnce({ status: 200, blob: async () => new Blob(['pdf']) })
+			.mockResolvedValueOnce({ status, blob });
+		const { container } = render(CompareView, {
+			classification: 'secure',
+			left: version({ id: 1, contentType: 'application/msword', previewStatus: 'ready' }),
+			right: version({ id: 2, contentType: 'application/msword', previewStatus: 'ready' }),
+			fileName: 'report.doc',
+		});
+		await screen.findByText('Preview not available — comparing details only.');
+		expect(blob).not.toHaveBeenCalled();
+		expect(container.querySelector('embed')).toBeNull();
+		expect(createdUrls).toHaveLength(1);
+		expect(revokedUrls).toEqual(createdUrls);
+	});
+
 	it('shows "Identical content" when both sides share a sha256', () => {
 		render(CompareView, {
 			classification: 'regular',

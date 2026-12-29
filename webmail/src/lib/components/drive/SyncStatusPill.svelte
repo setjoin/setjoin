@@ -8,7 +8,7 @@
 
 	let { onclick }: { onclick: () => void } = $props();
 
-	type SyncStateKey = 'idle' | 'syncing' | 'paused' | 'error' | 'vaultLocked' | 'authExpired' | 'off';
+	type SyncStateKey = 'idle' | 'syncing' | 'paused' | 'error' | 'vaultLocked' | 'authExpired' | 'policyBlocked' | 'off';
 
 	const ICONS: Record<SyncStateKey, IconName> = {
 		idle: 'CheckCircle2',
@@ -17,6 +17,7 @@
 		error: 'AlertTriangle',
 		vaultLocked: 'Lock',
 		authExpired: 'AlertTriangle',
+		policyBlocked: 'AlertTriangle',
 		off: 'Cloud',
 	};
 
@@ -27,6 +28,7 @@
 		if (s.perSpace.some((p) => p.state === 'error')) return 'error';
 		if (s.perSpace.some((p) => p.state === 'vault-locked')) return 'vaultLocked';
 		if (s.perSpace.some((p) => p.state === 'auth-expired')) return 'authExpired';
+		if (s.perSpace.some((p) => p.state === 'policy-blocked')) return 'policyBlocked';
 		if (s.perSpace.some((p) => p.state === 'syncing')) return 'syncing';
 		return 'idle';
 	});

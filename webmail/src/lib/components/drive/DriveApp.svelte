@@ -143,8 +143,18 @@
 	}
 
 	let accessGeneration = 0;
-	function clearFolderAccess() {
+	function retireSpaceActions() {
 		accessGeneration++;
+		destroyTarget = null;
+		destroyBusy = false;
+		destroyError = '';
+		creatingFolder = false;
+		showNewFolderDialog = false;
+		newFolderError = '';
+	}
+
+	function clearFolderAccess() {
+		retireSpaceActions();
 		inAppRenderer.close();
 		pickedLocation = null;
 		if (selectedSpaceId !== null) initialUploads.clear(selectedSpaceId);
@@ -155,8 +165,6 @@
 		virtualAnchor = null;
 		searchQuery = '';
 		driveSearch.clear();
-		showNewFolderDialog = false;
-		creatingFolder = false;
 		folderAdminsFor = null;
 		void focusAccessError();
 		fileTrigger = null;
@@ -173,9 +181,6 @@
 		versionsLoading = false;
 		versionsError = '';
 		accessNode = null;
-		destroyTarget = null;
-		destroyBusy = false;
-		destroyError = '';
 		exitAsOf();
 		bannerNotice = '';
 	}
@@ -184,6 +189,14 @@
 		initialUploads.clear();
 		clearFolderAccess();
 		bannerError = t('drive.errors.sessionExpired');
+	}
+
+	async function readFolderAccess(spaceId: number, nodeId: number) {
+		const detail = await api.getNodeAccess(nodeId);
+		if (detail?.nodeId !== String(nodeId) || detail.spaceId !== String(spaceId) || detail.nodeKind !== 'folder') {
+			throw new api.DriveError({ status: 404, code: 'BZ139', detail: 'notFound' });
+		}
+		return detail;
 	}
 
 	async function openSearchResult(item: DriveSearchItem) {
@@ -201,12 +214,6 @@
 			pendingFolderTarget = null;
 			folderNavError = '';
 			accessNode = null;
-			destroyTarget = null;
-			destroyError = '';
-			destroyBusy = false;
-			creatingFolder = false;
-			showNewFolderDialog = false;
-			newFolderError = '';
 		}
 		listingGen += 1;
 		const navListingGen = listingGen;
@@ -226,9 +233,10 @@
 			if (item.kind === 'folder') {
 				await navigateToFolder(item.id, item.name, [{ id: item.id, name: item.name }]);
 			} else {
+				retireSpaceActions();
 				listingLoading = true;
 				const targetSpaceId = item.spaceId;
-				const parentAccess = item.parentId === null ? null : await api.getNodeAccess(item.parentId);
+				const parentAccess = item.parentId === null ? null : await readFolderAccess(targetSpaceId, item.parentId);
 				if (isStale()) return;
 				const nextCaps = item.parentId === null
 					? (spaces.find((s) => s.id === targetSpaceId)?.rootCapabilities ?? [])
@@ -419,6 +427,7 @@
 	}
 
 	function selectSpace(id: number) {
+		retireSpaceActions();
 		quickGeneration++;
 		fileTrigger = null;
 		fileVersionGen += 1;
@@ -437,12 +446,6 @@
 		versionsLoading = false;
 		versionsError = '';
 		accessNode = null;
-		destroyTarget = null;
-		destroyBusy = false;
-		destroyError = '';
-		creatingFolder = false;
-		showNewFolderDialog = false;
-		newFolderError = '';
 		trashedNoticeAction = false;
 		searchQuery = '';
 		driveSearch.clear();
@@ -468,6 +471,7 @@
 	}
 
 	function selectQuickView(view: 'shared' | 'shares' | 'requests') {
+		retireSpaceActions();
 		fileTrigger = null;
 		listingGen++;
 		exitAsOf();
@@ -507,9 +511,8 @@
 		deletedView = false;
 		try {
 			if (item.nodeKind === 'folder') {
-				const detail = await api.getNodeAccess(nodeId);
+				const detail = await readFolderAccess(spaceId, nodeId);
 				if (stale()) return;
-				if (detail.nodeId !== item.nodeId || detail.spaceId !== item.spaceId) throw new Error(t('drive.quick.invalidItem'));
 				currentFolderId = nodeId;
 				confirmedFolderTrail = [{ id: nodeId, name: detail.nodeName || item.name }];
 				currentFolderCapabilities = detail.capabilities;
@@ -552,6 +555,13 @@
 	function replaceListing(nodes: DriveNode[]) {
 		folderAccessLost = false;
 		listing = nodes;
+		const target = destroyTarget;
+		if (target && !nodes.some(node => node.id === target.id && node.kind === target.kind &&
+			node.name === target.name && node.capabilities?.includes('delete'))) {
+			destroyTarget = null;
+			destroyBusy = false;
+			destroyError = '';
+		}
 		if (accessNode && !nodes.some(node => node.id === accessNode?.id)) accessNode = null;
 		if (!selectedFile) return;
 		const fresh = nodes.find(node => node.id === selectedFile?.id);
@@ -605,6 +615,7 @@
 		fileTrigger = null;
 		const targetSpaceId = selectedSpaceId;
 		if (targetSpaceId === null) return;
+		retireSpaceActions();
 		const gen = ++listingGen;
 		const revEpoch = spaceRevocationEpoch.get(targetSpaceId) ?? 0;
 		const isStale = (): boolean =>
@@ -623,7 +634,7 @@
 				nextCaps = knownCaps;
 			} else {
 				try {
-					const nodeAccess = await api.getNodeAccess(id);
+					const nodeAccess = await readFolderAccess(targetSpaceId, id);
 					if (isStale()) return;
 					nextCaps = nodeAccess.capabilities;
 					if (nodeAccess.nodeName) {
@@ -736,6 +747,7 @@
 	}
 
 	function toggleTrashView() {
+		retireSpaceActions();
 		fileTrigger = null;
 		fileVersionGen += 1;
 		deletedView = !deletedView;
@@ -746,8 +758,6 @@
 		accessNode = null;
 		versions = [];
 		versionsError = '';
-		destroyTarget = null;
-		destroyError = '';
 		pendingFolderTarget = null;
 		folderNavError = '';
 		exitAsOf();
@@ -1088,12 +1098,14 @@
 	async function confirmDestroy() {
 		const target = destroyTarget;
 		if (!target || destroyBusy || !listing.some((item) => item.id === target.id)) return;
-		const current = trackSpaceAction();
+		const active = trackSpaceAction();
+		const current = () => active() && destroyTarget === target;
 		destroyBusy = true;
 		destroyError = '';
 		try {
 			await api.destroyNode(target.id);
 			if (!current()) return;
+			destroyBusy = false;
 			destroyTarget = null;
 			await loadListing();
 		} catch (e) {

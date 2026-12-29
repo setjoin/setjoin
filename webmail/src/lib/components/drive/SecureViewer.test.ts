@@ -6,6 +6,7 @@ import SecureViewer from './SecureViewer.svelte';
 import type { VersionMeta } from '$lib/drive/opener.svelte';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
+import { t } from '$lib/i18n';
 
 const { httpRequest } = vi.hoisted(() => ({
 	httpRequest: vi.fn().mockResolvedValue({ status: 401, ok: false }),
@@ -109,6 +110,20 @@ describe('SecureViewer', () => {
 			expect.objectContaining({ method: 'GET', allowStatuses: [] }),
 		);
 		expect((screen.getByAltText('report.png') as HTMLImageElement).src).toBe('blob:mock-1'); // createdUrls[0] — instrumented harness
+	});
+
+	it.each([
+		{ status: 204, classification: 'regular', contentType: 'image/png' },
+		{ status: 206, classification: 'secure', contentType: 'application/msword' },
+	] as const)('rejects HTTP $status before decoding $contentType', async ({ status, classification, contentType }) => {
+		const blob = vi.fn(async () => new Blob(['partial']));
+		httpRequest.mockResolvedValue({ status, blob });
+		render(SecureViewer, {
+			version: version({ classification, contentType }), source: { kind: 'online' }, onclose: vi.fn(),
+		});
+		await screen.findByText(t('drive.viewer.loadFailed'));
+		expect(blob).not.toHaveBeenCalled();
+		expect(createObjectURL).not.toHaveBeenCalled();
 	});
 
 	it('secure online image never requests original bytes and offers governed export', async () => {

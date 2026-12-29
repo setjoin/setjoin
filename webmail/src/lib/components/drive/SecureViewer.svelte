@@ -194,6 +194,7 @@
 				notReady = true;
 				return;
 			}
+			if (res.status !== 200) throw new Error(t('drive.viewer.loadFailed'));
 			// Acquisition + state write ride the attempt (see acquireAndCommit):
 			// cleanup landing between the acquire() resolution and the objectUrl
 			// write never reaches live state.
@@ -208,6 +209,7 @@
 			return;
 		}
 		const res = await fetchVersionContent(version.versionId);
+		if (res.status !== 200) throw new Error(t('drive.viewer.loadFailed'));
 		await registerDecoded(current, await res.blob());
 	}
 
