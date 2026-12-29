@@ -44,6 +44,14 @@ describe('double-entry validation', () => {
 		expect(previewReversal({ ...posted, lines }, 'credit-note')).toBeNull();
 	});
 
+	it('rejects a sparse voucher whose missing credit is inherited from another snapshot', () => {
+		const lines = [debit];
+		lines.length = 2;
+		Object.setPrototypeOf(lines, posted.lines);
+		expect(validateVoucher(lines)).toMatchObject({ valid: false, totals: null });
+		expect(previewReversal({ ...posted, lines }, 'credit-note')).toBeNull();
+	});
+
 	it('withholds totals and reversals for malformed snapshot rows', () => {
 		for (const row of [null, { ...debit, account: null }, { ...debit, credit: 0 }]) {
 			const lines = [row, credit] as unknown as Voucher['lines'];

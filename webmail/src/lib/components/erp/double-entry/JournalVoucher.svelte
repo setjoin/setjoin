@@ -20,6 +20,7 @@
 	let { enabled = false, company, voucher }: Props = $props();
 
 	const fields = ['account', 'debit', 'credit'] as const;
+	const lineBreak = /[\r\n]/;
 	const revoked = $derived(enabled === true && company?.status === 'revoked');
 	const companyId = $derived(company?.status === 'active' ? company.companyId : null);
 	const identityId = $derived(company?.status === 'active' ? company.identityId : null);
@@ -31,7 +32,7 @@
 		if (day === null || !hasLineFields(voucher.lines)) return null;
 		// Single-line inputs strip CR and LF, leaving the editor and preview with different values.
 		if (voucher.status === 'draft' && voucher.lines.some(line =>
-			fields.some(field => /[\r\n]/.test(line[field])))) return null;
+			fields.some(field => lineBreak.test(line[field])))) return null;
 		const key = JSON.stringify([
 			companyId, identityId, voucher.reference, voucher.date, voucher.currency, voucher.status,
 			voucher.lines.map(({ account, debit, credit }) => [account, debit, credit])
@@ -83,6 +84,10 @@
 		return [copy.balanced, copy.number.format(debit), reversal && copy[reversal.method]]
 			.filter(Boolean).join(' · ');
 	});
+
+	function guardPaste(event: ClipboardEvent) {
+		if (lineBreak.test(event.clipboardData?.getData('text/plain') ?? '')) event.preventDefault();
+	}
 
 	function change(index: number, field: keyof VoucherLine, value: string) {
 		if (!editing) return;
@@ -200,7 +205,7 @@
 							{#each fields as field (field)}
 								{@const amount = field !== 'account'}
 								{@const invalid = issue?.fields.includes(field)}
-								<td class="field" class:amount>
+								<td class="field" class:amount onpaste={guardPaste}>
 									<Input id="{uid}-{field}-{line.key}"
 										aria-label="{copy[field]} {i + 1}"
 										aria-describedby={[
