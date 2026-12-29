@@ -194,6 +194,9 @@ impl Store {
         key: &str,
         payload: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
+        if matches!(self.bucket.as_str(), "" | "." | "..") || key.is_empty() {
+            return Err("invalid object bucket or key".into());
+        }
         let mut url = self.endpoint.clone();
         {
             let mut segments = url
@@ -605,8 +608,15 @@ mod tests {
         assert!(new("file:///bucket").is_err());
         new("http://localhost")?;
         let store = new("https://storage.invalid")?;
-        for key in ["dir/../dump", "dir/./dump", "../dump"] {
+        for key in ["", "dir/../dump", "dir/./dump", "../dump"] {
             assert!(store.request(Method::GET, key, &digest(b"")).is_err());
+        }
+        for bucket in ["", ".", ".."] {
+            let mut invalid = store.clone();
+            invalid.bucket = bucket.into();
+            assert!(invalid
+                .request(Method::DELETE, "dir/dump", &digest(b""))
+                .is_err());
         }
         let _ = store.request(Method::GET, "dir/dump", &digest(b""))?;
         Ok(())

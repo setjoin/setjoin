@@ -246,34 +246,36 @@ impl Engine {
         tokio::pin!(stop);
         let mut initialized = false;
         let mut replicas = tokio::task::JoinSet::new();
-        loop {
-            let connected = tokio::select! {_=&mut stop=>{replicas.abort_all(); while replicas.join_next().await.is_some() {} return Ok(());},r=DirectListener::connect(&self.direct,"backup_run")=>r};
-            let mut listener = match connected {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("backup listener: {e}");
-                    tokio::select! {_=&mut stop=>return Ok(()),_=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}}
-                    continue;
-                }
+        let result = loop {
+            let connected = tokio::select! {
+                _ = &mut stop => break Ok(()),
+                r = DirectListener::connect(&self.direct, "backup_run") => r,
             };
-            let result = tokio::select! {_=&mut stop=>Ok(()),r=self.serve(&mut listener,&mut initialized,&mut replicas)=>r};
-            let close = listener.close().await.map_err(|e| e.to_string());
-            match result {
-                Ok(()) => {
-                    replicas.abort_all();
-                    while replicas.join_next().await.is_some() {}
-                    close?;
-                    return Ok(());
+            match connected {
+                Ok(mut listener) => {
+                    let result = tokio::select! {
+                        _ = &mut stop => Ok(()),
+                        r = self.serve(&mut listener, &mut initialized, &mut replicas) => r,
+                    };
+                    let close = listener.close().await.map_err(|e| e.to_string());
+                    if let Err(e) = result {
+                        eprintln!("backup listener reconnect: {e}");
+                    } else {
+                        break close;
+                    }
                 }
-                Err(e) => {
-                    eprintln!("backup listener reconnect: {e}");
-                }
+                Err(e) => eprintln!("backup listener: {e}"),
             }
-        }
+            tokio::select! {
+                _ = &mut stop => break Ok(()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+        };
+        replicas.shutdown().await;
+        result
     }
-    async fn serve(
+    async fn drain_pending(
         &self,
-        listener: &mut DirectListener,
         initialized: &mut bool,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
@@ -287,38 +289,43 @@ impl Engine {
                 .await
             {
                 let _ = tx.rollback().await;
-                eprintln!("backup stale-running reclaim: {}", e.message);
-            } else if let Err(e) = tx.commit().await {
-                eprintln!("backup stale-running reclaim: {}", e.message);
+                return Err(format!("backup stale-running reclaim: {}", e.message));
             }
-            let pending_rows = match self.pool.begin_repeatable_read_only().await {
-                Ok(mut tx) => {
-                    let res = tx
-                        .query(
-                            "SELECT id FROM backup_runs WHERE status='pending' ORDER BY id",
-                            &[],
-                        )
-                        .await;
-                    match res {
-                        Ok(rows) => tx.commit().await.map(|()| rows).map_err(|e| e.message),
-                        Err(e) => {
-                            let _ = tx.rollback().await;
-                            Err(e.message)
-                        }
-                    }
-                }
-                Err(e) => Err(e.message),
-            };
-            match pending_rows {
-                Ok(rows) => {
-                    for row in rows {
-                        self.process(row.get(0), replicas).await;
-                    }
-                }
-                Err(e) => eprintln!("backup pending drain: {e}"),
-            }
+            tx.commit().await.map_err(|e| e.message)?;
             *initialized = true;
         }
+        // LISTEN does not replay notifications missed while disconnected.
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = match tx
+            .query(
+                "SELECT id FROM backup_runs WHERE status='pending' ORDER BY id",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format!("backup pending drain: {}", e.message));
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        for row in rows {
+            self.process(row.get(0), replicas).await;
+        }
+        Ok(())
+    }
+    async fn serve(
+        &self,
+        listener: &mut DirectListener,
+        initialized: &mut bool,
+        replicas: &mut tokio::task::JoinSet<()>,
+    ) -> Result<(), String> {
+        self.drain_pending(initialized, replicas).await?;
         while let Some(n) = listener.recv().await {
             while replicas.try_join_next().is_some() {}
             if let Ok(id) = n.payload().parse::<i64>() {
@@ -729,12 +736,14 @@ impl Engine {
                 Ok(rows) => {
                     tx.commit().await.map_err(|err| err.message)?;
                     if let Some(row) = rows.first() {
-                        if let Ok(v) =
-                            serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0))
-                        {
-                            if let Some(s) = v["gfs"].as_str().filter(|s| !s.is_empty()) {
-                                scheme = s.into();
-                            }
+                        let policy: serde_json::Value =
+                            serde_json::from_str(&row.get::<_, String>(0))
+                                .map_err(|_| "invalid backup retention policy")?;
+                        let policy = policy
+                            .as_object()
+                            .ok_or("invalid backup retention policy")?;
+                        if let Some(gfs) = policy.get("gfs") {
+                            scheme = gfs.as_str().ok_or("invalid GFS retention policy")?.into();
                         }
                     }
                 }
@@ -744,27 +753,7 @@ impl Engine {
                 }
             }
         }
-        let mut depths = [7usize, 4, 12];
-        let bytes = scheme.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if let Ok(n) = scheme[start..i].parse::<usize>() {
-                if let Some(unit) = bytes.get(i) {
-                    if let Some(index) = b"dwm".iter().position(|b| b == unit) {
-                        depths[index] = n;
-                    }
-                }
-            }
-        }
-        Ok(depths)
+        parse_retention_depths(&scheme)
     }
     async fn retention(&self) -> Result<(), String> {
         let depths = self.retention_depths().await?;
@@ -776,7 +765,7 @@ impl Engine {
                 .map_err(|e| e.message)?;
             match tx
                 .query(
-                    "SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL ORDER BY created_at DESC,id DESC",
+                    "SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL",
                     &[],
                 )
                 .await
@@ -791,13 +780,8 @@ impl Engine {
                 }
             }
         };
-        let mut seen = Default::default();
-        for row in rows {
-            let id: i64 = row.get(0);
-            let stamp: String = row.get(1);
-            if retain_manifest_stamp(&mut seen, depths, &stamp) {
-                continue;
-            }
+        let runs = rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        for (id, stamp) in prunable_runs(runs, depths) {
             let mut removed = true;
             for key in [
                 format!("manifests/incr-{stamp}.json"),
@@ -835,6 +819,36 @@ impl Engine {
         Ok(())
     }
 }
+fn parse_retention_depths(mut scheme: &str) -> Result<[usize; 3], String> {
+    let mut depths = [7, 4, 12];
+    let mut seen = [false; 3];
+    loop {
+        let digits = scheme.bytes().take_while(u8::is_ascii_digit).count();
+        let (count, rest) = scheme.split_at(digits);
+        let tier = b"dwm"
+            .iter()
+            .position(|unit| rest.as_bytes().first() == Some(unit))
+            .ok_or("invalid GFS retention policy")?;
+        if seen[tier] {
+            return Err("duplicate GFS retention tier".into());
+        }
+        seen[tier] = true;
+        depths[tier] = count.parse().map_err(|_| "invalid GFS retention depth")?;
+        scheme = &rest[1..];
+        if scheme.is_empty() {
+            return Ok(depths);
+        }
+    }
+}
+
+fn prunable_runs(mut runs: Vec<(i64, String)>, depths: [usize; 3]) -> Vec<(i64, String)> {
+    // A reclaimed job can publish a newer snapshot than a later queued job.
+    runs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let mut seen = Default::default();
+    runs.retain(|(_, stamp)| !retain_manifest_stamp(&mut seen, depths, stamp));
+    runs
+}
+
 fn retain_manifest_stamp(
     seen: &mut [BTreeMap<String, String>; 3],
     depths: [usize; 3],
@@ -1000,6 +1014,40 @@ mod tests {
     }
 
     #[test]
+    fn malformed_retention_depths_cannot_trigger_pruning() {
+        use super::parse_retention_depths;
+        assert_eq!(parse_retention_depths("7d4w12m"), Ok([7, 4, 12]));
+        assert_eq!(parse_retention_depths("0w1d"), Ok([1, 0, 12]));
+        for bad in [
+            "",
+            "-1d4w12m",
+            "7d0d",
+            "7d4w12",
+            "7d4w12m!",
+            "1.5d",
+            "1年",
+            "18446744073709551616d",
+        ] {
+            assert!(parse_retention_depths(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn retention_uses_snapshot_time_even_when_jobs_finish_out_of_order() {
+        let runs = vec![
+            (3, "20260102T110000Z".to_owned()),
+            (2, "invalid".to_owned()),
+            (1, "20260102T120000Z".to_owned()),
+        ];
+        for depths in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            assert_eq!(
+                super::prunable_runs(runs.clone(), depths),
+                [runs[0].clone()]
+            );
+        }
+    }
+
+    #[test]
     fn retention_protects_every_row_sharing_a_kept_stamp() {
         for depths in [[1, 0, 0], [0, 1, 0], [0, 0, 1], [7, 4, 12]] {
             let mut seen = Default::default();
@@ -1162,6 +1210,15 @@ mod tests {
         assert!(engine.retention().await.is_err());
         assert!(engine.fail(1, vec!["err".into()], 0, 0, 0).await.is_err());
         let mut replicas = tokio::task::JoinSet::new();
+        // Both startup and reconnect must reach the database before waiting for notifications.
+        for startup_complete in [false, true] {
+            let mut initialized = startup_complete;
+            assert!(engine
+                .drain_pending(&mut initialized, &mut replicas)
+                .await
+                .is_err());
+            assert_eq!(initialized, startup_complete);
+        }
         assert!(engine.process_inner(1, &mut replicas).await.is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
