@@ -152,6 +152,7 @@ describe('/office/excel', () => {
 		{ versions: [] },
 		{ versions: [driveVersion(22)] },
 		{ versions: [driveVersion(23), driveVersion(23)] },
+		{ versions: [driveVersion(23, { branchId: 3 })] },
 		{ versions: [driveVersion(23, { effectiveDeleteProtected: undefined })] }
 	])('keeps the preview read-only for ambiguous protection %#', async ({ versions }) => {
 		vi.mocked(listVersions).mockResolvedValue(versions);
@@ -178,6 +179,19 @@ describe('/office/excel', () => {
 		pending.resolve({ ...target, baseVersionId: 23, versionId: 24, versionToken: 'v24' });
 		await screen.findByText('24', { selector: 'code' });
 		expect(canUnload()).toBe(true);
+	});
+
+	it('keeps the unload warning and refuses save when the pinned head is reported as a branch', async () => {
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		await screen.findByText(/may ignore the saved print area/);
+		vi.mocked(listVersions).mockResolvedValue([driveVersion(23, { branchId: 3 })]);
+		await fireEvent.click(button('Save new version'));
+		expect(await screen.findByText(/Version protection is unknown/)).toBeVisible();
+		expect(button('Save new version')).toBeDisabled();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
 	});
 
 	it('rechecks retention after recalculation and refuses a newly protected base', async () => {
@@ -264,6 +278,32 @@ describe('/office/excel', () => {
 		await fireEvent.click(button('Refresh'));
 		expect(await screen.findByText(/unsupported objects/)).toBeVisible();
 		expect(button('Save new version')).toBeDisabled();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('opens a worksheet whose relationship ID uses a different XML prefix', async () => {
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+				xmlns:link="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+				<sheets><sheet name="Grid" sheetId="1" link:id="r1"/></sheets>
+			</workbook>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		expect(button('Refresh')).toBeEnabled();
+	});
+
+	it('rejects a recalculated worksheet whose r:id belongs to an unrelated namespace', async () => {
+		const contentBase64 = printWorkbook('', {
+			'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="urn:example">
+				<sheets><sheet name="Grid" sheetId="1" r:id="r1"/></sheets>
+			</workbook>`
+		});
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 

@@ -101,7 +101,8 @@
 	// Anything outside the plain grid profile stays preview-only, even when the
 	// native engine can return recalculated bytes for it.
 	const spreadsheet = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
-	const relationships = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+	const relationshipNamespace = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+	const relationships = relationshipNamespace + '/';
 	const workbookTags = ['fileVersion', 'workbookPr', 'bookViews', 'sheets', 'definedNames', 'calcPr'];
 	const sheetTags = ['sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData',
 		'mergeCells', 'printOptions', 'pageMargins', 'pageSetup', 'headerFooter'];
@@ -187,7 +188,7 @@
 		const activeIndex = parseActiveTab(saved, tabs.length);
 		for (const tab of tabs) {
 			signal.throwIfAborted();
-			const id = tab.getAttribute('r:id');
+			const id = tab.getAttributeNS(relationshipNamespace, 'id');
 			const name = tab.getAttribute('name');
 			const link = ids.get(id ?? '');
 			const target = link?.getAttribute('Target')?.replace(/^\/xl\//, '');

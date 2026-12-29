@@ -299,6 +299,7 @@ describe('/office/word', () => {
 		{ versions: [] },
 		{ versions: [{ ...driveVersion, id: 8 }] },
 		{ versions: [driveVersion, driveVersion] },
+		{ versions: [{ ...driveVersion, branchId: 3 }] },
 		{ versions: [{ ...driveVersion, effectiveDeleteProtected: undefined }] }
 	])('fails closed for missing or ambiguous version protection %#', async ({ versions }) => {
 		vi.mocked(listVersions).mockResolvedValue(versions);
