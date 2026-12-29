@@ -395,6 +395,27 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
 	});
 
+	it('does not bind a receipt added to a retained match while another tenant is active', async () => {
+		const match = proxy({ ...documents() });
+		const threeWayMatch = { activeCompanyId: companyId, match };
+		const data = { enabled: true, tenantId: '7', activeCompanyId: companyId, threeWayMatch };
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByText(match.receipt.id)).toBeVisible();
+
+		const next = { ...data, tenantId: '8' };
+		await rerender({ data: next });
+		const receipt = { ...match.receipt };
+		match.receipt = receipt;
+		await tick();
+		expect(screen.queryByText(receipt.id)).toBeNull();
+
+		await rerender({ data });
+		expect(screen.getByText(receipt.id)).toBeVisible();
+		const mixed = { ...documents(), receipt };
+		await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: mixed } } });
+		expect(screen.queryByText(receipt.id)).toBeNull();
+	});
+
 	it.each(['purchaseOrder', 'receipt', 'vendorBill'] as const)(
 		'rejects a match retaining only the %s from the previous tenant', async (key) => {
 			const match = documents();

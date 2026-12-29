@@ -115,13 +115,16 @@
 		return records;
 	});
 	$effect.pre(() => {
-		if (snapshot && directoryOwner && employeeRecords) {
+		if (snapshot && directoryOwner && employeeRecords &&
+			(!directoryOwners.has(snapshot.scopeKey) || directoryOwners.get(snapshot.scopeKey) === directoryOwner)) {
 			if (!directoryOwners.has(snapshot.scopeKey)) directoryOwners.set(snapshot.scopeKey, directoryOwner);
 			for (const key of employeeRecords) {
 				if (!employeeOwners.has(key)) employeeOwners.set(key, directoryOwner);
 			}
 		}
 		if (!scope || !directoryOwner) return;
+		const projectKey = projectRecords[0];
+		if (!projectKey || (projectOwners.has(projectKey) && projectOwners.get(projectKey) !== directoryOwner)) return;
 		for (const key of projectRecords) {
 			if (key && !projectOwners.has(key)) projectOwners.set(key, directoryOwner);
 		}
