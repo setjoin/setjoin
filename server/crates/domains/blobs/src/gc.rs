@@ -68,11 +68,16 @@ impl GcMode {
 /// Returns `Ok(Some(mode))` when `BLOB_GC_MODE` is explicitly set and valid,
 /// `Ok(None)` when unset/empty, or `Err(bad_value)` when set to an invalid value.
 pub fn env_mode() -> Result<Option<GcMode>, String> {
-    match std::env::var("BLOB_GC_MODE") {
+    parse_env_mode(std::env::var("BLOB_GC_MODE"))
+}
+
+fn parse_env_mode(value: Result<String, std::env::VarError>) -> Result<Option<GcMode>, String> {
+    match value {
         Ok(val) if !val.trim().is_empty() => GcMode::parse(&val)
             .map(Some)
             .ok_or_else(|| format!("invalid BLOB_GC_MODE={val:?}; expected off|shadow|live")),
-        _ => Ok(None),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("invalid BLOB_GC_MODE encoding".into()),
     }
 }
 
@@ -852,6 +857,17 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
 #[cfg(test)]
 mod tests {
     use super::MarkResult;
+
+    #[test]
+    fn unreadable_gc_mode_cannot_fall_back_to_database_mode() {
+        use super::{parse_env_mode, GcMode};
+        use std::env::VarError::{NotPresent, NotUnicode};
+
+        assert!(parse_env_mode(Err(NotUnicode("invalid".into()))).is_err());
+        assert_eq!(parse_env_mode(Err(NotPresent)), Ok(None));
+        assert_eq!(parse_env_mode(Ok(String::new())), Ok(None));
+        assert_eq!(parse_env_mode(Ok("off".into())), Ok(Some(GcMode::Off)));
+    }
 
     #[test]
     fn mark_requires_both_transition_counts_without_reference_counts() -> serde_json::Result<()> {
