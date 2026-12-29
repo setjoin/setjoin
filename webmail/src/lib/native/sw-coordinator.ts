@@ -10,6 +10,14 @@ interface CandidateEnvelope {
 	buildId?: unknown;
 }
 
+function serviceWorkerContainer(): ServiceWorkerContainer | undefined {
+	try {
+		return navigator.serviceWorker;
+	} catch {
+		return undefined;
+	}
+}
+
 function focusedWorkIsUnsafe(): boolean {
 	let active = document.activeElement;
 	while (active) {
@@ -41,8 +49,8 @@ export function installServiceWorkerGenerationCoordinator(
 	currentBuildId: string,
 	initiallySafe = true,
 ): ServiceWorkerGenerationCoordinator {
-	if (!('serviceWorker' in navigator)) return { setSafeToActivate() {}, dispose() {} };
-	const serviceWorker = navigator.serviceWorker;
+	const serviceWorker = serviceWorkerContainer();
+	if (!serviceWorker) return { setSafeToActivate() {}, dispose() {} };
 	let safe = initiallySafe;
 	let disposed = false;
 	let painted = false;
